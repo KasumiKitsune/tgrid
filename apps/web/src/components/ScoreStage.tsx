@@ -4643,7 +4643,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         const drawAmberPreSnap = (
           snap: SnapResult,
-          tl: BandLayout['tiersLayout'][number],
+          tl: NonNullable<BandLayout['tiersLayout'][number]>,
           isPointWire: boolean,
           isShiftSplit: boolean
         ) => {
@@ -4734,7 +4734,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const drawMutedHairline = (
           clampedX: number,
           rawT: number,
-          tl: BandLayout['tiersLayout'][number],
+          tl: NonNullable<BandLayout['tiersLayout'][number]>,
           isPointWire: boolean,
           isShiftSplit: boolean
         ) => {

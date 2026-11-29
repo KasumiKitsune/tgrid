@@ -183,7 +183,8 @@ export interface BandLayout {
   isolatedPointTicks: IsolatedPointTick[];
   linearSegs: BandLinearSeg[];
   linearXForTime: (t: number) => number;
-  tiersLayout: TierLayout[];
+  /** Sparse array indexed by original tierIndex; hidden tiers are undefined. */
+  tiersLayout: Array<TierLayout | undefined>;
   displayOrder: number[];
   finestIntervalTierIdx: number;
 }
@@ -1623,7 +1624,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     const anchorY = specY + SPEC_H;
     const acousticBotY = linearY + LINEAR_H;
 
-    const tiersLayout = new Array<TierLayout>(tg.tiers.length);
+    const tiersLayout = new Array<TierLayout | undefined>(tg.tiers.length);
 
     const layoutSingleTier = (ti: number, tierScale: TierScaleMode, tierY: number): number => {
       const tier = tg.tiers[ti];

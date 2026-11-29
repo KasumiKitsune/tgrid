@@ -1438,7 +1438,8 @@ pub fn align_split_boundaries_hybrid(
             n_vs,
             n_ve,
             &classes,
-        );
+        )
+        .scores;
         let delta_d = ((0.010 / dt).round() as usize).max(1);
         for cut_idx in 0..(k - 1) {
             let c_l = classes[cut_idx];
@@ -2460,7 +2461,7 @@ pub fn align_split_boundaries_seg_v2(
         }
     } else {
         // Branch B: Onset-Rime / Phone level — 5 ms neural + 5-dim articulatory velocity + 5 ms DSP
-        let b_dsp_native = crate::acoustic_split::compute_native_5ms_branch_b_dsp(
+        let dsp5 = crate::acoustic_split::compute_native_5ms_branch_b_dsp(
             input,
             &frame_times,
             dt,
@@ -2468,9 +2469,21 @@ pub fn align_split_boundaries_seg_v2(
             n_ve,
             &classes,
         );
+        let d_vot_lo = ((0.010 / dt).round() as usize).max(1);
+        let d_vot_hi = ((0.020 / dt).round() as usize).max(d_vot_lo + 1);
+        let d_look_lo = ((0.025 / dt).round() as usize).max(d_vot_hi);
+        let d_look_cap_max = ((0.085 / dt).round() as usize).max(d_look_lo + 2);
+        let d_look_cap_min = ((0.045 / dt).round() as usize).max(d_look_lo + 1);
+
         for cut_idx in 0..(k - 1) {
             let c_l = classes[cut_idx];
             let c_r = classes[cut_idx + 1];
+            let is_vl_to_vowel =
+                c_l == AcousticClass::VoicelessObs && c_r == AcousticClass::Vowel;
+            // Cap downstream voiced-vowel lookahead to ~1.1x expected right-segment duration
+            // so multi-syllable phone spans never look past a short unstressed vowel into the next syllable.
+            let mu_r_frames = (probs[cut_idx + 1] * (n_eff as f64) * 1.10).round() as usize;
+            let d_look_hi = mu_r_frames.clamp(d_look_cap_min, d_look_cap_max);
             let mut b_curve = vec![0.0f64; m_frames];
             for m in 0..m_frames {
                 let m_prev = m.saturating_sub(delta_d);
@@ -2482,20 +2495,74 @@ pub fn align_split_boundaries_seg_v2(
                 let trans_gain = ((pl_before - pl_after) * 0.5 + (pr_after - pr_before) * 0.5)
                     .clamp(0.0, 1.0);
 
-                let b_dsp_cls = b_dsp_native[cut_idx][m];
-                let vot_bonus = if c_l == AcousticClass::VoicelessObs && c_r == AcousticClass::Vowel
-                {
+                let b_dsp_cls = dsp5.scores[cut_idx][m];
+
+                // Strictly local physical VOT voicing-onset gate for VoicelessObs -> Vowel:
+                // Suppresses a candidate cut `m` ONLY when ALL THREE local physical conditions hold:
+                //   1) Immediate post-cut [+10..+20 ms] is still physically unvoiced (`dsp5.voicing` low),
+                //   2) Immediate post-cut [+10..+20 ms] lacks low-frequency vowel dominance (`h_tilt` high
+                //      or significantly weaker <400 Hz energy than the upcoming voiced vowel),
+                //   3) A genuine voiced vowel actually arrives downstream in [+25..+80 ms] (automatically
+                //      disabling the gate on whispered syllables and quiet/short unstressed vowels without
+                //      relying on any utterance-global energy peak).
+                // Preserves exact 5 ms neural peak timing on unaspirated stops and already-aligned cuts.
+                let (vot_gate, vot_bonus) = if is_vl_to_vowel {
+                    let r_lo = (m + d_vot_lo).min(m_frames - 1);
+                    let r_hi = (m + d_vot_hi).min(m_frames - 1);
+                    let r_cnt = (r_hi - r_lo + 1) as f64;
+                    let mut r_v = 0.0f64;
+                    let mut r_el = 0.0f64;
+                    let mut r_tilt = 0.0f64;
+                    for j in r_lo..=r_hi {
+                        r_v += dsp5.voicing[j];
+                        r_el += dsp5.e_low_c[j];
+                        r_tilt += dsp5.h_tilt[j];
+                    }
+                    r_v /= r_cnt;
+                    r_el /= r_cnt;
+                    r_tilt /= r_cnt;
+
+                    let f_lo = (m + d_look_lo).min(n_ve);
+                    let f_hi = (m + d_look_hi).min(n_ve);
+                    let mut f_v_max = 0.0f64;
+                    let mut f_el_max = f64::NEG_INFINITY;
+                    if f_lo <= f_hi {
+                        for j in f_lo..=f_hi {
+                            if dsp5.voicing[j] > f_v_max {
+                                f_v_max = dsp5.voicing[j];
+                            }
+                            if dsp5.e_low_c[j] > f_el_max {
+                                f_el_max = dsp5.e_low_c[j];
+                            }
+                        }
+                    }
+
+                    let r_unvoiced = 1.0 - ((r_v - 0.10) / 0.22).clamp(0.0, 1.0);
+                    let local_low_jump = if f_el_max.is_finite() {
+                        ((f_el_max - r_el - 11.0) / 10.0).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let r_high_tilt = ((r_tilt + 1.5) / 7.5).clamp(0.0, 1.0);
+                    let future_voiced = ((f_v_max - 0.50) / 0.25).clamp(0.0, 1.0);
+                    let r_aspiration_spec = r_high_tilt.max(0.85 * local_low_jump);
+
+                    let still_aspiration =
+                        (r_unvoiced * r_aspiration_spec * future_voiced).clamp(0.0, 1.0);
+                    let gate = (1.0 - 0.65 * still_aspiration).clamp(0.35, 1.0);
+
                     let m_l1 = m.saturating_sub(1);
                     let m_r1 = (m + 1).min(m_frames - 1);
-                    0.15 * (p_manner[m_l1][MANNER_BURST_ASP] + p_manner[m_l1][MANNER_FRIC_VL])
-                        * p_manner[m_r1][MANNER_VOWEL]
+                    let nn_vot = 0.15
+                        * (p_manner[m_l1][MANNER_BURST_ASP] + p_manner[m_l1][MANNER_FRIC_VL])
+                        * p_manner[m_r1][MANNER_VOWEL];
+                    (gate, nn_vot * gate)
                 } else {
-                    0.0
+                    (1.0, 0.0)
                 };
 
-                b_curve[m] = (0.48 * p_phone_bnd[m]
-                    + 0.14 * attr_delta[m]
-                    + 0.12 * trans_gain
+                b_curve[m] = ((0.48 * p_phone_bnd[m] + 0.14 * attr_delta[m] + 0.12 * trans_gain)
+                    * vot_gate
                     + 0.26 * b_dsp_cls
                     + vot_bonus)
                     .clamp(0.0, 1.0);

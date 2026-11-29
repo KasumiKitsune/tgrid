@@ -6035,6 +6035,10 @@ export function App() {
       );
 
       if (committed) {
+        const afterSt = useEditorStore.getState();
+        if (afterSt.hiddenTierIndices.includes(plan.writtenTierIndex)) {
+          afterSt.toggleTierVisibility(plan.writtenTierIndex);
+        }
         closeVadPanel();
         showToast(`已写入「${plan.writtenTierName}」：${plan.speechCount} 个有声段`);
       }

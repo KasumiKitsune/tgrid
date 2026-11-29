@@ -1,5 +1,10 @@
-import { xForTierTime, type BandLayout, type ScoreLayout } from '../layout/computeLayout';
-import { svgEl } from '../layout/legendCore';
+import {
+  xForTierTime,
+  type BandLayout,
+  type ScoreLayout,
+  type TierLayout
+} from '../layout/computeLayout.ts';
+import { svgEl } from '../layout/legendCore.ts';
 
 export interface VadPreviewSegmentItem {
   /** 0-based segment index in current preview list */
@@ -47,6 +52,31 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 /**
+ * Safely collect non-null visible TierLayout entries from `band.tiersLayout`
+ * (which is a sparse array indexed by original `tierIndex`, with `undefined` at hidden indices).
+ */
+function getVisibleTierLayouts(band: BandLayout): TierLayout[] {
+  const seen = new Set<number>();
+  const out: TierLayout[] = [];
+  if (Array.isArray(band.displayOrder) && band.displayOrder.length > 0) {
+    for (const ti of band.displayOrder) {
+      const tl = band.tiersLayout[ti];
+      if (tl && !seen.has(tl.tierIndex)) {
+        seen.add(tl.tierIndex);
+        out.push(tl);
+      }
+    }
+  }
+  for (const tl of band.tiersLayout) {
+    if (tl && !seen.has(tl.tierIndex)) {
+      seen.add(tl.tierIndex);
+      out.push(tl);
+    }
+  }
+  return out;
+}
+
+/**
  * 在单个折行 Band 内绘制 VAD 实时预览覆层：
  * 1. 局部作用窗外极淡遮罩与边界虚线；
  * 2. 青绿色半透明有声预览段（#0D9488）与被剔除段极淡灰虚线框（带 data-vad-seg-index 交互属性）；
@@ -72,7 +102,8 @@ export function renderVadPreviewOverlay(
 
   const bandRightX = band.originX + band.bandContentW;
   const hasAcousticZone = band.linearH > 2;
-  const hasTiersZone = band.tiersBottomY > band.tiersTopY;
+  const visibleTierLayouts = getVisibleTierLayouts(band);
+  const hasTiersZone = band.tiersBottomY > band.tiersTopY && visibleTierLayouts.length > 0;
 
   // 1. Partial scope window exterior dim mask (respects per-tier linear/elastic scale in mixed mode)
   if (state.scope && state.scope.isPartial) {
@@ -141,7 +172,7 @@ export function renderVadPreviewOverlay(
             bandG
           );
         }
-        for (const tl of band.tiersLayout) {
+        for (const tl of visibleTierLayouts) {
           const tx = xForTierTime(band, tl.tierIndex, scStart);
           drawTierShade(tl.y, tl.h, band.originX, tx);
         }
@@ -166,7 +197,7 @@ export function renderVadPreviewOverlay(
             bandG
           );
         }
-        for (const tl of band.tiersLayout) {
+        for (const tl of visibleTierLayouts) {
           const tx = xForTierTime(band, tl.tierIndex, scEnd);
           drawTierShade(tl.y, tl.h, tx, bandRightX);
         }
@@ -174,10 +205,10 @@ export function renderVadPreviewOverlay(
     }
   }
 
-  // Locate target tier layout inside this band (if specified)
+  // Locate target tier layout inside this band (if specified and currently visible)
   const targetTierLayout =
     state.targetTierIndex !== null && state.targetTierIndex !== undefined
-      ? band.tiersLayout.find((tl) => tl.tierIndex === state.targetTierIndex) ?? null
+      ? visibleTierLayouts.find((tl) => tl.tierIndex === state.targetTierIndex) ?? null
       : null;
 
   // 2. Speech preview segments (acoustic band + mixed-scale-accurate tier dashed projection)
@@ -328,7 +359,7 @@ export function renderVadPreviewOverlay(
       // Subtle neck bridge connecting linear acoustic span to first elastic/target tier span
       if (band.neckBotY > band.neckTopY + 1) {
         const neckTierIdx =
-          targetTierLayout?.tierIndex ?? band.tiersLayout[0]?.tierIndex ?? -1;
+          targetTierLayout?.tierIndex ?? visibleTierLayouts[0]?.tierIndex ?? -1;
         const neckBotX0 =
           neckTierIdx >= 0 ? xForTierTime(band, neckTierIdx, visStart) : lx0;
         const neckBotX1 =
@@ -348,7 +379,7 @@ export function renderVadPreviewOverlay(
 
     // Target tier dashed boundary projection (strictly uses xForTierTime for linear/elastic/mixed accuracy)
     if (hasTiersZone) {
-      const tiersToProject = targetTierLayout ? [targetTierLayout] : band.tiersLayout;
+      const tiersToProject = targetTierLayout ? [targetTierLayout] : visibleTierLayouts;
       for (const tl of tiersToProject) {
         const tx0 = xForTierTime(band, tl.tierIndex, visStart);
         const tx1 = xForTierTime(band, tl.tierIndex, visEnd);

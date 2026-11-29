@@ -1347,8 +1347,17 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
 }
 
 /// Native 5ms-hop, 15ms-short-window physical DSP boundary curves for Branch B (OnsetRime / Phone).
-/// Reused by `nn::hybrid::align_split_boundaries_hybrid` so 5ms neural phone boundary peaks fuse
-/// with crisp 5ms DSP acoustic transitions rather than 10ms/25ms interpolated features.
+/// Native 5 ms Branch-B (phone/onset-rime) DSP cues returned alongside per-cut boundary scores.
+pub(crate) struct BranchBDsp5ms {
+    pub scores: Vec<Vec<f64>>,
+    pub voicing: Vec<f64>,
+    pub e_low_c: Vec<f64>,
+    pub h_tilt: Vec<f64>,
+}
+
+/// Reused by `nn::hybrid::align_split_boundaries_hybrid` and `align_split_boundaries_seg_v2`
+/// so 5ms neural phone boundary peaks fuse with crisp 5ms DSP acoustic transitions and physical
+/// periodicity / low-frequency voicing cues rather than 10ms/25ms interpolated features.
 pub(crate) fn compute_native_5ms_branch_b_dsp(
     input: &AcousticSplitInput<'_>,
     frame_times: &[f64],
@@ -1356,11 +1365,16 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
     n_vs: usize,
     n_ve: usize,
     classes: &[AcousticClass],
-) -> Vec<Vec<f64>> {
+) -> BranchBDsp5ms {
     let k = classes.len();
     let m_frames = frame_times.len();
     if k <= 1 || m_frames == 0 || input.samples.is_empty() || input.sample_rate < 4000 {
-        return vec![vec![0.0; m_frames]; k.saturating_sub(1)];
+        return BranchBDsp5ms {
+            scores: vec![vec![0.0; m_frames]; k.saturating_sub(1)],
+            voicing: vec![0.0; m_frames],
+            e_low_c: vec![-100.0; m_frames],
+            h_tilt: vec![0.0; m_frames],
+        };
     }
 
     let fs = input.sample_rate as f64;
@@ -1665,7 +1679,12 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
         }
         out.push(b_curve);
     }
-    out
+    BranchBDsp5ms {
+        scores: out,
+        voicing,
+        e_low_c,
+        h_tilt,
+    }
 }
 
 #[cfg(test)]

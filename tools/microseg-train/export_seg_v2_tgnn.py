@@ -26,11 +26,44 @@ from model.seg_net_v2 import (
     quantize_folded_seg_v2,
 )
 from model.vad_net_v2 import (
+    ExportLayerSpecV2,
     OP_CONV_1D,
     OP_DEPTHWISE_1D,
     OP_LOCAL_SE,
     OP_POINTWISE_1D,
 )
+
+
+def load_seg_v2_tgnn_bytes(raw: bytes):
+    """Unpack a `.tgnn v2` (`arch_id=3`) binary directly into `(specs, scales, biases, weights_i8)`."""
+    if len(raw) < 64:
+        raise ValueError(f"Invalid .tgnn length: {len(raw)}")
+    magic, ver, arch, sr, hop, in_d, out_d, hid, n_layers, _res, w_bytes, ch_cnt, crc, tag = struct.unpack(
+        "<4sHHIHHHHHHIII28s", raw[:64]
+    )
+    if magic != b"TGNN" or ver != 2 or arch != 3:
+        raise ValueError(f"Unsupported .tgnn header: magic={magic!r}, ver={ver}, arch={arch}")
+    calc_crc = zlib.crc32(raw[64:]) & 0xFFFFFFFF
+    if calc_crc != crc:
+        raise ValueError(f"CRC32 mismatch: header=0x{crc:08x}, actual=0x{calc_crc:08x}")
+
+    off = 64
+    specs = []
+    for i in range(n_layers):
+        op_k, act_k, res_m, k, s, d, c_in, c_out, _p_idx, _w_off = struct.unpack(
+            "<BBBBHHHHII", raw[off : off + 20]
+        )
+        off += 20
+        specs.append(ExportLayerSpecV2(f"L{i:02d}", op_k, act_k, res_m, k, s, d, c_in, c_out, None))
+    scales = np.frombuffer(raw[off : off + ch_cnt * 4], dtype="<f4").copy()
+    off += ch_cnt * 4
+    biases = np.frombuffer(raw[off : off + ch_cnt * 4], dtype="<f4").copy()
+    off += ch_cnt * 4
+    weights_i8 = np.frombuffer(raw[off : off + w_bytes], dtype="i1").copy()
+    off += w_bytes
+    if off != len(raw):
+        raise ValueError(f"Trailing bytes in .tgnn: consumed {off}, total {len(raw)}")
+    return specs, scales, biases, weights_i8
 
 
 def pack_seg_v2_tgnn_bytes(model: SegNetV2, model_tag: str = "tgrid-seg-2.0") -> bytes:
@@ -107,7 +140,13 @@ def pack_seg_v2_tgnn_bytes(model: SegNetV2, model_tag: str = "tgrid-seg-2.0") ->
     return header + payload
 
 
-def generate_seg_v2_parity_golden(model: SegNetV2, out_path: Path) -> Tuple[int, Dict[str, object]]:
+def _write_seg_v2_parity_golden_from_arrays(
+    specs,
+    scales: np.ndarray,
+    biases: np.ndarray,
+    weights_i8: np.ndarray,
+    out_path: Path,
+) -> Tuple[int, Dict[str, object]]:
     """
     Generate `nn_parity_seg_v2_golden.bin` with 3 diverse cases (16 kHz / 44.1 kHz / 8 kHz)
     to verify Python vs Rust numerical parity (`max_abs_diff < 1e-4`).
@@ -121,7 +160,6 @@ def generate_seg_v2_parity_golden(model: SegNetV2, out_path: Path) -> Tuple[int,
         feats: [f32; num_frames * 48]
         logits: [f32; num_frames * 16]
     """
-    specs, scales, biases, weights_i8 = quantize_folded_seg_v2(model)
     rng = np.random.default_rng(20261130)
 
     # Case 0: 16 kHz, 0.55s stop-burst + vowel + fricative + vowel
@@ -194,13 +232,31 @@ def generate_seg_v2_parity_golden(model: SegNetV2, out_path: Path) -> Tuple[int,
     return len(buf), info
 
 
+def generate_seg_v2_parity_golden(model: SegNetV2, out_path: Path) -> Tuple[int, Dict[str, object]]:
+    specs, scales, biases, weights_i8 = quantize_folded_seg_v2(model)
+    return _write_seg_v2_parity_golden_from_arrays(specs, scales, biases, weights_i8, out_path)
+
+
+def generate_seg_v2_parity_golden_from_tgnn(tgnn_path: Path, out_path: Path) -> Tuple[int, Dict[str, object]]:
+    specs, scales, biases, weights_i8 = load_seg_v2_tgnn_bytes(tgnn_path.read_bytes())
+    return _write_seg_v2_parity_golden_from_arrays(specs, scales, biases, weights_i8, out_path)
+
+
 if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--from-tgnn", type=str, default="", help="Load existing .tgnn v2 weights directly to refresh golden fixture")
     ap.add_argument("--smoke-out", type=str, default="")
     ap.add_argument("--golden-out", type=str, default="")
     args = ap.parse_args()
+
+    if args.from_tgnn:
+        if not args.golden_out:
+            raise SystemExit("--from-tgnn requires --golden-out")
+        n_bytes, info = generate_seg_v2_parity_golden_from_tgnn(Path(args.from_tgnn), Path(args.golden_out))
+        print(f"Refreshed golden parity fixture ({n_bytes} B) from {args.from_tgnn} -> {args.golden_out}: {info}")
+        raise SystemExit(0)
 
     torch.manual_seed(42)
     model = SegNetV2(dropout=0.0)
