@@ -304,7 +304,7 @@ export async function ensureNeuralVadTrack(
     } else {
       const sr = sampleRateFallback;
       const mono = monoFallback!;
-      const overlapSec = 0.5;
+      const overlapSec = 2.0;
       const padL = Math.max(0, ch.start - overlapSec);
       const padR = Math.min(durationSec, ch.end + overlapSec);
       const sLo = Math.max(0, Math.floor(padL * sr));

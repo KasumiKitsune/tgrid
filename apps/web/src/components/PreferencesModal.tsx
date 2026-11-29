@@ -58,7 +58,7 @@ const SEARCHABLE_CARDS: SearchableCardDef[] = [
   {
     id: 'acoustic-assist',
     section: 'editing',
-    keywords: '声学 边界 辅助 引擎 模型 AcouSeg 传统 规则 算法 智能 切分 词表 自动切词 拖拽 吸附 音素 音节 Alt'
+    keywords: '声学 边界 辅助 引擎 模型 AcouSeg VAD 传统 规则 算法 智能 切分 词表 自动切词 拖拽 吸附 音素 音节 Alt'
   },
   {
     id: 'history-limit',
@@ -301,18 +301,18 @@ export const PreferencesModal: React.FC = () => {
     <section
       key="acoustic-assist"
       className={`prefs-card ${searchHit ? 'is-search-hit' : ''}`}
-      aria-label="声学边界辅助（AcouSeg 1.0）"
+      aria-label="声学辅助模型（AcouSeg 2.0 / VAD 1.0）"
     >
       <div className="prefs-card-hd">
         <span className="prefs-card-title">
-          <span>声学边界辅助（AcouSeg 1.0）</span>
+          <span>声学辅助模型（AcouSeg 2.0 / VAD 1.0）</span>
           <QTip
             align="right"
             tip="用于智能切分、词表自动切词与一键声学边界吸附；不干预基频与共振峰测量，可随时切回传统规则。"
           />
         </span>
         <span className="prefs-card-meta">
-          {acousticEngineMode === 'neural' ? 'AcouSeg 1.0' : '传统规则算法'}
+          {acousticEngineMode === 'neural' ? 'AcouSeg 2.0 / VAD 1.0' : '传统规则算法'}
         </span>
       </div>
 
@@ -332,7 +332,7 @@ export const PreferencesModal: React.FC = () => {
               className={acousticEngineMode === 'neural' ? 'is-active' : ''}
               onClick={() => setAcousticEngineMode('neural')}
             >
-              声学边界模型（AcouSeg 1.0）
+              内置声学模型（AcouSeg 2.0 / VAD 1.0）
             </button>
             <button
               type="button"

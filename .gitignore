@@ -15,7 +15,7 @@ desktop.ini
 # Local evaluation samples (kept locally, not distributed on GitHub)
 /samples/
 
-# TGrid-AcouSeg training artifacts, datasets, caches & intermediate weights
+# TGrid-AcouSeg / TGrid-VAD training artifacts, datasets, caches & intermediate weights
 # Note: Official release weights in crates/tg-core/src/nn/weights/*.tgnn remain tracked.
 /tools/microseg-train/artifacts/
 /tools/microseg-train/data/

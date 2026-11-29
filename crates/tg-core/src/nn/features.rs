@@ -126,7 +126,7 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     out
 }
 
-fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
+pub(crate) fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && n == im.len());
     let mut j = 0usize;

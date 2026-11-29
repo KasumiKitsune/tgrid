@@ -1,6 +1,8 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
+import type { VadPosteriorTrack } from '../bridge/types';
 import type { VadSegment } from '../corpus/types';
 import { useEditorStore } from '../store/useEditorStore';
+import { createDefaultVadParams, postprocessNeuralTrack } from './vadPostprocess';
 
 export interface VadOptions {
   /** 分析帧长（毫秒），默认 20ms */
@@ -180,46 +182,6 @@ export function detectSpeechSegments(
     .filter((seg) => seg.end - seg.start > 0.005);
 }
 
-function finalizeSegments(
-  raw: VadSegment[],
-  duration: number,
-  options?: Omit<VadOptions, 'snapZeroCrossing'>
-): VadSegment[] {
-  const minSpeechSec = (options?.minSpeechMs ?? 60) / 1000;
-  const splitGapSec = (options?.splitGapMs ?? 250) / 1000;
-  const mergeGapSec = Math.min((options?.mergeGapMs ?? 180) / 1000, splitGapSec);
-  const padSec = (options?.padMs ?? 25) / 1000;
-
-  const sorted = [...raw].sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged: VadSegment[] = [];
-  for (const seg of sorted) {
-    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end) || seg.end <= seg.start) continue;
-    const prev = merged[merged.length - 1];
-    if (prev && seg.start - prev.end < mergeGapSec) {
-      prev.end = Math.max(prev.end, seg.end);
-    } else {
-      merged.push({ start: seg.start, end: seg.end });
-    }
-  }
-
-  const padded: VadSegment[] = [];
-  for (const seg of merged) {
-    if (seg.end - seg.start < minSpeechSec) continue;
-    const start = clamp(seg.start - padSec, 0, duration);
-    const end = clamp(seg.end + padSec, 0, duration);
-    if (end <= start) continue;
-    const prev = padded[padded.length - 1];
-    if (prev && start <= prev.end) {
-      const mid = 0.5 * (prev.end + start);
-      prev.end = mid;
-      padded.push({ start: mid, end });
-    } else {
-      padded.push({ start, end });
-    }
-  }
-  return padded;
-}
-
 async function detectNeuralSegmentsChunked(
   mono: Float32Array,
   sampleRate: number,
@@ -229,9 +191,34 @@ async function detectNeuralSegmentsChunked(
   const duration = mono.length / sampleRate;
   const bridge = getPlatformBridge();
 
+  // Short recordings (<= 34 s): single-pass Rust TGrid-VAD 1.0 inference (zero double-chunking)
+  if (duration <= 34.0) {
+    if (options?.signal?.aborted) {
+      const err = new Error('VAD aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    const segs = await bridge.detectSpeechSegmentsNn(mono, Math.round(sampleRate), {
+      frameMs: options?.frameMs ?? 20,
+      hopMs: options?.hopMs ?? 10,
+      minSpeechMs: options?.minSpeechMs ?? 60,
+      mergeGapMs: options?.mergeGapMs ?? 180,
+      splitGapMs: options?.splitGapMs ?? 250,
+      padMs: options?.padMs ?? 25,
+      snapZeroCrossing: false
+    });
+    options?.onProgress?.(1, 1);
+    return segs;
+  }
+
+  // Long recordings (> 34 s): extract unified 100 Hz posteriors in 30 s chunks with 2.0 s overlap,
+  // then run a single global hysteresis/stop-closure postprocess pass (eliminates double-chunking & seams).
   const chunkSec = 30.0;
-  const overlapSec = 0.5;
-  const collected: VadSegment[] = [];
+  const overlapSec = 2.0;
+  const totalFrames = Math.max(1, Math.round(duration * 100));
+  const pVad = new Uint8Array(totalFrames);
+  const pObstruent = new Uint8Array(totalFrames);
+  const pStopCl = new Uint8Array(totalFrames);
 
   let chunkIdx = 0;
   const totalChunks = Math.max(1, Math.ceil(duration / chunkSec));
@@ -242,7 +229,6 @@ async function detectNeuralSegmentsChunked(
       throw err;
     }
     if (chunkIdx > 0) {
-      // Yield between 30 s chunks so long recordings never block the UI thread
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
     if (options?.signal?.aborted) {
@@ -259,33 +245,48 @@ async function detectNeuralSegmentsChunked(
     const sHi = Math.min(mono.length, Math.ceil(padR * sampleRate));
     if (sHi <= sLo + 16) break;
 
-    const slice = mono.subarray(sLo, sHi);
     const sliceOrigin = sLo / sampleRate;
-    const chunkSegs = await bridge.detectSpeechSegmentsNn(slice, Math.round(sampleRate), {
-      frameMs: options?.frameMs ?? 20,
-      hopMs: options?.hopMs ?? 10,
-      minSpeechMs: 20,
-      mergeGapMs: options?.mergeGapMs ?? 180,
-      splitGapMs: options?.splitGapMs ?? 250,
-      padMs: 0,
-      snapZeroCrossing: false
-    });
+    const chunkTrack = await bridge.extractVadPosteriorsPcm(
+      mono.subarray(sLo, sHi),
+      Math.round(sampleRate),
+      sliceOrigin
+    );
 
-    for (const seg of chunkSegs) {
-      const gStart = Math.max(tStart, seg.start + sliceOrigin);
-      const gEnd = Math.min(tEnd, seg.end + sliceOrigin);
-      if (gEnd > gStart + 1e-4) {
-        collected.push({ start: gStart, end: gEnd });
+    const fLo = clamp(Math.floor(tStart * 100 + 1e-6), 0, totalFrames);
+    const fHi = clamp(Math.ceil(tEnd * 100 - 1e-6), fLo, totalFrames);
+    const maxLocal = Math.max(0, chunkTrack.numFrames - 1);
+    for (let f = fLo; f < fHi; f++) {
+      const targetT = f * 0.01;
+      const localF = clamp(Math.round((targetT - chunkTrack.originSec) * 100), 0, maxLocal);
+      if (chunkTrack.numFrames > 0) {
+        pVad[f] = chunkTrack.pVad[localF];
+        pObstruent[f] = chunkTrack.pObstruent[localF];
+        pStopCl[f] = chunkTrack.pStopCl[localF];
       }
     }
     options?.onProgress?.(chunkIdx, totalChunks);
   }
 
-  return finalizeSegments(collected, duration, options);
+  const unifiedTrack: VadPosteriorTrack = {
+    hopMs: 10,
+    originSec: 0,
+    numFrames: totalFrames,
+    pVad,
+    pObstruent,
+    pStopCl
+  };
+  const params = createDefaultVadParams('standard', 'neural');
+  params.minSpeechMs = options?.minSpeechMs ?? 60;
+  params.mergeGapMs = Math.min(options?.mergeGapMs ?? 180, options?.splitGapMs ?? 250);
+  params.padMs = options?.padMs ?? 25;
+  return postprocessNeuralTrack(unifiedTrack, params, {
+    audioDuration: duration,
+    audioOffset: 0
+  });
 }
 
 /**
- * 异步语音端点检测：默认启用 AcouSeg 1.0 分块推理（30 s 分块 + 0.5 s 重叠），
+ * 异步语音端点检测：默认启用 TGrid-VAD 1.0（30 s 分块 + 2.0 s 重叠 + 全局能量锚点），
  * 经典模式或推理异常时无缝回退至纯规则双门限，支持 audioOffset、局部作用窗、进度与取消控制。
  */
 export async function detectSpeechSegmentsAsync(

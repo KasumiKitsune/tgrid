@@ -9,7 +9,7 @@ export interface VadSegment {
 }
 
 export interface VadPostprocessParams {
-  /** 检测引擎：神经 AcouSeg 1.0 或 传统双门限规则 */
+  /** 检测引擎：神经 TGrid-VAD 1.0 或 传统双门限规则 */
   engineMode: VadEngineMode;
   /** 触发阈值（神经：p_vad 起点门限 0..1；规则：动态范围高门限比例） */
   highProbTh: number;

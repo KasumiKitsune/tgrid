@@ -105,6 +105,7 @@ struct CachedSpecMatrix {
 
 struct SessionEntry {
     analysis: AudioAnalysis,
+    global_energy_profile: Option<tg_core::nn::GlobalEnergyProfile>,
     spec_cache: HashMap<SpecCacheKey, Arc<CachedSpecMatrix>>,
     spec_cache_order: VecDeque<SpecCacheKey>,
     spec_cache_hits: usize,
@@ -114,6 +115,7 @@ impl SessionEntry {
     fn new(analysis: AudioAnalysis) -> Self {
         Self {
             analysis,
+            global_energy_profile: None,
             spec_cache: HashMap::new(),
             spec_cache_order: VecDeque::new(),
             spec_cache_hits: 0,
@@ -379,7 +381,8 @@ pub fn session_zero_crossing(
     })
 }
 
-/// Clamped padded mono PCM window sliced directly from an active session's `AudioAnalysis.raw`.
+/// Clamped padded mono PCM window sliced directly from an active session's `AudioAnalysis.raw`,
+/// accompanied by the lazily cached whole-recording `GlobalEnergyProfile` for seamless chunked VAD.
 #[derive(Debug, Clone)]
 pub struct SessionPcmWindow {
     pub samples: Vec<f32>,
@@ -388,6 +391,7 @@ pub struct SessionPcmWindow {
     pub start_sec: f64,
     pub end_sec: f64,
     pub duration_sec: f64,
+    pub global_profile: tg_core::nn::GlobalEnergyProfile,
 }
 
 /// Extract a padded mono PCM slice for audio-relative `[start_sec, end_sec]` from an active session.
@@ -399,53 +403,66 @@ pub fn session_pcm_window(
     end_sec: f64,
     pad_sec: f64,
 ) -> Result<SessionPcmWindow, DspError> {
-    with_session(session_id, |analysis| {
-        let sr = analysis.sample_rate;
-        let len = analysis.raw.len();
-        if sr == 0 || len == 0 {
-            return SessionPcmWindow {
-                samples: Vec::new(),
-                sample_rate: sr,
-                pad_origin_sec: 0.0,
-                start_sec: 0.0,
-                end_sec: 0.0,
-                duration_sec: 0.0,
-            };
-        }
-        let fs = sr as f64;
-        let duration_sec = (len as f64) / fs;
-        let s0 = if start_sec.is_finite() {
-            start_sec.clamp(0.0, duration_sec)
-        } else {
-            0.0
-        };
-        let s1 = if end_sec.is_finite() {
-            end_sec.clamp(s0, duration_sec)
-        } else {
-            duration_sec
-        };
-        let pad = if pad_sec.is_finite() && pad_sec > 0.0 {
-            pad_sec
-        } else {
-            0.0
-        };
-        let pad_l = (s0 - pad).max(0.0);
-        let pad_r = (s1 + pad).min(duration_sec);
-        let lo = ((pad_l * fs).floor() as usize).min(len);
-        let hi = ((pad_r * fs).ceil() as usize).min(len);
-        let pad_origin_sec = (lo as f64) / fs;
-        let samples = if hi > lo {
-            analysis.raw[lo..hi].to_vec()
-        } else {
-            Vec::new()
-        };
-        SessionPcmWindow {
-            samples,
+    let mut guard = session_store()
+        .lock()
+        .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+    let entry = guard
+        .sessions
+        .get_mut(&session_id)
+        .ok_or(DspError::SessionNotFound(session_id))?;
+
+    let global_profile = *entry.global_energy_profile.get_or_insert_with(|| {
+        tg_core::nn::prescan_global_energy_profile(&entry.analysis.raw, entry.analysis.sample_rate)
+    });
+
+    let analysis = &entry.analysis;
+    let sr = analysis.sample_rate;
+    let len = analysis.raw.len();
+    if sr == 0 || len == 0 {
+        return Ok(SessionPcmWindow {
+            samples: Vec::new(),
             sample_rate: sr,
-            pad_origin_sec,
-            start_sec: s0,
-            end_sec: s1,
-            duration_sec,
-        }
+            pad_origin_sec: 0.0,
+            start_sec: 0.0,
+            end_sec: 0.0,
+            duration_sec: 0.0,
+            global_profile,
+        });
+    }
+    let fs = sr as f64;
+    let duration_sec = (len as f64) / fs;
+    let s0 = if start_sec.is_finite() {
+        start_sec.clamp(0.0, duration_sec)
+    } else {
+        0.0
+    };
+    let s1 = if end_sec.is_finite() {
+        end_sec.clamp(s0, duration_sec)
+    } else {
+        duration_sec
+    };
+    let pad = if pad_sec.is_finite() && pad_sec > 0.0 {
+        pad_sec
+    } else {
+        0.0
+    };
+    let pad_l = (s0 - pad).max(0.0);
+    let pad_r = (s1 + pad).min(duration_sec);
+    let lo = ((pad_l * fs).floor() as usize).min(len);
+    let hi = ((pad_r * fs).ceil() as usize).min(len);
+    let pad_origin_sec = (lo as f64) / fs;
+    let samples = if hi > lo {
+        analysis.raw[lo..hi].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(SessionPcmWindow {
+        samples,
+        sample_rate: sr,
+        pad_origin_sec,
+        start_sec: s0,
+        end_sec: s1,
+        duration_sec,
+        global_profile,
     })
 }

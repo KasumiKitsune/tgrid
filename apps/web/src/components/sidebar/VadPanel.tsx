@@ -314,7 +314,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
             <span>
               {formatSecShort(scopeSpan.start)} – {formatSecShort(scopeSpan.end)} s
             </span>
-            <span>{params.engineMode === 'neural' ? 'AcouSeg 1.0' : '传统规则'}</span>
+            <span>{params.engineMode === 'neural' ? 'TGrid-VAD 1.0' : '传统规则'}</span>
           </div>
         </section>
 
@@ -532,7 +532,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                 aria-pressed={params.engineMode === 'neural'}
                 onClick={() => handleEngineChange('neural')}
               >
-                AcouSeg 1.0
+                TGrid-VAD 1.0
               </button>
               <button
                 type="button"
@@ -681,7 +681,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                     handleEngineChange(params.engineMode === 'neural' ? 'classic' : 'neural')
                   }
                 >
-                  {params.engineMode === 'neural' ? '切至传统规则对比' : '切至 AcouSeg 1.0'}
+                  {params.engineMode === 'neural' ? '切至传统规则对比' : '切至 TGrid-VAD 1.0'}
                 </button>
               </div>
             </div>

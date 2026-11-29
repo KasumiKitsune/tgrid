@@ -2111,7 +2111,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 type="button"
                 className="fb-arch-step-btn"
                 disabled={!audioBuffer}
-                title="将区间起点吸附至附近音素/音节声学边界（AcouSeg 1.0）"
+                title="将区间起点吸附至附近音素/音节声学边界（AcouSeg 2.0）"
                 onClick={() => void snapIntervalEdgeAcoustic(ti, ii, 'start')}
               >
                 起·声学
@@ -2120,7 +2120,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 type="button"
                 className="fb-arch-step-btn"
                 disabled={!audioBuffer}
-                title="将区间终点吸附至附近音素/音节声学边界（AcouSeg 1.0）"
+                title="将区间终点吸附至附近音素/音节声学边界（AcouSeg 2.0）"
                 onClick={() => void snapIntervalEdgeAcoustic(ti, ii, 'end')}
               >
                 止·声学
@@ -3021,7 +3021,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 disabled={!audioBuffer}
                 title={
                   audioBuffer
-                    ? '吸附至附近音素或音节声学边界（AcouSeg 1.0）'
+                    ? '吸附至附近音素或音节声学边界（AcouSeg 2.0）'
                     : '请先载入配套录音后使用声学边界吸附'
                 }
                 onClick={() => void snapBoundaryOrSpineAcoustic(effectiveLinked)}

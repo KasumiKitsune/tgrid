@@ -272,7 +272,7 @@ pub fn align_split_boundaries_json(samples: &[f32], params_json: &str) -> Result
     };
     let use_nn = params.use_nn.unwrap_or(true);
     let out = if use_nn {
-        tg_core::nn::align_split_boundaries_hybrid(&input, tg_core::nn::builtin_acouseg_net())
+        tg_core::nn::align_split_boundaries_seg_v2(&input, tg_core::nn::builtin_seg2_net())
     } else {
         tg_core::align_split_boundaries(&input)
     };
@@ -290,11 +290,11 @@ pub fn detect_speech_segments_nn_json(
     } else {
         serde_json::from_str(params_json).map_err(to_js_err)?
     };
-    let segs = tg_core::nn::detect_speech_segments_nn(
+    let segs = tg_core::nn::detect_speech_segments_vad_v2(
         samples,
         sample_rate,
         &params,
-        tg_core::nn::builtin_acouseg_net(),
+        tg_core::nn::builtin_vad2_net(),
     );
     serde_json::to_string(&segs).map_err(to_js_err)
 }
@@ -305,13 +305,14 @@ pub fn extract_vad_posteriors_chunk_json(
     start_sec: f64,
     end_sec: f64,
 ) -> Result<String, JsValue> {
-    let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 0.5).map_err(to_js_err)?;
-    let track = tg_core::nn::hybrid::extract_vad_posteriors_nn_window(
+    let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 2.0).map_err(to_js_err)?;
+    let track = tg_core::nn::hybrid::extract_vad_posteriors_nn_window_with_profile(
         &win.samples,
         win.sample_rate,
         win.pad_origin_sec,
         win.start_sec,
         win.end_sec,
+        Some(win.global_profile),
     );
     serde_json::to_string(&track).map_err(to_js_err)
 }

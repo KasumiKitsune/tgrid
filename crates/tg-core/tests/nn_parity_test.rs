@@ -1,9 +1,11 @@
 use std::path::Path;
 use tg_core::acoustic_split::{AcousticClass, AcousticSplitInput, SplitGranularity};
 use tg_core::nn::{
-    align_split_boundaries_hybrid, builtin_acouseg_net, extract_acoustic_snap_peaks,
-    extract_features, snap_boundary_to_acoustic_edge, AcousticSnapKind, MicroSegNet, TgnnError,
-    TGNN_TOTAL_BYTES,
+    align_split_boundaries_hybrid, builtin_seg2_net, builtin_vad2_net,
+    detect_speech_segments_vad_v2, extract_acoustic_snap_peaks, extract_features,
+    extract_features_v2, prescan_global_energy_profile, snap_boundary_to_acoustic_edge,
+    AcousticSnapKind, GlobalEnergyProfile, MicroSegNet, TgnnError, VadNetV2, VadParams,
+    FEATURE_DIM_V2, TGNN_ARCH_SEG_V2, TGNN_ARCH_VAD_V2, TGNN_TOTAL_BYTES, TGNN_VERSION_V2,
 };
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -26,7 +28,7 @@ fn read_f32_slice(b: &[u8], off: usize, count: usize) -> Vec<f32> {
 fn find_primary_tgnn_path() -> Option<std::path::PathBuf> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
-        "src/nn/weights/tgrid-acouseg-1.0.tgnn",
+        "../../tools/microseg-train/artifacts/tgrid-acouseg-1.0.tgnn",
         "../../tools/microseg-train/artifacts/tgrid_microseg_v3_h96.tgnn",
         "../../tools/microseg-train/artifacts/tgrid_microseg_v3_h48.tgnn",
         "../../tools/microseg-train/artifacts/tgrid_microseg_v2_h96.tgnn",
@@ -231,13 +233,14 @@ fn test_hybrid_split_safety_invariants() {
 
 #[test]
 fn test_builtin_acouseg_singleton_and_snap_apis() {
-    // 1. Built-in TGrid-AcouSeg 1.0 singleton loads cleanly and matches expected architecture
-    let net_a = builtin_acouseg_net();
-    let net_b = builtin_acouseg_net();
-    assert!(std::ptr::eq(net_a, net_b), "builtin_acouseg_net must be a singleton");
-    assert_eq!(net_a.header.version, 1);
-    assert_eq!(net_a.header.num_layers, 18);
-    assert_eq!(net_a.header.hidden_dim, 96);
+    // 1. Built-in TGrid-Seg 2.0 singleton loads cleanly and matches expected architecture
+    let net_a = builtin_seg2_net();
+    let net_b = builtin_seg2_net();
+    assert!(std::ptr::eq(net_a, net_b), "builtin_seg2_net must be a singleton");
+    assert_eq!(net_a.header.version, TGNN_VERSION_V2);
+    assert_eq!(net_a.header.arch_id, TGNN_ARCH_SEG_V2);
+    assert_eq!(net_a.header.num_layers, 32);
+    assert_eq!(net_a.header.hidden_dim, 144);
 
     // 2. Pure silence: must NOT produce any snap peaks and must NOT snap
     let sr = 16_000u32;
@@ -328,4 +331,308 @@ fn test_builtin_acouseg_singleton_and_snap_apis() {
         "target deep inside leading silence should not snap, got {:?}",
         sil_edge
     );
+}
+
+fn read_f64_le(b: &[u8], off: usize) -> f64 {
+    f64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+fn find_vad_v2_tgnn_path() -> Option<std::path::PathBuf> {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "src/nn/weights/tgrid-vad-1.0.tgnn",
+        "../../tools/microseg-train/artifacts/tgrid-vad-1.0.tgnn",
+        "../../tools/microseg-train/artifacts/tgrid-vad-2.0-smoke.tgnn",
+    ] {
+        let p = manifest.join(rel);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[test]
+fn test_vad_v2_python_vs_rust_numerical_parity_golden() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let golden_path = manifest.join("tests/fixtures/nn_parity_vad_v2_golden.bin");
+    let Some(tgnn_path) = find_vad_v2_tgnn_path() else {
+        // Basic parser error checks before weights exist
+        assert_eq!(
+            VadNetV2::from_bytes(&[]).unwrap_err(),
+            TgnnError::InvalidLength { expected: 64, actual: 0 }
+        );
+        assert_eq!(
+            VadNetV2::from_bytes(&[0u8; 64]).unwrap_err(),
+            TgnnError::InvalidMagic
+        );
+        return;
+    };
+    if !golden_path.exists() {
+        return;
+    }
+
+    let model_bytes = std::fs::read(&tgnn_path).expect("read vad .tgnn");
+    assert!(
+        model_bytes.len() <= 220 * 1024,
+        "TGrid-VAD 1.0 .tgnn must be <= 220 KiB, got {} B",
+        model_bytes.len()
+    );
+    let model = VadNetV2::from_bytes(&model_bytes).expect("parse vad v2 .tgnn");
+    assert_eq!(model.header.version, TGNN_VERSION_V2);
+    assert_eq!(model.header.arch_id, TGNN_ARCH_VAD_V2);
+    assert_eq!(model.header.in_dim as usize, FEATURE_DIM_V2);
+
+    // Flip 1 bit -> CRC32 must catch corruption
+    let mut corrupted = model_bytes.clone();
+    corrupted[5000] ^= 0x01;
+    assert!(matches!(
+        VadNetV2::from_bytes(&corrupted).unwrap_err(),
+        TgnnError::ChecksumMismatch { .. }
+    ));
+
+    let g = std::fs::read(&golden_path).expect("read vad v2 golden bin");
+    assert_eq!(&g[0..4], b"TGV2");
+    assert_eq!(read_u16_le(&g, 4), 1);
+    let num_cases = read_u16_le(&g, 6) as usize;
+    assert_eq!(num_cases, 4);
+
+    let mut off = 8usize;
+    for case_idx in 0..num_cases {
+        let sr = read_u32_le(&g, off);
+        let n_samples = read_u32_le(&g, off + 4) as usize;
+        let n_frames = read_u32_le(&g, off + 8) as usize;
+        let feat_dim = read_u16_le(&g, off + 12) as usize;
+        let out_dim = read_u16_le(&g, off + 14) as usize;
+        let use_explicit_prof = read_u32_le(&g, off + 16) != 0;
+        let prof_noise = read_f64_le(&g, off + 20);
+        let prof_peak = read_f64_le(&g, off + 28);
+        let prof_dyn = read_f64_le(&g, off + 36);
+        let py_pre_noise = read_f64_le(&g, off + 44);
+        let py_pre_peak = read_f64_le(&g, off + 52);
+        let py_pre_dyn = read_f64_le(&g, off + 60);
+        off += 68;
+
+        assert_eq!(feat_dim, FEATURE_DIM_V2);
+        assert_eq!(out_dim, 3);
+
+        let pcm = read_f32_slice(&g, off, n_samples);
+        off += n_samples * 4;
+        let py_feats = read_f32_slice(&g, off, n_frames * feat_dim);
+        off += n_frames * feat_dim * 4;
+        let py_logits = read_f32_slice(&g, off, n_frames * out_dim);
+        off += n_frames * out_dim * 4;
+
+        // 0. Prescan GlobalEnergyProfile parity
+        let rs_pre = prescan_global_energy_profile(&pcm, sr);
+        assert!(
+            (rs_pre.noise_floor_db - py_pre_noise).abs() < 1e-6
+                && (rs_pre.peak_ref_db - py_pre_peak).abs() < 1e-6
+                && (rs_pre.dynamic_range_db - py_pre_dyn).abs() < 1e-6,
+            "case {case_idx} prescan mismatch: rs={rs_pre:?} py=({py_pre_noise}, {py_pre_peak}, {py_pre_dyn})"
+        );
+
+        let explicit_prof = if use_explicit_prof {
+            Some(GlobalEnergyProfile {
+                noise_floor_db: prof_noise,
+                peak_ref_db: prof_peak,
+                dynamic_range_db: prof_dyn,
+            })
+        } else {
+            None
+        };
+
+        // 1. 48-dim dual-anchor feature parity: MUST be < 1e-5!
+        let rs_feats = extract_features_v2(&pcm, sr, explicit_prof);
+        assert_eq!(rs_feats.num_frames, n_frames, "case {case_idx} frame count mismatch");
+        let mut max_feat_diff = 0.0f32;
+        let mut worst_ch = 0usize;
+        for (idx, (&a, &b)) in rs_feats.data.iter().zip(py_feats.iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > max_feat_diff {
+                max_feat_diff = d;
+                worst_ch = idx % FEATURE_DIM_V2;
+            }
+        }
+        assert!(
+            max_feat_diff < 1e-5,
+            "case {case_idx} (sr={sr}) feature_v2 max_abs_diff={max_feat_diff:.3e} (ch={worst_ch}) >= 1e-5"
+        );
+
+        // 2. Logits parity given identical [T, 48] features: MUST be < 1e-5!
+        let rs_logits = model.forward_features(&py_feats, n_frames);
+        let mut max_logit_diff = 0.0f32;
+        for (&a, &b) in rs_logits.iter().zip(py_logits.iter()) {
+            max_logit_diff = max_logit_diff.max((a - b).abs());
+        }
+        assert!(
+            max_logit_diff < 1e-5,
+            "case {case_idx} (sr={sr}) vad_v2 logits max_abs_diff={max_logit_diff:.3e} >= 1e-5"
+        );
+
+        // 3. End-to-end PCM -> Logits parity: MUST be < 1e-4!
+        let (_, rs_post) = model.forward_pcm(&pcm, sr, explicit_prof);
+        let mut max_e2e_diff = 0.0f32;
+        for (&a, &b) in rs_post.logits.iter().zip(py_logits.iter()) {
+            max_e2e_diff = max_e2e_diff.max((a - b).abs());
+        }
+        assert!(
+            max_e2e_diff < 1e-4,
+            "case {case_idx} (sr={sr}) vad_v2 e2e logits max_abs_diff={max_e2e_diff:.3e} >= 1e-4"
+        );
+        println!(
+            "VAD v2 case {case_idx} (sr={sr}, T={n_frames}): feat_diff={max_feat_diff:.2e}, logit_diff={max_logit_diff:.2e}, e2e_diff={max_e2e_diff:.2e}"
+        );
+    }
+    assert_eq!(off, g.len());
+}
+
+#[test]
+fn test_builtin_vad2_singleton_and_zero_fp_invariants() {
+    let a = builtin_vad2_net();
+    let b = builtin_vad2_net();
+    assert!(std::ptr::eq(a, b), "builtin_vad2_net must be a singleton");
+    assert_eq!(a.header.version, TGNN_VERSION_V2);
+    assert_eq!(a.header.arch_id, TGNN_ARCH_VAD_V2);
+    assert_eq!(a.header.in_dim as usize, FEATURE_DIM_V2);
+
+    let sr = 16_000u32;
+    let params = VadParams::default();
+
+    // 1. Digital silence must emit zero segments
+    let silence = vec![0.0f32; sr as usize * 3];
+    let segs_sil = detect_speech_segments_vad_v2(&silence, sr, &params, a);
+    assert!(segs_sil.is_empty(), "digital silence must emit 0 segments, got {segs_sil:?}");
+
+    // 2. Stationary white noise must emit zero segments
+    let mut state = 0xDEAD_BEEF_1234_5678u64;
+    let mut next_n = || -> f32 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let u = (state >> 11) as f64 / ((1u64 << 53) as f64);
+        (2.0 * u - 1.0) as f32 * 0.12
+    };
+    let noise: Vec<f32> = (0..(sr as usize * 3)).map(|_| next_n()).collect();
+    let segs_noise = detect_speech_segments_vad_v2(&noise, sr, &params, a);
+    assert!(segs_noise.is_empty(), "stationary white noise must emit 0 segments, got {segs_noise:?}");
+}
+
+#[test]
+fn test_seg_v2_python_vs_rust_numerical_parity_golden() {
+    use tg_core::nn::{SegNetV2, SEG_V2_OUT_DIM, TGNN_ARCH_SEG_V2};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let golden_path = manifest_dir.join("tests/fixtures/nn_parity_seg_v2_golden.bin");
+    let trained_path = manifest_dir.join("src/nn/weights/tgrid-seg-2.0.tgnn");
+    let smoke_path = manifest_dir.join("../../tools/microseg-train/artifacts/tgrid-seg-2.0-smoke.tgnn");
+
+    let tgnn_path = if trained_path.exists() {
+        trained_path
+    } else if smoke_path.exists() {
+        smoke_path
+    } else {
+        return;
+    };
+    if !golden_path.exists() {
+        return;
+    }
+
+    let raw_tgnn = std::fs::read(&tgnn_path).expect("read seg v2 .tgnn");
+    assert!(
+        raw_tgnn.len() <= 800 * 1024,
+        "TGrid-Seg 2.0 weight size {} B exceeds 800 KiB budget!",
+        raw_tgnn.len()
+    );
+    let model = SegNetV2::from_bytes(&raw_tgnn).expect("parse SegNetV2 .tgnn");
+    assert_eq!(model.header.version, TGNN_VERSION_V2);
+    assert_eq!(model.header.arch_id, TGNN_ARCH_SEG_V2);
+    assert_eq!(model.header.out_dim as usize, SEG_V2_OUT_DIM);
+
+    let g = std::fs::read(&golden_path).expect("read seg v2 golden");
+    assert_eq!(&g[0..4], b"TGS2");
+    let ver = read_u16_le(&g, 4);
+    assert_eq!(ver, 1);
+    let num_cases = read_u16_le(&g, 6) as usize;
+    let mut off = 8usize;
+
+    for case_idx in 0..num_cases {
+        let sr = read_u32_le(&g, off);
+        let n_samples = read_u32_le(&g, off + 4) as usize;
+        let n_frames = read_u32_le(&g, off + 8) as usize;
+        let feat_dim = read_u16_le(&g, off + 12) as usize;
+        let out_dim = read_u16_le(&g, off + 14) as usize;
+        let use_explicit_prof = read_u32_le(&g, off + 16) != 0;
+        let prof_noise = read_f64_le(&g, off + 20);
+        let prof_peak = read_f64_le(&g, off + 28);
+        let prof_dyn = read_f64_le(&g, off + 36);
+        off += 44;
+
+        assert_eq!(feat_dim, FEATURE_DIM_V2);
+        assert_eq!(out_dim, SEG_V2_OUT_DIM);
+
+        let pcm = read_f32_slice(&g, off, n_samples);
+        off += n_samples * 4;
+        let py_feats = read_f32_slice(&g, off, n_frames * feat_dim);
+        off += n_frames * feat_dim * 4;
+        let py_logits = read_f32_slice(&g, off, n_frames * out_dim);
+        off += n_frames * out_dim * 4;
+
+        let explicit_prof = if use_explicit_prof {
+            Some(GlobalEnergyProfile {
+                noise_floor_db: prof_noise,
+                peak_ref_db: prof_peak,
+                dynamic_range_db: prof_dyn,
+            })
+        } else {
+            None
+        };
+
+        // 1. Features parity < 1e-5
+        let rs_feats = extract_features_v2(&pcm, sr, explicit_prof);
+        assert_eq!(rs_feats.num_frames, n_frames);
+        let mut max_feat_diff = 0.0f32;
+        for (&a, &b) in rs_feats.data.iter().zip(py_feats.iter()) {
+            max_feat_diff = max_feat_diff.max((a - b).abs());
+        }
+        assert!(
+            max_feat_diff < 1e-5,
+            "Seg v2 case {case_idx} feat diff={max_feat_diff:.3e} >= 1e-5"
+        );
+
+        // 2. Logits parity given identical [T, 48] features < 1e-5
+        let rs_logits = model.forward_features(&py_feats, n_frames);
+        let mut max_logit_diff = 0.0f32;
+        for (&a, &b) in rs_logits.iter().zip(py_logits.iter()) {
+            max_logit_diff = max_logit_diff.max((a - b).abs());
+        }
+        assert!(
+            max_logit_diff < 1e-5,
+            "Seg v2 case {case_idx} logit diff={max_logit_diff:.3e} >= 1e-5"
+        );
+
+        // 3. End-to-end PCM -> Logits parity < 1e-4
+        let (_, rs_post) = model.forward_pcm(&pcm, sr, explicit_prof);
+        let mut max_e2e_diff = 0.0f32;
+        for (&a, &b) in rs_post.logits.iter().zip(py_logits.iter()) {
+            max_e2e_diff = max_e2e_diff.max((a - b).abs());
+        }
+        assert!(
+            max_e2e_diff < 1e-4,
+            "Seg v2 case {case_idx} e2e diff={max_e2e_diff:.3e} >= 1e-4"
+        );
+        println!(
+            "Seg v2 case {case_idx} (sr={sr}, T={n_frames}): feat_diff={max_feat_diff:.2e}, logit_diff={max_logit_diff:.2e}, e2e_diff={max_e2e_diff:.2e}"
+        );
+    }
+    assert_eq!(off, g.len());
 }

@@ -1,7 +1,7 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { AcousticSnapPeak, AcousticSnapResult } from '../bridge/types';
 
-const SNAP_CONTEXT_PAD_SEC = 0.5;
+const SNAP_CONTEXT_PAD_SEC = 0.65;
 const MAX_CACHE_ENTRIES_PER_BUFFER = 24;
 
 interface CachedPeakWindow {
@@ -88,7 +88,7 @@ export function getCachedAcousticSnapPeaks(
 }
 
 /**
- * Asynchronously extract and cache `TGrid-AcouSeg 1.0` acoustic boundary candidate peaks
+ * Asynchronously extract and cache `TGrid-AcouSeg 2.0` acoustic boundary candidate peaks
  * for `[xmin, xmax]` (in grid time). Peaks are returned sorted by ascending `timeSec` (grid time).
  */
 export async function prefetchAcousticSnapPeaks(
@@ -172,7 +172,7 @@ export async function prefetchAcousticSnapPeaks(
 }
 
 /**
- * One-click snap of a single grid timestamp to the strongest nearby `TGrid-AcouSeg 1.0`
+ * One-click snap of a single grid timestamp to the strongest nearby `TGrid-AcouSeg 2.0`
  * phone/syllable boundary within `±windowSec` (default 45 ms).
  */
 export async function snapBoundaryAcoustically(

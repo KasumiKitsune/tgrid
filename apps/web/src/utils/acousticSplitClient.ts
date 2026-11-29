@@ -19,8 +19,8 @@ export interface AcousticSplitResponse {
   usedAcoustic: boolean;
 }
 
-// 0.50 s context padding each side matches TGrid-AcouSeg 1.0's ~0.67 s TCN receptive field
-const SLICE_PAD_SEC = 0.5;
+// 0.65 s context padding each side matches TGrid-AcouSeg 2.0's ±0.65 s (1.3 s) TCN receptive field
+const SLICE_PAD_SEC = 0.65;
 
 export async function alignSplitBoundariesAcoustically(
   req: AcousticSplitRequest

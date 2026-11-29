@@ -303,7 +303,7 @@ export const BoundaryMicroWave: React.FC<BoundaryMicroWaveProps> = ({
               className="insp-wave-snap-btn"
               disabled={disabled}
               onClick={onSnapAcoustic}
-              title="将当前位置吸附至附近音素或音节声学边界（AcouSeg 1.0）"
+              title="将当前位置吸附至附近音素或音节声学边界（AcouSeg 2.0）"
             >
               吸附声学边界
             </button>

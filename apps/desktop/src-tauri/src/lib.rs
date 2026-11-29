@@ -220,7 +220,7 @@ fn align_split_boundaries(samples: Vec<f32>, params: AcousticSplitParams) -> Aco
         f0_frames: params.f0_frames.as_deref(),
     };
     if params.use_nn.unwrap_or(true) {
-        tg_core::nn::align_split_boundaries_hybrid(&input, tg_core::nn::builtin_acouseg_net())
+        tg_core::nn::align_split_boundaries_seg_v2(&input, tg_core::nn::builtin_seg2_net())
     } else {
         tg_core::align_split_boundaries(&input)
     }
@@ -233,11 +233,11 @@ fn detect_speech_segments_nn(
     params: Option<VadParams>,
 ) -> Vec<VadSegment> {
     let p = params.unwrap_or_default();
-    tg_core::nn::detect_speech_segments_nn(
+    tg_core::nn::detect_speech_segments_vad_v2(
         &samples,
         sample_rate,
         &p,
-        tg_core::nn::builtin_acouseg_net(),
+        tg_core::nn::builtin_vad2_net(),
     )
 }
 
@@ -247,15 +247,18 @@ fn extract_vad_posteriors_chunk(
     start_sec: f64,
     end_sec: f64,
 ) -> Result<tg_core::nn::hybrid::VadPosteriorTrack, String> {
-    let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 0.5)
+    let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 2.0)
         .map_err(|e| e.to_string())?;
-    Ok(tg_core::nn::hybrid::extract_vad_posteriors_nn_window(
-        &win.samples,
-        win.sample_rate,
-        win.pad_origin_sec,
-        win.start_sec,
-        win.end_sec,
-    ))
+    Ok(
+        tg_core::nn::hybrid::extract_vad_posteriors_nn_window_with_profile(
+            &win.samples,
+            win.sample_rate,
+            win.pad_origin_sec,
+            win.start_sec,
+            win.end_sec,
+            Some(win.global_profile),
+        ),
+    )
 }
 
 #[tauri::command]

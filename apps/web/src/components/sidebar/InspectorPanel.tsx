@@ -2676,7 +2676,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                         type="button"
                         className="insp-icon-btn"
                         disabled={isReadOnly || !effectiveAudioBuffer}
-                        title="起点吸附到附近声学边界（AcouSeg 1.0）"
+                        title="起点吸附到附近声学边界（AcouSeg 2.0）"
                         aria-label="起点吸附到附近声学边界"
                         onClick={() => void handleSnapIntervalEdgeAcoustic('start')}
                       >
@@ -2719,7 +2719,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                         type="button"
                         className="insp-icon-btn"
                         disabled={isReadOnly || !effectiveAudioBuffer}
-                        title="终点吸附到附近声学边界（AcouSeg 1.0）"
+                        title="终点吸附到附近声学边界（AcouSeg 2.0）"
                         aria-label="终点吸附到附近声学边界"
                         onClick={() => void handleSnapIntervalEdgeAcoustic('end')}
                       >
@@ -3679,7 +3679,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                 className="insp-btn is-xs"
                 style={{ flex: '1 1 0' }}
                 disabled={isReadOnly || !effectiveAudioBuffer}
-                title="吸附至附近音素或音节声学边界（AcouSeg 1.0）"
+                title="吸附至附近音素或音节声学边界（AcouSeg 2.0）"
                 onClick={() => void handleSnapPointAcoustic()}
               >
                 吸附声学边界

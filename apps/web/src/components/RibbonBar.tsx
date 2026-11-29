@@ -3246,7 +3246,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 isReadOnly
                   ? readOnlyHint
                   : audioBuffer
-                    ? '将当前边界吸附至附近音素或音节声学边界（AcouSeg 1.0）'
+                    ? '将当前边界吸附至附近音素或音节声学边界（AcouSeg 2.0）'
                     : '请先载入配套录音后使用声学边界吸附'
               }
               onMouseDown={preventBlur}
@@ -3566,7 +3566,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 isReadOnly
                   ? readOnlyHint
                   : audioBuffer
-                    ? '将当前标点吸附至附近音素或音节声学边界（AcouSeg 1.0）'
+                    ? '将当前标点吸附至附近音素或音节声学边界（AcouSeg 2.0）'
                     : '请先载入配套录音后使用声学边界吸附'
               }
               onMouseDown={preventBlur}
