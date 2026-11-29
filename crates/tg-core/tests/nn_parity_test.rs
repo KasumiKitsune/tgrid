@@ -312,10 +312,17 @@ fn test_builtin_acouseg_singleton_and_snap_apis() {
         assert_ne!(p.kind, AcousticSnapKind::None);
     }
 
-    // Snap near a detected peak (perturbed by +15 ms) must snap back accurately
-    let anchor = peaks[0].time_sec;
+    // Snap near the strongest detected peak (the CV transition, perturbed by +15 ms) must snap back accurately
+    let anchor = peaks
+        .iter()
+        .max_by(|a, b| a.strength.total_cmp(&b.strength))
+        .expect("non-empty peaks must have a strongest transition")
+        .time_sec;
     let snap = snap_boundary_to_acoustic_edge(&sig, sr, 0.0, anchor + 0.015, 0.045);
-    assert!(snap.found, "snap near real acoustic transition must succeed");
+    assert!(
+        snap.found,
+        "snap near real acoustic transition must succeed (anchor={anchor:.4}, peaks={peaks:?}, snap={snap:?})"
+    );
     assert!(
         (snap.snapped_time_sec - anchor).abs() <= 0.012,
         "snapped time {} should land close to anchor {}",
