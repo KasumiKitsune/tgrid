@@ -10324,8 +10324,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const minLeft = stageLeft + sidePad;
         const maxLeft = Math.max(minLeft, stageRight - barW - sidePad);
         const safeTop = Math.max(stageTop + 10, styleBrush ? 44 : 10);
-        const smartSplitReserve = smartSplitBar ? 54 : 0;
-        const safeBottom = Math.max(safeTop + barH, stageBottom - 12 - smartSplitReserve);
+        const safeBottom = Math.max(safeTop + barH, stageBottom - 12);
 
         const sheetOriginX = sheetRect.left + sheetEl.clientLeft * sheetScale;
         const sheetOriginY = sheetRect.top + sheetEl.clientTop * sheetScale;
@@ -11277,57 +11276,59 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 aria-live="polite"
                 onMouseDown={(e) => e.preventDefault()}
               >
-                <div className="smart-split-bar-history">
-                  <button
-                    type="button"
-                    className="smart-split-bar-icon-btn"
-                    title={`撤销 (${IS_MAC ? '⌘Z' : 'Ctrl+Z'})`}
-                    aria-label="撤销"
-                    disabled={!canUndoNow || smartSplitBar.busy}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      undo();
-                    }}
-                  >
-                    <UiIcon name="undo" size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className="smart-split-bar-icon-btn"
-                    title={`重做 (${IS_MAC ? '⌘⇧Z' : 'Ctrl+Y'})`}
-                    aria-label="重做"
-                    disabled={!canRedoNow || smartSplitBar.busy}
-                    onClick={(e) => {
-                      e.currentTarget.blur();
-                      redo();
-                    }}
-                  >
-                    <UiIcon name="redo" size={13} />
-                  </button>
-                </div>
-                <div className="smart-split-bar-lead">
-                  <span className="smart-split-bar-msg">
-                    {smartSplitBar.usedAcoustic
-                      ? `已按声音拆为 ${smartSplitBar.currentCount} 段`
-                      : `已${smartSplitBar.activeCandidate.strategyLabel}拆为 ${smartSplitBar.currentCount} 段`}
-                  </span>
-                  {tokenCount > 0 && (
-                    <span
-                      className={`smart-split-bar-count${slotCountMismatch ? ' is-mismatch' : ''}`}
-                      title={
-                        slotCountMismatch
-                          ? `原文字共 ${tokenCount} 项，当前有效语音格共 ${activeSlotCount} 格`
-                          : `原文字与当前有效语音格一一对应（${tokenCount} 格）`
-                      }
+                <div className="smart-split-bar-left">
+                  <div className="smart-split-bar-history">
+                    <button
+                      type="button"
+                      className="smart-split-bar-icon-btn"
+                      title={`撤销 (${IS_MAC ? '⌘Z' : 'Ctrl+Z'})`}
+                      aria-label="撤销"
+                      disabled={!canUndoNow || smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        undo();
+                      }}
                     >
-                      {tokenCount} 字 / {activeSlotCount} 有效格
+                      <UiIcon name="undo" size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className="smart-split-bar-icon-btn"
+                      title={`重做 (${IS_MAC ? '⌘⇧Z' : 'Ctrl+Y'})`}
+                      aria-label="重做"
+                      disabled={!canRedoNow || smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        redo();
+                      }}
+                    >
+                      <UiIcon name="redo" size={13} />
+                    </button>
+                  </div>
+                  <div className="smart-split-bar-lead">
+                    <span className="smart-split-bar-msg">
+                      {smartSplitBar.usedAcoustic
+                        ? `已按声音拆为 ${smartSplitBar.currentCount} 段`
+                        : `已${smartSplitBar.activeCandidate.strategyLabel}拆为 ${smartSplitBar.currentCount} 段`}
                     </span>
-                  )}
-                  {uncertainCount > 0 && (
-                    <span className="smart-split-bar-badge">
-                      {uncertainCount} 处不太确定
-                    </span>
-                  )}
+                    {tokenCount > 0 && (
+                      <span
+                        className={`smart-split-bar-count${slotCountMismatch ? ' is-mismatch' : ''}`}
+                        title={
+                          slotCountMismatch
+                            ? `原文字共 ${tokenCount} 项，当前有效语音格共 ${activeSlotCount} 格`
+                            : `原文字与当前有效语音格一一对应（${tokenCount} 格）`
+                        }
+                      >
+                        {tokenCount} 字 / {activeSlotCount} 有效格
+                      </span>
+                    )}
+                    {uncertainCount > 0 && (
+                      <span className="smart-split-bar-badge">
+                        {uncertainCount} 处不太确定
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div className="smart-split-bar-actions">
                   {edgeBlankAction && (

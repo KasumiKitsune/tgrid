@@ -7699,28 +7699,23 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
   stroke-opacity: 0.85;
 }
 
-/* Post-Split Lightweight Floating Review Bar */
+/* Post-Split Docked Review Bar (Outside #stage so it never obscures tiers or text) */
 .smart-split-bar {
-  position: absolute;
-  bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 220;
-  display: inline-flex;
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 38;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   row-gap: 6px;
-  column-gap: 10px;
-  max-width: min(1040px, calc(100% - 24px));
-  padding: 7px 9px 7px 10px;
-  background: rgba(250, 249, 246, 0.94);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid #DCD8CE;
-  border-radius: 4px;
-  box-shadow:
-    0 8px 24px rgba(20, 20, 19, 0.11),
-    0 1px 3px rgba(20, 20, 19, 0.06);
+  column-gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 5px 14px;
+  background: #FAF9F6;
+  border-top: 1px solid #DCD8CE;
+  box-shadow: 0 -2px 8px rgba(20, 20, 19, 0.04);
   color: var(--ink);
   font-size: 12px;
   user-select: none;
@@ -7728,19 +7723,22 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
   animation: smart-split-bar-in 150ms var(--ease);
 }
 
-.stage > .smart-split-bar {
-  position: fixed;
-  bottom: 68px;
+.smart-split-bar-left {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
 }
 
 @keyframes smart-split-bar-in {
   from {
     opacity: 0;
-    transform: translate(-50%, 6px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
+    transform: translateY(0);
   }
 }
 
