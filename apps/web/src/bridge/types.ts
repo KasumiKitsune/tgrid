@@ -156,6 +156,16 @@ export interface AcousticSplitF0Frame {
   f0Hz: number;
 }
 
+export interface PinnedCut {
+  cutIndex: number;
+  timeSec: number;
+}
+
+export interface CandidateSplitPeak {
+  timeSec: number;
+  strength: number;
+}
+
 export interface AcousticSplitParams {
   sampleRate: number;
   samplesOriginSec?: number;
@@ -166,6 +176,8 @@ export interface AcousticSplitParams {
   acousticClasses: AcousticSplitSegmentClass[];
   f0Frames?: AcousticSplitF0Frame[];
   useNn?: boolean;
+  pauseAfterIndices?: number[];
+  pinnedCuts?: PinnedCut[];
 }
 
 export interface AcousticSplitResult {
@@ -173,6 +185,8 @@ export interface AcousticSplitResult {
   confidence: number;
   fallbackToEqual: boolean;
   speechSpan: [number, number];
+  cutConfidences?: number[];
+  candidatePeaks?: CandidateSplitPeak[];
 }
 
 export interface VadParams {

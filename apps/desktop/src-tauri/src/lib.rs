@@ -225,6 +225,8 @@ fn align_split_boundaries(samples: Vec<f32>, params: AcousticSplitParams) -> Aco
         duration_weights: &params.duration_weights,
         acoustic_classes: &params.acoustic_classes,
         f0_frames: params.f0_frames.as_deref(),
+        pause_after_indices: &params.pause_after_indices,
+        pinned_cuts: &params.pinned_cuts,
     };
     if params.use_nn.unwrap_or(true) {
         tg_core::nn::align_split_boundaries_active(&input)

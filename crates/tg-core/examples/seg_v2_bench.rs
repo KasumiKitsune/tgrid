@@ -245,6 +245,8 @@ fn eval_blind_manifest(manifest_path: &Path, m1: &MicroSegNet, m2: &SegNetV2) {
             confidence: 0.0,
             fallback_to_equal: false,
             speech_span: (task.xmin, task.xmax),
+            cut_confidences: Vec::new(),
+            candidate_peaks: Vec::new(),
         };
 
         let inp = AcousticSplitInput {
@@ -257,6 +259,8 @@ fn eval_blind_manifest(manifest_path: &Path, m1: &MicroSegNet, m2: &SegNetV2) {
             duration_weights: &weights,
             acoustic_classes: &classes,
             f0_frames: None,
+            pause_after_indices: &[],
+            pinned_cuts: &[],
         };
 
         let t0 = Instant::now();
@@ -323,11 +327,13 @@ fn eval_local_samples_smoke_and_latency(repo_root: &Path, m1: &MicroSegNet, m2: 
             let inp = AcousticSplitInput {
                 samples: &samples, sample_rate: sr, samples_origin_sec: 0.0, xmin, xmax,
                 granularity: gran, duration_weights: &weights, acoustic_classes: &classes, f0_frames: None,
+                pause_after_indices: &[], pinned_cuts: &[],
             };
             let k = children.len();
             let eq = AcousticSplitOutput {
                 cuts: (1..k).map(|i| xmin + (i as f64 / k as f64) * (xmax - xmin)).collect(),
                 confidence: 0.0, fallback_to_equal: false, speech_span: (xmin, xmax),
+                cut_confidences: Vec::new(), candidate_peaks: Vec::new(),
             };
             let t0 = Instant::now();
             let rd = align_split_boundaries(&inp);

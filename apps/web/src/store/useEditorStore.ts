@@ -69,6 +69,12 @@ import {
   type EqualSplitSegment
 } from '../utils/intervalSplit';
 import {
+  absorbRightTextAndShift as applyAbsorbRightTextAndShift,
+  deleteBoundaryAndPushText as applyDeleteBoundaryAndPushText,
+  shiftTextRightFrom as applyShiftTextRightFrom,
+  splitIntervalAndPullText as applySplitIntervalAndPullText
+} from '../utils/textSlip';
+import {
   applyBlockTransformToDraft,
   clampBlockTargetSpan,
   computeBlockSafeBounds,
@@ -183,6 +189,7 @@ export const FLOATING_BAR_CATALOG: Record<FloatingBarTarget, FloatingBarItemMeta
   ],
   multi: [
     { id: 'ml-merge', label: '合并所选区间', previewLabel: '合并 3 段', compactLabel: '合并', defaultVisible: true },
+    { id: 'ml-realign', label: '重新按声音对齐', previewLabel: '重新按声音对齐', compactLabel: '声音对齐', defaultVisible: true },
     { id: 'ml-align', label: '对齐边界（主选 / 合并 / 选区）', previewLabel: '对齐边界', compactLabel: '对齐', defaultVisible: true },
     { id: 'ml-play', label: '播放合并范围', previewLabel: '播放范围', compactLabel: '播放', defaultVisible: true },
     { id: 'ml-nudge', label: '整体左移 / 右移 5ms', previewLabel: '±5ms', compactLabel: '±5ms', defaultVisible: true },
@@ -1042,6 +1049,48 @@ export interface EditorState {
   ) => boolean;
   mergeIntervalWith: (tierIndex: number, itemIndex: number, dir: -1 | 1) => void;
   deleteBoundaryAt: (tierIndex: number, time: number) => void;
+  absorbRightTextAndShift: (tierIndex: number, itemIndex: number) => boolean;
+  shiftTextRightFrom: (tierIndex: number, itemIndex: number) => boolean;
+  splitIntervalAndPullText: (
+    tierIndex: number,
+    itemIndex: number,
+    splitTime: number
+  ) => { ok: boolean; newRightIndex: number; pulledCount: number; emptiedTailIndex: number };
+  deleteBoundaryAndPushText: (
+    tierIndex: number,
+    time: number
+  ) => { ok: boolean; mergedIndex: number; pushedCount: number };
+  replaceContiguousSelectionWithCuts: (
+    tierIndex: number,
+    startIndex: number,
+    endIndex: number,
+    texts: string[],
+    cuts: number[] | null,
+    meta?: { label?: string }
+  ) => boolean;
+  replaceIntervalRangeWithSegments: (
+    tierIndex: number,
+    startIndex: number,
+    endIndex: number,
+    segments: ReadonlyArray<{ xmin: number; xmax: number; text: string }>,
+    meta?: {
+      title?: string;
+      detail?: string;
+      toastMessage?: string;
+      selectIndex?: number;
+    }
+  ) => boolean;
+  refillIntervalRangeTexts: (
+    tierIndex: number,
+    startIndex: number,
+    endIndex: number,
+    texts: readonly string[],
+    meta?: {
+      title?: string;
+      detail?: string;
+      toastMessage?: string;
+    }
+  ) => boolean;
   deleteBoundaryAcrossAllTiers: (time: number) => boolean;
   addPointAt: (tierIndex: number, time: number, opts?: { exact?: boolean }) => number | null;
   movePointToTime: (
@@ -1823,7 +1872,7 @@ function saveSmartAcousticSnap(enabled: boolean): void {
   }
 }
 
-function buildIntervalsFromCuts(
+export function buildIntervalsFromCuts(
   xmin: number,
   xmax: number,
   texts: readonly string[],
@@ -4335,6 +4384,432 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         return propagateStylesOnMerge(prevStyle, tierIndex, tier.name, aIdx, bIdx, mergedIv, aIdx);
       }
     );
+  },
+
+  absorbRightTextAndShift: (tierIndex, itemIndex) => {
+    const st = get();
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return false;
+    const origIv = tier.intervals[itemIndex];
+    const origRight = tier.intervals[itemIndex + 1];
+    if (!origIv || !origRight) return false;
+    const preview = applyAbsorbRightTextAndShift(tier.intervals, itemIndex);
+    if (!preview.changed) return false;
+
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const isEmptySlotShift = origIv.text.trim().length === 0;
+    return st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        const applied = applyAbsorbRightTextAndShift(dTier.intervals, itemIndex);
+        if (!applied.changed) return false;
+        dTier.intervals = applied.intervals;
+      },
+      { kind: 'interval', tierIndex, itemIndex },
+      {
+        type: 'edit-interval-text',
+        title: isEmptySlotShift ? '文字前移一格' : '合并文字并前移',
+        detail: isEmptySlotShift
+          ? `${tierName} · ${formatQuote(origRight.text)}起前移一格`
+          : `${tierName} · ${formatQuote(origIv.text)}+${formatQuote(origRight.text)}`,
+        icon: isEmptySlotShift ? 'navHorizontal' : 'mergeRight',
+        tierName,
+        focusTime: origIv.xmin
+      }
+    );
+  },
+
+  shiftTextRightFrom: (tierIndex, itemIndex) => {
+    const st = get();
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return false;
+    const origIv = tier.intervals[itemIndex];
+    if (!origIv) return false;
+    const preview = applyShiftTextRightFrom(tier.intervals, itemIndex);
+    if (!preview.changed) return false;
+
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    return st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        const applied = applyShiftTextRightFrom(dTier.intervals, itemIndex);
+        if (!applied.changed) return false;
+        dTier.intervals = applied.intervals;
+      },
+      { kind: 'interval', tierIndex, itemIndex },
+      {
+        type: 'edit-interval-text',
+        title: '文字整体后移',
+        detail: `${tierName} · ${formatQuote(origIv.text)}起整体后移`,
+        icon: 'navHorizontal',
+        tierName,
+        focusTime: origIv.xmin
+      }
+    );
+  },
+
+  splitIntervalAndPullText: (tierIndex, itemIndex, splitTime) => {
+    const fail = { ok: false, newRightIndex: -1, pulledCount: 0, emptiedTailIndex: -1 };
+    const st = get();
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return fail;
+    const iv = tier.intervals[itemIndex];
+    if (!iv) return fail;
+    const t = Number.isFinite(splitTime) ? roundTimeClean(splitTime) : NaN;
+    const preview = applySplitIntervalAndPullText(tier.intervals, itemIndex, t);
+    if (!preview.changed) {
+      st.showToast('切分时间必须位于区间起止之间', true);
+      return fail;
+    }
+
+    const origXmin = iv.xmin;
+    const origXmax = iv.xmax;
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const detailSuffix = preview.pulledCount > 0 ? `（前移 ${preview.pulledCount} 格文字）` : '';
+
+    const ok = st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        const applied = applySplitIntervalAndPullText(dTier.intervals, itemIndex, t);
+        if (!applied.changed) return false;
+        dTier.intervals = applied.intervals;
+      },
+      { kind: 'interval', tierIndex, itemIndex: preview.newRightIndex },
+      {
+        type: 'split-interval',
+        title: '补充切分并前移文字',
+        detail: `${tierName} · ${formatTimeSec(t)}${detailSuffix}`,
+        icon: 'split',
+        tierName,
+        focusTime: t
+      },
+      (prevStyle, _prevTg, nextTg) => {
+        const newIntervals = nextTg.tiers[tierIndex]?.intervals.slice(itemIndex, itemIndex + 2) ?? [];
+        const splitStyled = propagateStylesOnSplit(
+          prevStyle,
+          tierIndex,
+          tier.name,
+          itemIndex,
+          origXmin,
+          origXmax,
+          newIntervals
+        );
+        return syncStyleTextSnapshots(splitStyled, nextTg);
+      }
+    );
+
+    if (!ok) return fail;
+    return {
+      ok: true,
+      newRightIndex: preview.newRightIndex,
+      pulledCount: preview.pulledCount,
+      emptiedTailIndex: preview.emptiedTailIndex
+    };
+  },
+
+  deleteBoundaryAndPushText: (tierIndex, time) => {
+    const fail = { ok: false, mergedIndex: -1, pushedCount: 0 };
+    const st = get();
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return fail;
+    const preview = applyDeleteBoundaryAndPushText(tier.intervals, time);
+    if (!preview.changed) return fail;
+
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const detailSuffix = preview.pushedCount > 0 ? `（后移 ${preview.pushedCount} 格文字）` : '';
+
+    const ok = st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        const applied = applyDeleteBoundaryAndPushText(dTier.intervals, time);
+        if (!applied.changed) return false;
+        dTier.intervals = applied.intervals;
+      },
+      { kind: 'interval', tierIndex, itemIndex: preview.mergedIndex },
+      {
+        type: 'delete-boundary',
+        title: '删界并后移文字',
+        detail: `${tierName} · ${formatTimeSec(time)}${detailSuffix}`,
+        icon: 'delBoundary',
+        tierName,
+        focusTime: time
+      },
+      (prevStyle, _prevTg, nextTg) => {
+        const mergedIv = nextTg.tiers[tierIndex]?.intervals[preview.mergedIndex];
+        if (!mergedIv) return prevStyle;
+        const mergedStyled = propagateStylesOnMerge(
+          prevStyle,
+          tierIndex,
+          tier.name,
+          preview.mergedIndex,
+          preview.mergedIndex + 1,
+          mergedIv,
+          preview.mergedIndex
+        );
+        return syncStyleTextSnapshots(mergedStyled, nextTg);
+      }
+    );
+
+    if (!ok) return fail;
+    return {
+      ok: true,
+      mergedIndex: preview.mergedIndex,
+      pushedCount: preview.pushedCount
+    };
+  },
+
+  replaceContiguousSelectionWithCuts: (tierIndex, startIndex, endIndex, texts, cuts, meta) => {
+    const st = get();
+    if (
+      !Number.isInteger(startIndex) ||
+      !Number.isInteger(endIndex) ||
+      startIndex < 0 ||
+      endIndex < startIndex ||
+      texts.length === 0
+    ) {
+      return false;
+    }
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier' || endIndex >= tier.intervals.length) {
+      return false;
+    }
+
+    const first = tier.intervals[startIndex];
+    const last = tier.intervals[endIndex];
+    if (!first || !last) return false;
+    const spanXmin = first.xmin;
+    const spanXmax = last.xmax;
+    if (!Number.isFinite(spanXmin) || !Number.isFinite(spanXmax) || spanXmax <= spanXmin) {
+      return false;
+    }
+
+    const segs: EqualSplitSegment[] | null =
+      texts.length === 1
+        ? [{ xmin: spanXmin, xmax: spanXmax, text: texts[0] }]
+        : buildIntervalsFromCuts(spanXmin, spanXmax, texts, cuts);
+    if (!segs) {
+      st.showToast('选中范围时长过短，无法继续拆分', true);
+      return false;
+    }
+
+    const prevCount = endIndex - startIndex + 1;
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const title = meta?.label?.trim() || '重新声学拆分选中区间';
+
+    const ok = st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        if (startIndex + prevCount > dTier.intervals.length) return false;
+        const curFirst = dTier.intervals[startIndex];
+        const curLast = dTier.intervals[endIndex];
+        if (!curFirst || !curLast || curFirst.xmin !== spanXmin || curLast.xmax !== spanXmax) {
+          return false;
+        }
+        dTier.intervals.splice(startIndex, prevCount, ...segs);
+      },
+      { kind: 'interval', tierIndex, itemIndex: startIndex },
+      {
+        type: 'split-equal',
+        title,
+        detail: `${tierName} · 拆分为 ${segs.length} 段 (${formatTimeSpan(spanXmin, spanXmax)})`,
+        icon: 'splitEqual',
+        tierName,
+        focusTime: spanXmin
+      },
+      (prevStyle) => {
+        const merged = propagateStylesOnMerge(
+          prevStyle,
+          tierIndex,
+          tier.name,
+          startIndex,
+          endIndex,
+          { xmin: spanXmin, xmax: spanXmax, text: '' },
+          startIndex
+        );
+        return propagateStylesOnSplit(
+          merged,
+          tierIndex,
+          tier.name,
+          startIndex,
+          spanXmin,
+          spanXmax,
+          segs
+        );
+      }
+    );
+    if (ok) get().showToast(`已将选中范围重新拆分为 ${segs.length} 段`);
+    return ok;
+  },
+
+  replaceIntervalRangeWithSegments: (tierIndex, startIndex, endIndex, segments, meta) => {
+    const st = get();
+    if (
+      !Number.isInteger(startIndex) ||
+      !Number.isInteger(endIndex) ||
+      startIndex < 0 ||
+      endIndex < startIndex ||
+      segments.length === 0
+    ) {
+      return false;
+    }
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier' || endIndex >= tier.intervals.length) {
+      return false;
+    }
+
+    const first = tier.intervals[startIndex];
+    const last = tier.intervals[endIndex];
+    if (!first || !last) return false;
+    const spanXmin = first.xmin;
+    const spanXmax = last.xmax;
+    if (!Number.isFinite(spanXmin) || !Number.isFinite(spanXmax) || spanXmax <= spanXmin) {
+      return false;
+    }
+
+    const eps = 1e-6;
+    if (
+      Math.abs(segments[0].xmin - spanXmin) > eps ||
+      Math.abs(segments[segments.length - 1].xmax - spanXmax) > eps
+    ) {
+      return false;
+    }
+
+    const normalizedSegs: EqualSplitSegment[] = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      const xmin = i === 0 ? spanXmin : normalizedSegs[i - 1].xmax;
+      const xmax = i === segments.length - 1 ? spanXmax : seg.xmax;
+      if (!Number.isFinite(xmin) || !Number.isFinite(xmax) || xmax <= xmin + 1e-9) {
+        return false;
+      }
+      normalizedSegs.push({ xmin, xmax, text: seg.text });
+    }
+
+    const prevCount = endIndex - startIndex + 1;
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const title = meta?.title?.trim() || '重新排布选中区间';
+    const detail =
+      meta?.detail?.trim() ||
+      `${tierName} · 排布为 ${normalizedSegs.length} 段 (${formatTimeSpan(spanXmin, spanXmax)})`;
+    const selectIdx =
+      meta?.selectIndex !== undefined
+        ? Math.max(startIndex, Math.min(startIndex + normalizedSegs.length - 1, meta.selectIndex))
+        : startIndex;
+
+    const ok = st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier') return false;
+        if (startIndex + prevCount > dTier.intervals.length) return false;
+        const curFirst = dTier.intervals[startIndex];
+        const curLast = dTier.intervals[endIndex];
+        if (!curFirst || !curLast || curFirst.xmin !== spanXmin || curLast.xmax !== spanXmax) {
+          return false;
+        }
+        dTier.intervals.splice(startIndex, prevCount, ...normalizedSegs);
+      },
+      { kind: 'interval', tierIndex, itemIndex: selectIdx },
+      {
+        type: 'split-equal',
+        title,
+        detail,
+        icon: 'splitEqual',
+        tierName,
+        focusTime: spanXmin
+      },
+      (prevStyle) => {
+        const merged = propagateStylesOnMerge(
+          prevStyle,
+          tierIndex,
+          tier.name,
+          startIndex,
+          endIndex,
+          { xmin: spanXmin, xmax: spanXmax, text: '' },
+          startIndex
+        );
+        return propagateStylesOnSplit(
+          merged,
+          tierIndex,
+          tier.name,
+          startIndex,
+          spanXmin,
+          spanXmax,
+          normalizedSegs
+        );
+      }
+    );
+    if (ok && meta?.toastMessage) {
+      get().showToast(meta.toastMessage);
+    }
+    return ok;
+  },
+
+  refillIntervalRangeTexts: (tierIndex, startIndex, endIndex, texts, meta) => {
+    const st = get();
+    if (
+      !Number.isInteger(startIndex) ||
+      !Number.isInteger(endIndex) ||
+      startIndex < 0 ||
+      endIndex < startIndex
+    ) {
+      return false;
+    }
+    const count = endIndex - startIndex + 1;
+    if (texts.length !== count) return false;
+    const tier = st.tg.tiers[tierIndex];
+    if (!tier || tier.kind !== 'intervalTier' || endIndex >= tier.intervals.length) {
+      return false;
+    }
+
+    let hasDiff = false;
+    for (let i = 0; i < count; i += 1) {
+      if (tier.intervals[startIndex + i].text !== texts[i]) {
+        hasDiff = true;
+        break;
+      }
+    }
+    if (!hasDiff) {
+      if (meta?.toastMessage) get().showToast(meta.toastMessage);
+      return false;
+    }
+
+    const spanXmin = tier.intervals[startIndex].xmin;
+    const spanXmax = tier.intervals[endIndex].xmax;
+    const tierName = formatTierLabel(tier.name, tierIndex);
+    const title = meta?.title?.trim() || '按顺序重填文字';
+    const detail =
+      meta?.detail?.trim() ||
+      `${tierName} · ${count} 格 (${formatTimeSpan(spanXmin, spanXmax)})`;
+
+    const ok = st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(tierIndex);
+        if (!dTier || dTier.kind !== 'intervalTier' || endIndex >= dTier.intervals.length) {
+          return false;
+        }
+        for (let i = 0; i < count; i += 1) {
+          dTier.intervals[startIndex + i].text = texts[i];
+        }
+      },
+      { kind: 'interval', tierIndex, itemIndex: startIndex },
+      {
+        type: 'edit-interval-text',
+        title,
+        detail,
+        icon: 'splitEqual',
+        tierName,
+        focusTime: spanXmin
+      }
+    );
+    if (ok && meta?.toastMessage) {
+      get().showToast(meta.toastMessage);
+    }
+    return ok;
   },
 
   deleteBoundaryAcrossAllTiers: (time) => {

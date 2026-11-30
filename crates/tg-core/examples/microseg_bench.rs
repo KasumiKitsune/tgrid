@@ -378,6 +378,8 @@ fn eval_suite(root: &Path, model: Option<&MicroSegNet>) {
                 duration_weights: &weights,
                 acoustic_classes: &classes,
                 f0_frames: None,
+                pause_after_indices: &[],
+                pinned_cuts: &[],
             };
 
             let k_segs = children.len();
@@ -389,6 +391,8 @@ fn eval_suite(root: &Path, model: Option<&MicroSegNet>) {
                 confidence: 0.0,
                 fallback_to_equal: false,
                 speech_span: (xmin, xmax),
+                cut_confidences: Vec::new(),
+                candidate_peaks: Vec::new(),
             };
 
             let t0 = Instant::now();
@@ -638,6 +642,8 @@ fn eval_manifest(manifest_path: &Path, h48_path: &Path, h96_path: &Path) {
             confidence: 0.0,
             fallback_to_equal: false,
             speech_span: (task.xmin, task.xmax),
+            cut_confidences: Vec::new(),
+            candidate_peaks: Vec::new(),
         };
 
         let inp = AcousticSplitInput {
@@ -650,6 +656,8 @@ fn eval_manifest(manifest_path: &Path, h48_path: &Path, h96_path: &Path) {
             duration_weights: &weights,
             acoustic_classes: &classes,
             f0_frames: None,
+            pause_after_indices: &[],
+            pinned_cuts: &[],
         };
 
         let t0 = Instant::now();

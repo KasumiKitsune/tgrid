@@ -2,7 +2,7 @@ import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { VadPosteriorTrack } from '../bridge/types';
 import type { VadSegment } from '../corpus/types';
 import { useEditorStore } from '../store/useEditorStore';
-import { createDefaultVadParams, postprocessNeuralTrack } from './vadPostprocess';
+import { createDefaultVadParams, extractRuleFeatureTrack, postprocessNeuralTrack, postprocessRuleTrack } from './vadPostprocess';
 
 export interface VadOptions {
   /** 分析帧长（毫秒），默认 20ms */
@@ -51,112 +51,19 @@ function detectRawSegments(
   const duration = mono.length / sampleRate;
   const frameMs = options?.frameMs ?? 20;
   const hopMs = options?.hopMs ?? 10;
-  const minSpeechSec = (options?.minSpeechMs ?? 60) / 1000;
-  const splitGapSec = (options?.splitGapMs ?? 250) / 1000;
-  const mergeGapSec = Math.min((options?.mergeGapMs ?? 180) / 1000, splitGapSec);
-  const padSec = (options?.padMs ?? 25) / 1000;
+  const track = extractRuleFeatureTrack(mono, sampleRate, 0, frameMs, hopMs);
+  if (track.numFrames <= 0) return [];
 
-  const winLen = Math.max(16, Math.round((frameMs / 1000) * sampleRate));
-  const hopLen = Math.max(8, Math.round((hopMs / 1000) * sampleRate));
-  if (mono.length < winLen) return [];
+  const params = createDefaultVadParams('standard', 'classic');
+  params.minSpeechMs = options?.minSpeechMs ?? 60;
+  const splitGapMs = options?.splitGapMs ?? 250;
+  params.mergeGapMs = Math.min(options?.mergeGapMs ?? 180, splitGapMs);
+  params.padMs = options?.padMs ?? 25;
 
-  const frameCount = Math.floor((mono.length - winLen) / hopLen) + 1;
-  const logE = new Float32Array(frameCount);
-  const zcr = new Float32Array(frameCount);
-
-  for (let f = 0; f < frameCount; f++) {
-    const base = f * hopLen;
-    let sumSq = 0;
-    let crossings = 0;
-    let prev = mono[base];
-    sumSq += prev * prev;
-    for (let i = 1; i < winLen; i++) {
-      const cur = mono[base + i];
-      sumSq += cur * cur;
-      if ((prev >= 0 && cur < 0) || (prev < 0 && cur >= 0)) crossings++;
-      prev = cur;
-    }
-    logE[f] = 10 * Math.log10(sumSq / winLen + 1e-10);
-    zcr[f] = crossings / (winLen - 1);
-  }
-
-  const sortedE = Float32Array.from(logE).sort();
-  const noiseFloor = sortedE[Math.floor((frameCount - 1) * 0.15)];
-  const peakEnergy = sortedE[Math.floor((frameCount - 1) * 0.95)];
-  const dyn = peakEnergy - noiseFloor;
-  if (dyn < 4.5) return [];
-
-  const highTh = noiseFloor + clamp(dyn * 0.42, 8, 18);
-  const lowTh = noiseFloor + clamp(dyn * 0.16, 3.5, 9);
-
-  let noiseZcrSum = 0;
-  let noiseZcrCount = 0;
-  for (let f = 0; f < frameCount; f++) {
-    if (logE[f] <= lowTh) {
-      noiseZcrSum += zcr[f];
-      noiseZcrCount++;
-    }
-  }
-  const baseZcr = noiseZcrCount > 0 ? noiseZcrSum / noiseZcrCount : 0.08;
-  const zcrTh = clamp(baseZcr * 1.8 + 0.06, 0.18, 0.45);
-  const zcrEnergyFloor = noiseFloor + 2.0;
-
-  const active = new Uint8Array(frameCount);
-  for (let f = 0; f < frameCount; f++) {
-    if (logE[f] < highTh || active[f]) continue;
-    active[f] = 1;
-    for (let l = f - 1; l >= 0 && !active[l]; l--) {
-      if (logE[l] >= lowTh || (logE[l] >= zcrEnergyFloor && zcr[l] >= zcrTh)) active[l] = 1;
-      else break;
-    }
-    for (let r = f + 1; r < frameCount && !active[r]; r++) {
-      if (logE[r] >= lowTh || (logE[r] >= zcrEnergyFloor && zcr[r] >= zcrTh)) active[r] = 1;
-      else break;
-    }
-  }
-
-  const raw: VadSegment[] = [];
-  let inRun = false;
-  let runStart = 0;
-  for (let f = 0; f <= frameCount; f++) {
-    const on = f < frameCount && active[f] === 1;
-    if (on && !inRun) {
-      inRun = true;
-      runStart = f;
-    } else if (!on && inRun) {
-      inRun = false;
-      const start = (runStart * hopLen) / sampleRate;
-      const end = Math.min(duration, ((f - 1) * hopLen + winLen) / sampleRate);
-      raw.push({ start, end });
-    }
-  }
-
-  const merged: VadSegment[] = [];
-  for (const seg of raw) {
-    const prev = merged[merged.length - 1];
-    if (prev && seg.start - prev.end < mergeGapSec) {
-      prev.end = Math.max(prev.end, seg.end);
-    } else {
-      merged.push({ start: seg.start, end: seg.end });
-    }
-  }
-
-  const padded: VadSegment[] = [];
-  for (const seg of merged) {
-    if (seg.end - seg.start < minSpeechSec) continue;
-    const start = clamp(seg.start - padSec, 0, duration);
-    const end = clamp(seg.end + padSec, 0, duration);
-    if (end <= start) continue;
-    const prev = padded[padded.length - 1];
-    if (prev && start <= prev.end) {
-      const mid = 0.5 * (prev.end + start);
-      prev.end = mid;
-      padded.push({ start: mid, end });
-    } else {
-      padded.push({ start, end });
-    }
-  }
-  return padded;
+  return postprocessRuleTrack(track, params, {
+    audioDuration: duration,
+    audioOffset: 0
+  });
 }
 
 /**

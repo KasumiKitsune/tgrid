@@ -48,6 +48,7 @@ import {
 import { analyzeMultiSelection } from '../utils/multiSelection';
 import { formatAlignMicroFeedback } from '../utils/qaDiagnostics';
 import { inferSmartSplit, type SmartSplitCandidate } from '../utils/smartSplit';
+import { detectPauseAfterTokenIndices } from '../utils/textSlip';
 import { PALETTES, getPalette } from '../style/palettes';
 import {
   TIME_MATCH_EPS,
@@ -1324,13 +1325,19 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     if (useAcoustic && audioBuffer) {
       setSmartSplitBusy(true);
       try {
+        const sourceText = resolveSplitSourceText(
+          ivSnapshot.text,
+          decodeTrigraphGlossSync(ivSnapshot.text)
+        ).text;
+        const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, candidate.texts);
         const res = await alignSplitBoundariesAcoustically({
           audioBuffer,
           xmin: ivSnapshot.xmin,
           xmax: ivSnapshot.xmax,
           granularity: candidate.granularity,
           durationWeights: candidate.durationWeights,
-          acousticClasses: candidate.acousticClasses
+          acousticClasses: candidate.acousticClasses,
+          pauseAfterIndices
         });
         if (res && res.usedAcoustic && res.cuts.length === candidate.texts.length - 1) {
           cuts = res.cuts;

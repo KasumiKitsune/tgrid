@@ -73,14 +73,18 @@ import {
   stepCanvasScale
 } from '../utils/uiScale';
 import {
+  canRedoTimeline,
+  canUndoTimeline,
   formatDeltaTime,
   formatDurationLabel,
   formatQuote,
   formatTierLabel,
   formatTimeSec,
-  formatTimeSpan
+  formatTimeSpan,
+  type HistoryTimeline
 } from '../store/historyModel';
 import {
+  buildIntervalsFromCuts,
   getBoundaryBoundsForTier,
   useEditorStore,
   type SidebarTab
@@ -92,12 +96,25 @@ import {
   splitTextIntoChars
 } from '../utils/intervalSplit';
 import {
+  estimateSplitSegmentsAcousticProfile,
+  inferGranularityForTexts,
   inferSmartSplit,
   type AcousticSegmentClass,
   type SmartSplitCandidate,
   type SmartSplitGranularity
 } from '../utils/smartSplit';
-import { alignSplitBoundariesAcoustically } from '../utils/acousticSplitClient';
+import {
+  alignSplitBoundariesAcoustically,
+  type CandidateSplitPeak,
+  type PinnedCut
+} from '../utils/acousticSplitClient';
+import {
+  computeSequentialRefill,
+  detectPauseAfterTokenIndices,
+  findIntervalRangeByBounds,
+  selectIntervalReviewPeaks,
+  syncReviewCutsWithIntervals
+} from '../utils/textSlip';
 import { formatAlignMicroFeedback } from '../utils/qaDiagnostics';
 import {
   BLOCK_ALIGN_EPS,
@@ -162,6 +179,7 @@ type InlineTarget =
 
 interface ContextMenuItem {
   label?: string;
+  title?: string;
   icon?: IconName;
   badge?: string;
   shortcut?: string;
@@ -172,20 +190,52 @@ interface ContextMenuItem {
   children?: ContextMenuItem[];
 }
 
+const UNCERTAIN_CUT_THRESHOLD = 0.42;
+
 interface SmartSplitBarState {
+  sessionId: number;
+  originCursor: number;
+  originEntryId: string;
   tierIndex: number;
   startItemIndex: number;
   currentCount: number;
   originalXmin: number;
   originalXmax: number;
+  activeXmin: number;
+  activeXmax: number;
+  originalTokens: string[];
+  originalSourceText: string;
   activeCandidate: SmartSplitCandidate;
   alternatives: SmartSplitCandidate[];
   usedAcoustic: boolean;
   useAcousticPref: boolean;
+  cuts: number[];
+  cutConfidences: number[];
+  candidatePeaks: CandidateSplitPeak[];
+  pinnedCutTimes: Map<number, number>;
   docVersionAtCommit: number;
   tabId: string;
   corpusEntryId: string | null;
   busy: boolean;
+}
+
+function getHistoryEntryKey(timeline: HistoryTimeline): string {
+  if (timeline.cursor >= 0 && timeline.entries[timeline.cursor]) {
+    return timeline.entries[timeline.cursor].id;
+  }
+  return '__baseline__';
+}
+
+function cloneSmartSplitBar(bar: SmartSplitBarState): SmartSplitBarState {
+  return {
+    ...bar,
+    originalTokens: [...bar.originalTokens],
+    cuts: [...bar.cuts],
+    cutConfidences: [...bar.cutConfidences],
+    candidatePeaks: bar.candidatePeaks.map((p) => ({ ...p })),
+    pinnedCutTimes: new Map(bar.pinnedCutTimes),
+    busy: false
+  };
 }
 
 function collectPeerTexts(
@@ -522,6 +572,111 @@ function findNearbySpecBoundary(
   return null;
 }
 
+/**
+ * Only hits boundaries belonging to the currently selected interval(s), boundary,
+ * shared spine, or multi-selection. Unselected boundaries on the spectrogram are
+ * ignored so normal drag-to-audition never accidentally moves dense phoneme edges.
+ */
+function findNearbySelectedSpecBoundary(
+  tg: TextGrid,
+  selection: EditorSelection,
+  multiSelection: readonly { tierIndex: number; itemIndex: number }[],
+  band: BandLayout,
+  xPx: number,
+  hiddenTierIndices: number[] = [],
+  tolPx = 6
+): { tierIndex: number; tierName: string; time: number; x: number; isSpine: boolean } | null {
+  const hiddenSet = new Set(hiddenTierIndices);
+  const allHidden = tg.tiers.length > 0 && tg.tiers.every((_, i) => hiddenSet.has(i));
+  const isVisible = (ti: number) => allHidden || !hiddenSet.has(ti);
+
+  let best: { tierIndex: number; tierName: string; time: number; x: number; isSpine: boolean } | null = null;
+  let bestDist = tolPx + 0.001;
+
+  const tryCandidate = (
+    ti: number,
+    bt: number,
+    isGrabbableOuter: boolean,
+    isSpine = false
+  ) => {
+    const tier = tg.tiers[ti];
+    if (!tier || tier.kind !== 'intervalTier' || !isVisible(ti)) return;
+    if (!Number.isFinite(bt) || bt < band.startT || bt > band.endT) return;
+    const isInterior = bt > tier.xmin + 1e-9 && bt < tier.xmax - 1e-9;
+    if (!isInterior && !isGrabbableOuter) return;
+    const bx = band.linearXForTime(bt);
+    const dist = Math.abs(bx - xPx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = {
+        tierIndex: ti,
+        tierName: tier.name || `层 ${ti + 1}`,
+        time: bt,
+        x: bx,
+        isSpine
+      };
+    }
+  };
+
+  const tryIntervalEdges = (ti: number, ii: number) => {
+    const tier = tg.tiers[ti];
+    if (!tier || tier.kind !== 'intervalTier' || !isVisible(ti)) return;
+    const iv = tier.intervals[ii];
+    if (!iv) return;
+    const lastIdx = tier.intervals.length - 1;
+    const isOuterStart = ii === 0 && Math.abs(iv.xmin - tier.xmin) <= 1e-9;
+    const isOuterEnd = ii === lastIdx && Math.abs(iv.xmax - tier.xmax) <= 1e-9;
+    const nonEmpty = iv.text.trim() !== '';
+    tryCandidate(ti, iv.xmin, isOuterStart && nonEmpty);
+    tryCandidate(ti, iv.xmax, isOuterEnd && nonEmpty);
+  };
+
+  if (multiSelection.length >= 2) {
+    for (const ref of multiSelection) {
+      tryIntervalEdges(ref.tierIndex, ref.itemIndex);
+    }
+    return best;
+  }
+
+  if (!selection) return null;
+
+  if (selection.kind === 'interval') {
+    tryIntervalEdges(selection.tierIndex, selection.itemIndex);
+    return best;
+  }
+
+  if (selection.kind === 'boundary') {
+    const tier = tg.tiers[selection.tierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return null;
+    const bt = selection.time;
+    const firstIv = tier.intervals[0];
+    const lastIv = tier.intervals[tier.intervals.length - 1];
+    const isGrabbableOuter =
+      (Boolean(firstIv && Math.abs(bt - tier.xmin) <= 1e-9 && firstIv.text.trim() !== '')) ||
+      (Boolean(lastIv && Math.abs(bt - tier.xmax) <= 1e-9 && lastIv.text.trim() !== ''));
+    tryCandidate(selection.tierIndex, bt, isGrabbableOuter);
+    return best;
+  }
+
+  if (selection.kind === 'spine') {
+    const bt = selection.time;
+    for (let ti = 0; ti < tg.tiers.length; ti++) {
+      const tier = tg.tiers[ti];
+      if (!tier || tier.kind !== 'intervalTier' || !isVisible(ti)) continue;
+      const hasBnd = tier.intervals.some(
+        (iv) => Math.abs(iv.xmin - bt) <= 1e-7 || Math.abs(iv.xmax - bt) <= 1e-7
+      );
+      if (hasBnd) {
+        tryCandidate(ti, bt, false, true);
+        if (best) break;
+      }
+    }
+    return best;
+  }
+
+  return null;
+}
+
 export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
   (
     {
@@ -621,6 +776,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const cycleIpaMode = useEditorStore((s) => s.cycleIpaMode);
     const setLayoutStore = useEditorStore((s) => s.setLayout);
     const commitTgMutation = useEditorStore((s) => s.commitTgMutation);
+    const history = useEditorStore((s) => s.history);
     const undo = useEditorStore((s) => s.undo);
     const redo = useEditorStore((s) => s.redo);
     const splitInterval = useEditorStore((s) => s.splitInterval);
@@ -633,6 +789,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const setSmartSplitUseAcoustic = useEditorStore((s) => s.setSmartSplitUseAcoustic);
     const smartAcousticSnap = useEditorStore((s) => s.smartAcousticSnap);
     const mergeIntervalWith = useEditorStore((s) => s.mergeIntervalWith);
+    const absorbRightTextAndShift = useEditorStore((s) => s.absorbRightTextAndShift);
+    const shiftTextRightFrom = useEditorStore((s) => s.shiftTextRightFrom);
+    const deleteBoundaryAndPushText = useEditorStore((s) => s.deleteBoundaryAndPushText);
+    const replaceContiguousSelectionWithCuts = useEditorStore(
+      (s) => s.replaceContiguousSelectionWithCuts
+    );
+    const replaceIntervalRangeWithSegments = useEditorStore(
+      (s) => s.replaceIntervalRangeWithSegments
+    );
+    const refillIntervalRangeTexts = useEditorStore((s) => s.refillIntervalRangeTexts);
     const deleteBoundaryAt = useEditorStore((s) => s.deleteBoundaryAt);
     const deleteBoundaryAcrossAllTiers = useEditorStore((s) => s.deleteBoundaryAcrossAllTiers);
     const addPointAt = useEditorStore((s) => s.addPointAt);
@@ -661,6 +827,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const setTierStyle = useEditorStore((s) => s.setTierStyle);
     const [splitEqualDialog, setSplitEqualDialog] = useState<SplitEqualDialogState | null>(null);
     const [smartSplitBar, setSmartSplitBar] = useState<SmartSplitBarState | null>(null);
+    const smartSplitBarRef = useRef<SmartSplitBarState | null>(null);
+    smartSplitBarRef.current = smartSplitBar;
+    const reviewHistoryMapRef = useRef<Map<string, SmartSplitBarState>>(new Map());
+    const reviewSessionSeqRef = useRef(0);
+    const lastSeenHistoryNavSeqRef = useRef<number>(lastHistoryNav?.seq ?? 0);
+    const [hoveredReviewIntervalIdx, setHoveredReviewIntervalIdx] = useState<number | null>(null);
+    const hoveredReviewIntervalIdxRef = useRef<number | null>(null);
+    hoveredReviewIntervalIdxRef.current = hoveredReviewIntervalIdx;
     const smartSplitRunSeqRef = useRef(0);
 
     const stageWrapRef = useRef<HTMLDivElement>(null);
@@ -933,6 +1107,27 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       setOpenSubmenuIdx(null);
     }, [ctxMenu, cancelSubmenuClose]);
 
+    const commitSmartSplitBarState = useCallback(
+      (nextBar: SmartSplitBarState | null, opts?: { clearHistoryMap?: boolean }) => {
+        if (opts?.clearHistoryMap) {
+          reviewHistoryMapRef.current.clear();
+        }
+        smartSplitBarRef.current = nextBar;
+        setSmartSplitBar(nextBar);
+        if (!nextBar) {
+          setHoveredReviewIntervalIdx(null);
+          return;
+        }
+        const entryKey = getHistoryEntryKey(useEditorStore.getState().history);
+        reviewHistoryMapRef.current.set(entryKey, cloneSmartSplitBar(nextBar));
+        if (reviewHistoryMapRef.current.size > 64) {
+          const oldest = reviewHistoryMapRef.current.keys().next().value;
+          if (oldest !== undefined) reviewHistoryMapRef.current.delete(oldest);
+        }
+      },
+      []
+    );
+
     // Clear transient UI overlays when switching / closing document tabs or corpus entries
     useEffect(() => {
       pendingDragAnchorRef.current = null;
@@ -945,30 +1140,211 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       setDragPreview(null);
       setIntervalDragPreview(null);
       setLoupeAnchor(null);
+      reviewHistoryMapRef.current.clear();
+      smartSplitBarRef.current = null;
       setSmartSplitBar(null);
+      setHoveredReviewIntervalIdx(null);
     }, [activeTabId, corpusActiveEntryId]);
 
-    // Auto-dismiss post-split floating bar after 5s of idle
+    // Auto-dismiss non-acoustic post-split bar after 6s; acoustic review stays until "完成" or range breaks
     useEffect(() => {
-      if (!smartSplitBar || smartSplitBar.busy) return;
+      if (!smartSplitBar || smartSplitBar.busy || smartSplitBar.usedAcoustic) return;
       const timer = window.setTimeout(() => {
-        setSmartSplitBar(null);
-      }, 5000);
+        commitSmartSplitBarState(null, { clearHistoryMap: true });
+      }, 6000);
       return () => window.clearTimeout(timer);
-    }, [smartSplitBar]);
+    }, [smartSplitBar, commitSmartSplitBarState]);
 
-    // Dismiss post-split floating bar immediately on any new document edit or read-only mode
+    // History-aware smartSplitBar synchronization across Undo/Redo and in-range manual edits
     useEffect(() => {
-      if (!smartSplitBar) return;
-      if (
-        docVersion !== smartSplitBar.docVersionAtCommit ||
-        activeTabId !== smartSplitBar.tabId ||
-        corpusActiveEntryId !== smartSplitBar.corpusEntryId ||
-        mode === 'read'
-      ) {
-        setSmartSplitBar(null);
+      const st = useEditorStore.getState();
+      const navSeq = st.lastHistoryNav?.seq ?? 0;
+      const isHistoryJump = navSeq !== lastSeenHistoryNavSeqRef.current;
+      lastSeenHistoryNavSeqRef.current = navSeq;
+
+      if (mode === 'read') {
+        if (smartSplitBarRef.current) {
+          smartSplitBarRef.current = null;
+          setSmartSplitBar(null);
+          setHoveredReviewIntervalIdx(null);
+        }
+        return;
       }
-    }, [smartSplitBar, docVersion, activeTabId, corpusActiveEntryId, mode]);
+
+      const entryKey = getHistoryEntryKey(st.history);
+
+      if (isHistoryJump) {
+        const saved = reviewHistoryMapRef.current.get(entryKey);
+        if (
+          saved &&
+          saved.tabId === st.activeTabId &&
+          saved.corpusEntryId === st.corpusActiveEntryId
+        ) {
+          const tier = st.tg.tiers[saved.tierIndex];
+          if (tier && tier.kind === 'intervalTier') {
+            const synced = syncReviewCutsWithIntervals(tier.intervals, {
+              originalXmin: saved.originalXmin,
+              originalXmax: saved.originalXmax,
+              activeXmin: saved.activeXmin,
+              activeXmax: saved.activeXmax,
+              prevCuts: saved.cuts,
+              prevConfidences: saved.cutConfidences,
+              prevPinnedCutTimes: saved.pinnedCutTimes
+            });
+            if (synced) {
+              const restored: SmartSplitBarState = {
+                ...cloneSmartSplitBar(saved),
+                startItemIndex: synced.startItemIndex,
+                currentCount: synced.currentCount,
+                cuts: saved.usedAcoustic ? synced.cuts : [],
+                cutConfidences: saved.usedAcoustic ? synced.cutConfidences : [],
+                pinnedCutTimes: saved.usedAcoustic ? synced.pinnedCutTimes : new Map(),
+                activeXmin: synced.activeXmin,
+                activeXmax: synced.activeXmax,
+                docVersionAtCommit: st.docVersion,
+                busy: false
+              };
+              smartSplitBarRef.current = restored;
+              setSmartSplitBar(restored);
+              setHoveredReviewIntervalIdx(null);
+              return;
+            }
+          }
+        }
+        // Jumped to a history step outside review session (e.g. before split):
+        // hide bar without clearing reviewHistoryMapRef so Redo restores it seamlessly.
+        if (smartSplitBarRef.current) {
+          smartSplitBarRef.current = null;
+          setSmartSplitBar(null);
+          setHoveredReviewIntervalIdx(null);
+        }
+        return;
+      }
+
+      const curBar = smartSplitBarRef.current;
+      if (!curBar) return;
+      if (
+        st.activeTabId !== curBar.tabId ||
+        st.corpusActiveEntryId !== curBar.corpusEntryId
+      ) {
+        smartSplitBarRef.current = null;
+        setSmartSplitBar(null);
+        setHoveredReviewIntervalIdx(null);
+        return;
+      }
+      if (st.docVersion === curBar.docVersionAtCommit) {
+        return;
+      }
+
+      const tier = st.tg.tiers[curBar.tierIndex];
+      if (!tier || tier.kind !== 'intervalTier') {
+        smartSplitBarRef.current = null;
+        setSmartSplitBar(null);
+        setHoveredReviewIntervalIdx(null);
+        return;
+      }
+
+      const synced = syncReviewCutsWithIntervals(tier.intervals, {
+        originalXmin: curBar.originalXmin,
+        originalXmax: curBar.originalXmax,
+        activeXmin: curBar.activeXmin,
+        activeXmax: curBar.activeXmax,
+        prevCuts: curBar.cuts,
+        prevConfidences: curBar.cutConfidences,
+        prevPinnedCutTimes: curBar.pinnedCutTimes
+      });
+      if (!synced) {
+        smartSplitBarRef.current = null;
+        setSmartSplitBar(null);
+        setHoveredReviewIntervalIdx(null);
+        return;
+      }
+
+      const nextBar: SmartSplitBarState = {
+        ...curBar,
+        startItemIndex: synced.startItemIndex,
+        currentCount: synced.currentCount,
+        cuts: curBar.usedAcoustic ? synced.cuts : [],
+        cutConfidences: curBar.usedAcoustic ? synced.cutConfidences : [],
+        pinnedCutTimes: curBar.usedAcoustic ? synced.pinnedCutTimes : new Map(),
+        activeXmin: synced.activeXmin,
+        activeXmax: synced.activeXmax,
+        docVersionAtCommit: st.docVersion,
+        busy: false
+      };
+      commitSmartSplitBarState(nextBar);
+    }, [docVersion, activeTabId, corpusActiveEntryId, mode, commitSmartSplitBarState]);
+
+    const notifyReviewInteriorBoundaryMoved = useCallback(
+      (tierIndex: number, origTime: number, fallbackNewTime: number) => {
+        const bar = smartSplitBarRef.current;
+        if (!bar || !bar.usedAcoustic || bar.tierIndex !== tierIndex || bar.cuts.length === 0) {
+          return;
+        }
+        let matchIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < bar.cuts.length; i += 1) {
+          const dist = Math.abs(bar.cuts[i] - origTime);
+          if (dist <= 1e-4 && dist < bestDist) {
+            bestDist = dist;
+            matchIdx = i;
+          }
+        }
+        if (matchIdx === -1) return;
+
+        const postState = useEditorStore.getState();
+        const postTier = postState.tg.tiers[tierIndex];
+        if (!postTier || postTier.kind !== 'intervalTier') return;
+
+        const range = findIntervalRangeByBounds(
+          postTier.intervals,
+          bar.originalXmin,
+          bar.originalXmax
+        );
+        const startIdx = range ? range.startIndex : bar.startItemIndex;
+        const leftIv = postTier.intervals[startIdx + matchIdx];
+        const committedTime =
+          leftIv && Number.isFinite(leftIv.xmax) ? leftIv.xmax : fallbackNewTime;
+
+        // If user dragged the activeXmin or activeXmax boundary itself, update active span too
+        let nextActiveXmin = bar.activeXmin;
+        let nextActiveXmax = bar.activeXmax;
+        if (Math.abs(origTime - bar.activeXmin) <= 1e-4 && bar.activeXmin > bar.originalXmin + 1e-6) {
+          nextActiveXmin = committedTime;
+        }
+        if (Math.abs(origTime - bar.activeXmax) <= 1e-4 && bar.activeXmax < bar.originalXmax - 1e-6) {
+          nextActiveXmax = committedTime;
+        }
+
+        const nextCuts = [...bar.cuts];
+        nextCuts[matchIdx] = committedTime;
+        const nextConfidences = [...bar.cutConfidences];
+        if (matchIdx < nextConfidences.length) {
+          nextConfidences[matchIdx] = 1;
+        }
+        const nextPinned = new Map(bar.pinnedCutTimes);
+        nextPinned.set(matchIdx, committedTime);
+        const nextPeaks = bar.candidatePeaks.filter(
+          (p) => Math.abs(p.timeSec - committedTime) > 0.02
+        );
+
+        const nextBar: SmartSplitBarState = {
+          ...bar,
+          startItemIndex: startIdx,
+          currentCount: range ? range.count : bar.currentCount,
+          activeXmin: nextActiveXmin,
+          activeXmax: nextActiveXmax,
+          cuts: nextCuts,
+          cutConfidences: nextConfidences,
+          candidatePeaks: nextPeaks,
+          pinnedCutTimes: nextPinned,
+          docVersionAtCommit: postState.docVersion,
+          busy: false
+        };
+        commitSmartSplitBarState(nextBar);
+      },
+      [commitSmartSplitBarState]
+    );
 
     const runSmartSplit = useCallback(
       async (
@@ -984,27 +1360,41 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const startState = useEditorStore.getState();
         const startTabId = startState.activeTabId;
         const startCorpusEntryId = startState.corpusActiveEntryId;
+        const originCursor = startState.history.cursor;
+        const originEntryId = getHistoryEntryKey(startState.history);
+        const sourceText = resolveSplitSourceText(
+          ivSnapshot.text,
+          decodeTrigraphGlossSync(ivSnapshot.text)
+        ).text;
 
         let cuts: number[] | null = null;
         let usedAcoustic = false;
+        let cutConfidences: number[] = [];
+        let candidatePeaks: CandidateSplitPeak[] = [];
 
         if (useAcoustic && audioBuffer) {
           try {
+            const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, candidate.texts);
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
               xmin: ivSnapshot.xmin,
               xmax: ivSnapshot.xmax,
               granularity: candidate.granularity,
               durationWeights: candidate.durationWeights,
-              acousticClasses: candidate.acousticClasses
+              acousticClasses: candidate.acousticClasses,
+              pauseAfterIndices
             });
             if (res && res.usedAcoustic && res.cuts.length === candidate.texts.length - 1) {
               cuts = res.cuts;
               usedAcoustic = true;
+              cutConfidences = res.cutConfidences;
+              candidatePeaks = res.candidatePeaks;
             }
           } catch {
             cuts = null;
             usedAcoustic = false;
+            cutConfidences = [];
+            candidatePeaks = [];
           }
 
           if (seq !== smartSplitRunSeqRef.current) return false;
@@ -1028,7 +1418,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         }
 
-        const modeWord = usedAcoustic ? '声学拆分为' : '拆分为';
+        const modeWord = usedAcoustic ? '按声音拆分为' : '拆分为';
         const ok = splitIntervalWithCuts(tierIndex, itemIndex, candidate.texts, cuts, {
           title: `智能拆分（${candidate.strategyLabel}）`,
           detailPrefix: `${candidate.strategyLabel}${modeWord}`,
@@ -1038,27 +1428,50 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (alternatives.length > 0 || usedAcoustic) {
           const postState = useEditorStore.getState();
-          setSmartSplitBar({
-            tierIndex,
-            startItemIndex: itemIndex,
-            currentCount: candidate.texts.length,
-            originalXmin: ivSnapshot.xmin,
-            originalXmax: ivSnapshot.xmax,
-            activeCandidate: candidate,
-            alternatives,
-            usedAcoustic,
-            useAcousticPref: useAcoustic,
-            docVersionAtCommit: postState.docVersion,
-            tabId: postState.activeTabId,
-            corpusEntryId: postState.corpusActiveEntryId,
-            busy: false
-          });
+          const postTier = postState.tg.tiers[tierIndex];
+          const committedCuts =
+            usedAcoustic && postTier?.kind === 'intervalTier'
+              ? Array.from({ length: candidate.texts.length - 1 }, (_, i) => {
+                  const iv = postTier.intervals[itemIndex + i];
+                  return iv ? iv.xmax : (cuts?.[i] ?? ivSnapshot.xmin);
+                })
+              : [];
+          const sessionId = ++reviewSessionSeqRef.current;
+          commitSmartSplitBarState(
+            {
+              sessionId,
+              originCursor,
+              originEntryId,
+              tierIndex,
+              startItemIndex: itemIndex,
+              currentCount: candidate.texts.length,
+              originalXmin: ivSnapshot.xmin,
+              originalXmax: ivSnapshot.xmax,
+              activeXmin: ivSnapshot.xmin,
+              activeXmax: ivSnapshot.xmax,
+              originalTokens: [...candidate.texts],
+              originalSourceText: sourceText,
+              activeCandidate: candidate,
+              alternatives,
+              usedAcoustic,
+              useAcousticPref: useAcoustic,
+              cuts: committedCuts,
+              cutConfidences: usedAcoustic ? cutConfidences : [],
+              candidatePeaks: usedAcoustic ? candidatePeaks : [],
+              pinnedCutTimes: new Map(),
+              docVersionAtCommit: postState.docVersion,
+              tabId: postState.activeTabId,
+              corpusEntryId: postState.corpusActiveEntryId,
+              busy: false
+            },
+            { clearHistoryMap: true }
+          );
         } else {
-          setSmartSplitBar(null);
+          commitSmartSplitBarState(null, { clearHistoryMap: true });
         }
         return true;
       },
-      [audioBuffer, splitIntervalWithCuts]
+      [audioBuffer, splitIntervalWithCuts, commitSmartSplitBarState]
     );
 
     const runManualTextSplit = useCallback(
@@ -1075,29 +1488,42 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const startState = useEditorStore.getState();
         const startTabId = startState.activeTabId;
         const startCorpusEntryId = startState.corpusActiveEntryId;
+        const originCursor = startState.history.cursor;
+        const originEntryId = getHistoryEntryKey(startState.history);
+        const sourceText = resolveSplitSourceText(
+          dlg.text,
+          decodeTrigraphGlossSync(dlg.text)
+        ).text;
+        const profile = estimateSplitSegmentsAcousticProfile(texts, granularity);
 
         let cuts: number[] | null = null;
         let usedAcoustic = false;
+        let cutConfidences: number[] = [];
+        let candidatePeaks: CandidateSplitPeak[] = [];
 
         if (useAcoustic && audioBuffer) {
-          const durationWeights = texts.map(() => 1);
-          const acousticClasses: AcousticSegmentClass[] = texts.map(() => 'syllable');
           try {
+            const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, texts);
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
               xmin: dlg.xmin,
               xmax: dlg.xmax,
               granularity,
-              durationWeights,
-              acousticClasses
+              durationWeights: profile.durationWeights,
+              acousticClasses: profile.acousticClasses,
+              pauseAfterIndices
             });
             if (res && res.usedAcoustic && res.cuts.length === texts.length - 1) {
               cuts = res.cuts;
               usedAcoustic = true;
+              cutConfidences = res.cutConfidences;
+              candidatePeaks = res.candidatePeaks;
             }
           } catch {
             cuts = null;
             usedAcoustic = false;
+            cutConfidences = [];
+            candidatePeaks = [];
           }
 
           if (seq !== smartSplitRunSeqRef.current) return false;
@@ -1123,9 +1549,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         const finalMeta = usedAcoustic
           ? {
-              title: `${meta.title}（声学）`,
-              detailPrefix: `${strategyLabel}声学拆分为`,
-              toastLabel: `已${strategyLabel}声学拆分为`
+              title: `${meta.title}（按声音）`,
+              detailPrefix: `${strategyLabel}按声音拆分为`,
+              toastLabel: `已${strategyLabel}按声音拆分为`
             }
           : meta;
 
@@ -1134,6 +1560,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (usedAcoustic) {
           const postState = useEditorStore.getState();
+          const postTier = postState.tg.tiers[dlg.tierIndex];
+          const committedCuts =
+            postTier?.kind === 'intervalTier'
+              ? Array.from({ length: texts.length - 1 }, (_, i) => {
+                  const iv = postTier.intervals[dlg.itemIndex + i];
+                  return iv ? iv.xmax : (cuts?.[i] ?? dlg.xmin);
+                })
+              : [];
           const syntheticCandidate: SmartSplitCandidate = {
             id: `manual-${granularity}`,
             strategyLabel,
@@ -1141,61 +1575,87 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             switchLabel: `改为${strategyLabel} ${texts.length} 段`,
             granularity,
             texts,
-            durationWeights: texts.map(() => 1),
-            acousticClasses: texts.map(() => 'syllable'),
+            durationWeights: profile.durationWeights,
+            acousticClasses: profile.acousticClasses,
             confidence: 1,
             reason: ''
           };
-          setSmartSplitBar({
-            tierIndex: dlg.tierIndex,
-            startItemIndex: dlg.itemIndex,
-            currentCount: texts.length,
-            originalXmin: dlg.xmin,
-            originalXmax: dlg.xmax,
-            activeCandidate: syntheticCandidate,
-            alternatives: [],
-            usedAcoustic: true,
-            useAcousticPref: true,
-            docVersionAtCommit: postState.docVersion,
-            tabId: postState.activeTabId,
-            corpusEntryId: postState.corpusActiveEntryId,
-            busy: false
-          });
+          const sessionId = ++reviewSessionSeqRef.current;
+          commitSmartSplitBarState(
+            {
+              sessionId,
+              originCursor,
+              originEntryId,
+              tierIndex: dlg.tierIndex,
+              startItemIndex: dlg.itemIndex,
+              currentCount: texts.length,
+              originalXmin: dlg.xmin,
+              originalXmax: dlg.xmax,
+              activeXmin: dlg.xmin,
+              activeXmax: dlg.xmax,
+              originalTokens: [...texts],
+              originalSourceText: sourceText,
+              activeCandidate: syntheticCandidate,
+              alternatives: [],
+              usedAcoustic: true,
+              useAcousticPref: true,
+              cuts: committedCuts,
+              cutConfidences,
+              candidatePeaks,
+              pinnedCutTimes: new Map(),
+              docVersionAtCommit: postState.docVersion,
+              tabId: postState.activeTabId,
+              corpusEntryId: postState.corpusActiveEntryId,
+              busy: false
+            },
+            { clearHistoryMap: true }
+          );
         } else {
-          setSmartSplitBar(null);
+          commitSmartSplitBarState(null, { clearHistoryMap: true });
         }
         return true;
       },
-      [audioBuffer, splitIntervalWithCuts]
+      [audioBuffer, splitIntervalWithCuts, commitSmartSplitBarState]
     );
 
     const handleSmartSplitSwitch = useCallback(
       async (nextCandidate: SmartSplitCandidate) => {
-        const bar = smartSplitBar;
+        const bar = smartSplitBarRef.current;
         if (!bar || bar.busy) return;
         const seq = ++smartSplitRunSeqRef.current;
 
         let cuts: number[] | null = null;
         let usedAcoustic = false;
+        let cutConfidences: number[] = [];
+        let candidatePeaks: CandidateSplitPeak[] = [];
 
         if (bar.useAcousticPref && audioBuffer) {
           setSmartSplitBar((prev) => (prev ? { ...prev, busy: true } : null));
           try {
+            const pauseAfterIndices = detectPauseAfterTokenIndices(
+              bar.originalSourceText,
+              nextCandidate.texts
+            );
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
               xmin: bar.originalXmin,
               xmax: bar.originalXmax,
               granularity: nextCandidate.granularity,
               durationWeights: nextCandidate.durationWeights,
-              acousticClasses: nextCandidate.acousticClasses
+              acousticClasses: nextCandidate.acousticClasses,
+              pauseAfterIndices
             });
             if (res && res.usedAcoustic && res.cuts.length === nextCandidate.texts.length - 1) {
               cuts = res.cuts;
               usedAcoustic = true;
+              cutConfidences = res.cutConfidences;
+              candidatePeaks = res.candidatePeaks;
             }
           } catch {
             cuts = null;
             usedAcoustic = false;
+            cutConfidences = [];
+            candidatePeaks = [];
           }
 
           if (seq !== smartSplitRunSeqRef.current) return;
@@ -1205,12 +1665,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             latest.activeTabId !== bar.tabId ||
             latest.corpusActiveEntryId !== bar.corpusEntryId
           ) {
-            setSmartSplitBar(null);
+            commitSmartSplitBarState(null);
             return;
           }
         }
 
-        const modeWord = usedAcoustic ? '声学拆分为' : '拆分为';
+        const modeWord = usedAcoustic ? '按声音拆分为' : '拆分为';
         const ok = replaceJustSplitInterval(
           bar.tierIndex,
           bar.startItemIndex,
@@ -1227,62 +1687,765 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         );
 
         if (!ok) {
-          setSmartSplitBar(null);
+          commitSmartSplitBarState(null);
           return;
         }
 
         const postState = useEditorStore.getState();
+        const postTier = postState.tg.tiers[bar.tierIndex];
+        const committedCuts =
+          usedAcoustic && postTier?.kind === 'intervalTier'
+            ? Array.from({ length: nextCandidate.texts.length - 1 }, (_, i) => {
+                const iv = postTier.intervals[bar.startItemIndex + i];
+                return iv ? iv.xmax : (cuts?.[i] ?? bar.originalXmin);
+              })
+            : [];
         const nextAlts = [
           bar.activeCandidate,
           ...bar.alternatives.filter((alt) => alt.id !== nextCandidate.id)
         ];
-        setSmartSplitBar({
+        commitSmartSplitBarState({
           ...bar,
           currentCount: nextCandidate.texts.length,
+          activeXmin: bar.originalXmin,
+          activeXmax: bar.originalXmax,
+          originalTokens: [...nextCandidate.texts],
           activeCandidate: nextCandidate,
           alternatives: nextAlts,
           usedAcoustic,
+          cuts: committedCuts,
+          cutConfidences: usedAcoustic ? cutConfidences : [],
+          candidatePeaks: usedAcoustic ? candidatePeaks : [],
+          pinnedCutTimes: new Map(),
           docVersionAtCommit: postState.docVersion,
           busy: false
         });
       },
-      [smartSplitBar, audioBuffer, replaceJustSplitInterval]
+      [audioBuffer, replaceJustSplitInterval, commitSmartSplitBarState]
     );
 
     const handleSmartSplitRevertEqual = useCallback(() => {
-      const bar = smartSplitBar;
+      const bar = smartSplitBarRef.current;
       if (!bar || bar.busy || !bar.usedAcoustic) return;
-      const ok = replaceJustSplitInterval(
-        bar.tierIndex,
-        bar.startItemIndex,
-        bar.currentCount,
-        bar.originalXmin,
-        bar.originalXmax,
-        bar.activeCandidate.texts,
-        null,
-        {
-          title: '时间退回等分',
-          detailPrefix: `${bar.activeCandidate.strategyLabel}等分为`,
-          toastLabel: '已时间退回等分为'
-        }
-      );
-      if (!ok) {
-        setSmartSplitBar(null);
+      const curState = useEditorStore.getState();
+      const curTier = curState.tg.tiers[bar.tierIndex];
+      if (!curTier || curTier.kind !== 'intervalTier') {
+        commitSmartSplitBarState(null);
         return;
       }
-      if (bar.alternatives.length > 0) {
+      const activeRange = findIntervalRangeByBounds(
+        curTier.intervals,
+        bar.activeXmin,
+        bar.activeXmax
+      );
+      if (!activeRange || activeRange.count < 2) {
+        commitSmartSplitBarState(null);
+        return;
+      }
+      const currentTexts = curTier.intervals
+        .slice(activeRange.startIndex, activeRange.endIndex + 1)
+        .map((iv) => iv.text);
+      const ok = replaceContiguousSelectionWithCuts(
+        bar.tierIndex,
+        activeRange.startIndex,
+        activeRange.endIndex,
+        currentTexts,
+        null,
+        { label: '改用等分' }
+      );
+      if (!ok) {
+        commitSmartSplitBarState(null);
+        return;
+      }
+      const postState = useEditorStore.getState();
+      commitSmartSplitBarState({
+        ...bar,
+        usedAcoustic: false,
+        useAcousticPref: false,
+        cuts: [],
+        cutConfidences: [],
+        candidatePeaks: [],
+        pinnedCutTimes: new Map(),
+        docVersionAtCommit: postState.docVersion,
+        busy: false
+      });
+    }, [replaceContiguousSelectionWithCuts, commitSmartSplitBarState]);
+
+    const handleReviewDeleteCut = useCallback(
+      (cutIndex: number, cutTime: number) => {
+        const bar = smartSplitBarRef.current;
+        if (!bar || bar.busy || !bar.usedAcoustic) return;
+        if (cutIndex < 0 || cutIndex >= bar.cuts.length) return;
+        const preState = useEditorStore.getState();
+        const preTier = preState.tg.tiers[bar.tierIndex];
+        if (!preTier || preTier.kind !== 'intervalTier') return;
+
+        // Resolve exact interval boundary time so deleteBoundaryAt matches bit-for-bit
+        const exactIv = preTier.intervals.find((iv) => Math.abs(iv.xmax - cutTime) <= 1e-4);
+        const exactCutTime = exactIv ? exactIv.xmax : cutTime;
+
+        deleteBoundaryAt(bar.tierIndex, exactCutTime);
+
         const postState = useEditorStore.getState();
-        setSmartSplitBar({
+        if (postState.docVersion === preState.docVersion) return;
+
+        const postTier = postState.tg.tiers[bar.tierIndex];
+        if (!postTier || postTier.kind !== 'intervalTier') {
+          commitSmartSplitBarState(null);
+          return;
+        }
+        const synced = syncReviewCutsWithIntervals(postTier.intervals, {
+          originalXmin: bar.originalXmin,
+          originalXmax: bar.originalXmax,
+          activeXmin: bar.activeXmin,
+          activeXmax: bar.activeXmax,
+          prevCuts: bar.cuts,
+          prevConfidences: bar.cutConfidences,
+          prevPinnedCutTimes: bar.pinnedCutTimes
+        });
+        if (!synced) {
+          // Collapsed to 1 segment: hide bar without wiping reviewHistoryMapRef so Undo restores it
+          smartSplitBarRef.current = null;
+          setSmartSplitBar(null);
+          setHoveredReviewIntervalIdx(null);
+          return;
+        }
+        const nextBar: SmartSplitBarState = {
           ...bar,
-          usedAcoustic: false,
-          useAcousticPref: false,
+          startItemIndex: synced.startItemIndex,
+          currentCount: synced.currentCount,
+          activeXmin: synced.activeXmin,
+          activeXmax: synced.activeXmax,
+          cuts: synced.cuts,
+          cutConfidences: synced.cutConfidences,
+          pinnedCutTimes: synced.pinnedCutTimes,
           docVersionAtCommit: postState.docVersion,
           busy: false
+        };
+        commitSmartSplitBarState(nextBar);
+      },
+      [deleteBoundaryAt, commitSmartSplitBarState]
+    );
+
+    const handleReviewInsertPeak = useCallback(
+      (peak: CandidateSplitPeak) => {
+        const bar = smartSplitBarRef.current;
+        if (!bar || bar.busy || !bar.usedAcoustic) return;
+        const curState = useEditorStore.getState();
+        const tier = curState.tg.tiers[bar.tierIndex];
+        if (!tier || tier.kind !== 'intervalTier') return;
+
+        const range = findIntervalRangeByBounds(tier.intervals, bar.originalXmin, bar.originalXmax);
+        if (!range) return;
+
+        let targetIdx = -1;
+        for (let i = range.startIndex; i <= range.endIndex && i < tier.intervals.length; i += 1) {
+          const iv = tier.intervals[i];
+          if (iv.xmin + 1e-4 < peak.timeSec && peak.timeSec < iv.xmax - 1e-4) {
+            targetIdx = i;
+            break;
+          }
+        }
+        if (targetIdx === -1) return;
+
+        // Pure split only: never auto-pull subsequent texts
+        const ok = splitInterval(bar.tierIndex, targetIdx, peak.timeSec, { exact: true });
+        if (!ok) return;
+
+        const postState = useEditorStore.getState();
+        const postTier = postState.tg.tiers[bar.tierIndex];
+        if (!postTier || postTier.kind !== 'intervalTier') return;
+
+        const newCutTime = postTier.intervals[targetIdx]?.xmax ?? peak.timeSec;
+        const synced = syncReviewCutsWithIntervals(postTier.intervals, {
+          originalXmin: bar.originalXmin,
+          originalXmax: bar.originalXmax,
+          activeXmin: bar.activeXmin,
+          activeXmax: bar.activeXmax,
+          prevCuts: bar.cuts,
+          prevConfidences: bar.cutConfidences,
+          prevPinnedCutTimes: bar.pinnedCutTimes
         });
-      } else {
-        setSmartSplitBar(null);
+        if (!synced) return;
+
+        const nextPeaks = bar.candidatePeaks.filter(
+          (p) => Math.abs(p.timeSec - newCutTime) > 0.015 && Math.abs(p.timeSec - peak.timeSec) > 1e-5
+        );
+
+        const nextBar: SmartSplitBarState = {
+          ...bar,
+          startItemIndex: synced.startItemIndex,
+          currentCount: synced.currentCount,
+          activeXmin: synced.activeXmin,
+          activeXmax: synced.activeXmax,
+          cuts: synced.cuts,
+          cutConfidences: synced.cutConfidences,
+          candidatePeaks: nextPeaks,
+          pinnedCutTimes: synced.pinnedCutTimes,
+          docVersionAtCommit: postState.docVersion,
+          busy: false
+        };
+        commitSmartSplitBarState(nextBar);
+      },
+      [splitInterval, commitSmartSplitBarState]
+    );
+
+    const handleReviewMarkEdgeBlankAndRealign = useCallback(
+      async (edge: 'first' | 'last') => {
+        const bar = smartSplitBarRef.current;
+        if (!bar || bar.busy || bar.originalTokens.length < 2) return;
+        const curState = useEditorStore.getState();
+        const curTier = curState.tg.tiers[bar.tierIndex];
+        if (!curTier || curTier.kind !== 'intervalTier') return;
+
+        const activeRange = findIntervalRangeByBounds(
+          curTier.intervals,
+          bar.activeXmin,
+          bar.activeXmax
+        );
+        if (!activeRange || activeRange.count < 2) return;
+
+        const blankIv =
+          edge === 'first'
+            ? curTier.intervals[activeRange.startIndex]
+            : curTier.intervals[activeRange.endIndex];
+        if (!blankIv) return;
+
+        const newActiveXmin = edge === 'first' ? blankIv.xmax : bar.activeXmin;
+        const newActiveXmax = edge === 'first' ? bar.activeXmax : blankIv.xmin;
+        if (!Number.isFinite(newActiveXmin) || !Number.isFinite(newActiveXmax) || newActiveXmax - newActiveXmin <= 0.005) {
+          showToast('剩余语音范围过短，无法继续重排', true);
+          return;
+        }
+
+        const tokens = bar.originalTokens;
+        const sameAsCandidate =
+          tokens.length === bar.activeCandidate.texts.length &&
+          tokens.every((t, i) => t === bar.activeCandidate.texts[i]);
+        const profile = sameAsCandidate
+          ? {
+              durationWeights: bar.activeCandidate.durationWeights,
+              acousticClasses: bar.activeCandidate.acousticClasses
+            }
+          : estimateSplitSegmentsAcousticProfile(tokens, bar.activeCandidate.granularity);
+
+        const seq = ++smartSplitRunSeqRef.current;
+        const startDocVersion = curState.docVersion;
+        setSmartSplitBar((prev) => (prev ? { ...prev, busy: true } : null));
+
+        let resCuts: number[] | null = null;
+        let resConfidences: number[] = [];
+        let resPeaks: CandidateSplitPeak[] = bar.candidatePeaks;
+        let usedAcoustic = false;
+
+        try {
+          if (audioBuffer) {
+            const pauseAfterIndices = detectPauseAfterTokenIndices(bar.originalSourceText, tokens);
+            const res = await alignSplitBoundariesAcoustically({
+              audioBuffer,
+              xmin: newActiveXmin,
+              xmax: newActiveXmax,
+              granularity: bar.activeCandidate.granularity,
+              durationWeights: profile.durationWeights,
+              acousticClasses: profile.acousticClasses,
+              pauseAfterIndices
+            });
+            if (res && res.usedAcoustic && res.cuts.length === tokens.length - 1) {
+              resCuts = res.cuts;
+              resConfidences = res.cutConfidences;
+              resPeaks = res.candidatePeaks;
+              usedAcoustic = true;
+            }
+          }
+
+          if (seq !== smartSplitRunSeqRef.current) return;
+          const latest = useEditorStore.getState();
+          if (
+            latest.docVersion !== startDocVersion ||
+            latest.activeTabId !== bar.tabId ||
+            latest.corpusActiveEntryId !== bar.corpusEntryId
+          ) {
+            setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+            return;
+          }
+
+          const speechSegs = buildIntervalsFromCuts(newActiveXmin, newActiveXmax, tokens, resCuts);
+          if (!speechSegs) {
+            setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+            showToast('剩余语音范围过短，无法继续重排', true);
+            return;
+          }
+
+          const blankSeg = { xmin: blankIv.xmin, xmax: blankIv.xmax, text: '' };
+          const combinedSegs =
+            edge === 'first' ? [blankSeg, ...speechSegs] : [...speechSegs, blankSeg];
+
+          const edgeLabel = edge === 'first' ? '首格' : '末格';
+          const ok = replaceIntervalRangeWithSegments(
+            bar.tierIndex,
+            activeRange.startIndex,
+            activeRange.endIndex,
+            combinedSegs,
+            {
+              title: `${edgeLabel}标为空白并重排`,
+              selectIndex: edge === 'first' ? activeRange.startIndex + 1 : activeRange.startIndex,
+              toastMessage: usedAcoustic
+                ? `已将${edgeLabel}标为空白，其余范围按声音重排 ${tokens.length} 字`
+                : `已将${edgeLabel}标为空白，其余范围按等分重排 ${tokens.length} 字`
+            }
+          );
+          if (!ok) {
+            setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+            return;
+          }
+
+          const postState = useEditorStore.getState();
+          const postTier = postState.tg.tiers[bar.tierIndex];
+          if (!postTier || postTier.kind !== 'intervalTier') return;
+
+          const fullRange = findIntervalRangeByBounds(
+            postTier.intervals,
+            bar.originalXmin,
+            bar.originalXmax
+          );
+          const nextActiveRange = findIntervalRangeByBounds(
+            postTier.intervals,
+            newActiveXmin,
+            newActiveXmax
+          );
+          if (!fullRange || !nextActiveRange) return;
+
+          const nextCuts: number[] = [];
+          const nextConfidences: number[] = [];
+          for (let i = fullRange.startIndex; i < fullRange.endIndex; i += 1) {
+            nextCuts.push(postTier.intervals[i].xmax);
+            const isSpeechInterior =
+              i >= nextActiveRange.startIndex && i < nextActiveRange.endIndex;
+            if (isSpeechInterior && usedAcoustic) {
+              const speechCutIdx = i - nextActiveRange.startIndex;
+              nextConfidences.push(resConfidences[speechCutIdx] ?? 1);
+            } else {
+              nextConfidences.push(1);
+            }
+          }
+
+          const nextBar: SmartSplitBarState = {
+            ...bar,
+            startItemIndex: fullRange.startIndex,
+            currentCount: fullRange.count,
+            activeXmin: newActiveXmin,
+            activeXmax: newActiveXmax,
+            usedAcoustic: bar.usedAcoustic || usedAcoustic,
+            cuts: nextCuts,
+            cutConfidences: nextConfidences,
+            candidatePeaks: resPeaks,
+            pinnedCutTimes: new Map(),
+            docVersionAtCommit: postState.docVersion,
+            busy: false
+          };
+          commitSmartSplitBarState(nextBar);
+        } catch {
+          if (seq === smartSplitRunSeqRef.current) {
+            setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+          }
+        }
+      },
+      [audioBuffer, replaceIntervalRangeWithSegments, commitSmartSplitBarState, showToast]
+    );
+
+    const handleReviewRefillTexts = useCallback(() => {
+      const bar = smartSplitBarRef.current;
+      if (!bar || bar.busy || bar.originalTokens.length === 0) return;
+      const curState = useEditorStore.getState();
+      const curTier = curState.tg.tiers[bar.tierIndex];
+      if (!curTier || curTier.kind !== 'intervalTier') return;
+
+      const activeRange = findIntervalRangeByBounds(
+        curTier.intervals,
+        bar.activeXmin,
+        bar.activeXmax
+      );
+      if (!activeRange || activeRange.count < 1) return;
+
+      const refill = computeSequentialRefill(bar.originalTokens, activeRange.count);
+      if (!refill) return;
+
+      const toastMsg =
+        refill.relation === 'exact'
+          ? `已按顺序重填 ${bar.originalTokens.length} 个文字`
+          : refill.relation === 'excess'
+            ? `已重填 ${bar.originalTokens.length} 个文字，末尾多出 ${refill.diffCount} 格已留空`
+            : `当前比原文少 ${refill.diffCount} 格，补切后再点「按顺序重填文字」即可自动归位`;
+
+      const alreadyAligned = refill.texts.every(
+        (txt, i) => curTier.intervals[activeRange.startIndex + i]?.text === txt
+      );
+      if (alreadyAligned) {
+        showToast(
+          refill.relation === 'shortage'
+            ? toastMsg
+            : `当前 ${bar.originalTokens.length} 个文字已按顺序对齐`
+        );
+        return;
       }
-    }, [smartSplitBar, replaceJustSplitInterval]);
+
+      const ok = refillIntervalRangeTexts(
+        bar.tierIndex,
+        activeRange.startIndex,
+        activeRange.endIndex,
+        refill.texts,
+        {
+          title: '按顺序重填文字',
+          toastMessage: toastMsg
+        }
+      );
+      if (!ok) return;
+
+      const postState = useEditorStore.getState();
+      commitSmartSplitBarState({
+        ...bar,
+        docVersionAtCommit: postState.docVersion,
+        busy: false
+      });
+    }, [refillIntervalRangeTexts, commitSmartSplitBarState, showToast]);
+
+    const handleReviewRealignRemaining = useCallback(async () => {
+      const bar = smartSplitBarRef.current;
+      if (!bar || bar.busy || !bar.usedAcoustic || !audioBuffer || bar.pinnedCutTimes.size === 0) {
+        return;
+      }
+      const curState = useEditorStore.getState();
+      const curTier = curState.tg.tiers[bar.tierIndex];
+      if (!curTier || curTier.kind !== 'intervalTier') {
+        commitSmartSplitBarState(null);
+        return;
+      }
+      const fullRange = findIntervalRangeByBounds(
+        curTier.intervals,
+        bar.originalXmin,
+        bar.originalXmax
+      );
+      const activeRange = findIntervalRangeByBounds(
+        curTier.intervals,
+        bar.activeXmin,
+        bar.activeXmax
+      );
+      if (!fullRange || !activeRange || activeRange.count < 2) {
+        return;
+      }
+
+      const leadingOffset = activeRange.startIndex - fullRange.startIndex;
+      const currentTexts = curTier.intervals
+        .slice(activeRange.startIndex, activeRange.endIndex + 1)
+        .map((iv) => iv.text);
+
+      const pinnedCuts: PinnedCut[] = Array.from(bar.pinnedCutTimes.entries())
+        .map(([globalIdx, timeSec]) => ({ cutIndex: globalIdx - leadingOffset, timeSec }))
+        .filter((p) => p.cutIndex >= 0 && p.cutIndex < currentTexts.length - 1)
+        .sort((a, b) => a.cutIndex - b.cutIndex);
+      if (pinnedCuts.length === 0) {
+        showToast('请在有效语音范围内调整至少一道边界后再重排');
+        return;
+      }
+
+      const sameTexts =
+        currentTexts.length === bar.activeCandidate.texts.length &&
+        currentTexts.every((t, i) => t === bar.activeCandidate.texts[i]);
+      const profile = sameTexts
+        ? {
+            durationWeights: bar.activeCandidate.durationWeights,
+            acousticClasses: bar.activeCandidate.acousticClasses
+          }
+        : estimateSplitSegmentsAcousticProfile(currentTexts, bar.activeCandidate.granularity);
+
+      const seq = ++smartSplitRunSeqRef.current;
+      setSmartSplitBar((prev) => (prev ? { ...prev, busy: true } : null));
+
+      try {
+        const pauseAfterIndices = detectPauseAfterTokenIndices(
+          bar.originalSourceText,
+          currentTexts
+        );
+        const res = await alignSplitBoundariesAcoustically({
+          audioBuffer,
+          xmin: bar.activeXmin,
+          xmax: bar.activeXmax,
+          granularity: bar.activeCandidate.granularity,
+          durationWeights: profile.durationWeights,
+          acousticClasses: profile.acousticClasses,
+          pauseAfterIndices,
+          pinnedCuts
+        });
+
+        if (seq !== smartSplitRunSeqRef.current) return;
+        const latest = useEditorStore.getState();
+        if (
+          latest.docVersion !== bar.docVersionAtCommit ||
+          latest.activeTabId !== bar.tabId ||
+          latest.corpusActiveEntryId !== bar.corpusEntryId
+        ) {
+          commitSmartSplitBarState(null);
+          return;
+        }
+
+        if (!res || !res.usedAcoustic || res.cuts.length !== currentTexts.length - 1) {
+          setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+          showToast('当前范围声音信号较弱，未调整其余边界');
+          return;
+        }
+
+        const ok = replaceContiguousSelectionWithCuts(
+          bar.tierIndex,
+          activeRange.startIndex,
+          activeRange.endIndex,
+          currentTexts,
+          res.cuts,
+          { label: '按已调边界重排其余' }
+        );
+        if (!ok) {
+          setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+          return;
+        }
+
+        const postState = useEditorStore.getState();
+        const postTier = postState.tg.tiers[bar.tierIndex];
+        if (!postTier || postTier.kind !== 'intervalTier') return;
+
+        const postFullRange = findIntervalRangeByBounds(
+          postTier.intervals,
+          bar.originalXmin,
+          bar.originalXmax
+        );
+        const postActiveRange = findIntervalRangeByBounds(
+          postTier.intervals,
+          bar.activeXmin,
+          bar.activeXmax
+        );
+        if (!postFullRange || !postActiveRange) return;
+
+        const postLeadingOffset = postActiveRange.startIndex - postFullRange.startIndex;
+        const committedCuts: number[] = [];
+        const nextConfidences: number[] = [];
+        for (let i = postFullRange.startIndex; i < postFullRange.endIndex; i += 1) {
+          committedCuts.push(postTier.intervals[i].xmax);
+          if (i >= postActiveRange.startIndex && i < postActiveRange.endIndex) {
+            nextConfidences.push(res.cutConfidences[i - postActiveRange.startIndex] ?? 1);
+          } else {
+            nextConfidences.push(1);
+          }
+        }
+
+        const nextPinned = new Map<number, number>();
+        for (const p of pinnedCuts) {
+          const globalCutIdx = p.cutIndex + postLeadingOffset;
+          const committed = committedCuts[globalCutIdx] ?? p.timeSec;
+          nextPinned.set(globalCutIdx, committed);
+          if (globalCutIdx < nextConfidences.length) {
+            nextConfidences[globalCutIdx] = 1;
+          }
+        }
+
+        const nextBar: SmartSplitBarState = {
+          ...bar,
+          startItemIndex: postFullRange.startIndex,
+          currentCount: postFullRange.count,
+          cuts: committedCuts,
+          cutConfidences: nextConfidences,
+          candidatePeaks: res.candidatePeaks,
+          pinnedCutTimes: nextPinned,
+          docVersionAtCommit: postState.docVersion,
+          busy: false
+        };
+        commitSmartSplitBarState(nextBar);
+      } catch {
+        if (seq === smartSplitRunSeqRef.current) {
+          setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+        }
+      }
+    }, [audioBuffer, replaceContiguousSelectionWithCuts, commitSmartSplitBarState, showToast]);
+
+    const runRealignContiguousSelection = useCallback(async (): Promise<boolean> => {
+      if (!audioBuffer || multiAnalysis.topology !== 'single-tier-contiguous') return false;
+      const unit = multiAnalysis.units[0];
+      if (!unit) return false;
+
+      const startState = useEditorStore.getState();
+      const tier = startState.tg.tiers[unit.tierIndex];
+      if (!tier || tier.kind !== 'intervalTier') return false;
+
+      const startIndex = unit.startItemIndex;
+      const endIndex = unit.endItemIndex;
+      if (endIndex <= startIndex || endIndex >= tier.intervals.length) return false;
+
+      const slice = tier.intervals.slice(startIndex, endIndex + 1);
+      const spanXmin = slice[0].xmin;
+      const spanXmax = slice[slice.length - 1].xmax;
+      if (!Number.isFinite(spanXmin) || !Number.isFinite(spanXmax) || spanXmax <= spanXmin) {
+        return false;
+      }
+
+      const nonEmptyEntries = slice
+        .map((iv, idx) => ({ idx, raw: iv.text, trimmed: iv.text.trim() }))
+        .filter((e) => e.trimmed.length > 0);
+
+      let targetTexts: string[] = [];
+      let granularity: SmartSplitGranularity = 'syllable';
+      let durationWeights: number[] = [];
+      let acousticClasses: AcousticSegmentClass[] = [];
+      let sourceText = '';
+      let activeCandidate: SmartSplitCandidate;
+      let alternatives: SmartSplitCandidate[] = [];
+
+      if (nonEmptyEntries.length >= 2) {
+        targetTexts = nonEmptyEntries.map((e) => e.raw);
+        granularity = inferGranularityForTexts(targetTexts, tier.name);
+        const profile = estimateSplitSegmentsAcousticProfile(targetTexts, granularity);
+        durationWeights = profile.durationWeights;
+        acousticClasses = profile.acousticClasses;
+
+        // Reconstruct sourceText preserving empty-interval gaps as double-spaces for pause detection
+        const pieces: string[] = [];
+        for (let i = 0; i < nonEmptyEntries.length; i += 1) {
+          if (i > 0) {
+            const hadEmptyGap = nonEmptyEntries[i].idx - nonEmptyEntries[i - 1].idx > 1;
+            pieces.push(hadEmptyGap ? '  ' : ' ');
+          }
+          pieces.push(nonEmptyEntries[i].raw);
+        }
+        sourceText = pieces.join('');
+        activeCandidate = {
+          id: `realign-${granularity}`,
+          strategyLabel: '按声音',
+          menuLabel: `重新按声音对齐（${targetTexts.length} 段）`,
+          switchLabel: `按声音对齐 ${targetTexts.length} 段`,
+          granularity,
+          texts: targetTexts,
+          durationWeights,
+          acousticClasses,
+          confidence: 1,
+          reason: ''
+        };
+      } else if (nonEmptyEntries.length === 1) {
+        const singleRaw = nonEmptyEntries[0].raw;
+        const decoded = decodeTrigraphGlossSync(singleRaw);
+        const peers = collectPeerTexts(tier.intervals, startIndex, 20);
+        const plan = inferSmartSplit(singleRaw, decoded, {
+          tierName: tier.name,
+          peerTexts: peers,
+          hasAudio: true
+        });
+        if (!plan.primary || plan.primary.texts.length < 2) {
+          showToast('请至少选中两段含文字的区间，或一段可拆分的文字');
+          return false;
+        }
+        activeCandidate = plan.primary;
+        alternatives = plan.alternatives;
+        targetTexts = plan.primary.texts;
+        granularity = plan.primary.granularity;
+        durationWeights = plan.primary.durationWeights;
+        acousticClasses = plan.primary.acousticClasses;
+        sourceText = resolveSplitSourceText(singleRaw, decoded).text;
+      } else {
+        showToast('选中的区间均为空白，无法按声音对齐文字');
+        return false;
+      }
+
+      const seq = ++smartSplitRunSeqRef.current;
+      const startTabId = startState.activeTabId;
+      const startCorpusEntryId = startState.corpusActiveEntryId;
+      const startDocVersion = startState.docVersion;
+      const originCursor = startState.history.cursor;
+      const originEntryId = getHistoryEntryKey(startState.history);
+
+      try {
+        const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, targetTexts);
+        const res = await alignSplitBoundariesAcoustically({
+          audioBuffer,
+          xmin: spanXmin,
+          xmax: spanXmax,
+          granularity,
+          durationWeights,
+          acousticClasses,
+          pauseAfterIndices
+        });
+
+        if (seq !== smartSplitRunSeqRef.current) return false;
+        const latest = useEditorStore.getState();
+        if (
+          latest.docVersion !== startDocVersion ||
+          latest.activeTabId !== startTabId ||
+          latest.corpusActiveEntryId !== startCorpusEntryId
+        ) {
+          return false;
+        }
+
+        if (!res || !res.usedAcoustic || res.cuts.length !== targetTexts.length - 1) {
+          showToast('当前范围声音信号较弱，未找到清晰切分点');
+          return false;
+        }
+
+        const ok = replaceContiguousSelectionWithCuts(
+          unit.tierIndex,
+          startIndex,
+          endIndex,
+          targetTexts,
+          res.cuts,
+          { label: '重新按声音对齐' }
+        );
+        if (!ok) return false;
+
+        clearMultiSelection();
+        const postState = useEditorStore.getState();
+        const postTier = postState.tg.tiers[unit.tierIndex];
+        const committedCuts =
+          postTier?.kind === 'intervalTier'
+            ? Array.from({ length: targetTexts.length - 1 }, (_, i) => {
+                const iv = postTier.intervals[startIndex + i];
+                return iv ? iv.xmax : res.cuts[i];
+              })
+            : res.cuts;
+
+        const sessionId = ++reviewSessionSeqRef.current;
+        const nextBar: SmartSplitBarState = {
+          sessionId,
+          originCursor,
+          originEntryId,
+          tierIndex: unit.tierIndex,
+          startItemIndex: startIndex,
+          currentCount: targetTexts.length,
+          originalXmin: spanXmin,
+          originalXmax: spanXmax,
+          activeXmin: spanXmin,
+          activeXmax: spanXmax,
+          originalTokens: [...targetTexts],
+          originalSourceText: sourceText,
+          activeCandidate,
+          alternatives,
+          usedAcoustic: true,
+          useAcousticPref: true,
+          cuts: committedCuts,
+          cutConfidences: res.cutConfidences,
+          candidatePeaks: res.candidatePeaks,
+          pinnedCutTimes: new Map(),
+          docVersionAtCommit: postState.docVersion,
+          tabId: postState.activeTabId,
+          corpusEntryId: postState.corpusActiveEntryId,
+          busy: false
+        };
+        commitSmartSplitBarState(nextBar, { clearHistoryMap: true });
+        return true;
+      } catch {
+        showToast('重新按声音对齐失败，请重试', true);
+        return false;
+      }
+    }, [
+      audioBuffer,
+      multiAnalysis,
+      replaceContiguousSelectionWithCuts,
+      clearMultiSelection,
+      commitSmartSplitBarState,
+      showToast
+    ]);
 
     // Close inline editor & drag overlays immediately when entering read-only mode
     useEffect(() => {
@@ -2446,6 +3609,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 }
               })
             ) {
+              notifyReviewInteriorBoundaryMoved(target.tierIndex, target.time, zt);
               showToast(`已吸附至过零点 (${formatPraatDouble(zt)} s)`);
             }
           } else {
@@ -2467,7 +3631,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           showToast('过零点计算失败', true);
         }
       },
-      [moveTierBoundary, moveSharedTimestamp, setSelection, showToast]
+      [
+        moveTierBoundary,
+        moveSharedTimestamp,
+        notifyReviewInteriorBoundaryMoved,
+        setSelection,
+        showToast
+      ]
     );
 
     const selectInitialItemForKeyboard = useCallback(() => {
@@ -3167,6 +4337,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (inlineTargetRef.current) {
             e.preventDefault();
             closeInlineRef.current(false);
+            return;
+          }
+          if (smartSplitBar) {
+            e.preventDefault();
+            commitSmartSplitBarState(null, { clearHistoryMap: true });
             return;
           }
           if (multiSelection.length >= 2) {
@@ -3918,6 +5093,24 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             return;
           }
 
+          // Shift interval texts without altering boundary times (default: Alt+< / Alt+>)
+          const isAbsorbRightShift = matchesShortcut('edit.absorbRightTextAndShift', e, customShortcuts);
+          const isShiftTextRight =
+            !isAbsorbRightShift && matchesShortcut('edit.shiftTextRightFrom', e, customShortcuts);
+          if ((isAbsorbRightShift || isShiftTextRight) && selection?.kind === 'interval' && multiAnalysis.count < 2) {
+            e.preventDefault();
+            if (isAbsorbRightShift) {
+              if (!absorbRightTextAndShift(selection.tierIndex, selection.itemIndex)) {
+                showToast('右侧没有可合并前移的文字');
+              }
+            } else if (!shiftTextRightFrom(selection.tierIndex, selection.itemIndex)) {
+              const tier = tg.tiers[selection.tierIndex];
+              const isLast = Boolean(tier && selection.itemIndex >= tier.intervals.length - 1);
+              showToast(isLast ? '已在最末格，无法继续后移' : '当前格无文字可后移');
+            }
+            return;
+          }
+
           // Snap boundary / spine to nearest audio zero-crossing (default: Z)
           if (
             !e.repeat &&
@@ -4065,14 +5258,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             const stepSec = e.altKey ? 0.001 : 0.01;
             if (selection.kind === 'boundary') {
               const newT = Number((selection.time + dir * stepSec).toFixed(6));
-              moveTierBoundary(selection.tierIndex, selection.time, newT, false, {
-                nextSelection: {
-                  kind: 'boundary',
-                  tierIndex: selection.tierIndex,
-                  time: newT,
-                  bandIndex: selection.bandIndex
-                }
-              });
+              if (
+                moveTierBoundary(selection.tierIndex, selection.time, newT, false, {
+                  nextSelection: {
+                    kind: 'boundary',
+                    tierIndex: selection.tierIndex,
+                    time: newT,
+                    bandIndex: selection.bandIndex
+                  }
+                })
+              ) {
+                notifyReviewInteriorBoundaryMoved(selection.tierIndex, selection.time, newT);
+              }
             } else if (selection.kind === 'spine') {
               const newT = Number((selection.time + dir * stepSec).toFixed(6));
               moveSharedTimestamp(selection.time, newT, {
@@ -4584,12 +5781,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       commitTgMutation,
       splitInterval,
       mergeIntervalWith,
+      absorbRightTextAndShift,
+      shiftTextRightFrom,
       deleteBoundaryAt,
       deleteBoundaryAcrossAllTiers,
       addPointAt,
       removeTierWithUndoToast,
       moveTierBoundary,
       moveSharedTimestamp,
+      notifyReviewInteriorBoundaryMoved,
+      smartSplitBar,
+      commitSmartSplitBarState,
       createIntervalFromPlayRange,
       resolveRemapAnchor,
       remapBlockToPlayRange,
@@ -4851,10 +6053,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const clampedX = Math.max(band.originX, Math.min(band.originX + band.bandContentW, pt.x));
           const nearBnd =
             st.mode === 'edit'
-              ? findNearbySpecBoundary(
+              ? findNearbySelectedSpecBoundary(
                   st.tg,
                   st.selection,
-                  st.lastActiveTierIndex,
+                  st.multiSelection,
                   band,
                   clampedX,
                   st.hiddenTierIndices
@@ -4864,18 +6066,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const aimX = nearBnd ? nearBnd.x : clampedX;
           const t = nearBnd ? nearBnd.time : timeFromLinearX(band, clampedX);
           const gapY = Math.max(band.specY + 14, Math.min(band.specY + band.specH - 14, pt.y));
-          const strokeC = nearBnd ? '#1D4ED8' : '#141413';
+          const strokeC = nearBnd ? '#2563EB' : '#141413';
           const op = nearBnd ? 0.85 : 0.48;
 
           // Hollow-gap crosshair inside spectrogram + full multi-neck polyline below
           renderTimePolyline(hg, band, t, band.waveY, band.tiersBottomY, {
             stroke: strokeC,
-            strokeWidth: nearBnd ? 1.4 : 0.9,
-            neckStrokeWidth: nearBnd ? 1.3 : 0.85,
-            tierStrokeWidth: nearBnd ? 1.3 : 0.85,
+            strokeWidth: nearBnd ? 1.35 : 0.9,
+            neckStrokeWidth: nearBnd ? 1.2 : 0.85,
+            tierStrokeWidth: nearBnd ? 1.2 : 0.85,
             opacity: op,
-            neckOpacity: op * 0.85,
-            tierOpacity: op * 0.85,
+            neckOpacity: nearBnd ? 0.85 : op * 0.85,
+            tierOpacity: nearBnd ? 0.85 : op * 0.85,
             neckDashArray: nearBnd ? undefined : '2 2',
             tierDashArray: nearBnd ? undefined : '2 2',
             hideTicks: curLayout.hideTicks,
@@ -4892,7 +6094,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             Math.max(0, Math.min(st.maxFreq, (1 - (pt.y - band.specY) / Math.max(1, band.specH)) * st.maxFreq))
           );
           const readoutTxt = nearBnd
-            ? `${formatPraatDouble(t)} s · 拖拽「${nearBnd.tierName}」边界`
+            ? st.multiSelection.length >= 2
+              ? `${formatPraatDouble(t)} s · 拖拽所选复选边界`
+              : `${formatPraatDouble(t)} s · 拖拽所选「${nearBnd.tierName}」边界`
             : `${t.toFixed(3)} s · ${freqHz} Hz`;
           const rw = Math.ceil(measurePx(readoutTxt, `9.5px ${MONO_FONT_STACK}`)) + 10;
           const rightBound = band.originX + band.bandContentW - 4;
@@ -4903,8 +6107,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             y: ry,
             width: rw,
             height: 15,
-            fill: nearBnd ? '#1D4ED8' : '#FFFFFF',
-            'fill-opacity': nearBnd ? '0.92' : '0.88',
+            fill: nearBnd ? '#2563EB' : '#FFFFFF',
+            'fill-opacity': nearBnd ? '0.94' : '0.88',
             stroke: nearBnd ? '#1D4ED8' : '#C8C4BA',
             'stroke-width': '0.7'
           }, hg);
@@ -5065,12 +6269,49 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       lastPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
       if (spacePanRef.current.held) {
         clearHoverGuide();
+        if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
         return;
       }
       shiftKeyDownRef.current = e.shiftKey;
       altKeyDownRef.current = e.altKey;
       svgRef.current?.classList.toggle('shift-split', mode === 'edit' && e.shiftKey);
       renderHoverAt(e.clientX, e.clientY, e.shiftKey, e.altKey, e.target as Element);
+
+      // On-demand candidate peak reveal: track hovered interval inside active acoustic review span
+      const bar = smartSplitBarRef.current;
+      if (!bar || !bar.usedAcoustic || mode !== 'edit' || draggingRef.current) {
+        if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
+      } else {
+        let nextHoverIdx: number | null = null;
+        const pt = svgPointFromEvent(e);
+        const curLayout = layoutRef.current;
+        const st = useEditorStore.getState();
+        const tier = st.tg.tiers[bar.tierIndex];
+        if (tier && tier.kind === 'intervalTier') {
+          for (const band of curLayout.bands) {
+            const tl = band.tiersLayout[bar.tierIndex];
+            if (!tl) continue;
+            if (pt.y >= tl.y - 11 && pt.y <= tl.y + tl.h) {
+              const t = timeFromTierX(band, bar.tierIndex, pt.x);
+              const endIdx = Math.min(
+                tier.intervals.length - 1,
+                bar.startItemIndex + bar.currentCount - 1
+              );
+              for (let i = bar.startItemIndex; i <= endIdx; i += 1) {
+                const iv = tier.intervals[i];
+                if (iv && t >= iv.xmin && t <= iv.xmax) {
+                  nextHoverIdx = i;
+                  break;
+                }
+              }
+              break;
+            }
+          }
+        }
+        if (nextHoverIdx !== hoveredReviewIntervalIdxRef.current) {
+          setHoveredReviewIntervalIdx(nextHoverIdx);
+        }
+      }
     };
 
     const beginDragAcousticSnapPeaks = (
@@ -5333,6 +6574,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             })
           ) {
             pendingDragAnchorRef.current = null;
+          } else {
+            notifyReviewInteriorBoundaryMoved(ti, origTime, latestTime);
           }
         } else if (commit) {
           maybeAutoOpenInspector();
@@ -7813,12 +9056,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       if ((role === 'linear-bar' || role === 'spec-area') && band) {
         e.preventDefault();
-        // In edit mode, clicking directly on a nearby spectrogram boundary drags that boundary!
+        // In edit mode, only boundaries belonging to the current selection / multi-selection
+        // can be grabbed directly on the spectrogram; unselected areas always drag-select audio.
         if (role === 'spec-area' && mode === 'edit') {
-          const hit = findNearbySpecBoundary(
+          const hit = findNearbySelectedSpecBoundary(
             tg,
             selection,
-            lastActiveTierIndex,
+            multiSelection,
             band,
             pt.x,
             hiddenTierIndices
@@ -7870,7 +9114,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               bandIdx,
               ti: hit.tierIndex,
               origTime: hit.time,
-              shared: e.shiftKey,
+              shared: hit.isSpine || e.shiftKey,
               fromSpec: true,
               startClientX: e.clientX,
               startClientY: e.clientY
@@ -8171,6 +9415,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 action: () => mergeMultiSelection()
               });
             }
+            if (multiAnalysis.topology === 'single-tier-contiguous' && audioBuffer) {
+              items.push({
+                label: '重新按声音对齐',
+                title: '仅对选中的这几段重新按声音对齐边界，不影响前后区间',
+                icon: 'splitEqual',
+                action: () => void runRealignContiguousSelection()
+              });
+            }
             if (caps.canAlignBounds) {
               items.push(
                 {
@@ -8394,6 +9646,30 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 { divider: true },
                 { label: '向左合并', icon: 'mergeLeft', shortcut: hint('merge-left'), disabled: ii === 0, action: () => mergeIntervalWith(ti, ii, -1) },
                 { label: '向右合并', icon: 'mergeRight', shortcut: hint('merge-right'), disabled: ii >= tier.intervals.length - 1, action: () => mergeIntervalWith(ti, ii, 1) },
+                { divider: true },
+                {
+                  label: '合并文字并前移',
+                  title: '将右格文字并入当前格，后续文字依次前移，不改边界时间',
+                  icon: 'mergeRight',
+                  shortcut: hint('edit.absorbRightTextAndShift'),
+                  disabled:
+                    ii + 1 >= tier.intervals.length ||
+                    tier.intervals[ii + 1].text.trim().length === 0,
+                  action: () => {
+                    absorbRightTextAndShift(ti, ii);
+                  }
+                },
+                {
+                  label: '文字整体后移',
+                  title: '空出当前格，后续文字依次右移一格，不改边界时间',
+                  icon: 'navHorizontal',
+                  shortcut: hint('edit.shiftTextRightFrom'),
+                  disabled: iv.text.trim().length === 0 || ii >= tier.intervals.length - 1,
+                  action: () => {
+                    shiftTextRightFrom(ti, ii);
+                  }
+                },
+                { divider: true },
                 ...(otherIntervalTiers.length > 0
                   ? [
                       {
@@ -8589,6 +9865,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                     Boolean(tg.tiers[ti]) &&
                     (time <= tg.tiers[ti].xmin + 1e-9 || time >= tg.tiers[ti].xmax - 1e-9),
                   action: () => deleteBoundaryAt(ti, time)
+                },
+                {
+                  label: '删界并后移文字',
+                  title: '删除这道边界，但保留左侧文字，把右侧文字顺次右移',
+                  icon: 'delBoundary',
+                  disabled:
+                    Boolean(tg.tiers[ti]) &&
+                    (time <= tg.tiers[ti].xmin + 1e-9 || time >= tg.tiers[ti].xmax - 1e-9),
+                  action: () => {
+                    deleteBoundaryAndPushText(ti, time);
+                  }
                 },
                 {
                   label: '跨层删除对齐边界',
@@ -9497,13 +10784,198 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               className={`${mode === 'edit' ? 'mode-edit' : ''} cue-${cueMode} ${focusClass}${styleBrush ? ' is-style-brush' : ''}`}
               onPointerDown={handleSvgPointerDown}
               onPointerMove={handleSvgPointerMove}
-              onPointerLeave={() => {
+              onPointerLeave={(e) => {
                 lastPointerRef.current = null;
                 clearHoverGuide();
+                const nextTarget = e.relatedTarget as Element | null;
+                if (!nextTarget?.closest?.('.smart-split-review-svg')) {
+                  if (hoveredReviewIntervalIdxRef.current !== null) {
+                    setHoveredReviewIntervalIdx(null);
+                  }
+                }
               }}
               onDoubleClick={handleSvgDoubleClick}
               onContextMenu={handleContextMenu}
             />
+
+            {/* Post-split acoustic review overlay: aligned via exact band & tier coordinate mapping */}
+            {smartSplitBar && smartSplitBar.usedAcoustic && mode === 'edit' && (
+              <svg
+                className="smart-split-review-svg"
+                width={layout.width}
+                height={layout.height}
+                viewBox={`0 0 ${layout.width} ${layout.height}`}
+                aria-hidden="false"
+              >
+                {(() => {
+                  const renderedCutIndices = new Set<number>();
+                  const renderedPeakTimes: number[] = [];
+                  const nodes: React.ReactNode[] = [];
+                  const reviewTier = tg.tiers[smartSplitBar.tierIndex];
+                  const hoveredIv =
+                    hoveredReviewIntervalIdx !== null &&
+                    reviewTier?.kind === 'intervalTier' &&
+                    hoveredReviewIntervalIdx >= smartSplitBar.startItemIndex &&
+                    hoveredReviewIntervalIdx <
+                      smartSplitBar.startItemIndex + smartSplitBar.currentCount
+                      ? reviewTier.intervals[hoveredReviewIntervalIdx] ?? null
+                      : null;
+                  const visiblePeaks = hoveredIv
+                    ? selectIntervalReviewPeaks(
+                        smartSplitBar.candidatePeaks,
+                        hoveredIv,
+                        smartSplitBar.cuts,
+                        { edgeMarginSec: 0.015, minPeakSpacingSec: 0.035, maxCount: 2 }
+                      )
+                    : [];
+
+                  for (const band of layout.bands) {
+                    const tl = band.tiersLayout[smartSplitBar.tierIndex];
+                    if (!tl) continue;
+
+                    // 1. On-demand candidate split peaks (▾): ONLY inside the currently hovered review interval (max 2, >= 35ms apart)
+                    for (let pIdx = 0; pIdx < visiblePeaks.length; pIdx += 1) {
+                      const peak = visiblePeaks[pIdx];
+                      const t = peak.timeSec;
+                      if (renderedPeakTimes.some((rt) => Math.abs(rt - t) < 1e-6)) continue;
+                      if (t < band.startT - 1e-6 || t > band.endT + 1e-6) continue;
+                      if (
+                        t <= band.startT + 1e-6 &&
+                        band.bandIndex > 0 &&
+                        t < band.endT - 1e-6
+                      ) {
+                        continue;
+                      }
+
+                      renderedPeakTimes.push(t);
+                      const px = xForTierTime(band, smartSplitBar.tierIndex, t);
+                      const tipY = tl.y + 1;
+                      const baseY = tl.y - 5.5;
+                      const pinnedHoverIdx = hoveredReviewIntervalIdx;
+
+                      nodes.push(
+                        <g
+                          key={`ss-peak-${t.toFixed(6)}`}
+                          className="ss-review-peak"
+                          onPointerEnter={() => {
+                            if (
+                              pinnedHoverIdx !== null &&
+                              hoveredReviewIntervalIdxRef.current !== pinnedHoverIdx
+                            ) {
+                              setHoveredReviewIntervalIdx(pinnedHoverIdx);
+                            }
+                          }}
+                          onPointerLeave={(e) => {
+                            const nextTarget = e.relatedTarget as Element | null;
+                            if (
+                              !nextTarget?.closest?.('#score-svg') &&
+                              !nextTarget?.closest?.('.smart-split-review-svg')
+                            ) {
+                              setHoveredReviewIntervalIdx(null);
+                            }
+                          }}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            e.preventDefault();
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleReviewInsertPeak(peak);
+                          }}
+                        >
+                          <title>备选切分位置 · 点击在此处切开区间（不移动文字）</title>
+                          <line
+                            className="ss-review-peak-guide"
+                            x1={px}
+                            y1={tl.y + 1}
+                            x2={px}
+                            y2={tl.y + tl.h}
+                          />
+                          <rect
+                            className="ss-review-peak-hit"
+                            x={px - 8}
+                            y={baseY - 4}
+                            width={16}
+                            height={14}
+                          />
+                          <polygon
+                            className="ss-review-peak-tri"
+                            points={`${px - 4.5},${baseY} ${px + 4.5},${baseY} ${px},${tipY}`}
+                          />
+                        </g>
+                      );
+                    }
+
+                    // 2. Interior cuts: pinned cobalt dot OR uncertain amber line + 14px dot
+                    for (let cIdx = 0; cIdx < smartSplitBar.cuts.length; cIdx += 1) {
+                      if (renderedCutIndices.has(cIdx)) continue;
+                      const cutT = smartSplitBar.cuts[cIdx];
+                      if (cutT < band.startT - 1e-6 || cutT > band.endT + 1e-6) continue;
+                      if (
+                        cutT <= band.startT + 1e-6 &&
+                        band.bandIndex > 0 &&
+                        cutT < band.endT - 1e-6
+                      ) {
+                        continue;
+                      }
+
+                      renderedCutIndices.add(cIdx);
+                      const bx = xForTierTime(band, smartSplitBar.tierIndex, cutT);
+                      const isPinned = smartSplitBar.pinnedCutTimes.has(cIdx);
+                      const conf = smartSplitBar.cutConfidences[cIdx] ?? 1;
+
+                      if (isPinned) {
+                        nodes.push(
+                          <g key={`ss-pin-${cIdx}`} className="ss-review-pin">
+                            <title>已手动调准此边界</title>
+                            <circle
+                              className="ss-review-pin-dot"
+                              cx={bx}
+                              cy={tl.y}
+                              r={3.5}
+                            />
+                          </g>
+                        );
+                      } else if (conf < UNCERTAIN_CUT_THRESHOLD) {
+                        nodes.push(
+                          <g key={`ss-uncertain-${cIdx}`} className="ss-review-uncertain">
+                            <line
+                              className="ss-review-uncertain-line"
+                              x1={bx}
+                              y1={tl.y}
+                              x2={bx}
+                              y2={tl.y + tl.h}
+                            />
+                            <g
+                              className="ss-review-uncertain-dot"
+                              transform={`translate(${bx}, ${tl.y})`}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                e.preventDefault();
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleReviewDeleteCut(cIdx, cutT);
+                              }}
+                            >
+                              <title>此处边界不太确定 · 点击删除此边界</title>
+                              <circle className="ss-review-uncertain-bg" cx={0} cy={0} r={7} />
+                              <circle className="ss-review-uncertain-core" cx={0} cy={0} r={2.1} />
+                              <path
+                                className="ss-review-uncertain-x"
+                                d="M-2.6 -2.6L2.6 2.6M2.6 -2.6L-2.6 2.6"
+                              />
+                            </g>
+                          </g>
+                        );
+                      }
+                    }
+                  }
+
+                  return nodes;
+                })()}
+              </svg>
+            )}
 
             {/* Exact Sub-Pixel Inline Editor */}
             {inlineTarget && inlineBox && (
@@ -9616,6 +11088,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                     key={`${item.label}-${idx}`}
                     type="button"
                     className={item.danger ? 'danger' : ''}
+                    title={item.title}
                     disabled={item.disabled}
                     onMouseEnter={() => {
                       if (openSubmenuIdx !== null && submenuCloseTimerRef.current === null) {
@@ -9722,56 +11195,226 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             onClearScrubPreview={clearScrubPreview}
             onRunSmartSplit={runSmartSplit}
             onOpenSplitModal={handleOpenSplitModalFromFloating}
+            onRealignContiguousSelection={runRealignContiguousSelection}
             onOpenVad={onOpenVad}
           />
         )}
 
-        {/* Non-focus-stealing post-split floating bar for quick granularity switch / equal fallback */}
-        {smartSplitBar && (
-          <div
-            className="smart-split-bar"
-            role="status"
-            aria-live="polite"
-            onMouseDown={(e) => e.preventDefault()}
-          >
-            <span className="smart-split-bar-msg">
-              已{smartSplitBar.activeCandidate.strategyLabel}
-              {smartSplitBar.usedAcoustic ? '声学' : ''}拆为 {smartSplitBar.currentCount} 段
-            </span>
-            <div className="smart-split-bar-actions">
-              {smartSplitBar.alternatives.slice(0, 2).map((alt) => (
-                <button
-                  key={alt.id}
-                  type="button"
-                  className="smart-split-bar-btn"
-                  disabled={smartSplitBar.busy}
-                  onClick={() => void handleSmartSplitSwitch(alt)}
-                >
-                  {alt.switchLabel}
-                </button>
-              ))}
-              {smartSplitBar.usedAcoustic && (
-                <button
-                  type="button"
-                  className="smart-split-bar-btn secondary"
-                  disabled={smartSplitBar.busy}
-                  onClick={handleSmartSplitRevertEqual}
-                >
-                  时间退回等分
-                </button>
-              )}
-            </div>
-            <button
-              type="button"
-              className="smart-split-bar-close"
-              title="关闭"
-              aria-label="关闭智能拆分提示"
-              onClick={() => setSmartSplitBar(null)}
-            >
-              ×
-            </button>
-          </div>
-        )}
+        {/* Post-split acoustic review & strategy floating bar */}
+        {smartSplitBar &&
+          (() => {
+            const canUndoNow = canUndoTimeline(history);
+            const canRedoNow = canRedoTimeline(history);
+            const reviewTier = tg.tiers[smartSplitBar.tierIndex];
+            const activeRange =
+              reviewTier?.kind === 'intervalTier'
+                ? findIntervalRangeByBounds(
+                    reviewTier.intervals,
+                    smartSplitBar.activeXmin,
+                    smartSplitBar.activeXmax
+                  )
+                : null;
+            const fullRange =
+              reviewTier?.kind === 'intervalTier'
+                ? findIntervalRangeByBounds(
+                    reviewTier.intervals,
+                    smartSplitBar.originalXmin,
+                    smartSplitBar.originalXmax
+                  )
+                : null;
+
+            const tokenCount = smartSplitBar.originalTokens.length;
+            const activeSlotCount = activeRange?.count ?? smartSplitBar.currentCount;
+            const slotCountMismatch = tokenCount > 0 && activeSlotCount !== tokenCount;
+
+            const textsNeedRefill = Boolean(
+              activeRange &&
+                reviewTier?.kind === 'intervalTier' &&
+                tokenCount > 0 &&
+                (activeRange.count !== tokenCount ||
+                  smartSplitBar.originalTokens.some(
+                    (tok, i) => reviewTier.intervals[activeRange.startIndex + i]?.text !== tok
+                  ))
+            );
+
+            let edgeBlankAction: 'first' | 'last' | null = null;
+            if (
+              activeRange &&
+              activeRange.count >= 2 &&
+              selection?.kind === 'interval' &&
+              selection.tierIndex === smartSplitBar.tierIndex
+            ) {
+              if (selection.itemIndex === activeRange.startIndex) {
+                edgeBlankAction = 'first';
+              } else if (selection.itemIndex === activeRange.endIndex) {
+                edgeBlankAction = 'last';
+              }
+            }
+
+            const leadingOffset =
+              activeRange && fullRange ? activeRange.startIndex - fullRange.startIndex : 0;
+            const hasActivePinnedCuts =
+              smartSplitBar.usedAcoustic &&
+              activeRange !== null &&
+              Array.from(smartSplitBar.pinnedCutTimes.keys()).some(
+                (globalIdx) =>
+                  globalIdx >= leadingOffset && globalIdx < leadingOffset + activeRange.count - 1
+              );
+
+            const uncertainCount = smartSplitBar.usedAcoustic
+              ? smartSplitBar.cutConfidences.reduce(
+                  (acc, c, idx) =>
+                    acc +
+                    (!smartSplitBar.pinnedCutTimes.has(idx) && c < UNCERTAIN_CUT_THRESHOLD ? 1 : 0),
+                  0
+                )
+              : 0;
+
+            return (
+              <div
+                className="smart-split-bar"
+                role="status"
+                aria-live="polite"
+                onMouseDown={(e) => e.preventDefault()}
+              >
+                <div className="smart-split-bar-history">
+                  <button
+                    type="button"
+                    className="smart-split-bar-icon-btn"
+                    title={`撤销 (${IS_MAC ? '⌘Z' : 'Ctrl+Z'})`}
+                    aria-label="撤销"
+                    disabled={!canUndoNow || smartSplitBar.busy}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      undo();
+                    }}
+                  >
+                    <UiIcon name="undo" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="smart-split-bar-icon-btn"
+                    title={`重做 (${IS_MAC ? '⌘⇧Z' : 'Ctrl+Y'})`}
+                    aria-label="重做"
+                    disabled={!canRedoNow || smartSplitBar.busy}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      redo();
+                    }}
+                  >
+                    <UiIcon name="redo" size={13} />
+                  </button>
+                </div>
+                <div className="smart-split-bar-lead">
+                  <span className="smart-split-bar-msg">
+                    {smartSplitBar.usedAcoustic
+                      ? `已按声音拆为 ${smartSplitBar.currentCount} 段`
+                      : `已${smartSplitBar.activeCandidate.strategyLabel}拆为 ${smartSplitBar.currentCount} 段`}
+                  </span>
+                  {tokenCount > 0 && (
+                    <span
+                      className={`smart-split-bar-count${slotCountMismatch ? ' is-mismatch' : ''}`}
+                      title={
+                        slotCountMismatch
+                          ? `原文字共 ${tokenCount} 项，当前有效语音格共 ${activeSlotCount} 格`
+                          : `原文字与当前有效语音格一一对应（${tokenCount} 格）`
+                      }
+                    >
+                      {tokenCount} 字 / {activeSlotCount} 有效格
+                    </span>
+                  )}
+                  {uncertainCount > 0 && (
+                    <span className="smart-split-bar-badge">
+                      {uncertainCount} 处不太确定
+                    </span>
+                  )}
+                </div>
+                <div className="smart-split-bar-actions">
+                  {edgeBlankAction && (
+                    <button
+                      type="button"
+                      className="smart-split-bar-btn is-primary"
+                      title="将此格清空留作非语音，用剩余真实语音重新按声音对齐全部文字"
+                      disabled={smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        void handleReviewMarkEdgeBlankAndRealign(edgeBlankAction);
+                      }}
+                    >
+                      {edgeBlankAction === 'first' ? '首格标为空白并重排' : '末格标为空白并重排'}
+                    </button>
+                  )}
+                  {tokenCount >= 2 && (
+                    <button
+                      type="button"
+                      className={`smart-split-bar-btn${textsNeedRefill && !edgeBlankAction ? ' is-primary' : ''}`}
+                      title="按原字序重新填入当前有效语音格，不改动任何边界"
+                      disabled={smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handleReviewRefillTexts();
+                      }}
+                    >
+                      按顺序重填文字
+                    </button>
+                  )}
+                  {hasActivePinnedCuts && (
+                    <button
+                      type="button"
+                      className="smart-split-bar-btn"
+                      title="保持刚调准的边界不动，重新按声音对齐其余边界"
+                      disabled={smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        void handleReviewRealignRemaining();
+                      }}
+                    >
+                      按已调边界重排其余
+                    </button>
+                  )}
+                  {smartSplitBar.alternatives.slice(0, 2).map((alt) => (
+                    <button
+                      key={alt.id}
+                      type="button"
+                      className="smart-split-bar-btn"
+                      disabled={smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        void handleSmartSplitSwitch(alt);
+                      }}
+                    >
+                      {alt.switchLabel}
+                    </button>
+                  ))}
+                  {smartSplitBar.usedAcoustic && (
+                    <button
+                      type="button"
+                      className="smart-split-bar-btn secondary"
+                      title="取消按声音切分，改为按时间均匀等分"
+                      disabled={smartSplitBar.busy}
+                      onClick={(e) => {
+                        e.currentTarget.blur();
+                        handleSmartSplitRevertEqual();
+                      }}
+                    >
+                      改用等分
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="smart-split-bar-done"
+                    title="结束本次审阅并隐藏辅助标记"
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      commitSmartSplitBarState(null, { clearHistoryMap: true });
+                    }}
+                  >
+                    完成
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
       </div>
     );
   }

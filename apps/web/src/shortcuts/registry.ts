@@ -322,6 +322,22 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
         scope: 'edit'
       },
       {
+        id: 'edit.absorbRightTextAndShift',
+        keys: ['Alt+<'],
+        label: '合并文字并前移',
+        description: '将右格文字并入当前格，后续文字依次前移，不改边界时间',
+        icon: 'mergeRight',
+        scope: 'edit'
+      },
+      {
+        id: 'edit.shiftTextRightFrom',
+        keys: ['Alt+>'],
+        label: '文字整体后移',
+        description: '空出当前格，后续文字依次右移一格，不改边界时间',
+        icon: 'navHorizontal',
+        scope: 'edit'
+      },
+      {
         id: 'clipboard-text',
         keys: ['Mod+C', 'Mod+X', 'Mod+V'],
         label: '复制 / 剪切 / 粘贴选中文本',

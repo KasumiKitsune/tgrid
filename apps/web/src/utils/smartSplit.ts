@@ -254,6 +254,9 @@ function stripCombiningToBase(s: string): string {
   return s.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
 }
 
+const SHORT_HIGH_CENTRAL_VOWELS = new Set(['ə', 'ɨ', 'ʉ', 'ɪ', 'ʏ', 'ʊ', 'ɘ', 'ɵ', 'ɿ', 'ʅ', 'ʮ', 'ʯ']);
+const CJK_LIGHT_CLITICS = new Set(['的', '了', '着', '过', '吗', '呢', '吧', '啊', '呀', '嘛', '个', '子', '儿', '嘅', '咗', '啦', '咩', '啲']);
+
 function classifySingleBase(
   rawSegment: string,
   base: string,
@@ -261,15 +264,27 @@ function classifySingleBase(
   isLong: boolean,
   isHalfLong: boolean
 ): Pick<IpaAtom, 'kind' | 'sonority' | 'acousticClass' | 'weight'> {
+  const isNasalized = rawSegment.normalize('NFD').includes('\u0303');
+  const isUnreleased = rawSegment.includes('\u031A') || rawSegment.includes('̚');
+  const isExtraShort = rawSegment.includes('˘') || rawSegment.normalize('NFD').includes('\u0306');
+
   // Syllabic consonants (m̩, n̩, ŋ̍, ɹ̩, ɻ̩, z̩, ʐ̩) act as vowel nuclei
   if (SYLLABIC_MARK_RE.test(rawSegment) && !IPA_VOWELS.has(base)) {
-    const w = isLong ? 1.8 : isHalfLong ? 1.5 : 1.3;
+    const w = isLong ? 1.8 : isHalfLong ? 1.5 : isExtraShort ? 0.95 : 1.30;
     return { kind: 'vowel', sonority: 6, acousticClass: 'vowel', weight: w };
   }
 
   if (IPA_VOWELS.has(base)) {
-    const w = isLong ? 2.0 : isHalfLong ? 1.7 : 1.4;
-    return { kind: 'vowel', sonority: 6, acousticClass: 'vowel', weight: w };
+    let w = isLong
+      ? 1.98
+      : isHalfLong
+        ? 1.68
+        : SHORT_HIGH_CENTRAL_VOWELS.has(base)
+          ? 1.20
+          : 1.42;
+    if (isNasalized) w *= 1.12;
+    if (isExtraShort) w *= 0.78;
+    return { kind: 'vowel', sonority: 6, acousticClass: 'vowel', weight: Number(w.toFixed(3)) };
   }
 
   if (VOICELESS_AFFRICATES.has(base)) {
@@ -299,11 +314,12 @@ function classifySingleBase(
   }
 
   if (VOICELESS_STOPS.has(base)) {
+    const wStop = hasAspiration ? 1.02 : (isUnreleased || base === 'ʔ') ? 0.50 : 0.65;
     return {
       kind: 'consonant',
       sonority: 1,
       acousticClass: 'voiceless-obs',
-      weight: hasAspiration ? 1.0 : 0.65
+      weight: wStop
     };
   }
 
@@ -448,9 +464,22 @@ function tokenizeIpaAtoms(text: string): IpaAtom[] {
       continue;
     }
 
-    // Post-posed IPA modifiers left-attach to preceding atom
-    if (IPA_POST_MODIFIERS.has(u) && rawAtoms.length > 0 && pendingPrefix.length === 0) {
+    // Post-posed IPA modifiers, unreleased corner, brevity mark, and nucleus-attached Chao tone letters left-attach
+    if (
+      (IPA_POST_MODIFIERS.has(u) || u === '̚' || u === '˘' || CHAO_TONE_CHAR_RE.test(u)) &&
+      rawAtoms.length > 0 &&
+      pendingPrefix.length === 0
+    ) {
       rawAtoms[rawAtoms.length - 1].suffix += u;
+      while (
+        i + 1 < bridged.length &&
+        (CHAO_TONE_CHAR_RE.test(bridged[i + 1]) ||
+          ((bridged[i + 1] === '/' || bridged[i + 1] === '-') &&
+            i + 2 < bridged.length &&
+            CHAO_TONE_CHAR_RE.test(bridged[i + 2])))
+      ) {
+        rawAtoms[rawAtoms.length - 1].suffix += bridged[++i];
+      }
       continue;
     }
 
@@ -902,7 +931,9 @@ function estimateSegmentWeightAndClass(
     const { core } = splitTrailingTone(cleaned);
     const chars = Array.from(core);
     if (chars.length <= 1) {
-      return { weight: 1.0, acousticClass: 'syllable' };
+      const hasExplicitTone = core.length < cleaned.length;
+      const wCjk = !hasExplicitTone && chars.length === 1 && CJK_LIGHT_CLITICS.has(chars[0]) ? 0.72 : 1.04;
+      return { weight: wCjk, acousticClass: 'syllable' };
     }
     // Hangul single jamo
     if (chars.length === 1 && /[\u3131-\u3163]/.test(chars[0])) {
@@ -991,11 +1022,9 @@ function makeCandidate(params: {
       acousticClasses.push(params.classesOverride[i]);
     }
   } else {
-    for (const seg of params.texts) {
-      const est = estimateSegmentWeightAndClass(seg, params.granularity);
-      durationWeights.push(est.weight);
-      acousticClasses.push(est.acousticClass);
-    }
+    const profile = estimateSplitSegmentsAcousticProfile(params.texts, params.granularity);
+    durationWeights.push(...profile.durationWeights);
+    acousticClasses.push(...profile.acousticClasses);
   }
 
   return {
@@ -1214,11 +1243,25 @@ function tryStage1Delimiters(
       }
     }
 
+    const prePhones = isPhonetic ? splitTokensIntoPhones(wsPartsRaw) : [];
+    const allAtomicPhones =
+      isPhonetic &&
+      prePhones.length === wsTokens.length &&
+      wsPartsRaw.every((tok) => {
+        const { body: b } = unwrapOuterPairs(tok);
+        const { core: c } = splitTrailingTone(b);
+        return tokenizeIpaAtoms(c).length <= 1;
+      });
+    const allSingleCjk = hasCjk && wsTokens.every((tok) => isSingleCjkCharPeer(tok));
     const wsGranularity: SmartSplitGranularity = isPhonetic
-      ? 'syllable'
-      : hasCjk
-        ? 'delimiter'
-        : 'word';
+      ? allAtomicPhones || contextHint === 'PHONE'
+        ? 'phone'
+        : 'syllable'
+      : allSingleCjk
+        ? 'syllable'
+        : hasCjk
+          ? 'delimiter'
+          : 'word';
     const wsCand = makeCandidate({
       id: 'delimiter-space',
       strategyLabel: '按空格',
@@ -2132,7 +2175,10 @@ function tryStage4Ipa(
   const atoms = tokenizeIpaAtoms(core);
   if (atoms.length === 0) return [];
 
-  const hasTone = tone.length > 0 || COMBINING_TONE_MARK_RE.test(core.normalize('NFD'));
+  const hasTone =
+    tone.length > 0 ||
+    COMBINING_TONE_MARK_RE.test(core.normalize('NFD')) ||
+    CHAO_TONE_CHAR_RE.test(core);
   const hasAudio = Boolean(ctx?.hasAudio);
 
   // Build phone-level segments with tone preserved on the last phone (reversibility invariant)
@@ -2191,7 +2237,7 @@ function tryStage4Ipa(
     if (
       onsetSplitIdx >= 2 &&
       atoms[onsetSplitIdx - 1].kind === 'glide' &&
-      hasTone
+      (hasTone || contextHint === 'ONSET_RIME')
     ) {
       onsetSplitIdx--;
     }
@@ -2447,6 +2493,71 @@ function tryStage4Ipa(
 
   // Single atomic unit (e.g. tʰ, tɕʰ, aː, m) -> not splittable
   return [];
+}
+
+// ---------------------------------------------------------------------------
+// Public Helpers for Acoustic Segment Weight & Granularity Estimation
+// ---------------------------------------------------------------------------
+
+export function estimateSplitSegmentsAcousticProfile(
+  texts: readonly string[],
+  granularity: SmartSplitGranularity = 'syllable'
+): { durationWeights: number[]; acousticClasses: AcousticSegmentClass[] } {
+  const durationWeights: number[] = [];
+  const acousticClasses: AcousticSegmentClass[] = [];
+  for (let i = 0; i < texts.length; i++) {
+    const est = estimateSegmentWeightAndClass(texts[i], granularity);
+    let w = est.weight;
+    if (granularity === 'syllable' && texts.length >= 3 && i === texts.length - 1) {
+      w = Number((w * 1.16).toFixed(3));
+    } else if (
+      granularity === 'phone' &&
+      texts.length >= 4 &&
+      i === texts.length - 1 &&
+      (est.acousticClass === 'vowel' || est.acousticClass === 'voiceless-obs' || est.acousticClass === 'nasal-liquid')
+    ) {
+      w = Number((w * 1.18).toFixed(3));
+    }
+    durationWeights.push(w);
+    acousticClasses.push(est.acousticClass);
+  }
+  return { durationWeights, acousticClasses };
+}
+
+export function inferGranularityForTexts(
+  texts: readonly string[],
+  tierName?: string
+): SmartSplitGranularity {
+  const hint = inferHintFromTierName(tierName);
+  if (hint === 'PHONE') return 'phone';
+  if (hint === 'ONSET_RIME') return 'onset-rime';
+  if (hint === 'WORD') return 'word';
+  if (hint === 'SYLLABLE') return 'syllable';
+
+  const nonEmpty = texts.map((t) => t.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return 'syllable';
+
+  let cjkSingle = 0;
+  let cjkMulti = 0;
+  let phoneSingle = 0;
+  for (const t of nonEmpty) {
+    if (CJK_SCRIPT_RE.test(t)) {
+      const cleaned = t.replace(SENTENCE_EDGE_PUNCT_RE, '');
+      const { core } = splitTrailingTone(cleaned);
+      if (Array.from(core).length <= 1) cjkSingle++;
+      else cjkMulti++;
+    } else {
+      const { body } = unwrapOuterPairs(t);
+      const { core } = splitTrailingTone(body);
+      const atoms = tokenizeIpaAtoms(core);
+      if (atoms.length === 1) phoneSingle++;
+    }
+  }
+
+  if (phoneSingle >= Math.ceil(nonEmpty.length * 0.6)) return 'phone';
+  if (cjkSingle >= Math.ceil(nonEmpty.length * 0.6)) return 'syllable';
+  if (cjkMulti >= Math.ceil(nonEmpty.length * 0.5)) return 'word';
+  return 'syllable';
 }
 
 // ---------------------------------------------------------------------------

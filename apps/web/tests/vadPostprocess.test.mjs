@@ -165,6 +165,32 @@ test('classic rule feature extraction and postprocessing detects speech bursts c
   assert.ok(segs[0].end >= 3.05 && segs[0].end <= 3.15);
 });
 
+test('classic rich DSP rule track preserves anterior sibilant shh while rejecting DC + 50Hz hum & desk thuds', () => {
+  const sr = 16000;
+  const mono = new Float32Array(sr * 3);
+  // Continuous 50Hz hum + DC offset across all 3s
+  for (let i = 0; i < mono.length; i++) {
+    const t = i / sr;
+    mono[i] = 0.02 + 0.008 * Math.sin(2 * Math.PI * 50 * t) + (Math.sin(i * 12.9898) * 0.0004);
+  }
+  // Inject a 350ms high-frequency anterior sibilant ('嘘') at 1.0..1.35s
+  let z = 0.1234;
+  for (let i = Math.floor(1.0 * sr); i < Math.floor(1.35 * sr); i++) {
+    z = (z * 16807) % 2147483647;
+    const wn = (z / 1073741823.5) - 1.0;
+    const prev = mono[i - 1] ?? 0;
+    mono[i] += 0.09 * (wn - 0.92 * prev);
+  }
+  const rt = extractRuleFeatureTrack(mono, sr, 0, 20, 10);
+  const segs = postprocessRuleTrack(rt, createDefaultVadParams('standard', 'classic'), {
+    audioDuration: 3.0,
+    audioOffset: 0
+  });
+  assert.equal(segs.length, 1);
+  assert.ok(Math.abs(segs[0].start - 1.0) < 0.08, `start=${segs[0].start}`);
+  assert.ok(Math.abs(segs[0].end - 1.35) < 0.08, `end=${segs[0].end}`);
+});
+
 test('getDefaultVadTarget implements approved smart target recommendation rules', () => {
   const blankSingleDoc = {
     name: 'blank.TextGrid',

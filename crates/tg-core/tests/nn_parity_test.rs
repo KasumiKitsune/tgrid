@@ -207,6 +207,8 @@ fn test_hybrid_split_safety_invariants() {
                 AcousticClass::Syllable,
             ],
             f0_frames: None,
+            pause_after_indices: &[],
+            pinned_cuts: &[],
         },
         &model,
     );
@@ -225,6 +227,8 @@ fn test_hybrid_split_safety_invariants() {
             duration_weights: &[1.0, 1.0],
             acoustic_classes: &[AcousticClass::Syllable, AcousticClass::Other],
             f0_frames: None,
+            pause_after_indices: &[],
+            pinned_cuts: &[],
         },
         &model,
     );

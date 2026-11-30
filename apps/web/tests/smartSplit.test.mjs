@@ -403,3 +403,19 @@ test('Edge cases: combining diacritics, sandhi multi-syllable IPA, aspirated sto
     }
   }
 });
+
+test('classic rule upgrade: whitespace atomic IPA phones route to phone granularity & nucleus-attached Chao tones stay intact', () => {
+  const wsPhones = inferSmartSplit('ʂ w o˥', null, { tierName: 'phoneme', hasAudio: true });
+  assert.ok(wsPhones.primary);
+  assert.equal(wsPhones.primary.granularity, 'phone');
+  assert.deepEqual(wsPhones.primary.texts, ['ʂ', 'w', 'o˥']);
+
+  const nasalTone = inferSmartSplit('ɕja˥˩ŋ', null, { tierName: 'onset_rime', hasAudio: true });
+  assert.ok(nasalTone.primary);
+  assert.equal(nasalTone.primary.granularity, 'onset-rime');
+  assert.deepEqual(nasalTone.primary.texts, ['ɕ', 'ja˥˩ŋ']);
+
+  const checked = inferSmartSplit('l aː p̚', null, { tierName: 'phone', hasAudio: true });
+  assert.ok(checked.primary);
+  assert.equal(checked.primary.durationWeights[2], 0.5);
+});

@@ -87,6 +87,8 @@ export interface FloatingActionBarProps {
     useAcoustic: boolean
   ) => Promise<boolean>;
   onOpenSplitModal: (tierIndex: number, itemIndex: number) => void;
+  onManualSplitInterval?: (tierIndex: number, itemIndex: number) => boolean;
+  onRealignContiguousSelection?: () => Promise<boolean>;
   onOpenVad?: (opts?: import('./sidebar/VadPanel').VadOpenOptions) => void;
 }
 
@@ -525,6 +527,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       onClearScrubPreview,
       onRunSmartSplit,
       onOpenSplitModal,
+      onManualSplitInterval,
+      onRealignContiguousSelection,
       onOpenVad
     },
     ref
@@ -557,7 +561,10 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     const splitInterval = useEditorStore((s) => s.splitInterval);
     const splitIntervalEqualN = useEditorStore((s) => s.splitIntervalEqualN);
     const mergeIntervalWith = useEditorStore((s) => s.mergeIntervalWith);
+    const absorbRightTextAndShift = useEditorStore((s) => s.absorbRightTextAndShift);
+    const shiftTextRightFrom = useEditorStore((s) => s.shiftTextRightFrom);
     const deleteBoundaryAt = useEditorStore((s) => s.deleteBoundaryAt);
+    const deleteBoundaryAndPushText = useEditorStore((s) => s.deleteBoundaryAndPushText);
     const deleteBoundaryAcrossAllTiers = useEditorStore((s) => s.deleteBoundaryAcrossAllTiers);
     const moveTierBoundary = useEditorStore((s) => s.moveTierBoundary);
     const moveSharedTimestamp = useEditorStore((s) => s.moveSharedTimestamp);
@@ -1574,6 +1581,29 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 <span>{isCompact ? '合并' : `合并 ${multiAnalysis.count} 段`}</span>
               </button>
             );
+          case 'ml-realign':
+            if (
+              multiAnalysis.topology !== 'single-tier-contiguous' ||
+              !audioBuffer ||
+              !onRealignContiguousSelection
+            ) {
+              return null;
+            }
+            return (
+              <button
+                key={id}
+                type="button"
+                className="fb-arch-btn"
+                title="仅对选中的这几段重新按声音对齐边界，不影响前后区间"
+                onClick={() => {
+                  setOpenPop(null);
+                  void onRealignContiguousSelection();
+                }}
+              >
+                <UiIcon name="splitEqual" size={13} />
+                <span>{isCompact ? '声音对齐' : '重新按声音对齐'}</span>
+              </button>
+            );
           case 'ml-align':
             return (
               <div key={id} className="fb-arch-anchor">
@@ -1728,6 +1758,31 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 <span className="fb-arch-pop-lead">
                   <UiIcon name="mergeRight" size={13} />
                   <span>合并所选 {multiAnalysis.count} 段</span>
+                </span>
+              </button>
+            );
+          case 'ml-realign':
+            if (
+              multiAnalysis.topology !== 'single-tier-contiguous' ||
+              !audioBuffer ||
+              !onRealignContiguousSelection
+            ) {
+              return null;
+            }
+            return (
+              <button
+                key={id}
+                type="button"
+                className="fb-arch-pop-item"
+                title="仅对选中的这几段重新按声音对齐边界，不影响前后区间"
+                onClick={() => {
+                  setOpenPop(null);
+                  void onRealignContiguousSelection();
+                }}
+              >
+                <span className="fb-arch-pop-lead">
+                  <UiIcon name="splitEqual" size={13} />
+                  <span>重新按声音对齐</span>
                 </span>
               </button>
             );
@@ -2057,6 +2112,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             smartSplitPlan.alternatives,
             smartSplitUseAcoustic && Boolean(audioBuffer)
           );
+        } else if (onManualSplitInterval) {
+          onManualSplitInterval(ti, ii);
         } else {
           splitInterval(ti, ii);
         }
@@ -2360,7 +2417,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     className="fb-arch-pop-item"
                     onClick={() => {
                       setOpenPop(null);
-                      splitInterval(ti, ii);
+                      if (onManualSplitInterval) onManualSplitInterval(ti, ii);
+                      else splitInterval(ti, ii);
                     }}
                   >
                     <span className="fb-arch-pop-lead">
@@ -2816,6 +2874,46 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
               <button
                 type="button"
                 className="fb-arch-pop-item"
+                title="将右格文字并入当前格，后续文字依次前移，不改边界时间"
+                disabled={
+                  ii + 1 >= tier.intervals.length ||
+                  tier.intervals[ii + 1].text.trim().length === 0
+                }
+                onClick={() => {
+                  setOpenPop(null);
+                  absorbRightTextAndShift(ti, ii);
+                }}
+              >
+                <span className="fb-arch-pop-lead">
+                  <UiIcon name="mergeRight" size={13} />
+                  <span>合并文字并前移</span>
+                </span>
+                <span className="fb-arch-pop-sub">
+                  {getEffectiveShortcutHint('edit.absorbRightTextAndShift', customShortcuts)}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="fb-arch-pop-item"
+                title="空出当前格，后续文字依次右移一格，不改边界时间"
+                disabled={iv.text.trim().length === 0 || ii >= tier.intervals.length - 1}
+                onClick={() => {
+                  setOpenPop(null);
+                  shiftTextRightFrom(ti, ii);
+                }}
+              >
+                <span className="fb-arch-pop-lead">
+                  <UiIcon name="navHorizontal" size={13} />
+                  <span>文字整体后移</span>
+                </span>
+                <span className="fb-arch-pop-sub">
+                  {getEffectiveShortcutHint('edit.shiftTextRightFrom', customShortcuts)}
+                </span>
+              </button>
+              <div className="fb-arch-pop-div" />
+              <button
+                type="button"
+                className="fb-arch-pop-item"
                 disabled={iv.text === ''}
                 onClick={() => {
                   setOpenPop(null);
@@ -3154,27 +3252,42 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             );
           case 'bnd-delete':
             return (
-              <button
-                key={id}
-                type="button"
-                className="fb-arch-btn is-danger"
-                title={
-                  effectiveLinked
-                    ? '删除所有对齐层上位于此处的边界'
-                    : '删除当前层的此边界并合并左右区间'
-                }
-                onClick={() => {
-                  setOpenPop(null);
-                  if (effectiveLinked) {
-                    deleteBoundaryAcrossAllTiers(t);
-                  } else if (!isSpine) {
-                    deleteBoundaryAt(selection.tierIndex, t);
+              <React.Fragment key={id}>
+                <button
+                  type="button"
+                  className="fb-arch-btn is-danger"
+                  title={
+                    effectiveLinked
+                      ? '删除所有对齐层上位于此处的边界'
+                      : '删除当前层的此边界并合并左右区间'
                   }
-                }}
-              >
-                <UiIcon name={effectiveLinked ? 'delBoundaryAll' : 'delBoundary'} size={13} />
-                <span>{isCompact ? '删除' : effectiveLinked ? '删全部边界' : '删除边界'}</span>
-              </button>
+                  onClick={() => {
+                    setOpenPop(null);
+                    if (effectiveLinked) {
+                      deleteBoundaryAcrossAllTiers(t);
+                    } else if (!isSpine) {
+                      deleteBoundaryAt(selection.tierIndex, t);
+                    }
+                  }}
+                >
+                  <UiIcon name={effectiveLinked ? 'delBoundaryAll' : 'delBoundary'} size={13} />
+                  <span>{isCompact ? '删除' : effectiveLinked ? '删全部边界' : '删除边界'}</span>
+                </button>
+                {!effectiveLinked && !isSpine && (
+                  <button
+                    type="button"
+                    className="fb-arch-btn"
+                    title="删除这道边界，但保留左侧文字，把右侧文字顺次右移"
+                    onClick={() => {
+                      setOpenPop(null);
+                      deleteBoundaryAndPushText(selection.tierIndex, t);
+                    }}
+                  >
+                    <UiIcon name="delBoundary" size={13} />
+                    <span>{isCompact ? '删界后移' : '删界并后移文字'}</span>
+                  </button>
+                )}
+              </React.Fragment>
             );
           case 'bnd-copy-time':
             return (
@@ -3461,19 +3574,35 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
               </button>
               <div className="fb-arch-pop-div" />
               {!isSpine && (
-                <button
-                  type="button"
-                  className="fb-arch-pop-item is-danger"
-                  onClick={() => {
-                    setOpenPop(null);
-                    deleteBoundaryAt(selection.tierIndex, t);
-                  }}
-                >
-                  <span className="fb-arch-pop-lead">
-                    <UiIcon name="delBoundary" size={13} />
-                    <span>删除本层边界</span>
-                  </span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item is-danger"
+                    onClick={() => {
+                      setOpenPop(null);
+                      deleteBoundaryAt(selection.tierIndex, t);
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="delBoundary" size={13} />
+                      <span>删除本层边界</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item"
+                    title="删除这道边界，但保留左侧文字，把右侧文字顺次右移"
+                    onClick={() => {
+                      setOpenPop(null);
+                      deleteBoundaryAndPushText(selection.tierIndex, t);
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="delBoundary" size={13} />
+                      <span>删界并后移文字</span>
+                    </span>
+                  </button>
+                </>
               )}
               <button
                 type="button"

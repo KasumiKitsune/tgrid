@@ -275,6 +275,8 @@ pub fn align_split_boundaries_json(samples: &[f32], params_json: &str) -> Result
         duration_weights: &params.duration_weights,
         acoustic_classes: &params.acoustic_classes,
         f0_frames: params.f0_frames.as_deref(),
+        pause_after_indices: &params.pause_after_indices,
+        pinned_cuts: &params.pinned_cuts,
     };
     let use_nn = params.use_nn.unwrap_or(true);
     let out = if use_nn {

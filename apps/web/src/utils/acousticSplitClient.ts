@@ -1,6 +1,9 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
+import type { CandidateSplitPeak, PinnedCut } from '../bridge/types';
 import { useEditorStore } from '../store/useEditorStore';
 import type { AcousticSegmentClass, SmartSplitGranularity } from './smartSplit';
+
+export type { CandidateSplitPeak, PinnedCut };
 
 export interface AcousticSplitRequest {
   audioBuffer: AudioBuffer;
@@ -10,6 +13,8 @@ export interface AcousticSplitRequest {
   durationWeights: readonly number[];
   acousticClasses: readonly AcousticSegmentClass[];
   useNn?: boolean;
+  pauseAfterIndices?: readonly number[];
+  pinnedCuts?: readonly PinnedCut[];
 }
 
 export interface AcousticSplitResponse {
@@ -17,6 +22,10 @@ export interface AcousticSplitResponse {
   cuts: number[];
   confidence: number;
   usedAcoustic: boolean;
+  /** Per-cut confidence in [0, 1], same length as cuts */
+  cutConfidences: number[];
+  /** Unselected high-prominence acoustic boundary peaks (>= 25 ms away from cuts & edges) */
+  candidatePeaks: CandidateSplitPeak[];
 }
 
 // 0.65 s context padding each side matches TGrid-AcouSeg 2.0's ±0.65 s (1.3 s) TCN receptive field
@@ -87,12 +96,28 @@ export async function alignSplitBoundariesAcoustically(
     granularity,
     durationWeights: Array.from(durationWeights),
     acousticClasses: Array.from(acousticClasses),
-    useNn
+    useNn,
+    pauseAfterIndices:
+      req.pauseAfterIndices && req.pauseAfterIndices.length > 0
+        ? Array.from(req.pauseAfterIndices)
+        : undefined,
+    pinnedCuts:
+      req.pinnedCuts && req.pinnedCuts.length > 0
+        ? req.pinnedCuts.map((p) => ({ cutIndex: p.cutIndex, timeSec: p.timeSec }))
+        : undefined
   });
+
+  const cutConfidences =
+    Array.isArray(res.cutConfidences) && res.cutConfidences.length === res.cuts.length
+      ? res.cutConfidences
+      : res.cuts.map(() => (res.fallbackToEqual ? 0 : res.confidence));
+  const candidatePeaks = Array.isArray(res.candidatePeaks) ? res.candidatePeaks : [];
 
   return {
     cuts: res.cuts,
     confidence: res.confidence,
-    usedAcoustic: !res.fallbackToEqual
+    usedAcoustic: !res.fallbackToEqual,
+    cutConfidences,
+    candidatePeaks
   };
 }
