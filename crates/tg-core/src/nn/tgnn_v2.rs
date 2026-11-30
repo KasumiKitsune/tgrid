@@ -105,6 +105,191 @@ fn apply_act(v: f32, act_kind: u8) -> f32 {
     }
 }
 
+/// Dequantized FP32 weights and biases for a single Conv1d or Pointwise1d layer.
+/// Weight layout matches `.tgnn v2`:
+/// - `OP_POINTWISE_1D` (`kernel = 1`): `[c_out, c_in]` row-major
+/// - `OP_CONV_1D`: `[c_out, kernel, c_in]` row-major (row stride = `kernel * c_in`)
+#[derive(Debug, Clone)]
+pub struct LayerWeightsF32 {
+    pub c_in: usize,
+    pub c_out: usize,
+    pub kernel: usize,
+    pub weights: Vec<f32>,
+    pub biases: Vec<f32>,
+}
+
+/// Dequantized FP32 head weights for `VadNetV2` (`head_hid` 128->64 + `head_out` 64->6).
+#[derive(Debug, Clone)]
+pub struct VadHeadWeightsF32 {
+    pub head_hid: LayerWeightsF32,
+    pub head_out: LayerWeightsF32,
+}
+
+/// Dequantized FP32 head weights for all 3 decoupled heads of `SegNetV2`.
+#[derive(Debug, Clone)]
+pub struct SegHeadWeightsF32 {
+    pub head_phone_0: LayerWeightsF32,  // Conv1d k=3: [96, 3, 144]
+    pub head_phone_1: LayerWeightsF32,  // PW k=1:     [2, 96]
+    pub head_syl_0: LayerWeightsF32,    // Conv1d k=3: [64, 3, 144]
+    pub head_syl_1: LayerWeightsF32,    // PW k=1:     [1, 64]
+    pub head_manner_0: LayerWeightsF32, // PW k=1:     [96, 144]
+    pub head_manner_1: LayerWeightsF32, // PW k=1:     [13, 96]
+}
+
+fn dequantize_layer_f32(
+    weights: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    desc: &LayerDescV2,
+) -> LayerWeightsF32 {
+    let c_in = desc.c_in as usize;
+    let c_out = desc.c_out as usize;
+    let kernel = if desc.op_kind == OP_CONV_1D {
+        (desc.kernel as usize).max(1)
+    } else {
+        1
+    };
+    let row_len = kernel * c_in;
+    let p_idx = desc.param_idx as usize;
+    let w_off = desc.weight_off as usize;
+
+    let mut w_f32 = vec![0.0f32; c_out * row_len];
+    let mut b_f32 = vec![0.0f32; c_out];
+    for o in 0..c_out {
+        let sc = scales[p_idx + o];
+        b_f32[o] = biases[p_idx + o];
+        let src_row = &weights[w_off + o * row_len..w_off + (o + 1) * row_len];
+        let dst_row = &mut w_f32[o * row_len..(o + 1) * row_len];
+        for j in 0..row_len {
+            dst_row[j] = (src_row[j] as f32) * sc;
+        }
+    }
+
+    LayerWeightsF32 {
+        c_in,
+        c_out,
+        kernel,
+        weights: w_f32,
+        biases: b_f32,
+    }
+}
+
+/// Symmetrically per-channel INT8 quantize a layer's FP32 weights and overwrite its slices in place.
+fn overwrite_quantized_layer(
+    scales: &mut [f32],
+    biases: &mut [f32],
+    weights: &mut [i8],
+    desc: &LayerDescV2,
+    layer_w: &LayerWeightsF32,
+) {
+    let c_in = desc.c_in as usize;
+    let c_out = desc.c_out as usize;
+    let kernel = if desc.op_kind == OP_CONV_1D {
+        (desc.kernel as usize).max(1)
+    } else {
+        1
+    };
+    let row_len = kernel * c_in;
+    assert_eq!(layer_w.c_in, c_in, "layer c_in mismatch");
+    assert_eq!(layer_w.c_out, c_out, "layer c_out mismatch");
+    assert_eq!(layer_w.kernel, kernel, "layer kernel mismatch");
+    assert_eq!(layer_w.weights.len(), c_out * row_len, "layer weights length mismatch");
+    assert_eq!(layer_w.biases.len(), c_out, "layer biases length mismatch");
+
+    let p_idx = desc.param_idx as usize;
+    let w_off = desc.weight_off as usize;
+
+    for o in 0..c_out {
+        let src_row = &layer_w.weights[o * row_len..(o + 1) * row_len];
+        let mut max_abs = 0.0f32;
+        for &v in src_row {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let scale = max_abs.max(1e-8) / 127.0;
+        let inv_scale = 1.0 / scale;
+        scales[p_idx + o] = scale;
+        biases[p_idx + o] = layer_w.biases[o];
+
+        let dst_row = &mut weights[w_off + o * row_len..w_off + (o + 1) * row_len];
+        for j in 0..row_len {
+            let q = (src_row[j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+            dst_row[j] = q;
+        }
+    }
+}
+
+/// Serialize a `.tgnn v2` binary (exact 64-byte header + layer descs + scales + biases + i8 weights + IEEE CRC32).
+fn pack_tgnn_v2_bytes(
+    header: &TgnnHeader,
+    layers: &[LayerDescV2],
+    scales: &[f32],
+    biases: &[f32],
+    weights: &[i8],
+    model_tag: &str,
+) -> Vec<u8> {
+    let n_layers = layers.len();
+    let n_channels = scales.len();
+    let n_weights = weights.len();
+    debug_assert_eq!(n_channels, biases.len());
+
+    let payload_len = n_layers * TGNN_LAYER_DESC_V2_BYTES + n_channels * 8 + n_weights;
+    let mut out = Vec::with_capacity(TGNN_HEADER_BYTES + payload_len);
+    out.resize(TGNN_HEADER_BYTES, 0u8);
+
+    // Layer descriptors (<BBBBHHHHII)
+    for desc in layers {
+        out.push(desc.op_kind);
+        out.push(desc.act_kind);
+        out.push(desc.res_mode);
+        out.push(desc.kernel);
+        out.extend_from_slice(&desc.stride.to_le_bytes());
+        out.extend_from_slice(&desc.dilation.to_le_bytes());
+        out.extend_from_slice(&desc.c_in.to_le_bytes());
+        out.extend_from_slice(&desc.c_out.to_le_bytes());
+        out.extend_from_slice(&desc.param_idx.to_le_bytes());
+        out.extend_from_slice(&desc.weight_off.to_le_bytes());
+    }
+
+    // Scales (f32 LE)
+    for &s in scales {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    // Biases (f32 LE)
+    for &b in biases {
+        out.extend_from_slice(&b.to_le_bytes());
+    }
+    // Weights (i8 raw bytes)
+    out.extend(weights.iter().map(|&w| w as u8));
+
+    let crc = crc32_ieee(&out[TGNN_HEADER_BYTES..]);
+
+    // 64-byte header (<4sHHIHHHHHHIII28s)
+    out[0..4].copy_from_slice(TGNN_MAGIC);
+    out[4..6].copy_from_slice(&header.version.to_le_bytes());
+    out[6..8].copy_from_slice(&header.arch_id.to_le_bytes());
+    out[8..12].copy_from_slice(&header.sample_rate.to_le_bytes());
+    out[12..14].copy_from_slice(&header.hop_samples.to_le_bytes());
+    out[14..16].copy_from_slice(&header.in_dim.to_le_bytes());
+    out[16..18].copy_from_slice(&header.out_dim.to_le_bytes());
+    out[18..20].copy_from_slice(&header.hidden_dim.to_le_bytes());
+    out[20..22].copy_from_slice(&(n_layers as u16).to_le_bytes());
+    out[22..24].copy_from_slice(&0u16.to_le_bytes()); // reserved
+    out[24..28].copy_from_slice(&(n_weights as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(n_channels as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&crc.to_le_bytes());
+
+    let mut tag_end = model_tag.len().min(27);
+    while tag_end > 0 && !model_tag.is_char_boundary(tag_end) {
+        tag_end -= 1;
+    }
+    out[36..36 + tag_end].copy_from_slice(&model_tag.as_bytes()[..tag_end]);
+
+    out
+}
+
 /// Decoded 10 ms (100 Hz) posteriors produced by `TGrid-VAD 2.0`.
 #[derive(Debug, Clone)]
 pub struct VadV2Posteriors {
@@ -306,11 +491,91 @@ impl VadNetV2 {
         })
     }
 
-    /// Run forward pass on pre-extracted `[t_len, 48]` 100 Hz features and return `[t_len, 3]`
-    /// 100 Hz logits `[logit_vad, logit_obstruent, logit_stop_cl]`.
-    pub fn forward_features(&self, feat: &[f32], t_len: usize) -> Vec<f32> {
+    /// Locate the indices of `[head_hid, head_out]` (the final 2 Pointwise1d layers after BiGRU).
+    pub fn head_layer_indices(&self) -> Result<[usize; 2], TgnnError> {
+        let n = self.layers.len();
+        if n < 3 {
+            return Err(TgnnError::InvalidDimensions);
+        }
+        let i_hid = n - 2;
+        let i_out = n - 1;
+        let d_hid = &self.layers[i_hid];
+        let d_out = &self.layers[i_out];
+        if d_hid.op_kind != OP_POINTWISE_1D
+            || d_out.op_kind != OP_POINTWISE_1D
+            || d_out.c_out as usize != VAD_V2_OUT_SUBFRAME_DIM
+            || d_hid.c_out != d_out.c_in
+        {
+            return Err(TgnnError::InvalidLayerDesc(i_hid));
+        }
+        Ok([i_hid, i_out])
+    }
+
+    /// Dequantize `head_hid` (`[64, 128]`) and `head_out` (`[6, 64]`) into FP32 weights/biases.
+    pub fn extract_head_weights_f32(&self) -> Result<VadHeadWeightsF32, TgnnError> {
+        let [i_hid, i_out] = self.head_layer_indices()?;
+        let head_hid = dequantize_layer_f32(
+            &self.weights,
+            &self.scales,
+            &self.biases,
+            &self.layers[i_hid],
+        );
+        let head_out = dequantize_layer_f32(
+            &self.weights,
+            &self.scales,
+            &self.biases,
+            &self.layers[i_out],
+        );
+        Ok(VadHeadWeightsF32 { head_hid, head_out })
+    }
+
+    /// Keep all frozen trunk + BiGRU INT8 bytes/scales/biases untouched, symmetrically per-channel
+    /// INT8 re-quantize ONLY `head_hid` and `head_out`, and emit a valid `.tgnn v2` binary with CRC32.
+    pub fn clone_with_updated_heads_to_bytes(
+        &self,
+        updated_heads: &VadHeadWeightsF32,
+        model_tag: &str,
+    ) -> Vec<u8> {
+        let [i_hid, i_out] = self
+            .head_layer_indices()
+            .expect("VadNetV2 must have valid head_hid/head_out layers");
+        let mut scales = self.scales.clone();
+        let mut biases = self.biases.clone();
+        let mut weights = self.weights.clone();
+
+        overwrite_quantized_layer(
+            &mut scales,
+            &mut biases,
+            &mut weights,
+            &self.layers[i_hid],
+            &updated_heads.head_hid,
+        );
+        overwrite_quantized_layer(
+            &mut scales,
+            &mut biases,
+            &mut weights,
+            &self.layers[i_out],
+            &updated_heads.head_out,
+        );
+
+        pack_tgnn_v2_bytes(
+            &self.header,
+            &self.layers,
+            &scales,
+            &biases,
+            &weights,
+            model_tag,
+        )
+    }
+
+    fn forward_features_internal(
+        &self,
+        feat: &[f32],
+        t_len: usize,
+        capture_gru: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
         if t_len == 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         debug_assert_eq!(feat.len(), t_len * FEATURE_DIM_V2);
 
@@ -318,13 +583,15 @@ impl VadNetV2 {
         let mut buf_a = vec![0.0f32; arena_len];
         let mut buf_b = vec![0.0f32; arena_len];
         let mut res_buf = vec![0.0f32; arena_len];
+        let mut gru_out = Vec::new();
+        let head_start_idx = self.layers.len().saturating_sub(2);
 
         buf_a[..feat.len()].copy_from_slice(feat);
         let mut a_is_input = true;
         let mut cur_t = t_len;
         let mut res_len = 0usize;
 
-        for desc in &self.layers {
+        for (layer_idx, desc) in self.layers.iter().enumerate() {
             let c_in = desc.c_in as usize;
             let c_out_eff = desc.out_channels();
             let p_idx = desc.param_idx as usize;
@@ -340,6 +607,10 @@ impl VadNetV2 {
             } else {
                 (&buf_b[..cur_t * c_in], &mut buf_a[..next_t * c_out_eff])
             };
+
+            if capture_gru && layer_idx == head_start_idx {
+                gru_out = inp.to_vec();
+            }
 
             if desc.res_mode == RES_PUSH_AND_KEEP {
                 res_len = cur_t * c_in;
@@ -505,7 +776,19 @@ impl VadNetV2 {
                 d1[2] = src[5];
             }
         }
-        logits_100hz
+        (gru_out, logits_100hz)
+    }
+
+    /// Run stem + 2 ConvNeXt-SE + 2 BiGRU (returning `gru_out [t_half * 128]`) AND
+    /// `head_hid + head_out` (returning 100 Hz `logits [n_frames * 3]`).
+    pub fn forward_gru_and_logits(&self, features: &[f32], n_frames: usize) -> (Vec<f32>, Vec<f32>) {
+        self.forward_features_internal(features, n_frames, true)
+    }
+
+    /// Run forward pass on pre-extracted `[t_len, 48]` 100 Hz features and return `[t_len, 3]`
+    /// 100 Hz logits `[logit_vad, logit_obstruent, logit_stop_cl]`.
+    pub fn forward_features(&self, feat: &[f32], t_len: usize) -> Vec<f32> {
+        self.forward_features_internal(feat, t_len, false).1
     }
 
     /// Extract 48-dim dual-anchor features and run `TGrid-VAD 2.0` inference.
@@ -1037,13 +1320,100 @@ impl SegNetV2 {
         })
     }
 
-    /// Run forward pass on pre-extracted `[t_len, 48]` 100 Hz features and return `[t_len, 16]`
-    /// concatenated multi-head logits.
-    pub fn forward_features(&self, feat: &[f32], t_len: usize) -> Vec<f32> {
-        if t_len == 0 {
-            return Vec::new();
+    /// Locate the 6 decoupled head layer indices after `RES_SAVE_TRUNK`:
+    /// `[head_phone.0, head_phone.1, head_syl.0, head_syl.1, head_manner.0, head_manner.1]`.
+    pub fn head_layer_indices(&self) -> Result<[usize; 6], TgnnError> {
+        let trunk_idx = self
+            .layers
+            .iter()
+            .position(|l| l.res_mode == RES_SAVE_TRUNK)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        if trunk_idx + 7 != self.layers.len() {
+            return Err(TgnnError::InvalidDimensions);
         }
-        debug_assert_eq!(feat.len(), t_len * FEATURE_DIM_V2);
+        let idxs = [
+            trunk_idx + 1,
+            trunk_idx + 2,
+            trunk_idx + 3,
+            trunk_idx + 4,
+            trunk_idx + 5,
+            trunk_idx + 6,
+        ];
+        let l = &self.layers;
+        if l[idxs[0]].op_kind != OP_CONV_1D
+            || l[idxs[0]].res_mode != RES_HEAD_START
+            || l[idxs[1]].op_kind != OP_POINTWISE_1D
+            || l[idxs[1]].res_mode != RES_HEAD_EMIT
+            || l[idxs[2]].op_kind != OP_CONV_1D
+            || l[idxs[2]].res_mode != RES_HEAD_START
+            || l[idxs[3]].op_kind != OP_POINTWISE_1D
+            || l[idxs[3]].res_mode != RES_HEAD_EMIT
+            || l[idxs[4]].op_kind != OP_POINTWISE_1D
+            || l[idxs[4]].res_mode != RES_HEAD_START
+            || l[idxs[5]].op_kind != OP_POINTWISE_1D
+            || l[idxs[5]].res_mode != RES_HEAD_EMIT
+        {
+            return Err(TgnnError::InvalidLayerDesc(idxs[0]));
+        }
+        Ok(idxs)
+    }
+
+    /// Dequantize all 6 head layers into FP32 weights (`w_f32 = q_i8 * scale[oc]`) and biases.
+    pub fn extract_head_weights_f32(&self) -> Result<SegHeadWeightsF32, TgnnError> {
+        let [p0, p1, s0, s1, m0, m1] = self.head_layer_indices()?;
+        Ok(SegHeadWeightsF32 {
+            head_phone_0: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[p0]),
+            head_phone_1: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[p1]),
+            head_syl_0: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[s0]),
+            head_syl_1: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[s1]),
+            head_manner_0: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[m0]),
+            head_manner_1: dequantize_layer_f32(&self.weights, &self.scales, &self.biases, &self.layers[m1]),
+        })
+    }
+
+    /// Keep all frozen trunk INT8 bytes/scales/biases untouched, symmetrically per-channel INT8
+    /// re-quantize ONLY the 6 head layers, and emit a valid `.tgnn v2` binary with recomputed IEEE CRC32.
+    pub fn clone_with_updated_heads_to_bytes(
+        &self,
+        updated_heads: &SegHeadWeightsF32,
+        model_tag: &str,
+    ) -> Vec<u8> {
+        let [p0, p1, s0, s1, m0, m1] = self
+            .head_layer_indices()
+            .expect("SegNetV2 must have valid 6-layer multi-head layout");
+        let mut scales = self.scales.clone();
+        let mut biases = self.biases.clone();
+        let mut weights = self.weights.clone();
+
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[p0], &updated_heads.head_phone_0);
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[p1], &updated_heads.head_phone_1);
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[s0], &updated_heads.head_syl_0);
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[s1], &updated_heads.head_syl_1);
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[m0], &updated_heads.head_manner_0);
+        overwrite_quantized_layer(&mut scales, &mut biases, &mut weights, &self.layers[m1], &updated_heads.head_manner_1);
+
+        pack_tgnn_v2_bytes(
+            &self.header,
+            &self.layers,
+            &scales,
+            &biases,
+            &weights,
+            model_tag,
+        )
+    }
+
+    /// Run stem + 6 ConvNeXt-SE + `skip_fuse` (returning `trunk [n_frames * 144]`) AND the 3
+    /// decoupled heads (returning `logits [n_frames * 16]`).
+    pub fn forward_trunk_and_logits(
+        &self,
+        features: &[f32],
+        n_frames: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let t_len = n_frames;
+        if t_len == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        debug_assert_eq!(features.len(), t_len * FEATURE_DIM_V2);
 
         let h_dim = self.header.hidden_dim as usize;
         let arena_len = t_len * self.max_channels;
@@ -1054,7 +1424,7 @@ impl SegNetV2 {
         let mut trunk_buf = vec![0.0f32; t_len * h_dim];
         let mut out_logits = vec![0.0f32; t_len * SEG_V2_OUT_DIM];
 
-        buf_a[..feat.len()].copy_from_slice(feat);
+        buf_a[..features.len()].copy_from_slice(features);
         let mut a_is_input = true;
         let mut cur_c = FEATURE_DIM_V2;
         let mut skip_c = 0usize;
@@ -1244,7 +1614,13 @@ impl SegNetV2 {
         }
 
         debug_assert_eq!(emit_col, SEG_V2_OUT_DIM);
-        out_logits
+        (trunk_buf, out_logits)
+    }
+
+    /// Run forward pass on pre-extracted `[t_len, 48]` 100 Hz features and return `[t_len, 16]`
+    /// concatenated multi-head logits.
+    pub fn forward_features(&self, feat: &[f32], t_len: usize) -> Vec<f32> {
+        self.forward_trunk_and_logits(feat, t_len).1
     }
 
     /// Extract 48-dim dual-anchor features and run `TGrid-Seg 2.0` inference.

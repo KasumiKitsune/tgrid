@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none">
+  <style>
+    .gd-root {
+      transform-origin: 8px 8px;
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .gd-row-top, .gd-row-bot {
+      transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .gd-glyph {
+      stroke: #1f2937;
+      stroke-width: 1.28;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: stroke 0.2s ease;
+    }
+    .gd-tier-fill {
+      fill: rgba(37, 99, 235, 0);
+      transition: fill 0.2s ease;
+    }
+    .gd-div {
+      stroke: #4b5563;
+      stroke-width: 1.3;
+      stroke-linecap: round;
+      transition: stroke 0.2s ease;
+    }
+    .gd-tier {
+      stroke: #374151;
+      stroke-width: 1.35;
+      stroke-linejoin: round;
+      transition: stroke 0.2s ease;
+    }
+
+    svg { cursor: pointer; overflow: visible; }
+    svg:hover .gd-row-top { transform: translateY(-0.55px); }
+    svg:hover .gd-row-bot { transform: translateY(0.55px); }
+    svg:hover .gd-glyph { stroke: #2563eb; }
+    svg:hover .gd-div { stroke: #2563eb; }
+    svg:hover .gd-tier { stroke: #111827; }
+    svg:hover .gd-tier-fill { fill: rgba(37, 99, 235, 0.12); }
+    svg:active .gd-root { transform: scale(0.91); }
+    svg:active .gd-tier-fill { fill: rgba(37, 99, 235, 0.14); }
+  </style>
+
+  <g class="gd-root">
+    <!-- 上层：拼音标识 ā + 对应区间层 -->
+    <g class="gd-row-top">
+      <g class="gd-glyph">
+        <path d="M2.05 1.7 H4.95" />
+        <path d="M5.15 4.95 C5.15 4.25 4.45 3.85 3.5 3.85 C2.5 3.85 1.8 4.52 1.8 5.35 C1.8 6.18 2.5 6.85 3.5 6.85 C4.45 6.85 5.15 6.45 5.15 5.75" />
+        <path d="M5.15 3.9 V6.85" />
+      </g>
+      <rect class="gd-tier-fill" x="7.35" y="2.6" width="6.85" height="4.1" rx="1" />
+      <path class="gd-div" d="M10.55 2.9 V6.4" />
+      <rect class="gd-tier" x="7.35" y="2.6" width="6.85" height="4.1" rx="1" />
+    </g>
+
+    <!-- 下层：IPA 标识 ə + 对齐区间层 -->
+    <g class="gd-row-bot">
+      <path class="gd-glyph" d="M5.15 11.8 H1.85 C1.85 13.25 2.55 14.25 3.5 14.25 C4.45 14.25 5.15 13.25 5.15 11.8 V11.45 C5.15 10.0 4.45 9.15 3.5 9.15 C2.85 9.15 2.35 9.37 2.05 9.8" />
+      <rect class="gd-tier-fill" x="7.35" y="9.65" width="6.85" height="4.1" rx="1" />
+      <path class="gd-div" d="M10.55 9.95 V13.45" />
+      <rect class="gd-tier" x="7.35" y="9.65" width="6.85" height="4.1" rx="1" />
+    </g>
+  </g>
+</svg>

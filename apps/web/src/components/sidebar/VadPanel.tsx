@@ -16,6 +16,7 @@ import type {
   VadWriteTarget
 } from '../../audio/vadWriter';
 import type { VadPreviewSegmentItem } from '../../render/renderVadOverlay';
+import { useModelProfileStore } from '../../plugins/modelStore';
 import { CustomSelect, type CustomSelectOption } from '../CustomSelect';
 import { CloseIcon, UiIcon } from '../Icons';
 import { ToggleSwitch } from '../ToggleSwitch';
@@ -132,6 +133,13 @@ export const VadPanel: React.FC<VadPanelProps> = ({
   applying = false,
   isReadOnly = false
 }) => {
+  const activeVadId = useModelProfileStore((s) => s.activeVadId);
+  const modelProfiles = useModelProfileStore((s) => s.profiles);
+  const activeVadProfile = useMemo(
+    () => (activeVadId ? modelProfiles.find((p) => p.id === activeVadId) ?? null : null),
+    [activeVadId, modelProfiles]
+  );
+
   const activePreset: VadSensitivityPreset = useMemo(() => detectVadPreset(params), [params]);
 
   const intervalTierOptions = useMemo<CustomSelectOption<string>[]>(() => {
@@ -314,7 +322,19 @@ export const VadPanel: React.FC<VadPanelProps> = ({
             <span>
               {formatSecShort(scopeSpan.start)} – {formatSecShort(scopeSpan.end)} s
             </span>
-            <span>{params.engineMode === 'neural' ? 'TGrid-VAD 1.0' : '传统规则'}</span>
+            <span
+              title={
+                params.engineMode === 'neural' && activeVadProfile
+                  ? `当前有声段检测模型：${activeVadProfile.name}`
+                  : undefined
+              }
+            >
+              {params.engineMode === 'neural'
+                ? activeVadProfile
+                  ? `当前模型：${activeVadProfile.name}`
+                  : 'TGrid-VAD 1.0'
+                : '传统规则'}
+            </span>
           </div>
         </section>
 
@@ -530,9 +550,10 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                 type="button"
                 className={`vad-seg-btn${params.engineMode === 'neural' ? ' is-active' : ''}`}
                 aria-pressed={params.engineMode === 'neural'}
+                title={activeVadProfile ? `自定义模型：${activeVadProfile.name}` : '内置 TGrid-VAD 1.0 模型'}
                 onClick={() => handleEngineChange('neural')}
               >
-                TGrid-VAD 1.0
+                {activeVadProfile ? `当前：${activeVadProfile.name}` : 'TGrid-VAD 1.0'}
               </button>
               <button
                 type="button"
@@ -681,7 +702,11 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                     handleEngineChange(params.engineMode === 'neural' ? 'classic' : 'neural')
                   }
                 >
-                  {params.engineMode === 'neural' ? '切至传统规则对比' : '切至 TGrid-VAD 1.0'}
+                  {params.engineMode === 'neural'
+                    ? '切至传统规则对比'
+                    : activeVadProfile
+                      ? `切至 ${activeVadProfile.name}`
+                      : '切至 TGrid-VAD 1.0'}
                 </button>
               </div>
             </div>

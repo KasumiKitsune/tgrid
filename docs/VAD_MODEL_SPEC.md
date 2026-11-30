@@ -221,3 +221,10 @@ cargo test -p tg-core --test nn_parity_test
 cargo run --release -p tg-core --example vad_v2_bench -- . crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn
 npm run build:wasm
 ```
+
+### 6.3 应用内方言模型适配与运行时热切换
+
+对于常规录音底噪特征、方言语流节奏或特定静音切分口径，无需配置 Python 环境或重新编译 Rust/WASM，T·Grid 已直接提供运行时模型热切换与应用内冻结主干输出头适配能力：
+
+- **运行时 `ModelRegistry` 热切换**（`crates/tg-core/src/nn/mod.rs`）：通过 `inspect_tgnn_bytes` 校验 `.tgnn v2` 文件头（`version = 2`、`arch_id = 2`）与 IEEE CRC32 后，调用 `set_active_vad2_model_bytes` 以原子引用计数（`Arc<VadNetV2>`）即时切换当前生效的语音端点检测模型；调用 `reset_active_vad2_model` 可随时恢复内置默认 `tgrid-vad-1.0.tgnn`，`active_models_info` 返回当前激活的模型标识。
+- **应用内冻结主干输出头微调**（`crates/tg-core/src/nn/finetune.rs::VadFinetuneSession` 与内置插件 `tgrid.dialect-finetune`「方言模型适配」）：基于当前文档或字表项目中已核校的有声段标注与音频，对冻结主干与双层 BiGRU（`L00–L10`）执行一次前向计算并缓存隐层特征，随后按轮次增量优化末端输出头（`L11–L12`），在主语音通道监督的同时对清辅音与塞音闭塞通道施加教师软标签蒸馏与 L2 权重锚定，经验证集选优后直接重打包为标准 `.tgnn v2` 权重，支持应用内即时生效、多模型管理与文件导出分享。

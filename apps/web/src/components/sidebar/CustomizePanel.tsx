@@ -89,14 +89,6 @@ const NudgeRightIcon: React.FC = () => (
 
 type CustomizeSubtab = 'floating' | 'shortcuts';
 
-let pendingSubtabRequest: CustomizeSubtab | null = null;
-const subtabListeners = new Set<(tab: CustomizeSubtab) => void>();
-
-export function requestCustomizeSubtab(tab: CustomizeSubtab): void {
-  pendingSubtabRequest = tab;
-  subtabListeners.forEach((fn) => fn(tab));
-}
-
 const DENSITY_OPTIONS: ReadonlyArray<{
   value: FloatingBarDensity;
   label: string;
@@ -256,11 +248,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
   embedded = false,
   externalShortcutQuery
 }) => {
-  const [subtab, setSubtab] = useState<CustomizeSubtab>(() => {
-    const initial = sectionOnly ?? pendingSubtabRequest ?? 'floating';
-    pendingSubtabRequest = null;
-    return initial;
-  });
+  const [subtab, setSubtab] = useState<CustomizeSubtab>(() => sectionOnly ?? 'floating');
   const activeSubtab: CustomizeSubtab = sectionOnly ?? subtab;
 
   // Floating bar state
@@ -296,23 +284,6 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [recordingId, setRecordingId] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
-
-  // Allow ShortcutsModal "自定义快捷键…" to switch straight to shortcuts subtab
-  useEffect(() => {
-    const listener = (nextTab: CustomizeSubtab) => {
-      pendingSubtabRequest = null;
-      setSubtab(nextTab);
-    };
-    subtabListeners.add(listener);
-    if (pendingSubtabRequest) {
-      const next = pendingSubtabRequest;
-      pendingSubtabRequest = null;
-      setSubtab(next);
-    }
-    return () => {
-      subtabListeners.delete(listener);
-    };
-  }, []);
 
   // Cancel recording when switching away from shortcuts subtab
   useEffect(() => {

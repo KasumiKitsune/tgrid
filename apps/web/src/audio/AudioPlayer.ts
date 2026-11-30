@@ -7,6 +7,34 @@ export interface AudioPlaybackCallbacks {
 const SCHEDULE_LOOKAHEAD_SEC = 0.02;
 
 /**
+ * 将任意声道数的 AudioBuffer 均权下混为单声道 Float32Array。
+ */
+function downmixAudioBufferToMono(buffer: AudioBuffer, lengthOverride?: number): Float32Array {
+  const len = lengthOverride ?? buffer.length;
+  const nCh = buffer.numberOfChannels;
+  const mono = new Float32Array(len);
+  if (nCh <= 0 || len <= 0) return mono;
+  const ch0 = buffer.getChannelData(0);
+  if (nCh === 1) {
+    mono.set(len === ch0.length ? ch0 : ch0.subarray(0, len));
+    return mono;
+  }
+  if (nCh === 2) {
+    const ch1 = buffer.getChannelData(1);
+    for (let i = 0; i < len; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
+    return mono;
+  }
+  const inv = 1 / nCh;
+  mono.set(len === ch0.length ? ch0 : ch0.subarray(0, len));
+  for (let c = 1; c < nCh; c++) {
+    const ch = buffer.getChannelData(c);
+    for (let i = 0; i < len; i++) mono[i] += ch[i];
+  }
+  for (let i = 0; i < len; i++) mono[i] *= inv;
+  return mono;
+}
+
+/**
  * 无副作用的纯音频解码函数：将音频字节解码为 AudioBuffer 并下混为单声道 Float32Array，
  * 不会打断当前播放状态，也不会覆盖 AudioPlayer 内部缓冲。
  */
@@ -16,15 +44,7 @@ export async function decodeAudioPure(
 ): Promise<{ buffer: AudioBuffer; mono: Float32Array }> {
   const copy = bytes.slice().buffer;
   const buffer = await ctx.decodeAudioData(copy);
-  const len = buffer.length;
-  const mono = new Float32Array(len);
-  const ch0 = buffer.getChannelData(0);
-  if (buffer.numberOfChannels > 1) {
-    const ch1 = buffer.getChannelData(1);
-    for (let i = 0; i < len; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
-  } else {
-    mono.set(ch0);
-  }
+  const mono = downmixAudioBufferToMono(buffer);
   return { buffer, mono };
 }
 
@@ -207,14 +227,7 @@ export class AudioPlayer {
     this.stop(false);
     this.buffer = buffer;
     this.offset = offset;
-    const mono = new Float32Array(nx);
-    const ch0 = buffer.getChannelData(0);
-    if (ny > 1) {
-      const ch1 = buffer.getChannelData(1);
-      for (let i = 0; i < nx; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);
-    } else {
-      mono.set(ch0);
-    }
+    const mono = downmixAudioBufferToMono(buffer, nx);
     return { buffer, mono };
   }
 

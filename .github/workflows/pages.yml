@@ -27,6 +27,7 @@ jobs:
           node-version: "22"
           cache: "npm"
       - run: npm ci
+      - run: npm run test:web
       - run: npm run build:all-web
       - name: Stage Pages output (multi-file web + downloadable singlefile HTML)
         run: |

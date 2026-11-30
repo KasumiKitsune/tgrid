@@ -16,6 +16,7 @@ import {
   useEditorStore,
   type PreferencesSection
 } from '../store/useEditorStore';
+import { useModelProfileStore } from '../plugins/modelStore';
 import { CloseIcon, UiIcon } from './Icons';
 import {
   EditModeVisualCards,
@@ -26,6 +27,7 @@ import {
   UiScaleVisualCards
 } from './SettingsVisualCards';
 import { CustomizePanel } from './sidebar/CustomizePanel';
+import { BackupSettingsView } from './BackupSettingsView';
 import { ToggleSwitch } from './ToggleSwitch';
 import '../styles/floatingBar.css';
 
@@ -39,7 +41,8 @@ interface SearchableCardDef {
     | 'general-toggles'
     | 'corpus-safety'
     | 'floating-bar'
-    | 'shortcuts';
+    | 'shortcuts'
+    | 'backup-migration';
   section: PreferencesSection;
   keywords: string;
 }
@@ -89,6 +92,11 @@ const SEARCHABLE_CARDS: SearchableCardDef[] = [
     id: 'shortcuts',
     section: 'shortcuts',
     keywords: '快捷键 键位 键盘 绑定 重绑 冲突 自定义'
+  },
+  {
+    id: 'backup-migration',
+    section: 'backup',
+    keywords: '备份 迁移 导出 导入 恢复 配置 词典 方言 模型 本地插件 持久化 换电脑 清理'
   }
 ];
 
@@ -98,7 +106,8 @@ const NAV_ITEMS: Array<{ id: PreferencesSection; label: string }> = [
   { id: 'editing', label: '编辑与交互' },
   { id: 'general', label: '界面与词表' },
   { id: 'floating', label: '浮动工具栏' },
-  { id: 'shortcuts', label: '快捷键' }
+  { id: 'shortcuts', label: '快捷键' },
+  { id: 'backup', label: '备份与迁移' }
 ];
 
 function formatBytesReadable(bytes: number): string {
@@ -144,6 +153,25 @@ export const PreferencesModal: React.FC = () => {
 
   const customShortcuts = useEditorStore((s) => s.customShortcuts);
   const customizedShortcutCount = Object.keys(customShortcuts).length;
+
+  const activeSegId = useModelProfileStore((s) => s.activeSegId);
+  const activeVadId = useModelProfileStore((s) => s.activeVadId);
+  const modelProfiles = useModelProfileStore((s) => s.profiles);
+  const activeSegProfile = useMemo(
+    () => (activeSegId ? modelProfiles.find((p) => p.id === activeSegId) ?? null : null),
+    [activeSegId, modelProfiles]
+  );
+  const activeVadProfile = useMemo(
+    () => (activeVadId ? modelProfiles.find((p) => p.id === activeVadId) ?? null : null),
+    [activeVadId, modelProfiles]
+  );
+  const customModelDetail = useMemo(() => {
+    const parts: string[] = [];
+    if (activeSegProfile) parts.push(`切分：${activeSegProfile.name}`);
+    if (activeVadProfile) parts.push(`有声段：${activeVadProfile.name}`);
+    return parts.join(' · ');
+  }, [activeSegProfile, activeVadProfile]);
+  const hasCustomModel = customModelDetail.length > 0;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [historyLimitText, setHistoryLimitText] = useState(() => String(historyLimit));
@@ -297,74 +325,89 @@ export const PreferencesModal: React.FC = () => {
     </section>
   );
 
-  const renderAcousticAssistCard = (searchHit = false) => (
-    <section
-      key="acoustic-assist"
-      className={`prefs-card ${searchHit ? 'is-search-hit' : ''}`}
-      aria-label="声学辅助模型（AcouSeg 2.0 / VAD 1.0）"
-    >
-      <div className="prefs-card-hd">
-        <span className="prefs-card-title">
-          <span>声学辅助模型（AcouSeg 2.0 / VAD 1.0）</span>
-          <QTip
-            align="right"
-            tip="用于智能切分、词表自动切词与一键声学边界吸附；不干预基频与共振峰测量，可随时切回传统规则。"
-          />
-        </span>
-        <span className="prefs-card-meta">
-          {acousticEngineMode === 'neural' ? 'AcouSeg 2.0 / VAD 1.0' : '传统规则算法'}
-        </span>
-      </div>
+  const renderAcousticAssistCard = (searchHit = false) => {
+    const cardTitle = hasCustomModel
+      ? `智能声学模型（当前${customModelDetail}）`
+      : '声学辅助模型（AcouSeg 2.0 / VAD 1.0）';
+    const engineButtonLabel = hasCustomModel
+      ? `智能声学模型（${customModelDetail}）`
+      : '内置声学模型（AcouSeg 2.0 / VAD 1.0）';
 
-      <div className="pvc-toggle-card is-on">
-        <div className="pvc-toggle-foot">
-          <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
-            声学辅助引擎
-          </span>
-          <div
-            className="pref-seg"
-            style={{ width: '100%', marginTop: 6 }}
-            role="group"
-            aria-label="声学辅助引擎"
-          >
-            <button
-              type="button"
-              className={acousticEngineMode === 'neural' ? 'is-active' : ''}
-              onClick={() => setAcousticEngineMode('neural')}
-            >
-              内置声学模型（AcouSeg 2.0 / VAD 1.0）
-            </button>
-            <button
-              type="button"
-              className={acousticEngineMode === 'classic' ? 'is-active' : ''}
-              onClick={() => setAcousticEngineMode('classic')}
-            >
-              传统规则算法
-            </button>
-          </div>
-          <span className="pvc-toggle-sub">
-            切换智能切分与词表自动切词使用的边界定位引擎，传统规则适合纯能量与谱变化参考
-          </span>
-        </div>
-      </div>
-
-      <div
-        className={`pvc-toggle-card ${smartAcousticSnap ? 'is-on' : ''}`}
-        style={{ marginTop: 10 }}
+    return (
+      <section
+        key="acoustic-assist"
+        className={`prefs-card ${searchHit ? 'is-search-hit' : ''}`}
+        aria-label={cardTitle}
       >
-        <div className="pvc-toggle-foot">
-          <ToggleSwitch
-            label="拖拽边界智能声学吸附"
-            checked={smartAcousticSnap}
-            onChange={setSmartAcousticSnap}
-          />
-          <span className="pvc-toggle-sub">
-            默认关闭；开启后载入录音时拖动边界自动吸附至附近音素或音节边界（按住 Alt 可临时跳过）
+        <div className="prefs-card-hd">
+          <span className="prefs-card-title">
+            <span>{cardTitle}</span>
+            <QTip
+              align="right"
+              tip="用于智能切分、词表自动切词与一键声学边界吸附；不干预基频与共振峰测量，可随时切回传统规则。"
+            />
+          </span>
+          <span className="prefs-card-meta">
+            {acousticEngineMode === 'neural'
+              ? hasCustomModel
+                ? customModelDetail
+                : 'AcouSeg 2.0 / VAD 1.0'
+              : '传统规则算法'}
           </span>
         </div>
-      </div>
-    </section>
-  );
+
+        <div className="pvc-toggle-card is-on">
+          <div className="pvc-toggle-foot">
+            <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+              声学辅助引擎
+            </span>
+            <div
+              className="pref-seg"
+              style={{ width: '100%', marginTop: 6 }}
+              role="group"
+              aria-label="声学辅助引擎"
+            >
+              <button
+                type="button"
+                className={acousticEngineMode === 'neural' ? 'is-active' : ''}
+                onClick={() => setAcousticEngineMode('neural')}
+              >
+                {engineButtonLabel}
+              </button>
+              <button
+                type="button"
+                className={acousticEngineMode === 'classic' ? 'is-active' : ''}
+                onClick={() => setAcousticEngineMode('classic')}
+              >
+                传统规则算法
+              </button>
+            </div>
+            <span className="pvc-toggle-sub">
+              {acousticEngineMode === 'classic' && hasCustomModel
+                ? `已启用自定义方言模型（${customModelDetail}），切回智能声学模型后生效`
+                : '切换智能切分与词表自动切词使用的边界定位引擎，传统规则适合纯能量与谱变化参考'}
+            </span>
+          </div>
+        </div>
+
+        <div
+          className={`pvc-toggle-card ${smartAcousticSnap ? 'is-on' : ''}`}
+          style={{ marginTop: 10 }}
+        >
+          <div className="pvc-toggle-foot">
+            <ToggleSwitch
+              label="拖拽边界智能声学吸附"
+              checked={smartAcousticSnap}
+              onChange={setSmartAcousticSnap}
+            />
+            <span className="pvc-toggle-sub">
+              默认关闭；开启后载入录音时拖动边界自动吸附至附近音素或音节边界（按住 Alt 可临时跳过）
+            </span>
+          </div>
+        </div>
+      </section>
+    );
+  };
 
   const renderHistoryLimitCard = (searchHit = false) => (
     <section
@@ -593,6 +636,32 @@ export const PreferencesModal: React.FC = () => {
             </div>
           </section>
         );
+      case 'backup-migration':
+        return (
+          <section key="backup-migration" className="prefs-card is-search-hit" aria-label="备份与迁移">
+            <div className="prefs-card-hd">
+              <span className="prefs-card-title">备份与迁移</span>
+              <button
+                type="button"
+                className="compact"
+                onClick={() => {
+                  setSearchQuery('');
+                  setPreferencesSection('backup');
+                }}
+              >
+                打开完整页
+              </button>
+            </div>
+            <div className="prefs-corpus-cache-box">
+              <div className="prefs-corpus-cache-info">
+                <span className="prefs-corpus-cache-title">配置、词典、方言模型与本地插件备份</span>
+                <span className="prefs-corpus-cache-meta">
+                  导出个人数据并在新电脑或清理缓存后一键恢复（不包含词表未保存草稿）。
+                </span>
+              </div>
+            </div>
+          </section>
+        );
     }
   };
 
@@ -748,6 +817,7 @@ export const PreferencesModal: React.FC = () => {
                 {preferencesSection === 'shortcuts' && (
                   <CustomizePanel sectionOnly="shortcuts" embedded />
                 )}
+                {preferencesSection === 'backup' && <BackupSettingsView />}
               </>
             )}
           </div>

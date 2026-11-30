@@ -214,6 +214,66 @@ export interface AcousticSnapResult {
   kind: AcousticSnapKind;
 }
 
+export interface ActiveModelsInfo {
+  segId: string;
+  segTag: string;
+  vadId: string;
+  vadTag: string;
+}
+
+export interface ModelProfileMeta {
+  profileId: string;
+  kind: 'seg' | 'vad';
+  modelTag: string;
+  byteLen: number;
+}
+
+export type FinetuneIntensity = 'conservative' | 'balanced' | 'thorough';
+
+export interface FinetuneSessionConfig {
+  intensity: FinetuneIntensity;
+  blankIsSilence: boolean;
+  trainPhone?: boolean;
+  trainSyl?: boolean;
+}
+
+export interface FinetuneSampleStats {
+  frames: number;
+  durationSec: number;
+  phoneBoundaries: number;
+  sylBoundaries: number;
+  speechSec: number;
+}
+
+export interface FinetunePrepareSummary {
+  totalSamples: number;
+  trainSamples: number;
+  valSamples: number;
+  totalFrames: number;
+  speechSec: number;
+  boundaryCount: number;
+  beforeScore: number;
+  totalEpochs: number;
+}
+
+export interface FinetuneEpochMetrics {
+  epoch: number;
+  totalEpochs: number;
+  trainLoss: number;
+  valScore: number;
+  bestValScore: number;
+}
+
+export interface FinetuneOutputResult {
+  tgnnBytes: Uint8Array;
+  beforeScore: number;
+  afterScore: number;
+  speechSec: number;
+  boundaryCount: number;
+  fileCount: number;
+  improved: boolean;
+}
+
 export interface IpaCandidate {
   text: string;
   code: string;
@@ -391,6 +451,33 @@ export interface PlatformBridge {
     targetTimeSec: number,
     windowSec?: number
   ): Promise<AcousticSnapResult>;
+
+  // Runtime ModelRegistry Hot-Swap & On-Device Incremental Fine-Tuning
+  setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta>;
+  setActiveVadModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta>;
+  resetBuiltinModel(kind: 'seg' | 'vad'): Promise<void>;
+  inspectTgnnBytes(bytes: Uint8Array): Promise<ModelProfileMeta>;
+  getActiveModelsInfo(): Promise<ActiveModelsInfo>;
+  finetuneCreateSession(kind: 'seg' | 'vad', config: FinetuneSessionConfig): Promise<number>;
+  finetuneAddSamplePcm(
+    sessionId: number,
+    pcm: Float32Array,
+    sampleRate: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats>;
+  finetuneAddSampleWavFile(
+    sessionId: number,
+    wavPath: string,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats | null>;
+  finetunePrepareSession(sessionId: number): Promise<FinetunePrepareSummary>;
+  finetuneStepEpoch(sessionId: number): Promise<FinetuneEpochMetrics>;
+  finetuneFinishSession(sessionId: number, modelTag: string): Promise<FinetuneOutputResult>;
+  finetuneDropSession(sessionId: number): Promise<void>;
 
   // Native Desktop File I/O (Web/WASM returns null / false gracefully)
   openNativeFileDialog(

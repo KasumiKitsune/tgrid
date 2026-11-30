@@ -7,6 +7,7 @@ const GITHUB_REPO_URL = 'https://github.com/KasumiKitsune/tgrid';
 const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 const GITHUB_ISSUES_URL = `${GITHUB_REPO_URL}/issues`;
 const GITHUB_LATEST_API = 'https://api.github.com/repos/KasumiKitsune/tgrid/releases/latest';
+const ONLINE_GUIDE_URL = 'https://kasumikitsune.github.io/tgrid/guide.html';
 
 interface RecommendedTool {
   id: string;
@@ -289,12 +290,22 @@ export const AboutModal: React.FC = () => {
                 <span className="about-version-badge">v{appVersion}</span>
               </div>
               <p className="about-hero-desc">
-                面向语言学与语音学研究的 Praat 语音标注编辑器，支持时间轴精调、语谱与音高共振峰联动分析，以及出版级矢量插图导出。
+                面向语言学与语音学研究的 Praat TextGrid / Collection 标注编辑器，集成双尺谱面精调、声学辅助分析、词表批量整理、插件扩展及出版级矢量谱图导出。
               </p>
               <div className="about-meta-links">
                 <span className="about-license-tag">MIT 开源协议</span>
                 <span className="about-license-tag">内置音标字库 · SIL OFL 1.1</span>
-                {!isDesktop && (
+                <span className="about-license-tag">拼音词库 · pinyin-pro (MIT)</span>
+                {isDesktop ? (
+                  <button
+                    type="button"
+                    className="compact about-link-btn"
+                    onClick={() => openExternal(ONLINE_GUIDE_URL)}
+                  >
+                    <span>使用指南</span>
+                    <ExternalLinkIcon size={11} />
+                  </button>
+                ) : (
                   <a
                     href="./guide.html"
                     className="compact about-link-btn"

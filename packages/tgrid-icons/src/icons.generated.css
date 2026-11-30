@@ -2547,6 +2547,42 @@
   transform: translateY(0.35px);
 }
 
+/* Icon: pin */
+.tgi.tgi-pin .pin-root {
+  transform-origin: 8px 8px;
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-pin .pin-tack {
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-pin .pin-body {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: var(--tgi-accent-bg-0, rgba(37, 99, 235, 0));
+  transition: stroke 0.2s ease, fill 0.2s ease;
+}
+.tgi.tgi-pin .pin-needle {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  transition: stroke 0.2s ease;
+}
+.tgi.tgi-pin:hover .pin-tack,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-pin .pin-tack {
+  transform: translate(-0.45px, 0.45px);
+}
+.tgi.tgi-pin:hover .pin-body,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-pin .pin-body {
+  stroke: var(--tgi-accent, #2563eb);
+  fill: var(--tgi-accent-bg, rgba(37, 99, 235, 0.14));
+}
+.tgi.tgi-pin:hover .pin-needle,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-pin .pin-needle {
+  stroke: var(--tgi-stroke-hover, #111827);
+}
+
 /* Icon: play */
 .tgi.tgi-play .play-line {
   stroke: var(--tgi-stroke, #374151);
@@ -2594,6 +2630,67 @@
 .tgi.tgi-playContext:hover .tg-wing-r,
 :where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-playContext .tg-wing-r {
   transform: translateX(0.65px);
+}
+
+/* Icon: plugins */
+.tgi.tgi-plugins .plg-mod-root {
+  transform-origin: 8px 8px;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-plugins .plg-mod-host {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke 0.2s ease;
+}
+.tgi.tgi-plugins .plg-mod-rivet {
+  fill: var(--tgi-stroke, #374151);
+  transform-origin: 4.15px 11.85px;
+  transition: fill 0.2s ease,
+        transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-plugins .plg-mod-unit {
+  transform: translate(0.6px, -0.6px);
+  transition: transform 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-plugins .plg-mod-box {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.35;
+  stroke-linejoin: round;
+  fill: var(--tgi-accent-bg-0, rgba(37, 99, 235, 0));
+  transition: stroke 0.2s ease, fill 0.22s ease;
+}
+.tgi.tgi-plugins .plg-mod-plus {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  transform-origin: 10.65px 5.35px;
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+        stroke 0.2s ease;
+}
+.tgi.tgi-plugins:hover .plg-mod-host,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-plugins .plg-mod-host {
+  stroke: var(--tgi-stroke-hover, #111827);
+}
+.tgi.tgi-plugins:hover .plg-mod-rivet,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-plugins .plg-mod-rivet {
+  fill: var(--tgi-accent, #2563eb);
+  transform: scale(1.16);
+}
+.tgi.tgi-plugins:hover .plg-mod-unit,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-plugins .plg-mod-unit {
+  transform: translate(0, 0);
+}
+.tgi.tgi-plugins:hover .plg-mod-box,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-plugins .plg-mod-box {
+  stroke: var(--tgi-accent, #2563eb);
+  fill: var(--tgi-accent-bg, rgba(37, 99, 235, 0.14));
+}
+.tgi.tgi-plugins:hover .plg-mod-plus,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-plugins .plg-mod-plus {
+  stroke: var(--tgi-accent, #2563eb);
+  transform: rotate(90deg);
 }
 
 /* Icon: prevEmpty */
@@ -2932,6 +3029,74 @@
 .tgi.tgi-reset:hover .rst-wake,
 :where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-reset .rst-wake {
   stroke: var(--tgi-stroke-hover, #111827);
+}
+
+/* Icon: ribbonTab */
+.tgi.tgi-ribbonTab .rt-root {
+  transform-origin: 8px 8px;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tgi.tgi-ribbonTab .rt-strip-fill {
+  fill: var(--tgi-neutral-bg, rgba(55, 65, 81, 0.04));
+  transition: fill 0.2s ease;
+}
+.tgi.tgi-ribbonTab .rt-tab-fill {
+  fill: var(--tgi-neutral-bg, rgba(55, 65, 81, 0.1));
+  transition: fill 0.2s ease;
+}
+.tgi.tgi-ribbonTab .rt-frame {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke 0.2s ease;
+}
+.tgi.tgi-ribbonTab .rt-bar-line,
+.tgi.tgi-ribbonTab .rt-tab-sep {
+  stroke: var(--tgi-stroke, #374151);
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  transition: stroke 0.2s ease;
+}
+.tgi.tgi-ribbonTab .rt-tab-sub {
+  stroke: var(--tgi-stroke-faint, #9ca3af);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  transition: stroke 0.2s ease;
+}
+.tgi.tgi-ribbonTab .rt-chev {
+  stroke: var(--tgi-stroke-muted, #4b5563);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.2s ease;
+}
+.tgi.tgi-ribbonTab:hover .rt-frame,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-frame {
+  stroke: var(--tgi-stroke-hover, #111827);
+}
+.tgi.tgi-ribbonTab:hover .rt-strip-fill,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-strip-fill {
+  fill: var(--tgi-accent-bg, rgba(37, 99, 235, 0.06));
+}
+.tgi.tgi-ribbonTab:hover .rt-tab-fill,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-tab-fill {
+  fill: var(--tgi-accent-bg, rgba(37, 99, 235, 0.14));
+}
+.tgi.tgi-ribbonTab:hover .rt-bar-line,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-bar-line,
+.tgi.tgi-ribbonTab:hover .rt-tab-sep,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-tab-sep {
+  stroke: var(--tgi-accent, #2563eb);
+}
+.tgi.tgi-ribbonTab:hover .rt-tab-sub,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-tab-sub {
+  stroke: var(--tgi-stroke-subtle, #6b7280);
+}
+.tgi.tgi-ribbonTab:hover .rt-chev,
+:where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"]):hover .tgi.tgi-ribbonTab .rt-chev {
+  stroke: var(--tgi-accent, #2563eb);
+  transform: translateY(-0.65px);
 }
 
 /* Icon: samples */

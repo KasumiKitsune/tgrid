@@ -94,11 +94,22 @@
   overflow: visible;
 }
 
+.ribbon-tabs-wrap {
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+  margin-bottom: -1px;
+}
+
 .ribbon-tabs {
   display: inline-flex;
   align-items: stretch;
+  flex: 1 1 auto;
   gap: 2px;
   min-width: 0;
+  height: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -106,6 +117,52 @@
 
 .ribbon-tabs::-webkit-scrollbar {
   display: none;
+}
+
+.ribbon-tabs-overflow-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex-shrink: 0;
+  padding-left: 4px;
+  margin-left: 2px;
+  margin-bottom: 1px;
+  background: var(--bg-bar);
+  border-left: 1px solid var(--rule);
+}
+
+.ribbon-bar button.ribbon-tab-scroll-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  justify-content: center;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.ribbon-bar button.ribbon-tab-scroll-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.ribbon-bar button.ribbon-tab-scroll-btn:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.ribbon-bar button.ribbon-tab-overflow-btn {
+  height: 20px;
+  padding: 0 5px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.ribbon-bar button.ribbon-tab-overflow-btn.is-open,
+.ribbon-bar button.ribbon-tab-overflow-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--ink);
 }
 
 .ribbon-bar button.ribbon-tab {
@@ -117,7 +174,6 @@
   border: none;
   border-top: 2.5px solid transparent;
   border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
   font-weight: 500;
   flex-shrink: 0;
   box-sizing: border-box;

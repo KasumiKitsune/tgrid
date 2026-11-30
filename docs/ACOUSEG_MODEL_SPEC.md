@@ -236,3 +236,10 @@ python train_seg_v2.py \
 cargo test -p tg-core --test nn_parity_test
 npm run build:wasm
 ```
+
+### 6.3 应用内方言模型适配与运行时热切换
+
+对于常规方言音系差异或特定 VOT 标界惯例，无需配置 Python 环境或重新编译 Rust/WASM，T·Grid 已在核心引擎与内置插件中直接提供运行时模型热切换与应用内冻结主干输出头适配能力：
+
+- **运行时 `ModelRegistry` 热切换**（`crates/tg-core/src/nn/mod.rs`）：通过 `inspect_tgnn_bytes` 校验 `.tgnn v2` 文件头（`version = 2`、`arch_id = 3`）与 IEEE CRC32 后，调用 `set_active_seg2_model_bytes` 以原子引用计数（`Arc<SegNetV2>`）即时替换当前生效的边界分割模型；调用 `reset_active_seg2_model` 可随时切回编译期内置的 `tgrid-seg-2.0.tgnn`，`active_models_info` 用于查询当前激活配置。
+- **应用内冻结主干输出头微调**（`crates/tg-core/src/nn/finetune.rs::SegFinetuneSession` 与内置插件 `tgrid.dialect-finetune`「方言模型适配」）：读取当前文档或字表项目中已核校的 `.TextGrid` 与音频样本，对冻结主干（`L00–L25`）逐样本执行一次前向提取并缓存特征，随后按轮次（`prepare()` → `step_epoch()` → `finish()`）以解析反向传播与 AdamW 仅优化轻量音素/音节输出头（`L26–L29`），结合 Focal BCE、原模型软标签蒸馏与预训练权重 L2 锚定正则及留出验证集选优，最终无损重打包为标准 `.tgnn v2` 权重，支持直接在应用内激活切换与导出分享。

@@ -1,0 +1,805 @@
+import type { Interval, TextGrid, Tier } from '../../../bridge/types.ts';
+import { computeEqualSplitCuts, roundSplitTimeClean } from '../../../utils/intervalSplit.ts';
+import { convertMandarinText, type PolyphoneOverrideMap } from './converter.ts';
+import type {
+  AlignMode,
+  ConversionPreviewRow,
+  ConvertedSyllableUnit,
+  MandarinPluginConfig,
+  PolyphoneCandidate
+} from './types.ts';
+
+const BOUNDARY_EPS = 1e-6;
+const MIN_INTERVAL_DUR = 1e-9;
+
+export interface BuildPreviewOptions {
+  selectedIntervalIndices?: readonly number[];
+  playRange?: { start: number; end: number } | null;
+  polyphoneOverrides?: PolyphoneOverrideMap;
+  /** Precomputed interior acoustic cuts keyed by ConversionPreviewRow.intervalIndex */
+  acousticCutsByInterval?: ReadonlyMap<number, readonly number[]>;
+}
+
+export interface PlannedTierAction {
+  role: 'pinyin' | 'ipa';
+  mode: 'create' | 'update';
+  targetTierName: string;
+  existingTierIndex?: number;
+  insertAfterTierIndex: number;
+  intervals: Interval[];
+}
+
+export interface MandarinConversionPlan {
+  rows: ConversionPreviewRow[];
+  polyphones: PolyphoneCandidate[];
+  tierActions: PlannedTierAction[];
+  summary: {
+    totalRows: number;
+    convertedRows: number;
+    polyphoneCount: number;
+    createdTierNames: string[];
+    updatedTierNames: string[];
+  };
+}
+
+export interface TierMutationContext {
+  editTier: (tierIndex: number) => Tier | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Tier Name Deduplication & Split Cut Computation
+// ---------------------------------------------------------------------------
+
+export function deduplicateTierName(
+  baseName: string,
+  existingNames: ReadonlySet<string>
+): string {
+  const clean = baseName.trim() || 'tier';
+  if (!existingNames.has(clean)) return clean;
+  let suffix = 2;
+  while (existingNames.has(`${clean}_${suffix}`)) {
+    suffix++;
+  }
+  return `${clean}_${suffix}`;
+}
+
+export function computeWeightedSplitCuts(
+  xmin: number,
+  xmax: number,
+  weights: readonly number[]
+): number[] | null {
+  const count = weights.length;
+  if (
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(xmax) ||
+    xmax <= xmin ||
+    count < 2
+  ) {
+    return null;
+  }
+
+  const totalWeight = weights.reduce(
+    (sum, w) => sum + (Number.isFinite(w) && w > 0 ? w : 1),
+    0
+  );
+  if (totalWeight <= 0) {
+    return computeEqualSplitCuts(xmin, xmax, count);
+  }
+
+  // Check if all weights are effectively uniform -> delegate to computeEqualSplitCuts
+  const firstW = Number.isFinite(weights[0]) && weights[0] > 0 ? weights[0] : 1;
+  const isUniform = weights.every(
+    (w) => Math.abs((Number.isFinite(w) && w > 0 ? w : 1) - firstW) < 1e-6
+  );
+  if (isUniform) {
+    return computeEqualSplitCuts(xmin, xmax, count);
+  }
+
+  const span = xmax - xmin;
+  const minStep = span / count;
+  if (minStep <= 1e-7) return null;
+  const useRound = minStep >= 1e-4;
+
+  const cuts: number[] = [xmin];
+  let accum = 0;
+  for (let k = 0; k < count - 1; k++) {
+    const w = Number.isFinite(weights[k]) && weights[k] > 0 ? weights[k] : 1;
+    accum += w;
+    const rawT = xmin + (span * accum) / totalWeight;
+    const t = useRound ? roundSplitTimeClean(rawT) : rawT;
+    if (t <= cuts[cuts.length - 1] + MIN_INTERVAL_DUR || t >= xmax - MIN_INTERVAL_DUR) {
+      return computeEqualSplitCuts(xmin, xmax, count);
+    }
+    cuts.push(t);
+  }
+  cuts.push(xmax);
+  return cuts;
+}
+
+function validateAcousticCuts(
+  xmin: number,
+  xmax: number,
+  expectedInteriorCount: number,
+  cuts?: readonly number[]
+): number[] | null {
+  if (!cuts || cuts.length !== expectedInteriorCount) return null;
+  const full: number[] = [xmin];
+  for (const c of cuts) {
+    if (!Number.isFinite(c)) return null;
+    if (c <= full[full.length - 1] + MIN_INTERVAL_DUR || c >= xmax - MIN_INTERVAL_DUR) {
+      return null;
+    }
+    full.push(c);
+  }
+  full.push(xmax);
+  return full;
+}
+
+function buildSegmentsForRow(
+  row: ConversionPreviewRow,
+  role: 'pinyin' | 'ipa',
+  alignMode: AlignMode,
+  acousticCuts?: readonly number[]
+): Interval[] {
+  const joinedText = role === 'pinyin' ? row.pinyinText : row.ipaText;
+  if (alignMode === 'mirror-1to1') {
+    return [{ xmin: row.xmin, xmax: row.xmax, text: joinedText }];
+  }
+
+  const rawSyllables = row.syllables ?? [];
+  const activeSyllables = rawSyllables.filter((u) => {
+    const t = role === 'pinyin' ? u.pinyin : u.ipa;
+    return t.length > 0;
+  });
+
+  if (activeSyllables.length < 2) {
+    return [{ xmin: row.xmin, xmax: row.xmax, text: joinedText }];
+  }
+
+  const texts = activeSyllables.map((u) => (role === 'pinyin' ? u.pinyin : u.ipa));
+  const weights = activeSyllables.map((u) => u.durationWeight);
+
+  let cuts: number[] | null = null;
+  if (alignMode === 'split-acoustic') {
+    cuts = validateAcousticCuts(row.xmin, row.xmax, texts.length - 1, acousticCuts);
+  }
+  if (!cuts) {
+    cuts = computeWeightedSplitCuts(row.xmin, row.xmax, weights);
+  }
+  if (!cuts) {
+    return [{ xmin: row.xmin, xmax: row.xmax, text: joinedText }];
+  }
+
+  return texts.map((text, idx) => ({
+    xmin: cuts![idx],
+    xmax: cuts![idx + 1],
+    text
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Strict Contiguous Praat Tiling Normalization & Span Merging
+// ---------------------------------------------------------------------------
+
+interface PlannedSpan {
+  xmin: number;
+  xmax: number;
+  segments: Interval[];
+}
+
+export function normalizeContiguousIntervals(
+  rawIntervals: readonly Interval[],
+  tierXmin: number,
+  tierXmax: number
+): Interval[] {
+  if (!Number.isFinite(tierXmin) || !Number.isFinite(tierXmax) || tierXmax <= tierXmin) {
+    return [];
+  }
+  if (rawIntervals.length === 0) {
+    return [{ xmin: tierXmin, xmax: tierXmax, text: '' }];
+  }
+
+  const sorted = rawIntervals
+    .map((iv) => ({
+      xmin: Math.max(tierXmin, Math.min(tierXmax, iv.xmin)),
+      xmax: Math.max(tierXmin, Math.min(tierXmax, iv.xmax)),
+      text: iv.text ?? ''
+    }))
+    .filter((iv) => iv.xmax - iv.xmin > MIN_INTERVAL_DUR)
+    .sort((a, b) => a.xmin - b.xmin || a.xmax - b.xmax);
+
+  if (sorted.length === 0) {
+    return [{ xmin: tierXmin, xmax: tierXmax, text: '' }];
+  }
+
+  const out: Interval[] = [];
+  let cursor = tierXmin;
+
+  for (const iv of sorted) {
+    let segStart = iv.xmin;
+    const segEnd = iv.xmax;
+
+    // Snap micro-gap / micro-overlap to cursor
+    if (Math.abs(segStart - cursor) <= BOUNDARY_EPS) {
+      segStart = cursor;
+    } else if (segStart > cursor + BOUNDARY_EPS) {
+      // Fill gap with empty interval
+      out.push({ xmin: cursor, xmax: segStart, text: '' });
+      cursor = segStart;
+    } else if (segStart < cursor) {
+      // Clamp overlap forward
+      segStart = cursor;
+    }
+
+    if (segEnd - segStart <= MIN_INTERVAL_DUR) {
+      continue;
+    }
+
+    out.push({ xmin: segStart, xmax: segEnd, text: iv.text });
+    cursor = segEnd;
+  }
+
+  if (out.length === 0) {
+    return [{ xmin: tierXmin, xmax: tierXmax, text: '' }];
+  }
+
+  // Ensure exact terminal closure at tierXmax
+  if (tierXmax - cursor > BOUNDARY_EPS) {
+    out.push({ xmin: cursor, xmax: tierXmax, text: '' });
+  } else {
+    out[out.length - 1].xmax = tierXmax;
+  }
+
+  // Exact boundary equality pass (gap === 0)
+  out[0].xmin = tierXmin;
+  for (let i = 1; i < out.length; i++) {
+    out[i].xmin = out[i - 1].xmax;
+  }
+  out[out.length - 1].xmax = tierXmax;
+
+  return out.filter((iv) => iv.xmax - iv.xmin > MIN_INTERVAL_DUR);
+}
+
+function mergeSpansIntoExistingTier(
+  existingIntervals: readonly Interval[],
+  tierXmin: number,
+  tierXmax: number,
+  spans: readonly PlannedSpan[],
+  fillEmptyOnly: boolean
+): Interval[] {
+  let current = normalizeContiguousIntervals(existingIntervals, tierXmin, tierXmax);
+  if (spans.length === 0) return current;
+
+  const sortedSpans = [...spans].sort((a, b) => a.xmin - b.xmin);
+
+  for (const span of sortedSpans) {
+    if (span.xmax - span.xmin <= MIN_INTERVAL_DUR) continue;
+    const next: Interval[] = [];
+
+    if (!fillEmptyOnly) {
+      let inserted = false;
+      for (const iv of current) {
+        // Completely before span
+        if (iv.xmax <= span.xmin + BOUNDARY_EPS) {
+          next.push({ ...iv });
+          continue;
+        }
+        // Completely after span
+        if (iv.xmin >= span.xmax - BOUNDARY_EPS) {
+          if (!inserted) {
+            for (const seg of span.segments) next.push({ ...seg });
+            inserted = true;
+          }
+          next.push({ ...iv });
+          continue;
+        }
+        // Left remainder before span.xmin
+        if (iv.xmin < span.xmin - BOUNDARY_EPS) {
+          next.push({ xmin: iv.xmin, xmax: span.xmin, text: iv.text });
+        }
+        if (!inserted) {
+          for (const seg of span.segments) next.push({ ...seg });
+          inserted = true;
+        }
+        // Right remainder after span.xmax
+        if (iv.xmax > span.xmax + BOUNDARY_EPS) {
+          next.push({ xmin: span.xmax, xmax: iv.xmax, text: iv.text });
+        }
+      }
+      if (!inserted) {
+        for (const seg of span.segments) next.push({ ...seg });
+      }
+      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
+    } else {
+      // Fill empty only: preserve every non-empty existing sub-interval verbatim
+      for (const iv of current) {
+        if (iv.xmax <= span.xmin + BOUNDARY_EPS || iv.xmin >= span.xmax - BOUNDARY_EPS) {
+          next.push({ ...iv });
+          continue;
+        }
+        if (iv.text.trim().length > 0) {
+          // Existing interval already has annotation -> never overwrite
+          next.push({ ...iv });
+          continue;
+        }
+
+        // Empty existing interval overlapping [span.xmin, span.xmax]
+        const overlapStart = Math.max(iv.xmin, span.xmin);
+        const overlapEnd = Math.min(iv.xmax, span.xmax);
+        if (iv.xmin < overlapStart - BOUNDARY_EPS) {
+          next.push({ xmin: iv.xmin, xmax: overlapStart, text: '' });
+        }
+
+        // Clip planned segments to [overlapStart, overlapEnd]
+        const clipped: Interval[] = [];
+        for (const seg of span.segments) {
+          const s0 = Math.max(overlapStart, seg.xmin);
+          const s1 = Math.min(overlapEnd, seg.xmax);
+          if (s1 - s0 > MIN_INTERVAL_DUR) {
+            clipped.push({ xmin: s0, xmax: s1, text: seg.text });
+          }
+        }
+        if (clipped.length > 0) {
+          next.push(...clipped);
+        } else {
+          next.push({ xmin: overlapStart, xmax: overlapEnd, text: '' });
+        }
+
+        if (iv.xmax > overlapEnd + BOUNDARY_EPS) {
+          next.push({ xmin: overlapEnd, xmax: iv.xmax, text: '' });
+        }
+      }
+      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
+    }
+  }
+
+  return current;
+}
+
+// ---------------------------------------------------------------------------
+// Preview Plan Builder (Pure — Never Mutates Source TextGrid)
+// ---------------------------------------------------------------------------
+
+function getSourceIntervalTier(tg: TextGrid, tierIndex: number): Tier | null {
+  const tier = tg.tiers[tierIndex];
+  if (!tier || tier.kind !== 'intervalTier') return null;
+  return tier;
+}
+
+function selectTargetIntervalIndices(
+  tier: Tier,
+  config: MandarinPluginConfig,
+  options?: BuildPreviewOptions
+): number[] {
+  const count = tier.intervals.length;
+  if (config.tierScope === 'selected') {
+    const selected = options?.selectedIntervalIndices ?? [];
+    return selected.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < count);
+  }
+  if (config.tierScope === 'playRange' && options?.playRange) {
+    const { start, end } = options.playRange;
+    const out: number[] = [];
+    for (let i = 0; i < count; i++) {
+      const iv = tier.intervals[i];
+      if (iv.xmax > start + BOUNDARY_EPS && iv.xmin < end - BOUNDARY_EPS) {
+        out.push(i);
+      }
+    }
+    return out;
+  }
+  return Array.from({ length: count }, (_, i) => i);
+}
+
+async function buildManualRows(
+  tg: TextGrid,
+  config: MandarinPluginConfig,
+  options?: BuildPreviewOptions
+): Promise<ConversionPreviewRow[]> {
+  const rawManual = config.manualText ?? '';
+  const lines = rawManual
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return [];
+
+  const refTier = getSourceIntervalTier(tg, config.sourceTierIndex);
+
+  if (config.manualTargetMode === 'selected-interval') {
+    const selIdx = options?.selectedIntervalIndices?.[0] ?? 0;
+    const targetIv =
+      refTier && selIdx >= 0 && selIdx < refTier.intervals.length
+        ? refTier.intervals[selIdx]
+        : { xmin: tg.xmin, xmax: tg.xmax, text: '' };
+    const joined = lines.join(' ');
+    const conv = await convertMandarinText(joined, config, {
+      intervalIndex: selIdx,
+      timeSec: (targetIv.xmin + targetIv.xmax) / 2,
+      polyphoneOverrides: options?.polyphoneOverrides
+    });
+    return [
+      {
+        intervalIndex: selIdx,
+        xmin: targetIv.xmin,
+        xmax: targetIv.xmax,
+        sourceText: joined,
+        pinyinText: conv.pinyinText,
+        ipaText: conv.ipaText,
+        polyphones: conv.polyphones,
+        syllables: conv.syllables
+      }
+    ];
+  }
+
+  if (config.manualTargetMode === 'non-empty-intervals' && refTier) {
+    const nonEmpty: Array<{ index: number; iv: Interval }> = [];
+    for (let i = 0; i < refTier.intervals.length; i++) {
+      const iv = refTier.intervals[i];
+      if (iv.text.trim().length === 0) continue;
+      if (config.tierScope === 'playRange' && options?.playRange) {
+        if (
+          iv.xmax <= options.playRange.start + BOUNDARY_EPS ||
+          iv.xmin >= options.playRange.end - BOUNDARY_EPS
+        ) {
+          continue;
+        }
+      }
+      nonEmpty.push({ index: i, iv });
+    }
+    if (nonEmpty.length === 0) return [];
+
+    // Single line across multiple non-empty intervals -> map syllables 1-by-1 when possible
+    if (lines.length === 1 && nonEmpty.length >= 2) {
+      const conv = await convertMandarinText(lines[0], config, {
+        intervalIndex: nonEmpty[0].index,
+        timeSec: (nonEmpty[0].iv.xmin + nonEmpty[0].iv.xmax) / 2,
+        polyphoneOverrides: options?.polyphoneOverrides
+      });
+      const syls = conv.syllables;
+      if (syls.length >= nonEmpty.length) {
+        const rows: ConversionPreviewRow[] = [];
+        const baseChunk = Math.floor(syls.length / nonEmpty.length);
+        const remainder = syls.length % nonEmpty.length;
+        let offset = 0;
+        for (let k = 0; k < nonEmpty.length; k++) {
+          const take = baseChunk + (k < remainder ? 1 : 0);
+          const slice: ConvertedSyllableUnit[] = syls.slice(offset, offset + take);
+          offset += take;
+          const { index, iv } = nonEmpty[k];
+          rows.push({
+            intervalIndex: index,
+            xmin: iv.xmin,
+            xmax: iv.xmax,
+            sourceText: slice.map((u) => u.sourceText).join(''),
+            pinyinText: slice.map((u) => u.pinyin).filter(Boolean).join(' '),
+            ipaText: slice.map((u) => u.ipa).filter(Boolean).join(' '),
+            polyphones: k === 0 ? conv.polyphones : [],
+            syllables: slice
+          });
+        }
+        return rows;
+      }
+    }
+
+    const pairCount = Math.min(lines.length, nonEmpty.length);
+    const rows: ConversionPreviewRow[] = [];
+    for (let k = 0; k < pairCount; k++) {
+      const { index, iv } = nonEmpty[k];
+      const line = lines[k];
+      const conv = await convertMandarinText(line, config, {
+        intervalIndex: index,
+        timeSec: (iv.xmin + iv.xmax) / 2,
+        polyphoneOverrides: options?.polyphoneOverrides
+      });
+      rows.push({
+        intervalIndex: index,
+        xmin: iv.xmin,
+        xmax: iv.xmax,
+        sourceText: line,
+        pinyinText: conv.pinyinText,
+        ipaText: conv.ipaText,
+        polyphones: conv.polyphones,
+        syllables: conv.syllables
+      });
+    }
+    return rows;
+  }
+
+  // 'full-span' (or fallback when no reference tier exists)
+  if (lines.length >= 2 && config.alignMode === 'mirror-1to1') {
+    const cuts = computeEqualSplitCuts(tg.xmin, tg.xmax, lines.length);
+    const rows: ConversionPreviewRow[] = [];
+    for (let k = 0; k < lines.length; k++) {
+      const xmin = cuts ? cuts[k] : tg.xmin;
+      const xmax = cuts ? cuts[k + 1] : tg.xmax;
+      const conv = await convertMandarinText(lines[k], config, {
+        intervalIndex: k,
+        timeSec: (xmin + xmax) / 2,
+        polyphoneOverrides: options?.polyphoneOverrides
+      });
+      rows.push({
+        intervalIndex: k,
+        xmin,
+        xmax,
+        sourceText: lines[k],
+        pinyinText: conv.pinyinText,
+        ipaText: conv.ipaText,
+        polyphones: conv.polyphones,
+        syllables: conv.syllables
+      });
+    }
+    return rows;
+  }
+
+  const joined = lines.join(' ');
+  const conv = await convertMandarinText(joined, config, {
+    intervalIndex: 0,
+    timeSec: (tg.xmin + tg.xmax) / 2,
+    polyphoneOverrides: options?.polyphoneOverrides
+  });
+  return [
+    {
+      intervalIndex: 0,
+      xmin: tg.xmin,
+      xmax: tg.xmax,
+      sourceText: joined,
+      pinyinText: conv.pinyinText,
+      ipaText: conv.ipaText,
+      polyphones: conv.polyphones,
+      syllables: conv.syllables
+    }
+  ];
+}
+
+export async function buildMandarinConversionPlan(
+  tg: TextGrid,
+  config: MandarinPluginConfig,
+  options?: BuildPreviewOptions
+): Promise<MandarinConversionPlan> {
+  let rows: ConversionPreviewRow[] = [];
+  const sourceTier = getSourceIntervalTier(tg, config.sourceTierIndex);
+
+  if (config.inputMode === 'tier') {
+    if (sourceTier) {
+      const targetIndices = selectTargetIntervalIndices(sourceTier, config, options);
+      for (const idx of targetIndices) {
+        const iv = sourceTier.intervals[idx];
+        const conv = await convertMandarinText(iv.text, config, {
+          intervalIndex: idx,
+          timeSec: (iv.xmin + iv.xmax) / 2,
+          polyphoneOverrides: options?.polyphoneOverrides
+        });
+        rows.push({
+          intervalIndex: idx,
+          xmin: iv.xmin,
+          xmax: iv.xmax,
+          sourceText: iv.text,
+          pinyinText: conv.pinyinText,
+          ipaText: conv.ipaText,
+          polyphones: conv.polyphones,
+          syllables: conv.syllables
+        });
+      }
+    }
+  } else {
+    rows = await buildManualRows(tg, config, options);
+  }
+
+  const allPolyphones: PolyphoneCandidate[] = [];
+  for (const r of rows) {
+    allPolyphones.push(...r.polyphones);
+  }
+
+  const tierActions: PlannedTierAction[] = [];
+  const reservedNames = new Set(tg.tiers.map((t) => t.name));
+  const roles: Array<{ role: 'pinyin' | 'ipa'; enabled: boolean; desiredName: string }> = [
+    { role: 'pinyin', enabled: config.generatePinyin, desiredName: config.pinyinTierName || 'pinyin' },
+    { role: 'ipa', enabled: config.generateIpa, desiredName: config.ipaTierName || 'ipa' }
+  ];
+
+  const tierXmin = sourceTier ? sourceTier.xmin : tg.xmin;
+  const tierXmax = sourceTier ? sourceTier.xmax : tg.xmax;
+  const insertAfterTierIndex =
+    sourceTier && config.sourceTierIndex >= 0 && config.sourceTierIndex < tg.tiers.length
+      ? config.sourceTierIndex
+      : tg.tiers.length - 1;
+
+  for (const { role, enabled, desiredName } of roles) {
+    if (!enabled) continue;
+
+    // Build planned spans for active rows
+    const plannedSpans: PlannedSpan[] = rows.map((row) => ({
+      xmin: row.xmin,
+      xmax: row.xmax,
+      segments: buildSegmentsForRow(
+        row,
+        role,
+        config.alignMode,
+        options?.acousticCutsByInterval?.get(row.intervalIndex)
+      )
+    }));
+
+    const existingIdx =
+      config.writeMode === 'create-new'
+        ? -1
+        : tg.tiers.findIndex((t) => t.kind === 'intervalTier' && t.name === desiredName);
+
+    if (existingIdx >= 0) {
+      const existingTier = tg.tiers[existingIdx];
+      const mergedIntervals = mergeSpansIntoExistingTier(
+        existingTier.intervals,
+        existingTier.xmin,
+        existingTier.xmax,
+        plannedSpans,
+        config.writeMode === 'fill-empty-only'
+      );
+      tierActions.push({
+        role,
+        mode: 'update',
+        targetTierName: existingTier.name,
+        existingTierIndex: existingIdx,
+        insertAfterTierIndex,
+        intervals: mergedIntervals
+      });
+    } else {
+      const targetName = deduplicateTierName(desiredName, reservedNames);
+      reservedNames.add(targetName);
+
+      // Start from source tier geometry (empty text) when in tier mode so out-of-scope
+      // boundaries remain mirrored cleanly, or blank [tierXmin, tierXmax] for manual mode
+      const baseIntervals: Interval[] =
+        config.inputMode === 'tier' && sourceTier
+          ? sourceTier.intervals.map((iv) => ({ xmin: iv.xmin, xmax: iv.xmax, text: '' }))
+          : [{ xmin: tierXmin, xmax: tierXmax, text: '' }];
+
+      const builtIntervals = mergeSpansIntoExistingTier(
+        baseIntervals,
+        tierXmin,
+        tierXmax,
+        plannedSpans,
+        false
+      );
+
+      tierActions.push({
+        role,
+        mode: 'create',
+        targetTierName: targetName,
+        insertAfterTierIndex,
+        intervals: builtIntervals
+      });
+    }
+  }
+
+  const createdTierNames = tierActions
+    .filter((a) => a.mode === 'create')
+    .map((a) => a.targetTierName);
+  const updatedTierNames = tierActions
+    .filter((a) => a.mode === 'update')
+    .map((a) => a.targetTierName);
+
+  return {
+    rows,
+    polyphones: allPolyphones,
+    tierActions,
+    summary: {
+      totalRows: rows.length,
+      convertedRows: rows.filter((r) => r.sourceText.trim().length > 0).length,
+      polyphoneCount: allPolyphones.length,
+      createdTierNames,
+      updatedTierNames
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Atomic produceTgMutation Applicator & Invariant Validator
+// ---------------------------------------------------------------------------
+
+function intervalsEqual(a: readonly Interval[], b: readonly Interval[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      Math.abs(a[i].xmin - b[i].xmin) > 1e-12 ||
+      Math.abs(a[i].xmax - b[i].xmax) > 1e-12 ||
+      a[i].text !== b[i].text
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Apply a precomputed `MandarinConversionPlan` inside `produceTgMutation(tg, (draft, ctx) => ...)`.
+ * Returns `true` if any tier was created or modified, `false` if no-op.
+ */
+export function applyMandarinConversionPlan(
+  draft: TextGrid,
+  ctx: TierMutationContext,
+  plan: MandarinConversionPlan
+): boolean {
+  if (plan.tierActions.length === 0) return false;
+  let changed = false;
+
+  // Step 1: Apply in-place updates BEFORE insertions so existingTierIndex stays valid
+  for (const action of plan.tierActions) {
+    if (action.mode !== 'update' || action.existingTierIndex === undefined) continue;
+    const existing = draft.tiers[action.existingTierIndex];
+    if (!existing || existing.kind !== 'intervalTier') continue;
+    if (intervalsEqual(existing.intervals, action.intervals)) continue;
+
+    const dTier = ctx.editTier(action.existingTierIndex);
+    if (!dTier || dTier.kind !== 'intervalTier') continue;
+    dTier.intervals = action.intervals.map((iv) => ({ ...iv }));
+    changed = true;
+  }
+
+  // Step 2: Insert newly created tiers in order right after insertAfterTierIndex
+  const createActions = plan.tierActions.filter((a) => a.mode === 'create');
+  let insertOffset = 0;
+  for (const action of createActions) {
+    const newTier: Tier = {
+      kind: 'intervalTier',
+      name: action.targetTierName,
+      xmin: action.intervals.length > 0 ? action.intervals[0].xmin : draft.xmin,
+      xmax:
+        action.intervals.length > 0
+          ? action.intervals[action.intervals.length - 1].xmax
+          : draft.xmax,
+      intervals: action.intervals.map((iv) => ({ ...iv })),
+      points: []
+    };
+    const insertIdx = Math.max(
+      0,
+      Math.min(draft.tiers.length, action.insertAfterTierIndex + 1 + insertOffset)
+    );
+    draft.tiers.splice(insertIdx, 0, newTier);
+    insertOffset++;
+    changed = true;
+  }
+
+  return changed;
+}
+
+/**
+ * Validate Praat TextGrid contiguous tiling invariants for an IntervalTier:
+ * - Non-empty intervals covering exact [tier.xmin, tier.xmax]
+ * - Gap / overlap <= 1e-9
+ * - Strictly positive duration (> 1e-12)
+ */
+export function validateContiguousTiling(tier: Tier): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (tier.kind !== 'intervalTier') {
+    return { ok: true, errors };
+  }
+  if (tier.intervals.length === 0) {
+    errors.push(`Tier "${tier.name}" has zero intervals.`);
+    return { ok: false, errors };
+  }
+  if (Math.abs(tier.intervals[0].xmin - tier.xmin) > 1e-9) {
+    errors.push(
+      `Tier "${tier.name}" first interval xmin (${tier.intervals[0].xmin}) != tier.xmin (${tier.xmin}).`
+    );
+  }
+  const last = tier.intervals[tier.intervals.length - 1];
+  if (Math.abs(last.xmax - tier.xmax) > 1e-9) {
+    errors.push(
+      `Tier "${tier.name}" last interval xmax (${last.xmax}) != tier.xmax (${tier.xmax}).`
+    );
+  }
+  for (let i = 0; i < tier.intervals.length; i++) {
+    const iv = tier.intervals[i];
+    if (!(iv.xmax - iv.xmin > 1e-12)) {
+      errors.push(`Tier "${tier.name}" interval[${i}] has non-positive duration: [${iv.xmin}, ${iv.xmax}].`);
+    }
+    if (i > 0) {
+      const prev = tier.intervals[i - 1];
+      const diff = Math.abs(iv.xmin - prev.xmax);
+      if (diff > 1e-9) {
+        errors.push(
+          `Tier "${tier.name}" gap/overlap of ${diff} between interval[${i - 1}].xmax (${prev.xmax}) and interval[${i}].xmin (${iv.xmin}).`
+        );
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}

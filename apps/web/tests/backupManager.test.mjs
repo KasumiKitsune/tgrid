@@ -1,0 +1,532 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import { existsSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+
+import {
+  BACKUP_SCHEMA_VERSION,
+  EXCLUDED_BACKUP_LOCAL_KEYS,
+  countCustomDictEntriesFromPluginSettings,
+  isBackupableAppSettingKey,
+  isZipSignature,
+  mergeMandarinPluginConfigJson,
+  validateBackupManifestShape
+} from '../src/utils/backupCore.ts';
+
+// Install minimal browser globals + ESM hooks so backupManager.ts / modelStore.ts /
+// host.ts / localLoader.ts can be imported and tested directly under `node --test`.
+const localStorageBacking = new Map();
+globalThis.localStorage = {
+  get length() {
+    return localStorageBacking.size;
+  },
+  key(index) {
+    return Array.from(localStorageBacking.keys())[index] ?? null;
+  },
+  getItem(key) {
+    return localStorageBacking.has(key) ? localStorageBacking.get(key) : null;
+  },
+  setItem(key, value) {
+    localStorageBacking.set(String(key), String(value));
+  },
+  removeItem(key) {
+    localStorageBacking.delete(String(key));
+  },
+  clear() {
+    localStorageBacking.clear();
+  }
+};
+
+const STUB_MODULES = {
+  'virtual:stub-platform-bridge': `
+    export function isTauriRuntime() { return false; }
+    export function getPlatformBridge() {
+      return {
+        async buildZipStore() { return new Uint8Array(); },
+        async openExternalUrl() {}
+      };
+    }
+  `,
+  'virtual:stub-editor-store': `
+    const state = {
+      tabs: [],
+      activeTabId: 'tab-1',
+      tg: { xmin: 0, xmax: 1, tiers: [] },
+      filename: 'test.TextGrid',
+      currentFilePath: null,
+      selection: null,
+      multiSelection: [],
+      lastActiveTierIndex: 0,
+      hiddenTierIndices: [],
+      viewDomain: null,
+      playRange: null,
+      currentTime: 0,
+      mode: 'edit',
+      docVersion: 1,
+      ribbonTab: 'annotate',
+      audioName: '',
+      audioSampleRate: 16000,
+      audioDuration: 0,
+      audioOffset: 0,
+      audioFilePath: null,
+      analysis: null,
+      setRibbonTab(t) { state.ribbonTab = t; },
+      setSidebarTab() {},
+      setSidebarOpen() {},
+      showToast() {},
+      setPlaybackTime() {},
+      setViewDomain() {},
+      setSelection() {},
+      commitTgMutation() { return false; }
+    };
+    export const useEditorStore = {
+      getState: () => state,
+      subscribe: () => () => {}
+    };
+  `,
+  'virtual:stub-tab-audio': `
+    export function getTabAudioBuffer() { return null; }
+  `,
+  'virtual:stub-vad-cache': `
+    export function invalidateAllVadCaches() {}
+    export function mixAudioBufferToMono() { return new Float32Array(0); }
+  `,
+  'virtual:stub-acoustic-snap': `
+    export function invalidateAcousticSnapCache() {}
+  `,
+  'virtual:stub-corpus-adapter': `
+    export function getCorpusAdapter() { return null; }
+  `
+};
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('/PlatformBridge')) {
+      return { url: 'virtual:stub-platform-bridge', shortCircuit: true };
+    }
+    if (specifier.endsWith('/useEditorStore')) {
+      return { url: 'virtual:stub-editor-store', shortCircuit: true };
+    }
+    if (specifier.endsWith('/tabAudioStore')) {
+      return { url: 'virtual:stub-tab-audio', shortCircuit: true };
+    }
+    if (specifier.endsWith('/vadCache')) {
+      return { url: 'virtual:stub-vad-cache', shortCircuit: true };
+    }
+    if (specifier.endsWith('/acousticSnapClient')) {
+      return { url: 'virtual:stub-acoustic-snap', shortCircuit: true };
+    }
+    if (specifier.endsWith('/workspaceAdapter')) {
+      return { url: 'virtual:stub-corpus-adapter', shortCircuit: true };
+    }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      if (!path.extname(base)) {
+        for (const ext of ['.ts', '.tsx', '.js', '.mjs']) {
+          if (existsSync(base + ext)) {
+            return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+          }
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url in STUB_MODULES) {
+      return {
+        format: 'module',
+        source: STUB_MODULES[url],
+        shortCircuit: true
+      };
+    }
+    return nextLoad(url, context);
+  }
+});
+
+const { applyBackupRestore, mergePluginHostPrefs } = await import('../src/utils/backupManager.ts');
+const { setModelBridgeHooks, useModelProfileStore } = await import('../src/plugins/modelStore.ts');
+const { usePluginStore, pluginHost } = await import('../src/plugins/host.ts');
+const {
+  PLUGIN_PREFS_STORAGE_KEY,
+  createPluginBlobStorage,
+  loadPluginHostPrefs,
+  saveLocalPluginRecord
+} = await import('../src/plugins/storage.ts');
+const { parseLocalPluginSingleJs, stripSingleRootDirectory } = await import('../src/plugins/localLoader.ts');
+
+// Helper: build a valid `.tgnn v2` binary buffer with valid IEEE CRC32
+function makeValidTgnnBytes(kind = 'seg', modelTag = 'test-dialect') {
+  const headerSize = 64;
+  const numLayers = 1;
+  const channelCount = 1;
+  const weightBytes = 16;
+  const payloadSize = numLayers * 20 + channelCount * 8 + weightBytes;
+  const buf = new Uint8Array(headerSize + payloadSize);
+  const view = new DataView(buf.buffer);
+
+  // Magic 'TGNN'
+  buf[0] = 0x54;
+  buf[1] = 0x47;
+  buf[2] = 0x4e;
+  buf[3] = 0x4e;
+  view.setUint16(4, 2, true); // version v2
+  view.setUint16(6, kind === 'vad' ? 2 : 3, true); // arch_id
+  view.setUint32(8, 16000, true); // sampleRate
+  view.setUint16(12, 160, true); // hopSamples
+  view.setUint16(14, 13, true); // inDim
+  view.setUint16(16, 2, true); // outDim
+  view.setUint16(18, 16, true); // hiddenDim
+  view.setUint16(20, numLayers, true);
+  view.setUint32(24, weightBytes, true);
+  view.setUint32(28, channelCount, true);
+
+  // Write payload bytes
+  for (let i = headerSize; i < buf.length; i++) {
+    buf[i] = (i * 17) & 0xff;
+  }
+
+  // Compute IEEE CRC32 over payload
+  let crc = 0xffffffff;
+  for (let i = headerSize; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let k = 0; k < 8; k++) {
+      crc = (crc & 1) !== 0 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+  }
+  view.setUint32(32, (crc ^ 0xffffffff) >>> 0, true);
+
+  const tagBytes = new TextEncoder().encode(modelTag);
+  buf.set(tagBytes.subarray(0, 28), 36);
+  return buf;
+}
+
+test('isBackupableAppSettingKey includes TGrid preferences and excludes session/draft/volatile keys', () => {
+  assert.equal(isBackupableAppSettingKey('tg_ui_scale_v1'), true);
+  assert.equal(isBackupableAppSettingKey('tg_f0_range_prefs_v1'), true);
+  assert.equal(isBackupableAppSettingKey('textgrid_export_prefs_v1'), true);
+  assert.equal(isBackupableAppSettingKey('tg_ipa_recent'), true);
+
+  // Excluded volatile / separate categories (corpus drafts live in separate IDB)
+  assert.equal(isBackupableAppSettingKey('tg_last_session_v1'), false);
+  assert.equal(isBackupableAppSettingKey('tgrid_last_dir_v1'), false);
+  assert.equal(isBackupableAppSettingKey('tg_has_opened_v1'), false);
+  assert.equal(isBackupableAppSettingKey('tg_plugins_prefs_v1'), false);
+  assert.equal(isBackupableAppSettingKey('tg_active_models_v1'), false);
+  assert.equal(isBackupableAppSettingKey('tg_plugin:tgrid.mandarin-pinyin-ipa:config'), false);
+  assert.equal(isBackupableAppSettingKey('unrelated_key'), false);
+
+  assert.equal(EXCLUDED_BACKUP_LOCAL_KEYS.has('tg_last_session_v1'), true);
+});
+
+test('countCustomDictEntriesFromPluginSettings counts non-empty customDict entries', () => {
+  const count = countCustomDictEntriesFromPluginSettings({
+    'tg_plugin:tgrid.mandarin-pinyin-ipa:config': JSON.stringify({
+      ipaPreset: 'sinological',
+      customDict: { 银行: 'yín háng', 乐清: 'yuè qīng', '': 'ignored' }
+    })
+  });
+  assert.equal(count, 2);
+  assert.equal(countCustomDictEntriesFromPluginSettings(undefined), 0);
+});
+
+test('mergeMandarinPluginConfigJson preserves existing local customDict entries in merge mode', () => {
+  const existing = JSON.stringify({
+    ipaPreset: 'broad',
+    customDict: { 本土词: 'běn tǔ cí', 银行: 'xíng' }
+  });
+  const incoming = JSON.stringify({
+    ipaPreset: 'sinological',
+    customDict: { 银行: 'yín háng', 新词: 'xīn cí' }
+  });
+  const merged = JSON.parse(mergeMandarinPluginConfigJson(existing, incoming));
+  assert.equal(merged.ipaPreset, 'sinological');
+  assert.deepEqual(merged.customDict, {
+    本土词: 'běn tǔ cí',
+    银行: 'yín háng',
+    新词: 'xīn cí'
+  });
+});
+
+test('validateBackupManifestShape validates schema and rejects non-TGrid JSON', () => {
+  const valid = validateBackupManifestShape({
+    app: 'tgrid',
+    schemaVersion: BACKUP_SCHEMA_VERSION,
+    appVersion: '0.2.1',
+    createdAt: 1732920000000,
+    includesSettings: true,
+    includesAssets: false,
+    appSettings: { tg_ui_scale_v1: '1.1' }
+  });
+  assert.equal(valid.app, 'tgrid');
+  assert.equal(valid.schemaVersion, 1);
+  assert.equal(valid.includesSettings, true);
+
+  assert.throws(
+    () => validateBackupManifestShape({ app: 'other', schemaVersion: 1 }),
+    /不是 TGrid 备份文件/
+  );
+  assert.throws(
+    () => validateBackupManifestShape({ app: 'tgrid', schemaVersion: 99 }),
+    /不受当前版本支持/
+  );
+
+  assert.equal(isZipSignature(new Uint8Array([0x50, 0x4b, 0x03, 0x04])), true);
+  assert.equal(isZipSignature(new Uint8Array([0x7b, 0x22, 0x61, 0x22])), false);
+});
+
+test('mergePluginHostPrefs preserves and merges ribbonTabIds and knownRibbonPluginIds', () => {
+  const merged = mergePluginHostPrefs(
+    {
+      enabledIds: ['builtin.a', 'local.one'],
+      pinnedIds: ['builtin.a'],
+      lastActivePluginId: 'builtin.a',
+      knownBuiltinIds: ['builtin.a'],
+      ribbonTabIds: ['builtin.a'],
+      knownRibbonPluginIds: ['builtin.a']
+    },
+    {
+      enabledIds: ['builtin.a', 'builtin.b'],
+      pinnedIds: ['builtin.b', 'local.one', 'local.extra'],
+      lastActivePluginId: 'builtin.b',
+      knownBuiltinIds: ['builtin.b'],
+      ribbonTabIds: ['builtin.b', 'builtin.a'],
+      knownRibbonPluginIds: ['builtin.b']
+    }
+  );
+
+  assert.deepEqual(merged.enabledIds, ['builtin.a', 'local.one', 'builtin.b']);
+  assert.deepEqual(merged.pinnedIds, ['builtin.a', 'builtin.b', 'local.one']);
+  assert.equal(merged.lastActivePluginId, 'builtin.a');
+  assert.deepEqual(merged.knownBuiltinIds, ['builtin.a', 'builtin.b']);
+  assert.deepEqual(merged.ribbonTabIds, ['builtin.a', 'builtin.b']);
+  assert.deepEqual(merged.knownRibbonPluginIds, ['builtin.a', 'builtin.b']);
+});
+
+test('applyBackupRestore preserves model IDs, keeps repeated merge idempotent, restores ribbonTabIds & activeModels, and cleans blobs on overwrite', async () => {
+  localStorage.clear();
+
+  // Register a dummy builtin plugin with a ribbonTab so rehydrateLocalPluginsFromStorage keeps its ribbonTabId
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: 'test.builtin-ribbon',
+        version: '1.0.0',
+        name: 'Test Ribbon Plugin',
+        shortTitle: 'Test',
+        description: 'Test',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: [],
+        source: 'builtin',
+        contributes: {
+          ribbonTab: { id: 'main', label: '测试页签', defaultVisible: false }
+        }
+      }
+    },
+    undefined,
+    { defaultEnabled: true, defaultPinned: false }
+  );
+  await usePluginStore.getState().init();
+
+  const segBytes = makeValidTgnnBytes('seg', 'wenzhou-seg');
+  const vadBytes = makeValidTgnnBytes('vad', 'wenzhou-vad');
+
+  const bundle = {
+    format: 'archive',
+    fileName: 'test.tgrid-backup',
+    createdAt: 1732920000000,
+    appVersion: '0.2.1',
+    includesSettings: true,
+    includesAssets: true,
+    appSettingsCount: 0,
+    pluginSettingsCount: 1,
+    customDictCount: 0,
+    modelCount: 2,
+    modelBytes: segBytes.byteLength + vadBytes.byteLength,
+    localPluginCount: 0,
+    manifest: {
+      app: 'tgrid',
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      appVersion: '0.2.1',
+      createdAt: 1732920000000,
+      includesSettings: true,
+      includesAssets: true,
+      appSettings: {},
+      pluginSettings: {
+        'tg_plugin:test.builtin-ribbon:opt': JSON.stringify('enabled')
+      },
+      pluginPrefs: {
+        enabledIds: ['test.builtin-ribbon'],
+        pinnedIds: ['test.builtin-ribbon'],
+        lastActivePluginId: 'test.builtin-ribbon',
+        knownBuiltinIds: ['test.builtin-ribbon'],
+        ribbonTabIds: ['test.builtin-ribbon'],
+        knownRibbonPluginIds: ['test.builtin-ribbon']
+      },
+      activeModels: {
+        segId: 'mdl_seg_orig_001',
+        vadId: null
+      },
+      models: [
+        {
+          profile: {
+            id: 'mdl_seg_orig_001',
+            name: '温州话边界模型',
+            kind: 'seg',
+            createdAt: 1732900000000,
+            sizeBytes: segBytes.byteLength,
+            source: 'trained'
+          },
+          fileName: 'models/01_mdl_seg_orig_001.tgnn'
+        },
+        {
+          profile: {
+            id: 'mdl_vad_orig_002',
+            name: '温州话语音检测模型',
+            kind: 'vad',
+            createdAt: 1732900001000,
+            sizeBytes: vadBytes.byteLength,
+            source: 'trained'
+          },
+          fileName: 'models/02_mdl_vad_orig_002.tgnn'
+        }
+      ],
+      localPlugins: []
+    },
+    modelFiles: new Map([
+      ['models/01_mdl_seg_orig_001.tgnn', segBytes],
+      ['models/02_mdl_vad_orig_002.tgnn', vadBytes]
+    ])
+  };
+
+  const pushedBridgeCalls = [];
+  setModelBridgeHooks({
+    setActiveSegModelBytes: (_bytes, profileId) => {
+      pushedBridgeCalls.push({ kind: 'seg', profileId });
+    },
+    setActiveVadModelBytes: (_bytes, profileId) => {
+      pushedBridgeCalls.push({ kind: 'vad', profileId });
+    },
+    resetBuiltinModel: () => {}
+  });
+
+  // First merge restore
+  const res1 = await applyBackupRestore(bundle, 'merge');
+  assert.equal(res1.restoredModels, 2);
+  assert.equal(res1.restoredPluginSettings, 1);
+  assert.equal(res1.needsReloadHint, true);
+
+  const modelState1 = useModelProfileStore.getState();
+  assert.equal(modelState1.profiles.length, 2);
+  assert.ok(modelState1.profiles.some((p) => p.id === 'mdl_seg_orig_001' && p.name === '温州话边界模型'));
+  assert.ok(modelState1.profiles.some((p) => p.id === 'mdl_vad_orig_002' && p.name === '温州话语音检测模型'));
+  // activeModels.segId activated because prior active was builtin (null); vadId remained builtin (null)
+  assert.equal(modelState1.activeSegId, 'mdl_seg_orig_001');
+  assert.equal(modelState1.activeVadId, null);
+  assert.deepEqual(pushedBridgeCalls, [{ kind: 'seg', profileId: 'mdl_seg_orig_001' }]);
+
+  // Restored pluginPrefs (including ribbonTabIds) survived rehydrateLocalPluginsFromStorage!
+  const storedPrefs = loadPluginHostPrefs();
+  assert.ok(storedPrefs.ribbonTabIds?.includes('test.builtin-ribbon'));
+  assert.ok(usePluginStore.getState().ribbonTabIds.includes('test.builtin-ribbon'));
+  assert.ok(usePluginStore.getState().pinnedIds.includes('test.builtin-ribbon'));
+
+  // Second identical merge restore MUST be 100% idempotent with ZERO duplicate `（恢复）` models
+  const res2 = await applyBackupRestore(bundle, 'merge');
+  assert.equal(res2.restoredModels, 0);
+  const modelState2 = useModelProfileStore.getState();
+  assert.equal(modelState2.profiles.length, 2);
+  assert.equal(
+    modelState2.profiles.some((p) => p.name.includes('（恢复）')),
+    false
+  );
+
+  // Overwrite restore must also delete blobs belonging to removed local plugins
+  await saveLocalPluginRecord({
+    id: 'local.old-blob-plugin',
+    manifest: {
+      id: 'local.old-blob-plugin',
+      version: '1.0.0',
+      name: 'Old Local',
+      shortTitle: 'Old',
+      description: '',
+      platforms: ['web', 'singlefile', 'desktop'],
+      permissions: [],
+      source: 'local'
+    },
+    sourceCode: 'export const plugin = {};',
+    trustState: 'pending-trust',
+    trustedPermissions: [],
+    installedAt: Date.now()
+  });
+  const blobApi = createPluginBlobStorage('local.old-blob-plugin');
+  await blobApi.put('cache.bin', new Uint8Array([1, 2, 3]));
+  assert.deepEqual(await blobApi.list(), ['cache.bin']);
+
+  // In overwrite mode with activeModels.segId = null, activeSegId resets back to built-in (null)
+  const overwriteBundle = {
+    ...bundle,
+    manifest: {
+      ...bundle.manifest,
+      activeModels: { segId: null, vadId: 'mdl_vad_orig_002' }
+    }
+  };
+  const res3 = await applyBackupRestore(overwriteBundle, 'overwrite');
+  assert.equal(res3.restoredModels, 2);
+  assert.deepEqual(await blobApi.list(), []);
+  assert.equal(useModelProfileStore.getState().activeSegId, null);
+  assert.equal(useModelProfileStore.getState().activeVadId, 'mdl_vad_orig_002');
+  assert.ok(localStorage.getItem(PLUGIN_PREFS_STORAGE_KEY));
+});
+
+test('parseLocalPluginSingleJs statically parses manifest without executing top-level JS', async () => {
+  globalThis.__TGRID_UNTRUSTED_EXECUTED__ = false;
+
+  const maliciousJs = `
+    globalThis.__TGRID_UNTRUSTED_EXECUTED__ = true;
+    throw new Error('Untrusted JS must never execute during import');
+    export const manifest = {
+      id: 'local.static-demo',
+      version: '1.2.0',
+      name: 'Static Demo',
+      permissions: ['document:read'],
+    };
+  `;
+  const parsed = await parseLocalPluginSingleJs(maliciousJs, 'static-demo.mjs');
+  assert.equal(globalThis.__TGRID_UNTRUSTED_EXECUTED__, false);
+  assert.equal(parsed.manifest.id, 'local.static-demo');
+  assert.equal(parsed.manifest.version, '1.2.0');
+  assert.deepEqual(parsed.manifest.permissions, ['document:read']);
+
+  const commentJs = `
+    /* @tgrid-manifest { "id": "local.comment-demo", "version": "0.3.0", "name": "Comment Demo" } */
+    globalThis.__TGRID_UNTRUSTED_EXECUTED__ = true;
+  `;
+  const parsedComment = await parseLocalPluginSingleJs(commentJs, 'comment.js');
+  assert.equal(globalThis.__TGRID_UNTRUSTED_EXECUTED__, false);
+  assert.equal(parsedComment.manifest.id, 'local.comment-demo');
+
+  const dynamicJs = `
+    globalThis.__TGRID_UNTRUSTED_EXECUTED__ = true;
+    export const manifest = computeManifestAtRuntime();
+  `;
+  const parsedFallback = await parseLocalPluginSingleJs(dynamicJs, 'my_tool.mjs');
+  assert.equal(globalThis.__TGRID_UNTRUSTED_EXECUTED__, false);
+  assert.equal(parsedFallback.manifest.id, 'local.my_tool');
+  assert.equal(parsedFallback.manifest.version, '0.1.0');
+  assert.deepEqual(parsedFallback.manifest.permissions, []);
+});
+
+test('stripSingleRootDirectory ignores .DS_Store and Thumbs.db when unwrapping single folder', () => {
+  const entries = new Map([
+    ['.DS_Store', new Uint8Array([1])],
+    ['Thumbs.db', new Uint8Array([2])],
+    ['my-plugin/manifest.json', new Uint8Array([3])],
+    ['my-plugin/main.js', new Uint8Array([4])],
+    ['my-plugin/.DS_Store', new Uint8Array([5])]
+  ]);
+  const unwrapped = stripSingleRootDirectory(entries);
+  assert.deepEqual(Array.from(unwrapped.keys()).sort(), ['main.js', 'manifest.json']);
+});

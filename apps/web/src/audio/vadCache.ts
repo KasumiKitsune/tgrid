@@ -46,8 +46,9 @@ export interface CachedVadSession {
 }
 
 const sessionCache = new Map<number, CachedVadSession>();
-const bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
+let bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
 const MAX_SESSION_CACHE = 8;
+let vadCacheGeneration = 0;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -144,13 +145,30 @@ export function getCachedVadTracks(
 }
 
 /**
+ * 获取当前 VAD 缓存代次（模型热切换时会递增）。
+ */
+export function getVadCacheGeneration(): number {
+  return vadCacheGeneration;
+}
+
+/**
+ * 清除全部 VAD 后验缓存（包括 session 与 AudioBuffer 缓存）并递增缓存代次，
+ * 以便切换 VAD 模型后立即重新推理。
+ */
+export function invalidateAllVadCaches(): void {
+  vadCacheGeneration += 1;
+  sessionCache.clear();
+  bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
+}
+
+/**
  * 清除指定会话或全部 VAD 缓存。
  */
 export function invalidateVadCache(sessionId?: number): void {
   if (sessionId !== undefined) {
     sessionCache.delete(sessionId);
   } else {
-    sessionCache.clear();
+    invalidateAllVadCaches();
   }
 }
 
@@ -220,6 +238,7 @@ export async function ensureNeuralVadTrack(
     };
   }
 
+  const startGeneration = vadCacheGeneration;
   const entry = getOrCreateCacheEntry(options.sessionId, options.audioBuffer, durationSec);
   if (!entry.neuralTrack || !entry.neuralFrameMask) {
     const init = createEmptyNeuralTrack(durationSec);
@@ -341,6 +360,9 @@ export async function ensureNeuralVadTrack(
     }
 
     throwIfAborted(options.signal);
+    if (vadCacheGeneration !== startGeneration) {
+      return cloneTrackSnapshot(track);
+    }
 
     // Copy chunk frames into full cached track
     const baseFrame = Math.round(chunkTrack.originSec * 100);
@@ -376,6 +398,7 @@ export async function ensureRuleVadTrack(
   options: Omit<ExtractVadTrackOptions, 'engineMode'>
 ): Promise<RuleFeatureTrack> {
   const durationSec = options.audioDuration;
+  const startGeneration = vadCacheGeneration;
   const entry = getOrCreateCacheEntry(options.sessionId, options.audioBuffer, durationSec);
   if (entry.ruleTrack && entry.ruleTrack.numFrames > 0) {
     options.onProgress?.({
@@ -395,7 +418,9 @@ export async function ensureRuleVadTrack(
 
   const mono = mixAudioBufferToMono(options.audioBuffer);
   const track = extractRuleFeatureTrack(mono, options.audioBuffer.sampleRate, 0, 20, 10);
-  entry.ruleTrack = track;
+  if (vadCacheGeneration === startGeneration) {
+    entry.ruleTrack = track;
+  }
   options.onProgress?.({
     doneChunks: 1,
     totalChunks: 1,

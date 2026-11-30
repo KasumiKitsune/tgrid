@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <style>
+    svg {
+      cursor: pointer;
+      overflow: visible;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .hp1-root {
+      transform-box: view-box;
+      transform-origin: 16px 16px;
+      transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .hp1-bg {
+      transition: fill 0.28s ease;
+    }
+    .hp1-tone {
+      transform-box: view-box;
+      transform-origin: 10.8px 8.7px;
+      transition: transform 0.34s cubic-bezier(0.34, 1.56, 0.64, 1), fill 0.24s ease;
+    }
+    .hp1-a {
+      transform-box: view-box;
+      transform-origin: 10.7px 18.8px;
+      transition: transform 0.34s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .hp1-chao-stem {
+      transform-box: view-box;
+      transform-origin: 25.3px 23px;
+      transition: transform 0.34s cubic-bezier(0.34, 1.56, 0.64, 1), fill 0.24s ease;
+    }
+    .hp1-chao-rise {
+      transform-box: view-box;
+      transform-origin: 22.75px 12.35px;
+      transition: transform 0.36s cubic-bezier(0.34, 1.56, 0.64, 1), fill 0.24s ease;
+    }
+
+    /* 悬停动画：轻弹放大 + 调块上浮延展 + a 轻倾弹动 + 五度升调错峰上扬 */
+    svg:hover .hp1-root { transform: scale(1.05); }
+    svg:hover .hp1-bg { fill: #2f6ef5; }
+    svg:hover .hp1-tone {
+      transform: translateY(-1.8px) scaleX(1.16);
+      fill: #fcd34d;
+    }
+    svg:hover .hp1-a {
+      transform: translate(-0.3px, 0.5px) rotate(-4deg) scale(1.04);
+    }
+    svg:hover .hp1-chao-stem {
+      transform: translateY(-0.8px) scaleY(1.05);
+      fill: #93ddfd;
+    }
+    svg:hover .hp1-chao-rise {
+      transform: translate(0.5px, -1.6px) rotate(-7deg) scale(1.06);
+      fill: #bae6fd;
+      transition-delay: 40ms;
+    }
+
+    /* 按下动画：与方言精调图标一致的干脆按压回弹 */
+    svg:active .hp1-root {
+      transform: scale(0.92);
+      transition-duration: 0.1s;
+    }
+    svg:active .hp1-bg {
+      fill: #1d4ed8;
+      transition-duration: 0.1s;
+    }
+    svg:active .hp1-tone {
+      transform: translateY(-0.4px) scaleX(1.04);
+      fill: #fbbf24;
+      transition-duration: 0.1s;
+    }
+    svg:active .hp1-a {
+      transform: translate(0, 0.2px) rotate(-1deg) scale(0.99);
+      transition-duration: 0.1s;
+    }
+    svg:active .hp1-chao-stem {
+      transform: translateY(-0.2px) scaleY(1.01);
+      fill: #7dd3fc;
+      transition-duration: 0.1s;
+    }
+    svg:active .hp1-chao-rise {
+      transform: translate(0.1px, -0.3px) rotate(-1.5deg) scale(1.01);
+      fill: #7dd3fc;
+      transition-duration: 0.1s;
+      transition-delay: 0ms;
+    }
+  </style>
+
+  <g class="hp1-root">
+    <!-- 三星 One UI 鹅卵石底座（92% 视觉占比，纯扁平无描边） -->
+    <path class="hp1-bg" fill="#2563eb" d="M16 1.28 C27.85 1.28 30.72 4.15 30.72 16 C30.72 27.85 27.85 30.72 16 30.72 C4.15 30.72 1.28 27.85 1.28 16 C1.28 4.15 4.15 1.28 16 1.28 Z" />
+    <!-- 琥珀金拼音一声调块 -->
+    <rect class="hp1-tone" x="6" y="7.2" width="9.6" height="3" rx="1.5" fill="#fbbf24" />
+    <!-- 纯白几何实心单层 a -->
+    <g class="hp1-a">
+      <path fill="#ffffff" fill-rule="evenodd" d="M13.64 13.92 A1.45 1.45 0 0 1 16.4 14.55 V23.05 A1.45 1.45 0 0 1 13.64 23.68 A5.7 5.7 0 1 1 13.64 13.92 Z M10.7 16.05 A2.75 2.75 0 1 0 10.7 21.55 A2.75 2.75 0 1 0 10.7 16.05 Z" />
+    </g>
+    <!-- 天青色五度声调块 ˧˥ -->
+    <g class="hp1-chao" fill="#7dd3fc">
+      <rect class="hp1-chao-stem" x="23.8" y="7.2" width="3" height="17.3" rx="1.5" />
+      <path class="hp1-chao-rise" d="M19.01 15.17 L24.11 7.87 A1.45 1.45 0 0 1 26.49 9.53 L21.39 16.83 A1.45 1.45 0 0 1 19.01 15.17 Z" />
+    </g>
+  </g>
+</svg>

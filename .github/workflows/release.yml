@@ -98,6 +98,8 @@ jobs:
           cache: "npm"
 
       - run: npm ci
+      - run: npm run test:web
+      - run: cargo test --workspace
 
       - uses: tauri-apps/tauri-action@v0
         env:

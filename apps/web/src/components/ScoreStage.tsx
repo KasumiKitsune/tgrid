@@ -48,6 +48,7 @@ import {
   type MultiUnitPreviewBox
 } from '../render/renderScoreSvg';
 import type { VadOverlayState } from '../render/renderVadOverlay';
+import { usePluginStore } from '../plugins';
 import type { VadOpenOptions } from './sidebar/VadPanel';
 import {
   getSnapCoordX,
@@ -3973,7 +3974,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         // Stop here for any other Mod+ shortcut (handled in App or browser)
         if (mod) return;
 
-        // Structural Alt+1..6 -> right sidebar tabs (inspector / style / tiers / history / settings / customize)
+        // Structural Alt+1..6 -> right sidebar tabs (inspector / style / tiers / history / settings / plugins)
+        // Structural Alt+7..9 -> pinned right-rail plugins (even when folded on short screens)
         if (e.altKey && !e.shiftKey) {
           if (
             e.code === 'Digit1' ||
@@ -3981,13 +3983,58 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             e.code === 'Digit3' ||
             e.code === 'Digit4' ||
             e.code === 'Digit5' ||
-            e.code === 'Digit6'
+            e.code === 'Digit6' ||
+            e.code === 'Digit7' ||
+            e.code === 'Digit8' ||
+            e.code === 'Digit9'
           ) {
-            e.preventDefault();
+            const vadWasOpen = Boolean(vadBanner || vadOverlay);
+
             if (e.code === 'Digit6') {
-              useEditorStore.getState().setPreferencesOpen(true, 'floating');
+              e.preventDefault();
+              if (vadWasOpen) onCloseVad?.();
+              const editorSt = useEditorStore.getState();
+              const pluginSt = usePluginStore.getState();
+              if (
+                !vadWasOpen &&
+                editorSt.sidebarOpen &&
+                editorSt.sidebarTab === 'plugins' &&
+                pluginSt.activePluginId === null
+              ) {
+                setSidebarOpen(false);
+              } else {
+                pluginSt.openPluginHub();
+                setSidebarTab('plugins');
+                setSidebarOpen(true);
+              }
               return;
             }
+
+            if (e.code === 'Digit7' || e.code === 'Digit8' || e.code === 'Digit9') {
+              const slotIdx = e.code === 'Digit7' ? 0 : e.code === 'Digit8' ? 1 : 2;
+              const pluginSt = usePluginStore.getState();
+              const targetId = pluginSt.pinnedIds[slotIdx];
+              if (!targetId || !pluginSt.plugins[targetId]?.enabled) return;
+              e.preventDefault();
+              if (vadWasOpen) onCloseVad?.();
+              const editorSt = useEditorStore.getState();
+              if (
+                !vadWasOpen &&
+                editorSt.sidebarOpen &&
+                editorSt.sidebarTab === 'plugins' &&
+                pluginSt.activePluginId === targetId
+              ) {
+                setSidebarOpen(false);
+              } else {
+                pluginSt.openPluginPanel(targetId);
+                setSidebarTab('plugins');
+                setSidebarOpen(true);
+              }
+              return;
+            }
+
+            e.preventDefault();
+            if (vadWasOpen) onCloseVad?.();
             const tab: SidebarTab =
               e.code === 'Digit1'
                 ? 'inspector'
@@ -4554,7 +4601,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       clearHoverGuide,
       exitSpacePan,
       styleBrush,
-      clearStyleBrush
+      clearStyleBrush,
+      onCloseVad,
+      vadBanner,
+      vadOverlay
     ]);
 
     const svgPointFromEvent = useCallback((e: { clientX: number; clientY: number }) => {

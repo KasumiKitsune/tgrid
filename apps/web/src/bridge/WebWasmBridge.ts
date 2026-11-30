@@ -29,14 +29,27 @@ import {
   extract_vad_posteriors_chunk_json,
   extract_vad_posteriors_pcm_json,
   extract_acoustic_snap_peaks_json,
-  snap_acoustic_boundary_json
+  snap_acoustic_boundary_json,
+  set_active_seg_model_bytes,
+  set_active_vad_model_bytes,
+  reset_builtin_model,
+  inspect_tgnn_bytes,
+  get_active_models_info,
+  finetune_create_session,
+  finetune_add_sample_pcm,
+  finetune_prepare_session,
+  finetune_step_epoch,
+  finetune_finish_session,
+  finetune_drop_session
 } from '../wasm-pkg/tg_wasm';
 import wasmUrl from '../wasm-pkg/tg_wasm_bg.wasm?url';
+import { setModelBridgeHooks } from '../plugins/modelStore';
 import type {
   AcousticSnapPeak,
   AcousticSnapResult,
   AcousticSplitParams,
   AcousticSplitResult,
+  ActiveModelsInfo,
   AudioAnalysisSummary,
   AudioSummary,
   CollectionFormat,
@@ -46,10 +59,16 @@ import type {
   CorpusDirScanResult,
   DroppedPathInfo,
   EngineInfo,
+  FinetuneEpochMetrics,
+  FinetuneOutputResult,
+  FinetunePrepareSummary,
+  FinetuneSampleStats,
+  FinetuneSessionConfig,
   IpaCandidate,
   IpaConvertResult,
   IpaSymbolInfo,
   LinearSeg,
+  ModelProfileMeta,
   NativeFileFilter,
   NativeFileStat,
   NativeOpenedFile,
@@ -90,10 +109,30 @@ function unpackRgba(packed: Uint8Array): SpectrogramRgbaResult {
   return { width, height, rgba };
 }
 
+function unpackFinetuneFinish(packed: Uint8Array): FinetuneOutputResult {
+  if (packed.byteLength < 4) {
+    throw new Error('Invalid finetune finish payload');
+  }
+  const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  const metaLen = dv.getUint32(0, false);
+  const metaEnd = 4 + metaLen;
+  if (metaEnd > packed.byteLength) {
+    throw new Error('Truncated finetune finish metadata');
+  }
+  const metaJson = new TextDecoder('utf-8').decode(packed.subarray(4, metaEnd));
+  const meta = JSON.parse(metaJson) as Omit<FinetuneOutputResult, 'tgnnBytes'>;
+  const tgnnBytes = packed.slice(metaEnd);
+  return {
+    ...meta,
+    tgnnBytes
+  };
+}
+
 export class WebWasmBridge implements PlatformBridge {
   readonly kind = 'wasm' as const;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
+  private hooksRegistered = false;
 
   async init(): Promise<void> {
     if (this.initialized) return;
@@ -114,6 +153,24 @@ export class WebWasmBridge implements PlatformBridge {
         initSync({ module: mod });
       }
       this.initialized = true;
+      if (!this.hooksRegistered) {
+        this.hooksRegistered = true;
+        setModelBridgeHooks({
+          setActiveSegModelBytes: (bytes: Uint8Array, profileId?: string) =>
+            this.setActiveSegModelBytes(profileId?.trim() || 'custom-seg', bytes),
+          setActiveVadModelBytes: (bytes: Uint8Array, profileId?: string) =>
+            this.setActiveVadModelBytes(profileId?.trim() || 'custom-vad', bytes),
+          resetBuiltinModel: (kind) => this.resetBuiltinModel(kind),
+          inspectTgnnBytes: async (bytes) => {
+            const meta = await this.inspectTgnnBytes(bytes);
+            return {
+              kind: meta.kind,
+              modelTag: meta.modelTag,
+              sizeBytes: meta.byteLen
+            };
+          }
+        });
+      }
     })();
     return this.initPromise;
   }
@@ -410,6 +467,94 @@ export class WebWasmBridge implements PlatformBridge {
     return JSON.parse(
       snap_acoustic_boundary_json(samples, sampleRate, samplesOriginSec, targetTimeSec, windowSec)
     ) as AcousticSnapResult;
+  }
+
+  async setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
+    await this.init();
+    return JSON.parse(set_active_seg_model_bytes(profileId, bytes)) as ModelProfileMeta;
+  }
+
+  async setActiveVadModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
+    await this.init();
+    return JSON.parse(set_active_vad_model_bytes(profileId, bytes)) as ModelProfileMeta;
+  }
+
+  async resetBuiltinModel(kind: 'seg' | 'vad'): Promise<void> {
+    await this.init();
+    reset_builtin_model(kind);
+  }
+
+  async inspectTgnnBytes(bytes: Uint8Array): Promise<ModelProfileMeta> {
+    await this.init();
+    return JSON.parse(inspect_tgnn_bytes(bytes)) as ModelProfileMeta;
+  }
+
+  async getActiveModelsInfo(): Promise<ActiveModelsInfo> {
+    await this.init();
+    return JSON.parse(get_active_models_info()) as ActiveModelsInfo;
+  }
+
+  async finetuneCreateSession(
+    kind: 'seg' | 'vad',
+    config: FinetuneSessionConfig
+  ): Promise<number> {
+    await this.init();
+    return finetune_create_session(kind, JSON.stringify(config));
+  }
+
+  async finetuneAddSamplePcm(
+    sessionId: number,
+    pcm: Float32Array,
+    sampleRate: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats> {
+    await this.init();
+    return JSON.parse(
+      finetune_add_sample_pcm(
+        sessionId,
+        pcm,
+        sampleRate,
+        Float64Array.from(phoneBoundsSec),
+        Float64Array.from(sylBoundsSec),
+        JSON.stringify(speechSpansSec)
+      )
+    ) as FinetuneSampleStats;
+  }
+
+  async finetuneAddSampleWavFile(
+    _sessionId: number,
+    _wavPath: string,
+    _phoneBoundsSec: number[],
+    _sylBoundsSec: number[],
+    _speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats | null> {
+    return null;
+  }
+
+  async finetunePrepareSession(sessionId: number): Promise<FinetunePrepareSummary> {
+    await this.init();
+    return JSON.parse(finetune_prepare_session(sessionId)) as FinetunePrepareSummary;
+  }
+
+  async finetuneStepEpoch(sessionId: number): Promise<FinetuneEpochMetrics> {
+    await this.init();
+    return JSON.parse(finetune_step_epoch(sessionId)) as FinetuneEpochMetrics;
+  }
+
+  async finetuneFinishSession(
+    sessionId: number,
+    modelTag: string
+  ): Promise<FinetuneOutputResult> {
+    await this.init();
+    const packed = finetune_finish_session(sessionId, modelTag);
+    return unpackFinetuneFinish(packed);
+  }
+
+  async finetuneDropSession(sessionId: number): Promise<void> {
+    await this.init();
+    finetune_drop_session(sessionId);
   }
 
   async openNativeFileDialog(

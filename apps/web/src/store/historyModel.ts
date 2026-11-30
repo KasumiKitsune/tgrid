@@ -68,7 +68,9 @@ export type HistoryActionType =
   | 'style-theme'
   | 'style-rule'
   | 'style-clear'
-  | 'style-brush';
+  | 'style-brush'
+  // 8. 扩展插件
+  | 'plugin-action';
 
 /** 合并规则描述：同 key 且在时间窗口内的连续微调自动合并为一条记录 */
 export interface HistoryCoalesceSpec {
@@ -89,6 +91,7 @@ export interface HistoryActionMeta {
   tierName?: string;
   focusTime?: number;
   coalesce?: HistoryCoalesceSpec;
+  pluginId?: string;
 }
 
 /** 完整可还原的文档状态快照（Tier 级结构共享，非破坏性不可变） */

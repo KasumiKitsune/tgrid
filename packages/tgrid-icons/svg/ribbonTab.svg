@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none">
+  <style>
+    .rt-root {
+      transform-origin: 8px 8px;
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .rt-strip-fill {
+      fill: rgba(55, 65, 81, 0.04);
+      transition: fill 0.2s ease;
+    }
+    .rt-tab-fill {
+      fill: rgba(55, 65, 81, 0.1);
+      transition: fill 0.2s ease;
+    }
+    .rt-frame {
+      stroke: #374151;
+      stroke-width: 1.4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: stroke 0.2s ease;
+    }
+    .rt-bar-line, .rt-tab-sep {
+      stroke: #374151;
+      stroke-width: 1.35;
+      stroke-linecap: round;
+      transition: stroke 0.2s ease;
+    }
+    .rt-tab-sub {
+      stroke: #9ca3af;
+      stroke-width: 1.2;
+      stroke-linecap: round;
+      transition: stroke 0.2s ease;
+    }
+    .rt-chev {
+      stroke: #4b5563;
+      stroke-width: 1.4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), stroke 0.2s ease;
+    }
+
+    svg { cursor: pointer; overflow: visible; }
+    svg:hover .rt-frame { stroke: #111827; }
+    svg:hover .rt-strip-fill { fill: rgba(37, 99, 235, 0.06); }
+    svg:hover .rt-tab-fill { fill: rgba(37, 99, 235, 0.14); }
+    svg:hover .rt-bar-line, svg:hover .rt-tab-sep { stroke: #2563eb; }
+    svg:hover .rt-tab-sub { stroke: #6b7280; }
+    svg:hover .rt-chev {
+      stroke: #2563eb;
+      transform: translateY(-0.65px);
+    }
+    svg:active .rt-root { transform: scale(0.91); }
+  </style>
+
+  <g class="rt-root">
+    <!-- 顶部页签条淡底纹与当前激活页签底纹 -->
+    <path class="rt-strip-fill" d="M6.6 2.4 H12.6 A1.6 1.6 0 0 1 14.2 4.0 V6.2 H6.6 Z" />
+    <path class="rt-tab-fill" d="M1.8 6.2 V4.0 A1.6 1.6 0 0 1 3.4 2.4 H6.6 V6.2 Z" />
+    <!-- 次级页签分隔、当前页签分隔与工具条底边 -->
+    <path class="rt-tab-sub" d="M10.4 2.65 V5.95" />
+    <path class="rt-tab-sep" d="M6.6 2.65 V5.95" />
+    <path class="rt-bar-line" d="M2.05 6.2 H13.95" />
+    <!-- 视窗外框 -->
+    <rect class="rt-frame" x="1.8" y="2.4" width="12.4" height="11.2" rx="1.6" />
+    <!-- 顶部页签显示 / 隐藏方向尖角 -->
+    <path class="rt-chev" d="M6.1 10.65 L8 8.75 L9.9 10.65" />
+  </g>
+</svg>

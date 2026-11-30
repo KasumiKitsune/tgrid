@@ -1,0 +1,88 @@
+<svg class="icon-p2a" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="64" height="64">
+  <defs>
+    <clipPath id="p2a-clip-1">
+      <rect x="32" y="38.2" width="38" height="5" rx="2.5"/>
+    </clipPath>
+    <clipPath id="p2a-clip-2">
+      <rect x="32" y="55.2" width="38" height="5" rx="2.5"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    .icon-p2a {
+      cursor: pointer;
+      overflow: visible;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .icon-p2a .p2a-root {
+      transform-box: view-box;
+      transform-origin: 50px 50px;
+      transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .icon-p2a .p2a-bubble {
+      transform-box: view-box;
+      transform-origin: 50px 50px;
+      transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .icon-p2a .p2a-s1,
+    .icon-p2a .p2a-s2 {
+      transform-box: view-box;
+      transition: transform 0.4s cubic-bezier(0.34, 1.45, 0.64, 1);
+    }
+
+    /* 悬停动画：气泡轻浮 + 双断轨滑块反向微调 */
+    .icon-p2a:hover .p2a-root { transform: scale(1.05); }
+    .icon-p2a:hover .p2a-bubble { transform: translateY(-1.5px); }
+    .icon-p2a:hover .p2a-s1 { transform: translateX(-13px); }
+    .icon-p2a:hover .p2a-s2 { transform: translateX(13px); }
+
+    /* 按下动画 */
+    .icon-p2a:active .p2a-root {
+      transform: scale(0.92);
+      transition-duration: 0.1s;
+    }
+    .icon-p2a:active .p2a-bubble {
+      transform: translateY(0.5px);
+      transition-duration: 0.1s;
+    }
+    .icon-p2a:active .p2a-s1 {
+      transform: translateX(-10px);
+      transition-duration: 0.12s;
+    }
+    .icon-p2a:active .p2a-s2 {
+      transform: translateX(10px);
+      transition-duration: 0.12s;
+    }
+  </style>
+
+  <g class="p2a-root">
+    <!-- 三星鹅卵石底板（92% 视觉占比） -->
+    <path fill="#0D9488" d="M 50,4 C 13.2,4 4,13.2 4,50 C 4,86.8 13.2,96 50,96 C 86.8,96 96,86.8 96,50 C 96,13.2 86.8,4 50,4 Z"/>
+
+    <g transform="translate(50 50) scale(1.0455) translate(-50 -50)">
+      <g class="p2a-bubble">
+        <!-- 视觉居中补偿后的 One UI 对话气泡 -->
+        <path fill="#FFFFFF" d="M 40,24.2 L 62,24.2 A 18,18 0 0 1 80,42.2 L 80,56.2 A 18,18 0 0 1 62,74.2 L 28,74.2 A 6,6 0 0 1 22,68.2 L 22,42.2 A 18,18 0 0 1 40,24.2 Z"/>
+
+        <!-- 上排断轨滑块（蜂蜜金，默认偏右对冲左下角重心） -->
+        <g clip-path="url(#p2a-clip-1)">
+          <g class="p2a-s1">
+            <rect x="3" y="38.2" width="49" height="5" rx="2.5" fill="#F2A61E"/>
+            <rect x="63" y="38.2" width="50" height="5" rx="2.5" fill="#B8ECE4"/>
+          </g>
+        </g>
+        <rect class="p2a-s1" x="54.5" y="34.2" width="6" height="13" rx="3" fill="#F2A61E"/>
+
+        <!-- 下排断轨滑块（青翠绿，默认偏左） -->
+        <g clip-path="url(#p2a-clip-2)">
+          <g class="p2a-s2">
+            <rect x="-10" y="55.2" width="49" height="5" rx="2.5" fill="#0D9488"/>
+            <rect x="50" y="55.2" width="50" height="5" rx="2.5" fill="#B8ECE4"/>
+          </g>
+        </g>
+        <rect class="p2a-s2" x="41.5" y="51.2" width="6" height="13" rx="3" fill="#0D9488"/>
+      </g>
+    </g>
+  </g>
+</svg>

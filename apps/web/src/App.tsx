@@ -191,6 +191,7 @@ import {
   serializeStyleSidecar
 } from './style/styleCodec';
 import type { ReconcileReport, StyleDocument } from './style/types';
+import { initializePluginHost } from './plugins';
 
 interface IncomingFilePayload {
   name: string;
@@ -420,6 +421,11 @@ export function App() {
   useEffect(() => {
     playerRef.current?.setVolume(volume);
   }, [volume]);
+
+  // Initialize Plugin Host once on mount
+  useEffect(() => {
+    void initializePluginHost();
+  }, []);
 
   // Apply persisted global UI scale (75%–200%) & responsive logical viewport guards
   const uiScale = useEditorStore((s) => s.uiScale);
@@ -2942,7 +2948,8 @@ export function App() {
         offset: 0,
         duration: 0,
         sampleRate: 0,
-        analysis: null
+        analysis: null,
+        filePath: null
       });
     },
     [setAudioMetaForTab]
@@ -2954,7 +2961,13 @@ export function App() {
   }, [evictTabAudio]);
 
   const loadAudioBytesForTab = useCallback(
-    async (tabId: string, bytes: Uint8Array, name: string, offset = 0) => {
+    async (
+      tabId: string,
+      bytes: Uint8Array,
+      name: string,
+      offset = 0,
+      filePath?: string | null
+    ) => {
       const player = playerRef.current!;
       const bridge = getPlatformBridge();
 
@@ -2989,7 +3002,8 @@ export function App() {
         offset,
         duration: buffer.duration,
         sampleRate: buffer.sampleRate,
-        analysis
+        analysis,
+        filePath: filePath ?? null
       });
 
       const postActiveId = useEditorStore.getState().activeTabId;
@@ -3932,7 +3946,8 @@ export function App() {
                   existing.id,
                   matchedExplicitAudio.bytes,
                   matchedExplicitAudio.name,
-                  0
+                  0,
+                  matchedExplicitAudio.path ?? null
                 );
                 if (!silent) showToast(`已切换至已打开标签页并载入录音：${matchedExplicitAudio.name}`);
               } catch (err) {
@@ -3980,7 +3995,8 @@ export function App() {
                 offset: firstSound.xmin,
                 duration: buffer.duration,
                 sampleRate: buffer.sampleRate,
-                analysis
+                analysis,
+                filePath: file.path ?? null
               });
               if (useEditorStore.getState().activeTabId === targetTabId) {
                 playerRef.current!.setBuffer(buffer, firstSound.xmin);
@@ -4090,7 +4106,8 @@ export function App() {
               offset: firstSound.xmin,
               duration: buffer.duration,
               sampleRate: buffer.sampleRate,
-              analysis
+              analysis,
+              filePath: file.path ?? null
             });
             if (useEditorStore.getState().activeTabId === targetTabId) {
               playerRef.current!.setBuffer(buffer, firstSound.xmin);
@@ -4103,7 +4120,8 @@ export function App() {
                 targetTabId,
                 matchedExplicitAudio.bytes,
                 matchedExplicitAudio.name,
-                0
+                0,
+                matchedExplicitAudio.path ?? null
               );
               if (!silent) {
                 const styleSuffix = sidecarReconcileNote
@@ -4126,7 +4144,13 @@ export function App() {
                 if (companionPath) {
                   const wavFile = await bridge.readNativeFile(companionPath);
                   if (wavFile) {
-                    await loadAudioBytesForTab(targetTabId, wavFile.bytes, wavFile.name, 0);
+                    await loadAudioBytesForTab(
+                      targetTabId,
+                      wavFile.bytes,
+                      wavFile.name,
+                      0,
+                      wavFile.path ?? companionPath
+                    );
                     autoPairedAudioName = wavFile.name;
                   }
                 }
@@ -4289,7 +4313,13 @@ export function App() {
             }
             openedTabIds.push(targetTabId);
           }
-          await loadAudioBytesForTab(targetTabId, audioFile.bytes, audioFile.name, 0);
+          await loadAudioBytesForTab(
+            targetTabId,
+            audioFile.bytes,
+            audioFile.name,
+            0,
+            audioFile.path ?? null
+          );
           if (!silent) showToast(`已载入录音：${audioFile.name}`);
         } catch (err) {
           if (!silent) showToast(`音频解码失败：${String(err)}`, true);

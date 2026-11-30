@@ -1,5 +1,12 @@
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use tg_core::acoustic_split::{AcousticSplitInput, AcousticSplitOutput, AcousticSplitParams};
-use tg_core::nn::{AcousticSnapPeak, AcousticSnapResult, VadParams, VadSegment};
+use tg_core::nn::{
+    AcousticSnapPeak, AcousticSnapResult, ActiveModelsInfo, FinetuneOutput, ModelProfileMeta,
+    SegFinetuneConfig, SegFinetuneSession, VadFinetuneConfig, VadFinetuneSession, VadParams,
+    VadSegment,
+};
 use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, ContourPath, EngineInfo, IpaCandidate,
     IpaConvertResult, IpaSymbolInfo, LinearSeg, ParsedDocument, PraatMatch, SliceOptions, TextGrid,
@@ -220,7 +227,7 @@ fn align_split_boundaries(samples: Vec<f32>, params: AcousticSplitParams) -> Aco
         f0_frames: params.f0_frames.as_deref(),
     };
     if params.use_nn.unwrap_or(true) {
-        tg_core::nn::align_split_boundaries_seg_v2(&input, tg_core::nn::builtin_seg2_net())
+        tg_core::nn::align_split_boundaries_active(&input)
     } else {
         tg_core::align_split_boundaries(&input)
     }
@@ -233,12 +240,7 @@ fn detect_speech_segments_nn(
     params: Option<VadParams>,
 ) -> Vec<VadSegment> {
     let p = params.unwrap_or_default();
-    tg_core::nn::detect_speech_segments_vad_v2(
-        &samples,
-        sample_rate,
-        &p,
-        tg_core::nn::builtin_vad2_net(),
-    )
+    tg_core::nn::detect_speech_segments_active(&samples, sample_rate, &p)
 }
 
 #[tauri::command]
@@ -296,6 +298,331 @@ fn snap_acoustic_boundary(
         target_time_sec,
         window_sec,
     )
+}
+
+// =========================================================================
+// Runtime ModelRegistry Hot-Swap & On-Device Incremental Fine-Tuning
+// =========================================================================
+
+enum FinetuneSessionSlot {
+    Seg(SegFinetuneSession),
+    Vad(VadFinetuneSession),
+}
+
+static FINETUNE_SESSIONS: OnceLock<Mutex<HashMap<u32, FinetuneSessionSlot>>> = OnceLock::new();
+static NEXT_FINETUNE_SESSION_ID: AtomicU32 = AtomicU32::new(1);
+
+fn finetune_sessions() -> &'static Mutex<HashMap<u32, FinetuneSessionSlot>> {
+    FINETUNE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeSampleStats {
+    frames: usize,
+    duration_sec: f64,
+    phone_boundaries: usize,
+    syl_boundaries: usize,
+    speech_sec: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgePrepareSummary {
+    total_samples: usize,
+    train_samples: usize,
+    val_samples: usize,
+    total_frames: usize,
+    speech_sec: f64,
+    boundary_count: usize,
+    before_score: f64,
+    total_epochs: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeEpochMetrics {
+    epoch: usize,
+    total_epochs: usize,
+    train_loss: f32,
+    val_score: f64,
+    best_val_score: f64,
+}
+
+fn to_bridge_sample_stats(
+    s: tg_core::nn::SampleStats,
+    pcm_len: usize,
+    sample_rate: u32,
+) -> BridgeSampleStats {
+    let duration_sec = if sample_rate > 0 && pcm_len > 0 {
+        (pcm_len as f64) / (sample_rate as f64)
+    } else {
+        (s.num_frames as f64) * 0.010
+    };
+    BridgeSampleStats {
+        frames: s.num_frames,
+        duration_sec,
+        phone_boundaries: s.phone_boundary_count,
+        syl_boundaries: s.syl_boundary_count,
+        speech_sec: s.speech_sec,
+    }
+}
+
+fn to_bridge_prepare_summary(s: tg_core::nn::PrepareSummary) -> BridgePrepareSummary {
+    let (train_samples, val_samples) = if s.total_samples >= 3 {
+        let val = (((s.total_samples as f64) * 0.20).round() as usize)
+            .clamp(1, s.total_samples - 1);
+        (s.total_samples - val, val)
+    } else {
+        (
+            s.total_samples,
+            if s.val_frames > 0 { s.total_samples } else { 0 },
+        )
+    };
+    BridgePrepareSummary {
+        total_samples: s.total_samples,
+        train_samples,
+        val_samples,
+        total_frames: s.train_frames + s.val_frames,
+        speech_sec: s.speech_sec,
+        boundary_count: s.boundary_count,
+        before_score: s.before_score,
+        total_epochs: s.total_epochs,
+    }
+}
+
+fn to_bridge_epoch_metrics(m: tg_core::nn::EpochStepMetrics) -> BridgeEpochMetrics {
+    BridgeEpochMetrics {
+        epoch: m.epoch,
+        total_epochs: m.total_epochs,
+        train_loss: m.train_loss,
+        val_score: m.val_score,
+        best_val_score: m.best_val_score,
+    }
+}
+
+#[tauri::command]
+fn set_active_seg_model_bytes(
+    profile_id: String,
+    bytes: Vec<u8>,
+) -> Result<ModelProfileMeta, String> {
+    tg_core::nn::set_active_seg2_model_bytes(profile_id, &bytes)
+}
+
+#[tauri::command]
+fn set_active_vad_model_bytes(
+    profile_id: String,
+    bytes: Vec<u8>,
+) -> Result<ModelProfileMeta, String> {
+    tg_core::nn::set_active_vad2_model_bytes(profile_id, &bytes)
+}
+
+#[tauri::command]
+fn reset_builtin_model(kind: String) -> Result<(), String> {
+    match kind.as_str() {
+        "seg" => {
+            tg_core::nn::reset_active_seg2_model();
+            Ok(())
+        }
+        "vad" => {
+            tg_core::nn::reset_active_vad2_model();
+            Ok(())
+        }
+        other => Err(format!("Unknown model kind: {other}")),
+    }
+}
+
+#[tauri::command]
+fn inspect_tgnn_bytes(bytes: Vec<u8>) -> Result<ModelProfileMeta, String> {
+    tg_core::nn::inspect_tgnn_bytes(&bytes)
+}
+
+#[tauri::command]
+fn get_active_models_info() -> ActiveModelsInfo {
+    tg_core::nn::active_models_info()
+}
+
+#[tauri::command]
+fn finetune_create_session(kind: String, config_json: String) -> Result<u32, String> {
+    let slot = match kind.as_str() {
+        "seg" => {
+            let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
+                SegFinetuneConfig::default()
+            } else {
+                serde_json::from_str(&config_json).map_err(|e| e.to_string())?
+            };
+            FinetuneSessionSlot::Seg(SegFinetuneSession::from_builtin(cfg)?)
+        }
+        "vad" => {
+            let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
+                VadFinetuneConfig::default()
+            } else {
+                serde_json::from_str(&config_json).map_err(|e| e.to_string())?
+            };
+            FinetuneSessionSlot::Vad(VadFinetuneSession::from_builtin(cfg)?)
+        }
+        other => return Err(format!("Unknown finetune kind: {other}")),
+    };
+
+    let mut guard = finetune_sessions()
+        .lock()
+        .map_err(|_| "finetune session lock poisoned".to_string())?;
+    let mut id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    while id == 0 || guard.contains_key(&id) {
+        id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+    }
+    guard.insert(id, slot);
+    Ok(id)
+}
+
+fn add_sample_pcm_sync(
+    session_id: u32,
+    pcm: &[f32],
+    sample_rate: u32,
+    phone_bounds_sec: &[f64],
+    syl_bounds_sec: &[f64],
+    speech_spans_json: &str,
+) -> Result<BridgeSampleStats, String> {
+    let speech_spans: Vec<(f64, f64)> = if speech_spans_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(speech_spans_json).map_err(|e| e.to_string())?
+    };
+
+    let mut guard = finetune_sessions()
+        .lock()
+        .map_err(|_| "finetune session lock poisoned".to_string())?;
+    let slot = guard
+        .get_mut(&session_id)
+        .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
+
+    let stats = match slot {
+        FinetuneSessionSlot::Seg(sess) => {
+            sess.add_sample(pcm, sample_rate, phone_bounds_sec, syl_bounds_sec, &speech_spans)?
+        }
+        FinetuneSessionSlot::Vad(sess) => sess.add_sample(pcm, sample_rate, &speech_spans)?,
+    };
+
+    Ok(to_bridge_sample_stats(stats, pcm.len(), sample_rate))
+}
+
+#[tauri::command]
+async fn finetune_add_sample_pcm(
+    session_id: u32,
+    pcm: Vec<f32>,
+    sample_rate: u32,
+    phone_bounds_sec: Vec<f64>,
+    syl_bounds_sec: Vec<f64>,
+    speech_spans_json: String,
+) -> Result<BridgeSampleStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        add_sample_pcm_sync(
+            session_id,
+            &pcm,
+            sample_rate,
+            &phone_bounds_sec,
+            &syl_bounds_sec,
+            &speech_spans_json,
+        )
+    })
+    .await
+    .map_err(|e| format!("finetune worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn finetune_add_sample_wav_file(
+    session_id: u32,
+    wav_path: String,
+    phone_bounds_sec: Vec<f64>,
+    syl_bounds_sec: Vec<f64>,
+    speech_spans_json: String,
+) -> Result<BridgeSampleStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = std::fs::read(&wav_path)
+            .map_err(|e| format!("无法读取音频文件 {wav_path}: {e}"))?;
+        let decoded = tg_dsp::wav::decode_wav_bytes(&bytes).map_err(|e| e.to_string())?;
+        add_sample_pcm_sync(
+            session_id,
+            &decoded.mono,
+            decoded.sample_rate,
+            &phone_bounds_sec,
+            &syl_bounds_sec,
+            &speech_spans_json,
+        )
+    })
+    .await
+    .map_err(|e| format!("finetune worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn finetune_prepare_session(session_id: u32) -> Result<BridgePrepareSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = finetune_sessions()
+            .lock()
+            .map_err(|_| "finetune session lock poisoned".to_string())?;
+        let slot = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
+
+        let summary = match slot {
+            FinetuneSessionSlot::Seg(sess) => sess.prepare()?,
+            FinetuneSessionSlot::Vad(sess) => sess.prepare()?,
+        };
+        Ok(to_bridge_prepare_summary(summary))
+    })
+    .await
+    .map_err(|e| format!("finetune worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn finetune_step_epoch(session_id: u32) -> Result<BridgeEpochMetrics, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = finetune_sessions()
+            .lock()
+            .map_err(|_| "finetune session lock poisoned".to_string())?;
+        let slot = guard
+            .get_mut(&session_id)
+            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
+
+        let metrics = match slot {
+            FinetuneSessionSlot::Seg(sess) => sess.step_epoch()?,
+            FinetuneSessionSlot::Vad(sess) => sess.step_epoch()?,
+        };
+        Ok(to_bridge_epoch_metrics(metrics))
+    })
+    .await
+    .map_err(|e| format!("finetune worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn finetune_finish_session(
+    session_id: u32,
+    model_tag: String,
+) -> Result<FinetuneOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = finetune_sessions()
+            .lock()
+            .map_err(|_| "finetune session lock poisoned".to_string())?;
+        let slot = guard
+            .get(&session_id)
+            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
+
+        match slot {
+            FinetuneSessionSlot::Seg(sess) => sess.finish(&model_tag),
+            FinetuneSessionSlot::Vad(sess) => sess.finish(&model_tag),
+        }
+    })
+    .await
+    .map_err(|e| format!("finetune worker panicked: {e}"))?
+}
+
+#[tauri::command]
+fn finetune_drop_session(session_id: u32) -> bool {
+    if let Ok(mut guard) = finetune_sessions().lock() {
+        guard.remove(&session_id).is_some()
+    } else {
+        false
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1089,6 +1416,18 @@ pub fn run() {
             extract_vad_posteriors_pcm,
             extract_acoustic_snap_peaks,
             snap_acoustic_boundary,
+            set_active_seg_model_bytes,
+            set_active_vad_model_bytes,
+            reset_builtin_model,
+            inspect_tgnn_bytes,
+            get_active_models_info,
+            finetune_create_session,
+            finetune_add_sample_pcm,
+            finetune_add_sample_wav_file,
+            finetune_prepare_session,
+            finetune_step_epoch,
+            finetune_finish_session,
+            finetune_drop_session,
             scan_corpus_dir,
             stat_local_file,
             inspect_dropped_paths,

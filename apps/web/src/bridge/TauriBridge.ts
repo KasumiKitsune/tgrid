@@ -1,9 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
+import { setModelBridgeHooks } from '../plugins/modelStore';
 import type {
   AcousticSnapPeak,
   AcousticSnapResult,
   AcousticSplitParams,
   AcousticSplitResult,
+  ActiveModelsInfo,
   AudioAnalysisSummary,
   AudioSummary,
   CollectionFormat,
@@ -13,10 +15,16 @@ import type {
   CorpusDirScanResult,
   DroppedPathInfo,
   EngineInfo,
+  FinetuneEpochMetrics,
+  FinetuneOutputResult,
+  FinetunePrepareSummary,
+  FinetuneSampleStats,
+  FinetuneSessionConfig,
   IpaCandidate,
   IpaConvertResult,
   IpaSymbolInfo,
   LinearSeg,
+  ModelProfileMeta,
   NativeFileFilter,
   NativeFileStat,
   NativeOpenedFile,
@@ -89,9 +97,28 @@ function unpackRgba(raw: number[]): SpectrogramRgbaResult {
 
 export class TauriBridge implements PlatformBridge {
   readonly kind = 'tauri' as const;
+  private hooksRegistered = false;
 
   async init(): Promise<void> {
     // Tauri native commands are immediately available via IPC
+    if (!this.hooksRegistered && hasTauriInternals()) {
+      this.hooksRegistered = true;
+      setModelBridgeHooks({
+        setActiveSegModelBytes: (bytes: Uint8Array, profileId?: string) =>
+          this.setActiveSegModelBytes(profileId?.trim() || 'custom-seg', bytes),
+        setActiveVadModelBytes: (bytes: Uint8Array, profileId?: string) =>
+          this.setActiveVadModelBytes(profileId?.trim() || 'custom-vad', bytes),
+        resetBuiltinModel: (kind) => this.resetBuiltinModel(kind),
+        inspectTgnnBytes: async (bytes) => {
+          const meta = await this.inspectTgnnBytes(bytes);
+          return {
+            kind: meta.kind,
+            modelTag: meta.modelTag,
+            sizeBytes: meta.byteLen
+          };
+        }
+      });
+    }
   }
 
   async getEngineInfo(): Promise<EngineInfo> {
@@ -374,6 +401,110 @@ export class TauriBridge implements PlatformBridge {
       targetTimeSec,
       windowSec
     });
+  }
+
+  async setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
+    return invoke<ModelProfileMeta>('set_active_seg_model_bytes', {
+      profileId,
+      bytes: Array.from(bytes)
+    });
+  }
+
+  async setActiveVadModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
+    return invoke<ModelProfileMeta>('set_active_vad_model_bytes', {
+      profileId,
+      bytes: Array.from(bytes)
+    });
+  }
+
+  async resetBuiltinModel(kind: 'seg' | 'vad'): Promise<void> {
+    await invoke('reset_builtin_model', { kind });
+  }
+
+  async inspectTgnnBytes(bytes: Uint8Array): Promise<ModelProfileMeta> {
+    return invoke<ModelProfileMeta>('inspect_tgnn_bytes', {
+      bytes: Array.from(bytes)
+    });
+  }
+
+  async getActiveModelsInfo(): Promise<ActiveModelsInfo> {
+    return invoke<ActiveModelsInfo>('get_active_models_info');
+  }
+
+  async finetuneCreateSession(
+    kind: 'seg' | 'vad',
+    config: FinetuneSessionConfig
+  ): Promise<number> {
+    return invoke<number>('finetune_create_session', {
+      kind,
+      configJson: JSON.stringify(config)
+    });
+  }
+
+  async finetuneAddSamplePcm(
+    sessionId: number,
+    pcm: Float32Array,
+    sampleRate: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats> {
+    return invoke<FinetuneSampleStats>('finetune_add_sample_pcm', {
+      sessionId,
+      pcm: Array.from(pcm),
+      sampleRate,
+      phoneBoundsSec,
+      sylBoundsSec,
+      speechSpansJson: JSON.stringify(speechSpansSec)
+    });
+  }
+
+  async finetuneAddSampleWavFile(
+    sessionId: number,
+    wavPath: string,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats | null> {
+    if (!hasTauriInternals()) return null;
+    return invoke<FinetuneSampleStats>('finetune_add_sample_wav_file', {
+      sessionId,
+      wavPath,
+      phoneBoundsSec,
+      sylBoundsSec,
+      speechSpansJson: JSON.stringify(speechSpansSec)
+    });
+  }
+
+  async finetunePrepareSession(sessionId: number): Promise<FinetunePrepareSummary> {
+    return invoke<FinetunePrepareSummary>('finetune_prepare_session', { sessionId });
+  }
+
+  async finetuneStepEpoch(sessionId: number): Promise<FinetuneEpochMetrics> {
+    return invoke<FinetuneEpochMetrics>('finetune_step_epoch', { sessionId });
+  }
+
+  async finetuneFinishSession(
+    sessionId: number,
+    modelTag: string
+  ): Promise<FinetuneOutputResult> {
+    const raw = await invoke<Omit<FinetuneOutputResult, 'tgnnBytes'> & { tgnnBytes: number[] }>(
+      'finetune_finish_session',
+      { sessionId, modelTag }
+    );
+    return {
+      beforeScore: raw.beforeScore,
+      afterScore: raw.afterScore,
+      speechSec: raw.speechSec,
+      boundaryCount: raw.boundaryCount,
+      fileCount: raw.fileCount,
+      improved: raw.improved,
+      tgnnBytes: new Uint8Array(raw.tgnnBytes)
+    };
+  }
+
+  async finetuneDropSession(sessionId: number): Promise<void> {
+    await invoke('finetune_drop_session', { sessionId });
   }
 
   async openNativeFileDialog(

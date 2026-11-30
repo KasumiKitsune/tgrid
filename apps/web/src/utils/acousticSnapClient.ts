@@ -11,8 +11,26 @@ interface CachedPeakWindow {
   peaks: AcousticSnapPeak[];
 }
 
-const peakCacheByBuffer = new WeakMap<AudioBuffer, CachedPeakWindow[]>();
-const inflightByBuffer = new WeakMap<AudioBuffer, Map<string, Promise<AcousticSnapPeak[]>>>();
+let peakCacheByBuffer = new WeakMap<AudioBuffer, CachedPeakWindow[]>();
+let inflightByBuffer = new WeakMap<AudioBuffer, Map<string, Promise<AcousticSnapPeak[]>>>();
+let snapCacheGeneration = 0;
+
+/**
+ * Current acoustic snap cache generation (bumped whenever the active segmentation model changes).
+ */
+export function getAcousticSnapCacheGeneration(): number {
+  return snapCacheGeneration;
+}
+
+/**
+ * Clears all cached acoustic snap peak windows and bumps generation so hot-swapped
+ * segmentation models take effect immediately.
+ */
+export function invalidateAcousticSnapCache(): void {
+  snapCacheGeneration += 1;
+  peakCacheByBuffer = new WeakMap<AudioBuffer, CachedPeakWindow[]>();
+  inflightByBuffer = new WeakMap<AudioBuffer, Map<string, Promise<AcousticSnapPeak[]>>>();
+}
 
 function extractMonoSlice(
   audioBuffer: AudioBuffer,
@@ -120,6 +138,9 @@ export async function prefetchAcousticSnapPeaks(
   const existing = inflightMap.get(key);
   if (existing) return existing;
 
+  const reqGen = snapCacheGeneration;
+  const reqInflightMap = inflightMap;
+
   const promise = (async () => {
     try {
       const localMin = clampedMin - audioOffset;
@@ -145,25 +166,27 @@ export async function prefetchAcousticSnapPeaks(
         kind: p.kind
       }));
 
-      let entries = peakCacheByBuffer.get(audioBuffer);
-      if (!entries) {
-        entries = [];
-        peakCacheByBuffer.set(audioBuffer, entries);
-      }
-      entries.push({
-        audioOffset,
-        xmin: clampedMin,
-        xmax: clampedMax,
-        peaks: gridPeaks
-      });
-      if (entries.length > MAX_CACHE_ENTRIES_PER_BUFFER) {
-        entries.shift();
+      if (snapCacheGeneration === reqGen) {
+        let entries = peakCacheByBuffer.get(audioBuffer);
+        if (!entries) {
+          entries = [];
+          peakCacheByBuffer.set(audioBuffer, entries);
+        }
+        entries.push({
+          audioOffset,
+          xmin: clampedMin,
+          xmax: clampedMax,
+          peaks: gridPeaks
+        });
+        if (entries.length > MAX_CACHE_ENTRIES_PER_BUFFER) {
+          entries.shift();
+        }
       }
       return gridPeaks;
     } catch {
       return [];
     } finally {
-      inflightMap?.delete(key);
+      reqInflightMap.delete(key);
     }
   })();
 

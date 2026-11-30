@@ -1,4 +1,5 @@
-import React, { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Component, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import type { BuiltinSampleId } from '../data/samples';
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
@@ -63,8 +64,20 @@ import type {
   PointStylePatch,
   StyleBrush
 } from '../style/types';
-import { getElementRectScale } from '../utils/uiScale';
+import { getElementRectScale, getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import {
+  pluginHost,
+  useModelProfileStore,
+  usePluginStore,
+  type Disposable,
+  type PluginContext,
+  type PluginRibbonControlSpec,
+  type PluginRibbonGroupSpec,
+  type PluginRuntimeEntry,
+  type TGridPlugin
+} from '../plugins';
 import { ChevronIcon, UiIcon } from './Icons';
+import { PluginIcon, sanitizeAndScopePluginSvg } from './sidebar/PluginIcon';
 import {
   PATTERN_OPTIONS,
   POINT_SHAPE_OPTIONS,
@@ -124,7 +137,8 @@ type RibbonPopoutMenuId =
   | 'copy-interval-tier'
   | 'project-boundary'
   | 'derive-point-tier'
-  | 'style-palette';
+  | 'style-palette'
+  | 'tabs-overflow';
 
 interface PopoutPos {
   left: number;
@@ -177,6 +191,322 @@ const CUE_MODES: Array<{ id: 'auto' | 'pitch' | 'formant' | 'plain'; label: stri
 
 const preventBlur = (e: React.MouseEvent) => {
   e.preventDefault();
+};
+
+function sanitizeRibbonIconSvg(rawSvg?: string, idPrefix = 'rb_ico_'): string | null {
+  if (!rawSvg) return null;
+  return sanitizeAndScopePluginSvg(rawSvg, '', idPrefix, { stripStyle: true });
+}
+
+interface PluginRibbonErrorBoundaryProps {
+  pluginId: string;
+  pluginName: string;
+  onHideTab: () => void;
+  onOpenSidebar: () => void;
+  children: React.ReactNode;
+}
+
+interface PluginRibbonErrorBoundaryState {
+  error: Error | null;
+}
+
+class PluginRibbonErrorBoundary extends Component<
+  PluginRibbonErrorBoundaryProps,
+  PluginRibbonErrorBoundaryState
+> {
+  state: PluginRibbonErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): PluginRibbonErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidUpdate(prevProps: PluginRibbonErrorBoundaryProps) {
+    if (prevProps.pluginId !== this.props.pluginId && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="ribbon-plugin-error" role="alert">
+          <UiIcon name="warning" size={14} />
+          <span className="ribbon-plugin-error-text">
+            插件「{this.props.pluginName}」工具栏渲染异常：
+            {this.state.error.message || String(this.state.error)}
+          </span>
+          <button
+            type="button"
+            className="ribbon-sm-btn"
+            onClick={() => this.setState({ error: null })}
+          >
+            重试
+          </button>
+          <button type="button" className="ribbon-sm-btn" onClick={this.props.onOpenSidebar}>
+            打开面板
+          </button>
+          <button
+            type="button"
+            className="ribbon-sm-btn is-danger"
+            onClick={this.props.onHideTab}
+          >
+            隐藏页签
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+interface DeclarativePluginRibbonProps {
+  plugin: TGridPlugin;
+  ctx: PluginContext;
+}
+
+const DeclarativePluginRibbon: React.FC<DeclarativePluginRibbonProps> = ({ plugin, ctx }) => {
+  const [, setTick] = useState(0);
+  const rawInstanceId = useId();
+  const svgPrefixBase = `rb_${rawInstanceId.replace(/[^a-zA-Z0-9_-]/g, '')}_`;
+
+  useEffect(() => {
+    const bump = () => setTick((n) => n + 1);
+    const docSub = ctx.document.onDidChange(bump);
+
+    // React to editor mode (read/edit) and selection changes in addition to docVersion/tabId
+    let prevMode = useEditorStore.getState().mode;
+    let prevSelection = useEditorStore.getState().selection;
+    let prevMulti = useEditorStore.getState().multiSelection;
+    const editorSub = useEditorStore.subscribe((state) => {
+      if (
+        state.mode !== prevMode ||
+        state.selection !== prevSelection ||
+        state.multiSelection !== prevMulti
+      ) {
+        prevMode = state.mode;
+        prevSelection = state.selection;
+        prevMulti = state.multiSelection;
+        bump();
+      }
+    });
+
+    // React to background job changes for this plugin
+    let prevJobs = usePluginStore.getState().jobs;
+    const jobsSub = usePluginStore.subscribe((state) => {
+      if (state.jobs !== prevJobs) {
+        prevJobs = state.jobs;
+        bump();
+      }
+    });
+
+    // React to model profile changes when plugin has models:read permission
+    let modelsSub: (() => void) | null = null;
+    if (ctx.manifest.permissions.includes('models:read')) {
+      modelsSub = useModelProfileStore.subscribe((state, prev) => {
+        if (
+          state.profiles !== prev.profiles ||
+          state.activeSegId !== prev.activeSegId ||
+          state.activeVadId !== prev.activeVadId ||
+          state.busy !== prev.busy
+        ) {
+          bump();
+        }
+      });
+    }
+
+    const onSettingChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ pluginId?: string }>).detail;
+      if (!detail || !detail.pluginId || detail.pluginId === ctx.pluginId) {
+        bump();
+      }
+    };
+    window.addEventListener('tgrid-plugin-setting-changed', onSettingChange);
+    return () => {
+      docSub.dispose();
+      editorSub();
+      jobsSub();
+      modelsSub?.();
+      window.removeEventListener('tgrid-plugin-setting-changed', onSettingChange);
+    };
+  }, [ctx]);
+
+  const groups: PluginRibbonGroupSpec[] = plugin.getRibbonGroups?.(ctx) ?? [];
+
+  const handleControlClick = (ctrl: PluginRibbonControlSpec) => {
+    if (ctrl.disabled) return;
+    void Promise.resolve()
+      .then(() => ctrl.onClick())
+      .catch((err) => {
+        ctx.ui.showToast(
+          `执行「${ctrl.label}」失败：${err instanceof Error ? err.message : String(err)}`,
+          true
+        );
+      })
+      .finally(() => {
+        setTick((n) => n + 1);
+      });
+  };
+
+  const renderControlIcon = (ctrl: PluginRibbonControlSpec, size: number) => {
+    const safeCtrlId = ctrl.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeSvg = sanitizeRibbonIconSvg(ctrl.iconSvg, `${svgPrefixBase}${safeCtrlId}_`);
+    if (!safeSvg) return null;
+    return (
+      <span
+        className="ribbon-ctrl-svg"
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+        dangerouslySetInnerHTML={{ __html: safeSvg }}
+      />
+    );
+  };
+
+  return (
+    <>
+      {groups.map((group) => {
+        // Pack consecutive small/toggle controls into 2-row stacks; render big buttons directly.
+        const blocks: Array<
+          | { kind: 'big'; ctrl: PluginRibbonControlSpec }
+          | { kind: 'stack'; ctrls: PluginRibbonControlSpec[] }
+        > = [];
+        let pendingSmall: PluginRibbonControlSpec[] = [];
+
+        const flushSmall = () => {
+          for (let i = 0; i < pendingSmall.length; i += 2) {
+            blocks.push({ kind: 'stack', ctrls: pendingSmall.slice(i, i + 2) });
+          }
+          pendingSmall = [];
+        };
+
+        for (const ctrl of group.controls) {
+          if (ctrl.kind === 'big-button') {
+            flushSmall();
+            blocks.push({ kind: 'big', ctrl });
+          } else {
+            pendingSmall.push(ctrl);
+          }
+        }
+        flushSmall();
+
+        return (
+          <div key={group.id} className="ribbon-group">
+            <div className="ribbon-group-body">
+              {blocks.map((block, bIdx) => {
+                if (block.kind === 'big') {
+                  const c = block.ctrl;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      className={`ribbon-big-btn ipa-ctrl-noblur${c.active ? ' ribbon-soft-active' : ''}`}
+                      title={c.title ?? c.label}
+                      disabled={c.disabled}
+                      onMouseDown={preventBlur}
+                      onClick={() => handleControlClick(c)}
+                    >
+                      {renderControlIcon(c, 20)}
+                      <span>{c.label}</span>
+                    </button>
+                  );
+                }
+                return (
+                  <div key={`${group.id}-stk-${bIdx}`} className="ribbon-stack">
+                    {block.ctrls.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        className={`ribbon-sm-btn ipa-ctrl-noblur${c.active ? ' ribbon-soft-active' : ''}`}
+                        title={c.title ?? c.label}
+                        disabled={c.disabled}
+                        aria-pressed={c.kind === 'toggle' ? Boolean(c.active) : undefined}
+                        onMouseDown={preventBlur}
+                        onClick={() => handleControlClick(c)}
+                      >
+                        {renderControlIcon(c, 13)}
+                        <span>{c.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="ribbon-group-label">{group.label}</div>
+          </div>
+        );
+      })}
+    </>
+  );
+};
+
+interface ImperativePluginRibbonProps {
+  pluginId: string;
+  pluginName: string;
+  plugin: TGridPlugin;
+  ctx: PluginContext;
+  onHideTab: () => void;
+  onOpenSidebar: () => void;
+}
+
+const ImperativePluginRibbon: React.FC<ImperativePluginRibbonProps> = ({
+  pluginId,
+  pluginName,
+  plugin,
+  ctx,
+  onHideTab,
+  onOpenSidebar
+}) => {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [mountError, setMountError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof plugin.mountRibbon !== 'function') return;
+    setMountError(null);
+    let cleanup: Disposable | (() => void) | void;
+    try {
+      cleanup = plugin.mountRibbon(el, ctx);
+    } catch (err) {
+      setMountError(err instanceof Error ? err.message : String(err));
+      el.innerHTML = '';
+    }
+    return () => {
+      try {
+        if (typeof cleanup === 'function') {
+          cleanup();
+        } else if (cleanup && typeof cleanup.dispose === 'function') {
+          cleanup.dispose();
+        }
+      } catch {
+        // Ignore plugin disposal errors
+      }
+      if (containerRef.current) {
+        containerRef.current.innerHTML = '';
+      }
+    };
+  }, [pluginId, plugin, ctx, retrySeq]);
+
+  if (mountError) {
+    return (
+      <div className="ribbon-plugin-error" role="alert">
+        <UiIcon name="warning" size={14} />
+        <span className="ribbon-plugin-error-text">
+          插件「{pluginName}」工具栏挂载失败：{mountError}
+        </span>
+        <button type="button" className="ribbon-sm-btn" onClick={() => setRetrySeq((n) => n + 1)}>
+          重试
+        </button>
+        <button type="button" className="ribbon-sm-btn" onClick={onOpenSidebar}>
+          打开面板
+        </button>
+        <button type="button" className="ribbon-sm-btn is-danger" onClick={onHideTab}>
+          隐藏页签
+        </button>
+      </div>
+    );
+  }
+
+  return <div ref={containerRef} className="ribbon-plugin-mount" />;
 };
 
 export const RibbonBar: React.FC<RibbonBarProps> = ({
@@ -292,7 +622,17 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
   const sidebarTab = useEditorStore((s) => s.sidebarTab);
   const setSidebarOpen = useEditorStore((s) => s.setSidebarOpen);
+  const setSidebarTab = useEditorStore((s) => s.setSidebarTab);
   const toggleSidebarTab = useEditorStore((s) => s.toggleSidebarTab);
+
+  // Plugin Ribbon tabs
+  const pluginsInitialized = usePluginStore((s) => s.initialized);
+  const plugins = usePluginStore((s) => s.plugins);
+  const pluginOrder = usePluginStore((s) => s.pluginOrder);
+  const ribbonTabIds = usePluginStore((s) => s.ribbonTabIds);
+  const setPluginRibbonTabVisible = usePluginStore((s) => s.setPluginRibbonTabVisible);
+  const openPluginPanel = usePluginStore((s) => s.openPluginPanel);
+  const requestPluginSidebarFocus = usePluginStore((s) => s.requestPluginSidebarFocus);
 
   const scaleMode = useEditorStore((s) => s.scaleMode);
   const setScaleMode = useEditorStore((s) => s.setScaleMode);
@@ -348,6 +688,37 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const activeCorpus = activeTab?.kind === 'corpus' ? (activeTab.corpus ?? null) : null;
   const isCorpus = Boolean(activeCorpus);
 
+  const visiblePluginTabs = useMemo(() => {
+    const idSet = new Set(ribbonTabIds);
+    const list: Array<{
+      entry: PluginRuntimeEntry;
+      tabId: RibbonTabId;
+      label: string;
+      order: number;
+      orderIdx: number;
+    }> = [];
+    pluginOrder.forEach((id, idx) => {
+      if (!idSet.has(id)) return;
+      const entry = plugins[id];
+      if (!entry || !entry.enabled || !entry.manifest.contributes?.ribbonTab) return;
+      const contrib = entry.manifest.contributes.ribbonTab;
+      list.push({
+        entry,
+        tabId: `plugin:${entry.id}` as RibbonTabId,
+        label: contrib.label || entry.manifest.shortTitle || entry.manifest.name,
+        order: contrib.order ?? 100,
+        orderIdx: idx
+      });
+    });
+    list.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.orderIdx - b.orderIdx));
+    return list;
+  }, [plugins, pluginOrder, ribbonTabIds]);
+
+  const activePluginTabItem = useMemo(() => {
+    if (!ribbonTab.startsWith('plugin:')) return null;
+    return visiblePluginTabs.find((pt) => pt.tabId === ribbonTab) ?? null;
+  }, [ribbonTab, visiblePluginTabs]);
+
   // If user switches to a single-file tab while on 'corpus', fall back to 'annotate'
   useEffect(() => {
     if (!isCorpus && ribbonTab === 'corpus') {
@@ -355,7 +726,19 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
   }, [isCorpus, ribbonTab, setRibbonTab]);
 
-  const effectiveBaseTab: RibbonTabId = !isCorpus && ribbonTab === 'corpus' ? 'annotate' : ribbonTab;
+  // If active plugin Ribbon tab is hidden/disabled/uninstalled, fall back cleanly to 'annotate'
+  useEffect(() => {
+    if (pluginsInitialized && ribbonTab.startsWith('plugin:') && !activePluginTabItem) {
+      setRibbonTab('annotate');
+    }
+  }, [pluginsInitialized, ribbonTab, activePluginTabItem, setRibbonTab]);
+
+  const effectiveBaseTab: RibbonTabId =
+    !isCorpus && ribbonTab === 'corpus'
+      ? 'annotate'
+      : ribbonTab.startsWith('plugin:') && !activePluginTabItem
+        ? 'annotate'
+        : ribbonTab;
 
   // Derive active contextual object tab kind (works in both sidebar and floating bar modes)
   const contextualKind: ContextualTabKind | null = useMemo(() => {
@@ -659,6 +1042,61 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const [popoutPos, setPopoutPos] = useState<PopoutPos | null>(null);
   const ribbonBarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const tabsScrollRef = useRef<HTMLDivElement>(null);
+  const [tabsOverflow, setTabsOverflow] = useState<{
+    overflowing: boolean;
+    canLeft: boolean;
+    canRight: boolean;
+  }>({ overflowing: false, canLeft: false, canRight: false });
+
+  const updateTabsOverflow = useCallback(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const overflowing = el.scrollWidth - el.clientWidth > 2;
+    const canLeft = overflowing && el.scrollLeft > 2;
+    const canRight = overflowing && el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setTabsOverflow((prev) =>
+      prev.overflowing === overflowing && prev.canLeft === canLeft && prev.canRight === canRight
+        ? prev
+        : { overflowing, canLeft, canRight }
+    );
+  }, []);
+
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    updateTabsOverflow();
+    const onScroll = () => updateTabsOverflow();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => updateTabsOverflow());
+      ro.observe(el);
+    }
+    window.addEventListener('resize', updateTabsOverflow);
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      ro?.disconnect();
+      window.removeEventListener('resize', updateTabsOverflow);
+    };
+  }, [updateTabsOverflow, visiblePluginTabs.length, isCorpus, contextualKind]);
+
+  useEffect(() => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    const activeBtn = el.querySelector<HTMLElement>('.ribbon-tab.is-active');
+    if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+      activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+    const raf = window.requestAnimationFrame(() => updateTabsOverflow());
+    return () => window.cancelAnimationFrame(raf);
+  }, [effectiveTab, isContextualViewActive, updateTabsOverflow]);
+
+  const scrollTabsBy = useCallback((delta: number) => {
+    const el = tabsScrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: 'smooth' });
+  }, []);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -777,6 +1215,66 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       setRibbonCollapsed(false);
     }
   };
+
+  // Plugin Ribbon tab right-click context menu
+  const [pluginTabCtxMenu, setPluginTabCtxMenu] = useState<{
+    pluginId: string;
+    left: number;
+    top: number;
+  } | null>(null);
+  const pluginTabCtxMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!pluginTabCtxMenu) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && pluginTabCtxMenuRef.current?.contains(target)) return;
+      setPluginTabCtxMenu(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPluginTabCtxMenu(null);
+      }
+    };
+    const handleClose = () => setPluginTabCtxMenu(null);
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleClose);
+    window.addEventListener('scroll', handleClose, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleClose);
+      window.removeEventListener('scroll', handleClose, true);
+    };
+  }, [pluginTabCtxMenu]);
+
+  const handleOpenPluginSidebar = useCallback(
+    (pluginId: string, focusSection?: string) => {
+      setSidebarTab('plugins');
+      setSidebarOpen(true);
+      openPluginPanel(pluginId);
+      if (focusSection) {
+        requestPluginSidebarFocus(pluginId, focusSection);
+      }
+    },
+    [openPluginPanel, requestPluginSidebarFocus, setSidebarOpen, setSidebarTab]
+  );
+
+  const handlePluginTabContextMenu = useCallback(
+    (e: React.MouseEvent, pluginId: string) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const z = getViewportZoom();
+      const { width: vw, height: vh } = getLogicalViewportSize();
+      const menuW = 166;
+      const menuH = 66;
+      const left = Math.max(8, Math.min(vw - menuW - 8, e.clientX / z));
+      const top = Math.max(8, Math.min(vh - menuH - 8, e.clientY / z));
+      setPluginTabCtxMenu({ pluginId, left: Math.round(left), top: Math.round(top) });
+    },
+    []
+  );
 
   const handleTabDoubleClick = (tabId: RibbonTabId) => {
     if (!isContextualViewActive && tabId === effectiveTab) {
@@ -2001,7 +2499,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   preferencesOpen &&
                   (preferencesSection === 'floating' || preferencesSection === 'shortcuts')
                 }
-                title="自定义悬浮条按钮与快捷键 (Alt+6)"
+                title="自定义悬浮条按钮与快捷键"
                 onClick={() => setPreferencesOpen(true, 'floating')}
               >
                 <UiIcon name="customize" size={13} />
@@ -4152,60 +4650,135 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     <div className="ribbon-bar" ref={ribbonBarRef}>
       {/* Row 1: 28px Underline Ribbon Tab Row + Right Pinned Global Controls */}
       <div className="ribbon-tabrow">
-        <div
-          className="ribbon-tabs ipa-ctrl-noblur"
-          role="tablist"
-          aria-label="功能页签"
-          onMouseDown={preventBlur}
-        >
-          {BASE_TABS.map((tab) => {
-            const isActive = !isContextualViewActive && effectiveTab === tab.id;
-            return (
+        <div className="ribbon-tabs-wrap">
+          <div
+            ref={tabsScrollRef}
+            className="ribbon-tabs ipa-ctrl-noblur"
+            role="tablist"
+            aria-label="功能页签"
+            onMouseDown={preventBlur}
+            onWheel={(e) => {
+              const el = tabsScrollRef.current;
+              if (!el || el.scrollWidth <= el.clientWidth + 1) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                el.scrollLeft += e.deltaY;
+              }
+            }}
+          >
+            {BASE_TABS.map((tab) => {
+              const isActive = !isContextualViewActive && effectiveTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className={`ribbon-tab ${isActive ? 'is-active' : ''}`}
+                  title="点击切换页签，双击当前页签可收起或展开工具区"
+                  onClick={() => handleTabClick(tab.id)}
+                  onDoubleClick={() => handleTabDoubleClick(tab.id)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+            {visiblePluginTabs.length > 0 && (
+              <>
+                <span className="ribbon-tab-sep" aria-hidden="true" />
+                {visiblePluginTabs.map((pt) => {
+                  const isActive = !isContextualViewActive && effectiveTab === pt.tabId;
+                  return (
+                    <button
+                      key={pt.tabId}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      className={`ribbon-tab is-plugin ${isActive ? 'is-active' : ''}`}
+                      title={`${pt.entry.manifest.name} · 双击收起或展开工具区，右键更多`}
+                      onClick={() => handleTabClick(pt.tabId)}
+                      onDoubleClick={() => handleTabDoubleClick(pt.tabId)}
+                      onContextMenu={(e) => handlePluginTabContextMenu(e, pt.entry.id)}
+                    >
+                      <PluginIcon
+                        manifest={pt.entry.manifest}
+                        size={13}
+                        customSize={14}
+                        className="ribbon-plugin-tab-icon"
+                        fallbackClassName="ribbon-plugin-tab-char"
+                      />
+                      <span className="ribbon-plugin-tab-label">{pt.label}</span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+            {(isCorpus || contextualKind !== null) && (
+              <span className="ribbon-tab-sep" aria-hidden="true" />
+            )}
+            {isCorpus && (
               <button
-                key={tab.id}
                 type="button"
                 role="tab"
-                aria-selected={isActive}
-                className={`ribbon-tab ${isActive ? 'is-active' : ''}`}
-                title="点击切换页签，双击当前页签可收起或展开工具区"
-                onClick={() => handleTabClick(tab.id)}
-                onDoubleClick={() => handleTabDoubleClick(tab.id)}
+                aria-selected={!isContextualViewActive && effectiveTab === 'corpus'}
+                className={`ribbon-tab is-contextual ${
+                  !isContextualViewActive && effectiveTab === 'corpus' ? 'is-active' : ''
+                }`}
+                title="文件夹批量标注设置与导航（双击可收起或展开工具区）"
+                onClick={() => handleTabClick('corpus')}
+                onDoubleClick={() => handleTabDoubleClick('corpus')}
               >
-                {tab.label}
+                词表
               </button>
-            );
-          })}
-          {(isCorpus || contextualKind !== null) && (
-            <span className="ribbon-tab-sep" aria-hidden="true" />
-          )}
-          {isCorpus && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={!isContextualViewActive && effectiveTab === 'corpus'}
-              className={`ribbon-tab is-contextual ${
-                !isContextualViewActive && effectiveTab === 'corpus' ? 'is-active' : ''
-              }`}
-              title="文件夹批量标注设置与导航（双击可收起或展开工具区）"
-              onClick={() => handleTabClick('corpus')}
-              onDoubleClick={() => handleTabDoubleClick('corpus')}
-            >
-              词表
-            </button>
-          )}
-          {contextualKind !== null && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={isContextualViewActive}
-              data-ctx-kind={contextualKind}
-              className={`ribbon-tab is-contextual-obj ${isContextualViewActive ? 'is-active' : ''}`}
-              title={`当前选中对象的快捷操作：${contextualTabLabel}（双击可收起或展开工具区）`}
-              onClick={handleContextualTabClick}
-              onDoubleClick={handleContextualTabDoubleClick}
-            >
-              {contextualTabLabel}
-            </button>
+            )}
+            {contextualKind !== null && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isContextualViewActive}
+                data-ctx-kind={contextualKind}
+                className={`ribbon-tab is-contextual-obj ${isContextualViewActive ? 'is-active' : ''}`}
+                title={`当前选中对象的快捷操作：${contextualTabLabel}（双击可收起或展开工具区）`}
+                onClick={handleContextualTabClick}
+                onDoubleClick={handleContextualTabDoubleClick}
+              >
+                {contextualTabLabel}
+              </button>
+            )}
+          </div>
+
+          {tabsOverflow.overflowing && (
+            <div className="ribbon-tabs-overflow-bar ipa-ctrl-noblur" onMouseDown={preventBlur}>
+              <button
+                type="button"
+                className="ribbon-tab-scroll-btn"
+                disabled={!tabsOverflow.canLeft}
+                title="向左滚动页签"
+                aria-label="向左滚动页签"
+                onClick={() => scrollTabsBy(-140)}
+              >
+                ‹
+              </button>
+              <button
+                type="button"
+                className="ribbon-tab-scroll-btn"
+                disabled={!tabsOverflow.canRight}
+                title="向右滚动页签"
+                aria-label="向右滚动页签"
+                onClick={() => scrollTabsBy(140)}
+              >
+                ›
+              </button>
+              <button
+                type="button"
+                className={`ribbon-tab-overflow-btn${openMenu === 'tabs-overflow' ? ' is-open' : ''}`}
+                aria-expanded={openMenu === 'tabs-overflow'}
+                aria-haspopup="menu"
+                title="查看全部功能与插件页签"
+                onClick={(e) => togglePopoutMenu('tabs-overflow', e.currentTarget)}
+              >
+                <ChevronIcon size={10} />
+              </button>
+            </div>
           )}
         </div>
 
@@ -4480,6 +5053,65 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               {effectiveTab === 'view' && renderViewTab()}
               {effectiveTab === 'tools' && renderToolsTab()}
               {effectiveTab === 'corpus' && renderCorpusTab()}
+              {activePluginTabItem &&
+                effectiveTab === activePluginTabItem.tabId &&
+                (() => {
+                  const pluginId = activePluginTabItem.entry.id;
+                  const pluginName = activePluginTabItem.entry.manifest.name;
+                  const ctx = pluginHost.getPluginContext(pluginId);
+                  const RibbonComp = pluginHost.getRibbonComponent(pluginId);
+                  const pluginInstance = pluginHost.getPluginInstance(pluginId);
+                  const onHideTab = () => {
+                    setPluginRibbonTabVisible(pluginId, false);
+                    showToast(`已隐藏「${activePluginTabItem.label}」顶部页签`);
+                  };
+                  const onOpenSidebar = (focusSection?: string) => {
+                    handleOpenPluginSidebar(pluginId, focusSection);
+                  };
+
+                  return (
+                    <PluginRibbonErrorBoundary
+                      pluginId={pluginId}
+                      pluginName={pluginName}
+                      onHideTab={onHideTab}
+                      onOpenSidebar={() => onOpenSidebar()}
+                    >
+                      {ctx && RibbonComp ? (
+                        <RibbonComp
+                          ctx={ctx}
+                          pluginId={pluginId}
+                          onOpenSidebar={onOpenSidebar}
+                        />
+                      ) : ctx && typeof pluginInstance?.getRibbonGroups === 'function' ? (
+                        <DeclarativePluginRibbon plugin={pluginInstance} ctx={ctx} />
+                      ) : ctx && typeof pluginInstance?.mountRibbon === 'function' ? (
+                        <ImperativePluginRibbon
+                          pluginId={pluginId}
+                          pluginName={pluginName}
+                          plugin={pluginInstance}
+                          ctx={ctx}
+                          onHideTab={onHideTab}
+                          onOpenSidebar={() => onOpenSidebar()}
+                        />
+                      ) : (
+                        <div className="ribbon-group">
+                          <div className="ribbon-group-body">
+                            <button
+                              type="button"
+                              className="ribbon-big-btn ipa-ctrl-noblur"
+                              onMouseDown={preventBlur}
+                              onClick={() => onOpenSidebar()}
+                            >
+                              <UiIcon name="plugins" size={20} />
+                              <span>打开面板</span>
+                            </button>
+                          </div>
+                          <div className="ribbon-group-label">{activePluginTabItem.label}</div>
+                        </div>
+                      )}
+                    </PluginRibbonErrorBoundary>
+                  );
+                })()}
             </>
           )}
         </div>
@@ -4974,6 +5606,138 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           })}
         </div>
       )}
+
+      {openMenu === 'tabs-overflow' && popoutPos && (
+        <div
+          className="ribbon-popout-menu ipa-ctrl-noblur"
+          role="menu"
+          style={{ left: popoutPos.left, top: popoutPos.top }}
+          onMouseDown={preventBlur}
+        >
+          <div className="ribbon-menu-heading">功能页签</div>
+          {BASE_TABS.map((tab) => {
+            const isActive = !isContextualViewActive && effectiveTab === tab.id;
+            return (
+              <button
+                key={`ovf-base-${tab.id}`}
+                type="button"
+                className={isActive ? 'selected' : ''}
+                onClick={() => {
+                  setOpenMenu(null);
+                  handleTabClick(tab.id);
+                }}
+              >
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+          {visiblePluginTabs.length > 0 && (
+            <>
+              <div className="menu-divider" />
+              <div className="ribbon-menu-heading">插件页签</div>
+              {visiblePluginTabs.map((pt) => {
+                const isActive = !isContextualViewActive && effectiveTab === pt.tabId;
+                return (
+                  <button
+                    key={`ovf-plg-${pt.tabId}`}
+                    type="button"
+                    className={isActive ? 'selected' : ''}
+                    onClick={() => {
+                      setOpenMenu(null);
+                      handleTabClick(pt.tabId);
+                    }}
+                  >
+                    <span className="btn-lead">
+                      <PluginIcon
+                        manifest={pt.entry.manifest}
+                        size={13}
+                        customSize={14}
+                        className="ribbon-plugin-tab-icon"
+                        fallbackClassName="ribbon-plugin-tab-char"
+                      />
+                      <span>{pt.label}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {(isCorpus || contextualKind !== null) && (
+            <>
+              <div className="menu-divider" />
+              <div className="ribbon-menu-heading">上下文页签</div>
+              {isCorpus && (
+                <button
+                  type="button"
+                  className={!isContextualViewActive && effectiveTab === 'corpus' ? 'selected' : ''}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    handleTabClick('corpus');
+                  }}
+                >
+                  <span>词表</span>
+                </button>
+              )}
+              {contextualKind !== null && (
+                <button
+                  type="button"
+                  className={isContextualViewActive ? 'selected' : ''}
+                  onClick={() => {
+                    setOpenMenu(null);
+                    handleContextualTabClick();
+                  }}
+                >
+                  <span>{contextualTabLabel}</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {pluginTabCtxMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={pluginTabCtxMenuRef}
+            className="ribbon-plugin-ctx-menu"
+            role="menu"
+            style={{ left: pluginTabCtxMenu.left, top: pluginTabCtxMenu.top }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const pid = pluginTabCtxMenu.pluginId;
+                setPluginTabCtxMenu(null);
+                handleOpenPluginSidebar(pid);
+              }}
+            >
+              <UiIcon name="plugins" size={13} />
+              <span>打开右侧插件面板</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const pid = pluginTabCtxMenu.pluginId;
+                const entry = plugins[pid];
+                const label =
+                  entry?.manifest.contributes?.ribbonTab?.label ||
+                  entry?.manifest.shortTitle ||
+                  entry?.manifest.name ||
+                  '插件';
+                setPluginTabCtxMenu(null);
+                setPluginRibbonTabVisible(pid, false);
+                showToast(`已隐藏「${label}」顶部页签`);
+              }}
+            >
+              <UiIcon name="ribbonTab" size={13} />
+              <span>隐藏此顶部页签</span>
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

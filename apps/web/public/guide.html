@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>T·Grid 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具</title>
-  <meta name="description" content="T·Grid 使用指南：免费开源的 Praat TextGrid / Collection 可视化标注编辑器。支持双尺折行排版、±40 ms 声学微距精调、云龙与 Praat 国际音标输入、强制对齐人工校对，以及期刊级纯矢量 SVG 与高清 PNG 插图导出。" />
-  <meta name="keywords" content="T·Grid, TGrid, Praat, TextGrid, TextGrid编辑器, 语音标注, 语音学, 声学分析, 语谱图, 基频, 共振峰, 国际音标, IPA, MFA校对, SVG出图, 使用指南" />
+  <meta name="description" content="T·Grid 使用指南：免费开源的 Praat TextGrid / Collection 可视化标注编辑器。支持双尺折行排版、±40 ms 声学微距精调、有声段检测、字表批量标注、国际音标与拼音转写插件、方言模型适配及期刊级矢量插图导出。" />
+  <meta name="keywords" content="T·Grid, TGrid, Praat, TextGrid, TextGrid编辑器, 语音标注, 语音学, 声学分析, 语谱图, 基频, 共振峰, 国际音标, IPA, 有声段检测, 词表标注, 方言模型适配, SVG出图, 使用指南" />
   <meta name="robots" content="index, follow" />
   <meta name="author" content="KasumiKitsune" />
   <link rel="canonical" href="https://kasumikitsune.github.io/tgrid/guide.html" />
@@ -1415,6 +1415,146 @@
       background: #FDFCFA;
     }
 
+    .wb-card.is-wide {
+      grid-column: 1 / -1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 28px;
+      align-items: start;
+    }
+
+    /* Drafting-paper specimen grids for guide feature cards */
+    .guide-mini-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .guide-mini-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border: 1px solid var(--rule);
+      background: var(--bg-sheet);
+      font-size: 12px;
+      color: var(--ink);
+    }
+
+    .guide-mini-row-l {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .guide-mini-meta {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .guide-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--rule-strong);
+      background: var(--bg-subtle);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+
+    .guide-pill.is-blue {
+      border-color: rgba(29, 78, 216, 0.35);
+      background: var(--accent-blue-soft);
+      color: var(--accent-blue);
+    }
+
+    .guide-pill.is-green {
+      border-color: rgba(21, 128, 61, 0.35);
+      background: var(--accent-green-soft);
+      color: var(--accent-green);
+    }
+
+    .guide-pill.is-amber {
+      border-color: rgba(180, 83, 9, 0.35);
+      background: var(--accent-amber-soft);
+      color: var(--accent-amber);
+    }
+
+    .guide-pill.is-red {
+      border-color: rgba(185, 28, 28, 0.35);
+      background: var(--accent-red-soft);
+      color: var(--accent-red);
+    }
+
+    .guide-flow-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    .guide-flow-step {
+      padding: 10px;
+      border: 1px solid var(--rule);
+      background: var(--bg-sheet);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .guide-flow-num {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--accent-blue);
+      letter-spacing: 0.06em;
+    }
+
+    .guide-flow-step strong {
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+
+    .guide-flow-step span {
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--ink-muted);
+    }
+
+    .guide-slot-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .guide-slot-cell {
+      padding: 8px 9px;
+      border: 1px solid var(--rule);
+      background: var(--bg-sheet);
+    }
+
+    .guide-slot-cell strong {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent-blue);
+      margin-bottom: 2px;
+    }
+
+    .guide-slot-cell span {
+      display: block;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
     .wb-top {
       display: flex;
       align-items: flex-start;
@@ -2755,6 +2895,8 @@
     @media (max-width: 1020px) {
       .hero-grid { grid-template-columns: 1fr; gap: 28px; }
       .workbench-grid { grid-template-columns: 1fr; }
+      .wb-card.is-wide { grid-template-columns: 1fr; gap: 20px; }
+      .guide-flow-grid, .guide-slot-strip { grid-template-columns: 1fr; }
       .editions-grid { grid-template-columns: 1fr; }
       .steps-grid { grid-template-columns: 1fr; }
       .step-cell { border-right: 0; border-bottom: 1px solid var(--rule); }
@@ -2912,7 +3054,7 @@
             </h1>
 
             <p class="hero-c-desc">
-              面向语言学与语音学研究。直接读写 Praat <code>TextGrid</code> 与 <code>Collection</code>，支持 ±40 ms 声学微距切音、云龙/Praat 国际音标输入与期刊级矢量导出。
+              面向语言学与语音学研究。直接读写 Praat <code>TextGrid</code> 与 <code>Collection</code>，支持双尺谱面精调、有声段检测、字表批量整理、拼音/IPA 与方言模型适配插件，以及期刊级矢量导出。
             </p>
 
             <div class="hero-c-actions">
@@ -3059,7 +3201,7 @@
       </section>
 
       <!-- ========================================================
-           01 FOUR CORE CAPABILITIES (WITH INTERACTIVE DEMOS)
+           01 CORE CAPABILITIES (WITH INTERACTIVE DEMOS)
       ======================================================== -->
       <section class="section-block" id="features">
         <div class="section-head" data-reveal>
@@ -3069,7 +3211,7 @@
               <span>01 / CORE WORKBENCH</span>
             </div>
             <h2 class="section-title">核心功能</h2>
-            <p class="section-lead">下方四块交互面板可直接拖动或切换预览。</p>
+            <p class="section-lead">涵盖谱面切音、有声段检测与字表批注、国际音标与拼音转写、方言适配、插件扩展、期刊出图与 Praat 体检；交互面板可直接拖动或切换体验。</p>
           </div>
         </div>
 
@@ -3096,9 +3238,9 @@
                 </div>
                 <span class="wb-num">01 / ACOUSTIC ALIGN</span>
               </div>
-              <h3 class="wb-title">声学微距与 ±1 ms 精细切音</h3>
+              <h3 class="wb-title">谱面编辑、声学对齐与放大镜</h3>
               <p class="wb-desc">
-                载入音频即绘制波形、宽带语谱、基频（F₀）与共振峰（F₁–F₃）。拖界时弹出 ±40 ms 微距窗，对准清浊分界与元音首周期；按住 <kbd>Z</kbd> 吸附过零点，切片不含咔哒声，键盘支持 ±10 ms 与 ±1 ms 步进。
+                载入音频即绘制波形、宽带语谱、基频（F₀）与共振峰（F₁–F₃），支持音节/音素级智能边界拆分与声学磁吸。拖界时弹出 ±40 ms 放大镜，对准清浊分界与元音首周期；按住 <kbd>Z</kbd> 吸附过零点，键盘支持 ±10 ms 与 ±1 ms 步进。
               </p>
             </div>
 
@@ -3177,8 +3319,62 @@
             </div>
           </article>
 
-          <!-- CARD 02: IPA INPUT & BATCH CONVERSION -->
+          <!-- CARD 02: INTERACTIVE VAD & CORPUS WORDLIST MODE -->
           <article class="wb-card" data-reveal data-reveal-delay="1">
+            <div>
+              <div class="wb-top">
+                <div class="wb-icon-box" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 8H3.8L5.2 4.2L7 11.8L8.8 5.5L10.3 9.8L11.8 8H14" />
+                    <path d="M3 13.2H13" opacity="0.55" />
+                  </svg>
+                </div>
+                <span class="wb-num">02 / VAD &amp; CORPUS</span>
+              </div>
+              <h3 class="wb-title">交互式有声段检测与字表批量标注</h3>
+              <p class="wb-desc">
+                按 <kbd>Alt+V</kbd> 调出有声段检测面板，实时预览并调节紧凑/标准/宽松三档门限，兼顾词首词尾弱清辅音保全与语中塞音桥接。打开含录音与词表的项目文件夹即可进入字表批量标注模式，通过快捷键顺次完成审听、状态标记与翻页。
+              </p>
+            </div>
+
+            <div class="demo-box">
+              <div class="demo-bar">
+                <span class="demo-caption">有声段实时预览（Alt+V） · 字表项目队列</span>
+                <span class="guide-pill is-blue">Enter 写入 · Esc 退出</span>
+              </div>
+              <svg viewBox="0 0 420 68" width="100%" height="68" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="有声段检测与词表区间示意图" style="display:block;margin-bottom:10px;">
+                <rect x="0.5" y="0.5" width="419" height="67" fill="#FFFFFF" stroke="#D3CFC5" stroke-width="1" />
+                <rect x="46" y="8" width="96" height="36" fill="rgba(29,78,216,0.10)" stroke="#1D4ED8" stroke-width="1" />
+                <rect x="174" y="8" width="112" height="36" fill="rgba(29,78,216,0.10)" stroke="#1D4ED8" stroke-width="1" />
+                <rect x="314" y="8" width="76" height="36" fill="rgba(29,78,216,0.10)" stroke="#1D4ED8" stroke-width="1" />
+                <line x1="8" y1="26" x2="412" y2="26" stroke="#EAE7E0" stroke-width="1" />
+                <path d="M12 26 H44 L52 18 L58 34 L66 13 L74 39 L82 15 L90 36 L98 20 L106 32 L114 23 L124 29 L136 25 L142 26 H174 L182 19 L190 35 L200 12 L210 40 L220 14 L230 37 L240 20 L252 33 L264 22 L276 28 L286 26 H314 L322 17 L332 36 L342 15 L352 35 L364 21 L376 30 L390 26 H408" fill="none" stroke="#141413" stroke-width="1.2" />
+                <text x="94" y="57" text-anchor="middle" font-family="Inter, Noto Sans SC, sans-serif" font-size="9.5" fill="#1D4ED8">001 · 天 [tʰiɛn⁵⁵]</text>
+                <text x="230" y="57" text-anchor="middle" font-family="Inter, Noto Sans SC, sans-serif" font-size="9.5" fill="#1D4ED8">002 · 风 [fəŋ⁵⁵]</text>
+                <text x="352" y="57" text-anchor="middle" font-family="Inter, Noto Sans SC, sans-serif" font-size="9.5" fill="#1D4ED8">003 · 云 [yn³⁵]</text>
+              </svg>
+              <div class="guide-mini-list">
+                <div class="guide-mini-row">
+                  <div class="guide-mini-row-l">
+                    <span class="guide-pill is-green">已完成</span>
+                    <span>标记当前词条并进入下一条</span>
+                  </div>
+                  <span class="guide-mini-meta"><kbd>Alt+Enter</kbd></span>
+                </div>
+                <div class="guide-mini-row">
+                  <div class="guide-mini-row-l">
+                    <span class="guide-pill is-amber">存疑</span>
+                    <span class="guide-pill is-red">需重录</span>
+                    <span>分类筛选与逐条复核</span>
+                  </div>
+                  <span class="guide-mini-meta"><kbd>Alt+M</kbd> <kbd>Alt+X</kbd></span>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- CARD 03: IPA INPUT & MANDARIN PINYIN/IPA PLUGIN -->
+          <article class="wb-card" data-reveal>
             <div>
               <div class="wb-top">
                 <div class="wb-icon-box" aria-hidden="true">
@@ -3190,11 +3386,11 @@
                     <path class="tg-schwa" d="M10.15 8.15H5.85C5.85 9.85 6.75 11 8.05 11C9.35 11 10.2 9.85 10.2 8.15V7.75C10.2 6.05 9.35 5 8.05 5C7.25 5 6.6 5.25 6.15 5.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
                   </svg>
                 </div>
-                <span class="wb-num">02 / IPA &amp; TRIGRAPH</span>
+                <span class="wb-num">03 / IPA &amp; PINYIN PLUGIN</span>
               </div>
-              <h3 class="wb-title">国际音标双方案输入与整篇互转</h3>
+              <h3 class="wb-title">国际音标输入与「普通话汉字→拼音/IPA」插件</h3>
               <p class="wb-desc">
-                内置云龙音标（含五度调符）、Praat 反斜杠编码与虚拟音标键盘，标注时不切系统输入法。整份文档可在 Praat 编码（<code>\sh</code>、<code>\ng</code>、<code>\-5</code>）与标准 Unicode 之间双向批量转换，兼顾统计表格与旧版绘图脚本。
+                内置云龙音标、Praat 三字符编码（如 <code>\sh</code>、<code>\ng</code>）与虚拟音标键盘，支持整篇双向转换。内置「普通话汉字→拼音/IPA」插件提供方言学、教学宽式、严式三套音标预设，支持多音字校对、连读变调、自定义词表与独立顶部页签。
               </p>
             </div>
 
@@ -3241,11 +3437,117 @@
                   </button>
                 </div>
               </div>
+              <div class="format-strip">
+                <span class="mono-tag">方言学 / 教学宽式 / 严式预设</span>
+                <span class="mono-tag">多音字校对</span>
+                <span class="mono-tag">顶部「拼音/IPA」页签</span>
+              </div>
             </div>
           </article>
 
-          <!-- CARD 03: PUBLICATION FIGURE & VOICEPRINT POSTER EXPORT -->
+          <!-- CARD 04: DIALECT MODEL ADAPTATION PLUGIN -->
+          <article class="wb-card" data-reveal data-reveal-delay="1">
+            <div>
+              <div class="wb-top">
+                <div class="wb-icon-box" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5" opacity="0.45" />
+                    <circle cx="5.5" cy="4.5" r="1.6" fill="#FFFFFF" />
+                    <circle cx="10.5" cy="8" r="1.6" fill="#FFFFFF" />
+                    <circle cx="6.8" cy="11.5" r="1.6" fill="#FFFFFF" />
+                  </svg>
+                </div>
+                <span class="wb-num">04 / DIALECT ADAPTATION</span>
+              </div>
+              <h3 class="wb-title">「方言模型适配」插件</h3>
+              <p class="wb-desc">
+                面对特殊方言音类、固定送气标界口径或特定录音环境，可直接在内置「方言模型适配」插件中导入已核校的方言标注与录音样本，优化边界切分与有声段检测效果，支持多套模型命名切换、随时回退默认模型以及导出 <code>.tgnn</code> 文件供课题组共享。
+              </p>
+            </div>
+
+            <div class="demo-box">
+              <div class="demo-bar">
+                <span class="demo-caption">用已有方言标注优化切分与有声段检测</span>
+                <span class="guide-pill is-green">保留默认 · 可随时切换</span>
+              </div>
+              <div class="guide-flow-grid">
+                <div class="guide-flow-step">
+                  <span class="guide-flow-num">01 / 选样本</span>
+                  <strong>汇集已核校标注</strong>
+                  <span>读取当前文档或字表项目中的已审校音段与录音</span>
+                </div>
+                <div class="guide-flow-step">
+                  <span class="guide-flow-num">02 / 适配</span>
+                  <strong>微调切分或 VAD</strong>
+                  <span>保留基础声学感知并按样本特征校准边界与门限</span>
+                </div>
+                <div class="guide-flow-step">
+                  <span class="guide-flow-num">03 / 管理</span>
+                  <strong>切换与导出分享</strong>
+                  <span>按方言点保存多套模型，支持导入导出 <code>.tgnn</code></span>
+                </div>
+              </div>
+              <div class="format-strip">
+                <span class="mono-tag">边界切分适配</span>
+                <span class="mono-tag">有声段检测适配</span>
+                <span class="mono-tag">验证集对照评估</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- CARD 05: PLUGIN HUB & BACKUP/MIGRATION -->
           <article class="wb-card" data-reveal>
+            <div>
+              <div class="wb-top">
+                <div class="wb-icon-box" aria-hidden="true">
+                  <svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2.2" y="2.2" width="5" height="5" />
+                    <rect x="8.8" y="2.2" width="5" height="5" />
+                    <rect x="2.2" y="8.8" width="5" height="5" />
+                    <path d="M11.3 8.8V13.8M8.8 11.3H13.8" />
+                  </svg>
+                </div>
+                <span class="wb-num">05 / PLUGINS &amp; BACKUP</span>
+              </div>
+              <h3 class="wb-title">插件中心与配置备份迁移</h3>
+              <p class="wb-desc">
+                按 <kbd>Alt+6</kbd> 打开插件中心，可将常用插件固定到右侧栏（最多 3 个快捷位 <kbd>Alt+7..9</kbd>）或控制顶部专属页签，并支持导入外部 <code>.tgplugin</code> / 文件夹 / <code>.js</code> 扩展。按 <kbd class="mod-key">Ctrl+,</kbd> 进入「偏好设置 → 备份与迁移」，即可打包导出或迁移全部个性化环境。
+              </p>
+            </div>
+
+            <div class="demo-box">
+              <div class="demo-bar">
+                <span class="demo-caption">右侧栏快捷位 · 一键打包迁移工作环境</span>
+                <span class="guide-pill is-blue">Alt+6 / <span class="mod-key">Ctrl+,</span></span>
+              </div>
+              <div class="guide-slot-strip">
+                <div class="guide-slot-cell">
+                  <strong>Alt+1..5</strong>
+                  <span>属性 / 样式 / 层级 / 历史 / 画布声学</span>
+                </div>
+                <div class="guide-slot-cell">
+                  <strong>Alt+6</strong>
+                  <span>插件中心、权限确认与外部导入</span>
+                </div>
+                <div class="guide-slot-cell">
+                  <strong>Alt+7..9</strong>
+                  <span>右侧栏已固定的 1–3 号常用插件</span>
+                </div>
+              </div>
+              <div class="guide-mini-list">
+                <div class="guide-mini-row">
+                  <div class="guide-mini-row-l">
+                    <span class="guide-pill">备份内容</span>
+                    <span>偏好设置、快捷键、自定义词表、方言模型与已装插件</span>
+                  </div>
+                  <span class="guide-mini-meta">.tgrid-backup</span>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- CARD 06: PUBLICATION FIGURE & VOICEPRINT POSTER EXPORT -->
+          <article class="wb-card" data-reveal data-reveal-delay="1">
             <div>
               <div class="wb-top">
                 <div class="wb-icon-box" aria-hidden="true">
@@ -3261,11 +3563,11 @@
                     <rect class="esvg-top-node" x="6.65" y="3.15" width="2.7" height="2.7" rx="0.55" />
                   </svg>
                 </div>
-                <span class="wb-num">03 / FIGURE &amp; POSTER</span>
+                <span class="wb-num">06 / FIGURE &amp; POSTER</span>
               </div>
-              <h3 class="wb-title">论文插图与声纹海报导出</h3>
+              <h3 class="wb-title">期刊级矢量谱图与声纹海报导出</h3>
               <p class="wb-desc">
-                按层与时段截取，内置期刊单栏、通栏、幻灯片与纯黑白印刷版式。导出纯矢量等值轮廓 SVG、图文分离 ZIP（底图与文字分层，供 Illustrator / Inkscape 精修）、高倍 PNG 及中英双语图例；另附 5 套声纹海报模板。
+                支持自定义学术配色与底纹，按层与时段截取并内置期刊单栏、通栏、幻灯片与黑白印刷版式。导出纯矢量等值轮廓 SVG、图文分离 ZIP（底图与文字分层，供 Illustrator / Inkscape 精修）、高倍 PNG 及双语图例；另附 5 套声纹海报模板。
               </p>
             </div>
 
@@ -3297,7 +3599,7 @@
                     <line x1="26" y1="19" x2="26" y2="108" stroke="#D3CFC5" stroke-width="0.7" />
                     <text x="23" y="29" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="5" fill="#8F8C83">5k</text>
                     <text x="23" y="61" text-anchor="end" font-family="JetBrains Mono, monospace" font-size="5" fill="#8F8C83">0</text>
-                    <!-- Vector Contour Spectrogram (Marching Squares aesthetic) -->
+                    <!-- Vector Contour Spectrogram -->
                     <rect x="26" y="20" width="138" height="44" fill="#FCFBF8" />
                     <path d="M34 56 C44 40,58 38,66 56 Z M76 58 C84 32,102 28,116 44 C122 50,124 58,116 60 Z M130 56 C138 38,150 40,158 56 Z" fill="#E6E3DB" />
                     <path d="M40 54 C46 44,56 44,62 54 Z M82 54 C90 38,104 36,112 49 Z M135 53 C140 43,148 44,153 53 Z" fill="#C4BFB3" />
@@ -3345,8 +3647,8 @@
             </div>
           </article>
 
-          <!-- CARD 04: PRAAT COMPATIBILITY & QA DIAGNOSTICS -->
-          <article class="wb-card" data-reveal data-reveal-delay="1">
+          <!-- CARD 07: PRAAT COMPATIBILITY & QA DIAGNOSTICS (FULL WIDTH) -->
+          <article class="wb-card is-wide" data-reveal>
             <div>
               <div class="wb-top">
                 <div class="wb-icon-box" aria-hidden="true">
@@ -3359,12 +3661,20 @@
                     </g>
                   </svg>
                 </div>
-                <span class="wb-num">04 / PRAAT COMPAT &amp; QA</span>
+                <span class="wb-num">07 / PRAAT COMPAT &amp; QA</span>
               </div>
               <h3 class="wb-title">Praat 全格式读写与边界体检</h3>
               <p class="wb-desc">
                 直接读写 Praat 长文本、短文本、二进制、按时间排序、单层及 Collection 文件。载入即扫描重叠、空隙、零时长、层域越界与极短碎片，支持逐条定位与一键整理，适配 MFA 等强制对齐结果的批量校对。
               </p>
+              <div class="format-strip" style="margin-top:14px;">
+                <span class="mono-tag">.TextGrid 长文本</span>
+                <span class="mono-tag">短文本</span>
+                <span class="mono-tag">二进制</span>
+                <span class="mono-tag">按时间排序</span>
+                <span class="mono-tag">独立单层</span>
+                <span class="mono-tag">.Collection 集合</span>
+              </div>
             </div>
 
             <div class="demo-box">
@@ -3396,14 +3706,6 @@
                   <span class="qa-time" data-orig-time="2.860 s" data-fixed-time="2.845 s">2.860 s</span>
                 </div>
               </div>
-              <div class="format-strip">
-                <span class="mono-tag">.TextGrid 长文本</span>
-                <span class="mono-tag">短文本</span>
-                <span class="mono-tag">二进制</span>
-                <span class="mono-tag">按时间排序</span>
-                <span class="mono-tag">独立单层</span>
-                <span class="mono-tag">.Collection 集合</span>
-              </div>
             </div>
           </article>
         </div>
@@ -3433,9 +3735,9 @@
                 <path class="folder-flap" d="M2 8.1 C2 7.44 2.54 6.9 3.2 6.9 H12.8 C13.46 6.9 14 7.44 14 8.1 V11.8 C14 12.46 13.46 13 12.8 13 H3.2 C2.54 13 2 12.46 2 11.8 Z" />
               </svg>
             </div>
-            <h3 class="step-title">载入标注与音频</h3>
+            <h3 class="step-title">载入标注、音频或字表项目</h3>
             <p class="step-body">
-              拖入 <code>.TextGrid</code>、<code>.Collection</code> 或 <code>.wav</code> / <code>.mp3</code> / <code>.flac</code> 文件。长句自动多行折行，免去长距离横向拖动；桌面端自动配对同目录同名录音。
+              拖入 <code>.TextGrid</code>、<code>.Collection</code> 或 <code>.wav</code> / <code>.mp3</code> / <code>.flac</code> 文件，或打开含录音与词表的项目文件夹批量整理；桌面端自动配对同目录同名录音。
             </p>
           </div>
 
@@ -3448,9 +3750,9 @@
                 <path class="blade" d="M8 2.2 V13.8" />
               </svg>
             </div>
-            <h3 class="step-title">切音精校与录字</h3>
+            <h3 class="step-title">切音精校与插件转写</h3>
             <p class="step-body">
-              按 <kbd>Space</kbd> 播放并按 <kbd>B</kbd> 落界；校对对齐结果时按 <kbd>N</kbd> 跳至下一空白格，拖界弹出微距窗或以方向键 ±1 ms 精调。审阅时按 <kbd>E</kbd> 切换只读模式。
+              按 <kbd>Alt+V</kbd> 预览有声段切分，或按 <kbd>Space</kbd> 播放并按 <kbd>B</kbd> 落界；拖界弹出放大镜并用方向键 ±1 ms 微调。需要拼音/IPA 转写或方言模型适配时，按 <kbd>Alt+6</kbd> 打开对应插件。
             </p>
           </div>
 
@@ -3493,7 +3795,8 @@
             <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-tab="play">播放与导航</button>
             <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="edit">切分与编辑</button>
             <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="nudge">微调与音标</button>
-            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="view">视图与缩放</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="view">视图与面板</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="corpus">字表项目</button>
           </div>
 
           <div class="seg-control" id="osKeySeg" role="group" aria-label="键帽系统风格">
@@ -3582,10 +3885,17 @@
           </div>
           <div class="sc-item">
             <div class="sc-info">
-              <strong>添加标点 / 按选区建区间</strong>
-              <span>点层按 P 落点；语谱框选后按 I 生成区间</span>
+              <strong>交互式有声段检测（VAD）</strong>
+              <span>实时预览并调节切分门限，按 Enter 写入、Esc 退出</span>
             </div>
-            <div class="sc-keys"><kbd>P</kbd><kbd>I</kbd></div>
+            <div class="sc-keys"><kbd>Alt+V</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>添加标点 / 选区建区间与重映射</strong>
+              <span>P 落点；I 按选区建区间；Shift+I 跨层重映射标注块</span>
+            </div>
+            <div class="sc-keys"><kbd>P</kbd><kbd>I</kbd><kbd>Shift+I</kbd></div>
           </div>
           <div class="sc-item">
             <div class="sc-info">
@@ -3684,8 +3994,29 @@
           </div>
         </div>
 
-        <!-- TAB 4: VIEW & ZOOM -->
+        <!-- TAB 4: VIEW, PANELS & SETTINGS -->
         <div class="shortcut-panel" data-panel="view">
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>右侧栏核心面板</strong>
+              <span>直达属性 / 样式 / 层级 / 历史 / 画布与声学</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+1..5</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>插件中心与已固定插件</strong>
+              <span>Alt+6 打开插件中心；Alt+7..9 切换已固定的 1–3 号插件</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+6</kbd><kbd>Alt+7..9</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>偏好设置与备份迁移</strong>
+              <span>打开设置中心管理声学参数、快捷键与配置备份迁移</span>
+            </div>
+            <div class="sc-keys"><kbd class="mod-key">Ctrl+,</kbd></div>
+          </div>
           <div class="sc-item">
             <div class="sc-info">
               <strong>切换只读 / 编辑模式</strong>
@@ -3695,29 +4026,22 @@
           </div>
           <div class="sc-item">
             <div class="sc-info">
-              <strong>聚焦选区 / 恢复全长</strong>
-              <span>F 放大至选中项，Shift+F 返回全篇</span>
+              <strong>聚焦选区 / 恢复全长 / 拖拽平移</strong>
+              <span>F 放大至选中项，Shift+F 返回全篇，按住 Space 拖拽平移</span>
             </div>
             <div class="sc-keys"><kbd>F</kbd><kbd>Shift+F</kbd></div>
           </div>
           <div class="sc-item">
             <div class="sc-info">
-              <strong>画布缩放 / 复位 100%</strong>
-              <span>独立缩放谱面比例，与界面字号解耦</span>
+              <strong>画布缩放 / 复位 100% / 开关图例</strong>
+              <span>独立缩放谱面比例；Alt+L 开关底部图例栏</span>
             </div>
-            <div class="sc-keys"><kbd class="mod-key">Ctrl+=</kbd><kbd class="mod-key">Ctrl+-</kbd><kbd class="mod-key">Ctrl+0</kbd></div>
-          </div>
-          <div class="sc-item">
-            <div class="sc-info">
-              <strong>新建 / 关闭标签页</strong>
-              <span>多文件并行对照，Ctrl+1~9 切换</span>
-            </div>
-            <div class="sc-keys"><kbd class="mod-key">Ctrl+T</kbd><kbd class="mod-key">Ctrl+W</kbd></div>
+            <div class="sc-keys"><kbd class="mod-key">Ctrl+=</kbd><kbd class="mod-key">Ctrl+-</kbd><kbd>Alt+L</kbd></div>
           </div>
           <div class="sc-item">
             <div class="sc-info">
               <strong>打开导出面板 / 切换侧边栏</strong>
-              <span>调出插图导出设置或折叠右侧栏</span>
+              <span>调出插图导出工作台或折叠右侧栏</span>
             </div>
             <div class="sc-keys"><kbd class="mod-key">Ctrl+Shift+E</kbd><kbd class="mod-key">Ctrl+B</kbd></div>
           </div>
@@ -3727,6 +4051,52 @@
               <span>支持搜索并自定义快捷键绑定</span>
             </div>
             <div class="sc-keys"><kbd>?</kbd><kbd>F1</kbd></div>
+          </div>
+        </div>
+
+        <!-- TAB 5: CORPUS WORDLIST MODE -->
+        <div class="shortcut-panel" data-panel="corpus">
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>标记已完成并进入下一条</strong>
+              <span>输入框内同样生效，连续整理词表不打断</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+Enter</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>标记存疑并进入下一条</strong>
+              <span>标注完成后可在字表侧栏筛选全部存疑词条复查</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+M</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>标记需重录并进入下一条</strong>
+              <span>便于导出补录清单供田野回访或二次录制</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+X</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>重播当前词条选段</strong>
+              <span>在输入框内随时重听当前词条发音</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+R</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>切换上一条 / 下一条词条</strong>
+              <span>自动暂存当前词条改动并切换目标词条</span>
+            </div>
+            <div class="sc-keys"><kbd>Alt+[</kbd><kbd>Alt+]</kbd></div>
+          </div>
+          <div class="sc-item">
+            <div class="sc-info">
+              <strong>保存全部未保存词条</strong>
+              <span>将待保存词条与项目索引一并写回项目文件夹</span>
+            </div>
+            <div class="sc-keys"><kbd class="mod-key">Ctrl+Alt+S</kbd></div>
           </div>
         </div>
         </div>
@@ -3901,6 +4271,19 @@
           <div>
             <p class="ref-group-title">延伸文档与开放规范（MIT 开源）</p>
             <div class="ref-links">
+              <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/PLUGIN_AUTHORING_GUIDE.md" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>T·Grid 插件开发指南</strong>
+                  <span>编写 .tgplugin / 文件夹 / .js 扩展与顶部页签的完整参考与示例</span>
+                </div>
+                <svg class="tgi tgi-externalLink" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path class="ext-box" d="M7.15 3.45 H3.65 C2.88 3.45 2.25 4.08 2.25 4.85 V12.35 C2.25 13.12 2.88 13.75 3.65 13.75 H11.15 C11.92 13.75 12.55 13.12 12.55 12.35 V8.85" />
+                  <g class="ext-arrow">
+                    <path d="M7.5 8.5 L13.65 2.35" />
+                    <path d="M9.85 2.35 H13.65 V6.15" />
+                  </g>
+                </svg>
+              </a>
               <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/TEXTGRID_VISUALIZATION_SPEC_LITE.md" target="_blank" rel="noopener noreferrer">
                 <div>
                   <strong>双尺折行标注图：核心设计规范（精简版）</strong>
@@ -3914,10 +4297,49 @@
                   </g>
                 </svg>
               </a>
+              <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/TEXTGRID_VISUALIZATION_AND_EDITOR_SPEC.md" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>双尺折行标注图：完整可视化与交互编辑规范</strong>
+                  <span>涵盖就近借宽算法、均衡折行、声学基准与交互细节的完整工程规范</span>
+                </div>
+                <svg class="tgi tgi-externalLink" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path class="ext-box" d="M7.15 3.45 H3.65 C2.88 3.45 2.25 4.08 2.25 4.85 V12.35 C2.25 13.12 2.88 13.75 3.65 13.75 H11.15 C11.92 13.75 12.55 13.12 12.55 12.35 V8.85" />
+                  <g class="ext-arrow">
+                    <path d="M7.5 8.5 L13.65 2.35" />
+                    <path d="M9.85 2.35 H13.65 V6.15" />
+                  </g>
+                </svg>
+              </a>
               <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/PRAAT_TEXTGRID_AND_COLLECTION_SPEC.md" target="_blank" rel="noopener noreferrer">
                 <div>
                   <strong>Praat TextGrid 与 Collection 文件格式规范</strong>
                   <span>对照 Praat 源码整理的完整解析与序列化参考文档</span>
+                </div>
+                <svg class="tgi tgi-externalLink" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path class="ext-box" d="M7.15 3.45 H3.65 C2.88 3.45 2.25 4.08 2.25 4.85 V12.35 C2.25 13.12 2.88 13.75 3.65 13.75 H11.15 C11.92 13.75 12.55 13.12 12.55 12.35 V8.85" />
+                  <g class="ext-arrow">
+                    <path d="M7.5 8.5 L13.65 2.35" />
+                    <path d="M9.85 2.35 H13.65 V6.15" />
+                  </g>
+                </svg>
+              </a>
+              <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/ACOUSEG_MODEL_SPEC.md" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>TGrid-AcouSeg 2.0 声学边界分割模型规范</strong>
+                  <span>跨语种声学边界切分模型的特征前端、评测基准与方言适配说明</span>
+                </div>
+                <svg class="tgi tgi-externalLink" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path class="ext-box" d="M7.15 3.45 H3.65 C2.88 3.45 2.25 4.08 2.25 4.85 V12.35 C2.25 13.12 2.88 13.75 3.65 13.75 H11.15 C11.92 13.75 12.55 13.12 12.55 12.35 V8.85" />
+                  <g class="ext-arrow">
+                    <path d="M7.5 8.5 L13.65 2.35" />
+                    <path d="M9.85 2.35 H13.65 V6.15" />
+                  </g>
+                </svg>
+              </a>
+              <a class="ref-row" href="https://github.com/KasumiKitsune/tgrid/blob/main/docs/VAD_MODEL_SPEC.md" target="_blank" rel="noopener noreferrer">
+                <div>
+                  <strong>TGrid-VAD 1.0 语音端点检测模型规范</strong>
+                  <span>有声段检测模型的清辅音与塞音保护机制、基准评测与微调说明</span>
                 </div>
                 <svg class="tgi tgi-externalLink" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path class="ext-box" d="M7.15 3.45 H3.65 C2.88 3.45 2.25 4.08 2.25 4.85 V12.35 C2.25 13.12 2.88 13.75 3.65 13.75 H11.15 C11.92 13.75 12.55 13.12 12.55 12.35 V8.85" />

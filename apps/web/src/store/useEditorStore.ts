@@ -132,11 +132,20 @@ import type {
 
 export type IpaInputMode = 'off' | 'yunlong' | 'praat';
 export type AcousticEngineMode = 'neural' | 'classic';
-export type SidebarTab = 'inspector' | 'style' | 'tiers' | 'history' | 'settings' | 'customize';
-export type PreferencesSection = 'editing' | 'general' | 'floating' | 'shortcuts';
+export type SidebarTab = 'inspector' | 'style' | 'tiers' | 'history' | 'settings' | 'plugins';
+export type PreferencesSection = 'editing' | 'general' | 'floating' | 'shortcuts' | 'backup';
 export type EditInspectorMode = 'sidebar' | 'floating';
 export type ExportRangePreset = 'all' | 'view' | 'selection' | 'custom';
-export type RibbonTabId = 'file' | 'annotate' | 'tiers' | 'view' | 'tools' | 'corpus';
+export type BuiltinRibbonTabId = 'file' | 'annotate' | 'tiers' | 'view' | 'tools' | 'corpus';
+export type RibbonTabId = BuiltinRibbonTabId | `plugin:${string}`;
+
+const BUILTIN_RIBBON_TAB_SET = new Set<string>(['file', 'annotate', 'tiers', 'view', 'tools', 'corpus']);
+
+export function isValidRibbonTabId(tab: unknown): tab is RibbonTabId {
+  if (typeof tab !== 'string') return false;
+  if (BUILTIN_RIBBON_TAB_SET.has(tab)) return true;
+  return tab.startsWith('plugin:') && tab.length > 'plugin:'.length;
+}
 
 export type FloatingBarTarget = 'interval' | 'multi' | 'boundary' | 'point' | 'tier';
 export type FloatingBarPresetKey = 'full' | 'compact' | 'minimal';
@@ -468,9 +477,11 @@ function loadSidebarPrefs(): StoredSidebarPrefs {
         raw.sidebarTab === 'tiers' ||
         raw.sidebarTab === 'history' ||
         raw.sidebarTab === 'settings' ||
-        raw.sidebarTab === 'customize'
+        raw.sidebarTab === 'plugins'
           ? raw.sidebarTab
-          : DEFAULT_SIDEBAR_PREFS.sidebarTab;
+          : raw.sidebarTab === 'customize'
+            ? 'plugins'
+            : DEFAULT_SIDEBAR_PREFS.sidebarTab;
       // Map legacy 'both' preference cleanly to 'floating'
       const mode: EditInspectorMode =
         raw.editInspectorMode === 'sidebar'
@@ -602,6 +613,7 @@ export interface ActivateCorpusEntryPayload {
   selection?: EditorSelection;
   playRange?: { start: number; end: number } | null;
   audioName: string;
+  audioFilePath?: string | null;
   audioOffset?: number;
   audioDuration: number;
   audioSampleRate: number;
@@ -663,6 +675,7 @@ export interface TabRecord {
   playRange: { start: number; end: number } | null;
   currentTime: number;
   audioName: string;
+  audioFilePath: string | null;
   audioLoading: boolean;
   corpusSwitching: boolean;
   audioOffset: number;
@@ -683,6 +696,7 @@ export interface CreateTabOptions {
   collectionTgs?: TextGrid[];
   activeIdx?: number;
   filePath?: string | null;
+  audioFilePath?: string | null;
   fileFormat?: TextGridFormat;
   isBlankPlaceholder?: boolean;
   baselineKind?: BaselineKind;
@@ -752,6 +766,7 @@ export interface EditorState {
 
   // Audio & Acoustic (per-tab mirrored)
   audioName: string;
+  audioFilePath: string | null;
   audioLoading: boolean;
   corpusSwitching: boolean;
   audioOffset: number;
@@ -875,6 +890,7 @@ export interface EditorState {
     tabId: string,
     meta: {
       name: string;
+      filePath?: string | null;
       offset: number;
       duration: number;
       sampleRate: number;
@@ -959,6 +975,7 @@ export interface EditorState {
   toggleLegend: () => void;
   setAudioMeta: (meta: {
     name: string;
+    filePath?: string | null;
     offset: number;
     duration: number;
     sampleRate: number;
@@ -1527,6 +1544,7 @@ function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistor
     playRange: null,
     currentTime: Number.isFinite(tg.xmin) ? tg.xmin : 0,
     audioName: '',
+    audioFilePath: opts?.audioFilePath ?? null,
     audioLoading: false,
     corpusSwitching: false,
     audioOffset: 0,
@@ -1563,6 +1581,7 @@ function fieldsFromTab(tab: TabRecord) {
     playRange: tab.playRange,
     currentTime: tab.currentTime,
     audioName: tab.audioName,
+    audioFilePath: tab.audioFilePath,
     audioLoading: tab.audioLoading,
     corpusSwitching: tab.corpusSwitching,
     audioOffset: tab.audioOffset,
@@ -2502,6 +2521,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         playRange: temporal.playRange,
         currentTime: temporal.currentTime,
         audioName: payload.audioName,
+        audioFilePath: payload.audioFilePath ?? null,
         audioLoading: false,
         corpusSwitching: false,
         audioOffset: payload.audioOffset ?? 0,
@@ -2726,8 +2746,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((s) => {
       const target = s.tabs.find((t) => t.id === tabId);
       if (!target) return s;
+      const nextAudioFilePath =
+        meta.filePath !== undefined
+          ? meta.filePath
+          : meta.name === ''
+            ? null
+            : target.audioFilePath;
       const patch: Partial<TabRecord> = {
         audioName: meta.name,
+        audioFilePath: nextAudioFilePath,
         audioOffset: meta.offset,
         audioDuration: meta.duration,
         audioSampleRate: meta.sampleRate,
@@ -2743,6 +2770,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         return {
           tabs: nextTabs,
           audioName: meta.name,
+          audioFilePath: nextAudioFilePath,
           audioOffset: meta.offset,
           audioDuration: meta.duration,
           audioSampleRate: meta.sampleRate,
@@ -3950,7 +3978,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
     set({ ipaFloating });
   },
-  setRibbonTab: (ribbonTab) => set({ ribbonTab }),
+  setRibbonTab: (ribbonTab) =>
+    set({ ribbonTab: isValidRibbonTabId(ribbonTab) ? ribbonTab : 'annotate' }),
   setRibbonCollapsed: (ribbonCollapsed) => {
     saveRibbonCollapsed(ribbonCollapsed);
     set({ ribbonCollapsed });

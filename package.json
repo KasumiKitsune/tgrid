@@ -5,6 +5,9 @@
     "packages/*",
     "apps/web"
   ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "build:icons": "node packages/tgrid-icons/scripts/build-icons.mjs",
     "build:wasm": "node scripts/build-wasm.mjs",
@@ -13,7 +16,9 @@
     "build:singlefile": "npm run build:icons && npm run build:wasm && npm --workspace apps/web run build:singlefile",
     "build:all-web": "npm run build:icons && npm run build:wasm && npm --workspace apps/web run build && npm --workspace apps/web run build:singlefile",
     "build:desktop-exe": "npm run build:web && cargo build --release -p textgrid-editor-desktop --features custom-protocol",
+    "test:web": "node --test apps/web/tests/*.test.mjs",
     "test:rust": "cargo test --workspace",
+    "test": "npm run test:web && npm run test:rust",
     "check:rust": "cargo check --workspace"
   },
   "devDependencies": {

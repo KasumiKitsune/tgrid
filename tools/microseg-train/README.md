@@ -1,9 +1,20 @@
-# `TGrid-AcouSeg 1.0` 训练、复现与方言微调工程
+# 声学模型离线训练与历史 v1 脚手架说明
 
-本目录包含 **T·Grid** 内置轻量声学边界模型 **`TGrid-AcouSeg 1.0`** 的完整训练、量化导出、跨语言数值对拍以及自定义方言微调脚手架。
+> [!NOTE]
+> **版本与使用路径说明（重要）**：
+> 1. **生产版本已升级至 v2 模型**：当前 T·Grid 正式内置的双声学模型为 **`TGrid-AcouSeg 2.0`**（`crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn`，`731,008 B`）与 **`TGrid-VAD 1.0`**（`crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn`，`194,676 B`）。v2 模型的完整架构、48 维声学前端、离线训练脚本（`train_seg_v2.py`、`train_vad_v2.py`）与导出规范请直接参阅 **[`docs/ACOUSEG_MODEL_SPEC.md`](../../docs/ACOUSEG_MODEL_SPEC.md)** 与 **[`docs/VAD_MODEL_SPEC.md`](../../docs/VAD_MODEL_SPEC.md)**。
+> 2. **常规方言适配已内置于软件中**：如需用自有方言或田野语料优化自动切分与有声段检测，请直接使用 T·Grid 内置的 **「方言模型适配」插件**（`tgrid.dialect-finetune`，位于插件中心 `Alt+6`），可直接在应用内完成冻结主干输出头微调、切换激活与 `.tgnn v2` 文件导出，无需手动运行本目录脚本。
+> 3. **下方内容为 v1 历史参考**：下文记录的 `TGrid-AcouSeg 1.0`（`MicroSegNet`、`tgrid-acouseg-1.0.tgnn`、`finetune_dialect.py`、`train_qat.py`）仅作为早期 v1 架构与脚本的历史参考保留。
 
-关于模型架构、32 维零漂移特征定义、`.tgnn` 二进制格式、评测基准与语料许可边界的完整说明，请先阅读：
+---
+
+## 历史参考：`TGrid-AcouSeg 1.0` 训练、复现与方言微调工程
+
+本目录早期包含 **`TGrid-AcouSeg 1.0`** 的训练、量化导出、跨语言数值对拍以及自定义方言微调脚手架。
+
+关于当前生产版本 v2 模型的架构、48 维特征定义、`.tgnn v2` 二进制格式、评测基准与语料许可边界的完整说明，请先阅读：
 - **[`docs/ACOUSEG_MODEL_SPEC.md`](../../docs/ACOUSEG_MODEL_SPEC.md)**
+- **[`docs/VAD_MODEL_SPEC.md`](../../docs/VAD_MODEL_SPEC.md)**
 
 ---
 

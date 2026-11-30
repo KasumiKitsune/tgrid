@@ -276,19 +276,15 @@ pub fn extract_vad_posteriors_nn_with_model(
     }
 }
 
-/// Extract quantized 10 ms (100 Hz) neural VAD posteriors using the built-in `TGrid-VAD 2.0` model.
+/// Extract quantized 10 ms (100 Hz) neural VAD posteriors using the active `TGrid-VAD 2.0` model
+/// (falls back to built-in `TGrid-VAD 1.0` when no custom profile is active).
 pub fn extract_vad_posteriors_nn(
     samples: &[f32],
     sample_rate: u32,
     origin_sec: f64,
 ) -> VadPosteriorTrack {
-    extract_vad_posteriors_v2_with_model(
-        samples,
-        sample_rate,
-        origin_sec,
-        None,
-        crate::nn::builtin_vad2_net(),
-    )
+    let model = crate::nn::active_vad2_net();
+    extract_vad_posteriors_v2_with_model(samples, sample_rate, origin_sec, None, model.as_ref())
 }
 
 /// Extract quantized 10 ms posteriors strictly cropped to the 10 ms global grid covering
@@ -369,7 +365,7 @@ pub fn extract_vad_posteriors_nn_window_with_model(
     }
 }
 
-/// Extract quantized 10 ms posteriors for `[start_sec, end_sec]` with the built-in `TGrid-VAD 2.0` model
+/// Extract quantized 10 ms posteriors for `[start_sec, end_sec]` with the active `TGrid-VAD 2.0` model
 /// and an optional whole-recording `GlobalEnergyProfile`.
 pub fn extract_vad_posteriors_nn_window_with_profile(
     padded_samples: &[f32],
@@ -379,6 +375,7 @@ pub fn extract_vad_posteriors_nn_window_with_profile(
     end_sec: f64,
     global_profile: Option<GlobalEnergyProfile>,
 ) -> VadPosteriorTrack {
+    let model = crate::nn::active_vad2_net();
     extract_vad_posteriors_v2_window_with_model(
         padded_samples,
         sample_rate,
@@ -386,7 +383,7 @@ pub fn extract_vad_posteriors_nn_window_with_profile(
         start_sec,
         end_sec,
         global_profile,
-        crate::nn::builtin_vad2_net(),
+        model.as_ref(),
     )
 }
 
@@ -586,6 +583,16 @@ pub fn extract_vad_posteriors_v2_window_with_model(
         p_obstruent,
         p_stop_cl,
     }
+}
+
+/// Detect speech segments using the currently active `VadNetV2` model from `ModelRegistry`.
+pub fn detect_speech_segments_active(
+    mono: &[f32],
+    sample_rate: u32,
+    params: &VadParams,
+) -> Vec<VadSegment> {
+    let model = crate::nn::active_vad2_net();
+    detect_speech_segments_vad_v2(mono, sample_rate, params, model.as_ref())
 }
 
 /// Detect speech segments using `TGrid-VAD 2.0` (`VadNetV2`) with whole-recording
@@ -1968,7 +1975,7 @@ pub fn extract_acoustic_snap_peaks_with_model(
     kept
 }
 
-/// Extract acoustic boundary candidate peaks on `[xmin, xmax]` using the built-in `TGrid-Seg 2.0` model.
+/// Extract acoustic boundary candidate peaks on `[xmin, xmax]` using the active `TGrid-Seg 2.0` model.
 pub fn extract_acoustic_snap_peaks(
     samples: &[f32],
     sample_rate: u32,
@@ -1976,13 +1983,14 @@ pub fn extract_acoustic_snap_peaks(
     xmin: f64,
     xmax: f64,
 ) -> Vec<AcousticSnapPeak> {
+    let model = crate::nn::active_seg2_net();
     extract_acoustic_snap_peaks_seg_v2(
         samples,
         sample_rate,
         samples_origin_sec,
         xmin,
         xmax,
-        crate::nn::builtin_seg2_net(),
+        model.as_ref(),
     )
 }
 
@@ -2061,7 +2069,7 @@ pub fn snap_boundary_to_acoustic_edge_with_model(
     }
 }
 
-/// Snap a single boundary/point timestamp using the built-in `TGrid-Seg 2.0` model.
+/// Snap a single boundary/point timestamp using the active `TGrid-Seg 2.0` model.
 pub fn snap_boundary_to_acoustic_edge(
     samples: &[f32],
     sample_rate: u32,
@@ -2069,13 +2077,14 @@ pub fn snap_boundary_to_acoustic_edge(
     target_time_sec: f64,
     window_sec: f64,
 ) -> AcousticSnapResult {
+    let model = crate::nn::active_seg2_net();
     snap_boundary_to_acoustic_edge_seg_v2(
         samples,
         sample_rate,
         samples_origin_sec,
         target_time_sec,
         window_sec,
-        crate::nn::builtin_seg2_net(),
+        model.as_ref(),
     )
 }
 
@@ -2118,6 +2127,12 @@ fn compute_articulatory_delta_curve(p_attr: &[[f64; SEG_V2_ATTR_DIM]], delta_d: 
         out[m] = (s / NORM).clamp(0.0, 1.0);
     }
     out
+}
+
+/// Hybrid Neuro-Symbolic Acoustic Split using the currently active `SegNetV2` from `ModelRegistry`.
+pub fn align_split_boundaries_active(input: &AcousticSplitInput<'_>) -> AcousticSplitOutput {
+    let model = crate::nn::active_seg2_net();
+    align_split_boundaries_seg_v2(input, model.as_ref())
 }
 
 /// Hybrid Neuro-Symbolic Acoustic Split powered by `TGrid-Seg 2.0`.
