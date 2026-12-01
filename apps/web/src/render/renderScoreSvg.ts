@@ -2648,7 +2648,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           svgEl('polygon', {
             points: `${tx0},${neck.topY} ${tx1},${neck.topY} ${bx1},${neck.botY} ${bx0},${neck.botY}`,
             fill: pal.isBw ? '#E8E8E8' : pal.amber,
-            opacity: pal.isBw ? 0.72 : 0.05,
+            opacity: pal.isBw ? 0.48 : 0.05,
             ...(isExp ? {} : { 'data-legend-keys': 'stretch' })
           }, neckG);
         }
@@ -2706,7 +2706,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             neckG
           );
         } else if (isMajor) {
-          const majorOp = slantRatio > 2.8 ? 0.54 : 0.72;
+          const majorOp = slantRatio > 3.5 ? 0.62 : slantRatio > 2.0 ? 0.72 : 0.8;
           svgEl(
             'line',
             {
@@ -2714,20 +2714,22 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               y1: neck.topY,
               x2: botX,
               y2: neck.botY,
-              stroke: pal.faint,
-              'stroke-width': sw(isPrimary ? 0.9 : 0.7),
-              opacity: Math.min(1, majorOp * secAtten + bwBoost)
+              stroke: isPrimary && col.usage >= 3 ? pal.ink : pal.faint,
+              'stroke-width': sw(isPrimary ? (col.usage >= 3 ? 0.95 : 0.85) : 0.7),
+              opacity: Math.min(1, majorOp * secAtten + bwBoost * 0.6)
             },
             neckG
           );
         } else {
+          // Attenuate dense high-slant single-tier phoneme lines so major word/utterance
+          // boundaries stay unmistakably legible instead of merging into a grey smear.
           const minorOp = isSliverMinor
-            ? 0.34
-            : minLinGap < 8
-              ? 0.42
-              : slantRatio > 2.8
-                ? 0.42
-                : 0.52;
+            ? 0.24
+            : slantRatio > 3.2
+              ? 0.22
+              : slantRatio > 2.0 || minLinGap < 8
+                ? 0.3
+                : 0.44;
           svgEl(
             'line',
             {
@@ -2736,8 +2738,8 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               x2: botX,
               y2: neck.botY,
               stroke: pal.faint,
-              'stroke-width': sw(isPrimary ? 0.7 : 0.55),
-              opacity: Math.min(1, minorOp * secAtten + bwBoost)
+              'stroke-width': sw(isPrimary ? (slantRatio > 2.5 ? 0.55 : 0.65) : 0.5),
+              opacity: Math.min(1, minorOp * secAtten + bwBoost * 0.4)
             },
             neckG
           );

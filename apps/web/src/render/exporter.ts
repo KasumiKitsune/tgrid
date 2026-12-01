@@ -380,6 +380,52 @@ export function getBaseStem(filename: string): string {
   return (filename || 'TextGrid').replace(/\.[^.]+$/, '') || 'TextGrid';
 }
 
+export interface ExportWidthSpec {
+  wrapMode: 'auto' | 'single';
+  targetWidth: number;
+  singleLineAutoWidth: boolean;
+  allowSingleCompress: boolean;
+}
+
+export function resolveExportWidthSpec(
+  widthPreset: ExportPrefs['widthPreset'],
+  _dur: number,
+  ui?: {
+    uiWrapMode: 'auto' | 'single';
+    uiWidthAutoFit?: boolean;
+    uiTargetWidth: number;
+    stageWidth: number;
+  }
+): ExportWidthSpec {
+  if (widthPreset === 'window' && ui) {
+    const wrapMode = ui.uiWrapMode;
+    const targetWidth =
+      ui.uiWrapMode === 'auto'
+        ? ui.uiWidthAutoFit
+          ? ui.stageWidth
+          : Math.min(ui.uiTargetWidth, ui.stageWidth)
+        : ui.uiWidthAutoFit
+          ? ui.stageWidth
+          : ui.uiTargetWidth;
+    return {
+      wrapMode,
+      targetWidth,
+      singleLineAutoWidth: false,
+      allowSingleCompress: wrapMode === 'single' && !ui.uiWidthAutoFit
+    };
+  }
+  if (widthPreset === 'single-col') {
+    // ~8.5 cm journal single-column figure at publication-comfortable logical width
+    return { wrapMode: 'auto', targetWidth: 460, singleLineAutoWidth: false, allowSingleCompress: false };
+  }
+  if (widthPreset === 'single-line') {
+    // Continuous strip: derive actual width from content/annotation density inside computeLayout
+    return { wrapMode: 'single', targetWidth: 900, singleLineAutoWidth: true, allowSingleCompress: false };
+  }
+  // 'full-col' (~17 cm journal two-column full-width figure)
+  return { wrapMode: 'auto', targetWidth: 900, singleLineAutoWidth: false, allowSingleCompress: false };
+}
+
 export async function renderOffscreenExport(input: ExportSceneInput): Promise<ExportRenderOutput> {
   const { bridge, tg, prefs, previewMode } = input;
   const gMin = Number.isFinite(tg.xmin) ? tg.xmin : 0;
@@ -431,28 +477,14 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
 
   const dur = Math.max(0.05, (Number.isFinite(vtg.xmax) ? vtg.xmax : 1) - (Number.isFinite(vtg.xmin) ? vtg.xmin : 0));
 
-  let wrapMode: 'auto' | 'single' = 'auto';
-  let targetWidth = 740;
-  if (prefs.widthPreset === 'window') {
-    wrapMode = input.uiWrapMode;
-    targetWidth =
-      input.uiWrapMode === 'auto'
-        ? input.uiWidthAutoFit
-          ? input.stageWidth
-          : Math.min(input.uiTargetWidth, input.stageWidth)
-        : input.uiWidthAutoFit
-          ? input.stageWidth
-          : input.uiTargetWidth;
-  } else if (prefs.widthPreset === 'single-col') {
-    wrapMode = 'auto';
-    targetWidth = 380;
-  } else if (prefs.widthPreset === 'full-col') {
-    wrapMode = 'auto';
-    targetWidth = 740;
-  } else if (prefs.widthPreset === 'single-line') {
-    wrapMode = 'single';
-    targetWidth = Math.max(760, Math.min(4600, Math.round(dur * 240)));
-  }
+  const widthSpec = resolveExportWidthSpec(prefs.widthPreset, dur, {
+    uiWrapMode: input.uiWrapMode,
+    uiWidthAutoFit: input.uiWidthAutoFit,
+    uiTargetWidth: input.uiTargetWidth,
+    stageWidth: input.stageWidth
+  });
+  const wrapMode = widthSpec.wrapMode;
+  const targetWidth = widthSpec.targetWidth;
 
   const effectiveScaleMode: GlobalScaleMode =
     prefs.scaleMode === 'follow'
@@ -530,8 +562,8 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
     tickFixedDecimals: prefs.tickFixedDecimals,
     viewDomain: null,
     mode: 'read',
-    allowSingleCompress:
-      prefs.widthPreset === 'window' && wrapMode === 'single' && !input.uiWidthAutoFit,
+    allowSingleCompress: widthSpec.allowSingleCompress,
+    singleLineAutoWidth: widthSpec.singleLineAutoWidth,
     marginPreset: prefs.marginPreset,
     captionHeight,
     scaleBarExtraH,

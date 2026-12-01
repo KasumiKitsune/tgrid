@@ -544,29 +544,31 @@ export function computeLegendLayout(
 
   const isEn = opts.lang === 'en';
   const innerAvailW = Math.max(200, opts.figureWidth - opts.padX * 2);
-  const boxW = opts.figureWidth > 1200 ? Math.min(840, innerAvailW) : innerAvailW;
+  // Let the top separator rule span the full figure measure (never truncated mid-strip on single-line figures)
+  const boxW = innerAvailW;
+  const contentCapW = opts.figureWidth > 1200 ? Math.min(1040, innerAvailW) : innerAvailW;
   const boxX = opts.padX;
-  const isNarrow = opts.figureWidth <= 460;
+  const isNarrow = opts.figureWidth <= 480;
   const layoutMode: 'compact-grid' | 'stacked' | 'dual' = !hasStruct
     ? 'compact-grid'
     : isNarrow
       ? 'stacked'
       : 'dual';
 
-  const ruleY = opts.topY + 10;
-  const contentTopY = ruleY + 10;
-  const structFontSize = Number(((isNarrow ? 8.5 : 8.8) * opts.fontScale).toFixed(2));
-  const itemFontSize = Number(((isNarrow ? 8.5 : 9) * opts.fontScale).toFixed(2));
+  const ruleY = opts.topY + 12;
+  const contentTopY = ruleY + 12;
+  const structFontSize = Number(((isNarrow ? 9.2 : 10) * opts.fontScale).toFixed(2));
+  const itemFontSize = Number(((isNarrow ? 9.5 : 10.5) * opts.fontScale).toFixed(2));
   const structFont = `${structFontSize}px ${SANS_FONT_STACK}`;
   const itemFont = `${itemFontSize}px ${SANS_FONT_STACK}`;
-  const structLineH = Math.ceil(12.2 * opts.fontScale);
-  const rowH = Math.ceil(16.5 * opts.fontScale);
-  const swatchW = 22;
-  const swatchH = 12;
-  const swatchGap = 6;
-  const diagW = 56;
-  const diagH = 46;
-  const diagGap = 10;
+  const structLineH = Math.ceil(14 * opts.fontScale);
+  const rowH = Math.ceil(19.5 * opts.fontScale);
+  const swatchW = 24;
+  const swatchH = 13;
+  const swatchGap = 7;
+  const diagW = 62;
+  const diagH = 50;
+  const diagGap = 12;
 
   const rawStructLines = hasStruct ? getStructureLines(opts.scaleMode, opts.lang) : [];
   const localizedItems = items.map((it) => ({ ...it, label: isEn ? it.en : it.zh }));
@@ -651,8 +653,72 @@ export function computeLegendLayout(
   let symbolsBox: EmbeddedLegendLayout['symbolsBox'] = null;
   let bottomY = contentTopY;
 
+  const buildBalancedFlowSymbols = (gridX: number, gridY: number, gridW: number) => {
+    if (localizedItems.length === 0) {
+      return { x: gridX, y: gridY, w: gridW, h: 0, cols: 0, rows: 0, cells: [] };
+    }
+    const itemGap = 24;
+    const natWidths = localizedItems.map(
+      (it) => swatchW + swatchGap + Math.ceil(measurePx(it.label, itemFont))
+    );
+    const totalOneRow = natWidths.reduce((a, b) => a + b, 0) + itemGap * Math.max(0, natWidths.length - 1);
+    const rowsList: number[][] = [];
+    if (totalOneRow <= gridW) {
+      rowsList.push(localizedItems.map((_, i) => i));
+    } else {
+      // Estimate minimum rows needed and split items evenly across rows to avoid 1-item orphan last rows
+      const approxRows = Math.max(2, Math.ceil(totalOneRow / Math.max(120, gridW * 0.92)));
+      const targetRowW = Math.min(gridW, totalOneRow / approxRows * 1.08);
+      let curRow: number[] = [];
+      let curW = 0;
+      for (let i = 0; i < localizedItems.length; i++) {
+        const w = natWidths[i];
+        const nextW = curRow.length === 0 ? w : curW + itemGap + w;
+        if (curRow.length > 0 && (nextW > gridW || (nextW > targetRowW && rowsList.length < approxRows - 1))) {
+          rowsList.push(curRow);
+          curRow = [i];
+          curW = w;
+        } else {
+          curRow.push(i);
+          curW = nextW;
+        }
+      }
+      if (curRow.length > 0) rowsList.push(curRow);
+    }
+
+    const cells: NonNullable<EmbeddedLegendLayout['symbolsBox']>['cells'] = [];
+    let maxCols = 0;
+    rowsList.forEach((rowIndices, r) => {
+      if (rowIndices.length > maxCols) maxCols = rowIndices.length;
+      const cy = gridY + r * rowH;
+      let cx = gridX;
+      for (const idx of rowIndices) {
+        const item = localizedItems[idx];
+        const naturalW = natWidths[idx];
+        const availCellW = Math.min(naturalW, Math.max(60, gridX + gridW - cx));
+        const maxLabelW = Math.max(24, availCellW - swatchW - swatchGap);
+        cells.push({
+          item,
+          x: cx,
+          y: cy,
+          w: availCellW,
+          h: rowH,
+          swatchX: cx,
+          swatchY: cy + Math.max(0, (rowH - swatchH) / 2),
+          labelX: cx + swatchW + swatchGap,
+          labelY: cy + rowH / 2 + itemFontSize * 0.35,
+          displayLabel: truncateToWidth(item.label, maxLabelW, itemFont)
+        });
+        cx += availCellW + itemGap;
+      }
+    });
+    return { x: gridX, y: gridY, w: gridW, h: rowsList.length * rowH, cols: maxCols, rows: rowsList.length, cells };
+  };
+
   if (layoutMode === 'compact-grid') {
-    symbolsBox = buildSymbolCells(boxX, contentTopY, boxW);
+    symbolsBox = isNarrow
+      ? buildSymbolCells(boxX, contentTopY, contentCapW, contentCapW >= 240 ? 2 : 1)
+      : buildBalancedFlowSymbols(boxX, contentTopY, contentCapW);
     bottomY = contentTopY + symbolsBox.h;
   } else if (layoutMode === 'stacked') {
     structBox = buildStructBlock(boxX, contentTopY, boxW);
@@ -671,8 +737,8 @@ export function computeLegendLayout(
       120
     );
     const idealLeftW = diagW + diagGap + maxStructLineW + 14;
-    const minLeftW = Math.min(225, Math.floor(boxW * 0.44));
-    const maxLeftW = Math.min(320, Math.floor(boxW * 0.46));
+    const minLeftW = Math.min(250, Math.floor(contentCapW * 0.44));
+    const maxLeftW = Math.min(360, Math.floor(contentCapW * 0.46));
     const leftW =
       localizedItems.length > 0
         ? Math.max(minLeftW, Math.min(maxLeftW, idealLeftW))
@@ -682,7 +748,7 @@ export function computeLegendLayout(
     if (localizedItems.length > 0) {
       const divX = boxX + leftW + 6;
       const rightX = divX + 10;
-      const rightW = Math.max(120, boxX + boxW - rightX);
+      const rightW = Math.max(120, boxX + contentCapW - rightX);
       symbolsBox = buildSymbolCells(rightX, contentTopY, rightW);
       const zoneH = Math.max(structBox.h, symbolsBox.h);
       divider = { orientation: 'vertical', x1: divX, y1: contentTopY, x2: divX, y2: contentTopY + zoneH };

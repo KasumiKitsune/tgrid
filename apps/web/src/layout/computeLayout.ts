@@ -234,6 +234,8 @@ export interface ComputeLayoutOptions {
   isInteractive?: boolean;
   floatingBarMode?: boolean;
   allowSingleCompress?: boolean;
+  /** When true in single-line mode, derive canvas width from actual content density rather than stretching to targetWidth. */
+  singleLineAutoWidth?: boolean;
   viewportHeight?: number;
   shortAudioMode?: boolean;
   legendConfig?: {
@@ -378,6 +380,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     isInteractive = false,
     floatingBarMode = false,
     allowSingleCompress = false,
+    singleLineAutoWidth = false,
     viewportHeight = 0,
     shortAudioMode = false,
     legendConfig = null
@@ -429,6 +432,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const BAND_GAP =
     isInteractive && floatingBarMode ? Math.max(baseBandGap, 54) : baseBandGap;
   const MIN_COL_W = isTinyView ? 17 : 19;
+  const MIN_FLOOR_W = isTinyView ? 16 : 18;
   const SILENCE_THRESHOLD = shortAudioMode ? 1.5 : 0.5;
   const SILENCE_COLLAPSE_W = isTinyView ? 46 : 52;
 
@@ -618,11 +622,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (w > maxTickW) maxTickW = w;
     }
   }
-  // +20 (instead of +16) reserves a clean ~4 px breathing gap below the neckBotY separator rule
-  const SPINE_H = hideTicks ? 8 : Math.ceil(maxTickW * Math.sin(ANGLE_RAD)) + 20;
+  // +17 reserves a clean ~9 px breathing gap above -52° tick tops below the neck separator rule
+  const SPINE_H = hideTicks ? 8 : Math.ceil(maxTickW * Math.sin(ANGLE_RAD)) + 17;
   const RIGHT_OVERHANG = hideTicks
     ? 10
-    : Math.min(isTinyView ? 22 : 52, Math.ceil(maxTickW * Math.cos(ANGLE_RAD)) + (isTinyView ? 8 : 16));
+    : Math.min(isTinyView ? 24 : 58, Math.ceil(maxTickW * Math.cos(ANGLE_RAD)) + (isTinyView ? 8 : 18));
 
   const tierMeta: TierMeta[] = tg.tiers.map((tier) => {
     if (tier.kind === 'intervalTier') {
@@ -821,8 +825,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         // Short unfolded empty pauses (< 0.5s) or unannotated audio use linear-friendly weight;
         // labeled segments use gentler dt^0.72 curve (vs 0.55) to suppress baseline drift.
         const naturalW = !hasActiveText
-          ? Math.round(8 + 150 * Math.max(dt, 0.001))
-          : Math.round(12 + 78 * Math.pow(Math.max(dt, 0.001), 0.72));
+          ? Math.round(8 + 130 * Math.max(dt, 0.001))
+          : Math.round(10 + 62 * Math.pow(Math.max(dt, 0.001), 0.72));
         if (!isExactSingleTierAtom && !hasInteriorPoint) {
           // Pure cross-tier overlap sliver (or linear-only subdivision inside an elastic interval):
           // exempt from MIN_COL_W=19px inflation; scale cleanly by true duration.
@@ -835,13 +839,13 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           // Protect unfolded long voiced/regular columns from being flattened to 19px during water-filling
           const acousticFloor =
             !hasActiveText && hasAudible
-              ? Math.min(Math.round(maxBandContentW * 0.42), Math.max(MIN_COL_W, Math.round(dt * 90)))
-              : dt >= 0.2
+              ? Math.min(Math.round(maxBandContentW * 0.32), Math.max(MIN_FLOOR_W, Math.round(dt * 64)))
+              : dt >= 0.25
                 ? Math.min(
-                    Math.round(maxBandContentW * 0.32),
-                    Math.max(MIN_COL_W, Math.round(12 + (hasAudible ? 52 : 38) * dt))
+                    Math.round(maxBandContentW * 0.2),
+                    Math.max(MIN_FLOOR_W, Math.round(8 + (hasAudible ? 22 : 14) * dt))
                   )
-                : MIN_COL_W;
+                : MIN_FLOOR_W;
           colFloor[i] = Math.min(dx[i], acousticFloor);
         }
       }
@@ -870,8 +874,10 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
           const unwrapped = layoutRichText(iv.text, 0, textFontMeasure, mode, effectiveRichOpts);
           const capW = unwrapped.gloss ? MAX_GLOSS_INTERVAL_W : MAX_SINGLE_INTERVAL_W;
-          const desiredW = Math.min(unwrapped.width + 28, Math.max(curSpanW, capW));
-          const desiredFloorW = Math.min(unwrapped.width + 28, Math.max(curFloorSpanW, capW));
+          const textPad = unwrapped.width <= 24 ? 16 : 22;
+          const floorPad = unwrapped.width <= 24 ? 14 : 20;
+          const desiredW = Math.min(unwrapped.width + textPad, Math.max(curSpanW, capW));
+          const desiredFloorW = Math.min(unwrapped.width + floorPad, Math.max(curFloorSpanW, capW));
           if (curSpanW < desiredW || curFloorSpanW < desiredFloorW) {
             let useAll = true;
             for (let c = aIdx; c < bIdx; c++) {
@@ -1062,14 +1068,19 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     bands.push({ startIdx: 0, endIdx: spineT.length - 1 });
   } else {
     const prefW = new Float64Array(numCols + 1);
+    const prefFloor = new Float64Array(numCols + 1);
     for (let i = 0; i < numCols; i++) {
       prefW[i + 1] = prefW[i] + dxWrap[i];
+      prefFloor[i + 1] = prefFloor[i] + colFloor[i];
     }
 
     const availW0 = maxBandContentW;
     const availWRest = Math.max(130, targetWidth - PAD_X * 2 - GUTTER_SUBSEQUENT - RIGHT_OVERHANG);
 
-    const diff = new Float64Array(numCols + 1);
+    const diffEmpty = new Float64Array(numCols + 1);
+    const diffText = new Float64Array(numCols + 1);
+    const diffTextCount = new Int32Array(numCols + 1);
+    const edgeOrphanPen = new Float64Array(numCols + 1);
     for (let ti = 0; ti < tg.tiers.length; ti++) {
       if (!isTierVisible(ti)) continue;
       const tm = tierMeta[ti];
@@ -1081,30 +1092,67 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         if (aIdx !== undefined && bIdx !== undefined && bIdx - aIdx >= 2) {
           const ivW = prefW[bIdx] - prefW[aIdx];
           const spanRatio = ivW / Math.max(1, availWRest);
-          const w =
-            iv.text === ''
-              ? 18
-              : spanRatio >= 0.95
-                ? 18
-                : spanRatio > 0.65
-                  ? Math.round(120 - ((spanRatio - 0.65) / 0.3) * (120 - 18))
-                  : 120;
-          diff[aIdx + 1] += w;
-          diff[bIdx] -= w;
+          if (iv.text === '') {
+            diffEmpty[aIdx + 1] += 14;
+            diffEmpty[bIdx] -= 14;
+          } else {
+            const w =
+              spanRatio >= 0.92
+                ? 20
+                : spanRatio > 0.62
+                  ? Math.round(108 - ((spanRatio - 0.62) / 0.3) * (108 - 20))
+                  : 108;
+            diffText[aIdx + 1] += w;
+            diffText[bIdx] -= w;
+            diffTextCount[aIdx + 1] += 1;
+            diffTextCount[bIdx] -= 1;
+            // Typographic widow/orphan guard: penalize cutting a multi-column text interval
+            // right after its first 1-2 columns or right before its last 1-2 columns so a
+            // new utterance never dangles 1-2 syllables at the end of a band.
+            if (bIdx - aIdx >= 3) {
+              for (let k = aIdx + 1; k < bIdx; k++) {
+                const headCols = k - aIdx;
+                const tailCols = bIdx - k;
+                const headRatio = (prefW[k] - prefW[aIdx]) / Math.max(1, ivW);
+                const tailRatio = (prefW[bIdx] - prefW[k]) / Math.max(1, ivW);
+                if (
+                  headCols <= 2 ||
+                  tailCols <= 2 ||
+                  headRatio < 0.22 ||
+                  tailRatio < 0.22
+                ) {
+                  edgeOrphanPen[k] = Math.max(edgeOrphanPen[k], 68);
+                }
+              }
+            }
+          }
         }
       }
     }
     const cutPenalty = new Float64Array(numCols + 1);
-    let accPenalty = 0;
+    let accEmpty = 0;
+    let accText = 0;
+    let accTextCount = 0;
     for (let k = 1; k < numCols; k++) {
-      accPenalty += diff[k];
-      cutPenalty[k] = accPenalty;
+      accEmpty += diffEmpty[k];
+      accText += diffText[k];
+      accTextCount += diffTextCount[k];
+      // Diminishing multi-tier cut penalty: cutting 2+ stacked text tiers (e.g. vad + text)
+      // should not blindly override severe line-balance defects.
+      const effectiveTextPen =
+        accTextCount <= 1
+          ? accText
+          : Math.min(185, (accText / accTextCount) * (1 + 0.45 * (accTextCount - 1)));
+      cutPenalty[k] = effectiveTextPen + edgeOrphanPen[k] + Math.min(36, accEmpty);
     }
 
     const breakCost = new Float64Array(numCols + 1);
     for (let k = 1; k < numCols; k++) {
+      const pauseBonus =
+        (colCollapsed[k - 1] ? 28 : 0) +
+        (k < numCols && colCollapsed[k] ? 10 : 0);
       breakCost[k] =
-        cutPenalty[k] - Math.min(spineUsage[k], 4) * 10 - (colCollapsed[k - 1] ? 20 : 0);
+        cutPenalty[k] - Math.min(spineUsage[k], 4) * 14 - pauseBonus;
     }
 
     if (prefW[numCols] <= availW0) {
@@ -1112,19 +1160,24 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     } else {
       const estBands = Math.max(2, 1 + Math.ceil((prefW[numCols] - availW0) / availWRest));
       const targetFillRatio = Math.max(
-        0.62,
-        Math.min(0.92, prefW[numCols] / (availW0 + (estBands - 1) * availWRest))
+        0.68,
+        Math.min(0.94, prefW[numCols] / (availW0 + (estBands - 1) * availWRest))
       );
       const dp = new Float64Array(numCols + 1);
       dp.fill(Infinity);
       dp[numCols] = 0;
       const nextIdx = new Int32Array(numCols + 1);
-      const BAND_BASE = 28;
+      const BAND_BASE = 36;
 
+      const elasticMaxFill = isLinear ? 1.0 : 1.07;
       for (let i = numCols - 1; i >= 0; i--) {
         const avail = i === 0 ? availW0 : availWRest;
         let maxK = i + 1;
-        while (maxK < numCols && prefW[maxK + 1] - prefW[i] <= avail) {
+        while (
+          maxK < numCols &&
+          prefW[maxK + 1] - prefW[i] <= avail * elasticMaxFill &&
+          (isLinear || prefFloor[maxK + 1] - prefFloor[i] <= avail * 0.95)
+        ) {
           maxK++;
         }
         let bestCost = Infinity;
@@ -1132,25 +1185,32 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         for (let k = i + 1; k <= maxK; k++) {
           const runW = prefW[k] - prefW[i];
           const fill = runW / avail;
+          const overCompress = fill > 1.0 ? 280 * Math.pow(fill - 1.0, 2) + 45 * (fill - 1.0) : 0;
           let cost: number;
           if (k === numCols) {
             const shortage = i > 0 ? Math.max(0, targetFillRatio - fill) : 0;
+            const orphanGuard =
+              i > 0 && fill < 0.55 ? 320 * Math.pow(0.55 - fill, 2) + 80 * (0.55 - fill) : 0;
             cost =
               BAND_BASE +
-              (i > 0
-                ? 160 * shortage * shortage + (fill < 0.45 ? 90 * (0.45 - fill) : 0)
-                : 0);
+              overCompress +
+              (i > 0 ? 280 * shortage * shortage + orphanGuard : 0);
           } else {
             const dev = Math.max(0, targetFillRatio - fill);
-            const excess = Math.max(0, fill - targetFillRatio);
-            const tinyGuard = fill < 0.38 && k < maxK ? 400 * Math.pow(0.38 - fill, 2) : 0;
+            const excess = Math.max(0, Math.min(1.0, fill) - targetFillRatio);
+            const shortGuard =
+              fill < 0.62 && k < maxK
+                ? 520 * Math.pow(0.62 - fill, 2) +
+                  (fill < 0.45 ? 900 * Math.pow(0.45 - fill, 2) : 0)
+                : 0;
             cost =
               BAND_BASE +
               breakCost[k] +
-              220 * dev * dev +
-              55 * Math.pow(1 - fill, 2) +
-              35 * excess * excess +
-              tinyGuard +
+              260 * dev * dev +
+              75 * Math.pow(Math.max(0, 1 - fill), 2) +
+              30 * excess * excess +
+              overCompress +
+              shortGuard +
               dp[k];
           }
           if (cost < bestCost) {
@@ -1228,34 +1288,79 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       bands.length === 1 &&
       totalDur > 0 &&
       totalDur <= 2.5;
-    if (
-      !isLinear &&
-      bandCols > 0 &&
-      (wrapMode === 'single' || (wrapMode === 'auto' && bands.length === 1 && isInteractive))
-    ) {
-      const rawTargetActive = maxBandContentW - collapsedSum;
-      const targetActive = isShortSingleBand
-        ? Math.max(
-            0,
-            Math.min(maxBandContentW, Math.max(660, Math.round(totalDur * 520))) - collapsedSum
-          )
-        : wrapMode === 'single' || (hasAudio && activeColCount <= 2)
-          ? rawTargetActive
-          : Math.min(rawTargetActive, 220 + activeColCount * 145);
-      if (activeSum > 0 && targetActive > activeSum) {
-        bandContentW = Math.max(40, collapsedSum + targetActive);
-      } else if (
-        wrapMode === 'single' &&
-        allowSingleCompress &&
-        activeSum > 0 &&
-        targetActive < activeSum
-      ) {
-        let activeFloorSum = 0;
-        for (let i = b.startIdx; i < b.endIdx; i++) {
-          if (!colCollapsed[i]) activeFloorSum += colFloor[i];
+    const bandAvailW = Math.max(120, targetWidth - PAD_X * 2 - gutterW - RIGHT_OVERHANG);
+    if (!isLinear && bandCols > 0) {
+      if (wrapMode === 'single' && singleLineAutoWidth) {
+        // Content-driven single-line strip: derive width from actual annotation/audio density
+        // rather than blindly stretching sparse pauses or exploding long monologues.
+        const MIN_STRIP_W = Math.max(480, Math.min(bandAvailW, 680));
+        const MAX_STRIP_W = 5800;
+        if (rawBandW < MIN_STRIP_W && activeSum > 0) {
+          // Gentle floor expansion for very short utterances without over-stretching
+          const maxStretch = Math.min(MIN_STRIP_W, rawBandW * 1.45);
+          bandContentW = Math.max(40, maxStretch);
+        } else if (rawBandW > MAX_STRIP_W && activeSum > 0) {
+          let activeFloorSum = 0;
+          for (let i = b.startIdx; i < b.endIdx; i++) {
+            if (!colCollapsed[i]) activeFloorSum += colFloor[i];
+          }
+          const targetActive = Math.max(activeFloorSum, MAX_STRIP_W - collapsedSum);
+          bandContentW = Math.max(40, collapsedSum + targetActive);
+        } else {
+          bandContentW = Math.max(40, rawBandW);
         }
-        const compressedActive = Math.max(activeFloorSum, targetActive);
-        bandContentW = Math.max(40, collapsedSum + compressedActive);
+      } else if (
+        wrapMode === 'single' ||
+        (wrapMode === 'auto' && bands.length === 1 && isInteractive)
+      ) {
+        const rawTargetActive = maxBandContentW - collapsedSum;
+        const targetActive = isShortSingleBand
+          ? Math.max(
+              0,
+              Math.min(maxBandContentW, Math.max(660, Math.round(totalDur * 520))) - collapsedSum
+            )
+          : wrapMode === 'single' || (hasAudio && activeColCount <= 2)
+            ? rawTargetActive
+            : Math.min(rawTargetActive, 220 + activeColCount * 145);
+        if (activeSum > 0 && targetActive > activeSum) {
+          bandContentW = Math.max(40, collapsedSum + targetActive);
+        } else if (
+          wrapMode === 'single' &&
+          allowSingleCompress &&
+          activeSum > 0 &&
+          targetActive < activeSum
+        ) {
+          let activeFloorSum = 0;
+          for (let i = b.startIdx; i < b.endIdx; i++) {
+            if (!colCollapsed[i]) activeFloorSum += colFloor[i];
+          }
+          const compressedActive = Math.max(activeFloorSum, targetActive);
+          bandContentW = Math.max(40, collapsedSum + compressedActive);
+        }
+      } else if (wrapMode === 'auto' && bands.length > 1 && activeSum > 0) {
+        // Publication-grade multi-band right-edge justification:
+        // - Mildly over-budget bands (from DP elastic lookahead) smoothly compress to bandAvailW
+        //   down to their readability floor.
+        // - Non-last bands fill the full column measure (bandAvailW) so right edges align cleanly.
+        // - Last band only justifies to bandAvailW when already nearly full (>= 85%),
+        //   otherwise ends naturally at its own comfortable width like paragraph typography.
+        const isLastBand = bandIndex === bands.length - 1;
+        const fillRatio = rawBandW / bandAvailW;
+        if (rawBandW > bandAvailW) {
+          let bandFloorSum = 0;
+          for (let i = b.startIdx; i < b.endIdx; i++) {
+            bandFloorSum += colCollapsed[i] ? dxWrap[i] : colFloor[i];
+          }
+          bandContentW = Math.max(40, Math.max(bandAvailW, bandFloorSum));
+        } else if (!isLastBand) {
+          if (fillRatio >= 0.4) {
+            bandContentW = bandAvailW;
+          }
+        } else if (fillRatio >= 0.85) {
+          bandContentW = bandAvailW;
+        } else {
+          bandContentW = Math.max(40, Math.round(rawBandW));
+        }
       }
     }
 
@@ -1321,11 +1426,10 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
         }
 
-        // Piecewise-anchored bilateral water-filling:
-        // Start from exact linear positions (0 drift), raise text-bound columns to their readability
-        // floor, and absorb deficits symmetrically from nearest slack inside the same anchor block
-        // first (bounded by collapsed silences & shared multi-tier boundaries), spilling outward only
-        // if a dense cluster exceeds its own block's linear budget.
+        // Global Minimum-Shear Optimal Redistribution (O(N) Weighted PAVA Isotonic Projection):
+        // Minimizes weighted sum of squared horizontal neck displacements sum_j w_j * (X[j] - X_lin[j])^2
+        // subject to exact endpoints X[0]=0, X[n]=availLinearW, readability floors colW[k] >= fl[k],
+        // and rigid preservation of collapsed silence widths.
         if (activeColCount === 0) {
           for (let k = 0; k < bandCols; k++) colW[k] = linW[k];
         } else if (totalActiveFloor >= availLinearW - 1e-6) {
@@ -1334,119 +1438,116 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             colW[k] = colCollapsed[b.startIdx + k] ? breakLinearW : fl[k] * scale;
           }
         } else {
-          const slack = new Float64Array(bandCols);
-          const deficit = new Float64Array(bandCols);
-          for (let k = 0; k < bandCols; k++) {
-            colW[k] = linW[k];
-            if (!colCollapsed[b.startIdx + k]) {
-              if (linW[k] > fl[k]) slack[k] = linW[k] - fl[k];
-              else if (fl[k] > linW[k]) deficit[k] = fl[k] - linW[k];
-            }
-          }
-
-          const absorb = (center: number, amount: number, lo: number, hi: number): number => {
-            let rem = amount;
-            let dl = 1;
-            let dr = 1;
-            while (rem > 1e-6) {
-              while (
-                center - dl >= lo &&
-                (colCollapsed[b.startIdx + center - dl] || slack[center - dl] <= 1e-6)
-              ) {
-                dl++;
-              }
-              while (
-                center + dr <= hi &&
-                (colCollapsed[b.startIdx + center + dr] || slack[center + dr] <= 1e-6)
-              ) {
-                dr++;
-              }
-              const hasL = center - dl >= lo;
-              const hasR = center + dr <= hi;
-              if (!hasL && !hasR) break;
-              if (hasL && hasR) {
-                if (dl < dr) {
-                  const take = Math.min(rem, slack[center - dl]);
-                  slack[center - dl] -= take;
-                  colW[center - dl] -= take;
-                  rem -= take;
-                } else if (dr < dl) {
-                  const take = Math.min(rem, slack[center + dr]);
-                  slack[center + dr] -= take;
-                  colW[center + dr] -= take;
-                  rem -= take;
-                } else {
-                  const half = rem * 0.5;
-                  const takeL = Math.min(half, slack[center - dl]);
-                  const takeR = Math.min(half, slack[center + dr]);
-                  slack[center - dl] -= takeL;
-                  colW[center - dl] -= takeL;
-                  slack[center + dr] -= takeR;
-                  colW[center + dr] -= takeR;
-                  rem -= takeL + takeR;
-                  if (rem > 1e-6 && slack[center - dl] > 1e-6) {
-                    const extraL = Math.min(rem, slack[center - dl]);
-                    slack[center - dl] -= extraL;
-                    colW[center - dl] -= extraL;
-                    rem -= extraL;
-                  } else if (rem > 1e-6 && slack[center + dr] > 1e-6) {
-                    const extraR = Math.min(rem, slack[center + dr]);
-                    slack[center + dr] -= extraR;
-                    colW[center + dr] -= extraR;
-                    rem -= extraR;
-                  }
-                }
-              } else if (hasL) {
-                const take = Math.min(rem, slack[center - dl]);
-                slack[center - dl] -= take;
-                colW[center - dl] -= take;
-                rem -= take;
-              } else {
-                const take = Math.min(rem, slack[center + dr]);
-                slack[center + dr] -= take;
-                colW[center + dr] -= take;
-                rem -= take;
-              }
-            }
-            return rem;
-          };
-
-          // Build piecewise anchor blocks bounded by collapsed pauses and shared multi-tier anchors
-          const blockLoOf = new Int32Array(bandCols);
-          const blockHiOf = new Int32Array(bandCols);
-          let curLo = 0;
+          // Group boundaries separated by collapsed silence columns into rigid super-nodes
+          // so collapsed columns always retain exact width `breakLinearW` (Y[k+1] === Y[k]).
+          // Blend physical linear widths with normalized elastic natural widths (alpha = 0.60)
+          // so short phonemes never collapse into skinny slivers next to giant long vowels,
+          // while global PAVA still anchors multi-tier boundaries close to their linear positions.
+          const ELASTIC_HARMONY_ALPHA = wrapMode === 'single' ? 0.5 : 0.62;
+          let sumActiveDx = 0;
           for (let k = 0; k < bandCols; k++) {
             const gi = b.startIdx + k;
-            const isSplitStart =
-              k > 0 &&
-              (colCollapsed[gi] || colCollapsed[gi - 1] || spineUsage[gi] >= 2);
-            if (isSplitStart) {
-              for (let j = curLo; j < k; j++) {
-                blockLoOf[j] = curLo;
-                blockHiOf[j] = k - 1;
-              }
-              curLo = k;
+            if (!colCollapsed[gi]) sumActiveDx += dx[gi];
+          }
+          const numNodes = bandCols + 1;
+          const prefLin = new Float64Array(numNodes);
+          const prefFl = new Float64Array(numNodes);
+          for (let k = 0; k < bandCols; k++) {
+            const gi = b.startIdx + k;
+            let targetColW = linW[k];
+            if (!colCollapsed[gi] && sumActiveDx > 1e-6) {
+              const normDx = (dx[gi] / sumActiveDx) * availLinearW;
+              targetColW = (1 - ELASTIC_HARMONY_ALPHA) * linW[k] + ELASTIC_HARMONY_ALPHA * normDx;
+            }
+            prefLin[k + 1] = prefLin[k] + targetColW;
+            prefFl[k + 1] = prefFl[k] + fl[k];
+          }
+          const totalSlack = Math.max(0, bandContentW - prefFl[bandCols]);
+
+          // Build super-nodes (merging consecutive nodes across collapsed columns)
+          const nodeGroup = new Int32Array(numNodes);
+          let groupCount = 0;
+          nodeGroup[0] = 0;
+          for (let k = 0; k < bandCols; k++) {
+            if (colCollapsed[b.startIdx + k]) {
+              nodeGroup[k + 1] = groupCount;
+            } else {
+              groupCount++;
+              nodeGroup[k + 1] = groupCount;
             }
           }
-          for (let j = curLo; j < bandCols; j++) {
-            blockLoOf[j] = curLo;
-            blockHiOf[j] = bandCols - 1;
+          const G = groupCount + 1;
+
+          // Target Y[g] = weighted average of (prefLin[j] - prefFl[j]) over member boundaries j
+          // Higher weight on multi-tier shared boundaries anchors major word/utterance lines closer to vertical.
+          const grpSumWY = new Float64Array(G);
+          const grpSumW = new Float64Array(G);
+          for (let j = 0; j < numNodes; j++) {
+            const g = nodeGroup[j];
+            const gi = b.startIdx + j;
+            const isEndpoint = j === 0 || j === bandCols;
+            const usageW = isEndpoint ? 1e6 : spineUsage[gi] >= 2 ? 2.4 : 1.0;
+            const yTarget = isEndpoint
+              ? j === 0
+                ? 0
+                : totalSlack
+              : prefLin[j] - prefFl[j];
+            grpSumWY[g] += usageW * yTarget;
+            grpSumW[g] += usageW;
           }
 
-          // Stage 1: absorb deficits within each column's own anchor block
-          const overflow = new Float64Array(bandCols);
-          for (let k = 0; k < bandCols; k++) {
-            if (deficit[k] <= 1e-6) continue;
-            const rem = absorb(k, deficit[k], blockLoOf[k], blockHiOf[k]);
-            colW[k] += deficit[k] - rem;
-            overflow[k] = rem;
+          // Pool Adjacent Violators Algorithm (PAVA) on internal groups [1 .. G-2] clamped to [0, totalSlack]
+          interface PavaBlock {
+            start: number;
+            end: number;
+            sumWY: number;
+            sumW: number;
+            val: number;
+          }
+          const stack: PavaBlock[] = [];
+          for (let g = 1; g < G - 1; g++) {
+            const w = grpSumW[g];
+            const wy = grpSumWY[g];
+            const rawVal = wy / Math.max(1e-9, w);
+            const block: PavaBlock = {
+              start: g,
+              end: g,
+              sumWY: wy,
+              sumW: w,
+              val: Math.max(0, Math.min(totalSlack, rawVal))
+            };
+            stack.push(block);
+            while (stack.length >= 2) {
+              const top = stack[stack.length - 1];
+              const prev = stack[stack.length - 2];
+              if (prev.val > top.val) {
+                prev.end = top.end;
+                prev.sumWY += top.sumWY;
+                prev.sumW += top.sumW;
+                prev.val = Math.max(0, Math.min(totalSlack, prev.sumWY / Math.max(1e-9, prev.sumW)));
+                stack.pop();
+              } else {
+                break;
+              }
+            }
           }
 
-          // Stage 2: absorb any remaining overflow from nearest neighboring blocks
+          const grpY = new Float64Array(G);
+          grpY[0] = 0;
+          grpY[G - 1] = totalSlack;
+          for (const blk of stack) {
+            for (let g = blk.start; g <= blk.end; g++) {
+              grpY[g] = blk.val;
+            }
+          }
+
           for (let k = 0; k < bandCols; k++) {
-            if (overflow[k] <= 1e-6) continue;
-            const rem2 = absorb(k, overflow[k], 0, bandCols - 1);
-            colW[k] += overflow[k] - rem2;
+            if (colCollapsed[b.startIdx + k]) {
+              colW[k] = breakLinearW;
+            } else {
+              const dy = Math.max(0, grpY[nodeGroup[k + 1]] - grpY[nodeGroup[k]]);
+              colW[k] = fl[k] + dy;
+            }
           }
         }
 
@@ -1537,18 +1638,23 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
 
     const placedTickXs: number[] = [];
     if (!hideTicks) {
-      const MIN_TICK_GAP = Math.ceil(20 * fontScale);
-      const minEndpointGap = Math.ceil(17 * fontScale);
+      // -52° rotated 10.5px monospace labels need ~23px horizontal pitch (~18px normal clearance)
+      // in standard/wide views so adjacent labels never crowd into a grey fence.
+      const MIN_TICK_GAP = Math.ceil((isCompactView ? 20 : 23) * fontScale);
+      const minMajorGap = Math.ceil((isCompactView ? 18 : 20) * fontScale);
+      const minEndpointGap = Math.ceil(18 * fontScale);
       const tickOrder = spineCols.map((col, idx) => {
         let prio = 0;
-        if (col.t === tg.xmin || col.t === tg.xmax) prio = 3;
-        else if (idx === 0 || idx === spineCols.length - 1) prio = 2;
+        if (col.t === tg.xmin || col.t === tg.xmax) prio = 4;
+        else if (idx === 0 || idx === spineCols.length - 1) prio = 3;
+        else if (col.usage >= 3) prio = 2;
         else if (col.usage >= 2) prio = 1;
         return { idx, x: col.x, prio };
       });
       tickOrder.sort((a, b2) => b2.prio - a.prio || a.idx - b2.idx);
       for (const item of tickOrder) {
-        const minGap = item.prio >= 2 ? minEndpointGap : MIN_TICK_GAP;
+        const minGap =
+          item.prio >= 3 ? minEndpointGap : item.prio >= 2 ? minMajorGap : MIN_TICK_GAP;
         let collides = false;
         for (let p = 0; p < placedTickXs.length; p++) {
           if (Math.abs(item.x - placedTickXs[p]) < minGap) {
@@ -1611,11 +1717,17 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         if (shear > maxShear) maxShear = shear;
       }
     }
+    const maxPrimaryNeckH = wrapMode === 'single' ? 54 : 46;
     const bandNeckH = isLinear
       ? LINEAR_NECK_H
-      : Math.round(Math.max(16, Math.min(42, 16 + Math.max(0, maxShear - 24) * 0.16)));
+      : Math.round(
+          Math.max(
+            18,
+            Math.min(maxPrimaryNeckH, 18 + Math.max(0, maxShear - 18) * 0.2)
+          )
+        );
     const secondaryNeckH = Math.round(
-      Math.max(12, Math.min(22, 12 + Math.max(0, maxShear - 20) * 0.08))
+      Math.max(12, Math.min(24, 12 + Math.max(0, maxShear - 18) * 0.09))
     );
 
     const linearY = curY;
@@ -1650,8 +1762,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           const w = Math.max(1.5, x1 - x0);
           const showText = !clippedLeft && iv.text !== '';
           const horizMargin = isTierLinear
-            ? Math.min(12, Math.max(6, Math.round(w * 0.22)))
-            : Math.min(18, Math.max(12, Math.round(w * 0.28)));
+            ? (w < 72 ? 4 : Math.min(10, Math.max(5, Math.round(w * 0.14))))
+            : Math.min(14, Math.max(w <= 24 ? 5 : 8, Math.round(w * 0.2)));
           const richMaxW = Math.max(14, w - horizMargin);
           const rich = showText
             ? layoutRichText(iv.text, richMaxW, textFontMeasure, mode, effectiveRichOpts)
@@ -2154,30 +2266,52 @@ const ACOUSTIC_EVENT_TIER_RE =
  * - Coarse tiers (utterances, sentences, words) and sparse acoustic-event point tiers -> 'linear'
  * - High-density phone / IPA / syllable tiers with text overflow at 1:1 scale -> 'elastic'
  */
+const COARSE_TIER_NAME_RE =
+  /(?:^|[_\s\-.])(vad|utterance|utt|turn|sent|sentence|phrase|clause|orth|ortho|transcript|transcription|text|speaker|spk)(?:$|[_\s\-.0-9])|话轮|句子|语句|转写|文本|说话人/i;
+const FINE_PHONETIC_TIER_NAME_RE =
+  /(?:^|[_\s\-.])(phone|phones|phoneme|phonemes|ipa|seg|segment|segments|allophone|initial|final|onset|rime|mora)(?:$|[_\s\-.0-9])|音素|音段|声韵|音标/i;
+const PARALINGUISTIC_LABEL_RE =
+  /^\[[^\]]{1,20}\]$|^(sil|silence|sp|spn|speech|whisper|breath|sigh|cough|laugh|chuckle|tsk|click|noise|pause|<eps>|<sil>|<sp>)$/i;
+
 export function computeSmartMixedTierScales(
   tg: TextGrid,
-  opts: SmartMixedScaleOptions = {}
+  opts: SmartMixedScaleOptions | number = {}
 ): Record<string, TierScaleMode> {
   const result: Record<string, TierScaleMode> = {};
   if (!tg.tiers.length) return result;
 
-  const targetWidth = opts.targetWidth ?? 1080;
-  const fontScale = opts.fontScale ?? 1;
-  const hiddenSet = new Set(opts.hiddenTierIndices ?? []);
-  const totalDur = Math.max(0.05, (Number.isFinite(tg.xmax) ? tg.xmax : 1) - (Number.isFinite(tg.xmin) ? tg.xmin : 0));
+  const parsedOpts: SmartMixedScaleOptions =
+    typeof opts === 'number' ? {} : opts;
+  const targetWidth = parsedOpts.targetWidth ?? 1080;
+  const fontScale = parsedOpts.fontScale ?? 1;
+  const hiddenSet = new Set(parsedOpts.hiddenTierIndices ?? []);
+  const totalDur = Math.max(
+    0.05,
+    (Number.isFinite(tg.xmax) ? tg.xmax : 1) - (Number.isFinite(tg.xmin) ? tg.xmin : 0)
+  );
   const contentW = Math.max(240, targetWidth - 180);
-  const estPxPerSec = Math.max(180, Math.min(360, contentW / Math.min(totalDur, 4.5)));
+  const estPxPerSec =
+    typeof opts === 'number' && Number.isFinite(opts) && opts > 20
+      ? opts
+      : Math.max(180, Math.min(360, contentW / Math.min(totalDur, 4.5)));
 
-  const textFont = fontScale !== 1 ? `${(12.5 * fontScale).toFixed(2)}px ${IPA_FONT_STACK}` : FONT_TEXT;
-  const ptFont = fontScale !== 1 ? `${(11.5 * fontScale).toFixed(2)}px ${IPA_FONT_STACK}` : FONT_PT;
+  const textFont =
+    fontScale !== 1 ? `${(12.5 * fontScale).toFixed(2)}px ${IPA_FONT_STACK}` : FONT_TEXT;
+  const ptFont =
+    fontScale !== 1 ? `${(11.5 * fontScale).toFixed(2)}px ${IPA_FONT_STACK}` : FONT_PT;
 
   interface TierMetrics {
     ti: number;
     key: string;
+    name: string;
     kind: Tier['kind'];
     count: number;
     overflowRate: number;
+    rawOverflowRate: number;
     avgDur: number;
+    medianDur: number;
+    coarseHint: boolean;
+    fineHint: boolean;
     assigned: TierScaleMode;
   }
 
@@ -2186,37 +2320,84 @@ export function computeSmartMixedTierScales(
   for (let ti = 0; ti < tg.tiers.length; ti++) {
     const tier = tg.tiers[ti];
     const key = resolveTierScaleKey(tg, ti);
+    const coarseHint = COARSE_TIER_NAME_RE.test(tier.name);
+    const fineHint = FINE_PHONETIC_TIER_NAME_RE.test(tier.name);
 
     if (tier.kind === 'intervalTier') {
       const nonEmpty = tier.intervals.filter(
-        (iv) => Number.isFinite(iv.xmin) && Number.isFinite(iv.xmax) && iv.xmax > iv.xmin && iv.text.trim() !== ''
+        (iv) =>
+          Number.isFinite(iv.xmin) &&
+          Number.isFinite(iv.xmax) &&
+          iv.xmax > iv.xmin &&
+          iv.text.trim() !== ''
       );
       if (nonEmpty.length === 0) {
-        metrics.push({ ti, key, kind: tier.kind, count: 0, overflowRate: 0, avgDur: totalDur, assigned: 'linear' });
+        metrics.push({
+          ti,
+          key,
+          name: tier.name,
+          kind: tier.kind,
+          count: 0,
+          overflowRate: 0,
+          rawOverflowRate: 0,
+          avgDur: totalDur,
+          medianDur: totalDur,
+          coarseHint,
+          fineHint,
+          assigned: 'linear'
+        });
         continue;
       }
-      let overflowCount = 0;
+
+      let rawOverflowCount = 0;
+      let weightedOverflow = 0;
+      let weightSum = 0;
       let durSum = 0;
+      const durs: number[] = [];
+
       for (const iv of nonEmpty) {
         const dt = iv.xmax - iv.xmin;
         durSum += dt;
+        durs.push(dt);
+        const trimmed = iv.text.trim();
+        const isMetaLabel = PARALINGUISTIC_LABEL_RE.test(trimmed);
+        // Paralinguistic tags ([breath], whisper, speech) in coarse VAD/utterance tiers
+        // should not trick the classifier into treating a coarse tier as a dense phone tier.
+        const itemWeight = isMetaLabel ? 0.3 : 1.0;
+        weightSum += itemWeight;
+
         const linW = dt * estPxPerSec;
-        const needW = measurePx(iv.text.trim(), textFont) + 12;
+        const needW = measurePx(trimmed, textFont) + 12;
         if (needW > linW * 1.05 || linW < 18) {
-          overflowCount++;
+          rawOverflowCount++;
+          weightedOverflow += itemWeight;
         }
       }
-      const overflowRate = overflowCount / nonEmpty.length;
+
+      durs.sort((a, b) => a - b);
+      const medianDur = durs[durs.length >> 1];
+      const rawOverflowRate = rawOverflowCount / nonEmpty.length;
+      const overflowRate = weightSum > 1e-6 ? weightedOverflow / weightSum : rawOverflowRate;
       const avgDur = durSum / nonEmpty.length;
+
+      const overflowThresh = coarseHint ? 0.34 : fineHint ? 0.16 : 0.22;
       const isElastic =
-        overflowRate >= 0.22 || (nonEmpty.length >= 4 && avgDur < 0.14 && overflowRate >= 0.12);
+        overflowRate >= overflowThresh ||
+        (nonEmpty.length >= 4 && medianDur < 0.13 && overflowRate >= 0.1) ||
+        (fineHint && medianDur < 0.16 && rawOverflowRate >= 0.12);
+
       metrics.push({
         ti,
         key,
+        name: tier.name,
         kind: tier.kind,
         count: nonEmpty.length,
         overflowRate,
+        rawOverflowRate,
         avgDur,
+        medianDur,
+        coarseHint,
+        fineHint,
         assigned: isElastic ? 'elastic' : 'linear'
       });
     } else {
@@ -2226,10 +2407,25 @@ export function computeSmartMixedTierScales(
         .sort((a, b) => a.number - b.number);
       const marked = pts.filter((p) => p.mark.trim() !== '');
       if (marked.length < 2) {
-        metrics.push({ ti, key, kind: tier.kind, count: pts.length, overflowRate: 0, avgDur: totalDur, assigned: 'linear' });
+        metrics.push({
+          ti,
+          key,
+          name: tier.name,
+          kind: tier.kind,
+          count: pts.length,
+          overflowRate: 0,
+          rawOverflowRate: 0,
+          avgDur: totalDur,
+          medianDur: totalDur,
+          coarseHint,
+          fineHint,
+          assigned: 'linear'
+        });
         continue;
       }
-      const widths = marked.map((p) => Math.max(18, Math.ceil(measurePx(p.mark.trim(), ptFont)) + 10));
+      const widths = marked.map((p) =>
+        Math.max(18, Math.ceil(measurePx(p.mark.trim(), ptFont)) + 10)
+      );
       let crowdPairs = 0;
       for (let i = 0; i < marked.length - 1; i++) {
         const dxLin = (marked[i + 1].number - marked[i].number) * estPxPerSec;
@@ -2242,24 +2438,73 @@ export function computeSmartMixedTierScales(
       metrics.push({
         ti,
         key,
+        name: tier.name,
         kind: tier.kind,
         count: pts.length,
         overflowRate: crowdRate,
+        rawOverflowRate: crowdRate,
         avgDur: totalDur / Math.max(1, pts.length),
+        medianDur: totalDur / Math.max(1, pts.length),
+        coarseHint,
+        fineHint,
         assigned: isElastic ? 'elastic' : 'linear'
       });
     }
   }
 
+  const visibleMetrics = metrics.filter((m) => !hiddenSet.has(m.ti));
+  const visIv = visibleMetrics.filter((m) => m.kind === 'intervalTier' && m.count > 0);
+
+  // Granularity Monotonicity Guard:
+  // Prevent "sandwich inversions" (e.g. vad/text = elastic above syllable = linear above phoneme = elastic)
+  // that inject 2-3 zig-zag transition necks when a coarse tier has occasional long words/tags.
+  if (visIv.length >= 2) {
+    const byGranularity = visIv
+      .slice()
+      .sort((a, b) => a.count - b.count || b.medianDur - a.medianDur || a.ti - b.ti);
+    const finest = byGranularity[byGranularity.length - 1];
+
+    // 1. In a multi-granularity hierarchy (finest has >= 2x segments of a coarse tier),
+    //    coarse umbrella tiers stay linear unless severely overflowing (> 0.58).
+    for (const m of byGranularity) {
+      if (
+        m !== finest &&
+        finest.count >= m.count * 2.0 &&
+        m.medianDur >= finest.medianDur * 1.8 &&
+        m.overflowRate < 0.58
+      ) {
+        m.assigned = 'linear';
+      }
+    }
+
+    // 2. Enforce monotone transition from linear (coarser) to elastic (finer):
+    //    if a finer tier B is linear, any strictly coarser tier A above it in granularity
+    //    must also remain linear unless A has extreme prose crowding (>= 0.65).
+    let finestLinearIdx = -1;
+    for (let i = 0; i < byGranularity.length; i++) {
+      if (byGranularity[i].assigned === 'linear') finestLinearIdx = i;
+    }
+    if (finestLinearIdx > 0) {
+      const refLin = byGranularity[finestLinearIdx];
+      for (let i = 0; i < finestLinearIdx; i++) {
+        const coarser = byGranularity[i];
+        if (
+          coarser.assigned === 'elastic' &&
+          (coarser.count < refLin.count || coarser.medianDur > refLin.medianDur * 1.15)
+        ) {
+          coarser.assigned = 'linear';
+        }
+      }
+    }
+  }
+
   // Fallback contrast guard: if >= 2 visible tiers all ended up in the same bucket despite clear
   // granularity differences, keep the coarsest tier linear and the finest interval tier elastic.
-  const visibleMetrics = metrics.filter((m) => !hiddenSet.has(m.ti));
   if (visibleMetrics.length >= 2) {
     const allSame = visibleMetrics.every((m) => m.assigned === visibleMetrics[0].assigned);
     if (allSame) {
-      const ivMetrics = visibleMetrics.filter((m) => m.kind === 'intervalTier' && m.count > 0);
-      if (ivMetrics.length >= 2) {
-        const sortedByDensity = ivMetrics
+      if (visIv.length >= 2) {
+        const sortedByDensity = visIv
           .slice()
           .sort((a, b) => a.count - b.count || b.avgDur - a.avgDur || a.ti - b.ti);
         const coarsest = sortedByDensity[0];
@@ -2268,9 +2513,9 @@ export function computeSmartMixedTierScales(
           coarsest.assigned = 'linear';
           finest.assigned = 'elastic';
         }
-      } else if (visibleMetrics.some((m) => m.kind === 'textTier') && ivMetrics.length >= 1) {
+      } else if (visibleMetrics.some((m) => m.kind === 'textTier') && visIv.length >= 1) {
         const ptMetric = visibleMetrics.find((m) => m.kind === 'textTier')!;
-        const ivMetric = ivMetrics[0];
+        const ivMetric = visIv[0];
         ptMetric.assigned = 'linear';
         ivMetric.assigned = 'elastic';
       }
