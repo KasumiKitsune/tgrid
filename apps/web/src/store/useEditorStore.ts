@@ -849,6 +849,7 @@ export interface EditorState {
     patch: Partial<
       Pick<
         CorpusItemRecord,
+        | 'audioRelPath'
         | 'status'
         | 'hasTextGrid'
         | 'ipaPreview'
@@ -863,6 +864,7 @@ export interface EditorState {
     >,
     tabId?: string
   ) => void;
+  addCorpusItem: (item: CorpusItemRecord, tabId?: string) => boolean;
   setCorpusFilter: (patch: Partial<CorpusFilterState>, tabId?: string) => void;
   setCorpusOptions: (patch: Partial<CorpusOptions>, tabId?: string) => void;
   toggleCorpusSidebar: (open?: boolean, tabId?: string) => void;
@@ -2628,6 +2630,27 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         tabs: s.tabs.map((t) => (t.id === targetTabId ? { ...t, corpus: nextCorpus } : t))
       };
     }),
+
+  addCorpusItem: (item, tabId) => {
+    let added = false;
+    set((s) => {
+      const targetTabId = tabId ?? s.activeTabId;
+      const target = s.tabs.find((t) => t.id === targetTabId);
+      if (!target || target.kind !== 'corpus' || !target.corpus) return s;
+      if (target.corpus.itemMap[item.id]) return s;
+      added = true;
+      const nextItems = [...target.corpus.items, item];
+      const nextCorpus: CorpusProjectState = {
+        ...target.corpus,
+        items: nextItems,
+        itemMap: { ...target.corpus.itemMap, [item.id]: item }
+      };
+      return {
+        tabs: s.tabs.map((t) => (t.id === targetTabId ? { ...t, corpus: nextCorpus } : t))
+      };
+    });
+    return added;
+  },
 
   setCorpusFilter: (patch, tabId) =>
     set((s) => {

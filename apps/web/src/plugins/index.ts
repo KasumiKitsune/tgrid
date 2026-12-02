@@ -5,6 +5,7 @@ import { pluginHost, usePluginStore } from './host';
 export * from './types';
 export * from './storage';
 export * from './localLoader';
+export * from './audioEncode';
 export {
   ACTIVE_MODELS_STORAGE_KEY,
   MODEL_IDB_NAME,
@@ -19,10 +20,17 @@ export {
 export {
   PluginComponentRegistry,
   PluginHost,
+  clearPluginHostBridgeHooks,
+  cloneAudioAnalysisSummary,
+  closePluginModal,
   detectHostCapabilities,
   getPanelComponent,
+  getPluginHostBridgeHooks,
+  getPluginModalMount,
   pluginHost,
   registerPanelComponent,
+  setPluginHostBridgeHooks,
+  setPluginModalCleanup,
   usePluginStore,
   type BuiltinPluginRegistrationOptions,
   type PluginStoreState

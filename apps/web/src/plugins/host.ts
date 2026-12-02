@@ -2,11 +2,13 @@ import { create } from 'zustand';
 import { getTabAudioBuffer } from '../audio/tabAudioStore';
 import { mixAudioBufferToMono } from '../audio/vadCache';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
-import type { TextGrid } from '../bridge/types';
+import type { AudioAnalysisSummary, NativeFileFilter, TextGrid } from '../bridge/types';
 import type { CorpusFilterState, CorpusItemRecord, CorpusProjectState } from '../corpus/types';
 import { getCorpusAdapter } from '../corpus/workspaceAdapter';
 import type { MutationContext } from '../store/historyModel';
 import { useEditorStore, type ToastAction } from '../store/useEditorStore';
+import { resolveEffectiveF0Range, type F0RangeMode } from '../utils/f0Range';
+import { encodeMonoPcmToWav, probeWavDurationBytes } from './audioEncode';
 import {
   activateLocalPluginRuntime,
   deactivateLocalPluginRuntime,
@@ -55,20 +57,35 @@ import type {
   LocalPluginRecord,
   LocalPluginTrustState,
   PinPluginResult,
+  PluginAddCorpusItemInput,
+  PluginAddCorpusItemResult,
+  PluginAnalyzePcmOptions,
   PluginAudioMeta,
   PluginContext,
   PluginDocumentSnapshot,
+  PluginF0RangeInfo,
+  PluginHostBridgeHooks,
+  PluginImportAudioInput,
+  PluginImportAudioResult,
   PluginJob,
   PluginJobHandle,
   PluginJobRunContext,
   PluginManifest,
+  PluginModalDescriptor,
+  PluginModalOptions,
   PluginModelsSnapshot,
   PluginMonoPcmSlice,
   PluginMutationOptions,
   PluginMutationResult,
   PluginPanelComponent,
+  PluginPermission,
   PluginRibbonComponent,
   PluginRuntimeEntry,
+  PluginSaveFileOptions,
+  PluginSaveFileResult,
+  PluginWriteCorpusAudioInput,
+  PluginWriteCorpusAudioOptions,
+  PluginWriteCorpusAudioResult,
   RuntimeTarget,
   TGridPlugin
 } from './types';
@@ -86,6 +103,12 @@ export function detectHostCapabilities(): HostCapabilities {
     : isFileProtocol
       ? 'singlefile'
       : 'web';
+  const hasMicrophone =
+    !isFileProtocol &&
+    typeof window !== 'undefined' &&
+    window.isSecureContext === true &&
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices?.getUserMedia === 'function';
 
   return {
     platform,
@@ -96,8 +119,191 @@ export function detectHostCapabilities(): HostCapabilities {
     hasFileSystemAccessApi:
       typeof window !== 'undefined' && 'showDirectoryPicker' in window,
     hasIndexedDb: isPluginIndexedDbAvailable(),
-    hasWorkers: typeof Worker !== 'undefined'
+    hasWorkers: typeof Worker !== 'undefined',
+    hasMicrophone
   };
+}
+
+// ============================================================================
+// Host Bridge Hooks & Modal Runtime Registry
+// ============================================================================
+
+let pluginHostBridgeHooks: PluginHostBridgeHooks = {};
+
+export function setPluginHostBridgeHooks(hooks: PluginHostBridgeHooks): void {
+  pluginHostBridgeHooks = { ...pluginHostBridgeHooks, ...hooks };
+}
+
+export function clearPluginHostBridgeHooks(): void {
+  pluginHostBridgeHooks = {};
+}
+
+export function getPluginHostBridgeHooks(): PluginHostBridgeHooks {
+  return pluginHostBridgeHooks;
+}
+
+interface ActivePluginModalRuntime {
+  id: string;
+  pluginId: string;
+  mount: PluginModalOptions['mount'];
+  cleanup: (() => void) | null;
+  closed: boolean;
+}
+
+const activePluginModals = new Map<string, ActivePluginModalRuntime>();
+let nextModalSeq = 1;
+
+export function getPluginModalMount(modalId: string): PluginModalOptions['mount'] | null {
+  return activePluginModals.get(modalId)?.mount ?? null;
+}
+
+export function setPluginModalCleanup(modalId: string, cleanup: (() => void) | null): void {
+  const entry = activePluginModals.get(modalId);
+  if (!entry || entry.closed) {
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore late cleanup errors
+      }
+    }
+    return;
+  }
+  entry.cleanup = cleanup;
+}
+
+export function closePluginModal(modalId: string): void {
+  const entry = activePluginModals.get(modalId);
+  if (entry) {
+    entry.closed = true;
+    activePluginModals.delete(modalId);
+    const cleanup = entry.cleanup;
+    entry.cleanup = null;
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore plugin modal cleanup errors
+      }
+    }
+  }
+  usePluginStore.setState((s) => {
+    if (!s.activeModals.some((m) => m.id === modalId)) return s;
+    return { activeModals: s.activeModals.filter((m) => m.id !== modalId) };
+  });
+}
+
+// ============================================================================
+// Analysis Cloning & Input Helpers
+// ============================================================================
+
+export function cloneAudioAnalysisSummary(
+  summary: AudioAnalysisSummary | null | undefined
+): AudioAnalysisSummary | null {
+  if (!summary) return null;
+  return {
+    sessionId: summary.sessionId,
+    sampleRate: summary.sampleRate,
+    sampleCount: summary.sampleCount,
+    duration: summary.duration,
+    offset: summary.offset,
+    peakAmplitude: summary.peakAmplitude,
+    specMaxDb: summary.specMaxDb,
+    f0Floor: summary.f0Floor,
+    f0Ceil: summary.f0Ceil,
+    pitchTrack: Array.isArray(summary.pitchTrack)
+      ? summary.pitchTrack.map((p) => ({ t: p.t, f0: p.f0 }))
+      : [],
+    formantTrack: Array.isArray(summary.formantTrack)
+      ? summary.formantTrack.map((p) => ({
+          t: p.t,
+          freqs: Array.isArray(p.freqs) ? [...p.freqs] : []
+        }))
+      : []
+  };
+}
+
+function resolveEncodedAudioBytes(input: {
+  bytes?: Uint8Array;
+  pcm?: Float32Array;
+  sampleRate?: number;
+}): { bytes: Uint8Array; encodedFromPcm: boolean; estimatedDuration: number | null } | { error: string } {
+  if (input.bytes instanceof Uint8Array && input.bytes.byteLength > 0) {
+    const copy = input.bytes.slice();
+    return {
+      bytes: copy,
+      encodedFromPcm: false,
+      estimatedDuration: probeWavDurationBytes(copy)
+    };
+  }
+  if (
+    input.pcm instanceof Float32Array &&
+    input.pcm.length > 0 &&
+    typeof input.sampleRate === 'number' &&
+    Number.isFinite(input.sampleRate) &&
+    input.sampleRate > 0
+  ) {
+    const bytes = encodeMonoPcmToWav(input.pcm, input.sampleRate);
+    return {
+      bytes,
+      encodedFromPcm: true,
+      estimatedDuration: input.pcm.length / Math.max(1, Math.round(input.sampleRate))
+    };
+  }
+  return { error: '无效的音频输入：请提供非空 bytes 或 pcm + 有效 sampleRate' };
+}
+
+function sanitizeFlatFilename(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.startsWith('.') ||
+    /[\0<>:"|?*]/.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function extractTextGridPreview(tg: TextGrid, targetTierIndex: number, maxLength = 80): string {
+  if (!tg || !Array.isArray(tg.tiers) || tg.tiers.length === 0) return '';
+  let tier = tg.tiers[targetTierIndex];
+  if (!tier) {
+    tier = tg.tiers.find((t) => t.kind === 'intervalTier') ?? tg.tiers[0];
+  }
+  if (!tier) return '';
+  const pieces =
+    tier.kind === 'intervalTier'
+      ? tier.intervals.map((iv) => iv.text.trim()).filter(Boolean)
+      : tier.points.map((pt) => pt.mark.trim()).filter(Boolean);
+  const joined = pieces.join(' ');
+  return joined.length > maxLength ? `${joined.slice(0, maxLength - 1)}…` : joined;
+}
+
+function inferSaveFilters(
+  defaultName: string,
+  explicitFilters?: Array<{ name: string; extensions: string[] }>
+): NativeFileFilter[] {
+  if (Array.isArray(explicitFilters) && explicitFilters.length > 0) {
+    return explicitFilters
+      .filter((f) => f && typeof f.name === 'string' && Array.isArray(f.extensions))
+      .map((f) => ({
+        name: f.name,
+        extensions: f.extensions.map((ext) => String(ext).replace(/^\./, '')).filter(Boolean)
+      }))
+      .filter((f) => f.extensions.length > 0);
+  }
+  const dot = defaultName.lastIndexOf('.');
+  if (dot > 0 && dot < defaultName.length - 1) {
+    const ext = defaultName.slice(dot + 1).toLowerCase();
+    if (/^[a-z0-9]+$/.test(ext)) {
+      return [{ name: ext.toUpperCase(), extensions: [ext] }];
+    }
+  }
+  return [{ name: '所有文件', extensions: ['*'] }];
 }
 
 // ============================================================================
@@ -237,7 +443,7 @@ function addPluginDisposable(pluginId: string, d: Disposable): void {
 function disposePluginResources(pluginId: string): void {
   const set = pluginDisposables.get(pluginId);
   if (set) {
-    for (const d of set) {
+    for (const d of Array.from(set)) {
       try {
         d.dispose();
       } catch {
@@ -246,6 +452,12 @@ function disposePluginResources(pluginId: string): void {
     }
     set.clear();
     pluginDisposables.delete(pluginId);
+  }
+  // Defensive cleanup for any lingering modals owned by this plugin
+  for (const [modalId, entry] of Array.from(activePluginModals.entries())) {
+    if (entry.pluginId === pluginId) {
+      closePluginModal(modalId);
+    }
   }
   pluginContexts.delete(pluginId);
 }
@@ -261,6 +473,15 @@ function getActiveTabRecord() {
 
 function createScopedPluginContext(pluginId: string, manifest: PluginManifest): PluginContext {
   const blobStorage = createPluginBlobStorage(pluginId);
+
+  const hasPermission = (perm: PluginPermission): boolean =>
+    manifest.permissions.includes(perm);
+
+  const assertPermission = (perm: PluginPermission): void => {
+    if (!hasPermission(perm)) {
+      throw new Error(`插件「${pluginId}」缺少权限：${perm}`);
+    }
+  };
 
   const ctx: PluginContext = {
     pluginId,
@@ -316,7 +537,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         mutator: (draft: TextGrid, ctx: MutationContext) => boolean | void,
         opts: PluginMutationOptions
       ): Promise<PluginMutationResult> {
-        if (!manifest.permissions.includes('document:write')) {
+        if (!hasPermission('document:write')) {
           return { ok: false, reason: 'permission-denied' };
         }
         const editor = useEditorStore.getState();
@@ -347,6 +568,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
 
     audio: {
       getActiveAudioMeta(): PluginAudioMeta {
+        assertPermission('audio:read');
         const s = useEditorStore.getState();
         const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
         let nativePath = s.audioFilePath ?? null;
@@ -368,11 +590,13 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       getAudioBuffer(): AudioBuffer | null {
+        assertPermission('audio:read');
         const { activeTabId } = useEditorStore.getState();
         return getTabAudioBuffer(activeTabId);
       },
 
       async getMonoPcm(startSec?: number, endSec?: number): Promise<PluginMonoPcmSlice | null> {
+        assertPermission('audio:read');
         const s = useEditorStore.getState();
         const buf = getTabAudioBuffer(s.activeTabId);
         if (!buf) return null;
@@ -398,17 +622,131 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
           sampleRate: sr,
           originSec: offset + startIdx / sr
         };
+      },
+
+      getAnalysisSummary(): AudioAnalysisSummary | null {
+        assertPermission('audio:read');
+        return cloneAudioAnalysisSummary(useEditorStore.getState().analysis);
+      },
+
+      onDidAnalysisChange(cb: (summary: AudioAnalysisSummary | null) => void): Disposable {
+        assertPermission('audio:read');
+        let lastAnalysis = useEditorStore.getState().analysis;
+        const unsubscribe = useEditorStore.subscribe((state) => {
+          if (state.analysis !== lastAnalysis) {
+            lastAnalysis = state.analysis;
+            try {
+              cb(cloneAudioAnalysisSummary(state.analysis));
+            } catch {
+              // Isolate plugin subscriber exceptions
+            }
+          }
+        });
+        const disposable: Disposable = {
+          dispose() {
+            unsubscribe();
+            pluginDisposables.get(pluginId)?.delete(disposable);
+          }
+        };
+        addPluginDisposable(pluginId, disposable);
+        return disposable;
+      },
+
+      getF0Range(): PluginF0RangeInfo {
+        assertPermission('audio:read');
+        const s = useEditorStore.getState();
+        const mode: F0RangeMode = s.f0RangeMode ?? 'auto';
+        const custom: [number, number] = s.f0RangeCustom ?? [75, 450];
+        const bounds = resolveEffectiveF0Range(s.analysis, mode, custom);
+        return {
+          mode,
+          minHz: bounds.floor,
+          maxHz: bounds.ceil
+        };
+      },
+
+      async analyzePcm(
+        samples: Float32Array,
+        sampleRate: number,
+        opts?: PluginAnalyzePcmOptions
+      ): Promise<AudioAnalysisSummary> {
+        assertPermission('audio:read');
+        if (!(samples instanceof Float32Array)) {
+          throw new TypeError('analyzePcm: samples 必须是 Float32Array');
+        }
+        if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+          throw new RangeError(`analyzePcm: sampleRate 必须是正有限数，收到 ${String(sampleRate)}`);
+        }
+        const offset =
+          opts?.offset !== undefined && Number.isFinite(opts.offset) ? opts.offset : 0;
+        const bridge = getPlatformBridge();
+        const raw = await bridge.loadPcmSession(samples, sampleRate, offset);
+        try {
+          const cloned = cloneAudioAnalysisSummary(raw);
+          if (!cloned) {
+            throw new Error('声学分析未返回有效结果');
+          }
+          return {
+            ...cloned,
+            sessionId: -1
+          };
+        } finally {
+          if (typeof raw?.sessionId === 'number' && raw.sessionId >= 0) {
+            await bridge.removeAudioSession(raw.sessionId).catch(() => {});
+          }
+        }
+      },
+
+      async importAudio(input: PluginImportAudioInput): Promise<PluginImportAudioResult> {
+        assertPermission('audio:write');
+        if (!input || typeof input !== 'object') {
+          return { ok: false, error: '无效的导入参数' };
+        }
+        const resolved = resolveEncodedAudioBytes({
+          bytes: input.bytes,
+          pcm: input.pcm,
+          sampleRate: input.sampleRate
+        });
+        if ('error' in resolved) {
+          return { ok: false, error: resolved.error };
+        }
+        if (!pluginHostBridgeHooks.importAudio) {
+          return { ok: false, error: '宿主音频导入管线尚未就绪' };
+        }
+        const name = (input.name ?? '').trim() || 'recording.wav';
+        const offset =
+          input.offset !== undefined && Number.isFinite(input.offset) ? input.offset : 0;
+        const target: 'active-tab' | 'new-tab' =
+          input.target === 'new-tab' ? 'new-tab' : 'active-tab';
+        const syncBlankDuration = input.syncBlankDuration !== false;
+
+        try {
+          return await pluginHostBridgeHooks.importAudio({
+            bytes: resolved.bytes,
+            name,
+            offset,
+            target,
+            syncBlankDuration
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
+        }
       }
     },
 
     corpus: {
       getActiveCorpus(): CorpusProjectState | null {
+        assertPermission('corpus:read');
         const activeTab = getActiveTabRecord();
         if (!activeTab || activeTab.kind !== 'corpus') return null;
         return activeTab.corpus ?? null;
       },
 
       listItems(filter?: Partial<CorpusFilterState>): CorpusItemRecord[] {
+        assertPermission('corpus:read');
         const activeTab = getActiveTabRecord();
         if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) return [];
         const items = activeTab.corpus.items;
@@ -426,6 +764,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       async readItemTextGrid(itemId: string): Promise<TextGrid | null> {
+        assertPermission('corpus:read');
         const s = useEditorStore.getState();
         const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
         if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) return null;
@@ -446,6 +785,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       async readItemAudioBytes(itemId: string): Promise<Uint8Array | null> {
+        assertPermission('corpus:read');
         const activeTab = getActiveTabRecord();
         if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) return null;
         const item = activeTab.corpus.itemMap[itemId];
@@ -456,6 +796,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null } {
+        assertPermission('corpus:read');
         const activeTab = getActiveTabRecord();
         if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) {
           return { tgPath: null, audioPath: null };
@@ -468,6 +809,186 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
           tgPath: adapter.resolveNativePath(item.tgRelPath),
           audioPath: adapter.resolveNativePath(item.audioRelPath)
         };
+      },
+
+      async writeItemAudio(
+        itemId: string,
+        input: PluginWriteCorpusAudioInput,
+        opts?: PluginWriteCorpusAudioOptions
+      ): Promise<PluginWriteCorpusAudioResult> {
+        assertPermission('corpus:write');
+        const activeTab = getActiveTabRecord();
+        if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) {
+          return { ok: false, error: '当前未打开语料库项目' };
+        }
+        const corpus = activeTab.corpus;
+        const adapter = getCorpusAdapter(corpus.projectId);
+        if (!adapter || !corpus.writable || !adapter.writable) {
+          return {
+            ok: false,
+            error:
+              corpus.readOnlyReason ||
+              adapter?.readOnlyReason ||
+              '当前语料库为只读模式，无法写入伴随音频文件'
+          };
+        }
+        const item = corpus.itemMap[itemId];
+        if (!item) {
+          return { ok: false, error: `未找到语料词条：${itemId}` };
+        }
+        const resolved = resolveEncodedAudioBytes({
+          bytes: input?.bytes,
+          pcm: input?.pcm,
+          sampleRate: input?.sampleRate
+        });
+        if ('error' in resolved) {
+          return { ok: false, error: resolved.error };
+        }
+
+        let audioRelPath = item.audioRelPath;
+        if (input?.filename !== undefined) {
+          const cleanName = sanitizeFlatFilename(input.filename);
+          if (!cleanName) {
+            return { ok: false, error: '无效的音频文件名：不允许包含路径分隔符或非法字符' };
+          }
+          audioRelPath = cleanName;
+        } else if (!audioRelPath) {
+          audioRelPath = `${item.id}.wav`;
+        } else if (resolved.encodedFromPcm && !audioRelPath.toLowerCase().endsWith('.wav')) {
+          const dot = audioRelPath.lastIndexOf('.');
+          const base = dot > 0 ? audioRelPath.slice(0, dot) : audioRelPath;
+          audioRelPath = `${base}.wav`;
+        }
+
+        try {
+          await adapter.writeFile(audioRelPath, resolved.bytes);
+          const now = Date.now();
+          useEditorStore.getState().updateCorpusItemMeta?.(
+            itemId,
+            {
+              audioRelPath,
+              missing: false,
+              updatedAt: now,
+              ...(resolved.estimatedDuration != null
+                ? { duration: resolved.estimatedDuration }
+                : {})
+            },
+            activeTab.id
+          );
+
+          await pluginHostBridgeHooks.onCorpusItemAudioWritten?.({
+            tabId: activeTab.id,
+            projectId: corpus.projectId,
+            itemId,
+            audioRelPath,
+            reloadIfActive: opts?.reloadIfActive !== false
+          });
+
+          return { ok: true, audioName: audioRelPath };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
+        }
+      },
+
+      async addItem(input: PluginAddCorpusItemInput): Promise<PluginAddCorpusItemResult> {
+        assertPermission('corpus:write');
+        const activeTab = getActiveTabRecord();
+        if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) {
+          return { ok: false, error: '当前未打开语料库项目' };
+        }
+        const corpus = activeTab.corpus;
+        const adapter = getCorpusAdapter(corpus.projectId);
+        if (!adapter || !corpus.writable || !adapter.writable) {
+          return {
+            ok: false,
+            error:
+              corpus.readOnlyReason ||
+              adapter?.readOnlyReason ||
+              '当前语料库为只读模式，无法新增词条'
+          };
+        }
+
+        const sanitized = sanitizeFlatFilename(input?.stem ?? '');
+        if (!sanitized) {
+          return { ok: false, error: '无效的词条名 (stem)：不允许为空或包含路径非法字符' };
+        }
+        const cleanStem = sanitized.replace(/\.(?:wav|mp3|flac|ogg|m4a|aac|opus|textgrid)$/i, '').trim();
+        const itemId = cleanStem.toLowerCase();
+        if (!cleanStem || !itemId) {
+          return { ok: false, error: '无效的词条名 (stem)' };
+        }
+        if (corpus.itemMap[itemId]) {
+          return { ok: false, error: `语料库中已存在词条「${itemId}」` };
+        }
+
+        const resolved = resolveEncodedAudioBytes({
+          bytes: input.audioBytes,
+          pcm: input.pcm,
+          sampleRate: input.sampleRate
+        });
+        if ('error' in resolved) {
+          return { ok: false, error: resolved.error };
+        }
+
+        const audioRelPath = `${cleanStem}.wav`;
+        const tgRelPath = `${cleanStem}.TextGrid`;
+
+        try {
+          await adapter.writeFile(audioRelPath, resolved.bytes);
+
+          let hasTextGrid = false;
+          let ipaPreview = '';
+          if (input.textGrid) {
+            const tgBytes = await getPlatformBridge().serializeTextGrid(
+              input.textGrid,
+              corpus.defaultSaveFormat || 'longText'
+            );
+            await adapter.writeFile(tgRelPath, tgBytes);
+            hasTextGrid = true;
+            ipaPreview = extractTextGridPreview(
+              input.textGrid,
+              corpus.options?.targetTierIndex ?? 1
+            );
+          }
+
+          const duration =
+            resolved.estimatedDuration ??
+            (input.textGrid && Number.isFinite(input.textGrid.xmax - input.textGrid.xmin)
+              ? Math.max(0, input.textGrid.xmax - input.textGrid.xmin)
+              : null);
+
+          const newItem: CorpusItemRecord = {
+            id: itemId,
+            audioRelPath,
+            tgRelPath,
+            hasTextGrid,
+            status: 'todo',
+            duration,
+            label: (input.label ?? '').trim() || cleanStem,
+            ipaPreview,
+            note: '',
+            updatedAt: Date.now()
+          };
+
+          useEditorStore.getState().addCorpusItem?.(newItem, activeTab.id);
+
+          await pluginHostBridgeHooks.onCorpusItemAdded?.({
+            tabId: activeTab.id,
+            projectId: corpus.projectId,
+            item: newItem,
+            switchToNew: Boolean(input.switchToNew)
+          });
+
+          return { ok: true, itemId };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
+        }
       }
     },
 
@@ -769,6 +1290,117 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         await getPlatformBridge().openExternalUrl(url);
       },
 
+      async saveFile(opts: PluginSaveFileOptions): Promise<PluginSaveFileResult> {
+        if (!opts || typeof opts !== 'object' || !(opts.bytes instanceof Uint8Array)) {
+          return { saved: false, error: '无效的保存参数：需要提供 bytes (Uint8Array)' };
+        }
+        const safeName = (opts.defaultName ?? '').trim() || 'export.bin';
+        const filters = inferSaveFilters(safeName, opts.filters);
+
+        try {
+          const bridge = getPlatformBridge();
+          const extendedBridge = bridge as unknown as {
+            saveFileDialog?: (args: {
+              defaultName: string;
+              filters?: NativeFileFilter[];
+            }) => Promise<string | null>;
+            writeBinaryFile?: (path: string, bytes: Uint8Array) => Promise<void | boolean>;
+          };
+
+          if (
+            typeof extendedBridge.saveFileDialog === 'function' &&
+            typeof extendedBridge.writeBinaryFile === 'function'
+          ) {
+            const chosenPath = await extendedBridge.saveFileDialog({
+              defaultName: safeName,
+              filters
+            });
+            if (!chosenPath) {
+              return { saved: false, cancelled: true };
+            }
+            await extendedBridge.writeBinaryFile(chosenPath, opts.bytes);
+            return { saved: true, path: chosenPath };
+          }
+
+          if (isTauriRuntime() && typeof bridge.saveNativeFileDialog === 'function') {
+            const savedPath = await bridge.saveNativeFileDialog(safeName, filters, opts.bytes);
+            if (!savedPath) {
+              return { saved: false, cancelled: true };
+            }
+            return { saved: true, path: savedPath };
+          }
+
+          if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') {
+            return { saved: false, error: '当前环境不支持浏览器文件下载' };
+          }
+
+          const copy = new Uint8Array(opts.bytes.byteLength);
+          copy.set(opts.bytes);
+          const blob = new Blob([copy], {
+            type: opts.mimeType || 'application/octet-stream'
+          });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = safeName;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+          } else {
+            URL.revokeObjectURL(url);
+          }
+          return { saved: true, path: safeName };
+        } catch (err) {
+          return {
+            saved: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
+        }
+      },
+
+      openModal(opts: PluginModalOptions): Disposable {
+        if (!opts || typeof opts.mount !== 'function') {
+          throw new TypeError('openModal: 必须提供 mount(el) 回调');
+        }
+        const modalId = `pmodal_${Date.now().toString(36)}_${nextModalSeq++}`;
+        const descriptor: PluginModalDescriptor = {
+          id: modalId,
+          pluginId,
+          title: (opts.title ?? '').trim() || manifest.name,
+          ...(opts.subtitle?.trim() ? { subtitle: opts.subtitle.trim() } : {}),
+          ...(typeof opts.width === 'number' && Number.isFinite(opts.width)
+            ? { width: Math.max(300, Math.min(1400, Math.round(opts.width))) }
+            : {}),
+          ...(typeof opts.maxHeight === 'number' && Number.isFinite(opts.maxHeight)
+            ? { maxHeight: Math.max(200, Math.min(1200, Math.round(opts.maxHeight))) }
+            : {})
+        };
+
+        activePluginModals.set(modalId, {
+          id: modalId,
+          pluginId,
+          mount: opts.mount,
+          cleanup: null,
+          closed: false
+        });
+
+        usePluginStore.setState((s) => ({
+          activeModals: [...s.activeModals, descriptor]
+        }));
+
+        const disposable: Disposable = {
+          dispose() {
+            closePluginModal(modalId);
+            pluginDisposables.get(pluginId)?.delete(disposable);
+          }
+        };
+        addPluginDisposable(pluginId, disposable);
+        return disposable;
+      },
+
       openPluginPanel(section?: string): void {
         const editor = useEditorStore.getState();
         editor.setSidebarTab('plugins');
@@ -812,6 +1444,7 @@ export interface PluginStoreState {
   inPlaceSettingsPluginId: string | null;
   pendingSidebarFocus: PluginSidebarFocusRequest | null;
   jobs: PluginJob[];
+  activeModals: PluginModalDescriptor[];
   lastError: string | null;
 
   init: () => Promise<void>;
@@ -860,6 +1493,7 @@ export interface PluginStoreState {
   cancelJob: (jobId: string) => void;
   dismissJob: (jobId: string) => void;
   clearFinishedJobs: () => void;
+  closeModal: (modalId: string) => void;
 }
 
 /** Built-in plugin IDs shipped prior to `knownBuiltinIds` tracking (Phase 1/2). */
@@ -1122,6 +1756,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
   inPlaceSettingsPluginId: null,
   pendingSidebarFocus: null,
   jobs: [],
+  activeModals: [],
   lastError: null,
 
   init: async () => {
@@ -2012,6 +2647,10 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     set((s) => ({
       jobs: s.jobs.filter((j) => j.status === 'running')
     }));
+  },
+
+  closeModal: (modalId) => {
+    closePluginModal(modalId);
   }
 }));
 

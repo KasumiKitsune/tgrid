@@ -10,7 +10,7 @@
 2. [二、插件包目录结构与分发形式](#二插件包目录结构与分发形式)
 3. [三、`manifest.json` 字段与权限说明](#三manifestjson-字段与权限说明)
 4. [四、生命周期与 `PluginContext` 接口参考](#四生命周期与-plugincontext-接口参考)
-5. [五、扩展右侧栏视图与顶部功能区页签](#五扩展右侧栏视图与顶部功能区页签)
+5. [五、扩展右侧栏视图、顶部功能区与图标规范](#五扩展右侧栏视图顶部功能区与图标规范)
 6. [六、完整可运行示例：批量清理区间首尾空格](#六完整可运行示例批量清理区间首尾空格)
 7. [七、安装、信任授权、热重载与打包分发](#七安装信任授权热重载与打包分发)
 
@@ -22,9 +22,10 @@ T·Grid 的插件宿主允许在不修改主程序源码的前提下，扩展面
 
 - **标注文本批处理与质检**：如清理区间首尾空白、统一标点或音标体例、批量核查特定音位表拼写规范。
 - **转写与派生层生成**：读取汉字层、拼音层或音素层，按规则或词表生成对应的宽式/严式国际音标层或韵律标注层（可完整纳入撤销/重做历史）。
-- **字表项目批处理**：遍历当前打开的字表项目词条，读取对应 `.TextGrid` 与音频字节执行批量统计或辅助整理。
+- **声学分析与语音实验**：读取或分析基频（F0）与共振峰轨迹、在交互式大图弹窗中绘图或导出 CSV，以及调用浏览器/桌面端麦克风录音并直接导入标签页或语料库。
+- **字表项目批处理**：遍历当前打开的字表项目词条，读取或写入对应 `.TextGrid` 与伴随音频文件，或向可写语料库新增词条。
 - **自定义声学模型管理**：读取、导入、切换或管理符合 `.tgnn v2` 规范的自定义切分与有声段检测模型。
-- **界面扩展**：向右侧栏提供专属工作面板（用户可将其固定到右侧快捷栏 `Alt+7..9`），并可声明独立的顶部功能区页签（Ribbon Tab）。
+- **界面扩展**：向右侧栏提供专属工作面板（用户可将其固定到右侧快捷栏 `Alt+7..9`），可声明独立的顶部功能区页签（Ribbon Tab），并可弹出可调整尺寸的大图/交互模态窗。
 
 ---
 
@@ -67,6 +68,19 @@ export default {
 };
 ```
 
+### 2.3 编写约束与常用数据结构速查（含 AI 辅助编写须知）
+
+> 若将本文档直接提供给 AI 协助生成插件，请务必遵守以下运行时约束，生成的脚本即可直接拖入 T·Grid 运行、无需额外构建：
+
+- **零构建纯原生 ES 模块**：外部本地插件由浏览器/WebView 原生 `import()` 直接执行，**不要使用 TypeScript 类型语法、JSX，也不要 `import` 外部 npm 包或宿主内部模块**；界面使用原生 DOM API，图表使用原生 `<canvas>` 或 `<svg>`。
+- **CSS 命名隔离**：插件样式表会被注入全局文档，请为所有选择器加上专属前缀（如 `.myplugin-`），避免覆盖宿主样式；如需贴合编辑器主题，优先复用宿主 CSS 变量（`--ink`、`--ink-muted`、`--border`、`--bg-panel`、`--accent-blue` 等）。
+- **`TextGrid` 数据结构速查**：
+  - 顶层：`{ xmin: number, xmax: number, tiers: Tier[] }`
+  - 区间层：`{ kind: 'intervalTier', name: string, xmin: number, xmax: number, intervals: Array<{ xmin: number, xmax: number, text: string }> }`
+  - 标点层：`{ kind: 'textTier', name: string, xmin: number, xmax: number, points: Array<{ number: number, mark: string }> }`
+- **声学轨迹时间对齐**：`AudioAnalysisSummary` 中 `pitchTrack`（约 `6 ms` 步长）与 `formantTrack`（约 `10 ms` 步长）帧率不同且长度不等，**合并导出或关联分析时须按时间戳 `t` 就近匹配**，切勿直接按相同数组下标一一对应。
+- **写操作与录音前置判断**：写入标注/音频/语料库必须在 `manifest.permissions` 中声明对应权限（如 `document:write`、`audio:write`、`corpus:write`）；录音前应检查 `ctx.capabilities.hasMicrophone`。
+
 ---
 
 ## 三、`manifest.json` 字段与权限说明
@@ -98,8 +112,10 @@ export default {
 | :--- | :--- | :---: |
 | `document:read` | 读取当前 `TextGrid` 层级、区间、标点、选区与播放时间状态。 | — |
 | `document:write` | 向当前 `TextGrid` 写入修改（新增/编辑层、文本或边界），所有写入均进入撤销历史。 | — |
-| `audio:read` | 读取当前录音的元数据、已解码音频缓冲或指定时段的单声道 PCM 采样。 | — |
+| `audio:read` | 读取当前录音元数据、声学分析结果（F0/共振峰轨迹）与单声道 PCM 采样，以及调用 `analyzePcm`。 | — |
+| `audio:write` | 将录音或生成的音频写入/导入当前或新建编辑器标签页。 | 敏感权限 |
 | `corpus:read` | 读取当前打开的字表项目词条列表、词条 `.TextGrid` 与录音字节。 | — |
+| `corpus:write` | 向当前可写语料库目录写入伴随音频或新增词条文件（`.wav` / `.TextGrid`）。 | 敏感权限 |
 | `models:read` | 查看自定义声学模型列表、当前激活模型及读取模型字节。 | — |
 | `models:write` | 注册、激活、重命名、删除自定义 `.tgnn v2` 模型或恢复默认模型。 | 敏感权限 |
 | `storage:local` | 在当前插件隔离命名空间内保存键值设置与二进制数据。 | — |
@@ -128,7 +144,10 @@ export default {
 激活与挂载钩子都会收到专属的 `ctx` 对象，其只读属性与子模块如下：
 
 - `ctx.pluginId` / `ctx.manifest`：当前插件 ID 与规范化后的 manifest 对象。
-- `ctx.capabilities`：宿主环境能力信息，包含 `platform`（`'web' | 'singlefile' | 'desktop'`）、`engineBackend`（`'tauri-native' | 'wasm'`）、`hasNativeFs`、`hasFileSystemAccessApi`、`hasIndexedDb`、`hasWorkers`、`hasSubprocess`。
+- `ctx.capabilities`：宿主环境能力信息，包含：
+  - `platform`（`'web' | 'singlefile' | 'desktop'`）、`engineBackend`（`'tauri-native' | 'wasm'`）
+  - `hasNativeFs`、`hasAppDataDir`、`hasFileSystemAccessApi`、`hasIndexedDb`、`hasWorkers`、`hasSubprocess`
+  - `hasMicrophone`：`boolean`，在 HTTPS / `localhost` 安全上下文（浏览器提供 `navigator.mediaDevices.getUserMedia`）及 Tauri 桌面端下为 `true`；在离线 `file://` 单文件模式或非安全 HTTP 环境下为 `false`。
 
 #### 1. `ctx.document` — 标注文档读写
 
@@ -142,19 +161,39 @@ export default {
   - `opts`：`{ title, detail?, icon?, tierName?, focusTime?, nextSelection?, styleUpdater? }`，其中 `title` 会显示在「历史记录」与撤销提示中。
   - 返回 `Promise<{ ok: boolean; reason?: 'read-only' | 'no-change' | 'invalid' | 'permission-denied' }>`。
 
-#### 2. `ctx.audio` — 音频读取
+#### 2. `ctx.audio` — 音频读取、声学分析与导入
+
+读取与分析接口均需声明 `audio:read` 权限：
 
 - `getActiveAudioMeta()`：返回 `{ name, sampleRate, duration, offset, sessionId, nativePath }`。
 - `getAudioBuffer()`：返回当前标签页已解码的 `AudioBuffer | null`。
 - `getMonoPcm(startSec?, endSec?)`：返回 `Promise<{ samples: Float32Array; sampleRate: number; originSec: number } | null>`，省略起止时间时返回全段单声道采样。
+- `getAnalysisSummary()`：返回当前激活音频声学分析结果的**只读深拷贝** `AudioAnalysisSummary | null`（修改返回值不会影响宿主内部状态），包含 `sessionId`、`sampleRate`、`sampleCount`、`duration`、`offset`、`peakAmplitude`、`specMaxDb`、`f0Floor`、`f0Ceil`、`pitchTrack`（`Array<{ t: number; f0: number | null }>`）与 `formantTrack`（`Array<{ t: number; freqs: number[] }>`）。
+- `onDidAnalysisChange(cb)`：订阅宿主声学分析结果变更，回调参数为深拷贝的 `AudioAnalysisSummary | null`，返回 `{ dispose() }`（插件停用时自动清理）。
+- `getF0Range()`：结合当前编辑器的基频量程设置与分析结果，返回有效上下限 `{ mode: 'auto' | 'male' | 'female' | 'custom', minHz: number, maxHz: number }`。
+- `analyzePcm(samples, sampleRate, opts?)`：复用宿主 Rust/WASM 声学引擎分析指定的单声道 `samples: Float32Array`（`opts?: { offset?: number }`），返回 `Promise<AudioAnalysisSummary>`；宿主会在分析完成后自动释放临时音频 session（返回结果的 `sessionId` 为 `-1`）。
 
-#### 3. `ctx.corpus` — 字表项目访问
+写入与导入接口需声明 `audio:write` 敏感权限：
+
+- `importAudio({ bytes | pcm, sampleRate?, name, offset?, target?, syncBlankDuration? })`：将音频载入当前标签页（`target: 'active-tab'`，默认）或新建标签页（`target: 'new-tab'`）。
+  - 音频源二选一：传已编码文件字节 `bytes: Uint8Array`，或传单声道 `pcm: Float32Array` 与 `sampleRate: number`（宿主会自动编码为 16-bit PCM WAV）；
+  - `name` 为目标文件名（省略时默认 `'recording.wav'`）；`offset` 为起始偏移秒数（默认 `0`）；`syncBlankDuration` 默认为 `true`（导入后若目标文档为空白标注则同步更新其 `xmax`）；
+  - 返回 `Promise<{ ok: boolean; tabId?: string; name?: string; duration?: number; sampleRate?: number; error?: string }>`。
+
+#### 3. `ctx.corpus` — 字表项目读写
+
+只读接口需声明 `corpus:read` 权限：
 
 - `getActiveCorpus()`：若当前标签页为字表项目，返回项目状态对象，否则返回 `null`。
 - `listItems(filter?)`：按可选条件 `{ status?, query? }` 列出词条记录。
 - `readItemTextGrid(itemId)`：读取指定词条的 `TextGrid`（当前打开词条直接返回内存最新状态）。
 - `readItemAudioBytes(itemId)`：读取指定词条录音原始字节 `Uint8Array | null`。
 - `resolveItemNativePaths(itemId)`：桌面端返回 `{ tgPath, audioPath }`，浏览器端返回 `null`。
+
+写入接口需声明 `corpus:write` 敏感权限（仅当当前语料库目录可写时生效）：
+
+- `writeItemAudio(itemId, { bytes | pcm, sampleRate?, filename? }, { reloadIfActive? })`：为指定词条写入或替换伴随音频文件。支持传入 `bytes` 或 `pcm` + `sampleRate`；可选 `filename` 须为不含路径分隔符的扁平文件名；`reloadIfActive` 默认为 `true`（若该词条正在编辑中则自动重载波形与分析）。返回 `Promise<{ ok: boolean; audioName?: string; error?: string }>`。
+- `addItem({ stem, audioBytes | pcm, sampleRate?, textGrid?, label?, switchToNew? })`：向当前可写语料库新增一条词条（音频写为 `<stem>.wav`，若提供 `textGrid` 则同步序列化为 `<stem>.TextGrid`；`label` 为词条显示标签；`switchToNew` 控制是否立即切换至新词条）。返回 `Promise<{ ok: boolean; itemId?: string; error?: string }>`。
 
 #### 4. `ctx.models` — 自定义声学模型管理
 
@@ -173,15 +212,17 @@ export default {
 - `runJob(title, async ({ jobId, signal, report }) => { ... })`：启动可取消的异步任务。任务内可通过 `report({ stage, ratio, detail })`（`ratio` 取值 `0..1`）向侧栏任务列表回报进度，并通过 `signal.aborted` 响应取消请求。返回 `{ jobId, promise, cancel }`。
 - `listJobs()` / `cancelJob(jobId)`：查询或取消本插件任务。
 
-#### 7. `ctx.ui` — 轻提示与视图联动
+#### 7. `ctx.ui` — 轻提示、文件保存与大图弹窗
 
 - `showToast(message, isError?, action?)`：在编辑器底部弹出操作提示（`isError` 为 `true` 时以错误样式显示）。
 - `jumpToTime(sec, tierIndex?)`：将播放头跳转至指定秒数，必要时平移视口，并可选选中对应层与区间。
 - `openExternalUrl(url)`：在浏览器新标签页或桌面默认浏览器中打开外部链接。
+- `saveFile({ defaultName, bytes, mimeType?, filters? })`：保存二进制导出文件（`bytes: Uint8Array`）。桌面端会弹出原生保存对话框，浏览器端自动触发文件下载；`filters` 可选指定 `Array<{ name: string; extensions: string[] }>`，省略时按 `defaultName` 扩展名自动推断。返回 `Promise<{ saved: boolean; path?: string; cancelled?: boolean; error?: string }>`。
+- `openModal({ title, subtitle?, width?, maxHeight?, mount })`：打开居中的大图或交互式模态窗口（`width` 自动约束在 `300..1400` px，`maxHeight` 约束在 `200..1200` px）。`mount(el)` 接收弹窗内容容器并可返回清理函数或 `{ dispose() }`；该方法返回 `{ dispose() }`，当弹窗被关闭或插件被停用/卸载时宿主会自动执行清理。
 
 ---
 
-## 五、扩展右侧栏视图与顶部功能区页签
+## 五、扩展右侧栏视图、顶部功能区与图标规范
 
 ### 5.1 右侧栏视图（`mount(el, ctx)`）
 
@@ -242,6 +283,54 @@ getRibbonGroups(ctx) {
 2. **命令式挂载（`mountRibbon(el, ctx)`）**：若需要放置输入框、下拉框或实时状态条，可省略 `getRibbonGroups` 并实现 `mountRibbon(el, ctx)`，在 `el` 中自行构建 DOM 并返回清理函数。
 
 > 用户可随时在插件中心开启或隐藏某个插件的顶部功能区页签。
+
+### 5.3 图标与视觉设计规范（插件 Logo 与内部 Icon）
+
+为保持与 T·Grid 原生界面的视觉统一并避免被宿主 SVG 安全净化规则误伤，请按用途区分**插件 Logo**、**功能区控件图标**与**面板内部图标**三类规范：
+
+#### 1. 插件 Logo（`icon.svg` / `iconFile` / `manifest.iconSvg`）
+
+- **画布与构图**：使用正方形 `viewBox`（推荐 `viewBox="0 0 32 32"` 或 `viewBox="0 0 100 100"`），**必须显式填写 `viewBox`**（缺省会被宿主回退为 `0 0 16 16` 导致裁切）。推荐采用与内置插件一致的 **92% 视觉占比纯扁平鹅卵石（Squircle）彩色底座**（无外描边）+ 内部高对比纯白主体图形 + 1–2 个点缀色几何元素，确保在 `16 px` 右侧栏固定槽与 `32 px` 插件中心均清晰可辨。
+- **支持 `<style>` 内联微动效**：宿主渲染插件 Logo 时会自动给内部 `<style>` 加作用域、重写 `svg:hover` / `svg:active`（自动联动父按钮悬停与按压状态），并给 `id` / `url(#...)` 加前缀防止冲突。推荐统一使用悬停轻弹 `scale(1.05)` + 部件微动、按下 `scale(0.92)`。
+- **安全净化**：`<script>`、`<foreignObject>`、`on*` 事件与 `javascript:` 链接会被自动剥离；根 `<svg>` 仅保留 `viewBox`、`class`、`fill`、`stroke`、`stroke-width`、`stroke-linecap`、`stroke-linejoin` 属性。
+
+可直接复用的 32×32 插件 Logo 模板：
+
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <style>
+    .plg-root { transform-box: view-box; transform-origin: 16px 16px; transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1); }
+    .plg-mark { transform-box: view-box; transform-origin: 16px 16px; transition: transform 0.32s cubic-bezier(0.34, 1.56, 0.64, 1); }
+    svg:hover .plg-root { transform: scale(1.05); }
+    svg:hover .plg-mark { transform: translateY(-1.2px); }
+    svg:active .plg-root { transform: scale(0.92); transition-duration: 0.1s; }
+  </style>
+  <g class="plg-root">
+    <!-- 92% 视觉占比圆角鹅卵石底座（可按插件主题更换底色，如 #2563eb / #0D9488 / #D97706 / #7C3AED） -->
+    <path fill="#2563eb" d="M16 1.28 C27.85 1.28 30.72 4.15 30.72 16 C30.72 27.85 27.85 30.72 16 30.72 C4.15 30.72 1.28 27.85 1.28 16 C1.28 4.15 4.15 1.28 16 1.28 Z" />
+    <!-- 内部纯白高对比主体 + 琥珀金点缀（替换为当前插件语义图形） -->
+    <path class="plg-mark" d="M8.5 18.5 Q12 10 16 16 T23.5 13.5" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+    <circle cx="23.5" cy="13.5" r="2.2" fill="#fbbf24" />
+  </g>
+</svg>
+```
+
+#### 2. 顶部功能区控件图标（`getRibbonGroups` 中的 `ctrl.iconSvg`）
+
+- **重要限制（禁写 `<style>`）**：宿主在渲染声明式 Ribbon 按钮时启用了 `stripStyle: true`，**会剥离 SVG 内的全部 `<style>` 标签**。因此严禁把 `stroke`/`fill` 写在 `<style>` 中，必须全部通过内联属性书写。
+- **网格与线条标准**（与 `@tgrid/icons` 同源）：统一使用 `viewBox="0 0 16 16"`，图形主体落在 `2..14` 安全区内（四周留白 `2 px`），默认 `fill="none"`、`stroke="currentColor"`、`stroke-width="1.4"`、`stroke-linecap="round"`、`stroke-linejoin="round"`；如需局部强调语义元素，可对单个 `<path>` 使用 `#2563eb`（主蓝）或 `var(--accent-blue, #2563eb)`。
+
+```xml
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M2.5 11.5 L5.5 7 L8.5 9.5 L13.5 4.5" />
+  <circle cx="13.5" cy="4.5" r="1.2" fill="#2563eb" stroke="#2563eb" />
+</svg>
+```
+
+#### 3. 插件内部 UI 图标（右侧栏面板 / 弹窗 / 命令式 Ribbon）
+
+- **统一线性学术风格**：按钮与工具条内图标统一使用 `16×16` 线性 SVG（`stroke-width: 1.4`、圆角端点 `round`，推荐尺寸 `13–16 px`），**避免使用彩色 Emoji 充当操作按钮图标**。
+- **配色与深色按钮适配**：图标主体默认使用 `stroke="currentColor"`（或常态 `#374151`、悬停 `#111827`），确保在浅色按钮与深色主按钮上都能自动反色保持清晰；可在插件 `style.css` 中为内部图标添加轻量悬停微动效（如关键语义线在父按钮 `:hover` 时高亮为 `var(--accent-blue, #2563eb)` 并做 `0.5–1 px` 轻移，`:active` 时 `scale(0.91)`）。
 
 ---
 
@@ -389,6 +478,126 @@ export default {
     }];
   }
 };
+```
+
+### 4. 常用扩展代码片段
+
+#### 片段 A：提取 F0 / 共振峰轨迹并在弹窗中绘图与导出 CSV（需 `audio:read`）
+
+```js
+function openPitchFormantModal(ctx) {
+  const summary = ctx.audio.getAnalysisSummary();
+  if (!summary) {
+    ctx.ui.showToast('当前标签页尚未加载音频分析结果', true);
+    return;
+  }
+  const f0Range = ctx.audio.getF0Range(); // { mode, minHz, maxHz }
+
+  const modal = ctx.ui.openModal({
+    title: 'F0 与共振峰轨迹预览',
+    subtitle: `F0 量程 ${f0Range.minHz}–${f0Range.maxHz} Hz (${f0Range.mode})`,
+    width: 760,
+    maxHeight: 520,
+    mount(el) {
+      el.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:10px;padding:12px;">
+          <canvas width="720" height="240" style="width:100%;border:1px solid var(--border,#ddd);"></canvas>
+          <div style="display:flex;justify-content:flex-end;gap:8px;">
+            <button type="button" id="btn-export-csv">导出 CSV</button>
+          </div>
+        </div>`;
+
+      const canvas = el.querySelector('canvas');
+      const c2d = canvas.getContext('2d');
+      const dur = Math.max(0.01, summary.duration);
+      c2d.strokeStyle = '#1f5a8a';
+      c2d.beginPath();
+      let started = false;
+      for (const pt of summary.pitchTrack) {
+        if (pt.f0 == null) { started = false; continue; }
+        const x = ((pt.t - summary.offset) / dur) * canvas.width;
+        const y = canvas.height - ((pt.f0 - f0Range.minHz) / Math.max(1, f0Range.maxHz - f0Range.minHz)) * canvas.height;
+        if (!started) { c2d.moveTo(x, y); started = true; } else { c2d.lineTo(x, y); }
+      }
+      c2d.stroke();
+
+      el.querySelector('#btn-export-csv').addEventListener('click', async () => {
+        const lines = ['time_s,f0_hz,f1_hz,f2_hz,f3_hz'];
+        const formants = summary.formantTrack;
+        let fi = 0;
+        const nearestFormant = (t) => {
+          if (!formants.length) return [];
+          while (fi + 1 < formants.length && Math.abs(formants[fi + 1].t - t) <= Math.abs(formants[fi].t - t)) {
+            fi++;
+          }
+          return Math.abs(formants[fi].t - t) <= 0.015 ? (formants[fi].freqs ?? []) : [];
+        };
+        for (const p of summary.pitchTrack) {
+          const fm = nearestFormant(p.t);
+          lines.push(`${p.t.toFixed(4)},${p.f0 ?? ''},${fm[0] ?? ''},${fm[1] ?? ''},${fm[2] ?? ''}`);
+        }
+        const res = await ctx.ui.saveFile({
+          defaultName: 'acoustic_track.csv',
+          bytes: new TextEncoder().encode(lines.join('\n')),
+          mimeType: 'text/csv;charset=utf-8',
+          filters: [{ name: 'CSV 表格', extensions: ['csv'] }]
+        });
+        if (res.saved) ctx.ui.showToast(`已保存至 ${res.path}`);
+      });
+
+      const sub = ctx.audio.onDidAnalysisChange(() => modal.dispose());
+      return () => sub.dispose();
+    }
+  });
+}
+```
+
+#### 片段 B：检测麦克风能力并录制单声道 PCM 导入标签页（需 `audio:write`）
+
+```js
+async function recordAndImport(ctx, target = 'new-tab') {
+  if (!ctx.capabilities.hasMicrophone) {
+    ctx.ui.showToast('当前环境不支持麦克风录音（离线 file:// 单文件或非安全上下文）', true);
+    return;
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const audioCtx = new AudioContext();
+  const source = audioCtx.createMediaStreamSource(stream);
+  const chunks = [];
+  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  processor.onaudioprocess = (ev) => {
+    chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+  };
+  source.connect(processor);
+  processor.connect(audioCtx.destination);
+
+  // 演示：录制 2 秒后停止并合并为单声道 Float32Array
+  await new Promise((r) => setTimeout(r, 2000));
+  processor.disconnect();
+  source.disconnect();
+  stream.getTracks().forEach((t) => t.stop());
+  const sampleRate = audioCtx.sampleRate;
+  await audioCtx.close();
+
+  const total = chunks.reduce((acc, c) => acc + c.length, 0);
+  const pcm = new Float32Array(total);
+  let pos = 0;
+  for (const c of chunks) { pcm.set(c, pos); pos += c.length; }
+
+  const res = await ctx.audio.importAudio({
+    pcm,
+    sampleRate,
+    name: `mic_${Date.now()}.wav`,
+    target, // 'active-tab' 或 'new-tab'
+    syncBlankDuration: true
+  });
+  if (res.ok) {
+    ctx.ui.showToast(`已导入录音：${res.name}（${res.duration?.toFixed(2)}s）`);
+  } else {
+    ctx.ui.showToast(res.error || '录音导入失败', true);
+  }
+}
 ```
 
 ---

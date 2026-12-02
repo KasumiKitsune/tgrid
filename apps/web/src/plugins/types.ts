@@ -1,11 +1,12 @@
 import type React from 'react';
 import type { IconName } from '@tgrid/icons';
-import type { TextGrid } from '../bridge/types';
+import type { AudioAnalysisSummary, NativeFileFilter, TextGrid } from '../bridge/types';
 import type { CorpusFilterState, CorpusItemRecord, CorpusProjectState } from '../corpus/types';
 import type { EditorSelection } from '../render/renderScoreSvg';
 import type { MutationContext } from '../store/historyModel';
 import type { ToastAction } from '../store/useEditorStore';
 import type { StyleDocument } from '../style/types';
+import type { F0RangeMode } from '../utils/f0Range';
 import type { IntervalRef } from '../utils/multiSelection';
 import type {
   ActiveModelsPref,
@@ -21,12 +22,15 @@ import type {
 
 export type {
   ActiveModelsPref,
+  AudioAnalysisSummary,
   CustomModelProfile,
   CustomModelSummary,
+  F0RangeMode,
   InspectedTgnnHeader,
   ModelBridgeHooks,
   ModelKind,
   ModelProfileStoreState,
+  NativeFileFilter,
   SaveCustomModelProfileInput,
   TgnnInspectResult
 };
@@ -37,7 +41,9 @@ export type PluginPermission =
   | 'document:read'
   | 'document:write'
   | 'audio:read'
+  | 'audio:write'
   | 'corpus:read'
+  | 'corpus:write'
   | 'models:read'
   | 'models:write'
   | 'storage:local'
@@ -48,7 +54,9 @@ export const ALL_PLUGIN_PERMISSIONS: readonly PluginPermission[] = [
   'document:read',
   'document:write',
   'audio:read',
+  'audio:write',
   'corpus:read',
+  'corpus:write',
   'models:read',
   'models:write',
   'storage:local',
@@ -59,8 +67,10 @@ export const ALL_PLUGIN_PERMISSIONS: readonly PluginPermission[] = [
 export const PLUGIN_PERMISSION_LABELS: Record<PluginPermission, { label: string; description: string; sensitive?: boolean }> = {
   'document:read': { label: '读取标注文档', description: '读取当前 TextGrid 层级、区间与选区状态' },
   'document:write': { label: '修改标注文档', description: '向当前 TextGrid 写入新层或修改文本/边界（可撤销）' },
-  'audio:read': { label: '读取音频数据', description: '读取当前录音元数据与单声道 PCM 采样' },
+  'audio:read': { label: '读取音频数据', description: '读取当前录音元数据、声学分析结果与单声道 PCM 采样' },
+  'audio:write': { label: '写入/导入音频', description: '将录音或生成的音频载入当前或新建编辑器标签页', sensitive: true },
   'corpus:read': { label: '读取语料库项目', description: '遍历当前语料库词条列表与文件' },
+  'corpus:write': { label: '写入语料库文件', description: '向当前可写语料库目录写入伴随音频或新增词条文件', sensitive: true },
   'models:read': { label: '读取模型配置', description: '查看可用声学/标注模型列表' },
   'models:write': { label: '管理自定义模型', description: '注册、切换或删除本地推理模型', sensitive: true },
   'storage:local': { label: '本地持久化存储', description: '在隔离命名空间内保存插件设置与缓存数据' },
@@ -151,6 +161,7 @@ export interface HostCapabilities {
   hasFileSystemAccessApi: boolean;
   hasIndexedDb: boolean;
   hasWorkers: boolean;
+  hasMicrophone: boolean;
 }
 
 export type PluginJobStatus = 'running' | 'done' | 'error' | 'cancelled';
@@ -254,6 +265,122 @@ export interface PluginMonoPcmSlice {
   originSec: number;
 }
 
+export interface PluginF0RangeInfo {
+  mode: F0RangeMode;
+  minHz: number;
+  maxHz: number;
+}
+
+export interface PluginAnalyzePcmOptions {
+  offset?: number;
+}
+
+export interface PluginImportAudioInput {
+  bytes?: Uint8Array;
+  pcm?: Float32Array;
+  sampleRate?: number;
+  name: string;
+  offset?: number;
+  target?: 'active-tab' | 'new-tab';
+  syncBlankDuration?: boolean;
+}
+
+export interface PluginImportAudioResult {
+  ok: boolean;
+  tabId?: string;
+  name?: string;
+  duration?: number;
+  sampleRate?: number;
+  error?: string;
+}
+
+export interface PluginWriteCorpusAudioInput {
+  bytes?: Uint8Array;
+  pcm?: Float32Array;
+  sampleRate?: number;
+  filename?: string;
+}
+
+export interface PluginWriteCorpusAudioOptions {
+  reloadIfActive?: boolean;
+}
+
+export interface PluginWriteCorpusAudioResult {
+  ok: boolean;
+  audioName?: string;
+  error?: string;
+}
+
+export interface PluginAddCorpusItemInput {
+  stem: string;
+  audioBytes?: Uint8Array;
+  pcm?: Float32Array;
+  sampleRate?: number;
+  textGrid?: TextGrid;
+  label?: string;
+  switchToNew?: boolean;
+}
+
+export interface PluginAddCorpusItemResult {
+  ok: boolean;
+  itemId?: string;
+  error?: string;
+}
+
+export interface PluginSaveFileOptions {
+  defaultName: string;
+  bytes: Uint8Array;
+  mimeType?: string;
+  filters?: Array<{ name: string; extensions: string[] }>;
+}
+
+export interface PluginSaveFileResult {
+  saved: boolean;
+  path?: string;
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface PluginModalOptions {
+  title: string;
+  subtitle?: string;
+  width?: number;
+  maxHeight?: number;
+  mount: (el: HTMLElement) => Disposable | (() => void) | void;
+}
+
+export interface PluginModalDescriptor {
+  id: string;
+  pluginId: string;
+  title: string;
+  subtitle?: string;
+  width?: number;
+  maxHeight?: number;
+}
+
+export interface PluginHostBridgeHooks {
+  importAudio?: (params: {
+    bytes: Uint8Array;
+    name: string;
+    offset: number;
+    target: 'active-tab' | 'new-tab';
+    syncBlankDuration: boolean;
+  }) => Promise<PluginImportAudioResult>;
+  onCorpusItemAudioWritten?: (params: {
+    tabId: string;
+    projectId: string;
+    itemId: string;
+    audioRelPath: string;
+    reloadIfActive: boolean;
+  }) => Promise<{ duration?: number } | void>;
+  onCorpusItemAdded?: (params: {
+    tabId: string;
+    projectId: string;
+    item: CorpusItemRecord;
+    switchToNew: boolean;
+  }) => Promise<void>;
+}
+
 export interface PluginBlobStorage {
   get(key: string): Promise<Uint8Array | null>;
   put(key: string, data: Uint8Array): Promise<void>;
@@ -275,6 +402,15 @@ export interface PluginAudioApi {
   getActiveAudioMeta(): PluginAudioMeta;
   getAudioBuffer(): AudioBuffer | null;
   getMonoPcm(startSec?: number, endSec?: number): Promise<PluginMonoPcmSlice | null>;
+  getAnalysisSummary(): AudioAnalysisSummary | null;
+  onDidAnalysisChange(cb: (summary: AudioAnalysisSummary | null) => void): Disposable;
+  getF0Range(): PluginF0RangeInfo;
+  analyzePcm(
+    samples: Float32Array,
+    sampleRate: number,
+    opts?: PluginAnalyzePcmOptions
+  ): Promise<AudioAnalysisSummary>;
+  importAudio(input: PluginImportAudioInput): Promise<PluginImportAudioResult>;
 }
 
 export interface PluginCorpusApi {
@@ -283,6 +419,12 @@ export interface PluginCorpusApi {
   readItemTextGrid(itemId: string): Promise<TextGrid | null>;
   readItemAudioBytes(itemId: string): Promise<Uint8Array | null>;
   resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null };
+  writeItemAudio(
+    itemId: string,
+    input: PluginWriteCorpusAudioInput,
+    opts?: PluginWriteCorpusAudioOptions
+  ): Promise<PluginWriteCorpusAudioResult>;
+  addItem(input: PluginAddCorpusItemInput): Promise<PluginAddCorpusItemResult>;
 }
 
 export interface PluginStorageApi {
@@ -329,6 +471,8 @@ export interface PluginUiApi {
   showToast(message: string, isError?: boolean, action?: ToastAction | null): void;
   jumpToTime(sec: number, tierIndex?: number): void;
   openExternalUrl(url: string): Promise<void>;
+  saveFile(opts: PluginSaveFileOptions): Promise<PluginSaveFileResult>;
+  openModal(opts: PluginModalOptions): Disposable;
 }
 
 export interface PluginContext {

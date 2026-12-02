@@ -202,7 +202,12 @@ import {
   serializeStyleSidecar
 } from './style/styleCodec';
 import type { ReconcileReport, StyleDocument } from './style/types';
-import { initializePluginHost } from './plugins';
+import { PluginModalHost } from './components/PluginModalHost';
+import {
+  clearPluginHostBridgeHooks,
+  initializePluginHost,
+  setPluginHostBridgeHooks
+} from './plugins';
 
 interface IncomingFilePayload {
   name: string;
@@ -3451,8 +3456,9 @@ export function App() {
       bytes: Uint8Array,
       name: string,
       offset = 0,
-      filePath?: string | null
-    ) => {
+      filePath?: string | null,
+      options?: { syncBlankDuration?: boolean }
+    ): Promise<{ duration: number; sampleRate: number } | null> => {
       const player = playerRef.current!;
       const bridge = getPlatformBridge();
 
@@ -3473,11 +3479,11 @@ export function App() {
       if (!stillExists) {
         void bridge.removeAudioSession(analysis.sessionId).catch(() => {});
         syncPlayerForTab(useEditorStore.getState().activeTabId);
-        return;
+        return null;
       }
 
       const curActiveId = useEditorStore.getState().activeTabId;
-      if (curActiveId === tabId) {
+      if (curActiveId === tabId && options?.syncBlankDuration !== false) {
         useEditorStore.getState().updateBlankTabDuration(offset, buffer.duration);
       }
 
@@ -3498,9 +3504,148 @@ export function App() {
       } else {
         syncPlayerForTab(postActiveId);
       }
+
+      return { duration: buffer.duration, sampleRate: buffer.sampleRate };
     },
     [setAudioMetaForTab, syncPlayerForTab]
   );
+
+  // Register Plugin Host runtime bridge hooks (audio import + corpus audio/item sync)
+  useEffect(() => {
+    setPluginHostBridgeHooks({
+      importAudio: async ({ bytes, name, offset, target, syncBlankDuration }) => {
+        let targetTabId: string;
+        if (target === 'new-tab') {
+          flushActiveEdits();
+          playerRef.current?.stop(false);
+          const { stem } = splitFileStemAndExt(name);
+          const targetName = `${stem || name}.TextGrid`;
+          targetTabId = useEditorStore.getState().createNewTab({
+            tg: createSample('blank').tg,
+            filename: targetName,
+            isBlankPlaceholder: true,
+            baselineKind: 'blank'
+          });
+          syncPlayerForTab(targetTabId);
+        } else {
+          targetTabId = useEditorStore.getState().activeTabId;
+        }
+
+        useEditorStore.getState().setAudioLoadingForTab(targetTabId, true);
+        try {
+          const loaded = await loadAudioBytesForTab(targetTabId, bytes, name, offset, null, {
+            syncBlankDuration
+          });
+          if (!loaded) {
+            return { ok: false, error: '目标标签页已关闭' };
+          }
+          return {
+            ok: true,
+            tabId: targetTabId,
+            name,
+            duration: loaded.duration,
+            sampleRate: loaded.sampleRate
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
+        } finally {
+          useEditorStore.getState().setAudioLoadingForTab(targetTabId, false);
+        }
+      },
+
+      onCorpusItemAudioWritten: async ({
+        tabId,
+        projectId,
+        itemId,
+        audioRelPath,
+        reloadIfActive
+      }) => {
+        corpusAudioCache.delete(projectId, itemId);
+        corpusAudioInflightRef.current.delete(`${projectId}::${itemId}`);
+
+        let loadedDuration: number | undefined;
+        const st = useEditorStore.getState();
+        const tab = st.tabs.find((t) => t.id === tabId);
+        const corpus = tab?.kind === 'corpus' ? tab.corpus : null;
+        const item = corpus?.itemMap[itemId];
+        const adapter = corpus ? getCorpusAdapter(projectId) : null;
+
+        if (reloadIfActive && corpus && item && adapter && corpus.activeItemId === itemId) {
+          useEditorStore.getState().setAudioLoadingForTab(tabId, true);
+          try {
+            const audioEntry = await loadCorpusAudioEntry(projectId, adapter, item);
+            if (audioEntry) {
+              loadedDuration = audioEntry.buffer.duration;
+              setTabAudioBuffer(tabId, audioEntry.buffer);
+              setAudioMetaForTab(tabId, {
+                name: audioRelPath,
+                filePath: adapter.resolveNativePath(audioRelPath),
+                offset: 0,
+                duration: audioEntry.buffer.duration,
+                sampleRate: audioEntry.buffer.sampleRate,
+                analysis: audioEntry.analysis
+              });
+              useEditorStore.getState().updateCorpusItemMeta(
+                itemId,
+                {
+                  audioRelPath,
+                  duration: audioEntry.buffer.duration,
+                  missing: false,
+                  updatedAt: Date.now()
+                },
+                tabId
+              );
+              if (useEditorStore.getState().activeTabId === tabId) {
+                playerRef.current?.setBuffer(audioEntry.buffer, 0);
+                setAudioBuffer(audioEntry.buffer);
+              }
+            }
+          } finally {
+            useEditorStore.getState().setAudioLoadingForTab(tabId, false);
+          }
+        }
+
+        const latestTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+        const latestItem = latestTab?.kind === 'corpus' ? latestTab.corpus?.itemMap[itemId] : null;
+        if (latestItem) {
+          const prevDisk = corpusDiskItemsRef.current.get(projectId) ?? {};
+          corpusDiskItemsRef.current.set(projectId, {
+            ...prevDisk,
+            [itemId]: latestItem
+          });
+        }
+        await persistDiskProjectIndex(tabId, { commitAllMeta: false });
+        return loadedDuration !== undefined ? { duration: loadedDuration } : undefined;
+      },
+
+      onCorpusItemAdded: async ({ tabId, projectId, item, switchToNew }) => {
+        const prevDisk = corpusDiskItemsRef.current.get(projectId) ?? {};
+        corpusDiskItemsRef.current.set(projectId, {
+          ...prevDisk,
+          [item.id]: item
+        });
+        await persistDiskProjectIndex(tabId, { commitAllMeta: false });
+        if (switchToNew) {
+          await switchCorpusEntry(tabId, item.id);
+        }
+      }
+    });
+
+    return () => {
+      clearPluginHostBridgeHooks();
+    };
+  }, [
+    flushActiveEdits,
+    loadAudioBytesForTab,
+    loadCorpusAudioEntry,
+    persistDiskProjectIndex,
+    setAudioMetaForTab,
+    switchCorpusEntry,
+    syncPlayerForTab
+  ]);
 
   const closeTabAndCleanup = useCallback(
     (tabId: string) => {
@@ -8049,6 +8194,8 @@ export function App() {
         onOpenTextGridPicker={() => void handleOpenTextGridPicker()}
         onOpenAudioPicker={() => void handleOpenAudioPicker()}
       />
+
+      <PluginModalHost />
 
       <Toast />
 

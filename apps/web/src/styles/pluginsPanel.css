@@ -1332,3 +1332,49 @@
     gap: 3px;
   }
 }
+
+/* ================= Permission Risk Tag & Plugin Modal Host ================= */
+.perm-risk-tag {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 4px;
+  font-size: 9.5px;
+  line-height: 14px;
+  font-weight: 600;
+  color: var(--accent-amber);
+  background: var(--bg-sheet);
+  border: 1px solid #F59E0B;
+  vertical-align: middle;
+}
+
+.plugin-modal-card {
+  user-select: text;
+}
+
+.plugin-modal-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.plugin-modal-subtitle {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.plugin-modal-body {
+  padding: 12px 14px 14px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.plugin-modal-mount {
+  width: 100%;
+  min-width: 0;
+}

@@ -733,6 +733,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                           className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                           title={info.description}
                         >
+                          {info.sensitive && <span aria-hidden="true">⚠ </span>}
                           {info.label}
                         </span>
                       );
@@ -1180,6 +1181,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                     <span aria-hidden="true">{info.sensitive ? '⚠' : '·'}</span>
                     <span>
                       <strong>{info.label}</strong>
+                      {info.sensitive && <span className="perm-risk-tag">敏感</span>}
                       <span className="perm-bullet-desc"> — {info.description}</span>
                     </span>
                   </div>
@@ -1238,6 +1240,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                       className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                       title={info.description}
                     >
+                      {info.sensitive && <span aria-hidden="true">⚠ </span>}
                       {info.label}
                     </span>
                   );

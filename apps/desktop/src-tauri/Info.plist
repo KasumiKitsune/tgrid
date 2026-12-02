@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>T·Grid 需要访问麦克风以用于语言学与语音学研究中的本地录音与声学分析，所有录音数据仅在本地处理，不会上传至云端。</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>
