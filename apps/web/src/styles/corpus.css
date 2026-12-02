@@ -1179,7 +1179,7 @@ html[data-ui-short="1"] .corpus-navbar-right {
   transform: none;
 }
 
-.corpus-navbar .corpus-nav-action-btn:hover:not(:disabled) {
+.corpus-navbar .corpus-nav-action-btn:hover:not(:disabled):not(.is-primary) {
   background: var(--bg-hover);
   border-color: var(--rule-hover);
 }
@@ -1188,9 +1188,24 @@ html[data-ui-short="1"] .corpus-navbar-right {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--bg-sheet);
+  --tgi-stroke: currentColor;
+  --tgi-stroke-muted: #C2BEB4;
+  --tgi-stroke-subtle: #A8A49B;
+  --tgi-stroke-faint: #8C887F;
+  --tgi-stroke-hover: #FFFFFF;
+  --tgi-neutral-bg: rgba(250, 249, 246, 0.12);
+  --tgi-accent: #93C5FD;
+  --tgi-accent-strong: #60A5FA;
+  --tgi-accent-mid: #93C5FD;
+  --tgi-accent-soft: #BFDBFE;
+  --tgi-accent-bg-0: rgba(147, 197, 253, 0);
+  --tgi-accent-bg: rgba(147, 197, 253, 0.18);
 }
 
 .corpus-navbar .corpus-nav-action-btn.is-primary:hover:not(:disabled) {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg-sheet);
   opacity: 0.9;
 }
 

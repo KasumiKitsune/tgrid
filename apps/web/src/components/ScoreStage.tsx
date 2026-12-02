@@ -9,7 +9,8 @@ import React, {
   useState
 } from 'react';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
-import type { AcousticSnapPeak } from '../bridge/types';
+import type { AcousticSnapPeak, TierKind } from '../bridge/types';
+import type { BatchInsertPosition } from '../corpus/batchTierOps';
 import {
   getCachedAcousticSnapPeaks,
   prefetchAcousticSnapPeaks
@@ -170,6 +171,12 @@ interface ScoreStageProps {
   onApplyVad?: () => void;
   onCloseVad?: () => void;
   onVadSegmentClick?: (index: number, altKey: boolean) => void;
+  onBatchDeleteCorpusTier?: (tierIndex: number) => void;
+  onBatchInsertCorpusTier?: (opts: {
+    kind: TierKind;
+    position: BatchInsertPosition;
+    anchorTierIndex?: number;
+  }) => void;
 }
 
 type InlineTarget =
@@ -690,13 +697,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       onOpenVad,
       onApplyVad,
       onCloseVad,
-      onVadSegmentClick
+      onVadSegmentClick,
+      onBatchDeleteCorpusTier,
+      onBatchInsertCorpusTier
     },
     ref
   ) => {
     const tabs = useEditorStore((s) => s.tabs);
     const tg = useEditorStore((s) => s.tg);
     const activeTabId = useEditorStore((s) => s.activeTabId);
+    const activeCorpusItemCount = useMemo(() => {
+      const cur = tabs.find((t) => t.id === activeTabId);
+      return cur?.kind === 'corpus' && cur.corpus ? cur.corpus.items.length : 0;
+    }, [tabs, activeTabId]);
     const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
     const corpusSwitching = useEditorStore((s) => s.corpusSwitching);
     const audioLoading = useEditorStore((s) => s.audioLoading);
@@ -10028,6 +10041,66 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               { label: '在上方插入区间层', icon: 'addIntervalTier', action: () => insertTierAt(ti, 'intervalTier') },
               { label: '在下方插入区间层', icon: 'addIntervalTier', action: () => insertTierAt(ti + 1, 'intervalTier') },
               { label: '在下方插入点层', icon: 'addPointTier', action: () => insertTierAt(ti + 1, 'textTier') },
+              ...(activeCorpusItemCount > 1 && onBatchInsertCorpusTier
+                ? [
+                    {
+                      label: '批量增加层（全部词条）',
+                      icon: 'addIntervalTier' as IconName,
+                      badge: `${activeCorpusItemCount}条`,
+                      children: [
+                        {
+                          label: '在上方插入区间层（全部词条）',
+                          icon: 'addIntervalTier' as IconName,
+                          action: () =>
+                            onBatchInsertCorpusTier({
+                              kind: 'intervalTier',
+                              position: 'above',
+                              anchorTierIndex: ti
+                            })
+                        },
+                        {
+                          label: '在下方插入区间层（全部词条）',
+                          icon: 'addIntervalTier' as IconName,
+                          action: () =>
+                            onBatchInsertCorpusTier({
+                              kind: 'intervalTier',
+                              position: 'below',
+                              anchorTierIndex: ti
+                            })
+                        },
+                        {
+                          label: '在下方插入点层（全部词条）',
+                          icon: 'addPointTier' as IconName,
+                          action: () =>
+                            onBatchInsertCorpusTier({
+                              kind: 'textTier',
+                              position: 'below',
+                              anchorTierIndex: ti
+                            })
+                        },
+                        { divider: true },
+                        {
+                          label: '在末尾追加区间层（全部词条）',
+                          icon: 'addIntervalTier' as IconName,
+                          action: () =>
+                            onBatchInsertCorpusTier({
+                              kind: 'intervalTier',
+                              position: 'end'
+                            })
+                        },
+                        {
+                          label: '在末尾追加点层（全部词条）',
+                          icon: 'addPointTier' as IconName,
+                          action: () =>
+                            onBatchInsertCorpusTier({
+                              kind: 'textTier',
+                              position: 'end'
+                            })
+                        }
+                      ]
+                    }
+                  ]
+                : []),
               { divider: true },
               { label: '复制层级（含文本）', icon: 'duplicateTier', action: () => duplicateTier(ti, { copyText: true }) },
               {
@@ -10054,7 +10127,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               { divider: true },
               { label: '隐藏此层', icon: 'hideTier', action: () => toggleTierVisibility(ti) },
               { label: '清空本层文本', icon: 'clear', action: () => clearTierText(ti) },
-              { label: '删除该层', icon: 'trash', shortcut: 'Shift+Del', danger: true, action: () => removeTierWithUndoToast(ti) }
+              { label: '删除该层', icon: 'trash', shortcut: 'Shift+Del', danger: true, action: () => removeTierWithUndoToast(ti) },
+              ...(activeCorpusItemCount > 1 && onBatchDeleteCorpusTier
+                ? [
+                    {
+                      label: '批量删除该层（全部词条）',
+                      icon: 'trash' as IconName,
+                      badge: `${activeCorpusItemCount}条`,
+                      danger: true,
+                      disabled: tg.tiers.length <= 1,
+                      action: () => onBatchDeleteCorpusTier(ti)
+                    }
+                  ]
+                : [])
             );
           } else if (tier) {
             items.push(
@@ -11022,6 +11107,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               analysis={analysis}
               showSpectrogram={showSpectrogram}
               maxFreq={maxFreq}
+              cueMode={cueMode}
+              f0RangeOverride={f0RangeOverride}
               layoutWidth={layout.width}
               stageRef={stageRef}
               sheetRef={sheetRef}
@@ -11196,6 +11283,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             onOpenSplitModal={handleOpenSplitModalFromFloating}
             onRealignContiguousSelection={runRealignContiguousSelection}
             onOpenVad={onOpenVad}
+            corpusItemCount={activeCorpusItemCount}
+            onBatchDeleteCorpusTier={onBatchDeleteCorpusTier}
+            onBatchInsertCorpusTier={onBatchInsertCorpusTier}
           />
         )}
 

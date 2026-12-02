@@ -1,39 +1,27 @@
-import type { TextGrid } from '../../bridge/types';
-import { measurePx } from '../../layout/richText';
+import type { TextGrid, Tier } from '../../bridge/types';
+import { measurePx, splitGraphemes } from '../../layout/richText';
 import {
+  IPA_CHAR_RE,
+  POSTER_CJK_SERIF_STACK,
   POSTER_DISPLAY_SANS_STACK,
   POSTER_IPA_STACK,
   POSTER_MONO_STACK,
   POSTER_SANS_STACK,
   VINYL_END_DEG,
-  VINYL_R_DEADWAX,
-  VINYL_R_HOLE,
-  VINYL_R_LABEL,
-  VINYL_R_SPEC_IN,
-  VINYL_R_SPEC_OUT,
-  VINYL_R_TRUE_IN,
-  VINYL_R_TRUE_OUT,
   VINYL_R_VINYL_EDGE,
-  VINYL_R_WAVE_IN,
-  VINYL_R_WAVE_OUT,
-  VINYL_R_WEB_IN,
   VINYL_START_DEG,
   VINYL_TOTAL_DEG,
-  buildTrueDurationSpans,
-  countActiveIntervals,
   escapeXml,
   fmtNum,
-  formatCleanSecTick,
-  hasBoundaryNear,
+  formatPosterCellText,
+  humanizePosterPointMark,
+  isAuxiliaryVadTier,
+  isSilentOrPauseToken,
   polarPtVinyl,
   renderPrintMarksSvg,
-  renderVinylArcTextSvg,
   resolvePosterText,
   svgArcPathVinyl,
-  svgSectorPathVinyl,
-  timeToAngle,
-  truncateByGraphemes,
-  wrapCenterLabelQuote
+  truncateByGraphemes
 } from './polarSolver';
 import {
   POSTER_BLEED_PT,
@@ -43,50 +31,40 @@ import {
   type PosterConfig
 } from './types';
 
+// Disciplined 3-spot-ink Swiss archival palette (exact match to render_vinyl_poster.py)
 const COL = {
-  paper: '#F4F0E8',
-  paperInner: '#F6F3EC',
-  paperEdge: '#EDE8DD',
-  platter: '#FAF7F1',
-  ink: '#191816',
-  sub: '#686158',
-  dim: '#A39A8E',
-  hairline: '#D8D0C2',
-  red: '#D64028',
-  blue: '#1E4E79',
-  blueAlt: '#245987',
-  slateBlue: '#396B94',
-  slateAlt: '#41759F',
-  sandA: '#EDE4D3',
-  sandB: '#E6DCC8',
-  ochreA: '#E2D6BE',
-  ochreB: '#D9CCB2',
-  stoneA: '#D5CBB7',
-  stoneB: '#CCC1AC',
-  whiteText: '#FCF9F4',
-  gold: '#D49A3A',
-  cyan: '#5CE0EC',
-  rimBlue: '#4A8AB8',
-  labelSub: '#FADAD2',
-  tickInk: '#4A443D'
-};
+  paper: '#F0ECE4',
+  paperInner: '#F5F2EB',
+  paperEdge: '#EAE4D8',
+  ink: '#1B1918',
+  vermilion: '#C83B23',
+  prussian: '#244662',
+  ochre: '#C39E61',
+  slate: '#6E6760',
+  ivory: '#EFEAE1',
+  metal: '#D6D1C7',
+  metalDark: '#7C766D',
+  gold: '#D49A3A'
+} as const;
 
-interface RingColorSpec {
-  even: string;
-  odd: string;
-  text: string;
+type AcousticRegime = 'speech' | 'whisper' | 'breath' | 'sil';
+
+interface UtteranceEntry {
+  t0: number;
+  t1: number;
+  rawLabel: string;
   label: string;
-  singleUnit: boolean;
+  isBreath: boolean;
+  regime: AcousticRegime;
+  secondaryText: string;
 }
 
-const VINYL_RING_STYLES: RingColorSpec[] = [
-  { even: COL.red, odd: COL.red, text: COL.whiteText, label: COL.red, singleUnit: false },
-  { even: COL.blue, odd: COL.blueAlt, text: COL.whiteText, label: COL.blue, singleUnit: false },
-  { even: COL.slateBlue, odd: COL.slateAlt, text: COL.whiteText, label: COL.slateBlue, singleUnit: false },
-  { even: COL.sandA, odd: COL.sandB, text: COL.ink, label: COL.sub, singleUnit: true },
-  { even: COL.ochreA, odd: COL.ochreB, text: COL.ink, label: COL.ink, singleUnit: true },
-  { even: COL.stoneA, odd: COL.stoneB, text: COL.ink, label: COL.ink, singleUnit: true }
-];
+interface TelemetryBar {
+  name: string;
+  pct: number;
+  durS: number;
+  style: 'vermilion' | 'prussian' | 'slate' | 'outline';
+}
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -101,14 +79,14 @@ function mulberry32(seed: number): () => number {
 function renderCottonFibersPath(w: number, h: number, bleed: number): string {
   const rng = mulberry32(20260606);
   const segs: string[] = [];
-  const xMin = -bleed + 12;
-  const xSpan = w + 2 * bleed - 24;
-  const yMin = -bleed + 12;
-  const ySpan = h + 2 * bleed - 24;
-  for (let i = 0; i < 340; i++) {
+  const xMin = -bleed + 10;
+  const xSpan = w + 2 * bleed - 20;
+  const yMin = -bleed + 10;
+  const ySpan = h + 2 * bleed - 20;
+  for (let i = 0; i < 320; i++) {
     const x0 = xMin + rng() * xSpan;
     const y0 = yMin + rng() * ySpan;
-    const ln = 3 + rng() * 7;
+    const ln = 2.8 + rng() * 6.5;
     const ang = rng() * Math.PI;
     const x1 = x0 + ln * Math.cos(ang);
     const y1 = y0 + ln * Math.sin(ang);
@@ -117,162 +95,425 @@ function renderCottonFibersPath(w: number, h: number, bleed: number): string {
   return segs.join('');
 }
 
-function renderBraunTonearmSvg(cx: number, cy: number, rPlatter: number, idPfx: string): string {
-  // Dieter Rams / Braun SK 4 minimalist straight-wand tonearm:
-  // Anchored along canonical -75.8 deg ray inside the 12 o'clock open wedge, seamlessly bridging
-  // to a pure, uncluttered monolithic matte-graphite headshell docked on the 0.00s lead-in groove.
-  const rPivot = Math.max(296.0, rPlatter + 54.0);
-  const [pivX, pivY] = polarPtVinyl(cx, cy, rPivot, -75.8);
-  const [wristX, wristY] = polarPtVinyl(cx, cy, 159.0, -77.2);
-  const [tipX, tipY] = polarPtVinyl(cx, cy, 133.5, VINYL_START_DEG);
+function linearTimeToDeg(t: number, tMin: number, duration: number): number {
+  const frac = Math.max(0, Math.min(1, (t - tMin) / Math.max(1e-6, duration)));
+  return VINYL_START_DEG + frac * VINYL_TOTAL_DEG;
+}
 
-  // Arm wand basis: u points wrist -> pivot, n is perpendicular
-  const vx = pivX - wristX;
-  const vy = pivY - wristY;
-  const vlen = Math.hypot(vx, vy) || 1;
-  const ux = vx / vlen;
-  const uy = vy / vlen;
-  const nx = -uy;
-  const ny = ux;
+/**
+ * Renders grapheme-by-grapheme curved text centered at `centerDeg` along radius `r`.
+ * Automatically flips reading direction in the lower hemisphere so labels never appear upside down.
+ */
+function renderCurvedArcTextSvg(opts: {
+  cx: number;
+  cy: number;
+  r: number;
+  centerDeg: number;
+  text: string;
+  fontSize: number;
+  fontWeight: number | string;
+  fontFamily: string;
+  fill: string;
+  fillOpacity?: number;
+  letterSpacing?: number;
+  maxArcDeg?: number;
+  flipBottom?: boolean;
+}): string {
+  const {
+    cx,
+    cy,
+    r,
+    centerDeg,
+    text,
+    fontSize,
+    fontWeight,
+    fontFamily,
+    fill,
+    fillOpacity = 1,
+    letterSpacing = 0.5,
+    maxArcDeg,
+    flipBottom = true
+  } = opts;
+  if (!text || r <= 1) return '';
 
-  const cwEndX = pivX + ux * 29.5;
-  const cwEndY = pivY + uy * 29.5;
-  const c0x = pivX + ux * 10.5;
-  const c0y = pivY + uy * 10.5;
-  const c1x = pivX + ux * 12.6;
-  const c1y = pivY + uy * 12.6;
-  const c2x = pivX + ux * 27.6;
-  const c2y = pivY + uy * 27.6;
-  const cmx = pivX + ux * 16.8;
-  const cmy = pivY + uy * 16.8;
+  const centerRad = (centerDeg * Math.PI) / 180;
+  const lowerHemi = flipBottom && Math.sin(centerRad) > 0.02;
+  const rEff = lowerHemi ? r + fontSize * 0.04 : r;
 
-  // Headshell basis: hu points wrist -> stylus tip, hn points left (inner), -hn points right (outer)
-  const hsDx = tipX - wristX;
-  const hsDy = tipY - wristY;
-  const hsLen = Math.hypot(hsDx, hsDy) || 1;
-  const hux = hsDx / hsLen;
-  const huy = hsDy / hsLen;
+  let effSize = fontSize;
+  let dispText = text;
+  const maxArcPx =
+    maxArcDeg && maxArcDeg > 0 ? Math.max(8, ((maxArcDeg * Math.PI) / 180) * rEff) : Infinity;
+
+  const measureTotal = (s: string, fs: number): { gs: string[]; ws: number[]; total: number } => {
+    const gs = splitGraphemes(s);
+    const ws = gs.map((g) => {
+      const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+      return Math.max(fs * 0.28, measurePx(g, `${fontWeight} ${fs.toFixed(1)}px ${gf}`));
+    });
+    const total = ws.reduce((a, b) => a + b, 0) + Math.max(0, gs.length - 1) * letterSpacing;
+    return { gs, ws, total };
+  };
+
+  let measured = measureTotal(dispText, effSize);
+  if (measured.total > maxArcPx) {
+    const ratio = maxArcPx / measured.total;
+    if (ratio >= 0.62) {
+      effSize = Math.max(5.2, fontSize * ratio);
+      measured = measureTotal(dispText, effSize);
+    } else {
+      effSize = Math.max(5.4, fontSize * 0.72);
+      dispText = truncateByGraphemes(
+        dispText,
+        maxArcPx,
+        `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`
+      );
+      measured = measureTotal(dispText, effSize);
+    }
+  }
+
+  const { gs, ws, total } = measured;
+  if (!gs.length) return '';
+
+  const opAttr = fillOpacity < 0.999 ? ` fill-opacity="${fmtNum(fillOpacity, 2)}"` : '';
+  const parts: string[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < gs.length; i++) {
+    const g = gs[i];
+    const gw = ws[i];
+    const localMid = cursor + gw * 0.5;
+    cursor += gw + letterSpacing;
+    if (g.trim() === '') continue;
+
+    const offsetPx = localMid - total * 0.5;
+    const dDeg = ((offsetPx / rEff) * 180) / Math.PI;
+    const deg = lowerHemi ? centerDeg - dDeg : centerDeg + dDeg;
+    const [px, py] = polarPtVinyl(cx, cy, rEff, deg);
+    const rotDeg = deg + (lowerHemi ? -90 : 90);
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+
+    parts.push(
+      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(gf)}" font-size="${fmtNum(effSize, 1)}" font-weight="${fontWeight}" fill="${fill}"${opAttr} text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
+    );
+  }
+  return parts.join('');
+}
+
+/**
+ * Dieter Rams / Braun SK4 straight-wand tonearm docked cleanly in the 12 o'clock open wedge,
+ * touching the 0.00s lead-in groove (exact 0.5x port of _render_braun_tonearm_layers).
+ */
+function renderBraunTonearmSvg(cx: number, cy: number, rDisc: number): string {
+  const pivX = cx - 21.0;
+  const pivY = cy - rDisc - 77.0; // (429, 280) at 900x1200
+  const [tipX, tipY] = polarPtVinyl(cx, cy, rDisc - 2.0, VINYL_START_DEG);
+
+  const dx = tipX - pivX;
+  const dy = tipY - pivY;
+  const dist = Math.hypot(dx, dy) || 1;
+  const ux = dx / dist;
+  const uy = dy / dist;
+
+  const hsAng = Math.atan2(uy, ux) + (14.0 * Math.PI) / 180;
+  const hux = Math.cos(hsAng);
+  const huy = Math.sin(hsAng);
   const hnx = -huy;
   const hny = hux;
 
-  const hp = (along: number, across: number): [number, number] => [
-    wristX + hux * along + hnx * across,
-    wristY + huy * along + hny * across
-  ];
+  const hsLen = 20.0;
+  const wristX = tipX - hux * hsLen;
+  const wristY = tipY - huy * hsLen;
+
+  const wdx = wristX - pivX;
+  const wdy = wristY - pivY;
+  const wlen = Math.hypot(wdx, wdy) || 1;
+  const wux = wdx / wlen;
+  const wuy = wdy / wlen;
+  const wnx = -wuy;
+  const wny = wux;
+
   const polyStr = (pts: Array<[number, number]>): string =>
     pts.map(([x, y]) => `${fmtNum(x)},${fmtNum(y)}`).join(' ');
 
-  // Counterweight cylinder (pure architectural form)
+  // Counterweight cylinder behind pivot
+  const c0x = pivX - wux * 15.0;
+  const c0y = pivY - wuy * 15.0;
+  const c1x = pivX - wux * 31.0;
+  const c1y = pivY - wuy * 31.0;
   const cwPoly = polyStr([
-    [c1x + nx * 5.4, c1y + ny * 5.4],
-    [c2x + nx * 5.4, c2y + ny * 5.4],
-    [c2x - nx * 5.4, c2y - ny * 5.4],
-    [c1x - nx * 5.4, c1y - ny * 5.4]
-  ]);
-  const cwStepPoly = polyStr([
-    [c0x + nx * 3.5, c0y + ny * 3.5],
-    [c1x + nx * 3.5, c1y + ny * 3.5],
-    [c1x - nx * 3.5, c1y - ny * 3.5],
-    [c0x - nx * 3.5, c0y - ny * 3.5]
+    [c0x + wnx * 5.5, c0y + wny * 5.5],
+    [c1x + wnx * 5.5, c1y + wny * 5.5],
+    [c1x - wnx * 5.5, c1y - wny * 5.5],
+    [c0x - wnx * 5.5, c0y - wny * 5.5]
   ]);
 
-  // Smooth, seamless wand-to-headshell socket:
-  // Note: `n = (-uy, ux)` points RIGHT of the wand while `hn = (-huy, hux)` points LEFT of the headshell,
-  // so `-n` aligns with `+hn` (LEFT) and `+n` aligns with `-hn` (RIGHT).
-  const wandInX = wristX + ux * 1.2;
-  const wandInY = wristY + uy * 1.2;
-  const wandPoly = polyStr([
-    [c0x + nx * 1.25, c0y + ny * 1.25],
-    [wandInX + nx * 1.12, wandInY + ny * 1.12],
-    [wandInX - nx * 1.12, wandInY - ny * 1.12],
-    [c0x - nx * 1.25, c0y - ny * 1.25]
+  // Tapered monolithic Braun headshell
+  const hsPoly = polyStr([
+    [wristX + hnx * 2.0, wristY + hny * 2.0],
+    [wristX + hux * 5.0 + hnx * 3.75, wristY + huy * 5.0 + hny * 3.75],
+    [wristX + hux * (hsLen - 2.0) + hnx * 2.6, wristY + huy * (hsLen - 2.0) + hny * 2.6],
+    [wristX + hux * (hsLen - 2.0) - hnx * 2.6, wristY + huy * (hsLen - 2.0) - hny * 2.6],
+    [wristX + hux * 5.0 - hnx * 3.75, wristY + huy * 5.0 - hny * 3.75],
+    [wristX - hnx * 2.0, wristY - hny * 2.0]
   ]);
 
-  // Unified monolithic tapered Braun headshell with integrated curved wrist socket hugging the wand tube
-  const hsBodyLen = Math.max(17.5, hsLen - 3.6);
-  const sockX = wristX + ux * 2.6;
-  const sockY = wristY + uy * 2.6;
-  const sockL: [number, number] = [sockX - nx * 1.32, sockY - ny * 1.32];
-  const sockR: [number, number] = [sockX + nx * 1.32, sockY + ny * 1.32];
-  const bendL: [number, number] = [wristX - nx * 1.65, wristY - ny * 1.65];
-  const bendR: [number, number] = [wristX + nx * 1.65, wristY + ny * 1.65];
-  const shL = hp(4.2, 3.05);
-  const shR = hp(4.2, -3.05);
-  const midL = hp(hsBodyLen - 2.6, 2.65);
-  const midR = hp(hsBodyLen - 2.6, -2.65);
-  const noseL = hp(hsBodyLen, 2.0);
-  const noseR = hp(hsBodyLen, -2.0);
+  // Wand endpoints & counterweight calibration groove
+  const wandStartX = pivX - wux * 16.0;
+  const wandStartY = pivY - wuy * 16.0;
+  const wandEndX = wristX + wux * 1.0;
+  const wandEndY = wristY + wuy * 1.0;
 
-  const hsUnifiedPath =
-    `M${fmtNum(sockL[0])} ${fmtNum(sockL[1])}` +
-    `Q${fmtNum(bendL[0])} ${fmtNum(bendL[1])} ${fmtNum(shL[0])} ${fmtNum(shL[1])}` +
-    `L${fmtNum(midL[0])} ${fmtNum(midL[1])}` +
-    `L${fmtNum(noseL[0])} ${fmtNum(noseL[1])}` +
-    `L${fmtNum(noseR[0])} ${fmtNum(noseR[1])}` +
-    `L${fmtNum(midR[0])} ${fmtNum(midR[1])}` +
-    `L${fmtNum(shR[0])} ${fmtNum(shR[1])}` +
-    `Q${fmtNum(bendR[0])} ${fmtNum(bendR[1])} ${fmtNum(sockR[0])} ${fmtNum(sockR[1])}Z`;
+  const metalStartX = pivX - wux * 14.0;
+  const metalStartY = pivY - wuy * 14.0;
 
-  // Quiet top specular bevel plane & single precision alignment hairline near nose
-  const hsBevelPoly = polyStr([
-    hp(4.2, 2.15),
-    hp(hsBodyLen - 2.4, 1.85),
-    hp(hsBodyLen - 2.4, 0.35),
-    hp(4.2, 0.5)
-  ]);
-  const noseMark0 = hp(hsBodyLen - 5.4, 0);
-  const noseMark1 = hp(hsBodyLen - 1.6, 0);
-  const cantBase = hp(hsBodyLen - 0.3, 0);
-
-  // Perpendicular metallic gradients for wand & headshell
-  const [wA_x, wA_y] = [pivX - nx * 1.4, pivY - ny * 1.4];
-  const [wB_x, wB_y] = [pivX + nx * 1.4, pivY + ny * 1.4];
-  const [gA_x, gA_y] = hp(12.0, -3.4);
-  const [gB_x, gB_y] = hp(12.0, 3.4);
+  const mx = pivX - wux * 20.5;
+  const my = pivY - wuy * 20.5;
 
   return (
     `<g id="braun-tonearm">` +
-    `<defs>` +
-    `<linearGradient id="${idPfx}wand-grad" gradientUnits="userSpaceOnUse" x1="${fmtNum(wA_x)}" y1="${fmtNum(wA_y)}" x2="${fmtNum(wB_x)}" y2="${fmtNum(wB_y)}">` +
-    `<stop offset="0%" stop-color="#8A8379"/>` +
-    `<stop offset="38%" stop-color="#EDE8DE"/>` +
-    `<stop offset="72%" stop-color="#C8C1B4"/>` +
-    `<stop offset="100%" stop-color="#6B655D"/>` +
-    `</linearGradient>` +
-    `<linearGradient id="${idPfx}hs-grad" gradientUnits="userSpaceOnUse" x1="${fmtNum(gA_x)}" y1="${fmtNum(gA_y)}" x2="${fmtNum(gB_x)}" y2="${fmtNum(gB_y)}">` +
-    `<stop offset="0%" stop-color="#35322F"/>` +
-    `<stop offset="34%" stop-color="#242220"/>` +
-    `<stop offset="74%" stop-color="#191816"/>` +
-    `<stop offset="100%" stop-color="#2B2825"/>` +
-    `</linearGradient>` +
-    `</defs>` +
-    // Unified, understated ambient drop shadow
-    `<g transform="translate(1.8 3.2)">` +
-    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="16.2" fill="rgba(25,22,18,0.08)"/>` +
-    `<polyline points="${fmtNum(cwEndX)},${fmtNum(cwEndY)} ${fmtNum(wristX)},${fmtNum(wristY)}" fill="none" stroke="rgba(25,22,18,0.09)" stroke-width="3.2" stroke-linecap="round"/>` +
-    `<path d="${hsUnifiedPath}" fill="rgba(20,18,15,0.13)"/>` +
+    // Subtle physical offset drop shadow (pure vector, zero feGaussianBlur)
+    `<g transform="translate(1.5 2.0)" opacity="0.16">` +
+    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="13.2" fill="${COL.ink}"/>` +
+    `<polygon points="${cwPoly}" fill="${COL.ink}"/>` +
+    `<line x1="${fmtNum(wandStartX)}" y1="${fmtNum(wandStartY)}" x2="${fmtNum(wandEndX)}" y2="${fmtNum(wandEndY)}" stroke="${COL.ink}" stroke-width="3.0" stroke-linecap="round"/>` +
+    `<polygon points="${hsPoly}" fill="${COL.ink}"/>` +
     `</g>` +
-    // Gimbal base plinth & matte bearing turret
-    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="16.2" fill="#ECE7DC" stroke="rgba(25,24,22,0.26)" stroke-width="0.6"/>` +
-    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="9.4" fill="#23211F"/>` +
-    // Machined counterweight
-    `<polygon points="${cwStepPoly}" fill="#46423D"/>` +
-    `<polygon points="${cwPoly}" fill="#2B2926"/>` +
-    `<line x1="${fmtNum(cmx + nx * 5.4)}" y1="${fmtNum(cmy + ny * 5.4)}" x2="${fmtNum(cmx - nx * 5.4)}" y2="${fmtNum(cmy - ny * 5.4)}" stroke="rgba(240,233,220,0.68)" stroke-width="0.75"/>` +
-    // Slender brushed-aluminum wand tube (tucked cleanly into the unified headshell socket)
-    `<polygon points="${wandPoly}" fill="url(#${idPfx}wand-grad)" stroke="rgba(45,42,38,0.34)" stroke-width="0.32"/>` +
-    // Clean gimbal center cap
-    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="3.1" fill="#E5DFD3" stroke="rgba(25,24,22,0.38)" stroke-width="0.45"/>` +
-    // Precision cantilever
-    `<line x1="${fmtNum(cantBase[0])}" y1="${fmtNum(cantBase[1])}" x2="${fmtNum(tipX)}" y2="${fmtNum(tipY)}" stroke="#C8C1B4" stroke-width="0.85" stroke-linecap="round"/>` +
-    // Pure monolithic tapered Braun headshell with seamless curved wrist socket
-    `<path d="${hsUnifiedPath}" fill="url(#${idPfx}hs-grad)" stroke="rgba(246,241,232,0.32)" stroke-width="0.38" stroke-linejoin="round"/>` +
-    `<polygon points="${hsBevelPoly}" fill="rgba(255,250,242,0.055)"/>` +
-    `<line x1="${fmtNum(noseMark0[0])}" y1="${fmtNum(noseMark0[1])}" x2="${fmtNum(noseMark1[0])}" y2="${fmtNum(noseMark1[1])}" stroke="rgba(245,238,225,0.48)" stroke-width="0.48" stroke-linecap="round"/>` +
-    // Understated vermilion precision tracking point docked on 0.00s groove
-    `<circle cx="${fmtNum(tipX)}" cy="${fmtNum(tipY)}" r="1.65" fill="${COL.red}" stroke="#FAF7F1" stroke-width="0.6"/>` +
+    // Charcoal structural body (turret, counterweight, wand casing, headshell)
+    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="13.0" fill="${COL.ink}"/>` +
+    `<polygon points="${cwPoly}" fill="${COL.ink}"/>` +
+    `<polygon points="${hsPoly}" fill="${COL.ink}"/>` +
+    `<line x1="${fmtNum(wandStartX)}" y1="${fmtNum(wandStartY)}" x2="${fmtNum(wandEndX)}" y2="${fmtNum(wandEndY)}" stroke="${COL.ink}" stroke-width="2.6" stroke-linecap="round"/>` +
+    // Brushed metallic aluminum wand core, gimbal ring, center cap & counterweight index line
+    `<line x1="${fmtNum(metalStartX)}" y1="${fmtNum(metalStartY)}" x2="${fmtNum(wristX)}" y2="${fmtNum(wristY)}" stroke="${COL.metal}" stroke-width="1.2" stroke-linecap="round" stroke-opacity="0.9"/>` +
+    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="8.0" fill="none" stroke="${COL.metal}" stroke-width="1.1" stroke-opacity="0.88"/>` +
+    `<circle cx="${fmtNum(pivX)}" cy="${fmtNum(pivY)}" r="2.75" fill="${COL.metal}" fill-opacity="0.92"/>` +
+    `<line x1="${fmtNum(mx + wnx * 5.25)}" y1="${fmtNum(my + wny * 5.25)}" x2="${fmtNum(mx - wnx * 5.25)}" y2="${fmtNum(my - wny * 5.25)}" stroke="${COL.metal}" stroke-width="1.1" stroke-opacity="0.88"/>` +
+    // Vermilion stylus tracking tip docked on 0.00s lead-in groove
+    `<circle cx="${fmtNum(tipX)}" cy="${fmtNum(tipY)}" r="1.8" fill="${COL.vermilion}"/>` +
     `</g>`
   );
+}
+
+function classifyVadLabel(raw: string): AcousticRegime {
+  const s = resolvePosterText(raw).toLowerCase();
+  if (!s || isSilentOrPauseToken(s)) return 'sil';
+  if (/whisper|fric|sibil|轻声|耳语|气声/.test(s)) return 'whisper';
+  if (/breath|inhale|exhale|sigh|cough|tsk|换气|吸气|叹气/.test(s)) return 'breath';
+  return 'speech';
+}
+
+function isBreathRawLabel(raw: string): boolean {
+  const s = resolvePosterText(raw).toLowerCase();
+  return /^\[?(?:breath|inhale|exhale|sigh)\]?$/.test(s) || s === '(换气)';
+}
+
+function extractAcousticModel(tg: TextGrid, layout: PolarLayout): {
+  vadTier: Tier | null;
+  primaryTier: Tier | null;
+  secondaryTier: Tier | null;
+  secondaryIsIpa: boolean;
+  utterances: UtteranceEntry[];
+  telemetryBars: TelemetryBar[];
+  totalPrimaryCount: number;
+  totalSecondaryCount: number;
+} {
+  const tMin = layout.tMin;
+  const tMax = layout.tMax;
+  const duration = Math.max(0.01, tMax - tMin);
+
+  // 1. Locate optional VAD tier anywhere in TextGrid
+  const vadTier = tg.tiers.find((t) => isAuxiliaryVadTier(t)) ?? null;
+
+  // 2. Locate primary text tier & secondary (IPA/phoneme/syllable) tier from layout.rings
+  const nonVadRings = layout.rings.filter((r) => !isAuxiliaryVadTier(tg.tiers[r.tierIdx]));
+  const primaryRing = nonVadRings[0] ?? layout.rings[0] ?? null;
+  const primaryTier = primaryRing
+    ? tg.tiers[primaryRing.tierIdx]
+    : (tg.tiers.find((t) => t.kind === 'intervalTier' && !isAuxiliaryVadTier(t)) ?? null);
+
+  const ipaRing = nonVadRings.find((r) => r !== primaryRing && r.isIpaLike) ?? null;
+  const secondaryRing = ipaRing ?? nonVadRings[1] ?? null;
+  const secondaryTier = secondaryRing ? tg.tiers[secondaryRing.tierIdx] : null;
+  const secondaryIsIpa = Boolean(secondaryRing?.isIpaLike);
+
+  const regimeAtTime = (tMid: number, rawLabel: string): AcousticRegime => {
+    if (isBreathRawLabel(rawLabel)) return 'breath';
+    if (vadTier) {
+      for (const iv of vadTier.intervals) {
+        if (tMid >= iv.xmin - 1e-3 && tMid <= iv.xmax + 1e-3) {
+          return classifyVadLabel(iv.text);
+        }
+      }
+    }
+    return classifyVadLabel(rawLabel);
+  };
+
+  // 3. Build utterance entries with grouped secondary tier (IPA / phonemes)
+  const utterances: UtteranceEntry[] = [];
+  let totalSecondaryCount = 0;
+
+  if (secondaryTier) {
+    for (const iv of secondaryTier.intervals) {
+      const a = Math.max(tMin, iv.xmin);
+      const b = Math.min(tMax, iv.xmax);
+      if (b <= a + 1e-6) continue;
+      if (!isSilentOrPauseToken(iv.text) && !isBreathRawLabel(iv.text)) {
+        totalSecondaryCount++;
+      }
+    }
+  }
+
+  if (primaryTier) {
+    const stripSpk = /speaker|说话人|spk|甲|乙/i.test(primaryTier.name || '');
+    for (const iv of primaryTier.intervals) {
+      const a = Math.max(tMin, iv.xmin);
+      const b = Math.min(tMax, iv.xmax);
+      if (b <= a + 1e-6) continue;
+      const raw = resolvePosterText(iv.text);
+      if (!raw || isSilentOrPauseToken(raw)) continue;
+
+      const isBreath = isBreathRawLabel(raw);
+      const label = isBreath
+        ? 'BREATH'
+        : formatPosterCellText(raw, { stripSpeakerTag: stripSpk }) || raw;
+      if (!label) continue;
+
+      const tMid = 0.5 * (a + b);
+      const regime = regimeAtTime(tMid, raw);
+
+      let secondaryText = '';
+      if (!isBreath && secondaryTier) {
+        const subTokens: string[] = [];
+        for (const sub of secondaryTier.intervals) {
+          const sMid = 0.5 * (sub.xmin + sub.xmax);
+          if (sMid < a - 1e-3 || sMid > b + 1e-3) continue;
+          const sRaw = resolvePosterText(sub.text);
+          if (!sRaw || isSilentOrPauseToken(sRaw) || sRaw.startsWith('[')) continue;
+          const sFmt = formatPosterCellText(sRaw, { dropPureParalinguistic: true });
+          if (sFmt) subTokens.push(sFmt);
+        }
+        if (subTokens.length > 0) {
+          secondaryText = secondaryIsIpa ? `/${subTokens.join(' ')}/` : subTokens.join(' ');
+        }
+      }
+
+      utterances.push({
+        t0: a,
+        t1: b,
+        rawLabel: raw,
+        label,
+        isBreath,
+        regime,
+        secondaryText
+      });
+    }
+  }
+
+  // 4. Compute dynamic acoustic telemetry bars (4 proportional bars)
+  const totals: Record<AcousticRegime, number> = { speech: 0, whisper: 0, breath: 0, sil: 0 };
+  if (vadTier) {
+    for (const iv of vadTier.intervals) {
+      const a = Math.max(tMin, iv.xmin);
+      const b = Math.min(tMax, iv.xmax);
+      if (b <= a + 1e-6) continue;
+      const reg = classifyVadLabel(iv.text);
+      totals[reg] += b - a;
+    }
+  } else if (primaryTier) {
+    let activeTotal = 0;
+    for (const u of utterances) {
+      const dt = Math.max(0, u.t1 - u.t0);
+      totals[u.regime] += dt;
+      activeTotal += dt;
+    }
+    totals.sil = Math.max(0, duration - activeTotal);
+  } else {
+    totals.sil = duration;
+  }
+
+  const accounted = totals.speech + totals.whisper + totals.breath + totals.sil;
+  const denom = Math.max(duration, accounted, 1e-6);
+
+  const telemetryBars: TelemetryBar[] = [
+    {
+      name: 'VOICED SPEECH',
+      pct: (totals.speech / denom) * 100,
+      durS: totals.speech,
+      style: 'vermilion'
+    },
+    {
+      name: 'WHISPER / FRIC',
+      pct: (totals.whisper / denom) * 100,
+      durS: totals.whisper,
+      style: 'prussian'
+    },
+    {
+      name: 'BREATH INTAKE',
+      pct: (totals.breath / denom) * 100,
+      durS: totals.breath,
+      style: 'slate'
+    },
+    {
+      name: 'ROOM SILENCE',
+      pct: (totals.sil / denom) * 100,
+      durS: totals.sil,
+      style: 'outline'
+    }
+  ];
+
+  return {
+    vadTier,
+    primaryTier,
+    secondaryTier,
+    secondaryIsIpa,
+    utterances,
+    telemetryBars,
+    totalPrimaryCount: utterances.filter((u) => !u.isBreath).length,
+    totalSecondaryCount
+  };
+}
+
+/**
+ * Fallback procedural deep-charcoal vinyl disc when no audio spectrogram raster is provided:
+ * concentric micro-grooves + subtle anisotropic butterfly specular highlights.
+ */
+function renderProceduralVinylDiscSvg(
+  cx: number,
+  cy: number,
+  rDisc: number,
+  rLabel: number,
+  idPfx: string
+): string {
+  const parts: string[] = [];
+  parts.push(
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc)}" fill="#161413" stroke="#2D2926" stroke-width="1.2"/>`,
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc - 2.2)}" fill="none" stroke="rgba(255,250,242,0.10)" stroke-width="0.6"/>`
+  );
+
+  // Anisotropic butterfly sheen wedges at -38 deg and +142 deg
+  for (const ang of [-38, 142]) {
+    const [x1, y1] = polarPtVinyl(cx, cy, rDisc - 1, ang - 24);
+    const [x2, y2] = polarPtVinyl(cx, cy, rDisc - 1, ang + 24);
+    const [ix2, iy2] = polarPtVinyl(cx, cy, rLabel + 2, ang + 24);
+    const [ix1, iy1] = polarPtVinyl(cx, cy, rLabel + 2, ang - 24);
+    const d =
+      `M${fmtNum(x1)} ${fmtNum(y1)}` +
+      `A${fmtNum(rDisc - 1)} ${fmtNum(rDisc - 1)} 0 0 1 ${fmtNum(x2)} ${fmtNum(y2)}` +
+      `L${fmtNum(ix2)} ${fmtNum(iy2)}` +
+      `A${fmtNum(rLabel + 2)} ${fmtNum(rLabel + 2)} 0 0 0 ${fmtNum(ix1)} ${fmtNum(iy1)}Z`;
+    parts.push(`<path d="${d}" fill="url(#${idPfx}vinyl-sheen)"/>`);
+  }
+
+  // Concentric micro-grooves (r = rLabel + 12 .. rDisc - 5)
+  for (let r = rLabel + 12; r <= rDisc - 5; r += 2.6) {
+    const isBandBreak = Math.abs(r - (rLabel + 24)) < 1.4 || Math.abs(r - (rDisc - 24)) < 1.4;
+    const op = isBandBreak ? 0.24 : r % 5.2 < 2.6 ? 0.085 : 0.045;
+    parts.push(
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(r, 1)}" fill="none" stroke="#EAE2D3" stroke-opacity="${fmtNum(op, 3)}" stroke-width="${isBandBreak ? '0.65' : '0.4'}"/>`
+    );
+  }
+  return parts.join('');
 }
 
 export interface RenderVinylParams {
@@ -318,162 +559,258 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
   const widthPt = trimW + 2 * bleed;
   const heightPt = trimH + 2 * bleed;
 
-  const cx = layout.cx;
-  const cy = layout.cy;
   const idPfx = previewMode ? 'pv-v-' : 'ex-v-';
-  const marginX = 64.0;
 
-  // Emblem zoom so vinyl platter + tonearm + badges sit handsomely inside 900×900
-  const maxOuterR = Math.max(layout.rPlatter + 50, layout.rBadge + 24);
-  const emblemScale = isEmblem ? Math.min(1.16, 404.0 / Math.max(260, maxOuterR)) : 1.0;
+  // Exact 0.5x geometry from render_vinyl_poster.py (1800x2400 -> 900x1200)
+  const xL = 48.0;
+  const xR = 852.0;
+  const yStageTop = 238.0;
+  const yStageBot = 1003.0;
+  const cx = 450.0;
+  const cy = isEmblem ? 462.0 : 621.0;
+  const rDisc = 264.0;
+  const rLabel = 85.0;
+  const rHole = 7.75;
+
+  // Astrolabe radii (exact 0.5x)
+  const rOrbit = rDisc + 12.0; // 276
+  const rVad = rDisc + 23.0; // 287
+  const rTickLbl = rDisc + 37.0; // 301
+  const rUtt = rDisc + 59.0; // 323
+  const rIpa = rDisc + 80.0; // 344
+  const rOuterRef = rDisc + 94.0; // 358
+
+  // In emblem 1:1 mode, scale the dial + astrolabe + tonearm cleanly inside 900x900
+  const emblemScale = isEmblem ? 0.99 : 1.0;
+
+  const tMin = layout.tMin;
+  const tMax = layout.tMax;
+  const duration = Math.max(0.01, tMax - tMin);
+
+  const model = extractAcousticModel(tg, layout);
 
   // --------------------------------------------------------------------------
-  // <defs>: Radial paper & soft ambient shadows (ZERO <feGaussianBlur>!)
+  // <defs>: Radial paper, soft contact shadow, rotated C2 halftone patterns, clips
+  // (STRICTLY ZERO <feGaussianBlur> / <feTurbulence>!)
   // --------------------------------------------------------------------------
   const defs = [
-    `<radialGradient id="${idPfx}paper-grad" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx)}" cy="${fmtNum(cy - 30)}" r="780" fx="${fmtNum(cx)}" fy="${fmtNum(cy - 30)}">`,
+    `<radialGradient id="${idPfx}paper-grad" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx)}" cy="${fmtNum(cy - 20)}" r="780">`,
     `<stop offset="0%" stop-color="${COL.paperInner}"/>`,
-    `<stop offset="75%" stop-color="${COL.paper}"/>`,
+    `<stop offset="72%" stop-color="${COL.paper}"/>`,
     `<stop offset="100%" stop-color="${COL.paperEdge}"/>`,
     `</radialGradient>`,
-    `<radialGradient id="${idPfx}sh-platter" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx)}" cy="${fmtNum(cy + 10)}" r="${fmtNum(layout.rPlatter + 38)}">`,
-    `<stop offset="0%" stop-color="#241C14" stop-opacity="0.11"/>`,
-    `<stop offset="${fmtNum(((layout.rPlatter - 42) / (layout.rPlatter + 38)) * 100)}%" stop-color="#241C14" stop-opacity="0.10"/>`,
-    `<stop offset="${fmtNum(((layout.rPlatter + 4) / (layout.rPlatter + 38)) * 100)}%" stop-color="#241C14" stop-opacity="0.065"/>`,
-    `<stop offset="${fmtNum(((layout.rPlatter + 24) / (layout.rPlatter + 38)) * 100)}%" stop-color="#241C14" stop-opacity="0.02"/>`,
-    `<stop offset="100%" stop-color="#241C14" stop-opacity="0"/>`,
+    // Subtle physical contact shadow beneath the 180g LP
+    `<radialGradient id="${idPfx}disc-shadow" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx + 4)}" cy="${fmtNum(cy + 6)}" r="${fmtNum(rDisc + 12)}">`,
+    `<stop offset="0%" stop-color="${COL.ink}" stop-opacity="0.17"/>`,
+    `<stop offset="91%" stop-color="${COL.ink}" stop-opacity="0.15"/>`,
+    `<stop offset="96%" stop-color="${COL.ink}" stop-opacity="0.06"/>`,
+    `<stop offset="100%" stop-color="${COL.ink}" stop-opacity="0"/>`,
     `</radialGradient>`,
-    `<radialGradient id="${idPfx}sh-vinyl" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx)}" cy="${fmtNum(cy + 3)}" r="${fmtNum(VINYL_R_VINYL_EDGE + 10)}">`,
-    `<stop offset="0%" stop-color="#141210" stop-opacity="0.22"/>`,
-    `<stop offset="${fmtNum(((VINYL_R_VINYL_EDGE - 6) / (VINYL_R_VINYL_EDGE + 10)) * 100)}%" stop-color="#141210" stop-opacity="0.20"/>`,
-    `<stop offset="${fmtNum(((VINYL_R_VINYL_EDGE + 3) / (VINYL_R_VINYL_EDGE + 10)) * 100)}%" stop-color="#141210" stop-opacity="0.08"/>`,
-    `<stop offset="100%" stop-color="#141210" stop-opacity="0"/>`,
+    // Butterfly anisotropic vinyl specular gradient (fallback & subtle sheen)
+    `<radialGradient id="${idPfx}vinyl-sheen" gradientUnits="userSpaceOnUse" cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc)}">`,
+    `<stop offset="32%" stop-color="#FFF9EE" stop-opacity="0.02"/>`,
+    `<stop offset="68%" stop-color="#FFF9EE" stop-opacity="0.09"/>`,
+    `<stop offset="100%" stop-color="#FFF9EE" stop-opacity="0.02"/>`,
     `</radialGradient>`,
-    `<linearGradient id="${idPfx}spec-sw" x1="0%" y1="0%" x2="100%" y2="0%">`,
-    `<stop offset="0%" stop-color="#151311"/>`,
-    `<stop offset="50%" stop-color="#D06A2E"/>`,
-    `<stop offset="100%" stop-color="#FFF6DA"/>`,
-    `</linearGradient>`
+    // Rotated C2 halftone patterns (30 deg Prussian, 60 deg Ochre, 45 deg Slate/Wave, 15 deg Vermilion)
+    `<pattern id="${idPfx}ht-prussian" width="4.8" height="4.8" patternUnits="userSpaceOnUse" patternTransform="rotate(30)">`,
+    `<circle cx="2.4" cy="2.4" r="0.98" fill="${COL.prussian}" fill-opacity="0.135"/>`,
+    `</pattern>`,
+    `<pattern id="${idPfx}ht-prussian-wave" width="4.2" height="4.2" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`,
+    `<circle cx="2.1" cy="2.1" r="1.05" fill="${COL.prussian}" fill-opacity="0.165"/>`,
+    `</pattern>`,
+    `<pattern id="${idPfx}ht-ochre" width="4.8" height="4.8" patternUnits="userSpaceOnUse" patternTransform="rotate(60)">`,
+    `<circle cx="2.4" cy="2.4" r="1.08" fill="${COL.ochre}" fill-opacity="0.185"/>`,
+    `</pattern>`,
+    `<pattern id="${idPfx}ht-slate" width="5.2" height="5.2" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">`,
+    `<circle cx="2.6" cy="2.6" r="1.15" fill="${COL.slate}" fill-opacity="0.14"/>`,
+    `</pattern>`,
+    `<pattern id="${idPfx}ht-red" width="5.2" height="5.2" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">`,
+    `<circle cx="2.6" cy="2.6" r="1.15" fill="${COL.vermilion}" fill-opacity="0.15"/>`,
+    `</pattern>`,
+    `<pattern id="${idPfx}paper-tooth" width="12" height="12" patternUnits="userSpaceOnUse">`,
+    `<circle cx="2.4" cy="3.2" r="0.42" fill="#7D7364" fill-opacity="0.06"/>`,
+    `<circle cx="8.6" cy="9.1" r="0.36" fill="#635A4E" fill-opacity="0.05"/>`,
+    `</pattern>`,
+    `<clipPath id="${idPfx}stage-clip"><rect x="${fmtNum(xL)}" y="${fmtNum(yStageTop)}" width="${fmtNum(xR - xL)}" height="${fmtNum(yStageBot - yStageTop)}"/></clipPath>`,
+    `<clipPath id="${idPfx}disc-clip"><circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc)}"/></clipPath>`
   ].join('');
 
   // --------------------------------------------------------------------------
-  // #paper-bg (omitted when bgMode === 'transparent')
+  // #paper-bg + Middle Swiss Lithographic Stage (y = 238..1003)
   // --------------------------------------------------------------------------
+  let swissLithoStage = '';
+  if (!isEmblem) {
+    const lithoParts: string[] = [];
+
+    // 1. Asymmetric quadrant rotated halftone tonal fields
+    lithoParts.push(
+      `<rect x="${fmtNum(cx)}" y="${fmtNum(yStageTop)}" width="${fmtNum(xR - cx)}" height="${fmtNum(cy - yStageTop)}" fill="url(#${idPfx}ht-prussian)"/>`,
+      `<rect x="${fmtNum(xL)}" y="${fmtNum(cy)}" width="${fmtNum(cx - xL)}" height="${fmtNum(yStageBot - cy)}" fill="url(#${idPfx}ht-ochre)"/>`
+    );
+
+    // 2. Giant halftone lithographic monograms ('A' top-left, '01' bottom-right complete & unclipped)
+    lithoParts.push(
+      `<text x="${fmtNum(xL - 6)}" y="${fmtNum(yStageTop + 188)}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="235" font-weight="900" fill="url(#${idPfx}ht-slate)">A</text>`,
+      `<text x="${fmtNum(xR - 4)}" y="${fmtNum(yStageBot - 10)}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="176" font-weight="900" letter-spacing="-7" text-anchor="end" fill="url(#${idPfx}ht-red)">01</text>`
+    );
+
+    // 3. Real horizontal linear ghost waveform horizon running behind the vinyl disc at y = cy
+    if (waveformBins && waveformBins.length >= 4) {
+      const nB = waveformBins.length;
+      const spanW = xR - xL;
+      const ampPt = 74.0;
+      const topPts: string[] = [];
+      const botPts: string[] = [];
+      const rmsUp: string[] = [];
+      const rmsDn: string[] = [];
+
+      for (let i = 0; i < nB; i++) {
+        const px = xL + (i / Math.max(1, nB - 1)) * spanW;
+        const [vmin, vmax] = waveformBins[i];
+        topPts.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(cy - vmax * ampPt, 1)}`);
+        botPts.push(`L${fmtNum(px, 1)} ${fmtNum(cy - vmin * ampPt, 1)}`);
+        const env = Math.min(1, Math.max(Math.abs(vmin), Math.abs(vmax)));
+        const rmsY = 6.0 + env * 82.0;
+        rmsUp.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(cy - rmsY, 1)}`);
+        rmsDn.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(cy + rmsY, 1)}`);
+      }
+      botPts.reverse();
+      lithoParts.push(
+        `<path d="${topPts.join('')}${botPts.join('')}Z" fill="url(#${idPfx}ht-prussian-wave)"/>`,
+        `<path d="${rmsUp.join('')}" fill="none" stroke="${COL.vermilion}" stroke-opacity="0.18" stroke-width="0.6"/>`,
+        `<path d="${rmsDn.join('')}" fill="none" stroke="${COL.vermilion}" stroke-opacity="0.18" stroke-width="0.6"/>`
+      );
+    } else {
+      // Subtle acoustic horizon line when no audio is loaded
+      lithoParts.push(
+        `<line x1="${fmtNum(xL)}" y1="${fmtNum(cy - 6)}" x2="${fmtNum(xR)}" y2="${fmtNum(cy - 6)}" stroke="${COL.vermilion}" stroke-opacity="0.14" stroke-width="0.5"/>`,
+        `<line x1="${fmtNum(xL)}" y1="${fmtNum(cy + 6)}" x2="${fmtNum(xR)}" y2="${fmtNum(cy + 6)}" stroke="${COL.vermilion}" stroke-opacity="0.14" stroke-width="0.5"/>`
+      );
+    }
+
+    // 4. Concentric acoustic wavefront rings, quadrant dashed axes, modular crosshairs & corner L-brackets
+    const crossPts: Array<[number, number]> = [
+      [xL + 14, yStageTop + 14],
+      [xR - 14, yStageTop + 14],
+      [xL + 14, yStageBot - 14],
+      [xR - 14, yStageBot - 14],
+      [xL + 14, cy],
+      [xR - 14, cy],
+      [xL + 201, yStageTop + 14],
+      [xR - 201, yStageTop + 14],
+      [xL + 201, yStageBot - 14],
+      [xR - 201, yStageBot - 14]
+    ];
+    const crossPath = crossPts
+      .map(
+        ([px, py]) =>
+          `M${fmtNum(px - 4)} ${fmtNum(py)}H${fmtNum(px + 4)}M${fmtNum(px)} ${fmtNum(py - 4)}V${fmtNum(py + 4)}`
+      )
+      .join('');
+
+    const b = 9.0;
+    const bracketPath =
+      `M${fmtNum(xL)} ${fmtNum(yStageTop + 0.5 + b)}V${fmtNum(yStageTop + 0.5)}H${fmtNum(xL + b)}` +
+      `M${fmtNum(xR)} ${fmtNum(yStageTop + 0.5 + b)}V${fmtNum(yStageTop + 0.5)}H${fmtNum(xR - b)}` +
+      `M${fmtNum(xL)} ${fmtNum(yStageBot - 0.5 - b)}V${fmtNum(yStageBot - 0.5)}H${fmtNum(xL + b)}` +
+      `M${fmtNum(xR)} ${fmtNum(yStageBot - 0.5 - b)}V${fmtNum(yStageBot - 0.5)}H${fmtNum(xR - b)}`;
+
+    lithoParts.push(
+      `<g fill="none" stroke="${COL.slate}" stroke-opacity="0.34">`,
+      `<line x1="${fmtNum(xL)}" y1="${fmtNum(cy)}" x2="${fmtNum(xR)}" y2="${fmtNum(cy)}" stroke-width="0.45" stroke-dasharray="1.5 3"/>`,
+      `<line x1="${fmtNum(cx)}" y1="${fmtNum(yStageTop)}" x2="${fmtNum(cx)}" y2="${fmtNum(yStageBot)}" stroke-width="0.45" stroke-dasharray="1.5 3"/>`,
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="385" stroke-width="0.45" stroke-dasharray="1 4"/>`,
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="427.5" stroke-width="0.45"/>`,
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="470" stroke-width="0.45" stroke-dasharray="2 5"/>`,
+      `<path d="${crossPath}" stroke-width="0.55"/>`,
+      `<path d="${bracketPath}" stroke-width="0.72"/>`,
+      `</g>`,
+      // Vermilion registration bullseyes at top-right & bottom-left corners
+      `<g fill="none" stroke="${COL.vermilion}" stroke-opacity="0.76" stroke-width="0.6">`,
+      `<circle cx="${fmtNum(xR - 14)}" cy="${fmtNum(yStageTop + 14)}" r="2.75"/>`,
+      `<circle cx="${fmtNum(xL + 14)}" cy="${fmtNum(yStageBot - 14)}" r="2.75"/>`,
+      `</g>`,
+      `<circle cx="${fmtNum(xR - 14)}" cy="${fmtNum(yStageTop + 14)}" r="0.85" fill="${COL.vermilion}" fill-opacity="0.8"/>`,
+      `<circle cx="${fmtNum(xL + 14)}" cy="${fmtNum(yStageBot - 14)}" r="0.85" fill="${COL.vermilion}" fill-opacity="0.8"/>`
+    );
+
+    // 5. Corner & vertical acoustic side annotations
+    const leftEdgeTxt = `FREQ 60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LOG-MEL RADIAL`;
+    const rightEdgeTxt =
+      f0Runs.length > 0
+        ? 'F0 CONTOUR · PRAAT AUTOCORRELATION'
+        : 'RADIAL ASTROLABE · 324° TIME ARC';
+
+    lithoParts.push(
+      `<g font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.5" fill="${COL.slate}" fill-opacity="0.58">`,
+      `<text x="${fmtNum(xR - 24)}" y="${fmtNum(yStageTop + 15)}" text-anchor="end">ANECHOIC WAVEFRONT · 324°</text>`,
+      `<text x="${fmtNum(xL + 24)}" y="${fmtNum(yStageBot - 12)}" text-anchor="start">LINEAR TIME-DOMAIN GHOST · ${tMin.toFixed(2)}–${tMax.toFixed(2)}s</text>`,
+      `<text x="0" y="0" transform="translate(${fmtNum(xL + 11)} ${fmtNum(cy - 120)}) rotate(-90)" text-anchor="middle">${escapeXml(leftEdgeTxt)}</text>`,
+      `<text x="0" y="0" transform="translate(${fmtNum(xR - 11)} ${fmtNum(cy + 120)}) rotate(90)" text-anchor="middle">${escapeXml(rightEdgeTxt)}</text>`,
+      `</g>`
+    );
+
+    swissLithoStage = `<g id="swiss-litho-stage" clip-path="url(#${idPfx}stage-clip)">${lithoParts.join('')}</g>`;
+  }
+
   const paperBgGroup =
     config.bgMode === 'transparent'
       ? ''
       : `<g id="paper-bg">` +
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}paper-grad)"/>` +
-        `<path d="${renderCottonFibersPath(trimW, trimH, bleed)}" fill="none" stroke="rgba(97,87,71,0.024)" stroke-width="0.32"/>` +
+        `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}paper-tooth)"/>` +
+        `<path d="${renderCottonFibersPath(trimW, trimH, bleed)}" fill="none" stroke="rgba(97,87,71,0.032)" stroke-width="0.34"/>` +
+        swissLithoStage +
         `</g>`;
 
   // --------------------------------------------------------------------------
-  // #dial-base (Platter + Vinyl Disc + Gold Guides + Center Label)
+  // #dial-base: Monumental 180g Vinyl Disc (rDisc = 264) + Vermilion Center Label (rLabel = 85)
   // --------------------------------------------------------------------------
   const dialBaseParts: string[] = [];
-  // Platter ambient shadow & matte alabaster platter
+
+  // Subtle physical contact shadow beneath the 180g LP
   dialBaseParts.push(
-    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy + 10)}" r="${fmtNum(layout.rPlatter + 38)}" fill="url(#${idPfx}sh-platter)"/>`,
-    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(layout.rPlatter)}" fill="${COL.platter}" stroke="rgba(216,208,194,0.85)" stroke-width="0.65"/>`,
-    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy + 3)}" r="${fmtNum(VINYL_R_VINYL_EDGE + 10)}" fill="url(#${idPfx}sh-vinyl)"/>`
+    `<circle cx="${fmtNum(cx + 4)}" cy="${fmtNum(cy + 6)}" r="${fmtNum(rDisc + 12)}" fill="url(#${idPfx}disc-shadow)"/>`
   );
 
-  // Polar vinyl disc raster (or fallback black disc)
+  // Vinyl Disc surface
   if (discRaster?.dataUrl) {
+    // Scale discRaster (whose inner disc radius is VINYL_R_VINYL_EDGE = 144) to fill rDisc = 264 cleanly
+    const scaleFactor = rDisc / VINYL_R_VINYL_EDGE;
+    const imgW = discRaster.widthPt * scaleFactor;
+    const imgH = discRaster.heightPt * scaleFactor;
+    const imgX = cx - imgW * 0.5;
+    const imgY = cy - imgH * 0.5;
     dialBaseParts.push(
-      `<image x="${fmtNum(discRaster.xPt)}" y="${fmtNum(discRaster.yPt)}" width="${fmtNum(discRaster.widthPt)}" height="${fmtNum(discRaster.heightPt)}" href="${discRaster.dataUrl}" preserveAspectRatio="none"/>`
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc)}" fill="#161413"/>`,
+      `<image x="${fmtNum(imgX)}" y="${fmtNum(imgY)}" width="${fmtNum(imgW)}" height="${fmtNum(imgH)}" href="${discRaster.dataUrl}" preserveAspectRatio="none" clip-path="url(#${idPfx}disc-clip)"/>`,
+      // Delicate outer rim bevel & subtle groove micro-sheen
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc - 0.5)}" fill="none" stroke="#2D2926" stroke-width="1.0"/>`,
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rDisc - 2.2)}" fill="none" stroke="rgba(255,250,242,0.12)" stroke-width="0.5"/>`
     );
   } else {
-    dialBaseParts.push(
-      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(VINYL_R_VINYL_EDGE)}" fill="#151311"/>`
-    );
+    dialBaseParts.push(renderProceduralVinylDiscSvg(cx, cy, rDisc, rLabel, idPfx));
   }
 
-  // Concentric gold micro-guides & lead-in radial cuts
-  for (const [rr, op] of [
-    [VINYL_R_DEADWAX, 0.3],
-    [VINYL_R_SPEC_IN, 0.26],
-    [VINYL_R_SPEC_OUT, 0.42]
-  ] as const) {
-    dialBaseParts.push(
-      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rr)}" fill="none" stroke="${COL.gold}" stroke-opacity="${op}" stroke-width="0.5"/>`
-    );
-  }
-  for (const ed of [VINYL_START_DEG, VINYL_END_DEG]) {
-    const [x0, y0] = polarPtVinyl(cx, cy, VINYL_R_WAVE_IN, ed);
-    const [x1, y1] = polarPtVinyl(cx, cy, VINYL_R_TRUE_OUT, ed);
-    dialBaseParts.push(
-      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${COL.gold}" stroke-opacity="0.55" stroke-width="0.6"/>`
-    );
-  }
-
-  // Dynamic frequency labels at -94 deg (cleanly clear of headshell at -72..-76.8 deg)
-  if (hasAudio && config.showSpectrogram) {
-    const maxK = maxFreq / 1000;
-    const midK = maxK * 0.5;
-    const midLbl = Number.isInteger(midK) ? `${midK}k` : `${midK.toFixed(1)}k`;
-    const maxLbl = Number.isInteger(maxK) ? `${maxK}kHz` : `${maxK.toFixed(1)}kHz`;
-    for (const [frac, lbl] of [
-      [0, '0'],
-      [0.5, midLbl],
-      [1, maxLbl]
-    ] as const) {
-      const rf = VINYL_R_SPEC_IN + frac * (VINYL_R_SPEC_OUT - VINYL_R_SPEC_IN);
-      const [fx, fy] = polarPtVinyl(cx, cy, rf, -94.0);
-      dialBaseParts.push(
-        `<text x="${fmtNum(fx)}" y="${fmtNum(fy)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="5.5" fill="#B4A48A" text-anchor="middle" dominant-baseline="central">${escapeXml(lbl)}</text>`
-      );
-    }
-  }
-
-  // Warm Vermilion Center Record Label (uses evenodd annulus so spindle hole is genuinely transparent!)
-  const srLine =
-    hasAudio && audioSampleRate > 0
-      ? `${(audioSampleRate / 1000).toFixed(audioSampleRate % 1000 === 0 ? 0 : 1)} kHz MONO`
-      : 'TEXTGRID EDITION';
-  const [quoteL1, quoteL2] = wrapCenterLabelQuote(autoCopy.centerQuote);
-  const labelAnnulusPath =
-    `M ${fmtNum(cx - VINYL_R_LABEL)} ${fmtNum(cy)} ` +
-    `a ${fmtNum(VINYL_R_LABEL)} ${fmtNum(VINYL_R_LABEL)} 0 1 0 ${fmtNum(2 * VINYL_R_LABEL)} 0 ` +
-    `a ${fmtNum(VINYL_R_LABEL)} ${fmtNum(VINYL_R_LABEL)} 0 1 0 ${fmtNum(-2 * VINYL_R_LABEL)} 0 ` +
-    `M ${fmtNum(cx - VINYL_R_HOLE)} ${fmtNum(cy)} ` +
-    `a ${fmtNum(VINYL_R_HOLE)} ${fmtNum(VINYL_R_HOLE)} 0 1 0 ${fmtNum(2 * VINYL_R_HOLE)} 0 ` +
-    `a ${fmtNum(VINYL_R_HOLE)} ${fmtNum(VINYL_R_HOLE)} 0 1 0 ${fmtNum(-2 * VINYL_R_HOLE)} 0 Z`;
-
-  dialBaseParts.push(
-    `<path d="${labelAnnulusPath}" fill="${COL.red}" fill-rule="evenodd"/>`,
-    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(VINYL_R_LABEL - 5.0)}" fill="none" stroke="rgba(255,247,235,0.42)" stroke-width="0.55"/>`,
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 26.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="5.8" font-weight="600" letter-spacing="1.0" fill="${COL.whiteText}" text-anchor="middle" dominant-baseline="central">SIDE A · ${layout.duration.toFixed(2)} SEC</text>`,
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 16.8)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="5.6" fill="${COL.labelSub}" text-anchor="middle" dominant-baseline="central">${escapeXml(srLine)}</text>`
-  );
-  if (quoteL2) {
-    dialBaseParts.push(
-      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 16.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="6.4" font-weight="500" fill="${COL.whiteText}" text-anchor="middle" dominant-baseline="central">${escapeXml(quoteL1)}</text>`,
-      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 26.8)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="6.4" font-weight="500" fill="${COL.whiteText}" text-anchor="middle" dominant-baseline="central">${escapeXml(quoteL2)}</text>`
-    );
-  } else {
-    dialBaseParts.push(
-      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 21.0)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="6.6" font-weight="500" fill="${COL.whiteText}" text-anchor="middle" dominant-baseline="central">${escapeXml(quoteL1)}</text>`
-    );
-  }
-  // Center spindle hole rim (genuinely hollow when transparent, paper fill when on paper)
-  dialBaseParts.push(
-    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(VINYL_R_HOLE)}" fill="${config.bgMode === 'transparent' ? 'none' : COL.paper}" stroke="rgba(31,26,20,0.45)" stroke-width="0.8"/>`
-  );
-
-  // --------------------------------------------------------------------------
-  // #acoustic-traces (Waveform + F0 Pitch + 1:1 Rim + Silk Bezier Bridge)
-  // --------------------------------------------------------------------------
+  // Acoustic overlays engraved onto the 264pt vinyl disc (F0 filament + polar waveform track)
   const acousticParts: string[] = [];
+  const scaleToDisc = rDisc / VINYL_R_VINYL_EDGE;
 
-  // 1:1 Polar Waveform Ring
-  const rWaveMid = 0.5 * (VINYL_R_WAVE_IN + VINYL_R_WAVE_OUT);
-  const rWaveAmp = 0.46 * (VINYL_R_WAVE_OUT - VINYL_R_WAVE_IN);
-  acousticParts.push(
-    `<path d="${svgArcPathVinyl(cx, cy, rWaveMid, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="rgba(217,194,158,0.22)" stroke-width="0.4"/>`
-  );
+  // Lead-in & lead-out subtle golden radial cuts
+  for (const ed of [VINYL_START_DEG, VINYL_END_DEG]) {
+    const [x0, y0] = polarPtVinyl(cx, cy, rLabel + 12, ed);
+    const [x1, y1] = polarPtVinyl(cx, cy, rDisc - 5, ed);
+    acousticParts.push(
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${COL.gold}" stroke-opacity="0.34" stroke-width="0.55"/>`
+    );
+  }
+
+  // Engraved polar needle waveform ring
   if (config.showWaveform && waveformBins && waveformBins.length >= 4) {
     const nBins = waveformBins.length;
+    const rWaveMid = discRaster?.dataUrl ? 73.75 * scaleToDisc : rDisc - 16.0;
+    const rWaveAmp = discRaster?.dataUrl ? 5.2 * scaleToDisc : 9.0;
     const outerPts: string[] = [];
     const innerPts: string[] = [];
     for (let k = 0; k < nBins; k++) {
@@ -486,532 +823,546 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     }
     innerPts.reverse();
     acousticParts.push(
-      `<path d="${outerPts.join('')}${innerPts.join('')}Z" fill="rgba(242,212,148,0.90)"/>`
+      `<path d="${svgArcPathVinyl(cx, cy, rWaveMid, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="rgba(235,214,174,0.22)" stroke-width="0.45"/>`,
+      `<path d="${outerPts.join('')}${innerPts.join('')}Z" fill="rgba(242,216,158,0.88)"/>`
     );
   }
 
-  // F0 Pitch Contour Overlay
+  // Engraved F0 pitch filament
   if (config.showPitch && f0Runs.length > 0) {
+    const rF0In = discRaster?.dataUrl ? 84.0 * scaleToDisc : rLabel + 24.0;
+    const rF0Out = discRaster?.dataUrl ? 133.5 * scaleToDisc : rDisc - 32.0;
     for (const run of f0Runs) {
+      if (run.length < 2) continue;
       const pts: string[] = [];
       for (let i = 0; i < run.length; i++) {
-        const angF = timeToAngle(run[i].t, layout.bnds, layout.thetaLin);
-        const rF = VINYL_R_SPEC_IN + 5.0 + run[i].normF0 * (VINYL_R_SPEC_OUT - VINYL_R_SPEC_IN - 10.0);
+        const angF = linearTimeToDeg(run[i].t, tMin, duration);
+        const rF = rF0In + run[i].normF0 * (rF0Out - rF0In);
         const [px, py] = polarPtVinyl(cx, cy, rF, angF);
         pts.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(py, 1)}`);
       }
       const d = pts.join('');
       acousticParts.push(
-        `<path d="${d}" fill="none" stroke="rgba(18,15,13,0.88)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`,
-        `<path d="${d}" fill="none" stroke="${COL.cyan}" stroke-opacity="0.94" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round"/>`
+        `<path d="${d}" fill="none" stroke="rgba(16,14,12,0.85)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<path d="${d}" fill="none" stroke="#FFF8E8" stroke-opacity="0.72" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`,
+        `<path d="${d}" fill="none" stroke="#5CE1FF" stroke-opacity="0.96" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`
       );
     }
   }
 
-  // 1:1 True-Duration Reference Ring on Vinyl Rim + Silk Bezier Warp Bridge (Multi-Tier Coverage!)
-  const trueSpans = buildTrueDurationSpans(tg, layout);
-  const rWebOut = layout.rBridgeOut;
-  for (const sp of trueSpans) {
-    const dl0 = timeToAngle(sp.a, layout.bnds, layout.thetaLin);
-    const dl1 = timeToAngle(sp.b, layout.bnds, layout.thetaLin);
-    let fill: string;
-    if (sp.isEmpty) {
-      fill = 'rgba(82,74,66,0.75)';
-    } else if (!layout.ring0IsUmbrella && layout.rings.length >= 2) {
-      // Match active speaker's ring color (Ring 0 = Red, Ring 1 = Blue)
-      fill = sp.ringIndex === 0 ? COL.red : COL.rimBlue;
-    } else {
-      fill = sp.activeOrder % 2 === 0 ? COL.rimBlue : COL.red;
-    }
-    const p = svgSectorPathVinyl(cx, cy, VINYL_R_TRUE_IN, VINYL_R_TRUE_OUT, dl0, dl1);
-    if (p) acousticParts.push(`<path d="${p}" fill="${fill}"/>`);
-  }
+  // Warm Vermilion Center Record Label (rLabel = 85, even-odd annulus so spindle hole is hollow when transparent!)
+  const labelAnnulusPath =
+    `M ${fmtNum(cx - rLabel)} ${fmtNum(cy)} ` +
+    `a ${fmtNum(rLabel)} ${fmtNum(rLabel)} 0 1 0 ${fmtNum(2 * rLabel)} 0 ` +
+    `a ${fmtNum(rLabel)} ${fmtNum(rLabel)} 0 1 0 ${fmtNum(-2 * rLabel)} 0 ` +
+    `M ${fmtNum(cx - rHole)} ${fmtNum(cy)} ` +
+    `a ${fmtNum(rHole)} ${fmtNum(rHole)} 0 1 0 ${fmtNum(2 * rHole)} 0 ` +
+    `a ${fmtNum(rHole)} ${fmtNum(rHole)} 0 1 0 ${fmtNum(-2 * rHole)} 0 Z`;
 
-  // Delicate Silk Bezier Warp Bridge (True Time -> Adaptive Ring Angles)
-  if (layout.rings.length > 0) {
-    const rCp1 = VINYL_R_WEB_IN + 0.38 * (rWebOut - VINYL_R_WEB_IN);
-    const rCp2 = VINYL_R_WEB_IN + 0.64 * (rWebOut - VINYL_R_WEB_IN);
+  const srKhzShort =
+    hasAudio && audioSampleRate > 0
+      ? `${(audioSampleRate / 1000).toFixed(audioSampleRate % 1000 === 0 ? 0 : 1)} KHZ`
+      : 'TEXTGRID';
+  const rawTitle = config.copy.title.trim() || autoCopy.title || '声纹唱片';
+  const labelZhTitle = truncateByGraphemes(rawTitle, 96, `700 12px ${POSTER_CJK_SERIF_STACK}`);
+  const labelCatRaw = autoCopy.centerQuote ? `01 / ${autoCopy.centerQuote}` : '01 / VOICEPRINT';
+  const labelCat = truncateByGraphemes(
+    labelCatRaw.toUpperCase(),
+    112,
+    `700 8.5px ${POSTER_DISPLAY_SANS_STACK}`
+  );
+  const labelDurStr = `${duration.toFixed(2).padStart(5, '0')}s · ${srKhzShort} · MONO`;
 
-    for (const sp of trueSpans) {
-      if (sp.isEmpty) continue;
-      const dl0 = timeToAngle(sp.a, layout.bnds, layout.thetaLin);
-      const dl1 = timeToAngle(sp.b, layout.bnds, layout.thetaLin);
-      const dv0 = timeToAngle(sp.a, layout.bnds, layout.thetaVar);
-      const dv1 = timeToAngle(sp.b, layout.bnds, layout.thetaVar);
-      const [p0sX, p0sY] = polarPtVinyl(cx, cy, VINYL_R_WEB_IN, dl0);
-      const [c1sX, c1sY] = polarPtVinyl(cx, cy, rCp1, dl0);
-      const [c2sX, c2sY] = polarPtVinyl(cx, cy, rCp2, dv0);
-      const [p3sX, p3sY] = polarPtVinyl(cx, cy, rWebOut, dv0);
-      const [p3eX, p3eY] = polarPtVinyl(cx, cy, rWebOut, dv1);
-      const [c2eX, c2eY] = polarPtVinyl(cx, cy, rCp2, dv1);
-      const [c1eX, c1eY] = polarPtVinyl(cx, cy, rCp1, dl1);
-      const [p0eX, p0eY] = polarPtVinyl(cx, cy, VINYL_R_WEB_IN, dl1);
-      const largeOut = dv1 - dv0 > 180 ? 1 : 0;
-      const largeIn = dl1 - dl0 > 180 ? 1 : 0;
-      const dRib =
-        `M${fmtNum(p0sX)} ${fmtNum(p0sY)}` +
-        `C${fmtNum(c1sX)} ${fmtNum(c1sY)} ${fmtNum(c2sX)} ${fmtNum(c2sY)} ${fmtNum(p3sX)} ${fmtNum(p3sY)}` +
-        `A${fmtNum(rWebOut)} ${fmtNum(rWebOut)} 0 ${largeOut} 1 ${fmtNum(p3eX)} ${fmtNum(p3eY)}` +
-        `C${fmtNum(c2eX)} ${fmtNum(c2eY)} ${fmtNum(c1eX)} ${fmtNum(c1eY)} ${fmtNum(p0eX)} ${fmtNum(p0eY)}` +
-        `A${fmtNum(VINYL_R_WEB_IN)} ${fmtNum(VINYL_R_WEB_IN)} 0 ${largeIn} 0 ${fmtNum(p0sX)} ${fmtNum(p0sY)}Z`;
-      const ribCol =
-        !layout.ring0IsUmbrella && layout.rings.length >= 2
-          ? sp.ringIndex === 0
-            ? COL.red
-            : COL.blue
-          : sp.activeOrder % 2 === 0
-            ? COL.blue
-            : COL.red;
-      acousticParts.push(`<path d="${dRib}" fill="${ribCol}" fill-opacity="0.105"/>`);
-    }
-
-    for (let i = 0; i < layout.bnds.length; i++) {
-      const tVal = layout.bnds[i];
-      const dl = layout.thetaLin[i];
-      const dv = layout.thetaVar[i];
-      const [p0x, p0y] = polarPtVinyl(cx, cy, VINYL_R_WEB_IN, dl);
-      const [c1x, c1y] = polarPtVinyl(cx, cy, rCp1, dl);
-      const [c2x, c2y] = polarPtVinyl(cx, cy, rCp2, dv);
-      const [p3x, p3y] = polarPtVinyl(cx, cy, rWebOut, dv);
-      const isWord = hasBoundaryNear(layout.wordBoundaries, tVal);
-      const isSyl = !isWord && hasBoundaryNear(layout.sylBoundaries, tVal);
-      const stroke = isWord ? COL.sub : isSyl ? COL.sub : COL.dim;
-      const op = isWord ? 0.54 : isSyl ? 0.35 : 0.24;
-      const sw = isWord ? 0.7 : isSyl ? 0.5 : 0.38;
-      acousticParts.push(
-        `<path d="M${fmtNum(p0x)} ${fmtNum(p0y)}C${fmtNum(c1x)} ${fmtNum(c1y)} ${fmtNum(c2x)} ${fmtNum(c2y)} ${fmtNum(p3x)} ${fmtNum(p3y)}" fill="none" stroke="${stroke}" stroke-opacity="${op}" stroke-width="${sw}"/>`
-      );
-    }
-  }
+  dialBaseParts.push(
+    `<path d="${labelAnnulusPath}" fill="${COL.vermilion}" fill-rule="evenodd"/>`,
+    // Outer ring (rLabel - 4.5) and inner ring hugging spindle hole (r = 15)
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rLabel - 4.5)}" fill="none" stroke="${COL.ink}" stroke-opacity="0.34" stroke-width="0.7"/>`,
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="15" fill="none" stroke="${COL.ink}" stroke-opacity="0.34" stroke-width="0.6"/>`,
+    // Curved ivory knockout perimeter typography
+    renderCurvedArcTextSvg({
+      cx,
+      cy,
+      r: rLabel - 11.0,
+      centerDeg: -90,
+      text: 'TGRID ACOUSTIC ARCHIVE · PRESSING 01',
+      fontSize: 6.5,
+      fontWeight: 500,
+      fontFamily: POSTER_MONO_STACK,
+      fill: COL.ivory,
+      fillOpacity: 0.92,
+      letterSpacing: 0.75,
+      maxArcDeg: 148,
+      flipBottom: true
+    }),
+    renderCurvedArcTextSvg({
+      cx,
+      cy,
+      r: rLabel - 11.0,
+      centerDeg: 90,
+      text: 'VOICED SPEECH · BREATH · SIBILANT · WHISPER',
+      fontSize: 6.0,
+      fontWeight: 500,
+      fontFamily: POSTER_MONO_STACK,
+      fill: COL.ivory,
+      fillOpacity: 0.92,
+      letterSpacing: 0.55,
+      maxArcDeg: 150,
+      flipBottom: true
+    }),
+    // Horizontal center hairline rules flanking the spindle
+    `<line x1="${fmtNum(cx - 56)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx - 19)}" y2="${fmtNum(cy)}" stroke="${COL.ivory}" stroke-opacity="0.72" stroke-width="0.6"/>`,
+    `<line x1="${fmtNum(cx + 19)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx + 56)}" y2="${fmtNum(cy)}" stroke="${COL.ivory}" stroke-opacity="0.72" stroke-width="0.6"/>`,
+    // Center stacked ivory knockout typography
+    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 39)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" letter-spacing="0.7" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">SIDE A · 33 ⅓ RPM</text>`,
+    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 24)}" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="12" font-weight="700" letter-spacing="1.5" fill="${COL.ivory}" fill-opacity="0.95" text-anchor="middle" dominant-baseline="central">${escapeXml(labelZhTitle)}</text>`,
+    `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 24)}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">${escapeXml(labelCat)}</text>`,
+    `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 37)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.0" letter-spacing="0.25" fill="${COL.ivory}" fill-opacity="0.88" text-anchor="middle" dominant-baseline="central">${escapeXml(labelDurStr)}</text>`,
+    // Reverse-knockout spindle hole + charcoal rim
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rHole)}" fill="${config.bgMode === 'transparent' ? 'none' : COL.paper}" stroke="${COL.ink}" stroke-opacity="0.75" stroke-width="1.3"/>`
+  );
 
   // --------------------------------------------------------------------------
-  // #interval-rings (Dynamic 1..6 Concentric Interval Rings + 12 o'clock Labels)
+  // #astrolabe-rings: Open Swiss Archival Astrolabe Outer Ring (ZERO solid donut blocks!)
   // --------------------------------------------------------------------------
-  const ringsParts: string[] = [];
-  for (let rIdx = 0; rIdx < layout.rings.length; rIdx++) {
-    const ring = layout.rings[rIdx];
-    const style = VINYL_RING_STYLES[Math.min(rIdx, VINYL_RING_STYLES.length - 1)];
-    const tier = tg.tiers[ring.tierIdx];
-    const fontFamily = ring.isIpaLike ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-    const fontWeight = ring.isIpaLike ? 400 : 500;
-    const rThick = ring.rOut - ring.rIn;
+  const astroParts: string[] = [];
 
-    // Whisper-light empty-groove hairline rails along full active span
-    ringsParts.push(
-      `<path d="${svgArcPathVinyl(cx, cy, ring.rIn + 0.6, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.hairline}" stroke-opacity="0.68" stroke-width="0.45"/>`,
-      `<path d="${svgArcPathVinyl(cx, cy, ring.rOut - 0.6, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.hairline}" stroke-opacity="0.68" stroke-width="0.45"/>`
+  // Fine orbit rail (rOrbit = 276) & outer reference hairline (rOuterRef = 358)
+  astroParts.push(
+    `<path d="${svgArcPathVinyl(cx, cy, rOrbit, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.slate}" stroke-opacity="0.85" stroke-width="0.6"/>`,
+    `<path d="${svgArcPathVinyl(cx, cy, rOuterRef, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.slate}" stroke-opacity="0.46" stroke-width="0.45"/>`
+  );
+
+  // Adaptive precision time ticks along rOrbit = 276
+  const majorStep =
+    duration <= 8
+      ? 1.0
+      : duration <= 20
+        ? 2.0
+        : duration <= 60
+          ? 5.0
+          : duration <= 180
+            ? 15.0
+            : Math.ceil(duration / 10);
+  const minorSubdiv = 4;
+  const minorStep = majorStep / minorSubdiv;
+  const nMinor = Math.floor(duration / minorStep);
+
+  for (let i = 0; i <= nMinor; i++) {
+    const dt = i * minorStep;
+    const ang = linearTimeToDeg(tMin + dt, tMin, duration);
+    const isMajor = i % minorSubdiv === 0;
+    const r0 = rOrbit;
+    const r1 = rOrbit + (isMajor ? 9.0 : 4.5);
+    const [x0, y0] = polarPtVinyl(cx, cy, r0, ang);
+    const [x1, y1] = polarPtVinyl(cx, cy, r1, ang);
+    astroParts.push(
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${COL.ink}" stroke-opacity="0.8" stroke-width="${isMajor ? '0.9' : '0.5'}"/>`
     );
-
-    let voicedCounter = 0;
-    for (const iv of tier.intervals) {
-      const a = Math.max(layout.tMin, iv.xmin);
-      const b = Math.min(layout.tMax, iv.xmax);
-      if (b <= a + 1e-7) continue;
-      const deg0 = timeToAngle(a, layout.bnds, layout.thetaVar);
-      const deg1 = timeToAngle(b, layout.bnds, layout.thetaVar);
-      const txt = resolvePosterText(iv.text);
-
-      if (!txt) {
-        for (const db of [deg0, deg1]) {
-          const [ax, ay] = polarPtVinyl(cx, cy, ring.rIn + 0.6, db);
-          const [bx, by] = polarPtVinyl(cx, cy, ring.rOut - 0.6, db);
-          ringsParts.push(
-            `<line x1="${fmtNum(ax)}" y1="${fmtNum(ay)}" x2="${fmtNum(bx)}" y2="${fmtNum(by)}" stroke="${COL.hairline}" stroke-opacity="0.8" stroke-width="0.45"/>`
-          );
-        }
-        continue;
-      }
-
-      const fillC = voicedCounter++ % 2 === 0 ? style.even : style.odd;
-      const secPath = svgSectorPathVinyl(cx, cy, ring.rIn, ring.rOut, deg0, deg1);
-      if (secPath) {
-        ringsParts.push(`<path d="${secPath}" fill="${fillC}"/>`);
-      }
-
-      for (const ds of [deg0, deg1]) {
-        const [ax, ay] = polarPtVinyl(cx, cy, ring.rIn - 0.2, ds);
-        const [bx, by] = polarPtVinyl(cx, cy, ring.rOut + 0.2, ds);
-        ringsParts.push(
-          `<line x1="${fmtNum(ax)}" y1="${fmtNum(ay)}" x2="${fmtNum(bx)}" y2="${fmtNum(by)}" stroke="${COL.platter}" stroke-width="0.95"/>`
-        );
-      }
-
-      ringsParts.push(
-        renderVinylArcTextSvg({
+    if (isMajor) {
+      const lblAng = i === 0 ? ang - 3.6 : ang;
+      const lblTxt = `${(tMin + dt).toFixed(majorStep >= 1 ? 1 : 2)}s`;
+      astroParts.push(
+        renderCurvedArcTextSvg({
           cx,
           cy,
-          rMid: ring.rMid,
-          rThick,
-          degStart: deg0,
-          degEnd: deg1,
-          text: txt,
-          fontSize: ring.fontSize,
-          fontWeight,
-          fontFamily,
-          fill: style.text,
-          singleUnit: style.singleUnit || ring.isIpaLike
+          r: rTickLbl,
+          centerDeg: lblAng,
+          text: lblTxt,
+          fontSize: 8.5,
+          fontWeight: 400,
+          fontFamily: POSTER_MONO_STACK,
+          fill: COL.slate,
+          fillOpacity: 0.92,
+          letterSpacing: 0.3,
+          flipBottom: true
         })
       );
     }
-
-    // 12 o'clock (-93.5 deg) layer index label (crisp & legible inside the 36-deg open wedge)
-    const [lx, ly] = polarPtVinyl(cx, cy, ring.rMid, -93.5);
-    const labelFs = layout.rings.length <= 3 ? 6.8 : 6.1;
-    const shortName = truncateByGraphemes(ring.name, 66, `600 ${labelFs}px ${POSTER_SANS_STACK}`);
-    ringsParts.push(
-      `<text x="${fmtNum(lx)}" y="${fmtNum(ly)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(labelFs, 1)}" font-weight="600" fill="${style.label}" text-anchor="middle" dominant-baseline="central">${rIdx + 1} ${escapeXml(shortName)}</text>`
+  }
+  // End-cap tick at VINYL_END_DEG
+  {
+    const [x0, y0] = polarPtVinyl(cx, cy, rOrbit - 2.0, VINYL_END_DEG);
+    const [x1, y1] = polarPtVinyl(cx, cy, rOrbit + 10.0, VINYL_END_DEG);
+    astroParts.push(
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${COL.ink}" stroke-opacity="0.82" stroke-width="0.9"/>`
     );
   }
 
-  // --------------------------------------------------------------------------
-  // #point-dial (Tone Orbit, Time Axis, Point Markers, Braun Tonearm)
-  // --------------------------------------------------------------------------
-  const pointDialParts: string[] = [];
+  // Slender acoustic state arcs along rVad = 287 (vermilion speech, Prussian whisper, dashed slate breath)
+  const renderStateArc = (t0: number, t1: number, regime: AcousticRegime): void => {
+    if (regime === 'sil') return;
+    const a0 = linearTimeToDeg(t0, tMin, duration);
+    const a1 = Math.max(a0 + 0.8, linearTimeToDeg(t1, tMin, duration));
+    const d = svgArcPathVinyl(cx, cy, rVad, a0, a1);
+    if (!d) return;
+    if (regime === 'speech') {
+      astroParts.push(`<path d="${d}" fill="none" stroke="${COL.vermilion}" stroke-width="3.75"/>`);
+    } else if (regime === 'whisper') {
+      astroParts.push(`<path d="${d}" fill="none" stroke="${COL.prussian}" stroke-width="2.75"/>`);
+    } else if (regime === 'breath') {
+      astroParts.push(
+        `<path d="${d}" fill="none" stroke="${COL.slate}" stroke-width="2.25" stroke-dasharray="2 2.5"/>`
+      );
+    }
+  };
 
-  if (layout.pointTierName) {
-    pointDialParts.push(
-      `<path d="${svgArcPathVinyl(cx, cy, layout.rTone, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.dim}" stroke-opacity="0.72" stroke-width="0.6" stroke-dasharray="1.5 2.4"/>`
-    );
-    const [lx, ly] = polarPtVinyl(cx, cy, layout.rTone + 0.5, -93.5);
-    const ptLabelFs = layout.rings.length <= 3 ? 6.8 : 6.1;
-    const shortPtName = truncateByGraphemes(layout.pointTierName, 66, `600 ${ptLabelFs}px ${POSTER_SANS_STACK}`);
-    pointDialParts.push(
-      `<text x="${fmtNum(lx)}" y="${fmtNum(ly)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(ptLabelFs, 1)}" font-weight="600" fill="${COL.red}" text-anchor="middle" dominant-baseline="central">${layout.rings.length + 1} ${escapeXml(shortPtName)}</text>`
-    );
+  if (model.vadTier) {
+    for (const iv of model.vadTier.intervals) {
+      const a = Math.max(tMin, iv.xmin);
+      const b = Math.min(tMax, iv.xmax);
+      if (b <= a + 1e-6) continue;
+      renderStateArc(a, b, classifyVadLabel(iv.text));
+    }
+  } else {
+    for (const u of model.utterances) {
+      renderStateArc(u.t0, u.t1, u.regime);
+    }
   }
 
-  // Outer timestamp scale arc
-  pointDialParts.push(
-    `<path d="${svgArcPathVinyl(cx, cy, layout.rTimeAxis, VINYL_START_DEG, VINYL_END_DEG)}" fill="none" stroke="${COL.ink}" stroke-opacity="0.52" stroke-width="0.65"/>`
+  // Open paper-ground curved utterances (rUtt = 323) & IPA/secondary tier (rIpa = 344) with radial start pins
+  const nUtts = model.utterances.length;
+  const baseUttFs = nUtts <= 10 ? 17.0 : nUtts <= 22 ? 12.5 : 9.5;
+  const baseIpaFs = nUtts <= 10 ? 9.5 : nUtts <= 22 ? 7.6 : 6.4;
+
+  for (let idx = 0; idx < model.utterances.length; idx++) {
+    const u = model.utterances[idx];
+    const angStart = linearTimeToDeg(u.t0, tMin, duration);
+    const angEnd = linearTimeToDeg(u.t1, tMin, duration);
+    const angMid = 0.5 * (angStart + angEnd);
+    const spanDeg = Math.max(3.5, angEnd - angStart);
+
+    // Slender radial start pin + dot from rVad + 2.5 to rUtt - 11
+    const pinColor =
+      u.regime === 'speech' ? COL.vermilion : u.regime === 'whisper' ? COL.prussian : COL.slate;
+    const [p0x, p0y] = polarPtVinyl(cx, cy, rVad + 2.5, angStart);
+    const [p1x, p1y] = polarPtVinyl(cx, cy, rUtt - 11.0, angStart);
+    astroParts.push(
+      `<line x1="${fmtNum(p0x)}" y1="${fmtNum(p0y)}" x2="${fmtNum(p1x)}" y2="${fmtNum(p1y)}" stroke="${pinColor}" stroke-width="0.65"${u.isBreath ? ' stroke-dasharray="1.3 1.8"' : ''}/>`,
+      `<circle cx="${fmtNum(p0x)}" cy="${fmtNum(p0y)}" r="1.9" fill="${pinColor}"/>`
+    );
+
+    if (u.isBreath) {
+      astroParts.push(
+        renderCurvedArcTextSvg({
+          cx,
+          cy,
+          r: rUtt + 2.0,
+          centerDeg: angMid + 2.0,
+          text: 'BREATH',
+          fontSize: 8.5,
+          fontWeight: 500,
+          fontFamily: POSTER_MONO_STACK,
+          fill: COL.slate,
+          fillOpacity: 0.92,
+          letterSpacing: 0.7,
+          maxArcDeg: Math.max(14, spanDeg * 1.4),
+          flipBottom: true
+        })
+      );
+      continue;
+    }
+
+    const uttFill = u.regime === 'speech' ? COL.ink : COL.prussian;
+    const nudgeDeg = idx === 0 && spanDeg < 22 ? -1.2 : 0;
+    astroParts.push(
+      renderCurvedArcTextSvg({
+        cx,
+        cy,
+        r: rUtt,
+        centerDeg: angMid + nudgeDeg,
+        text: u.label,
+        fontSize: baseUttFs,
+        fontWeight: 700,
+        fontFamily: POSTER_CJK_SERIF_STACK,
+        fill: uttFill,
+        letterSpacing: 1.0,
+        maxArcDeg: Math.max(16, spanDeg * 1.15),
+        flipBottom: true
+      })
+    );
+
+    if (u.secondaryText) {
+      const ipaFill =
+        idx === 0 && u.regime === 'speech'
+          ? COL.vermilion
+          : u.regime === 'speech'
+            ? COL.slate
+            : COL.prussian;
+      const ipaOp = u.regime === 'speech' ? 0.92 : 0.84;
+      astroParts.push(
+        renderCurvedArcTextSvg({
+          cx,
+          cy,
+          r: rIpa,
+          centerDeg: angMid + nudgeDeg,
+          text: u.secondaryText,
+          fontSize: baseIpaFs,
+          fontWeight: 400,
+          fontFamily: model.secondaryIsIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK,
+          fill: ipaFill,
+          fillOpacity: ipaOp,
+          letterSpacing: 0.25,
+          maxArcDeg: Math.max(18, spanDeg * 1.18),
+          flipBottom: true
+        })
+      );
+    }
+  }
+
+  // Optional Point Tier markers (delicate vermilion radial ticks on outer reference orbit)
+  if (layout.points.length > 0) {
+    for (const pt of layout.points) {
+      const ang = linearTimeToDeg(pt.time, tMin, duration);
+      const [px0, py0] = polarPtVinyl(cx, cy, rOuterRef - 3.5, ang);
+      const [px1, py1] = polarPtVinyl(cx, cy, rOuterRef + 5.5, ang);
+      const [lx, ly] = polarPtVinyl(cx, cy, rOuterRef + 12.5, ang);
+      const numStr = String(pt.idx + 1).padStart(2, '0');
+      astroParts.push(
+        `<line x1="${fmtNum(px0)}" y1="${fmtNum(py0)}" x2="${fmtNum(px1)}" y2="${fmtNum(py1)}" stroke="${COL.vermilion}" stroke-width="0.7"/>`,
+        `<circle cx="${fmtNum(px0)}" cy="${fmtNum(py0)}" r="1.6" fill="${COL.vermilion}"/>`,
+        `<text x="${fmtNum(lx)}" y="${fmtNum(ly)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.8" font-weight="700" fill="${COL.vermilion}" text-anchor="middle" dominant-baseline="central">${numStr}</text>`
+      );
+    }
+  }
+
+  // 12 o'clock wedge lead-in labels (zero overlap with Braun tonearm)
+  astroParts.push(
+    `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 43)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" letter-spacing="0.4" fill="${COL.vermilion}" fill-opacity="0.92">0.00s LEAD-IN</text>`,
+    `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 32)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.3" fill="${COL.slate}" fill-opacity="0.88">324° GROOVE →</text>`
   );
-  for (const ed of [VINYL_START_DEG, VINYL_END_DEG]) {
-    const [ax, ay] = polarPtVinyl(cx, cy, layout.rTimeAxis - 2.2, ed);
-    const [bx, by] = polarPtVinyl(cx, cy, layout.rTimeAxis + 5.2, ed);
-    pointDialParts.push(
-      `<line x1="${fmtNum(ax)}" y1="${fmtNum(ay)}" x2="${fmtNum(bx)}" y2="${fmtNum(by)}" stroke="${COL.ink}" stroke-width="1.0"/>`
-    );
-  }
 
-  // Pre-adjust endpoint point badge angles so badges stay clear of `0` and `tMax` endpoint timestamps
-  const resolvedPoints = layout.points.map((pt) => {
-    let degBadge = pt.badgeAngleDeg;
-    if (degBadge - VINYL_START_DEG < 5.0) {
-      degBadge = Math.min(VINYL_END_DEG - 4.5, VINYL_START_DEG + 5.2);
-    } else if (VINYL_END_DEG - degBadge < 5.2) {
-      degBadge = Math.max(VINYL_START_DEG + 4.5, VINYL_END_DEG - 5.4);
-    }
-    return { pt, degBadge };
-  });
-
-  // Collision-avoided timestamp ticks:
-  // Suppress interior (non-endpoint) timestamp labels that fall within ±3.8 deg of any point marker
-  // ray so ZERO red leader lines ever impale or cross timestamp numerals!
-  const tickItems = layout.bnds.map((tVal) => {
-    const deg = timeToAngle(tVal, layout.bnds, layout.thetaVar);
-    let prio = 1;
-    if (Math.abs(tVal - layout.tMin) < 1e-7 || Math.abs(tVal - layout.tMax) < 1e-7) prio = 5;
-    else if (hasBoundaryNear(layout.wordBoundaries, tVal)) prio = 4;
-    else if (hasBoundaryNear(layout.sylBoundaries, tVal)) prio = 3;
-    else if (hasBoundaryNear(layout.broadBoundaries, tVal)) prio = 2;
-    return { t: tVal, deg, prio, str: formatCleanSecTick(tVal, layout.tMin, layout.tMax), showLabel: false };
-  });
-
-  const hitsAnyPointRay = (deg: number): boolean =>
-    resolvedPoints.some(({ pt, degBadge }) => {
-      const lo = Math.min(pt.trueAngleDeg, degBadge) - 3.8;
-      const hi = Math.max(pt.trueAngleDeg, degBadge) + 3.8;
-      return deg >= lo && deg <= hi;
-    });
-
-  const acceptedDegs: number[] = [];
-  const minTickSep = 10.5;
-  for (const item of [...tickItems].sort((a, b) => b.prio - a.prio || a.deg - b.deg)) {
-    if (item.t > layout.tMin + 1e-7 && item.t - layout.tMin < 0.02 && item.prio < 5) continue;
-    if (item.prio < 5 && hitsAnyPointRay(item.deg)) continue;
-    if (acceptedDegs.every((ad) => Math.abs(item.deg - ad) >= minTickSep)) {
-      item.showLabel = true;
-      acceptedDegs.push(item.deg);
-    }
-  }
-
-  const tickFontCss = `400 6.4px ${POSTER_MONO_STACK}`;
-  const labelBoxes: Array<{ deg: number; rOut: number }> = [];
-  for (const item of tickItems) {
-    const tLen = item.prio >= 3 ? 4.0 : 2.4;
-    const [p0x, p0y] = polarPtVinyl(cx, cy, layout.rTimeAxis, item.deg);
-    const [p1x, p1y] = polarPtVinyl(cx, cy, layout.rTimeAxis + tLen, item.deg);
-    pointDialParts.push(
-      `<line x1="${fmtNum(p0x)}" y1="${fmtNum(p0y)}" x2="${fmtNum(p1x)}" y2="${fmtNum(p1y)}" stroke="${COL.sub}" stroke-opacity="${item.prio >= 3 ? 0.72 : 0.42}" stroke-width="${item.prio >= 3 ? 0.6 : 0.45}"/>`
-    );
-    if (!item.showLabel) continue;
-    const rLbl = layout.rTimeAxis + 6.0;
-    const [px, py] = polarPtVinyl(cx, cy, rLbl, item.deg);
-    const rad = (item.deg * Math.PI) / 180;
-    const isLeft = Math.cos(rad) < -0.01;
-    const rotDeg = isLeft ? item.deg + 180 : item.deg;
-    const anchor = isLeft ? 'end' : 'start';
-    pointDialParts.push(
-      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.4" fill="${COL.tickInk}" text-anchor="${anchor}" dominant-baseline="central">${escapeXml(item.str)}</text>`
-    );
-    const measuredW = measurePx(item.str, tickFontCss);
-    labelBoxes.push({ deg: item.deg, rOut: layout.rTimeAxis + 7.5 + measuredW });
-  }
-
-  // Jewel-like Vermilion Point Markers (`01`..`K`) with zero-crossing timestamp clearance
-  for (const { pt, degBadge } of resolvedPoints) {
-    const degAnchor = pt.trueAngleDeg;
-    const radBadge = (degBadge * Math.PI) / 180;
-
-    const [ax, ay] = polarPtVinyl(cx, cy, layout.rTone, degAnchor);
-    pointDialParts.push(
-      `<circle cx="${fmtNum(ax)}" cy="${fmtNum(ay)}" r="2.2" fill="${COL.red}" stroke="${COL.platter}" stroke-width="1.2"/>`
-    );
-
-    let hitRMax: number | null = null;
-    for (const lb of labelBoxes) {
-      const lo = Math.min(degAnchor, degBadge) - 3.6;
-      const hi = Math.max(degAnchor, degBadge) + 3.6;
-      if (lb.deg >= lo && lb.deg <= hi) {
-        hitRMax = Math.max(hitRMax ?? 0, lb.rOut + 4.5);
-      }
-    }
-    const rDotOut = Math.max(layout.rTimeAxis + 27.5, hitRMax ? hitRMax + 8.5 : 0);
-
-    const [s0x, s0y] = polarPtVinyl(cx, cy, layout.rTone + 2.6, degAnchor);
-    const [sMidX, sMidY] = polarPtVinyl(cx, cy, layout.rTimeAxis + 2.5, degAnchor);
-    const [sEndX, sEndY] = polarPtVinyl(cx, cy, rDotOut - 3.4, degBadge);
-
-    if (hitRMax !== null) {
-      const [s2x, s2y] = polarPtVinyl(cx, cy, hitRMax + 1.5, degBadge);
-      pointDialParts.push(
-        `<line x1="${fmtNum(s0x)}" y1="${fmtNum(s0y)}" x2="${fmtNum(sMidX)}" y2="${fmtNum(sMidY)}" stroke="${COL.red}" stroke-opacity="0.65" stroke-width="0.62"/>`,
-        `<line x1="${fmtNum(s2x)}" y1="${fmtNum(s2y)}" x2="${fmtNum(sEndX)}" y2="${fmtNum(sEndY)}" stroke="${COL.red}" stroke-opacity="0.65" stroke-width="0.62"/>`
-      );
-    } else if (Math.abs(degBadge - degAnchor) >= 0.4) {
-      pointDialParts.push(
-        `<polyline points="${fmtNum(s0x)},${fmtNum(s0y)} ${fmtNum(sMidX)},${fmtNum(sMidY)} ${fmtNum(sEndX)},${fmtNum(sEndY)}" fill="none" stroke="${COL.red}" stroke-opacity="0.65" stroke-width="0.62"/>`
-      );
-    } else {
-      pointDialParts.push(
-        `<line x1="${fmtNum(s0x)}" y1="${fmtNum(s0y)}" x2="${fmtNum(sEndX)}" y2="${fmtNum(sEndY)}" stroke="${COL.red}" stroke-opacity="0.65" stroke-width="0.62"/>`
-      );
-    }
-
-    const [dxO, dyO] = polarPtVinyl(cx, cy, rDotOut, degBadge);
-    const lblOff = 10.8 + 3.0 * Math.abs(Math.cos(radBadge));
-    const [nx, ny] = polarPtVinyl(cx, cy, rDotOut + lblOff, degBadge);
-    const numStr = String(pt.idx + 1).padStart(2, '0');
-    pointDialParts.push(
-      `<circle cx="${fmtNum(dxO)}" cy="${fmtNum(dyO)}" r="2.3" fill="${COL.red}"/>`,
-      `<text x="${fmtNum(nx)}" y="${fmtNum(ny)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.6" font-weight="700" fill="${COL.red}" text-anchor="middle" dominant-baseline="central">${numStr}</text>`
-    );
-  }
-
-  // Straight-wand Braun TP1 Tonearm
-  pointDialParts.push(renderBraunTonearmSvg(cx, cy, layout.rPlatter, idPfx));
+  // Dieter Rams / Braun SK4 straight-wand tonearm
+  const tonearmSvg = renderBraunTonearmSvg(cx, cy, rDisc);
 
   // --------------------------------------------------------------------------
-  // #editorial-copy (Header, 2-Column Tracklist/Directory, Bottom Legend)
+  // #editorial-copy: Top Swiss Archival Masthead (y=44..238) + Bottom 3-Col Colophon (y=1003..1157)
   // --------------------------------------------------------------------------
   let editorialGroup = '';
   if (!isEmblem && !config.pureVisual) {
     const edParts: string[] = [];
-    const titleStr = config.copy.title.trim() || autoCopy.title;
-    const subStr = config.copy.subtitle.trim() || autoCopy.subtitle;
-    const footStr = config.copy.footer.trim();
 
-    // Top-right metadata + Swiss title lockup
+    // --- A. TOP SWISS ARCHIVAL MASTHEAD (y = 44 .. 238) ---
+    const srMetaStr =
+      hasAudio && audioSampleRate > 0
+        ? `${Math.round(audioSampleRate).toLocaleString('en-US')} HZ · 16-BIT MONO`
+        : 'TEXTGRID ARCHIVE · VECTOR';
+    const durMetaStr = `DURATION ${duration.toFixed(2).padStart(5, '0')} SEC`;
+    const sideMetaStr = autoCopy.sideLabel || 'SIDE A · 33 ⅓ RPM';
+
+    const titleZh = config.copy.title.trim() || autoCopy.title || '声纹唱片';
+    const customSub = config.copy.subtitle.trim();
+
+    // Derive up to 2 epigraph quote lines (preferring explicit subtitle override, else spoken utterances)
+    let epLine1 = '';
+    let epLine2 = '';
+    if (customSub) {
+      const splitParts = customSub.split(/[|/\\\n]+/).map((s) => s.trim()).filter(Boolean);
+      epLine1 = splitParts[0] || customSub;
+      epLine2 = splitParts[1] || '';
+    } else {
+      const spoken = model.utterances.filter((u) => !u.isBreath).map((u) => u.label);
+      if (spoken.length >= 2) {
+        const halfIdx = Math.ceil(spoken.length / 2);
+        const s1 = spoken.slice(0, halfIdx).join('');
+        const s2 = spoken.slice(halfIdx).join('');
+        epLine1 = s1.startsWith('「') ? s1 : `「${s1}」`;
+        epLine2 = s2.startsWith('「') ? s2 : `「${s2}」`;
+      } else if (spoken.length === 1) {
+        epLine1 = spoken[0].startsWith('「') ? spoken[0] : `「${spoken[0]}」`;
+        epLine2 = autoCopy.subtitle || '';
+      } else {
+        epLine1 = autoCopy.subtitle || '';
+      }
+    }
+
+    const subTagline = model.vadTier
+      ? 'DYNAMIC STUDY · VOICED SPEECH TO WHISPER'
+      : `ACOUSTIC STUDY · ${Math.max(1, layout.rings.length)} TIERS · 324° GROOVE`;
+
+    const pivY = cy - rDisc - 77.0;
+
     edParts.push(
-      `<text x="${fmtNum(trimW - marginX)}" y="72" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" letter-spacing="1.6" fill="${COL.dim}" text-anchor="end">${escapeXml(autoCopy.sideLabel)}</text>`,
-      `<text x="${fmtNum(marginX - 2)}" y="96" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="49" font-weight="800" letter-spacing="-1.6" fill="${COL.ink}">ANATOMY OF</text>`,
-      `<text x="${fmtNum(marginX - 2)}" y="146" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="49" font-weight="800" letter-spacing="-1.6" fill="${COL.ink}">A VOICE</text>`,
-      `<text x="${fmtNum(marginX + 216)}" y="144" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="19.5" font-weight="500" letter-spacing="1.1" fill="${COL.red}">${escapeXml(truncateByGraphemes(titleStr, 540, `500 19.5px ${POSTER_SANS_STACK}`))}</text>`,
-      `<text x="${fmtNum(marginX)}" y="180" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="10.4" fill="#5A534B">${escapeXml(truncateByGraphemes(subStr, trimW - 2 * marginX, `400 10.4px ${POSTER_SANS_STACK}`))}</text>`
+      // Top structural rule & 4-column equal-width telemetry bar
+      `<line x1="${fmtNum(xL)}" y1="44" x2="${fmtNum(xR)}" y2="44" stroke="${COL.ink}" stroke-width="1.05"/>`,
+      `<g font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="9" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.88">`,
+      `<text x="${fmtNum(xL)}" y="61">ARCHIVE NO. TG-01</text>`,
+      `<text x="255" y="61">${escapeXml(srMetaStr)}</text>`,
+      `<text x="470" y="61">${escapeXml(durMetaStr)}</text>`,
+      `<text x="${fmtNum(xR)}" y="61" text-anchor="end">${escapeXml(sideMetaStr)}</text>`,
+      `</g>`,
+      `<line x1="${fmtNum(xL)}" y1="72" x2="${fmtNum(xR)}" y2="72" stroke="${COL.ink}" stroke-width="0.55"/>`,
+      // Left monumental display title (font-size="66")
+      `<text x="${fmtNum(xL - 1)}" y="146" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="66" font-weight="900" letter-spacing="-1.0" fill="${COL.ink}">ANATOMY</text>`,
+      `<text x="${fmtNum(xL - 1)}" y="215" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="66" font-weight="900" letter-spacing="-1.0" fill="${COL.ink}">OF A VOICE</text>`,
+      // Right carved vermilion white-in-red seal 「壹」
+      `<rect x="${fmtNum(xR - 32)}" y="94" width="32" height="32" rx="2.5" fill="${COL.vermilion}"/>`,
+      `<rect x="${fmtNum(xR - 29.5)}" y="96.5" width="27" height="27" rx="1.5" fill="none" stroke="${COL.paper}" stroke-width="0.9"/>`,
+      `<text x="${fmtNum(xR - 16)}" y="110.5" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="19.5" font-weight="700" fill="${COL.paper}" text-anchor="middle" dominant-baseline="central">壹</text>`,
+      // Right asymmetric Songti Chinese title
+      `<text x="${fmtNum(xR - 43)}" y="120" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="36" font-weight="700" letter-spacing="3.0" fill="${COL.ink}" text-anchor="end">${escapeXml(truncateByGraphemes(titleZh, 320, `700 36px ${POSTER_CJK_SERIF_STACK}`))}</text>`,
+      // Right epigraph / subtitle lines
+      epLine1
+        ? `<text x="${fmtNum(xR)}" y="158" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="13" font-weight="400" letter-spacing="0.75" fill="${COL.ink}" fill-opacity="0.90" text-anchor="end">${escapeXml(truncateByGraphemes(epLine1, 370, `400 13px ${POSTER_CJK_SERIF_STACK}`))}</text>`
+        : '',
+      epLine2
+        ? `<text x="${fmtNum(xR)}" y="180" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="13" font-weight="400" letter-spacing="0.75" fill="${COL.prussian}" fill-opacity="0.95" text-anchor="end">${escapeXml(truncateByGraphemes(epLine2, 370, `400 13px ${POSTER_CJK_SERIF_STACK}`))}</text>`
+        : '',
+      `<text x="${fmtNum(xR)}" y="210" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.5" letter-spacing="0.5" fill="${COL.slate}" fill-opacity="0.92" text-anchor="end">${escapeXml(subTagline)}</text>`,
+      // Bottom masthead heavy structural rule + vermilion 0.00s datum tick & vertical drop line
+      `<line x1="${fmtNum(xL)}" y1="${fmtNum(yStageTop)}" x2="${fmtNum(xR)}" y2="${fmtNum(yStageTop)}" stroke="${COL.ink}" stroke-width="1.1"/>`,
+      `<line x1="${fmtNum(cx - 21 - 14)}" y1="${fmtNum(yStageTop)}" x2="${fmtNum(cx - 21 + 14)}" y2="${fmtNum(yStageTop)}" stroke="${COL.vermilion}" stroke-width="2.2"/>`,
+      `<line x1="${fmtNum(cx - 21)}" y1="${fmtNum(yStageTop)}" x2="${fmtNum(cx - 21)}" y2="${fmtNum(pivY - 13)}" stroke="${COL.vermilion}" stroke-width="0.65"/>`
     );
 
-    // Bottom 2-column directory (`tlTop = 942`)
-    const tlTop = 942.0;
-    const colGap = 36.0;
-    const tlColW = (trimW - 2 * marginX - colGap) * 0.5;
-    const maxRows = 30;
+    // --- B. BOTTOM 3-COLUMN SWISS ARCHIVAL COLOPHON (y = 1003 .. 1157) ---
+    edParts.push(
+      `<line x1="${fmtNum(xL)}" y1="${fmtNum(yStageBot)}" x2="${fmtNum(xR)}" y2="${fmtNum(yStageBot)}" stroke="${COL.ink}" stroke-width="1.1"/>`,
+      `<line x1="${fmtNum(xL)}" y1="1157" x2="${fmtNum(xR)}" y2="1157" stroke="${COL.ink}" stroke-width="0.6"/>`,
+      `<line x1="389" y1="1014" x2="389" y2="1146" stroke="${COL.ink}" stroke-width="0.5"/>`,
+      `<line x1="648" y1="1014" x2="648" y2="1146" stroke="${COL.ink}" stroke-width="0.5"/>`
+    );
 
-    if (layout.points.length > 0) {
-      const shownPts = layout.points.slice(0, maxRows);
-      const overflow = layout.points.length - shownPts.length;
-      const half = Math.ceil(shownPts.length / 2);
-      const rowStep = shownPts.length <= 12 ? 21.0 : Math.max(12.2, Math.min(18.0, 146.0 / Math.max(1, half)));
-      const rowFs = shownPts.length <= 14 ? 7.6 : 6.7;
+    // Column 1 (x = 48..380): 01 TRANSCRIPT & TIMECODE (up to 6 rows)
+    edParts.push(
+      `<text x="${fmtNum(xL)}" y="1021" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.90">01  TRANSCRIPT &amp; TIMECODE</text>`
+    );
 
-      const secTitle = `${layout.pointTierName || '标记点'}  ·  POINT ANNOTATIONS`;
-      const secRight = `${layout.tMin.toFixed(2)} – ${layout.tMax.toFixed(2)} 秒  ·  共 ${layout.points.length} 处标注${overflow > 0 ? `（显示前 ${maxRows} 条，余 +${overflow}）` : ''}`;
-
-      edParts.push(
-        `<text x="${fmtNum(marginX)}" y="${fmtNum(tlTop + 8)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.6" font-weight="600" letter-spacing="1.0" fill="${COL.sub}">${escapeXml(secTitle)}</text>`,
-        `<text x="${fmtNum(trimW - marginX)}" y="${fmtNum(tlTop + 8)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.2" letter-spacing="0.6" fill="${COL.dim}" text-anchor="end">${escapeXml(secRight)}</text>`,
-        `<line x1="${fmtNum(marginX)}" y1="${fmtNum(tlTop + 16.5)}" x2="${fmtNum(trimW - marginX)}" y2="${fmtNum(tlTop + 16.5)}" stroke="${COL.hairline}" stroke-opacity="0.9" stroke-width="0.5"/>`
-      );
-
-      for (let i = 0; i < shownPts.length; i++) {
-        const pt = shownPts[i];
-        const colI = i < half ? 0 : 1;
-        const rowI = i < half ? i : i - half;
-        const bx = marginX + colI * (tlColW + colGap);
-        const by = tlTop + 31.0 + rowI * rowStep;
-        const numStr = String(pt.idx + 1).padStart(2, '0');
-        const tStr = `${pt.time.toFixed(2)}s`;
-        const noteSuffix = pt.note ? `  ·  ${pt.note}` : '';
-        const textMaxW = tlColW - 68;
-        const combined = truncateByGraphemes(`${pt.mark}${noteSuffix}`, textMaxW, `500 ${rowFs}px ${POSTER_IPA_STACK}`);
-
+    if (model.utterances.length > 0) {
+      const shownUtts = model.utterances.slice(0, 6);
+      let rowY = 1039.5;
+      for (const u of shownUtts) {
+        const tc = `${u.t0.toFixed(2).padStart(4, '0')}–${u.t1.toFixed(2).padStart(4, '0')}s`;
+        const dotCol =
+          u.regime === 'speech'
+            ? COL.vermilion
+            : u.regime === 'whisper'
+              ? COL.prussian
+              : COL.slate;
         edParts.push(
-          `<text x="${fmtNum(bx)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(rowFs)}" font-weight="700" fill="${COL.red}" dominant-baseline="central">${numStr}</text>`,
-          `<text x="${fmtNum(bx + 54)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="${fmtNum(rowFs - 0.2)}" fill="${COL.sub}" text-anchor="end" dominant-baseline="central">${escapeXml(tStr)}</text>`
+          `<circle cx="${fmtNum(xL + 2.5)}" cy="${fmtNum(rowY - 2.5)}" r="2.0" fill="${dotCol}"/>`,
+          `<text x="${fmtNum(xL + 11)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.2" fill="${COL.slate}">${escapeXml(tc)}</text>`
         );
-        if (pt.note) {
-          const safeMark = truncateByGraphemes(pt.mark, textMaxW * 0.42, `500 ${rowFs}px ${POSTER_IPA_STACK}`);
-          const safeNote = truncateByGraphemes(pt.note, textMaxW * 0.54, `400 ${rowFs}px ${POSTER_SANS_STACK}`);
+        if (u.isBreath) {
           edParts.push(
-            `<text x="${fmtNum(bx + 66)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="${fmtNum(rowFs)}" dominant-baseline="central">` +
-              `<tspan fill="${COL.ink}" font-weight="500">${escapeXml(safeMark)}</tspan>` +
-              `<tspan fill="#9E9588">  ·  </tspan>` +
-              `<tspan fill="#5C554C" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(safeNote)}</tspan>` +
-              `</text>`
+            `<text x="${fmtNum(xL + 81)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.4" fill="${COL.slate}">[BREATH INTAKE]</text>`
           );
         } else {
+          const dispLab = truncateByGraphemes(
+            u.label,
+            u.secondaryText ? 98 : 230,
+            `700 10.5px ${POSTER_CJK_SERIF_STACK}`
+          );
+          const textCol = u.regime === 'speech' ? COL.ink : COL.prussian;
           edParts.push(
-            `<text x="${fmtNum(bx + 66)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="${fmtNum(rowFs)}" font-weight="500" fill="${COL.ink}" dominant-baseline="central">${escapeXml(combined)}</text>`
+            `<text x="${fmtNum(xL + 81)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="10.5" font-weight="700" letter-spacing="0.5" fill="${textCol}">${escapeXml(dispLab)}</text>`
           );
         }
+        if (u.secondaryText) {
+          const shortIpa = truncateByGraphemes(
+            u.secondaryText,
+            142,
+            `400 7.5px ${model.secondaryIsIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK}`
+          );
+          edParts.push(
+            `<text x="${fmtNum(xL + 185)}" y="${fmtNum(rowY)}" font-family="${escapeXml(model.secondaryIsIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK)}" font-size="7.5" fill="${COL.slate}" fill-opacity="0.86">${escapeXml(shortIpa)}</text>`
+          );
+        }
+        rowY += 18.5;
       }
-    } else if (layout.rings.length > 0) {
-      // Elegant 2-column tier inventory when no point tier is selected
-      edParts.push(
-        `<text x="${fmtNum(marginX)}" y="${fmtNum(tlTop + 8)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.6" font-weight="600" letter-spacing="1.0" fill="${COL.sub}">环形层级索引  ·  CONCENTRIC TIER INDEX</text>`,
-        `<text x="${fmtNum(trimW - marginX)}" y="${fmtNum(tlTop + 8)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.2" letter-spacing="0.6" fill="${COL.dim}" text-anchor="end">${layout.tMin.toFixed(2)} – ${layout.tMax.toFixed(2)} 秒  ·  由内向外 ${layout.rings.length} 层</text>`,
-        `<line x1="${fmtNum(marginX)}" y1="${fmtNum(tlTop + 16.5)}" x2="${fmtNum(trimW - marginX)}" y2="${fmtNum(tlTop + 16.5)}" stroke="${COL.hairline}" stroke-opacity="0.9" stroke-width="0.5"/>`
-      );
-      const half = Math.ceil(layout.rings.length / 2);
-      for (let i = 0; i < layout.rings.length; i++) {
-        const ring = layout.rings[i];
-        const tier = tg.tiers[ring.tierIdx];
-        const cnt = countActiveIntervals(tier, layout.tMin, layout.tMax);
-        const colI = i < half ? 0 : 1;
-        const rowI = i < half ? i : i - half;
-        const bx = marginX + colI * (tlColW + colGap);
-        const by = tlTop + 33.0 + rowI * 23.0;
-        const st = VINYL_RING_STYLES[Math.min(i, VINYL_RING_STYLES.length - 1)];
+    } else if (layout.points.length > 0) {
+      const shownPts = layout.points.slice(0, 6);
+      let rowY = 1039.5;
+      for (const pt of shownPts) {
+        const hm = humanizePosterPointMark(pt.rawMark, pt.note);
+        const tc = `${pt.time.toFixed(2).padStart(5, '0')}s`;
+        const disp = truncateByGraphemes(hm.combinedFull, 235, `500 8.5px ${POSTER_SANS_STACK}`);
         edParts.push(
-          `<rect x="${fmtNum(bx)}" y="${fmtNum(by - 3.6)}" width="7.2" height="7.2" fill="${st.even}" stroke="rgba(25,24,22,0.18)" stroke-width="0.4"/>`,
-          `<text x="${fmtNum(bx + 15)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.4" fill="${COL.dim}" dominant-baseline="central">${String(i + 1).padStart(2, '0')}</text>`,
-          `<text x="${fmtNum(bx + 36)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.0" font-weight="600" fill="${COL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(ring.name, 190, `600 8px ${POSTER_SANS_STACK}`))}</text>`,
-          `<text x="${fmtNum(bx + tlColW)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.3" fill="${COL.sub}" text-anchor="end" dominant-baseline="central">${cnt} 段标注</text>`
+          `<circle cx="${fmtNum(xL + 2.5)}" cy="${fmtNum(rowY - 2.5)}" r="2.0" fill="${COL.vermilion}"/>`,
+          `<text x="${fmtNum(xL + 11)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" fill="${COL.slate}">${escapeXml(tc)}</text>`,
+          `<text x="${fmtNum(xL + 64)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" fill="${COL.ink}">${escapeXml(disp)}</text>`
         );
+        rowY += 18.5;
       }
+    } else {
+      edParts.push(
+        `<text x="${fmtNum(xL)}" y="1044" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" fill="${COL.slate}">NO INTERVAL TRANSCRIPT IN RANGE</text>`
+      );
     }
 
-    // Bottom single-line exhibition legend / footer colophon
-    const legY = 1140.0;
+    // Column 2 (x = 406..636): 02 ACOUSTIC TELEMETRY
+    const xZ2 = 406.0;
     edParts.push(
-      `<line x1="${fmtNum(marginX)}" y1="${fmtNum(legY - 11.5)}" x2="${fmtNum(trimW - marginX)}" y2="${fmtNum(legY - 11.5)}" stroke="${COL.hairline}" stroke-opacity="0.85" stroke-width="0.5"/>`
+      `<text x="${fmtNum(xZ2)}" y="1021" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.90">02  ACOUSTIC TELEMETRY</text>`
     );
 
-    if (footStr) {
+    let by = 1041.0;
+    const barMaxW = 225.0;
+    for (const bar of model.telemetryBars) {
+      const lbl = `${bar.name.padEnd(15, ' ')} ${bar.pct.toFixed(1).padStart(4, ' ')}% · ${bar.durS.toFixed(2)}s`;
+      const bw = Math.max(3.0, barMaxW * (Math.min(100, Math.max(0, bar.pct)) / 100.0));
       edParts.push(
-        `<text x="${fmtNum(marginX)}" y="${fmtNum(legY + 4.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.5" fill="${COL.sub}" dominant-baseline="central">${escapeXml(truncateByGraphemes(footStr, trimW - 2 * marginX, `400 7.5px ${POSTER_SANS_STACK}`))}</text>`
+        `<text x="${fmtNum(xZ2)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" letter-spacing="0.25" fill="${COL.ink}" fill-opacity="0.88" xml:space="preserve">${escapeXml(lbl)}</text>`
       );
-    } else {
-      type SwatchItem = { kind: 'rect' | 'dot' | 'line' | 'grad'; swW: number; color: string; label: string };
-      const items: SwatchItem[] = [];
-      for (let i = 0; i < Math.min(layout.rings.length, 4); i++) {
-        const st = VINYL_RING_STYLES[Math.min(i, VINYL_RING_STYLES.length - 1)];
-        items.push({
-          kind: 'rect',
-          swW: 10.0,
-          color: st.even,
-          label: truncateByGraphemes(layout.rings[i].name, 68, `400 7.4px ${POSTER_SANS_STACK}`)
-        });
-      }
-      if (layout.rings.length >= 5) {
-        items.push({
-          kind: 'rect',
-          swW: 10.0,
-          color: COL.ochreB,
-          label: truncateByGraphemes(layout.rings[4].name, 68, `400 7.4px ${POSTER_SANS_STACK}`)
-        });
-      }
-      if (layout.points.length > 0) {
-        items.push({
-          kind: 'dot',
-          swW: 9.0,
-          color: COL.red,
-          label: `01–${String(layout.points.length).padStart(2, '0')} ${truncateByGraphemes(layout.pointTierName || '标点', 60, `400 7.4px ${POSTER_SANS_STACK}`)}`
-        });
-      }
-      if (hasAudio && config.showPitch && f0Runs.length > 0) {
-        items.push({ kind: 'line', swW: 13.5, color: COL.cyan, label: '基频曲线' });
-      }
-      if (hasAudio && (config.showSpectrogram || config.showWaveform)) {
-        items.push({ kind: 'grad', swW: 23.5, color: '', label: '声音频谱与声波' });
-      }
-      if (items.length === 0) {
+      if (bar.style === 'outline') {
         edParts.push(
-          `<text x="${fmtNum(marginX)}" y="${fmtNum(legY + 4.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.4" fill="${COL.sub}" dominant-baseline="central">${escapeXml(autoCopy.footer)}</text>`
+          `<rect x="${fmtNum(xZ2)}" y="${fmtNum(by + 3.5)}" width="${fmtNum(bw)}" height="4.0" fill="none" stroke="${COL.slate}" stroke-opacity="0.85" stroke-width="0.7"/>`
         );
       } else {
-        const legFontCss = `400 7.4px ${POSTER_SANS_STACK}`;
-        const widths = items.map((it) => it.swW + measurePx(it.label, legFontCss));
-        const totalW = widths.reduce((a, b) => a + b, 0);
-        const availW = trimW - 2 * marginX;
-        const maxGap = 36.0;
-        const rawGap = items.length > 1 ? (availW - totalW) / (items.length - 1) : 0;
-        const gap = items.length > 1 ? Math.max(10.0, Math.min(maxGap, rawGap)) : 0;
-        const usedW = totalW + gap * Math.max(0, items.length - 1);
-        const spareW = availW - usedW;
-        // When legend has few items (leaving >140pt spare), keep swatches crisply grouped on the left
-        // and balance the right margin with a subtle mono archive colophon!
-        const showRightColophon = spareW > 140;
-        let curX = showRightColophon ? marginX : marginX + Math.max(0, spareW * 0.5);
-        const cyMid = legY + 4.8;
-        for (let i = 0; i < items.length; i++) {
-          const it = items[i];
-          if (it.kind === 'rect') {
-            edParts.push(
-              `<rect x="${fmtNum(curX)}" y="${fmtNum(cyMid - 3.1)}" width="6.2" height="6.2" fill="${it.color}" stroke="rgba(25,24,22,0.22)" stroke-width="0.4"/>`
-            );
-          } else if (it.kind === 'dot') {
-            edParts.push(`<circle cx="${fmtNum(curX + 3.0)}" cy="${fmtNum(cyMid)}" r="2.5" fill="${it.color}"/>`);
-          } else if (it.kind === 'line') {
-            edParts.push(
-              `<line x1="${fmtNum(curX)}" y1="${fmtNum(cyMid)}" x2="${fmtNum(curX + 9.5)}" y2="${fmtNum(cyMid)}" stroke="${COL.ink}" stroke-width="2.0"/>`,
-              `<line x1="${fmtNum(curX)}" y1="${fmtNum(cyMid)}" x2="${fmtNum(curX + 9.5)}" y2="${fmtNum(cyMid)}" stroke="${it.color}" stroke-width="1.1"/>`
-            );
-          } else if (it.kind === 'grad') {
-            edParts.push(
-              `<rect x="${fmtNum(curX)}" y="${fmtNum(cyMid - 3.0)}" width="19.5" height="6.0" fill="url(#${idPfx}spec-sw)"/>`
-            );
-          }
-          edParts.push(
-            `<text x="${fmtNum(curX + it.swW)}" y="${fmtNum(cyMid)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.4" fill="${COL.sub}" dominant-baseline="central">${escapeXml(it.label)}</text>`
-          );
-          curX += widths[i] + gap;
-        }
-        if (showRightColophon) {
-          const rightStr = truncateByGraphemes(
-            autoCopy.footer,
-            Math.max(80, spareW - 24),
-            `400 7.1px ${POSTER_MONO_STACK}`
-          );
-          edParts.push(
-            `<text x="${fmtNum(trimW - marginX)}" y="${fmtNum(cyMid)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.1" fill="${COL.dim}" text-anchor="end" dominant-baseline="central">${escapeXml(rightStr)}</text>`
-          );
-        }
+        const fill =
+          bar.style === 'vermilion'
+            ? COL.vermilion
+            : bar.style === 'prussian'
+              ? COL.prussian
+              : COL.slate;
+        edParts.push(
+          `<rect x="${fmtNum(xZ2)}" y="${fmtNum(by + 3.5)}" width="${fmtNum(bw)}" height="4.0" fill="${fill}"/>`
+        );
       }
+      by += 22.0;
     }
+
+    const f0TrackCount = f0Runs.reduce((acc, r) => acc + r.length, 0);
+    const f0Line =
+      f0TrackCount > 0
+        ? `F0  CONTOUR ACTIVE · ${f0Runs.length} VOICED ARCS`
+        : `BAND  60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LOG-MEL`;
+    const statsLine = `${model.totalPrimaryCount} SEG · ${model.totalSecondaryCount} SUB · ${duration.toFixed(2)}s · ${srKhzShort}`;
+    edParts.push(
+      `<text x="${fmtNum(xZ2)}" y="1131" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" letter-spacing="0.2" fill="${COL.ink}" fill-opacity="0.88">${escapeXml(f0Line)}</text>`,
+      `<text x="${fmtNum(xZ2)}" y="1144" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" letter-spacing="0.2" fill="${COL.slate}" fill-opacity="0.90">${escapeXml(statsLine)}</text>`
+    );
+
+    // Column 3 (x = 665..852): 03 GROOVE ENCODING
+    const xZ3 = 665.0;
+    edParts.push(
+      `<text x="${fmtNum(xZ3)}" y="1021" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.90">03  GROOVE ENCODING</text>`
+    );
+
+    const encodingKeys: Array<[string, string]> = [
+      ['SPECTROGRAM', `60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · RADIAL`],
+      ['PITCH TRACK', 'F0 FILAMENT · VOICED'],
+      ['MICRO-GROOVE', '220 RINGS · RMS DEPTH'],
+      ['OUTER TRACK', 'NEEDLE WAVEFORM ±1.0']
+    ];
+    let ky = 1041.0;
+    for (const [kTitle, kDesc] of encodingKeys) {
+      edParts.push(
+        `<text x="${fmtNum(xZ3)}" y="${fmtNum(ky)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.5" font-weight="600" letter-spacing="0.4" fill="${COL.ink}" fill-opacity="0.90">${escapeXml(kTitle)}</text>`,
+        `<text x="${fmtNum(xZ3)}" y="${fmtNum(ky + 9.5)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" letter-spacing="0.15" fill="${COL.slate}" fill-opacity="0.88">${escapeXml(kDesc)}</text>`
+      );
+      ky += 23.0;
+    }
+
+    const colophonStr =
+      config.copy.footer.trim() || 'TGRID PRESS · ED. 01/01 · COTTON 300G';
+    edParts.push(
+      `<text x="${fmtNum(xZ3)}" y="1144" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.3" fill="${COL.vermilion}" fill-opacity="0.92">${escapeXml(truncateByGraphemes(colophonStr, 187, `400 6.5px ${POSTER_MONO_STACK}`))}</text>`
+    );
 
     editorialGroup = `<g id="editorial-copy">${edParts.join('')}</g>`;
   }
 
-  // Wrap central dial layers if emblem scaling is active
+  // Wrap central dial + astrolabe + tonearm if emblem scaling is active
   const dialTransformOpen =
     emblemScale !== 1.0
       ? `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) scale(${fmtNum(emblemScale, 3)}) translate(${fmtNum(-cx)} ${fmtNum(-cy)})">`
@@ -1028,12 +1379,19 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     dialTransformOpen +
     `<g id="dial-base">${dialBaseParts.join('')}</g>` +
     `<g id="acoustic-traces">${acousticParts.join('')}</g>` +
-    `<g id="interval-rings">${ringsParts.join('')}</g>` +
-    `<g id="point-dial">${pointDialParts.join('')}</g>` +
+    `<g id="astrolabe-rings">${astroParts.join('')}</g>` +
+    tonearmSvg +
     dialTransformClose +
     editorialGroup +
     printMarksGroup +
     `</svg>`;
 
-  return { svgMarkup, widthPt, heightPt, trimWidthPt: trimW, trimHeightPt: trimH, bleedPt: bleed };
+  return {
+    svgMarkup,
+    widthPt,
+    heightPt,
+    trimWidthPt: trimW,
+    trimHeightPt: trimH,
+    bleedPt: bleed
+  };
 }

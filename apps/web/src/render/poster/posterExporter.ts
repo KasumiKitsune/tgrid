@@ -24,6 +24,7 @@ import {
   derivePosterAutoCopy,
   extractPolarWaveformBins,
   extractVoicedPitchRuns,
+  isAuxiliaryVadTier,
   isTierIpaLike,
   parseWaveformPathToBins,
   solvePolarLayout,
@@ -61,7 +62,8 @@ export const DEFAULT_POSTER_PREFS: PosterPrefs = {
   showWaveform: true,
   showPitch: true,
   pngScale: 3,
-  pureVisual: false
+  pureVisual: false,
+  bgSeed: 202612
 };
 
 export function loadPosterPrefs(): PosterPrefs {
@@ -87,7 +89,8 @@ export function loadPosterPrefs(): PosterPrefs {
         showWaveform: typeof r.showWaveform === 'boolean' ? r.showWaveform : true,
         showPitch: typeof r.showPitch === 'boolean' ? r.showPitch : true,
         pngScale: r.pngScale === 2 || r.pngScale === 3 || r.pngScale === 4 ? r.pngScale : 3,
-        pureVisual: Boolean(r.pureVisual)
+        pureVisual: Boolean(r.pureVisual),
+        bgSeed: typeof r.bgSeed === 'number' && Number.isFinite(r.bgSeed) ? Math.floor(Math.abs(r.bgSeed)) : Math.floor(Math.random() * 900000) + 100000
       };
     }
   } catch {
@@ -108,19 +111,22 @@ export function getDefaultPosterTierSelection(tg: TextGrid): {
   intervalTierIndices: number[];
   pointTierIndex: number | null;
 } {
-  const intervalTierIndices: number[] = [];
+  const allIntervals: number[] = [];
+  const linguisticIntervals: number[] = [];
   let pointTierIndex: number | null = null;
   for (let i = 0; i < tg.tiers.length; i++) {
     const t = tg.tiers[i];
     if (t.kind === 'intervalTier') {
-      if (intervalTierIndices.length < 5) {
-        intervalTierIndices.push(i);
+      allIntervals.push(i);
+      if (!isAuxiliaryVadTier(t)) {
+        linguisticIntervals.push(i);
       }
     } else if (t.kind === 'textTier' && pointTierIndex === null) {
       pointTierIndex = i;
     }
   }
-  return { intervalTierIndices, pointTierIndex };
+  const chosen = linguisticIntervals.length > 0 ? linguisticIntervals : allIntervals;
+  return { intervalTierIndices: chosen.slice(0, 5), pointTierIndex };
 }
 
 export function resolvePosterTimeRange(
@@ -344,7 +350,7 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
   // Branch B: Polar Exhibition Templates (`vinyl`, `bauhaus`)
   // --------------------------------------------------------------------------
   const cx = config.template === 'vinyl' ? 450.0 : isEmblem ? 450.0 : 472.0;
-  const cy = config.template === 'vinyl' ? (isEmblem ? 468.0 : 568.0) : isEmblem ? 548.0 : 574.0;
+  const cy = config.template === 'vinyl' ? (isEmblem ? 478.0 : 568.0) : isEmblem ? 560.0 : 574.0;
 
   const layout = solvePolarLayout({
     template: config.template,
@@ -446,6 +452,113 @@ export async function renderPosterPreview(input: PosterRenderInput): Promise<Pos
   return renderPoster({ ...input, previewMode: true });
 }
 
+
+const physicalTileCache = new Map<string, HTMLCanvasElement>();
+
+/**
+ * Synthesize a seamless 256x256 procedural substrate tile (46-deg raking paper fibers
+ * or brushed anodized aluminum) for high-res PNG/PDF export, while keeping SVG 100% vector.
+ */
+function getPhysicalSubstrateTile(template: string): HTMLCanvasElement | null {
+  const cached = physicalTileCache.get(template);
+  if (cached) return cached;
+  if (typeof document === 'undefined') return null;
+  const N = 256;
+  const tile = document.createElement('canvas');
+  tile.width = N;
+  tile.height = N;
+  const tctx = tile.getContext('2d');
+  if (!tctx) return null;
+
+  // Deterministic LCG PRNG for reproducible archival paper tooth
+  let seed = template === 'folding_fan' ? 1127 : template === 'braun_strip' ? 1962 : template === 'bauhaus' ? 1923 : 2026;
+  const rand = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  const hField = new Float32Array(N * N);
+  for (let i = 0; i < N * N; i++) {
+    hField[i] = (rand() - 0.5) * 2.0;
+  }
+
+  // Fast separable 1D box blur (periodic wrap) to create directional fibers + medium pulp tooth
+  const isHorizontalFiber = template === 'folding_fan' || template === 'braun_strip';
+  const rx = isHorizontalFiber ? 6 : 2;
+  const ry = isHorizontalFiber ? 1 : 2;
+  const tmp = new Float32Array(N * N);
+  const smooth = new Float32Array(N * N);
+  const wx = rx * 2 + 1;
+  const wy = ry * 2 + 1;
+
+  for (let y = 0; y < N; y++) {
+    const row = y * N;
+    for (let x = 0; x < N; x++) {
+      let acc = 0;
+      for (let k = -rx; k <= rx; k++) {
+        acc += hField[row + ((x + k + N) % N)];
+      }
+      tmp[row + x] = acc / wx;
+    }
+  }
+  for (let y = 0; y < N; y++) {
+    for (let x = 0; x < N; x++) {
+      let acc = 0;
+      for (let k = -ry; k <= ry; k++) {
+        acc += tmp[((y + k + N) % N) * N + x];
+      }
+      smooth[y * N + x] = acc / wy;
+    }
+  }
+
+  const img = tctx.createImageData(N, N);
+  const data = img.data;
+  const strength = template === 'braun_strip' ? 11.0 : template === 'risograph' ? 18.0 : 14.5;
+  const cos46 = Math.cos((46 * Math.PI) / 180);
+  const sin46 = Math.sin((46 * Math.PI) / 180);
+
+  for (let y = 0; y < N; y++) {
+    const yPrev = ((y - 1 + N) % N) * N;
+    const yNext = ((y + 1) % N) * N;
+    const row = y * N;
+    for (let x = 0; x < N; x++) {
+      const gx = smooth[row + ((x + 1) % N)] - smooth[row + ((x - 1 + N) % N)];
+      const gy = smooth[yNext + x] - smooth[yPrev + x];
+      const raking = gx * cos46 + gy * sin46;
+      const tooth = smooth[row + x] * 0.55 + hField[row + x] * 0.22;
+      const v = Math.max(216, Math.min(255, Math.round(244 + (raking * 1.45 + tooth * 0.55) * strength)));
+      const off = (row + x) * 4;
+      data[off] = v;
+      data[off + 1] = Math.max(214, v - (template === 'braun_strip' ? 0 : 1));
+      data[off + 2] = Math.max(210, v - (template === 'braun_strip' ? 1 : 3));
+      data[off + 3] = 255;
+    }
+  }
+  tctx.putImageData(img, 0, 0);
+  physicalTileCache.set(template, tile);
+  return tile;
+}
+
+function applyPhysicalPrintFinish(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  template: string,
+  bgMode: string
+): void {
+  if (bgMode === 'transparent') return;
+  const tile = getPhysicalSubstrateTile(template);
+  if (!tile) return;
+  const pat = ctx.createPattern(tile, 'repeat');
+  if (!pat) return;
+  ctx.save();
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.globalAlpha = template === 'braun_strip' ? 0.55 : 0.72;
+  ctx.fillStyle = pat;
+  ctx.fillRect(0, 0, w, h);
+  ctx.restore();
+}
+
 export async function renderPosterPngBlob(input: PosterRenderInput): Promise<{
   blob: Blob;
   width: number;
@@ -479,6 +592,7 @@ export async function renderPosterPngBlob(input: PosterRenderInput): Promise<{
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
+        applyPhysicalPrintFinish(ctx, w, h, input.config.template, input.config.bgMode);
         URL.revokeObjectURL(url);
         canvas.toBlob((blob) => {
           if (!blob) {
@@ -638,6 +752,7 @@ export async function exportPosterPdf(input: PosterRenderInput): Promise<{
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
+        applyPhysicalPrintFinish(ctx, w, h, input.config.template, input.config.bgMode);
         URL.revokeObjectURL(url);
         canvas.toBlob(
           (blob) => {

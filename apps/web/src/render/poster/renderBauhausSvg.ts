@@ -1,37 +1,21 @@
-import type { TextGrid } from '../../bridge/types';
-import { splitGraphemes } from '../../layout/richText';
+import type { Interval, TextGrid, Tier } from '../../bridge/types';
+import { measurePx, splitGraphemes } from '../../layout/richText';
 import {
-  BAUHAUS_END_DEG,
-  BAUHAUS_R_BRIDGE0,
-  BAUHAUS_R_DUR0,
-  BAUHAUS_R_DUR1,
-  BAUHAUS_R_SPEC0,
   BAUHAUS_R_SPEC1,
-  BAUHAUS_R_WAVE0,
-  BAUHAUS_R_WAVE1,
-  BAUHAUS_START_DEG,
-  BAUHAUS_TOTAL_DEG,
+  IPA_CHAR_RE,
   POSTER_DISPLAY_SANS_STACK,
   POSTER_IPA_STACK,
   POSTER_MONO_STACK,
   POSTER_SANS_STACK,
-  buildTrueDurationSpans,
   countActiveIntervals,
   escapeXml,
-  findParentIntervalIndex,
   fmtNum,
-  formatCleanSecTick,
-  hasBoundaryNear,
-  hasCombiningMarks,
-  polarPtBauhaus,
-  renderBauhausCurvedSpanSvg,
-  renderBauhausSyllableTokenSvg,
-  renderBauhausUprightTokenSvg,
+  formatPosterCellText,
+  humanizePosterPointMark,
+  isAuxiliaryVadTier,
+  isSilentOrPauseToken,
   renderPrintMarksSvg,
   resolvePosterText,
-  svgArcPathBauhaus,
-  svgSectorPathBauhaus,
-  timeToAngle,
   truncateByGraphemes
 } from './polarSolver';
 import {
@@ -42,43 +26,57 @@ import {
   type PosterConfig
 } from './types';
 
+// 1923 Weimar Bauhaus Stone Lithography Palette (exact 1:1 match to render_bauhaus_poster.py)
 const PAL = {
-  paper: '#F2ECE1',
-  paperHi: '#FAF7F0',
-  sand: '#E5DEC9',
-  sandSoft: '#EDE7D8',
-  sandLine: '#CFC7B4',
-  muted: '#6E675C',
-  ink: '#161514',
-  red: '#D93829',
-  blue: '#1B4F9C',
-  yellow: '#EAB308',
-  tickGray: '#5A534A'
+  paper: '#EEE8DA', // PAPER_WEIMAR
+  ivoryKo: '#EFEADD', // IVORY_KO reverse-knockout paper ivory
+  ink: '#171615', // INK_BLACK carbon lampblack
+  red: '#D63422', // INK_RED signal vermilion
+  blue: '#1B4B8C', // INK_BLUE cobalt ultramarine
+  yellow: '#E0A918', // INK_YELLOW cadmium ochre-yellow
+  slate: '#6A645A', // INK_SLATE warm drafting graphite
+  sandSoft: '#E5DEC9',
+  sandLine: '#CFC7B4'
 };
 
-const WORD_TRIAD: Array<[string, string]> = [
-  [PAL.red, PAL.paperHi],
-  [PAL.yellow, PAL.ink],
-  [PAL.blue, PAL.paperHi]
-];
+// Asymmetric 210 deg Bauhaus Sundial geometry (exact 0.5x scale of 1800x2400 Python master -> 900x1200 pt)
+const FRAME_XL = 48.0;
+const FRAME_XR = 852.0;
+const FRAME_YTOP = 48.0;
+const FRAME_YBOT = 1152.0;
 
-const POINT_BADGE_CYCLE = [PAL.red, PAL.yellow, PAL.ink, PAL.blue, PAL.blue, PAL.ink];
+const DIAL_CX = 280.0;
+const DIAL_CY = 740.0;
+const DIAL_START_DEG = -105.0;
+const DIAL_SWEEP_DEG = 210.0;
+const DIAL_END_DEG = DIAL_START_DEG + DIAL_SWEEP_DEG; // +105.0 deg
 
-function isRedNuanceToken(txt: string): boolean {
-  // Highlight unreleased stops, creaky/stacked diacritics in vermilion like reference
-  const marks = txt.match(/\p{M}/gu);
-  return (marks ? marks.length >= 2 : false) || txt.includes('\u031A') || txt.includes('\u0330');
-}
+// Concentric acoustic ring radii (0.5x of Python 192..688)
+const R_SPEC0 = 96.0;
+const R_SPEC1 = 189.0;
+const R_F0_0 = 199.0;
+const R_F0_1 = 230.0;
+const R_WAVE_MID = 214.0;
+const R_WAVE_AMP = 17.0;
+const R_SECT0 = 241.0;
+const R_SECT1 = 293.0;
+const R_DIAL = 305.0;
+const R_TICK_LBL = 324.0;
+const R_STOP_GLYPH = 344.0;
 
-type BauhausRingRole = 0 | 1 | 2 | 3 | 4;
+const TRIAD_CYCLE: Array<'red' | 'yellow' | 'blue'> = ['red', 'yellow', 'blue'];
 
-/** Single source of truth for ring visual hierarchy role (used for BOTH sunburst & swatch legend!). */
-function getBauhausRingRole(rIdx: number, nRings: number, isIpaLike: boolean): BauhausRingRole {
-  if (nRings === 1) return isIpaLike ? 4 : 1;
-  if (nRings === 2) return rIdx === 0 ? 1 : isIpaLike ? 4 : 2;
-  if (nRings === 3) return rIdx === 0 ? 0 : rIdx === 1 ? 1 : isIpaLike ? 4 : 2;
-  if (nRings === 4) return rIdx === 0 ? 0 : rIdx === 1 ? 1 : rIdx === 2 ? (isIpaLike ? 3 : 2) : 4;
-  return rIdx === 0 ? 0 : rIdx === 1 ? 1 : rIdx === 2 ? 2 : rIdx === nRings - 1 ? 4 : 3;
+type KandinskyKind = 'p' | 't' | 'k';
+
+interface SundialMarker {
+  t0: number;
+  t1: number;
+  tMid: number;
+  kind: KandinskyKind;
+  primary: string;
+  secondary: string;
+  phoneme: string;
+  isRange: boolean;
 }
 
 export interface RenderBauhausParams {
@@ -93,6 +91,313 @@ export interface RenderBauhausParams {
   audioSampleRate: number;
   maxFreq: number;
   previewMode: boolean;
+}
+
+/** Standard math polar coordinates (0 deg = 3 o'clock, clockwise positive in SVG y-down). */
+function polarSundial(cx: number, cy: number, r: number, deg: number): [number, number] {
+  const rad = (deg * Math.PI) / 180;
+  return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+}
+
+/** SVG arc path in standard 3-o'clock=0 deg clockwise convention. */
+function arcPathSundial(cx: number, cy: number, r: number, deg0: number, deg1: number): string {
+  if (deg1 <= deg0 + 1e-4) return '';
+  const large = deg1 - deg0 > 180 ? 1 : 0;
+  const [x0, y0] = polarSundial(cx, cy, r, deg0);
+  const [x1, y1] = polarSundial(cx, cy, r, deg1);
+  return `M ${fmtNum(x0)} ${fmtNum(y0)} A ${fmtNum(r)} ${fmtNum(r)} 0 ${large} 1 ${fmtNum(x1)} ${fmtNum(y1)}`;
+}
+
+/** SVG annular sector path in standard 3-o'clock=0 deg clockwise convention. */
+function sectorPathSundial(
+  cx: number,
+  cy: number,
+  rIn: number,
+  rOut: number,
+  deg0: number,
+  deg1: number
+): string {
+  if (deg1 <= deg0 + 1e-4) return '';
+  const sweep = deg1 - deg0;
+  const large = sweep > 180 ? 1 : 0;
+  const [ox0, oy0] = polarSundial(cx, cy, rOut, deg0);
+  const [ox1, oy1] = polarSundial(cx, cy, rOut, deg1);
+  const [ix1, iy1] = polarSundial(cx, cy, rIn, deg1);
+  const [ix0, iy0] = polarSundial(cx, cy, rIn, deg0);
+  return (
+    `M ${fmtNum(ox0)} ${fmtNum(oy0)} ` +
+    `A ${fmtNum(rOut)} ${fmtNum(rOut)} 0 ${large} 1 ${fmtNum(ox1)} ${fmtNum(oy1)} ` +
+    `L ${fmtNum(ix1)} ${fmtNum(iy1)} ` +
+    `A ${fmtNum(rIn)} ${fmtNum(rIn)} 0 ${large} 0 ${fmtNum(ix0)} ${fmtNum(iy0)} Z`
+  );
+}
+
+/** Pure-vector Kandinsky fundamental geometric shape: Square (Red), Equilateral Triangle (Yellow), Circle (Blue). */
+function kandinskyGlyphSvg(x: number, y: number, kind: KandinskyKind, size: number): string {
+  if (kind === 'p') {
+    const s = size * 1.64;
+    return `<rect x="${fmtNum(x - s * 0.5)}" y="${fmtNum(y - s * 0.5)}" width="${fmtNum(s)}" height="${fmtNum(s)}" fill="${PAL.red}"/>`;
+  }
+  if (kind === 't') {
+    const r = size * 1.12;
+    const pts: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const a = ((-90.0 + i * 120.0) * Math.PI) / 180;
+      pts.push(`${fmtNum(x + r * Math.cos(a))},${fmtNum(y + r * Math.sin(a))}`);
+    }
+    return `<polygon points="${pts.join(' ')}" fill="${PAL.yellow}" stroke="${PAL.ink}" stroke-width="${fmtNum(Math.max(0.6, size * 0.13))}"/>`;
+  }
+  return `<circle cx="${fmtNum(x)}" cy="${fmtNum(y)}" r="${fmtNum(size * 0.92)}" fill="${PAL.blue}"/>`;
+}
+
+function classifyKandinskyKind(text: string, fallbackIdx: number): KandinskyKind {
+  const s = text.toLowerCase();
+  if (/p̚|p\u031a|bilabial|双唇|\/p\//.test(s)) return 'p';
+  if (/t̚|t\u031a|alveolar|齿龈|\/t\//.test(s)) return 't';
+  if (/k̚|k\u031a|velar|软腭|\/k\//.test(s)) return 'k';
+  const mod = fallbackIdx % 3;
+  return mod === 0 ? 'p' : mod === 1 ? 't' : 'k';
+}
+
+function isBreathToken(raw: string): boolean {
+  const s = resolvePosterText(raw);
+  return /^\[?(?:breath|inhale|exhale|sigh)\]?$/i.test(s);
+}
+
+/** Curved arc typography in standard 3-o'clock=0 deg sundial coordinates (zero <textPath>). */
+function renderSundialArcText(opts: {
+  cx: number;
+  cy: number;
+  r: number;
+  deg0: number;
+  deg1: number;
+  text: string;
+  fontSize: number;
+  fontWeight: number | string;
+  fontFamily: string;
+  fill: string;
+  letterSpacingPt?: number;
+  flipBottom?: boolean;
+}): string {
+  const {
+    cx,
+    cy,
+    r,
+    deg0,
+    deg1,
+    text,
+    fontSize,
+    fontWeight,
+    fontFamily,
+    fill,
+    letterSpacingPt = 0.8,
+    flipBottom = true
+  } = opts;
+  if (!text || deg1 <= deg0 + 0.5) return '';
+
+  const degMid = 0.5 * (deg0 + deg1);
+  const radMid = (degMid * Math.PI) / 180;
+  const isBottom = flipBottom && Math.sin(radMid) > 0.12;
+
+  const rawArc = (((deg1 - deg0) * Math.PI) / 180) * r;
+  if (rawArc < 6.0) return '';
+  const edgePad = Math.min(12.0, Math.max(4.0, rawArc * 0.12));
+  const availArc = Math.max(8.0, rawArc - edgePad);
+
+  let effSize = fontSize;
+  let displayText = text;
+  const baseCss = `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`;
+  const rawW = measurePx(text, baseCss) + Math.max(0, splitGraphemes(text).length - 1) * letterSpacingPt;
+  if (rawW > availArc && rawW > 0) {
+    const ratio = availArc / rawW;
+    if (ratio >= 0.56) {
+      effSize = Math.max(6.2, fontSize * ratio);
+    } else {
+      effSize = Math.max(6.0, fontSize * 0.58);
+      displayText = truncateByGraphemes(text, availArc, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
+    }
+  }
+
+  const gs = splitGraphemes(displayText);
+  const widths = gs.map((g) => {
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+    const css = `${fontWeight} ${effSize.toFixed(1)}px ${gf}`;
+    return g.trim() === ''
+      ? Math.max(effSize * 0.28, measurePx(' ', css))
+      : Math.max(effSize * 0.28, measurePx(g, css));
+  });
+  const totalW = widths.reduce((a, b) => a + b, 0) + Math.max(0, gs.length - 1) * letterSpacingPt;
+
+  let cursor = 0;
+  const out: string[] = [];
+  for (let i = 0; i < gs.length; i++) {
+    const g = gs[i];
+    const gw = widths[i];
+    const cxLocal = cursor + gw * 0.5;
+    cursor += gw + letterSpacingPt;
+    if (!g.trim()) continue;
+    const s = cxLocal - totalW * 0.5;
+    const dDeg = ((s / r) * 180) / Math.PI;
+    const degC = isBottom ? degMid - dDeg : degMid + dDeg;
+    const rotDeg = isBottom ? degC - 90.0 : degC + 90.0;
+    const [px, py] = polarSundial(cx, cy, r, degC);
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+    out.push(
+      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(gf)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
+    );
+  }
+  return out.join('');
+}
+
+/** Pick the best primary phrase/utterance interval tier for the Bauhaus Primary-Triad Sector Ring. */
+function selectPrimaryPhraseTier(tg: TextGrid, layout: PolarLayout): Tier | null {
+  if (layout.rings.length > 0) {
+    const idx = layout.ring0IsUmbrella && layout.rings.length >= 2 ? layout.rings[1].tierIdx : layout.rings[0].tierIdx;
+    const t = tg.tiers[idx];
+    if (t && t.kind === 'intervalTier') return t;
+  }
+  for (const tier of tg.tiers) {
+    if (tier.kind === 'intervalTier' && !isAuxiliaryVadTier(tier) && countActiveIntervals(tier, layout.tMin, layout.tMax) > 0) {
+      return tier;
+    }
+  }
+  return tg.tiers.find((t) => t.kind === 'intervalTier') ?? null;
+}
+
+/** Find covering interval text from a syllable/word tier at time tMid. */
+function findCoveringLabel(tier: Tier | null, tMid: number): string {
+  if (!tier || tier.kind !== 'intervalTier') return '';
+  for (const iv of tier.intervals) {
+    if (tMid >= iv.xmin - 1e-4 && tMid <= iv.xmax + 1e-4) {
+      const s = resolvePosterText(iv.text);
+      if (s && !isSilentOrPauseToken(s)) return s;
+    }
+  }
+  return '';
+}
+
+/** Dynamically extract outer-dial Kandinsky markers: points -> unreleased stops -> primary intervals. */
+function extractSundialMarkers(
+  tg: TextGrid,
+  layout: PolarLayout,
+  primaryTier: Tier | null
+): { markers: SundialMarker[]; mode: 'checked_stops' | 'points' | 'segments'; heading: string } {
+  // 1. Check for Cantonese / linguistic unreleased stops (-p̚, -t̚, -k̚) in any phoneme/IPA interval tier
+  let phoneTier: Tier | null = null;
+  let sylTier: Tier | null = null;
+  for (const t of tg.tiers) {
+    if (t.kind !== 'intervalTier') continue;
+    const nm = (t.name || '').toLowerCase();
+    if (!phoneTier && (/phone|ipa|音素|音标/.test(nm) || t.intervals.some((iv) => /[ptk]\u031a|p̚|t̚|k̚/.test(iv.text)))) {
+      phoneTier = t;
+    }
+    if (!sylTier && /syl|word|音节|词/.test(nm)) {
+      sylTier = t;
+    }
+  }
+
+  if (phoneTier) {
+    const stops: SundialMarker[] = [];
+    for (const iv of phoneTier.intervals) {
+      if (iv.xmax <= layout.tMin + 1e-6 || iv.xmin >= layout.tMax - 1e-6) continue;
+      const raw = resolvePosterText(iv.text);
+      if (!/[ptk]\u031a|p̚|t̚|k̚/i.test(raw)) continue;
+      const t0 = Math.max(layout.tMin, iv.xmin);
+      const t1 = Math.min(layout.tMax, iv.xmax);
+      const tMid = 0.5 * (t0 + t1);
+      const cov = findCoveringLabel(sylTier ?? primaryTier, tMid);
+      const parts = cov.split('_');
+      const primary = parts[0] || raw;
+      const secondary = parts.length > 1 ? parts[1] : '';
+      stops.push({
+        t0,
+        t1,
+        tMid,
+        kind: classifyKandinskyKind(raw, stops.length),
+        primary,
+        secondary,
+        phoneme: `/${raw}/`,
+        isRange: true
+      });
+    }
+    if (stops.length > 0) {
+      return {
+        markers: stops.slice(0, 12),
+        mode: 'checked_stops',
+        heading: 'UNRELEASED STOPS  ·  入声韵尾表'
+      };
+    }
+  }
+
+  // 2. Active Point Tier
+  if (layout.points.length > 0) {
+    const pts: SundialMarker[] = layout.points.slice(0, 12).map((pt, idx) => {
+      const hm = humanizePosterPointMark(pt.rawMark, pt.note);
+      return {
+        t0: pt.time,
+        t1: pt.time,
+        tMid: pt.time,
+        kind: classifyKandinskyKind(`${pt.rawMark} ${pt.note}`, idx),
+        primary: hm.shortTag || hm.primaryTag || `#${idx + 1}`,
+        secondary: hm.detailNote || '',
+        phoneme: hm.primaryTag || '',
+        isRange: false
+      };
+    });
+    return {
+      markers: pts,
+      mode: 'points',
+      heading: `${(layout.pointTierName || 'LANDMARKS').toUpperCase()}  ·  标点标本表`
+    };
+  }
+
+  // 3. Fallback: key active intervals from primary phrase/word tier
+  if (primaryTier && primaryTier.kind === 'intervalTier') {
+    const active: Interval[] = primaryTier.intervals.filter(
+      (iv) =>
+        iv.xmax > layout.tMin + 1e-6 &&
+        iv.xmin < layout.tMax - 1e-6 &&
+        !isSilentOrPauseToken(iv.text) &&
+        !isBreathToken(iv.text)
+    );
+    const chosen =
+      active.length <= 8
+        ? active
+        : Array.from({ length: 8 }, (_, k) => active[Math.min(active.length - 1, Math.round((k * (active.length - 1)) / 7))]);
+    const segs: SundialMarker[] = chosen.map((iv, idx) => {
+      const t0 = Math.max(layout.tMin, iv.xmin);
+      const t1 = Math.min(layout.tMax, iv.xmax);
+      const clean = formatPosterCellText(iv.text, { stripSpeakerTag: true }).replace(/[，。,.!?]+$/, '');
+      const parts = clean.split(/\s+/);
+      return {
+        t0,
+        t1,
+        tMid: 0.5 * (t0 + t1),
+        kind: classifyKandinskyKind(clean, idx),
+        primary: parts[0] || clean || `#${idx + 1}`,
+        secondary: parts.slice(1).join(' '),
+        phoneme: `${(t1 - t0).toFixed(2)}s`,
+        isRange: true
+      };
+    });
+    return {
+      markers: segs,
+      mode: 'segments',
+      heading: `${(primaryTier.name || 'SEGMENTS').toUpperCase()}  ·  语段标本表`
+    };
+  }
+
+  return { markers: [], mode: 'segments', heading: 'SPECIMEN INDEX  ·  声学标本表' };
+}
+
+/** Choose clean major & minor tick intervals for arbitrary audio durations. */
+function chooseTickSteps(duration: number): { majorStep: number; minorDiv: number } {
+  if (duration <= 2.5) return { majorStep: 0.5, minorDiv: 5 };
+  if (duration <= 12.0) return { majorStep: 1.0, minorDiv: 4 };
+  if (duration <= 26.0) return { majorStep: 2.0, minorDiv: 4 };
+  if (duration <= 65.0) return { majorStep: 5.0, minorDiv: 5 };
+  if (duration <= 150.0) return { majorStep: 10.0, minorDiv: 5 };
+  return { majorStep: 30.0, minorDiv: 6 };
 }
 
 export function renderBauhausPosterSvg(params: RenderBauhausParams): {
@@ -112,6 +417,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     waveformBins,
     f0Runs,
     hasAudio,
+    audioSampleRate,
     maxFreq,
     previewMode
   } = params;
@@ -123,808 +429,671 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   const widthPt = trimW + 2 * bleed;
   const heightPt = trimH + 2 * bleed;
 
-  const cx = layout.cx;
-  const cy = layout.cy;
+  const cx = DIAL_CX;
+  const cy = DIAL_CY;
   const idPfx = previewMode ? 'pv-b-' : 'ex-b-';
 
-  // Fit 224-deg sunburst cleanly inside 1:1 emblem
-  const maxOuterR = Math.max(layout.rTone + 16, layout.rBadge + 18);
-  const emblemScale = isEmblem ? Math.min(1.04, 412.0 / Math.max(260, maxOuterR)) : 1.0;
+  const tMin = layout.tMin;
+  const tMax = layout.tMax;
+  const duration = Math.max(1e-4, layout.duration || tMax - tMin);
+  const timeToDeg = (t: number): number =>
+    DIAL_START_DEG + (Math.max(0, Math.min(1, (t - tMin) / duration)) * DIAL_SWEEP_DEG);
 
-  const specClipPath = svgSectorPathBauhaus(
-    cx,
-    cy,
-    BAUHAUS_R_SPEC0,
-    BAUHAUS_R_SPEC1,
-    BAUHAUS_START_DEG,
-    BAUHAUS_END_DEG
-  );
+  // Moholy-Nagy -38 deg gnomon axis unit & normal vectors
+  const beamRad = (-38.0 * Math.PI) / 180;
+  const bux = Math.cos(beamRad);
+  const buy = Math.sin(beamRad);
+  const bnx = -buy; // points down-right
+  const bny = bux;
 
-  const defs = `<clipPath id="${idPfx}spec-clip"><path d="${specClipPath}"/></clipPath>`;
+  // Clip paths & pure-vector halftone patterns (strictly zero <feGaussianBlur> / <feTurbulence>)
+  const specClipPath = sectorPathSundial(cx, cy, R_SPEC0, R_SPEC1, DIAL_START_DEG, DIAL_END_DEG);
+
+  // Diagonal sunlit shadow band polygon along -38 deg, signed_n in [0..230], clipped to y >= 320 & frame
+  const shS0 = -560.0;
+  const shS1 = 920.0;
+  const shW = 230.0;
+  const shadowPolyPts = [
+    [cx + shS0 * bux, cy + shS0 * buy],
+    [cx + shS1 * bux, cy + shS1 * buy],
+    [cx + shS1 * bux + shW * bnx, cy + shS1 * buy + shW * bny],
+    [cx + shS0 * bux + shW * bnx, cy + shS0 * buy + shW * bny]
+  ]
+    .map(([x, y]) => `${fmtNum(x)},${fmtNum(y)}`)
+    .join(' ');
+
+  const defs =
+    `<clipPath id="${idPfx}spec-clip"><path d="${specClipPath}"/></clipPath>` +
+    `<clipPath id="${idPfx}bh-frame"><rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="${FRAME_XR - FRAME_XL}" height="${fmtNum(trimH - 96)}"/></clipPath>` +
+    `<clipPath id="${idPfx}bh-stage-below-hdr"><rect x="${FRAME_XL}" y="320" width="${FRAME_XR - FRAME_XL}" height="${fmtNum(trimH - 368)}"/></clipPath>` +
+    `<clipPath id="${idPfx}bh-slab-in"><rect x="148" y="94" width="196" height="82"/></clipPath>` +
+    `<clipPath id="${idPfx}bh-slab-out"><rect x="344" y="94" width="434" height="82"/></clipPath>` +
+    // Rotated Cobalt halftone pattern (30 deg)
+    `<pattern id="${idPfx}bh-ht-blue" width="5.2" height="5.2" patternUnits="userSpaceOnUse" patternTransform="rotate(30)">` +
+    `<circle cx="2.6" cy="2.6" r="1.28" fill="${PAL.blue}" fill-opacity="0.22"/>` +
+    `</pattern>` +
+    // Inner denser Cobalt halftone core
+    `<pattern id="${idPfx}bh-ht-blue-hi" width="5.2" height="5.2" patternUnits="userSpaceOnUse" patternTransform="rotate(30)">` +
+    `<circle cx="2.6" cy="2.6" r="1.52" fill="${PAL.blue}" fill-opacity="0.16"/>` +
+    `</pattern>` +
+    // Rotated Cadmium Yellow halftone pattern (52 deg)
+    `<pattern id="${idPfx}bh-ht-yellow" width="5.0" height="5.0" patternUnits="userSpaceOnUse" patternTransform="rotate(52)">` +
+    `<circle cx="2.5" cy="2.5" r="1.32" fill="${PAL.yellow}" fill-opacity="0.26"/>` +
+    `</pattern>` +
+    // Rotated Signal Red halftone pattern (15 deg)
+    `<pattern id="${idPfx}bh-ht-red" width="5.4" height="5.4" patternUnits="userSpaceOnUse" patternTransform="rotate(15)">` +
+    `<circle cx="2.7" cy="2.7" r="1.22" fill="${PAL.red}" fill-opacity="0.18"/>` +
+    `</pattern>` +
+    // Fine archival cotton paper tooth (pure vector micro-dots)
+    `<pattern id="${idPfx}bh-tooth" width="12" height="12" patternUnits="userSpaceOnUse">` +
+    `<circle cx="2.4" cy="3.1" r="0.45" fill="#8C7E66" fill-opacity="0.065"/>` +
+    `<circle cx="8.9" cy="8.4" r="0.38" fill="#706450" fill-opacity="0.055"/>` +
+    `</pattern>`;
 
   // --------------------------------------------------------------------------
-  // #paper-bg (omitted when bgMode === 'transparent')
+  // LAYER 1: CONSTRUCTIVIST STONE LITHOGRAPHY BACKGROUND
   // --------------------------------------------------------------------------
+  const lithoBackdrop = isEmblem
+    ? ''
+    : `<g id="bauhaus-litho-stage" clip-path="url(#${idPfx}bh-frame)">` +
+      // 1a. Upper-right Cobalt rotated halftone 1/4-circle sky sweep anchored at (852, 48)
+      `<circle cx="${FRAME_XR}" cy="${FRAME_YTOP}" r="335" fill="url(#${idPfx}bh-ht-blue)" style="mix-blend-mode:multiply"/>` +
+      `<circle cx="${FRAME_XR}" cy="${FRAME_YTOP}" r="210" fill="url(#${idPfx}bh-ht-blue-hi)" style="mix-blend-mode:multiply"/>` +
+      // 1b. Moholy-Nagy -38 deg sunlit Cadmium Yellow halftone shadow plane (y >= 320)
+      `<g clip-path="url(#${idPfx}bh-stage-below-hdr)">` +
+      `<polygon points="${shadowPolyPts}" fill="url(#${idPfx}bh-ht-yellow)" style="mix-blend-mode:multiply"/>` +
+      `</g>` +
+      // 1c. Giant intact Red halftone numeral '02' cleanly inside right margin (x = 849, never cropped)
+      `<text x="${FRAME_XR - 3}" y="492" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="192" font-weight="900" fill="url(#${idPfx}bh-ht-red)" text-anchor="end" letter-spacing="-7" style="mix-blend-mode:multiply">02</text>` +
+      // 1d. Constructivist architectural drafting grid & extended compass arcs
+      `<g stroke="${PAL.slate}" stroke-opacity="0.30" stroke-width="0.55" fill="none">` +
+      `<line x1="148" y1="${FRAME_YTOP}" x2="148" y2="${FRAME_YBOT}"/>` +
+      `<line x1="280" y1="${FRAME_YTOP}" x2="280" y2="${FRAME_YBOT}"/>` +
+      `<line x1="605" y1="${FRAME_YTOP}" x2="605" y2="${FRAME_YBOT}"/>` +
+      `<line x1="777" y1="${FRAME_YTOP}" x2="777" y2="${FRAME_YBOT}"/>` +
+      `<line x1="${FRAME_XL}" y1="322" x2="${FRAME_XR}" y2="322"/>` +
+      `<line x1="${FRAME_XL}" y1="740" x2="${FRAME_XR}" y2="740"/>` +
+      `<line x1="${FRAME_XL}" y1="920" x2="${FRAME_XR}" y2="920"/>` +
+      `<g stroke-dasharray="1.5 4.0">` +
+      `<path d="${arcPathSundial(cx, cy, 390, -108, 108)}"/>` +
+      `<path d="${arcPathSundial(cx, cy, 445, -108, 108)}"/>` +
+      `<path d="${arcPathSundial(cx, cy, 505, -108, 108)}"/>` +
+      `</g>` +
+      `</g>` +
+      `</g>`;
+
   const paperBgGroup =
     config.bgMode === 'transparent'
       ? ''
-      : `<g id="paper-bg"><rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="${PAL.paper}"/></g>`;
+      : `<g id="paper-bg">` +
+        `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="${PAL.paper}"/>` +
+        `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}bh-tooth)"/>` +
+        lithoBackdrop +
+        `</g>`;
 
   // --------------------------------------------------------------------------
-  // #dial-base (Moholy-Nagy Diagonal Beam + Core Geometric Triad + Polar Spec)
+  // LAYER 3: POLAR LITHOGRAPHIC SPECTROGRAM, RADIAL WAVEFORM & VERMILION F0
   // --------------------------------------------------------------------------
   const dialBaseParts: string[] = [];
+  const acousticParts: string[] = [];
 
-  // Sand core circle
-  dialBaseParts.push(
-    `<circle cx="${fmtNum(cx - 20)}" cy="${fmtNum(cy + 24)}" r="74" fill="${PAL.sand}" fill-opacity="0.65"/>`
-  );
-
-  // Diagonal beam (-38 deg)
-  const beamAngDeg = -38.0;
-  const beamRad = (beamAngDeg * Math.PI) / 180;
-  const ux = Math.cos(beamRad);
-  const uy = Math.sin(beamRad);
-  const nx = -uy;
-  const ny = ux;
-  const sTailScale = isEmblem ? 0.72 : 1.0;
-
-  const beamSpecs: Array<[number, number, number, number, string, number]> = [
-    [-295.0 * sTailScale, 92.0, 0.0, 4.5, PAL.ink, 1.0],
-    [-235.0 * sTailScale, 58.0, 8.5, 9.0, PAL.red, 0.92],
-    [-265.0 * sTailScale, 88.0, -6.0, 0.9, PAL.ink, 0.5]
-  ];
-  for (const [s0, s1, nOff, thick, col, alpha] of beamSpecs) {
-    const p0x = cx + s0 * ux + nOff * nx;
-    const p0y = cy + s0 * uy + nOff * ny;
-    const p1x = cx + s1 * ux + nOff * nx;
-    const p1y = cy + s1 * uy + nOff * ny;
-    const poly = [
-      [p0x - 0.5 * thick * nx, p0y - 0.5 * thick * ny],
-      [p1x - 0.5 * thick * nx, p1y - 0.5 * thick * ny],
-      [p1x + 0.5 * thick * nx, p1y + 0.5 * thick * ny],
-      [p0x + 0.5 * thick * nx, p0y + 0.5 * thick * ny]
-    ]
-      .map(([x, y]) => `${fmtNum(x)},${fmtNum(y)}`)
-      .join(' ');
-    dialBaseParts.push(`<polygon points="${poly}" fill="${col}" fill-opacity="${alpha}"/>`);
-  }
-
-  // Angled caption along diagonal beam (shown in full poster mode unless pureVisual)
-  if (!isEmblem && !config.pureVisual) {
-    const sTxt = -182.0;
-    const txB = cx + sTxt * ux + 21.0 * nx;
-    const tyB = cy + sTxt * uy + 21.0 * ny;
-    const beamCaption = `${layout.tMin.toFixed(2)} – ${layout.tMax.toFixed(2)} 秒  ·  ${
-      hasAudio ? '内圈真实声音 / 外圈分层文字' : '内圈时间轴 / 外圈分层文字'
-    }`;
+  // 3a. Polar Spectrogram Ring (r = 96..189, -105..+105 deg)
+  if (config.showSpectrogram && discRaster?.dataUrl) {
+    // discRaster was rasterized centered at (layout.cx, layout.cy), r = BAUHAUS_R_SPEC0..BAUHAUS_R_SPEC1,
+    // spanning 12-o'clock [-106..+118] (= standard math [-196..+28], midpoint -84 deg).
+    // Rotate +84 deg to align midpoint dead-on at 0 deg (3 o'clock) and scale to R_SPEC1.
+    const specScale = R_SPEC1 / BAUHAUS_R_SPEC1;
     dialBaseParts.push(
-      `<text x="0" y="0" transform="translate(${fmtNum(txB)} ${fmtNum(tyB)}) rotate(${fmtNum(beamAngDeg)})" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.8" font-weight="700" fill="${PAL.ink}" text-anchor="middle" dominant-baseline="central">${escapeXml(beamCaption)}</text>`
-    );
-  }
-
-  // Core Geometric Triad (yellow disk, cobalt ring, center spindle with genuinely transparent hole)
-  const spindlePath =
-    `M ${fmtNum(cx - 6.0)} ${fmtNum(cy)} ` +
-    `a 6 6 0 1 0 12 0 a 6 6 0 1 0 -12 0 ` +
-    `M ${fmtNum(cx - 2.2)} ${fmtNum(cy)} ` +
-    `a 2.2 2.2 0 1 0 4.4 0 a 2.2 2.2 0 1 0 -4.4 0 Z`;
-  dialBaseParts.push(
-    `<circle cx="${fmtNum(cx + 10)}" cy="${fmtNum(cy - 8)}" r="30" fill="${PAL.yellow}" fill-opacity="0.90"/>`,
-    `<circle cx="${fmtNum(cx - 7)}" cy="${fmtNum(cy + 5)}" r="39" fill="none" stroke="${PAL.blue}" stroke-width="2.0"/>`,
-    config.bgMode === 'transparent'
-      ? `<path d="${spindlePath}" fill="${PAL.ink}" fill-rule="evenodd"/>`
-      : `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="6.0" fill="${PAL.ink}"/><circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="2.2" fill="${PAL.paper}"/>`
-  );
-
-  // Polar Spectrogram Surface OR Crisp Architectural Concentric Rings (No-Audio mode)
-  if (discRaster?.dataUrl) {
-    dialBaseParts.push(
-      `<g clip-path="url(#${idPfx}spec-clip)">` +
+      `<g clip-path="url(#${idPfx}spec-clip)">`,
+      `<path d="${specClipPath}" fill="${PAL.blue}" fill-opacity="0.06"/>`,
+      `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) rotate(84) scale(${fmtNum(specScale, 4)}) translate(${fmtNum(-layout.cx)} ${fmtNum(-layout.cy)})" style="mix-blend-mode:multiply">` +
         `<image x="${fmtNum(discRaster.xPt)}" y="${fmtNum(discRaster.yPt)}" width="${fmtNum(discRaster.widthPt)}" height="${fmtNum(discRaster.heightPt)}" href="${discRaster.dataUrl}" preserveAspectRatio="none"/>` +
         `</g>`
     );
-  } else {
-    // Pure Bauhaus architectural concentric rings when audio/spectrogram is off
-    dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.58"/>`);
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const rGuide = BAUHAUS_R_SPEC0 + frac * (BAUHAUS_R_SPEC1 - BAUHAUS_R_SPEC0);
-      dialBaseParts.push(
-        `<path d="${svgArcPathBauhaus(cx, cy, rGuide, BAUHAUS_START_DEG, BAUHAUS_END_DEG)}" fill="none" stroke="${PAL.sandLine}" stroke-width="0.5" stroke-dasharray="2.2 2.4"/>`
-      );
-    }
-  }
-
-  // Spectrogram band boundary arcs
-  dialBaseParts.push(
-    `<path d="${svgArcPathBauhaus(cx, cy, BAUHAUS_R_SPEC0, BAUHAUS_START_DEG, BAUHAUS_END_DEG)}" fill="none" stroke="${PAL.sandLine}" stroke-width="0.6"/>`,
-    `<path d="${svgArcPathBauhaus(cx, cy, BAUHAUS_R_SPEC1, BAUHAUS_START_DEG, BAUHAUS_END_DEG)}" fill="none" stroke="${PAL.sandLine}" stroke-width="0.6"/>`
-  );
-
-  // Frequency ticks along PHI_START (cleanly aligned along tangent normal, well clear of diagonal beam)
-  if (hasAudio && config.showSpectrogram) {
-    const phiStartRad = (BAUHAUS_START_DEG * Math.PI) / 180;
-    const tx = -Math.cos(phiStartRad);
-    const ty = -Math.sin(phiStartRad);
-    const maxK = maxFreq / 1000;
-    const midK = maxK * 0.5;
-    for (const [frac, lbl] of [
-      [0, '0k'],
-      [0.5, Number.isInteger(midK) ? `${midK}k` : `${midK.toFixed(1)}k`],
-      [1, Number.isInteger(maxK) ? `${maxK}k` : `${maxK.toFixed(1)}k`]
-    ] as const) {
-      const rf = BAUHAUS_R_SPEC0 + frac * (BAUHAUS_R_SPEC1 - BAUHAUS_R_SPEC0);
-      const [px, py] = polarPtBauhaus(cx, cy, rf, BAUHAUS_START_DEG);
-      dialBaseParts.push(
-        `<line x1="${fmtNum(px)}" y1="${fmtNum(py)}" x2="${fmtNum(px + tx * 3.8)}" y2="${fmtNum(py + ty * 3.8)}" stroke="${PAL.ink}" stroke-width="0.7"/>`,
-        `<text x="${fmtNum(px + tx * 9.8)}" y="${fmtNum(py + ty * 9.8)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.1" font-weight="600" fill="${PAL.muted}" text-anchor="middle" dominant-baseline="central">${escapeXml(lbl)}</text>`
-      );
-    }
-  }
-
-  // --------------------------------------------------------------------------
-  // #acoustic-traces (True-Duration Word Bar + F0 Pitch + Waveform + Silk Bridge)
-  // --------------------------------------------------------------------------
-  const acousticParts: string[] = [];
-
-  // 1:1 True-Duration Reference Arc (`rDur0..rDur1`) with full multi-tier coverage!
-  const trueSpans = buildTrueDurationSpans(tg, layout);
-  for (const sp of trueSpans) {
-    const p0 = timeToAngle(sp.a, layout.bnds, layout.thetaLin);
-    const p1 = timeToAngle(sp.b, layout.bnds, layout.thetaLin);
-    const col = sp.isEmpty ? PAL.sand : WORD_TRIAD[sp.activeOrder % WORD_TRIAD.length][0];
-    if (p1 - p0 > 0.25) {
-      const d = svgSectorPathBauhaus(cx, cy, BAUHAUS_R_DUR0, BAUHAUS_R_DUR1, p0 + 0.09, p1 - 0.09);
-      if (d) acousticParts.push(`<path d="${d}" fill="${col}"/>`);
-    }
-  }
-
-  // F0 Pitch Contour Overlay (paper halo + Bauhaus yellow)
-  if (config.showPitch && f0Runs.length > 0) {
-    for (const run of f0Runs) {
-      const pts: string[] = [];
-      for (let i = 0; i < run.length; i++) {
-        const degT = BAUHAUS_START_DEG + ((run[i].t - layout.tMin) / layout.duration) * BAUHAUS_TOTAL_DEG;
-        const clamped = Math.max(0.05, Math.min(0.95, run[i].normF0));
-        const rF = BAUHAUS_R_SPEC0 + clamped * (BAUHAUS_R_SPEC1 - BAUHAUS_R_SPEC0);
-        const [px, py] = polarPtBauhaus(cx, cy, rF, degT);
-        pts.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(py, 1)}`);
+    // Subtle lithographic concentric striations + inner band fill where scaled discRaster inner edge sits (~139pt)
+    if (waveformBins && waveformBins.length >= 4) {
+      const nBins = waveformBins.length;
+      const step = Math.max(1, Math.floor(nBins / 210));
+      for (let k = 0; k < nBins; k += step) {
+        const [vmin, vmax] = waveformBins[k];
+        const amp = Math.min(1, Math.max(Math.abs(vmin), Math.abs(vmax)));
+        if (amp < 0.04) continue;
+        const degK = DIAL_START_DEG + ((k + 0.5) / nBins) * DIAL_SWEEP_DEG;
+        const rInner = R_SPEC0 + 2.0;
+        const rOuter = R_SPEC0 + Math.min(46.0, amp * 52.0);
+        const [x0, y0] = polarSundial(cx, cy, rInner, degK);
+        const [x1, y1] = polarSundial(cx, cy, rOuter, degK);
+        dialBaseParts.push(
+          `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.blue}" stroke-opacity="${fmtNum(0.18 + amp * 0.42, 2)}" stroke-width="1.05"/>`
+        );
       }
-      const d = pts.join('');
-      acousticParts.push(
-        `<path d="${d}" fill="none" stroke="${PAL.paper}" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"/>`,
-        `<path d="${d}" fill="none" stroke="${PAL.yellow}" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/>`
+    }
+    for (let rS = R_SPEC0 + 12; rS < R_SPEC1; rS += 14) {
+      dialBaseParts.push(
+        `<path d="${arcPathSundial(cx, cy, rS, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.paper}" stroke-opacity="0.16" stroke-width="0.45"/>`
+      );
+    }
+    dialBaseParts.push(`</g>`);
+  } else if (waveformBins && waveformBins.length >= 4) {
+    // Pure-vector radial lithographic spectrogram texture derived from waveformBins (Cobalt + Carbon + Vermilion peaks)
+    dialBaseParts.push(`<g clip-path="url(#${idPfx}spec-clip)">`);
+    dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.32"/>`);
+    const nBins = waveformBins.length;
+    const step = Math.max(1, Math.floor(nBins / 240));
+    const spanR = R_SPEC1 - R_SPEC0;
+    for (let k = 0; k < nBins; k += step) {
+      const [vmin, vmax] = waveformBins[k];
+      const amp = Math.min(1, Math.max(Math.abs(vmin), Math.abs(vmax)));
+      if (amp < 0.03) continue;
+      const degK = DIAL_START_DEG + ((k + 0.5) / nBins) * DIAL_SWEEP_DEG;
+      const rBlue1 = R_SPEC0 + (0.15 + 0.85 * amp) * spanR;
+      const [bx0, by0] = polarSundial(cx, cy, R_SPEC0, degK);
+      const [bx1, by1] = polarSundial(cx, cy, rBlue1, degK);
+      dialBaseParts.push(
+        `<line x1="${fmtNum(bx0)}" y1="${fmtNum(by0)}" x2="${fmtNum(bx1)}" y2="${fmtNum(by1)}" stroke="${PAL.blue}" stroke-opacity="${fmtNum(0.22 + amp * 0.56, 2)}" stroke-width="1.25"/>`
+      );
+      if (amp > 0.35) {
+        const rBlk0 = R_SPEC0 + 0.08 * spanR;
+        const rBlk1 = R_SPEC0 + (0.18 + 0.58 * amp) * spanR;
+        const [kx0, ky0] = polarSundial(cx, cy, rBlk0, degK);
+        const [kx1, ky1] = polarSundial(cx, cy, rBlk1, degK);
+        dialBaseParts.push(
+          `<line x1="${fmtNum(kx0)}" y1="${fmtNum(ky0)}" x2="${fmtNum(kx1)}" y2="${fmtNum(ky1)}" stroke="${PAL.ink}" stroke-opacity="${fmtNum(0.28 + (amp - 0.35) * 0.72, 2)}" stroke-width="1.05"/>`
+        );
+      }
+      if (amp > 0.68) {
+        const rRed0 = R_SPEC0 + 0.45 * spanR;
+        const rRed1 = R_SPEC0 + Math.min(0.98, 0.52 + 0.48 * amp) * spanR;
+        const [rx0, ry0] = polarSundial(cx, cy, rRed0, degK);
+        const [rx1, ry1] = polarSundial(cx, cy, rRed1, degK);
+        dialBaseParts.push(
+          `<line x1="${fmtNum(rx0)}" y1="${fmtNum(ry0)}" x2="${fmtNum(rx1)}" y2="${fmtNum(ry1)}" stroke="${PAL.red}" stroke-opacity="0.78" stroke-width="1.15"/>`
+        );
+      }
+    }
+    for (let rS = R_SPEC0 + 14; rS < R_SPEC1; rS += 14) {
+      dialBaseParts.push(
+        `<path d="${arcPathSundial(cx, cy, rS, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.paper}" stroke-opacity="0.22" stroke-width="0.5"/>`
+      );
+    }
+    dialBaseParts.push(`</g>`);
+  } else {
+    // No-audio pure Bauhaus architectural concentric guide arcs
+    dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.45"/>`);
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const rGuide = R_SPEC0 + frac * (R_SPEC1 - R_SPEC0);
+      dialBaseParts.push(
+        `<path d="${arcPathSundial(cx, cy, rGuide, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.sandLine}" stroke-width="0.6" stroke-dasharray="2.0 2.5"/>`
       );
     }
   }
 
-  // 1:1 Polar Waveform Envelope (`rWave0..rWave1`)
-  const rWmid = 0.5 * (BAUHAUS_R_WAVE0 + BAUHAUS_R_WAVE1);
-  const rWhalf = 0.48 * (BAUHAUS_R_WAVE1 - BAUHAUS_R_WAVE0);
-  acousticParts.push(
-    `<path d="${svgArcPathBauhaus(cx, cy, rWmid, BAUHAUS_START_DEG, BAUHAUS_END_DEG)}" fill="none" stroke="${PAL.sandLine}" stroke-width="0.5"/>`
+  // Structural rings bounding spectrogram, waveform, sectors & outer dial
+  dialBaseParts.push(
+    `<path d="${arcPathSundial(cx, cy, R_SPEC0, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="1.1"/>`,
+    `<path d="${arcPathSundial(cx, cy, R_SPEC1, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="1.0"/>`,
+    `<path d="${arcPathSundial(cx, cy, R_WAVE_MID, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.slate}" stroke-opacity="0.68" stroke-width="0.5"/>`,
+    `<path d="${arcPathSundial(cx, cy, R_SECT0, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="0.75"/>`,
+    `<path d="${arcPathSundial(cx, cy, R_SECT1, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="0.75"/>`,
+    `<path d="${arcPathSundial(cx, cy, R_DIAL, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="1.1"/>`
   );
+
+  // 3b. Needle-etched Carbon Black Radial Waveform (r = 214 +/- 17)
   if (config.showWaveform && waveformBins && waveformBins.length >= 4) {
     const nBins = waveformBins.length;
-    const outPts: string[] = [];
-    const inPts: string[] = [];
-    for (let k = 0; k < nBins; k++) {
-      const [vmin, vmax] = waveformBins[k];
-      const degK = BAUHAUS_START_DEG + ((k + 0.5) / nBins) * BAUHAUS_TOTAL_DEG;
-      const [ox, oy] = polarPtBauhaus(cx, cy, rWmid + vmax * rWhalf, degK);
-      const [ix, iy] = polarPtBauhaus(cx, cy, rWmid + vmin * rWhalf, degK);
-      outPts.push(`${k === 0 ? 'M' : 'L'}${fmtNum(ox, 1)} ${fmtNum(oy, 1)}`);
-      inPts.push(`L${fmtNum(ix, 1)} ${fmtNum(iy, 1)}`);
+    const step = nBins > 450 ? 2 : 1;
+    const wavePaths: string[] = [];
+    for (let i = 0; i < nBins; i += step) {
+      const [vmin, vmax] = waveformBins[i];
+      const rIn = R_WAVE_MID + vmin * R_WAVE_AMP;
+      const rOut = R_WAVE_MID + vmax * R_WAVE_AMP;
+      if (Math.abs(rOut - rIn) < 0.6) continue;
+      const ang = DIAL_START_DEG + (i / Math.max(1, nBins - 1)) * DIAL_SWEEP_DEG;
+      const [x0, y0] = polarSundial(cx, cy, rIn, ang);
+      const [x1, y1] = polarSundial(cx, cy, rOut, ang);
+      wavePaths.push(`M${fmtNum(x0, 1)} ${fmtNum(y0, 1)}L${fmtNum(x1, 1)} ${fmtNum(y1, 1)}`);
     }
-    inPts.reverse();
-    acousticParts.push(`<path d="${outPts.join('')}${inPts.join('')}Z" fill="${PAL.ink}"/>`);
+    if (wavePaths.length > 0) {
+      acousticParts.push(
+        `<path d="${wavePaths.join('')}" fill="none" stroke="${PAL.ink}" stroke-opacity="0.78" stroke-width="0.7"/>`
+      );
+    }
   }
 
-  // Hierarchical 3-Segment Kinked Polyline Warp Bridge (`rBridge0..layout.rBridgeOut`)
-  if (layout.rings.length > 0) {
-    const rBridge1 = layout.rBridgeOut;
-    let lastLin = -999;
-    let lastVar = -999;
-    for (let i = 0; i < layout.bnds.length; i++) {
-      const bt = layout.bnds[i];
-      if (bt > layout.tMin + 1e-7 && bt - layout.tMin < 0.01) continue;
-      const isEnd = i === 0 || i === layout.bnds.length - 1;
-      const isWord = hasBoundaryNear(layout.wordBoundaries, bt);
-      const pt = layout.thetaLin[i];
-      const pa = layout.thetaVar[i];
-      // Declutter ultra-dense sub-boundaries that sit within 0.75 deg on both inner & outer rims
-      if (!isEnd && !isWord && Math.abs(pt - lastLin) < 0.75 && Math.abs(pa - lastVar) < 0.75) {
-        continue;
+  // 3c. Bold Vermilion F0 Pitch Contour Ribbon (r = 199..230)
+  if (config.showPitch && f0Runs.length > 0) {
+    for (const run of f0Runs) {
+      if (run.length < 2) continue;
+      const pts: string[] = [];
+      for (let i = 0; i < run.length; i++) {
+        const degT = timeToDeg(run[i].t);
+        const norm = Math.max(0.02, Math.min(0.98, run[i].normF0));
+        const rPt = R_F0_0 + norm * (R_F0_1 - R_F0_0);
+        const [px, py] = polarSundial(cx, cy, rPt, degT);
+        pts.push(`${i === 0 ? 'M' : 'L'}${fmtNum(px, 1)} ${fmtNum(py, 1)}`);
       }
-      lastLin = pt;
-      lastVar = pa;
-      const [p0x, p0y] = polarPtBauhaus(cx, cy, BAUHAUS_R_BRIDGE0, pt);
-      const [p1x, p1y] = polarPtBauhaus(cx, cy, BAUHAUS_R_BRIDGE0 + 4.0, pt);
-      const [p2x, p2y] = polarPtBauhaus(cx, cy, rBridge1 - 4.0, pa);
-      const [p3x, p3y] = polarPtBauhaus(cx, cy, rBridge1 - 0.8, pa);
-      const stroke = isEnd || isWord ? PAL.ink : PAL.muted;
-      const op = isEnd || isWord ? 1.0 : 0.42;
-      const sw = isEnd ? 1.2 : isWord ? 0.95 : 0.45;
       acousticParts.push(
-        `<polyline points="${fmtNum(p0x)},${fmtNum(p0y)} ${fmtNum(p1x)},${fmtNum(p1y)} ${fmtNum(p2x)},${fmtNum(p2y)} ${fmtNum(p3x)},${fmtNum(p3y)}" fill="none" stroke="${stroke}" stroke-opacity="${op}" stroke-width="${sw}"/>`
+        `<path d="${pts.join('')}" fill="none" stroke="${PAL.red}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
       );
     }
   }
 
   // --------------------------------------------------------------------------
-  // #interval-rings (Dynamic 1..6 Bauhaus Primary Hierarchy Sunburst Rings)
+  // LAYER 4: BAUHAUS PRIMARY-TRIAD PHRASE SECTORS (r = 241..293)
   // --------------------------------------------------------------------------
   const ringsParts: string[] = [];
-  const seamDeg = 0.14;
-  const nRings = layout.rings.length;
-  const wordTier = nRings >= 2 ? tg.tiers[layout.rings[layout.ring0IsUmbrella ? 1 : 0].tierIdx] : null;
-  const ringRoles: BauhausRingRole[] = layout.rings.map((r, idx) =>
-    getBauhausRingRole(idx, nRings, r.isIpaLike)
-  );
+  const primaryTier = selectPrimaryPhraseTier(tg, layout);
 
-  for (let rIdx = 0; rIdx < nRings; rIdx++) {
-    const ring = layout.rings[rIdx];
-    const tier = tg.tiers[ring.tierIdx];
-    const role = ringRoles[rIdx];
+  let speechDur = 0;
+  let breathDur = 0;
+  let silDur = 0;
 
-    let activeCounter = 0;
-    for (const iv of tier.intervals) {
-      const a = Math.max(layout.tMin, iv.xmin);
-      const b = Math.min(layout.tMax, iv.xmax);
-      if (b <= a + 1e-7) continue;
-      const d0 = timeToAngle(a, layout.bnds, layout.thetaVar);
-      const d1 = timeToAngle(b, layout.bnds, layout.thetaVar);
-      if (d1 - d0 <= 2 * seamDeg) continue;
+  if (primaryTier && primaryTier.kind === 'intervalTier') {
+    let spokenIdx = 0;
+    const rSectMid = 0.5 * (R_SECT0 + R_SECT1);
 
-      const txt = resolvePosterText(iv.text);
-      if (!txt) {
-        const emptyPath = svgSectorPathBauhaus(
-          cx,
-          cy,
-          ring.rIn + 1.0,
-          ring.rOut - 1.0,
-          d0 + seamDeg,
-          d1 - seamDeg
-        );
-        if (emptyPath) ringsParts.push(`<path d="${emptyPath}" fill="${PAL.sand}"/>`);
+    for (const iv of primaryTier.intervals) {
+      const a = Math.max(tMin, iv.xmin);
+      const b = Math.min(tMax, iv.xmax);
+      if (b <= a + 1e-6) continue;
+      const dt = b - a;
+      const a0 = timeToDeg(a);
+      const a1 = timeToDeg(b);
+
+      const raw = resolvePosterText(iv.text);
+      const isBreath = isBreathToken(raw);
+      const isSil = isSilentOrPauseToken(raw);
+
+      if (isBreath || isSil) {
+        if (isBreath) breathDur += dt;
+        else silDur += dt;
+
+        if (a1 - a0 > 0.6) {
+          ringsParts.push(
+            `<path d="${arcPathSundial(cx, cy, rSectMid, a0, a1)}" fill="none" stroke="${PAL.slate}" stroke-width="0.9" stroke-dasharray="2.0 2.5"/>`
+          );
+          if (isBreath && a1 - a0 > 5.0) {
+            ringsParts.push(
+              renderSundialArcText({
+                cx,
+                cy,
+                r: rSectMid + 10.0,
+                deg0: a0,
+                deg1: a1,
+                text: 'BREATH',
+                fontSize: 7.0,
+                fontWeight: 700,
+                fontFamily: POSTER_MONO_STACK,
+                fill: PAL.slate,
+                letterSpacingPt: 0.5,
+                flipBottom: true
+              })
+            );
+          }
+        }
         continue;
       }
 
-      const secPath = svgSectorPathBauhaus(cx, cy, ring.rIn, ring.rOut, d0 + seamDeg, d1 - seamDeg);
+      speechDur += dt;
+      const colName = TRIAD_CYCLE[spokenIdx % 3];
+      spokenIdx++;
+      const fillCol = colName === 'red' ? PAL.red : colName === 'yellow' ? PAL.yellow : PAL.blue;
+      const textCol = colName === 'yellow' ? PAL.ink : PAL.ivoryKo;
+
+      const secPath = sectorPathSundial(cx, cy, R_SECT0, R_SECT1, a0, a1);
       if (!secPath) continue;
 
-      if (role === 0) {
-        ringsParts.push(`<path d="${secPath}" fill="${PAL.ink}"/>`);
+      // Authentic 1pt lithographic misregistration offset (-1, +1) with multiply blend
+      ringsParts.push(
+        `<path d="${secPath}" transform="translate(-1 1)" fill="${fillCol}" fill-opacity="0.94" style="mix-blend-mode:multiply"/>`,
+        `<path d="${secPath}" fill="none" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.8"/>`
+      );
+
+      const cleanLab = formatPosterCellText(iv.text, { stripSpeakerTag: true }).replace(/[，。,.!?]+$/, '');
+      if (cleanLab) {
+        const gLen = splitGraphemes(cleanLab).length;
+        const baseFs = gLen <= 5 ? 16.5 : gLen <= 9 ? 13.8 : 12.2;
         ringsParts.push(
-          renderBauhausCurvedSpanSvg({
+          renderSundialArcText({
             cx,
             cy,
-            rMid: ring.rMid,
-            deg0: d0,
-            deg1: d1,
-            text: txt,
-            fontSize: ring.fontSize,
+            r: rSectMid,
+            deg0: a0,
+            deg1: a1,
+            text: cleanLab,
+            fontSize: baseFs,
             fontWeight: 700,
             fontFamily: POSTER_SANS_STACK,
-            fill: PAL.paperHi,
-            letterSpacingPt: 0.85
+            fill: textCol,
+            letterSpacingPt: 1.0,
+            flipBottom: true
           })
-        );
-      } else if (role === 1) {
-        const [bgC, fgC] = WORD_TRIAD[activeCounter++ % WORD_TRIAD.length];
-        ringsParts.push(`<path d="${secPath}" fill="${bgC}"/>`);
-        const gLen = splitGraphemes(txt).length;
-        const isLongLatin = /^[A-Za-z0-9\s\-_]+$/.test(txt) && txt.length >= 5;
-        const spanDeg = d1 - d0;
-        // Prefer smooth tangential curved text for multi-char phrases so side-angle wedges never squash!
-        if (txt.includes(' ') || isLongLatin || gLen >= 4 || (gLen >= 3 && spanDeg > 16) || spanDeg > 22) {
-          ringsParts.push(
-            renderBauhausCurvedSpanSvg({
-              cx,
-              cy,
-              rMid: ring.rMid,
-              deg0: d0,
-              deg1: d1,
-              text: txt,
-              fontSize: ring.fontSize,
-              fontWeight: 700,
-              fontFamily: POSTER_SANS_STACK,
-              fill: fgC,
-              letterSpacingPt: 0.4
-            })
-          );
-        } else if (gLen === 1) {
-          ringsParts.push(
-            renderBauhausUprightTokenSvg({
-              cx,
-              cy,
-              rIn: ring.rIn,
-              rOut: ring.rOut,
-              deg0: d0,
-              deg1: d1,
-              text: txt,
-              fontSize: ring.fontSize,
-              fontWeight: 700,
-              fontFamily: POSTER_SANS_STACK,
-              fill: fgC
-            })
-          );
-        } else {
-          ringsParts.push(
-            renderBauhausSyllableTokenSvg({
-              cx,
-              cy,
-              rIn: ring.rIn,
-              rOut: ring.rOut,
-              deg0: d0,
-              deg1: d1,
-              text: txt,
-              fontSize: ring.fontSize,
-              fontWeight: 700,
-              fontFamily: POSTER_SANS_STACK,
-              fill: fgC
-            })
-          );
-        }
-      } else if (role === 2) {
-        const bgC = activeCounter++ % 2 === 0 ? PAL.paperHi : PAL.sandSoft;
-        const pwIdx =
-          wordTier && layout.ring0IsUmbrella
-            ? findParentIntervalIndex(wordTier.intervals, a, b)
-            : activeCounter - 1;
-        const accent = WORD_TRIAD[pwIdx % WORD_TRIAD.length][0];
-        ringsParts.push(
-          `<path d="${secPath}" fill="${bgC}" stroke="${PAL.sandLine}" stroke-width="0.65"/>`
-        );
-        const accentBar = svgSectorPathBauhaus(cx, cy, ring.rIn, ring.rIn + 3.2, d0 + seamDeg, d1 - seamDeg);
-        if (accentBar) ringsParts.push(`<path d="${accentBar}" fill="${accent}"/>`);
-
-        const gLen = splitGraphemes(txt).length;
-        const spanDeg = d1 - d0;
-        const role2Fs = nRings <= 2 ? Math.min(ring.fontSize, 10.6) : Math.min(ring.fontSize, 8.8);
-        if (txt.includes(' ') || gLen >= 4 || (gLen >= 3 && spanDeg > 16) || spanDeg > 22) {
-          ringsParts.push(
-            renderBauhausCurvedSpanSvg({
-              cx,
-              cy,
-              rMid: ring.rMid + 1.2,
-              deg0: d0,
-              deg1: d1,
-              text: txt,
-              fontSize: role2Fs,
-              fontWeight: 700,
-              fontFamily: ring.isIpaLike ? POSTER_IPA_STACK : POSTER_SANS_STACK,
-              fill: PAL.ink,
-              letterSpacingPt: ring.isIpaLike ? 0.15 : 0.3
-            })
-          );
-        } else {
-          ringsParts.push(
-            renderBauhausSyllableTokenSvg({
-              cx,
-              cy,
-              rIn: ring.rIn + 2.8,
-              rOut: ring.rOut,
-              deg0: d0,
-              deg1: d1,
-              text: txt,
-              fontSize: role2Fs,
-              fontWeight: 700,
-              fontFamily: ring.isIpaLike ? POSTER_IPA_STACK : POSTER_SANS_STACK,
-              fill: PAL.ink
-            })
-          );
-        }
-      } else if (role === 3) {
-        const bgC = activeCounter++ % 2 === 0 ? PAL.paperHi : PAL.sandSoft;
-        ringsParts.push(
-          `<path d="${secPath}" fill="${bgC}" stroke="${PAL.sandLine}" stroke-width="0.65"/>`
-        );
-        const gLen = splitGraphemes(txt).length;
-        const useUpright = !txt.includes(' ') && gLen <= 3 && d1 - d0 <= 26;
-        ringsParts.push(
-          useUpright
-            ? renderBauhausUprightTokenSvg({
-                cx,
-                cy,
-                rIn: ring.rIn,
-                rOut: ring.rOut,
-                deg0: d0,
-                deg1: d1,
-                text: txt,
-                fontSize: ring.fontSize,
-                fontWeight: 700,
-                fontFamily: POSTER_IPA_STACK,
-                fill: PAL.ink
-              })
-            : renderBauhausCurvedSpanSvg({
-                cx,
-                cy,
-                rMid: ring.rMid,
-                deg0: d0,
-                deg1: d1,
-                text: txt,
-                fontSize: ring.fontSize,
-                fontWeight: 600,
-                fontFamily: POSTER_IPA_STACK,
-                fill: PAL.ink,
-                letterSpacingPt: 0.15
-              })
-        );
-      } else {
-        // Role 4 (outermost / narrow IPA): highlight atomic tokens with combining diacritics in yellow/red;
-        // curve longer or multi-word phrases cleanly along the arc so they never spill out of slanted sectors.
-        const gLen = splitGraphemes(txt).length;
-        const isShortAtomic = !txt.includes(' ') && gLen <= 3;
-        const isNuance = ring.isIpaLike && isShortAtomic && hasCombiningMarks(txt);
-        let bgC: string;
-        let fgC: string;
-        if (isNuance) {
-          const useRed = isRedNuanceToken(txt);
-          bgC = useRed ? PAL.red : PAL.yellow;
-          fgC = useRed ? PAL.paperHi : PAL.ink;
-        } else {
-          bgC = activeCounter % 2 === 0 ? PAL.paperHi : PAL.sandSoft;
-          fgC = PAL.ink;
-        }
-        activeCounter++;
-        ringsParts.push(
-          `<path d="${secPath}" fill="${bgC}" stroke="${isNuance ? PAL.ink : PAL.sandLine}" stroke-width="${isNuance ? 0.85 : 0.65}"/>`
-        );
-        const useUpright = isShortAtomic && d1 - d0 <= 26;
-        ringsParts.push(
-          useUpright
-            ? renderBauhausUprightTokenSvg({
-                cx,
-                cy,
-                rIn: ring.rIn,
-                rOut: ring.rOut,
-                deg0: d0,
-                deg1: d1,
-                text: txt,
-                fontSize: ring.fontSize,
-                fontWeight: 700,
-                fontFamily: POSTER_IPA_STACK,
-                fill: fgC
-              })
-            : renderBauhausCurvedSpanSvg({
-                cx,
-                cy,
-                rMid: ring.rMid,
-                deg0: d0,
-                deg1: d1,
-                text: txt,
-                fontSize: ring.fontSize,
-                fontWeight: 600,
-                fontFamily: POSTER_IPA_STACK,
-                fill: fgC,
-                letterSpacingPt: 0.15
-              })
         );
       }
     }
-
-    // Clean `01`..`0N` tier index markers aligned along a constant 12pt parallel offset before BAUHAUS_START_DEG
-    const idxDegOff = ((12.0 / Math.max(120, ring.rMid)) * 180) / Math.PI;
-    const [ix, iy] = polarPtBauhaus(cx, cy, ring.rMid, BAUHAUS_START_DEG - idxDegOff);
-    ringsParts.push(
-      `<text x="${fmtNum(ix)}" y="${fmtNum(iy)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" fill="${PAL.muted}" text-anchor="middle" dominant-baseline="central">${String(rIdx + 1).padStart(2, '0')}</text>`
-    );
   }
 
   // --------------------------------------------------------------------------
-  // #point-dial (Orbital Wire, Clean Timestamps & Concentric Numbered Halo)
+  // LAYER 5: OUTER PRECISION DIAL & KANDINSKY 3-PRIMITIVE MARKERS (r = 305..355)
   // --------------------------------------------------------------------------
   const pointDialParts: string[] = [];
 
-  pointDialParts.push(
-    `<path d="${svgArcPathBauhaus(cx, cy, layout.rTone, BAUHAUS_START_DEG, BAUHAUS_END_DEG)}" fill="none" stroke="${PAL.ink}" stroke-width="1.0"/>`
-  );
-  if (layout.pointTierName) {
-    const ptIdxDegOff = ((13.0 / Math.max(120, layout.rTone)) * 180) / Math.PI;
-    const [ix, iy] = polarPtBauhaus(cx, cy, layout.rTone - 2.0, BAUHAUS_START_DEG - ptIdxDegOff);
+  // 5a. Precision time ticks along R_DIAL = 305
+  const { majorStep, minorDiv } = chooseTickSteps(duration);
+  const minorStep = majorStep / minorDiv;
+  const nMinor = Math.floor(duration / minorStep);
+  for (let i = 0; i <= nMinor; i++) {
+    const relT = i * minorStep;
+    const t = tMin + relT;
+    if (t > tMax + 1e-5) break;
+    const ang = timeToDeg(t);
+    const isMaj = i % minorDiv === 0;
+    const [x0, y0] = polarSundial(cx, cy, R_DIAL, ang);
+    const [x1, y1] = polarSundial(cx, cy, R_DIAL + (isMaj ? 10.0 : 4.5), ang);
     pointDialParts.push(
-      `<text x="${fmtNum(ix)}" y="${fmtNum(iy)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" fill="${PAL.muted}" text-anchor="middle" dominant-baseline="central">${String(nRings + 1).padStart(2, '0')}</text>`
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.ink}" stroke-opacity="0.88" stroke-width="${isMaj ? '1.0' : '0.5'}"/>`
+    );
+    if (isMaj) {
+      const lbl = Number.isInteger(t) ? `${Math.round(t)}s` : `${t.toFixed(1)}s`;
+      pointDialParts.push(
+        renderSundialArcText({
+          cx,
+          cy,
+          r: R_TICK_LBL,
+          deg0: ang - 6.0,
+          deg1: ang + 6.0,
+          text: lbl,
+          fontSize: 8.5,
+          fontWeight: 700,
+          fontFamily: POSTER_MONO_STACK,
+          fill: PAL.slate,
+          letterSpacingPt: 0.25,
+          flipBottom: true
+        })
+      );
+    }
+  }
+
+  // Radial end-cap lines framing the 210 deg sundial
+  for (const edgeDeg of [DIAL_START_DEG, DIAL_END_DEG]) {
+    const [x0, y0] = polarSundial(cx, cy, R_SPEC0, edgeDeg);
+    const [x1, y1] = polarSundial(cx, cy, R_DIAL + 12.0, edgeDeg);
+    pointDialParts.push(
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.ink}" stroke-width="1.1"/>`
     );
   }
 
-  // Pre-compute adjusted badge angles so endpoint badges never collide with red 0 / tMax labels
-  const resolvedBadges = layout.points.map((pt) => {
-    let badgeDeg = pt.badgeAngleDeg;
-    if (badgeDeg - BAUHAUS_START_DEG < 4.2) {
-      badgeDeg = Math.min(BAUHAUS_END_DEG - 4.0, BAUHAUS_START_DEG + 4.4);
-    } else if (BAUHAUS_END_DEG - badgeDeg < 4.2) {
-      badgeDeg = Math.max(BAUHAUS_START_DEG + 4.0, BAUHAUS_END_DEG - 4.4);
-    }
-    return { pt, badgeDeg };
-  });
+  // 5b. Kandinsky 3-Primitive Markers + Horizontal Callout Labels with anti-collision stagger
+  const { markers, mode: markerMode, heading: specimenHeading } = extractSundialMarkers(tg, layout, primaryTier);
+  const placedRightYs: number[] = [];
+  const placedLeftYs: number[] = [];
 
-  const hitsAnyBauhausPoint = (deg: number, tolDeg = 3.2): boolean =>
-    resolvedBadges.some(({ pt, badgeDeg }) => {
-      const lo = Math.min(pt.trueAngleDeg, badgeDeg) - tolDeg;
-      const hi = Math.max(pt.trueAngleDeg, badgeDeg) + tolDeg;
-      return deg >= lo && deg <= hi;
-    });
+  for (const mk of markers) {
+    const ang = timeToDeg(mk.tMid);
+    const [px0, py0] = polarSundial(cx, cy, R_DIAL + 1.0, ang);
+    const [gx, gy] = polarSundial(cx, cy, R_STOP_GLYPH, ang);
+    const [bxRaw, byRaw] = polarSundial(cx, cy, R_STOP_GLYPH + 13.0, ang);
 
-  const candTimes = layout.bnds
-    .filter((bt) => !(bt > layout.tMin + 1e-7 && bt - layout.tMin < 0.01))
-    .map((bt) => {
-      const isGlob = Math.abs(bt - layout.tMin) < 1e-7 || Math.abs(bt - layout.tMax) < 1e-7;
-      const isMajor = hasBoundaryNear(layout.wordBoundaries, bt);
-      const prio = isGlob ? 3 : isMajor ? 2 : 1;
-      const deg = timeToAngle(bt, layout.bnds, layout.thetaVar);
-      return { bt, deg, drawDeg: deg, prio, isGlob, isMajor, show: false };
-    });
+    // Radial leader pin + Kandinsky geometric glyph
+    pointDialParts.push(
+      `<line x1="${fmtNum(px0)}" y1="${fmtNum(py0)}" x2="${fmtNum(gx)}" y2="${fmtNum(gy)}" stroke="${PAL.ink}" stroke-opacity="0.78" stroke-width="0.8"/>`,
+      kandinskyGlyphSvg(gx, gy, mk.kind, 6.0)
+    );
 
-  const acceptedTickDegs: number[] = [];
-  const arcPerDeg = (Math.PI / 180) * (layout.rTone + 10.0);
-  for (const c of [...candTimes].sort((a, b) => b.prio - a.prio || a.bt - b.bt)) {
-    if (!c.isMajor && !c.isGlob) continue;
-    if (c.isGlob) {
-      // Slightly offset red start `0` clockwise so it stays completely clear of `0N` tier index label
-      c.drawDeg = Math.abs(c.bt - layout.tMin) < 1e-7 ? c.deg + 0.9 : c.deg;
-      c.show = true;
-      acceptedTickDegs.push(c.drawDeg);
-      continue;
-    }
-
-    // Check clearance against all point stems & badges; try nudging only if cleanly unobstructed, else suppress!
-    let candidateDeg: number | null = c.deg;
-    if (hitsAnyBauhausPoint(c.deg, 3.1)) {
-      const leftCand = c.deg - 2.9;
-      const rightCand = c.deg + 2.9;
-      if (
-        leftCand > BAUHAUS_START_DEG + 3.0 &&
-        !hitsAnyBauhausPoint(leftCand, 3.0) &&
-        acceptedTickDegs.every((ad) => Math.abs(leftCand - ad) * arcPerDeg >= 13.5)
-      ) {
-        candidateDeg = leftCand;
-      } else if (
-        rightCand < BAUHAUS_END_DEG - 3.0 &&
-        !hitsAnyBauhausPoint(rightCand, 3.0) &&
-        acceptedTickDegs.every((ad) => Math.abs(rightCand - ad) * arcPerDeg >= 13.5)
-      ) {
-        candidateDeg = rightCand;
-      } else {
-        candidateDeg = null;
+    // Horizontal callout badge extending outward
+    const shelfDir = Math.cos((ang * Math.PI) / 180) >= -0.15 ? 1 : -1;
+    const placedYs = shelfDir > 0 ? placedRightYs : placedLeftYs;
+    let by = byRaw;
+    for (const prevY of placedYs) {
+      if (Math.abs(by - prevY) < 15.0) {
+        by = by >= prevY ? prevY + 15.5 : prevY - 15.5;
       }
     }
+    placedYs.push(by);
 
-    if (
-      candidateDeg !== null &&
-      acceptedTickDegs.every((ad) => Math.abs(candidateDeg! - ad) * arcPerDeg >= 13.5)
-    ) {
-      c.drawDeg = candidateDeg;
-      c.show = true;
-      acceptedTickDegs.push(candidateDeg);
-    }
-  }
+    const tagCol = mk.kind === 'p' ? PAL.red : mk.kind === 'k' ? PAL.blue : PAL.ink;
+    const subLabel =
+      markerMode === 'checked_stops'
+        ? `${mk.phoneme}${mk.secondary ? ` ${mk.secondary}` : ''}`
+        : mk.secondary || mk.phoneme;
 
-  for (const c of candTimes) {
-    const tLen = c.isGlob ? 5.5 : c.isMajor ? 4.0 : 2.4;
-    const [p0x, p0y] = polarPtBauhaus(cx, cy, layout.rTone, c.deg);
-    const [p1x, p1y] = polarPtBauhaus(cx, cy, layout.rTone + tLen, c.deg);
-    const col = c.isGlob ? PAL.red : c.isMajor ? PAL.ink : PAL.muted;
-    const sw = c.isGlob ? 1.4 : c.isMajor ? 0.8 : 0.5;
-    pointDialParts.push(
-      `<line x1="${fmtNum(p0x)}" y1="${fmtNum(p0y)}" x2="${fmtNum(p1x)}" y2="${fmtNum(p1y)}" stroke="${col}" stroke-width="${sw}"/>`
-    );
+    const priTrunc = truncateByGraphemes(mk.primary, 74, `700 11.5px ${POSTER_SANS_STACK}`);
+    const subTrunc = subLabel ? truncateByGraphemes(subLabel, 96, `600 8.0px ${POSTER_IPA_STACK}`) : '';
 
-    if (c.isGlob) {
-      const sgn = Math.abs(c.bt - layout.tMin) < 1e-7 ? 1.0 : -1.0;
-      const rad = (c.deg * Math.PI) / 180;
+    if (shelfDir > 0) {
+      const tx = bxRaw + 4.0;
+      const priW = measurePx(priTrunc, `700 11.5px ${POSTER_SANS_STACK}`);
       pointDialParts.push(
-        `<line x1="${fmtNum(p1x)}" y1="${fmtNum(p1y)}" x2="${fmtNum(p1x + Math.cos(rad) * sgn * 4.0)}" y2="${fmtNum(p1y + Math.sin(rad) * sgn * 4.0)}" stroke="${PAL.red}" stroke-width="1.4"/>`
+        `<text x="${fmtNum(tx)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="11.5" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(priTrunc)}</text>`
       );
-    }
-
-    if (c.show) {
-      const ds = formatCleanSecTick(c.bt, layout.tMin, layout.tMax).replace(/s$/, '');
-      const degDraw = c.drawDeg;
-      const rSt = layout.rTone + tLen + 2.6;
-      const [lx, ly] = polarPtBauhaus(cx, cy, rSt, degDraw);
-      const isLeft = degDraw < 0;
-      const rotDeg = isLeft ? degDraw + 90.0 : degDraw - 90.0;
-      const anchor = isLeft ? 'end' : 'start';
+      if (subTrunc) {
+        pointDialParts.push(
+          `<text x="${fmtNum(tx + priW + 4.5)}" y="${fmtNum(by + 0.5)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="600" fill="${tagCol}" dominant-baseline="central">${escapeXml(subTrunc)}</text>`
+        );
+      }
+    } else {
+      const tx = bxRaw - 4.0;
+      const subW = subTrunc ? measurePx(subTrunc, `600 8.0px ${POSTER_IPA_STACK}`) : 0;
+      if (subTrunc) {
+        pointDialParts.push(
+          `<text x="${fmtNum(tx)}" y="${fmtNum(by + 0.5)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="600" fill="${tagCol}" text-anchor="end" dominant-baseline="central">${escapeXml(subTrunc)}</text>`
+        );
+      }
       pointDialParts.push(
-        `<text x="0" y="0" transform="translate(${fmtNum(lx)} ${fmtNum(ly)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" fill="${c.isGlob ? PAL.red : PAL.tickGray}" text-anchor="${anchor}" dominant-baseline="central">${escapeXml(ds)}</text>`
+        `<text x="${fmtNum(tx - (subTrunc ? subW + 4.5 : 0))}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="11.5" font-weight="700" fill="${PAL.ink}" text-anchor="end" dominant-baseline="central">${escapeXml(priTrunc)}</text>`
       );
     }
   }
 
-  // Concentric circular halo of numbered point badges (`1..K`)
-  for (const { pt, badgeDeg } of resolvedBadges) {
-    const tc = POINT_BADGE_CYCLE[pt.idx % POINT_BADGE_CYCLE.length];
-    const nFg = tc === PAL.yellow ? PAL.ink : PAL.paperHi;
-    const [ax, ay] = polarPtBauhaus(cx, cy, layout.rTone, pt.trueAngleDeg);
-    const [s0x, s0y] = polarPtBauhaus(cx, cy, layout.rTone + 3.5, pt.trueAngleDeg);
-    const [s1x, s1y] = polarPtBauhaus(cx, cy, layout.rBadge - 8.6, badgeDeg);
-    const [bx, by] = polarPtBauhaus(cx, cy, layout.rBadge, badgeDeg);
+  // --------------------------------------------------------------------------
+  // LAYER 6: KANDINSKY PRIMARY CORE & MOHOLY-NAGY -38 deg GNOMON BEAM
+  // --------------------------------------------------------------------------
+  const coreParts: string[] = [];
+  const sTailScale = isEmblem ? 0.78 : 1.0;
 
-    pointDialParts.push(
-      `<circle cx="${fmtNum(ax)}" cy="${fmtNum(ay)}" r="3.0" fill="${tc}"/>`,
-      `<line x1="${fmtNum(s0x)}" y1="${fmtNum(s0y)}" x2="${fmtNum(s1x)}" y2="${fmtNum(s1y)}" stroke="${PAL.ink}" stroke-opacity="0.55" stroke-width="0.75"/>`,
-      `<circle cx="${fmtNum(bx)}" cy="${fmtNum(by)}" r="8.4" fill="${tc}"/>`,
-      `<text x="${fmtNum(bx)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${pt.idx >= 99 ? '6.4' : '7.8'}" font-weight="800" fill="${nFg}" text-anchor="middle" dominant-baseline="central">${pt.idx + 1}</text>`
+  // 6a. Kandinsky primary core (Cadmium Yellow disk + Cobalt Blue thick ring -> multiply Weimar olive)
+  coreParts.push(
+    `<circle cx="${fmtNum(cx + 13.0)}" cy="${fmtNum(cy - 10.0)}" r="46.0" fill="${PAL.yellow}" style="mix-blend-mode:multiply"/>`,
+    `<circle cx="${fmtNum(cx - 8.0)}" cy="${fmtNum(cy + 7.0)}" r="59.0" fill="none" stroke="${PAL.blue}" stroke-width="4.25" style="mix-blend-mode:multiply"/>`
+  );
+
+  // 6b. Moholy-Nagy -38 deg Black & Vermilion dual-blade gnomon beam
+  const makeBeamPoly = (s0: number, s1: number, nOff: number, thick: number): string => {
+    const p0x = cx + s0 * bux + nOff * bnx;
+    const p0y = cy + s0 * buy + nOff * bny;
+    const p1x = cx + s1 * bux + nOff * bnx;
+    const p1y = cy + s1 * buy + nOff * bny;
+    return [
+      [p0x - 0.5 * thick * bnx, p0y - 0.5 * thick * bny],
+      [p1x - 0.5 * thick * bnx, p1y - 0.5 * thick * bny],
+      [p1x + 0.5 * thick * bnx, p1y + 0.5 * thick * bny],
+      [p0x + 0.5 * thick * bnx, p0y + 0.5 * thick * bny]
+    ]
+      .map(([x, y]) => `${fmtNum(x)},${fmtNum(y)}`)
+      .join(' ');
+  };
+
+  // Parallel Signal Vermilion blade below black girder
+  coreParts.push(`<polygon points="${makeBeamPoly(-210.0 * sTailScale, 74.0, 9.25, 9.0)}" fill="${PAL.red}"/>`);
+  // Primary Carbon Black diagonal girder
+  coreParts.push(`<polygon points="${makeBeamPoly(-245.0 * sTailScale, 110.0, 0.0, 7.0)}" fill="${PAL.ink}"/>`);
+  // Parallel delicate drafting hairline above girder
+  coreParts.push(
+    `<line x1="${fmtNum(cx - 230.0 * sTailScale * bux - 8.0 * bnx)}" y1="${fmtNum(cy - 230.0 * sTailScale * buy - 8.0 * bny)}" x2="${fmtNum(cx + 125.0 * bux - 8.0 * bnx)}" y2="${fmtNum(cy + 125.0 * buy - 8.0 * bny)}" stroke="${PAL.ink}" stroke-width="0.8"/>`
+  );
+
+  // Central sundial pivot spindle + reverse-knockout center eyelet (transparent cutout in transparent mode)
+  if (config.bgMode === 'transparent') {
+    const spindleEvenOdd =
+      `M ${fmtNum(cx - 9.0)} ${fmtNum(cy)} a 9 9 0 1 0 18 0 a 9 9 0 1 0 -18 0 ` +
+      `M ${fmtNum(cx - 3.25)} ${fmtNum(cy)} a 3.25 3.25 0 1 0 6.5 0 a 3.25 3.25 0 1 0 -6.5 0 Z`;
+    coreParts.push(`<path d="${spindleEvenOdd}" fill="${PAL.ink}" fill-rule="evenodd"/>`);
+  } else {
+    coreParts.push(
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="9.0" fill="${PAL.ink}"/>`,
+      `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="3.25" fill="${PAL.ivoryKo}"/>`
     );
   }
 
   // --------------------------------------------------------------------------
-  // #editorial-copy (Upper-Left Bauhaus Lockup + Bottom Herbert Bayer Directory)
+  // LAYER 2 & LAYER 7: 1923 WEIMAR HEADER, LEFT RAIL LEGEND, ACOUSTIC INDEX & SPECIMEN TABLE
   // --------------------------------------------------------------------------
   let editorialGroup = '';
   if (!isEmblem && !config.pureVisual) {
     const edParts: string[] = [];
-    const tx0 = 56.0;
-    const totalLayers = nRings + (layout.pointTierName ? 1 : 0);
-    const badgeNum = String(Math.max(1, totalLayers)).padStart(2, '0');
-    const titleStr = config.copy.title.trim() || autoCopy.title;
-    const subStr = config.copy.subtitle.trim() || autoCopy.subtitle;
-    const footStr = config.copy.footer.trim() || autoCopy.footer;
 
-    // Top color bar triad + top-right Weimar colophon
+    const titleStr = (config.copy.title.trim() || autoCopy.title || 'ACOUSTIC SUNDIAL').toUpperCase();
+    const quoteStr = config.copy.subtitle.trim() || autoCopy.centerQuote || autoCopy.subtitle;
+    const srKhz = audioSampleRate > 0 ? `${Math.round(audioSampleRate / 1000)} KHZ` : 'NO AUDIO';
+    const metaRight = autoCopy.sideLabel || `${duration.toFixed(2)}s · ${srKhz}`;
+
+    // --- LAYER 2: 1923 WEIMAR CONSTRUCTIVIST HEADER (y = 48..322) ---
     edParts.push(
-      `<rect x="${tx0}" y="50" width="54" height="6.5" fill="${PAL.red}"/>`,
-      `<rect x="${tx0 + 58}" y="50" width="22" height="6.5" fill="${PAL.yellow}"/>`,
-      `<rect x="${tx0 + 84}" y="50" width="12" height="6.5" fill="${PAL.blue}"/>`,
-      `<text x="844" y="53.5" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.6" font-weight="700" letter-spacing="0.6" fill="${PAL.muted}" text-anchor="end" dominant-baseline="central">${escapeXml(autoCopy.sideLabel)}</text>`,
-      // Monumental SPRACHE / KLANG lockup
-      `<text x="${tx0 - 2}" y="106" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="52" font-weight="900" letter-spacing="-1.4" fill="${PAL.ink}">SPRACHE</text>`,
-      `<text x="${tx0 + 26}" y="157" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="50" font-weight="900" letter-spacing="-1.0" fill="${PAL.red}">KLANG</text>`,
-      `<rect x="${tx0}" y="126" width="18" height="33" fill="${PAL.ink}"/>`,
-      `<text x="${tx0 + 9}" y="142.5" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="9.5" font-weight="900" fill="${PAL.paperHi}" text-anchor="middle" dominant-baseline="central">${badgeNum}</text>`,
-      `<text x="${tx0}" y="191" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="16" font-weight="700" letter-spacing="1.4" fill="${PAL.ink}">${escapeXml(truncateByGraphemes(titleStr, 360, `700 16px ${POSTER_SANS_STACK}`))}</text>`,
-      `<text x="${tx0}" y="212" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.8" font-weight="500" fill="#5E574D">${escapeXml(truncateByGraphemes(subStr, 430, `500 8.8px ${POSTER_SANS_STACK}`))}</text>`
+      // Top & bottom perimeter rules
+      `<rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="${FRAME_XR - FRAME_XL}" height="2" fill="${PAL.ink}"/>`,
+      `<rect x="${FRAME_XL}" y="${FRAME_YBOT - 2}" width="${FRAME_XR - FRAME_XL}" height="2" fill="${PAL.ink}"/>`,
+      // Left Cadmium Yellow vertical anchor column (x = 48..148, y = 48..322) + vertical mono stamp
+      `<rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="100" height="274" fill="${PAL.yellow}" style="mix-blend-mode:multiply"/>`,
+      `<text x="98" y="185" transform="rotate(-90 98 185)" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="700" letter-spacing="1.2" fill="${PAL.ink}" text-anchor="middle" dominant-baseline="central">TGRID  ·  BAUHAUS SONOGRAM  ·  NO. 02</text>`,
+      // Top metadata strip
+      `<text x="161" y="69" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="700" letter-spacing="0.8" fill="${PAL.ink}">WEIMAR 1923 / 2026</text>`,
+      `<text x="768" y="69" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="600" letter-spacing="0.5" fill="${PAL.slate}" text-anchor="end">${escapeXml(truncateByGraphemes(metaRight, 390, `600 8px ${POSTER_MONO_STACK}`))}</text>`,
+      // Top-right Signal Vermilion seal block ('02' reverse-knockout)
+      `<rect x="782" y="${FRAME_YTOP}" width="70" height="59" fill="${PAL.red}" style="mix-blend-mode:multiply"/>`,
+      `<text x="817" y="78" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="38" font-weight="900" letter-spacing="-1.0" fill="${PAL.ivoryKo}" text-anchor="middle" dominant-baseline="central">02</text>`,
+      // Vertical modernist Chinese title '包豪斯日晷' along right rail (x = 782..852)
+      ...['包', '豪', '斯', '日', '晷'].map(
+        (ch, idx) =>
+          `<text x="817" y="${fmtNum(138 + idx * 36.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="30" font-weight="800" fill="${PAL.ink}" text-anchor="middle" dominant-baseline="central">${ch}</text>`
+      ),
+      // Solid Carbon Black slab + Boolean Polarity-Flip monumental 'BAUHAUS'
+      `<rect x="148" y="94" width="196" height="82" fill="${PAL.ink}"/>`,
+      `<text x="160" y="160" clip-path="url(#${idPfx}bh-slab-in)" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${PAL.ivoryKo}">BAUHAUS</text>`,
+      `<text x="160" y="160" clip-path="url(#${idPfx}bh-slab-out)" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${PAL.ink}">BAUHAUS</text>`,
+      // Monumental 'SUNDIAL'
+      `<text x="160" y="240" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${PAL.ink}">SUNDIAL</text>`,
+      // Dynamic subtitle & quote anchored below SUNDIAL
+      `<text x="161" y="275" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.6" font-weight="700" letter-spacing="0.5" fill="${PAL.blue}">${escapeXml(truncateByGraphemes(titleStr, 595, `700 8.6px ${POSTER_MONO_STACK}`))}</text>`,
+      `<text x="161" y="294" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="11.8" font-weight="700" letter-spacing="0.4" fill="${PAL.ink}" fill-opacity="0.92">${escapeXml(truncateByGraphemes(quoteStr, 595, `700 11.8px ${POSTER_SANS_STACK}`))}</text>`,
+      // Heavy full-width Black & Red double girders (y = 308 / 318)
+      `<rect x="${FRAME_XL}" y="308" width="${FRAME_XR - FRAME_XL}" height="8" fill="${PAL.ink}"/>`,
+      `<rect x="${FRAME_XL}" y="318" width="${FRAME_XR - FRAME_XL}" height="4" fill="${PAL.red}"/>`
     );
 
-    // Bottom Borderless Herbert Bayer 2-Zone Directory (`ySec = 886`)
-    const ySec = 886.0;
-    const lx0 = 56.0;
+    // --- LAYER 7a: LEFT VERTICAL RAIL KANDINSKY LEGEND (x = 48..148, y = 359..520) ---
+    const byKind = (k: KandinskyKind): string => {
+      const items = markers
+        .filter((m) => m.kind === k)
+        .map((m) => m.primary)
+        .filter(Boolean);
+      const uniq = Array.from(new Set(items)).slice(0, 3);
+      return uniq.length > 0 ? uniq.join(' · ') : '—';
+    };
+
+    const legendHdr = markerMode === 'checked_stops' ? 'CHECKED CODA' : 'KANDINSKY KEY';
+    const legendItems: Array<{ kind: KandinskyKind; label: string; ex: string }> =
+      markerMode === 'checked_stops'
+        ? [
+            { kind: 'p', label: '-p̚  BILABIAL', ex: byKind('p') },
+            { kind: 't', label: '-t̚  ALVEOLAR', ex: byKind('t') },
+            { kind: 'k', label: '-k̚  VELAR', ex: byKind('k') }
+          ]
+        : [
+            { kind: 'p', label: 'SQUARE · RED', ex: byKind('p') },
+            { kind: 't', label: 'TRIANGLE · YEL', ex: byKind('t') },
+            { kind: 'k', label: 'CIRCLE · BLUE', ex: byKind('k') }
+          ];
+
     edParts.push(
-      `<rect x="${lx0}" y="${ySec}" width="42" height="2.8" fill="${PAL.ink}"/>`,
-      `<text x="${lx0}" y="${ySec + 17}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="9.6" font-weight="700" letter-spacing="0.4" fill="${PAL.ink}">${totalLayers > 0 ? `${totalLayers} 层拆解  ·  由内向外` : '声学结构  ·  由内向外'}</text>`
+      `<text x="${FRAME_XL}" y="366" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" font-weight="700" letter-spacing="0.5" fill="${PAL.ink}">${legendHdr}</text>`,
+      `<text x="${FRAME_XL}" y="378" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="600" letter-spacing="0.4" fill="${PAL.slate}">KANDINSKY TRIAD</text>`
     );
 
-    // Left Zone: Tier Legend Guide — swatch derived directly from each ring's ACTUAL assigned Bauhaus role!
-    for (let i = 0; i < nRings; i++) {
-      const ring = layout.rings[i];
-      const role = ringRoles[i];
-      const ry = ySec + 36.0 + i * 19.5;
-      const cnt = countActiveIntervals(tg.tiers[ring.tierIdx], layout.tMin, layout.tMax);
-      let swatchSvg: string;
-      if (role === 0) {
-        swatchSvg = `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.ink}"/>`;
-      } else if (role === 1) {
-        swatchSvg = `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.red}"/>`;
-      } else if (role === 2) {
-        swatchSvg =
-          nRings >= 4
-            ? `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.blue}"/>`
-            : `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.paperHi}" stroke="${PAL.sandLine}" stroke-width="0.75"/>` +
-              `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="2.8" height="9" fill="${PAL.blue}"/>`;
-      } else if (role === 3) {
-        swatchSvg = `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.paperHi}" stroke="${PAL.ink}" stroke-width="0.8"/>`;
-      } else {
-        swatchSvg = `<rect x="${lx0}" y="${fmtNum(ry - 4.5)}" width="9" height="9" fill="${PAL.yellow}"/>`;
-      }
+    legendItems.forEach((item, i) => {
+      const ky = 398 + i * 36;
       edParts.push(
-        swatchSvg,
-        `<text x="${lx0 + 15}" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.6" font-weight="700" fill="${PAL.muted}" dominant-baseline="central">${String(i + 1).padStart(2, '0')}</text>`,
-        `<text x="${lx0 + 34}" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.3" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(ring.name, 128, `700 8.3px ${POSTER_SANS_STACK}`))}</text>`,
-        `<text x="304" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.4" fill="${PAL.muted}" text-anchor="end" dominant-baseline="central">${cnt} 个区间</text>`
+        kandinskyGlyphSvg(FRAME_XL + 7.0, ky + 4.0, item.kind, 5.5),
+        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 2)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(item.label)}</text>`,
+        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 15)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.4" font-weight="700" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(truncateByGraphemes(item.ex, 92, `700 8.4px ${POSTER_SANS_STACK}`))}</text>`
       );
-    }
-    if (layout.pointTierName) {
-      const ry = ySec + 36.0 + nRings * 19.5;
-      edParts.push(
-        `<circle cx="${lx0 + 4.5}" cy="${fmtNum(ry)}" r="4.5" fill="${PAL.red}"/>`,
-        `<text x="${lx0 + 15}" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.6" font-weight="700" fill="${PAL.muted}" dominant-baseline="central">${String(nRings + 1).padStart(2, '0')}</text>`,
-        `<text x="${lx0 + 34}" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.3" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(layout.pointTierName, 128, `700 8.3px ${POSTER_SANS_STACK}`))}</text>`,
-        `<text x="304" y="${fmtNum(ry)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.4" fill="${PAL.muted}" text-anchor="end" dominant-baseline="central">${layout.points.length} 个标点</text>`
-      );
+    });
+
+    // --- LAYER 7b: BOTTOM-LEFT ACOUSTIC INDEX (x = 48..240, y = 1030..1138) ---
+    const totalTracked = Math.max(1e-4, speechDur + breathDur + silDur);
+    const speechPct = (speechDur / totalTracked) * 100;
+    const breathPct = (breathDur / totalTracked) * 100;
+    const silPct = (silDur / totalTracked) * 100;
+
+    let totalIntervals = 0;
+    for (const r of layout.rings) {
+      totalIntervals += countActiveIntervals(tg.tiers[r.tierIdx], tMin, tMax);
     }
 
-    // Adapt divider height gracefully when fewer layers are shown so left/right columns stay visually anchored
-    const minNoteY = totalLayers <= 3 ? ySec + 108.0 : totalLayers === 4 ? ySec + 126.0 : ySec + 152.0;
-    const noteLineY = Math.max(minNoteY, ySec + 36.0 + (totalLayers + 0.35) * 19.5);
+    const statLines = [
+      `SPEECH  ${speechPct.toFixed(1).padStart(4, ' ')}% · ${speechDur.toFixed(2)}s`,
+      `BREATH  ${breathPct.toFixed(1).padStart(4, ' ')}% · ${breathDur.toFixed(2)}s`,
+      `SILENCE ${silPct.toFixed(1).padStart(4, ' ')}% · ${silDur.toFixed(2)}s`,
+      hasAudio
+        ? `AUDIO 0–${(maxFreq / 1000).toFixed(0)} KHZ · ${srKhz}${f0Runs.length > 0 ? ` · ${f0Runs.length} F0` : ''}`
+        : `TIMELINE ${duration.toFixed(2)}s · NO AUDIO`,
+      `${totalIntervals} INTERVALS · ${markers.length} MARKERS`
+    ];
+
     edParts.push(
-      `<line x1="${lx0}" y1="${fmtNum(noteLineY)}" x2="304" y2="${fmtNum(noteLineY)}" stroke="${PAL.sandLine}" stroke-width="0.65"/>`,
-      `<text x="${lx0}" y="${fmtNum(noteLineY + 14)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.5" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">内圈声学</text>`,
-      `<text x="${lx0 + 46}" y="${fmtNum(noteLineY + 14)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.3" fill="${PAL.muted}" dominant-baseline="central">${hasAudio ? `0–${(maxFreq / 1000).toFixed(0)} kHz 频谱 · 黄色基频 · 声波` : '纯几何时间扇面（未载入录音）'}</text>`,
-      `<text x="${lx0}" y="${fmtNum(noteLineY + 31.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.5" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">放射细线</text>`,
-      `<text x="${lx0 + 46}" y="${fmtNum(noteLineY + 31.5)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.3" fill="${PAL.muted}" dominant-baseline="central">连接内圈真实时间与外圈自适应音标格</text>`,
-      `<text x="${lx0}" y="1138" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.2" fill="${PAL.muted}">${escapeXml(truncateByGraphemes(footStr, 788, `400 7.2px ${POSTER_SANS_STACK}`))}</text>`
+      `<text x="${FRAME_XL}" y="1036" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" font-weight="700" letter-spacing="0.5" fill="${PAL.ink}">ACOUSTIC INDEX</text>`
+    );
+    statLines.forEach((sl, i) => {
+      edParts.push(
+        `<text x="${FRAME_XL}" y="${fmtNum(1051 + i * 13.5)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" font-weight="500" letter-spacing="0.2" fill="${PAL.slate}">${escapeXml(sl)}</text>`
+      );
+    });
+
+    // --- LAYER 7c: LOWER-RIGHT BAUHAUS SPECIMEN TABLE (x = 615..852, y = 930..1142) ---
+    const xT = 615.0;
+    edParts.push(
+      `<line x1="${xT}" y1="930" x2="${FRAME_XR}" y2="930" stroke="${PAL.ink}" stroke-width="1.5"/>`,
+      `<text x="${xT}" y="946" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="${PAL.ink}">${escapeXml(truncateByGraphemes(specimenHeading, FRAME_XR - xT, `700 9.5px ${POSTER_SANS_STACK}`))}</text>`
     );
 
-    // Right Zone (`x = 336..844`): 2-Column Point Directory (capped at 30 rows + overflow)
-    const rx0 = 336.0;
-    const colW = 244.0;
-    const colGap = 20.0;
-    const maxRows = 30;
-
-    if (layout.points.length > 0) {
-      const shownPts = layout.points.slice(0, maxRows);
-      const overflow = layout.points.length - shownPts.length;
-      const half = Math.ceil(shownPts.length / 2);
-      const rowStep = shownPts.length <= 12 ? 28.5 : Math.max(14.5, Math.min(24.0, 178.0 / Math.max(1, half)));
-      const badgeR = shownPts.length <= 16 ? 7.4 : 5.8;
-      const rowFs = shownPts.length <= 16 ? 7.6 : 6.7;
-
+    const tableRows = markers.slice(0, 6);
+    for (let i = 0; i < 7; i++) {
+      const ruleY = 963 + i * 24;
       edParts.push(
-        `<rect x="${rx0}" y="${ySec}" width="64" height="2.8" fill="${PAL.red}"/>`,
-        `<text x="${rx0}" y="${ySec + 17}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="9.6" font-weight="700" letter-spacing="0.4" fill="${PAL.ink}">${escapeXml(layout.pointTierName || '标记点')}  ·  01–${String(layout.points.length).padStart(2, '0')}${overflow > 0 ? ` (+${overflow})` : ''}</text>`
+        `<line x1="${xT}" y1="${ruleY}" x2="${FRAME_XR}" y2="${ruleY}" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.5"/>`
       );
-
-      for (let i = 0; i < shownPts.length; i++) {
-        const pt = shownPts[i];
-        const colI = i < half ? 0 : 1;
-        const rowI = i < half ? i : i - half;
-        const cxCol = rx0 + colI * (colW + colGap);
-        const ey = ySec + 39.0 + rowI * rowStep;
-        const tc = POINT_BADGE_CYCLE[pt.idx % POINT_BADGE_CYCLE.length];
-        const nFg = tc === PAL.yellow ? PAL.ink : PAL.paperHi;
-
-        if (rowI > 0) {
-          edParts.push(
-            `<line x1="${fmtNum(cxCol)}" y1="${fmtNum(ey - rowStep * 0.5)}" x2="${fmtNum(cxCol + colW)}" y2="${fmtNum(ey - rowStep * 0.5)}" stroke="${PAL.sandLine}" stroke-width="0.5"/>`
-          );
-        }
-        edParts.push(
-          `<circle cx="${fmtNum(cxCol + 7.5)}" cy="${fmtNum(ey)}" r="${fmtNum(badgeR)}" fill="${tc}"/>`,
-          `<text x="${fmtNum(cxCol + 7.5)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(rowFs - 0.3)}" font-weight="800" fill="${nFg}" text-anchor="middle" dominant-baseline="central">${pt.idx + 1}</text>`,
-          `<text x="${fmtNum(cxCol + 51)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="${fmtNum(rowFs - 0.3)}" fill="${PAL.muted}" text-anchor="end" dominant-baseline="central">${pt.time.toFixed(2)}s</text>`,
-          `<text x="${fmtNum(cxCol + 59)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="${fmtNum(rowFs + 0.1)}" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(pt.mark, pt.note ? 78 : 182, `700 ${rowFs}px ${POSTER_IPA_STACK}`))}</text>`
-        );
-        if (pt.note) {
-          edParts.push(
-            `<text x="${fmtNum(cxCol + colW)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(rowFs)}" fill="${PAL.ink}" text-anchor="end" dominant-baseline="central">${escapeXml(truncateByGraphemes(pt.note, 108, `400 ${rowFs}px ${POSTER_SANS_STACK}`))}</text>`
-          );
-        }
-      }
-    } else if (nRings > 0) {
-      // Clean temporal segment directory from the primary word/utterance tier when no point tier is active
-      const srcRing = layout.rings[Math.min(1, nRings - 1)];
-      const srcTier = tg.tiers[srcRing.tierIdx];
-      const activeIvs = srcTier.intervals
-        .filter((iv) => iv.xmax > layout.tMin + 1e-7 && iv.xmin < layout.tMax - 1e-7 && resolvePosterText(iv.text) !== '')
-        .slice(0, 12);
-
-      edParts.push(
-        `<rect x="${rx0}" y="${ySec}" width="64" height="2.8" fill="${PAL.red}"/>`,
-        `<text x="${rx0}" y="${ySec + 17}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="9.6" font-weight="700" letter-spacing="0.4" fill="${PAL.ink}">${escapeXml(srcRing.name)}  ·  时间索引</text>`
-      );
-      const half = Math.ceil(activeIvs.length / 2);
-      for (let i = 0; i < activeIvs.length; i++) {
-        const iv = activeIvs[i];
-        const colI = i < half ? 0 : 1;
-        const rowI = i < half ? i : i - half;
-        const cxCol = rx0 + colI * (colW + colGap);
-        const ey = ySec + 39.0 + rowI * 28.0;
-        const tc = WORD_TRIAD[i % WORD_TRIAD.length][0];
-        const nFg = tc === PAL.yellow ? PAL.ink : PAL.paperHi;
-        const txt = resolvePosterText(iv.text);
-        if (rowI > 0) {
-          edParts.push(
-            `<line x1="${fmtNum(cxCol)}" y1="${fmtNum(ey - 14)}" x2="${fmtNum(cxCol + colW)}" y2="${fmtNum(ey - 14)}" stroke="${PAL.sandLine}" stroke-width="0.5"/>`
-          );
-        }
-        edParts.push(
-          `<rect x="${fmtNum(cxCol)}" y="${fmtNum(ey - 6.5)}" width="13" height="13" fill="${tc}"/>`,
-          `<text x="${fmtNum(cxCol + 6.5)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="7.2" font-weight="800" fill="${nFg}" text-anchor="middle" dominant-baseline="central">${i + 1}</text>`,
-          `<text x="${fmtNum(cxCol + 20)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(txt, 126, `700 8px ${POSTER_IPA_STACK}`))}</text>`,
-          `<text x="${fmtNum(cxCol + colW)}" y="${fmtNum(ey)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.1" fill="${PAL.muted}" text-anchor="end" dominant-baseline="central">${iv.xmin.toFixed(2)}–${iv.xmax.toFixed(2)}s</text>`
-        );
-      }
     }
+
+    tableRows.forEach((st, i) => {
+      const rowMidY = 975 + i * 24;
+      const tagCol = st.kind === 'p' ? PAL.red : st.kind === 'k' ? PAL.blue : PAL.ink;
+      const timeStr = st.isRange
+        ? `${st.t0.toFixed(2)}–${st.t1.toFixed(2)}s`
+        : `${st.tMid.toFixed(2)}s`;
+
+      edParts.push(
+        kandinskyGlyphSvg(xT + 6.0, rowMidY, st.kind, 4.25),
+        `<text x="${xT + 18}" y="${rowMidY}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="10.8" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.primary, 48, `700 10.8px ${POSTER_SANS_STACK}`))}</text>`,
+        st.secondary
+          ? `<text x="${xT + 46}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.secondary, 44, `500 7.8px ${POSTER_MONO_STACK}`))}</text>`
+          : '',
+        `<text x="${xT + 96}" y="${rowMidY}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.2" font-weight="600" fill="${tagCol}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.phoneme, 68, `600 8.2px ${POSTER_IPA_STACK}`))}</text>`,
+        `<text x="${FRAME_XR}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.4" fill="${PAL.slate}" text-anchor="end" dominant-baseline="central">${escapeXml(timeStr)}</text>`
+      );
+    });
+
+    // Archival Bauhaus colophon
+    edParts.push(
+      `<text x="${xT}" y="1136" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" letter-spacing="0.25" fill="${PAL.red}">BAUHAUS ARCHIVE · WEIMAR RAG 300G</text>`
+    );
 
     editorialGroup = `<g id="editorial-copy">${edParts.join('')}</g>`;
   }
 
-  const dialTransformOpen =
-    emblemScale !== 1.0
-      ? `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) scale(${fmtNum(emblemScale, 3)}) translate(${fmtNum(-cx)} ${fmtNum(-cy)})">`
-      : '';
-  const dialTransformClose = emblemScale !== 1.0 ? '</g>' : '';
+  // 1:1 Emblem Mode: optically center & scale the asymmetric [-105..+105 deg] sundial + -38 deg gnomon inside 900x900
+  const dialTransformOpen = isEmblem
+    ? `<g transform="translate(450 450) scale(1.04) translate(${fmtNum(-(cx + 96.0))} ${fmtNum(-cy)})">`
+    : '';
+  const dialTransformClose = isEmblem ? '</g>' : '';
 
   const printMarksGroup = config.includeBleed ? renderPrintMarksSvg(trimW, trimH, bleed) : '';
 
@@ -938,6 +1107,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     `<g id="acoustic-traces">${acousticParts.join('')}</g>` +
     `<g id="interval-rings">${ringsParts.join('')}</g>` +
     `<g id="point-dial">${pointDialParts.join('')}</g>` +
+    `<g id="gnomon-core">${coreParts.join('')}</g>` +
     dialTransformClose +
     editorialGroup +
     printMarksGroup +

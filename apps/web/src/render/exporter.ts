@@ -617,8 +617,10 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
         collapsed: s.collapsed
       }));
       if (specStrategy === 'contour') {
-        const cols = Math.max(120, Math.min(240, Math.round(band.bandContentW * 0.36)));
-        const rows = Math.max(44, Math.min(64, Math.round(band.specH * 0.56)));
+        const maxCols = previewMode ? 720 : 1800;
+        const colDensity = previewMode ? 0.44 : 0.56;
+        const cols = Math.max(140, Math.min(maxCols, Math.round(band.bandContentW * colDensity)));
+        const rows = Math.max(52, Math.min(84, Math.round(band.specH * 0.68)));
         const paths = await bridge.computeBandContours(
           sessionId,
           segs,

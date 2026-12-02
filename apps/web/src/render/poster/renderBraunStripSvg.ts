@@ -1,5 +1,5 @@
-import type { TextGrid, Tier } from '../../bridge/types';
-import { measurePx, splitGraphemes } from '../../layout/richText';
+import type { Interval, TextGrid, Tier } from '../../bridge/types';
+import { measurePx } from '../../layout/richText';
 import {
   IPA_CHAR_RE,
   POSTER_DISPLAY_SANS_STACK,
@@ -8,6 +8,10 @@ import {
   POSTER_SANS_STACK,
   escapeXml,
   fmtNum,
+  formatPosterCellText,
+  humanizePosterPointMark,
+  isAuxiliaryVadTier,
+  isSilentOrPauseToken,
   isTierIpaLike,
   renderPrintMarksSvg,
   resolvePosterText,
@@ -36,60 +40,25 @@ export interface RenderBraunStripParams {
   previewMode: boolean;
 }
 
+/**
+ * 1962 Dieter Rams / Braun Kronberg Industrial Palette
+ * 1:1 faithful to the finalized gallery-grade Braun Strip Poster (0.5x scale: 900x1200 pt).
+ */
 const BRAUN = {
-  chassisTop: '#EFECE6',
-  chassisMid: '#EAE8E2',
-  chassisBot: '#E1DFD8',
-  chassisSeamDark: '#CECCC5',
-  chassisSeamLight: '#F7F6F2',
-  orange: '#E84A27',
-  orangeDeep: '#C93A1B',
-  ink: '#1A1A18',
-  inkSoft: '#353430',
-  sub: '#62615C',
-  muted: '#8C8B84',
-  rule: '#DFDED8',
-  ruleMid: '#C7C6BF',
-  ruleDark: '#262624',
-  paper: '#FFFFFF',
-  cellTintPrimary: '#F7F6F1',
-  cellTintSecondary: '#F2F1EB',
-  gridFine: '#F0EFE9'
-};
+  chassisTop: '#E4E2DC',
+  chassisMid: '#DFDDD6',
+  chassisBot: '#D6D4CC',
+  tapePaper: '#F3F1ED',
+  graphite: '#1D1D1B',
+  orange: '#DF4822',
+  teal: '#2D5E6B',
+  slate: '#74736E',
+  creamKo: '#F4F2EE',
+  seamLight: '#F6F5F1'
+} as const;
 
-interface SilenceSpan {
-  start: number;
-  end: number;
-  duration: number;
-}
-
-interface AcousticPiece {
-  t0: number;
-  t1: number;
-  effDur: number;
-  isSilence: boolean;
-  x0: number;
-  x1: number;
-}
-
-interface AcousticRuler {
-  pieces: AcousticPiece[];
-  timeToX: (t: number) => number;
-  xToTime: (x: number) => number;
-}
-
-interface StripTierRow {
-  tier: Tier;
-  tierIdx: number;
-  orderNum: number;
-  kind: 'interval' | 'point';
-  label: string;
-  rowH: number;
-  isIpa: boolean;
-  fontSize: number;
-  fontWeight: number;
-  isEmpty: boolean;
-}
+const LATIN_TOKEN_RE = /^[A-Za-z][A-Za-z0-9'-]*$/;
+const CJK_CHAR_RE = /[\u3400-\u9fff]/;
 
 interface IndexedPointEntry {
   idx: number;
@@ -100,610 +69,25 @@ interface IndexedPointEntry {
   fullLabel: string;
 }
 
+interface TelemetryCard {
+  tag: string;
+  word: string;
+  ipa: string;
+  t0: number;
+  t1: number;
+  durMs: number;
+}
+
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function dbToAngle(db: number): number {
-  const norm = (clamp(db, -30, 0) + 30) / 30;
-  return -120 + norm * 240;
+function isPureLatinToken(text: string): boolean {
+  return LATIN_TOKEN_RE.test(text.trim());
 }
 
-function hzToAngle(hz: number): number {
-  const norm = (clamp(hz, 50, 450) - 50) / 400;
-  return -120 + norm * 240;
-}
-
-function formatBraunPointShort(rawMark: string, customNote?: string): string {
-  if (customNote && customNote.trim()) {
-    const noteTrim = customNote.trim();
-    return truncateByGraphemes(noteTrim, 72, `500 9.6px ${IPA_CHAR_RE.test(noteTrim) ? POSTER_IPA_STACK : POSTER_SANS_STACK}`);
-  }
-  const m = resolvePosterText(rawMark);
-  if (!m) return '';
-  const toneMatch = m.match(/^!?T([0-5])(?:\[(\d+)\])?/i);
-  if (toneMatch) {
-    const toneNum = toneMatch[1];
-    const digits = toneMatch[2] || '';
-    const names: Record<string, string> = {
-      '1': '一声',
-      '2': '二声',
-      '3': '三声',
-      '4': '四声',
-      '0': '轻声',
-      '5': '轻声'
-    };
-    if (toneNum === '0' || toneNum === '5') return '轻声';
-    return digits ? `${names[toneNum] || toneNum} ${digits}` : names[toneNum] || m;
-  }
-  if (/^!?H\*$/i.test(m)) return '重读';
-  if (/^[HL]-\s*\/\s*B2$/i.test(m)) return '停顿';
-  if (/B4/i.test(m)) return '句尾降调';
-  return truncateByGraphemes(m, 72, `500 9.6px ${IPA_CHAR_RE.test(m) ? POSTER_IPA_STACK : POSTER_SANS_STACK}`);
-}
-
-function formatBraunPointFull(rawMark: string, customNote?: string): string {
-  const cleanMark = resolvePosterText(rawMark);
-  const note = customNote?.trim() || '';
-  if (note && cleanMark && note !== cleanMark) {
-    return `${cleanMark} · ${note}`;
-  }
-  if (note) return note;
-  if (!cleanMark) return '';
-
-  const toneMatch = cleanMark.match(/^!?T([0-5])(?:\[(\d+)\])?$/i);
-  if (toneMatch) {
-    const toneNum = toneMatch[1];
-    const digits = toneMatch[2] || '';
-    const desc: Record<string, string> = {
-      '1': '一声高平调',
-      '2': '二声扬升调',
-      '3': '三声低降调',
-      '4': '四声全降调',
-      '0': '轻声短弱调',
-      '5': '轻声短弱调'
-    };
-    return `${cleanMark} · ${desc[toneNum] || (digits ? `调值 ${digits}` : '')}`;
-  }
-  if (/^!?H\*$/i.test(cleanMark)) return `${cleanMark} · 语调重音峰`;
-  if (/^[HL]-\s*\/\s*B2$/i.test(cleanMark)) return `${cleanMark} · 词界微停顿`;
-  if (/B4/i.test(cleanMark)) return `${cleanMark} · 句末边界降调`;
-  return cleanMark;
-}
-
-function detectLongSilences(
-  intervalTiers: Tier[],
-  waveformBins: Array<[number, number]> | null,
-  gMin: number,
-  gMax: number,
-  tStart: number,
-  tEnd: number
-): SilenceSpan[] {
-  const activeSpans: Array<[number, number]> = [];
-  for (const tier of intervalTiers) {
-    for (const iv of tier.intervals) {
-      if (resolvePosterText(iv.text) !== '') {
-        const a = Math.max(tStart, iv.xmin);
-        const b = Math.min(tEnd, iv.xmax);
-        if (b > a + 1e-4) activeSpans.push([a, b]);
-      }
-    }
-  }
-
-  if (activeSpans.length === 0 && waveformBins && waveformBins.length > 0) {
-    const n = waveformBins.length;
-    const totalDur = Math.max(0.01, gMax - gMin);
-    for (let i = 0; i < n; i++) {
-      const a = gMin + (i / n) * totalDur;
-      const b = gMin + ((i + 1) / n) * totalDur;
-      if (b <= tStart || a >= tEnd) continue;
-      const amp = Math.abs(waveformBins[i][1]) + Math.abs(waveformBins[i][0]);
-      if (amp > 0.05) activeSpans.push([Math.max(tStart, a), Math.min(tEnd, b)]);
-    }
-  }
-
-  if (activeSpans.length === 0) return [];
-  activeSpans.sort((u, v) => u[0] - v[0]);
-  const merged: Array<[number, number]> = [[activeSpans[0][0], activeSpans[0][1]]];
-  for (let i = 1; i < activeSpans.length; i++) {
-    const prev = merged[merged.length - 1];
-    if (activeSpans[i][0] <= prev[1] + 0.015) {
-      prev[1] = Math.max(prev[1], activeSpans[i][1]);
-    } else {
-      merged.push([activeSpans[i][0], activeSpans[i][1]]);
-    }
-  }
-
-  const silences: SilenceSpan[] = [];
-  let cursor = tStart;
-  for (const [a, b] of merged) {
-    const gap = a - cursor;
-    if (gap >= 0.5) {
-      silences.push({ start: cursor, end: a, duration: gap });
-    }
-    cursor = Math.max(cursor, b);
-  }
-  if (tEnd - cursor >= 0.5) {
-    silences.push({ start: cursor, end: tEnd, duration: tEnd - cursor });
-  }
-  return silences;
-}
-
-function buildAcousticRuler(
-  tStart: number,
-  tEnd: number,
-  xLeft: number,
-  trackWidth: number,
-  silences: SilenceSpan[]
-): AcousticRuler {
-  const COMPRESSED_SIL_EQUIV = 0.24;
-  const pieces: AcousticPiece[] = [];
-  let cursor = tStart;
-  for (const s of silences) {
-    if (s.start > cursor + 1e-5) {
-      pieces.push({ t0: cursor, t1: s.start, effDur: s.start - cursor, isSilence: false, x0: 0, x1: 0 });
-    }
-    pieces.push({
-      t0: s.start,
-      t1: s.end,
-      effDur: Math.min(s.end - s.start, COMPRESSED_SIL_EQUIV),
-      isSilence: true,
-      x0: 0,
-      x1: 0
-    });
-    cursor = s.end;
-  }
-  if (tEnd > cursor + 1e-5) {
-    pieces.push({ t0: cursor, t1: tEnd, effDur: tEnd - cursor, isSilence: false, x0: 0, x1: 0 });
-  }
-  if (pieces.length === 0) {
-    pieces.push({
-      t0: tStart,
-      t1: tEnd,
-      effDur: Math.max(0.01, tEnd - tStart),
-      isSilence: false,
-      x0: 0,
-      x1: 0
-    });
-  }
-
-  const totalEff = Math.max(
-    1e-5,
-    pieces.reduce((acc, p) => acc + p.effDur, 0)
-  );
-  let xAcc = xLeft;
-  for (const p of pieces) {
-    const w = (p.effDur / totalEff) * trackWidth;
-    p.x0 = xAcc;
-    p.x1 = xAcc + w;
-    xAcc += w;
-  }
-
-  const timeToX = (t: number): number => {
-    if (t <= tStart) return xLeft;
-    if (t >= tEnd) return xLeft + trackWidth;
-    for (const p of pieces) {
-      if (t >= p.t0 && t <= p.t1 + 1e-7) {
-        const frac = (t - p.t0) / Math.max(1e-7, p.t1 - p.t0);
-        return p.x0 + frac * (p.x1 - p.x0);
-      }
-    }
-    return xLeft + trackWidth;
-  };
-
-  const xToTime = (x: number): number => {
-    if (x <= xLeft) return tStart;
-    if (x >= xLeft + trackWidth) return tEnd;
-    for (const p of pieces) {
-      if (x >= p.x0 && x <= p.x1 + 1e-5) {
-        const frac = (x - p.x0) / Math.max(1e-7, p.x1 - p.x0);
-        return p.t0 + frac * (p.t1 - p.t0);
-      }
-    }
-    return tEnd;
-  };
-
-  return { pieces, timeToX, xToTime };
-}
-
-function buildElasticTextRuler(
-  tStart: number,
-  tEnd: number,
-  xLeft: number,
-  trackWidth: number,
-  acousticRuler: AcousticRuler,
-  tierRows: StripTierRow[]
-): { knots: number[]; knotX: Float64Array; timeToTextX: (t: number) => number } {
-  const rawTimes: number[] = [tStart, tEnd];
-  for (const row of tierRows) {
-    if (row.kind !== 'interval') continue;
-    for (const iv of row.tier.intervals) {
-      const a = clamp(iv.xmin, tStart, tEnd);
-      const b = clamp(iv.xmax, tStart, tEnd);
-      if (b > a + 1e-5) rawTimes.push(a, b);
-    }
-  }
-  rawTimes.sort((a, b) => a - b);
-
-  const knots: number[] = [rawTimes[0]];
-  for (let i = 1; i < rawTimes.length; i++) {
-    if (rawTimes[i] - knots[knots.length - 1] > 0.0025) {
-      knots.push(rawTimes[i]);
-    }
-  }
-  if (knots.length < 2) knots.push(tEnd);
-  else knots[knots.length - 1] = tEnd;
-
-  const M = knots.length - 1;
-  const weights = new Float64Array(M);
-  const minCellW = new Float64Array(M);
-  for (let k = 0; k < M; k++) {
-    weights[k] = Math.max(2, acousticRuler.timeToX(knots[k + 1]) - acousticRuler.timeToX(knots[k]));
-    minCellW[k] = 1.5;
-  }
-
-  const findKnotIdx = (t: number): number => {
-    let best = 0;
-    let bestDist = Infinity;
-    for (let k = 0; k < knots.length; k++) {
-      const d = Math.abs(knots[k] - t);
-      if (d < bestDist) {
-        bestDist = d;
-        best = k;
-      }
-    }
-    return best;
-  };
-
-  const constraints: Array<{ i0: number; i1: number; req: number }> = [];
-  for (const row of tierRows) {
-    if (row.kind !== 'interval') continue;
-    const fontStack = row.isIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-    const fontCss = `${row.fontWeight} ${row.fontSize.toFixed(1)}px ${fontStack}`;
-    for (const iv of row.tier.intervals) {
-      const txt = resolvePosterText(iv.text);
-      if (!txt) continue;
-      const a = Math.max(tStart, iv.xmin);
-      const b = Math.min(tEnd, iv.xmax);
-      if (b - a < 0.003) continue;
-      const i0 = findKnotIdx(a);
-      const i1 = Math.max(i0 + 1, findKnotIdx(b));
-      if (i1 > M) continue;
-      const textPx = measurePx(txt, fontCss);
-      const needed = Math.min(trackWidth * 0.78, textPx + (row.isIpa ? 16 : 20));
-      constraints.push({ i0, i1, req: needed });
-    }
-  }
-
-  for (let iter = 0; iter < 5; iter++) {
-    for (const con of constraints) {
-      let cur = 0;
-      for (let k = con.i0; k < con.i1; k++) cur += weights[k];
-      if (cur < con.req) {
-        const extra = con.req - cur;
-        const spanSum = Math.max(1e-5, cur);
-        for (let k = con.i0; k < con.i1; k++) {
-          weights[k] += extra * (weights[k] / spanSum);
-          minCellW[k] = Math.max(minCellW[k], weights[k] * 0.82);
-        }
-      }
-    }
-    let totalW = 0;
-    let totalMin = 0;
-    for (let k = 0; k < M; k++) {
-      totalW += weights[k];
-      totalMin += minCellW[k];
-    }
-    if (totalMin >= trackWidth * 0.96) {
-      const scale = trackWidth / Math.max(1e-5, totalW);
-      for (let k = 0; k < M; k++) weights[k] *= scale;
-    } else if (totalW > trackWidth) {
-      const shrinkable = Math.max(1e-5, totalW - totalMin);
-      const targetShrink = totalW - trackWidth;
-      for (let k = 0; k < M; k++) {
-        const slack = Math.max(0, weights[k] - minCellW[k]);
-        weights[k] -= targetShrink * (slack / shrinkable);
-      }
-    } else {
-      const scale = trackWidth / Math.max(1e-5, totalW);
-      for (let k = 0; k < M; k++) weights[k] *= scale;
-    }
-  }
-
-  let finalSum = 0;
-  for (let k = 0; k < M; k++) finalSum += weights[k];
-  const normFactor = trackWidth / Math.max(1e-5, finalSum);
-  const knotX = new Float64Array(knots.length);
-  knotX[0] = xLeft;
-  for (let k = 0; k < M; k++) {
-    knotX[k + 1] = knotX[k] + weights[k] * normFactor;
-  }
-  knotX[knots.length - 1] = xLeft + trackWidth;
-
-  const timeToTextX = (t: number): number => {
-    if (t <= tStart) return xLeft;
-    if (t >= tEnd) return xLeft + trackWidth;
-    for (let k = 0; k < M; k++) {
-      if (t >= knots[k] && t <= knots[k + 1] + 1e-7) {
-        const frac = (t - knots[k]) / Math.max(1e-7, knots[k + 1] - knots[k]);
-        return knotX[k] + frac * (knotX[k + 1] - knotX[k]);
-      }
-    }
-    return xLeft + trackWidth;
-  };
-
-  return { knots, knotX, timeToTextX };
-}
-
-function chooseSplitTime(
-  intervalTiers: Tier[],
-  waveformBins: Array<[number, number]> | null,
-  tMin: number,
-  tMax: number
-): number {
-  const mid = (tMin + tMax) * 0.5;
-  const dur = Math.max(0.01, tMax - tMin);
-  const silences = detectLongSilences(intervalTiers, waveformBins, tMin, tMax, tMin, tMax);
-
-  let bestSplit = mid;
-  let bestScore = Infinity;
-  for (const s of silences) {
-    const sMid = (s.start + s.end) * 0.5;
-    const rel = (sMid - tMin) / dur;
-    if (rel >= 0.3 && rel <= 0.7) {
-      const dist = Math.abs(sMid - mid);
-      if (dist < bestScore) {
-        bestScore = dist;
-        // Split cleanly near the tail of the silence so Segment 2 begins crisply before speech
-        // without an awkward leading '//' break colliding with Segment 2's start tick!
-        const splitPt = s.duration >= 0.55 ? s.end - Math.min(0.16, s.duration * 0.25) : sMid;
-        bestSplit = Math.round(splitPt * 100) / 100;
-      }
-    }
-  }
-  if (bestScore < Infinity) return bestSplit;
-
-  for (const tier of intervalTiers) {
-    for (const iv of tier.intervals) {
-      const b = iv.xmax;
-      const rel = (b - tMin) / dur;
-      if (rel >= 0.38 && rel <= 0.62 && Math.abs(b - mid) < bestScore) {
-        bestScore = Math.abs(b - mid);
-        bestSplit = b;
-      }
-    }
-  }
-  return bestSplit;
-}
-
-/**
- * Museum-grade Braun TG-60 / Dieter Rams recessed analog meter.
- * Numerals sit outside the scale arc so the tapered pointer needle kisses the ticks
- * with ZERO needle-over-number collision. Pure vector + multi-stop gradients (zero SVG filters).
- */
-function renderDialSvg(opts: {
-  idPfx: string;
-  cx: number;
-  cy: number;
-  r: number;
-  minVal: number;
-  maxVal: number;
-  majorStep: number;
-  minorStep: number;
-  labelSet: number[];
-  titleZh: string;
-  subEn: string;
-  value: number | null;
-  unitSuffix: 'dB' | 'Hz';
-  highlightFrom: number | null;
-  hideLabels: boolean;
-}): string {
-  const {
-    idPfx,
-    cx,
-    cy,
-    r,
-    minVal,
-    maxVal,
-    majorStep,
-    minorStep,
-    labelSet,
-    titleZh,
-    subEn,
-    value,
-    unitSuffix,
-    highlightFrom,
-    hideLabels
-  } = opts;
-  const parts: string[] = [];
-
-  const polar = (radius: number, degFromTop: number): [number, number] => {
-    const rad = ((degFromTop - 90) * Math.PI) / 180;
-    return [cx + radius * Math.cos(rad), cy + radius * Math.sin(rad)];
-  };
-
-  // 1. Machined recessed well in anodized aluminum deck
-  parts.push(
-    `<circle cx="${cx}" cy="${cy}" r="${fmtNum(r + 6.5)}" fill="url(#${idPfx}well-grad)"/>`,
-    `<circle cx="${cx}" cy="${cy}" r="${fmtNum(r + 6.5)}" fill="none" stroke="#F7F6F2" stroke-width="0.85" stroke-opacity="0.85"/>`,
-    `<circle cx="${fmtNum(cx - 0.5)}" cy="${fmtNum(cy - 0.5)}" r="${fmtNum(r + 4.4)}" fill="none" stroke="#C0BEB6" stroke-width="0.9" stroke-opacity="0.75"/>`
-  );
-
-  // 2. Machined dark-anodized outer bezel ring + recessed dial dish
-  parts.push(
-    `<circle cx="${cx}" cy="${cy}" r="${fmtNum(r + 2.4)}" fill="url(#${idPfx}bezel-grad)"/>`,
-    `<circle cx="${cx}" cy="${cy}" r="${fmtNum(r - 0.6)}" fill="url(#${idPfx}dial-face)" stroke="#494844" stroke-width="0.65"/>`,
-    `<circle cx="${cx}" cy="${cy}" r="${fmtNum(r - 3.6)}" fill="none" stroke="#DDDCD4" stroke-width="0.65"/>`
-  );
-
-  // 3. Scale arc geometry: numerals OUTSIDE arc (rNum), needle stops at rArc + 3 (zero text clash!)
-  const sweep = 240;
-  const startDeg = -120;
-  const rArc = r - 25.5;
-  const rMirror = rArc - 4.8;
-  const rNum = r - 12.8;
-
-  const [mx0, my0] = polar(rMirror, startDeg);
-  const [mx1, my1] = polar(rMirror, startDeg + sweep);
-  parts.push(
-    `<path d="M ${fmtNum(mx0)} ${fmtNum(my0)} A ${fmtNum(rMirror)} ${fmtNum(rMirror)} 0 1 1 ${fmtNum(mx1)} ${fmtNum(my1)}" fill="none" stroke="#DCDBD4" stroke-width="0.85"/>`
-  );
-
-  const [sx, sy] = polar(rArc, startDeg);
-  const [ex, ey] = polar(rArc, startDeg + sweep);
-  parts.push(
-    `<path d="M ${fmtNum(sx)} ${fmtNum(sy)} A ${fmtNum(rArc)} ${fmtNum(rArc)} 0 1 1 ${fmtNum(ex)} ${fmtNum(ey)}" fill="none" stroke="#3B3A37" stroke-width="0.85"/>`
-  );
-
-  // Braun orange-red overload / peak band (-3..0 dB)
-  if (highlightFrom !== null) {
-    const a0 = startDeg + ((highlightFrom - minVal) / (maxVal - minVal)) * sweep;
-    const rPeak = rArc + 1.3;
-    const [hx0, hy0] = polar(rPeak, a0);
-    const [hx1, hy1] = polar(rPeak, startDeg + sweep);
-    parts.push(
-      `<path d="M ${fmtNum(hx0)} ${fmtNum(hy0)} A ${fmtNum(rPeak)} ${fmtNum(rPeak)} 0 0 1 ${fmtNum(hx1)} ${fmtNum(hy1)}" fill="none" stroke="${BRAUN.orange}" stroke-width="2.4"/>`
-    );
-  }
-
-  // Graduated ticks + outside numerals
-  const totalSteps = Math.round((maxVal - minVal) / minorStep);
-  for (let s = 0; s <= totalSteps; s++) {
-    const val = minVal + s * minorStep;
-    const deg = startDeg + ((val - minVal) / (maxVal - minVal)) * sweep;
-    const isMajor = Math.abs((val - minVal) / majorStep - Math.round((val - minVal) / majorStep)) < 1e-4;
-    const isPeakZone = highlightFrom !== null && val >= highlightFrom - 1e-4;
-
-    const rIn = isMajor ? rArc - 5.0 : rArc - 1.2;
-    const rOut = isMajor ? rArc + 4.2 : rArc + 2.6;
-    const [x0, y0] = polar(rIn, deg);
-    const [x1, y1] = polar(rOut, deg);
-    const strokeCol = isPeakZone ? BRAUN.orange : isMajor ? BRAUN.ink : '#8C8B84';
-    parts.push(
-      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${strokeCol}" stroke-width="${isMajor ? '1.15' : '0.55'}"/>`
-    );
-
-    if (labelSet.includes(Math.round(val))) {
-      const [nx, ny] = polar(rNum, deg);
-      parts.push(
-        `<text x="${fmtNum(nx)}" y="${fmtNum(ny + 2.9)}" text-anchor="middle" font-size="8.4" font-weight="${isPeakZone ? '700' : '600'}" fill="${isPeakZone ? BRAUN.orange : '#353430'}" font-family="${escapeXml(POSTER_MONO_STACK)}">${Math.round(val)}</text>`
-      );
-    }
-  }
-
-  // 4. Recessed digital/mechanical aperture readout & clean Braun dial legend in lower open sector
-  if (!hideLabels) {
-    const valText = value !== null ? `${value.toFixed(1)} ${unitSuffix}` : `— ${unitSuffix}`;
-    const apW = 70;
-    const apH = 16.5;
-    const apX = cx - apW * 0.5;
-    const apY = cy + 25.5;
-    parts.push(
-      `<rect x="${fmtNum(apX)}" y="${fmtNum(apY)}" width="${apW}" height="${apH}" rx="2" fill="#EAE9E3" stroke="#CECDC6" stroke-width="0.65"/>`,
-      `<line x1="${fmtNum(apX + 1)}" y1="${fmtNum(apY + 0.8)}" x2="${fmtNum(apX + apW - 1)}" y2="${fmtNum(apY + 0.8)}" stroke="#D6D5CE" stroke-width="0.6"/>`,
-      `<text x="${cx}" y="${fmtNum(apY + 11.7)}" text-anchor="middle" font-size="9.4" font-weight="600" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(valText)}</text>`,
-      `<text x="${cx}" y="${fmtNum(cy + 55.5)}" text-anchor="middle" font-size="10.4" font-weight="600" letter-spacing="0.4" fill="${BRAUN.inkSoft}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(titleZh)}</text>`,
-      `<text x="${cx}" y="${fmtNum(cy + 66.2)}" text-anchor="middle" font-size="6.8" font-weight="600" letter-spacing="1.2" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(subEn)}</text>`
-    );
-  }
-
-  // 5. Tapered Braun orange-red precision pointer needle + counterweight tail + cast shadow
-  const restVal = unitSuffix === 'dB' ? -28 : 80;
-  const initDeg = unitSuffix === 'dB' ? dbToAngle(value ?? restVal) : hzToAngle(value ?? restVal);
-  const tipLen = rArc + 2.8;
-  const tailLen = 14.5;
-  const needlePts = `${fmtNum(cx - 1.45)},${fmtNum(cy + tailLen)} ${fmtNum(cx - 1.75)},${fmtNum(cy)} ${fmtNum(cx - 0.45)},${fmtNum(cy - tipLen)} ${fmtNum(cx + 0.45)},${fmtNum(cy - tipLen)} ${fmtNum(cx + 1.75)},${fmtNum(cy)} ${fmtNum(cx + 1.45)},${fmtNum(cy + tailLen)}`;
-  const needleCol = value !== null ? BRAUN.orange : '#8C8B85';
-
-  parts.push(
-    `<g transform="translate(1.3, 1.8) rotate(${fmtNum(initDeg)}, ${cx}, ${cy})">` +
-      `<polygon points="${needlePts}" fill="rgba(25,25,23,0.14)"/>` +
-      `</g>`,
-    `<g transform="rotate(${fmtNum(initDeg)}, ${cx}, ${cy})">` +
-      `<polygon points="${needlePts}" fill="${needleCol}"/>` +
-      `<circle cx="${cx}" cy="${fmtNum(cy + tailLen - 1.5)}" r="1.5" fill="${needleCol}"/>` +
-      `</g>`
-  );
-
-  // 6. Machined two-tone pivot hub cap
-  parts.push(
-    `<circle cx="${fmtNum(cx + 0.8)}" cy="${fmtNum(cy + 1.1)}" r="7.2" fill="rgba(25,25,23,0.12)"/>`,
-    `<circle cx="${cx}" cy="${cy}" r="6.8" fill="url(#${idPfx}bezel-grad)" stroke="#161614" stroke-width="0.6"/>`,
-    `<circle cx="${cx}" cy="${cy}" r="3.1" fill="url(#${idPfx}hub-cap)"/>`,
-    `<circle cx="${fmtNum(cx - 0.9)}" cy="${fmtNum(cy - 0.9)}" r="0.85" fill="#FFFFFF" fill-opacity="0.68"/>`
-  );
-
-  // 7. Delicate convex crystal-glass reflection arc (upper-left quadrant, zero filters!)
-  const rGlass = r - 4.8;
-  const [gx0, gy0] = polar(rGlass, -68);
-  const [gx1, gy1] = polar(rGlass, -16);
-  const [gx2, gy2] = polar(rGlass - 3.0, -56);
-  const [gx3, gy3] = polar(rGlass - 3.0, -28);
-  parts.push(
-    `<path d="M ${fmtNum(gx0)} ${fmtNum(gy0)} A ${fmtNum(rGlass)} ${fmtNum(rGlass)} 0 0 1 ${fmtNum(gx1)} ${fmtNum(gy1)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.46" stroke-width="2.1" stroke-linecap="round"/>`,
-    `<path d="M ${fmtNum(gx2)} ${fmtNum(gy2)} A ${fmtNum(rGlass - 3.0)} ${fmtNum(rGlass - 3.0)} 0 0 1 ${fmtNum(gx3)} ${fmtNum(gy3)}" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.1" stroke-linecap="round"/>`
-  );
-
-  return parts.join('');
-}
-
-/**
- * Dieter Rams iconic micro-perforated speaker grille matrix (inspired by Braun TP1 / SK4 / T3).
- */
-function renderBraunSpeakerGrille(x: number, y: number, w: number, rows: number, cols: number): string {
-  const parts: string[] = [];
-  const stepX = w / Math.max(1, cols - 1);
-  const stepY = 7.4;
-  const rHole = 1.38;
-  for (let r = 0; r < rows; r++) {
-    const cy = y + r * stepY;
-    for (let c = 0; c < cols; c++) {
-      const cx = x + c * stepX;
-      parts.push(
-        `<circle cx="${fmtNum(cx + 0.35)}" cy="${fmtNum(cy + 0.45)}" r="${rHole}" fill="#F6F5F1" fill-opacity="0.72"/>`,
-        `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${rHole}" fill="#4A4945" fill-opacity="0.78"/>`
-      );
-    }
-  }
-  return parts.join('');
-}
-
-function wrapTitleTwoLines(text: string, maxW: number, fontSize: number): [string, string] {
-  const fontCss = `700 ${fontSize.toFixed(1)}px ${POSTER_SANS_STACK}`;
-  if (measurePx(text, fontCss) <= maxW) return [text, ''];
-  const gs = splitGraphemes(text);
-  let bestIdx = Math.ceil(gs.length * 0.54);
-  let bestScore = Infinity;
-  for (let i = 2; i < gs.length - 1; i++) {
-    const l1 = gs.slice(0, i).join('').trim();
-    const l2 = gs.slice(i).join('').trim();
-    if (!l1 || !l2) continue;
-    const w1 = measurePx(l1, fontCss);
-    const w2 = measurePx(l2, fontCss);
-    const brBonus = /[，。！？、\s·—]/.test(gs[i - 1]) ? -32 : 0;
-    const score = Math.max(w1, w2) + Math.abs(w1 - w2) * 0.25 + brBonus;
-    if (score < bestScore) {
-      bestScore = score;
-      bestIdx = i;
-    }
-  }
-  const l1 = truncateByGraphemes(gs.slice(0, bestIdx).join('').trim(), maxW, fontCss);
-  const l2 = truncateByGraphemes(gs.slice(bestIdx).join('').trim(), maxW, fontCss);
-  return [l1, l2];
-}
-
-function buildSerratedStripOutline(x: number, y: number, w: number, h: number, toothPitch = 8.0, toothDepth = 3.0): string {
-  const yBot = y + h;
-  const teeth = Math.max(8, Math.round(w / toothPitch));
-  const step = w / teeth;
-  const segs: string[] = [`M ${fmtNum(x)} ${fmtNum(y)} H ${fmtNum(x + w)} V ${fmtNum(yBot - toothDepth)}`];
-  for (let i = teeth - 1; i >= 0; i--) {
-    const xMid = x + (i + 0.5) * step;
-    const xLeft = x + i * step;
-    segs.push(`L ${fmtNum(xMid)} ${fmtNum(yBot)} L ${fmtNum(xLeft)} ${fmtNum(yBot - toothDepth)}`);
-  }
-  segs.push(`V ${fmtNum(y)} Z`);
-  return segs.join(' ');
+function hasCjkText(intervals: Interval[]): boolean {
+  return intervals.some((iv) => CJK_CHAR_RE.test(resolvePosterText(iv.text)));
 }
 
 function buildSmoothF0Path(pts: Array<{ x: number; y: number }>): string {
@@ -720,6 +104,413 @@ function buildSmoothF0Path(pts: Array<{ x: number; y: number }>): string {
   const last = pts[pts.length - 1];
   cmds.push(`L${fmtNum(last.x, 1)},${fmtNum(last.y, 1)}`);
   return cmds.join('');
+}
+
+/**
+ * Serrated triangular tear-off bottom edge matching Python tooth_w=22, tooth_h=12 at 0.5x (11pt x 6pt).
+ */
+function buildSerratedTapeOutline(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  toothW = 11.0,
+  toothH = 6.0
+): string {
+  const xR = x + w;
+  const yBot = y + h;
+  const segs: string[] = [`M ${fmtNum(x)} ${fmtNum(y)} L ${fmtNum(xR)} ${fmtNum(y)} L ${fmtNum(xR)} ${fmtNum(yBot)}`];
+  let xCur = xR;
+  while (xCur > x + 0.5) {
+    const xMid = Math.max(x, xCur - toothW * 0.5);
+    const xNxt = Math.max(x, xCur - toothW);
+    segs.push(`L ${fmtNum(xMid, 1)} ${fmtNum(yBot + toothH, 1)} L ${fmtNum(xNxt, 1)} ${fmtNum(yBot, 1)}`);
+    xCur = xNxt;
+  }
+  segs.push('Z');
+  return segs.join(' ');
+}
+
+/**
+ * Choose a natural split timestamp between PASS 01 and PASS 02 near the midpoint of [tMin, tMax].
+ * Prefers the end of a pause/silence interval near the middle so PASS 02 starts crisply on speech.
+ */
+function choosePassSplitTime(
+  primaryTier: Tier | null,
+  intervalTiers: Tier[],
+  tMin: number,
+  tMax: number
+): number {
+  const dur = Math.max(1e-4, tMax - tMin);
+  const mid = tMin + dur * 0.5;
+  const searchTier = primaryTier ?? intervalTiers[0] ?? null;
+  if (!searchTier || searchTier.kind !== 'intervalTier') {
+    return mid;
+  }
+
+  // 1. Prefer a pause/silence interval whose center sits in [0.34, 0.66] of total duration
+  let bestPauseSplit = mid;
+  let bestPauseScore = Infinity;
+  for (const iv of searchTier.intervals) {
+    if (iv.xmax <= tMin + 1e-4 || iv.xmin >= tMax - 1e-4) continue;
+    if (!isSilentOrPauseToken(iv.text)) continue;
+    const a = Math.max(tMin, iv.xmin);
+    const b = Math.min(tMax, iv.xmax);
+    const c = 0.5 * (a + b);
+    const rel = (c - tMin) / dur;
+    if (rel >= 0.34 && rel <= 0.66) {
+      const dist = Math.abs(c - mid);
+      if (dist < bestPauseScore) {
+        bestPauseScore = dist;
+        bestPauseSplit = Math.round(b * 100) / 100;
+      }
+    }
+  }
+  if (bestPauseScore < Infinity && bestPauseSplit > tMin + dur * 0.25 && bestPauseSplit < tMax - dur * 0.25) {
+    return bestPauseSplit;
+  }
+
+  // 2. Otherwise snap cleanly to an interval boundary near midpoint
+  let bestBnd = mid;
+  let bestBndDist = Infinity;
+  for (const iv of searchTier.intervals) {
+    const b = iv.xmax;
+    const rel = (b - tMin) / dur;
+    if (rel >= 0.38 && rel <= 0.62) {
+      const d = Math.abs(b - mid);
+      if (d < bestBndDist) {
+        bestBndDist = d;
+        bestBnd = b;
+      }
+    }
+  }
+  return bestBnd;
+}
+
+/**
+ * Flush-mounted 1962 Dieter Rams analog rotary gauge (1:1 port of Python `_draw_analog_dial` at 0.5x).
+ * Arc sweeps 270 deg clockwise from 135 deg (bottom-left) to 405 deg (bottom-right).
+ */
+function renderRamsAnalogDial(opts: {
+  idPfx: string;
+  cx: number;
+  cy: number;
+  radius: number;
+  normVal: number;
+  hasValue: boolean;
+  title: string;
+  valStr: string;
+  minLbl: string;
+  maxLbl: string;
+  pureVisual: boolean;
+}): string {
+  const { idPfx, cx, cy, radius, normVal, hasValue, title, valStr, minLbl, maxLbl, pureVisual } = opts;
+  const startDeg = 135.0;
+  const sweepDeg = 270.0;
+  const clampedNorm = clamp(normVal, 0, 1);
+  const ptrDeg = startDeg + clampedNorm * sweepDeg;
+
+  const ptAt = (r: number, deg: number): [number, number] => {
+    const rad = (deg * Math.PI) / 180;
+    return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+  };
+
+  const parts: string[] = [];
+
+  // 1. Off-white archival dial face + outer machined graphite bezel ring
+  parts.push(
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(radius - 1.2)}" fill="url(#${idPfx}dial-face)"/>`,
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(radius)}" fill="none" stroke="${BRAUN.graphite}" stroke-width="1.5"/>`
+  );
+
+  // 2. Inner hairline arc track (270 deg sweep)
+  const rTrack = radius - 8.0;
+  const [ax0, ay0] = ptAt(rTrack, startDeg);
+  const [ax1, ay1] = ptAt(rTrack, startDeg + sweepDeg);
+  parts.push(
+    `<path d="M ${fmtNum(ax0)} ${fmtNum(ay0)} A ${fmtNum(rTrack)} ${fmtNum(rTrack)} 0 1 1 ${fmtNum(ax1)} ${fmtNum(ay1)}" fill="none" stroke="${BRAUN.graphite}" stroke-width="0.6" stroke-opacity="0.85"/>`
+  );
+
+  // 3. 25 precision radial graduation ticks (major every 6th tick)
+  for (let i = 0; i <= 24; i++) {
+    const deg = startDeg + (i / 24) * sweepDeg;
+    const isMaj = i % 6 === 0;
+    const r0 = radius - (isMaj ? 13.0 : 10.5);
+    const r1 = radius - 5.0;
+    const [x0, y0] = ptAt(r0, deg);
+    const [x1, y1] = ptAt(r1, deg);
+    parts.push(
+      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${BRAUN.graphite}" stroke-width="${isMaj ? '1.05' : '0.55'}"/>`
+    );
+  }
+
+  // 4. Signal Orange precision pointer needle + counterweight tail
+  const [nx0, ny0] = ptAt(-7.0, ptrDeg);
+  const [nx1, ny1] = ptAt(radius - 8.0, ptrDeg);
+  parts.push(
+    `<line x1="${fmtNum(nx0)}" y1="${fmtNum(ny0)}" x2="${fmtNum(nx1)}" y2="${fmtNum(ny1)}" stroke="${hasValue ? BRAUN.orange : BRAUN.slate}" stroke-width="1.85" stroke-linecap="round"/>`
+  );
+
+  // 5. Center machined spindle cap
+  parts.push(
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="5.5" fill="${BRAUN.graphite}"/>`,
+    `<circle cx="${fmtNum(cx - 1.1)}" cy="${fmtNum(cy - 1.1)}" r="1.1" fill="${BRAUN.seamLight}" fill-opacity="0.35"/>`
+  );
+
+  // 6. Dial typography (title above hub, numeric readout below hub, min/max range at bottom)
+  if (!pureVisual) {
+    parts.push(
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 18.5)}" text-anchor="middle" font-size="6.8" font-weight="600" letter-spacing="0.5" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(title)}</text>`,
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 23.5)}" text-anchor="middle" font-size="10.2" font-weight="700" letter-spacing="0.2" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(valStr)}</text>`,
+      `<text x="${fmtNum(cx - radius + 8)}" y="${fmtNum(cy + radius - 6)}" text-anchor="start" font-size="5.6" font-weight="600" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(minLbl)}</text>`,
+      `<text x="${fmtNum(cx + radius - 8)}" y="${fmtNum(cy + radius - 6)}" text-anchor="end" font-size="5.6" font-weight="600" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(maxLbl)}</text>`
+    );
+  }
+
+  return parts.join('');
+}
+
+/**
+ * Iconic Braun SK4 / T3 circular perforated speaker grille (far-right bay: x = 761..852, y = 64..266).
+ */
+function renderBraunCircleGrille(xStart: number, xEnd: number, yStart: number, yEnd: number): string {
+  const parts: string[] = [];
+  const step = 9.5;
+  const r = 1.9;
+  for (let gx = xStart; gx <= xEnd + 0.1; gx += step) {
+    for (let gy = yStart; gy <= yEnd + 0.1; gy += step) {
+      parts.push(
+        `<circle cx="${fmtNum(gx + 0.3)}" cy="${fmtNum(gy + 0.35)}" r="${r}" fill="${BRAUN.seamLight}" fill-opacity="0.55"/>`,
+        `<circle cx="${fmtNum(gx)}" cy="${fmtNum(gy)}" r="${r}" fill="${BRAUN.graphite}"/>`
+      );
+    }
+  }
+  return parts.join('');
+}
+
+/**
+ * Pick the primary lexical/syllable tier and secondary IPA/phoneme tier from selected interval tiers.
+ */
+function selectStripTiers(intervalTiers: Tier[]): {
+  primaryTier: Tier | null;
+  secondaryTier: Tier | null;
+  isPhonemeChild: boolean;
+} {
+  if (intervalTiers.length === 0) {
+    return { primaryTier: null, secondaryTier: null, isPhonemeChild: false };
+  }
+  const nonVad = intervalTiers.filter((t) => !isAuxiliaryVadTier(t));
+  const pool = nonVad.length > 0 ? nonVad : intervalTiers;
+
+  const nonIpa = pool.filter((t) => !isTierIpaLike(t));
+  const ipaTiers = pool.filter((t) => isTierIpaLike(t));
+
+  // Prefer a syllable/word tier as primary; if multiple non-IPA tiers exist, pick the one with finest non-silent granularity (e.g. syllable over sentence)
+  let primaryTier: Tier = pool[0];
+  if (nonIpa.length === 1) {
+    primaryTier = nonIpa[0];
+  } else if (nonIpa.length >= 2) {
+    const sylCandidate = nonIpa.find((t) => /syl|word|词|音节|字|token/i.test(t.name || ''));
+    if (sylCandidate) {
+      primaryTier = sylCandidate;
+    } else {
+      // Pick the non-IPA tier with the highest non-silent interval count
+      primaryTier = [...nonIpa].sort((a, b) => {
+        const ca = a.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
+        const cb = b.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
+        return cb - ca;
+      })[0];
+    }
+  }
+
+  // Pick secondary tier: prefer IPA tier, else another non-primary tier
+  let secondaryTier: Tier | null = null;
+  if (ipaTiers.length > 0 && ipaTiers[0] !== primaryTier) {
+    secondaryTier = ipaTiers[0];
+  } else {
+    secondaryTier = pool.find((t) => t !== primaryTier) ?? null;
+  }
+
+  let isPhonemeChild = false;
+  if (secondaryTier && isTierIpaLike(secondaryTier)) {
+    const pCount = primaryTier.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
+    const sCount = secondaryTier.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
+    isPhonemeChild = pCount > 0 && sCount >= pCount * 1.05;
+  }
+
+  return { primaryTier, secondaryTier, isPhonemeChild };
+}
+
+/**
+ * Gather compact IPA string from secondary phoneme tier whose midpoints lie inside [t0, t1].
+ */
+function gatherIpaForSpan(ipaTier: Tier | null, t0: number, t1: number): string {
+  if (!ipaTier || ipaTier.kind !== 'intervalTier') return '';
+  const phs: string[] = [];
+  for (const iv of ipaTier.intervals) {
+    if (isSilentOrPauseToken(iv.text)) continue;
+    const txt = formatPosterCellText(iv.text);
+    if (!txt) continue;
+    const mid = 0.5 * (iv.xmin + iv.xmax);
+    if (mid >= t0 - 1e-3 && mid <= t1 + 1e-3) {
+      phs.push(txt);
+    }
+  }
+  return phs.join('');
+}
+
+/**
+ * Assemble a clean human-readable quote for a pass header from primary tier intervals in [tStart, tEnd].
+ */
+function buildPassQuote(primaryTier: Tier | null, tStart: number, tEnd: number): string {
+  if (!primaryTier || primaryTier.kind !== 'intervalTier') return '';
+  const tokens: string[] = [];
+  for (const iv of primaryTier.intervals) {
+    const mid = 0.5 * (iv.xmin + iv.xmax);
+    if (mid < tStart - 1e-3 || mid > tEnd + 1e-3) continue;
+    if (isSilentOrPauseToken(iv.text)) continue;
+    const txt = formatPosterCellText(iv.text);
+    if (txt) tokens.push(txt);
+  }
+  if (tokens.length === 0) return '';
+  // Join smartly: spaces around Latin tokens, tight between CJK characters
+  let out = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i];
+    if (i === 0) {
+      out = cur;
+      continue;
+    }
+    const prev = tokens[i - 1];
+    const prevLatin = /[A-Za-z0-9]$/.test(prev);
+    const curLatin = /^[A-Za-z0-9]/.test(cur);
+    if (prevLatin || curLatin) {
+      out += ' ' + cur;
+    } else {
+      out += cur;
+    }
+  }
+  return out;
+}
+
+/**
+ * Extract up to 5 telemetry highlight cards for the bottom 5-column matrix & determine highlighted spans.
+ */
+function buildTelemetryHighlights(opts: {
+  primaryTier: Tier | null;
+  secondaryTier: Tier | null;
+  indexedPoints: IndexedPointEntry[];
+  tMin: number;
+  tMax: number;
+}): {
+  mode: 'codeswitch' | 'points' | 'nodes';
+  highlightSpans: Array<{ t0: number; t1: number }>;
+  cards: TelemetryCard[];
+} {
+  const { primaryTier, secondaryTier, indexedPoints, tMin, tMax } = opts;
+  const ipaTier = secondaryTier && isTierIpaLike(secondaryTier) ? secondaryTier : null;
+
+  if (primaryTier && primaryTier.kind === 'intervalTier') {
+    const activeIvs = primaryTier.intervals.filter((iv) => {
+      if (iv.xmax <= tMin + 1e-4 || iv.xmin >= tMax - 1e-4) return false;
+      return !isSilentOrPauseToken(iv.text) && formatPosterCellText(iv.text) !== '';
+    });
+
+    // 1. Bilingual CJK + English Code-Switch Detection (1:1 match with Python poster!)
+    const hasCjk = hasCjkText(activeIvs);
+    const latinIvs = activeIvs.filter((iv) => isPureLatinToken(formatPosterCellText(iv.text)));
+    if (hasCjk && latinIvs.length > 0) {
+      // Group adjacent Latin syllables (gap <= 0.025s) into whole words (e.g. "de" + "fault" -> "default")
+      const grouped: Array<{ word: string; t0: number; t1: number }> = [];
+      for (const iv of latinIvs) {
+        const w = formatPosterCellText(iv.text);
+        const a = Math.max(tMin, iv.xmin);
+        const b = Math.min(tMax, iv.xmax);
+        const prev = grouped[grouped.length - 1];
+        if (prev && a - prev.t1 <= 0.025 && prev.word.length <= 4 && w.length <= 6) {
+          prev.word += w;
+          prev.t1 = b;
+        } else {
+          grouped.push({ word: w, t0: a, t1: b });
+        }
+      }
+
+      const highlightSpans = latinIvs.map((iv) => ({
+        t0: Math.max(tMin, iv.xmin),
+        t1: Math.min(tMax, iv.xmax)
+      }));
+
+      const picked = grouped.slice(0, 5);
+      const cards: TelemetryCard[] = picked.map((g, idx) => {
+        const rawIpa = gatherIpaForSpan(ipaTier, g.t0, g.t1);
+        return {
+          tag: `CS-${String(idx + 1).padStart(2, '0')}`,
+          word: g.word,
+          ipa: rawIpa ? `/${rawIpa}/` : '',
+          t0: g.t0,
+          t1: g.t1,
+          durMs: Math.max(1, Math.round((g.t1 - g.t0) * 1000))
+        };
+      });
+      return { mode: 'codeswitch', highlightSpans, cards };
+    }
+
+    // 2. Point-tier driven highlights if points exist
+    if (indexedPoints.length > 0) {
+      const step = indexedPoints.length <= 5 ? 1 : indexedPoints.length / 5;
+      const chosenPts: IndexedPointEntry[] = [];
+      for (let i = 0; i < Math.min(5, indexedPoints.length); i++) {
+        chosenPts.push(indexedPoints[Math.min(indexedPoints.length - 1, Math.floor(i * step))]);
+      }
+      const highlightSpans: Array<{ t0: number; t1: number }> = [];
+      const cards: TelemetryCard[] = chosenPts.map((pt, idx) => {
+        const host = activeIvs.find((iv) => pt.time >= iv.xmin - 0.02 && pt.time <= iv.xmax + 0.02);
+        const t0 = host ? Math.max(tMin, host.xmin) : Math.max(tMin, pt.time - 0.06);
+        const t1 = host ? Math.min(tMax, host.xmax) : Math.min(tMax, pt.time + 0.06);
+        highlightSpans.push({ t0, t1 });
+        const rawIpa = gatherIpaForSpan(ipaTier, t0, t1);
+        return {
+          tag: `PT-${String(idx + 1).padStart(2, '0')}`,
+          word: pt.shortLabel || pt.rawMark,
+          ipa: rawIpa ? `/${rawIpa}/` : pt.fullLabel !== pt.shortLabel ? pt.fullLabel : '',
+          t0,
+          t1,
+          durMs: Math.max(1, Math.round((t1 - t0) * 1000))
+        };
+      });
+      return { mode: 'points', highlightSpans, cards };
+    }
+
+    // 3. General monolingual TextGrid: pick up to 5 longest/prominent content intervals evenly across utterance
+    if (activeIvs.length > 0) {
+      const ranked = [...activeIvs]
+        .map((iv) => ({
+          word: formatPosterCellText(iv.text),
+          t0: Math.max(tMin, iv.xmin),
+          t1: Math.min(tMax, iv.xmax),
+          dur: Math.min(tMax, iv.xmax) - Math.max(tMin, iv.xmin)
+        }))
+        .sort((a, b) => b.dur - a.dur)
+        .slice(0, Math.min(5, activeIvs.length))
+        .sort((a, b) => a.t0 - b.t0);
+
+      const highlightSpans = ranked.map((r) => ({ t0: r.t0, t1: r.t1 }));
+      const cards: TelemetryCard[] = ranked.map((r, idx) => {
+        const rawIpa = gatherIpaForSpan(ipaTier, r.t0, r.t1);
+        return {
+          tag: `ND-${String(idx + 1).padStart(2, '0')}`,
+          word: r.word,
+          ipa: rawIpa ? `/${rawIpa}/` : '',
+          t0: r.t0,
+          t1: r.t1,
+          durMs: Math.max(1, Math.round((r.t1 - r.t0) * 1000))
+        };
+      });
+      return { mode: 'nodes', highlightSpans, cards };
+    }
+  }
+
+  return { mode: 'nodes', highlightSpans: [], cards: [] };
 }
 
 export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
@@ -757,7 +548,7 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
   const idPfx = previewMode ? 'pv-bs-' : 'ex-bs-';
   const duration = Math.max(1e-4, tMax - tMin);
 
-  // Active selected interval tiers (0..6) & point tier (0..1)
+  // Active interval tiers & optional point tier
   const intervalEntries = config.intervalTierIndices
     .filter((idx) => idx >= 0 && idx < tg.tiers.length && tg.tiers[idx].kind === 'intervalTier')
     .slice(0, 6)
@@ -777,1074 +568,655 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
         .sort((a, b) => a.number - b.number)
         .map((pt, idx) => {
           const customNote = config.copy.pointNotes[String(idx)];
+          const hm = humanizePosterPointMark(pt.mark, customNote);
           return {
             idx,
             badge: String(idx + 1).padStart(2, '0'),
             time: pt.number,
             rawMark: pt.mark,
-            shortLabel: formatBraunPointShort(pt.mark, customNote),
-            fullLabel: formatBraunPointFull(pt.mark, customNote)
+            shortLabel: hm.shortTag || resolvePosterText(pt.mark),
+            fullLabel: hm.combinedFull || resolvePosterText(pt.mark)
           };
         })
     : [];
 
-  // Show museum-grade numbered point directory at bottom of strip in 3:4 poster mode whenever points exist
-  const showPointDirectory = !isEmblem && !config.pureVisual && indexedPoints.length > 0;
-  const maxDirEntries = 24;
-  const dirEntries = indexedPoints.slice(0, maxDirEntries);
-  const dirCols = dirEntries.length > 14 ? 3 : dirEntries.length >= 2 ? 2 : 1;
-  const dirRows = showPointDirectory ? Math.ceil(dirEntries.length / dirCols) : 0;
-  const dirRowH = dirRows <= 4 ? 17.5 : dirRows <= 6 ? 15.8 : 14.5;
-  const dirBlockH = showPointDirectory ? 28 + dirRows * dirRowH + 8 : 0;
+  const { primaryTier, secondaryTier, isPhonemeChild } = selectStripTiers(intervalEntries.map((e) => e.tier));
+  const telemetry = buildTelemetryHighlights({
+    primaryTier,
+    secondaryTier,
+    indexedPoints,
+    tMin,
+    tMax
+  });
 
   // --------------------------------------------------------------------------
-  // <defs>: Multi-stop anodized aluminum, machined bezels, recessed dial face, slot shadow (ZERO SVG filters!)
+  // Master Layout Coordinates (0.5x of 1800x2400 Python poster)
+  // --------------------------------------------------------------------------
+  const xL = 48;
+  const xR = 852;
+  const tL = 64;
+  const tR = 836;
+  const tapeW = tR - tL; // 772
+  const slotY = isEmblem ? 30 : 287;
+  const tTop = isEmblem ? 38 : 295;
+  const tBot = isEmblem ? 842 : 1084;
+  const tapeH = tBot - tTop; // 789 in 3:4, 804 in 1:1
+
+  // --------------------------------------------------------------------------
+  // <defs>: Warm brushed anodized aluminum gradient + micro-grain pattern +
+  //         millimeter chart grid + dial face + slot shadow (ZERO SVG filters!)
   // --------------------------------------------------------------------------
   const defs =
     `<linearGradient id="${idPfx}alu" x1="0" y1="0" x2="0" y2="1">` +
     `<stop offset="0%" stop-color="${BRAUN.chassisTop}"/>` +
-    `<stop offset="38%" stop-color="${BRAUN.chassisMid}"/>` +
+    `<stop offset="44%" stop-color="${BRAUN.chassisMid}"/>` +
     `<stop offset="100%" stop-color="${BRAUN.chassisBot}"/>` +
     `</linearGradient>` +
-    `<linearGradient id="${idPfx}well-grad" x1="0" y1="0" x2="1" y2="1">` +
-    `<stop offset="0%" stop-color="#CAC8C0"/>` +
-    `<stop offset="48%" stop-color="#DFDED8"/>` +
-    `<stop offset="100%" stop-color="#F2F1EC"/>` +
-    `</linearGradient>` +
-    `<linearGradient id="${idPfx}bezel-grad" x1="0" y1="0" x2="1" y2="1">` +
-    `<stop offset="0%" stop-color="#3E3D39"/>` +
-    `<stop offset="45%" stop-color="#1E1E1C"/>` +
-    `<stop offset="100%" stop-color="#2D2C29"/>` +
-    `</linearGradient>` +
-    `<radialGradient id="${idPfx}dial-face" cx="46%" cy="42%" r="60%">` +
-    `<stop offset="0%" stop-color="#FBFBF8"/>` +
-    `<stop offset="72%" stop-color="#F4F3EE"/>` +
-    `<stop offset="94%" stop-color="#E7E6DF"/>` +
-    `<stop offset="100%" stop-color="#DCDBD3"/>` +
+    `<pattern id="${idPfx}brushed" width="32" height="4" patternUnits="userSpaceOnUse">` +
+    `<line x1="0" y1="1.1" x2="32" y2="1.1" stroke="#1D1D1B" stroke-opacity="0.028" stroke-width="0.5"/>` +
+    `<line x1="0" y1="2.9" x2="32" y2="2.9" stroke="#FFFFFF" stroke-opacity="0.055" stroke-width="0.45"/>` +
+    `</pattern>` +
+    `<radialGradient id="${idPfx}dial-face" cx="45%" cy="40%" r="62%">` +
+    `<stop offset="0%" stop-color="#F7F5F1"/>` +
+    `<stop offset="76%" stop-color="${BRAUN.tapePaper}"/>` +
+    `<stop offset="100%" stop-color="#E8E6DF"/>` +
     `</radialGradient>` +
-    `<linearGradient id="${idPfx}hub-cap" x1="0" y1="0" x2="1" y2="1">` +
-    `<stop offset="0%" stop-color="#DDDCDA"/>` +
-    `<stop offset="55%" stop-color="#9A9992"/>` +
-    `<stop offset="100%" stop-color="#696863"/>` +
-    `</linearGradient>` +
-    `<linearGradient id="${idPfx}slot-bevel" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="#C6C4BC"/>` +
-    `<stop offset="45%" stop-color="#DAD9D2"/>` +
-    `<stop offset="100%" stop-color="#ECEBE5"/>` +
-    `</linearGradient>` +
     `<linearGradient id="${idPfx}slot-sh" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="#181816" stop-opacity="0.22"/>` +
-    `<stop offset="32%" stop-color="#181816" stop-opacity="0.09"/>` +
-    `<stop offset="72%" stop-color="#181816" stop-opacity="0.025"/>` +
-    `<stop offset="100%" stop-color="#181816" stop-opacity="0"/>` +
-    `</linearGradient>` +
-    `<linearGradient id="${idPfx}fold-sh" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="#1D1D1B" stop-opacity="0"/>` +
-    `<stop offset="48%" stop-color="#1D1D1B" stop-opacity="0.042"/>` +
-    `<stop offset="52%" stop-color="#FFFFFF" stop-opacity="0.6"/>` +
+    `<stop offset="0%" stop-color="#1D1D1B" stop-opacity="0.22"/>` +
+    `<stop offset="42%" stop-color="#1D1D1B" stop-opacity="0.07"/>` +
     `<stop offset="100%" stop-color="#1D1D1B" stop-opacity="0"/>` +
-    `</linearGradient>`;
+    `</linearGradient>` +
+    `<pattern id="${idPfx}mm-grid" width="10" height="10" patternUnits="userSpaceOnUse">` +
+    `<path d="M 10 0 L 0 0 0 10" fill="none" stroke="${BRAUN.teal}" stroke-opacity="0.09" stroke-width="0.45"/>` +
+    `</pattern>` +
+    `<pattern id="${idPfx}en-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">` +
+    `<line x1="0" y1="0" x2="0" y2="5" stroke="${BRAUN.orange}" stroke-opacity="0.18" stroke-width="1.4"/>` +
+    `</pattern>`;
 
   // --------------------------------------------------------------------------
-  // #paper-bg (Anodized Aluminum Chassis + Subtle Machined Perimeter Chamfer)
+  // #paper-bg: Warm Gray Brushed Anodized Aluminum Chassis
   // --------------------------------------------------------------------------
   const paperBgGroup =
     config.bgMode === 'transparent'
       ? ''
       : `<g id="paper-bg">` +
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}alu)"/>` +
-        // Subtle architectural chassis inset perimeter hairline (Dieter Rams precision enclosure)
-        `<rect x="22" y="22" width="${fmtNum(trimW - 44)}" height="${fmtNum(trimH - 44)}" rx="4" fill="none" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.75" stroke-opacity="0.65"/>` +
-        `<rect x="23" y="23" width="${fmtNum(trimW - 46)}" height="${fmtNum(trimH - 46)}" rx="3.5" fill="none" stroke="${BRAUN.chassisSeamLight}" stroke-width="0.75" stroke-opacity="0.7"/>` +
+        `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}brushed)"/>` +
         `</g>`;
 
-  // --------------------------------------------------------------------------
-  // #instrument-panel (Braun TG-60 Fascia, Dual Recessed Meters, Speaker Grille, Machined Exit Slot)
-  // --------------------------------------------------------------------------
   const instrumentParts: string[] = [];
   const editorialParts: string[] = [];
 
-  const stripX = 66;
-  const stripW = 768;
-  const slotY = isEmblem ? 40 : 294;
-  const stripY = isEmblem ? 49 : 303;
-  const stripH = isEmblem ? 806 : 852;
-
+  // --------------------------------------------------------------------------
+  // #instrument-panel: Top Braun Kronberg Hardware Console (y = 44..288)
+  // --------------------------------------------------------------------------
   if (!isEmblem) {
-    // Engraved horizontal fascia seams
+    // Top chassis horizontal hairline (y = 44)
     instrumentParts.push(
-      `<line x1="66" y1="60" x2="834" y2="60" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.75"/>`,
-      `<line x1="66" y1="61" x2="834" y2="61" stroke="${BRAUN.chassisSeamLight}" stroke-width="0.75"/>`,
-      `<line x1="478" y1="78" x2="478" y2="266" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.75"/>`,
-      `<line x1="479" y1="78" x2="479" y2="266" stroke="${BRAUN.chassisSeamLight}" stroke-width="0.75"/>`,
-      `<line x1="48" y1="282" x2="852" y2="282" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.75"/>`,
-      `<line x1="48" y1="283" x2="852" y2="283" stroke="${BRAUN.chassisSeamLight}" stroke-width="0.75"/>`
+      `<line x1="${xL}" y1="44" x2="${xR}" y2="44" stroke="${BRAUN.graphite}" stroke-width="1.1"/>`
     );
 
-    // Top-left & Top-right Braun Model Nameplate Stamping (omitted in pureVisual)
+    // Left Console Bay (x = 48..470): Nameplate pill + AC/PS headline + Chinese title + spec line
+    instrumentParts.push(`<rect x="${xL}" y="63" width="103" height="18" fill="${BRAUN.orange}"/>`);
+
     if (!config.pureVisual) {
-      const kHzStr = audioSampleRate > 0 ? `${(audioSampleRate / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : 'TEXTGRID';
-      const rightHeader = autoCopy.sideLabel || `VOICE RECORDER · ${duration.toFixed(2)}s`;
+      const kHzStr = audioSampleRate > 0 ? `${(audioSampleRate / 1000).toFixed(1).replace(/\.0$/, '')} KHZ` : 'TEXTGRID';
       editorialParts.push(
-        `<text x="66" y="47" font-size="14.5" font-weight="700" letter-spacing="2.2" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">T·GRID</text>`,
-        `<line x1="142" y1="35" x2="142" y2="49" stroke="#BDBCB5" stroke-width="0.85"/>`,
-        `<text x="152" y="47" font-size="11.2" font-weight="700" letter-spacing="1.2" fill="${BRAUN.orange}" font-family="${escapeXml(POSTER_MONO_STACK)}">TG-60</text>`,
-        `<text x="206" y="47" font-size="8.6" font-weight="600" letter-spacing="1.4" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">AUDIO-LINGUISTIC STRIP RECORDER</text>`,
-        `<text x="834" y="47" text-anchor="end" font-size="9.4" font-weight="600" letter-spacing="0.9" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(rightHeader)} · ${escapeXml(kHzStr)}</text>`
+        `<text x="${xL + 51.5}" y="72.4" text-anchor="middle" dominant-baseline="central" font-size="8.4" font-weight="700" letter-spacing="0.6" fill="${BRAUN.creamKo}" font-family="${escapeXml(POSTER_MONO_STACK)}">BRAUN · TG-03</text>`,
+        `<text x="${xL + 113}" y="75.5" font-size="7.3" font-weight="600" letter-spacing="0.5" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">KRONBERG PRECISION CHART RECORDER  ·  ${escapeXml(kHzStr)}</text>`
       );
+
+      // Giant two-line industrial display title (ACOUSTIC / PAPER STRIP) safely bounded inside x = 48..470
+      const maxHeadW = 422;
+      const headCss = `900 54px ${POSTER_DISPLAY_SANS_STACK}`;
+      const headScale = Math.min(1, maxHeadW / Math.max(1, measurePx('PAPER STRIP', headCss)));
+      const headSize = 54 * headScale;
+      editorialParts.push(
+        `<text x="${xL}" y="142" font-size="${fmtNum(headSize, 1)}" font-weight="900" letter-spacing="-1.2" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">ACOUSTIC</text>`,
+        `<text x="${xL}" y="201" font-size="${fmtNum(headSize, 1)}" font-weight="900" letter-spacing="-1.2" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">PAPER STRIP</text>`
+      );
+
+      // Dynamic Chinese title + teal technical parameter subtitle
+      const titleStr = config.copy.title.trim() || autoCopy.title || '博朗声纹纸带';
+      const sylCount = primaryTier ? primaryTier.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length : 0;
+      const phCount = secondaryTier ? secondaryTier.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length : 0;
+      const defaultSubBase =
+        config.copy.subtitle.trim() ||
+        autoCopy.subtitle ||
+        (telemetry.mode === 'codeswitch' ? '中英语码切换线性声学记录' : '线性声学遥测记录');
+      const durText = `${duration.toFixed(2).padStart(5, '0')}s`;
+      const statSuffix =
+        sylCount > 0 && phCount > 0
+          ? `${durText} · ${sylCount} 音节 / ${phCount} 音素`
+          : sylCount > 0
+            ? `${durText} · ${sylCount} 区间`
+            : durText;
+      const fullSub = config.copy.subtitle.trim()
+        ? config.copy.subtitle.trim()
+        : `${defaultSubBase} · ${statSuffix}`;
+
+      const zhTitleSize = 23.5;
+      const zhCss = `700 ${zhTitleSize}px ${POSTER_SANS_STACK}`;
+      const subCss = `700 9.6px ${POSTER_SANS_STACK}`;
+      const zhW = measurePx(titleStr, zhCss);
+      const subW = measurePx(fullSub, subCss);
+
+      if (zhW + 12 + subW <= 430) {
+        editorialParts.push(
+          `<text x="${xL}" y="250" font-size="${zhTitleSize}" font-weight="700" letter-spacing="1.6" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(titleStr)}</text>`,
+          `<text x="${fmtNum(xL + zhW + 12)}" y="248" font-size="9.6" font-weight="700" letter-spacing="0.25" fill="${BRAUN.teal}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(fullSub)}</text>`
+        );
+      } else {
+        const safeTitle = truncateByGraphemes(titleStr, 424, `700 20px ${POSTER_SANS_STACK}`);
+        const safeSub = truncateByGraphemes(fullSub, 424, subCss);
+        editorialParts.push(
+          `<text x="${xL}" y="244" font-size="20" font-weight="700" letter-spacing="1.0" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(safeTitle)}</text>`,
+          `<text x="${xL}" y="264" font-size="9.6" font-weight="700" letter-spacing="0.25" fill="${BRAUN.teal}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(safeSub)}</text>`
+        );
+      }
     }
 
-    // Dual Recessed Precision Analog Meters
+    // Center-Right Bay (x = 495..738): Dual Flush-Mounted Dieter Rams Analog Rotary Dials
+    const peakNorm = metrics.peakDb !== null ? (metrics.peakDb + 30.0) / 30.0 : 0.08;
+    const f0Norm = metrics.meanF0 !== null ? (metrics.meanF0 - 50.0) / 250.0 : 0.12;
     instrumentParts.push(
-      renderDialSvg({
+      renderRamsAnalogDial({
         idPfx,
-        cx: 166,
-        cy: 172,
-        r: 86,
-        minVal: -30,
-        maxVal: 0,
-        majorStep: 5,
-        minorStep: 1,
-        labelSet: [-30, -25, -20, -15, -10, -5, 0],
-        titleZh: '音量 dB',
-        subEn: 'PEAK LEVEL',
-        value: metrics.peakDb,
-        unitSuffix: 'dB',
-        highlightFrom: -3,
-        hideLabels: config.pureVisual
+        cx: 548,
+        cy: 162,
+        radius: 56,
+        normVal: peakNorm,
+        hasValue: metrics.peakDb !== null,
+        title: 'PEAK dBFS',
+        valStr: metrics.peakDb !== null ? metrics.peakDb.toFixed(2) : '—',
+        minLbl: '-30',
+        maxLbl: '0dB',
+        pureVisual: config.pureVisual
       }),
-      renderDialSvg({
+      renderRamsAnalogDial({
         idPfx,
-        cx: 368,
-        cy: 172,
-        r: 86,
-        minVal: 50,
-        maxVal: 450,
-        majorStep: 50,
-        minorStep: 10,
-        labelSet: [50, 100, 150, 200, 250, 300, 350, 400, 450],
-        titleZh: '平均音高 Hz',
-        subEn: 'MEAN F0',
-        value: metrics.meanF0,
-        unitSuffix: 'Hz',
-        highlightFrom: null,
-        hideLabels: config.pureVisual
+        cx: 679,
+        cy: 162,
+        radius: 56,
+        normVal: f0Norm,
+        hasValue: metrics.meanF0 !== null,
+        title: 'MED F0 HZ',
+        valStr: metrics.meanF0 !== null ? metrics.meanF0.toFixed(1) : '—',
+        minLbl: '50',
+        maxLbl: '300',
+        pureVisual: config.pureVisual
       })
     );
 
-    // Right Cluster Hardware: Recessed Braun Orange Power Jewel + Dieter Rams Micro-Perforated Speaker Grille
-    instrumentParts.push(
-      `<circle cx="506" cy="92" r="6.8" fill="url(#${idPfx}well-grad)" stroke="#BDBCB5" stroke-width="0.7"/>`,
-      `<circle cx="506" cy="92" r="4.3" fill="${BRAUN.orange}"/>`,
-      `<circle cx="504.6" cy="90.6" r="1.25" fill="#FF9C84" fill-opacity="0.75"/>`,
-      renderBraunSpeakerGrille(500, 236, 334, 4, 34)
-    );
-
-    if (!config.pureVisual) {
-      const titleStr = config.copy.title.trim() || autoCopy.title;
-      const subStr = config.copy.subtitle.trim() || autoCopy.subtitle;
-      const rightW = 334;
-      const [line1, line2] = wrapTitleTwoLines(titleStr, rightW, 20.0);
-
-      // Status line & duration pill
-      const durBadge = `${duration.toFixed(2)}s`;
-      editorialParts.push(
-        `<text x="520" y="95.5" font-size="9.4" font-weight="600" letter-spacing="1.2" fill="${BRAUN.inkSoft}" font-family="${escapeXml(POSTER_MONO_STACK)}">${hasAudio ? 'SIGNAL ACTIVE · STRIP FEED' : 'ANNOTATION · STRIP FEED'}</text>`,
-        `<rect x="780" y="83" width="54" height="17" rx="2" fill="#E1DFD8" stroke="#C7C5BD" stroke-width="0.65"/>`,
-        `<text x="807" y="94.5" text-anchor="middle" font-size="9.2" font-weight="600" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(durBadge)}</text>`,
-        `<line x1="498" y1="108" x2="834" y2="108" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.7"/>`
-      );
-
-      if (!line2) {
-        editorialParts.push(
-          `<text x="498" y="138" font-size="20.4" font-weight="700" letter-spacing="-0.2" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(line1)}</text>`,
-          `<text x="498" y="161" font-size="11.2" font-weight="400" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(subStr, rightW, `400 11.2px ${POSTER_SANS_STACK}`))}</text>`
-        );
-      } else {
-        editorialParts.push(
-          `<text x="498" y="133" font-size="18.2" font-weight="700" letter-spacing="-0.15" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(line1)}</text>`,
-          `<text x="498" y="157" font-size="18.2" font-weight="700" letter-spacing="-0.15" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(line2)}</text>`,
-          `<text x="498" y="177" font-size="10.8" font-weight="400" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(subStr, rightW, `400 10.8px ${POSTER_SANS_STACK}`))}</text>`
-        );
-      }
-
-      // Precision Technical Spec Strip (3 Braun Tabular Cells)
-      const srLabel = audioSampleRate > 0 ? `${(audioSampleRate / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : '—';
-      const freqLabel = hasAudio ? `0–${(maxFreq / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : 'TIME GRID';
-      const tierSummary =
-        indexedPoints.length > 0
-          ? `${intervalEntries.length} 区间 · ${indexedPoints.length} 标点`
-          : `${intervalEntries.length} 标注层`;
-      const specY0 = 190;
-      const specHBox = 32;
-      editorialParts.push(
-        `<line x1="498" y1="${specY0}" x2="834" y2="${specY0}" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.65"/>`,
-        `<line x1="498" y1="${specY0 + specHBox}" x2="834" y2="${specY0 + specHBox}" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.65"/>`,
-        `<line x1="600" y1="${specY0 + 5}" x2="600" y2="${specY0 + specHBox - 5}" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.65"/>`,
-        `<line x1="712" y1="${specY0 + 5}" x2="712" y2="${specY0 + specHBox - 5}" stroke="${BRAUN.chassisSeamDark}" stroke-width="0.65"/>`,
-        `<text x="498" y="${specY0 + 11.5}" font-size="7.2" font-weight="600" letter-spacing="1.0" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">SAMPLE</text>`,
-        `<text x="498" y="${specY0 + 25}" font-size="10.4" font-weight="600" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(srLabel)}</text>`,
-        `<text x="612" y="${specY0 + 11.5}" font-size="7.2" font-weight="600" letter-spacing="1.0" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">SPECTRUM</text>`,
-        `<text x="612" y="${specY0 + 25}" font-size="10.4" font-weight="600" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(freqLabel)}</text>`,
-        `<text x="724" y="${specY0 + 11.5}" font-size="7.2" font-weight="600" letter-spacing="1.0" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">TIERS</text>`,
-        `<text x="724" y="${specY0 + 25}" font-size="10.2" font-weight="600" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(tierSummary)}</text>`
-      );
-    }
+    // Far-Right Bay (x = 761..852, y = 64..266): Iconic Braun Circular Perforated Speaker Grille
+    instrumentParts.push(renderBraunCircleGrille(764, 851, 67, 267));
   }
 
-  // Machined Recessed Horizontal Paper Exit Slot + Edge Paper-Guide Brackets
+  // Machined dark graphite paper-feed slot (y = 287..296 in 3:4)
   instrumentParts.push(
-    `<rect x="46" y="${slotY}" width="808" height="16" rx="3" fill="url(#${idPfx}slot-bevel)" stroke="#BDBCB4" stroke-width="0.8"/>`,
-    `<line x1="48" y1="${slotY + 16.5}" x2="852" y2="${slotY + 16.5}" stroke="#F7F6F2" stroke-width="0.85"/>`,
-    `<rect x="54" y="${slotY + 4}" width="792" height="8" rx="1.6" fill="#181816"/>`,
-    `<line x1="56" y1="${slotY + 4.8}" x2="844" y2="${slotY + 4.8}" stroke="#33322E" stroke-width="0.7"/>`,
-    // Subtle dark brushed paper-guide notches framing stripX..stripX+stripW
-    `<rect x="${stripX - 6}" y="${slotY + 3}" width="3.5" height="10" rx="0.8" fill="#44433E"/>`,
-    `<rect x="${stripX + stripW + 2.5}" y="${slotY + 3}" width="3.5" height="10" rx="0.8" fill="#44433E"/>`
+    `<rect x="${xL}" y="${slotY}" width="${xR - xL}" height="9" fill="${BRAUN.graphite}"/>`,
+    `<line x1="${xL}" y1="${slotY + 0.6}" x2="${xR}" y2="${slotY + 0.6}" stroke="#3B3A36" stroke-width="0.6"/>`
   );
 
   // --------------------------------------------------------------------------
-  // #paper-strip (Tactile Perforated & Serrated Recording Strip — evenodd cutout!)
+  // #paper-strip: Sprocket-Punched Millimeter Chart-Recorder Paper Tape
   // --------------------------------------------------------------------------
   const holeYs: number[] = [];
-  for (let hy = stripY + 22; hy <= stripY + stripH - 18; hy += 26.0) {
-    holeYs.push(hy);
+  for (let sy = tTop + 17; sy <= tBot - 8; sy += 26) {
+    holeYs.push(sy);
   }
-  const holeR = 4.1;
-  const outerStripPath = buildSerratedStripOutline(stripX, stripY, stripW, stripH, 8.0, 3.0);
-  const paperCutoutPathParts: string[] = [outerStripPath];
-  for (const hy of holeYs) {
-    for (const hx of [83, 817]) {
-      paperCutoutPathParts.push(
-        `M ${fmtNum(hx - holeR)} ${fmtNum(hy)} a ${holeR} ${holeR} 0 1 0 ${fmtNum(2 * holeR)} 0 a ${holeR} ${holeR} 0 1 0 ${fmtNum(-2 * holeR)} 0 Z`
+  const holeR = 4.6;
+  const outerTapePath = buildSerratedTapeOutline(tL, tTop, tapeW, tapeH, 11.0, 6.0);
+  const tapeCutoutParts: string[] = [outerTapePath];
+  for (const sy of holeYs) {
+    for (const sx of [tL + 16, tR - 16]) {
+      tapeCutoutParts.push(
+        `M ${fmtNum(sx - holeR)} ${fmtNum(sy)} a ${holeR} ${holeR} 0 1 0 ${fmtNum(2 * holeR)} 0 a ${holeR} ${holeR} 0 1 0 ${fmtNum(-2 * holeR)} 0 Z`
       );
     }
   }
 
-  const shadowOuter1 = buildSerratedStripOutline(stripX - 2.5, stripY + 7, stripW + 5, stripH + 2, 8.0, 3.0);
-  const shadowOuter2 = buildSerratedStripOutline(stripX - 0.8, stripY + 3.5, stripW + 1.6, stripH + 1, 8.0, 3.0);
+  // Stepped pure-vector contact shadow (zero <feGaussianBlur>!)
+  const shPath1 = buildSerratedTapeOutline(tL + 2.2, tTop + 3.8, tapeW, tapeH, 11.0, 6.0);
+  const shPath2 = buildSerratedTapeOutline(tL + 1.0, tTop + 1.9, tapeW, tapeH, 11.0, 6.0);
 
   const paperStripParts: string[] = [
-    // Soft stepped drop shadow (pure SVG vector, zero filter!)
-    `<path d="${shadowOuter1}" fill="rgba(26,25,23,0.038)"/>`,
-    `<path d="${shadowOuter2}" fill="rgba(26,25,23,0.06)"/>`,
-    `<path d="${paperCutoutPathParts.join(' ')}" fill="${BRAUN.paper}" fill-rule="evenodd" stroke="#D5D4CD" stroke-width="0.7"/>`,
-    `<rect x="${stripX}" y="${stripY}" width="${stripW}" height="22" fill="url(#${idPfx}slot-sh)"/>`,
-    // Fine tractor-feed tear perforation lines
-    `<line x1="100" y1="${stripY + 6}" x2="100" y2="${stripY + stripH - 9}" stroke="#E6E5DE" stroke-width="0.75" stroke-dasharray="2.2 3.0"/>`,
-    `<line x1="800" y1="${stripY + 6}" x2="800" y2="${stripY + stripH - 9}" stroke="#E6E5DE" stroke-width="0.75" stroke-dasharray="2.2 3.0"/>`
+    `<path d="${shPath1}" fill="rgba(29,29,27,0.065)"/>`,
+    `<path d="${shPath2}" fill="rgba(29,29,27,0.095)"/>`,
+    `<path d="${tapeCutoutParts.join(' ')}" fill="${BRAUN.tapePaper}" fill-rule="evenodd" stroke="#C8C6BE" stroke-width="0.55"/>`,
+    // Subtle millimeter coordinate grid inside paper tape interior
+    `<rect x="${tL + 30}" y="${tTop + 6}" width="${tapeW - 60}" height="${tapeH - 12}" fill="url(#${idPfx}mm-grid)"/>`,
+    // Paper-feed slot cast shadow along top edge of tape
+    `<rect x="${tL}" y="${tTop}" width="${tapeW}" height="14" fill="url(#${idPfx}slot-sh)"/>`
   ];
 
-  // Dimensional inner rim around each punched sprocket hole
-  for (const hy of holeYs) {
-    for (const hx of [83, 817]) {
+  // Subtle bevel rim around each punched sprocket hole
+  for (const sy of holeYs) {
+    for (const sx of [tL + 16, tR - 16]) {
       paperStripParts.push(
-        `<circle cx="${hx}" cy="${fmtNum(hy, 1)}" r="${holeR}" fill="none" stroke="#CCCBC4" stroke-width="0.75"/>`,
-        `<path d="M ${fmtNum(hx - holeR * 0.8)} ${fmtNum(hy + holeR * 0.55)} A ${holeR} ${holeR} 0 0 1 ${fmtNum(hx + holeR * 0.65)} ${fmtNum(hy - holeR * 0.72)}" fill="none" stroke="#B6B5AD" stroke-width="0.65"/>`
+        `<circle cx="${fmtNum(sx)}" cy="${fmtNum(sy)}" r="${fmtNum(holeR + 0.15)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.34" stroke-width="0.6"/>`
       );
     }
   }
 
   // --------------------------------------------------------------------------
-  // Strip Chart Segments (1-strip <= 5.5s, 2-segment folded > 5.5s)
+  // Dual Synchronized Telemetry Passes (PASS 01 + Dashed Tear Divider + PASS 02)
   // --------------------------------------------------------------------------
   const acousticParts: string[] = [];
   const annotationParts: string[] = [];
   const pointParts: string[] = [];
 
-  const renderSegment = (
-    segIdx: number,
-    segCount: number,
+  const passX0 = 103;
+  const passX1 = 797;
+  const passSpanW = passX1 - passX0; // 694
+  const tSplit = choosePassSplitTime(
+    primaryTier,
+    intervalEntries.map((e) => e.tier),
+    tMin,
+    tMax
+  );
+
+  const renderStripPass = (
+    passIdx: number,
     tStart: number,
     tEnd: number,
-    yTop: number,
-    segHeight: number
+    yTop: number
   ) => {
-    const xGutterLeft = 105;
-    const xTrackLeft = 194;
-    const trackWidth = 580;
-    const xTrackRight = xTrackLeft + trackWidth;
-    const isFolded = segCount > 1;
+    const tSpan = Math.max(1e-4, tEnd - tStart);
+    const tToX = (t: number) => passX0 + ((t - tStart) / tSpan) * passSpanW;
+    const xToTime = (x: number) => tStart + ((x - passX0) / passSpanW) * tSpan;
 
-    const showWave = hasAudio && config.showWaveform && Boolean(waveformBins?.length);
-    const showSpec = hasAudio && config.showSpectrogram && Boolean(specMatrix);
-    const hasAnyAcousticBand = showWave || showSpec;
+    // Exact 0.5x vertical layout inside pass (280 pt total height)
+    const yHdr = yTop;
+    const ySpec0 = yTop + 21;
+    const ySpec1 = yTop + 121; // 100 pt spectrogram
+    const specH = ySpec1 - ySpec0;
+    const yWave0 = yTop + 126;
+    const yWave1 = yTop + 181; // 55 pt waveform + F0 pen
+    const waveH = yWave1 - yWave0;
+    const ySyl0 = yTop + 186;
+    const ySyl1 = secondaryTier ? yTop + 216 : yTop + 237; // 30 pt syllable row (or full 51 pt if single tier)
+    const yIpa0 = ySyl1;
+    const yIpa1 = yTop + 237; // 21 pt IPA / secondary row
+    const yRuler = yTop + 252;
 
-    // Collect selected rows for this segment
-    const combinedTiers: Array<{ tier: Tier; tierIdx: number; kind: 'interval' | 'point' }> = [
-      ...intervalEntries.map((e) => ({ tier: e.tier, tierIdx: e.tierIdx, kind: 'interval' as const })),
-      ...(pointTier ? [{ tier: pointTier.tier, tierIdx: pointTier.tierIdx, kind: 'point' as const }] : [])
-    ];
-    const nRows = combinedTiers.length;
-
-    // Adaptive acoustic band proportions: reward sparse 2–3 tier dialogues with richer acoustic height,
-    // while giving 5–6 tier phonetic grids generous room for all text/IPA rows!
-    const axisH = isFolded ? 18 : 22;
-    const waveH = showWave
-      ? isFolded
-        ? nRows <= 3
-          ? 36
-          : nRows === 4
-            ? 31
-            : 26
-        : nRows <= 3
-          ? 64
-          : 50
-      : 0;
-    const specH = showSpec
-      ? isFolded
-        ? nRows <= 3
-          ? 100
-          : nRows === 4
-            ? 86
-            : 72
-        : nRows <= 3
-          ? 184
-          : 146
-      : hasAnyAcousticBand
-        ? 0
-        : isFolded
-          ? 38
-          : 62;
-    const gapWaveSpec = showWave && specH > 0 ? (isFolded ? 6 : 8) : 0;
-    const polyH = nRows > 0 ? (isFolded ? (nRows <= 3 ? 26 : 22) : 44) : 0;
-
-    const yAxis = yTop;
-    const yWaveTop = yAxis + axisH;
-    const yWaveBot = yWaveTop + waveH;
-    const ySpecTop = yWaveBot + gapWaveSpec;
-    const ySpecBot = ySpecTop + specH;
-    const yPolyTop = ySpecBot;
-    const yPolyBot = yPolyTop + polyH;
-    const yRowsTop = yPolyBot;
-    const rowsAvailH = Math.max(40, yTop + segHeight - yRowsTop);
-
-    const tierWeights = combinedTiers.map((entry) => {
-      if (entry.kind === 'interval') {
-        const hasAny = entry.tier.intervals.some(
-          (iv) => iv.xmax > tStart + 1e-4 && iv.xmin < tEnd - 1e-4 && resolvePosterText(iv.text) !== ''
-        );
-        return hasAny ? 1.0 : 0.62;
-      }
-      // Point tier row using crisp numbered Braun orange badges needs sleek compact height
-      return showPointDirectory ? 0.74 : 0.92;
-    });
-    const wSum = tierWeights.reduce((a, b) => a + b, 0) || 1;
-
-    const tierRows: StripTierRow[] = combinedTiers.map((entry, idx) => {
-      const rowH = (tierWeights[idx] / wSum) * rowsAvailH;
-      const ipa = entry.kind === 'interval' && isTierIpaLike(entry.tier);
-      const rawName = entry.tier.name || (entry.kind === 'point' ? '标点' : `层 ${idx + 1}`);
-      const labelMaxW = Math.max(40, xTrackLeft - 10 - (xGutterLeft + 26));
-      const label = truncateByGraphemes(rawName, labelMaxW, `500 ${isFolded ? '10.0' : '10.4'}px ${POSTER_SANS_STACK}`);
-      let fSize = isFolded ? 12.0 : 13.4;
-      let fWeight = 400;
-      if (entry.kind === 'interval' && idx === 0 && nRows >= 4) {
-        fSize = isFolded ? 12.8 : 14.8;
-        fWeight = 600;
-      } else if (entry.kind === 'interval' && idx <= 1 && !ipa) {
-        fSize = isFolded ? 12.4 : 13.8;
-        fWeight = 500;
-      } else if (ipa) {
-        fSize = isFolded ? 11.2 : 12.4;
-        fWeight = 400;
-      } else if (entry.kind === 'point') {
-        fSize = isFolded ? 9.6 : 10.4;
-        fWeight = 500;
-      }
-      if (rowH < 28) {
-        fSize = Math.min(fSize, Math.max(8.6, rowH * 0.44));
-      }
-      return {
-        tier: entry.tier,
-        tierIdx: entry.tierIdx,
-        orderNum: idx + 1,
-        kind: entry.kind,
-        label,
-        rowH,
-        isIpa: ipa,
-        fontSize: fSize,
-        fontWeight: fWeight,
-        isEmpty: entry.kind === 'interval' && tierWeights[idx] < 0.8
-      };
-    });
-
-    const silences = detectLongSilences(
-      intervalEntries.map((e) => e.tier),
-      waveformBins,
-      tMin,
-      tMax,
-      tStart,
-      tEnd
-    );
-    const acousticRuler = buildAcousticRuler(tStart, tEnd, xTrackLeft, trackWidth, silences);
-    const textRuler = buildElasticTextRuler(tStart, tEnd, xTrackLeft, trackWidth, acousticRuler, tierRows);
-
-    const silenceBreakCenters: number[] = acousticRuler.pieces
-      .filter((p) => p.isSilence)
-      .map((p) => (p.x0 + p.x1) * 0.5);
-
-    // 1. Calibrated Vernier Time Ruler
-    if (isFolded) {
-      acousticParts.push(
-        `<rect x="${xGutterLeft}" y="${fmtNum(yAxis + 1.5)}" width="44" height="13.5" rx="2" fill="#F2F1EC" stroke="#D8D7D0" stroke-width="0.6"/>`,
-        `<text x="${xGutterLeft + 22}" y="${fmtNum(yAxis + 11.2)}" text-anchor="middle" font-size="8.4" font-weight="700" fill="${BRAUN.inkSoft}" letter-spacing="0.5" font-family="${escapeXml(POSTER_MONO_STACK)}">0${segIdx + 1}/0${segCount}</text>`
+    // Pass header text (PASS 01 · 0.00–2.68s + aligned utterance quote)
+    if (!config.pureVisual) {
+      const passLabel = `PASS 0${passIdx + 1}  ·  ${tStart.toFixed(2)}–${tEnd.toFixed(2)}s`;
+      editorialParts.push(
+        `<text x="${passX0}" y="${fmtNum(yHdr + 12.5)}" font-size="7.5" font-weight="700" letter-spacing="0.6" fill="${BRAUN.orange}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(passLabel)}</text>`
       );
+      const quote = buildPassQuote(primaryTier, tStart, tEnd);
+      if (quote) {
+        const safeQuote = truncateByGraphemes(quote, passSpanW - 146, `700 11.0px ${POSTER_SANS_STACK}`);
+        editorialParts.push(
+          `<text x="${passX0 + 143}" y="${fmtNum(yHdr + 13)}" font-size="11.0" font-weight="700" letter-spacing="0.35" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(safeQuote)}</text>`
+        );
+      }
+    }
+
+    // 1. High-resolution Linear Thermal-Ink Spectrogram (Cool-Teal + Carbon Graphite)
+    const showSpec = hasAudio && config.showSpectrogram && Boolean(specMatrix);
+    if (showSpec && specMatrix) {
+      const specUrl = renderBraunSpectrogramDataUrl({
+        spec: specMatrix,
+        tMin,
+        tMax,
+        xLeft: passX0,
+        trackWidth: passSpanW,
+        specHeight: specH,
+        xToTime,
+        silenceBreakRangesPx: [],
+        previewMode
+      });
+      if (specUrl) {
+        acousticParts.push(
+          `<image x="${passX0}" y="${fmtNum(ySpec0)}" width="${passSpanW}" height="${fmtNum(specH)}" preserveAspectRatio="none" href="${specUrl}"/>`
+        );
+      }
     } else {
       acousticParts.push(
-        `<text x="${xGutterLeft}" y="${fmtNum(yAxis + 13)}" font-size="8.8" font-weight="600" letter-spacing="0.7" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">TIME · s</text>`
+        `<rect x="${passX0}" y="${fmtNum(ySpec0)}" width="${passSpanW}" height="${fmtNum(specH)}" fill="${BRAUN.tapePaper}" fill-opacity="0.55"/>`
       );
     }
 
-    const yRulerLine = yAxis + axisH - 2;
-    acousticParts.push(
-      `<line x1="${xTrackLeft}" y1="${fmtNum(yRulerLine)}" x2="${xTrackRight}" y2="${fmtNum(yRulerLine)}" stroke="#BEBDB6" stroke-width="0.7"/>`
-    );
-
-    const spanDur = tEnd - tStart;
-    const tickStep = spanDur <= 1.2 ? 0.2 : spanDur <= 3.2 ? 0.5 : spanDur <= 8 ? 1.0 : 2.0;
-    const minorStep = tickStep * 0.25;
-
-    // Fine vernier minor ticks along active (non-silence) segments
-    const firstMinor = Math.ceil((tStart - 1e-5) / minorStep) * minorStep;
-    for (let mv = firstMinor; mv <= tEnd + 1e-5; mv += minorStep) {
-      const insideSil = silences.some((s) => mv > s.start + 0.02 && mv < s.end - 0.02);
-      if (insideSil) continue;
-      const mx = acousticRuler.timeToX(mv);
-      if (silenceBreakCenters.some((cx) => Math.abs(mx - cx) < 9.5)) continue;
+    // 2. Translucent Braun Signal Orange highlight columns over code-switch / focus spans
+    const passHighlights = telemetry.highlightSpans.filter((sp) => sp.t1 > tStart + 1e-4 && sp.t0 < tEnd - 1e-4);
+    for (const sp of passHighlights) {
+      const sx0 = clamp(tToX(sp.t0), passX0, passX1);
+      const sx1 = clamp(tToX(sp.t1), passX0, passX1);
+      const sw = Math.max(1.5, sx1 - sx0);
       acousticParts.push(
-        `<line x1="${fmtNum(mx)}" y1="${fmtNum(yRulerLine - 2.6)}" x2="${fmtNum(mx)}" y2="${fmtNum(yRulerLine)}" stroke="#C6C5BE" stroke-width="0.5"/>`
+        `<rect x="${fmtNum(sx0)}" y="${fmtNum(ySpec0)}" width="${fmtNum(sw)}" height="${fmtNum(yWave1 - ySpec0)}" fill="${BRAUN.orange}" fill-opacity="0.085"/>`,
+        `<rect x="${fmtNum(sx0)}" y="${fmtNum(ySpec0)}" width="${fmtNum(sw)}" height="${fmtNum(yWave1 - ySpec0)}" fill="url(#${idPfx}en-hatch)"/>`
       );
     }
 
-    // Major numbered ticks + ultra-faint millimetric vertical chart gridlines
-    const tickValues: number[] = [tStart];
-    const firstTick = Math.ceil((tStart - 1e-5) / tickStep) * tickStep;
-    for (let tv = firstTick; tv <= tEnd + 1e-5; tv += tickStep) {
-      if (Math.abs(tv - tickValues[tickValues.length - 1]) > tickStep * 0.28) {
-        tickValues.push(tv);
-      }
-    }
-    if (Math.abs(tEnd - tickValues[tickValues.length - 1]) > 1e-4) {
-      tickValues.push(tEnd);
-    }
-
-    const tickFontCss = `500 8.4px ${POSTER_MONO_STACK}`;
-    const tickCandidates = tickValues.map((tv, idx) => {
-      const isEndpoint = idx === 0 || idx === tickValues.length - 1;
-      const tx = acousticRuler.timeToX(tv);
-      const anchor = tx < xTrackLeft + 14 ? 'start' : tx > xTrackRight - 14 ? 'end' : 'middle';
-      const label = `${tv.toFixed(1)}s`;
-      const w = measurePx(label, tickFontCss);
-      const x0 = anchor === 'start' ? tx : anchor === 'end' ? tx - w : tx - w * 0.5;
-      const x1 = anchor === 'start' ? tx + w : anchor === 'end' ? tx : tx + w * 0.5;
-      const insideSil = !isEndpoint && silences.some((s) => tv > s.start + 0.03 && tv < s.end - 0.03);
-      const nearBreak = !isEndpoint && silenceBreakCenters.some((cx) => Math.abs(tx - cx) < 13.5);
-      return { idx, isEndpoint, tx, anchor, label, x0, x1, valid: !insideSil && !nearBreak };
-    });
-
-    const placedTickBoxes: Array<{ x0: number; x1: number }> = [];
-    const acceptedTickIdx = new Set<number>();
-    const minTickClearPx = 9.0;
-    const priorityTicks = [...tickCandidates].sort(
-      (a, b) => Number(b.isEndpoint) - Number(a.isEndpoint) || a.tx - b.tx
-    );
-    for (const c of priorityTicks) {
-      if (!c.valid) continue;
-      const collides = placedTickBoxes.some(
-        (pb) => c.x0 < pb.x1 + minTickClearPx && c.x1 + minTickClearPx > pb.x0
-      );
-      if (!collides) {
-        acceptedTickIdx.add(c.idx);
-        placedTickBoxes.push({ x0: c.x0, x1: c.x1 });
-      }
-    }
-
-    const majorTickXs: number[] = [];
-    for (const c of tickCandidates) {
-      if (!acceptedTickIdx.has(c.idx)) continue;
-      majorTickXs.push(c.tx);
-      acousticParts.push(
-        `<line x1="${fmtNum(c.tx)}" y1="${fmtNum(yRulerLine - 5.8)}" x2="${fmtNum(c.tx)}" y2="${fmtNum(yRulerLine)}" stroke="#353430" stroke-width="0.8"/>`,
-        `<text x="${fmtNum(c.tx)}" y="${fmtNum(yRulerLine - 7.8)}" text-anchor="${c.anchor}" font-size="8.4" font-weight="500" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_MONO_STACK)}">${c.label}</text>`
-      );
-    }
-
-    // Faint vertical millimeter gridlines inside waveform & spectrogram bands
-    for (const tx of majorTickXs) {
-      if (tx <= xTrackLeft + 2 || tx >= xTrackRight - 2) continue;
-      if (showWave) {
+    // Frequency axis micro-labels inside spectrogram (e.g. 8kHz, 4kHz, 1kHz)
+    if (!config.pureVisual && showSpec) {
+      const topK = `${(maxFreq / 1000).toFixed(1).replace(/\.0$/, '')}kHz`;
+      const midK = `${(maxFreq / 2000).toFixed(1).replace(/\.0$/, '')}kHz`;
+      const lowK = `${Math.max(0.5, Math.round(maxFreq / 8000 * 10) / 10).toFixed(1).replace(/\.0$/, '')}kHz`;
+      const freqTicks: Array<[number, string]> = [
+        [0.09, topK],
+        [0.52, midK],
+        [0.91, lowK]
+      ];
+      for (const [frac, flbl] of freqTicks) {
         acousticParts.push(
-          `<line x1="${fmtNum(tx)}" y1="${fmtNum(yWaveTop)}" x2="${fmtNum(tx)}" y2="${fmtNum(yWaveBot)}" stroke="${BRAUN.gridFine}" stroke-width="0.55"/>`
+          `<text x="${passX0 + 4}" y="${fmtNum(ySpec0 + frac * specH)}" font-size="5.6" font-weight="600" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(flbl)}</text>`
         );
       }
     }
 
-    // 2. Galvanometer Waveform Track (Envelope Fill + High-Density Precision Stylus Trace)
-    const yWaveMid = yWaveTop + waveH * 0.5;
-    if (showWave && waveformBins) {
-      acousticParts.push(
-        `<text x="${xTrackLeft - 11}" y="${fmtNum(yWaveMid + 1.5)}" text-anchor="end" font-size="10.2" font-weight="500" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_SANS_STACK)}">声波</text>`,
-        `<text x="${xTrackLeft - 11}" y="${fmtNum(yWaveMid + 10.5)}" text-anchor="end" font-size="6.8" font-weight="600" letter-spacing="0.8" fill="#A09F98" font-family="${escapeXml(POSTER_MONO_STACK)}">AMP</text>`,
-        `<line x1="${xTrackLeft}" y1="${fmtNum(yWaveMid)}" x2="${xTrackRight}" y2="${fmtNum(yWaveMid)}" stroke="#DCDAD3" stroke-width="0.6"/>`,
-        // Right calibration ticks (+ / 0 / -)
-        `<line x1="${xTrackRight + 2}" y1="${fmtNum(yWaveTop + 2)}" x2="${xTrackRight + 5}" y2="${fmtNum(yWaveTop + 2)}" stroke="#C2C1BA" stroke-width="0.6"/>`,
-        `<line x1="${xTrackRight + 2}" y1="${fmtNum(yWaveMid)}" x2="${xTrackRight + 6}" y2="${fmtNum(yWaveMid)}" stroke="#9A9992" stroke-width="0.65"/>`,
-        `<line x1="${xTrackRight + 2}" y1="${fmtNum(yWaveBot - 2)}" x2="${xTrackRight + 5}" y2="${fmtNum(yWaveBot - 2)}" stroke="#C2C1BA" stroke-width="0.6"/>`,
-        `<text x="${xTrackRight + 8}" y="${fmtNum(yWaveMid + 2.5)}" font-size="7.0" fill="#9E9D96" font-family="${escapeXml(POSTER_MONO_STACK)}">0</text>`
-      );
-
-      const wLen = waveformBins.length;
-      const samples = 420;
-      const halfAmp = waveH * 0.45;
+    // 3. Linear Oscilloscope Waveform + Continuous Signal Orange F0 Pitch Pen Trace
+    const yWmid = 0.5 * (yWave0 + yWave1);
+    const wAmp = waveH * 0.44;
+    if (hasAudio && config.showWaveform && waveformBins && waveformBins.length > 0) {
+      const nb = waveformBins.length;
+      const samples = Math.min(480, Math.max(180, Math.round(passSpanW * 0.65)));
       const cmds: string[] = [];
-      let upperPts: string[] = [];
-      let lowerPts: string[] = [];
-      const flushEnvelope = () => {
-        if (upperPts.length >= 2) {
-          const poly = [...upperPts, ...lowerPts.reverse()].join(' ');
-          acousticParts.push(`<polygon points="${poly}" fill="${BRAUN.ink}" fill-opacity="0.11"/>`);
-        }
-        upperPts = [];
-        lowerPts = [];
-      };
-
       for (let i = 0; i <= samples; i++) {
-        const px = xTrackLeft + (i / samples) * trackWidth;
-        const inSilGap = silenceBreakCenters.some((cx) => Math.abs(px - cx) < 7.8);
-        if (inSilGap) {
-          flushEnvelope();
-          continue;
-        }
-        const t = acousticRuler.xToTime(px);
-        const bIdx = clamp(Math.round(((t - tMin) / duration) * (wLen - 1)), 0, wLen - 1);
+        const px = passX0 + (i / samples) * passSpanW;
+        const t = xToTime(px);
+        const bIdx = clamp(Math.round(((t - tMin) / duration) * (nb - 1)), 0, nb - 1);
         const [vMin, vMax] = waveformBins[bIdx];
-        const y1 = yWaveMid - clamp(vMax, -1, 1) * halfAmp;
-        const y2 = yWaveMid - clamp(vMin, -1, 1) * halfAmp;
-        upperPts.push(`${fmtNum(px, 1)},${fmtNum(y1, 1)}`);
-        lowerPts.push(`${fmtNum(px, 1)},${fmtNum(y2, 1)}`);
-        cmds.push(`M${fmtNum(px, 1)},${fmtNum(y1, 1)}L${fmtNum(px, 1)},${fmtNum(y2, 1)}`);
+        const yLo = yWmid - clamp(vMax, -1, 1) * wAmp;
+        const yHi = yWmid - clamp(vMin, -1, 1) * wAmp;
+        cmds.push(`M${fmtNum(px, 1)},${fmtNum(yLo, 1)}L${fmtNum(px, 1)},${fmtNum(yHi, 1)}`);
       }
-      flushEnvelope();
       acousticParts.push(
-        `<path d="${cmds.join('')}" stroke="#1E1E1C" stroke-width="0.72" stroke-linecap="round"/>`
+        `<path d="${cmds.join('')}" stroke="${BRAUN.graphite}" stroke-opacity="0.80" stroke-width="0.68" stroke-linecap="round"/>`
       );
     }
 
-    // 3. Archival Charcoal STFT Spectrogram Band + Calibrated Frequency Scale + Smooth F0 Pitch Contour
-    if (specH > 0) {
-      const ySpecMid = ySpecTop + specH * 0.5;
-      acousticParts.push(
-        `<text x="${xTrackLeft - 11}" y="${fmtNum(ySpecMid + 1.5)}" text-anchor="end" font-size="10.2" font-weight="500" fill="${BRAUN.sub}" font-family="${escapeXml(POSTER_SANS_STACK)}">${showSpec ? '声谱' : '时间标尺'}</text>`,
-        `<text x="${xTrackLeft - 11}" y="${fmtNum(ySpecMid + 10.5)}" text-anchor="end" font-size="6.8" font-weight="600" letter-spacing="0.8" fill="#A09F98" font-family="${escapeXml(POSTER_MONO_STACK)}">${showSpec ? 'STFT' : 'GRID'}</text>`
-      );
-
-      if (showSpec && specMatrix) {
-        const breakRanges: Array<[number, number]> = silenceBreakCenters.map((cx) => [
-          cx - xTrackLeft - 7.5,
-          cx - xTrackLeft + 7.5
-        ]);
-        const specUrl = renderBraunSpectrogramDataUrl({
-          spec: specMatrix,
-          tMin,
-          tMax,
-          xLeft: xTrackLeft,
-          trackWidth,
-          specHeight: specH,
-          xToTime: acousticRuler.xToTime,
-          silenceBreakRangesPx: breakRanges,
-          previewMode
-        });
-        if (specUrl) {
-          acousticParts.push(
-            `<image x="${xTrackLeft}" y="${fmtNum(ySpecTop)}" width="${trackWidth}" height="${fmtNum(specH)}" preserveAspectRatio="none" href="${specUrl}"/>`
-          );
-        }
-      } else {
-        // Precision millimeter chart grid for No-Audio / Hidden-Spectrogram mode
-        acousticParts.push(
-          `<rect x="${xTrackLeft}" y="${fmtNum(ySpecTop)}" width="${trackWidth}" height="${fmtNum(specH)}" fill="#FAF9F5"/>`
-        );
-        for (let gx = xTrackLeft + 20; gx < xTrackRight; gx += 20) {
-          acousticParts.push(
-            `<line x1="${gx}" y1="${fmtNum(ySpecTop)}" x2="${gx}" y2="${fmtNum(ySpecBot)}" stroke="#ECEBE5" stroke-width="0.5"/>`
-          );
-        }
-        acousticParts.push(
-          `<text x="${fmtNum(xTrackLeft + trackWidth * 0.5)}" y="${fmtNum(ySpecMid + 3.2)}" text-anchor="middle" font-size="9.0" letter-spacing="0.6" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_SANS_STACK)}">${hasAudio ? '频谱已隐藏 · 纸带时间刻度网格' : '无录音底图 · 纸带时间对齐网格'}</text>`
-        );
-      }
-
-      // Vertical major time calibration hairlines across spectrogram (subtle!)
-      for (const tx of majorTickXs) {
-        if (tx <= xTrackLeft + 2 || tx >= xTrackRight - 2) continue;
-        acousticParts.push(
-          `<line x1="${fmtNum(tx)}" y1="${fmtNum(ySpecTop)}" x2="${fmtNum(tx)}" y2="${fmtNum(ySpecBot)}" stroke="rgba(29,29,27,0.055)" stroke-width="0.5"/>`
-        );
-      }
-
-      // Horizontal frequency guide hairlines + right-margin calibrated kHz scale labels
-      for (let g = 1; g <= 3; g++) {
-        const gy = ySpecTop + (specH * g) / 4;
-        acousticParts.push(
-          `<line x1="${xTrackLeft}" y1="${fmtNum(gy)}" x2="${xTrackRight}" y2="${fmtNum(gy)}" stroke="rgba(29,29,27,0.085)" stroke-width="0.5" stroke-dasharray="2 3"/>`
-        );
-      }
-      if (showSpec) {
-        const topKhz = `${(maxFreq / 1000).toFixed(1).replace(/\.0$/, '')}k`;
-        const midKhz = `${(maxFreq / 2000).toFixed(1).replace(/\.0$/, '')}k`;
-        acousticParts.push(
-          `<line x1="${xTrackRight + 2}" y1="${fmtNum(ySpecTop + 0.5)}" x2="${xTrackRight + 5.5}" y2="${fmtNum(ySpecTop + 0.5)}" stroke="#7A7972" stroke-width="0.65"/>`,
-          `<text x="${xTrackRight + 7.5}" y="${fmtNum(ySpecTop + 5.5)}" font-size="7.2" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(topKhz)}</text>`,
-          `<line x1="${xTrackRight + 2}" y1="${fmtNum(ySpecMid)}" x2="${xTrackRight + 5}" y2="${fmtNum(ySpecMid)}" stroke="#B2B1AA" stroke-width="0.6"/>`,
-          `<text x="${xTrackRight + 7.5}" y="${fmtNum(ySpecMid + 2.5)}" font-size="7.0" fill="#A09F98" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(midKhz)}</text>`,
-          `<line x1="${xTrackRight + 2}" y1="${fmtNum(ySpecBot - 0.5)}" x2="${xTrackRight + 5.5}" y2="${fmtNum(ySpecBot - 0.5)}" stroke="#7A7972" stroke-width="0.65"/>`,
-          `<text x="${xTrackRight + 7.5}" y="${fmtNum(ySpecBot - 0.5)}" font-size="7.2" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">0</text>`
-        );
-      }
-
-      // Smooth Braun orange-red F0 pitch trace (cleanly broken across every silence gap!)
-      if (hasAudio && config.showPitch && f0Runs.length > 0 && showSpec) {
-        const flushF0Run = (pts: Array<{ x: number; y: number }>) => {
-          if (pts.length < 2) return;
-          const d = buildSmoothF0Path(pts);
-          acousticParts.push(
-            `<path d="${d}" fill="none" stroke="#FFFFFF" stroke-opacity="0.82" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round"/>`,
-            `<path d="${d}" fill="none" stroke="${BRAUN.orange}" stroke-opacity="0.94" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>`
-          );
+    if (hasAudio && config.showPitch && f0Runs.length > 0) {
+      for (const run of f0Runs) {
+        let curPts: Array<{ x: number; y: number }> = [];
+        const flush = () => {
+          if (curPts.length >= 2) {
+            const d = buildSmoothF0Path(curPts);
+            acousticParts.push(
+              `<path d="${d}" fill="none" stroke="${BRAUN.orange}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`
+            );
+          }
+          curPts = [];
         };
-        for (const run of f0Runs) {
-          let curPts: Array<{ x: number; y: number }> = [];
-          for (const pt of run) {
-            if (pt.t < tStart - 1e-5 || pt.t > tEnd + 1e-5) {
-              flushF0Run(curPts);
-              curPts = [];
-              continue;
-            }
-            const inSil = silences.some((s) => pt.t > s.start + 0.015 && pt.t < s.end - 0.015);
-            if (inSil) {
-              flushF0Run(curPts);
-              curPts = [];
-              continue;
-            }
-            const px = acousticRuler.timeToX(pt.t);
-            if (silenceBreakCenters.some((cx) => Math.abs(px - cx) < 7.5)) {
-              flushF0Run(curPts);
-              curPts = [];
-              continue;
-            }
-            const py = ySpecBot - 6 - clamp(pt.normF0, 0, 1) * (specH - 12);
-            curPts.push({ x: px, y: py });
+        for (const pt of run) {
+          if (pt.t < tStart - 1e-5 || pt.t > tEnd + 1e-5) {
+            flush();
+            continue;
           }
-          flushF0Run(curPts);
+          const px = clamp(tToX(pt.t), passX0, passX1);
+          const py = yWave1 - 4.0 - clamp(pt.normF0, 0, 1) * (waveH - 8.0);
+          curPts.push({ x: px, y: py });
         }
+        flush();
       }
     }
 
-    // 4. Clean Vector '//' Silence Break Marks (strictly interior mask so top/bottom frame lines stay unbroken!)
-    const drawBreakSlashes = (cx: number, cy: number, halfH: number, sw: number, col: string) =>
-      `<line x1="${fmtNum(cx - 3.6)}" y1="${fmtNum(cy + halfH)}" x2="${fmtNum(cx - 0.2)}" y2="${fmtNum(cy - halfH)}" stroke="${col}" stroke-width="${sw}" stroke-linecap="round"/>` +
-      `<line x1="${fmtNum(cx + 0.4)}" y1="${fmtNum(cy + halfH)}" x2="${fmtNum(cx + 3.8)}" y2="${fmtNum(cy - halfH)}" stroke="${col}" stroke-width="${sw}" stroke-linecap="round"/>`;
+    // 4. Track Structural Borders & Time Ruler Ticks
+    acousticParts.push(
+      `<rect x="${passX0}" y="${fmtNum(ySpec0)}" width="${passSpanW}" height="${fmtNum(specH)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.86" stroke-width="0.8"/>`,
+      `<rect x="${passX0}" y="${fmtNum(yWave0)}" width="${passSpanW}" height="${fmtNum(waveH)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.82" stroke-width="0.6"/>`,
+      `<line x1="${passX0}" y1="${fmtNum(yWmid)}" x2="${passX1}" y2="${fmtNum(yWmid)}" stroke="${BRAUN.graphite}" stroke-opacity="0.34" stroke-width="0.45" stroke-dasharray="1.5 2.5"/>`,
+      `<rect x="${passX0}" y="${fmtNum(ySyl0)}" width="${passSpanW}" height="${fmtNum(yIpa1 - ySyl0)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.85" stroke-width="0.72"/>`,
+      ...(secondaryTier
+        ? [`<line x1="${passX0}" y1="${fmtNum(ySyl1)}" x2="${passX1}" y2="${fmtNum(ySyl1)}" stroke="${BRAUN.graphite}" stroke-opacity="0.78" stroke-width="0.65"/>`]
+        : [])
+    );
 
-    for (const cx of silenceBreakCenters) {
+    // Calibrated Time Ruler Ticks (minor & major)
+    const majorStep = tSpan <= 3.5 ? 0.5 : tSpan <= 7.5 ? 1.0 : tSpan <= 16 ? 2.0 : 5.0;
+    const minorStep = majorStep / 5.0;
+    const firstTick = Math.ceil((tStart - 1e-5) / minorStep) * minorStep;
+    let lastLabelRight = -999;
+    for (let tv = firstTick; tv <= tEnd + 1e-4; tv += minorStep) {
+      const px = clamp(tToX(tv), passX0, passX1);
+      const isMaj = Math.abs(tv / majorStep - Math.round(tv / majorStep)) < 1e-2;
       acousticParts.push(
-        `<rect x="${fmtNum(cx - 6.5)}" y="${fmtNum(yRulerLine - 5.5)}" width="13" height="8.5" fill="#FFFFFF"/>`,
-        drawBreakSlashes(cx, yRulerLine - 0.5, 4.0, 0.95, '#4A4945')
+        `<line x1="${fmtNum(px)}" y1="${fmtNum(yIpa1)}" x2="${fmtNum(px)}" y2="${fmtNum(yIpa1 + (isMaj ? 6.5 : 3.0))}" stroke="${BRAUN.graphite}" stroke-opacity="0.82" stroke-width="${isMaj ? '0.8' : '0.45'}"/>`
       );
-      if (showWave) {
-        acousticParts.push(
-          `<rect x="${fmtNum(cx - 6.5)}" y="${fmtNum(yWaveMid - 5.5)}" width="13" height="11" fill="#FFFFFF"/>`,
-          drawBreakSlashes(cx, yWaveMid, 4.5, 0.95, '#6A6963')
-        );
-      }
-      if (specH > 0) {
-        acousticParts.push(
-          `<rect x="${fmtNum(cx - 7.2)}" y="${fmtNum(ySpecTop + 0.6)}" width="14.4" height="${fmtNum(Math.max(0, specH - 1.2))}" fill="#FFFFFF"/>`,
-          drawBreakSlashes(cx, ySpecTop + specH * 0.5, 6.2, 1.05, '#4A4945')
-        );
+      if (isMaj && !config.pureVisual) {
+        const lbl = `${tv.toFixed(1)}s`;
+        const lw = measurePx(lbl, `500 6.5px ${POSTER_MONO_STACK}`);
+        const tx = clamp(px, passX0 + lw * 0.5, passX1 - lw * 0.5);
+        if (tx - lw * 0.5 >= lastLabelRight + 6) {
+          acousticParts.push(
+            `<text x="${fmtNum(tx)}" y="${fmtNum(yRuler)}" text-anchor="middle" font-size="6.5" font-weight="500" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(lbl)}</text>`
+          );
+          lastLabelRight = tx + lw * 0.5;
+        }
       }
     }
 
-    // Crisp unbroken top and bottom hairline frame on spectrogram (drawn AFTER silence masks!)
-    if (specH > 0) {
-      acousticParts.push(
-        `<line x1="${xTrackLeft}" y1="${fmtNum(ySpecTop)}" x2="${xTrackRight}" y2="${fmtNum(ySpecTop)}" stroke="${BRAUN.ruleDark}" stroke-width="0.8"/>`,
-        `<line x1="${xTrackLeft}" y1="${fmtNum(ySpecBot)}" x2="${xTrackRight}" y2="${fmtNum(ySpecBot)}" stroke="${BRAUN.ruleDark}" stroke-width="0.8"/>`
-      );
-    }
+    // 5. Primary Syllable / Word Cells + Secondary IPA Row (True-Time Aligned)
+    const isSpanHighlighted = (a: number, b: number): boolean => {
+      const mid = 0.5 * (a + b);
+      return passHighlights.some((sp) => mid >= sp.t0 - 1e-3 && mid <= sp.t1 + 1e-3);
+    };
 
-    // 5. Precision Geometric Time-to-Text Alignment Polylines
-    if (polyH > 0) {
-      const majorTimes: number[] = [];
-      for (let r = 0; r < tierRows.length; r++) {
-        const tr = tierRows[r];
-        if (tr.kind === 'interval' && !tr.isIpa && (tierRows.length <= 3 || r > 0)) {
-          for (const iv of tr.tier.intervals) {
-            if (resolvePosterText(iv.text) !== '') {
-              majorTimes.push(clamp(iv.xmin, tStart, tEnd), clamp(iv.xmax, tStart, tEnd));
-            }
-          }
-        }
-      }
-      const isMajorKnot = (t: number) => majorTimes.some((mt) => Math.abs(mt - t) < 0.004);
-      const stubLen = isFolded ? 4.8 : 7.0;
+    if (primaryTier && primaryTier.kind === 'intervalTier') {
+      const passSyls = primaryTier.intervals.filter((iv) => {
+        const mid = 0.5 * (iv.xmin + iv.xmax);
+        return mid >= tStart - 1e-3 && mid <= tEnd + 1e-3;
+      });
 
-      for (let k = 0; k < textRuler.knots.length; k++) {
-        const kt = textRuler.knots[k];
-        const x1 = acousticRuler.timeToX(kt);
-        const x2 = textRuler.knotX[k];
-        const isOuter = k === 0 || k === textRuler.knots.length - 1;
-        const major = !isOuter && isMajorKnot(kt);
-        const col = major ? '#3D3C38' : '#ACA9A0';
-        const op = isOuter ? '0.42' : major ? '0.84' : '0.56';
-        const sw = major ? '0.8' : '0.65';
-        const pts = `${fmtNum(x1)},${fmtNum(yPolyTop)} ${fmtNum(x1)},${fmtNum(yPolyTop + stubLen)} ${fmtNum(x2)},${fmtNum(yPolyBot - stubLen)} ${fmtNum(x2)},${fmtNum(yPolyBot)}`;
-        acousticParts.push(
-          `<polyline points="${pts}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-opacity="${op}" stroke-linejoin="round"/>`
-        );
-        if (major) {
-          acousticParts.push(`<circle cx="${fmtNum(x1)}" cy="${fmtNum(yPolyTop)}" r="1.15" fill="#3D3C38" fill-opacity="0.75"/>`);
-        }
-      }
+      let lastPrimaryRight = -999;
+      let lastIpaRight = -999;
 
-      annotationParts.push(
-        `<line x1="${xGutterLeft}" y1="${fmtNum(yRowsTop)}" x2="${xTrackRight}" y2="${fmtNum(yRowsTop)}" stroke="${BRAUN.ruleDark}" stroke-width="0.85"/>`
-      );
-    }
+      for (const syl of passSyls) {
+        const sx0 = clamp(tToX(syl.xmin), passX0, passX1);
+        const sx1 = clamp(tToX(syl.xmax), passX0, passX1);
+        const cw = sx1 - sx0;
+        if (cw < 0.8) continue;
+        const cxCell = 0.5 * (sx0 + sx1);
+        const rawLab = formatPosterCellText(syl.text);
+        const isPause = isSilentOrPauseToken(syl.text) || rawLab === '';
+        const isHi = !isPause && isSpanHighlighted(syl.xmin, syl.xmax);
 
-    // 6. Borderless Multi-Layer Annotation Grid + Swiss Tier Index Badges + Point Markers
-    let yCur = yRowsTop;
-    for (let rIdx = 0; rIdx < tierRows.length; rIdx++) {
-      const row = tierRows[rIdx];
-      const yNext = yCur + row.rowH;
-      const yMid = (yCur + yNext) * 0.5;
-      const fontStack = row.isIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-
-      // Left gutter: Swiss 2-digit index + subtle material indicator dot + right-aligned tier name
-      const idxStr = String(row.orderNum).padStart(2, '0');
-      const dotY = yMid - 0.2;
-      if (row.kind === 'point') {
-        annotationParts.push(`<circle cx="${xGutterLeft + 2.5}" cy="${fmtNum(dotY)}" r="2.2" fill="${BRAUN.orange}"/>`);
-      } else if (rIdx === 0) {
-        annotationParts.push(`<rect x="${xGutterLeft + 0.5}" y="${fmtNum(dotY - 2.1)}" width="4.2" height="4.2" rx="0.6" fill="${BRAUN.ink}"/>`);
-      } else if (rIdx === 1 && !row.isIpa) {
-        annotationParts.push(`<rect x="${xGutterLeft + 0.5}" y="${fmtNum(dotY - 2.1)}" width="4.2" height="4.2" rx="0.6" fill="none" stroke="${BRAUN.inkSoft}" stroke-width="1.1"/>`);
-      } else {
-        annotationParts.push(`<circle cx="${xGutterLeft + 2.5}" cy="${fmtNum(dotY)}" r="1.7" fill="#A6A59E"/>`);
-      }
-
-      annotationParts.push(
-        `<text x="${xGutterLeft + 8.5}" y="${fmtNum(yMid + 2.8)}" font-size="7.6" font-weight="600" fill="#9E9D96" font-family="${escapeXml(POSTER_MONO_STACK)}">${idxStr}</text>`,
-        `<text x="${xGutterLeft + 26}" y="${fmtNum(yMid + 3.4)}" text-anchor="start" font-size="${isFolded ? '10.0' : '10.4'}" font-weight="500" fill="${row.kind === 'point' ? BRAUN.inkSoft : BRAUN.sub}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(row.label)}</text>`
-      );
-
-      if (row.kind === 'interval') {
-        let anyRendered = false;
-        const useSubtleTint = !row.isIpa;
-        const cellFill = rIdx % 2 === 0 ? BRAUN.cellTintPrimary : BRAUN.cellTintSecondary;
-        const topAccent = rIdx === 0 ? '#3A3936' : '#8D8C85';
-
-        for (const iv of row.tier.intervals) {
-          const rawTxt = resolvePosterText(iv.text);
-          if (!rawTxt) continue;
-          if (iv.xmax <= tStart + 1e-4 || iv.xmin >= tEnd - 1e-4) continue;
-
-          const clippedLeft = iv.xmin < tStart - 1e-4;
-          const clippedRight = iv.xmax > tEnd + 1e-4;
-          const a = Math.max(tStart, iv.xmin);
-          const b = Math.min(tEnd, iv.xmax);
-          if (b - a < 1e-4) continue;
-
-          const x0 = textRuler.timeToTextX(a);
-          const x1 = textRuler.timeToTextX(b);
-          const cellW = x1 - x0;
-          const xCenter = (x0 + x1) * 0.5;
-
-          // Subtle archival paper cell tint for spoken turns / words (makes dialogue rhythm immediately legible!)
-          if (useSubtleTint && cellW > 4) {
-            const insetY = Math.min(3.5, row.rowH * 0.11);
-            annotationParts.push(
-              `<rect x="${fmtNum(x0 + 0.8)}" y="${fmtNum(yCur + insetY)}" width="${fmtNum(Math.max(1, cellW - 1.6))}" height="${fmtNum(Math.max(2, row.rowH - insetY * 2))}" rx="1.5" fill="${cellFill}"/>`,
-              `<line x1="${fmtNum(x0 + 1.2)}" y1="${fmtNum(yCur + insetY)}" x2="${fmtNum(x1 - 1.2)}" y2="${fmtNum(yCur + insetY)}" stroke="${topAccent}" stroke-opacity="0.45" stroke-width="1.0"/>`
-            );
-          }
-
-          // Crisp precision boundary ticks on top & bottom hairline
+        // Vertical cell divider across syllable & IPA tracks
+        if (sx0 > passX0 + 0.5) {
           annotationParts.push(
-            `<line x1="${fmtNum(x0)}" y1="${fmtNum(yCur)}" x2="${fmtNum(x0)}" y2="${fmtNum(yCur + 4.5)}" stroke="#AEADA6" stroke-width="0.65"/>`,
-            `<line x1="${fmtNum(x1)}" y1="${fmtNum(yCur)}" x2="${fmtNum(x1)}" y2="${fmtNum(yCur + 4.5)}" stroke="#AEADA6" stroke-width="0.65"/>`
-          );
-
-          let displayTxt = rawTxt;
-          if (clippedLeft && !clippedRight) displayTxt = '…' + displayTxt;
-          if (clippedRight && !clippedLeft) displayTxt = displayTxt + ' →';
-
-          let fSz = row.fontSize;
-          const sidePad = Math.min(11, Math.max(6.5, cellW * 0.22));
-          const maxTxtW = Math.max(5, cellW - sidePad);
-          const measured = measurePx(displayTxt, `${row.fontWeight} ${fSz.toFixed(1)}px ${fontStack}`);
-          if (measured > maxTxtW && cellW > 8) {
-            const ratio = maxTxtW / Math.max(1, measured);
-            if (ratio >= 0.62) {
-              fSz = Math.max(7.6, fSz * ratio);
-            } else {
-              fSz = Math.max(7.6, fSz * 0.66);
-              displayTxt = truncateByGraphemes(
-                displayTxt,
-                Math.max(5, maxTxtW - 1),
-                `${row.fontWeight} ${fSz.toFixed(1)}px ${fontStack}`
-              );
-            }
-          }
-
-          annotationParts.push(
-            `<text x="${fmtNum(xCenter)}" y="${fmtNum(yMid + fSz * 0.35)}" text-anchor="middle" font-size="${fmtNum(fSz)}" font-weight="${row.fontWeight}" fill="${BRAUN.ink}" font-family="${escapeXml(fontStack)}">${escapeXml(displayTxt)}</text>`
-          );
-          anyRendered = true;
-        }
-        if (!anyRendered && row.isEmpty) {
-          annotationParts.push(
-            `<text x="${xTrackLeft + 8}" y="${fmtNum(yMid + 3.5)}" font-size="10.0" fill="#B8B7B0" font-family="${escapeXml(POSTER_SANS_STACK)}">—</text>`
+            `<line x1="${fmtNum(sx0)}" y1="${fmtNum(ySyl0)}" x2="${fmtNum(sx0)}" y2="${fmtNum(yIpa1)}" stroke="${BRAUN.slate}" stroke-opacity="0.72" stroke-width="0.52"/>`
           );
         }
-      } else {
-        // Point tier row:
-        // - With Directory (standard 3:4 poster): crisp collision-resolved Braun orange numbered index badges (01..N)!
-        // - Without Directory (emblem 1:1): collision-avoided compact inline tags
-        // - pureVisual: pure Braun orange pinhead needles & dots (no text)
-        const segPts = indexedPoints.filter((pt) => pt.time >= tStart - 1e-4 && pt.time <= tEnd + 1e-4);
 
-        if (segPts.length === 0) {
+        if (isHi) {
+          // Solid Braun Signal Orange block with reverse-knockout cream typography!
+          annotationParts.push(
+            `<rect x="${fmtNum(sx0 + 0.5)}" y="${fmtNum(ySyl0 + 0.5)}" width="${fmtNum(Math.max(1.2, cw - 1.0))}" height="${fmtNum(ySyl1 - ySyl0 - 1.0)}" fill="${BRAUN.orange}"/>`
+          );
           if (!config.pureVisual) {
-            pointParts.push(
-              `<text x="${xTrackLeft + 8}" y="${fmtNum(yMid + 3.5)}" font-size="10.0" fill="#B8B7B0" font-family="${escapeXml(POSTER_SANS_STACK)}">—</text>`
+            let fSz = cw >= 45 ? 11.5 : cw >= 28 ? 9.5 : 7.8;
+            const fontStack = isPureLatinToken(rawLab) ? POSTER_DISPLAY_SANS_STACK : POSTER_SANS_STACK;
+            const maxW = Math.max(4, cw - 3);
+            const mw = measurePx(rawLab, `700 ${fSz.toFixed(1)}px ${fontStack}`);
+            if (mw > maxW) fSz = Math.max(6.0, fSz * (maxW / Math.max(1, mw)));
+            const disp = truncateByGraphemes(rawLab, maxW, `700 ${fSz.toFixed(1)}px ${fontStack}`);
+            annotationParts.push(
+              `<text x="${fmtNum(cxCell)}" y="${fmtNum(0.5 * (ySyl0 + ySyl1) + fSz * 0.35)}" text-anchor="middle" font-size="${fmtNum(fSz, 1)}" font-weight="700" fill="${BRAUN.creamKo}" font-family="${escapeXml(fontStack)}">${escapeXml(disp)}</text>`
+            );
+            lastPrimaryRight = sx1;
+          }
+        } else if (isPause) {
+          if (!config.pureVisual && cw >= 22) {
+            annotationParts.push(
+              `<text x="${fmtNum(cxCell)}" y="${fmtNum(0.5 * (ySyl0 + ySyl1) + 2.2)}" text-anchor="middle" font-size="6.0" font-weight="600" letter-spacing="0.4" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">PAUSE</text>`
             );
           }
-        } else if (config.pureVisual) {
-          for (const pt of segPts) {
-            const px = textRuler.timeToTextX(clamp(pt.time, tStart, tEnd));
-            pointParts.push(
-              `<line x1="${fmtNum(px)}" y1="${fmtNum(yCur)}" x2="${fmtNum(px)}" y2="${fmtNum(yMid)}" stroke="${BRAUN.orange}" stroke-width="1.05"/>`,
-              `<circle cx="${fmtNum(px)}" cy="${fmtNum(yMid)}" r="3.2" fill="${BRAUN.orange}"/>`
+        } else if (!config.pureVisual) {
+          let fSz = cw >= 21 ? 12.8 : cw >= 13 ? 10.4 : 8.2;
+          const fontStack = IPA_CHAR_RE.test(rawLab) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
+          const maxW = Math.max(4, cw - 2.5);
+          const mw = measurePx(rawLab, `700 ${fSz.toFixed(1)}px ${fontStack}`);
+          if (mw > maxW) fSz = Math.max(6.0, fSz * (maxW / Math.max(1, mw)));
+          const disp = truncateByGraphemes(rawLab, maxW, `700 ${fSz.toFixed(1)}px ${fontStack}`);
+          const halfW = measurePx(disp, `700 ${fSz.toFixed(1)}px ${fontStack}`) * 0.5;
+          if (cxCell - halfW >= lastPrimaryRight - 1.5) {
+            annotationParts.push(
+              `<text x="${fmtNum(cxCell)}" y="${fmtNum(0.5 * (ySyl0 + ySyl1) + fSz * 0.36)}" text-anchor="middle" font-size="${fmtNum(fSz, 1)}" font-weight="700" fill="${BRAUN.graphite}" font-family="${escapeXml(fontStack)}">${escapeXml(disp)}</text>`
             );
+            lastPrimaryRight = cxCell + halfW;
           }
-        } else if (showPointDirectory) {
-          // Collision-free horizontal solver for numbered circular badges (r = 7.4)
-          const badgeR = row.rowH < 30 ? 6.4 : 7.4;
-          const minGap = badgeR * 2 + 3.2;
-          const nodes = segPts.map((pt) => {
-            const trueX = textRuler.timeToTextX(clamp(pt.time, tStart, tEnd));
-            return { pt, trueX, bx: clamp(trueX, xTrackLeft + badgeR + 1, xTrackRight - badgeR - 1) };
-          });
-          // Relaxation passes so adjacent badges never touch or clip
-          for (let iter = 0; iter < 24; iter++) {
-            let moved = false;
-            for (let i = 0; i < nodes.length - 1; i++) {
-              const gap = nodes[i + 1].bx - nodes[i].bx;
-              if (gap < minGap) {
-                const push = (minGap - gap) * 0.52;
-                nodes[i].bx = Math.max(xTrackLeft + badgeR + 1, nodes[i].bx - push);
-                nodes[i + 1].bx = Math.min(xTrackRight - badgeR - 1, nodes[i + 1].bx + push);
-                moved = true;
-              }
-            }
-            for (let i = 1; i < nodes.length; i++) {
-              if (nodes[i].bx < nodes[i - 1].bx + minGap) {
-                nodes[i].bx = Math.min(xTrackRight - badgeR - 1, nodes[i - 1].bx + minGap);
-              }
-            }
-            for (let i = nodes.length - 2; i >= 0; i--) {
-              if (nodes[i].bx > nodes[i + 1].bx - minGap) {
-                nodes[i].bx = Math.max(xTrackLeft + badgeR + 1, nodes[i + 1].bx - minGap);
-              }
-            }
-            if (!moved) break;
-          }
+        }
 
-          const badgeCy = yCur + row.rowH * 0.56;
-          for (const nd of nodes) {
-            const stemMidY = yCur + Math.min(6.5, (badgeCy - badgeR - yCur) * 0.55);
-            if (Math.abs(nd.bx - nd.trueX) > 1.2) {
-              pointParts.push(
-                `<polyline points="${fmtNum(nd.trueX)},${fmtNum(yCur)} ${fmtNum(nd.trueX)},${fmtNum(stemMidY)} ${fmtNum(nd.bx)},${fmtNum(badgeCy - badgeR)}" fill="none" stroke="${BRAUN.orange}" stroke-width="0.95" stroke-linejoin="round"/>`
-              );
-            } else {
-              pointParts.push(
-                `<line x1="${fmtNum(nd.trueX)}" y1="${fmtNum(yCur)}" x2="${fmtNum(nd.bx)}" y2="${fmtNum(badgeCy - badgeR)}" stroke="${BRAUN.orange}" stroke-width="0.95"/>`
-              );
+        // Compact IPA grouped underneath each syllable (when secondaryTier is a phoneme child tier)
+        if (!isPause && !config.pureVisual && secondaryTier && isPhonemeChild) {
+          const ipaStr = gatherIpaForSpan(secondaryTier, syl.xmin, syl.xmax);
+          if (ipaStr) {
+            let ipaSz = cw >= 26 ? 7.0 : 5.6;
+            const ipaCss = `500 ${ipaSz.toFixed(1)}px ${POSTER_IPA_STACK}`;
+            const iw = measurePx(ipaStr, ipaCss);
+            if (iw <= cw + 3.5) {
+              const halfIpa = iw * 0.5;
+              if (cxCell - halfIpa >= lastIpaRight + 1.0) {
+                annotationParts.push(
+                  `<text x="${fmtNum(cxCell)}" y="${fmtNum(0.5 * (yIpa0 + yIpa1) + ipaSz * 0.35)}" text-anchor="middle" font-size="${fmtNum(ipaSz, 1)}" font-weight="500" fill="${isHi ? BRAUN.orange : BRAUN.slate}" font-family="${escapeXml(POSTER_IPA_STACK)}">${escapeXml(ipaStr)}</text>`
+                );
+                lastIpaRight = cxCell + halfIpa;
+              }
             }
-            pointParts.push(
-              `<circle cx="${fmtNum(nd.trueX)}" cy="${fmtNum(yCur)}" r="1.4" fill="${BRAUN.orange}"/>`,
-              `<circle cx="${fmtNum(nd.bx)}" cy="${fmtNum(badgeCy)}" r="${fmtNum(badgeR)}" fill="${BRAUN.orange}"/>`,
-              `<text x="${fmtNum(nd.bx)}" y="${fmtNum(badgeCy + badgeR * 0.39)}" text-anchor="middle" font-size="${fmtNum(badgeR * 1.08)}" font-weight="700" fill="#FFFFFF" font-family="${escapeXml(POSTER_MONO_STACK)}">${nd.pt.badge}</text>`
-            );
-          }
-        } else {
-          // Compact inline placement for Emblem 1:1 mode
-          const visiblePts = segPts.map((pt) => {
-            const px = textRuler.timeToTextX(clamp(pt.time, tStart, tEnd));
-            const ptFont = IPA_CHAR_RE.test(pt.shortLabel) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-            const ptFontCss = `${row.fontWeight} ${row.fontSize.toFixed(1)}px ${ptFont}`;
-            const w = measurePx(pt.shortLabel, ptFontCss) + 8;
-            return { x: px, label: pt.shortLabel, w, font: ptFont };
-          });
-          let lastRight0 = -999;
-          let lastRight1 = -999;
-          const canStagger = row.rowH >= 32;
-          for (const vp of visiblePts) {
-            const boxX = clamp(vp.x, xTrackLeft + vp.w * 0.5, xTrackRight - vp.w * 0.5);
-            let lane = 0;
-            if (boxX - vp.w * 0.5 < lastRight0 + 2) {
-              if (canStagger && boxX - vp.w * 0.5 >= lastRight1 + 2) lane = 1;
-              else continue;
-            }
-            if (lane === 0) lastRight0 = boxX + vp.w * 0.5;
-            else lastRight1 = boxX + vp.w * 0.5;
-            const textY = lane === 1 ? yCur + row.rowH * 0.8 : yMid + row.fontSize * 0.35;
-            pointParts.push(
-              `<line x1="${fmtNum(vp.x)}" y1="${fmtNum(yCur)}" x2="${fmtNum(vp.x)}" y2="${fmtNum(yCur + 5.5)}" stroke="${BRAUN.orange}" stroke-width="1.0"/>`,
-              `<circle cx="${fmtNum(vp.x)}" cy="${fmtNum(yCur + 5.5)}" r="1.5" fill="${BRAUN.orange}"/>`,
-              `<text x="${fmtNum(boxX)}" y="${fmtNum(textY)}" text-anchor="middle" font-size="${fmtNum(row.fontSize)}" font-weight="${row.fontWeight}" fill="${BRAUN.inkSoft}" font-family="${escapeXml(vp.font)}">${escapeXml(vp.label)}</text>`
-            );
           }
         }
       }
+    }
 
-      annotationParts.push(
-        `<line x1="${xGutterLeft}" y1="${fmtNum(yNext)}" x2="${xTrackRight}" y2="${fmtNum(yNext)}" stroke="${rIdx === tierRows.length - 1 ? '#C8C7C0' : BRAUN.rule}" stroke-width="${rIdx === tierRows.length - 1 ? '0.75' : '0.6'}"/>`
-      );
-      yCur = yNext;
+    // Independent secondary tier rendering (when secondaryTier is NOT a child phoneme tier)
+    if (secondaryTier && secondaryTier.kind === 'intervalTier' && !isPhonemeChild) {
+      const secIpa = isTierIpaLike(secondaryTier);
+      const secFont = secIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK;
+      let lastSecRight = -999;
+      for (const iv of secondaryTier.intervals) {
+        const mid = 0.5 * (iv.xmin + iv.xmax);
+        if (mid < tStart - 1e-3 || mid > tEnd + 1e-3) continue;
+        const sx0 = clamp(tToX(iv.xmin), passX0, passX1);
+        const sx1 = clamp(tToX(iv.xmax), passX0, passX1);
+        const cw = sx1 - sx0;
+        if (cw < 1.2) continue;
+        if (sx0 > passX0 + 0.5) {
+          annotationParts.push(
+            `<line x1="${fmtNum(sx0)}" y1="${fmtNum(yIpa0)}" x2="${fmtNum(sx0)}" y2="${fmtNum(yIpa1)}" stroke="${BRAUN.slate}" stroke-opacity="0.55" stroke-width="0.45"/>`
+          );
+        }
+        if (config.pureVisual || isSilentOrPauseToken(iv.text)) continue;
+        const txt = formatPosterCellText(iv.text);
+        if (!txt) continue;
+        let fSz = cw >= 24 ? 7.2 : 5.8;
+        const maxW = Math.max(4, cw - 2.5);
+        const disp = truncateByGraphemes(txt, maxW, `500 ${fSz.toFixed(1)}px ${secFont}`);
+        const halfW = measurePx(disp, `500 ${fSz.toFixed(1)}px ${secFont}`) * 0.5;
+        const cxCell = 0.5 * (sx0 + sx1);
+        if (cxCell - halfW >= lastSecRight + 1.0) {
+          annotationParts.push(
+            `<text x="${fmtNum(cxCell)}" y="${fmtNum(0.5 * (yIpa0 + yIpa1) + fSz * 0.35)}" text-anchor="middle" font-size="${fmtNum(fSz, 1)}" font-weight="500" fill="${BRAUN.slate}" font-family="${escapeXml(secFont)}">${escapeXml(disp)}</text>`
+          );
+          lastSecRight = cxCell + halfW;
+        }
+      }
+    }
+
+    // Optional Point Tier Pinhead Needles along the spectrogram/waveform bridge
+    if (indexedPoints.length > 0) {
+      const passPts = indexedPoints.filter((pt) => pt.time >= tStart - 1e-4 && pt.time <= tEnd + 1e-4);
+      for (const pt of passPts) {
+        const px = clamp(tToX(pt.time), passX0, passX1);
+        pointParts.push(
+          `<line x1="${fmtNum(px)}" y1="${fmtNum(yWave1)}" x2="${fmtNum(px)}" y2="${fmtNum(ySyl0)}" stroke="${BRAUN.orange}" stroke-width="0.9"/>`,
+          `<circle cx="${fmtNum(px)}" cy="${fmtNum(ySyl0)}" r="2.2" fill="${BRAUN.orange}"/>`
+        );
+      }
     }
   };
 
-  // Compute vertical space inside paper strip cleanly accounting for optional Point Directory & Colophon
-  const innerTop = stripY + (isEmblem ? 24 : 26);
-  const colophonTop = stripY + stripH - (isEmblem ? 22 : 42);
-  const dirTop = showPointDirectory ? colophonTop - dirBlockH - 6 : colophonTop;
-  const segAreaBot = showPointDirectory ? dirTop - 12 : colophonTop - 10;
-  const innerAvailH = Math.max(220, segAreaBot - innerTop);
+  // Render PASS 01, dashed perforation divider, and PASS 02
+  const pass1Top = isEmblem ? 58 : 315;
+  const dividerY = isEmblem ? 351 : 609;
+  const pass2Top = isEmblem ? 365 : 623;
 
-  if (duration <= 5.5) {
-    renderSegment(0, 1, tMin, tMax, innerTop, innerAvailH);
-  } else {
-    const tSplit = chooseSplitTime(
-      intervalEntries.map((e) => e.tier),
-      waveformBins,
-      tMin,
-      tMax
+  renderStripPass(0, tMin, tSplit, pass1Top);
+  paperStripParts.push(
+    `<line x1="${tL + 32}" y1="${dividerY}" x2="${tR - 32}" y2="${dividerY}" stroke="${BRAUN.slate}" stroke-opacity="0.7" stroke-width="0.65" stroke-dasharray="4 3"/>`
+  );
+  renderStripPass(1, tSplit, tMax, pass2Top);
+
+  // --------------------------------------------------------------------------
+  // Inside-Tape 5-Column Code-Switch / Key-Node Telemetry Matrix (y = 934..1062 in 3:4)
+  // --------------------------------------------------------------------------
+  const matTop = isEmblem ? 672 : 934;
+  const matBot = isEmblem ? 812 : 1062;
+  const colW = passSpanW / 5.0;
+
+  annotationParts.push(
+    `<line x1="${passX0}" y1="${matTop}" x2="${passX1}" y2="${matTop}" stroke="${BRAUN.graphite}" stroke-opacity="0.88" stroke-width="1.1"/>`
+  );
+  for (let c = 1; c < 5; c++) {
+    const cxLine = passX0 + c * colW;
+    annotationParts.push(
+      `<line x1="${fmtNum(cxLine)}" y1="${matTop + 27}" x2="${fmtNum(cxLine)}" y2="${matBot - 4}" stroke="${BRAUN.graphite}" stroke-opacity="0.72" stroke-width="0.52"/>`
     );
-    const foldGap = 24;
-    const segH = (innerAvailH - foldGap) * 0.5;
-    const foldY = innerTop + segH + foldGap * 0.5;
-    renderSegment(0, 2, tMin, tSplit, innerTop, segH);
-    // Realistic paper fold crease band + subtle edge fold registration notches
-    paperStripParts.push(
-      `<rect x="${stripX + 34}" y="${fmtNum(foldY - 5)}" width="${stripW - 68}" height="10" fill="url(#${idPfx}fold-sh)"/>`,
-      `<line x1="${stripX + 34}" y1="${fmtNum(foldY)}" x2="${stripX + stripW - 34}" y2="${fmtNum(foldY)}" stroke="#C9C8C1" stroke-width="0.7" stroke-dasharray="4 3.5"/>`,
-      `<polygon points="${stripX + 34},${fmtNum(foldY - 2.5)} ${stripX + 38.5},${fmtNum(foldY)} ${stripX + 34},${fmtNum(foldY + 2.5)}" fill="#C4C3BC"/>`,
-      `<polygon points="${stripX + stripW - 34},${fmtNum(foldY - 2.5)} ${stripX + stripW - 38.5},${fmtNum(foldY)} ${stripX + stripW - 34},${fmtNum(foldY + 2.5)}" fill="#C4C3BC"/>`
-    );
-    renderSegment(1, 2, tSplit, tMax, innerTop + segH + foldGap, segH);
   }
 
-  // --------------------------------------------------------------------------
-  // Swiss-Grid Numbered Point & Event Directory (Zero Truncation!)
-  // --------------------------------------------------------------------------
-  if (showPointDirectory) {
-    const dirX0 = 108;
-    const dirX1 = 782;
-    const dirW = dirX1 - dirX0;
-    const ptTierTitle = pointTier?.tier.name ? pointTier.tier.name : '标点与事件';
-    const overflowCount = indexedPoints.length - dirEntries.length;
-    const dirRightMeta =
-      overflowCount > 0
-        ? `01–${String(dirEntries.length).padStart(2, '0')} (共 ${indexedPoints.length} 项)`
-        : `${String(dirEntries.length).padStart(2, '0')} ITEMS · ${tMin.toFixed(2)}–${tMax.toFixed(2)}s`;
+  if (!config.pureVisual) {
+    const matTitle =
+      telemetry.mode === 'codeswitch'
+        ? 'CODE-SWITCH TELEMETRY LOG  ·  英文语码切换节点索引'
+        : telemetry.mode === 'points'
+          ? 'EVENT TELEMETRY LOG  ·  声学标点事件索引'
+          : 'ACOUSTIC TELEMETRY LOG  ·  重点声学节点索引';
+    const matCount = `${telemetry.cards.length} TOKENS DETECTED  ·  ORANGE HIGHLIGHTS`;
 
     editorialParts.push(
-      `<line x1="${dirX0}" y1="${fmtNum(dirTop)}" x2="${dirX1}" y2="${fmtNum(dirTop)}" stroke="${BRAUN.ruleDark}" stroke-width="0.9"/>`,
-      `<circle cx="${dirX0 + 3.5}" cy="${fmtNum(dirTop + 13.5)}" r="2.8" fill="${BRAUN.orange}"/>`,
-      `<text x="${dirX0 + 11}" y="${fmtNum(dirTop + 16.5)}" font-size="9.4" font-weight="700" letter-spacing="0.7" fill="${BRAUN.ink}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ptTierTitle)}索引</text>`,
-      `<text x="${dirX0 + 11 + measurePx(`${ptTierTitle}索引`, `700 9.4px ${POSTER_SANS_STACK}`) + 8}" y="${fmtNum(dirTop + 16.3)}" font-size="8.2" font-weight="600" letter-spacing="1.0" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">· EVENT &amp; POINT INDEX</text>`,
-      `<text x="${dirX1}" y="${fmtNum(dirTop + 16.3)}" text-anchor="end" font-size="8.2" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(dirRightMeta)}</text>`,
-      `<line x1="${dirX0}" y1="${fmtNum(dirTop + 23)}" x2="${dirX1}" y2="${fmtNum(dirTop + 23)}" stroke="${BRAUN.rule}" stroke-width="0.65"/>`
+      `<text x="${passX0}" y="${matTop + 16}" font-size="9.0" font-weight="700" letter-spacing="0.4" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(matTitle)}</text>`,
+      `<text x="${passX1}" y="${matTop + 16}" text-anchor="end" font-size="7.0" font-weight="700" letter-spacing="0.4" fill="${BRAUN.orange}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(matCount)}</text>`
     );
 
-    const colGap = 18;
-    const colW = (dirW - colGap * (dirCols - 1)) / dirCols;
-    const listTop = dirTop + 28;
-    const entryFontSize = dirCols === 3 ? 8.6 : 9.4;
+    const maxCardMs = Math.max(250, ...telemetry.cards.map((c) => c.durMs));
+    for (let idx = 0; idx < Math.min(5, telemetry.cards.length); idx++) {
+      const card = telemetry.cards[idx];
+      const cx0 = passX0 + idx * colW + 9;
+      const maxCardW = colW - 16;
 
-    for (let i = 0; i < dirEntries.length; i++) {
-      const entry = dirEntries[i];
-      const col = Math.floor(i / dirRows);
-      const row = i % dirRows;
-      const cx0 = dirX0 + col * (colW + colGap);
-      const cyMid = listTop + row * dirRowH + dirRowH * 0.5;
-      const timeStr = `${entry.time.toFixed(2)}s`;
-      const textStartX = cx0 + (dirCols === 3 ? 52 : 58);
-      const availTextW = Math.max(40, cx0 + colW - textStartX - 2);
-      const entryFont = IPA_CHAR_RE.test(entry.fullLabel) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-      const entryFontCss = `500 ${entryFontSize.toFixed(1)}px ${entryFont}`;
-      const safeLabel = truncateByGraphemes(entry.fullLabel, availTextW, entryFontCss);
+      // Scale word neatly if long
+      let wSize = 16.8;
+      const wFont = IPA_CHAR_RE.test(card.word) ? POSTER_IPA_STACK : POSTER_DISPLAY_SANS_STACK;
+      const wMeas = measurePx(card.word, `700 ${wSize.toFixed(1)}px ${wFont}`);
+      if (wMeas > maxCardW) wSize = Math.max(10.5, wSize * (maxCardW / Math.max(1, wMeas)));
+      const safeWord = truncateByGraphemes(card.word, maxCardW, `700 ${wSize.toFixed(1)}px ${wFont}`);
+      const safeIpa = card.ipa ? truncateByGraphemes(card.ipa, maxCardW, `500 9.0px ${POSTER_IPA_STACK}`) : '—';
+      const timeLine = `${card.t0.toFixed(2)}–${card.t1.toFixed(2)}s  (${card.durMs} ms)`;
+      const barW = clamp((card.durMs / maxCardMs) * 90, 12, Math.min(92, maxCardW));
 
       editorialParts.push(
-        `<circle cx="${fmtNum(cx0 + 6.5)}" cy="${fmtNum(cyMid)}" r="5.6" fill="${BRAUN.orange}"/>`,
-        `<text x="${fmtNum(cx0 + 6.5)}" y="${fmtNum(cyMid + 2.5)}" text-anchor="middle" font-size="7.0" font-weight="700" fill="#FFFFFF" font-family="${escapeXml(POSTER_MONO_STACK)}">${entry.badge}</text>`,
-        `<text x="${fmtNum(cx0 + 16)}" y="${fmtNum(cyMid + 2.9)}" font-size="${dirCols === 3 ? '7.8' : '8.4'}" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(timeStr)}</text>`,
-        `<text x="${fmtNum(textStartX)}" y="${fmtNum(cyMid + 3.1)}" font-size="${fmtNum(entryFontSize)}" font-weight="500" fill="${BRAUN.inkSoft}" font-family="${escapeXml(entryFont)}">${escapeXml(safeLabel)}</text>`
+        `<text x="${fmtNum(cx0)}" y="${matTop + 41}" font-size="7.0" font-weight="700" letter-spacing="0.4" fill="${BRAUN.orange}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(card.tag)}</text>`,
+        `<text x="${fmtNum(cx0)}" y="${matTop + 63}" font-size="${fmtNum(wSize, 1)}" font-weight="700" fill="${BRAUN.graphite}" font-family="${escapeXml(wFont)}">${escapeXml(safeWord)}</text>`,
+        `<text x="${fmtNum(cx0)}" y="${matTop + 81}" font-size="9.0" font-weight="500" fill="${BRAUN.teal}" font-family="${escapeXml(POSTER_IPA_STACK)}">${escapeXml(safeIpa)}</text>`,
+        `<text x="${fmtNum(cx0)}" y="${matTop + 98}" font-size="6.4" font-weight="500" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(timeLine)}</text>`,
+        `<rect x="${fmtNum(cx0)}" y="${matTop + 107}" width="${fmtNum(barW, 1)}" height="3.0" fill="${BRAUN.orange}"/>`
       );
     }
   }
 
   // --------------------------------------------------------------------------
-  // Bottom Strip Colophon & Acoustic Micro-Legend (hidden in emblem or pureVisual)
+  // Bottom Anodized Chassis Colophon (y = 1112..1157 in 3:4)
   // --------------------------------------------------------------------------
-  if (!isEmblem && !config.pureVisual) {
-    const yRule = colophonTop;
-    const yText = colophonTop + 19;
-    const footRight = `${tMin.toFixed(2)}s – ${tMax.toFixed(2)}s`;
+  const colTop = isEmblem ? 858 : 1112;
+  const colBot = isEmblem ? 886 : 1157;
+  const colMid = 0.5 * (colTop + colBot);
 
+  instrumentParts.push(
+    `<line x1="${xL}" y1="${colTop}" x2="${xR}" y2="${colTop}" stroke="${BRAUN.graphite}" stroke-width="0.8"/>`,
+    `<line x1="${xL}" y1="${colBot}" x2="${xR}" y2="${colBot}" stroke="${BRAUN.graphite}" stroke-width="0.8"/>`,
+    // Braun Signal Orange pilot power indicator dot
+    `<circle cx="${xL + 4}" cy="${fmtNum(colMid)}" r="3.25" fill="${BRAUN.orange}"/>`
+  );
+
+  if (!config.pureVisual) {
+    const leftFoot = config.copy.footer.trim() || 'BRAUN KRONBERG  ·  MODEL TG-03 ACOUSTIC STRIP';
+    const rightFoot = 'EDITION 03/05  ·  TGRID INDUSTRIAL ARCHIVE';
     editorialParts.push(
-      `<line x1="108" y1="${fmtNum(yRule)}" x2="782" y2="${fmtNum(yRule)}" stroke="${BRAUN.rule}" stroke-width="0.7"/>`
-    );
-
-    const customFoot = config.copy.footer.trim();
-    if (customFoot) {
-      editorialParts.push(
-        `<text x="108" y="${fmtNum(yText)}" font-size="9.0" font-weight="500" letter-spacing="0.3" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(customFoot, 540, `500 9.0px ${POSTER_SANS_STACK}`))}</text>`
-      );
-    } else {
-      // Crisp Dieter Rams technical key swatches
-      let lx = 108;
-      if (hasAudio && config.showWaveform) {
-        editorialParts.push(
-          `<line x1="${lx}" y1="${fmtNum(yText - 3)}" x2="${lx + 10}" y2="${fmtNum(yText - 3)}" stroke="${BRAUN.ink}" stroke-width="1.2"/>`,
-          `<text x="${lx + 14}" y="${fmtNum(yText)}" font-size="8.6" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_SANS_STACK)}">声波 AMP</text>`
-        );
-        lx += 70;
-      }
-      if (hasAudio && config.showSpectrogram) {
-        editorialParts.push(
-          `<rect x="${lx}" y="${fmtNum(yText - 6.5)}" width="9" height="6.5" rx="0.8" fill="#42413D"/>`,
-          `<text x="${lx + 13}" y="${fmtNum(yText)}" font-size="8.6" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_SANS_STACK)}">声谱 0–${(maxFreq / 1000).toFixed(1).replace(/\.0$/, '')}kHz</text>`
-        );
-        lx += 88;
-      }
-      if (hasAudio && config.showPitch) {
-        editorialParts.push(
-          `<line x1="${lx}" y1="${fmtNum(yText - 3)}" x2="${lx + 11}" y2="${fmtNum(yText - 3)}" stroke="${BRAUN.orange}" stroke-width="1.6" stroke-linecap="round"/>`,
-          `<text x="${lx + 15}" y="${fmtNum(yText)}" font-size="8.6" font-weight="500" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_SANS_STACK)}">音高 F0</text>`
-        );
-        lx += 64;
-      }
-      editorialParts.push(
-        `<text x="${lx}" y="${fmtNum(yText)}" font-size="8.4" font-weight="500" letter-spacing="0.4" fill="#9E9D96" font-family="${escapeXml(POSTER_SANS_STACK)}">声学纸带记录单 · 时间对齐视图</text>`
-      );
-    }
-
-    editorialParts.push(
-      `<text x="782" y="${fmtNum(yText)}" text-anchor="end" font-size="8.8" font-weight="600" fill="${BRAUN.muted}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(footRight)}</text>`
+      `<text x="${xL + 14}" y="${fmtNum(colMid + 2.8)}" font-size="7.5" font-weight="600" letter-spacing="0.5" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(truncateByGraphemes(leftFoot, 480, `600 7.5px ${POSTER_MONO_STACK}`))}</text>`,
+      `<text x="${xR}" y="${fmtNum(colMid + 2.8)}" text-anchor="end" font-size="7.5" font-weight="600" letter-spacing="0.5" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(rightFoot)}</text>`
     );
   }
 

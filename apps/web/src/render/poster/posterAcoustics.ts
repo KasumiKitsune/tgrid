@@ -255,18 +255,29 @@ export function renderBraunSpectrogramDataUrl(params: {
 
       // Clean archival noise-floor gate + S-curve formant contrast so paper stays pure #FFFFFF
       let ink = 0;
-      if (rawVal > 0.075) {
-        const norm = Math.max(0, Math.min(1, (rawVal - 0.075) / 0.84));
-        // Gentle S-curve: suppresses low-level haze while keeping speech formants crisp & velvety
-        const shaped = Math.pow(norm, 0.92);
+      if (rawVal > 0.08) {
+        const norm = Math.max(0, Math.min(1, (rawVal - 0.08) / 0.86));
+        const shaped = Math.pow(norm, 0.96);
         const sCurve = shaped * shaped * (3 - 2 * shaped);
-        ink = Math.min(1, shaped * 0.42 + sCurve * 0.64);
+        // Cap maximum density softly so harmonic formants stay distinct without crushing into solid black
+        ink = Math.min(0.88, shaped * 0.44 + sCurve * 0.50);
       }
 
-      // Archival carbon-graphite ink (#161614) over crisp #FFFFFF chart paper
-      out[idx] = Math.round(255 - ink * (255 - 22));
-      out[idx + 1] = Math.round(255 - ink * (255 - 22));
-      out[idx + 2] = Math.round(255 - ink * (255 - 20));
+      // Subtle horizontal thermal chart-recorder scanline texture
+      const scan = 0.92 + 0.08 * Math.sin(py * 1.85);
+      const effInk = Math.min(0.92, ink * scan);
+      // Two-stage Beer-Lambert blend: Cool-Teal (#2D5E6B) mid-harmonics -> Carbon Graphite (#1D1D1B) formant cores
+      const tealW = Math.min(1.0, effInk * 1.35);
+      const darkW = Math.max(0.0, (effInk - 0.42) * 1.72);
+      const paperR = 244;
+      const paperG = 242;
+      const paperB = 236;
+      const midR = paperR - tealW * (paperR - 45);
+      const midG = paperG - tealW * (paperG - 94);
+      const midB = paperB - tealW * (paperB - 107);
+      out[idx] = Math.max(20, Math.min(244, Math.round(midR - darkW * (midR - 26))));
+      out[idx + 1] = Math.max(20, Math.min(244, Math.round(midG - darkW * (midG - 26))));
+      out[idx + 2] = Math.max(20, Math.min(244, Math.round(midB - darkW * (midB - 24))));
       out[idx + 3] = 255;
     }
   }
@@ -276,33 +287,33 @@ export function renderBraunSpectrogramDataUrl(params: {
 }
 
 function inkMountainColor(intensity: number, vFreq: number): [number, number, number, number] {
-  if (intensity <= 0.032) return [246, 243, 235, 0];
-  const t = Math.min(1, Math.pow((intensity - 0.032) / 0.968, 0.74));
-  // Song/Ming mineral pigment depth: deeper azurite/pine-soot ink at low-mid frequencies,
-  // luminous malachite-celadon through mid harmonics, delicate jade mist at upper crest.
+  if (intensity <= 0.042) return [246, 243, 235, 0];
+  const t = Math.min(1, Math.pow((intensity - 0.042) / 0.958, 0.82));
+  // Song/Ming mineral indigo-azurite & celadon-jade (`花青 + 石青 + 头绿`):
+  // crisp Xuan white in quiet gaps, serene celadon mist in weak harmonics, deep indigo-jade in formant cores
   const freqShift = Math.max(0, Math.min(1, vFreq));
   let r: number;
   let g: number;
   let b: number;
   let a: number;
-  if (t < 0.34) {
-    const k = t / 0.34;
-    r = 178 + (104 - 178) * k;
-    g = 205 + (158 - 205) * k;
-    b = 197 + (153 - 197) * k;
-    a = k * 0.56;
-  } else if (t < 0.70) {
-    const k = (t - 0.34) / 0.36;
-    r = 104 + (42 - 104) * k;
-    g = 158 + (105 - 158) * k;
-    b = 153 + (109 - 153) * k;
-    a = 0.56 + k * 0.30;
+  if (t < 0.32) {
+    const k = t / 0.32;
+    r = 182 + (112 - 182) * k;
+    g = 204 + (152 - 204) * k;
+    b = 198 + (154 - 198) * k;
+    a = k * 0.48;
+  } else if (t < 0.68) {
+    const k = (t - 0.32) / 0.36;
+    r = 112 + (44 - 112) * k;
+    g = 152 + (96 - 152) * k;
+    b = 154 + (106 - 154) * k;
+    a = 0.48 + k * 0.34;
   } else {
-    const k = (t - 0.70) / 0.30;
-    r = 42 + (20 - 42) * k;
-    g = 105 + (55 - 105) * k;
-    b = 109 + (62 - 109) * k;
-    a = 0.86 + k * 0.11;
+    const k = (t - 0.68) / 0.32;
+    r = 44 + (22 - 44) * k;
+    g = 96 + (54 - 96) * k;
+    b = 106 + (66 - 106) * k;
+    a = 0.82 + k * 0.15;
   }
   // Subtle malachite warmth in mid-upper hills, deeper pine-ink shadow at valley base
   const midLift = Math.sin(freqShift * Math.PI);

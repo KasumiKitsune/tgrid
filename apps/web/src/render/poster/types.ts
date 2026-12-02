@@ -103,6 +103,8 @@ export interface PosterPrefs {
   showPitch: boolean;
   pngScale: PosterPngScale;
   pureVisual: boolean;
+  /** Optional deterministic seed for constrained procedural art backgrounds (e.g. Song/Ming fan landscape). */
+  bgSeed?: number;
 }
 
 export interface PosterConfig extends PosterPrefs {

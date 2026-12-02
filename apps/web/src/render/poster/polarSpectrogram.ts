@@ -128,10 +128,8 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
   const maxCol = Math.max(0, specCols - 1);
   const maxRow = Math.max(0, specRows - 1);
 
-  const sampleSpec = (uTime: number, uFreq: number): number => {
-    if (!spec || specCols < 2 || specRows < 2) return 0;
+  const sampleBilinear = (uTime: number, uFreq: number): number => {
     const tx = Math.max(0, Math.min(maxCol - 0.001, uTime * maxCol));
-    // Rust spectrogram row 0 = maxFreq, row maxRow = 0 Hz
     const fy = Math.max(0, Math.min(maxRow - 0.001, (1.0 - uFreq) * maxRow));
     const x0 = tx | 0;
     const y0 = fy | 0;
@@ -141,11 +139,25 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
     const wy = fy - y0;
     const r0 = y0 * specCols;
     const r1 = y1 * specCols;
-    const v00 = spec[r0 + x0];
-    const v10 = spec[r0 + x1];
-    const v01 = spec[r1 + x0];
-    const v11 = spec[r1 + x1];
-    return (v00 * (1 - wx) + v10 * wx) * (1 - wy) + (v01 * (1 - wx) + v11 * wx) * wy;
+    return (
+      (spec![r0 + x0] * (1 - wx) + spec![r0 + x1] * wx) * (1 - wy) +
+      (spec![r1 + x0] * (1 - wx) + spec![r1 + x1] * wx) * wy
+    );
+  };
+
+  // Anti-aliased angular box-filtered lookup preventing angular moire on inner radii
+  const sampleSpec = (uTime: number, uFreq: number, rPt: number): number => {
+    if (!spec || specCols < 2 || specRows < 2) return 0;
+    const arcPx = Math.max(24, ((totalDeg * Math.PI) / 180.0) * rPt * pxPerPt);
+    const colsPerOutPx = specCols / arcPx;
+    if (colsPerOutPx <= 1.35) {
+      return sampleBilinear(uTime, uFreq);
+    }
+    const du = Math.min(0.006, (0.38 * colsPerOutPx) / specCols);
+    const c = sampleBilinear(uTime, uFreq);
+    const l = sampleBilinear(Math.max(0, uTime - du), uFreq);
+    const rr = sampleBilinear(Math.min(1, uTime + du), uFreq);
+    return 0.5 * c + 0.25 * (l + rr);
   };
 
   if (style === 'vinyl') {
@@ -199,7 +211,7 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
         if (spec && inActiveArc && r >= rSpecIn && r <= rSpecOut) {
           const uTime = (angMod - startDeg) / totalDeg;
           const uFreq = (r - rSpecIn) / specSpan;
-          const rawVal = sampleSpec(uTime, uFreq);
+          const rawVal = sampleSpec(uTime, uFreq, r);
           // Smooth tonal curve: lift delicate low-level harmonic texture & gently roll highlights into luminous gold
           let vTone = rawVal > 0 ? Math.pow(rawVal, 0.84) : 0;
           if (vTone > 0.72) {
@@ -212,6 +224,13 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
           rc = lutR[li];
           gc = lutG[li];
           bc = lutB[li];
+          // Subtle archival silver-blue luster on high-frequency sibilants / whispers
+          if (uFreq > 0.62 && vTone > 0.08) {
+            const hiMix = ((uFreq - 0.62) / 0.38) * Math.min(1.0, vTone * 1.4) * 0.28;
+            rc = rc * (1.0 - hiMix) + 178.0 * hiMix;
+            gc = gc * (1.0 - hiMix) + 198.0 * hiMix;
+            bc = bc * (1.0 - hiMix) + 216.0 * hiMix;
+          }
         }
 
         const gWave = Math.sin(r * 7.2);
@@ -265,9 +284,10 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
         }
 
         const off = rowOff + px * 4;
-        out[off] = rc < 0 ? 0 : rc > 255 ? 255 : rc | 0;
-        out[off + 1] = gc < 0 ? 0 : gc > 255 ? 255 : gc | 0;
-        out[off + 2] = bc < 0 ? 0 : bc > 255 ? 255 : bc | 0;
+        // Physical print reflectance clamp [18, 244] (no digital 0/255 clipping)
+        out[off] = rc < 18 ? 18 : rc > 244 ? 244 : rc | 0;
+        out[off + 1] = gc < 18 ? 18 : gc > 244 ? 244 : gc | 0;
+        out[off + 2] = bc < 18 ? 18 : bc > 244 ? 244 : bc | 0;
         out[off + 3] = (alpha * 255.0 + 0.5) | 0;
       }
     }
@@ -315,7 +335,7 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
       const r = Math.sqrt(r2);
       const uTime = Math.max(0.0, Math.min(1.0, (phiDeg - startDeg) / totalDeg));
       const uFreq = Math.max(0.0, Math.min(1.0, (r - rSpecIn) / specSpan));
-      const val = spec ? sampleSpec(uTime, uFreq) : 0.0;
+      const val = spec ? sampleSpec(uTime, uFreq, r) : 0.0;
       const li = Math.max(0, Math.min(255, (val * 255.0 + 0.5) | 0));
       let rc = lutR[li];
       let gc = lutG[li];

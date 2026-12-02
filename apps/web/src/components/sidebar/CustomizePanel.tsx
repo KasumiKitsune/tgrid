@@ -201,6 +201,7 @@ const FLOATING_ITEM_ICONS: Partial<Record<string, IconName>> = {
   'tier-name': 'edit',
   'tier-visibility': 'hideTier',
   'tier-solo': 'layers',
+  'tier-insert': 'addIntervalTier',
   'tier-duplicate': 'duplicateTier',
   'tier-move': 'navVertical',
   'tier-clear': 'clear',
@@ -210,7 +211,7 @@ const FLOATING_ITEM_ICONS: Partial<Record<string, IconName>> = {
 const PRIMARY_ITEM_IDS = new Set(['iv-play', 'ml-merge', 'bnd-zero', 'pt-edit', 'tier-name']);
 const DANGER_ITEM_IDS = new Set(['iv-clear', 'ml-clear', 'bnd-delete', 'pt-delete', 'tier-clear', 'tier-delete']);
 const ICON_ONLY_ITEM_IDS = new Set(['iv-merge-left', 'iv-merge-right', 'iv-zoom', 'ml-zoom']);
-const DROPDOWN_ITEM_IDS = new Set(['iv-copy-to-tier', 'ml-align', 'bnd-project', 'pt-align', 'tier-duplicate']);
+const DROPDOWN_ITEM_IDS = new Set(['iv-copy-to-tier', 'ml-align', 'bnd-project', 'pt-align', 'tier-insert', 'tier-duplicate']);
 
 interface PendingConflict {
   actionId: string;

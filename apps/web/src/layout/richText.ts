@@ -4,7 +4,7 @@ import { isValidPraatTrigraphAt } from './praatTrigraphCodes.ts';
 export const IPA_FONT_STACK =
   '"TGrid IPA Sans", "Andika", "Charis SIL", "Doulos SIL", "Gentium Plus", "Gentium Book Plus", "Segoe UI", "Lucida Grande", "Helvetica Neue", "Geneva", "Cambria", "Lucida Sans Unicode", "Noto Sans", "DejaVu Sans", "Liberation Sans", "FreeSans", "Inter", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", sans-serif';
 export const SERIF_FONT_STACK =
-  '"TGrid IPA Serif", "Charis SIL", "Gentium Plus", "Doulos SIL", "Times New Roman", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STZhongsong", "SimSun", "DejaVu Serif", "Noto Sans Symbols 2", serif';
+  '"TGrid IPA Serif", "Charis SIL", "Gentium Plus", "Doulos SIL", "Times New Roman", "Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", "Noto Serif CJK TC", "Songti SC", "STZhongsong", "SimSun", "DejaVu Serif", "Noto Sans Symbols 2", serif';
 export const SANS_FONT_STACK =
   '"Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Source Han Sans SC", "Microsoft YaHei", "WenQuanYi Micro Hei", system-ui, -apple-system, sans-serif';
 export const MONO_FONT_STACK =

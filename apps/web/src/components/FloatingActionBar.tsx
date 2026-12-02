@@ -10,7 +10,8 @@ import React, {
   useState
 } from 'react';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
-import type { TextGrid } from '../bridge/types';
+import type { TextGrid, TierKind } from '../bridge/types';
+import type { BatchInsertPosition } from '../corpus/batchTierOps';
 import { resolveTierScaleMode } from '../layout/computeLayout';
 import {
   decodeTrigraphGlossSync,
@@ -90,9 +91,16 @@ export interface FloatingActionBarProps {
   onManualSplitInterval?: (tierIndex: number, itemIndex: number) => boolean;
   onRealignContiguousSelection?: () => Promise<boolean>;
   onOpenVad?: (opts?: import('./sidebar/VadPanel').VadOpenOptions) => void;
+  corpusItemCount?: number;
+  onBatchDeleteCorpusTier?: (tierIndex: number) => void;
+  onBatchInsertCorpusTier?: (opts: {
+    kind: TierKind;
+    position: BatchInsertPosition;
+    anchorTierIndex?: number;
+  }) => void;
 }
 
-type PopoverId = 'time' | 'split' | 'align' | 'project' | 'duplicate' | 'style' | 'more';
+type PopoverId = 'time' | 'split' | 'align' | 'project' | 'insert' | 'duplicate' | 'delete' | 'style' | 'more';
 
 const PATTERN_LABEL_ZH: Record<PatternKind, string> = {
   none: '纯灰填充',
@@ -529,7 +537,10 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       onOpenSplitModal,
       onManualSplitInterval,
       onRealignContiguousSelection,
-      onOpenVad
+      onOpenVad,
+      corpusItemCount = 0,
+      onBatchDeleteCorpusTier,
+      onBatchInsertCorpusTier
     },
     ref
   ) => {
@@ -583,10 +594,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     const toggleTierVisibility = useEditorStore((s) => s.toggleTierVisibility);
     const soloTier = useEditorStore((s) => s.soloTier);
     const showAllTiers = useEditorStore((s) => s.showAllTiers);
+    const insertTierAt = useEditorStore((s) => s.insertTierAt);
     const duplicateTier = useEditorStore((s) => s.duplicateTier);
     const moveTier = useEditorStore((s) => s.moveTier);
     const clearTierText = useEditorStore((s) => s.clearTierText);
     const removeTierWithUndoToast = useEditorStore((s) => s.removeTierWithUndoToast);
+    const isCorpusMultiItem = corpusItemCount > 1;
 
     const styleDoc = useEditorStore((s) => s.styleDoc);
     const setIntervalStyle = useEditorStore((s) => s.setIntervalStyle);
@@ -4501,6 +4514,156 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 <span>{isSoloed ? (isCompact ? '全部' : '显示全部') : isCompact ? '仅看' : '仅看此层'}</span>
               </button>
             );
+          case 'tier-insert':
+            return (
+              <div key={id} className="fb-arch-anchor">
+                <button
+                  type="button"
+                  className={`fb-arch-btn ${openPop === 'insert' ? 'is-open' : ''}`}
+                  title={isCorpusMultiItem ? '插入新层（支持仅当前词条或批量全部词条）' : '在当前层上方或下方插入新层'}
+                  onClick={() => togglePop('insert')}
+                >
+                  <UiIcon name="addIntervalTier" size={13} />
+                  <span>{isCompact ? '加层' : '增加层'}</span>
+                  <ChevronIcon size={10} />
+                </button>
+                <AnchoredPopover open={openPop === 'insert'}>
+                  <div className="fb-arch-pop-title">
+                    {isCorpusMultiItem ? '当前词条插入新层' : '插入新层'}
+                  </div>
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item"
+                    onClick={() => {
+                      setOpenPop(null);
+                      insertTierAt(ti, 'intervalTier');
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="addIntervalTier" size={13} />
+                      <span>在上方插入区间层</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item"
+                    onClick={() => {
+                      setOpenPop(null);
+                      insertTierAt(ti + 1, 'intervalTier');
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="addIntervalTier" size={13} />
+                      <span>在下方插入区间层</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item"
+                    onClick={() => {
+                      setOpenPop(null);
+                      insertTierAt(ti + 1, 'textTier');
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="addPointTier" size={13} />
+                      <span>在下方插入点层</span>
+                    </span>
+                  </button>
+                  {isCorpusMultiItem && onBatchInsertCorpusTier && (
+                    <>
+                      <div className="fb-arch-pop-div" />
+                      <div className="fb-arch-pop-title">
+                        批量增加层（全部 {corpusItemCount} 条词条）
+                      </div>
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item is-rec"
+                        onClick={() => {
+                          setOpenPop(null);
+                          onBatchInsertCorpusTier({
+                            kind: 'intervalTier',
+                            position: 'above',
+                            anchorTierIndex: ti
+                          });
+                        }}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="addIntervalTier" size={13} />
+                          <span>上方插入区间层（全部词条）</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item is-rec"
+                        onClick={() => {
+                          setOpenPop(null);
+                          onBatchInsertCorpusTier({
+                            kind: 'intervalTier',
+                            position: 'below',
+                            anchorTierIndex: ti
+                          });
+                        }}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="addIntervalTier" size={13} />
+                          <span>下方插入区间层（全部词条）</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item"
+                        onClick={() => {
+                          setOpenPop(null);
+                          onBatchInsertCorpusTier({
+                            kind: 'textTier',
+                            position: 'below',
+                            anchorTierIndex: ti
+                          });
+                        }}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="addPointTier" size={13} />
+                          <span>下方插入点层（全部词条）</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item"
+                        onClick={() => {
+                          setOpenPop(null);
+                          onBatchInsertCorpusTier({
+                            kind: 'intervalTier',
+                            position: 'end'
+                          });
+                        }}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="addIntervalTier" size={13} />
+                          <span>末尾追加区间层（全部词条）</span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item"
+                        onClick={() => {
+                          setOpenPop(null);
+                          onBatchInsertCorpusTier({
+                            kind: 'textTier',
+                            position: 'end'
+                          });
+                        }}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="addPointTier" size={13} />
+                          <span>末尾追加点层（全部词条）</span>
+                        </span>
+                      </button>
+                    </>
+                  )}
+                </AnchoredPopover>
+              </div>
+            );
           case 'tier-duplicate':
             return (
               <div key={id} className="fb-arch-anchor">
@@ -4587,6 +4750,53 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
               </button>
             );
           case 'tier-delete':
+            if (isCorpusMultiItem && onBatchDeleteCorpusTier) {
+              return (
+                <div key={id} className="fb-arch-anchor">
+                  <button
+                    type="button"
+                    className={`fb-arch-btn is-danger ${openPop === 'delete' ? 'is-open' : ''}`}
+                    title="删除当前词条该层或批量删除全部词条中的该层"
+                    onClick={() => togglePop('delete')}
+                  >
+                    <UiIcon name="trash" size={13} />
+                    <span>{isCompact ? '删除' : '删除层级'}</span>
+                    <ChevronIcon size={10} />
+                  </button>
+                  <AnchoredPopover open={openPop === 'delete'} alignRight>
+                    <div className="fb-arch-pop-title">删除层级</div>
+                    <button
+                      type="button"
+                      className="fb-arch-pop-item is-danger"
+                      onClick={() => {
+                        setOpenPop(null);
+                        removeTierWithUndoToast(ti);
+                      }}
+                    >
+                      <span className="fb-arch-pop-lead">
+                        <UiIcon name="trash" size={13} />
+                        <span>仅删除当前词条该层</span>
+                      </span>
+                    </button>
+                    <div className="fb-arch-pop-div" />
+                    <button
+                      type="button"
+                      className="fb-arch-pop-item is-danger"
+                      disabled={tg.tiers.length <= 1}
+                      onClick={() => {
+                        setOpenPop(null);
+                        onBatchDeleteCorpusTier(ti);
+                      }}
+                    >
+                      <span className="fb-arch-pop-lead">
+                        <UiIcon name="trash" size={13} />
+                        <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
+                      </span>
+                    </button>
+                  </AnchoredPopover>
+                </div>
+              );
+            }
             return (
               <button
                 key={id}
@@ -4682,6 +4892,88 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 </span>
               </button>
             );
+          case 'tier-insert':
+            return (
+              <React.Fragment key={id}>
+                <button
+                  type="button"
+                  className="fb-arch-pop-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    insertTierAt(ti, 'intervalTier');
+                  }}
+                >
+                  <span className="fb-arch-pop-lead">
+                    <UiIcon name="addIntervalTier" size={13} />
+                    <span>在上方插入区间层</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="fb-arch-pop-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    insertTierAt(ti + 1, 'intervalTier');
+                  }}
+                >
+                  <span className="fb-arch-pop-lead">
+                    <UiIcon name="addIntervalTier" size={13} />
+                    <span>在下方插入区间层</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="fb-arch-pop-item"
+                  onClick={() => {
+                    setOpenPop(null);
+                    insertTierAt(ti + 1, 'textTier');
+                  }}
+                >
+                  <span className="fb-arch-pop-lead">
+                    <UiIcon name="addPointTier" size={13} />
+                    <span>在下方插入点层</span>
+                  </span>
+                </button>
+                {isCorpusMultiItem && onBatchInsertCorpusTier && (
+                  <>
+                    <button
+                      type="button"
+                      className="fb-arch-pop-item"
+                      onClick={() => {
+                        setOpenPop(null);
+                        onBatchInsertCorpusTier({
+                          kind: 'intervalTier',
+                          position: 'below',
+                          anchorTierIndex: ti
+                        });
+                      }}
+                    >
+                      <span className="fb-arch-pop-lead">
+                        <UiIcon name="addIntervalTier" size={13} />
+                        <span>批量插入区间层（全部 {corpusItemCount} 条词条）</span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="fb-arch-pop-item"
+                      onClick={() => {
+                        setOpenPop(null);
+                        onBatchInsertCorpusTier({
+                          kind: 'textTier',
+                          position: 'below',
+                          anchorTierIndex: ti
+                        });
+                      }}
+                    >
+                      <span className="fb-arch-pop-lead">
+                        <UiIcon name="addPointTier" size={13} />
+                        <span>批量插入点层（全部 {corpusItemCount} 条词条）</span>
+                      </span>
+                    </button>
+                  </>
+                )}
+              </React.Fragment>
+            );
           case 'tier-duplicate':
             return (
               <React.Fragment key={id}>
@@ -4767,20 +5059,37 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             );
           case 'tier-delete':
             return (
-              <button
-                key={id}
-                type="button"
-                className="fb-arch-pop-item is-danger"
-                onClick={() => {
-                  setOpenPop(null);
-                  removeTierWithUndoToast(ti);
-                }}
-              >
-                <span className="fb-arch-pop-lead">
-                  <UiIcon name="trash" size={13} />
-                  <span>删除此层级</span>
-                </span>
-              </button>
+              <React.Fragment key={id}>
+                <button
+                  type="button"
+                  className="fb-arch-pop-item is-danger"
+                  onClick={() => {
+                    setOpenPop(null);
+                    removeTierWithUndoToast(ti);
+                  }}
+                >
+                  <span className="fb-arch-pop-lead">
+                    <UiIcon name="trash" size={13} />
+                    <span>{isCorpusMultiItem ? '仅删除当前词条该层' : '删除此层级'}</span>
+                  </span>
+                </button>
+                {isCorpusMultiItem && onBatchDeleteCorpusTier && (
+                  <button
+                    type="button"
+                    className="fb-arch-pop-item is-danger"
+                    disabled={tg.tiers.length <= 1}
+                    onClick={() => {
+                      setOpenPop(null);
+                      onBatchDeleteCorpusTier(ti);
+                    }}
+                  >
+                    <span className="fb-arch-pop-lead">
+                      <UiIcon name="trash" size={13} />
+                      <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
+                    </span>
+                  </button>
+                )}
+              </React.Fragment>
             );
           default:
             return null;

@@ -9,7 +9,9 @@ import {
   POSTER_SANS_STACK,
   escapeXml,
   fmtNum,
-  hasCombiningMarks,
+  formatPosterCellText,
+  isAuxiliaryVadTier,
+  isSilentOrPauseToken,
   isTierIpaLike,
   renderPrintMarksSvg,
   resolvePosterText,
@@ -37,23 +39,42 @@ export interface RenderRisographParams {
   previewMode: boolean;
 }
 
+/**
+ * Calibrated Authentic Risograph Soy-Ink Palette (1:1 parity with render_riso_v2.py):
+ * Munken Cream 240g + Sunflower Yellow + Fluorescent Pink + Aqua-Cyan + Deep Indigo-Navy
+ */
 const RISO = {
-  paper: '#F8F4EA',
-  paperDeep: '#EDE5D5',
-  pink: '#FF5277',
-  cyan: '#00A5C8',
-  yellow: '#FFD026',
-  navy: '#172A42',
-  muted: '#5A6778'
-};
+  paper: '#F6F1E7',
+  paperLight: '#FAF6EE',
+  paperDeep: '#EDE4D3',
+  creamKo: '#F6F2E8',
+  yellow: '#F6C810',
+  pink: '#F6386F',
+  cyan: '#059AC3',
+  navy: '#182A46',
+  muted: '#536275'
+} as const;
 
 type InkKey = 'pink' | 'yellow' | 'cyan';
 
+/** Physical 4-drum mechanical misregistration offsets (0.5x scale of 1800x2400px master). */
 const PLATE_OFFSET: Record<InkKey, { dx: number; dy: number }> = {
-  pink: { dx: 1.5, dy: -1.1 },
-  cyan: { dx: -1.35, dy: 1.2 },
-  yellow: { dx: 1.65, dy: 1.25 }
+  yellow: { dx: 2.0, dy: 1.5 },
+  pink: { dx: -1.5, dy: -1.0 },
+  cyan: { dx: 1.5, dy: -1.5 }
 };
+
+/** Exact 6-card kinetic ink / contrasting underprint pairing cycle from render_riso_v2.py. */
+const CARD_INK_CYCLE: ReadonlyArray<{ ink: InkKey; under: InkKey }> = [
+  { ink: 'pink', under: 'yellow' },
+  { ink: 'yellow', under: 'pink' },
+  { ink: 'cyan', under: 'yellow' },
+  { ink: 'pink', under: 'cyan' },
+  { ink: 'yellow', under: 'cyan' },
+  { ink: 'cyan', under: 'pink' }
+];
+
+const STAGGER_DY_PT: readonly number[] = [0, 21, -7, 18, 4, 23];
 
 const TONE_VOWEL_MAP: Record<string, string[]> = {
   a: ['ā', 'á', 'ǎ', 'à', 'a'],
@@ -64,6 +85,10 @@ const TONE_VOWEL_MAP: Record<string, string[]> = {
   v: ['ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü'],
   ü: ['ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü']
 };
+
+const COMBINING_CHECK_RE = /\p{M}/u;
+const NON_IPA_BRACKET_RE =
+  /^(?:S\d+|SPK\s*[A-Za-z0-9]+|Speaker\s*[A-Za-z0-9]+|chuckle|laugh|laughter|breath|inhale|exhale|pause|sil|silence|sp|spn|sigh|cough|throat|tsk|click|lip|sniff|noise|music|whisper)$/i;
 
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -76,16 +101,16 @@ function mulberry32(seed: number): () => number {
 }
 
 function renderRisoCottonFibersPath(w: number, h: number, bleed: number): string {
-  const rng = mulberry32(908172);
+  const rng = mulberry32(202801);
   const segs: string[] = [];
-  const xMin = -bleed + 10;
-  const xSpan = w + 2 * bleed - 20;
-  const yMin = -bleed + 10;
-  const ySpan = h + 2 * bleed - 20;
-  for (let i = 0; i < 380; i++) {
+  const xMin = -bleed + 8;
+  const xSpan = w + 2 * bleed - 16;
+  const yMin = -bleed + 8;
+  const ySpan = h + 2 * bleed - 16;
+  for (let i = 0; i < 360; i++) {
     const x0 = xMin + rng() * xSpan;
     const y0 = yMin + rng() * ySpan;
-    const ln = 2.8 + rng() * 7.5;
+    const ln = 2.6 + rng() * 7.2;
     const ang = rng() * Math.PI * 2;
     segs.push(
       `M${fmtNum(x0, 1)} ${fmtNum(y0, 1)}L${fmtNum(x0 + Math.cos(ang) * ln, 1)} ${fmtNum(y0 + Math.sin(ang) * ln, 1)}`
@@ -101,18 +126,13 @@ function cleanDisplayTierName(raw: string): string {
     .replace(/\s{2,}/g, ' ');
 }
 
-function formatSpeakerLabel(rawName: string, speakerIdx: number, compact = false): string {
+function formatSpeakerTag(rawName: string, speakerIdx: number): string {
   const cleaned = cleanDisplayTierName(rawName || '');
-  if (!cleaned) return compact ? `SPK ${speakerIdx + 1}` : `说话人 ${speakerIdx + 1}`;
+  if (!cleaned) return `S${speakerIdx + 1}`;
   const m = cleaned.match(/^(?:speaker|spk)\s*([A-Za-z0-9]+)$/i);
-  if (m) {
-    const id = m[1].toUpperCase();
-    return compact ? `SPK ${id}` : `Speaker ${id}`;
-  }
+  if (m) return `S${m[1].toUpperCase()}`;
   const zh = cleaned.match(/^说话人\s*([A-Za-z0-9甲乙丙丁]+)$/);
-  if (zh) {
-    return compact ? `${zh[1]}` : `说话人 ${zh[1]}`;
-  }
+  if (zh) return `S${zh[1]}`;
   return cleaned;
 }
 
@@ -166,23 +186,21 @@ function sanitizeRawMark(raw: string): string {
     .trim();
 }
 
-function humanizePointForPill(rawMark: string, customNote?: string): string {
+function humanizePointForStamp(rawMark: string, customNote?: string): string {
   if (customNote && customNote.trim()) return customNote.trim();
   const s = resolvePosterText(rawMark);
   if (!s) return '';
 
-  // Mandarin tones & ToBI prosody
-  if (/^!?T1\b/.test(s) || /^!?T1\[/.test(s)) return '一声 55';
-  if (/^!?T2\b/.test(s) || /^!?T2\[/.test(s)) return '二声 35';
-  if (/^!?T3\b/.test(s) || /^!?T3\[/.test(s)) return '三声 21';
-  if (/^!?T4\b/.test(s) || /^!?T4\[/.test(s)) return '四声 51';
-  if (/^T0\b/.test(s) || /^T0\[/.test(s)) return '轻声';
+  if (/^!?T1(?:\[|\b)/.test(s)) return '一声 55';
+  if (/^!?T2(?:\[|\b)/.test(s)) return '二声 35';
+  if (/^!?T3(?:\[|\b)/.test(s)) return '三声 21';
+  if (/^!?T4(?:\[|\b)/.test(s)) return '四声 51';
+  if (/^T0(?:\[|\b)/.test(s)) return '轻声';
   if (s === 'H*') return '重音焦点';
   if (s === '!H*') return '次重音';
   if (s.includes('H-L%') || s.includes('B4')) return '句末降调';
   if (s.includes('H-') || s.includes('L-')) return '短语停顿';
 
-  // Dialogue & acoustic event markers (never leak ugly snake_case into narrow pills)
   if (/retroflex[_ ]?sibilant/i.test(s)) return '卷舌音 ʂ';
   if (/dental[_ ]?sibilant/i.test(s)) return '平舌音 s';
   if (/contrastive[_ ]?focus|intensity[_ ]?max/i.test(s)) return '重读强调';
@@ -195,113 +213,32 @@ function humanizePointForPill(rawMark: string, customNote?: string): string {
     if (!rest || /^onset$/i.test(rest)) return '';
     return sanitizeRawMark(rest);
   }
-
   return sanitizeRawMark(s);
 }
 
-interface PointDirectoryEntry {
-  idx: number;
-  time: number;
-  primaryTag: string;
-  detailNote: string;
-  inkKey: InkKey;
+function extractBracketIpa(str: string): string[] {
+  const matches: string[] = [];
+  const re = /\[([^\]]+)\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(str)) !== null) {
+    const inner = m[1].trim();
+    if (!inner || NON_IPA_BRACKET_RE.test(inner)) continue;
+    if (
+      IPA_CHAR_RE.test(inner) ||
+      COMBINING_CHECK_RE.test(inner) ||
+      (/^[a-zːˈˌ.]+$/i.test(inner) && inner.length <= 5)
+    ) {
+      matches.push(inner);
+    }
+  }
+  return matches;
 }
 
-function buildPointDirectoryEntry(
-  pt: { idx: number; time: number; mark: string },
-  customNote: string | undefined,
-  inkKey: InkKey
-): PointDirectoryEntry {
-  const raw = resolvePosterText(pt.mark);
-  const userNote = (customNote || '').trim();
-
-  if (userNote) {
-    return {
-      idx: pt.idx,
-      time: pt.time,
-      primaryTag: sanitizeRawMark(raw) || `P${pt.idx + 1}`,
-      detailNote: userNote,
-      inkKey
-    };
-  }
-
-  // Turn onset events (clean editorial display in the bottom directory!)
-  const turnOnset = raw.match(/^Turn(\d+)[_ ]?Speaker[_ ]?([A-Za-z0-9]+)[_ ]?onset$/i);
-  if (turnOnset) {
-    return {
-      idx: pt.idx,
-      time: pt.time,
-      primaryTag: `轮次 ${turnOnset[1]} 起始`,
-      detailNote: `Speaker ${turnOnset[2].toUpperCase()}`,
-      inkKey
-    };
-  }
-
-  // Dialogue & acoustic event landmarks
-  if (/retroflex[_ ]?sibilant/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '卷舌擦音 ʂ', detailNote: 'Retroflex sibilant', inkKey };
-  }
-  if (/dental[_ ]?sibilant/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '平舌擦音 s', detailNote: 'Dental sibilant', inkKey };
-  }
-  if (/contrastive[_ ]?focus|intensity[_ ]?max/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '重读峰值', detailNote: 'Intensity focus peak', inkKey };
-  }
-  if (/chuckle|laugh/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '轻笑回应', detailNote: 'Paralinguistic chuckle', inkKey };
-  }
-  if (/final[_ ]?falling/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '句末降调', detailNote: 'Final falling contour', inkKey };
-  }
-  if (/emphatic/i.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: '高调强调', detailNote: 'Emphatic response', inkKey };
-  }
-
-  // Mandarin tones & ToBI labels — keep scholarly code + crisp Chinese gloss (parity with Vinyl/Bauhaus)
-  if (/^!?T1(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '一声高平调', inkKey };
-  }
-  if (/^!?T2(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '二声扬升调', inkKey };
-  }
-  if (/^!?T3(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '三声低降调', inkKey };
-  }
-  if (/^!T4(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '四声连读微降', inkKey };
-  }
-  if (/^T4(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '四声全降调', inkKey };
-  }
-  if (/^T0(?:\[|\b)/.test(raw)) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '轻声短弱调', inkKey };
-  }
-  if (raw === 'H*') {
-    return { idx: pt.idx, time: pt.time, primaryTag: 'H*', detailNote: '重音焦点峰', inkKey };
-  }
-  if (raw === '!H*') {
-    return { idx: pt.idx, time: pt.time, primaryTag: '!H*', detailNote: '次重音阶降', inkKey };
-  }
-  if (raw.includes('H-L%') || raw.includes('B4')) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '句末降调收尾', inkKey };
-  }
-  if (raw.includes('H-') || raw.includes('L-')) {
-    return { idx: pt.idx, time: pt.time, primaryTag: raw, detailNote: '词间短语停顿', inkKey };
-  }
-
-  // Generic clean fallback
-  const cleaned = sanitizeRawMark(raw) || `节点 ${pt.idx + 1}`;
-  const sepMatch = cleaned.match(/^([^·:–—-]{1,22})\s*[·:–—-]\s*(.+)$/);
-  if (sepMatch) {
-    return {
-      idx: pt.idx,
-      time: pt.time,
-      primaryTag: sepMatch[1].trim(),
-      detailNote: sepMatch[2].trim(),
-      inkKey
-    };
-  }
-  return { idx: pt.idx, time: pt.time, primaryTag: cleaned, detailNote: '', inkKey };
+function stripBracketIpaForCard(str: string): { cleanText: string; hasChuckle: boolean; hasParaling: boolean } {
+  const hasChuckle = /\[(chuckle|laugh|laughter)\]/i.test(str);
+  const hasParaling = /\[(breath|inhale|exhale|sigh|tsk|cough|whisper|chuckle|laugh)\]/i.test(str);
+  const cleanText = str.replace(/\s*\[[^\]]+\]/g, '').replace(/"/g, '').trim();
+  return { cleanText, hasChuckle, hasParaling };
 }
 
 interface PiecewiseAxis {
@@ -351,13 +288,13 @@ function buildPiecewiseTimeAxis(
     if (m.t0 > cursor + 1e-4) {
       const gapDur = m.t0 - cursor;
       const isInternal = cursor > xmin + 1e-3 && m.t0 < xmax - 1e-3;
-      rawParts.push({ type: gapDur >= 0.5 && isInternal ? 'break' : 'time', t0: cursor, t1: m.t0 });
+      rawParts.push({ type: gapDur >= 0.75 && isInternal ? 'break' : 'time', t0: cursor, t1: m.t0 });
     }
     rawParts.push({ type: 'time', t0: m.t0, t1: m.t1 });
     cursor = m.t1;
   }
   if (xmax > cursor + 1e-4) {
-    rawParts.push({ type: xmax - cursor >= 0.85 ? 'break' : 'time', t0: cursor, t1: xmax });
+    rawParts.push({ type: xmax - cursor >= 1.1 ? 'break' : 'time', t0: cursor, t1: xmax });
   }
 
   const parts: Array<{ type: 'time' | 'break'; t0: number; t1: number }> = [];
@@ -370,7 +307,7 @@ function buildPiecewiseTimeAxis(
   }
 
   const breakCount = parts.filter((p) => p.type === 'break').length;
-  const breakGapPx = breakCount > 0 ? Math.min(26, Math.floor((totalWidth * 0.16) / breakCount)) : 0;
+  const breakGapPx = breakCount > 0 ? Math.min(22, Math.floor((totalWidth * 0.14) / breakCount)) : 0;
   const availSpeechPx = totalWidth - breakCount * breakGapPx;
   const totalSpeechDur = Math.max(
     0.05,
@@ -428,36 +365,33 @@ function buildPiecewiseTimeAxis(
 
 interface RisoCard {
   index: number;
+  num: string;
   xmin: number;
   xmax: number;
   mainText: string;
-  subLabel: string;
-  subLabelCompact: string;
+  topRightTag: string;
+  ipaLine: string;
+  stampText: string;
+  ink: InkKey;
+  under: InkKey;
+  isParaling: boolean;
   speakerIdx: number;
-  row1Text: string;
-  row2Tokens: Array<{ text: string; highlight: boolean }>;
-  toneTags: string[];
-  fallbackStamp: string;
-  inkKey: InkKey;
-  isDialogue: boolean;
 }
 
-function extractBracketIpa(str: string): string[] {
-  const matches: string[] = [];
-  const re = /\[([^\]]+)\]/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(str)) !== null) {
-    if (!/^(chuckle|laugh|breath|pause|silence|sigh|cough)$/i.test(m[1].trim())) {
-      matches.push(m[1].trim());
-    }
-  }
-  return matches;
+interface RisoModel {
+  cards: RisoCard[];
+  isDialogueMode: boolean;
+  speakerBreakdownLine: string;
+  allSpeechIntervals: Array<{ xmin: number; xmax: number }>;
 }
 
-function stripBracketIpaForCard(str: string): { cleanText: string; hasChuckle: boolean } {
-  const hasChuckle = /\[(chuckle|laugh)\]/i.test(str);
-  const cleanText = str.replace(/\s*\[[^\]]+\]/g, '').replace(/"/g, '').trim();
-  return { cleanText, hasChuckle };
+function inferStampFromText(text: string, speakerIdx: number, isDialogue: boolean, isParaling: boolean): string {
+  if (isParaling) return '非言语声学';
+  if (/[？?]$/.test(text)) return '升调疑问';
+  if (/[！!]$/.test(text)) return '洪亮发话';
+  if (/[…]+/.test(text)) return '拖音应答';
+  if (isDialogue) return speakerIdx === 0 ? '发话轮次' : '回应轮次';
+  return '语段印记';
 }
 
 function buildRisoCards(params: {
@@ -466,63 +400,61 @@ function buildRisoCards(params: {
   pointNotes: Record<string, string>;
   tMin: number;
   tMax: number;
-}): {
-  cards: RisoCard[];
-  isDialogueMode: boolean;
-  row1Tag: string;
-  row2Tag: string;
-  row3Tag: string;
-  layerSummary: string;
-  allSpeechIntervals: Array<{ xmin: number; xmax: number }>;
-} {
+}): RisoModel {
   const { intervalTiers, sortedPoints, pointNotes, tMin, tMax } = params;
   const duration = Math.max(0.01, tMax - tMin);
-  const inkCycle: InkKey[] = ['pink', 'yellow', 'cyan', 'pink', 'yellow', 'cyan', 'pink'];
+
+  const nonVadTiers = intervalTiers.filter((t) => !isAuxiliaryVadTier(t));
+  const effIntervalTiers = nonVadTiers.length > 0 ? nonVadTiers : intervalTiers;
 
   const allSpeechIntervals: Array<{ xmin: number; xmax: number }> = [];
-  for (const t of intervalTiers) {
+  for (const t of effIntervalTiers) {
     for (const iv of t.intervals) {
       if (iv.xmax <= tMin + 1e-6 || iv.xmin >= tMax - 1e-6) continue;
-      if (resolvePosterText(iv.text) !== '') {
+      if (!isSilentOrPauseToken(iv.text)) {
         allSpeechIntervals.push({ xmin: Math.max(tMin, iv.xmin), xmax: Math.min(tMax, iv.xmax) });
       }
     }
   }
 
-  // Detect parallel multi-speaker dialogue (2+ speaker tiers, or 2 non-umbrella alternating tiers)
-  const speakerTiers = intervalTiers.filter((t) => /speaker|说话人|spk|甲|乙/i.test(t.name || ''));
+  // Detect parallel multi-speaker dialogue
+  const speakerTiers = effIntervalTiers.filter((t) => /speaker|说话人|spk|甲|乙/i.test(t.name || ''));
   const isTwoParallelNonIpa =
-    intervalTiers.length === 2 &&
-    !isTierIpaLike(intervalTiers[0]) &&
-    !isTierIpaLike(intervalTiers[1]) &&
-    intervalTiers[0].intervals.filter((iv) => resolvePosterText(iv.text) !== '').length >= 2 &&
-    intervalTiers[1].intervals.filter((iv) => resolvePosterText(iv.text) !== '').length >= 2;
+    effIntervalTiers.length === 2 &&
+    !isTierIpaLike(effIntervalTiers[0]) &&
+    !isTierIpaLike(effIntervalTiers[1]) &&
+    effIntervalTiers[0].intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length >= 2 &&
+    effIntervalTiers[1].intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length >= 2;
 
   if (speakerTiers.length >= 2 || isTwoParallelNonIpa) {
-    const spkList = speakerTiers.length >= 2 ? speakerTiers : intervalTiers;
+    const spkList = speakerTiers.length >= 2 ? speakerTiers : effIntervalTiers;
+    const auxIpaTier = effIntervalTiers.find((t) => !spkList.includes(t) && isTierIpaLike(t)) ?? null;
     const rawTurns: Array<{
       speakerIdx: number;
-      speakerLabel: string;
-      speakerCompact: string;
+      speakerTag: string;
       xmin: number;
       xmax: number;
       rawText: string;
     }> = [];
 
+    const spkDurs = spkList.map(() => 0);
+
     spkList.forEach((st, sIdx) => {
-      const label = formatSpeakerLabel(st.name || '', sIdx, false);
-      const compact = formatSpeakerLabel(st.name || '', sIdx, true);
+      const spTag = formatSpeakerTag(st.name || '', sIdx);
       for (const iv of st.intervals) {
         if (iv.xmax <= tMin + 1e-6 || iv.xmin >= tMax - 1e-6) continue;
-        const txt = resolvePosterText(iv.text);
-        if (!txt) continue;
+        if (isSilentOrPauseToken(iv.text)) continue;
+        const cleanedSpoken = formatPosterCellText(iv.text, { stripSpeakerTag: true, dropPureParalinguistic: true });
+        if (!cleanedSpoken) continue;
+        const a = Math.max(tMin, iv.xmin);
+        const b = Math.min(tMax, iv.xmax);
+        spkDurs[sIdx] += b - a;
         rawTurns.push({
           speakerIdx: sIdx,
-          speakerLabel: label,
-          speakerCompact: compact,
-          xmin: Math.max(tMin, iv.xmin),
-          xmax: Math.min(tMax, iv.xmax),
-          rawText: txt
+          speakerTag: spTag,
+          xmin: a,
+          xmax: b,
+          rawText: resolvePosterText(iv.text)
         });
       }
     });
@@ -533,15 +465,7 @@ function buildRisoCards(params: {
       const prev = mergedTurns[mergedTurns.length - 1];
       const gap = prev ? turn.xmin - prev.xmax : 999;
       const combinedLen = prev ? splitGraphemes(prev.rawText).length + splitGraphemes(turn.rawText).length : 0;
-      const bothHaveBracket = prev && /\[/.test(prev.rawText) && /\[/.test(turn.rawText);
-      if (
-        prev &&
-        prev.speakerIdx === turn.speakerIdx &&
-        gap < 0.44 &&
-        !bothHaveBracket &&
-        combinedLen <= 24 &&
-        rawTurns.length > 6
-      ) {
+      if (prev && prev.speakerIdx === turn.speakerIdx && gap < 0.45 && combinedLen <= 22 && rawTurns.length > 6) {
         prev.xmax = turn.xmax;
         prev.rawText = `${prev.rawText} ${turn.rawText}`;
       } else {
@@ -550,148 +474,173 @@ function buildRisoCards(params: {
     }
 
     let finalTurns = mergedTurns;
-    if (finalTurns.length > 7) {
+    if (finalTurns.length > 6) {
       const groupSize = Math.ceil(finalTurns.length / 6);
       const grouped: typeof rawTurns = [];
       for (let i = 0; i < finalTurns.length; i += groupSize) {
         const chunk = finalTurns.slice(i, i + groupSize);
         grouped.push({
           speakerIdx: chunk[0].speakerIdx,
-          speakerLabel: chunk[0].speakerLabel,
-          speakerCompact: chunk[0].speakerCompact,
+          speakerTag: chunk[0].speakerTag,
           xmin: chunk[0].xmin,
           xmax: chunk[chunk.length - 1].xmax,
           rawText: chunk.map((c) => c.rawText).join(' ')
         });
       }
-      finalTurns = grouped;
+      finalTurns = grouped.slice(0, 6);
     }
 
     const cards: RisoCard[] = finalTurns.map((turn, idx) => {
-      const ipaList = extractBracketIpa(turn.rawText);
-      const { cleanText, hasChuckle } = stripBracketIpaForCard(turn.rawText);
-      const cleanWord = cleanText || turn.rawText;
+      const pair = CARD_INK_CYCLE[idx % CARD_INK_CYCLE.length];
+      const bracketIpa = extractBracketIpa(turn.rawText);
+      const { cleanText, hasChuckle, hasParaling } = stripBracketIpaForCard(turn.rawText);
+      const mainText = cleanText || turn.rawText;
+
+      let ipaTokens = bracketIpa;
+      if (!ipaTokens.length && auxIpaTier) {
+        ipaTokens = auxIpaTier.intervals
+          .filter(
+            (iv) =>
+              Math.min(turn.xmax, iv.xmax) - Math.max(turn.xmin, iv.xmin) > 0.006 && !isSilentOrPauseToken(iv.text)
+          )
+          .map((iv) => formatPosterCellText(iv.text, { preferRomanPart: true, dropPureParalinguistic: true }))
+          .filter(Boolean);
+      }
+
       const matchedPts = sortedPoints
         .filter((p) => p.time >= turn.xmin - 0.08 && p.time <= turn.xmax + 0.08)
-        .map((p) => humanizePointForPill(p.mark, pointNotes[String(p.idx)]))
+        .map((p) => humanizePointForStamp(p.mark, pointNotes[String(p.idx)]))
         .filter(Boolean);
       if (hasChuckle && !matchedPts.includes('轻笑回应')) {
         matchedPts.unshift('轻笑回应');
       }
-      const uniqueTags = Array.from(new Set(matchedPts));
-      const fallbackStamp = turn.speakerIdx === 0 ? '发话轮次' : '回应轮次';
+
+      const stampText =
+        matchedPts[0] || inferStampFromText(mainText, turn.speakerIdx, true, hasParaling && !ipaTokens.length);
+      const roleWord = turn.speakerIdx === 0 ? '发话' : '回应';
+
       return {
         index: idx,
+        num: String(idx + 1).padStart(2, '0'),
         xmin: turn.xmin,
         xmax: turn.xmax,
-        mainText: cleanWord,
-        subLabel: turn.speakerLabel,
-        subLabelCompact: turn.speakerCompact,
-        speakerIdx: turn.speakerIdx,
-        // In dialogue mode, avoid repeating identical bracket IPA in both Row 1 & Row 2;
-        // elevate extracted contrast IPA directly into Row 2's focal overprint badge row!
-        row1Text: '',
-        row2Tokens: ipaList.map((tok) => ({ text: tok, highlight: true })),
-        toneTags: uniqueTags,
-        fallbackStamp,
-        inkKey: inkCycle[idx % inkCycle.length],
-        isDialogue: true
+        mainText,
+        topRightTag: `${turn.speakerTag} · ${roleWord}`,
+        ipaLine: ipaTokens.length ? ipaTokens.join(' ') : '',
+        stampText,
+        ink: pair.ink,
+        under: pair.under,
+        isParaling: hasParaling && !ipaTokens.length,
+        speakerIdx: turn.speakerIdx
       };
     });
 
-    const cleanSpkNames = spkList.map((t, i) => formatSpeakerLabel(t.name || '', i, false));
-    const summary = `${duration.toFixed(2)} 秒  ·  ${cleanSpkNames.join(' / ')}${
-      sortedPoints.length ? `  ·  ${sortedPoints.length} 关键节点` : ''
-    }`;
+    const parts = spkList.slice(0, 3).map((st, idx) => {
+      const pct = Math.round((spkDurs[idx] / duration) * 100);
+      return `${formatSpeakerTag(st.name || '', idx)} ${pct}% (${spkDurs[idx].toFixed(2)}s)`;
+    });
+    const spokenSum = spkDurs.reduce((a, b) => a + b, 0);
+    const pausePct = Math.max(0, 100 - Math.round((spokenSum / duration) * 100));
+    if (pausePct >= 5) parts.push(`PAUSE ${pausePct}%`);
+
     return {
       cards,
       isDialogueMode: true,
-      row1Tag: '',
-      row2Tag: '对比音标',
-      row3Tag: sortedPoints.length ? '语调焦点' : '轮次',
-      layerSummary: summary,
+      speakerBreakdownLine: parts.join('  ·  '),
       allSpeechIntervals
     };
   }
 
-  // 0 interval tiers (audio-only mode): generate 5 clean rhythmic time cards
-  if (intervalTiers.length === 0) {
+  // 0 interval tiers (audio-only mode): 5 clean rhythmic time cards
+  if (effIntervalTiers.length === 0) {
     const segN = 5;
     const cards: RisoCard[] = [];
     for (let i = 0; i < segN; i++) {
+      const pair = CARD_INK_CYCLE[i % CARD_INK_CYCLE.length];
       const a = tMin + (i / segN) * duration;
       const b = tMin + ((i + 1) / segN) * duration;
       const matchedPts = sortedPoints
         .filter((p) => p.time >= a - 0.02 && p.time <= b + 0.02)
-        .map((p) => humanizePointForPill(p.mark, pointNotes[String(p.idx)]))
+        .map((p) => humanizePointForStamp(p.mark, pointNotes[String(p.idx)]))
         .filter(Boolean);
       cards.push({
         index: i,
+        num: String(i + 1).padStart(2, '0'),
         xmin: a,
         xmax: b,
-        mainText: String(i + 1).padStart(2, '0'),
-        subLabel: `${(b - a).toFixed(2)}s`,
-        subLabelCompact: `${(b - a).toFixed(2)}s`,
-        speakerIdx: -1,
-        row1Text: '',
-        row2Tokens: [],
-        toneTags: Array.from(new Set(matchedPts)),
-        fallbackStamp: '',
-        inkKey: inkCycle[i % inkCycle.length],
-        isDialogue: false
+        mainText: `SEG ${String(i + 1).padStart(2, '0')}`,
+        topRightTag: 'ACOUSTIC',
+        ipaLine: '',
+        stampText: matchedPts[0] || `${Math.round((b - a) * 1000)} MS`,
+        ink: pair.ink,
+        under: pair.under,
+        isParaling: false,
+        speakerIdx: -1
       });
     }
     return {
       cards,
       isDialogueMode: false,
-      row1Tag: '',
-      row2Tag: '',
-      row3Tag: sortedPoints.length ? '节点' : '',
-      layerSummary: `${duration.toFixed(2)} 秒  ·  纯声学版画`,
+      speakerBreakdownLine: `5 ACOUSTIC SEGMENTS  ·  ${duration.toFixed(2)}s SPAN${
+        sortedPoints.length ? `  ·  ${sortedPoints.length} LANDMARKS` : ''
+      }`,
       allSpeechIntervals
     };
   }
 
   // Hierarchical / General N-tier mapping (1..6 tiers)
   let tier0IsUmbrella = false;
-  if (intervalTiers.length >= 2) {
-    const r0Active = intervalTiers[0].intervals.filter(
-      (iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && resolvePosterText(iv.text) !== ''
+  if (effIntervalTiers.length >= 2) {
+    const r0Active = effIntervalTiers[0].intervals.filter(
+      (iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && !isSilentOrPauseToken(iv.text)
     );
-    const r1Active = intervalTiers[1].intervals.filter(
-      (iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && resolvePosterText(iv.text) !== ''
+    const r1Active = effIntervalTiers[1].intervals.filter(
+      (iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && !isSilentOrPauseToken(iv.text)
     );
-    if (r0Active.length <= 1 && r1Active.length >= 2) {
+    const r0AvgLen =
+      r0Active.reduce((acc, iv) => acc + splitGraphemes(resolvePosterText(iv.text)).length, 0) /
+      Math.max(1, r0Active.length);
+    if (
+      (r0Active.length <= 1 && r1Active.length >= 2) ||
+      (r0Active.length <= 3 && r0AvgLen >= 7.5 && r1Active.length >= 4 && !isTierIpaLike(effIntervalTiers[1]))
+    ) {
       tier0IsUmbrella = true;
     }
   }
 
   const wordTierIdx = tier0IsUmbrella ? 1 : 0;
-  const wordTier = intervalTiers[wordTierIdx];
-  const remaining = intervalTiers.filter((_, idx) => idx !== wordTierIdx && !(tier0IsUmbrella && idx === 0));
+  const wordTier = effIntervalTiers[wordTierIdx];
+  const remaining = effIntervalTiers.filter((_, idx) => idx !== wordTierIdx && !(tier0IsUmbrella && idx === 0));
 
   const pinyinTier = remaining.find((t) => /pinyin|arpabet|拼音|注音|syllable|音节/i.test(t.name || '')) ?? null;
   const restAfterPy = remaining.filter((t) => t !== pinyinTier);
-  const broadTier =
-    restAfterPy.find((t) => /broad|宽式|phoneme|音位/i.test(t.name || '')) ?? restAfterPy[0] ?? null;
-  const narrowTier =
-    restAfterPy.find((t) => t !== broadTier && /narrow|严式|allophone|音素|ipa/i.test(t.name || '')) ??
-    restAfterPy.find((t) => t !== broadTier) ??
+  const ipaTier =
+    restAfterPy.find((t) => /phoneme|broad|narrow|ipa|音位|音素|音标/i.test(t.name || '')) ??
+    restAfterPy.find((t) => isTierIpaLike(t)) ??
+    restAfterPy[0] ??
     null;
 
   let rawWords = wordTier.intervals
-    .filter((iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && resolvePosterText(iv.text) !== '')
-    .map((iv) => ({
-      xmin: Math.max(tMin, iv.xmin),
-      xmax: Math.min(tMax, iv.xmax),
-      text: resolvePosterText(iv.text)
-    }));
+    .filter((iv) => iv.xmax > tMin + 1e-6 && iv.xmin < tMax - 1e-6 && !isSilentOrPauseToken(iv.text))
+    .map((iv) => {
+      const raw = resolvePosterText(iv.text);
+      const isPara = /^\[.*\]$/.test(raw.trim());
+      const cleaned = formatPosterCellText(iv.text, { stripSpeakerTag: true, dropPureParalinguistic: false });
+      return {
+        xmin: Math.max(tMin, iv.xmin),
+        xmax: Math.min(tMax, iv.xmax),
+        text: cleaned || raw,
+        isPara
+      };
+    })
+    .filter((w) => w.text.length > 0);
 
   if (rawWords.length === 0) {
-    rawWords = [{ xmin: tMin, xmax: tMax, text: cleanDisplayTierName(wordTier.name || '语音片段') }];
+    rawWords = [{ xmin: tMin, xmax: tMax, text: cleanDisplayTierName(wordTier.name || '语音片段'), isPara: false }];
   }
 
-  if (rawWords.length > 7) {
+  // Cap at 6 cards for gallery-grade kinetic clarity
+  if (rawWords.length > 6) {
     const groupSize = Math.ceil(rawWords.length / 6);
     const grouped: typeof rawWords = [];
     for (let i = 0; i < rawWords.length; i += groupSize) {
@@ -699,81 +648,81 @@ function buildRisoCards(params: {
       grouped.push({
         xmin: chunk[0].xmin,
         xmax: chunk[chunk.length - 1].xmax,
-        text: chunk.map((c) => c.text).join(' ')
+        text: chunk.map((c) => c.text).join(' '),
+        isPara: chunk.every((c) => c.isPara)
       });
     }
-    rawWords = grouped;
+    rawWords = grouped.slice(0, 6);
   }
 
+  const wordTierLabel = cleanDisplayTierName(wordTier.name || 'UTTERANCE').toUpperCase();
+
   const cards: RisoCard[] = rawWords.map((w, idx) => {
+    const pair = CARD_INK_CYCLE[idx % CARD_INK_CYCLE.length];
     const overlapOk = (iv: { xmin: number; xmax: number }) =>
       Math.min(w.xmax, iv.xmax) - Math.max(w.xmin, iv.xmin) > 0.006;
 
     const pyList = pinyinTier
       ? pinyinTier.intervals
-          .filter((iv) => overlapOk(iv) && resolvePosterText(iv.text) !== '')
-          .map((iv) => resolvePosterText(iv.text))
+          .filter((iv) => overlapOk(iv) && !isSilentOrPauseToken(iv.text))
+          .map((iv) => formatPosterCellText(iv.text, { preferRomanPart: true, dropPureParalinguistic: true }))
+          .filter(Boolean)
       : [];
-    const subLabel = formatPronunciation(pyList, w.text);
+    const pyFormatted = formatPronunciation(pyList, w.text);
 
-    const broadList = broadTier
-      ? broadTier.intervals
-          .filter((iv) => overlapOk(iv) && resolvePosterText(iv.text) !== '')
-          .map((iv) => resolvePosterText(iv.text))
+    const ipaList = ipaTier
+      ? ipaTier.intervals
+          .filter((iv) => overlapOk(iv) && !isSilentOrPauseToken(iv.text))
+          .map((iv) => formatPosterCellText(iv.text, { preferRomanPart: true, dropPureParalinguistic: true }))
+          .filter(Boolean)
       : [];
-    const narrowList = narrowTier
-      ? narrowTier.intervals
-          .filter((iv) => overlapOk(iv) && resolvePosterText(iv.text) !== '')
-          .map((iv) => resolvePosterText(iv.text))
-      : [];
-
-    const broadSet = new Set(broadList);
-    const tokSrc = narrowList.length ? narrowList : broadTier && isTierIpaLike(broadTier) ? broadList : [];
-    const row2Tokens = tokSrc.slice(0, 12).map((tok) => ({
-      text: tok,
-      highlight: hasCombiningMarks(tok) && (!broadSet.has(tok) || /[\u0300-\u036f\u02de\u031a\u0320-\u033f]/.test(tok))
-    }));
 
     const matchedTones = sortedPoints
-      .filter((p) => p.time >= w.xmin - 0.015 && p.time <= w.xmax + 0.015)
-      .map((p) => humanizePointForPill(p.mark, pointNotes[String(p.idx)]))
+      .filter((p) => p.time >= w.xmin - 0.025 && p.time <= w.xmax + 0.025)
+      .map((p) => humanizePointForStamp(p.mark, pointNotes[String(p.idx)]))
       .filter(Boolean);
     const primaryTones = matchedTones.filter((t) => t !== '短语停顿');
-    const chosenTones = Array.from(new Set(primaryTones.length ? primaryTones : matchedTones));
+    const chosenTone = (primaryTones[0] || matchedTones[0] || '').trim();
 
-    const broadIsIpa = broadTier ? isTierIpaLike(broadTier) : false;
+    const topRightTag = w.isPara
+      ? 'PARALING'
+      : pyFormatted && !/[\u3400-\u9fff]/.test(pyFormatted) && pyFormatted.length <= 16
+        ? pyFormatted
+        : wordTierLabel.slice(0, 12);
+
+    const ipaLine = ipaList.length ? ipaList.join(' ') : pyFormatted && pyFormatted !== topRightTag ? pyFormatted : '';
+    const stampText = chosenTone || inferStampFromText(w.text, -1, false, w.isPara);
+
     return {
       index: idx,
+      num: String(idx + 1).padStart(2, '0'),
       xmin: w.xmin,
       xmax: w.xmax,
       mainText: w.text,
-      subLabel,
-      subLabelCompact: subLabel,
-      speakerIdx: -1,
-      row1Text: broadList.length
-        ? broadIsIpa
-          ? `/${broadList.join(' ')}/`
-          : broadList.join(' ')
-        : '',
-      row2Tokens: narrowList.length ? row2Tokens : [],
-      toneTags: chosenTones,
-      fallbackStamp: '',
-      inkKey: inkCycle[idx % inkCycle.length],
-      isDialogue: false
+      topRightTag,
+      ipaLine,
+      stampText,
+      ink: pair.ink,
+      under: pair.under,
+      isParaling: w.isPara,
+      speakerIdx: -1
     };
   });
 
-  const tierNames = intervalTiers.map((t) => cleanDisplayTierName(t.name)).filter(Boolean).slice(0, 4);
-  if (sortedPoints.length > 0) tierNames.push('声调');
-  const layerSummary = `${duration.toFixed(2)} 秒  ·  ${tierNames.join(' / ') || '语音印记'}`;
+  const activeDur = rawWords.reduce((acc, w) => acc + (w.xmax - w.xmin), 0);
+  const speechPct = Math.min(100, Math.round((activeDur / duration) * 100));
+  const tierNames = effIntervalTiers
+    .map((t) => cleanDisplayTierName(t.name).toUpperCase())
+    .filter(Boolean)
+    .slice(0, 3);
+  const speakerBreakdownLine = `${cards.length} CARDS  ·  SPEECH ${speechPct}% (${activeDur.toFixed(2)}s)  ·  ${
+    tierNames.join(' / ') || 'VOICEPRINT'
+  }`;
 
   return {
     cards,
     isDialogueMode: false,
-    row1Tag: broadTier ? truncateByGraphemes(cleanDisplayTierName(broadTier.name || '音标'), 44, `700 10px ${POSTER_SANS_STACK}`) : '',
-    row2Tag: narrowTier ? truncateByGraphemes(cleanDisplayTierName(narrowTier.name || '细节'), 44, `700 10px ${POSTER_SANS_STACK}`) : '',
-    row3Tag: sortedPoints.length ? '声调' : '',
-    layerSummary,
+    speakerBreakdownLine,
     allSpeechIntervals
   };
 }
@@ -796,16 +745,18 @@ function wrapCardText(text: string, maxW: number, fontSize: number): { lines: st
       const w2 = measurePx(right, css);
       if (w1 > maxW * 1.15 || w2 > maxW * 1.15) continue;
 
-      // Strongly reward natural punctuation/space breaks and penalize orphaned 1-char trailing fragments
       const prevChar = gs[i - 1];
       const nextChar = gs[i];
       const punctBonus = /[，。！？、；：,\s]/.test(prevChar) ? -110 : 0;
       const orphanPenalty =
-        splitGraphemes(right).length <= 1 || (splitGraphemes(right).length === 2 && /[！？。，?!.]/.test(gs[gs.length - 1]))
+        splitGraphemes(right).length <= 1 ||
+        (splitGraphemes(right).length === 2 && /[！？。，?!.]/.test(gs[gs.length - 1]))
           ? 70
           : 0;
-      // Avoid splitting mid-Latin word (e.g. `shī` or `TextGrid`)
-      const latinSplitPenalty = /[A-Za-zāáǎàēéěèīíǐìōóǒòūúǔùüǖǘǚǜ]/.test(prevChar) && /[A-Za-zāáǎàēéěèīíǐìōóǒòūúǔùüǖǘǚǜ]/.test(nextChar) ? 95 : 0;
+      const latinSplitPenalty =
+        /[A-Za-zāáǎàēéěèīíǐìōóǒòūúǔùüǖǘǚǜ]/.test(prevChar) && /[A-Za-zāáǎàēéěèīíǐìōóǒòūúǔùüǖǘǚǜ]/.test(nextChar)
+          ? 95
+          : 0;
       const balancePenalty = Math.abs(w1 - w2) * 0.25;
       const score = Math.max(w1, w2) + punctBonus + orphanPenalty + latinSplitPenalty + balancePenalty;
       if (score < minScore) {
@@ -819,14 +770,13 @@ function wrapCardText(text: string, maxW: number, fontSize: number): { lines: st
   let lines = tryWrap(fs);
   while (
     lines.some((ln) => measurePx(ln, `900 ${fs.toFixed(1)}px ${POSTER_SANS_STACK}`) > maxW) &&
-    fs > 12.2
+    fs > 11.5
   ) {
-    fs -= 1.0;
+    fs -= 0.8;
     lines = tryWrap(fs);
   }
-  // If short 2–5 grapheme phrase wrapped awkwardly, see if a tiny 1.5pt reduction fits on one punchy line
-  if (lines.length === 2 && splitGraphemes(text).length <= 5 && fs >= 14.5) {
-    const oneLineFs = Math.max(13.2, fs - 1.8);
+  if (lines.length === 2 && splitGraphemes(text).length <= 4 && fs >= 14.0) {
+    const oneLineFs = Math.max(13.0, fs - 1.5);
     if (measurePx(text, `900 ${oneLineFs.toFixed(1)}px ${POSTER_SANS_STACK}`) <= maxW) {
       return { lines: [text], effFontSize: oneLineFs };
     }
@@ -836,53 +786,52 @@ function wrapCardText(text: string, maxW: number, fontSize: number): { lines: st
   return { lines, effFontSize: fs };
 }
 
-function fitSubLabelText(
-  fullLabel: string,
-  compactLabel: string,
-  maxW: number,
-  baseSize = 11.4,
-  minSize = 9.0
-): { text: string; fontSize: number } {
-  for (let fs = baseSize; fs >= minSize; fs -= 0.5) {
-    if (measurePx(fullLabel, `700 ${fs.toFixed(1)}px ${POSTER_SANS_STACK}`) <= maxW) {
-      return { text: fullLabel, fontSize: fs };
-    }
-  }
-  if (compactLabel && compactLabel !== fullLabel) {
-    for (let fs = Math.min(baseSize, 10.6); fs >= minSize; fs -= 0.5) {
-      if (measurePx(compactLabel, `700 ${fs.toFixed(1)}px ${POSTER_SANS_STACK}`) <= maxW) {
-        return { text: compactLabel, fontSize: fs };
-      }
-    }
-    return {
-      text: truncateByGraphemes(compactLabel, maxW, `700 ${minSize.toFixed(1)}px ${POSTER_SANS_STACK}`),
-      fontSize: minSize
-    };
-  }
-  return {
-    text: truncateByGraphemes(fullLabel, maxW, `700 ${minSize.toFixed(1)}px ${POSTER_SANS_STACK}`),
-    fontSize: minSize
-  };
+/** 3-drum misregistered Risograph corner bullseye target (Pink / Cyan / Yellow). */
+function renderRegBullseyeSvg(cx: number, cy: number, r = 5.0): string {
+  const arm = r * 1.65;
+  const drawDrum = (col: string, dx: number, dy: number, op: number) =>
+    `<g transform="translate(${fmtNum(dx)} ${fmtNum(dy)})" stroke="${col}" stroke-opacity="${op}" stroke-width="0.85" fill="none">` +
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(r)}"/>` +
+    `<line x1="${fmtNum(cx - arm)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx + arm)}" y2="${fmtNum(cy)}"/>` +
+    `<line x1="${fmtNum(cx)}" y1="${fmtNum(cy - arm)}" x2="${fmtNum(cx)}" y2="${fmtNum(cy + arm)}"/>` +
+    `</g>`;
+  return (
+    `<g style="mix-blend-mode:multiply">` +
+    `<circle cx="${fmtNum(cx + PLATE_OFFSET.yellow.dx * 0.5)}" cy="${fmtNum(cy + PLATE_OFFSET.yellow.dy * 0.5)}" r="1.4" fill="${RISO.yellow}" fill-opacity="0.90"/>` +
+    drawDrum(RISO.pink, PLATE_OFFSET.pink.dx * 0.65, PLATE_OFFSET.pink.dy * 0.65, 0.85) +
+    drawDrum(RISO.cyan, PLATE_OFFSET.cyan.dx * 0.65, PLATE_OFFSET.cyan.dy * 0.65, 0.85) +
+    `</g>`
+  );
 }
 
-function renderRegMarkSvg(x: number, y: number): string {
-  const rOuter = 5.6;
-  const rInner = 2.0;
-  const arm = 11.5;
-  const mk = (col: string, dx: number, dy: number) =>
-    `<g transform="translate(${fmtNum(dx)} ${fmtNum(dy)})" stroke="${col}" stroke-opacity="0.76" stroke-width="0.82" fill="none" style="mix-blend-mode:multiply">` +
-    `<circle cx="${fmtNum(x)}" cy="${fmtNum(y)}" r="${rOuter}"/>` +
-    `<circle cx="${fmtNum(x)}" cy="${fmtNum(y)}" r="${rInner}"/>` +
-    `<line x1="${fmtNum(x - arm)}" y1="${fmtNum(y)}" x2="${fmtNum(x + arm)}" y2="${fmtNum(y)}"/>` +
-    `<line x1="${fmtNum(x)}" y1="${fmtNum(y - arm)}" x2="${fmtNum(x)}" y2="${fmtNum(y + arm)}"/>` +
-    `</g>`;
-  const yellowDot =
-    `<circle cx="${fmtNum(x + PLATE_OFFSET.yellow.dx * 0.55)}" cy="${fmtNum(y + PLATE_OFFSET.yellow.dy * 0.55)}" r="1.4" fill="${RISO.yellow}" fill-opacity="0.88" style="mix-blend-mode:multiply"/>`;
+/** Single-ink Navy registration bullseye used inside the bottom Venn proof. */
+function renderNavyBullseyeSvg(cx: number, cy: number, r = 8.0, op = 0.72): string {
+  const arm = r * 1.65;
   return (
-    yellowDot +
-    mk(RISO.pink, PLATE_OFFSET.pink.dx * 0.85, PLATE_OFFSET.pink.dy * 0.85) +
-    mk(RISO.cyan, PLATE_OFFSET.cyan.dx * 0.85, PLATE_OFFSET.cyan.dy * 0.85)
+    `<g stroke="${RISO.navy}" stroke-opacity="${op}" stroke-width="0.85" fill="none">` +
+    `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(r)}"/>` +
+    `<line x1="${fmtNum(cx - arm)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx + arm)}" y2="${fmtNum(cy)}"/>` +
+    `<line x1="${fmtNum(cx)}" y1="${fmtNum(cy - arm)}" x2="${fmtNum(cx)}" y2="${fmtNum(cy + arm)}"/>` +
+    `</g>`
   );
+}
+
+/** Build smooth full-width sinusoidal ribbon path (exact 0.5x geometry of render_riso_v2.py). */
+function buildHorizontalSineWavePath(xL: number, xR: number, centerY: number, ampY: number, baseThick: number): string {
+  const spanW = xR - xL;
+  const steps = 64;
+  const topPts: string[] = [];
+  const botPts: string[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const x = xL + u * spanW;
+    const ym = centerY + ampY * Math.sin(u * Math.PI * 2.4 - 0.4);
+    const thick = baseThick + baseThick * 0.32 * Math.cos(u * Math.PI * 3.0);
+    topPts.push(`${fmtNum(x, 1)} ${fmtNum(ym - thick * 0.5, 1)}`);
+    botPts.push(`${fmtNum(x, 1)} ${fmtNum(ym + thick * 0.5, 1)}`);
+  }
+  botPts.reverse();
+  return `M${topPts[0]}L${topPts.slice(1).join('L')}L${botPts.join('L')}Z`;
 }
 
 export function renderRisographPosterSvg(params: RenderRisographParams): {
@@ -910,6 +859,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   } = params;
 
   const isEmblem = config.framing === 'emblem_1_1';
+  const showEditorial = !isEmblem && !config.pureVisual;
   const trimW = 900.0;
   const trimH = isEmblem ? 900.0 : 1200.0;
   const bleed = config.includeBleed ? POSTER_BLEED_PT : 0;
@@ -947,63 +897,82 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     tMax
   });
 
-  const marginX = 68;
-  const contentLeft = marginX;
-  const contentRight = trimW - marginX;
-  const contentW = contentRight - contentLeft;
+  // Exact 0.5x margins from render_riso_v2.py (96..1704 px -> 48..852 pt)
+  const xL = 48.0;
+  const xR = 852.0;
+  const spanW = xR - xL;
 
-  const timeAxis = buildPiecewiseTimeAxis(tMin, tMax, model.allSpeechIntervals, contentLeft, contentRight);
+  const timeAxis = buildPiecewiseTimeAxis(tMin, tMax, model.allSpeechIntervals, xL, xR);
 
-  const showPointDirectory = !isEmblem && !config.pureVisual && sortedPoints.length > 0;
-  const hasAnyRow1 = model.cards.some((c) => Boolean(c.row1Text));
-  const hasAnyRow2 = model.cards.some((c) => c.row2Tokens.length > 0);
-  const hasAnyTone = model.cards.some((c) => c.toneTags.length > 0 || Boolean(c.fallbackStamp));
-
-  // Adaptive vertical stage architecture across 3:4 full poster (with/without directory) and 1:1 emblem
-  const waveTop = isEmblem ? 84 : config.pureVisual ? 116 : 216;
-  const waveH = isEmblem ? 50 : 46;
-  const specTop = waveTop + waveH + 8;
-  const specH = isEmblem ? 132 : showPointDirectory ? 114 : 122;
+  // Vertical stage coordinates (1:1 0.5x match for 900x1200 poster; cleanly adapted for emblem / pureVisual)
+  const waveTop = isEmblem ? 82.0 : config.pureVisual ? 112.0 : 221.0;
+  const waveH = isEmblem ? 50.0 : 56.0;
+  const specTop = waveTop + waveH + 4.0;
+  const specH = isEmblem ? 104.0 : 103.0;
   const specBot = specTop + specH;
 
-  const timeTickBaselineY = specBot + 22;
-  const ribbonTopY = specBot + 29;
+  const ribTopY = specBot + 21.0;
+  const blockBaseY = isEmblem ? 430.0 : config.pureVisual ? 492.0 : 569.0;
+  const blockH = isEmblem ? 118.0 : 132.0;
+  const sineCenterY = ribTopY + (blockBaseY - ribTopY) * 0.46;
+  const sineAmpY = isEmblem ? 22.0 : 34.0;
+  const sineThick = isEmblem ? 18.0 : 22.0;
 
-  // Compact vertical rhythm when bottom Point Directory is active; airy monumental rhythm otherwise
-  const blockBaseY = isEmblem
-    ? 444
-    : showPointDirectory
-      ? hasAnyRow1 && hasAnyRow2
-        ? 546
-        : 556
-      : config.pureVisual
-        ? 520
-        : 588;
-  const blockH = isEmblem ? 114 : showPointDirectory ? 104 : 110;
-  const staggerOffsets = showPointDirectory ? [0, 17, -5, 14, 3, 19, -2] : [0, 21, -6, 17, 4, 23, -2];
+  const yRowIpa = isEmblem ? 658.0 : config.pureVisual ? 734.0 : 782.5;
+  const yRowStamp = isEmblem ? 726.0 : config.pureVisual ? 814.0 : 857.5;
+  const yRowTime = isEmblem ? 778.0 : config.pureVisual ? 878.0 : 917.5;
 
   // --------------------------------------------------------------------------
-  // <defs>: Warm Cotton Paper Gradient + Pure-SVG Risograph Screen Grain Patterns
-  // (Zero <feTurbulence> / <feGaussianBlur> filters for fast, crisp vector export!)
+  // <defs>: Munken Cream Paper + Pure-SVG Rotated C2 Halftone Dot Screens
+  // (Zero <feGaussianBlur> / <feTurbulence> filters!)
   // --------------------------------------------------------------------------
   const grainDotColor = config.bgMode === 'transparent' ? '#FFFFFF' : RISO.paper;
+  const mkHalftonePattern = (id: string, angle: number, spacing: number, radius: number, color: string, opacity: number) =>
+    `<pattern id="${idPfx}${id}" width="${fmtNum(spacing, 2)}" height="${fmtNum(spacing, 2)}" patternUnits="userSpaceOnUse" patternTransform="rotate(${angle})">` +
+    `<circle cx="${fmtNum(spacing * 0.5, 2)}" cy="${fmtNum(spacing * 0.5, 2)}" r="${fmtNum(radius, 2)}" fill="${color}" fill-opacity="${fmtNum(opacity, 2)}"/>` +
+    `</pattern>`;
+
   const defs =
-    `<radialGradient id="${idPfx}paper-grad" gradientUnits="userSpaceOnUse" cx="${fmtNum(trimW * 0.5)}" cy="${fmtNum(trimH * 0.44)}" r="${fmtNum(trimW * 0.88)}">` +
-    `<stop offset="0%" stop-color="#FFFDF8"/>` +
+    `<radialGradient id="${idPfx}paper-grad" gradientUnits="userSpaceOnUse" cx="${fmtNum(trimW * 0.5)}" cy="${fmtNum(trimH * 0.42)}" r="${fmtNum(trimW * 0.9)}">` +
+    `<stop offset="0%" stop-color="${RISO.paperLight}"/>` +
     `<stop offset="68%" stop-color="${RISO.paper}"/>` +
     `<stop offset="100%" stop-color="${RISO.paperDeep}"/>` +
     `</radialGradient>` +
-    `<pattern id="${idPfx}ink-grain" width="5" height="5" patternUnits="userSpaceOnUse">` +
-    `<circle cx="1.2" cy="1.2" r="0.48" fill="${grainDotColor}" fill-opacity="0.14"/>` +
-    `<circle cx="3.7" cy="3.6" r="0.42" fill="${grainDotColor}" fill-opacity="0.11"/>` +
+    `<pattern id="${idPfx}ink-grain" width="4.5" height="4.5" patternUnits="userSpaceOnUse">` +
+    `<circle cx="1.1" cy="1.1" r="0.45" fill="${grainDotColor}" fill-opacity="0.14"/>` +
+    `<circle cx="3.3" cy="3.2" r="0.38" fill="${grainDotColor}" fill-opacity="0.10"/>` +
     `</pattern>` +
-    `<pattern id="${idPfx}paper-tooth" width="14" height="14" patternUnits="userSpaceOnUse">` +
-    `<circle cx="2.5" cy="3.5" r="0.55" fill="#B6A58B" fill-opacity="0.08"/>` +
-    `<circle cx="9.5" cy="10.5" r="0.45" fill="#9E8E76" fill-opacity="0.07"/>` +
-    `</pattern>`;
+    `<pattern id="${idPfx}paper-tooth" width="12" height="12" patternUnits="userSpaceOnUse">` +
+    `<circle cx="2.2" cy="3.0" r="0.52" fill="#B5A388" fill-opacity="0.09"/>` +
+    `<circle cx="8.4" cy="9.2" r="0.42" fill="#9A8970" fill-opacity="0.08"/>` +
+    `</pattern>` +
+    // Burst & Venn rich halftone screens (Yellow 15°, Pink 45°, Cyan 75°)
+    mkHalftonePattern('ht-y-burst', 15, 4.2, 1.48, RISO.yellow, 0.90) +
+    mkHalftonePattern('ht-p-burst', 45, 4.0, 1.24, RISO.pink, 0.78) +
+    mkHalftonePattern('ht-c-venn', 75, 4.0, 1.44, RISO.cyan, 0.88) +
+    mkHalftonePattern('ht-p-venn', 45, 4.0, 1.44, RISO.pink, 0.88) +
+    mkHalftonePattern('ht-y-venn', 15, 4.0, 1.48, RISO.yellow, 0.90) +
+    // Translucent ribbon & sine-wave halftone screens
+    mkHalftonePattern('ht-y-rib', 15, 3.8, 1.26, RISO.yellow, 0.76) +
+    mkHalftonePattern('ht-p-rib', 45, 3.6, 1.06, RISO.pink, 0.68) +
+    mkHalftonePattern('ht-c-rib', 75, 3.6, 1.06, RISO.cyan, 0.68) +
+    // Card off-register underprint halftone screens
+    mkHalftonePattern('ht-y-under', 15, 3.8, 1.42, RISO.yellow, 0.86) +
+    mkHalftonePattern('ht-p-under', 45, 3.8, 1.22, RISO.pink, 0.72) +
+    mkHalftonePattern('ht-c-under', 75, 3.8, 1.22, RISO.cyan, 0.72) +
+    // Step wedge 70% / 42% / 20% density halftone screens for Pink, Yellow, Cyan
+    mkHalftonePattern('sw-p-70', 45, 3.8, 1.42, RISO.pink, 0.92) +
+    mkHalftonePattern('sw-p-42', 45, 3.8, 1.08, RISO.pink, 0.86) +
+    mkHalftonePattern('sw-p-20', 45, 3.8, 0.74, RISO.pink, 0.82) +
+    mkHalftonePattern('sw-y-70', 15, 3.8, 1.44, RISO.yellow, 0.94) +
+    mkHalftonePattern('sw-y-42', 15, 3.8, 1.10, RISO.yellow, 0.88) +
+    mkHalftonePattern('sw-y-20', 15, 3.8, 0.76, RISO.yellow, 0.84) +
+    mkHalftonePattern('sw-c-70', 75, 3.8, 1.42, RISO.cyan, 0.92) +
+    mkHalftonePattern('sw-c-42', 75, 3.8, 1.08, RISO.cyan, 0.86) +
+    mkHalftonePattern('sw-c-20', 75, 3.8, 0.74, RISO.cyan, 0.82);
 
   // --------------------------------------------------------------------------
-  // #paper-bg (omitted when bgMode === 'transparent')
+  // #paper-bg (Munken 240g Cream Stock; omitted when bgMode === 'transparent')
   // --------------------------------------------------------------------------
   const paperBgGroup =
     config.bgMode === 'transparent'
@@ -1011,38 +980,24 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
       : `<g id="paper-bg">` +
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}paper-grad)"/>` +
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}paper-tooth)"/>` +
-        `<path d="${renderRisoCottonFibersPath(trimW, trimH, bleed)}" fill="none" stroke="rgba(186,172,148,0.16)" stroke-width="0.58"/>` +
+        `<path d="${renderRisoCottonFibersPath(trimW, trimH, bleed)}" fill="none" stroke="rgba(182,167,142,0.16)" stroke-width="0.56"/>` +
         `</g>`;
 
   // --------------------------------------------------------------------------
-  // #registration-marks (4 corner 3-plate Risograph bullseye targets)
+  // #registration-marks (4 corner 3-drum Risograph bullseyes)
   // --------------------------------------------------------------------------
   const regMarksGroup =
     `<g id="registration-marks">` +
-    renderRegMarkSvg(36, 36) +
-    renderRegMarkSvg(trimW - 36, 36) +
-    renderRegMarkSvg(36, trimH - 36) +
-    renderRegMarkSvg(trimW - 36, trimH - 36) +
+    renderRegBullseyeSvg(56, 51, 5.0) +
+    renderRegBullseyeSvg(trimW - 56, 51, 5.0) +
+    renderRegBullseyeSvg(56, trimH - 51, 5.0) +
+    renderRegBullseyeSvg(trimW - 56, trimH - 51, 5.0) +
     `</g>`;
 
   // --------------------------------------------------------------------------
-  // #acoustic-traces (3-plate Multiply Halftone Spectrogram + Waveform + F0 + Axis)
+  // #acoustic-traces (Borderless Kinetic 3-Drum Acoustic River + Clean Time Axis)
   // --------------------------------------------------------------------------
   const acousticParts: string[] = [];
-
-  // Subtle left-margin printmaker band labels (`声波` / `频谱`)
-  if (!isEmblem) {
-    if (!hasAudio || config.showWaveform) {
-      acousticParts.push(
-        `<text x="${contentLeft - 12}" y="${fmtNum(waveTop + waveH * 0.5 + 3.2)}" text-anchor="end" font-size="9.2" font-weight="700" fill="${RISO.pink}" fill-opacity="0.72" font-family="${escapeXml(POSTER_SANS_STACK)}">声波</text>`
-      );
-    }
-    if (!hasAudio || config.showSpectrogram) {
-      acousticParts.push(
-        `<text x="${contentLeft - 12}" y="${fmtNum(specTop + specH * 0.5 + 3.2)}" text-anchor="end" font-size="9.2" font-weight="700" fill="${RISO.cyan}" fill-opacity="0.76" font-family="${escapeXml(POSTER_SANS_STACK)}">频谱</text>`
-      );
-    }
-  }
 
   const bandRaster = renderRisoAcousticBandDataUrl({
     spec: specMatrix,
@@ -1054,8 +1009,8 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     hasAudio,
     tMin,
     tMax,
-    contentLeft,
-    contentW,
+    contentLeft: xL,
+    contentW: spanW,
     waveTop,
     waveH,
     specTop,
@@ -1072,656 +1027,450 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     );
   }
 
-  // Subtle time-axis calibration hairlines & non-colliding timestamps below spectrogram
+  // Crisp bottom acoustic baseline & second ticks (no box frame!)
+  const axisY = specBot + 3.0;
+  acousticParts.push(
+    `<line x1="${fmtNum(xL)}" y1="${fmtNum(axisY)}" x2="${fmtNum(xR)}" y2="${fmtNum(axisY)}" stroke="${RISO.navy}" stroke-opacity="0.85" stroke-width="0.85"/>`
+  );
+
   if (timeAxis.breaks.length === 0) {
-    const stepSec = duration <= 3.5 ? 0.5 : duration <= 8 ? 1.0 : 2.0;
-    const endX = timeAxis.timeToX(tMax);
-    const tickCss = `600 9.4px ${POSTER_MONO_STACK}`;
-    const endLbl = `${tMax.toFixed(2)}s`;
-    const endBoxLeft = endX - measurePx(endLbl, tickCss);
-    let lastTickRight = -100;
-    for (let dt = 0; dt <= duration + 0.01; dt += stepSec) {
-      if (dt > duration - 0.18 && Math.abs(dt - duration) > 0.02) continue;
+    const minorStep = duration <= 2.5 ? 0.25 : duration <= 5.5 ? 0.5 : duration <= 14 ? 1.0 : duration <= 30 ? 2.0 : 5.0;
+    const majorEvery = minorStep < 1 ? 2 : duration <= 5.5 ? 1 : 2;
+    const tickCss = `600 7.2px ${POSTER_MONO_STACK}`;
+    let lastLabelR = -100;
+    let stepIdx = 0;
+    for (let dt = 0; dt <= duration + 1e-4; dt += minorStep, stepIdx++) {
       const tVal = tMin + dt;
-      const tx = timeAxis.timeToX(tVal);
-      const anchor = dt < 0.05 ? 'start' : 'middle';
-      const lbl = `${tVal.toFixed(1)}s`;
-      const lblW = measurePx(lbl, tickCss);
-      const boxL = anchor === 'start' ? tx : tx - lblW * 0.5;
-      const boxR = anchor === 'start' ? tx + lblW : tx + lblW * 0.5;
-      if (boxL < lastTickRight + 10 || boxR > endBoxLeft - 10) continue;
-      lastTickRight = boxR;
+      const px = timeAxis.timeToX(tVal);
+      const isMajor = stepIdx % majorEvery === 0;
       acousticParts.push(
-        `<line x1="${fmtNum(tx)}" y1="${specBot + 1.5}" x2="${fmtNum(tx)}" y2="${specBot + 5.5}" stroke="${RISO.navy}" stroke-opacity="0.46" stroke-width="0.75"/>`,
-        `<text x="${fmtNum(tx)}" y="${specBot + 16}" text-anchor="${anchor}" font-size="9.4" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${lbl}</text>`
+        `<line x1="${fmtNum(px)}" y1="${fmtNum(axisY)}" x2="${fmtNum(px)}" y2="${fmtNum(axisY + (isMajor ? 5.2 : 3.4))}" stroke="${RISO.navy}" stroke-opacity="${isMajor ? '0.82' : '0.52'}" stroke-width="0.72"/>`
       );
+      if (isMajor) {
+        const lbl = `${tVal.toFixed(1)}s`;
+        const lw = measurePx(lbl, tickCss);
+        const cx = Math.max(xL + lw * 0.5, Math.min(xR - lw * 0.5, px));
+        if (cx - lw * 0.5 >= lastLabelR + 10) {
+          lastLabelR = cx + lw * 0.5;
+          acousticParts.push(
+            `<text x="${fmtNum(cx)}" y="${fmtNum(axisY + 14.5)}" text-anchor="middle" font-size="7.2" font-weight="600" fill="${RISO.navy}" fill-opacity="0.72" font-family="${escapeXml(POSTER_MONO_STACK)}">${lbl}</text>`
+          );
+        }
+      }
     }
-    acousticParts.push(
-      `<line x1="${fmtNum(endX)}" y1="${specBot + 1.5}" x2="${fmtNum(endX)}" y2="${specBot + 5.5}" stroke="${RISO.navy}" stroke-opacity="0.46" stroke-width="0.75"/>`,
-      `<text x="${fmtNum(endX)}" y="${specBot + 16}" text-anchor="end" font-size="9.4" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${endLbl}</text>`
-    );
   } else {
     let lastLabelX = -100;
     timeAxis.segments.forEach((seg, idx) => {
       const sx = seg.x0;
-      if (sx - lastLabelX >= 42) {
+      if (sx - lastLabelX >= 40) {
         acousticParts.push(
-          `<line x1="${fmtNum(sx)}" y1="${specBot + 1.5}" x2="${fmtNum(sx)}" y2="${specBot + 5.5}" stroke="${RISO.navy}" stroke-opacity="0.46" stroke-width="0.75"/>`,
-          `<text x="${fmtNum(sx + (idx === 0 ? 0 : 2))}" y="${specBot + 16}" text-anchor="${idx === 0 ? 'start' : 'middle'}" font-size="9.4" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${seg.t0.toFixed(1)}s</text>`
+          `<line x1="${fmtNum(sx)}" y1="${fmtNum(axisY)}" x2="${fmtNum(sx)}" y2="${fmtNum(axisY + 5.0)}" stroke="${RISO.navy}" stroke-opacity="0.82" stroke-width="0.72"/>`,
+          `<text x="${fmtNum(sx)}" y="${fmtNum(axisY + 14.5)}" text-anchor="${idx === 0 ? 'start' : 'middle'}" font-size="7.2" font-weight="600" fill="${RISO.navy}" fill-opacity="0.72" font-family="${escapeXml(POSTER_MONO_STACK)}">${seg.t0.toFixed(1)}s</text>`
         );
         lastLabelX = sx;
       }
-      if (idx === timeAxis.segments.length - 1 && seg.x1 - lastLabelX >= 40) {
+      if (idx === timeAxis.segments.length - 1 && seg.x1 - lastLabelX >= 36) {
         acousticParts.push(
-          `<line x1="${fmtNum(seg.x1)}" y1="${specBot + 1.5}" x2="${fmtNum(seg.x1)}" y2="${specBot + 5.5}" stroke="${RISO.navy}" stroke-opacity="0.46" stroke-width="0.75"/>`,
-          `<text x="${fmtNum(seg.x1)}" y="${specBot + 16}" text-anchor="end" font-size="9.4" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${seg.t1.toFixed(2)}s</text>`
+          `<line x1="${fmtNum(seg.x1)}" y1="${fmtNum(axisY)}" x2="${fmtNum(seg.x1)}" y2="${fmtNum(axisY + 5.0)}" stroke="${RISO.navy}" stroke-opacity="0.82" stroke-width="0.72"/>`,
+          `<text x="${fmtNum(seg.x1)}" y="${fmtNum(axisY + 14.5)}" text-anchor="end" font-size="7.2" font-weight="600" fill="${RISO.navy}" fill-opacity="0.72" font-family="${escapeXml(POSTER_MONO_STACK)}">${seg.t1.toFixed(1)}s</text>`
         );
       }
     });
   }
 
-  // Micro event locator pins along spectrogram top edge linking acoustic time to bottom 01–K directory
-  if (showPointDirectory) {
-    const pinCycle: InkKey[] = ['pink', 'yellow', 'cyan'];
-    sortedPoints.forEach((pt, idx) => {
-      const px = timeAxis.timeToX(pt.time);
-      const col = RISO[pinCycle[idx % pinCycle.length]];
-      acousticParts.push(
-        `<line x1="${fmtNum(px)}" y1="${specTop - 3.5}" x2="${fmtNum(px)}" y2="${specTop + 3.0}" stroke="${RISO.navy}" stroke-opacity="0.42" stroke-width="0.7"/>`,
-        `<circle cx="${fmtNum(px)}" cy="${specTop - 4.2}" r="2.2" fill="${col}" fill-opacity="0.92" style="mix-blend-mode:multiply"/>`
-      );
-    });
-  }
-
-  // Subtle horizontal divider rule beneath time ticks so ribbon caps never touch timestamps
-  acousticParts.push(
-    `<line x1="${contentLeft}" y1="${fmtNum(timeTickBaselineY)}" x2="${contentRight}" y2="${fmtNum(timeTickBaselineY)}" stroke="${RISO.navy}" stroke-opacity="0.09" stroke-width="0.65"/>`
-  );
-
   // --------------------------------------------------------------------------
-  // Card Column Geometry & Balanced Weighting (prevents cramped narrow cards!)
+  // Card Column Geometry (up to 6 kinetic staggered cards across xL..xR)
   // --------------------------------------------------------------------------
   const cards = model.cards;
   const nCards = Math.max(1, cards.length);
-  const cardGap = nCards <= 5 ? 16 : 11.5;
-  const netCardsW = contentW - cardGap * (nCards - 1);
+  const cardGap = 11.0; // 22px / 2
+  const availW = spanW - cardGap * (nCards - 1);
 
   const weights = cards.map((c) => {
     const gLen = splitGraphemes(c.mainText).length;
     const isLatin = /[A-Za-z]/.test(c.mainText);
-    const textW = c.isDialogue
-      ? Math.max(1.16, 0.86 + gLen * (isLatin ? 0.14 : 0.13))
-      : Math.max(1.0, gLen * (isLatin ? 0.27 : 0.42));
-    const ipaW = Math.max(1.0, (c.row2Tokens.length || 2) * 0.24);
-    return Math.max(c.isDialogue ? 1.16 : 1.0, Math.min(2.05, Math.max(textW, ipaW)));
+    const textW = Math.max(0.95, 0.78 + gLen * (isLatin ? 0.08 : 0.105));
+    const durW = Math.max(0.85, Math.min(1.45, ((c.xmax - c.xmin) / duration) * nCards));
+    return Math.max(0.92, Math.min(1.65, textW * 0.72 + durW * 0.28));
   });
   const weightSum = weights.reduce((a, b) => a + b, 0) || 1;
 
-  let curCardX = contentLeft;
+  let curX = xL;
   const cardLayouts = cards.map((card, i) => {
-    const w = (weights[i] / weightSum) * netCardsW;
-    const x0 = curCardX;
-    const x1 = curCardX + w;
-    curCardX = x1 + cardGap;
+    const cw = (weights[i] / weightSum) * availW;
+    const x0 = curX;
+    const x1 = curX + cw;
+    const xc = x0 + cw * 0.5;
+    curX = x1 + cardGap;
 
-    const topX0 = timeAxis.timeToX(card.xmin);
-    const topX1 = Math.max(topX0 + 6, timeAxis.timeToX(card.xmax));
-    const y0 = blockBaseY + staggerOffsets[i % staggerOffsets.length];
+    const dy = (isEmblem ? 0.72 : 1.0) * STAGGER_DY_PT[i % STAGGER_DY_PT.length];
+    const y0 = blockBaseY + dy;
     const y1 = y0 + blockH;
+    const topX0 = timeAxis.timeToX(card.xmin);
+    const topX1 = Math.max(topX0 + 8.0, timeAxis.timeToX(card.xmax));
 
-    return { ...card, topX0, topX1, x0, x1, w, xc: (x0 + x1) * 0.5, y0, y1 };
+    return { ...card, cw, x0, x1, xc, y0, y1, topX0, topX1 };
   });
 
   // --------------------------------------------------------------------------
-  // #overprint-ribbons (Signature Translucent Multiply Crossing Bezier Ribbons)
+  // #overprint-ribbons (Horizontal Sunflower Yellow Sine-Wave + Translucent S-Curve Bezier Ribbons)
   // --------------------------------------------------------------------------
   const ribbonParts: string[] = [];
-  const avgBlockTop = cardLayouts.reduce((a, c) => a + c.y0, 0) / Math.max(1, cardLayouts.length);
-  const ribSpanY = Math.max(80, avgBlockTop - ribbonTopY);
 
-  if (cardLayouts.length >= 2) {
-    const f = cardLayouts[0];
-    const l = cardLayouts[cardLayouts.length - 1];
-    const wy1 = ribbonTopY + ribSpanY * 0.34;
-    const wy2 = ribbonTopY + ribSpanY * 0.16;
-    const wy3 = ribbonTopY + ribSpanY * 0.68;
-    const wy4 = ribbonTopY + ribSpanY * 0.44;
-    const waveThick = 17;
-    const waveD =
-      `M ${fmtNum(f.x0)} ${fmtNum(wy1)} ` +
-      `C ${fmtNum(contentLeft + contentW * 0.32)} ${fmtNum(wy2)}, ${fmtNum(contentLeft + contentW * 0.68)} ${fmtNum(wy3)}, ${fmtNum(l.x1)} ${fmtNum(wy4)} ` +
-      `L ${fmtNum(l.x1)} ${fmtNum(wy4 + waveThick)} ` +
-      `C ${fmtNum(contentLeft + contentW * 0.68)} ${fmtNum(wy3 + waveThick + 2)}, ${fmtNum(contentLeft + contentW * 0.32)} ${fmtNum(wy2 + waveThick + 2)}, ${fmtNum(f.x0)} ${fmtNum(wy1 + waveThick)} Z`;
-    ribbonParts.push(
-      `<path d="${waveD}" fill="${RISO.yellow}" fill-opacity="0.24" transform="translate(${PLATE_OFFSET.yellow.dx} ${PLATE_OFFSET.yellow.dy})" style="mix-blend-mode:multiply"/>`
-    );
-  }
+  // 1. Full-width Sunflower Yellow Halftone Sine-Wave Band
+  const sinePathD = buildHorizontalSineWavePath(xL, xR, sineCenterY, sineAmpY, sineThick);
+  ribbonParts.push(
+    `<g transform="translate(${PLATE_OFFSET.yellow.dx} ${PLATE_OFFSET.yellow.dy})">` +
+      `<path d="${sinePathD}" fill="${RISO.yellow}" fill-opacity="0.26"/>` +
+      `<path d="${sinePathD}" fill="url(#${idPfx}ht-y-rib)"/>` +
+      `</g>`
+  );
 
-  const plateMeta: Record<InkKey, { color: string; alpha: number; underCol: string; underKey: InkKey }> = {
-    pink: { color: RISO.pink, alpha: 0.48, underCol: RISO.yellow, underKey: 'yellow' },
-    yellow: { color: RISO.yellow, alpha: 0.66, underCol: RISO.pink, underKey: 'pink' },
-    cyan: { color: RISO.cyan, alpha: 0.48, underCol: RISO.yellow, underKey: 'yellow' }
+  // 2. Sweeping Translucent S-Curve Bezier Halftone Ink Ribbons
+  const ribPatternMap: Record<InkKey, { pat: string; tint: string; tintOp: number }> = {
+    pink: { pat: `url(#${idPfx}ht-p-rib)`, tint: RISO.pink, tintOp: 0.20 },
+    cyan: { pat: `url(#${idPfx}ht-c-rib)`, tint: RISO.cyan, tintOp: 0.20 },
+    yellow: { pat: `url(#${idPfx}ht-y-rib)`, tint: RISO.yellow, tintOp: 0.28 }
   };
 
-  cardLayouts.forEach((cl, idx) => {
-    const pm = plateMeta[cl.inkKey];
-    const off = PLATE_OFFSET[cl.inkKey];
-    // Compensate vertical plate offset at the block seam so NO white gap ever splits ribbon & block!
-    const localTopY = ribbonTopY - off.dy * 0.45;
-    const localBotY = cl.y0 - off.dy + (config.bgMode === 'transparent' ? 0.6 : 6.0);
-    const midY1 = localTopY + (localBotY - localTopY) * 0.40;
-    const midY2 = localTopY + (localBotY - localTopY) * 0.66;
-    const swell = nCards > 1 ? 13.5 : 0;
-    const leftSwell = idx === 0 ? 1.5 : swell;
-    const rightSwell = idx === nCards - 1 ? 1.5 : swell;
+  for (const cl of cardLayouts) {
+    const off = PLATE_OFFSET[cl.ink];
+    const rm = ribPatternMap[cl.ink];
+    const tx0 = cl.topX0;
+    const tx1 = cl.topX1;
+    const bx0 = cl.x0 + 4.0;
+    const bx1 = cl.x1 - 4.0;
+    const y0 = ribTopY;
+    const y1 = cl.y0 + 3.0;
+    const ym1 = y0 + (y1 - y0) * 0.44;
+    const ym2 = y0 + (y1 - y0) * 0.68;
 
     const ribD =
-      `M ${fmtNum(cl.topX0)} ${fmtNum(localTopY)} ` +
-      `C ${fmtNum(cl.topX0 - leftSwell)} ${fmtNum(midY1)}, ${fmtNum(cl.x0 - leftSwell)} ${fmtNum(midY2)}, ${fmtNum(cl.x0)} ${fmtNum(localBotY)} ` +
-      `L ${fmtNum(cl.x1)} ${fmtNum(localBotY)} ` +
-      `C ${fmtNum(cl.x1 + rightSwell)} ${fmtNum(midY2)}, ${fmtNum(cl.topX1 + rightSwell)} ${fmtNum(midY1)}, ${fmtNum(cl.topX1)} ${fmtNum(localTopY)} Z`;
+      `M ${fmtNum(tx0)} ${fmtNum(y0)} ` +
+      `L ${fmtNum(tx1)} ${fmtNum(y0)} ` +
+      `C ${fmtNum(tx1 + 7.0)} ${fmtNum(ym1)}, ${fmtNum(bx1 + 6.0)} ${fmtNum(ym2)}, ${fmtNum(bx1)} ${fmtNum(y1)} ` +
+      `L ${fmtNum(bx0)} ${fmtNum(y1)} ` +
+      `C ${fmtNum(bx0 - 6.0)} ${fmtNum(ym2)}, ${fmtNum(tx0 - 7.0)} ${fmtNum(ym1)}, ${fmtNum(tx0)} ${fmtNum(y0)} Z`;
 
     ribbonParts.push(
-      `<g transform="translate(${off.dx} ${off.dy})" style="mix-blend-mode:multiply">` +
-        `<line x1="${fmtNum(cl.topX0)}" y1="${fmtNum(localTopY - 1.6)}" x2="${fmtNum(cl.topX1)}" y2="${fmtNum(localTopY - 1.6)}" stroke="${pm.color}" stroke-opacity="0.90" stroke-width="2.4" stroke-linecap="round"/>` +
-        `<path d="${ribD}" fill="${pm.color}" fill-opacity="${pm.alpha}" stroke="${pm.color}" stroke-opacity="0.62" stroke-width="0.8"/>` +
+      `<g transform="translate(${off.dx} ${off.dy})">` +
+        `<path d="${ribD}" fill="${rm.tint}" fill-opacity="${rm.tintOp}"/>` +
+        `<path d="${ribD}" fill="${rm.pat}"/>` +
         `</g>`
     );
-  });
+  }
 
   // --------------------------------------------------------------------------
-  // #annotation-layers & #point-markers (Staggered Spot-Color Blocks + Dynamic Rows)
+  // #annotation-layers (Dancing Staggered Risograph Utterance Cards)
   // --------------------------------------------------------------------------
-  const annotationParts: string[] = [];
-  const pointParts: string[] = [];
-
-  const maxBlockBotY = Math.max(...cardLayouts.map((c) => c.y1));
-  const stemBottomY = maxBlockBotY + (isEmblem ? 22 : showPointDirectory ? 18 : 28);
-
-  // Dynamically compute lower annotation row Y positions so absent tiers NEVER leave empty voids!
-  let cursorY = stemBottomY;
-  let rowBroadY = 0;
-  let rowNarrowY = 0;
-  let rowToneY = 0;
-  const dividerYs: number[] = [];
-
-  if (hasAnyRow1) {
-    rowBroadY = cursorY + (showPointDirectory ? 24 : 30);
-    cursorY = rowBroadY;
-  }
-  if (hasAnyRow2 && (!isEmblem || !hasAnyRow1)) {
-    if (hasAnyRow1) {
-      dividerYs.push(cursorY + (showPointDirectory ? 16 : 22));
-      rowNarrowY = cursorY + (showPointDirectory ? 46 : 58);
-    } else {
-      rowNarrowY = cursorY + (showPointDirectory ? 32 : 40);
-    }
-    const maxTokCount = Math.max(...cardLayouts.map((c) => c.row2Tokens.length), 0);
-    cursorY = rowNarrowY + (maxTokCount > 6 ? 26 : 12);
-  }
-  if (hasAnyTone && !isEmblem) {
-    if (hasAnyRow1 || hasAnyRow2) {
-      dividerYs.push(cursorY + (showPointDirectory ? 16 : 24));
-      rowToneY = cursorY + (showPointDirectory ? 42 : 56);
-    } else {
-      rowToneY = cursorY + 34;
-    }
-    cursorY = rowToneY;
-  }
-  const rowTimeY = isEmblem
-    ? Math.min(826, cursorY + 42)
-    : cursorY + (showPointDirectory ? 32 : 48);
-
-  if (!isEmblem) {
-    for (const lineY of dividerYs) {
-      annotationParts.push(
-        `<line x1="${contentLeft}" y1="${fmtNum(lineY)}" x2="${contentRight}" y2="${fmtNum(lineY)}" stroke="${RISO.cyan}" stroke-opacity="0.22" stroke-width="0.75" stroke-dasharray="2.2 4.5"/>`
-      );
-    }
-    const pushMarginTag = (label: string, y: number, color: string) => {
-      if (!label) return;
-      annotationParts.push(
-        `<text x="${contentLeft - 12}" y="${fmtNum(y)}" text-anchor="end" font-size="9.8" font-weight="700" fill="${color}" fill-opacity="0.82" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(label)}</text>`
-      );
-    };
-    if (hasAnyRow1) pushMarginTag(model.row1Tag, rowBroadY, RISO.cyan);
-    if (hasAnyRow2) pushMarginTag(model.row2Tag, rowNarrowY, RISO.pink);
-    if (hasAnyTone) pushMarginTag(model.row3Tag, rowToneY, RISO.navy);
-    pushMarginTag('时间', rowTimeY, RISO.muted);
-  }
-
-  const knockoutFill = config.bgMode === 'transparent' ? '#FFFFFF' : RISO.paper;
+  const cardParts: string[] = [];
+  const underPatMap: Record<InkKey, { pat: string; tint: string; tintOp: number }> = {
+    yellow: { pat: `url(#${idPfx}ht-y-under)`, tint: RISO.yellow, tintOp: 0.34 },
+    pink: { pat: `url(#${idPfx}ht-p-under)`, tint: RISO.pink, tintOp: 0.24 },
+    cyan: { pat: `url(#${idPfx}ht-c-under)`, tint: RISO.cyan, tintOp: 0.24 }
+  };
+  const knockoutCream = config.bgMode === 'transparent' ? '#FFFFFF' : RISO.creamKo;
 
   for (const cl of cardLayouts) {
-    const pm = plateMeta[cl.inkKey];
-    const off = PLATE_OFFSET[cl.inkKey];
+    const up = underPatMap[cl.under];
+    const mainColor = RISO[cl.ink];
+    const fgColor = cl.ink === 'yellow' ? RISO.navy : knockoutCream;
 
-    // +4.5px L-shaped offset under-plate accent block (behind opaque main block)
-    annotationParts.push(
-      `<rect x="${fmtNum(cl.x0 + 4.5)}" y="${fmtNum(cl.y0 + 4.5)}" width="${fmtNum(cl.w)}" height="${blockH}" rx="4.5" fill="${pm.underCol}" fill-opacity="0.64"/>`
+    // 1. Deliberate +4.5pt off-register contrasting halftone underprint shadow
+    cardParts.push(
+      `<g style="mix-blend-mode:multiply">` +
+        `<rect x="${fmtNum(cl.x0 + 4.5)}" y="${fmtNum(cl.y0 + 4.5)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${up.tint}" fill-opacity="${up.tintOp}"/>` +
+        `<rect x="${fmtNum(cl.x0 + 4.5)}" y="${fmtNum(cl.y0 + 4.5)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${up.pat}"/>` +
+        `</g>`
     );
 
-    // Opaque paper back-knockout (keeps vibrant spot ink pure over crossing ribbons!)
+    // 2. Opaque paper knockout so saturated soy-ink card stays luminous over crossing ribbons
     if (config.bgMode !== 'transparent') {
-      annotationParts.push(
-        `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.w)}" height="${blockH}" rx="4.5" fill="${RISO.paper}"/>`
+      cardParts.push(
+        `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${RISO.paper}"/>`
       );
     }
 
-    // Main vibrant Risograph spot-color block + subtle stencil screen grain overlay
-    annotationParts.push(
-      `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.w)}" height="${blockH}" rx="4.5" fill="${pm.color}" fill-opacity="${cl.inkKey === 'yellow' ? '0.97' : '0.94'}"/>`,
-      `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.w)}" height="${blockH}" rx="4.5" fill="url(#${idPfx}ink-grain)"/>`
+    // 3. Main saturated Riso soy-ink card body + subtle stencil grain
+    cardParts.push(
+      `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${mainColor}" fill-opacity="${cl.ink === 'yellow' ? '0.98' : '0.96'}"/>`,
+      `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="url(#${idPfx}ink-grain)"/>`
     );
 
-    // Refined top-left index number (`01`..`07`) for gallery-grade typographic precision
-    const idxTag = String(cl.index + 1).padStart(2, '0');
-    const inkFg = cl.inkKey === 'yellow' ? RISO.navy : knockoutFill;
-    annotationParts.push(
-      `<text x="${fmtNum(cl.x0 + 7.5)}" y="${fmtNum(cl.y0 + 14)}" font-size="8.0" font-weight="700" letter-spacing="0.4" fill="${inkFg}" fill-opacity="${cl.inkKey === 'yellow' ? '0.58' : '0.72'}" font-family="${escapeXml(POSTER_MONO_STACK)}">${idxTag}</text>`
+    // 4. Corner index number (top-left) & speaker / tier tag (top-right)
+    cardParts.push(
+      `<text x="${fmtNum(cl.x0 + 9.0)}" y="${fmtNum(cl.y0 + 18.0)}" font-size="12.0" font-weight="900" fill="${fgColor}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${cl.num}</text>`
     );
-
-    // Optional tiny speaker-role geometric glyph in top-right of dialogue cards (● = A, ◆ = B)
-    if (cl.isDialogue && cl.speakerIdx >= 0) {
-      const gx = cl.x1 - 10;
-      const gy = cl.y0 + 11.5;
-      if (cl.speakerIdx % 2 === 0) {
-        annotationParts.push(
-          `<circle cx="${fmtNum(gx)}" cy="${fmtNum(gy)}" r="2.6" fill="${inkFg}" fill-opacity="${cl.inkKey === 'yellow' ? '0.62' : '0.76'}"/>`
-        );
-      } else {
-        annotationParts.push(
-          `<rect x="${fmtNum(gx - 2.3)}" y="${fmtNum(gy - 2.3)}" width="4.6" height="4.6" transform="rotate(45 ${fmtNum(gx)} ${fmtNum(gy)})" fill="none" stroke="${inkFg}" stroke-opacity="${cl.inkKey === 'yellow' ? '0.72' : '0.84'}" stroke-width="1.15"/>`
-        );
-      }
+    if (cl.topRightTag) {
+      const maxTagW = Math.max(24, cl.cw - 36);
+      const tagDisp = truncateByGraphemes(cl.topRightTag, maxTagW, `700 7.2px ${POSTER_SANS_STACK}`);
+      cardParts.push(
+        `<text x="${fmtNum(cl.x1 - 9.0)}" y="${fmtNum(cl.y0 + 16.5)}" text-anchor="end" font-size="7.2" font-weight="700" letter-spacing="0.3" fill="${fgColor}" fill-opacity="0.88" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(tagDisp)}</text>`
+      );
     }
 
-    // Block headline typography
-    const padX = cl.w < 84 ? 6.5 : 9;
-    const maxTextW = Math.max(26, cl.w - padX * 2);
-    let baseFs = cl.isDialogue ? 18.5 : 29;
-    if (/[A-Za-z]/.test(cl.mainText) && cl.mainText.length >= 6) baseFs = 24;
+    // 5. Bold centered 1- or 2-line display phrase
+    const maxTextW = Math.max(28, cl.cw - 16);
+    const gLen = splitGraphemes(cl.mainText).length;
+    const baseFs = gLen <= 4 ? 21.0 : gLen <= 8 ? 18.0 : 15.5;
     const { lines, effFontSize } = wrapCardText(cl.mainText, maxTextW, baseFs);
-
-    const textCenterY = cl.subLabel ? cl.y0 + blockH * 0.44 : cl.y0 + blockH * 0.52;
-    const lineStep = effFontSize * 1.24;
-    const firstLineY = textCenterY - ((lines.length - 1) * lineStep) * 0.5;
-
-    // Subtle hairline separator above subLabel
-    if (cl.subLabel) {
-      annotationParts.push(
-        `<line x1="${fmtNum(cl.x0 + 10)}" y1="${fmtNum(cl.y1 - 24)}" x2="${fmtNum(cl.x1 - 10)}" y2="${fmtNum(cl.y1 - 24)}" stroke="${inkFg}" stroke-opacity="${cl.inkKey === 'yellow' ? '0.18' : '0.26'}" stroke-width="0.65"/>`
+    const lineStep = effFontSize * 1.28;
+    const centerY = cl.y0 + blockH * 0.54;
+    const firstLineY = centerY - ((lines.length - 1) * lineStep) * 0.5;
+    lines.forEach((ln, li) => {
+      cardParts.push(
+        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(firstLineY + li * lineStep)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" letter-spacing="0.4" fill="${fgColor}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`
       );
-    }
-
-    if (cl.inkKey !== 'yellow') {
-      lines.forEach((ln, li) => {
-        annotationParts.push(
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(firstLineY + li * lineStep)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" fill="${knockoutFill}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`
-        );
-      });
-      if (cl.subLabel) {
-        const fittedSub = fitSubLabelText(cl.subLabel, cl.subLabelCompact, maxTextW, 11.2, 8.8);
-        annotationParts.push(
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(cl.y1 - 10.5)}" text-anchor="middle" font-size="${fmtNum(fittedSub.fontSize)}" font-weight="700" letter-spacing="0.2" fill="${knockoutFill}" fill-opacity="0.94" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(fittedSub.text)}</text>`
-        );
-      }
-    } else {
-      // Sunflower Yellow block: deep pine navy text + delicate coral pink offset shadow
-      lines.forEach((ln, li) => {
-        const ly = firstLineY + li * lineStep;
-        annotationParts.push(
-          `<text x="${fmtNum(cl.xc + 1.2)}" y="${fmtNum(ly + 1.0)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" fill="${RISO.pink}" fill-opacity="0.38" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`,
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(ly)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" fill="${RISO.navy}" fill-opacity="0.96" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`
-        );
-      });
-      if (cl.subLabel) {
-        const fittedSub = fitSubLabelText(cl.subLabel, cl.subLabelCompact, maxTextW, 11.2, 8.8);
-        annotationParts.push(
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(cl.y1 - 10.5)}" text-anchor="middle" font-size="${fmtNum(fittedSub.fontSize)}" font-weight="700" letter-spacing="0.2" fill="${RISO.navy}" fill-opacity="0.86" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(fittedSub.text)}</text>`
-        );
-      }
-    }
-
-    // Dotted lead stem beneath block
-    annotationParts.push(
-      `<line x1="${fmtNum(cl.xc)}" y1="${fmtNum(cl.y1 + 6)}" x2="${fmtNum(cl.xc)}" y2="${fmtNum(stemBottomY)}" stroke="${pm.color}" stroke-opacity="0.58" stroke-width="1.05" stroke-dasharray="2.0 3.0" transform="translate(${off.dx * 0.35} 0)"/>`
-    );
-
-    // Row 1: Broad IPA / Secondary tier
-    if (hasAnyRow1 && cl.row1Text) {
-      let bFont = 13.8;
-      const maxRow1W = Math.max(16, cl.w - 8);
-      while (measurePx(cl.row1Text, `500 ${bFont.toFixed(1)}px ${POSTER_IPA_STACK}`) > maxRow1W && bFont > 9.8) {
-        bFont -= 0.7;
-      }
-      const bDisp = truncateByGraphemes(cl.row1Text, maxRow1W, `500 ${bFont.toFixed(1)}px ${POSTER_IPA_STACK}`);
-      annotationParts.push(
-        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(rowBroadY)}" text-anchor="middle" font-size="${fmtNum(bFont)}" font-weight="500" fill="${RISO.navy}" fill-opacity="0.78" font-family="${escapeXml(POSTER_IPA_STACK)}">${escapeXml(bDisp)}</text>`
-      );
-    } else if (hasAnyRow1) {
-      annotationParts.push(
-        `<circle cx="${fmtNum(cl.xc)}" cy="${fmtNum(rowBroadY - 4)}" r="1.5" fill="${RISO.navy}" fill-opacity="0.20"/>`
-      );
-    }
-
-    // Row 2: Narrow IPA tokens OR Dialogue Focal Contrast IPA with signature Yellow+Pink overprint circles
-    if (hasAnyRow2 && (!isEmblem || !hasAnyRow1)) {
-      if (cl.row2Tokens.length > 0) {
-        const toks = cl.row2Tokens;
-        const tokenRows =
-          toks.length > 6
-            ? [toks.slice(0, Math.ceil(toks.length / 2)), toks.slice(Math.ceil(toks.length / 2))]
-            : [toks];
-        let nFont = toks.length >= 5 ? 15.2 : 16.8;
-
-        const maxRowW = Math.max(
-          ...tokenRows.map((tr) => {
-            const gapX = tr.length >= 5 ? 4.2 : 6.4;
-            return (
-              tr.reduce((acc, tk) => acc + measurePx(tk.text, `600 ${nFont.toFixed(1)}px ${POSTER_IPA_STACK}`), 0) +
-              gapX * Math.max(0, tr.length - 1)
-            );
-          })
-        );
-        if (maxRowW > cl.w - 8 && maxRowW > 0) {
-          nFont = Math.max(10.0, nFont * ((cl.w - 8) / maxRowW));
-        }
-
-        const fontCss = `600 ${nFont.toFixed(1)}px ${POSTER_IPA_STACK}`;
-        tokenRows.forEach((tRow, rIdx) => {
-          const gapX = tRow.length >= 5 ? 4.2 : 6.4;
-          const widths = tRow.map((tk) => Math.max(6, measurePx(tk.text, fontCss)));
-          const rowW = widths.reduce((a, b) => a + b, 0) + gapX * Math.max(0, tRow.length - 1);
-          let tx = cl.xc - rowW * 0.5;
-          const ty = tokenRows.length === 2 ? rowNarrowY - 6 + rIdx * 23 : rowNarrowY + 4;
-
-          tRow.forEach((tk, kIdx) => {
-            const tw = widths[kIdx];
-            const tokenCx = tx + tw * 0.5;
-            if (tk.highlight) {
-              const rad = Math.max(9.2, Math.min(18, tw * 0.58 + 2.5));
-              annotationParts.push(
-                `<circle cx="${fmtNum(tokenCx)}" cy="${fmtNum(ty - 5.2)}" r="${fmtNum(rad)}" fill="${RISO.yellow}" fill-opacity="0.80" style="mix-blend-mode:multiply"/>`,
-                `<circle cx="${fmtNum(tokenCx + 1.4)}" cy="${fmtNum(ty - 4.0)}" r="${fmtNum(rad)}" fill="${RISO.pink}" fill-opacity="0.22" style="mix-blend-mode:multiply"/>`
-              );
-            }
-            annotationParts.push(
-              `<text x="${fmtNum(tx)}" y="${fmtNum(ty)}" font-size="${fmtNum(nFont)}" font-weight="600" fill="${RISO.navy}" fill-opacity="${tk.highlight ? '0.98' : '0.86'}" font-family="${escapeXml(POSTER_IPA_STACK)}">${escapeXml(tk.text)}</text>`
-            );
-            tx += tw + gapX;
-          });
-        });
-      } else if (cl.isDialogue) {
-        // Refined duration/cadence anchor on non-IPA dialogue turns so Row 2 has zero gaping blank holes
-        const durTag = `${(cl.xmax - cl.xmin).toFixed(2)}s`;
-        annotationParts.push(
-          `<line x1="${fmtNum(cl.xc - 11)}" y1="${fmtNum(rowNarrowY - 1)}" x2="${fmtNum(cl.xc + 11)}" y2="${fmtNum(rowNarrowY - 1)}" stroke="${pm.color}" stroke-opacity="0.34" stroke-width="0.9"/>`,
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(rowNarrowY + 12)}" text-anchor="middle" font-size="9.0" font-weight="600" fill="${RISO.navy}" fill-opacity="0.42" font-family="${escapeXml(POSTER_MONO_STACK)}">${durTag}</text>`
-        );
-      } else {
-        annotationParts.push(
-          `<circle cx="${fmtNum(cl.xc)}" cy="${fmtNum(rowNarrowY)}" r="1.5" fill="${RISO.navy}" fill-opacity="0.20"/>`
-        );
-      }
-    }
-
-    // Row 3: Tone / Event Stamp Pill (zero double-ellipsis truncation!)
-    if (hasAnyTone && !isEmblem) {
-      const candidateTags = cl.toneTags.length ? cl.toneTags : cl.fallbackStamp ? [cl.fallbackStamp] : [];
-      if (candidateTags.length > 0) {
-        // Prefer joining 2 tags ONLY if they fit comfortably without truncation; otherwise show the single crisp primary tag
-        let chosenStamp = candidateTags[0];
-        if (candidateTags.length >= 2) {
-          const joined = `${candidateTags[0]} · ${candidateTags[1]}`;
-          const joinFont = IPA_CHAR_RE.test(joined) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-          if (measurePx(joined, `600 9.6px ${joinFont}`) <= cl.w - 20) {
-            chosenStamp = joined;
-          }
-        }
-        const stampFont = IPA_CHAR_RE.test(chosenStamp) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-        const maxStampTextW = Math.max(18, cl.w - 22);
-        let tFont = 10.6;
-        while (measurePx(chosenStamp, `600 ${tFont.toFixed(1)}px ${stampFont}`) > maxStampTextW && tFont > 8.6) {
-          tFont -= 0.4;
-        }
-        const dispTone = truncateByGraphemes(chosenStamp, maxStampTextW, `600 ${tFont.toFixed(1)}px ${stampFont}`);
-        const stampW = Math.min(cl.w, measurePx(dispTone, `600 ${tFont.toFixed(1)}px ${stampFont}`) + 22);
-        pointParts.push(
-          `<rect x="${fmtNum(cl.xc - stampW * 0.5)}" y="${fmtNum(rowToneY - 13.5)}" width="${fmtNum(stampW)}" height="20" rx="10" fill="${pm.color}" fill-opacity="${cl.inkKey === 'yellow' ? '0.44' : '0.17'}" style="mix-blend-mode:multiply"/>`,
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(rowToneY - 0.5)}" text-anchor="middle" font-size="${fmtNum(tFont)}" font-weight="600" fill="${RISO.navy}" fill-opacity="0.90" font-family="${escapeXml(stampFont)}">${escapeXml(dispTone)}</text>`
-        );
-      } else {
-        pointParts.push(
-          `<circle cx="${fmtNum(cl.xc)}" cy="${fmtNum(rowToneY - 3.5)}" r="1.5" fill="${RISO.navy}" fill-opacity="0.22"/>`
-        );
-      }
-    }
-
-    // Row 4: Time Interval Footer
-    pointParts.push(
-      `<text x="${fmtNum(cl.xc)}" y="${fmtNum(rowTimeY)}" text-anchor="middle" font-size="9.2" font-weight="600" fill="${RISO.navy}" fill-opacity="0.48" font-family="${escapeXml(POSTER_MONO_STACK)}">${cl.xmin.toFixed(2)}–${cl.xmax.toFixed(2)}s</text>`
-    );
-  }
-
-  // --------------------------------------------------------------------------
-  // Museum-Grade Bottom Point & Event Directory (`01–K`) in `poster_3_4`
-  // Eliminates bottom empty void & matches Swiss Vinyl / Bauhaus precision!
-  // --------------------------------------------------------------------------
-  if (showPointDirectory) {
-    const dirCycle: InkKey[] = ['pink', 'yellow', 'cyan'];
-    const entries: PointDirectoryEntry[] = sortedPoints.map((pt, i) =>
-      buildPointDirectoryEntry(pt, config.copy.pointNotes[String(pt.idx)], dirCycle[i % dirCycle.length])
-    );
-
-    const dirTopY = Math.max(rowTimeY + 28, 856);
-    const dirBottomLimit = 1094;
-    const availDirH = Math.max(90, dirBottomLimit - (dirTopY + 34));
-
-    // Adaptive 2-column (<= 12 items) or 3-column (> 12 items) layout
-    const nCols = entries.length > 12 ? 3 : 2;
-    const maxRows = Math.max(3, Math.min(6, Math.floor(availDirH / 24.5)));
-    const maxVisible = nCols * maxRows;
-    const visibleEntries = entries.slice(0, maxVisible);
-    const overflowCount = entries.length - visibleEntries.length;
-    const actualRows = Math.ceil(visibleEntries.length / nCols);
-    const rowStep = Math.min(30, Math.max(22.5, availDirH / Math.max(actualRows, 1)));
-
-    const rawPtTierName = cleanDisplayTierName(pointTier?.name || '');
-    const dirTitleZh = model.isDialogueMode
-      ? '关键节点与事件'
-      : /tone|声调|prosody|韵律/i.test(rawPtTierName)
-        ? '声调与停顿标记'
-        : rawPtTierName || '关键节点标注';
-    const dirTitleEn = model.isDialogueMode ? 'EVENTS & LANDMARKS' : 'TONES & ACCENTS';
-    const countLabel = `01–${String(entries.length).padStart(2, '0')}  ·  ${tMin.toFixed(2)} – ${tMax.toFixed(2)}s${
-      overflowCount > 0 ? `  (+${overflowCount})` : ''
-    }`;
-
-    // Directory Header with 3-Plate Multiply Mini-Bar & Hairline Rule
-    pointParts.push(
-      `<rect x="${contentLeft}" y="${fmtNum(dirTopY)}" width="18" height="3.2" fill="${RISO.pink}" fill-opacity="0.90" style="mix-blend-mode:multiply"/>`,
-      `<rect x="${contentLeft + 15}" y="${fmtNum(dirTopY)}" width="18" height="3.2" fill="${RISO.yellow}" fill-opacity="0.95" style="mix-blend-mode:multiply"/>`,
-      `<rect x="${contentLeft + 30}" y="${fmtNum(dirTopY)}" width="18" height="3.2" fill="${RISO.cyan}" fill-opacity="0.90" style="mix-blend-mode:multiply"/>`,
-      `<text x="${contentLeft}" y="${fmtNum(dirTopY + 18)}" font-size="10.2" font-weight="800" letter-spacing="0.5" fill="${RISO.navy}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(dirTitleZh)}  ·  <tspan font-weight="700" fill="${RISO.cyan}" letter-spacing="1.0">${escapeXml(dirTitleEn)}</tspan></text>`,
-      `<text x="${contentRight}" y="${fmtNum(dirTopY + 18)}" text-anchor="end" font-size="9.0" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(countLabel)}</text>`,
-      `<line x1="${contentLeft}" y1="${fmtNum(dirTopY + 25.5)}" x2="${contentRight}" y2="${fmtNum(dirTopY + 25.5)}" stroke="${RISO.navy}" stroke-opacity="0.16" stroke-width="0.75"/>`
-    );
-
-    const colGap = nCols === 3 ? 22 : 34;
-    const colW = (contentW - colGap * (nCols - 1)) / nCols;
-    const listStartY = dirTopY + 42;
-
-    visibleEntries.forEach((entry, i) => {
-      const colIdx = Math.floor(i / actualRows);
-      const rowIdx = i % actualRows;
-      const cx0 = contentLeft + colIdx * (colW + colGap);
-      const ry = listStartY + rowIdx * rowStep;
-      const inkCol = RISO[entry.inkKey];
-      const badgeTextCol = entry.inkKey === 'yellow' ? RISO.navy : knockoutFill;
-      const badgeNum = String(entry.idx + 1).padStart(2, '0');
-
-      // Subtle row separator rule
-      if (rowIdx > 0) {
-        pointParts.push(
-          `<line x1="${fmtNum(cx0)}" y1="${fmtNum(ry - rowStep * 0.52)}" x2="${fmtNum(cx0 + colW)}" y2="${fmtNum(ry - rowStep * 0.52)}" stroke="${RISO.navy}" stroke-opacity="0.08" stroke-width="0.6"/>`
-        );
-      }
-
-      // Risograph ink-circle badge with subtle offset ghost ring
-      const bx = cx0 + 7.5;
-      const by = ry - 3.2;
-      const shadowCol = entry.inkKey === 'yellow' ? RISO.pink : RISO.yellow;
-      pointParts.push(
-        `<circle cx="${fmtNum(bx + 1.0)}" cy="${fmtNum(by + 0.8)}" r="7.2" fill="${shadowCol}" fill-opacity="0.34" style="mix-blend-mode:multiply"/>`,
-        `<circle cx="${fmtNum(bx)}" cy="${fmtNum(by)}" r="7.2" fill="${inkCol}" fill-opacity="${entry.inkKey === 'yellow' ? '0.96' : '0.90'}" style="mix-blend-mode:multiply"/>`,
-        `<text x="${fmtNum(bx)}" y="${fmtNum(by)}" text-anchor="middle" dominant-baseline="central" font-size="7.2" font-weight="800" fill="${badgeTextCol}" font-family="${escapeXml(POSTER_MONO_STACK)}">${badgeNum}</text>`
-      );
-
-      // Monospace timestamp
-      const timeX = cx0 + 21;
-      const timeStr = `${entry.time.toFixed(2)}s`;
-      pointParts.push(
-        `<text x="${fmtNum(timeX)}" y="${fmtNum(ry)}" font-size="8.6" font-weight="600" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_MONO_STACK)}">${timeStr}</text>`
-      );
-
-      // Bold primary tag + muted detail note
-      const tagX = timeX + (tMax >= 10 ? 40 : 35);
-      const availTextW = Math.max(40, cx0 + colW - tagX);
-
-      const tagFont = IPA_CHAR_RE.test(entry.primaryTag) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-      if (entry.detailNote) {
-        const tagMaxW = Math.min(availTextW * 0.52, nCols === 3 ? 88 : 132);
-        const tagCss = `700 9.6px ${tagFont}`;
-        const tagDisp = truncateByGraphemes(entry.primaryTag, tagMaxW, tagCss);
-        const tagW = measurePx(tagDisp, tagCss);
-        const noteX = tagX + tagW + 8;
-        const noteAvailW = Math.max(24, cx0 + colW - noteX);
-        const noteFont = IPA_CHAR_RE.test(entry.detailNote) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
-        const noteDisp = truncateByGraphemes(entry.detailNote, noteAvailW, `500 9.0px ${noteFont}`);
-
-        pointParts.push(
-          `<text x="${fmtNum(tagX)}" y="${fmtNum(ry)}" font-size="9.6" font-weight="700" fill="${RISO.navy}" fill-opacity="0.94" font-family="${escapeXml(tagFont)}">${escapeXml(tagDisp)}</text>`,
-          `<text x="${fmtNum(noteX)}" y="${fmtNum(ry)}" font-size="9.0" font-weight="500" fill="${RISO.muted}" fill-opacity="0.88" font-family="${escapeXml(noteFont)}">${escapeXml(noteDisp)}</text>`
-        );
-      } else {
-        const tagDisp = truncateByGraphemes(entry.primaryTag, availTextW, `700 9.6px ${tagFont}`);
-        pointParts.push(
-          `<text x="${fmtNum(tagX)}" y="${fmtNum(ry)}" font-size="9.6" font-weight="700" fill="${RISO.navy}" fill-opacity="0.94" font-family="${escapeXml(tagFont)}">${escapeXml(tagDisp)}</text>`
-        );
-      }
     });
+
+    // 6. Subtle bottom duration inside card (`0.00–0.97s`)
+    cardParts.push(
+      `<text x="${fmtNum(cl.xc)}" y="${fmtNum(cl.y1 - 9.5)}" text-anchor="middle" font-size="6.8" font-weight="600" fill="${fgColor}" fill-opacity="0.86" font-family="${escapeXml(POSTER_MONO_STACK)}">${cl.xmin.toFixed(2)}–${cl.xmax.toFixed(2)}s</text>`
+    );
   }
 
   // --------------------------------------------------------------------------
-  // #editorial-copy (3-Plate Press Header + Misaligned Lockup + Press Colophon)
+  // #point-markers (Lower Rhythmic Phonetic & Rubber-Stamp Cascade)
+  // --------------------------------------------------------------------------
+  const cascadeParts: string[] = [];
+
+  // Horizontal dashed row guides
+  for (const ry of [yRowIpa - 17.0, yRowStamp - 24.0, yRowTime - 14.0]) {
+    cascadeParts.push(
+      `<line x1="${fmtNum(xL)}" y1="${fmtNum(ry)}" x2="${fmtNum(xR)}" y2="${fmtNum(ry)}" stroke="${RISO.navy}" stroke-opacity="0.34" stroke-width="0.6" stroke-dasharray="2.0 2.5"/>`
+    );
+  }
+
+  // Vertical stems dropping from each staggered card center + anchor dot
+  for (const cl of cardLayouts) {
+    const stemTop = cl.y1 + 8.0;
+    const stemBot = yRowIpa - 20.0;
+    if (stemBot > stemTop + 2) {
+      cascadeParts.push(
+        `<line x1="${fmtNum(cl.xc)}" y1="${fmtNum(stemTop)}" x2="${fmtNum(cl.xc)}" y2="${fmtNum(stemBot)}" stroke="${RISO.navy}" stroke-opacity="0.44" stroke-width="0.72"/>`,
+        `<circle cx="${fmtNum(cl.xc)}" cy="${fmtNum(stemBot)}" r="2.0" fill="${RISO.navy}" fill-opacity="0.48"/>`
+      );
+    }
+
+    // Row 1: IPA / Secondary transcription (clean 1- or 2-line wrap)
+    if (cl.ipaLine) {
+      const toks = cl.ipaLine.split(/\s+/).filter(Boolean);
+      const isIpa = IPA_CHAR_RE.test(cl.ipaLine) || toks.length >= 2;
+      const ipaLines =
+        toks.length > 6
+          ? [
+              (isIpa ? '/' : '') + toks.slice(0, Math.ceil(toks.length / 2)).join(' '),
+              toks.slice(Math.ceil(toks.length / 2)).join(' ') + (isIpa ? '/' : '')
+            ]
+          : [isIpa ? `/${cl.ipaLine}/` : cl.ipaLine];
+      const maxIpaW = Math.max(24, cl.cw - 4);
+      let ipaFs = 8.6;
+      const longestW = Math.max(...ipaLines.map((il) => measurePx(il, `500 ${ipaFs.toFixed(1)}px ${POSTER_IPA_STACK}`)));
+      if (longestW > maxIpaW && longestW > 0) {
+        ipaFs = Math.max(6.8, ipaFs * (maxIpaW / longestW));
+      }
+      const startY = ipaLines.length === 1 ? yRowIpa + 4.0 : yRowIpa - 2.5;
+      ipaLines.forEach((il, li) => {
+        const disp = truncateByGraphemes(il, maxIpaW, `500 ${ipaFs.toFixed(1)}px ${POSTER_IPA_STACK}`);
+        cascadeParts.push(
+          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(startY + li * 13.5)}" text-anchor="middle" font-size="${fmtNum(ipaFs)}" font-weight="500" fill="${RISO.navy}" fill-opacity="0.88" font-family="${escapeXml(POSTER_IPA_STACK)}">${escapeXml(disp)}</text>`
+        );
+      });
+    } else {
+      const emptyLabel = cl.isParaling ? '— 非言语声学 —' : '— 声学语段 —';
+      const emptyCol = cl.ink === 'cyan' ? RISO.cyan : RISO.pink;
+      cascadeParts.push(
+        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(yRowIpa + 4.0)}" text-anchor="middle" font-size="8.0" font-weight="700" fill="${emptyCol}" fill-opacity="0.82" font-family="${escapeXml(POSTER_SANS_STACK)}">${emptyLabel}</text>`
+      );
+    }
+
+    // Row 2: Playful Riso Stamp Pill (outline frame for Pink/Cyan; solid Yellow fill + Navy text for Yellow)
+    const stFont = IPA_CHAR_RE.test(cl.stampText) ? POSTER_IPA_STACK : POSTER_SANS_STACK;
+    const maxStampTextW = Math.max(28, cl.cw - 18);
+    let stFs = 9.0;
+    while (measurePx(cl.stampText, `700 ${stFs.toFixed(1)}px ${stFont}`) > maxStampTextW && stFs > 7.2) {
+      stFs -= 0.4;
+    }
+    const dispStamp = truncateByGraphemes(cl.stampText, maxStampTextW, `700 ${stFs.toFixed(1)}px ${stFont}`);
+    const stTextW = measurePx(dispStamp, `700 ${stFs.toFixed(1)}px ${stFont}`);
+    const pw = Math.min(cl.cw - 2, Math.max(62.0, stTextW + 17.0));
+    const ph = 21.0;
+
+    if (cl.ink === 'yellow') {
+      cascadeParts.push(
+        `<rect x="${fmtNum(cl.xc - pw * 0.5)}" y="${fmtNum(yRowStamp - ph * 0.5)}" width="${fmtNum(pw)}" height="${fmtNum(ph)}" fill="${RISO.yellow}" fill-opacity="0.92" style="mix-blend-mode:multiply"/>`,
+        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(yRowStamp)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(stFs)}" font-weight="700" letter-spacing="0.5" fill="${RISO.navy}" font-family="${escapeXml(stFont)}">${escapeXml(dispStamp)}</text>`
+      );
+    } else {
+      const col = RISO[cl.ink];
+      cascadeParts.push(
+        `<rect x="${fmtNum(cl.xc - pw * 0.5)}" y="${fmtNum(yRowStamp - ph * 0.5)}" width="${fmtNum(pw)}" height="${fmtNum(ph)}" fill="none" stroke="${col}" stroke-width="1.25"/>`,
+        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(yRowStamp)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(stFs)}" font-weight="700" letter-spacing="0.5" fill="${col}" font-family="${escapeXml(stFont)}">${escapeXml(dispStamp)}</text>`
+      );
+    }
+
+    // Row 3: Millisecond Duration
+    const durMs = Math.round((cl.xmax - cl.xmin) * 1000);
+    cascadeParts.push(
+      `<text x="${fmtNum(cl.xc)}" y="${fmtNum(yRowTime + 4.5)}" text-anchor="middle" font-size="7.6" font-weight="600" fill="${RISO.navy}" fill-opacity="0.76" font-family="${escapeXml(POSTER_MONO_STACK)}">${durMs} ms</text>`
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // #editorial-copy (Top Kinetic Double-Drum Masthead + Bottom Printmaker's Proof Strip)
   // --------------------------------------------------------------------------
   let editorialGroup = '';
-  if (!isEmblem && !config.pureVisual) {
+  if (showEditorial) {
     const edParts: string[] = [];
-    const titleCn = truncateByGraphemes(
-      config.copy.title.trim() || autoCopy.title,
-      280,
-      `900 35px ${POSTER_CJK_SERIF_STACK}`
-    );
 
-    // Top 3-Plate Risograph Overprint Press Bar (iconic printmaker signature)
+    // --- A. TOP PLAYFUL KINETIC MASTHEAD (y = 41..210) ---
+    // Right Sunflower Yellow + Fluorescent Pink dual halftone burst behind Chinese title
     edParts.push(
-      `<rect x="${contentLeft}" y="58" width="38" height="4.8" rx="1" fill="${RISO.pink}" fill-opacity="0.90" style="mix-blend-mode:multiply"/>`,
-      `<rect x="${contentLeft + 33}" y="58" width="28" height="4.8" rx="1" fill="${RISO.yellow}" fill-opacity="0.94" style="mix-blend-mode:multiply"/>`,
-      `<rect x="${contentLeft + 56}" y="58" width="20" height="4.8" rx="1" fill="${RISO.cyan}" fill-opacity="0.90" style="mix-blend-mode:multiply"/>`
+      `<g id="riso-masthead-burst" style="mix-blend-mode:multiply">` +
+        `<circle cx="774" cy="116" r="63" fill="${RISO.yellow}" fill-opacity="0.22"/>` +
+        `<circle cx="774" cy="116" r="63" fill="url(#${idPfx}ht-y-burst)"/>` +
+        `<circle cx="706" cy="133" r="36" fill="${RISO.pink}" fill-opacity="0.16"/>` +
+        `<circle cx="706" cy="133" r="36" fill="url(#${idPfx}ht-p-burst)"/>` +
+        `</g>`
     );
 
-    // Top metadata eyebrow
+    // Left monumental two-line double-struck title: RISO / VOICE (Pink + Cyan multiply -> electric violet)
     edParts.push(
-      `<text x="${contentLeft}" y="82" font-size="10.5" font-weight="700" letter-spacing="2.0" fill="${RISO.cyan}" font-family="${escapeXml(POSTER_SANS_STACK)}" transform="translate(${PLATE_OFFSET.cyan.dx * 0.7} ${PLATE_OFFSET.cyan.dy * 0.7})">${escapeXml(autoCopy.sideLabel)}</text>`,
-      `<text x="${contentRight}" y="82" text-anchor="end" font-size="11.0" font-weight="600" fill="${RISO.navy}" fill-opacity="0.66" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(model.layerSummary, 430, `600 11px ${POSTER_SANS_STACK}`))}</text>`
+      `<g id="riso-masthead-title" style="mix-blend-mode:multiply">` +
+        `<text x="68" y="114" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
+        `<text x="73" y="118" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
+        `<text x="68" y="186" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
+        `<text x="73" y="190" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
+        `</g>`
     );
 
-    // Monumental Misaligned Overprint Title (`VOICE & PRINT` + Chinese serif lockup)
-    const titleY = 142;
+    // Right bold CJK Serif title (dynamic title, auto-fitted so it never touches RISO / VOICE)
+    const rawTitle = config.copy.title.trim() || autoCopy.title || '孔版印画';
+    let zhFs = 41.0;
+    const maxTitleW = 390.0;
+    while (measurePx(rawTitle, `900 ${zhFs.toFixed(1)}px ${POSTER_CJK_SERIF_STACK}`) > maxTitleW && zhFs > 22.0) {
+      zhFs -= 1.5;
+    }
+    const dispTitle = truncateByGraphemes(rawTitle, maxTitleW, `900 ${zhFs.toFixed(1)}px ${POSTER_CJK_SERIF_STACK}`);
     edParts.push(
-      `<text x="${fmtNum(contentLeft + 2.5)}" y="${fmtNum(titleY + 2.1)}" font-size="54" font-weight="900" letter-spacing="-1.0" fill="${RISO.yellow}" fill-opacity="0.94" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" style="mix-blend-mode:multiply">VOICE &amp; PRINT</text>`,
-      `<text x="${contentLeft}" y="${titleY}" font-size="54" font-weight="900" letter-spacing="-1.0" fill="${RISO.pink}" fill-opacity="0.92" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" style="mix-blend-mode:multiply">VOICE &amp; PRINT</text>`,
-      `<text x="${fmtNum(contentRight + 1.8)}" y="${fmtNum(titleY - 1 + 1.4)}" text-anchor="end" font-size="35" font-weight="900" fill="${RISO.pink}" fill-opacity="0.44" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" style="mix-blend-mode:multiply">${escapeXml(titleCn)}</text>`,
-      `<text x="${contentRight}" y="${titleY - 1}" text-anchor="end" font-size="35" font-weight="900" fill="${RISO.cyan}" fill-opacity="0.95" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" style="mix-blend-mode:multiply">${escapeXml(titleCn)}</text>`
+      `<text x="832" y="110" text-anchor="end" font-size="${fmtNum(zhFs)}" font-weight="900" letter-spacing="2.8" fill="${RISO.navy}" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}">${escapeXml(dispTitle)}</text>`
     );
 
-    // Right 3-dot acoustic legend (measure first so subtitle never collides!)
-    const subY = 184;
-    const legendItems: Array<{ label: string; color: string; on: boolean }> = [
-      { label: '声波起伏', color: RISO.pink, on: !hasAudio || config.showWaveform },
-      { label: '声音频谱', color: RISO.cyan, on: !hasAudio || config.showSpectrogram },
-      { label: '声调曲线', color: RISO.yellow, on: hasAudio && config.showPitch && f0Runs.length > 0 }
-    ].filter((it) => it.on);
-
-    let lx = contentRight;
-    const legCss = `600 10.8px ${POSTER_SANS_STACK}`;
-    for (let i = legendItems.length - 1; i >= 0; i--) {
-      const item = legendItems[i];
-      const tw = measurePx(item.label, legCss);
-      lx -= tw;
+    // Right subtitle / quote
+    const rawSub = config.copy.subtitle.trim() || autoCopy.subtitle;
+    const subQuote = rawSub ? (rawSub.startsWith('「') ? rawSub : `「${rawSub}」`) : '';
+    if (subQuote) {
+      const dispSub = truncateByGraphemes(subQuote, 430, `700 12.2px ${POSTER_CJK_SERIF_STACK}`);
       edParts.push(
-        `<text x="${fmtNum(lx)}" y="${subY - 1}" font-size="10.8" font-weight="600" fill="${RISO.navy}" fill-opacity="0.68" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(item.label)}</text>`
+        `<text x="832" y="142" text-anchor="end" font-size="12.2" font-weight="700" letter-spacing="0.5" fill="${RISO.navy}" fill-opacity="0.92" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}">${escapeXml(dispSub)}</text>`
       );
-      lx -= 10.5;
-      edParts.push(
-        `<circle cx="${fmtNum(lx + 3)}" cy="${subY - 4.8}" r="4.0" fill="${item.color}" fill-opacity="0.92" style="mix-blend-mode:multiply"/>`
-      );
-      lx -= 13;
     }
 
-    // Subtitle overlapping squares + quote (dynamically bounded against legend!)
-    const rawSub = config.copy.subtitle.trim() || autoCopy.subtitle;
-    const subQuote = rawSub.startsWith('「') ? rawSub : `「${rawSub}」`;
-    const subMaxW = Math.max(180, lx - (contentLeft + 26) - 10);
+    // Right 3-color acoustic legend pills (声波起伏 WAVE / 声音频谱 SPEC / 声调曲线 F0)
+    const legendItems: Array<{ label: string; color: string; on: boolean }> = [
+      { label: '声调曲线 F0', color: RISO.yellow, on: !hasAudio || (config.showPitch && f0Runs.length > 0) },
+      { label: '声音频谱 SPEC', color: RISO.cyan, on: !hasAudio || config.showSpectrogram },
+      { label: '声波起伏 WAVE', color: RISO.pink, on: !hasAudio || config.showWaveform }
+    ].filter((it) => it.on);
+
+    let legX = 832.0;
+    const legY = 171.0;
+    const legCss = `700 8.2px ${POSTER_SANS_STACK}`;
+    for (const item of legendItems) {
+      const lw = measurePx(item.label, legCss);
+      const lx = legX - lw;
+      edParts.push(
+        `<text x="${fmtNum(lx)}" y="${fmtNum(legY)}" font-size="8.2" font-weight="700" fill="${RISO.navy}" fill-opacity="0.88" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(item.label)}</text>`,
+        `<circle cx="${fmtNum(lx - 7.5)}" cy="${fmtNum(legY - 2.8)}" r="3.5" fill="${item.color}" style="mix-blend-mode:multiply"/>`
+      );
+      legX = lx - 22.0;
+    }
+
+    // --- F. BOTTOM RISOGRAPH PRINTMAKER'S PROOF STRIP (y = 972..1132) ---
     edParts.push(
-      `<rect x="${contentLeft}" y="${subY - 13.5}" width="13.5" height="15" rx="2" fill="${RISO.yellow}" style="mix-blend-mode:multiply"/>`,
-      `<rect x="${contentLeft + 3.8}" y="${subY - 10.5}" width="13.5" height="15" rx="2" fill="${RISO.pink}" fill-opacity="0.74" style="mix-blend-mode:multiply"/>`,
-      `<text x="${contentLeft + 25}" y="${subY}" font-size="16.2" font-weight="700" fill="${RISO.navy}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(subQuote, subMaxW, `700 16.2px ${POSTER_SANS_STACK}`))}</text>`,
-      `<line x1="${contentLeft}" y1="200" x2="${contentRight}" y2="200" stroke="${RISO.navy}" stroke-opacity="0.12" stroke-width="0.75"/>`
+      `<line x1="${fmtNum(xL)}" y1="972.5" x2="${fmtNum(xR)}" y2="972.5" stroke="${RISO.navy}" stroke-width="1.35"/>`
     );
 
-    // Bottom 3-Color Risograph Studio Colophon + Drum Density Step Bar (`y = 1134`)
-    const footRuleY = 1110;
-    const footY = 1134;
-    const swX = contentLeft + 6.5;
-    const footLeft =
-      config.copy.footer.trim() ||
-      '3-COLOR RISOGRAPH OVERPRINT  ·  CORAL PINK / LAKE CYAN / SUNFLOWER YELLOW';
-    const srTag =
-      hasAudio && audioSampleRate > 0
-        ? `${(audioSampleRate / 1000).toFixed(audioSampleRate % 1000 === 0 ? 0 : 1)} kHz  ·  VOICE & PRINT`
-        : 'TEXTGRID EDITION  ·  VOICE & PRINT';
+    // Left: 3-Drum 4-Step Density Step Wedge Calibration Strip (100% / 70% / 42% / 20%)
+    edParts.push(
+      `<text x="${fmtNum(xL)}" y="995" font-size="7.5" font-weight="700" letter-spacing="0.5" fill="${RISO.navy}" font-family="${escapeXml(POSTER_MONO_STACK)}">DRUM DENSITY STEP WEDGE  ·  SOY-INK CALIBRATION</text>`
+    );
 
-    // Authentic 3-plate ink density step wedge (3 opacity steps × 3 drums) beside right colophon
-    const srWidth = measurePx(srTag, `600 9.4px ${POSTER_MONO_STACK}`);
-    const wedgeRight = contentRight - srWidth - 18;
-    const wedgeParts: string[] = [];
-    const drumCols = [RISO.pink, RISO.yellow, RISO.cyan];
-    const stepOps = [0.92, 0.52, 0.22];
-    const cellW = 5.5;
-    const wedgeW = drumCols.length * stepOps.length * cellW + 8;
-    let wx = wedgeRight - wedgeW;
-    drumCols.forEach((col, dIdx) => {
-      stepOps.forEach((op) => {
-        wedgeParts.push(
-          `<rect x="${fmtNum(wx)}" y="${fmtNum(footY - 8.2)}" width="${cellW}" height="6.8" fill="${col}" fill-opacity="${op}" style="mix-blend-mode:multiply"/>`
+    const drumRows: Array<{ label: string; solid: string; pats: [string, string, string] }> = [
+      { label: 'FLUO PINK', solid: RISO.pink, pats: ['sw-p-70', 'sw-p-42', 'sw-p-20'] },
+      { label: 'SUNFLOWER', solid: RISO.yellow, pats: ['sw-y-70', 'sw-y-42', 'sw-y-20'] },
+      { label: 'AQUA CYAN', solid: RISO.cyan, pats: ['sw-c-70', 'sw-c-42', 'sw-c-20'] }
+    ];
+    drumRows.forEach((dr, rowI) => {
+      const ry = 1008.0 + rowI * 21.0;
+      edParts.push(
+        `<text x="${fmtNum(xL)}" y="${fmtNum(ry + 10.0)}" font-size="6.8" font-weight="600" fill="${RISO.navy}" fill-opacity="0.85" font-family="${escapeXml(POSTER_MONO_STACK)}">${dr.label}</text>`
+      );
+      for (let sI = 0; sI < 4; sI++) {
+        const bx = xL + 56.0 + sI * 38.0;
+        const fillAttr = sI === 0 ? dr.solid : `url(#${idPfx}${dr.pats[sI - 1]})`;
+        edParts.push(
+          `<rect x="${fmtNum(bx)}" y="${fmtNum(ry)}" width="34" height="14" fill="${fillAttr}" style="mix-blend-mode:multiply"/>`
         );
-        wx += cellW;
-      });
-      if (dIdx < drumCols.length - 1) wx += 4;
+      }
+    });
+    // Subtle step density percentage ticks beneath the 4 columns
+    ['100%', '70%', '42%', '20%'].forEach((pct, sI) => {
+      const cx = xL + 56.0 + sI * 38.0 + 17.0;
+      edParts.push(
+        `<text x="${fmtNum(cx)}" y="1080" text-anchor="middle" font-size="6.2" font-weight="600" fill="${RISO.navy}" fill-opacity="0.56" font-family="${escapeXml(POSTER_MONO_STACK)}">${pct}</text>`
+      );
     });
 
-    const maxFootLeftW = Math.max(220, wedgeRight - wedgeW - (contentLeft + 38) - 14);
+    // Center: Dynamic Acoustic Stats Summary (x = 314..694)
+    const cxStats = 314.0;
+    const maxStatsW = 374.0;
+    const srLabel =
+      hasAudio && audioSampleRate > 0
+        ? `${(audioSampleRate / 1000).toFixed(audioSampleRate % 1000 === 0 ? 0 : 1)} KHZ`
+        : 'TEXTGRID VECTOR';
+    const sideTag = (autoCopy.sideLabel || 'RISO VOICEPRINT').toUpperCase();
+    const statLine1 = truncateByGraphemes(
+      `${sideTag}  ·  ${duration.toFixed(2)} SEC  ·  ${srLabel}`,
+      maxStatsW,
+      `700 7.5px ${POSTER_MONO_STACK}`
+    );
+    const statLine2 = truncateByGraphemes(
+      model.speakerBreakdownLine,
+      maxStatsW,
+      `600 7.4px ${POSTER_MONO_STACK}`
+    );
+    const f0PointCount = f0Runs.reduce((acc, run) => acc + run.length, 0);
+    const statLine3Raw =
+      hasAudio && f0PointCount > 0
+        ? `F0 CONTOUR ${f0Runs.length} VOICED RUNS (${f0PointCount} PTS)  ·  WINDOW ${tMin.toFixed(2)}–${tMax.toFixed(2)}S`
+        : `TIERS ${intervalEntries.length} INTERVAL  ·  ${sortedPoints.length} POINT LANDMARKS  ·  ${tMin.toFixed(2)}–${tMax.toFixed(2)}S`;
+    const statLine3 = truncateByGraphemes(statLine3Raw, maxStatsW, `600 7.0px ${POSTER_MONO_STACK}`);
+    const statLine4Raw =
+      config.copy.footer.trim() || 'RISO MZ-1070  ·  4-DRUM OVERPRINT  ·  SOY INK  ·  MUNKEN 240G';
+    const statLine4 = truncateByGraphemes(statLine4Raw, maxStatsW, `700 7.2px ${POSTER_MONO_STACK}`);
+
     edParts.push(
-      `<line x1="${contentLeft}" y1="${footRuleY}" x2="${contentRight}" y2="${footRuleY}" stroke="${RISO.navy}" stroke-opacity="0.14" stroke-width="0.7"/>`,
-      `<circle cx="${swX}" cy="${footY - 4.2}" r="6.2" fill="${RISO.pink}" fill-opacity="0.88" style="mix-blend-mode:multiply"/>`,
-      `<circle cx="${swX + 8.5}" cy="${footY - 4.2}" r="6.2" fill="${RISO.yellow}" fill-opacity="0.90" style="mix-blend-mode:multiply"/>`,
-      `<circle cx="${swX + 17}" cy="${footY - 4.2}" r="6.2" fill="${RISO.cyan}" fill-opacity="0.88" style="mix-blend-mode:multiply"/>`,
-      `<text x="${contentLeft + 34}" y="${footY}" font-size="9.2" font-weight="600" letter-spacing="1.1" fill="${RISO.navy}" fill-opacity="0.52" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(truncateByGraphemes(footLeft, maxFootLeftW, `600 9.2px ${POSTER_SANS_STACK}`))}</text>`,
-      ...wedgeParts,
-      `<text x="${contentRight}" y="${footY}" text-anchor="end" font-size="9.4" font-weight="600" letter-spacing="0.7" fill="${RISO.navy}" fill-opacity="0.54" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(srTag)}</text>`
+      `<text x="${fmtNum(cxStats)}" y="995" font-size="7.5" font-weight="700" letter-spacing="0.4" fill="${RISO.navy}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(statLine1)}</text>`,
+      `<text x="${fmtNum(cxStats)}" y="1017" font-size="7.4" font-weight="600" fill="${RISO.navy}" fill-opacity="0.85" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(statLine2)}</text>`,
+      `<text x="${fmtNum(cxStats)}" y="1036" font-size="7.0" font-weight="600" fill="${RISO.navy}" fill-opacity="0.72" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(statLine3)}</text>`,
+      `<text x="${fmtNum(cxStats)}" y="1062" font-size="7.2" font-weight="700" letter-spacing="0.3" fill="${RISO.pink}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(statLine4)}</text>`
+    );
+
+    // Right: Iconic 3-Circle Venn Soy-Ink Overprint Registration Proof
+    const vcx = 770.0;
+    const vcy = 1047.0;
+    const vr = 31.0;
+    edParts.push(
+      `<g id="riso-venn-proof" style="mix-blend-mode:multiply">` +
+        `<circle cx="${fmtNum(vcx - 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="${RISO.pink}" fill-opacity="0.22"/>` +
+        `<circle cx="${fmtNum(vcx - 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="url(#${idPfx}ht-p-venn)"/>` +
+        `<circle cx="${fmtNum(vcx + 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="${RISO.cyan}" fill-opacity="0.22"/>` +
+        `<circle cx="${fmtNum(vcx + 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="url(#${idPfx}ht-c-venn)"/>` +
+        `<circle cx="${fmtNum(vcx)}" cy="${fmtNum(vcy + 16.0)}" r="${vr}" fill="${RISO.yellow}" fill-opacity="0.26"/>` +
+        `<circle cx="${fmtNum(vcx)}" cy="${fmtNum(vcy + 16.0)}" r="${vr}" fill="url(#${idPfx}ht-y-venn)"/>` +
+        `</g>` +
+        renderNavyBullseyeSvg(vcx, vcy, 8.0, 0.72)
     );
 
     editorialGroup = `<g id="editorial-copy">${edParts.join('')}</g>`;
@@ -1729,16 +1478,20 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
 
   const printMarksGroup = config.includeBleed ? renderPrintMarksSvg(trimW, trimH, bleed) : '';
 
+  const emblemOffsetY = isEmblem ? Math.round((trimH - (yRowTime + 18 + waveTop)) * 0.5) : 0;
+
   const svgMarkup =
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<svg xmlns="http://www.w3.org/2000/svg" width="${fmtNum(widthPt)}pt" height="${fmtNum(heightPt)}pt" viewBox="${fmtNum(-bleed)} ${fmtNum(-bleed)} ${fmtNum(widthPt)} ${fmtNum(heightPt)}">` +
     `<defs>${defs}</defs>` +
     paperBgGroup +
     regMarksGroup +
+    (isEmblem ? `<g transform="translate(0 ${fmtNum(emblemOffsetY)})">` : '') +
     `<g id="acoustic-traces">${acousticParts.join('')}</g>` +
-    `<g id="overprint-ribbons">${ribbonParts.join('')}</g>` +
-    `<g id="annotation-layers">${annotationParts.join('')}</g>` +
-    `<g id="point-markers">${pointParts.join('')}</g>` +
+    `<g id="overprint-ribbons" style="mix-blend-mode:multiply">${ribbonParts.join('')}</g>` +
+    `<g id="annotation-layers">${cardParts.join('')}</g>` +
+    `<g id="point-markers">${cascadeParts.join('')}</g>` +
+    (isEmblem ? '</g>' : '') +
     editorialGroup +
     printMarksGroup +
     `</svg>`;

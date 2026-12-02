@@ -20,7 +20,7 @@ import type {
 export const POSTER_SANS_STACK = SANS_FONT_STACK;
 export const POSTER_SERIF_STACK = SERIF_FONT_STACK;
 export const POSTER_CJK_SERIF_STACK =
-  '"Source Han Serif SC", "Noto Serif SC", "Songti SC", "STZhongsong", "STSong", "FZXiaoBiaoSong-B05S", "SimSun", "DejaVu Serif", serif';
+  '"Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", "Noto Serif CJK TC", "Noto Serif CJK JP", "Songti SC", "STZhongsong", "STSong", "FZXiaoBiaoSong-B05S", "SimSun", "DejaVu Serif", serif';
 export const POSTER_DISPLAY_SANS_STACK =
   '"Inter", "Helvetica Neue", "Arial Black", "Segoe UI", "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
 export const POSTER_IPA_STACK = IPA_FONT_STACK;
@@ -59,7 +59,23 @@ export const BAUHAUS_R_BRIDGE1 = 190.0;
 const COMBINING_RE = /\p{M}/u;
 export const IPA_CHAR_RE =
   /[\u00E6\u00E7\u00F0\u00F8\u0127\u014B\u0153\u0188\u0199\u01A5\u01AD\u01C0-\u01C3\u0221\u0234-\u0236\u0241\u0250-\u02AF\u02B0-\u02FF\u0300-\u036F\u03B2\u03B8\u03C7\u1D00-\u1DBF\u1DC4-\u1DC9\u203F\u2C71\uA700-\uA71F\uA7F9\uAB66\uAB67]/;
-const IPA_NAME_RE = /ipa|phon|音标|音素|宽式|严式|窄式/i;
+const IPA_NAME_RE = /ipa|phon|音标|音素|音位|宽式|严式|窄式/i;
+
+const SILENT_TOKEN_RE =
+  /^(?:sil|sp|spn|pau|pause|silence|<sil>|<eps>|<p:>|<sp>|\[pause\]|\[sil\]|\[silence\]|\(pause\)|\(sil\)|#+|_+|—+)$/i;
+
+const VAD_TIER_NAME_RE = /^(?:vad|voice[_ -]?activity|speech[_ -]?activity)$/i;
+const VAD_LABEL_RE =
+  /^(?:speech|sil|sp|spn|voice|voiced|unvoiced|noise|breath|sigh|cough|laugh|chuckle|whisper|music|non[_ -]?speech|pau|pause)$/i;
+
+const PARALING_MAP: Array<[RegExp, string]> = [
+  [/^\[?(?:chuckle|laugh|laughter)\]?$/i, '(轻笑)'],
+  [/^\[?(?:breath|inhale|exhale)\]?$/i, '(换气)'],
+  [/^\[?(?:sigh)\]?$/i, '(叹气)'],
+  [/^\[?(?:cough|throat)\]?$/i, '(轻咳)'],
+  [/^\[?(?:tsk|click|lip)\]?$/i, '(啧声)'],
+  [/^\[?(?:sniff)\]?$/i, '(吸气)']
+];
 
 export function escapeXml(s: string): string {
   return String(s ?? '')
@@ -82,6 +98,196 @@ export function resolvePosterText(raw: string): string {
   return decoded.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
 }
 
+/** True when a raw interval label represents acoustic silence / pause rather than lexical content. */
+export function isSilentOrPauseToken(raw: string): boolean {
+  const s = resolvePosterText(raw);
+  if (!s) return true;
+  return SILENT_TOKEN_RE.test(s);
+}
+
+/** True when an interval tier is a machine VAD / activity segmentation tier (`speech`/`sil`/`breath`) rather than linguistic text. */
+export function isAuxiliaryVadTier(tier: Tier | undefined): boolean {
+  if (!tier || tier.kind !== 'intervalTier') return false;
+  if (VAD_TIER_NAME_RE.test((tier.name || '').trim())) return true;
+  let total = 0;
+  let vadHits = 0;
+  for (const iv of tier.intervals) {
+    const s = resolvePosterText(iv.text);
+    if (!s) continue;
+    total++;
+    if (VAD_LABEL_RE.test(s)) vadHits++;
+  }
+  return total >= 2 && vadHits / total >= 0.85;
+}
+
+/** Clean display tier name without raw snake_case underscores. */
+export function cleanPosterTierName(raw: string, fallback = ''): string {
+  const s = (raw || '').trim().replace(/[_]+/g, ' ').replace(/\s{2,}/g, ' ');
+  return s || fallback;
+}
+
+/**
+ * Formats an interval label for poster display:
+ * - Maps pure silence tokens (`sil`, `sp`, `[pause]`, `<eps>`) to `""`.
+ * - Converts paralinguistic stage tags (`[chuckle]`, `[breath]`, `[sigh]`, `[tsk]`) to natural `(轻笑)`, `(换气)`...
+ * - Cleans `汉字_粤拼/拼音` tokens (`我_ngo5` -> `ngo5` when `preferRomanPart`, else `我 ngo5`).
+ * - Optionally strips redundant `[S1]`/`[S2]` speaker tags.
+ */
+export function formatPosterCellText(
+  raw: string,
+  opts?: { stripSpeakerTag?: boolean; preferRomanPart?: boolean; dropPureParalinguistic?: boolean }
+): string {
+  let s = resolvePosterText(raw);
+  if (!s || SILENT_TOKEN_RE.test(s)) return '';
+
+  // Strip embedded [pause] / [sil] tags inside multi-token strings
+  s = s.replace(/\[(?:pause|sil|silence|sp)\]/gi, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (!s || SILENT_TOKEN_RE.test(s)) return '';
+
+  if (opts?.stripSpeakerTag) {
+    s = s.replace(/^\[(?:S\d+|SPK\s*[A-Za-z0-9]+|Speaker\s*[A-Za-z0-9]+)\]\s*/i, '').trim();
+    if (!s || SILENT_TOKEN_RE.test(s)) return '';
+  }
+
+  // Pure paralinguistic interval (e.g. `[breath]`, `[sigh]`, `[tsk] [sigh]`)
+  for (const [re, zh] of PARALING_MAP) {
+    if (re.test(s)) {
+      return opts?.dropPureParalinguistic ? '' : zh;
+    }
+  }
+  const multiBracket = s.match(/^(?:\[[a-zA-Z_]+\]\s*)+$/);
+  if (multiBracket) {
+    if (opts?.dropPureParalinguistic) return '';
+    const tags = Array.from(s.matchAll(/\[([a-zA-Z_]+)\]/g)).map((m) => {
+      for (const [re, zh] of PARALING_MAP) {
+        if (re.test(m[1])) return zh;
+      }
+      return '';
+    }).filter(Boolean);
+    return Array.from(new Set(tags)).join(' ');
+  }
+
+  // Inline paralinguistic prefix/suffix inside spoken turn: `[chuckle] 呵哼，` -> `(轻笑) 呵哼，`
+  s = s
+    .replace(/\[(?:chuckle|laugh|laughter)\]\s*/gi, '(轻笑) ')
+    .replace(/\[(?:breath|inhale|exhale)\]\s*/gi, '(换气) ')
+    .replace(/\[(?:sigh)\]\s*/gi, '(叹气) ')
+    .replace(/\[(?:cough|throat)\]\s*/gi, '(轻咳) ')
+    .replace(/\[(?:tsk|click|lip)\]\s*/gi, '(啧声) ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  // Compound `汉字_粤拼/拼音` token (e.g. `我_ngo5`, `蠟_laap6`)
+  const cjkRomanMatch = s.match(/^([\u3400-\u9fff\uf900-\ufaff]+)_([A-Za-z0-9ː˥˦˧˨˩]+)$/);
+  if (cjkRomanMatch) {
+    return opts?.preferRomanPart ? cjkRomanMatch[2] : `${cjkRomanMatch[1]} ${cjkRomanMatch[2]}`;
+  }
+
+  return s;
+}
+
+/** Unified scholarly point-tier landmark formatter shared across all 5 posters. */
+export function humanizePosterPointMark(
+  rawMark: string,
+  customNote?: string
+): { shortTag: string; primaryTag: string; detailNote: string; combinedFull: string } {
+  const cleanRaw = resolvePosterText(rawMark);
+  const note = (customNote || '').trim();
+
+  if (note) {
+    const pTag = cleanRaw.replace(/[_]+/g, ' ').trim() || '标点';
+    return {
+      shortTag: note,
+      primaryTag: pTag,
+      detailNote: note,
+      combinedFull: pTag && pTag !== note ? `${pTag} · ${note}` : note
+    };
+  }
+  if (!cleanRaw) {
+    return { shortTag: '', primaryTag: '', detailNote: '', combinedFull: '' };
+  }
+
+  const turnOnset = cleanRaw.match(/^Turn(\d+)[_ ]?Speaker[_ ]?([A-Za-z0-9]+)[_ ]?onset$/i);
+  if (turnOnset) {
+    const p = `轮次 ${turnOnset[1]} 起始`;
+    const d = `Speaker ${turnOnset[2].toUpperCase()}`;
+    return { shortTag: p, primaryTag: p, detailNote: d, combinedFull: `${p} · ${d}` };
+  }
+
+  const toneMatch = cleanRaw.match(/^(!?)T([0-6])(?:\[(\d+)\])?$/i);
+  if (toneMatch) {
+    const bang = toneMatch[1] ? '阶降' : '';
+    const tNum = toneMatch[2];
+    const digits = toneMatch[3] || '';
+    const shortMap: Record<string, string> = {
+      '1': '一声',
+      '2': '二声',
+      '3': '三声',
+      '4': '四声',
+      '5': '五声',
+      '6': '六声',
+      '0': '轻声'
+    };
+    const descMap: Record<string, string> = {
+      '1': `${bang}一声高平调`,
+      '2': `${bang}二声扬升调`,
+      '3': `${bang}三声低降调`,
+      '4': `${bang}四声全降调`,
+      '5': `${bang}轻声/阳上调`,
+      '6': `${bang}阳去低平调`,
+      '0': '轻声短弱调'
+    };
+    const sTag = tNum === '0' ? '轻声' : digits ? `${shortMap[tNum] || tNum} ${digits}` : shortMap[tNum] || cleanRaw;
+    const dNote = descMap[tNum] || (digits ? `调值 ${digits}` : '');
+    return {
+      shortTag: sTag,
+      primaryTag: cleanRaw,
+      detailNote: dNote,
+      combinedFull: dNote ? `${cleanRaw} · ${dNote}` : cleanRaw
+    };
+  }
+
+  if (/^H\*$/i.test(cleanRaw)) {
+    return { shortTag: '重音焦点', primaryTag: 'H*', detailNote: '语调重音峰', combinedFull: 'H* · 语调重音峰' };
+  }
+  if (/^!H\*$/i.test(cleanRaw)) {
+    return { shortTag: '次重音', primaryTag: '!H*', detailNote: '次重音阶降', combinedFull: '!H* · 次重音阶降' };
+  }
+  if (/^L\+H\*$/i.test(cleanRaw)) {
+    return { shortTag: '升调焦点', primaryTag: 'L+H*', detailNote: '对比升调重音', combinedFull: 'L+H* · 对比升调重音' };
+  }
+  if (/^[HL]-\s*\/\s*B[23]$/i.test(cleanRaw)) {
+    return { shortTag: '短语停顿', primaryTag: cleanRaw, detailNote: '词界微停顿', combinedFull: `${cleanRaw} · 词界微停顿` };
+  }
+  if (/H-L%|L-L%|B4/i.test(cleanRaw)) {
+    return { shortTag: '句末降调', primaryTag: cleanRaw, detailNote: '句末边界降调', combinedFull: `${cleanRaw} · 句末边界降调` };
+  }
+  if (/L-H%|H-H%/i.test(cleanRaw)) {
+    return { shortTag: '句末升调', primaryTag: cleanRaw, detailNote: '疑问/延续升调', combinedFull: `${cleanRaw} · 疑问/延续升调` };
+  }
+  if (/retroflex[_ ]?sibilant/i.test(cleanRaw)) {
+    return { shortTag: '卷舌擦音 ʂ', primaryTag: '卷舌擦音 ʂ', detailNote: 'Retroflex sibilant', combinedFull: '卷舌擦音 ʂ · Retroflex' };
+  }
+  if (/dental[_ ]?sibilant/i.test(cleanRaw)) {
+    return { shortTag: '平舌擦音 s', primaryTag: '平舌擦音 s', detailNote: 'Dental sibilant', combinedFull: '平舌擦音 s · Dental' };
+  }
+  if (/contrastive[_ ]?focus|intensity[_ ]?max/i.test(cleanRaw)) {
+    return { shortTag: '重读强调', primaryTag: '重读焦点峰', detailNote: 'Contrastive focus', combinedFull: '重读焦点峰 · Contrastive focus' };
+  }
+  if (/chuckle|laugh/i.test(cleanRaw)) {
+    return { shortTag: '轻笑回应', primaryTag: '轻笑起音', detailNote: 'Paralinguistic chuckle', combinedFull: '轻笑起音 · Chuckle' };
+  }
+  if (/final[_ ]?falling/i.test(cleanRaw)) {
+    return { shortTag: '句末降调', primaryTag: '句末降调', detailNote: 'Final falling contour', combinedFull: '句末降调 · Final fall' };
+  }
+  if (/emphatic/i.test(cleanRaw)) {
+    return { shortTag: '高调强调', primaryTag: '高调回应', detailNote: 'Emphatic response', combinedFull: '高调回应 · Emphatic' };
+  }
+
+  const humanized = cleanRaw.replace(/[_]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  return { shortTag: humanized, primaryTag: humanized, detailNote: '', combinedFull: humanized };
+}
+
 export function hasCombiningMarks(s: string): boolean {
   return COMBINING_RE.test(s);
 }
@@ -91,7 +297,7 @@ export function isTierIpaLike(tier: Tier): boolean {
   let hits = 0;
   let total = 0;
   for (const iv of tier.intervals) {
-    const t = resolvePosterText(iv.text);
+    const t = formatPosterCellText(iv.text);
     if (!t) continue;
     total++;
     if (IPA_CHAR_RE.test(t)) hits++;
@@ -101,7 +307,7 @@ export function isTierIpaLike(tier: Tier): boolean {
 
 export function tierHasCombiningMarks(tier: Tier): boolean {
   for (const iv of tier.intervals) {
-    const t = resolvePosterText(iv.text);
+    const t = formatPosterCellText(iv.text);
     if (t && COMBINING_RE.test(t)) return true;
   }
   return false;
@@ -194,7 +400,6 @@ function allocateVinylRings(
     return { rings: [], rTone: 176.0, rTimeAxis: 184.0, rPlatter: 200.0, rBridgeOut: VINYL_R_WEB_OUT };
   }
 
-  // Exact 5-tier sculpted radii from Swiss/Braun Vinyl reference
   const ref5: Array<[number, number, number]> = [
     [168.5, 185.5, 8.6],
     [187.2, 205.8, 9.0],
@@ -210,7 +415,7 @@ function allocateVinylRings(
       rings.push({
         tierIdx: tiers[i].tierIdx,
         ringIndex: i,
-        name: tiers[i].tier.name || `层 ${i + 1}`,
+        name: cleanPosterTierName(tiers[i].tier.name, `层 ${i + 1}`),
         rIn: baseIn,
         rOut: baseOut,
         rMid: 0.5 * (baseIn + baseOut),
@@ -222,8 +427,6 @@ function allocateVinylRings(
     return { rings, rTone: 274.2, rTimeAxis: 280.0, rPlatter: 287.0, rBridgeOut: VINYL_R_WEB_OUT };
   }
 
-  // Dynamic monumental framing for n = 1..4 & 6 tiers: breathe the silk bridge and ring bands so
-  // platter diameter stays commanding (~262..287pt) across all tier counts!
   const rBridgeOut = n === 1 ? 186.0 : n === 2 ? 176.0 : n === 3 ? 171.0 : n === 4 ? 168.5 : VINYL_R_WEB_OUT;
   const startR = rBridgeOut + 1.5;
   const gap = n >= 6 ? 1.4 : n === 4 ? 2.0 : n === 3 ? 2.4 : n === 2 ? 3.2 : 3.0;
@@ -238,7 +441,7 @@ function allocateVinylRings(
     rings.push({
       tierIdx: tiers[i].tierIdx,
       ringIndex: i,
-      name: tiers[i].tier.name || `层 ${i + 1}`,
+      name: cleanPosterTierName(tiers[i].tier.name, `层 ${i + 1}`),
       rIn,
       rOut,
       rMid: 0.5 * (rIn + rOut),
@@ -267,7 +470,6 @@ function allocateBauhausRings(
     return { rings: [], rTone: 204.0, rBadge: 242.0, rBridgeOut: BAUHAUS_R_BRIDGE1 };
   }
 
-  // Exact 5-tier radii from Weimar 1923 Bauhaus Sunburst reference (with generous badge clearance)
   const ref5: Array<[number, number, number]> = [
     [190.0, 215.0, 10.5],
     [218.0, 246.0, 10.2],
@@ -283,7 +485,7 @@ function allocateBauhausRings(
       rings.push({
         tierIdx: tiers[i].tierIdx,
         ringIndex: i,
-        name: tiers[i].tier.name || `层 ${i + 1}`,
+        name: cleanPosterTierName(tiers[i].tier.name, `层 ${i + 1}`),
         rIn,
         rOut,
         rMid: 0.5 * (rIn + rOut),
@@ -295,7 +497,6 @@ function allocateBauhausRings(
     return { rings, rTone: 349.0, rBadge: 386.0, rBridgeOut: BAUHAUS_R_BRIDGE1 };
   }
 
-  // Monumental sunburst framing for n = 1..4 & 6 tiers: keep commanding outer presence (~318..352pt)
   const rBridgeOut = n === 1 ? 216.0 : n === 2 ? 210.0 : n === 3 ? 200.0 : n === 4 ? 194.0 : BAUHAUS_R_BRIDGE1;
   const startR = rBridgeOut;
   const gap = n >= 6 ? 2.4 : n === 4 ? 3.2 : n === 3 ? 3.8 : 4.8;
@@ -310,7 +511,7 @@ function allocateBauhausRings(
     rings.push({
       tierIdx: tiers[i].tierIdx,
       ringIndex: i,
-      name: tiers[i].tier.name || `层 ${i + 1}`,
+      name: cleanPosterTierName(tiers[i].tier.name, `层 ${i + 1}`),
       rIn,
       rOut,
       rMid: 0.5 * (rIn + rOut),
@@ -322,7 +523,6 @@ function allocateBauhausRings(
   }
   const outer = rings[rings.length - 1].rOut;
   const rTone = outer + 11.0;
-  // Minimum 38pt badge clearance beyond rTone so radial timestamps never collide with badge circles
   const rBadge = Math.min(388.0, rTone + 38.0);
   return { rings, rTone, rBadge, rBridgeOut };
 }
@@ -354,7 +554,8 @@ function mergeSortedTimes(raw: number[], eps = 1e-7): number[] {
 
 /**
  * Generalized Multi-Tier Polar Adaptive Width Solver.
- * Supports 0..6 interval tiers + 0..1 point tier with collision-avoided point badges.
+ * Supports 0..6 interval tiers + 0..1 point tier with collision-avoided point badges,
+ * symmetric leading/trailing silence compression, and interior pause folding.
  */
 export function solvePolarLayout(params: {
   template: PosterTemplateId;
@@ -382,7 +583,8 @@ export function solvePolarLayout(params: {
         tierIdx,
         tier,
         isIpaLike: isTierIpaLike(tier),
-        hasCombining: tierHasCombiningMarks(tier)
+        hasCombining: tierHasCombiningMarks(tier),
+        isVad: isAuxiliaryVadTier(tier)
       };
     });
 
@@ -411,19 +613,23 @@ export function solvePolarLayout(params: {
     rBridgeOut = alloc.rBridgeOut;
   }
 
-  // Detect whether Ring 0 is genuinely a single-utterance umbrella tier (e.g., 3..6 tier hierarchy)
+  // Detect whether Ring 0 is genuinely an utterance/clause umbrella tier (1..2 clauses spanning >55% of duration)
   let ring0IsUmbrella = false;
-  if (rings.length >= 3) {
+  if (rings.length >= 3 && !validIntervalTiers[0].isVad) {
     const r0Tier = tg.tiers[rings[0].tierIdx];
+    const r1Tier = tg.tiers[rings[1].tierIdx];
     const r0Active = r0Tier.intervals.filter(
-      (iv) => iv.xmax > tMin + 1e-8 && iv.xmin < tMax - 1e-8 && resolvePosterText(iv.text) !== ''
+      (iv) => iv.xmax > tMin + 1e-8 && iv.xmin < tMax - 1e-8 && !isSilentOrPauseToken(iv.text)
     );
-    if (r0Active.length <= 1) {
+    const r1Active = r1Tier.intervals.filter(
+      (iv) => iv.xmax > tMin + 1e-8 && iv.xmin < tMax - 1e-8 && !isSilentOrPauseToken(iv.text)
+    );
+    if (r0Active.length <= 2 && r1Active.length >= Math.max(4, r0Active.length * 3)) {
       const cov = r0Active.reduce(
         (acc, iv) => acc + Math.max(0, Math.min(tMax, iv.xmax) - Math.max(tMin, iv.xmin)),
         0
       );
-      if (cov / duration > 0.6) {
+      if (cov / duration > 0.55) {
         ring0IsUmbrella = true;
       }
     }
@@ -445,43 +651,44 @@ export function solvePolarLayout(params: {
   }
   const nCols = bnds.length - 1;
 
+  // Non-VAD tiers drive silence detection when available
+  const silenceRefTiers = validIntervalTiers.some((t) => !t.isVad)
+    ? validIntervalTiers.filter((t) => !t.isVad)
+    : validIntervalTiers;
+
   // 2. Column linear angles & minimum angular floors
-  const densityScale = nCols > 42 ? Math.max(0.32, 42 / nCols) : 1.0;
+  const densityScale = nCols > 40 ? Math.max(0.24, 40 / nCols) : 1.0;
   const cols: PolarColumn[] = [];
   for (let i = 0; i < nCols; i++) {
     const a = bnds[i];
     const b = bnds[i + 1];
     const dt = Math.max(1e-9, b - a);
     let allEmpty = true;
-    for (const t of validIntervalTiers) {
-      const hasNonEmpty = t.tier.intervals.some(
-        (iv) => iv.xmin <= a + 1e-7 && iv.xmax >= b - 1e-7 && resolvePosterText(iv.text) !== ''
+    for (const t of silenceRefTiers) {
+      const hasSpeech = t.tier.intervals.some(
+        (iv) => iv.xmin <= a + 1e-7 && iv.xmax >= b - 1e-7 && !isSilentOrPauseToken(iv.text)
       );
-      if (hasNonEmpty) {
+      if (hasSpeech) {
         allEmpty = false;
         break;
       }
     }
     const degLin = (dt / duration) * totalDeg;
-    const isTrailing = i === nCols - 1;
+    const isEdge = i === 0 || i === nCols - 1;
     let degFloor: number;
     if (allEmpty) {
       if (dt < 0.015) {
-        degFloor = 0.85 * densityScale;
-      } else if (template === 'bauhaus') {
-        if (dt < 0.15) {
-          degFloor = 4.6 * densityScale;
-        } else if (isTrailing) {
-          degFloor = 9.5 * densityScale;
-        } else {
-          // Keep interior multi-turn dialogue pauses sleek so they never starve spoken intervals
-          degFloor = Math.min(5.2, Math.max(2.8, degLin * 0.55)) * densityScale;
-        }
+        degFloor = 0.65 * densityScale;
+      } else if (isEdge) {
+        degFloor = Math.min(degLin, (template === 'bauhaus' ? 5.5 : 4.5) * densityScale);
+      } else if (dt >= 0.35) {
+        // Compress long interior pauses cleanly so speech intervals receive generous arc width
+        degFloor = Math.min(degLin * 0.42, (template === 'bauhaus' ? 3.8 : 3.4) * Math.max(0.55, densityScale));
       } else {
-        degFloor = isTrailing ? 6.0 * densityScale : Math.min(5.2, Math.max(2.6, degLin * 0.58)) * densityScale;
+        degFloor = Math.min(4.2, Math.max(2.0, degLin * 0.5)) * densityScale;
       }
     } else {
-      degFloor = (template === 'vinyl' ? 5.4 : 4.5) * densityScale;
+      degFloor = (template === 'vinyl' ? 4.8 : 4.2) * densityScale;
     }
     cols.push({
       idx: i,
@@ -499,20 +706,25 @@ export function solvePolarLayout(params: {
     });
   }
 
-  // 3. Demand-driven text width expansion across ALL active rings
-  //    (ONLY skip Ring 0 in Bauhaus when Ring 0 is genuinely a single-utterance umbrella tier!)
-  const startRingForDemand = template === 'bauhaus' && ring0IsUmbrella ? 1 : 0;
+  // 3. Demand-driven text width expansion across active rings
+  const hasParentCjkRing =
+    rings.length >= 2 &&
+    tg.tiers[rings[0].tierIdx].intervals.some((iv) => /[\u3400-\u9fff]/.test(iv.text));
+
+  const startRingForDemand = ring0IsUmbrella ? 1 : 0;
   for (let rIdx = startRingForDemand; rIdx < rings.length; rIdx++) {
     const ring = rings[rIdx];
     const tier = tg.tiers[ring.tierIdx];
     const fontStack = ring.isIpaLike ? POSTER_IPA_STACK : POSTER_SANS_STACK;
     const fontWeight = template === 'bauhaus' ? 700 : 600;
-    const fontCss = `${fontWeight} ${ring.fontSize.toFixed(1)}px ${fontStack}`;
-    const basePad = template === 'vinyl' ? (ring.isIpaLike ? 15.5 : 17.5) : 18.0;
+    const effDemandFs = nCols > 75 ? Math.max(6.4, ring.fontSize * 0.82) : ring.fontSize;
+    const fontCss = `${fontWeight} ${effDemandFs.toFixed(1)}px ${fontStack}`;
+    const basePad = (template === 'vinyl' ? (ring.isIpaLike ? 13.5 : 15.5) : 15.5) * Math.max(0.52, densityScale);
+    const preferRoman = hasParentCjkRing && rIdx >= 1 && /syllable|pinyin|jyutping|音节|拼音|粤拼/i.test(tier.name || '');
 
     for (const iv of tier.intervals) {
       if (iv.xmax <= tMin + 1e-8 || iv.xmin >= tMax - 1e-8) continue;
-      const txt = resolvePosterText(iv.text);
+      const txt = formatPosterCellText(iv.text, { preferRomanPart: preferRoman });
       if (!txt) continue;
       const a = Math.max(tMin, iv.xmin);
       const b = Math.min(tMax, iv.xmax);
@@ -525,10 +737,13 @@ export function solvePolarLayout(params: {
       if (!span.length) continue;
 
       const gsLen = splitGraphemes(txt).length;
-      const spacingBonus = template === 'bauhaus' ? Math.max(0, gsLen - 1) * 0.35 : 0;
+      const spacingBonus = template === 'bauhaus' ? Math.max(0, gsLen - 1) * 0.3 : 0;
       const tw = measurePx(txt, fontCss) + spacingBonus;
-      const pad = gsLen <= 3 ? basePad : basePad + 4.0;
-      const degNeed = (((tw * 1.08 + pad) / ring.rMid) * 180.0) / Math.PI;
+      const pad = gsLen <= 3 ? basePad : basePad + 3.2;
+      const degNeed = Math.min(
+        totalDeg * 0.46,
+        (((tw * 1.05 + pad) / ring.rMid) * 180.0) / Math.PI
+      );
       let curSum = 0;
       for (const ci of span) curSum += cols[ci].degFloor;
       if (degNeed > curSum) {
@@ -543,20 +758,29 @@ export function solvePolarLayout(params: {
     }
   }
 
-  // 4. Proximity-weighted adaptive redistribution
+  // 4. Symmetric leading/trailing & long-interior silence compression + adaptive redistribution
   const wVar = cols.map((c) => c.degLin);
-
-  // Bauhaus trailing silence cap so long silent tails don't starve speech cells
-  if (template === 'bauhaus' && nCols > 3 && cols[nCols - 1].allEmpty && cols[nCols - 1].dt > 0.25) {
-    const capTail = 13.5;
-    if (wVar[nCols - 1] > capTail) {
-      const freed = wVar[nCols - 1] - capTail;
-      wVar[nCols - 1] = capTail;
+  if (nCols > 3) {
+    let freedDeg = 0;
+    const capEdge = template === 'bauhaus' ? 8.5 : 7.5;
+    const capInteriorPause = duration > 12 ? 4.2 : 6.8;
+    for (let i = 0; i < nCols; i++) {
+      if (!cols[i].allEmpty) continue;
+      const isEdge = i === 0 || i === nCols - 1;
+      const cap = isEdge && cols[i].dt > 0.16 ? capEdge : cols[i].dt >= 0.42 ? capInteriorPause : Infinity;
+      if (wVar[i] > cap) {
+        freedDeg += wVar[i] - cap;
+        wVar[i] = cap;
+      }
+    }
+    if (freedDeg > 1e-6) {
       let speechSum = 0;
-      for (let k = 1; k < nCols - 1; k++) speechSum += wVar[k];
+      for (let i = 0; i < nCols; i++) {
+        if (!cols[i].allEmpty) speechSum += wVar[i];
+      }
       if (speechSum > 1e-9) {
-        for (let k = 1; k < nCols - 1; k++) {
-          wVar[k] += freed * (wVar[k] / speechSum);
+        for (let i = 0; i < nCols; i++) {
+          if (!cols[i].allEmpty) wVar[i] += freedDeg * (wVar[i] / speechSum);
         }
       }
     }
@@ -564,9 +788,21 @@ export function solvePolarLayout(params: {
 
   const sumFloors = cols.reduce((acc, c) => acc + c.degFloor, 0);
   if (sumFloors >= totalDeg) {
-    const s = totalDeg / Math.max(1e-9, sumFloors);
+    // Protect active speech columns over empty pauses when dense monologues exceed 360° budget
+    let emptySum = 0;
+    let activeSum = 0;
     for (let i = 0; i < nCols; i++) {
-      wVar[i] = cols[i].degFloor * s;
+      if (cols[i].allEmpty) emptySum += Math.min(cols[i].degFloor, 2.2);
+      else activeSum += cols[i].degFloor;
+    }
+    const maxEmptyShare = Math.min(emptySum, totalDeg * 0.14);
+    const remActive = Math.max(10, totalDeg - maxEmptyShare);
+    for (let i = 0; i < nCols; i++) {
+      if (cols[i].allEmpty) {
+        wVar[i] = emptySum > 1e-9 ? (Math.min(cols[i].degFloor, 2.2) / emptySum) * maxEmptyShare : 0.5;
+      } else {
+        wVar[i] = activeSum > 1e-9 ? (cols[i].degFloor / activeSum) * remActive : totalDeg / nCols;
+      }
     }
   } else {
     for (let iter = 0; iter < 50; iter++) {
@@ -606,7 +842,6 @@ export function solvePolarLayout(params: {
       }
     }
 
-    // Exact sum closure
     const curTotal = wVar.reduce((acc, v) => acc + v, 0);
     const err = totalDeg - curTotal;
     if (Math.abs(err) > 1e-8) {
@@ -672,7 +907,6 @@ export function solvePolarLayout(params: {
     }
 
     if (points.length >= 2) {
-      // Ensure circular badges never crowd or touch each other at rBadge
       const geomMinSep =
         template === 'bauhaus'
           ? (((2 * 8.4 + 6.0) / Math.max(200, rBadge)) * 180) / Math.PI
@@ -695,13 +929,11 @@ export function solvePolarLayout(params: {
             moved = true;
           }
         }
-        // Forward clamp sweep
         for (let i = 1; i < points.length; i++) {
           if (points[i].badgeAngleDeg < points[i - 1].badgeAngleDeg + minSepDeg) {
             points[i].badgeAngleDeg = Math.min(hiClamp, points[i - 1].badgeAngleDeg + minSepDeg);
           }
         }
-        // Backward clamp sweep
         for (let i = points.length - 2; i >= 0; i--) {
           if (points[i].badgeAngleDeg > points[i + 1].badgeAngleDeg - minSepDeg) {
             points[i].badgeAngleDeg = Math.max(loClamp, points[i + 1].badgeAngleDeg - minSepDeg);
@@ -712,9 +944,6 @@ export function solvePolarLayout(params: {
     }
   }
 
-  // Hierarchy boundary sets for silk warp & time ticks:
-  // When Ring 0 is NOT a single-utterance umbrella (e.g. 2-speaker dialogue), include BOTH Ring 0 and Ring 1
-  // in wordBoundaries so every speaker's turn boundaries get crisp major ticks and bridges!
   const wordRaw: number[] = [tMin, tMax];
   if (ring0IsUmbrella) {
     wordRaw.push(...collectTierBoundaries(tg.tiers[rings[1].tierIdx], tMin, tMax));
@@ -751,7 +980,7 @@ export function solvePolarLayout(params: {
     thetaVar,
     rings,
     pointTierIdx: pointTier ? pointTierIndex : null,
-    pointTierName: pointTier ? pointTier.name || '标点层' : null,
+    pointTierName: pointTier ? cleanPosterTierName(pointTier.name, '标点层') : null,
     points,
     rTone,
     rTimeAxis,
@@ -802,34 +1031,34 @@ export function renderVinylArcTextSvg(opts: {
   const lowerHemi = Math.sin(degMidRad) > 0.02;
   const rEff = lowerHemi ? rMid + 0.65 : rMid;
   const availArc = (Math.abs(degEnd - degStart) * Math.PI * rEff) / 180;
-  if (availArc < 4.5) return '';
+  if (availArc < 3.6) return '';
 
   const graphemes = splitGraphemes(text);
   const fontCss = `${fontWeight} ${fontSize.toFixed(1)}px ${fontFamily}`;
 
-  // Single unit (short atomic IPA phoneme or <= 2 graphemes with no spaces): render as one intact shaped <text>
-  // preserving OpenType stacked combining diacritic anchors; longer/multi-word phrases always curve along the arc!
   const isShortAtomic = !text.includes(' ') && graphemes.length <= 3;
   if ((singleUnit && isShortAtomic) || (!text.includes(' ') && graphemes.length <= 2)) {
     const gw = Math.max(1, measurePx(text, fontCss));
-    const sideMargin = Math.min(8.0, Math.max(4.8, availArc * 0.22));
-    const maxW = Math.max(4.5, availArc - sideMargin);
+    const sideMargin = Math.min(7.2, Math.max(2.4, availArc * 0.18));
+    const maxW = Math.max(3.2, availArc - sideMargin);
     let effSize = fontSize;
     let display = text;
     if (gw > maxW) {
       const ratio = maxW / gw;
-      if (ratio >= 0.56) {
-        effSize = Math.max(5.0, fontSize * ratio);
-      } else if (rThick >= 14 && availArc < 14 && graphemes.length <= 4) {
-        // Ultra-narrow sector: rotate along radial spoke
-        const spokeScale = Math.min(1, (rThick - 4) / gw);
-        effSize = Math.max(5.2, fontSize * Math.max(0.58, spokeScale));
+      if (ratio >= 0.54) {
+        effSize = Math.max(4.8, fontSize * ratio);
+      } else if (rThick >= 12 && availArc < 13.5 && graphemes.length <= 4) {
+        // Ultra-narrow sector: rotate along radial spoke cleanly instead of overlapping neighbors!
+        const spokeScale = Math.min(1, (rThick - 3.5) / gw);
+        if (spokeScale < 0.42 && availArc < 4.2) return '';
+        effSize = Math.max(4.8, fontSize * Math.max(0.54, spokeScale));
         const [px, py] = polarPtVinyl(cx, cy, rMid, degMid);
         const isLeft = Math.cos(degMidRad) < -0.01;
         const spokeRot = isLeft ? degMid + 180 : degMid;
         return `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(spokeRot)})" font-family="${escapeXml(fontFamily)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(display)}</text>`;
       } else {
-        effSize = Math.max(5.4, fontSize * 0.62);
+        if (availArc < 5.5) return '';
+        effSize = Math.max(5.0, fontSize * 0.6);
         display = truncateByGraphemes(text, maxW, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
       }
     }
@@ -838,24 +1067,28 @@ export function renderVinylArcTextSvg(opts: {
     return `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(fontFamily)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(display)}</text>`;
   }
 
-  // Multi-grapheme phrase along circular arc (per-grapheme placement, zero <textPath>)
+  // Multi-grapheme phrase along circular arc
   const totalW = Math.max(1, measurePx(text, fontCss));
   let effSize = fontSize;
   let displayText = text;
-  const maxArcW = Math.max(8, availArc - Math.min(10.5, Math.max(6.8, availArc * 0.18)));
+  const maxArcW = Math.max(6, availArc - Math.min(10.0, Math.max(5.0, availArc * 0.16)));
   if (totalW > maxArcW) {
     const ratio = maxArcW / totalW;
-    if (ratio >= 0.64) {
+    if (ratio >= 0.62) {
       effSize = fontSize * ratio;
     } else {
-      effSize = fontSize * 0.68;
+      if (availArc < 7.5) return '';
+      effSize = Math.max(5.6, fontSize * 0.66);
       displayText = truncateByGraphemes(text, maxArcW, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
     }
   }
 
   const effFontCss = `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`;
   const dispGraphemes = splitGraphemes(displayText);
-  const widths = dispGraphemes.map((g) => Math.max(effSize * 0.28, measurePx(g, effFontCss)));
+  const widths = dispGraphemes.map((g) => {
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+    return Math.max(effSize * 0.28, measurePx(g, `${fontWeight} ${effSize.toFixed(1)}px ${gf}`));
+  });
   const sumW = widths.reduce((a, b) => a + b, 0);
 
   let cursor = 0;
@@ -871,8 +1104,9 @@ export function renderVinylArcTextSvg(opts: {
     const angDeg = lowerHemi ? degMid - dDeg : degMid + dDeg;
     const rotDeg = angDeg + (lowerHemi ? -90 : 90);
     const [px, py] = polarPtVinyl(cx, cy, rEff, angDeg);
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
     parts.push(
-      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(fontFamily)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
+      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(gf)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
     );
   }
   return parts.join('');
@@ -903,11 +1137,11 @@ export function renderBauhausUprightTokenSvg(opts: {
 
   const radialSpan = rOut - rIn;
   const tangSpan = ((Math.abs(deg1 - deg0) * Math.PI) / 180) * rMid;
-  if (tangSpan < 4.5) return '';
+  if (tangSpan < 4.2) return '';
 
   const cAbs = Math.abs(Math.cos(phiMid));
   const sAbs = Math.abs(Math.sin(phiMid));
-  const availW = Math.max(10.0, tangSpan * cAbs + radialSpan * sAbs - 6.5);
+  const availW = Math.max(6.0, tangSpan * cAbs + radialSpan * sAbs - 5.2);
 
   const baseFontCss = `${fontWeight} ${fontSize.toFixed(1)}px ${fontFamily}`;
   const gw = measurePx(text, baseFontCss);
@@ -915,10 +1149,11 @@ export function renderBauhausUprightTokenSvg(opts: {
   let display = text;
   if (gw > availW && gw > 0) {
     const scale = availW / gw;
-    if (scale >= 0.72) {
-      effSize = fontSize * scale;
+    if (scale >= 0.64) {
+      effSize = Math.max(5.6, fontSize * scale);
     } else {
-      effSize = Math.max(6.2, fontSize * 0.72);
+      if (tangSpan < 5.5) return '';
+      effSize = Math.max(5.8, fontSize * 0.68);
       display = truncateByGraphemes(text, availW, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
     }
   }
@@ -927,8 +1162,8 @@ export function renderBauhausUprightTokenSvg(opts: {
 }
 
 /**
- * Bauhaus syllable / multi-char token renderer (tangential on upper arch, radial beyond ±72°
- * ONLY when radial orientation genuinely offers more space than the tangential arc).
+ * Bauhaus syllable / multi-char token renderer (tangential along arch; switches to radial spoke
+ * ONLY when tangential arc is genuinely narrower than the text width).
  */
 export function renderBauhausSyllableTokenSvg(opts: {
   cx: number;
@@ -949,15 +1184,22 @@ export function renderBauhausSyllableTokenSvg(opts: {
   const rMidBase = 0.5 * (rIn + rOut);
 
   const radialMaxW = Math.max(10.0, rOut - rIn - 4.5);
-  const tangMaxW = Math.max(9.0, (((Math.abs(deg1 - deg0) * Math.PI) / 180) * rMidBase) - 6.5);
+  const rawTang = ((Math.abs(deg1 - deg0) * Math.PI) / 180) * rMidBase;
+  if (rawTang < 4.0) return '';
+  const tangMaxW = Math.max(6.0, rawTang - 6.0);
   const gLen = splitGraphemes(text).length;
 
-  let rotDeg: number;
-  let maxW: number;
-  const preferRadial = Math.abs(degMid) > 72.0 && gLen <= 3 && radialMaxW >= tangMaxW * 0.92;
+  const baseFontCss = `${fontWeight} ${fontSize.toFixed(1)}px ${fontFamily}`;
+  const gw = measurePx(text, baseFontCss);
+
+  // Only rotate radially when tangential arc cannot fit the word without shrinking AND radial span is larger!
+  const preferRadial = gw > tangMaxW * 1.05 && gLen <= 3 && radialMaxW > tangMaxW * 1.15;
   const lowerHemi = !preferRadial && Math.abs(degMid) > 89.0;
   const rMid = lowerHemi ? rMidBase + 0.85 : rMidBase;
   const [mx, my] = polarPtBauhaus(cx, cy, rMid, degMid);
+
+  let rotDeg: number;
+  let maxW: number;
   if (preferRadial) {
     rotDeg = degMid < 0 ? degMid + 90.0 : degMid - 90.0;
     maxW = radialMaxW;
@@ -966,16 +1208,15 @@ export function renderBauhausSyllableTokenSvg(opts: {
     maxW = tangMaxW;
   }
 
-  const baseFontCss = `${fontWeight} ${fontSize.toFixed(1)}px ${fontFamily}`;
-  const gw = measurePx(text, baseFontCss);
   let effSize = fontSize;
   let display = text;
   if (gw > maxW && gw > 0) {
     const scale = maxW / gw;
-    if (scale >= 0.68) {
-      effSize = fontSize * scale;
+    if (scale >= 0.65) {
+      effSize = Math.max(5.8, fontSize * scale);
     } else {
-      effSize = Math.max(6.2, fontSize * 0.70);
+      if (rawTang < 5.8) return '';
+      effSize = Math.max(6.0, fontSize * 0.68);
       display = truncateByGraphemes(text, maxW, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
     }
   }
@@ -1014,17 +1255,16 @@ export function renderBauhausCurvedSpanSvg(opts: {
   } = opts;
   if (!text) return '';
 
-  // Prefer the upper [-68°, +68°] arch ONLY when an utterance-wide span crosses both sides of 12 o'clock
   const spansFullArch = deg0 < -45 && deg1 > 45 && deg1 - deg0 > 120;
-  const pLo = spansFullArch ? Math.max(deg0, -68.0) : deg0;
-  const pHi = spansFullArch ? Math.min(deg1, 68.0) : deg1;
+  const pLo = spansFullArch ? Math.max(deg0, -72.0) : deg0;
+  const pHi = spansFullArch ? Math.min(deg1, 72.0) : deg1;
   const degMid = 0.5 * (pLo + pHi);
-  // Flip tangential direction 180° past 3/9 o'clock equator (y > cy) with optical radial centering
   const lowerHemi = Math.abs(degMid) > 89.0;
   const rEff = lowerHemi ? rMid + 0.85 : rMid;
   const rawArc = ((Math.abs(pHi - pLo) * Math.PI) / 180) * rEff;
-  const edgePad = Math.min(10.0, Math.max(5.5, rawArc * 0.16));
-  const availArc = Math.max(10.0, rawArc - edgePad);
+  if (rawArc < 6.0) return '';
+  const edgePad = Math.min(10.0, Math.max(5.0, rawArc * 0.14));
+  const availArc = Math.max(8.0, rawArc - edgePad);
 
   let effSize = fontSize;
   let displayText = text;
@@ -1032,19 +1272,20 @@ export function renderBauhausCurvedSpanSvg(opts: {
   const rawW = measurePx(text, baseFontCss) + Math.max(0, splitGraphemes(text).length - 1) * letterSpacingPt;
   if (rawW > availArc && rawW > 0) {
     const ratio = availArc / rawW;
-    if (ratio >= 0.60) {
-      effSize = Math.max(6.4, fontSize * ratio);
+    if (ratio >= 0.58) {
+      effSize = Math.max(6.2, fontSize * ratio);
     } else {
-      effSize = Math.max(6.2, fontSize * 0.64);
+      effSize = Math.max(6.0, fontSize * 0.62);
       displayText = truncateByGraphemes(text, availArc, `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`);
     }
   }
 
-  const effFontCss = `${fontWeight} ${effSize.toFixed(1)}px ${fontFamily}`;
   const gs = splitGraphemes(displayText);
-  const widths = gs.map((g) =>
-    g.trim() === '' ? Math.max(effSize * 0.28, measurePx(' ', effFontCss)) : Math.max(effSize * 0.28, measurePx(g, effFontCss))
-  );
+  const widths = gs.map((g) => {
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
+    const css = `${fontWeight} ${effSize.toFixed(1)}px ${gf}`;
+    return g.trim() === '' ? Math.max(effSize * 0.28, measurePx(' ', css)) : Math.max(effSize * 0.28, measurePx(g, css));
+  });
   const totalW = widths.reduce((a, b) => a + b, 0) + Math.max(0, gs.length - 1) * letterSpacingPt;
 
   let cursor = 0;
@@ -1060,8 +1301,9 @@ export function renderBauhausCurvedSpanSvg(opts: {
     const degC = lowerHemi ? degMid - dDeg : degMid + dDeg;
     const rotDeg = lowerHemi ? degC + 180 : degC;
     const [px, py] = polarPtBauhaus(cx, cy, rEff, degC);
+    const gf = IPA_CHAR_RE.test(g) ? POSTER_IPA_STACK : fontFamily;
     out.push(
-      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(fontFamily)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
+      `<text x="0" y="0" transform="translate(${fmtNum(px)} ${fmtNum(py)}) rotate(${fmtNum(rotDeg)})" font-family="${escapeXml(gf)}" font-size="${fmtNum(effSize)}" font-weight="${fontWeight}" fill="${fill}" text-anchor="middle" dominant-baseline="central">${escapeXml(g)}</text>`
     );
   }
   return out.join('');
@@ -1190,7 +1432,6 @@ export function extractVoicedPitchRuns(
   return runs;
 }
 
-/** Clean numeric timestamp formatter matching exhibition poster ticks. */
 export function formatCleanSecTick(v: number, tMin: number, tMax: number): string {
   if (Math.abs(v - tMin) < 1e-6 && Math.abs(v) < 1e-6) return '0';
   if (Math.abs(v - tMax) < 1e-6) return `${v.toFixed(2)}s`;
@@ -1201,18 +1442,22 @@ export function formatCleanSecTick(v: number, tMin: number, tMax: number): strin
   return v.toFixed(2);
 }
 
-/** Sanitize quote strings by trimming dangling unclosed brackets/quotes when truncated. */
 function cleanQuoteClause(raw: string, maxGraphemes: number): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim();
   const gs = splitGraphemes(cleaned);
   if (gs.length <= maxGraphemes) return cleaned;
   let cut = gs.slice(0, maxGraphemes - 1).join('').trim();
-  // Strip any trailing dangling opening bracket or unmatched quote
   cut = cut.replace(/[\s,，、：:([{"'“‘「【]+$/, '');
   const openSq = (cut.match(/\[/g) || []).length;
   const closeSq = (cut.match(/\]/g) || []).length;
   if (openSq > closeSq) {
     const lastIdx = cut.lastIndexOf('[');
+    if (lastIdx > 2) cut = cut.slice(0, lastIdx).trim();
+  }
+  const openPar = (cut.match(/\(/g) || []).length;
+  const closePar = (cut.match(/\)/g) || []).length;
+  if (openPar > closePar) {
+    const lastIdx = cut.lastIndexOf('(');
     if (lastIdx > 2) cut = cut.slice(0, lastIdx).trim();
   }
   const dqCount = (cut.match(/"/g) || []).length;
@@ -1275,34 +1520,41 @@ export function derivePosterAutoCopy(params: {
   const stem = (filename || tg.name || 'TextGrid').replace(/\.[^.]+$/, '') || 'TextGrid';
   const totalLayers = rings.length + (pointTierName ? 1 : 0);
 
-  // Extract representative clauses: for 2-speaker parallel dialogues, interleave opening turns chronologically;
-  // for hierarchical single-utterance tiers, use Ring 0 cleanly.
-  const clauses: string[] = [];
-  if (rings.length > 0) {
-    const r0Tier = tg.tiers[rings[0].tierIdx];
-    const r0Active = r0Tier.intervals
-      .filter((iv) => iv.xmax > tMin + 1e-7 && iv.xmin < tMax - 1e-7 && resolvePosterText(iv.text) !== '')
-      .map((iv) => ({ t: iv.xmin, text: resolvePosterText(iv.text) }));
+  // Pick the first genuinely linguistic ring (skip auxiliary VAD tiers if user manually checked one)
+  const contentRings = rings.filter((r) => !isAuxiliaryVadTier(tg.tiers[r.tierIdx]));
+  const quoteRings = contentRings.length > 0 ? contentRings : rings;
 
-    if (rings.length === 2 && r0Active.length >= 2) {
-      const r1Tier = tg.tiers[rings[1].tierIdx];
-      const r1Active = r1Tier.intervals
-        .filter((iv) => iv.xmax > tMin + 1e-7 && iv.xmin < tMax - 1e-7 && resolvePosterText(iv.text) !== '')
-        .map((iv) => ({ t: iv.xmin, text: resolvePosterText(iv.text) }));
+  const extractCleanClauses = (tier: Tier) =>
+    tier.intervals
+      .filter((iv) => iv.xmax > tMin + 1e-7 && iv.xmin < tMax - 1e-7 && !isSilentOrPauseToken(iv.text))
+      .map((iv) => ({
+        t: iv.xmin,
+        text: formatPosterCellText(iv.text, { stripSpeakerTag: true, dropPureParalinguistic: true })
+          .replace(/^\([^)]+\)\s*/, '')
+          .trim()
+      }))
+      .filter((item) => item.text.length > 0);
+
+  const clauses: string[] = [];
+  if (quoteRings.length > 0) {
+    const r0Tier = tg.tiers[quoteRings[0].tierIdx];
+    const r0Active = extractCleanClauses(r0Tier);
+
+    const isTwoSpeaker =
+      quoteRings.length >= 2 &&
+      /speaker|说话人|spk|甲|乙/i.test(`${tg.tiers[quoteRings[0].tierIdx]?.name || ''} ${tg.tiers[quoteRings[1].tierIdx]?.name || ''}`);
+
+    if ((quoteRings.length === 2 && r0Active.length >= 2 && !quoteRings[1].isIpaLike) || isTwoSpeaker) {
+      const r1Tier = tg.tiers[quoteRings[1].tierIdx];
+      const r1Active = extractCleanClauses(r1Tier);
       const merged = [...r0Active, ...r1Active].sort((a, b) => a.t - b.t);
-      for (const item of merged) {
-        // Skip stage directions like "[chuckle]" at the very start of quote snippets
-        const cleanTxt = item.text.replace(/^\[[^\]]+\]\s*/, '').trim() || item.text;
-        clauses.push(cleanTxt);
-      }
+      for (const item of merged) clauses.push(item.text);
     } else {
-      for (const item of r0Active) {
-        clauses.push(item.text);
-      }
+      for (const item of r0Active) clauses.push(item.text);
     }
   }
 
-  const shortQuote = clauses.length > 0 ? joinClausesCleanly(clauses, 24) : cleanQuoteClause(stem, 24);
+  const shortQuote = clauses.length > 0 ? joinClausesCleanly(clauses, 26) : cleanQuoteClause(stem, 24);
   const centerQuote = clauses.length > 0 ? joinClausesCleanly(clauses, 15) : cleanQuoteClause(stem, 15);
 
   const srStr =
@@ -1334,11 +1586,10 @@ export function derivePosterAutoCopy(params: {
     sideLabel = `VOICE RECORDER · ${dur.toFixed(2)}s`;
   } else if (template === 'folding_fan') {
     title = '弦外之音';
-    const fanKind = rings.length === 2 ? '双人对话扇谱' : totalLayers > 0 ? '语音扇谱' : '声纹扇面';
+    const fanKind = quoteRings.length === 2 ? '双人对话扇谱' : totalLayers > 0 ? '语音朗读' : '声纹扇面';
     subtitle = `「${shortQuote}」 · ${dur.toFixed(2)} 秒${fanKind}`;
     sideLabel = `折扇声谱 · ${dur.toFixed(2)}s`;
   } else {
-    // risograph
     title = '声音印画';
     subtitle = shortQuote;
     sideLabel = `RISOGRAPH SOUND PRINT  ·  ${dur.toFixed(2)}s`;
@@ -1355,9 +1606,7 @@ export function derivePosterAutoCopy(params: {
   };
 }
 
-/** Wrap short quote into 1–2 optically balanced centered lines for Vinyl center label. */
 export function wrapCenterLabelQuote(quote: string): [string, string] {
-  // Strip outer quotes if already wrapped so we never double-wrap
   const base = quote.replace(/^[“"「『]+|[”"」』]+$/g, '').trim() || quote;
   const labelFont = `500 6.4px ${POSTER_SANS_STACK}`;
   const maxLinePx = 76.0;
@@ -1398,24 +1647,21 @@ export function wrapCenterLabelQuote(quote: string): [string, string] {
   return [`“${line1}`, `${line2}”`];
 }
 
-/** Compute non-empty interval count for a tier inside [tMin, tMax]. */
 export function countActiveIntervals(tier: Tier, tMin: number, tMax: number): number {
   let count = 0;
   for (const iv of tier.intervals) {
     if (iv.xmax <= tMin + 1e-7 || iv.xmin >= tMax - 1e-7) continue;
-    if (resolvePosterText(iv.text) !== '') count++;
+    if (!isSilentOrPauseToken(iv.text)) count++;
   }
   return count;
 }
 
-/** Render 3mm print bleed crop & registration marks inside `#print-marks`. */
 export function renderPrintMarksSvg(trimW: number, trimH: number, bleed: number): string {
   const markLen = 6.0;
   const gap = 2.0;
   const c = '#161514';
   const lines: string[] = [];
 
-  // 4 corners: top-left (0,0), top-right (trimW,0), bottom-left (0,trimH), bottom-right (trimW,trimH)
   const corners: Array<[number, number, number, number]> = [
     [0, 0, -1, -1],
     [trimW, 0, 1, -1],
@@ -1423,17 +1669,14 @@ export function renderPrintMarksSvg(trimW: number, trimH: number, bleed: number)
     [trimW, trimH, 1, 1]
   ];
   for (const [x, y, sx, sy] of corners) {
-    // Horizontal tick outside trim
     lines.push(
       `<line x1="${fmtNum(x + sx * gap)}" y1="${fmtNum(y)}" x2="${fmtNum(x + sx * (gap + markLen))}" y2="${fmtNum(y)}" stroke="${c}" stroke-width="0.45"/>`
     );
-    // Vertical tick outside trim
     lines.push(
       `<line x1="${fmtNum(x)}" y1="${fmtNum(y + sy * gap)}" x2="${fmtNum(x)}" y2="${fmtNum(y + sy * (gap + markLen))}" stroke="${c}" stroke-width="0.45"/>`
     );
   }
 
-  // Subtle top/bottom/left/right center registration crosses in bleed margin
   const regPos: Array<[number, number]> = [
     [trimW * 0.5, -bleed * 0.55],
     [trimW * 0.5, trimH + bleed * 0.55],
@@ -1451,7 +1694,6 @@ export function renderPrintMarksSvg(trimW: number, trimH: number, bleed: number)
   return `<g id="print-marks">${lines.join('')}</g>`;
 }
 
-/** Helper to check if a timestamp matches any boundary in a sorted list within tolerance. */
 export function hasBoundaryNear(sortedBnds: number[], t: number, eps = 1e-6): boolean {
   let lo = 0;
   let hi = sortedBnds.length - 1;
@@ -1465,12 +1707,11 @@ export function hasBoundaryNear(sortedBnds: number[], t: number, eps = 1e-6): bo
   return false;
 }
 
-/** Find parent interval index (for Bauhaus Ring 3 parent color accent bar). */
 export function findParentIntervalIndex(parentIvs: Interval[], xm0: number, xm1: number): number {
   const mid = 0.5 * (xm0 + xm1);
   let activeIdx = 0;
   for (const iv of parentIvs) {
-    if (resolvePosterText(iv.text) === '') continue;
+    if (isSilentOrPauseToken(iv.text)) continue;
     if (iv.xmin - 1e-5 <= mid && mid <= iv.xmax + 1e-5) return activeIdx;
     activeIdx++;
   }
@@ -1485,16 +1726,10 @@ export interface TrueDurationSpan {
   isEmpty: boolean;
 }
 
-/**
- * Builds complete 1:1 true-duration coverage spans across all active rings so that:
- * - Hierarchical 3..6 tier TextGrids use Ring 1 (word tier) verbatim like the exhibition references.
- * - Multi-speaker / 2-tier dialogues cover EVERY active speaker's speech segments with their matching ring index!
- */
 export function buildTrueDurationSpans(tg: TextGrid, layout: PolarLayout): TrueDurationSpan[] {
   const nRings = layout.rings.length;
   if (nRings === 0) return [];
 
-  // Classic umbrella hierarchy (e.g. 5-tier utterance -> word -> pinyin -> IPA) or single ring
   if (layout.ring0IsUmbrella || nRings === 1) {
     const refRingIndex = layout.ring0IsUmbrella ? 1 : 0;
     const refTier = tg.tiers[layout.rings[refRingIndex].tierIdx];
@@ -1504,7 +1739,7 @@ export function buildTrueDurationSpans(tg: TextGrid, layout: PolarLayout): TrueD
       const a = Math.max(layout.tMin, iv.xmin);
       const b = Math.min(layout.tMax, iv.xmax);
       if (b <= a + 1e-7) continue;
-      const isEmpty = resolvePosterText(iv.text) === '';
+      const isEmpty = isSilentOrPauseToken(iv.text);
       spans.push({
         a,
         b,
@@ -1516,8 +1751,6 @@ export function buildTrueDurationSpans(tg: TextGrid, layout: PolarLayout): TrueD
     return spans;
   }
 
-  // Multi-tier parallel / dialogue coverage across elementary columns
-  // Look across Ring 0 and Ring 1 (or all rings up to 2) so every speaker turn is represented!
   const candidateRings = layout.rings.slice(0, Math.min(2, nRings));
   const rawSpans: Array<{ a: number; b: number; ringIndex: number; ivIdx: number; isEmpty: boolean }> = [];
 
@@ -1529,7 +1762,7 @@ export function buildTrueDurationSpans(tg: TextGrid, layout: PolarLayout): TrueD
       const r = candidateRings[k];
       const tier = tg.tiers[r.tierIdx];
       const ivIdx = tier.intervals.findIndex(
-        (iv) => iv.xmin - 1e-6 <= mid && mid <= iv.xmax + 1e-6 && resolvePosterText(iv.text) !== ''
+        (iv) => iv.xmin - 1e-6 <= mid && mid <= iv.xmax + 1e-6 && !isSilentOrPauseToken(iv.text)
       );
       if (ivIdx >= 0) {
         chosenRing = r.ringIndex;

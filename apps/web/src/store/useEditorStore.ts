@@ -220,6 +220,7 @@ export const FLOATING_BAR_CATALOG: Record<FloatingBarTarget, FloatingBarItemMeta
     { id: 'tier-scale', label: '时间比例 (1:1 / 弹性)', previewLabel: '1:1 / 弹性', compactLabel: '1:1', defaultVisible: true },
     { id: 'tier-visibility', label: '隐藏 / 显示此层', previewLabel: '隐藏', compactLabel: '隐藏', defaultVisible: true },
     { id: 'tier-solo', label: '仅看此层 / 显示全部', previewLabel: '仅看此层', compactLabel: '仅看', defaultVisible: true },
+    { id: 'tier-insert', label: '增加层级（插入 / 批量）', previewLabel: '增加层', compactLabel: '加层', defaultVisible: true },
     { id: 'tier-duplicate', label: '复制层（整层 / 仅边界）', previewLabel: '复制层', compactLabel: '复制', defaultVisible: true },
     { id: 'tier-move', label: '上移 / 下移', previewLabel: '上/下移', compactLabel: '移层', defaultVisible: true },
     { id: 'tier-clear', label: '清空整层文本', previewLabel: '清空文本', compactLabel: '清空', defaultVisible: false },
