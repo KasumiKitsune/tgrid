@@ -370,6 +370,7 @@ export const PreferencesModal: React.FC = () => {
               <button
                 type="button"
                 className={acousticEngineMode === 'neural' ? 'is-active' : ''}
+                title={engineButtonLabel}
                 onClick={() => setAcousticEngineMode('neural')}
               >
                 {engineButtonLabel}

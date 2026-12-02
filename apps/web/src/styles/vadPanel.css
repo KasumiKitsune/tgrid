@@ -86,7 +86,8 @@
 .vad-seg-group {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  grid-auto-columns: minmax(0, 1fr);
+  min-width: 0;
   border: 1px solid var(--rule);
   background: var(--bg-subtle);
 }
@@ -96,8 +97,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 0;
+  width: 100%;
   height: 26px;
   padding: 0 6px;
+  overflow: hidden;
   border: none;
   border-right: 1px solid var(--rule);
   background: transparent;
@@ -108,6 +112,15 @@
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.vad-panel button.vad-seg-btn .vad-seg-btn-text {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .vad-panel button.vad-seg-btn:last-child {

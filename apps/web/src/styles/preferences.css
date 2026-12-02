@@ -83,6 +83,8 @@
   font-weight: 500;
   flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
   transform: none;
   transition: background-color 140ms var(--ease), color 140ms var(--ease);

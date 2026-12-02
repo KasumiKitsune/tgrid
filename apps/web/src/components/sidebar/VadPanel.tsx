@@ -553,7 +553,9 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                 title={activeVadProfile ? `自定义模型：${activeVadProfile.name}` : '内置 TGrid-VAD 1.0 模型'}
                 onClick={() => handleEngineChange('neural')}
               >
-                {activeVadProfile ? `当前：${activeVadProfile.name}` : 'TGrid-VAD 1.0'}
+                <span className="vad-seg-btn-text">
+                  {activeVadProfile ? `当前：${activeVadProfile.name}` : 'TGrid-VAD 1.0'}
+                </span>
               </button>
               <button
                 type="button"
@@ -561,7 +563,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                 aria-pressed={params.engineMode === 'classic'}
                 onClick={() => handleEngineChange('classic')}
               >
-                传统规则
+                <span className="vad-seg-btn-text">传统规则</span>
               </button>
             </div>
           </div>
