@@ -150,7 +150,14 @@ function toFriendlyFinetuneError(err: unknown): string {
 
   const trimmed = raw.trim();
   const hasChinese = /[\u4e00-\u9fff]/.test(trimmed);
-  const hasTechnicalEnglish = /[a-z_]{3,}/i.test(trimmed);
+  const strippedBenign = trimmed.replace(
+    /(?:\.(?:wav|mp3|flac|ogg|m4a|aac|opus|textgrid|tgnn)|\b(?:wav|textgrid|tgnn|pcm|ipa|vad|seg|f0|hz|khz|ms)\b)/gi,
+    ''
+  );
+  const hasTechnicalEnglish =
+    /(?:\b(?:error|exception|typeerror|rangeerror|syntaxerror|panic|unwrap|undefined|null|nan|wasm|tauri|invoke|failed|cannot|invalid)\b|[a-z]+_[a-z_]+)/i.test(
+      strippedBenign
+    );
   if (hasChinese && !hasTechnicalEnglish) {
     return trimmed;
   }
@@ -316,6 +323,12 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
     return inferredTiers.phoneTierName;
   }, [availableTierNames, inferredTiers.phoneTierName, prefs.phoneTierName]);
 
+  const vadOnlyMode = !prefs.targetSeg && prefs.targetVad;
+  const activeSylTierName = vadOnlyMode
+    ? (effectiveSylTierName ?? effectivePhoneTierName)
+    : effectiveSylTierName;
+  const activePhoneTierName = vadOnlyMode ? null : effectivePhoneTierName;
+
   // Readiness calculation
   const [corpusReadiness, setCorpusReadiness] = useState<ReadinessStats | null>(null);
   const [scanningCorpus, setScanningCorpus] = useState(false);
@@ -329,7 +342,13 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
     const ac = new AbortController();
     setScanningCorpus(true);
     const timer = window.setTimeout(() => {
-      void scanCorpusReadiness(ctx, effectiveSylTierName, effectivePhoneTierName, ac.signal)
+      void scanCorpusReadiness(
+        ctx,
+        activeSylTierName,
+        activePhoneTierName,
+        ac.signal,
+        prefs.blankIsSilence
+      )
         .then((stats) => {
           if (ac.signal.aborted) return;
           setCorpusReadiness(stats);
@@ -351,9 +370,10 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
     };
   }, [
     ctx,
-    effectivePhoneTierName,
-    effectiveSylTierName,
+    activePhoneTierName,
+    activeSylTierName,
     hasCorpus,
+    prefs.blankIsSilence,
     sourceMode,
     storeDocVersion,
     activeCorpus?.activeItemId
@@ -366,9 +386,12 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           fileCount: corpusItems.length,
           annotatedFileCount: 0,
           speechSec: 0,
+          sylSpeechSec: 0,
+          phoneSpeechSec: 0,
+          tierCoverageImbalance: false,
           boundaryCount: 0,
           spanCount: 0,
-          hasAudio: corpusItems.length > 0,
+          hasAudio: false,
           tierNames: availableTierNames
         }
       );
@@ -376,21 +399,23 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
     return computeCurrentDocReadiness(
       ctx,
       snapshot,
-      effectiveSylTierName,
-      effectivePhoneTierName
+      activeSylTierName,
+      activePhoneTierName,
+      prefs.blankIsSilence
     );
   }, [
+    activePhoneTierName,
+    activeSylTierName,
     availableTierNames,
     corpusItems.length,
     corpusReadiness,
     ctx,
-    effectivePhoneTierName,
-    effectiveSylTierName,
+    prefs.blankIsSilence,
     snapshot,
     sourceMode
   ]);
 
-  const anyTierChosen = effectiveSylTierName !== null || effectivePhoneTierName !== null;
+  const anyTierChosen = activeSylTierName !== null || activePhoneTierName !== null;
   const anyTargetChosen = prefs.targetSeg || prefs.targetVad;
 
   const enoughData = useMemo(() => {
@@ -420,10 +445,50 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
 
   // Optimization running state
   const [running, setRunning] = useState(false);
-  const [runProgress, setRunProgress] = useState<{ stage: string; ratio: number } | null>(null);
+  const [runProgress, setRunProgress] = useState<{
+    stage: string;
+    ratio: number;
+    detail?: string;
+  } | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   const [lastResult, setLastResult] = useState<RunBannerResult | null>(null);
   const activeJobCancelRef = useRef<(() => void) | null>(null);
+  const localJobIdRef = useRef<string | null>(null);
+
+  // Sync with any running job for this plugin on mount (prevents concurrent double-training after sidebar switch)
+  useEffect(() => {
+    const syncRunningJob = (): boolean => {
+      const activeJob = ctx.jobs
+        .listJobs()
+        .find((j) => j.pluginId === ctx.pluginId && j.status === 'running');
+      if (activeJob) {
+        if (localJobIdRef.current !== activeJob.id) {
+          setRunning(true);
+          setRunProgress({
+            stage: activeJob.stage || '正在优化方言模型…',
+            ratio: typeof activeJob.ratio === 'number' ? activeJob.ratio : 0.1,
+            detail: activeJob.detail
+          });
+          activeJobCancelRef.current = () => ctx.jobs.cancelJob(activeJob.id);
+        }
+        return true;
+      }
+      if (!localJobIdRef.current) {
+        setRunning(false);
+        setRunProgress(null);
+        activeJobCancelRef.current = null;
+      }
+      return false;
+    };
+
+    if (!syncRunningJob()) return;
+    const timer = window.setInterval(() => {
+      if (!syncRunningJob()) {
+        window.clearInterval(timer);
+      }
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [ctx]);
 
   // Model list filter & delete confirmation
   const [modelFilter, setModelFilter] = useState<ModelFilterKind>('all');
@@ -452,7 +517,12 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
 
   // Start optimization handler
   const handleStartAdaptation = useCallback(() => {
-    if (running) return;
+    if (
+      running ||
+      ctx.jobs.listJobs().some((j) => j.pluginId === ctx.pluginId && j.status === 'running')
+    ) {
+      return;
+    }
     if (!anyTargetChosen) {
       ctx.ui.showToast('请至少选择一项要优化的功能', true);
       return;
@@ -497,11 +567,13 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         }
       };
 
-      const updateStage = (stage: string, ratio: number) => {
+      const updateStage = (stage: string, ratio: number, detail?: string) => {
         const clamped = Math.max(0, Math.min(1, ratio));
-        report({ stage, ratio: clamped });
-        setRunProgress({ stage, ratio: clamped });
+        report({ stage, ratio: clamped, detail });
+        setRunProgress({ stage, ratio: clamped, detail });
       };
+
+      const sessionKinds: Record<number, 'seg' | 'vad'> = {};
 
       try {
         checkAborted();
@@ -509,10 +581,11 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           segSessionId = await bridge.finetuneCreateSession('seg', {
             intensity: prefs.intensity,
             blankIsSilence: prefs.blankIsSilence,
-            trainPhone: effectivePhoneTierName !== null,
-            trainSyl: effectiveSylTierName !== null
+            trainPhone: activePhoneTierName !== null,
+            trainSyl: activeSylTierName !== null
           });
           createdSessionIds.push(segSessionId);
+          sessionKinds[segSessionId] = 'seg';
         }
         if (prefs.targetVad) {
           vadSessionId = await bridge.finetuneCreateSession('vad', {
@@ -520,14 +593,17 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
             blankIsSilence: prefs.blankIsSilence
           });
           createdSessionIds.push(vadSessionId);
+          sessionKinds[vadSessionId] = 'vad';
         }
 
         await collectAndFeedSamples({
           ctx,
           sessionIds: createdSessionIds,
+          sessionKinds,
           sourceMode,
-          sylTierName: effectiveSylTierName,
-          phoneTierName: effectivePhoneTierName,
+          sylTierName: activeSylTierName,
+          phoneTierName: activePhoneTierName,
+          blankIsSilence: prefs.blankIsSilence,
           signal,
           onProgress: (stage, ratio) => updateStage(stage, ratio)
         });
@@ -548,14 +624,31 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         const totalEpochs = Math.max(1, segEpochs + vadEpochs);
         let doneEpochs = 0;
 
+        const formatEpochMetricsDetail = (
+          epochIdx: number,
+          epochTotal: number,
+          trainLoss: number,
+          valScore: number
+        ): string => {
+          const lossStr = Number.isFinite(trainLoss) ? trainLoss.toFixed(3) : '-';
+          const valStr = `${formatScorePct(valScore)}%`;
+          return `轮次 ${epochIdx}/${epochTotal} · 损失 ${lossStr} · 验证匹配度 ${valStr}`;
+        };
+
         if (segSessionId !== null && segEpochs > 0) {
           for (let e = 0; e < segEpochs; e++) {
             checkAborted();
-            await bridge.finetuneStepEpoch(segSessionId);
+            const metrics = await bridge.finetuneStepEpoch(segSessionId);
             doneEpochs++;
             const pct = Math.round((doneEpochs / totalEpochs) * 100);
             const ratio = 0.34 + (doneEpochs / totalEpochs) * 0.58;
-            updateStage(`正在学习你的切分习惯… ${pct}%`, ratio);
+            const detail = formatEpochMetricsDetail(
+              metrics.epoch || e + 1,
+              metrics.totalEpochs || segEpochs,
+              metrics.trainLoss,
+              metrics.valScore
+            );
+            updateStage(`正在学习你的切分习惯… ${pct}%`, ratio, detail);
             await yieldToUi();
           }
         }
@@ -563,11 +656,17 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         if (vadSessionId !== null && vadEpochs > 0) {
           for (let e = 0; e < vadEpochs; e++) {
             checkAborted();
-            await bridge.finetuneStepEpoch(vadSessionId);
+            const metrics = await bridge.finetuneStepEpoch(vadSessionId);
             doneEpochs++;
             const pct = Math.round((doneEpochs / totalEpochs) * 100);
             const ratio = 0.34 + (doneEpochs / totalEpochs) * 0.58;
-            updateStage(`正在学习你的有声段习惯… ${pct}%`, ratio);
+            const detail = formatEpochMetricsDetail(
+              metrics.epoch || e + 1,
+              metrics.totalEpochs || vadEpochs,
+              metrics.trainLoss,
+              metrics.valScore
+            );
+            updateStage(`正在学习你的有声段习惯… ${pct}%`, ratio, detail);
             await yieldToUi();
           }
         }
@@ -584,6 +683,13 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           displayName: string
         ): Promise<FinetuneOutputResult> => {
           const out = await bridge.finetuneFinishSession(sid, displayName);
+          const trainedSummary = {
+            speechSec: out.speechSec,
+            boundaryCount: out.boundaryCount,
+            fileCount: out.fileCount,
+            beforeScore: out.beforeScore,
+            afterScore: out.afterScore
+          };
           if (out.improved) {
             await ctx.models.saveAndActivateProfile({
               name: displayName,
@@ -591,16 +697,23 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               source: 'trained',
               bytes: out.tgnnBytes,
               modelTag: displayName,
-              summary: {
-                speechSec: out.speechSec,
-                boundaryCount: out.boundaryCount,
-                fileCount: out.fileCount,
-                beforeScore: out.beforeScore,
-                afterScore: out.afterScore
-              }
+              summary: trainedSummary
             });
           } else {
-            await ctx.models.importTgnnBytes(out.tgnnBytes, displayName, { activate: false });
+            const rand = Math.random().toString(36).slice(2, 8);
+            await useModelProfileStore.getState().restoreModelProfile(
+              {
+                id: `mdl_${kind}_${Date.now().toString(36)}_${rand}`,
+                name: displayName,
+                kind,
+                createdAt: Date.now(),
+                sizeBytes: out.tgnnBytes.byteLength,
+                source: 'trained',
+                modelTag: displayName,
+                summary: trainedSummary
+              },
+              out.tgnnBytes
+            );
           }
           results.push({
             kind,
@@ -615,6 +728,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         if (segSessionId !== null) {
           await finishAndSave(segSessionId, 'seg', baseDisplayName);
         }
+        checkAborted();
         if (vadSessionId !== null) {
           const vadName =
             segSessionId !== null ? `${baseDisplayName}（有声段）` : baseDisplayName;
@@ -629,6 +743,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
       }
     });
 
+    localJobIdRef.current = handle.jobId;
     activeJobCancelRef.current = handle.cancel;
 
     void handle.promise
@@ -656,16 +771,17 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         }
       })
       .finally(() => {
+        localJobIdRef.current = null;
         activeJobCancelRef.current = null;
         setRunning(false);
         setRunProgress(null);
       });
   }, [
+    activePhoneTierName,
+    activeSylTierName,
     anyTargetChosen,
     anyTierChosen,
     ctx,
-    effectivePhoneTierName,
-    effectiveSylTierName,
     enoughData,
     modelName,
     prefs.blankIsSilence,
@@ -850,6 +966,17 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                 style={{ width: `${Math.round(runProgress.ratio * 100)}%` }}
               />
             </div>
+            {runProgress.detail && (
+              <div
+                style={{
+                  fontSize: 10.5,
+                  color: 'var(--vad-teal-dark)',
+                  fontVariantNumeric: 'tabular-nums'
+                }}
+              >
+                {runProgress.detail}
+              </div>
+            )}
           </div>
         )}
 
@@ -998,47 +1125,73 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           </div>
 
           {/* 层级选择 */}
-          <div
-            className="vad-field-row"
-            style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
-          >
-            <span className="vad-field-label">音节 / 汉字层</span>
-            <CustomSelect<string>
-              size="compact"
-              ariaLabel="选择音节或汉字标注层"
-              disabled={running}
-              value={effectiveSylTierName ?? NONE_TIER_VALUE}
-              options={tierSelectOptions}
-              onChange={(val) => {
-                tierChoiceEditedRef.current = true;
-                updatePrefs((p) => ({
-                  ...p,
-                  sylTierName: val === NONE_TIER_VALUE ? null : val
-                }));
-              }}
-            />
-          </div>
+          {vadOnlyMode ? (
+            <div
+              className="vad-field-row"
+              style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
+            >
+              <span className="vad-field-label">有声参考层</span>
+              <CustomSelect<string>
+                size="compact"
+                ariaLabel="选择有声段参考标注层"
+                disabled={running}
+                value={activeSylTierName ?? NONE_TIER_VALUE}
+                options={tierSelectOptions}
+                onChange={(val) => {
+                  tierChoiceEditedRef.current = true;
+                  updatePrefs((p) => ({
+                    ...p,
+                    sylTierName: val === NONE_TIER_VALUE ? null : val,
+                    phoneTierName: null
+                  }));
+                }}
+              />
+            </div>
+          ) : (
+            <>
+              <div
+                className="vad-field-row"
+                style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
+              >
+                <span className="vad-field-label">音节 / 汉字层</span>
+                <CustomSelect<string>
+                  size="compact"
+                  ariaLabel="选择音节或汉字标注层"
+                  disabled={running}
+                  value={effectiveSylTierName ?? NONE_TIER_VALUE}
+                  options={tierSelectOptions}
+                  onChange={(val) => {
+                    tierChoiceEditedRef.current = true;
+                    updatePrefs((p) => ({
+                      ...p,
+                      sylTierName: val === NONE_TIER_VALUE ? null : val
+                    }));
+                  }}
+                />
+              </div>
 
-          <div
-            className="vad-field-row"
-            style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
-          >
-            <span className="vad-field-label">音素 / IPA 层</span>
-            <CustomSelect<string>
-              size="compact"
-              ariaLabel="选择音素或 IPA 标注层"
-              disabled={running}
-              value={effectivePhoneTierName ?? NONE_TIER_VALUE}
-              options={tierSelectOptions}
-              onChange={(val) => {
-                tierChoiceEditedRef.current = true;
-                updatePrefs((p) => ({
-                  ...p,
-                  phoneTierName: val === NONE_TIER_VALUE ? null : val
-                }));
-              }}
-            />
-          </div>
+              <div
+                className="vad-field-row"
+                style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
+              >
+                <span className="vad-field-label">音素 / IPA 层</span>
+                <CustomSelect<string>
+                  size="compact"
+                  ariaLabel="选择音素或 IPA 标注层"
+                  disabled={running}
+                  value={effectivePhoneTierName ?? NONE_TIER_VALUE}
+                  options={tierSelectOptions}
+                  onChange={(val) => {
+                    tierChoiceEditedRef.current = true;
+                    updatePrefs((p) => ({
+                      ...p,
+                      phoneTierName: val === NONE_TIER_VALUE ? null : val
+                    }));
+                  }}
+                />
+              </div>
+            </>
+          )}
 
           {/* 空白区间规则 */}
           <div className="vad-mini-field">
@@ -1097,6 +1250,15 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                 >
                   切换
                 </button>
+              </div>
+            )}
+            {prefs.targetSeg && !prefs.blankIsSilence && readiness.tierCoverageImbalance && (
+              <div className="vad-warn-box" role="status" style={{ marginTop: 4, alignItems: 'center' }}>
+                <UiIcon name="warning" size={14} className="vad-warn-icon" />
+                <span style={{ flex: '1 1 auto' }}>
+                  音素层覆盖时长明显少于音节层（{formatDurationPlain(readiness.phoneSpeechSec)} /{' '}
+                  {formatDurationPlain(readiness.sylSpeechSec)}），切分训练将仅在音素已标注区间内学习以避免污染；如暂不优化音素边界，可将音素层设为「不使用」
+                </span>
               </div>
             )}
           </div>

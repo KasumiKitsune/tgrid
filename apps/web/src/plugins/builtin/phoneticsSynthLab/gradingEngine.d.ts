@@ -81,6 +81,10 @@ export interface GradeAnnotationResult {
   passCount: number;
   strictRate: number;
   passRate: number;
+  precision: number;
+  recall: number;
+  f1: number;
+  evaluationMode: string;
   meanAbsErrorMs: number;
   meanSignedBiasMs: number;
   score: number;

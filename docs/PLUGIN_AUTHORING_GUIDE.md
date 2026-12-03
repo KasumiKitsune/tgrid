@@ -157,9 +157,9 @@ export default {
   - `selection`、`multiSelection`、`lastActiveTierIndex`、`currentTime`、`viewDomain`、`playRange`
 - `onDidChange(cb)`：订阅文档内容变更或标签页切换事件，回调参数为 `{ docVersion, tabId }`，返回 `{ dispose() }`（插件停用时宿主亦会自动清理）。
 - `commitMutation(mutator, opts)`：原子提交对 `TextGrid` 的修改（需声明 `document:write` 权限）：
-  - `mutator(draft, mutCtx)`：在可写副本 `draft` 上原地修改；若实际未产生变化可返回 `false` 跳过提交。
-  - `opts`：`{ title, detail?, icon?, tierName?, focusTime?, nextSelection?, styleUpdater? }`，其中 `title` 会显示在「历史记录」与撤销提示中。
-  - 返回 `Promise<{ ok: boolean; reason?: 'read-only' | 'no-change' | 'invalid' | 'permission-denied' }>`。
+  - `mutator(draft, mutCtx)`：宿主在调用 `mutator` 前会自动对 `draft.tiers` 执行写时复制深拷贝（推荐仍通过 `mutCtx.editTier(tierIndex)` 获取目标层，但即使直接原地修改 `draft.tiers[i]` 亦不会污染撤销历史基线）；若实际未产生变化可返回 `false` 跳过提交。提交前宿主会校验 `TextGrid` 不变量（所有 `xmin`/`xmax`/标点时刻须为有限数、`xmin <= xmax` 且保留有效层），非法修改将拒绝提交并抛出异常。
+  - `opts`：`{ title, detail?, icon?, tierName?, focusTime?, nextSelection?, styleUpdater?, tabId?, expectedDocVersion? }`，其中 `title` 会显示在「历史记录」与撤销提示中；异步处理后写回时建议传入发起时的 `tabId` / `expectedDocVersion` 作为跨标签页写回锁。
+  - 返回 `Promise<{ ok: boolean; applied?: boolean; reason?: 'read-only' | 'no-change' | 'invalid' | 'permission-denied' | 'tab-mismatch' }>`（若传入的 `tabId` 或 `expectedDocVersion` 与当前激活文档不匹配，将拒绝写入并返回 `{ ok: false, applied: false, reason: 'tab-mismatch' }`）。
 
 #### 2. `ctx.audio` — 音频读取、声学分析与导入
 
@@ -188,7 +188,7 @@ export default {
 - `listItems(filter?)`：按可选条件 `{ status?, query? }` 列出词条记录。
 - `readItemTextGrid(itemId)`：读取指定词条的 `TextGrid`（当前打开词条直接返回内存最新状态）。
 - `readItemAudioBytes(itemId)`：读取指定词条录音原始字节 `Uint8Array | null`。
-- `resolveItemNativePaths(itemId)`：桌面端返回 `{ tgPath, audioPath }`，浏览器端返回 `null`。
+- `resolveItemNativePaths(itemId)`：桌面端返回 `{ tgPath: string | null, audioPath: string | null }`，浏览器/单文件等非桌面端直接返回 `null`（调用方应使用可选链，如 `ctx.corpus.resolveItemNativePaths(itemId)?.audioPath ?? null`）。
 
 写入接口需声明 `corpus:write` 敏感权限（仅当当前语料库目录可写时生效）：
 
@@ -291,8 +291,7 @@ getRibbonGroups(ctx) {
 #### 1. 插件 Logo（`icon.svg` / `iconFile` / `manifest.iconSvg`）
 
 - **画布与构图**：使用正方形 `viewBox`（推荐 `viewBox="0 0 32 32"` 或 `viewBox="0 0 100 100"`），**必须显式填写 `viewBox`**（缺省会被宿主回退为 `0 0 16 16` 导致裁切）。推荐采用与内置插件一致的 **92% 视觉占比纯扁平鹅卵石（Squircle）彩色底座**（无外描边）+ 内部高对比纯白主体图形 + 1–2 个点缀色几何元素，确保在 `16 px` 右侧栏固定槽与 `32 px` 插件中心均清晰可辨。
-- **支持 `<style>` 内联微动效**：宿主渲染插件 Logo 时会自动给内部 `<style>` 加作用域、重写 `svg:hover` / `svg:active`（自动联动父按钮悬停与按压状态），并给 `id` / `url(#...)` 加前缀防止冲突。推荐统一使用悬停轻弹 `scale(1.05)` + 部件微动、按下 `scale(0.92)`。
-- **安全净化**：`<script>`、`<foreignObject>`、`on*` 事件与 `javascript:` 链接会被自动剥离；根 `<svg>` 仅保留 `viewBox`、`class`、`fill`、`stroke`、`stroke-width`、`stroke-linecap`、`stroke-linejoin` 属性。
+- **安全净化（严格白名单）**：宿主通过 `DOMParser` 对插件 SVG 执行递归白名单净化，仅放行基础几何与容器标签（`svg`、`g`、`path`、`rect`、`circle`、`ellipse`、`line`、`polyline`、`polygon`、`defs`、`linearGradient`、`radialGradient`、`stop`、`clipPath`、`mask`、`use`），自动为内部 `id` / `url(#...)` 加命名空间前缀；`<script>`、`<foreignObject>`、`<style>`、`<animate*>`、`<set>`、`on*` 事件、`style` 属性及 `javascript:`/`data:` URI 均会被彻底剥离，且 `<use>` 仅允许同文档 `#id` 引用。请使用标准内联 SVG 属性定义填充与描边。
 
 可直接复用的 32×32 插件 Logo 模板：
 
@@ -606,7 +605,7 @@ async function recordAndImport(ctx, target = 'new-tab') {
 
 ### 7.1 导入与权限确认
 
-1. 在 T·Grid 中按 `Alt+6` 打开右侧「插件中心」，点击顶部的导入按钮选择 `.tgplugin` / `.zip` / `.js` 文件或本地插件文件夹（桌面端亦支持直接将 `.tgplugin` 文件拖入主窗口）。
+1. 在 T·Grid 中按 `Alt+6` 打开右侧「插件中心」，点击顶部的 `+ 导入` 按钮选择 `.tgplugin` / `.zip` / `.js` / `.mjs` 文件，或将上述插件文件直接拖入「插件中心」列表区域导入（主画布窗口拖放仅用于打开音频与 TextGrid 文件）；桌面端若需绑定原始磁盘路径以支持「热重载」与「打开位置」，请通过顶部的 `+ 导入` 或 `目录` 按钮从本地文件系统导入。
 2. 新导入的本地插件默认处于「待信任」状态，此时不会执行插件脚本。
 3. 在插件卡片中核对来源路径与权限清单，确认无误后点击「信任并启用」即可激活运行。
 4. 若后续重新导入或重载该插件的新版本时新增了权限声明，T·Grid 会自动暂停激活并再次请用户确认新增权限。

@@ -30,9 +30,12 @@ export const DEFAULT_PRINCIPLES = Object.freeze({
   allPassPhase: true,
 });
 
+export const MAX_SYNTH_DURATION_SEC = 25.0;
+
 const TWO_PI = 2.0 * Math.PI;
 
 function clamp(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -491,6 +494,9 @@ function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, overs
   const srOS = sr * os;
   const invSrOS = 1.0 / srOS;
   const nOS = n * os;
+  const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 620.0) : 180.0;
+  // Sample-rate-invariant parameter smoothing (~0.47 ms time constant, equivalent to 0.012 @ 176.4 kHz)
+  const glottalSmoothAlpha = 1.0 - Math.exp((-TWO_PI * 339.0) / srOS);
 
   const glottalOS = new Float64Array(nOS);
   const openEnvOS = new Float64Array(nOS);
@@ -567,7 +573,7 @@ function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, overs
     curAmpScale =
       ampCreak *
       (1.0 + shimmer) *
-      Math.pow(f0Approx / f0Ref, 0.22) *
+      Math.pow(f0Approx / safeF0Ref, 0.22) *
       Math.pow(0.95 / rdEff, 0.18);
     cycleIdx++;
   };
@@ -589,8 +595,8 @@ function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, overs
       smoothAmpScale = curAmpScale;
     }
 
-    smoothRdF += 0.012 * (curRdF - smoothRdF);
-    smoothAmpScale += 0.012 * (curAmpScale - smoothAmpScale);
+    smoothRdF += glottalSmoothAlpha * (curRdF - smoothRdF);
+    smoothAmpScale += glottalSmoothAlpha * (curAmpScale - smoothAmpScale);
 
     const rIdx = Math.min(LF_RD_STEPS - 1, smoothRdF | 0);
     const rFrac = smoothRdF - rIdx;
@@ -667,7 +673,7 @@ function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, overs
 // Unconditionally Stable Normal-Form Complex Resonators & Pole-Zero Branches
 // ---------------------------------------------------------------------------
 
-function runNormalFormResonator(
+export function runNormalFormResonator(
   x,
   fArr,
   bwArr,
@@ -679,7 +685,9 @@ function runNormalFormResonator(
 ) {
   const n = x.length;
   const hop = Math.max(1, Math.round(sr * 0.001));
-  const maxF = 0.46 * sr;
+  const maxF = 0.42 * sr;
+  const nyqGuardStart = 0.34 * sr;
+  const nyqGuardSpan = Math.max(1.0, maxF - nyqGuardStart);
   const piOverSr = Math.PI / sr;
   const twoPiOverSr = TWO_PI / sr;
   const cOpenConst = deltaBwOpen > 0.0 ? piOverSr * deltaBwOpen : 0.0;
@@ -688,7 +696,8 @@ function runNormalFormResonator(
   let zi = 0.0;
 
   let f0 = clamp(typeof fArr === 'number' ? fArr : fArr[0], 110.0, maxF);
-  let bw0 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[0], 35.0, 2400.0);
+  const minBw0 = f0 > nyqGuardStart ? 35.0 + ((f0 - nyqGuardStart) / nyqGuardSpan) * 420.0 : 35.0;
+  let bw0 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[0], minBw0, 2400.0);
   let r0 = Math.exp(-piOverSr * bw0);
   let w0 = twoPiOverSr * f0;
   let cos0 = Math.cos(w0);
@@ -702,7 +711,8 @@ function runNormalFormResonator(
     const nextIdx = Math.min(n - 1, segEnd);
 
     const f1 = clamp(typeof fArr === 'number' ? fArr : fArr[nextIdx], 110.0, maxF);
-    const bw1 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[nextIdx], 35.0, 2400.0);
+    const minBw1 = f1 > nyqGuardStart ? 35.0 + ((f1 - nyqGuardStart) / nyqGuardSpan) * 420.0 : 35.0;
+    const bw1 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[nextIdx], minBw1, 2400.0);
     const r1 = Math.exp(-piOverSr * bw1);
     const w1 = twoPiOverSr * f1;
     const cos1 = Math.cos(w1);
@@ -721,7 +731,8 @@ function runNormalFormResonator(
       for (let i = segStart; i < segEnd; i++) {
         const pr = r * cw;
         const pi = r * sw;
-        const g = (1.0 - 2.0 * pr + r * r) / (pi + 1e-12);
+        const poleModSq = pr * pr + pi * pi;
+        const g = (1.0 - 2.0 * pr + poleModSq) / (pi + 1e-12);
         const nextZr = pr * zr - pi * zi + g * x[i];
         const nextZi = pi * zr + pr * zi;
         zr = nextZr;
@@ -740,7 +751,8 @@ function runNormalFormResonator(
         }
         const pr = rEff * cw;
         const pi = rEff * sw;
-        const g = (1.0 - 2.0 * pr + rEff * rEff) / (pi + 1e-12);
+        const poleModSq = pr * pr + pi * pi;
+        const g = (1.0 - 2.0 * pr + poleModSq) / (pi + 1e-12);
         const nextZr = pr * zr - pi * zi + g * x[i];
         const nextZi = pi * zr + pr * zi;
         zr = nextZr;
@@ -760,15 +772,28 @@ function runNormalFormResonator(
   return out;
 }
 
-function runPoleZeroBranch(x, fpArr, bwpArr, fzArr, bwzArr, sr, uBuf, out) {
+export function runPoleZeroBranch(x, fpArr, bwpArr, fzArr, bwzArr, sr, uBuf, out) {
   runNormalFormResonator(x, fpArr, bwpArr, sr, uBuf);
 
   const n = x.length;
   const hop = Math.max(1, Math.round(sr * 0.001));
-  const maxF = 0.46 * sr;
+  const maxF = 0.42 * sr;
   const piOverSr = Math.PI / sr;
   const twoPiOverSr = TWO_PI / sr;
+  const MAX_NYQ_GAIN = 2.0; // +6 dB hard ceiling on combined pole-zero Nyquist gain
 
+  const computePoleRatio = (idx) => {
+    const fp = clamp(typeof fpArr === 'number' ? fpArr : fpArr[idx], 110.0, maxF);
+    const bwp = clamp(typeof bwpArr === 'number' ? bwpArr : bwpArr[idx], 35.0, 2400.0);
+    const rp = Math.exp(-piOverSr * bwp);
+    const pCos = rp * Math.cos(twoPiOverSr * fp);
+    const rp2 = rp * rp;
+    const dp = Math.max(1e-9, 1.0 - 2.0 * pCos + rp2);
+    const np = Math.max(1e-6, 1.0 + 2.0 * pCos + rp2);
+    return dp / np;
+  };
+
+  let pRatio0 = computePoleRatio(0);
   let fz0 = clamp(typeof fzArr === 'number' ? fzArr : fzArr[0], 110.0, maxF);
   let bwz0 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[0], 35.0, 2400.0);
   let rz0 = Math.exp(-piOverSr * bwz0);
@@ -783,6 +808,7 @@ function runPoleZeroBranch(x, fpArr, bwpArr, fzArr, bwzArr, sr, uBuf, out) {
     const segLen = segEnd - segStart;
     const nextIdx = Math.min(n - 1, segEnd);
 
+    const pRatio1 = computePoleRatio(nextIdx);
     const fz1 = clamp(typeof fzArr === 'number' ? fzArr : fzArr[nextIdx], 110.0, maxF);
     const bwz1 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[nextIdx], 35.0, 2400.0);
     const rz1 = Math.exp(-piOverSr * bwz1);
@@ -792,22 +818,29 @@ function runPoleZeroBranch(x, fpArr, bwpArr, fzArr, bwzArr, sr, uBuf, out) {
     const invLen = 1.0 / segLen;
     const dc1 = (c1_1 - c1_0) * invLen;
     const dc2 = (c2_1 - c2_0) * invLen;
+    const dpRatio = (pRatio1 - pRatio0) * invLen;
 
     let c1 = c1_0;
     let c2 = c2_0;
+    let pRatio = pRatio0;
 
     for (let i = segStart; i < segEnd; i++) {
       const u0 = uBuf[i];
-      const denom = 1.0 + c1 + c2;
-      out[i] = (u0 + c1 * u1 + c2 * u2) / (denom > 1e-9 ? denom : 1e-9);
+      const dcDenom = 1.0 + c1 + c2;
+      const nyqZeroMag = Math.max(1e-6, 1.0 - c1 + c2);
+      const minSafeDenom = (pRatio * nyqZeroMag) / MAX_NYQ_GAIN;
+      const norm = Math.max(dcDenom, minSafeDenom, 1e-6);
+      out[i] = (u0 + c1 * u1 + c2 * u2) / norm;
       u2 = u1;
       u1 = u0;
       c1 += dc1;
       c2 += dc2;
+      pRatio += dpRatio;
     }
 
     c1_0 = c1_1;
     c2_0 = c2_1;
+    pRatio0 = pRatio1;
   }
 
   return out;
@@ -1259,8 +1292,21 @@ function applyLookaheadLimiter(sig, sr, scratchA, scratchB) {
 // Mastering Helper: Phrase-Scale Prosody-Preserving Loudness Leveling
 // ---------------------------------------------------------------------------
 
-function applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB) {
+function applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB, avArr = null) {
   const n = voicedBody.length;
+  const targetRms = Math.pow(10.0, -11.6 / 20.0);
+
+  // Voicing gate: pure voiceless/whispered breath (av == 0) must NEVER be boosted 40x to full-scale noise
+  let voicedCount = 0;
+  if (avArr && avArr.length === n) {
+    for (let i = 0; i < n; i++) {
+      if (avArr[i] > 0.12) voicedCount++;
+    }
+    if (voicedCount === 0 || voicedCount / Math.max(1, n) < 0.01) {
+      return 0.25;
+    }
+  }
+
   const sq = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const v = voicedBody[i];
@@ -1273,17 +1319,18 @@ function applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB) {
   for (let i = 0; i < n; i++) {
     const e = Math.sqrt(sqSmooth[i] > 0.0 ? sqSmooth[i] : 0.0);
     envRms[i] = e;
-    if (e > maxEnv) maxEnv = e;
+    if ((!avArr || avArr[i] > 0.12) && e > maxEnv) maxEnv = e;
   }
-  if (maxEnv < 1e-9) {
+  const ABS_VOICED_FLOOR = 1e-4;
+  if (maxEnv < ABS_VOICED_FLOOR) {
     return 0.25;
   }
 
-  const activeThr = 0.10 * maxEnv;
+  const activeThr = Math.max(ABS_VOICED_FLOOR, 0.10 * maxEnv);
   const stride = Math.max(1, Math.round(sr * 0.002));
   const activeVals = [];
   for (let i = 0; i < n; i += stride) {
-    if (envRms[i] > activeThr) activeVals.push(envRms[i]);
+    if ((!avArr || avArr[i] > 0.12) && envRms[i] > activeThr) activeVals.push(envRms[i]);
   }
   if (activeVals.length === 0) return 0.25;
   activeVals.sort((a, b) => a - b);
@@ -1300,16 +1347,15 @@ function applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB) {
   let actSqSum = 0.0;
   let actCount = 0;
   for (let i = 0; i < n; i++) {
-    if (envRms[i] > activeThr) {
+    if ((!avArr || avArr[i] > 0.12) && envRms[i] > activeThr) {
       const v = voicedBody[i];
       actSqSum += v * v;
       actCount++;
     }
   }
   const activeRms = actCount > 0 ? Math.sqrt(actSqSum / actCount) : 0.0;
-  const targetRms = Math.pow(10.0, -11.6 / 20.0);
-  if (activeRms > 1e-9) {
-    const gain = Math.min(40.0, targetRms / activeRms);
+  if (activeRms > ABS_VOICED_FLOOR) {
+    const gain = Math.min(12.0, targetRms / activeRms);
     for (let i = 0; i < n; i++) voicedBody[i] *= gain;
     return targetRms;
   }
@@ -1420,16 +1466,21 @@ function applyAllPassPhaseRotator(sig, fRot, sr) {
 // ---------------------------------------------------------------------------
 
 export function synthesizeFromPlan(plan, options = {}) {
-  const sr = Math.max(16000, Math.round(options.sampleRate ?? 44100));
-  const oversample = Math.max(2, Math.round(options.oversample ?? 4));
+  const rawSr = Number(options.sampleRate);
+  const sr = Math.round(clamp(Number.isFinite(rawSr) ? rawSr : 44100, 16000, 96000));
+  const rawOs = Number(options.oversample);
+  const oversample = Math.round(clamp(Number.isFinite(rawOs) ? rawOs : 4, 2, 8));
   const principles = { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) };
 
-  const duration = Math.max(0.05, Number(plan.duration) || 0.5);
+  const rawDuration = Number(plan.duration);
+  const duration = clamp(Number.isFinite(rawDuration) ? rawDuration : 0.5, 0.05, MAX_SYNTH_DURATION_SEC);
   const n = Math.max(64, Math.round(duration * sr));
   const voice = plan.voice === 'male' ? 'male' : 'female';
   const vtScale = clamp(Number(plan.vtScale) || 1.0, 0.75, 1.30);
   const invVt = 1.0 / vtScale;
-  const f0Ref = Number(plan.f0Ref) || (voice === 'male' ? 128.0 : 220.0);
+  const rawF0Ref = Number(plan.f0Ref);
+  const defaultF0Ref = voice === 'male' ? 128.0 : 220.0;
+  const f0Ref = Number.isFinite(rawF0Ref) && rawF0Ref > 0 ? clamp(rawF0Ref, 48.0, 620.0) : defaultF0Ref;
   const seed = (plan.seed ?? 202604) | 0;
 
   const rawKnots = Array.isArray(plan.knots) && plan.knots.length > 0
@@ -1673,11 +1724,11 @@ export function synthesizeFromPlan(plan, options = {}) {
   let alt = bufA;
   // Dynamic F5 co-varying with F4 + F0 (eliminates static pipe resonance!) + broad F6/F7 air support
   const f5Base = (voice === 'male' ? 4460.0 : 5080.0) * invVt;
-  if (f5Base < 0.44 * sr) {
+  if (f5Base < 0.40 * sr) {
     const f5Arr = new Float64Array(n);
     const f4Ref = (voice === 'male' ? 3520.0 : 4100.0) * invVt;
     for (let i = 0; i < n; i++) {
-      f5Arr[i] = clamp(f5Base + 0.55 * (f4Arr[i] - f4Ref), 3600.0, 0.445 * sr);
+      f5Arr[i] = clamp(f5Base + 0.55 * (f4Arr[i] - f4Ref), 3600.0, 0.41 * sr);
     }
     runNormalFormResonator(sig, f5Arr, voice === 'male' ? 360.0 : 410.0, sr, alt);
     const tmp = sig;
@@ -1696,7 +1747,7 @@ export function synthesizeFromPlan(plan, options = {}) {
         ];
   for (let hIdx = 0; hIdx < fixedHighFormants.length; hIdx++) {
     const [hf, hbw] = fixedHighFormants[hIdx];
-    if (hf < 0.45 * sr) {
+    if (hf < 0.40 * sr) {
       runNormalFormResonator(sig, hf, hbw, sr, alt);
       const tmp = sig;
       sig = alt;
@@ -1884,9 +1935,11 @@ export function synthesizeFromPlan(plan, options = {}) {
 
   // 6. Strictly Occlusion-Gated Neck-Wall Murmur Radiation (ZERO throat mud on open vowels!)
   const ug = new Float64Array(n);
+  // Sample-rate-normalized leaky integrator (~113.2 Hz corner, equivalent to 0.984 @ 44.1 kHz)
+  const ugDecay = Math.exp((-TWO_PI * 113.2) / sr);
   let ugState = 0.0;
   for (let i = 0; i < n; i++) {
-    ugState = glottal[i] + 0.984 * ugState;
+    ugState = glottal[i] + ugDecay * ugState;
     ug[i] = ugState;
   }
   const murmurBP =
@@ -1962,7 +2015,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     }
   }
 
-  const leveledVowelRms = applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB);
+  const leveledVowelRms = applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB, avArr);
 
   const out = voicedBody;
   if (principles.unvoicedPostMix && plan.consonants && plan.consonants.length > 0) {
@@ -1987,7 +2040,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     let aSq = 0.0;
     for (let i = 0; i < n; i++) aSq += ambWarm[i] * ambWarm[i];
     const ambRms = aSq > 1e-12 ? Math.sqrt(aSq / n) : 1.0;
-    const effectiveDb = clamp(plan.noiseFloorDb, -66.0, -48.0);
+    const effectiveDb = clamp(plan.noiseFloorDb, -66.0, -20.0);
     const targetAmb = leveledVowelRms * Math.pow(10.0, effectiveDb / 20.0);
     const ambGain = targetAmb / ambRms;
     for (let i = 0; i < n; i++) out[i] += ambWarm[i] * ambGain;

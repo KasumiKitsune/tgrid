@@ -333,7 +333,7 @@ function alignBoundariesMonotonic(refs, stuTimes, maxMatchDist) {
         act = 3;
       }
 
-      // Option 1: match (allowed only within maxMatchDist)
+      // Option 1: match (allowed within maxMatchDist; short stop bursts <25ms must remain alignable under uniform jitter)
       if (dist <= maxMatchDist) {
         const matchCost = dp[prevOff + j - 1] + dist;
         if (matchCost <= best) {
@@ -1278,21 +1278,29 @@ export function gradeAnnotation({
   const totalRef = refs.length;
   const missedCount = missedBoundaries.length;
   const extraCount = extraBoundaries.length;
-  const strictRate = totalRef > 0 ? strictCount / totalRef : 1.0;
-  const passRate = totalRef > 0 ? passCount / totalRef : 1.0;
+  const strictRate = totalRef > 0 ? strictCount / totalRef : 0.0;
+  const passRate = totalRef > 0 ? passCount / totalRef : 0.0;
+  const recall = totalRef > 0 ? matchedCount / totalRef : 0.0;
+  const precision = stuTimes.length > 0 ? matchedCount / stuTimes.length : 0.0;
+  const f1 = precision + recall > 0 ? (2.0 * precision * recall) / (precision + recall) : 0.0;
   const meanAbsErrorMs = matchedCount > 0 ? Number((sumAbsMs / matchedCount).toFixed(1)) : 0.0;
   const meanSignedBiasMs = matchedCount > 0 ? Number((sumSignedMs / matchedCount).toFixed(1)) : 0.0;
+  const evaluationMode = '声学边界切分精测（时间轴对齐）';
 
   // Composite score (0..100) & 1..5 stars
+  // Incorporates Precision/Recall harmonic weighting and uncapped redundancy penalty
+  // so spamming dense cuts cannot farm high scores.
   let score = 0;
   if (totalRef === 0) {
-    const perExtra = cal.level === 'L3' ? 10 : cal.level === 'L2' ? 12 : 15;
-    score = extraCount === 0 ? 100 : Math.max(0, 100 - extraCount * perExtra);
+    score = 0;
   } else if (cal.level === null) {
-    const baseAccuracy = 60.0 * passRate + 25.0 * strictRate + 15.0 * (matchedCount / totalRef);
-    const extraPenaltyPts = Math.min(30.0, (extraCount / Math.max(1, totalRef)) * 28.0);
+    const baseAccuracy = 60.0 * passRate + 25.0 * strictRate + 15.0 * recall;
+    const precisionWeight = extraCount > 0 ? (2.0 * precision) / (1.0 + precision) : 1.0;
+    const extraPenaltyPts = (extraCount / Math.max(1, totalRef)) * 28.0;
     const errPenaltyPts = matchedCount > 0 ? Math.min(18.0, Math.max(0.0, (meanAbsErrorMs - 8.0) * 0.45)) : 20.0;
-    score = Math.round(Math.max(0, Math.min(100, baseAccuracy - extraPenaltyPts - errPenaltyPts)));
+    score = Math.round(
+      Math.max(0, Math.min(100, baseAccuracy * precisionWeight - extraPenaltyPts - errPenaltyPts))
+    );
   } else {
     const cfg = cal.cfg;
     let partialPassCredit = 0.0;
@@ -1306,22 +1314,23 @@ export function gradeAnnotation({
       }
     }
     const effectivePassRate = partialPassCredit / totalRef;
-    const baseAccuracy = 60.0 * effectivePassRate + 25.0 * strictRate + 15.0 * (matchedCount / totalRef);
-    const extraPenaltyPts = Math.min(
-      cfg.extraPenaltyCap,
-      (extraCount / Math.max(1, totalRef)) * cfg.extraPenaltyFactor
-    );
+    const baseAccuracy = 60.0 * effectivePassRate + 25.0 * strictRate + 15.0 * recall;
+    const precisionWeight = extraCount > 0 ? (2.0 * precision) / (1.0 + precision) : 1.0;
+    const extraPenaltyPts = (extraCount / Math.max(1, totalRef)) * cfg.extraPenaltyFactor;
     const errGraceMs = Math.max(6.0, strictMs * cfg.errGraceFactor);
     const errPenaltyPts =
       matchedCount > 0
         ? Math.min(cfg.errCap, Math.max(0.0, (meanAbsErrorMs - errGraceMs) * cfg.errSlope))
         : 20.0;
-    score = Math.round(Math.max(0, Math.min(100, baseAccuracy - extraPenaltyPts - errPenaltyPts)));
+    score = Math.round(
+      Math.max(0, Math.min(100, baseAccuracy * precisionWeight - extraPenaltyPts - errPenaltyPts))
+    );
   }
 
   let stars = 1;
-  if (score >= 90 && missedCount === 0 && extraCount === 0) stars = 5;
-  else if (score >= 78) stars = 4;
+  if (totalRef === 0) stars = 1;
+  else if (score >= 90 && missedCount === 0 && extraCount === 0) stars = 5;
+  else if (score >= 78 && extraCount <= Math.max(1, Math.floor(totalRef * 0.25))) stars = 4;
   else if (score >= 62) stars = 3;
   else if (score >= 42) stars = 2;
   else stars = 1;
@@ -1331,10 +1340,15 @@ export function gradeAnnotation({
     matchedCount > 0 && Math.abs(meanSignedBiasMs) >= 6
       ? `整体存在${meanSignedBiasMs > 0 ? '偏晚' : '偏早'}倾向（平均约 ${Math.abs(meanSignedBiasMs)} 毫秒），`
       : '';
+  const severeOverSeg = totalRef > 0 && extraCount >= Math.max(3, totalRef);
   let summary = '';
-  if (stuTimes.length === 0 && totalRef > 0) {
+  if (totalRef === 0) {
+    summary = '当前题干无有效参考音段边界，无法完成切分评分。';
+  } else if (stuTimes.length === 0) {
     summary = `尚未在「我的切分」层插入任何边界（本题共需切出 ${totalRef} 处音段边界）。请在编辑模式下点选语谱图或波形上的声学分界处，按 Enter 键插入边界；静音与塞音闭塞保持留空即可，清塞音从除阻冲直条起切。`;
-  } else if (matchedCount === 0 && totalRef > 0) {
+  } else if (severeOverSeg) {
+    summary = `多切严重（共多切 ${extraCount} 处冗余边界，精确率仅 ${Math.round(precision * 100)}%），请删除多余切分，仅在真实声学边界处落点。`;
+  } else if (matchedCount === 0) {
     summary = '已检测到切分边界，但与参考位置偏差较大；建议放大语谱图，先从最明显的静音、除阻冲直条与元音起振处开始对齐。';
   } else if (stars === 5) {
     summary = `切分非常精准！平均误差仅 ${meanAbsErrorMs} 毫秒，所有参考边界均稳定落在理想范围内。`;
@@ -1442,6 +1456,10 @@ export function gradeAnnotation({
     passCount,
     strictRate: Number(strictRate.toFixed(4)),
     passRate: Number(passRate.toFixed(4)),
+    precision: Number(precision.toFixed(4)),
+    recall: Number(recall.toFixed(4)),
+    f1: Number(f1.toFixed(4)),
+    evaluationMode,
     meanAbsErrorMs,
     meanSignedBiasMs,
     score,
@@ -1470,6 +1488,48 @@ function formatMissedCanvasLabel(m) {
 /**
  * Helper to generate concise, actionable Chinese diagnostic intervals for Tier 4 (`误差提示`).
  */
+/**
+ * Shared exact/nearest DP boundary resolver used by both `buildDiffIntervals`
+ * and `buildGradingOverlayStyle` so text badges (`✓`) and interval colors
+ * can NEVER contradict each other even when adjacent boundaries are < 2 ms apart.
+ */
+function classifyStudentBoundary(t, matches, extraBoundaries) {
+  const MAX_LOOKUP_TOL = 0.002;
+  let bestKind = null;
+  let bestRecord = null;
+  let bestDist = Infinity;
+
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.studentTime === null || m.studentTime === undefined) continue;
+    const d = Math.abs(m.studentTime - t);
+    if (d <= MAX_LOOKUP_TOL && d < bestDist - 1e-9) {
+      bestDist = d;
+      bestKind = 'match';
+      bestRecord = m;
+    }
+  }
+
+  for (let i = 0; i < extraBoundaries.length; i++) {
+    const ex = extraBoundaries[i];
+    const d = Math.abs(ex.time - t);
+    // Strict nearest wins; on exact tie (within 1e-9) prefer extra consistently in both views
+    if (d <= MAX_LOOKUP_TOL && d <= bestDist + 1e-9) {
+      if (d < bestDist - 1e-9 || bestKind === null) {
+        bestDist = d;
+        bestKind = 'extra';
+        bestRecord = ex;
+      } else if (Math.abs(d - bestDist) <= 1e-9) {
+        bestKind = 'extra';
+        bestRecord = ex;
+      }
+    }
+  }
+
+  if (!bestKind || !bestRecord) return null;
+  return { kind: bestKind, record: bestRecord };
+}
+
 export function buildDiffIntervals(gradeResult) {
   const duration = Number(gradeResult?.duration) || 0;
   const studentIntervals = gradeResult?.studentIntervals || [];
@@ -1480,21 +1540,17 @@ export function buildDiffIntervals(gradeResult) {
   const extraBoundaries = gradeResult.extraBoundaries || [];
 
   const boundaryNote = (t) => {
-    for (const m of matches) {
-      if (m.studentTime !== null && Math.abs(m.studentTime - t) <= 0.002) {
-        if (m.status === 'strict') return { isStrict: true, text: '' };
-        const absStr = formatMsVal(m.absMs ?? m.deltaMs ?? 0);
-        if (m.deltaMs > 0) return { isStrict: false, text: `偏晚${absStr}ms←` };
-        if (m.deltaMs < 0) return { isStrict: false, text: `偏早${absStr}ms→` };
-        return { isStrict: true, text: '' };
-      }
+    const resolved = classifyStudentBoundary(t, matches, extraBoundaries);
+    if (!resolved) return null;
+    if (resolved.kind === 'extra') {
+      return { isStrict: false, text: resolved.record.shortTag || '多切' };
     }
-    for (const ex of extraBoundaries) {
-      if (Math.abs(ex.time - t) <= 0.002) {
-        return { isStrict: false, text: ex.shortTag || '多切' };
-      }
-    }
-    return null;
+    const m = resolved.record;
+    if (m.status === 'strict') return { isStrict: true, text: '' };
+    const absStr = formatMsVal(m.absMs ?? m.deltaMs ?? 0);
+    if (m.deltaMs > 0) return { isStrict: false, text: `偏晚${absStr}ms←` };
+    if (m.deltaMs < 0) return { isStrict: false, text: `偏早${absStr}ms→` };
+    return { isStrict: true, text: '' };
   };
 
   return studentIntervals.map((iv) => {
@@ -1653,23 +1709,19 @@ export function buildGradingOverlayStyle(
     };
   }
 
-  // Helper: evaluate worst error status for a boundary timestamp
+  // Helper: evaluate worst error status for a boundary timestamp using the same DP resolver as buildDiffIntervals
   const evaluateBoundarySeverity = (t) => {
     if (t <= ENDPOINT_EPS || t >= duration - ENDPOINT_EPS) return { level: 0, absMs: 0 };
-    for (const ex of extraBoundaries) {
-      if (Math.abs(ex.time - t) <= 0.002) return { level: 3, absMs: 999 };
-    }
-    for (const m of matches) {
-      if (m.studentTime !== null && Math.abs(m.studentTime - t) <= 0.002) {
-        if (m.status === 'strict') return { level: 1, absMs: m.absMs };
-        if (m.status === 'pass') return { level: 2, absMs: m.absMs };
-        if (m.status === 'warn') return { level: 3, absMs: m.absMs };
-        if (m.absMs <= strictMs + 1e-6) return { level: 1, absMs: m.absMs };
-        if (m.absMs <= passMs + 1e-6) return { level: 2, absMs: m.absMs };
-        return { level: 3, absMs: m.absMs };
-      }
-    }
-    return { level: 0, absMs: 0 };
+    const resolved = classifyStudentBoundary(t, matches, extraBoundaries);
+    if (!resolved) return { level: 0, absMs: 0 };
+    if (resolved.kind === 'extra') return { level: 3, absMs: 999 };
+    const m = resolved.record;
+    if (m.status === 'strict') return { level: 1, absMs: m.absMs };
+    if (m.status === 'pass') return { level: 2, absMs: m.absMs };
+    if (m.status === 'warn') return { level: 3, absMs: m.absMs };
+    if (m.absMs <= strictMs + 1e-6) return { level: 1, absMs: m.absMs };
+    if (m.absMs <= passMs + 1e-6) return { level: 2, absMs: m.absMs };
+    return { level: 3, absMs: m.absMs };
   };
 
   // 1. Color practice tier intervals (and diff tier if present) by accuracy:

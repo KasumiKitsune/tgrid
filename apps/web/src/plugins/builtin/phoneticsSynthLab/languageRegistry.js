@@ -30,25 +30,102 @@ import {
   ENGLISH_PRACTICE_BANK,
 } from './englishFrontend.js';
 
-const LANG_ALIASES = Object.freeze({
-  zh: 'zh',
-  'zh-cn': 'zh',
-  'zh-hans': 'zh',
-  'zh-hant': 'zh',
-  cmn: 'zh',
-  chinese: 'zh',
-  mandarin: 'zh',
-  ja: 'ja',
-  'ja-jp': 'ja',
-  jp: 'ja',
-  jpn: 'ja',
-  japanese: 'ja',
-  en: 'en',
-  'en-us': 'en',
-  'en-gb': 'en',
-  eng: 'en',
-  english: 'en',
-});
+const LANG_ALIASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    zh: 'zh',
+    'zh-cn': 'zh',
+    'zh-hans': 'zh',
+    'zh-hant': 'zh',
+    cmn: 'zh',
+    chinese: 'zh',
+    mandarin: 'zh',
+    ja: 'ja',
+    'ja-jp': 'ja',
+    jp: 'ja',
+    jpn: 'ja',
+    japanese: 'ja',
+    en: 'en',
+    'en-us': 'en',
+    'en-gb': 'en',
+    eng: 'en',
+    english: 'en',
+  })
+);
+
+const HANZI_RE = /\p{Script=Han}/u;
+const PINYIN_DIACRITIC_RE = /[āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜüńňǹḿ]/i;
+
+const PINYIN_INITIALS = [
+  'zh', 'ch', 'sh',
+  'b', 'p', 'm', 'f',
+  'd', 't', 'n', 'l',
+  'g', 'k', 'h',
+  'j', 'q', 'x',
+  'r', 'z', 'c', 's',
+  'y', 'w',
+];
+
+const PINYIN_VALID_FINALS = new Set([
+  'a', 'o', 'e', 'i', 'u', 'v', 'er',
+  'ai', 'ei', 'ao', 'ou',
+  'an', 'en', 'ang', 'eng', 'ong',
+  'ia', 'ie', 'io', 'iao', 'iu', 'iou', 'ian', 'in', 'iang', 'ing', 'iong',
+  'ua', 'uo', 'uai', 'ui', 'uei', 'uan', 'un', 'uen', 'uang', 'ueng',
+  've', 'van', 'vn',
+]);
+
+const PINYIN_ZERO_INITIAL_FINALS = new Set([
+  'a', 'o', 'e', 'er',
+  'ai', 'ei', 'ao', 'ou',
+  'an', 'en', 'ang', 'eng',
+]);
+
+const COMMON_ENGLISH_WORDS = new Set([
+  'the', 'be', 'to', 'of', 'and', 'a', 'in', 'that', 'have', 'it', 'for', 'not',
+  'on', 'with', 'he', 'as', 'you', 'do', 'at', 'this', 'but', 'his', 'by', 'from',
+  'they', 'we', 'say', 'her', 'she', 'or', 'an', 'will', 'my', 'one', 'all', 'would',
+  'there', 'their', 'what', 'so', 'up', 'out', 'if', 'about', 'who', 'get', 'which',
+  'go', 'me', 'when', 'make', 'can', 'like', 'time', 'no', 'just', 'him', 'know',
+  'take', 'people', 'into', 'year', 'your', 'good', 'some', 'could', 'them', 'see',
+  'other', 'than', 'then', 'now', 'look', 'only', 'come', 'its', 'over', 'think',
+  'also', 'back', 'after', 'use', 'two', 'how', 'our', 'work', 'first', 'well', 'way',
+  'even', 'new', 'want', 'because', 'any', 'these', 'give', 'day', 'most', 'us',
+  'hello', 'world', 'quick', 'brown', 'fox', 'is', 'are', 'was', 'were', 'where',
+  'why', 'nice', 'meet', 'please', 'thank', 'thanks', 'yes', 'apple', 'water',
+  'constructor', 'sheep', 'ship', 'light', 'right', 'feel', 'milk', 'pat', 'bat',
+  'ready', 'love', 'done', 'move', 'walk', 'talk', 'table', 'orange', 'mother',
+  'father', 'brother', 'should', 'though', 'through', 'tough', 'cough', 'enough',
+  'thought', 'nation', 'education', 'information', 'doubt', 'debt', 'island',
+  'listen', 'often', 'friend', 'word', 'cat', 'dog', 'book', 'house', 'school',
+]);
+
+function isValidMandarinPinyinBase(rawBase) {
+  const ascii = String(rawBase || '').toLowerCase().replace(/u:/g, 'v').replace(/ü/g, 'v');
+  if (!ascii || !/^[a-z]+$/.test(ascii)) return false;
+
+  let initial = '';
+  let final = ascii;
+  for (const ini of PINYIN_INITIALS) {
+    if (ascii.startsWith(ini) && ascii.length > ini.length) {
+      initial = ini;
+      final = ascii.slice(ini.length);
+      break;
+    }
+  }
+
+  if (initial === 'y') {
+    if (final.startsWith('u')) final = 'v' + final.slice(1);
+    else if (final !== 'i' && final !== 'in' && final !== 'ing' && !final.startsWith('i')) final = 'i' + final;
+  } else if (initial === 'w') {
+    if (final !== 'u' && !final.startsWith('u')) final = 'u' + final;
+  } else if (initial === 'j' || initial === 'q' || initial === 'x') {
+    if (final.startsWith('u')) final = 'v' + final.slice(1);
+  }
+
+  if (!PINYIN_VALID_FINALS.has(final)) return false;
+  if (!initial && !PINYIN_ZERO_INITIAL_FINALS.has(final)) return false;
+  return true;
+}
 
 function normalizePresetGroups(groups) {
   return Object.freeze(
@@ -66,42 +143,45 @@ function normalizePresetGroups(groups) {
 
 export const SUPPORTED_LANGUAGES = Object.freeze(['zh', 'ja', 'en']);
 
-export const LANGUAGE_FRONTENDS = Object.freeze({
-  zh: Object.freeze({
-    lang: 'zh',
-    name: '普通话',
-    shortLabel: '普通话',
-    compileUtterance: compileMandarinUtterance,
-    parseSequence: parsePinyinSequence,
-    vowelFormants: MANDARIN_VOWEL_FORMANTS,
-    presets: normalizePresetGroups(MANDARIN_PRESETS),
-    practiceBank: MANDARIN_PRACTICE_BANK,
-  }),
-  ja: Object.freeze({
-    lang: 'ja',
-    name: '日语',
-    shortLabel: '日语',
-    compileUtterance: compileJapaneseUtterance,
-    parseSequence: parseJapaneseSequence,
-    vowelFormants: JAPANESE_VOWEL_FORMANTS,
-    presets: normalizePresetGroups(JAPANESE_PRESETS),
-    practiceBank: JAPANESE_PRACTICE_BANK,
-  }),
-  en: Object.freeze({
-    lang: 'en',
-    name: '英语',
-    shortLabel: '英语',
-    compileUtterance: compileEnglishUtterance,
-    parseSequence: parseEnglishSequence,
-    vowelFormants: ENGLISH_VOWEL_FORMANTS,
-    presets: normalizePresetGroups(ENGLISH_PRESETS),
-    practiceBank: ENGLISH_PRACTICE_BANK,
-  }),
-});
+export const LANGUAGE_FRONTENDS = Object.freeze(
+  Object.assign(Object.create(null), {
+    zh: Object.freeze({
+      lang: 'zh',
+      name: '普通话',
+      shortLabel: '普通话',
+      compileUtterance: compileMandarinUtterance,
+      parseSequence: parsePinyinSequence,
+      vowelFormants: MANDARIN_VOWEL_FORMANTS,
+      presets: normalizePresetGroups(MANDARIN_PRESETS),
+      practiceBank: MANDARIN_PRACTICE_BANK,
+    }),
+    ja: Object.freeze({
+      lang: 'ja',
+      name: '日语',
+      shortLabel: '日语',
+      compileUtterance: compileJapaneseUtterance,
+      parseSequence: parseJapaneseSequence,
+      vowelFormants: JAPANESE_VOWEL_FORMANTS,
+      presets: normalizePresetGroups(JAPANESE_PRESETS),
+      practiceBank: JAPANESE_PRACTICE_BANK,
+    }),
+    en: Object.freeze({
+      lang: 'en',
+      name: '英语',
+      shortLabel: '英语',
+      compileUtterance: compileEnglishUtterance,
+      parseSequence: parseEnglishSequence,
+      vowelFormants: ENGLISH_VOWEL_FORMANTS,
+      presets: normalizePresetGroups(ENGLISH_PRESETS),
+      practiceBank: ENGLISH_PRACTICE_BANK,
+    }),
+  })
+);
 
 export function normalizeLanguageCode(lang) {
   if (!lang || typeof lang !== 'string') return null;
-  return LANG_ALIASES[lang.trim().toLowerCase()] || null;
+  const key = lang.trim().toLowerCase();
+  return Object.hasOwn(LANG_ALIASES, key) ? LANG_ALIASES[key] : null;
 }
 
 export function detectLanguage(input, explicitLang = null) {
@@ -134,6 +214,9 @@ export function detectLanguage(input, explicitLang = null) {
   // Hiragana, Katakana, or Chōonpu -> Japanese
   if (/[\u3040-\u309F\u30A0-\u30FFー]/.test(text)) return 'ja';
 
+  // Pure Hanzi without Kana -> Mandarin
+  if (HANZI_RE.test(text)) return 'zh';
+
   // IPA slashes (without Mandarin tone digits) or distinctive English IPA / ARPAbet tokens -> English
   const trimmed = text.trim();
   if (
@@ -148,6 +231,39 @@ export function detectLanguage(input, explicitLang = null) {
     )
   ) {
     return 'en';
+  }
+
+  // Pinyin tone diacritics -> Mandarin
+  if (PINYIN_DIACRITIC_RE.test(trimmed)) return 'zh';
+
+  // Distinguish tone-numbered Mandarin Pinyin vs. English Latin text
+  const latinWords = trimmed.match(/[a-zA-Z]+(?::)?[0-5]?/g);
+  if (latinWords && latinWords.length > 0) {
+    let toneMarkedPinyinCount = 0;
+    let nonPinyinCount = 0;
+    let commonEnglishCount = 0;
+
+    for (const tok of latinWords) {
+      const lower = tok.toLowerCase();
+      const toneMatch = lower.match(/^([a-z:]+)([1-5])$/);
+      if (toneMatch) {
+        if (isValidMandarinPinyinBase(toneMatch[1])) {
+          toneMarkedPinyinCount++;
+        } else {
+          nonPinyinCount++;
+        }
+        continue;
+      }
+      if (COMMON_ENGLISH_WORDS.has(lower)) {
+        commonEnglishCount++;
+      }
+      if (!isValidMandarinPinyinBase(lower)) {
+        nonPinyinCount++;
+      }
+    }
+
+    if (toneMarkedPinyinCount > 0 && nonPinyinCount === 0) return 'zh';
+    if (nonPinyinCount > 0 || commonEnglishCount > 0) return 'en';
   }
 
   return 'zh';

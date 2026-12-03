@@ -11,7 +11,11 @@
  *  - Interactive lab parameter overrides & monotonic groundTruth timeline
  */
 
-const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const clamp = (v, lo, hi, fallback = lo) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return n < lo ? lo : n > hi ? hi : n;
+};
 const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 
 // ---------------------------------------------------------------------------
@@ -19,7 +23,7 @@ const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 // ---------------------------------------------------------------------------
 
 export const VOWEL_FORMANTS = Object.freeze({
-  male: Object.freeze({
+  male: Object.freeze(Object.assign(Object.create(null), {
     i:        [278, 2320, 3090, 3700],
     i_off:    [335, 2020, 2840, 3600],
     u:        [310,  700, 2420, 3440],
@@ -52,8 +56,8 @@ export const VOWEL_FORMANTS = Object.freeze({
     ing_tr:   [432, 1390, 2510, 3500],
     n_coda:   [315, 1810, 2650, 3540],
     ng_coda:  [365, 1020, 2420, 3470],
-  }),
-  female: Object.freeze({
+  })),
+  female: Object.freeze(Object.assign(Object.create(null), {
     i:        [310, 2790, 3470, 4210],
     i_off:    [380, 2380, 3200, 4120],
     u:        [350,  775, 2700, 3960],
@@ -86,14 +90,14 @@ export const VOWEL_FORMANTS = Object.freeze({
     ing_tr:   [485, 1590, 2870, 4040],
     n_coda:   [350, 2060, 3030, 4080],
     ng_coda:  [405, 1140, 2710, 3970],
-  }),
+  })),
 });
 
 // ---------------------------------------------------------------------------
 // Consonant Acoustic Table (Female 14.3 cm base; Male frequency scaled by 0.85)
 // ---------------------------------------------------------------------------
 
-export const CONSONANT_SPECS_FEMALE = {
+export const CONSONANT_SPECS_FEMALE = Object.assign(Object.create(null), {
   b: {
     type: 'stop_unasp',
     label: 'b',
@@ -1196,7 +1200,7 @@ export const CONSONANT_SPECS_FEMALE = {
     locusWeight: 0.0,
     transSec: 0.025,
   },
-};
+});
 
 // ---------------------------------------------------------------------------
 // Curated Mandarin Teaching Presets & Tiered Practice Bank
@@ -1642,7 +1646,7 @@ export const PRACTICE_BANK = Object.freeze({
 // Pinyin Diacritic & Tone-Number Parser
 // ---------------------------------------------------------------------------
 
-const DIACRITIC_MAP = {
+const DIACRITIC_MAP = Object.assign(Object.create(null), {
   'ā': ['a', 1], 'á': ['a', 2], 'ǎ': ['a', 3], 'à': ['a', 4],
   'ō': ['o', 1], 'ó': ['o', 2], 'ǒ': ['o', 3], 'ò': ['o', 4],
   'ē': ['e', 1], 'é': ['e', 2], 'ě': ['e', 3], 'è': ['e', 4],
@@ -1650,9 +1654,9 @@ const DIACRITIC_MAP = {
   'ū': ['u', 1], 'ú': ['u', 2], 'ǔ': ['u', 3], 'ù': ['u', 4],
   'ǖ': ['v', 1], 'ǘ': ['v', 2], 'ǚ': ['v', 3], 'ǜ': ['v', 4],
   'ü': ['v', 0], 'ń': ['n', 2], 'ň': ['n', 3], 'ǹ': ['n', 4], 'ḿ': ['m', 2],
-};
+});
 
-const TONE_MARKS = {
+const TONE_MARKS = Object.assign(Object.create(null), {
   a: ['a', 'ā', 'á', 'ǎ', 'à', 'a'],
   o: ['o', 'ō', 'ó', 'ǒ', 'ò', 'o'],
   e: ['e', 'ē', 'é', 'ě', 'è', 'e'],
@@ -1661,7 +1665,7 @@ const TONE_MARKS = {
   v: ['ü', 'ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü'],
   n: ['n', 'n', 'ń', 'ň', 'ǹ', 'n'],
   m: ['m', 'm', 'ḿ', 'm', 'm', 'm'],
-};
+});
 
 const INITIALS_ORDERED = [
   'zh', 'ch', 'sh',
@@ -1783,16 +1787,388 @@ function normalizeSyllableToken(rawToken) {
   };
 }
 
+const HANZI_CHAR_RE = /\p{Script=Han}/u;
+
+const ZH_DIGIT_TABLE = Object.freeze([
+  ['零', 'ling2'],
+  ['一', 'yi1'],
+  ['二', 'er4'],
+  ['三', 'san1'],
+  ['四', 'si4'],
+  ['五', 'wu3'],
+  ['六', 'liu4'],
+  ['七', 'qi1'],
+  ['八', 'ba1'],
+  ['九', 'jiu3'],
+]);
+
+function makeMandarinNumSyllable(char, pinyinNum) {
+  const m = pinyinNum.match(/^([a-z]+)([1-5])$/);
+  const marked = m ? formatMarkedPinyin(m[1], Number(m[2])) : pinyinNum;
+  return { char, pinyinNum, pinyinMarked: marked };
+}
+
+function intUnder10000ToMandarin(n, forceLeadingOneForTen = false) {
+  const out = [];
+  const qian = Math.floor(n / 1000);
+  const bai = Math.floor((n % 1000) / 100);
+  const shi = Math.floor((n % 100) / 10);
+  const ge = n % 10;
+  let needZero = false;
+
+  if (qian > 0) {
+    out.push(makeMandarinNumSyllable(ZH_DIGIT_TABLE[qian][0], ZH_DIGIT_TABLE[qian][1]));
+    out.push(makeMandarinNumSyllable('千', 'qian1'));
+  }
+  if (bai > 0) {
+    out.push(makeMandarinNumSyllable(ZH_DIGIT_TABLE[bai][0], ZH_DIGIT_TABLE[bai][1]));
+    out.push(makeMandarinNumSyllable('百', 'bai3'));
+  } else if (qian > 0 && (shi > 0 || ge > 0)) {
+    needZero = true;
+  }
+  if (shi > 0) {
+    if (needZero) {
+      out.push(makeMandarinNumSyllable('零', 'ling2'));
+      needZero = false;
+    }
+    if (shi > 1 || qian > 0 || bai > 0 || forceLeadingOneForTen) {
+      out.push(makeMandarinNumSyllable(ZH_DIGIT_TABLE[shi][0], ZH_DIGIT_TABLE[shi][1]));
+    }
+    out.push(makeMandarinNumSyllable('十', 'shi2'));
+  } else if ((qian > 0 || bai > 0) && ge > 0) {
+    needZero = true;
+  }
+  if (ge > 0) {
+    if (needZero) {
+      out.push(makeMandarinNumSyllable('零', 'ling2'));
+    }
+    out.push(makeMandarinNumSyllable(ZH_DIGIT_TABLE[ge][0], ZH_DIGIT_TABLE[ge][1]));
+  }
+  return out;
+}
+
+export function convertArabicNumberToMandarin(numStr, options = {}) {
+  const raw = String(numStr ?? '').trim();
+  if (!raw) return [];
+  const isYear = Boolean(options.isYear);
+
+  if (isYear && /^\d{4}$/.test(raw)) {
+    return Array.from(raw).map((d) => {
+      const [ch, py] = ZH_DIGIT_TABLE[Number(d)];
+      return makeMandarinNumSyllable(ch, py);
+    });
+  }
+
+  const out = [];
+  let body = raw;
+  if (body.startsWith('-')) {
+    out.push(makeMandarinNumSyllable('负', 'fu4'));
+    body = body.slice(1);
+  }
+  const dotIdx = body.indexOf('.');
+  const intPart = dotIdx >= 0 ? body.slice(0, dotIdx) : body;
+  const fracPart = dotIdx >= 0 ? body.slice(dotIdx + 1) : '';
+
+  if (/^\d+$/.test(intPart)) {
+    if (intPart.length > 8 || (intPart.length > 1 && intPart.startsWith('0'))) {
+      for (const d of intPart) {
+        const [ch, py] = ZH_DIGIT_TABLE[Number(d)];
+        out.push(makeMandarinNumSyllable(ch, py));
+      }
+    } else {
+      const val = Number(intPart);
+      if (val === 0) {
+        out.push(makeMandarinNumSyllable('零', 'ling2'));
+      } else if (val < 10000) {
+        out.push(...intUnder10000ToMandarin(val, false));
+      } else {
+        const wan = Math.floor(val / 10000);
+        const rem = val % 10000;
+        out.push(...intUnder10000ToMandarin(wan, false));
+        out.push(makeMandarinNumSyllable('万', 'wan4'));
+        if (rem > 0) {
+          if (rem < 1000) out.push(makeMandarinNumSyllable('零', 'ling2'));
+          out.push(...intUnder10000ToMandarin(rem, true));
+        }
+      }
+    }
+  }
+
+  if (fracPart && /^\d+$/.test(fracPart)) {
+    out.push(makeMandarinNumSyllable('点', 'dian3'));
+    for (const d of fracPart) {
+      const [ch, py] = ZH_DIGIT_TABLE[Number(d)];
+      out.push(makeMandarinNumSyllable(ch, py));
+    }
+  }
+  return out;
+}
+
+export const MANDARIN_NEUTRAL_TONE_WORDS = Object.freeze(
+  Object.assign(Object.create(null), {
+    东西: ['dong1', 'xi5'],
+    知道: ['zhi1', 'dao5'],
+    先生: ['xian1', 'sheng5'],
+    朋友: ['peng2', 'you5'],
+    地方: ['di4', 'fang5'],
+    玻璃: ['bo1', 'li5'],
+    葡萄: ['pu2', 'tao5'],
+    时候: ['shi2', 'hou5'],
+    什么: ['shen2', 'me5'],
+    怎么: ['zen3', 'me5'],
+    喜欢: ['xi3', 'huan5'],
+    明白: ['ming2', 'bai5'],
+  })
+);
+
+let externalHanziResolver = null;
+
+export function registerHanziResolver(resolverFn) {
+  externalHanziResolver = typeof resolverFn === 'function' ? resolverFn : null;
+}
+
+const FALLBACK_HANZI_PHRASES = Object.freeze(
+  Object.assign(Object.create(null), {
+    ...MANDARIN_NEUTRAL_TONE_WORDS,
+    银行行长: ['yin2', 'hang2', 'hang2', 'zhang3'],
+    音乐快乐: ['yin1', 'yue4', 'kuai4', 'le4'],
+    重要重来: ['zhong4', 'yao4', 'chong2', 'lai2'],
+    长大长短: ['zhang3', 'da4', 'chang2', 'duan3'],
+    纸老虎: ['zhi3', 'lao3', 'hu3'],
+    我很好: ['wo3', 'hen3', 'hao3'],
+    买水果: ['mai3', 'shui3', 'guo3'],
+    展览馆: ['zhan3', 'lan3', 'guan3'],
+    看不见: ['kan4', 'bu5', 'jian4'],
+    听不见: ['ting1', 'bu5', 'jian4'],
+    对不起: ['dui4', 'bu5', 'qi3'],
+    来不及: ['lai2', 'bu5', 'ji2'],
+    差不多: ['cha4', 'bu5', 'duo1'],
+    了不起: ['liao3', 'bu5', 'qi3'],
+    你好: ['ni3', 'hao3'],
+    世界: ['shi4', 'jie4'],
+    一个: ['yi1', 'ge4'],
+    一起: ['yi1', 'qi3'],
+    一天: ['yi1', 'tian1'],
+    不对: ['bu4', 'dui4'],
+    不要: ['bu4', 'yao4'],
+    不是: ['bu4', 'shi4'],
+    不错: ['bu4', 'cuo4'],
+    银行: ['yin2', 'hang2'],
+    行长: ['hang2', 'zhang3'],
+    音乐: ['yin1', 'yue4'],
+    快乐: ['kuai4', 'le4'],
+    重要: ['zhong4', 'yao4'],
+    重来: ['chong2', 'lai2'],
+    长大: ['zhang3', 'da4'],
+    长短: ['chang2', 'duan3'],
+    厉害: ['li4', 'hai4'],
+    妈妈: ['ma1', 'ma5'],
+    爸爸: ['ba4', 'ba5'],
+    中国: ['zhong1', 'guo2'],
+    普通话: ['pu3', 'tong1', 'hua4'],
+    北京: ['bei3', 'jing1'],
+    上海: ['shang4', 'hai3'],
+  })
+);
+
+const FALLBACK_HANZI_PHRASE_KEYS = Object.freeze(
+  Object.keys(FALLBACK_HANZI_PHRASES).sort((a, b) => b.length - a.length)
+);
+
+const FALLBACK_HANZI_CHARS = Object.freeze(
+  Object.assign(Object.create(null), {
+    你: 'ni3', 好: 'hao3', 世: 'shi4', 界: 'jie4', 我: 'wo3', 很: 'hen3',
+    纸: 'zhi3', 老: 'lao3', 虎: 'hu3', 买: 'mai3', 水: 'shui3', 果: 'guo3',
+    展: 'zhan3', 览: 'lan3', 馆: 'guan3', 看: 'kan4', 不: 'bu4', 见: 'jian4',
+    听: 'ting1', 对: 'dui4', 起: 'qi3', 一: 'yi1', 个: 'ge4', 天: 'tian1',
+    年: 'nian2', 月: 'yue4', 日: 'ri4', 块: 'kuai4', 东: 'dong1', 西: 'xi1',
+    知: 'zhi1', 道: 'dao4', 先: 'xian1', 生: 'sheng1', 朋: 'peng2', 友: 'you3',
+    地: 'di4', 方: 'fang1', 玻: 'bo1', 璃: 'li2', 葡: 'pu2', 萄: 'tao2',
+    时: 'shi2', 候: 'hou4', 什: 'shen2', 么: 'me5', 怎: 'zen3', 喜: 'xi3',
+    欢: 'huan1', 明: 'ming2', 白: 'bai2', 厉: 'li4', 害: 'hai4', 他: 'ta1',
+    她: 'ta1', 它: 'ta1', 去: 'qu4', 了: 'le5', 的: 'de5', 得: 'de5',
+    说: 'shuo1', 是: 'shi4', 错: 'cuo4', 要: 'yao4', 银: 'yin2', 行: 'xing2',
+    长: 'chang2', 音: 'yin1', 乐: 'le4', 快: 'kuai4', 重: 'zhong4', 大: 'da4',
+    短: 'duan3', 春: 'chun1', 眠: 'mian2', 觉: 'jue2', 晓: 'xiao3', 处: 'chu4',
+    闻: 'wen2', 啼: 'ti2', 鸟: 'niao3', 妈: 'ma1', 爸: 'ba4', 人: 'ren2',
+    中: 'zhong1', 国: 'guo2', 学: 'xue2', 校: 'xiao4', 语: 'yu3', 合: 'he2',
+    成: 'cheng2', 实: 'shi2', 验: 'yan4', 室: 'shi4', 零: 'ling2', 二: 'er4',
+    三: 'san1', 四: 'si4', 五: 'wu3', 六: 'liu4', 七: 'qi1', 八: 'ba1',
+    九: 'jiu3', 十: 'shi2', 百: 'bai3', 千: 'qian1', 万: 'wan4', 点: 'dian3',
+    负: 'fu4', 吗: 'ma5', 呢: 'ne5', 吧: 'ba5', 啊: 'a5', 来: 'lai2',
+    及: 'ji2', 差: 'cha4', 多: 'duo1', 少: 'shao3', 小: 'xiao3', 雨: 'yu3',
+    伞: 'san3', 打: 'da3', 有: 'you3', 理: 'li3', 想: 'xiang3', 领: 'ling3',
+    导: 'dao3', 绿: 'lv4', 茶: 'cha2', 女: 'nv3', 儿: 'er2', 花: 'hua1',
+    玩: 'wan2', 趴: 'pa1', 试: 'shi4', 第: 'di4', 在: 'zai4', 和: 'he2',
+    们: 'men5', 这: 'zhe4', 那: 'na4', 里: 'li3', 外: 'wai4', 上: 'shang4',
+    下: 'xia4', 前: 'qian2', 后: 'hou4', 左: 'zuo3', 右: 'you4', 吃: 'chi1',
+    喝: 'he1', 走: 'zou3', 跑: 'pao3', 写: 'xie3', 读: 'du2', 书: 'shu1',
+    字: 'zi4', 词: 'ci2', 句: 'ju4', 话: 'hua4', 声: 'sheng1', 调: 'diao4',
+    爱: 'ai4', 家: 'jia1', 门: 'men2', 山: 'shan1', 风: 'feng1', 云: 'yun2',
+    电: 'dian4', 车: 'che1', 路: 'lu4', 桥: 'qiao2', 河: 'he2', 海: 'hai3',
+    光: 'guang1', 心: 'xin1', 手: 'shou3', 口: 'kou3', 目: 'mu4', 耳: 'er3',
+  })
+);
+
+function fallbackResolveHanziToTokens(rawStr) {
+  const s = String(rawStr || '');
+  const tokens = [];
+  let i = 0;
+
+  const pushPause = (ch) => {
+    if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
+      const isMajor = /[。\.?!？！\n;；]/.test(ch);
+      const isComma = /[,，、]/.test(ch);
+      tokens.push({ kind: 'pause', durationSec: isMajor ? 0.33 : isComma ? 0.23 : 0.13 });
+    }
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (/^[\s]+$/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (/^[\/,，、;；|。\.?!？！\n]+$/.test(ch)) {
+      pushPause(ch);
+      i++;
+      continue;
+    }
+
+    // Match Arabic numbers (year before 年 or cardinal)
+    const numMatch = s.slice(i).match(/^\d+(?:\.\d+)?/);
+    if (numMatch) {
+      const numText = numMatch[0];
+      const nextCh = s[i + numText.length] || '';
+      const isYear = /^\d{4}$/.test(numText) && nextCh === '年';
+      const numSyls = convertArabicNumberToMandarin(numText, { isYear });
+      for (const ns of numSyls) {
+        const parsed = normalizeSyllableToken(ns.pinyinNum);
+        if (parsed) {
+          parsed.hanzi = ns.char;
+          tokens.push(parsed);
+        }
+      }
+      i += numText.length;
+      continue;
+    }
+
+    // Match Hanzi phrases longest-first, then single Hanzi
+    if (HANZI_CHAR_RE.test(ch)) {
+      let matchedPhrase = null;
+      for (const pk of FALLBACK_HANZI_PHRASE_KEYS) {
+        if (s.startsWith(pk, i)) {
+          matchedPhrase = pk;
+          break;
+        }
+      }
+      if (matchedPhrase) {
+        const pyArr = FALLBACK_HANZI_PHRASES[matchedPhrase];
+        const pChars = Array.from(matchedPhrase);
+        for (let k = 0; k < pChars.length; k++) {
+          const parsed = normalizeSyllableToken(pyArr[k]);
+          if (parsed) {
+            parsed.hanzi = pChars[k];
+            tokens.push(parsed);
+          }
+        }
+        i += matchedPhrase.length;
+        continue;
+      }
+      if (Object.hasOwn(FALLBACK_HANZI_CHARS, ch)) {
+        const parsed = normalizeSyllableToken(FALLBACK_HANZI_CHARS[ch]);
+        if (parsed) {
+          parsed.hanzi = ch;
+          tokens.push(parsed);
+        }
+      }
+      i++;
+      continue;
+    }
+
+    // Non-Hanzi Latin span: only accept explicit tone-marked/numbered Pinyin (skip AI, LA, he, go)
+    const latMatch = s.slice(i).match(/^[a-zA-Z:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ0-5-]+/);
+    if (latMatch) {
+      const span = latMatch[0];
+      i += span.length;
+      const subParts = span.split('-').filter(Boolean);
+      for (const sp of subParts) {
+        if (/^[A-Z]+$/.test(sp)) continue;
+        const hasExplicitTone = /[1-5]$/.test(sp) || /[āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]/i.test(sp);
+        if (!hasExplicitTone) continue;
+        const parsed = normalizeSyllableToken(sp);
+        if (parsed) {
+          tokens.push(parsed);
+        }
+      }
+      continue;
+    }
+
+    i++;
+  }
+
+  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
+    tokens.pop();
+  }
+  return tokens;
+}
+
+function buildTokensFromResolvedItems(items) {
+  const tokens = [];
+  for (const it of items) {
+    if (!it) continue;
+    if (it.kind === 'pause') {
+      if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
+        const ch = String(it.char || '/');
+        const isMajor = /[。\.?!？！\n;；]/.test(ch);
+        const isComma = /[,，、]/.test(ch);
+        tokens.push({ kind: 'pause', durationSec: isMajor ? 0.33 : isComma ? 0.23 : 0.13 });
+      }
+      continue;
+    }
+    const pyParts = String(it.pinyinNum || '').trim().split(/\s+/).filter(Boolean);
+    for (let k = 0; k < pyParts.length; k++) {
+      const parsed = normalizeSyllableToken(pyParts[k]);
+      if (parsed) {
+        if ((it.kind === 'hanzi' || it.kind === 'number') && k === 0 && it.char) {
+          parsed.hanzi = it.char;
+        }
+        tokens.push(parsed);
+      }
+    }
+  }
+  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
+    tokens.pop();
+  }
+  return tokens;
+}
+
 export function parsePinyinSequence(input) {
   let rawStr = '';
   let hanziChars = [];
+
   if (typeof input === 'string') {
     rawStr = input;
   } else if (input && typeof input === 'object') {
+    if (Array.isArray(input.items) && input.items.length > 0) {
+      return buildTokensFromResolvedItems(input.items);
+    }
     rawStr = String(input.pinyin || input.input || input.text || '');
     if (typeof input.text === 'string') {
-      hanziChars = Array.from(input.text.replace(/\s+/g, '')).filter((c) => /[\u4e00-\u9fff]/.test(c));
+      hanziChars = Array.from(input.text.replace(/\s+/g, '')).filter((c) => HANZI_CHAR_RE.test(c));
     }
+  }
+
+  // If rawStr itself contains Hanzi (e.g. direct compileMandarinUtterance("你好世界") or "2026年"),
+  // resolve per-character with exact hanzi binding rather than stripping Hanzi!
+  if (HANZI_CHAR_RE.test(rawStr) && !/[^\x00-\x7F]+[\(\[]/.test(rawStr)) {
+    if (externalHanziResolver) {
+      const resolved = externalHanziResolver(rawStr);
+      if (resolved && Array.isArray(resolved.items) && resolved.items.length > 0) {
+        return buildTokensFromResolvedItems(resolved.items);
+      }
+    }
+    return fallbackResolveHanziToTokens(rawStr);
   }
 
   const tokens = [];
@@ -1801,7 +2177,6 @@ export function parsePinyinSequence(input) {
     .split(/([\/,，、;；|。\.?!？！\n]+|\s+)/)
     .filter((p) => p.length > 0);
 
-  let sylIdx = 0;
   for (const part of parts) {
     if (/^[\/,，、;；|。\.?!？！\n]+$/.test(part)) {
       if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
@@ -1813,14 +2188,23 @@ export function parsePinyinSequence(input) {
     }
     if (/^\s+$/.test(part)) continue;
 
+    // Standalone Arabic numbers in pure numeric/pinyin input (not tone-numbered pinyin)
+    if (/^\d+(?:\.\d+)?$/.test(part)) {
+      const numSyls = convertArabicNumberToMandarin(part, { isYear: false });
+      for (const ns of numSyls) {
+        const parsed = normalizeSyllableToken(ns.pinyinNum);
+        if (parsed) {
+          parsed.hanzi = ns.char;
+          tokens.push(parsed);
+        }
+      }
+      continue;
+    }
+
     const subParts = part.split('-').filter(Boolean);
     for (const sp of subParts) {
       const parsed = normalizeSyllableToken(sp);
       if (parsed) {
-        if (!parsed.hanzi && sylIdx < hanziChars.length) {
-          parsed.hanzi = hanziChars[sylIdx];
-        }
-        sylIdx++;
         tokens.push(parsed);
       }
     }
@@ -1829,6 +2213,19 @@ export function parsePinyinSequence(input) {
   while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
     tokens.pop();
   }
+
+  // Only bind hanziChars from input.text when syllable count matches 1-to-1 (prevents misaligned subtitles!)
+  if (hanziChars.length > 0) {
+    const sylTokens = tokens.filter((t) => t.kind === 'syllable');
+    if (sylTokens.length === hanziChars.length) {
+      for (let k = 0; k < sylTokens.length; k++) {
+        if (!sylTokens[k].hanzi) {
+          sylTokens[k].hanzi = hanziChars[k];
+        }
+      }
+    }
+  }
+
   return tokens;
 }
 
@@ -1859,7 +2256,7 @@ function decomposeFinal(initial, final, surfaceTone = 1) {
     return { segments: [{ v: 'e_onset', w: 0.36 }, { v: 'e_mid', w: 0.64 }], coda: null };
   }
 
-  const map = {
+  const map = Object.assign(Object.create(null), {
     a:     { segments: [{ v: 'a_mid', w: 1.0 }], coda: null },
     i:     { segments: [{ v: 'i', w: 1.0 }], coda: null },
     u:     { segments: [{ v: 'u', w: 1.0 }], coda: null },
@@ -1908,9 +2305,9 @@ function decomposeFinal(initial, final, surfaceTone = 1) {
     ve:    { segments: [{ v: 'v', w: 0.28, fixedSec: medSec }, { v: 've_e', w: 0.72 }], coda: null },
     van:   { segments: [{ v: 'v', w: 0.28, fixedSec: medSec }, { v: 'yuan_e', w: 0.72 }], coda: 'n' },
     vn:    { segments: [{ v: 'v', w: 1.0 }], coda: 'n' },
-  };
+  });
 
-  if (map[final]) return map[final];
+  if (Object.hasOwn(map, final)) return map[final];
   return { segments: [{ v: 'a_mid', w: 1.0 }], coda: null };
 }
 
@@ -1918,7 +2315,7 @@ const LABIAL_INITIALS = new Set(['b', 'p', 'm', 'f']);
 const ALVEOLAR_SIB_INITIALS = new Set(['z', 'c', 's']);
 const RETROFLEX_INITIALS = new Set(['zh', 'ch', 'sh', 'r']);
 
-const VOWEL_IPA_BY_FINAL = Object.freeze({
+const VOWEL_IPA_BY_FINAL = Object.freeze(Object.assign(Object.create(null), {
   a: 'a',
   o: 'o',
   e: 'ɤ',
@@ -1963,9 +2360,9 @@ const VOWEL_IPA_BY_FINAL = Object.freeze({
   ueng: 'uə',
   van: 'yɛ',
   vn: 'y',
-});
+}));
 
-const GLIDE_VOWEL_IPA_BY_FINAL = Object.freeze({
+const GLIDE_VOWEL_IPA_BY_FINAL = Object.freeze(Object.assign(Object.create(null), {
   i: 'i',
   ia: 'a',
   ie: 'ɛ',
@@ -1993,7 +2390,7 @@ const GLIDE_VOWEL_IPA_BY_FINAL = Object.freeze({
   uen: 'ə',
   uang: 'ɑ',
   ueng: 'ə',
-});
+}));
 
 /**
  * Map a parsed Mandarin initial + final pair to its IPA vowel-nucleus label.
@@ -2006,10 +2403,10 @@ function getVowelPhoneIpa(initial, final) {
   if (final === 'o' && LABIAL_INITIALS.has(initial)) {
     return 'uo';
   }
-  if ((initial === 'y' || initial === 'w') && GLIDE_VOWEL_IPA_BY_FINAL[final]) {
+  if ((initial === 'y' || initial === 'w') && Object.hasOwn(GLIDE_VOWEL_IPA_BY_FINAL, final)) {
     return GLIDE_VOWEL_IPA_BY_FINAL[final];
   }
-  return VOWEL_IPA_BY_FINAL[final] || final.replace(/v/g, 'y');
+  return (Object.hasOwn(VOWEL_IPA_BY_FINAL, final) ? VOWEL_IPA_BY_FINAL[final] : null) || final.replace(/v/g, 'y');
 }
 
 function selectInitialCode(initial, final) {
@@ -2052,13 +2449,78 @@ function selectInitialCode(initial, final) {
   }
 
   if (initial === 'h') return startsWithU ? 'h_u' : startsWithE ? 'h_e' : 'h_a';
-  if (CONSONANT_SPECS_FEMALE[initial]) return initial;
+  if (Object.hasOwn(CONSONANT_SPECS_FEMALE, initial)) return initial;
   return 'glottal';
 }
 
 // ---------------------------------------------------------------------------
 // Mandarin Tone Contour Generator (PENTA-Inspired Target Approximation)
 // ---------------------------------------------------------------------------
+
+const FOOT_1_PLUS_2_LEAD_HANZI = new Set([
+  '我', '你', '他', '她', '它', '很', '也', '只', '纸', '买', '打', '小', '老', '好',
+  '有', '给', '想', '请', '找', '写', '讲', '洗', '养', '选', '管', '满', '总', '挺',
+]);
+
+const FOOT_1_PLUS_2_LEAD_PINYIN = new Set([
+  'wo3', 'ni3', 'hen3', 'ye3', 'zhi3', 'mai3', 'da3', 'xiao3', 'lao3', 'hao3',
+  'you3', 'gei3', 'xiang3', 'qing3', 'zhao3', 'xie3', 'jiang3', 'xi3', 'yang3',
+]);
+
+const FOOT_2_PLUS_1_COMPOUNDS_HANZI = new Set([
+  '展览馆', '演讲稿', '选举法', '管理法', '手写体', '水果摊', '五百五', '总统府',
+  '总理府', '辅导员', '保管员', '表演者', '洗脸水',
+]);
+
+const FOOT_2_PLUS_1_COMPOUNDS_PINYIN = new Set([
+  'zhan3 lan3 guan3', 'yan3 jiang3 gao3', 'xuan3 ju3 fa3', 'guan3 li3 fa3',
+  'shou3 xie3 ti3', 'shui3 guo3 tan1', 'wu3 bai3 wu3', 'zong3 tong3 fu3',
+  'zong3 li3 fu3', 'xi3 lian3 shui3',
+]);
+
+const BU_NEUTRAL_COMPLEMENTS_PINYIN = new Set([
+  'kan4 bu4 jian4', 'kan4 bu5 jian4',
+  'ting1 bu4 jian4', 'ting1 bu5 jian4',
+  'dui4 bu4 qi3', 'dui4 bu5 qi3',
+  'lai2 bu4 ji2', 'lai2 bu5 ji2',
+  'cha4 bu4 duo1', 'cha4 bu5 duo1',
+  'liao3 bu4 qi3', 'liao3 bu5 qi3',
+  'shuo1 bu4 ding4', 'shuo1 bu5 ding4',
+  'mai3 bu4 qi3', 'mai3 bu5 qi3',
+  'ji4 bu4 de2', 'ji4 bu5 de2',
+  'she3 bu4 de2', 'she3 bu5 de2',
+  'chi1 bu4 xia4', 'chi1 bu5 xia4',
+  'shou4 bu4 liao3', 'shou4 bu5 liao3',
+]);
+
+const NEUTRAL_TONE_PINYIN_PAIRS = Object.freeze(
+  Object.assign(Object.create(null), {
+    'dong1 xi1': true,
+    'zhi1 dao4': true,
+    'xian1 sheng1': true,
+    'peng2 you3': true,
+    'di4 fang1': true,
+    'bo1 li2': true,
+    'pu2 tao2': true,
+    'shi2 hou4': true,
+    'shen2 me5': true,
+    'zen3 me5': true,
+    'xi3 huan1': true,
+    'ming2 bai2': true,
+  })
+);
+
+function isThreeSylOnePlusTwo(grp) {
+  const hzStr = grp.map((t) => t.hanzi || '').join('');
+  const pyStr = grp.map((t) => t.pinyin || '').join(' ');
+  if (hzStr.length === 3) {
+    if (FOOT_2_PLUS_1_COMPOUNDS_HANZI.has(hzStr)) return false;
+    if (FOOT_1_PLUS_2_LEAD_HANZI.has(grp[0].hanzi)) return true;
+  }
+  if (FOOT_2_PLUS_1_COMPOUNDS_PINYIN.has(pyStr)) return false;
+  if (FOOT_1_PLUS_2_LEAD_PINYIN.has(grp[0].pinyin)) return true;
+  return false;
+}
 
 function applyToneSandhi(tokens, enabled) {
   const groups = [];
@@ -2085,16 +2547,22 @@ function applyToneSandhi(tokens, enabled) {
       grp[i].footRole = 'medial';
     }
 
-    // Assign prosodic foot boundaries (2+2 for 4-syl, clitic-aware 2+2+2 for 5/6-syl)
+    // Assign prosodic foot boundaries (1+2 vs 2+1 for 3-syl, 2+2 for 4-syl, clitic-aware for 5+)
     if (L === 1) {
       grp[0].footRole = 'mono';
     } else if (L === 2) {
       grp[0].footRole = 'foot_ini';
       grp[1].footRole = grp[1].tone === 5 ? 'clitic' : 'foot_fin';
     } else if (L === 3) {
-      grp[0].footRole = 'foot_ini';
-      grp[1].footRole = grp[1].tone === 5 ? 'clitic' : 'medial';
-      grp[2].footRole = grp[2].tone === 5 ? 'clitic' : 'foot_fin';
+      if (isThreeSylOnePlusTwo(grp)) {
+        grp[0].footRole = 'foot_mono';
+        grp[1].footRole = grp[1].tone === 5 ? 'clitic' : 'foot_ini';
+        grp[2].footRole = grp[2].tone === 5 ? 'clitic' : 'foot_fin';
+      } else {
+        grp[0].footRole = 'foot_ini';
+        grp[1].footRole = grp[1].tone === 5 ? 'clitic' : 'foot_fin';
+        grp[2].footRole = grp[2].tone === 5 ? 'clitic' : 'foot_mono';
+      }
     } else if (L === 4) {
       grp[0].footRole = 'foot_ini';
       grp[1].footRole = grp[1].tone === 5 ? 'clitic' : 'foot_fin';
@@ -2111,9 +2579,15 @@ function applyToneSandhi(tokens, enabled) {
           grp[k + 1].footRole = 'clitic';
           k += 2;
         } else if (L - k === 3) {
-          grp[k].footRole = 'foot_ini';
-          grp[k + 1].footRole = 'medial';
-          grp[k + 2].footRole = 'foot_fin';
+          if (isThreeSylOnePlusTwo([grp[k], grp[k + 1], grp[k + 2]])) {
+            grp[k].footRole = 'foot_mono';
+            grp[k + 1].footRole = 'foot_ini';
+            grp[k + 2].footRole = 'foot_fin';
+          } else {
+            grp[k].footRole = 'foot_ini';
+            grp[k + 1].footRole = 'foot_fin';
+            grp[k + 2].footRole = 'foot_mono';
+          }
           k += 3;
         } else if (k + 1 < L) {
           grp[k].footRole = 'foot_ini';
@@ -2127,25 +2601,84 @@ function applyToneSandhi(tokens, enabled) {
     }
 
     if (enabled) {
-      // Foot-aware T3 sandhi: T3+T3 within a foot -> T2+T3; cyclic chains handled left-to-right
+      // 1) High-frequency lexical neutral-tone words (轻声词)
       for (let i = 0; i < L - 1; i++) {
-        if (grp[i].tone === 3 && grp[i + 1].tone === 3) {
-          grp[i].surfaceTone = 2;
-        } else if (grp[i].tone === 3) {
-          grp[i].surfaceTone = 30; // Half-T3 (21 low dipping)
-        }
-      }
-      // Second pass: if a sandhi left a remaining non-final T3 before non-T3 (e.g., ni3 hao3 shi4 -> 2 + 30 + 4!)
-      for (let i = 0; i < L - 1; i++) {
-        if (grp[i].surfaceTone === 3) {
-          grp[i].surfaceTone = grp[i + 1].surfaceTone === 3 ? 2 : 30;
+        const pairHz = (grp[i].hanzi || '') + (grp[i + 1].hanzi || '');
+        const pairPy = `${grp[i].pinyin} ${grp[i + 1].pinyin}`;
+        if (
+          (pairHz.length === 2 && Object.hasOwn(MANDARIN_NEUTRAL_TONE_WORDS, pairHz)) ||
+          (!grp[i].hanzi && !grp[i + 1].hanzi && Object.hasOwn(NEUTRAL_TONE_PINYIN_PAIRS, pairPy))
+        ) {
+          grp[i + 1].surfaceTone = 5;
+          grp[i + 1].footRole = 'clitic';
         }
       }
 
-      // Prosodic-foot-aware T4 downstep (resets slightly at new prosodic foot so final words stay lively)
+      // 2) "不" (bu4) sandhi: A-不-A / V-不-C neutral tone, and bu4 + T4 -> bu2
+      for (let i = 0; i < L; i++) {
+        const isBu = (grp[i].pinyin === 'bu4' || grp[i].pinyin === 'bu5') && (!grp[i].hanzi || grp[i].hanzi === '不');
+        if (!isBu) continue;
+        if (i > 0 && i < L - 1) {
+          const triPy = `${grp[i - 1].pinyin} ${grp[i].pinyin} ${grp[i + 1].pinyin}`;
+          if (grp[i - 1].pinyin === grp[i + 1].pinyin || BU_NEUTRAL_COMPLEMENTS_PINYIN.has(triPy)) {
+            grp[i].surfaceTone = 5;
+            grp[i].footRole = 'clitic';
+            continue;
+          }
+        }
+        if (grp[i].tone === 4 && i + 1 < L && grp[i + 1].surfaceTone === 4) {
+          grp[i].surfaceTone = 2;
+        }
+      }
+
+      // 3) "一" (yi1) sandhi: V-一-V -> neutral, yi1 + T4 -> yi2, yi1 + T1/2/3 -> yi4
+      for (let i = 0; i < L - 1; i++) {
+        const isYi = grp[i].pinyin === 'yi1' && grp[i].tone === 1 && (!grp[i].hanzi || grp[i].hanzi === '一');
+        if (!isYi) continue;
+        const prev = i > 0 ? grp[i - 1] : null;
+        const next = grp[i + 1];
+        // Ordinal (第一) or counting (一二三) keeps citation Tone 1
+        if (prev && (prev.hanzi === '第' || prev.pinyin === 'di4')) continue;
+        if (next && (next.hanzi === '二' || next.pinyin === 'er4') && (i === 0 || prev?.hanzi === '零')) continue;
+        if (prev && next && prev.pinyin === next.pinyin) {
+          grp[i].surfaceTone = 5;
+          grp[i].footRole = 'clitic';
+        } else if (next.surfaceTone === 4 || (next.surfaceTone === 5 && (next.hanzi === '个' || next.pinyin === 'ge5'))) {
+          grp[i].surfaceTone = 2;
+        } else if (next.surfaceTone === 1 || next.surfaceTone === 2 || next.surfaceTone === 3) {
+          grp[i].surfaceTone = 4;
+        }
+      }
+
+      // 4) Cyclic foot-domain T3 sandhi genuinely driven by footRole:
+      //    Pass A (intra-foot): T3 + T3 within the same prosodic foot -> T2 + T3
+      for (let i = 0; i < L - 1; i++) {
+        const sameFoot =
+          grp[i].footRole !== 'foot_fin' &&
+          grp[i].footRole !== 'foot_mono' &&
+          grp[i + 1].footRole !== 'foot_ini';
+        if (sameFoot && grp[i].surfaceTone === 3 && grp[i + 1].surfaceTone === 3) {
+          grp[i].surfaceTone = 2;
+        }
+      }
+      //    Pass B (cross-foot): remaining adjacent T3 + T3 across foot boundary -> T2 + T3
+      //    (In [1+2] like 纸老虎/我很好/买水果, Pass A already made syl[1]=2, so syl[0]=3 stays Half-T3!)
+      for (let i = 0; i < L - 1; i++) {
+        if (grp[i].surfaceTone === 3 && grp[i + 1].surfaceTone === 3) {
+          grp[i].surfaceTone = 2;
+        }
+      }
+      //    Pass C (Half-T3): any non-phrase-final T3 becomes Half-T3 (30 = 21 low dipping)
+      for (let i = 0; i < L - 1; i++) {
+        if (grp[i].surfaceTone === 3) {
+          grp[i].surfaceTone = 30;
+        }
+      }
+
+      // 5) Prosodic-foot-aware T4 downstep
       let t4Run = 0;
       for (let i = 0; i < L; i++) {
-        if (grp[i].footRole === 'foot_ini' && t4Run > 0) {
+        if ((grp[i].footRole === 'foot_ini' || grp[i].footRole === 'foot_mono') && t4Run > 0) {
           t4Run = 0.35;
         }
         if (grp[i].surfaceTone === 4) {
@@ -2267,13 +2800,13 @@ function blendFormants(fA, fB, wB) {
 
 export function compileMandarinUtterance(input, overrides = {}) {
   const voice = overrides.voice === 'male' ? 'male' : 'female';
-  const f0Scale = clamp(Number(overrides.f0Scale ?? 1.0), 0.7, 1.4);
-  const f0Span = clamp(Number(overrides.f0Span ?? 1.0), 0.5, 1.6);
-  const rdBias = clamp(Number(overrides.rdBias ?? 0.0), -0.5, 0.7);
-  const vtScale = clamp(Number(overrides.vtScale ?? 1.0), 0.82, 1.18);
-  const speed = clamp(Number(overrides.speed ?? 1.0), 0.6, 1.4);
-  const votBiasSec = clamp(Number(overrides.votBiasMs ?? 0.0), -30, 40) * 0.001;
-  const nasalBias = clamp(Number(overrides.nasalBias ?? 0.0), -0.4, 0.4);
+  const f0Scale = clamp(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f0Span = clamp(overrides.f0Span ?? 1.0, 0.5, 1.6, 1.0);
+  const rdBias = clamp(overrides.rdBias ?? 0.0, -0.5, 0.7, 0.0);
+  const vtScale = clamp(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
+  const speed = clamp(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
+  const votBiasSec = clamp(overrides.votBiasMs ?? 0.0, -30, 40, 0.0) * 0.001;
+  const nasalBias = clamp(overrides.nasalBias ?? 0.0, -0.4, 0.4, 0.0);
   const toneSandhi = overrides.toneSandhi !== false;
   const noiseFloorDb =
     typeof overrides.noiseFloorDb === 'number' && Number.isFinite(overrides.noiseFloorDb)
@@ -2281,9 +2814,9 @@ export function compileMandarinUtterance(input, overrides = {}) {
       : null;
 
   const vShift = overrides.vowelFormantShift || {};
-  const f1Mul = clamp(Number(vShift.f1Scale ?? 1.0), 0.7, 1.4);
-  const f2Mul = clamp(Number(vShift.f2Scale ?? 1.0), 0.7, 1.4);
-  const f3Mul = clamp(Number(vShift.f3Scale ?? 1.0), 0.75, 1.3);
+  const f1Mul = clamp(vShift.f1Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f2Mul = clamp(vShift.f2Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f3Mul = clamp(vShift.f3Scale ?? 1.0, 0.75, 1.3, 1.0);
 
   const invVt = 1.0 / vtScale;
   const locusFreqScale = (voice === 'male' ? 0.85 : 1.0) * invVt;
@@ -2298,7 +2831,7 @@ export function compileMandarinUtterance(input, overrides = {}) {
 
   const tokens = parsePinyinSequence(input);
   if (tokens.length === 0) {
-    tokens.push(normalizeSyllableToken('a1'));
+    throw new Error('无法解析普通话输入：未找到有效汉字或带调拼音，请检查输入（如“你好世界”或“ni3 hao3”）。');
   }
   applyToneSandhi(tokens, toneSandhi);
 

@@ -93,6 +93,9 @@ export interface ConvertedSyllableUnit {
   isErhua?: boolean;
   durationWeight: number;
   acousticClass: AcousticSegmentClass;
+  /** Optional codepoint start/end offsets in the input string (used for multi-interval phrase mapping) */
+  sourceCharStart?: number;
+  sourceCharEnd?: number;
 }
 
 export interface ConversionPreviewRow {

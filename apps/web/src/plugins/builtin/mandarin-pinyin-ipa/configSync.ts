@@ -544,7 +544,9 @@ export async function runMandarinGeneration(
   }
 
   const { polyphoneOverrides, onPlanBuilt, ...configOverrides } = overrides ?? {};
-  const docKey = getCurrentMandarinDocKey(snapshot.tabId);
+  const originTabId = snapshot.tabId;
+  const originDocVersion = snapshot.docVersion;
+  const docKey = getCurrentMandarinDocKey(originTabId);
   const resolvedPolyphoneOverrides = polyphoneOverrides ?? getMandarinPolyphoneOverrides(docKey);
   const merged = createDefaultMandarinConfig({
     ...config,
@@ -641,7 +643,8 @@ export async function runMandarinGeneration(
           granularity: 'syllable',
           durationWeights: active.map((u) => u.durationWeight),
           acousticClasses: active.map((u) => u.acousticClass),
-          useNn: useEditorStore.getState().acousticEngineMode === 'neural'
+          useNn: useEditorStore.getState().acousticEngineMode === 'neural',
+          audioOffset: ctx.audio.getActiveAudioMeta().offset
         });
         if (res && res.usedAcoustic && res.cuts.length === active.length - 1) {
           acousticCutsByInterval.set(row.intervalIndex, res.cuts);
@@ -666,6 +669,18 @@ export async function runMandarinGeneration(
           executePipeline(jobCtx.report, jobCtx.signal)
         ).promise
       : await executePipeline();
+
+    // Guard against cross-tab / cross-document / concurrent-edit write-back after async acoustic alignment
+    const latestSnapshot = ctx.document.getSnapshot();
+    const latestDocKey = getCurrentMandarinDocKey(latestSnapshot.tabId);
+    if (
+      latestSnapshot.tabId !== originTabId ||
+      latestDocKey !== docKey ||
+      latestSnapshot.docVersion !== originDocVersion
+    ) {
+      ctx.ui.showToast('当前文档已切换或被修改，已取消写入以避免覆盖其他文档', true);
+      return { ok: false, plan: finalPlan, reason: 'cancelled' };
+    }
 
     publishMandarinPolyphoneCount(docKey, finalPlan.polyphones.length);
     onPlanBuilt?.(finalPlan);

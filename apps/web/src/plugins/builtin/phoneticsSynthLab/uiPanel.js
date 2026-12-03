@@ -21,7 +21,14 @@ import {
   buildDiffIntervals,
 } from './gradingEngine.js';
 import { RIBBON_ICONS, renderIcon } from './icons.js';
-import { synthesizeAsync, playPcm, stop, isPlaying, disposeAudioRuntime } from './audioRuntime.js';
+import {
+  synthesizeAsync,
+  playPcm,
+  stop,
+  isPlaying,
+  getPlayGeneration,
+  disposeAudioRuntime,
+} from './audioRuntime.js';
 import {
   openAcousticLabModal,
   importDemoToCanvas,
@@ -106,7 +113,8 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function formatDisplaySub(inputStr, lang = 'zh') {
@@ -464,6 +472,18 @@ export function createPluginController() {
     tabMode: 'demo', // 'demo' | 'practice'
     voice: 'female',
     jaDevoicing: true,
+    labParams: {
+      f0Scale: 1.0,
+      f0Span: 1.0,
+      rdBias: 0.0,
+      vtScale: 1.0,
+      speed: 1.0,
+      votBiasMs: 0,
+      nasalBias: 0.0,
+      f1Scale: 1.0,
+      f2Scale: 1.0,
+    },
+    labPrinciples: { ...DEFAULT_PRINCIPLES },
     draftsByLang: {
       zh: cloneDraft(LANG_UI_META.zh.defaultDraft),
       ja: cloneDraft(LANG_UI_META.ja.defaultDraft),
@@ -604,17 +624,25 @@ export function createPluginController() {
     return ctx.storage.getSetting('autoToneSandhi', true) !== false;
   }
 
-  function readSessions(ctx) {
+  let sessionsCache = null;
+  let demoPlaySeq = 0;
+
+  function readSessions(ctx, forceReload = false) {
+    if (!forceReload && sessionsCache !== null) {
+      return sessionsCache;
+    }
     const raw = ctx.storage.getSetting(STORAGE_SESSIONS_KEY, null);
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      return { ...raw };
+      sessionsCache = { ...raw };
+    } else {
+      sessionsCache = {};
     }
-    return {};
+    return sessionsCache;
   }
 
   function saveSession(ctx, tabId, sessionData) {
     if (!tabId) return;
-    const all = readSessions(ctx);
+    const all = { ...readSessions(ctx) };
     all[tabId] = { ...sessionData, createdAt: Date.now() };
     const keys = Object.keys(all);
     if (keys.length > MAX_STORED_SESSIONS) {
@@ -625,6 +653,7 @@ export function createPluginController() {
           delete all[oldKey];
         });
     }
+    sessionsCache = all;
     ctx.storage.setSetting(STORAGE_SESSIONS_KEY, all);
   }
 
@@ -651,7 +680,22 @@ export function createPluginController() {
 
   function buildDemoOverrides(ctx) {
     const lang = normalizeLang(state.lang);
-    const out = { lang, voice: state.voice };
+    const lp = state.labParams || {};
+    const out = {
+      lang,
+      voice: state.voice,
+      f0Scale: lp.f0Scale ?? 1.0,
+      f0Span: lp.f0Span ?? 1.0,
+      rdBias: lp.rdBias ?? 0.0,
+      vtScale: lp.vtScale ?? 1.0,
+      speed: lp.speed ?? 1.0,
+      votBiasMs: lp.votBiasMs ?? 0,
+      nasalBias: lp.nasalBias ?? 0.0,
+      vowelFormantShift: {
+        f1Scale: lp.f1Scale ?? 1.0,
+        f2Scale: lp.f2Scale ?? 1.0,
+      },
+    };
     if (lang === 'zh') {
       out.toneSandhi = getToneSandhi(ctx);
     } else if (lang === 'ja') {
@@ -660,12 +704,15 @@ export function createPluginController() {
     return out;
   }
 
-  async function auditionDemo(ctx) {
+  async function auditionDemo(ctx, options = {}) {
+    const forcePlay = Boolean(options && options.forcePlay);
     if (state.playingKind === 'demo' && isPlaying()) {
       stop();
       state.playingKind = null;
-      notify();
-      return;
+      if (!forcePlay) {
+        notify();
+        return;
+      }
     }
     const lang = normalizeLang(state.lang);
     const meta = LANG_UI_META[lang];
@@ -674,29 +721,36 @@ export function createPluginController() {
       ctx.ui.showToast(meta.emptyToast, true);
       return;
     }
+    const mySeq = ++demoPlaySeq;
+    const genBefore = getPlayGeneration();
     state.busyDemo = true;
     notify();
     try {
       const res = await synthesizeAsync(
         payload,
         buildDemoOverrides(ctx),
-        { sampleRate: 24000, oversample: 4, principles: { ...DEFAULT_PRINCIPLES } }
+        { sampleRate: 24000, oversample: 4, principles: { ...DEFAULT_PRINCIPLES, ...state.labPrinciples } }
       );
+      if (mySeq !== demoPlaySeq || getPlayGeneration() !== genBefore) {
+        return;
+      }
       state.busyDemo = false;
       state.playingKind = 'demo';
       state.playingClipTime = null;
       notify();
       await playPcm(res.pcm, res.sampleRate, (playing) => {
-        if (!playing && state.playingKind === 'demo') {
+        if (!playing && mySeq === demoPlaySeq && state.playingKind === 'demo') {
           state.playingKind = null;
           notify();
         }
       });
     } catch {
-      state.busyDemo = false;
-      state.playingKind = null;
-      notify();
-      ctx.ui.showToast(meta.errorToast, true);
+      if (mySeq === demoPlaySeq) {
+        state.busyDemo = false;
+        state.playingKind = null;
+        notify();
+        ctx.ui.showToast(meta.errorToast, true);
+      }
     }
   }
 
@@ -715,7 +769,7 @@ export function createPluginController() {
         ctx,
         payload,
         buildDemoOverrides(ctx),
-        { ...DEFAULT_PRINCIPLES },
+        { ...DEFAULT_PRINCIPLES, ...state.labPrinciples },
         (pending) => {
           state.pendingDemoWrite = pending;
         }
@@ -731,11 +785,18 @@ export function createPluginController() {
   async function retryPendingDemoWrite(ctx) {
     const pending = state.pendingDemoWrite;
     if (!pending) return;
-    const res = await writeDemoReferenceTiers(ctx, pending.groundTruth, pending.duration);
+    const curTabId = ctx.document.getSnapshot()?.tabId;
+    if (pending.tabId && curTabId && curTabId !== pending.tabId) {
+      ctx.ui.showToast('请先切换回原示范音频标签页后再补写参考标注层', true);
+      return;
+    }
+    const res = await writeDemoReferenceTiers(ctx, pending.groundTruth, pending.duration, pending.tabId || null);
     if (res.ok) {
       state.pendingDemoWrite = null;
       ctx.ui.showToast('已补写音节、音素与声学事件三层参考标注');
       notify();
+    } else if (res.reason === 'tab-mismatch') {
+      ctx.ui.showToast('当前标签页与原示范音频不匹配，已取消补写以避免覆盖其他标签页', true);
     } else if (res.reason === 'read-only') {
       ctx.ui.showToast('当前仍为只读视图，请先按 E 键切换为编辑模式', true);
     } else {
@@ -770,6 +831,8 @@ export function createPluginController() {
         voice: state.voice,
         toneSandhi: getToneSandhi(ctx),
         jaDevoicing: state.jaDevoicing,
+        ...state.labParams,
+        principles: { ...DEFAULT_PRINCIPLES, ...state.labPrinciples },
       },
       {
         onPendingWrite: (pending) => {
@@ -803,6 +866,15 @@ export function createPluginController() {
           if (patch.polyphoneOverrides && typeof patch.polyphoneOverrides === 'object') {
             state.polyphoneOverrides = { ...patch.polyphoneOverrides };
           }
+          const numericKeys = ['f0Scale', 'f0Span', 'rdBias', 'vtScale', 'speed', 'votBiasMs', 'nasalBias', 'f1Scale', 'f2Scale'];
+          for (const k of numericKeys) {
+            if (typeof patch[k] === 'number' && Number.isFinite(patch[k])) {
+              state.labParams[k] = patch[k];
+            }
+          }
+          if (patch.principles && typeof patch.principles === 'object') {
+            state.labPrinciples = { ...DEFAULT_PRINCIPLES, ...patch.principles };
+          }
           saveActiveDraftToLang();
           notify();
         },
@@ -816,10 +888,22 @@ export function createPluginController() {
     state.activeModal = modal;
   }
 
-  async function writeQuizInitialTiers(ctx, promptText, duration) {
+  async function writeQuizInitialTiers(ctx, promptText, duration, expectedTabId = null) {
+    if (expectedTabId) {
+      const curTabId = ctx.document.getSnapshot()?.tabId;
+      if (curTabId && curTabId !== expectedTabId) {
+        return { ok: false, reason: 'tab-mismatch' };
+      }
+    }
     const dur = Math.max(0.05, Number(duration) || 0.5);
     return ctx.document.commitMutation(
       (draft) => {
+        if (expectedTabId) {
+          const curTabId = ctx.document.getSnapshot()?.tabId;
+          if (curTabId && curTabId !== expectedTabId) {
+            return false;
+          }
+        }
         draft.xmin = 0;
         draft.xmax = dur;
         draft.tiers = [
@@ -976,10 +1060,13 @@ export function createPluginController() {
       state.diagFilterByTab.delete(tabId);
       cacheQuizAudio(tabId, synth.pcm, synth.sampleRate);
 
-      const mutRes = await writeQuizInitialTiers(ctx, promptText, synth.duration);
+      const mutRes = await writeQuizInitialTiers(ctx, promptText, synth.duration, tabId || null);
       if (mutRes.ok) {
         state.pendingQuizInit = null;
         ctx.ui.showToast(`已出题「${displayText}」，请在「我的切分」层切出音段边界`);
+      } else if (mutRes.reason === 'tab-mismatch') {
+        state.pendingQuizInit = { tabId, promptText, duration: synth.duration };
+        ctx.ui.showToast('检测到已切换标签页，已取消写入练习层以避免覆盖当前标签页；切回练习页后可点击「补写练习层」', true);
       } else if (mutRes.reason === 'read-only') {
         state.pendingQuizInit = { tabId, promptText, duration: synth.duration };
         ctx.ui.showToast('练习音频已载入；当前为只读视图，按 E 切换编辑模式后点击「补写练习层」');
@@ -995,11 +1082,18 @@ export function createPluginController() {
   async function retryPendingQuizInit(ctx) {
     const pending = state.pendingQuizInit;
     if (!pending) return;
-    const res = await writeQuizInitialTiers(ctx, pending.promptText, pending.duration);
+    const curTabId = ctx.document.getSnapshot()?.tabId;
+    if (pending.tabId && curTabId && curTabId !== pending.tabId) {
+      ctx.ui.showToast('请先切换回原练习题标签页后再补写练习层', true);
+      return;
+    }
+    const res = await writeQuizInitialTiers(ctx, pending.promptText, pending.duration, pending.tabId || null);
     if (res.ok) {
       state.pendingQuizInit = null;
       ctx.ui.showToast('已创建「题干提示」与空白「我的切分」层，可以开始切分');
       notify();
+    } else if (res.reason === 'tab-mismatch') {
+      ctx.ui.showToast('当前标签页与原练习题不匹配，已取消补写以避免覆盖其他标签页', true);
     } else if (res.reason === 'read-only') {
       ctx.ui.showToast('当前仍为只读视图，请先按 E 键切换为编辑模式', true);
     }
@@ -1154,8 +1248,28 @@ export function createPluginController() {
     let computedGtIdx = -1;
     let computedDiffIdx = -1;
 
+    const padIntervalsToDomain = (ivs, dMin, dMax) => {
+      const list = Array.isArray(ivs) && ivs.length > 0 ? ivs.map((iv) => ({ ...iv })) : [{ xmin: dMin, xmax: dMax, text: '' }];
+      if (list[0].xmin > dMin + 1e-6) {
+        list.unshift({ xmin: dMin, xmax: list[0].xmin, text: '' });
+      } else {
+        list[0].xmin = dMin;
+      }
+      const last = list[list.length - 1];
+      if (last.xmax < dMax - 1e-6) {
+        list.push({ xmin: last.xmax, xmax: dMax, text: '' });
+      } else if (last.xmax > dMax) {
+        last.xmax = dMax;
+      }
+      return list;
+    };
+
     const mutRes = await ctx.document.commitMutation(
       (draft) => {
+        if (tabId) {
+          const curTabId = ctx.document.getSnapshot()?.tabId;
+          if (curTabId && curTabId !== tabId) return false;
+        }
         const cleaned = (draft.tiers || []).filter(
           (t) => t.name !== '参考答案' && t.name !== '误差提示'
         );
@@ -1164,21 +1278,29 @@ export function createPluginController() {
         );
         if (computedStuIdx < 0) computedStuIdx = Math.max(0, cleaned.length - 1);
 
+        let domainXmin = Number.isFinite(draft.xmin) ? Math.min(0, draft.xmin) : 0;
+        let domainXmax = Math.max(dur, Number.isFinite(draft.xmax) ? draft.xmax : dur);
+        for (const t of cleaned) {
+          if (Number.isFinite(t.xmin) && t.xmin < domainXmin) domainXmin = t.xmin;
+          if (Number.isFinite(t.xmax) && t.xmax > domainXmax) domainXmax = t.xmax;
+        }
+        draft.xmin = domainXmin;
+        draft.xmax = domainXmax;
+
         const gtTier = {
           kind: 'intervalTier',
           name: '参考答案',
-          xmin: 0,
-          xmax: dur,
-          intervals: refIntervals,
+          xmin: domainXmin,
+          xmax: domainXmax,
+          intervals: padIntervalsToDomain(refIntervals, domainXmin, domainXmax),
           points: [],
         };
         const diffTier = {
           kind: 'intervalTier',
           name: '误差提示',
-          xmin: 0,
-          xmax: dur,
-          intervals:
-            diffIntervals.length > 0 ? diffIntervals : [{ xmin: 0, xmax: dur, text: '' }],
+          xmin: domainXmin,
+          xmax: domainXmax,
+          intervals: padIntervalsToDomain(diffIntervals, domainXmin, domainXmax),
           points: [],
         };
 
@@ -1245,12 +1367,17 @@ export function createPluginController() {
       }
       state.activeModal = null;
     }
+    demoPlaySeq++;
     disposeAudioRuntime();
     state.playingKind = null;
     state.playingClipTime = null;
+    state.pendingDemoWrite = null;
+    state.pendingQuizInit = null;
+    state.gradeResultsByTab.clear();
     state.quizAudioCacheByTab.clear();
     state.activeDiagKeyByTab.clear();
     state.diagFilterByTab.clear();
+    sessionsCache = null;
     listeners.clear();
   }
 
@@ -1525,7 +1652,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
         ctrl.saveActiveDraftToLang();
       },
       onEnter: () => {
-        void ctrl.auditionDemo(ctx);
+        void ctrl.auditionDemo(ctx, { forcePlay: true });
       },
       onCompositionEnd: () => {
         if (pendingRenderAfterCompose && !panelDisposed) {
@@ -1565,7 +1692,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
         s.polyphoneOverrides = {};
         ctrl.saveActiveDraftToLang();
         render();
-        void ctrl.auditionDemo(ctx);
+        void ctrl.auditionDemo(ctx, { forcePlay: true });
       });
     });
   }
@@ -1578,6 +1705,13 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const prevBodyScroll = isSameTab ? bodyEl.scrollTop : 0;
     const prevDiagListEl = isSameTab ? bodyEl.querySelector('#psl-diag-list') : null;
     const prevDiagScroll = prevDiagListEl ? prevDiagListEl.scrollTop : 0;
+    const prevDetailsOpen = new Map();
+    if (isSameTab) {
+      bodyEl.querySelectorAll('details[data-details-key]').forEach((el) => {
+        const k = el.getAttribute('data-details-key');
+        if (k) prevDetailsOpen.set(k, Boolean(el.open));
+      });
+    }
     lastPracticeTabId = tabId || null;
 
     const session = ctrl.getActiveTabSession(ctx);
@@ -1655,7 +1789,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
             </div>
           </div>
 
-          <div class="psl-hint" title="${escapeHtml(toleranceHintTitle)}">${escapeHtml(toleranceHintText)}</div>
+          <div class="psl-hint" title="${escapeHtml(toleranceHintTitle)}">${escapeHtml(g.evaluationMode || '声学边界切分精测（时间轴对齐）')} · ${escapeHtml(toleranceHintText)}</div>
 
           <div class="psl-notice ${noticeTone}">
             <div class="psl-stack" style="gap:4px;">
@@ -1771,7 +1905,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
 
           ${
             g.categoryFeedback && g.categoryFeedback.length > 0
-              ? `<details class="psl-guide-card psl-advice-details">
+              ? `<details class="psl-guide-card psl-advice-details" data-details-key="advice">
                   <summary class="psl-guide-summary">声学纠偏建议（${g.categoryFeedback.length} 类）</summary>
                   <ul class="psl-advice-list psl-advice-list-compact">
                     ${g.categoryFeedback
@@ -1894,7 +2028,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
                   : ''
               }
 
-              <details class="psl-guide-card" open>
+              <details class="psl-guide-card" data-details-key="guide" open>
                 <summary class="psl-guide-summary">新手切分引导</summary>
                 <div class="psl-guide-steps">
                   <div>① 在「编辑模式」（按 <kbd class="psl-kbd">E</kbd> 切换）下，直接<strong>横向拖拽</strong>第 2 层「我的切分」的空白区间即可划出音段；</div>
@@ -1937,6 +2071,12 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     `;
 
     if (isSameTab) {
+      bodyEl.querySelectorAll('details[data-details-key]').forEach((el) => {
+        const k = el.getAttribute('data-details-key');
+        if (k && prevDetailsOpen.has(k)) {
+          el.open = Boolean(prevDetailsOpen.get(k));
+        }
+      });
       bodyEl.scrollTop = prevBodyScroll;
       const nextDiagListEl = bodyEl.querySelector('#psl-diag-list');
       if (nextDiagListEl && prevDiagScroll > 0) {

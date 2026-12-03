@@ -23,6 +23,11 @@ export interface PendingDemoWrite {
   label: string;
 }
 
+export declare function getLanguageF0RefBase(
+  lang: PhoneticsLanguage | string,
+  voice: PhoneticsVoice | string
+): number;
+
 export declare function bindUtteranceControls(options: {
   inputEl: HTMLInputElement | null;
   clearBtnEl?: HTMLButtonElement | null;
@@ -50,7 +55,8 @@ export declare function bindUtteranceControls(options: {
 export declare function writeDemoReferenceTiers(
   ctx: PluginContext,
   groundTruth: MandarinGroundTruth,
-  duration: number
+  duration: number,
+  expectedTabId?: string | null
 ): Promise<PluginMutationResult>;
 
 export declare function importDemoToCanvas(
@@ -63,6 +69,7 @@ export declare function importDemoToCanvas(
   ok: boolean;
   wroteTiers?: boolean;
   readOnly?: boolean;
+  tabMismatch?: boolean;
   tabId?: string;
   synth?: unknown;
 }>;
@@ -80,12 +87,23 @@ export declare function openAcousticLabModal(
     voice?: PhoneticsVoice;
     toneSandhi?: boolean;
     jaDevoicing?: boolean;
+    f0Scale?: number;
+    f0Span?: number;
+    rdBias?: number;
+    vtScale?: number;
+    speed?: number;
+    votBiasMs?: number;
+    nasalBias?: number;
+    f1Scale?: number;
+    f2Scale?: number;
+    principles?: Partial<PhoneticsPrinciples>;
   },
   callbacks?: {
     onPendingWrite?: (info: PendingDemoWrite | null) => void;
     onStateSync?: (patch: {
       lang: PhoneticsLanguage;
       voice: PhoneticsVoice;
+      toneSandhi?: boolean;
       jaDevoicing: boolean;
       rawInput: string;
       pinyin: string;
@@ -93,6 +111,16 @@ export declare function openAcousticLabModal(
       selectedPresetId: string;
       polyphoneOverrides: Record<number, string>;
       draftsByLang: Record<PhoneticsLanguage, LabLangDraft>;
+      f0Scale?: number;
+      f0Span?: number;
+      rdBias?: number;
+      vtScale?: number;
+      speed?: number;
+      votBiasMs?: number;
+      nasalBias?: number;
+      f1Scale?: number;
+      f2Scale?: number;
+      principles?: PhoneticsPrinciples;
     }) => void;
     onClosed?: () => void;
   }

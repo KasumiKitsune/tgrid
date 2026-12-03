@@ -146,7 +146,12 @@ export function parsePinyinSyllable(input: string): ParsedPinyinSyllable {
   let tone: MandarinTone = 0;
   let trailingR = false;
 
-  if (s.length > 2 && /[0-5]r$/.test(s)) {
+  if (s.length > 3 && /[0-5]'r$/.test(s)) {
+    trailingR = true;
+    const d = Number(s[s.length - 3]);
+    tone = (d >= 1 && d <= 4 ? d : 0) as MandarinTone;
+    s = s.slice(0, -3);
+  } else if (s.length > 2 && /[0-5]r$/.test(s)) {
     trailingR = true;
     const d = Number(s[s.length - 2]);
     tone = (d >= 1 && d <= 4 ? d : 0) as MandarinTone;
@@ -172,7 +177,10 @@ export function parsePinyinSyllable(input: string): ParsedPinyinSyllable {
   decoded = decoded.replace(/^'+|'+$/g, '');
 
   let isErhua = trailingR;
-  if (!isErhua && decoded.length > 1 && decoded !== 'er' && decoded.endsWith('r')) {
+  if (!isErhua && decoded.length > 2 && decoded.endsWith("'r")) {
+    isErhua = true;
+    decoded = decoded.slice(0, -2);
+  } else if (!isErhua && decoded.length > 1 && decoded !== 'er' && decoded.endsWith('r')) {
     isErhua = true;
     decoded = decoded.slice(0, -1);
   }
@@ -217,7 +225,8 @@ export function formatPinyinSyllable(
   const { bare, tone, isErhua } = parsed;
   if (!bare) return '';
   const orthoBare = /^[jqx]v/.test(bare) ? bare[0] + 'u' + bare.slice(2) : bare;
-  const rSuffix = isErhua ? 'r' : '';
+  // Distinguish zero-initial e + erhua (e.g. 鹅儿 -> é'r) from independent syllable er (儿 -> ér)
+  const rSuffix = isErhua ? (orthoBare === 'e' ? "'r" : 'r') : '';
 
   if (format === 'toneless') return orthoBare.replace(/v/g, 'ü') + rSuffix;
   if (format === 'tone-numbers' || format === 'tone-numbers-v') {
@@ -378,7 +387,14 @@ export function pinyinSyllableToIpa(
   const parsed = typeof input === 'string' ? parsePinyinSyllable(input) : input;
   if (!parsed.isValid) return typeof input === 'string' ? input : parsed.raw;
 
-  const initialIpa = mapInitialToIpa(parsed.initial, options.granular);
+  // For ri in strict-fricative / strict-approximant modes, coordinate initial + apical vowel
+  // into a single syllabic segment (ʐ̩ or ɻ̩) to avoid duplicate ʐʐ̩/ɻɻ̩ or contradictory ɻʐ̩/ʐɻ̩.
+  const isCoordinatedStrictRi =
+    parsed.initial === 'r' &&
+    parsed.final === 'i' &&
+    !parsed.isErhua &&
+    options.granular.apicalVowel !== 'sinological';
+  const initialIpa = isCoordinatedStrictRi ? '' : mapInitialToIpa(parsed.initial, options.granular);
   let finalIpa = mapFinalToIpa(parsed, options);
 
   if (parsed.tone === 0 && options.neutralTone.reduceVowel && !parsed.isErhua) {

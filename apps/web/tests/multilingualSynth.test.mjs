@@ -1016,3 +1016,152 @@ describe('Pedagogical Boundary-Level Error Diagnosis & Coaching', () => {
     assert.match(allTexts, /漏切/);
   });
 });
+
+describe('Frontend Hardening — Prototype Safety, NaN Clamping, Routing, G2P & Phonology Fixes', () => {
+  it('handles prototype-chain keys (constructor / toString / valueOf / __proto__) without crashing across all frontends', () => {
+    for (const key of ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty']) {
+      assert.equal(normalizeLanguageCode(key), null, `normalizeLanguageCode(${key}) should be null`);
+      assert.equal(getLanguageFrontend(key).lang, 'zh', `getLanguageFrontend(${key}) should fallback to zh`);
+    }
+
+    for (const phrase of ['constructor', 'the constructor', 'constructors', 'pconstructor', 'toString', 'valueOf']) {
+      const comp = compileEnglishUtterance(phrase, { voice: 'female' });
+      assertStrictGroundTruth(comp.groundTruth, comp.plan.duration, `en-proto:${phrase}`);
+      const synth = synthesizeFromPlan(comp.plan, { sampleRate: 24000 });
+      assert.ok(computeStats(synth.pcm).peak >= 0.2, `en-proto:${phrase} should produce audible audio`);
+    }
+
+    for (const key of ['constructor', 'toString', 'valueOf', '__proto__']) {
+      const zh = compileMandarinUtterance(key, { voice: 'female' });
+      assert.ok(Number.isFinite(zh.groundTruth.duration) && zh.groundTruth.duration > 0.15);
+    }
+  });
+
+  it('guards clamp() against NaN overrides in zh / en / ja without NaN duration or silent PCM', () => {
+    const nanOverrides = {
+      speed: NaN,
+      f0Scale: NaN,
+      vtScale: NaN,
+      f0Span: NaN,
+      rdBias: NaN,
+      votBiasMs: NaN,
+      nasalBias: NaN,
+    };
+
+    for (const [lang, text] of [
+      ['zh', 'ni3 hao3'],
+      ['en', 'Hello world'],
+      ['ja', 'さくら'],
+    ]) {
+      const comp = compileMultilingualUtterance(text, { lang, ...nanOverrides });
+      assert.ok(Number.isFinite(comp.plan.duration) && comp.plan.duration > 0.15, `${lang}: finite duration`);
+      assert.ok(Number.isFinite(comp.meta.f0Ref) && comp.meta.f0Ref > 80, `${lang}: finite f0Ref`);
+      assert.equal(comp.meta.speed, 1.0, `${lang}: speed should fallback to 1.0`);
+      const synth = synthesizeFromPlan(comp.plan, { sampleRate: 24000 });
+      const { peak } = computeStats(synth.pcm);
+      assert.ok(peak >= 0.2 && peak <= 0.99, `${lang}: NaN override peak=${peak}`);
+    }
+  });
+
+  it('routes Latin English vs Mandarin Hanzi/Pinyin accurately and throws clear errors on unparseable/unsupported input', () => {
+    assert.equal(detectLanguage('Hello world'), 'en');
+    assert.equal(detectLanguage('The quick brown fox'), 'en');
+    assert.equal(detectLanguage('你好世界'), 'zh');
+    assert.equal(detectLanguage('ni3 hao3 shi4 jie4'), 'zh');
+    assert.equal(detectLanguage('こんにちは'), 'ja');
+
+    // Direct Hanzi in compileMandarinUtterance (no silent fallback to single 'ā')
+    const zhHanzi = compileMandarinUtterance('你好世界', { voice: 'female' });
+    assert.equal(zhHanzi.meta.syllableCount, 4);
+    assert.deepEqual(
+      zhHanzi.tokens.filter((t) => t.kind === 'syllable').map((t) => t.hanzi),
+      ['你', '好', '世', '界']
+    );
+
+    // No silent fallback to 'hello', 'ā', 'あ', or truncated 'にく'
+    assert.throws(() => compileEnglishUtterance('???'), /无法解析英语输入/);
+    assert.throws(() => compileEnglishUtterance('!!!'), /无法解析英语输入/);
+    assert.throws(() => compileMandarinUtterance('???'), /无法解析普通话输入/);
+    assert.throws(() => compileJapaneseUtterance('???'), /无法解析日语输入/);
+    assert.throws(() => compileJapaneseUtterance('学校に行く'), /暂不支持该日语汉字.*学.*校/);
+    assert.throws(() => compileJapaneseUtterance('図書館'), /暂不支持该日语汉字/);
+    assert.throws(() => compileJapaneseUtterance('春夏秋冬'), /暂不支持该日语汉字/);
+  });
+
+  it('implements Mandarin numbers, footRole [1+2] T3 sandhi, 一/不 sandhi, neutral-tone words, and mixed alignment', () => {
+    const yr = compileMandarinUtterance('2026年');
+    assert.deepEqual(yr.tokens.map((t) => t.pinyin), ['er4', 'ling2', 'er4', 'liu4', 'nian2']);
+    const dt = compileMandarinUtterance('3月15日');
+    assert.deepEqual(dt.tokens.map((t) => t.pinyin), ['san1', 'yue4', 'shi2', 'wu3', 'ri4']);
+    const price = compileMandarinUtterance('100块');
+    assert.deepEqual(price.tokens.map((t) => t.pinyin), ['yi1', 'bai3', 'kuai4']);
+
+    // [1+2] foot structure -> Half-T3(30) + T2 + T3 vs [2+1] -> T2 + T2 + T3
+    for (const phrase of ['纸老虎', '我很好', '买水果', 'zhi3 lao3 hu3', 'wo3 hen3 hao3', 'mai3 shui3 guo3']) {
+      const c = compileMandarinUtterance(phrase, { toneSandhi: true });
+      assert.deepEqual(c.tokens.map((t) => t.surfaceTone), [30, 2, 3], `${phrase} should be [30, 2, 3]`);
+    }
+    const zlg = compileMandarinUtterance('展览馆', { toneSandhi: true });
+    assert.deepEqual(zlg.tokens.map((t) => t.surfaceTone), [2, 2, 3]);
+
+    // 一/不 sandhi + 看不见 neutral tone + toneSandhi: false toggle
+    const sandhiOn = compileMandarinUtterance('yi1 ge4 / yi1 tian1 / bu4 dui4 / kan4 bu4 jian4', { toneSandhi: true });
+    assert.deepEqual(
+      sandhiOn.tokens.filter((t) => t.kind === 'syllable').map((t) => t.surfaceTone),
+      [2, 4, 4, 1, 2, 4, 4, 5, 4]
+    );
+    const sandhiOff = compileMandarinUtterance('yi1 ge4 / bu4 dui4 / zhi3 lao3 hu3', { toneSandhi: false });
+    assert.deepEqual(
+      sandhiOff.tokens.filter((t) => t.kind === 'syllable').map((t) => t.surfaceTone),
+      [1, 4, 4, 4, 3, 3, 3]
+    );
+
+    // High-frequency neutral-tone words
+    for (const w of ['东西', '知道', '先生', '朋友', '地方', '玻璃', '葡萄', '时候', '什么', '怎么', '喜欢', '明白']) {
+      const c = compileMandarinUtterance(w, { toneSandhi: true });
+      assert.equal(c.tokens[1].surfaceTone, 5, `${w} second syllable must be neutral tone 5`);
+    }
+
+    // Mixed English + Hanzi alignment (AI, LA not swallowed)
+    const aiMixed = compileMandarinUtterance('AI很厉害');
+    assert.deepEqual(aiMixed.tokens.map((t) => t.hanzi), ['很', '厉', '害']);
+  });
+
+  it('covers expanded English lexicon, OOV G2P (-ble/-nge/-tion/numbers), Wh-question intonation, unreleased stops, and DX flap', () => {
+    const enMod = getLanguageFrontend('en');
+    // OOV -ble / -dle / -ple / -nge silent-e fix
+    for (const oov of ['fable', 'riddle', 'maple', 'plunge']) {
+      const toks = enMod.parseSequence(oov);
+      assert.ok(!toks.some((t) => t.nucleus === 'EH'), `${oov} should not read silent-e as /ɛ/`);
+    }
+    // OOV -tion penultimate stress
+    const rot = enMod.parseSequence('rotation');
+    assert.equal(rot[rot.length - 2].stress, 1, 'rotation should stress penultimate syllable');
+
+    // English numbers 3, 25
+    assert.equal(enMod.parseSequence('3')[0].arpabet, 'TH R IY1');
+    assert.equal(
+      enMod.parseSequence('25').map((t) => t.arpabet).join(' '),
+      'T W EH1 N T IY0 F AY1 V'
+    );
+
+    // Wh-question vs Yes/No question
+    assert.ok(enMod.parseSequence('Where are you going?').every((t) => !t.inQuestionPhrase));
+    assert.ok(enMod.parseSequence('Are you ready?').some((t) => t.inQuestionPhrase));
+
+    // Pre-consonantal voiceless stop unreleased (失爆)
+    for (const w of ['apt', 'act', 'kept', 'football']) {
+      const comp = compileEnglishUtterance(w, { voice: 'female' });
+      assertStrictGroundTruth(comp.groundTruth, comp.plan.duration, `en-unrel:${w}`);
+      assert.ok(
+        comp.groundTruth.phones.some((p) => p.role === 'coda_stop_unreleased' && p.text.endsWith('̚')),
+        `${w} should produce unreleased stop`
+      );
+    }
+
+    // DX flap mapping
+    const dxComp = compileEnglishUtterance('W AO1 DX AXR0', { voice: 'female' });
+    assertStrictGroundTruth(dxComp.groundTruth, dxComp.plan.duration, 'en-dx-flap');
+    assert.ok(dxComp.groundTruth.phones.some((p) => p.role === 'tap' && p.text === 'ɾ'));
+  });
+});

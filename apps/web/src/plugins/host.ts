@@ -5,13 +5,14 @@ import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import type { AudioAnalysisSummary, NativeFileFilter, TextGrid } from '../bridge/types';
 import type { CorpusFilterState, CorpusItemRecord, CorpusProjectState } from '../corpus/types';
 import { getCorpusAdapter } from '../corpus/workspaceAdapter';
-import type { MutationContext } from '../store/historyModel';
+import { cloneTier, type MutationContext } from '../store/historyModel';
 import { useEditorStore, type ToastAction } from '../store/useEditorStore';
 import { resolveEffectiveF0Range, type F0RangeMode } from '../utils/f0Range';
 import { encodeMonoPcmToWav, probeWavDurationBytes } from './audioEncode';
 import {
   activateLocalPluginRuntime,
   deactivateLocalPluginRuntime,
+  deepFreeze,
   getLoadedLocalPluginInstance,
   parseLocalPluginFileList,
   parseLocalPluginZip,
@@ -147,6 +148,7 @@ interface ActivePluginModalRuntime {
   pluginId: string;
   mount: PluginModalOptions['mount'];
   cleanup: (() => void) | null;
+  disposable: Disposable | null;
   closed: boolean;
 }
 
@@ -177,6 +179,10 @@ export function closePluginModal(modalId: string): void {
   if (entry) {
     entry.closed = true;
     activePluginModals.delete(modalId);
+    if (entry.disposable) {
+      pluginDisposables.get(entry.pluginId)?.delete(entry.disposable);
+      entry.disposable = null;
+    }
     const cleanup = entry.cleanup;
     entry.cleanup = null;
     if (cleanup) {
@@ -386,7 +392,128 @@ const pluginContexts = new Map<string, PluginContext>();
 const pluginDisposables = new Map<string, Set<Disposable>>();
 const activeJobControllers = new Map<string, { pluginId: string; controller: AbortController }>();
 const knownRibbonPluginIds = new Set<string>();
+const pendingCorpusAddStems = new Set<string>();
+const pluginLifecycleLocks = new Map<string, Promise<unknown>>();
 const MAX_FINISHED_PLUGIN_JOBS = 20;
+
+function withPluginLifecycleLock<T>(pluginId: string, task: () => Promise<T>): Promise<T> {
+  const prev = pluginLifecycleLocks.get(pluginId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(() => task());
+  const tracked = next.finally(() => {
+    if (pluginLifecycleLocks.get(pluginId) === tracked) {
+      pluginLifecycleLocks.delete(pluginId);
+    }
+  });
+  pluginLifecycleLocks.set(pluginId, tracked);
+  return next;
+}
+
+class TextGridInvariantError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TextGridInvariantError';
+  }
+}
+
+export function assertValidTextGridInvariants(tg: TextGrid): void {
+  if (!tg || typeof tg !== 'object') {
+    throw new TextGridInvariantError('TextGrid 对象无效');
+  }
+  if (!Number.isFinite(tg.xmin) || !Number.isFinite(tg.xmax) || tg.xmin > tg.xmax) {
+    throw new TextGridInvariantError(
+      `TextGrid 全局时间范围无效：xmin=${String(tg.xmin)}, xmax=${String(tg.xmax)}`
+    );
+  }
+  if (!Array.isArray(tg.tiers) || tg.tiers.length === 0) {
+    throw new TextGridInvariantError('TextGrid 至少需要保留一个有效层');
+  }
+  for (let ti = 0; ti < tg.tiers.length; ti++) {
+    const tier = tg.tiers[ti];
+    if (!tier || typeof tier !== 'object') {
+      throw new TextGridInvariantError(`第 ${ti} 层对象不存在或无效`);
+    }
+    if (tier.kind !== 'intervalTier' && tier.kind !== 'textTier') {
+      throw new TextGridInvariantError(
+        `第 ${ti} 层类型无效：${String((tier as { kind?: unknown }).kind)}`
+      );
+    }
+    if (!Number.isFinite(tier.xmin) || !Number.isFinite(tier.xmax) || tier.xmin > tier.xmax) {
+      throw new TextGridInvariantError(
+        `第 ${ti} 层（${tier.name || '未命名'}）时间范围无效：xmin=${String(tier.xmin)}, xmax=${String(tier.xmax)}`
+      );
+    }
+    if (tier.kind === 'intervalTier') {
+      if (!Array.isArray(tier.intervals)) {
+        throw new TextGridInvariantError(`第 ${ti} 层 intervals 必须为数组`);
+      }
+      for (let ii = 0; ii < tier.intervals.length; ii++) {
+        const iv = tier.intervals[ii];
+        if (!iv || typeof iv !== 'object') {
+          throw new TextGridInvariantError(`第 ${ti} 层第 ${ii} 个区间不存在或无效`);
+        }
+        if (!Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax) || iv.xmin > iv.xmax) {
+          throw new TextGridInvariantError(
+            `第 ${ti} 层第 ${ii} 个区间时间范围无效：xmin=${String(iv.xmin)}, xmax=${String(iv.xmax)}`
+          );
+        }
+      }
+    } else {
+      if (!Array.isArray(tier.points)) {
+        throw new TextGridInvariantError(`第 ${ti} 层 points 必须为数组`);
+      }
+      for (let pi = 0; pi < tier.points.length; pi++) {
+        const pt = tier.points[pi] as { number?: unknown; time?: unknown } | null | undefined;
+        if (!pt || typeof pt !== 'object') {
+          throw new TextGridInvariantError(`第 ${ti} 层第 ${pi} 个标点不存在或无效`);
+        }
+        const t = pt.number !== undefined ? pt.number : pt.time;
+        if (typeof t !== 'number' || !Number.isFinite(t)) {
+          throw new TextGridInvariantError(`第 ${ti} 层第 ${pi} 个标点时刻无效：${String(t)}`);
+        }
+        if (pt.time !== undefined && (typeof pt.time !== 'number' || !Number.isFinite(pt.time))) {
+          throw new TextGridInvariantError(
+            `第 ${ti} 层第 ${pi} 个标点 time 字段无效：${String(pt.time)}`
+          );
+        }
+      }
+    }
+  }
+}
+
+function cloneAndFreezeManifest(manifest: PluginManifest): PluginManifest {
+  const cloned: PluginManifest = {
+    ...manifest,
+    platforms: [...manifest.platforms],
+    permissions: [...manifest.permissions],
+    ...(manifest.settingsSchema
+      ? {
+          settingsSchema: manifest.settingsSchema.map((f) => ({
+            ...f,
+            ...(f.options ? { options: f.options.map((o) => ({ ...o })) } : {})
+          }))
+        }
+      : {}),
+    ...(manifest.contributes
+      ? {
+          contributes: {
+            ...(manifest.contributes.sidebarPanels
+              ? { sidebarPanels: manifest.contributes.sidebarPanels.map((p) => ({ ...p })) }
+              : {}),
+            ...(manifest.contributes.commands
+              ? { commands: manifest.contributes.commands.map((c) => ({ ...c })) }
+              : {}),
+            ...(manifest.contributes.modelProviders
+              ? { modelProviders: manifest.contributes.modelProviders.map((m) => ({ ...m })) }
+              : {}),
+            ...(manifest.contributes.ribbonTab
+              ? { ribbonTab: { ...manifest.contributes.ribbonTab } }
+              : {})
+          }
+        }
+      : {})
+  };
+  return deepFreeze(cloned);
+}
 
 let nextJobSeq = 1;
 let nextSidebarFocusSeq = 1;
@@ -481,10 +608,12 @@ function getActiveTabRecord() {
 }
 
 function createScopedPluginContext(pluginId: string, manifest: PluginManifest): PluginContext {
+  const frozenManifest = cloneAndFreezeManifest(manifest);
+  const grantedPermissions = new Set<PluginPermission>(frozenManifest.permissions);
   const blobStorage = createPluginBlobStorage(pluginId);
 
   const hasPermission = (perm: PluginPermission): boolean =>
-    manifest.permissions.includes(perm);
+    grantedPermissions.has(perm);
 
   const assertPermission = (perm: PluginPermission): void => {
     if (!hasPermission(perm)) {
@@ -494,10 +623,11 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
 
   const ctx: PluginContext = {
     pluginId,
-    manifest,
+    manifest: frozenManifest,
 
     document: {
       getSnapshot(): PluginDocumentSnapshot {
+        assertPermission('document:read');
         const s = useEditorStore.getState();
         const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
         return {
@@ -519,6 +649,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       onDidChange(cb: (ev: { docVersion: number; tabId: string }) => void): Disposable {
+        assertPermission('document:read');
         let lastDocVersion = useEditorStore.getState().docVersion;
         let lastTabId = useEditorStore.getState().activeTabId;
         const unsubscribe = useEditorStore.subscribe((state) => {
@@ -547,30 +678,65 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         opts: PluginMutationOptions
       ): Promise<PluginMutationResult> {
         if (!hasPermission('document:write')) {
-          return { ok: false, reason: 'permission-denied' };
+          return { ok: false, applied: false, reason: 'permission-denied' };
         }
         const editor = useEditorStore.getState();
         if (editor.mode === 'read') {
-          return { ok: false, reason: 'read-only' };
+          return { ok: false, applied: false, reason: 'read-only' };
         }
+        if (opts?.tabId !== undefined && editor.activeTabId !== opts.tabId) {
+          return { ok: false, applied: false, reason: 'tab-mismatch' };
+        }
+        if (
+          opts?.expectedDocVersion !== undefined &&
+          editor.docVersion !== opts.expectedDocVersion
+        ) {
+          return { ok: false, applied: false, reason: 'tab-mismatch' };
+        }
+
+        const safeMutator = (draft: TextGrid, mutCtx: MutationContext): boolean | void => {
+          // Eagerly deep-clone every tier so plugins mutating draft.tiers[i] in-place
+          // without calling mutCtx.editTier(i) can never corrupt Undo baseline snapshots.
+          if (Array.isArray(draft.tiers)) {
+            for (let i = 0; i < draft.tiers.length; i++) {
+              const before = draft.tiers[i];
+              const edited = mutCtx?.editTier?.(i);
+              if (!edited || edited === before) {
+                draft.tiers[i] = cloneTier(before);
+              }
+            }
+          }
+          const res = mutator(draft, mutCtx);
+          if (res === false) {
+            return false;
+          }
+          assertValidTextGridInvariants(draft);
+          return res;
+        };
+
         try {
           const committed = editor.commitTgMutation(
-            mutator,
+            safeMutator,
             opts.nextSelection,
             {
               type: 'plugin-action',
               pluginId,
               title: opts.title,
               detail: opts.detail,
-              icon: opts.icon ?? manifest.icon ?? 'plugins',
+              icon: opts.icon ?? frozenManifest.icon ?? 'plugins',
               tierName: opts.tierName,
               focusTime: opts.focusTime
             },
             opts.styleUpdater
           );
-          return committed ? { ok: true } : { ok: false, reason: 'no-change' };
-        } catch {
-          return { ok: false, reason: 'invalid' };
+          return committed
+            ? { ok: true, applied: true }
+            : { ok: false, applied: false, reason: 'no-change' };
+        } catch (err) {
+          if (err instanceof TextGridInvariantError) {
+            throw err;
+          }
+          return { ok: false, applied: false, reason: 'invalid' };
         }
       }
     },
@@ -808,8 +974,11 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         return adapter.readFileIfExists(item.audioRelPath);
       },
 
-      resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null } {
+      resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null } | null {
         assertPermission('corpus:read');
+        if (!isTauriRuntime()) {
+          return null;
+        }
         const activeTab = getActiveTabRecord();
         if (!activeTab || activeTab.kind !== 'corpus' || !activeTab.corpus) {
           return { tgPath: null, audioPath: null };
@@ -933,8 +1102,9 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         if (!cleanStem || !itemId) {
           return { ok: false, error: '无效的词条名 (stem)' };
         }
-        if (corpus.itemMap[itemId]) {
-          return { ok: false, error: `语料库中已存在词条「${itemId}」` };
+        const pendingKey = `${corpus.projectId}::${itemId}`;
+        if (corpus.itemMap[itemId] || pendingCorpusAddStems.has(pendingKey)) {
+          return { ok: false, error: `语料库中已存在或正在写入词条「${itemId}」` };
         }
 
         const resolved = resolveEncodedAudioBytes({
@@ -949,6 +1119,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         const audioRelPath = `${cleanStem}.wav`;
         const tgRelPath = `${cleanStem}.TextGrid`;
 
+        pendingCorpusAddStems.add(pendingKey);
         try {
           await adapter.writeFile(audioRelPath, resolved.bytes);
 
@@ -986,6 +1157,15 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
             updatedAt: Date.now()
           };
 
+          // Secondary check against latest store state before committing item record
+          const latestTab = useEditorStore.getState().tabs.find((t) => t.id === activeTab.id);
+          if (!latestTab || latestTab.kind !== 'corpus' || !latestTab.corpus) {
+            return { ok: false, error: '语料库标签页已关闭，无法新增词条' };
+          }
+          if (latestTab.corpus.itemMap[itemId]) {
+            return { ok: false, error: `语料库中已存在词条「${itemId}」` };
+          }
+
           useEditorStore.getState().addCorpusItem?.(newItem, activeTab.id);
 
           await pluginHostBridgeHooks.onCorpusItemAdded?.({
@@ -1001,21 +1181,47 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
             ok: false,
             error: err instanceof Error ? err.message : String(err)
           };
+        } finally {
+          pendingCorpusAddStems.delete(pendingKey);
         }
       }
     },
 
     storage: {
       getSetting<T>(key: string, fallback: T): T {
+        assertPermission('storage:local');
         return getPluginSetting(pluginId, key, fallback);
       },
       setSetting<T>(key: string, value: T): void {
+        assertPermission('storage:local');
         setPluginSetting(pluginId, key, value);
       },
       removeSetting(key: string): void {
+        assertPermission('storage:local');
         removePluginSetting(pluginId, key);
       },
-      blobs: blobStorage
+      blobs: {
+        async get(key: string): Promise<Uint8Array | null> {
+          assertPermission('storage:local');
+          return blobStorage.get(key);
+        },
+        async put(key: string, data: Uint8Array): Promise<void> {
+          assertPermission('storage:local');
+          return blobStorage.put(key, data);
+        },
+        async delete(key: string): Promise<void> {
+          assertPermission('storage:local');
+          return blobStorage.delete(key);
+        },
+        async list(): Promise<string[]> {
+          assertPermission('storage:local');
+          return blobStorage.list();
+        },
+        async clear(): Promise<void> {
+          assertPermission('storage:local');
+          return blobStorage.clear();
+        }
+      }
     },
 
     jobs: {
@@ -1023,6 +1229,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         title: string,
         fn: (jobCtx: PluginJobRunContext) => Promise<T>
       ): PluginJobHandle<T> {
+        assertPermission('job:background');
         const jobId = `job_${Date.now().toString(36)}_${nextJobSeq++}`;
         const controller = new AbortController();
         activeJobControllers.set(jobId, { pluginId, controller });
@@ -1030,7 +1237,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         const initialJob: PluginJob = {
           id: jobId,
           pluginId,
-          pluginName: manifest.shortTitle || manifest.name,
+          pluginName: frozenManifest.shortTitle || frozenManifest.name,
           title,
           stage: '准备中…',
           status: 'running',
@@ -1112,6 +1319,10 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
           }
         })();
 
+        // Avoid unhandledrejection when a background job is cancelled via UI/cancelJob
+        // without the caller awaiting handle.promise.
+        promise.catch(() => {});
+
         return {
           jobId,
           promise,
@@ -1133,14 +1344,10 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
 
     models: (() => {
       const assertModelsRead = (): void => {
-        if (!manifest.permissions.includes('models:read')) {
-          throw new Error(`插件「${pluginId}」缺少权限：models:read`);
-        }
+        assertPermission('models:read');
       };
       const assertModelsWrite = (): void => {
-        if (!manifest.permissions.includes('models:write')) {
-          throw new Error(`插件「${pluginId}」缺少权限：models:write`);
-        }
+        assertPermission('models:write');
       };
       const readSnapshot = (): PluginModelsSnapshot => {
         const s = useModelProfileStore.getState();
@@ -1300,7 +1507,19 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
       },
 
       async openExternalUrl(url: string): Promise<void> {
-        await getPlatformBridge().openExternalUrl(url);
+        if (typeof url !== 'string' || !url.trim()) {
+          throw new Error('openExternalUrl: URL 不能为空');
+        }
+        let parsed: URL;
+        try {
+          parsed = new URL(url.trim());
+        } catch {
+          throw new Error(`openExternalUrl: 无效的 URL：${url}`);
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          throw new Error(`openExternalUrl: 仅允许打开 http:// 或 https:// 链接（拒绝协议 ${parsed.protocol}）`);
+        }
+        await getPlatformBridge().openExternalUrl(parsed.toString());
       },
 
       async saveFile(opts: PluginSaveFileOptions): Promise<PluginSaveFileResult> {
@@ -1382,7 +1601,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         const descriptor: PluginModalDescriptor = {
           id: modalId,
           pluginId,
-          title: (opts.title ?? '').trim() || manifest.name,
+          title: (opts.title ?? '').trim() || frozenManifest.name,
           ...(opts.subtitle?.trim() ? { subtitle: opts.subtitle.trim() } : {}),
           ...(typeof opts.width === 'number' && Number.isFinite(opts.width)
             ? { width: Math.max(300, Math.min(1400, Math.round(opts.width))) }
@@ -1392,24 +1611,27 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
             : {})
         };
 
-        activePluginModals.set(modalId, {
+        const runtimeEntry: ActivePluginModalRuntime = {
           id: modalId,
           pluginId,
           mount: opts.mount,
           cleanup: null,
+          disposable: null,
           closed: false
-        });
-
-        usePluginStore.setState((s) => ({
-          activeModals: [...s.activeModals, descriptor]
-        }));
-
+        };
         const disposable: Disposable = {
           dispose() {
             closePluginModal(modalId);
             pluginDisposables.get(pluginId)?.delete(disposable);
           }
         };
+        runtimeEntry.disposable = disposable;
+        activePluginModals.set(modalId, runtimeEntry);
+
+        usePluginStore.setState((s) => ({
+          activeModals: [...s.activeModals, descriptor]
+        }));
+
         addPluginDisposable(pluginId, disposable);
         return disposable;
       },
@@ -2166,100 +2388,102 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     persistCurrentPrefs(get());
   },
 
-  enablePlugin: async (pluginId) => {
-    const cur = get().plugins[pluginId];
-    if (!cur) {
-      return { ok: false, error: `未找到插件：${pluginId}` };
-    }
-    if (cur.source === 'local' && cur.trustState !== 'trusted') {
-      return { ok: false, error: '该本地插件尚未获得信任授权，请先点击「信任并启用」' };
-    }
-    if (!cur.platformSupported) {
-      return { ok: false, error: `插件「${cur.manifest.name}」不支持当前运行环境` };
-    }
-
-    const res = await activatePluginInternal(pluginId);
-    set((s) => {
-      const existing = s.plugins[pluginId];
-      if (!existing) return s;
-      const nextEnabled = res.ok
-        ? s.enabledIds.includes(pluginId)
-          ? s.enabledIds
-          : [...s.enabledIds, pluginId]
-        : s.enabledIds.filter((id) => id !== pluginId);
-      let nextRibbonTabIds = s.ribbonTabIds;
-      if (res.ok && existing.hasRibbonTab) {
-        if (
-          existing.manifest.contributes?.ribbonTab?.defaultVisible === true &&
-          !knownRibbonPluginIds.has(pluginId) &&
-          !nextRibbonTabIds.includes(pluginId)
-        ) {
-          nextRibbonTabIds = [...nextRibbonTabIds, pluginId];
-        }
-        knownRibbonPluginIds.add(pluginId);
+  enablePlugin: (pluginId) =>
+    withPluginLifecycleLock(pluginId, async () => {
+      const cur = get().plugins[pluginId];
+      if (!cur) {
+        return { ok: false, error: `未找到插件：${pluginId}` };
       }
-      const nextState = {
-        enabledIds: nextEnabled,
-        ribbonTabIds: nextRibbonTabIds,
-        plugins: {
-          ...s.plugins,
-          [pluginId]: {
-            ...existing,
-            enabled: res.ok,
-            ribbonVisible: res.ok && existing.hasRibbonTab && nextRibbonTabIds.includes(pluginId),
-            activated: res.ok,
-            loadError: res.ok ? undefined : res.error
+      if (cur.source === 'local' && cur.trustState !== 'trusted') {
+        return { ok: false, error: '该本地插件尚未获得信任授权，请先点击「信任并启用」' };
+      }
+      if (!cur.platformSupported) {
+        return { ok: false, error: `插件「${cur.manifest.name}」不支持当前运行环境` };
+      }
+
+      const res = await activatePluginInternal(pluginId);
+      set((s) => {
+        const existing = s.plugins[pluginId];
+        if (!existing) return s;
+        const nextEnabled = res.ok
+          ? s.enabledIds.includes(pluginId)
+            ? s.enabledIds
+            : [...s.enabledIds, pluginId]
+          : s.enabledIds.filter((id) => id !== pluginId);
+        let nextRibbonTabIds = s.ribbonTabIds;
+        if (res.ok && existing.hasRibbonTab) {
+          if (
+            existing.manifest.contributes?.ribbonTab?.defaultVisible === true &&
+            !knownRibbonPluginIds.has(pluginId) &&
+            !nextRibbonTabIds.includes(pluginId)
+          ) {
+            nextRibbonTabIds = [...nextRibbonTabIds, pluginId];
           }
-        },
-        lastError: res.ok ? null : (res.error ?? '插件启用失败')
-      };
-      persistCurrentPrefs({
-        enabledIds: nextState.enabledIds,
-        pinnedIds: s.pinnedIds,
-        ribbonTabIds: nextState.ribbonTabIds,
-        activePluginId: s.activePluginId
-      });
-      return nextState;
-    });
-
-    return res;
-  },
-
-  disablePlugin: async (pluginId) => {
-    const cur = get().plugins[pluginId];
-    if (!cur) return;
-    await deactivatePluginInternal(pluginId);
-    resetEditorRibbonTabIfPlugin(pluginId);
-
-    set((s) => {
-      const existing = s.plugins[pluginId];
-      if (!existing) return s;
-      const nextEnabled = s.enabledIds.filter((id) => id !== pluginId);
-      const nextPinned = s.pinnedIds.filter((id) => id !== pluginId);
-      const nextActive = s.activePluginId === pluginId ? null : s.activePluginId;
-      const nextSettings =
-        s.inPlaceSettingsPluginId === pluginId ? null : s.inPlaceSettingsPluginId;
-      const nextState = {
-        enabledIds: nextEnabled,
-        pinnedIds: nextPinned,
-        ribbonTabIds: s.ribbonTabIds,
-        activePluginId: nextActive,
-        inPlaceSettingsPluginId: nextSettings,
-        plugins: {
-          ...s.plugins,
-          [pluginId]: {
-            ...existing,
-            enabled: false,
-            pinned: false,
-            ribbonVisible: false,
-            activated: false
-          }
+          knownRibbonPluginIds.add(pluginId);
         }
-      };
-      persistCurrentPrefs(nextState);
-      return nextState;
-    });
-  },
+        const nextState = {
+          enabledIds: nextEnabled,
+          ribbonTabIds: nextRibbonTabIds,
+          plugins: {
+            ...s.plugins,
+            [pluginId]: {
+              ...existing,
+              enabled: res.ok,
+              ribbonVisible: res.ok && existing.hasRibbonTab && nextRibbonTabIds.includes(pluginId),
+              activated: res.ok,
+              loadError: res.ok ? undefined : res.error
+            }
+          },
+          lastError: res.ok ? null : (res.error ?? '插件启用失败')
+        };
+        persistCurrentPrefs({
+          enabledIds: nextState.enabledIds,
+          pinnedIds: s.pinnedIds,
+          ribbonTabIds: nextState.ribbonTabIds,
+          activePluginId: s.activePluginId
+        });
+        return nextState;
+      });
+
+      return res;
+    }),
+
+  disablePlugin: (pluginId) =>
+    withPluginLifecycleLock(pluginId, async () => {
+      const cur = get().plugins[pluginId];
+      if (!cur) return;
+      await deactivatePluginInternal(pluginId);
+      resetEditorRibbonTabIfPlugin(pluginId);
+
+      set((s) => {
+        const existing = s.plugins[pluginId];
+        if (!existing) return s;
+        const nextEnabled = s.enabledIds.filter((id) => id !== pluginId);
+        const nextPinned = s.pinnedIds.filter((id) => id !== pluginId);
+        const nextActive = s.activePluginId === pluginId ? null : s.activePluginId;
+        const nextSettings =
+          s.inPlaceSettingsPluginId === pluginId ? null : s.inPlaceSettingsPluginId;
+        const nextState = {
+          enabledIds: nextEnabled,
+          pinnedIds: nextPinned,
+          ribbonTabIds: s.ribbonTabIds,
+          activePluginId: nextActive,
+          inPlaceSettingsPluginId: nextSettings,
+          plugins: {
+            ...s.plugins,
+            [pluginId]: {
+              ...existing,
+              enabled: false,
+              pinned: false,
+              ribbonVisible: false,
+              activated: false
+            }
+          }
+        };
+        persistCurrentPrefs(nextState);
+        return nextState;
+      });
+    }),
 
   togglePluginEnabled: async (pluginId) => {
     const cur = get().plugins[pluginId];
@@ -2543,98 +2767,100 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     return get().enablePlugin(pluginId);
   },
 
-  reloadLocalPlugin: async (pluginId, updatedBundle) => {
-    const existing = localRecordRegistry.get(pluginId);
-    if (!existing) {
-      return { ok: false, error: `未找到本地插件：${pluginId}` };
-    }
-
-    try {
-      let bundle = updatedBundle ?? null;
-      if (!bundle) {
-        bundle = await reloadLocalPluginBundleFromOrigin(existing);
+  reloadLocalPlugin: (pluginId, updatedBundle) =>
+    withPluginLifecycleLock(pluginId, async () => {
+      const existing = localRecordRegistry.get(pluginId);
+      if (!existing) {
+        return { ok: false, error: `未找到本地插件：${pluginId}` };
       }
 
-      if (bundle) {
-        if (bundle.manifest.id !== pluginId) {
-          return {
-            ok: false,
-            error: `重载包的插件 ID（${bundle.manifest.id}）与原插件（${pluginId}）不一致`
-          };
+      try {
+        let bundle = updatedBundle ?? null;
+        if (!bundle) {
+          bundle = await reloadLocalPluginBundleFromOrigin(existing);
         }
-        const installed = await installParsedLocalBundle(bundle);
-        if (!installed.ok) return { ok: false, error: installed.error };
-        const nextRec = localRecordRegistry.get(pluginId);
-        return { ok: true, trustState: nextRec?.trustState ?? 'pending-trust' };
-      }
 
-      // No disk origin (e.g. Web / Singlefile): hot-reload from stored sourceCode
-      const wasEnabled = get().enabledIds.includes(pluginId);
-      await deactivatePluginInternal(pluginId);
-      if (wasEnabled && existing.trustState === 'trusted') {
-        const res = await activatePluginInternal(pluginId);
-        set((s) => {
-          const entry = s.plugins[pluginId];
-          if (!entry) return s;
-          return {
-            plugins: {
-              ...s.plugins,
-              [pluginId]: {
-                ...entry,
-                activated: res.ok,
-                loadError: res.ok ? undefined : res.error
+        if (bundle) {
+          if (bundle.manifest.id !== pluginId) {
+            return {
+              ok: false,
+              error: `重载包的插件 ID（${bundle.manifest.id}）与原插件（${pluginId}）不一致`
+            };
+          }
+          const installed = await installParsedLocalBundle(bundle);
+          if (!installed.ok) return { ok: false, error: installed.error };
+          const nextRec = localRecordRegistry.get(pluginId);
+          return { ok: true, trustState: nextRec?.trustState ?? 'pending-trust' };
+        }
+
+        // No disk origin (e.g. Web / Singlefile): hot-reload from stored sourceCode
+        const wasEnabled = get().enabledIds.includes(pluginId);
+        await deactivatePluginInternal(pluginId);
+        if (wasEnabled && existing.trustState === 'trusted') {
+          const res = await activatePluginInternal(pluginId);
+          set((s) => {
+            const entry = s.plugins[pluginId];
+            if (!entry) return s;
+            return {
+              plugins: {
+                ...s.plugins,
+                [pluginId]: {
+                  ...entry,
+                  activated: res.ok,
+                  loadError: res.ok ? undefined : res.error
+                }
               }
-            }
-          };
-        });
-        if (!res.ok) return { ok: false, trustState: existing.trustState, error: res.error };
+            };
+          });
+          if (!res.ok) return { ok: false, trustState: existing.trustState, error: res.error };
+        }
+        return { ok: true, trustState: existing.trustState };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return { ok: false, error: msg };
       }
-      return { ok: true, trustState: existing.trustState };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, error: msg };
-    }
-  },
+    }),
 
-  uninstallLocalPlugin: async (pluginId) => {
-    if (!localRecordRegistry.has(pluginId)) return;
-    await deactivatePluginInternal(pluginId);
-    resetEditorRibbonTabIfPlugin(pluginId);
-    localRecordRegistry.delete(pluginId);
-    knownRibbonPluginIds.delete(pluginId);
-    PluginComponentRegistry.unregisterPanelComponent(pluginId);
-    PluginComponentRegistry.unregisterRibbonComponent(pluginId);
-    await deleteLocalPluginRecord(pluginId);
-    await deleteAllPluginBlobs(pluginId);
-    clearPluginSettings(pluginId);
+  uninstallLocalPlugin: (pluginId) =>
+    withPluginLifecycleLock(pluginId, async () => {
+      if (!localRecordRegistry.has(pluginId)) return;
+      await deactivatePluginInternal(pluginId);
+      resetEditorRibbonTabIfPlugin(pluginId);
+      localRecordRegistry.delete(pluginId);
+      knownRibbonPluginIds.delete(pluginId);
+      PluginComponentRegistry.unregisterPanelComponent(pluginId);
+      PluginComponentRegistry.unregisterRibbonComponent(pluginId);
+      await deleteLocalPluginRecord(pluginId);
+      await deleteAllPluginBlobs(pluginId);
+      clearPluginSettings(pluginId);
 
-    set((s) => {
-      const nextPlugins = { ...s.plugins };
-      delete nextPlugins[pluginId];
-      const nextOrder = s.pluginOrder.filter((id) => id !== pluginId);
-      const nextEnabled = s.enabledIds.filter((id) => id !== pluginId);
-      const nextPinned = s.pinnedIds.filter((id) => id !== pluginId);
-      const nextRibbonTabIds = s.ribbonTabIds.filter((id) => id !== pluginId);
-      const nextActive = s.activePluginId === pluginId ? null : s.activePluginId;
-      const nextSettings =
-        s.inPlaceSettingsPluginId === pluginId ? null : s.inPlaceSettingsPluginId;
-      const nextFocus =
-        s.pendingSidebarFocus?.pluginId === pluginId ? null : s.pendingSidebarFocus;
-      const nextState = {
-        plugins: nextPlugins,
-        pluginOrder: nextOrder,
-        enabledIds: nextEnabled,
-        pinnedIds: nextPinned,
-        ribbonTabIds: nextRibbonTabIds,
-        activePluginId: nextActive,
-        inPlaceSettingsPluginId: nextSettings,
-        pendingSidebarFocus: nextFocus,
-        jobs: s.jobs.filter((j) => j.pluginId !== pluginId)
-      };
-      persistCurrentPrefs(nextState);
-      return nextState;
-    });
-  },
+      set((s) => {
+        const nextPlugins = { ...s.plugins };
+        delete nextPlugins[pluginId];
+        const nextOrder = s.pluginOrder.filter((id) => id !== pluginId);
+        const nextEnabled = s.enabledIds.filter((id) => id !== pluginId);
+        const nextPinned = s.pinnedIds.filter((id) => id !== pluginId);
+        const nextRibbonTabIds = s.ribbonTabIds.filter((id) => id !== pluginId);
+        const nextActive = s.activePluginId === pluginId ? null : s.activePluginId;
+        const nextSettings =
+          s.inPlaceSettingsPluginId === pluginId ? null : s.inPlaceSettingsPluginId;
+        const nextFocus =
+          s.pendingSidebarFocus?.pluginId === pluginId ? null : s.pendingSidebarFocus;
+        const nextState = {
+          plugins: nextPlugins,
+          pluginOrder: nextOrder,
+          enabledIds: nextEnabled,
+          pinnedIds: nextPinned,
+          ribbonTabIds: nextRibbonTabIds,
+          activePluginId: nextActive,
+          inPlaceSettingsPluginId: nextSettings,
+          pendingSidebarFocus: nextFocus,
+          jobs: s.jobs.filter((j) => j.pluginId !== pluginId)
+        };
+        persistCurrentPrefs(nextState);
+        return nextState;
+      });
+    }),
 
   cancelJob: (jobId) => {
     const entry = activeJobControllers.get(jobId);

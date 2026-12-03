@@ -157,6 +157,7 @@ const PRINCIPLE_ITEMS = Object.freeze([
 ]);
 
 function clampVal(v, lo, hi) {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -165,7 +166,8 @@ function escapeHtml(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function extractHanziChars(str) {
@@ -626,25 +628,74 @@ function buildReferenceTiersFromGroundTruth(groundTruth, duration) {
   ];
 }
 
-export async function writeDemoReferenceTiers(ctx, groundTruth, duration) {
+function alignTierToDomain(tier, domainXmin, domainXmax) {
+  const cloned = { ...tier, xmin: domainXmin, xmax: domainXmax };
+  if (tier.kind === 'intervalTier') {
+    const ivs = Array.isArray(tier.intervals) ? tier.intervals.map((iv) => ({ ...iv })) : [];
+    if (ivs.length === 0) {
+      cloned.intervals = [{ xmin: domainXmin, xmax: domainXmax, text: '' }];
+    } else {
+      if (ivs[0].xmin > domainXmin + 1e-6) {
+        ivs.unshift({ xmin: domainXmin, xmax: ivs[0].xmin, text: '' });
+      } else {
+        ivs[0].xmin = domainXmin;
+      }
+      const last = ivs[ivs.length - 1];
+      if (last.xmax < domainXmax - 1e-6) {
+        ivs.push({ xmin: last.xmax, xmax: domainXmax, text: '' });
+      } else if (last.xmax > domainXmax) {
+        last.xmax = domainXmax;
+      }
+      cloned.intervals = ivs;
+    }
+  }
+  return cloned;
+}
+
+export async function writeDemoReferenceTiers(ctx, groundTruth, duration, expectedTabId = null) {
+  if (expectedTabId) {
+    const curTabId = ctx.document.getSnapshot()?.tabId;
+    if (curTabId && curTabId !== expectedTabId) {
+      return { ok: false, reason: 'tab-mismatch' };
+    }
+  }
   const dur = Math.max(0.05, Number(duration) || Number(groundTruth?.duration) || 0.5);
-  const refTiers = buildReferenceTiersFromGroundTruth(groundTruth, dur);
   return ctx.document.commitMutation(
     (draft) => {
-      draft.xmin = 0;
-      draft.xmax = dur;
-      const keepTiers = (draft.tiers || []).filter(
+      if (expectedTabId) {
+        const curTabId = ctx.document.getSnapshot()?.tabId;
+        if (curTabId && curTabId !== expectedTabId) {
+          return false;
+        }
+      }
+      const prevTiers = Array.isArray(draft.tiers) ? draft.tiers : [];
+      const keepTiersRaw = prevTiers.filter(
         (t) =>
           t.name !== '音节与声调' &&
           t.name !== '音素' &&
           t.name !== '声学事件' &&
           !(
-            draft.tiers.length === 1 &&
+            prevTiers.length === 1 &&
             t.kind === 'intervalTier' &&
             t.intervals.length <= 1 &&
             !String(t.intervals[0]?.text || '').trim()
           )
       );
+
+      let domainXmin = Number.isFinite(draft.xmin) ? Math.min(0, draft.xmin) : 0;
+      let domainXmax = Math.max(dur, Number.isFinite(draft.xmax) ? draft.xmax : 0);
+      for (const kt of keepTiersRaw) {
+        if (Number.isFinite(kt.xmin) && kt.xmin < domainXmin) domainXmin = kt.xmin;
+        if (Number.isFinite(kt.xmax) && kt.xmax > domainXmax) domainXmax = kt.xmax;
+      }
+
+      draft.xmin = domainXmin;
+      draft.xmax = domainXmax;
+
+      const refTiers = buildReferenceTiersFromGroundTruth(groundTruth, dur).map((rt) =>
+        alignTierToDomain(rt, domainXmin, domainXmax)
+      );
+      const keepTiers = keepTiersRaw.map((kt) => alignTierToDomain(kt, domainXmin, domainXmax));
       draft.tiers = [...refTiers, ...keepTiers];
       return true;
     },
@@ -685,24 +736,38 @@ export async function importDemoToCanvas(ctx, inputObj, overrides, principles, o
     return { ok: false, synth };
   }
 
-  const mutRes = await writeDemoReferenceTiers(ctx, synth.groundTruth, synth.duration);
+  const targetTabId = importRes.tabId || ctx.document.getSnapshot()?.tabId || null;
+  const mutRes = await writeDemoReferenceTiers(ctx, synth.groundTruth, synth.duration, targetTabId);
   if (mutRes.ok) {
     ctx.ui.showToast(`已生成「${fileName}」并写入音节、音素与声学事件三层参考标注`);
     if (typeof onPendingWrite === 'function') onPendingWrite(null);
-    return { ok: true, wroteTiers: true, tabId: importRes.tabId, synth };
+    return { ok: true, wroteTiers: true, tabId: targetTabId, synth };
+  }
+
+  if (mutRes.reason === 'tab-mismatch') {
+    ctx.ui.showToast('检测到已切换标签页，已取消写入参考标注层以避免覆盖当前标签页', true);
+    if (typeof onPendingWrite === 'function') {
+      onPendingWrite({
+        tabId: targetTabId,
+        groundTruth: synth.groundTruth,
+        duration: synth.duration,
+        label: fileName,
+      });
+    }
+    return { ok: true, wroteTiers: false, tabMismatch: true, tabId: targetTabId, synth };
   }
 
   if (mutRes.reason === 'read-only') {
     ctx.ui.showToast('音频已导入画布；当前为只读视图，按 E 切换编辑模式后可一键补写参考标注层');
     if (typeof onPendingWrite === 'function') {
       onPendingWrite({
-        tabId: importRes.tabId || ctx.document.getSnapshot()?.tabId,
+        tabId: targetTabId,
         groundTruth: synth.groundTruth,
         duration: synth.duration,
         label: fileName,
       });
     }
-    return { ok: true, wroteTiers: false, readOnly: true, tabId: importRes.tabId, synth };
+    return { ok: true, wroteTiers: false, readOnly: true, tabId: targetTabId, synth };
   }
 
   ctx.ui.showToast('音频已导入画布，写入参考标注层时遇到限制', true);
@@ -798,16 +863,19 @@ function createDefaultLabState(initial) {
     voice: initial?.voice === 'male' ? 'male' : 'female',
     toneSandhi: initial?.toneSandhi !== false,
     jaDevoicing: initial?.jaDevoicing !== false,
-    f0Scale: 1.0,
-    f0Span: 1.0,
-    rdBias: 0.0,
-    vtScale: 1.0,
-    speed: 1.0,
-    votBiasMs: 0,
-    nasalBias: 0.0,
-    f1Scale: 1.0,
-    f2Scale: 1.0,
-    principles: { ...DEFAULT_PRINCIPLES },
+    f0Scale: Number.isFinite(Number(initial?.f0Scale)) ? clampVal(Number(initial.f0Scale), 0.70, 1.40) : 1.0,
+    f0Span: Number.isFinite(Number(initial?.f0Span)) ? clampVal(Number(initial.f0Span), 0.50, 1.60) : 1.0,
+    rdBias: Number.isFinite(Number(initial?.rdBias)) ? clampVal(Number(initial.rdBias), -0.45, 0.65) : 0.0,
+    vtScale: Number.isFinite(Number(initial?.vtScale)) ? clampVal(Number(initial.vtScale), 0.78, 1.28) : 1.0,
+    speed: Number.isFinite(Number(initial?.speed)) ? clampVal(Number(initial.speed), 0.55, 1.60) : 1.0,
+    votBiasMs: Number.isFinite(Number(initial?.votBiasMs)) ? clampVal(Number(initial.votBiasMs), -35, 65) : 0,
+    nasalBias: Number.isFinite(Number(initial?.nasalBias)) ? clampVal(Number(initial.nasalBias), -0.5, 0.5) : 0.0,
+    f1Scale: Number.isFinite(Number(initial?.f1Scale)) ? clampVal(Number(initial.f1Scale), 0.72, 1.35) : 1.0,
+    f2Scale: Number.isFinite(Number(initial?.f2Scale)) ? clampVal(Number(initial.f2Scale), 0.72, 1.35) : 1.0,
+    principles: {
+      ...DEFAULT_PRINCIPLES,
+      ...(initial?.principles && typeof initial.principles === 'object' ? initial.principles : {}),
+    },
     showHostAnalysis: false,
   };
 }
@@ -832,8 +900,19 @@ function formatVotText(votBiasMs) {
   return `${v > 0 ? '+' : ''}${v} ms`;
 }
 
-function getKnobDefs(voice) {
-  const baseF0 = voice === 'male' ? 128 : 218;
+const LANG_F0_REF_BASE = Object.freeze({
+  zh: Object.freeze({ male: 136, female: 232 }),
+  ja: Object.freeze({ male: 132, female: 228 }),
+  en: Object.freeze({ male: 122, female: 212 }),
+});
+
+export function getLanguageF0RefBase(lang, voice) {
+  const entry = LANG_F0_REF_BASE[normalizeLang(lang)] || LANG_F0_REF_BASE.zh;
+  return voice === 'male' ? entry.male : entry.female;
+}
+
+function getKnobDefs(voice, lang = 'zh') {
+  const baseF0 = getLanguageF0RefBase(lang, voice);
   return [
     {
       key: 'f0Scale',
@@ -1495,8 +1574,31 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
   g.strokeRect(pad.left + 0.5, trackTop + 0.5, plotW - 1, trackH - 1);
 
   const fMaxFormant = 4200;
-  const fMinF0 = synth.meta?.voice === 'male' ? 60 : 100;
-  const fMaxF0 = synth.meta?.voice === 'male' ? 280 : 420;
+  let peakF0 = 0;
+  let floorF0 = Infinity;
+  if (Array.isArray(synth.curves?.f0)) {
+    for (let i = 0; i < synth.curves.f0.length; i++) {
+      const v = synth.curves.f0[i];
+      if (Number.isFinite(v) && v > 0) {
+        if (v > peakF0) peakF0 = v;
+        if (v < floorF0) floorF0 = v;
+      }
+    }
+  }
+  if (showHost && hostAnalysis && Array.isArray(hostAnalysis.pitchTrack)) {
+    for (let i = 0; i < hostAnalysis.pitchTrack.length; i++) {
+      const pt = hostAnalysis.pitchTrack[i];
+      const v = pt?.f0 ?? pt?.hz ?? 0;
+      if (Number.isFinite(v) && v > 0) {
+        if (v > peakF0) peakF0 = v;
+        if (v < floorF0) floorF0 = v;
+      }
+    }
+  }
+  const baseFMinF0 = synth.meta?.voice === 'male' ? 60 : 100;
+  const baseFMaxF0 = synth.meta?.voice === 'male' ? 280 : 420;
+  const fMinF0 = floorF0 < baseFMinF0 ? Math.max(40, Math.floor((floorF0 * 0.9) / 10) * 10) : baseFMinF0;
+  const fMaxF0 = peakF0 > baseFMaxF0 - 15 ? Math.ceil((peakF0 * 1.12) / 20) * 20 : baseFMaxF0;
   const yOfFormant = (hz) => trackTop + trackH - clampVal(hz / fMaxFormant, 0, 1) * trackH;
   const yOfF0 = (hz) => trackTop + trackH - clampVal((hz - fMinF0) / (fMaxF0 - fMinF0), 0, 1) * trackH;
 
@@ -1685,7 +1787,24 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       let initRafId = null;
       let initTimerId = null;
       let resizeObserver = null;
-      let abComparing = false;
+      let abToken = 0;
+      let abActiveToken = 0;
+      let abDelayTimer = null;
+      let abDelayResolve = null;
+
+      function cancelAbCompare() {
+        abToken++;
+        abActiveToken = 0;
+        if (abDelayTimer !== null) {
+          clearTimeout(abDelayTimer);
+          abDelayTimer = null;
+        }
+        if (abDelayResolve) {
+          const r = abDelayResolve;
+          abDelayResolve = null;
+          r();
+        }
+      }
       let mountDisposed = false;
 
       const initMeta = LANG_META[state.lang];
@@ -1952,6 +2071,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         callbacks.onStateSync({
           lang: state.lang,
           voice: state.voice,
+          toneSandhi: state.toneSandhi,
           jaDevoicing: state.jaDevoicing,
           rawInput: state.rawInput,
           pinyin: state.pinyin,
@@ -1959,6 +2079,16 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           selectedPresetId: state.selectedPresetId,
           polyphoneOverrides: { ...(state.polyphoneOverrides || {}) },
           draftsByLang: draftsCopy,
+          f0Scale: state.f0Scale,
+          f0Span: state.f0Span,
+          rdBias: state.rdBias,
+          vtScale: state.vtScale,
+          speed: state.speed,
+          votBiasMs: state.votBiasMs,
+          nasalBias: state.nasalBias,
+          f1Scale: state.f1Scale,
+          f2Scale: state.f2Scale,
+          principles: { ...state.principles },
         });
       }
 
@@ -2017,7 +2147,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       }
 
       function applyKnobValue(key, rawValue) {
-        const defs = getKnobDefs(state.voice);
+        const defs = getKnobDefs(state.voice, state.lang);
         const def = defs.find((d) => d.key === key);
         const entry = knobEls.get(key);
         if (!def || !entry) return;
@@ -2029,6 +2159,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           vowelLayout = drawVowelCanvas(vowelCanvas, state);
         }
         updateReadouts();
+        notifyStateSync();
         scheduleSynthesis(false);
       }
 
@@ -2043,11 +2174,12 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         state.f1Scale = 1.0;
         state.f2Scale = 1.0;
         syncAllControlsFromState();
+        notifyStateSync();
         void runSynthesis(false);
       }
 
       function renderKnobs() {
-        const defs = getKnobDefs(state.voice);
+        const defs = getKnobDefs(state.voice, state.lang);
         const knobCellsHtml = defs
           .map((d) => {
             const val = state[d.key];
@@ -2228,7 +2360,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         voiceSeg.querySelectorAll('.psl-seg-btn').forEach((btn) => {
           btn.classList.toggle('is-active', btn.dataset.voice === state.voice);
         });
-        const defs = getKnobDefs(state.voice);
+        const defs = getKnobDefs(state.voice, state.lang);
         for (const d of defs) {
           const entry = knobEls.get(d.key);
           if (!entry) continue;
@@ -2441,6 +2573,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         const row = cb.closest('.psl-switch-row');
         if (row) row.classList.toggle('is-on', cb.checked);
         updateReadouts();
+        notifyStateSync();
         scheduleSynthesis(false);
       });
 
@@ -2477,6 +2610,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         vowelValEl.textContent = `F1 ×${state.f1Scale.toFixed(2)} · F2 ×${state.f2Scale.toFixed(2)}`;
         vowelLayout = drawVowelCanvas(vowelCanvas, state);
         updateReadouts();
+        notifyStateSync();
         scheduleSynthesis(false);
       };
 
@@ -2510,6 +2644,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         vowelValEl.textContent = 'F1 ×1.00 · F2 ×1.00';
         vowelLayout = drawVowelCanvas(vowelCanvas, state);
         updateReadouts();
+        notifyStateSync();
         scheduleSynthesis(false);
       });
 
@@ -2548,7 +2683,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       playBtn.addEventListener('click', async () => {
         if (isPlaying()) {
-          abComparing = false;
+          cancelAbCompare();
           stop();
           setPlayUi(false);
           abBtn.classList.remove('is-active');
@@ -2557,21 +2692,23 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         }
         const synth = currentSynth || (await runSynthesis(false));
         if (!synth || mountDisposed) return;
-        abComparing = false;
+        cancelAbCompare();
         await playPcm(synth.pcm, synth.sampleRate, setPlayUi);
       });
 
       abBtn.addEventListener('click', async () => {
-        if (abComparing) {
-          abComparing = false;
+        if (abActiveToken !== 0) {
+          cancelAbCompare();
           stop();
           abBtn.classList.remove('is-active');
           abText.textContent = '与标准音色对比';
           statusEl.textContent = '已停止对照试听。';
           return;
         }
+        cancelAbCompare();
         stop();
-        abComparing = true;
+        const myAbToken = ++abToken;
+        abActiveToken = myAbToken;
         abBtn.classList.add('is-active');
         abText.textContent = '正在对照…';
         try {
@@ -2588,23 +2725,32 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
             },
             { sampleRate: 24000, oversample: 4, principles: { ...DEFAULT_PRINCIPLES } }
           );
-          if (!abComparing || mountDisposed) return;
+          if (abActiveToken !== myAbToken || mountDisposed) return;
           const finishedFirst = await playPcm(standardSynth.pcm, standardSynth.sampleRate);
-          if (!finishedFirst || !abComparing || mountDisposed) return;
+          if (!finishedFirst || abActiveToken !== myAbToken || mountDisposed) return;
 
-          await new Promise((r) => setTimeout(r, 280));
-          if (!abComparing || mountDisposed) return;
+          await new Promise((r) => {
+            abDelayResolve = r;
+            abDelayTimer = setTimeout(() => {
+              abDelayTimer = null;
+              abDelayResolve = null;
+              r();
+            }, 280);
+          });
+          if (abActiveToken !== myAbToken || mountDisposed) return;
 
           const curSynth = currentSynth || (await runSynthesis(false));
-          if (!curSynth || !abComparing || mountDisposed) return;
+          if (!curSynth || abActiveToken !== myAbToken || mountDisposed) return;
           statusEl.textContent = '对照第 2 段：正在播放「当前调节效果」…';
           await playPcm(curSynth.pcm, curSynth.sampleRate);
-          if (!mountDisposed) {
+          if (!mountDisposed && abActiveToken === myAbToken) {
             statusEl.textContent = '两段对照播放完成：先标准原声，后当前调节效果。';
           }
         } finally {
-          abComparing = false;
-          if (!mountDisposed) {
+          if (abActiveToken === myAbToken) {
+            abActiveToken = 0;
+          }
+          if (!mountDisposed && abActiveToken === 0) {
             abBtn.classList.remove('is-active');
             abText.textContent = '与标准音色对比';
           }
@@ -2675,7 +2821,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       return () => {
         if (mountDisposed) return;
         mountDisposed = true;
-        abComparing = false;
+        cancelAbCompare();
         if (initRafId !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(initRafId);
           initRafId = null;

@@ -32,6 +32,10 @@ export interface AsyncSynthesisResult {
 
 export declare function isPlaying(): boolean;
 
+export declare function getPlayGeneration(): number;
+
+export declare function activateAudioRuntime(): void;
+
 export declare function stop(): void;
 
 export declare function playPcm(

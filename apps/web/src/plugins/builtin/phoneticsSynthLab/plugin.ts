@@ -10,6 +10,7 @@ import {
 } from './controller';
 import pluginIconSvg from './icon.svg?raw';
 import pluginCssText from './style.css?raw';
+import { activateAudioRuntime } from './audioRuntime.js';
 import { buildRibbonGroups, mountSidebarPanel } from './uiPanel.js';
 
 export { PHONETICS_SYNTH_LAB_ID };
@@ -72,8 +73,7 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
       'document:write',
       'audio:read',
       'audio:write',
-      'storage:local',
-      'job:background'
+      'storage:local'
     ],
     settingsSchema: [
       {
@@ -128,6 +128,7 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
 
   activate(ctx) {
     activeCtx = ctx;
+    activateAudioRuntime();
     injectBuiltinPluginStyle();
 
     const controller = ensurePhoneticsControllerInit(ctx);

@@ -48,6 +48,20 @@ const ZIP_SIG_LOCAL = 0x04034b50;
 const ZIP_SIG_CENTRAL = 0x02014b50;
 const ZIP_SIG_EOCD = 0x06054b50;
 
+export const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024; // 16 MiB per file
+export const MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB total uncompressed
+
+export function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (!Object.isFrozen(value)) {
+    Object.freeze(value);
+  }
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    deepFreeze((value as Record<string, unknown>)[key]);
+  }
+  return value;
+}
+
 function findEocdOffset(bytes: Uint8Array, view: DataView): number {
   const minOffset = Math.max(0, bytes.length - 65557);
   for (let i = bytes.length - 22; i >= minOffset; i--) {
@@ -61,7 +75,10 @@ function findEocdOffset(bytes: Uint8Array, view: DataView): number {
   return -1;
 }
 
-async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+async function inflateRawBytes(
+  compressed: Uint8Array,
+  maxBytes = MAX_ZIP_ENTRY_BYTES
+): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('当前运行环境不支持 deflate 解压（缺少 DecompressionStream），请使用无压缩 .tgplugin 或文件夹导入');
   }
@@ -70,15 +87,41 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
   const copy = new Uint8Array(compressed.byteLength);
   copy.set(compressed);
   const writePromise = writer.write(copy).then(() => writer.close());
+  // Prevent unhandled rejection if we abort the stream early on size overflow
+  writePromise.catch(() => {});
+
   const chunks: Uint8Array[] = [];
   const reader = ds.readable.getReader();
   let totalLen = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) {
-      chunks.push(value);
-      totalLen += value.byteLength;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalLen += value.byteLength;
+        if (totalLen > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore cancel error
+          }
+          try {
+            await writer.abort();
+          } catch {
+            // ignore abort error
+          }
+          throw new Error(
+            `ZIP 条目解压后体积超出安全上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MiB），已中止解压`
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
     }
   }
   await writePromise;
@@ -164,6 +207,7 @@ export async function extractZipEntries(bytes: Uint8Array): Promise<Map<string, 
   }
 
   const rawEntries = new Map<string, Uint8Array>();
+  let totalExtractedBytes = 0;
   let cursor = cdOffset;
   for (let i = 0; i < totalEntries; i++) {
     if (cursor + 46 > bytes.byteLength) {
@@ -175,6 +219,7 @@ export async function extractZipEntries(bytes: Uint8Array): Promise<Map<string, 
     }
     const method = view.getUint16(cursor + 10, true);
     const compressedSize = view.getUint32(cursor + 20, true);
+    const declaredUncompressedSize = view.getUint32(cursor + 24, true);
     const nameLen = view.getUint16(cursor + 28, true);
     const extraLen = view.getUint16(cursor + 30, true);
     const commentLen = view.getUint16(cursor + 32, true);
@@ -186,6 +231,17 @@ export async function extractZipEntries(bytes: Uint8Array): Promise<Map<string, 
 
     const normalizedName = normalizeArchivePath(rawName);
     if (!normalizedName) continue;
+
+    if (declaredUncompressedSize > MAX_ZIP_ENTRY_BYTES) {
+      throw new Error(
+        `ZIP 条目「${normalizedName}」声明解压体积超出单文件上限（${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MiB）`
+      );
+    }
+    if (totalExtractedBytes + declaredUncompressedSize > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(
+        `ZIP 归档总解压体积超出安全上限（${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB）`
+      );
+    }
 
     if (localHeaderOffset + 30 > bytes.byteLength) {
       throw new Error(`ZIP 条目「${normalizedName}」本地头偏移越界`);
@@ -201,14 +257,25 @@ export async function extractZipEntries(bytes: Uint8Array): Promise<Map<string, 
       throw new Error(`ZIP 条目「${normalizedName}」数据段越界`);
     }
 
+    const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalExtractedBytes;
+    const entryBudget = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget);
     const compressedSlice = bytes.subarray(dataStart, dataEnd);
     let content: Uint8Array;
     if (method === 0) {
+      if (compressedSlice.byteLength > entryBudget) {
+        throw new Error(`ZIP 条目「${normalizedName}」体积超出解压安全上限`);
+      }
       content = compressedSlice.slice();
     } else if (method === 8) {
-      content = await inflateRawBytes(compressedSlice);
+      content = await inflateRawBytes(compressedSlice, entryBudget);
     } else {
       throw new Error(`ZIP 条目「${normalizedName}」使用了不支持的压缩算法 (method=${method})`);
+    }
+    totalExtractedBytes += content.byteLength;
+    if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+      throw new Error(
+        `ZIP 归档总解压体积超出安全上限（${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB）`
+      );
     }
     rawEntries.set(normalizedName, content);
   }
@@ -468,7 +535,7 @@ export function validatePluginManifest(
     ...(contributes ? { contributes } : {})
   };
 
-  return manifest;
+  return deepFreeze(manifest);
 }
 
 /**
@@ -543,7 +610,7 @@ function parseBundleFromEntryMap(
     throw new Error(`插件包内缺少入口脚本（${entryCandidates.join(' / ')}）`);
   }
 
-  const manifest = validatePluginManifest(rawManifest, 'local');
+  let manifest = validatePluginManifest(rawManifest, 'local');
   const sourceCode = textDecoder.decode(jsEntry.bytes);
 
   if (!manifest.iconSvg) {
@@ -560,7 +627,7 @@ function parseBundleFromEntryMap(
     if (iconEntry) {
       const svgText = textDecoder.decode(iconEntry.bytes).trim();
       if (/<svg\b/i.test(svgText)) {
-        manifest.iconSvg = svgText;
+        manifest = deepFreeze({ ...manifest, iconSvg: svgText });
       }
     }
   }
@@ -981,7 +1048,7 @@ export async function readLocalPluginFromNativeDir(
     throw new Error(`本地目录「${dirPath}」中未找到入口脚本（${jsCandidates.join(' / ')}）`);
   }
 
-  const manifest = validatePluginManifest(rawManifest, 'local');
+  let manifest = validatePluginManifest(rawManifest, 'local');
   const sourceCode = textDecoder.decode(jsBytes);
 
   if (!manifest.iconSvg) {
@@ -997,7 +1064,7 @@ export async function readLocalPluginFromNativeDir(
       if (iconBytes) {
         const svgText = textDecoder.decode(iconBytes).trim();
         if (/<svg\b/i.test(svgText)) {
-          manifest.iconSvg = svgText;
+          manifest = deepFreeze({ ...manifest, iconSvg: svgText });
         }
         break;
       }

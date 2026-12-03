@@ -287,6 +287,13 @@ export function cloneTier(tier: Tier): Tier {
   };
 }
 
+export function cloneTextGrid(tg: TextGrid): TextGrid {
+  return {
+    ...tg,
+    tiers: (tg.tiers ?? []).map((tier) => cloneTier(tier))
+  };
+}
+
 export function cloneSnapshot(snap: HistoryStateSnapshot): HistoryStateSnapshot {
   const cloned: HistoryStateSnapshot = {
     tg: snap.tg,
@@ -302,13 +309,20 @@ export function cloneSnapshot(snap: HistoryStateSnapshot): HistoryStateSnapshot 
 
 export function produceTgMutation(
   baseTg: TextGrid,
-  mutator: (draft: TextGrid, ctx: MutationContext) => boolean | void
+  mutator: (draft: TextGrid, ctx: MutationContext) => boolean | void,
+  options?: { deepCloneTiers?: boolean }
 ): ProducedMutation {
+  const deepCloneTiers = Boolean(options?.deepCloneTiers);
   const draft: TextGrid = {
     ...baseTg,
-    tiers: [...baseTg.tiers]
+    tiers: deepCloneTiers ? baseTg.tiers.map((tier) => cloneTier(tier)) : [...baseTg.tiers]
   };
   const clonedSet = new Set<number>();
+  if (deepCloneTiers) {
+    for (let i = 0; i < draft.tiers.length; i++) {
+      clonedSet.add(i);
+    }
+  }
 
   let hasNextSelection = false;
   let nextSelection: EditorSelection = null;

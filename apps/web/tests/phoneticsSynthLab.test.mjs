@@ -284,7 +284,10 @@ const {
   phoneticsSynthLabPlugin,
   synthesizeFromPlan
 } = await import('../src/plugins/builtin/phoneticsSynthLab/index.ts');
-const { buildPracticeDiagItems } = await import('../src/plugins/builtin/phoneticsSynthLab/uiPanel.js');
+const { buildPracticeDiagItems, createPluginController } = await import('../src/plugins/builtin/phoneticsSynthLab/uiPanel.js');
+const { MAX_SYNTH_DURATION_SEC, runPoleZeroBranch } = await import('../src/plugins/builtin/phoneticsSynthLab/dspKernel.js');
+const { buildDiffIntervals } = await import('../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js');
+const { getLanguageF0RefBase, writeDemoReferenceTiers } = await import('../src/plugins/builtin/phoneticsSynthLab/labModal.js');
 const {
   clearPluginHostBridgeHooks,
   initializePluginHost,
@@ -510,4 +513,166 @@ test('built-in phonetics.synth-lab synthesis, quiz creation, grading & style ove
   } finally {
     clearPluginHostBridgeHooks();
   }
+});
+
+test('dspKernel safety: bounded runPoleZeroBranch, voiceless breath gate, duration cap, NaN/f0Ref guard, and -33 dB ambient noise', () => {
+  for (const sr of [44100, 96000]) {
+    const n = Math.round(sr * 0.05);
+    const nyqX = new Float64Array(n);
+    for (let i = 0; i < n; i++) nyqX[i] = i % 2 === 0 ? 1.0 : -1.0;
+    const uBuf = new Float64Array(n);
+    const out = new Float64Array(n);
+    runPoleZeroBranch(nyqX, 2500, 150, 110, 35, sr, uBuf, out);
+    let maxNyq = 0;
+    for (let i = 0; i < n; i++) {
+      assert.ok(Number.isFinite(out[i]));
+      maxNyq = Math.max(maxNyq, Math.abs(out[i]));
+    }
+    const nyqDb = 20 * Math.log10(Math.max(1e-12, maxNyq));
+    assert.ok(nyqDb < 12.0, `runPoleZeroBranch Nyquist gain must stay bounded, got ${nyqDb.toFixed(2)} dB`);
+  }
+
+  // Pure voiceless breath must not be boosted 40x
+  const breathSynth = synthesizeFromPlan(
+    {
+      duration: 0.3,
+      voice: 'female',
+      f0Ref: 220,
+      vtScale: 1.0,
+      seed: 7,
+      noiseFloorDb: null,
+      knots: [
+        { t: 0, f0: 220, av: 0, ah: 0.06, rd: 1.3, f1: 500, f2: 1500, f3: 2600, f4: 3800 },
+        { t: 0.3, f0: 220, av: 0, ah: 0.06, rd: 1.3, f1: 500, f2: 1500, f3: 2600, f4: 3800 }
+      ],
+      landmarks: [],
+      stopClosures: [],
+      consonants: []
+    },
+    { sampleRate: 24000 }
+  );
+  let sq = 0;
+  for (let i = 0; i < breathSynth.pcm.length; i++) sq += breathSynth.pcm[i] * breathSynth.pcm[i];
+  const rms = Math.sqrt(sq / breathSynth.pcm.length);
+  assert.ok(rms < 0.05, `Pure voiceless breath RMS too loud: ${rms}`);
+
+  // Duration cap + NaN/f0Ref<=0 guard
+  const guarded = synthesizeFromPlan(
+    {
+      duration: 999,
+      voice: 'male',
+      f0Ref: -10,
+      vtScale: NaN,
+      seed: 1,
+      noiseFloorDb: NaN,
+      knots: [{ t: 0, f0: NaN, av: 0.8, rd: NaN, f1: NaN, f2: 1500, f3: 2600, f4: 3800 }],
+      landmarks: [],
+      stopClosures: [],
+      consonants: []
+    },
+    { sampleRate: 16000 }
+  );
+  assert.equal(guarded.duration, MAX_SYNTH_DURATION_SEC);
+  assert.ok(guarded.pcm.every((v) => Number.isFinite(v)));
+
+  // Ambient noise floor -33 dB must be genuinely louder than -48 dB
+  const compiled = compileMandarinUtterance('ba1', { voice: 'female' });
+  const sQuiet = synthesizeFromPlan({ ...compiled.plan, noiseFloorDb: -48 }, { sampleRate: 24000 });
+  const sAmb = synthesizeFromPlan({ ...compiled.plan, noiseFloorDb: -33 }, { sampleRate: 24000 });
+  const silN = Math.round(0.03 * 24000);
+  const rmsHead = (arr) => {
+    let s = 0;
+    for (let i = 0; i < silN; i++) s += arr[i] * arr[i];
+    return Math.sqrt(s / silN);
+  };
+  const diffDb = 20 * Math.log10(rmsHead(sAmb.pcm) / Math.max(1e-12, rmsHead(sQuiet.pcm)));
+  assert.ok(diffDb > 10.0, `Expected -33 dB ambient to exceed -48 dB by >10 dB, got ${diffDb.toFixed(1)} dB`);
+});
+
+test('gradingEngine blocks 250-cut spam exploit, resolves 1.5ms adjacent boundaries without ✓/red contradiction, and handles totalRef=0', () => {
+  const compiled = compileMandarinUtterance('ba1 pa1 ma1', { voice: 'female' });
+  const dur = compiled.groundTruth.duration;
+
+  const spamIntervals = [];
+  for (let i = 0; i < 251; i++) {
+    spamIntervals.push({ xmin: (dur * i) / 251, xmax: (dur * (i + 1)) / 251, text: '' });
+  }
+  for (const level of ['L1', 'L2', 'L3']) {
+    const g = gradeAnnotation({ studentIntervals: spamIntervals, groundTruth: compiled.groundTruth, level });
+    assert.ok(g.score < 15, `250-cut spam must score < 15 on ${level}, got ${g.score}`);
+    assert.equal(g.stars, 1);
+    assert.match(g.summary, /多切严重/);
+    assert.equal(g.evaluationMode, '声学边界切分精测（时间轴对齐）');
+  }
+
+  const refBounds = [];
+  for (let i = 0; i < compiled.groundTruth.phones.length - 1; i++) {
+    const t = compiled.groundTruth.phones[i].xmax;
+    if (t > 0.002 && t < dur - 0.002) refBounds.push(t);
+  }
+  const pts = [0, refBounds[0], refBounds[0] + 0.0015, ...refBounds.slice(1), dur].sort((a, b) => a - b);
+  const adjIntervals = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    adjIntervals.push({ xmin: pts[i], xmax: pts[i + 1], text: '' });
+  }
+  const adjGrade = gradeAnnotation({ studentIntervals: adjIntervals, groundTruth: compiled.groundTruth, level: 'L1' });
+  const diffs = buildDiffIntervals(adjGrade);
+  const style = buildGradingOverlayStyle(null, 0, 1, 2, adjGrade);
+  for (let idx = 0; idx < diffs.length; idx++) {
+    const ov = style.intervalOverrides.find((o) => o.tierIndex === 0 && o.itemIndex === idx);
+    assert.ok(!(diffs[idx].text === '✓' && ov?.style?.fillColor === '#FEE2E2'), 'Never emit ✓ on red interval');
+  }
+
+  const emptyGrade = gradeAnnotation({
+    studentIntervals: [{ xmin: 0, xmax: 0.5, text: '' }],
+    groundTruth: { duration: 0.5, phones: [{ label: '', role: 'sil', xmin: 0, xmax: 0.5 }], syllables: [], events: [] }
+  });
+  assert.equal(emptyGrade.score, 0);
+  assert.equal(emptyGrade.stars, 1);
+});
+
+test('cross-tab write guard, tier domain preservation, language f0RefBase, permissions, and disposeAll cleanup', async () => {
+  assert.ok(!phoneticsSynthLabPlugin.manifest.permissions.includes('job:background'));
+  assert.equal(getLanguageF0RefBase('zh', 'female'), 232);
+  assert.equal(getLanguageF0RefBase('ja', 'male'), 132);
+  assert.equal(getLanguageF0RefBase('en', 'female'), 212);
+
+  const compiled = compileMandarinUtterance('ba1', { voice: 'female' });
+  let activeTab = 'research-tab';
+  const draftDoc = {
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [{ kind: 'intervalTier', name: 'Research', xmin: 0, xmax: 5.0, intervals: [{ xmin: 0, xmax: 5.0, text: 'keep' }], points: [] }]
+  };
+  const mockCtx = {
+    document: {
+      getSnapshot: () => ({ tabId: activeTab, tg: draftDoc, mode: 'edit' }),
+      async commitMutation(mutator) {
+        return { ok: mutator(draftDoc) !== false };
+      }
+    }
+  };
+
+  const blocked = await writeDemoReferenceTiers(mockCtx, compiled.groundTruth, compiled.groundTruth.duration, 'demo-tab');
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.reason, 'tab-mismatch');
+  assert.equal(draftDoc.tiers.length, 1);
+
+  activeTab = 'demo-tab';
+  const written = await writeDemoReferenceTiers(mockCtx, compiled.groundTruth, compiled.groundTruth.duration, 'demo-tab');
+  assert.equal(written.ok, true);
+  assert.equal(draftDoc.xmax, 5.0);
+  for (const t of draftDoc.tiers) {
+    assert.equal(t.xmin, draftDoc.xmin);
+    assert.equal(t.xmax, draftDoc.xmax);
+  }
+
+  const ctrl = createPluginController();
+  ctrl.state.gradeResultsByTab.set('t1', { gradeResult: /** @type {any} */ ({}), studentTierIdx: 0, gtTierIdx: 1, readOnlyNotice: false });
+  ctrl.state.pendingDemoWrite = { tabId: 't1', groundTruth: compiled.groundTruth, duration: 0.5, label: 'x' };
+  ctrl.state.pendingQuizInit = { tabId: 't1', promptText: 'x', duration: 0.5 };
+  ctrl.disposeAll();
+  assert.equal(ctrl.state.gradeResultsByTab.size, 0);
+  assert.equal(ctrl.state.pendingDemoWrite, null);
+  assert.equal(ctrl.state.pendingQuizInit, null);
 });

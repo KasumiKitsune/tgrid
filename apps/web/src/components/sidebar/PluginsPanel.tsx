@@ -125,6 +125,110 @@ class PluginErrorBoundary extends Component<PluginErrorBoundaryProps, PluginErro
 // Schema-Driven Settings Form
 // ============================================================================
 
+function clampSettingNumber(n: number, min?: number, max?: number): number {
+  let out = n;
+  if (typeof min === 'number' && Number.isFinite(min)) {
+    out = Math.max(min, out);
+  }
+  if (typeof max === 'number' && Number.isFinite(max)) {
+    out = Math.min(max, out);
+  }
+  return out;
+}
+
+interface PluginNumberSettingInputProps {
+  value: number;
+  min?: number;
+  max?: number;
+  placeholder?: string;
+  onCommit: (next: number) => void;
+}
+
+const PluginNumberSettingInput: React.FC<PluginNumberSettingInputProps> = ({
+  value,
+  min,
+  max,
+  placeholder,
+  onCommit
+}) => {
+  const [draft, setDraft] = useState<string>(() => (Number.isFinite(value) ? String(value) : ''));
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(Number.isFinite(value) ? String(value) : '');
+    }
+  }, [value]);
+
+  const commitDraft = useCallback(
+    (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        setDraft(Number.isFinite(value) ? String(value) : '');
+        return;
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed)) {
+        setDraft(Number.isFinite(value) ? String(value) : '');
+        return;
+      }
+      const clamped = clampSettingNumber(parsed, min, max);
+      setDraft(String(clamped));
+      if (clamped !== value) {
+        onCommit(clamped);
+      }
+    },
+    [max, min, onCommit, value]
+  );
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      className="plugin-setting-input"
+      value={draft}
+      placeholder={placeholder}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        commitDraft(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur();
+        }
+      }}
+      onChange={(e) => {
+        const nextText = e.target.value;
+        // Allow intermediate empty, sign, or decimal typing without jumping to 0
+        if (!/^-?\d*\.?\d*$/.test(nextText.trim())) {
+          return;
+        }
+        setDraft(nextText);
+        const trimmed = nextText.trim();
+        if (
+          trimmed === '' ||
+          trimmed === '-' ||
+          trimmed === '.' ||
+          trimmed === '-.' ||
+          trimmed.endsWith('.')
+        ) {
+          return;
+        }
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed)) return;
+        const clamped = clampSettingNumber(parsed, min, max);
+        // Only live-commit while typing if already inside [min, max] so multi-digit input isn't clobbered
+        if (clamped === parsed) {
+          onCommit(clamped);
+        }
+      }}
+    />
+  );
+};
+
 interface PluginSettingsFormProps {
   pluginId: string;
   schema: PluginSettingField[];
@@ -230,22 +334,22 @@ const PluginSettingsForm: React.FC<PluginSettingsFormProps> = ({ pluginId, schem
         }
 
         if (field.type === 'number') {
+          const numericVal =
+            typeof curVal === 'number' && Number.isFinite(curVal)
+              ? curVal
+              : typeof field.defaultValue === 'number' && Number.isFinite(field.defaultValue)
+                ? field.defaultValue
+                : 0;
           return (
             <div key={field.key} className="plugin-setting-item">
               <div className="plugin-setting-row">
                 <span className="plugin-setting-label">{field.label}</span>
-                <input
-                  type="number"
-                  className="plugin-setting-input"
-                  value={Number(curVal)}
+                <PluginNumberSettingInput
+                  value={numericVal}
                   min={field.min}
                   max={field.max}
-                  step={field.step ?? 'any'}
                   placeholder={field.placeholder}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (Number.isFinite(n)) updateField(field.key, n);
-                  }}
+                  onCommit={(n) => updateField(field.key, n)}
                 />
               </div>
               {field.description && <div className="plugin-setting-desc">{field.description}</div>}

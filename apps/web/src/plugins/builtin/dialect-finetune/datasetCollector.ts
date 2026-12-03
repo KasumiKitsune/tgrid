@@ -20,19 +20,32 @@ const SILENCE_MARKERS = new Set([
   'spn',
   'nsn',
   'pau',
+  'unk',
   '<pau>',
   '<sil>',
   '<sp>',
+  '<nsn>',
+  '<unk>',
   '[sil]',
+  '[sp]',
   '[pau]',
   '[pause]',
+  '[breath]',
+  '[noise]',
+  '[cough]',
+  '[laugh]',
+  '[sigh]',
   'silence',
   'pause',
   '静音',
   '停顿',
   '空白',
-  '#'
+  '#',
+  '_',
+  '...'
 ]);
+
+const BOUNDARY_EDGE_EPS = 1e-4;
 
 export interface IntervalTierInfo {
   index: number;
@@ -45,7 +58,12 @@ export interface ExtractedAnnotationTargets {
   phoneBoundsSec: number[];
   sylBoundsSec: number[];
   speechSpansSec: Array<[number, number]>;
+  /** Supervised spans passed to seg sessions (restricted to phone spans when dual-tier coverage is imbalanced under blankIsSilence=false) */
+  segSpeechSpansSec: Array<[number, number]>;
   speechSec: number;
+  sylSpeechSec: number;
+  phoneSpeechSec: number;
+  tierCoverageImbalance: boolean;
   boundaryCount: number;
   spanCount: number;
   usedAnyTier: boolean;
@@ -55,6 +73,9 @@ export interface ReadinessStats {
   fileCount: number;
   annotatedFileCount: number;
   speechSec: number;
+  sylSpeechSec: number;
+  phoneSpeechSec: number;
+  tierCoverageImbalance: boolean;
   boundaryCount: number;
   spanCount: number;
   hasAudio: boolean;
@@ -73,7 +94,7 @@ export interface FeedSessionsResult {
 
 export function isSilenceOrEmptyMarker(raw: string): boolean {
   const norm = raw.trim().toLowerCase();
-  return SILENCE_MARKERS.has(norm);
+  return SILENCE_MARKERS.has(norm) || /^\.{2,}$/.test(norm);
 }
 
 export function collectIntervalTiers(tg: TextGrid): IntervalTierInfo[] {
@@ -174,9 +195,18 @@ function mergeSpeechSpans(
   return merged;
 }
 
+function sumSpanDuration(spans: ReadonlyArray<[number, number]>): number {
+  let total = 0;
+  for (const [s0, s1] of spans) {
+    total += s1 - s0;
+  }
+  return total;
+}
+
 function extractTierBoundsAndSpans(
   tier: Tier | undefined,
-  audioOffsetSec: number
+  audioOffsetSec: number,
+  durationSec?: number
 ): { bounds: number[]; spans: Array<[number, number]> } {
   if (!tier || tier.kind !== 'intervalTier') {
     return { bounds: [], spans: [] };
@@ -184,6 +214,10 @@ function extractTierBoundsAndSpans(
   const bounds: number[] = [];
   const spans: Array<[number, number]> = [];
   const offset = Number.isFinite(audioOffsetSec) ? audioOffsetSec : 0;
+  const maxBound =
+    durationSec !== undefined && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : Math.max(0, tier.xmax - offset);
 
   for (const iv of tier.intervals) {
     if (!Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax)) continue;
@@ -194,7 +228,13 @@ function extractTierBoundsAndSpans(
     const s1 = Math.max(0, iv.xmax - offset);
     if (s1 <= s0 + 1e-6) continue;
 
-    bounds.push(s0, s1);
+    // Exclude outer file edges (0.0 and duration) to stay aligned with Rust finetune.rs clean_bounds
+    if (s0 > BOUNDARY_EDGE_EPS && s0 < maxBound - BOUNDARY_EDGE_EPS) {
+      bounds.push(s0);
+    }
+    if (s1 > BOUNDARY_EDGE_EPS && s1 < maxBound - BOUNDARY_EDGE_EPS) {
+      bounds.push(s1);
+    }
     spans.push([s0, s1]);
   }
 
@@ -207,23 +247,46 @@ export function extractTargetsFromTextGrid(
     sylTierName: string | null;
     phoneTierName: string | null;
     audioOffsetSec?: number;
+    audioDurationSec?: number;
+    blankIsSilence?: boolean;
   }
 ): ExtractedAnnotationTargets {
   const offset = opts.audioOffsetSec ?? 0;
+  const effectiveDuration =
+    opts.audioDurationSec !== undefined &&
+    Number.isFinite(opts.audioDurationSec) &&
+    opts.audioDurationSec > 0
+      ? opts.audioDurationSec
+      : Math.max(0, tg.xmax - offset);
+
   const sylTier = findTierByName(tg, opts.sylTierName);
   const phoneTier = findTierByName(tg, opts.phoneTierName);
 
-  const sylRes = extractTierBoundsAndSpans(sylTier, offset);
-  const phoneRes = extractTierBoundsAndSpans(phoneTier, offset);
+  const sylRes = extractTierBoundsAndSpans(sylTier, offset, effectiveDuration);
+  const phoneRes = extractTierBoundsAndSpans(phoneTier, offset, effectiveDuration);
 
   const sylBoundsSec = dedupeSortedBounds(sylRes.bounds);
   const phoneBoundsSec = dedupeSortedBounds(phoneRes.bounds);
+
+  const sylSpansMerged = mergeSpeechSpans(sylRes.spans);
+  const phoneSpansMerged = mergeSpeechSpans(phoneRes.spans);
   const speechSpansSec = mergeSpeechSpans([...sylRes.spans, ...phoneRes.spans]);
 
-  let speechSec = 0;
-  for (const [s0, s1] of speechSpansSec) {
-    speechSec += s1 - s0;
-  }
+  const sylSpeechSec = sumSpanDuration(sylSpansMerged);
+  const phoneSpeechSec = sumSpanDuration(phoneSpansMerged);
+  const speechSec = sumSpanDuration(speechSpansSec);
+
+  const bothTiersSelected = Boolean(sylTier && phoneTier);
+  const tierCoverageImbalance =
+    bothTiersSelected && sylSpeechSec > 0.1 && phoneSpeechSec < sylSpeechSec * 0.5;
+
+  // When both tiers are selected and blankIsSilence === false, restrict seg supervised mask
+  // to phone-annotated spans whenever phone coverage is far below syllable coverage so
+  // unannotated phone intervals aren't treated as negative phone-boundary regions.
+  const segSpeechSpansSec =
+    opts.blankIsSilence === false && tierCoverageImbalance && phoneSpansMerged.length > 0
+      ? phoneSpansMerged
+      : speechSpansSec;
 
   const allUniqueBounds = dedupeSortedBounds([...sylBoundsSec, ...phoneBoundsSec]);
 
@@ -231,7 +294,11 @@ export function extractTargetsFromTextGrid(
     phoneBoundsSec,
     sylBoundsSec,
     speechSpansSec,
+    segSpeechSpansSec,
     speechSec,
+    sylSpeechSec,
+    phoneSpeechSec,
+    tierCoverageImbalance,
     boundaryCount: allUniqueBounds.length,
     spanCount: speechSpansSec.length,
     usedAnyTier: Boolean(sylTier || phoneTier)
@@ -250,6 +317,65 @@ export function formatDurationPlain(sec: number): string {
 // ============================================================================
 // Corpus & Current Document TextGrid Helpers
 // ============================================================================
+
+function inferCorpusItemAudioOffset(
+  tg: TextGrid,
+  itemDuration: number | null,
+  isActiveItem: boolean,
+  activeOffset: number
+): number {
+  if (isActiveItem) {
+    return Number.isFinite(activeOffset) ? activeOffset : 0;
+  }
+  if (
+    Number.isFinite(tg.xmin) &&
+    Number.isFinite(tg.xmax) &&
+    tg.xmin > 0.05 &&
+    itemDuration !== null &&
+    Number.isFinite(itemDuration) &&
+    itemDuration > 0
+  ) {
+    const tgSpan = tg.xmax - tg.xmin;
+    if (Math.abs(tgSpan - itemDuration) <= Math.max(0.2, itemDuration * 0.05)) {
+      return tg.xmin;
+    }
+  }
+  return 0;
+}
+
+function shouldPreferInMemoryPcmForActiveAudio(
+  activeBuffer: AudioBuffer | null,
+  activeMeta: { name: string; duration: number; nativePath: string | null },
+  diskAudioPath: string | null,
+  diskItemDuration?: number | null
+): boolean {
+  if (!activeBuffer) return false;
+  if (!diskAudioPath || !diskAudioPath.toLowerCase().endsWith('.wav')) return true;
+  if (!activeMeta.nativePath || activeMeta.nativePath !== diskAudioPath) return true;
+  if (
+    activeMeta.name &&
+    !diskAudioPath.toLowerCase().endsWith(activeMeta.name.toLowerCase())
+  ) {
+    return true;
+  }
+  if (
+    diskItemDuration !== undefined &&
+    diskItemDuration !== null &&
+    Number.isFinite(diskItemDuration) &&
+    diskItemDuration > 0 &&
+    Math.abs(activeBuffer.duration - diskItemDuration) > 0.05
+  ) {
+    return true;
+  }
+  if (
+    Number.isFinite(activeMeta.duration) &&
+    activeMeta.duration > 0 &&
+    Math.abs(activeBuffer.duration - activeMeta.duration) > 0.05
+  ) {
+    return true;
+  }
+  return false;
+}
 
 async function readCorpusItemTextGridWithDraft(
   ctx: PluginContext,
@@ -275,24 +401,36 @@ export function computeCurrentDocReadiness(
   ctx: PluginContext,
   snapshot: PluginDocumentSnapshot,
   sylTierName: string | null,
-  phoneTierName: string | null
+  phoneTierName: string | null,
+  blankIsSilence = false
 ): ReadinessStats {
   const audioMeta = ctx.audio.getActiveAudioMeta();
+  const activeBuf = ctx.audio.getAudioBuffer();
   const hasAudio = Boolean(
-    ctx.audio.getAudioBuffer() ||
-      (audioMeta.nativePath && audioMeta.nativePath.toLowerCase().endsWith('.wav'))
+    activeBuf || (audioMeta.nativePath && audioMeta.nativePath.toLowerCase().endsWith('.wav'))
   );
+  const audioDurationSec =
+    activeBuf && Number.isFinite(activeBuf.duration) && activeBuf.duration > 0
+      ? activeBuf.duration
+      : Number.isFinite(audioMeta.duration) && audioMeta.duration > 0
+        ? audioMeta.duration
+        : undefined;
   const tiers = collectIntervalTiers(snapshot.tg);
   const extracted = extractTargetsFromTextGrid(snapshot.tg, {
     sylTierName,
     phoneTierName,
-    audioOffsetSec: audioMeta.offset
+    audioOffsetSec: audioMeta.offset,
+    audioDurationSec,
+    blankIsSilence
   });
 
   return {
     fileCount: 1,
     annotatedFileCount: extracted.boundaryCount > 0 || extracted.spanCount > 0 ? 1 : 0,
     speechSec: extracted.speechSec,
+    sylSpeechSec: extracted.sylSpeechSec,
+    phoneSpeechSec: extracted.phoneSpeechSec,
+    tierCoverageImbalance: extracted.tierCoverageImbalance,
     boundaryCount: extracted.boundaryCount,
     spanCount: extracted.spanCount,
     hasAudio,
@@ -304,7 +442,8 @@ export async function scanCorpusReadiness(
   ctx: PluginContext,
   sylTierName: string | null,
   phoneTierName: string | null,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  blankIsSilence = false
 ): Promise<ReadinessStats> {
   const corpus = ctx.corpus.getActiveCorpus();
   if (!corpus) {
@@ -312,6 +451,9 @@ export async function scanCorpusReadiness(
       fileCount: 0,
       annotatedFileCount: 0,
       speechSec: 0,
+      sylSpeechSec: 0,
+      phoneSpeechSec: 0,
+      tierCoverageImbalance: false,
       boundaryCount: 0,
       spanCount: 0,
       hasAudio: false,
@@ -323,17 +465,46 @@ export async function scanCorpusReadiness(
     .listItems()
     .filter((item) => !item.missing && item.status !== 'trash');
 
+  const adapter = getCorpusAdapter(corpus.projectId);
+  const activeAudioMeta = ctx.audio.getActiveAudioMeta();
+  const activeAudioBuf = ctx.audio.getAudioBuffer();
+
   const tierNameCounts = new Map<string, number>();
   let annotatedFileCount = 0;
   let speechSec = 0;
+  let sylSpeechSec = 0;
+  let phoneSpeechSec = 0;
   let boundaryCount = 0;
   let spanCount = 0;
+  let hasAudio = false;
 
   for (let i = 0; i < items.length; i++) {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     const item = items[i];
+    const isActiveItem = corpus.activeItemId === item.id;
+
+    if (!hasAudio) {
+      if (isActiveItem && (activeAudioBuf || activeAudioMeta.nativePath)) {
+        hasAudio = true;
+      } else if (item.audioRelPath && item.audioRelPath.trim().length > 0) {
+        const nativePaths = ctx.corpus.resolveItemNativePaths(item.id);
+        if (nativePaths?.audioPath || (item.duration !== null && item.duration > 0)) {
+          hasAudio = true;
+        } else if (adapter) {
+          try {
+            const st = await adapter.statFile(item.audioRelPath);
+            if (st.exists && st.size > 0) {
+              hasAudio = true;
+            }
+          } catch {
+            // ignore stat error and keep checking other items
+          }
+        }
+      }
+    }
+
     const tg = await readCorpusItemTextGridWithDraft(
       ctx,
       corpus.projectId,
@@ -347,15 +518,30 @@ export async function scanCorpusReadiness(
       tierNameCounts.set(t.name, (tierNameCounts.get(t.name) ?? 0) + 1);
     }
 
+    const itemDuration =
+      isActiveItem && activeAudioBuf && Number.isFinite(activeAudioBuf.duration) && activeAudioBuf.duration > 0
+        ? activeAudioBuf.duration
+        : item.duration;
+    const itemOffset = inferCorpusItemAudioOffset(
+      tg,
+      itemDuration,
+      isActiveItem,
+      activeAudioMeta.offset
+    );
+
     const targets = extractTargetsFromTextGrid(tg, {
       sylTierName,
       phoneTierName,
-      audioOffsetSec: 0
+      audioOffsetSec: itemOffset,
+      audioDurationSec: itemDuration !== null && itemDuration > 0 ? itemDuration : undefined,
+      blankIsSilence
     });
 
     if (targets.boundaryCount > 0 || targets.spanCount > 0) {
       annotatedFileCount++;
       speechSec += targets.speechSec;
+      sylSpeechSec += targets.sylSpeechSec;
+      phoneSpeechSec += targets.phoneSpeechSec;
       boundaryCount += targets.boundaryCount;
       spanCount += targets.spanCount;
     }
@@ -369,13 +555,21 @@ export async function scanCorpusReadiness(
     .sort((a, b) => b[1] - a[1])
     .map(([name]) => name);
 
+  const tierCoverageImbalance =
+    Boolean(sylTierName && phoneTierName) &&
+    sylSpeechSec > 0.1 &&
+    phoneSpeechSec < sylSpeechSec * 0.5;
+
   return {
     fileCount: items.length,
     annotatedFileCount,
     speechSec,
+    sylSpeechSec,
+    phoneSpeechSec,
+    tierCoverageImbalance,
     boundaryCount,
     spanCount,
-    hasAudio: items.length > 0,
+    hasAudio,
     tierNames
   };
 }
@@ -394,19 +588,35 @@ function createDecodeAudioContext(): AudioContext {
   const AC =
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  return new AC();
+  try {
+    return new AC({ sampleRate: 16000 });
+  } catch {
+    return new AC();
+  }
 }
 
 export async function collectAndFeedSamples(opts: {
   ctx: PluginContext;
   sessionIds: number[];
+  sessionKinds?: Readonly<Record<number, 'seg' | 'vad'>>;
   sourceMode: 'current' | 'corpus';
   sylTierName: string | null;
   phoneTierName: string | null;
+  blankIsSilence?: boolean;
   signal: AbortSignal;
   onProgress: (stage: string, ratio: number) => void;
 }): Promise<FeedSessionsResult> {
-  const { ctx, sessionIds, sourceMode, sylTierName, phoneTierName, signal, onProgress } = opts;
+  const {
+    ctx,
+    sessionIds,
+    sessionKinds,
+    sourceMode,
+    sylTierName,
+    phoneTierName,
+    blankIsSilence = false,
+    signal,
+    onProgress
+  } = opts;
   const bridge = getPlatformBridge();
 
   let decodeCtx: AudioContext | null = null;
@@ -439,6 +649,9 @@ export async function collectAndFeedSamples(opts: {
         throw new DOMException('Aborted', 'AbortError');
       }
 
+      const spansForSession =
+        sessionKinds?.[sid] === 'seg' ? targets.segSpeechSpansSec : targets.speechSpansSec;
+
       let added = false;
       if (canTryWav && nativeWavPath) {
         try {
@@ -447,7 +660,7 @@ export async function collectAndFeedSamples(opts: {
             nativeWavPath,
             targets.phoneBoundsSec,
             targets.sylBoundsSec,
-            targets.speechSpansSec
+            spansForSession
           );
           if (stats !== null) {
             added = true;
@@ -471,7 +684,7 @@ export async function collectAndFeedSamples(opts: {
           cachedPcm.sampleRate,
           targets.phoneBoundsSec,
           targets.sylBoundsSec,
-          targets.speechSpansSec
+          spansForSession
         );
       }
     }
@@ -485,10 +698,19 @@ export async function collectAndFeedSamples(opts: {
 
       const snap = ctx.document.getSnapshot();
       const audioMeta = ctx.audio.getActiveAudioMeta();
+      const activeBuf = ctx.audio.getAudioBuffer();
+      const audioDurationSec =
+        activeBuf && Number.isFinite(activeBuf.duration) && activeBuf.duration > 0
+          ? activeBuf.duration
+          : Number.isFinite(audioMeta.duration) && audioMeta.duration > 0
+            ? audioMeta.duration
+            : undefined;
       const targets = extractTargetsFromTextGrid(snap.tg, {
         sylTierName,
         phoneTierName,
-        audioOffsetSec: audioMeta.offset
+        audioOffsetSec: audioMeta.offset,
+        audioDurationSec,
+        blankIsSilence
       });
 
       if (targets.boundaryCount === 0 && targets.spanCount === 0) {
@@ -498,8 +720,14 @@ export async function collectAndFeedSamples(opts: {
       onProgress('正在读取标注与音频 (1/1)…', 0.12);
       await yieldToUi();
 
+      const preferMemoryPcm = shouldPreferInMemoryPcmForActiveAudio(
+        activeBuf,
+        audioMeta,
+        audioMeta.nativePath
+      );
+
       const ok = await feedOneSample(
-        audioMeta.nativePath,
+        preferMemoryPcm ? null : audioMeta.nativePath,
         async () => {
           const slice = await ctx.audio.getMonoPcm();
           return slice ? { samples: slice.samples, sampleRate: slice.sampleRate } : null;
@@ -540,6 +768,8 @@ export async function collectAndFeedSamples(opts: {
     }
 
     const adapter = getCorpusAdapter(corpus.projectId);
+    const activeAudioMeta = ctx.audio.getActiveAudioMeta();
+    const activeAudioBuf = ctx.audio.getAudioBuffer();
     const total = items.length;
 
     for (let i = 0; i < total; i++) {
@@ -562,11 +792,25 @@ export async function collectAndFeedSamples(opts: {
       }
 
       const isActiveItem = corpus.activeItemId === item.id;
-      const activeOffset = isActiveItem ? ctx.audio.getActiveAudioMeta().offset : 0;
+      const itemDuration =
+        isActiveItem &&
+        activeAudioBuf &&
+        Number.isFinite(activeAudioBuf.duration) &&
+        activeAudioBuf.duration > 0
+          ? activeAudioBuf.duration
+          : item.duration;
+      const activeOffset = inferCorpusItemAudioOffset(
+        tg,
+        itemDuration,
+        isActiveItem,
+        activeAudioMeta.offset
+      );
       const targets = extractTargetsFromTextGrid(tg, {
         sylTierName,
         phoneTierName,
-        audioOffsetSec: activeOffset
+        audioOffsetSec: activeOffset,
+        audioDurationSec: itemDuration !== null && itemDuration > 0 ? itemDuration : undefined,
+        blankIsSilence
       });
 
       if (targets.boundaryCount === 0 && targets.spanCount === 0) {
@@ -576,14 +820,27 @@ export async function collectAndFeedSamples(opts: {
       }
 
       const nativePaths = ctx.corpus.resolveItemNativePaths(item.id);
+      const diskAudioPath = nativePaths?.audioPath ?? null;
+      const preferMemoryPcm =
+        isActiveItem &&
+        shouldPreferInMemoryPcmForActiveAudio(
+          activeAudioBuf,
+          activeAudioMeta,
+          diskAudioPath,
+          item.duration
+        );
+
       const ok = await feedOneSample(
-        nativePaths.audioPath,
+        preferMemoryPcm ? null : diskAudioPath,
         async () => {
-          if (isActiveItem && ctx.audio.getAudioBuffer()) {
+          if (isActiveItem && activeAudioBuf) {
             const slice = await ctx.audio.getMonoPcm();
             if (slice) {
               return { samples: slice.samples, sampleRate: slice.sampleRate };
             }
+          }
+          if (!item.audioRelPath || item.audioRelPath.trim().length === 0) {
+            return null;
           }
           const bytes = adapter
             ? await adapter.readFileIfExists(item.audioRelPath)

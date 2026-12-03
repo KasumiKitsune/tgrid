@@ -1,4 +1,5 @@
 import type { Disposable, PluginContext, PluginRibbonGroupSpec } from '../../types';
+import type { PhoneticsPrinciples } from './dspKernel.js';
 import type { GradeAnnotationResult } from './gradingEngine.js';
 import type { MandarinGroundTruth, PhoneticsVoice } from './mandarinFrontend.js';
 import type { LabLangDraft, PendingDemoWrite, PhoneticsLanguage } from './labModal.js';
@@ -15,6 +16,18 @@ export interface PhoneticsControllerState {
   tabMode: 'demo' | 'practice';
   voice: PhoneticsVoice;
   jaDevoicing: boolean;
+  labParams: {
+    f0Scale: number;
+    f0Span: number;
+    rdBias: number;
+    vtScale: number;
+    speed: number;
+    votBiasMs: number;
+    nasalBias: number;
+    f1Scale: number;
+    f2Scale: number;
+  };
+  labPrinciples: PhoneticsPrinciples;
   draftsByLang: Record<PhoneticsLanguage, LabLangDraft>;
   rawInput: string;
   pinyin: string;
@@ -80,7 +93,7 @@ export interface PhoneticsPluginController {
   saveActiveDraftToLang(): void;
   setLanguage(lang: PhoneticsLanguage): void;
   getActiveTabSession(ctx: PluginContext): PhoneticsPracticeSession | null;
-  auditionDemo(ctx: PluginContext): Promise<void>;
+  auditionDemo(ctx: PluginContext, options?: { forcePlay?: boolean }): Promise<void>;
   sendDemoToCanvas(ctx: PluginContext): Promise<void>;
   retryPendingDemoWrite(ctx: PluginContext): Promise<void>;
   openLab(ctx: PluginContext): void;

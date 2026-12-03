@@ -3,7 +3,7 @@ export interface PolyphoneCandidateOption {
   marked: string;
 }
 
-export type UtteranceItemKind = 'hanzi' | 'pause' | 'pinyin';
+export type UtteranceItemKind = 'hanzi' | 'pause' | 'pinyin' | 'number';
 
 export interface UtteranceResolvedItem {
   index: number;

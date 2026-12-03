@@ -296,34 +296,41 @@ async function idbLoadAllModelRows(): Promise<StoredModelProfileRow[]> {
     }));
   }
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (rows: StoredModelProfileRow[]) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(rows);
+    };
     try {
       const tx = db.transaction(STORE_MODEL_PROFILES, 'readonly');
       const req = tx.objectStore(STORE_MODEL_PROFILES).getAll();
+      let resultRows: StoredModelProfileRow[] = [];
       req.onsuccess = () => {
         const rawRows = Array.isArray(req.result) ? (req.result as StoredModelProfileRow[]) : [];
         const rows: StoredModelProfileRow[] = [];
-        memoryProfiles.clear();
         for (const row of rawRows) {
           if (row && typeof row.id === 'string' && row.meta && row.bytes) {
-            const normalized: StoredModelProfileRow = {
+            rows.push({
               id: row.id,
               meta: { ...row.meta },
               bytes: cloneUint8Array(row.bytes)
-            };
-            memoryProfiles.set(normalized.id, normalized);
-            rows.push(normalized);
+            });
           }
         }
-        resolve(rows);
+        resultRows = rows;
       };
-      req.onerror = () => {
-        resolve(Array.from(memoryProfiles.values()));
-      };
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => db.close();
+      req.onerror = () => finish([]);
+      tx.oncomplete = () => finish(resultRows);
+      tx.onerror = () => finish([]);
+      tx.onabort = () => finish([]);
     } catch {
-      db.close();
-      resolve(Array.from(memoryProfiles.values()));
+      finish([]);
     }
   });
 }
@@ -337,33 +344,37 @@ async function idbGetModelRow(id: string): Promise<StoredModelProfileRow | null>
       : null;
   }
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (row: StoredModelProfileRow | null) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      resolve(row);
+    };
     try {
       const tx = db.transaction(STORE_MODEL_PROFILES, 'readonly');
       const req = tx.objectStore(STORE_MODEL_PROFILES).get(id);
+      let resultRow: StoredModelProfileRow | null = null;
       req.onsuccess = () => {
         const row = req.result as StoredModelProfileRow | undefined;
-        if (!row || !row.meta || !row.bytes) {
-          resolve(null);
-          return;
+        if (row && row.meta && row.bytes) {
+          resultRow = {
+            id: row.id,
+            meta: { ...row.meta },
+            bytes: cloneUint8Array(row.bytes)
+          };
         }
-        const normalized: StoredModelProfileRow = {
-          id: row.id,
-          meta: { ...row.meta },
-          bytes: cloneUint8Array(row.bytes)
-        };
-        memoryProfiles.set(normalized.id, normalized);
-        resolve(normalized);
       };
-      req.onerror = () => {
-        const mem = memoryProfiles.get(id);
-        resolve(mem ? { id: mem.id, meta: { ...mem.meta }, bytes: mem.bytes.slice() } : null);
-      };
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => db.close();
+      req.onerror = () => finish(null);
+      tx.oncomplete = () => finish(resultRow);
+      tx.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      db.close();
-      const mem = memoryProfiles.get(id);
-      resolve(mem ? { id: mem.id, meta: { ...mem.meta }, bytes: mem.bytes.slice() } : null);
+      finish(null);
     }
   });
 }
@@ -374,47 +385,71 @@ async function idbPutModelRow(row: StoredModelProfileRow): Promise<void> {
     meta: { ...row.meta },
     bytes: row.bytes.slice()
   };
-  memoryProfiles.set(normalized.id, normalized);
   const db = await openModelDb();
-  if (!db) return;
-  return new Promise((resolve) => {
+  if (!db) {
+    memoryProfiles.set(normalized.id, normalized);
+    return;
+  }
+  memoryProfiles.delete(normalized.id);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      if (err !== undefined) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
     try {
       const tx = db.transaction(STORE_MODEL_PROFILES, 'readwrite');
       tx.objectStore(STORE_MODEL_PROFILES).put(normalized);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
+      tx.oncomplete = () => finish();
+      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
 
 async function idbDeleteModelRow(id: string): Promise<void> {
-  memoryProfiles.delete(id);
   const db = await openModelDb();
-  if (!db) return;
-  return new Promise((resolve) => {
+  if (!db) {
+    memoryProfiles.delete(id);
+    return;
+  }
+  memoryProfiles.delete(id);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      if (err !== undefined) {
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
     try {
       const tx = db.transaction(STORE_MODEL_PROFILES, 'readwrite');
       tx.objectStore(STORE_MODEL_PROFILES).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
+      tx.oncomplete = () => finish();
+      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
     }
   });
 }
@@ -516,22 +551,30 @@ export function getModelBridgeHooks(): ModelBridgeHooks {
 }
 
 async function syncSingleActiveModel(kind: ModelKind, id: string): Promise<void> {
+  const isStillActiveTarget = (): boolean => {
+    const cur = useModelProfileStore.getState();
+    return kind === 'seg' ? cur.activeSegId === id : cur.activeVadId === id;
+  };
   try {
     const row = await idbGetModelRow(id);
+    if (!isStillActiveTarget()) return;
     if (!row || row.meta.kind !== kind) return;
     const pushed = await pushModelBytesToBridge(kind, row.bytes, id);
+    if (!isStillActiveTarget()) return;
     if (pushed) {
       if (kind === 'seg') appliedSegId = id;
       else appliedVadId = id;
       invalidateCachesForKind(kind);
     }
   } catch {
+    if (!isStillActiveTarget()) return;
     // Fall back safely to built-in model if previously saved weights fail to load
     try {
       await resetModelInBridge(kind);
     } catch {
       // ignore
     }
+    if (!isStillActiveTarget()) return;
     if (kind === 'seg') {
       appliedSegId = null;
       useModelProfileStore.setState((s) => {
@@ -714,16 +757,23 @@ export const useModelProfileStore = create<ModelProfileStoreState>((set, get) =>
         }
 
         const bytesCopy = input.bytes.slice();
-        const id = generateProfileId(input.kind);
-        const name = normalizeDisplayName(input.name, defaultModelName(input.kind));
+        const header = parseTgnnV2Header(bytesCopy);
+        if (header.kind !== input.kind) {
+          throw new Error(
+            `模型架构与目标类型不匹配：文件内容为 ${header.kind} 模型，不能作为 ${input.kind} 模型保存`
+          );
+        }
+        const effectiveTag = input.modelTag || header.modelTag || undefined;
+        const id = generateProfileId(header.kind);
+        const name = normalizeDisplayName(input.name, defaultModelName(header.kind));
         const profile: CustomModelProfile = {
           id,
           name,
-          kind: input.kind,
+          kind: header.kind,
           createdAt: Date.now(),
           sizeBytes: bytesCopy.byteLength,
           source: input.source,
-          ...(input.modelTag ? { modelTag: input.modelTag } : {}),
+          ...(effectiveTag ? { modelTag: effectiveTag } : {}),
           ...(input.summary ? { summary: { ...input.summary } } : {})
         };
 
@@ -798,8 +848,7 @@ export const useModelProfileStore = create<ModelProfileStoreState>((set, get) =>
           }
         }
 
-        const kind: ModelKind =
-          profile.kind === 'seg' || profile.kind === 'vad' ? profile.kind : validatedKind;
+        const kind: ModelKind = validatedKind;
         const id =
           typeof profile.id === 'string' && profile.id.trim().length > 0
             ? profile.id.trim()

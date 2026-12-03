@@ -15,6 +15,8 @@ export interface AcousticSplitRequest {
   useNn?: boolean;
   pauseAfterIndices?: readonly number[];
   pinnedCuts?: readonly PinnedCut[];
+  /** Document audio timeline offset in seconds (defaults to 0 when omitted) */
+  audioOffset?: number;
 }
 
 export interface AcousticSplitResponse {
@@ -55,13 +57,16 @@ export async function alignSplitBoundariesAcoustically(
     return null;
   }
 
+  const audioOffset = Number.isFinite(req.audioOffset) ? req.audioOffset! : 0;
+  const relXmin = xmin - audioOffset;
+  const relXmax = xmax - audioOffset;
   const startIdx = Math.max(
     0,
-    Math.min(totalSamples, Math.floor((xmin - SLICE_PAD_SEC) * sampleRate))
+    Math.min(totalSamples, Math.floor((relXmin - SLICE_PAD_SEC) * sampleRate))
   );
   const endIdx = Math.max(
     startIdx,
-    Math.min(totalSamples, Math.ceil((xmax + SLICE_PAD_SEC) * sampleRate))
+    Math.min(totalSamples, Math.ceil((relXmax + SLICE_PAD_SEC) * sampleRate))
   );
   const sliceLen = endIdx - startIdx;
   if (sliceLen <= 0) {
@@ -90,7 +95,7 @@ export async function alignSplitBoundariesAcoustically(
   const bridge = getPlatformBridge();
   const res = await bridge.alignSplitBoundaries(mono, {
     sampleRate: Math.round(sampleRate),
-    samplesOriginSec: startIdx / sampleRate,
+    samplesOriginSec: audioOffset + startIdx / sampleRate,
     xmin,
     xmax,
     granularity,

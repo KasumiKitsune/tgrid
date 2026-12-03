@@ -252,7 +252,7 @@ test('Broad and Strict IPA presets + granular overrides + zero-initial + tone no
   const broadOpts = buildIpaOptionsFromConfig(broadCfg);
   assert.equal(pinyinSyllableToIpa('ci2', broadOpts), 'tsʰɹ\u0329˧˥');
   assert.equal(pinyinSyllableToIpa('zhi1', broadOpts), 'tʂɻ\u0329˥˥');
-  assert.equal(pinyinSyllableToIpa('ri4', broadOpts), 'ɻɻ\u0329˥˩');
+  assert.equal(pinyinSyllableToIpa('ri4', broadOpts), 'ɻ\u0329˥˩');
   assert.equal(pinyinSyllableToIpa('bo1', broadOpts), 'po˥˥');
   assert.equal(pinyinSyllableToIpa('tian1', broadOpts), 'tʰian˥˥');
 
@@ -429,10 +429,10 @@ test('Handles silence tags, digits, explicit tone overrides, Latin, and punctuat
   );
   assert.equal(keepDigitRes.pinyinText, 'dì 1 shēng 2026 nián');
 
-  // Explicit inline tone overrides (马35, 妈˥˥)
-  const toneOvRes = await convertMandarinText('马35 妈˥˥', cfg);
-  assert.equal(toneOvRes.pinyinText, 'má mā');
-  assert.equal(toneOvRes.ipaText, 'ma˧˥ ma˥˥');
+  // Explicit inline tone overrides: Chao tone letters on Hanzi (妈˥˥) & numeric tone on Latin Pinyin (ma35, lv4, ni214)
+  const toneOvRes = await convertMandarinText('ma35 妈˥˥ lv4 ni214', cfg);
+  assert.equal(toneOvRes.pinyinText, 'má mā lǜ nǐ');
+  assert.equal(toneOvRes.ipaText, 'ma˧˥ ma˥˥ ly˥˩ ni˨˩˦');
 
   // Latin passthrough vs skip in IPA
   const latinKeep = await convertMandarinText('测F0和VOT', cfg);
@@ -857,4 +857,175 @@ test('customDict suppresses polyphone warnings, supports 2-char erhua, and repor
   const diag = parseCustomDictWithDiagnostics('银行=yínháng\n好=hǎo\n花儿=huār\n坏行');
   assert.deepEqual(diag.dict, { 好: 'hǎo', 花儿: 'huār' });
   assert.equal(diag.errors.length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// 8. Block-6 Bugfix Regression Tests
+// ---------------------------------------------------------------------------
+
+test('Digits following ordinary Hanzi are NEVER swallowed as tone overrides', async () => {
+  const verbalCfg = createDefaultMandarinConfig({ digitMode: 'verbalize' });
+  const keepCfg = createDefaultMandarinConfig({ digitMode: 'keep' });
+
+  // Verbalize mode
+  assert.equal((await convertMandarinText('买了3本书', verbalCfg)).pinyinText, 'mǎi le sān běn shū');
+  assert.equal((await convertMandarinText('今年21岁', verbalCfg)).pinyinText, 'jīn nián èr shí yī suì');
+  assert.equal((await convertMandarinText('老张51岁', verbalCfg)).pinyinText, 'lǎo zhāng wǔ shí yī suì');
+  assert.equal((await convertMandarinText('北京35度', verbalCfg)).pinyinText, 'běi jīng sān shí wǔ dù');
+  assert.equal((await convertMandarinText('图3', verbalCfg)).pinyinText, 'tú sān');
+  assert.equal((await convertMandarinText('通道1', verbalCfg)).pinyinText, 'tōng dào yī');
+
+  // Keep mode preserves raw digits intact without altering preceding Hanzi tone
+  assert.equal((await convertMandarinText('买了3本书', keepCfg)).pinyinText, 'mǎi le 3 běn shū');
+  assert.equal((await convertMandarinText('今年21岁', keepCfg)).pinyinText, 'jīn nián 21 suì');
+  assert.equal((await convertMandarinText('老张51岁', keepCfg)).pinyinText, 'lǎo zhāng 51 suì');
+  assert.equal((await convertMandarinText('北京35度', keepCfg)).pinyinText, 'běi jīng 35 dù');
+  assert.equal((await convertMandarinText('图3', keepCfg)).pinyinText, 'tú 3');
+  assert.equal((await convertMandarinText('通道1', keepCfg)).pinyinText, 'tōng dào 1');
+
+  // Pure Latin Pinyin numeric tone suffixes still parse cleanly
+  const latPinyin = await convertMandarinText('ma3 lv4 ni214', keepCfg);
+  assert.equal(latPinyin.pinyinText, 'mǎ lǜ nǐ');
+  assert.equal(latPinyin.ipaText, 'ma˨˩˦ ly˥˩ ni˨˩˦');
+});
+
+test('Zero-initial e+erhua (鹅儿/飞蛾儿) outputs ɤ˞˧˥ and ri avoids double consonant in strict modes', async () => {
+  const strictCfg = createDefaultMandarinConfig({ ipaPreset: 'strict', erhua: 'auto' });
+
+  const eer = await convertMandarinText('鹅儿', strictCfg);
+  assert.equal(eer.pinyinText, "é'r");
+  assert.equal(eer.ipaText, 'ɤ˞˧˥');
+
+  const feieer = await convertMandarinText('飞蛾儿', strictCfg);
+  assert.equal(feieer.pinyinText, "fēi é'r");
+  assert.equal(feieer.ipaText, 'feɪ˥˥ ɤ˞˧˥');
+
+  // ri in strict-fricative & strict-approximant avoids ʐʐ̩ / ɻɻ̩ / ɻʐ̩
+  const strictOpts = buildIpaOptionsFromConfig(strictCfg);
+  assert.equal(pinyinSyllableToIpa('ri4', strictOpts), 'ʐ\u0329˥˩');
+
+  const broadOpts = buildIpaOptionsFromConfig(createDefaultMandarinConfig({ ipaPreset: 'broad' }));
+  assert.equal(pinyinSyllableToIpa('ri4', broadOpts), 'ɻ\u0329˥˩');
+
+  // Even mixed granular (rInitial: ɻ + apicalVowel: strict-fricative) stays coordinated without ɻʐ̩
+  const mixedOpts = buildIpaOptionsFromConfig(
+    createDefaultMandarinConfig({
+      ipaPreset: 'strict',
+      ipaGranular: { ...getPresetIpaGranular('strict'), rInitial: 'ɻ', apicalVowel: 'strict-fricative' }
+    })
+  );
+  assert.equal(pinyinSyllableToIpa('ri4', mixedOpts), 'ʐ\u0329˥˩');
+});
+
+test('Single-character interval TextGrid preserves cross-interval polyphone, neutral tone & sandhi context', async () => {
+  const tg = {
+    name: 'single_char.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'char',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          { xmin: 0.0, xmax: 0.3, text: '银' },
+          { xmin: 0.3, xmax: 0.6, text: '行' },
+          { xmin: 0.6, xmax: 0.9, text: 'sil' },
+          { xmin: 0.9, xmax: 1.2, text: '你' },
+          { xmin: 1.2, xmax: 1.5, text: '好' },
+          { xmin: 1.5, xmax: 1.8, text: '' },
+          { xmin: 1.8, xmax: 2.1, text: '走' },
+          { xmin: 2.1, xmax: 2.4, text: '了' },
+          { xmin: 2.4, xmax: 2.7, text: 'sil' },
+          { xmin: 2.7, xmax: 3.0, text: '一' },
+          { xmin: 3.0, xmax: 3.3, text: '个' },
+          { xmin: 3.3, xmax: 3.6, text: 'sil' },
+          { xmin: 3.6, xmax: 3.9, text: '不' },
+          { xmin: 3.9, xmax: 4.2, text: '是' },
+          // Gap > 0.15s between 4.2 and 4.4 -> must NOT sandhi across gap!
+          { xmin: 4.2, xmax: 4.4, text: '' },
+          { xmin: 4.4, xmax: 4.7, text: '你' },
+          { xmin: 4.7, xmax: 5.0, text: '' }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  const cfg = createDefaultMandarinConfig({
+    sourceTierIndex: 0,
+    alignMode: 'mirror-1to1',
+    writeMode: 'create-new',
+    generateIpa: false
+  });
+  const plan = await buildMandarinConversionPlan(tg, cfg);
+  const res = produceTgMutation(tg, (draft, ctx) => applyMandarinConversionPlan(draft, ctx, plan));
+  const pinyinTexts = res.nextTg.tiers[1].intervals.map((iv) => iv.text);
+
+  assert.deepEqual(pinyinTexts, [
+    'yín', 'háng', 'sil',
+    'ní', 'hǎo', '',
+    'zǒu', 'le', 'sil',
+    'yí', 'gè', 'sil',
+    'bú', 'shì', '',
+    'nǐ', ''
+  ]);
+
+  // Direct gap > 0.15s in selected intervals also breaks phrase sandhi
+  const gapTg = {
+    name: 'gap.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'char',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 0.0, xmax: 0.5, text: '你' },
+          { xmin: 0.5, xmax: 0.8, text: '' },
+          { xmin: 0.8, xmax: 1.3, text: '好' },
+          { xmin: 1.3, xmax: 2.0, text: '' }
+        ],
+        points: []
+      }
+    ]
+  };
+  const gapPlan = await buildMandarinConversionPlan(gapTg, cfg);
+  const gapRes = produceTgMutation(gapTg, (draft, ctx) =>
+    applyMandarinConversionPlan(draft, ctx, gapPlan)
+  );
+  assert.deepEqual(
+    gapRes.nextTg.tiers[1].intervals.map((iv) => iv.text),
+    ['nǐ', '', 'hǎo', '']
+  );
+});
+
+test('Advanced sandhi: 小展览馆 (1+[2]+1), 水很冷 (degree adv 1+2), 一不对 (bu before yi), and newline domain break', async () => {
+  const cfg = createDefaultMandarinConfig();
+  const halfCfg = createDefaultMandarinConfig({
+    sandhi: { thirdTone: true, halfThirdTone: true, yiSandhi: true, buSandhi: true }
+  });
+
+  // 4-char T3 respecting disyllabic word boundary: [小 [展览] 馆] -> xiǎo zhán lán guǎn
+  assert.equal((await convertMandarinText('小展览馆', cfg)).pinyinText, 'xiǎo zhán lán guǎn');
+
+  // 3-char T3 with middle degree adverb -> 1+2 grouping & half-third on first syllable
+  const shl = await convertMandarinText('水很冷', halfCfg);
+  assert.equal(shl.pinyinText, 'shuǐ hén lěng');
+  assert.equal(shl.ipaText, 'ʂuei˨˩ xən˧˥ ləŋ˨˩˦');
+
+  assert.equal((await convertMandarinText('酒很美', cfg)).pinyinText, 'jiǔ hén měi');
+  assert.equal((await convertMandarinText('雨很小', cfg)).pinyinText, 'yǔ hén xiǎo');
+
+  // 不 sandhi runs before 一 sandhi -> 一不对 / 一不去 -> yì bú duì / yì bú qù
+  assert.equal((await convertMandarinText('一不对', cfg)).pinyinText, 'yì bú duì');
+  assert.equal((await convertMandarinText('一不去', cfg)).pinyinText, 'yì bú qù');
+
+  // Newline and multi-space act as prosodic domain breaks (no cross-line sandhi)
+  assert.equal((await convertMandarinText('你\n好', cfg)).pinyinText, 'nǐ hǎo');
+  assert.equal((await convertMandarinText('买\n马', cfg)).pinyinText, 'mǎi mǎ');
+  assert.equal((await convertMandarinText('买  马', cfg)).pinyinText, 'mǎi mǎ');
 });

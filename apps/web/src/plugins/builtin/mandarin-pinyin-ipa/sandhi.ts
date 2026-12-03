@@ -119,6 +119,9 @@ const ONE_PLUS_TWO_PREFIXES = new Set([
   '我', '你', '很', '也', '只', '挺', '每', '某', '岂', '纸', '买', '找', '有', '好', '老', '小', '给', '请', '想'
 ]);
 
+// Degree adverbs in middle position of 3-T3 sequences (水很冷, 酒很美, 雨很小 -> [A [很 C]] 1+2)
+const DEGREE_ADVERBS = new Set(['很', '更', '最', '太', '挺', '真', '好']);
+
 // Always-neutral modal/structural particle readings when preceded by a Hanzi
 const PARTICLE_NEUTRAL_MAP: Record<string, string> = {
   的: 'de',
@@ -219,46 +222,7 @@ export function applyMandarinSandhi(
     }
   }
 
-  // Step 2: 一 (yi) sandhi
-  if (sandhiConfig.yiSandhi) {
-    for (let i = 0; i < n; i++) {
-      const cur = items[i];
-      if (!cur.isHanzi || cur.lockedTone || cur.char !== '一' || cur.bare !== 'yi') continue;
-      if (out[i].tone !== 1) continue;
-
-      const prev = i > 0 && items[i - 1].isHanzi && !items[i - 1].isDomainBreak ? items[i - 1] : null;
-      const next = i + 1 < n && items[i + 1].isHanzi && !items[i + 1].isDomainBreak ? items[i + 1] : null;
-
-      // V一V reduplication (看一看, 试一试, 想一想) -> neutral tone
-      if (prev && next && prev.char === next.char) {
-        out[i].tone = 0;
-        out[i].sandhiApplied = 'yi';
-        continue;
-      }
-
-      // Clause-final, ordinal (第一, 初一), or counting (一二三) -> retain T1
-      if (!next) continue;
-      if (prev && YI_CITATION_PREV.has(prev.char)) continue;
-      if (YI_COUNTING_NEXT.has(next.char) && (!prev || YI_CITATION_PREV.has(prev.char) || prev.char === '一')) {
-        continue;
-      }
-
-      // Check following tone (treat 个/下 etc. as underlying T4 even if neutralized)
-      const nextTone = out[i + 1].tone;
-      const isFollowingT4 =
-        nextTone === 4 || (nextTone === 0 && UNDERLYING_T4_AFTER_YI.has(next.char));
-
-      if (isFollowingT4) {
-        out[i].tone = 2;
-        out[i].sandhiApplied = 'yi';
-      } else if (nextTone === 1 || nextTone === 2 || nextTone === 3) {
-        out[i].tone = 4;
-        out[i].sandhiApplied = 'yi';
-      }
-    }
-  }
-
-  // Step 3: 不 (bu) sandhi
+  // Step 2: 不 (bu) sandhi (runs before 一 sandhi so 一不对 / 一不去 -> yì bú duì / yì bú qù)
   if (sandhiConfig.buSandhi) {
     for (let i = 0; i < n; i++) {
       const cur = items[i];
@@ -296,6 +260,45 @@ export function applyMandarinSandhi(
       if (next && out[i + 1].tone === 4) {
         out[i].tone = 2;
         out[i].sandhiApplied = 'bu';
+      }
+    }
+  }
+
+  // Step 3: 一 (yi) sandhi
+  if (sandhiConfig.yiSandhi) {
+    for (let i = 0; i < n; i++) {
+      const cur = items[i];
+      if (!cur.isHanzi || cur.lockedTone || cur.char !== '一' || cur.bare !== 'yi') continue;
+      if (out[i].tone !== 1) continue;
+
+      const prev = i > 0 && items[i - 1].isHanzi && !items[i - 1].isDomainBreak ? items[i - 1] : null;
+      const next = i + 1 < n && items[i + 1].isHanzi && !items[i + 1].isDomainBreak ? items[i + 1] : null;
+
+      // V一V reduplication (看一看, 试一试, 想一想) -> neutral tone
+      if (prev && next && prev.char === next.char) {
+        out[i].tone = 0;
+        out[i].sandhiApplied = 'yi';
+        continue;
+      }
+
+      // Clause-final, ordinal (第一, 初一), or counting (一二三) -> retain T1
+      if (!next) continue;
+      if (prev && YI_CITATION_PREV.has(prev.char)) continue;
+      if (YI_COUNTING_NEXT.has(next.char) && (!prev || YI_CITATION_PREV.has(prev.char) || prev.char === '一')) {
+        continue;
+      }
+
+      // Check following tone (treat 个/下 etc. as underlying T4 even if neutralized)
+      const nextTone = out[i + 1].tone;
+      const isFollowingT4 =
+        nextTone === 4 || (nextTone === 0 && UNDERLYING_T4_AFTER_YI.has(next.char));
+
+      if (isFollowingT4) {
+        out[i].tone = 2;
+        out[i].sandhiApplied = 'yi';
+      } else if (nextTone === 1 || nextTone === 2 || nextTone === 3) {
+        out[i].tone = 4;
+        out[i].sandhiApplied = 'yi';
       }
     }
   }
@@ -387,8 +390,9 @@ function applyThirdToneRunSandhi(
       return;
     }
 
-    // 1+2 grouping: [A [BC]] -> T3(half) T2 T3 (e.g. 纸老虎 -> zhǐ láo hǔ, 我很好 -> wǒ hén hǎo)
-    if (bcWord || bcLex || ONE_PLUS_TWO_PREFIXES.has(a.char)) {
+    // 1+2 grouping: [A [BC]] -> T3(half) T2 T3 (e.g. 纸老虎 -> zhǐ láo hǔ, 我很好 -> wǒ hén hǎo, 水很冷 -> shuǐ hén lěng)
+    const isDegreeAdvMid = DEGREE_ADVERBS.has(b.char) && !abWord && !abLex;
+    if (bcWord || bcLex || isDegreeAdvMid || ONE_PLUS_TWO_PREFIXES.has(a.char)) {
       setT3ToT2(items, out, start + 1);
       return;
     }
@@ -413,8 +417,19 @@ function applyThirdToneRunSandhi(
       feet.push([p, p + 3]);
       p += 3;
     } else if (rem === 4) {
-      feet.push([p, p + 2]);
-      feet.push([p + 2, p + 4]);
+      // Respect segmented/lexical word boundaries for [1 + [2 + 1]] or [1 + [3]] (e.g. 小[展览]馆 -> xiǎo zhán lán guǎn)
+      const firstIsStandalone = !isSameWord(items[p], items[p + 1]);
+      const midIsWord =
+        isSameWord(items[p + 1], items[p + 2]) ||
+        (!isSameWord(items[p + 2], items[p + 3]) &&
+          TWO_CHAR_T3_WORDS.has(items[p + 1].char + items[p + 2].char));
+      if (firstIsStandalone && midIsWord) {
+        feet.push([p, p + 1]);
+        feet.push([p + 1, p + 4]);
+      } else {
+        feet.push([p, p + 2]);
+        feet.push([p + 2, p + 4]);
+      }
       break;
     } else {
       feet.push([p, p + 2]);

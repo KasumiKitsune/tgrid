@@ -2,191 +2,250 @@ import React, { useId, useMemo } from 'react';
 import { UiIcon } from '../Icons';
 import type { PluginManifest } from '../../plugins/types';
 
-const INTERACTIVE_PARENT =
-  ':where(button, a, [role="button"], .hub-row-main):not(:disabled):not([aria-disabled="true"])';
+const SVG_NS = 'http://www.w3.org/2000/svg';
 
-function splitCssSelectors(selectorList: string): string[] {
-  const out: string[] = [];
-  let cur = '';
-  let depth = 0;
-  for (let i = 0; i < selectorList.length; i++) {
-    const ch = selectorList[i];
-    if (ch === '(' || ch === '[') depth++;
-    else if ((ch === ')' || ch === ']') && depth > 0) depth--;
-    if (ch === ',' && depth === 0) {
-      if (cur.trim()) out.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
+/** Strict whitelist of safe geometric/structural SVG elements (exact canonical SVG names). */
+const ALLOWED_SVG_TAGS = new Set<string>([
+  'svg',
+  'g',
+  'path',
+  'rect',
+  'circle',
+  'ellipse',
+  'line',
+  'polyline',
+  'polygon',
+  'defs',
+  'linearGradient',
+  'radialGradient',
+  'stop',
+  'clipPath',
+  'mask',
+  'use'
+]);
+
+/** Strict whitelist of safe SVG attributes (excluding all on* handlers and style). */
+const ALLOWED_COMMON_ATTRS = new Set<string>([
+  'id',
+  'class',
+  'fill',
+  'fill-opacity',
+  'fill-rule',
+  'stroke',
+  'stroke-width',
+  'stroke-opacity',
+  'stroke-linecap',
+  'stroke-linejoin',
+  'stroke-miterlimit',
+  'stroke-dasharray',
+  'stroke-dashoffset',
+  'opacity',
+  'transform',
+  'clip-path',
+  'clip-rule',
+  'mask',
+  'vector-effect',
+  'color',
+  'display',
+  'visibility',
+  'paint-order',
+  'shape-rendering'
+]);
+
+const ALLOWED_TAG_ATTRS: Record<string, ReadonlySet<string>> = {
+  svg: new Set(['viewBox', 'preserveAspectRatio']),
+  path: new Set(['d', 'pathLength']),
+  rect: new Set(['x', 'y', 'width', 'height', 'rx', 'ry', 'pathLength']),
+  circle: new Set(['cx', 'cy', 'r', 'pathLength']),
+  ellipse: new Set(['cx', 'cy', 'rx', 'ry', 'pathLength']),
+  line: new Set(['x1', 'y1', 'x2', 'y2', 'pathLength']),
+  polyline: new Set(['points', 'pathLength']),
+  polygon: new Set(['points', 'pathLength']),
+  linearGradient: new Set(['x1', 'y1', 'x2', 'y2', 'gradientUnits', 'gradientTransform', 'spreadMethod']),
+  radialGradient: new Set(['cx', 'cy', 'r', 'fx', 'fy', 'fr', 'gradientUnits', 'gradientTransform', 'spreadMethod']),
+  stop: new Set(['offset', 'stop-color', 'stop-opacity']),
+  clipPath: new Set(['clipPathUnits']),
+  mask: new Set(['x', 'y', 'width', 'height', 'maskUnits', 'maskContentUnits']),
+  use: new Set(['x', 'y', 'width', 'height', 'href', 'xlink:href'])
+};
+
+const VALID_ID_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]*$/;
+const SAFE_CLASS_TOKEN_RE = /^[a-zA-Z0-9_-]+$/;
+const DANGEROUS_URI_RE = /(?:javascript|vbscript|data)\s*:/i;
+const URL_FUNC_RE = /url\s*\(([^)]*)\)/gi;
+const LOCAL_HASH_REF_RE = /^\s*['"]?#([a-zA-Z_][a-zA-Z0-9_.:-]*)['"]?\s*$/;
+
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
 }
 
-function scopePluginSvgCss(
-  rawCss: string,
-  scopeClass: string,
-  rootClasses: readonly string[]
-): string {
-  const stripped = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
-  const out: string[] = [];
-  let i = 0;
-  const n = stripped.length;
-
-  const rewriteRootSelector = (clean: string): string[] | null => {
-    const roots = ['svg', ...rootClasses.map((c) => `.${c}`)];
-    for (const root of roots) {
-      if (clean === root) {
-        return [`.${scopeClass} > svg`];
-      }
-      if (clean.startsWith(`${root}:hover`) && /^($|[\s.#:>~+[])/.test(clean.slice(root.length + 6))) {
-        const rest = clean.slice(root.length + 6);
-        return [
-          `.${scopeClass}:hover > svg${rest}`,
-          `${INTERACTIVE_PARENT}:hover .${scopeClass} > svg${rest}`
-        ];
-      }
-      if (clean.startsWith(`${root}:active`) && /^($|[\s.#:>~+[])/.test(clean.slice(root.length + 7))) {
-        const rest = clean.slice(root.length + 7);
-        return [
-          `.${scopeClass}:active > svg${rest}`,
-          `${INTERACTIVE_PARENT}:active .${scopeClass} > svg${rest}`
-        ];
-      }
-      if (clean.startsWith(root) && /^[\s.#:>~+[]/.test(clean.slice(root.length))) {
-        const rest = clean.slice(root.length);
-        return [`.${scopeClass} > svg${rest}`];
-      }
-    }
+function sanitizeSvgAttrValue(
+  tagName: string,
+  attrName: string,
+  rawValue: string,
+  idPrefix: string
+): { name: string; value: string } | null {
+  const lowerName = attrName.toLowerCase();
+  // Explicitly reject event handlers and inline style attributes
+  if (lowerName.startsWith('on') || lowerName === 'style') {
     return null;
-  };
+  }
 
-  while (i < n) {
-    while (i < n && /\s/.test(stripped[i])) i++;
-    if (i >= n) break;
+  const tagSpecific = ALLOWED_TAG_ATTRS[tagName];
+  if (!ALLOWED_COMMON_ATTRS.has(attrName) && !(tagSpecific && tagSpecific.has(attrName))) {
+    return null;
+  }
 
-    const headerStart = i;
-    while (i < n && stripped[i] !== '{') i++;
-    if (i >= n) break;
-    const header = stripped.slice(headerStart, i).trim();
+  const trimmed = rawValue.trim();
+  if (!trimmed) return null;
 
-    let depth = 0;
-    const bodyStart = i + 1;
-    while (i < n) {
-      if (stripped[i] === '{') depth++;
-      else if (stripped[i] === '}') {
-        depth--;
-        if (depth === 0) break;
+  // Reject dangerous URI schemes or CSS expressions anywhere in attribute values
+  if (DANGEROUS_URI_RE.test(trimmed) || /expression\s*\(/i.test(trimmed)) {
+    return null;
+  }
+
+  if (attrName === 'id') {
+    if (!VALID_ID_RE.test(trimmed)) return null;
+    return { name: 'id', value: `${idPrefix}${trimmed}` };
+  }
+
+  if (attrName === 'class') {
+    const safeClasses = trimmed
+      .split(/\s+/)
+      .map((c) => c.trim())
+      .filter((c) => SAFE_CLASS_TOKEN_RE.test(c));
+    if (safeClasses.length === 0) return null;
+    return { name: 'class', value: safeClasses.join(' ') };
+  }
+
+  // <use> href / xlink:href may only point to same-document #id references
+  if (attrName === 'href' || attrName === 'xlink:href') {
+    if (tagName !== 'use') return null;
+    if (!trimmed.startsWith('#')) return null;
+    const targetId = trimmed.slice(1);
+    if (!VALID_ID_RE.test(targetId)) return null;
+    return { name: 'href', value: `#${idPrefix}${targetId}` };
+  }
+
+  // Any url(...) reference (e.g., fill, stroke, clip-path, mask) must be a same-document #id
+  if (/url\s*\(/i.test(trimmed)) {
+    let invalidUrl = false;
+    const rewritten = trimmed.replace(URL_FUNC_RE, (_match, inner: string) => {
+      const refMatch = inner.match(LOCAL_HASH_REF_RE);
+      if (!refMatch) {
+        invalidUrl = true;
+        return '';
       }
-      i++;
-    }
-    const body = stripped.slice(bodyStart, i).trim();
-    i++;
+      return `url(#${idPrefix}${refMatch[1]})`;
+    });
+    if (invalidUrl) return null;
+    return { name: attrName, value: rewritten };
+  }
 
-    if (!header || !body) continue;
-    if (header.startsWith('@keyframes')) {
-      out.push(`${header} { ${body} }`);
-      continue;
-    }
+  return { name: attrName, value: trimmed };
+}
 
-    const scopedSelectors: string[] = [];
-    for (const sel of splitCssSelectors(header)) {
-      const clean = sel.replace(/\s+/g, ' ').trim();
-      if (!clean) continue;
-      const rewritten = rewriteRootSelector(clean);
-      if (rewritten) {
-        scopedSelectors.push(...rewritten);
-      } else {
-        scopedSelectors.push(`.${scopeClass} ${clean}`);
-      }
-    }
+function serializeSanitizedSvgElement(
+  el: Element,
+  idPrefix: string,
+  isRoot: boolean
+): string {
+  const tagName = el.localName;
+  if (!ALLOWED_SVG_TAGS.has(tagName)) {
+    return '';
+  }
+  if (!isRoot && tagName === 'svg') {
+    // Disallow nested <svg> elements
+    return '';
+  }
 
-    if (scopedSelectors.length > 0) {
-      const safeBody = body.replace(/\bcursor\s*:\s*[^;]+;?/gi, '').trim();
-      if (safeBody) {
-        out.push(`${scopedSelectors.join(', ')} { ${safeBody} }`);
-      }
+  const attrsMap = new Map<string, string>();
+  let hasViewBox = false;
+
+  for (let i = 0; i < el.attributes.length; i++) {
+    const attr = el.attributes[i];
+    const attrName = attr.name;
+    const sanitized = sanitizeSvgAttrValue(tagName, attrName, attr.value, idPrefix);
+    if (!sanitized) continue;
+    if (sanitized.name === 'viewBox') {
+      hasViewBox = true;
+    }
+    attrsMap.set(sanitized.name, sanitized.value);
+  }
+
+  const serializedAttrs: string[] = [];
+  if (isRoot) {
+    serializedAttrs.push(`xmlns="${SVG_NS}"`);
+    if (!hasViewBox) {
+      serializedAttrs.push('viewBox="0 0 16 16"');
+    }
+  }
+  for (const [k, v] of attrsMap.entries()) {
+    serializedAttrs.push(`${k}="${escapeXmlAttr(v)}"`);
+  }
+  if (isRoot) {
+    serializedAttrs.push('aria-hidden="true"');
+  }
+
+  const childrenOut: string[] = [];
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    // Element nodes only (nodeType === 1); text/comment/CDATA/PI nodes are stripped
+    if (child.nodeType === 1) {
+      const chunk = serializeSanitizedSvgElement(child as Element, idPrefix, false);
+      if (chunk) childrenOut.push(chunk);
     }
   }
 
-  return out.join('\n');
+  const attrStr = serializedAttrs.length > 0 ? ` ${serializedAttrs.join(' ')}` : '';
+  if (childrenOut.length === 0 && !isRoot) {
+    return `<${tagName}${attrStr} />`;
+  }
+  return `<${tagName}${attrStr}>${childrenOut.join('')}</${tagName}>`;
 }
 
-function extractSvgAttr(attrs: string, name: string): string | null {
-  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(?:^|\\s)${escapedName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
-  const m = attrs.match(re);
-  if (!m) return null;
-  const raw = (m[1] ?? m[2] ?? '').trim();
-  if (!raw) return null;
-  const safe = raw.replace(/["'<>]/g, '').trim();
-  return safe || null;
-}
-
+/**
+ * Strictly sanitizes a plugin-supplied SVG string using DOMParser + recursive element/attribute
+ * whitelisting. Strips all scripting, style, foreignObject, animation, external URI, and event
+ * handler vectors. Safely returns `null` when DOMParser is unavailable (e.g. Node tests).
+ */
 export function sanitizeAndScopePluginSvg(
   rawSvg: string,
-  scopeClass: string,
+  _scopeClass: string,
   idPrefix: string,
-  options?: { stripStyle?: boolean }
+  _options?: { stripStyle?: boolean }
 ): string | null {
+  if (typeof rawSvg !== 'string') return null;
   const trimmed = rawSvg.trim();
-  const openMatch = trimmed.match(/<svg\b([^>]*)>/i);
-  const closeIdx = trimmed.lastIndexOf('</svg>');
-  if (!openMatch || closeIdx === -1) return null;
+  if (!trimmed) return null;
 
-  const openAttrs = openMatch[1];
-  const viewBox = extractSvgAttr(openAttrs, 'viewBox') ?? '0 0 16 16';
-  const fillVal = extractSvgAttr(openAttrs, 'fill');
-  const strokeVal = extractSvgAttr(openAttrs, 'stroke');
-  const strokeWidthVal = extractSvgAttr(openAttrs, 'stroke-width');
-  const strokeLinecapVal = extractSvgAttr(openAttrs, 'stroke-linecap');
-  const strokeLinejoinVal = extractSvgAttr(openAttrs, 'stroke-linejoin');
-  const classVal = extractSvgAttr(openAttrs, 'class');
+  // Safe fallback in Node / headless test environments without DOMParser
+  if (typeof DOMParser === 'undefined') {
+    return null;
+  }
 
-  const fillAttr = fillVal ? ` fill="${fillVal}"` : '';
-  const strokeAttr = strokeVal ? ` stroke="${strokeVal}"` : '';
-  const strokeWidthAttr = strokeWidthVal ? ` stroke-width="${strokeWidthVal}"` : '';
-  const strokeLinecapAttr = strokeLinecapVal ? ` stroke-linecap="${strokeLinecapVal}"` : '';
-  const strokeLinejoinAttr = strokeLinejoinVal ? ` stroke-linejoin="${strokeLinejoinVal}"` : '';
+  let doc: Document;
+  try {
+    doc = new DOMParser().parseFromString(trimmed, 'image/svg+xml');
+  } catch {
+    return null;
+  }
 
-  const rootClasses = classVal
-    ? classVal
-        .split(/\s+/)
-        .map((c) => c.trim())
-        .filter((c) => /^[a-zA-Z0-9_-]+$/.test(c))
-    : [];
-  const classAttr = rootClasses.length > 0 ? ` class="${rootClasses.join(' ')}"` : '';
+  if (!doc || !doc.documentElement) return null;
+  if (doc.getElementsByTagName('parsererror').length > 0) return null;
 
-  let inner = trimmed.slice(openMatch.index! + openMatch[0].length, closeIdx);
+  const root = doc.documentElement;
+  if (root.localName !== 'svg') return null;
+  if (root.namespaceURI && root.namespaceURI !== SVG_NS) return null;
 
-  // Strip scripts, foreignObject, and inline JS event handlers/URLs
-  inner = inner
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
-    .replace(/<foreignObject\b[^>]*>[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:xlink:)?href\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
-
-  // Strip or scope inline <style> rules so they cannot leak globally
-  const styleChunks: string[] = [];
-  inner = inner.replace(/<style[^>]*>([\s\S]*?)<\/style>/gi, (_m, cssText: string) => {
-    if (!options?.stripStyle && scopeClass) {
-      const scoped = scopePluginSvgCss(cssText, scopeClass, rootClasses);
-      if (scoped) styleChunks.push(scoped);
-    }
-    return '';
-  });
-
-  // Namespace internal IDs (both single- and double-quoted) to prevent collisions
-  inner = inner
-    .replace(/\bid\s*=\s*"([^"]+)"/g, `id="${idPrefix}$1"`)
-    .replace(/\bid\s*=\s*'([^']+)'/g, `id="${idPrefix}$1"`)
-    .replace(/url\(\s*['"]?#([^)'"]+)['"]?\s*\)/g, `url(#${idPrefix}$1)`)
-    .replace(/\b((?:xlink:)?href)\s*=\s*"#([^"]+)"/g, `$1="#${idPrefix}$2"`)
-    .replace(/\b((?:xlink:)?href)\s*=\s*'#([^']+)'/g, `$1="#${idPrefix}$2"`);
-
-  const styleBlock = styleChunks.length > 0 ? `<style>${styleChunks.join('\n')}</style>` : '';
-  return `<svg xmlns="http://www.w3.org/2000/svg"${classAttr} viewBox="${viewBox}"${fillAttr}${strokeAttr}${strokeWidthAttr}${strokeLinecapAttr}${strokeLinejoinAttr} aria-hidden="true">${styleBlock}${inner}</svg>`;
+  const safePrefix = idPrefix.replace(/[^a-zA-Z0-9_-]/g, '');
+  const sanitized = serializeSanitizedSvgElement(root, safePrefix, true);
+  return sanitized || null;
 }
 
 export function getPluginBadgeChar(manifest: PluginManifest): string {

@@ -8,6 +8,7 @@ export interface PhoneticsPrinciples {
 }
 
 export declare const DEFAULT_PRINCIPLES: Readonly<PhoneticsPrinciples>;
+export declare const MAX_SYNTH_DURATION_SEC: number;
 
 export interface SynthesisKnot {
   t: number;
@@ -64,6 +65,28 @@ export interface SynthesizePlanOptions {
   oversample?: number;
   principles?: Partial<PhoneticsPrinciples>;
 }
+
+export declare function runNormalFormResonator(
+  x: Float64Array | Float32Array | number[],
+  fArr: number | Float64Array | Float32Array | number[],
+  bwArr: number | Float64Array | Float32Array | number[],
+  sr: number,
+  out: Float64Array,
+  openEnv?: Float64Array | null,
+  avArr?: Float64Array | null,
+  deltaBwOpen?: number
+): Float64Array;
+
+export declare function runPoleZeroBranch(
+  x: Float64Array | Float32Array | number[],
+  fpArr: number | Float64Array | Float32Array | number[],
+  bwpArr: number | Float64Array | Float32Array | number[],
+  fzArr: number | Float64Array | Float32Array | number[],
+  bwzArr: number | Float64Array | Float32Array | number[],
+  sr: number,
+  uBuf: Float64Array,
+  out: Float64Array
+): Float64Array;
 
 export declare function synthesizeFromPlan(
   plan: SynthesisPlan,

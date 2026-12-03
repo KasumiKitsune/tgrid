@@ -269,3 +269,66 @@ test('rare readings, interjections, and erhua edge cases compile cleanly without
     assertCompilesAndSynthesizes(res, phrase);
   }
 });
+
+test('Arabic numbers convert to Mandarin year/cardinal readings without silent drop', () => {
+  const yr = resolveUtteranceInput('2026年');
+  assert.equal(yr.hasHanzi, true);
+  assert.equal(yr.pinyin, 'er4 ling2 er4 liu4 nian2');
+  assert.equal(yr.displayText, '二零二六年');
+  assertCompilesAndSynthesizes(yr, '2026年');
+
+  const dt = resolveUtteranceInput('3月15日');
+  assert.equal(dt.pinyin, 'san1 yue4 shi2 wu3 ri4');
+  assert.equal(dt.displayText, '三月十五日');
+  assertCompilesAndSynthesizes(dt, '3月15日');
+
+  const price = resolveUtteranceInput('100块');
+  assert.equal(price.pinyin, 'yi1 bai3 kuai4');
+  assert.equal(price.displayText, '一百块');
+  assertCompilesAndSynthesizes(price, '100块');
+});
+
+test('high-frequency neutral-tone words and potential complement 看不见 resolve with tone 5', () => {
+  const neutralPairs = [
+    ['东西', 'dong1 xi5'],
+    ['知道', 'zhi1 dao5'],
+    ['先生', 'xian1 sheng5'],
+    ['朋友', 'peng2 you5'],
+    ['地方', 'di4 fang5'],
+    ['玻璃', 'bo1 li5'],
+    ['葡萄', 'pu2 tao5'],
+    ['时候', 'shi2 hou5'],
+    ['什么', 'shen2 me5'],
+    ['怎么', 'zen3 me5'],
+    ['喜欢', 'xi3 huan5'],
+    ['明白', 'ming2 bai5'],
+  ];
+  for (const [word, expected] of neutralPairs) {
+    const res = resolveUtteranceInput(word);
+    assert.equal(res.pinyin, expected, `${word} -> ${expected}`);
+    assertCompilesAndSynthesizes(res, word);
+  }
+
+  const kb = resolveUtteranceInput('看不见');
+  assert.equal(kb.pinyin, 'kan4 bu5 jian4');
+  assertCompilesAndSynthesizes(kb, '看不见');
+});
+
+test('mixed English words/acronyms (AI, LA, he, go) are not swallowed as neutral-tone pinyin and preserve hanzi alignment', () => {
+  const r1 = resolveUtteranceInput('AI很厉害');
+  assert.equal(r1.displayText, '很厉害');
+  assert.ok(!r1.pinyin.includes('ai5'), `AI must not become ai5: ${r1.pinyin}`);
+  const c1 = compileMandarinUtterance(r1);
+  assert.deepEqual(
+    c1.tokens.filter((t) => t.kind === 'syllable').map((t) => t.hanzi),
+    ['很', '厉', '害']
+  );
+
+  const r2 = resolveUtteranceInput('他去了LA');
+  assert.equal(r2.displayText, '他去了');
+  assert.ok(!r2.pinyin.includes('la5'), `LA must not become la5: ${r2.pinyin}`);
+
+  const r3 = resolveUtteranceInput('他说he go');
+  assert.equal(r3.displayText, '他说');
+  assert.ok(!r3.pinyin.includes('he5'), `English 'he' must not become he5: ${r3.pinyin}`);
+});

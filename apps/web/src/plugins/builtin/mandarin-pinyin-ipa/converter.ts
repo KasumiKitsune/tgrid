@@ -10,6 +10,7 @@ import type {
   ConvertTextResult,
   MandarinPluginConfig,
   MandarinTone,
+  ParsedPinyinSyllable,
   PolyphoneCandidate
 } from './types.ts';
 
@@ -42,7 +43,12 @@ const PUNCT_RE = /^\p{P}$/u;
 const CHAO_TONE_RE = /[˥˦˧˨˩]/;
 
 const WHOLE_SILENCE_TAG_RE =
-  /^(?:sil|sp|pau|nsn|unk|<sil>|<sp>|<pau>|<unk>|\[sil\]|\[sp\]|\[pau\]|\[sigh\]|\[breath\]|\[noise\]|\[cough\]|\[laugh\]|\[pause\]|#|_|\.{2,})$/i;
+  /^(?:sil|sp|pau|nsn|unk|<sil>|<sp>|<pau>|<unk>|<nsn>|\[sil\]|\[sp\]|\[pau\]|\[sigh\]|\[breath\]|\[noise\]|\[cough\]|\[laugh\]|\[pause\]|#|_|\.{2,})$/i;
+
+export function isWholeSilenceTag(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length === 0 || WHOLE_SILENCE_TAG_RE.test(trimmed);
+}
 
 const INLINE_SILENCE_TAG_RE =
   /^(?:<(?:sil|sp|pau|unk|nsn)>|\[(?:sil|sp|pau|sigh|breath|noise|cough|laugh|pause)\])/i;
@@ -228,21 +234,27 @@ function parseExplicitNumericTone(str: string): ExplicitToneParse | null {
   }
 }
 
-function isNumericToneSuffix(
-  chars: readonly string[],
-  digitStart: number,
-  digitEnd: number,
-  prevHanzi: string
-): boolean {
-  if (!prevHanzi || !HANZI_RE.test(prevHanzi)) return false;
-  const digitStr = chars.slice(digitStart, digitEnd).join('');
-  if (!parseExplicitNumericTone(digitStr)) return false;
-  const nextChar = digitEnd < chars.length ? chars[digitEnd] : '';
-  if (HANZI_ORDINAL_PREFIX.has(prevHanzi)) return false;
-  if (digitStr.length === 1 && nextChar && HANZI_MEASURE_AFTER_NUM.has(nextChar)) {
-    return false;
-  }
-  return true;
+function tryParseLatinPinyinWithTone(word: string): {
+  bare: string;
+  tone: MandarinTone;
+  isErhua: boolean;
+  isHalfThird: boolean;
+} | null {
+  // Only parse numeric tone suffix on pure lowercase Latin Pinyin syllables (e.g. ma3, lv4, ni214),
+  // never on uppercase technical acronyms like F0/VOT or after ordinary Hanzi.
+  const m = /^([a-züê']+)([0-9]+)$/.exec(word);
+  if (!m) return null;
+  const [, body, digits] = m;
+  const toneParsed = parseExplicitNumericTone(digits);
+  if (!toneParsed) return null;
+  const sylParsed = parsePinyinSyllable(body);
+  if (!sylParsed.isValid) return null;
+  return {
+    bare: sylParsed.bare,
+    tone: toneParsed.tone,
+    isErhua: sylParsed.isErhua,
+    isHalfThird: toneParsed.isHalfThird
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -252,6 +264,8 @@ function isNumericToneSuffix(
 interface RawHanziChar {
   char: string;
   charIndex: number; // -1 for synthetic verbalized digit chars
+  sourceCharStart: number;
+  sourceCharEnd: number;
   rawText: string;
   explicitTone?: MandarinTone;
   explicitHalfThird?: boolean;
@@ -260,11 +274,22 @@ interface RawHanziChar {
 
 type RawChunk =
   | { kind: 'hanzi-run'; items: RawHanziChar[] }
-  | { kind: 'silence'; text: string }
-  | { kind: 'punctuation'; text: string }
-  | { kind: 'latin'; text: string }
-  | { kind: 'digit'; text: string }
-  | { kind: 'other'; text: string };
+  | {
+      kind: 'pinyin-latin';
+      text: string;
+      bare: string;
+      tone: MandarinTone;
+      isErhua: boolean;
+      isHalfThird: boolean;
+      start: number;
+      end: number;
+    }
+  | { kind: 'break'; text: string; start: number; end: number }
+  | { kind: 'silence'; text: string; start: number; end: number }
+  | { kind: 'punctuation'; text: string; start: number; end: number }
+  | { kind: 'latin'; text: string; start: number; end: number }
+  | { kind: 'digit'; text: string; start: number; end: number }
+  | { kind: 'other'; text: string; start: number; end: number };
 
 function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawChunk[] {
   const chars = Array.from(text);
@@ -283,9 +308,14 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
   while (i < chars.length) {
     const ch = chars[i];
 
-    // Whitespace ends current Hanzi run so explicit space-separated words don't bleed together
+    // Whitespace ends current Hanzi run; newlines and multi-space/tab separators emit prosodic domain breaks
     if (/^\s+$/.test(ch)) {
+      const wsStart = i;
       while (i < chars.length && /^\s+$/.test(chars[i])) i++;
+      const ws = chars.slice(wsStart, i).join('');
+      if (ws.includes('\n') || ws.includes('\r') || ws.includes('\t') || ws.length >= 2) {
+        chunks.push({ kind: 'break', text: ws, start: wsStart, end: i });
+      }
       continue;
     }
 
@@ -294,13 +324,14 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
       const rest = chars.slice(i).join('');
       const tagMatch = rest.match(INLINE_SILENCE_TAG_RE);
       if (tagMatch) {
-        chunks.push({ kind: 'silence', text: tagMatch[0] });
-        i += Array.from(tagMatch[0]).length;
+        const tagLen = Array.from(tagMatch[0]).length;
+        chunks.push({ kind: 'silence', text: tagMatch[0], start: i, end: i + tagLen });
+        i += tagLen;
         continue;
       }
     }
 
-    // Hanzi character (with optional explicit Chao or numeric tone suffix)
+    // Hanzi character (with optional explicit Chao tone letters like 妈˥˥; digits after Hanzi are NEVER swallowed as tones)
     if (HANZI_RE.test(ch)) {
       const charIndex = i;
       let rawText = ch;
@@ -320,35 +351,27 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
           rawText += toneStr;
           i = j;
         }
-      } else if (i < chars.length && /[0-9]/.test(chars[i])) {
-        // Check immediate numeric tone suffix (e.g. 马35, 马214)
-        let j = i;
-        while (j < chars.length && /[0-9]/.test(chars[j])) j++;
-        if (isNumericToneSuffix(chars, i, j, ch)) {
-          const toneStr = chars.slice(i, j).join('');
-          const parsed = parseExplicitNumericTone(toneStr);
-          if (parsed) {
-            explicitTone = parsed.tone;
-            explicitHalfThird = parsed.isHalfThird;
-            rawText += toneStr;
-            i = j;
-          }
-        }
       }
 
+      const item: RawHanziChar = {
+        char: ch,
+        charIndex,
+        sourceCharStart: charIndex,
+        sourceCharEnd: i,
+        rawText,
+        explicitTone,
+        explicitHalfThird
+      };
       const prevWasWhitespace = charIndex > 0 && /^\s+$/.test(chars[charIndex - 1]);
       if (prevWasWhitespace) {
-        chunks.push({
-          kind: 'hanzi-run',
-          items: [{ char: ch, charIndex, rawText, explicitTone, explicitHalfThird }]
-        });
+        chunks.push({ kind: 'hanzi-run', items: [item] });
       } else {
-        pushHanzi({ char: ch, charIndex, rawText, explicitTone, explicitHalfThird });
+        pushHanzi(item);
       }
       continue;
     }
 
-    // Digits
+    // Digits (strictly follow digitMode: 'verbalize' -> Chinese numerals, 'keep' -> raw digits)
     if (/[0-9]/.test(ch)) {
       const start = i;
       let j = i;
@@ -372,6 +395,8 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
           const item: RawHanziChar = {
             char: zc,
             charIndex: -1,
+            sourceCharStart: start,
+            sourceCharEnd: j,
             rawText: zc,
             fromDigit: true
           };
@@ -382,15 +407,16 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
           }
         });
       } else {
-        chunks.push({ kind: 'digit', text: numStr });
+        chunks.push({ kind: 'digit', text: numStr, start, end: j });
       }
       continue;
     }
 
-    // Latin word / code (e.g. F0, VOT, Hz, TextGrid)
-    if (/[A-Za-z]/.test(ch)) {
+    // Latin word / code (e.g. F0, VOT, Hz, TextGrid) or numeric-tone Pinyin syllable (e.g. ma3, lv4, ni214)
+    if (/[A-Za-züê]/.test(ch)) {
+      const start = i;
       let j = i;
-      while (j < chars.length && /[A-Za-z0-9_'-]/.test(chars[j])) {
+      while (j < chars.length && /[A-Za-züê0-9_'-]/.test(chars[j])) {
         j++;
       }
       // Trim trailing hyphen/apostrophe if punctuation
@@ -398,20 +424,34 @@ function tokenizeMixedText(text: string, digitMode: 'keep' | 'verbalize'): RawCh
         j--;
       }
       const word = chars.slice(i, j).join('');
-      chunks.push({ kind: 'latin', text: word });
+      const pinyinTone = tryParseLatinPinyinWithTone(word);
+      if (pinyinTone) {
+        chunks.push({
+          kind: 'pinyin-latin',
+          text: word,
+          bare: pinyinTone.bare,
+          tone: pinyinTone.tone,
+          isErhua: pinyinTone.isErhua,
+          isHalfThird: pinyinTone.isHalfThird,
+          start,
+          end: j
+        });
+      } else {
+        chunks.push({ kind: 'latin', text: word, start, end: j });
+      }
       i = j;
       continue;
     }
 
     // Punctuation
     if (PUNCT_RE.test(ch)) {
-      chunks.push({ kind: 'punctuation', text: ch });
+      chunks.push({ kind: 'punctuation', text: ch, start: i, end: i + 1 });
       i++;
       continue;
     }
 
     // Other symbol
-    chunks.push({ kind: 'other', text: ch });
+    chunks.push({ kind: 'other', text: ch, start: i, end: i + 1 });
     i++;
   }
 
@@ -595,10 +635,12 @@ export interface ConvertTextOptions {
 }
 
 interface IntermediateToken {
-  kind: ConvertedSyllableUnit['kind'];
+  kind: ConvertedSyllableUnit['kind'] | 'break';
   sourceText: string;
   char: string;
   charIndex: number;
+  sourceCharStart: number;
+  sourceCharEnd: number;
   bare: string;
   tone: MandarinTone;
   isErhua: boolean;
@@ -657,12 +699,31 @@ export async function convertMandarinText(
   let nextWordId = 1;
 
   for (const chunk of chunks) {
+    if (chunk.kind === 'pinyin-latin') {
+      intermediate.push({
+        kind: 'hanzi',
+        sourceText: chunk.text,
+        char: chunk.text,
+        charIndex: -1,
+        sourceCharStart: chunk.start,
+        sourceCharEnd: chunk.end,
+        bare: chunk.bare,
+        tone: chunk.tone,
+        isErhua: chunk.isErhua,
+        lockedTone: true,
+        explicitHalfThird: chunk.isHalfThird,
+        rawText: chunk.text
+      });
+      continue;
+    }
     if (chunk.kind !== 'hanzi-run') {
       intermediate.push({
         kind: chunk.kind,
         sourceText: chunk.text,
         char: chunk.text,
         charIndex: -1,
+        sourceCharStart: chunk.start,
+        sourceCharEnd: chunk.end,
         bare: '',
         tone: 0,
         isErhua: false,
@@ -770,6 +831,7 @@ export async function convertMandarinText(
         const prevTok = runTokens[runTokens.length - 1];
         prevTok.sourceText += item.rawText;
         prevTok.rawText += item.rawText;
+        prevTok.sourceCharEnd = item.sourceCharEnd;
         continue;
       }
       let chosenRaw = segPinyins[k] ?? allResult[k]?.pinyin ?? '';
@@ -849,6 +911,8 @@ export async function convertMandarinText(
         sourceText: item.rawText,
         char: item.char,
         charIndex: item.charIndex,
+        sourceCharStart: item.sourceCharStart,
+        sourceCharEnd: item.sourceCharEnd,
         bare,
         tone,
         isErhua: parsed.isErhua,
@@ -876,6 +940,7 @@ export async function convertMandarinText(
           const prev = merged[merged.length - 1];
           prev.isErhua = true;
           prev.sourceText += cur.sourceText;
+          prev.sourceCharEnd = cur.sourceCharEnd;
         } else {
           merged.push(cur);
         }
@@ -909,6 +974,11 @@ export async function convertMandarinText(
     const tok = intermediate[i];
     const so = sandhiOutputs[i];
 
+    if (tok.kind === 'break') {
+      prevHanziTone = undefined;
+      continue;
+    }
+
     if (tok.kind === 'hanzi') {
       const parsedForFormat = {
         bare: tok.bare,
@@ -919,9 +989,18 @@ export async function convertMandarinText(
         ? formatPinyinSyllable(parsedForFormat, config.pinyinFormat, config.neutralTone.mark)
         : tok.sourceText;
 
-      const parsedFull = parsePinyinSyllable(
-        tok.bare + (tok.isErhua ? 'r' : '') + String(so.tone)
-      );
+      // Construct structured ParsedPinyinSyllable directly so zero-initial 'e' + erhua
+      // never collides with independent syllable 'er' (e.g. 鹅儿 -> ɤ˞˧˥, not ɑɻ˧˥)
+      const baseParsed = parsePinyinSyllable(tok.bare);
+      const parsedFull: ParsedPinyinSyllable = {
+        ...baseParsed,
+        raw:
+          tok.bare +
+          (tok.isErhua ? (tok.bare === 'e' ? "'r" : 'r') : '') +
+          String(so.tone),
+        tone: so.tone,
+        isErhua: tok.isErhua
+      };
       const ipaOut = parsedFull.isValid
         ? pinyinSyllableToIpa(
             parsedFull,
@@ -943,7 +1022,9 @@ export async function convertMandarinText(
         isHalfThird: so.isHalfThird,
         isErhua: tok.isErhua,
         durationWeight: so.tone === 0 ? 0.72 : tok.isErhua ? 1.15 : 1.0,
-        acousticClass: 'syllable'
+        acousticClass: 'syllable',
+        sourceCharStart: tok.sourceCharStart,
+        sourceCharEnd: tok.sourceCharEnd
       });
     } else if (tok.kind === 'latin') {
       prevHanziTone = undefined;
@@ -953,7 +1034,9 @@ export async function convertMandarinText(
         pinyin: tok.sourceText,
         ipa: config.latinInIpa === 'keep' ? tok.sourceText : '',
         durationWeight: Math.max(0.8, Math.min(2.2, tok.sourceText.length * 0.45)),
-        acousticClass: 'syllable'
+        acousticClass: 'syllable',
+        sourceCharStart: tok.sourceCharStart,
+        sourceCharEnd: tok.sourceCharEnd
       });
     } else if (tok.kind === 'digit' || tok.kind === 'silence' || tok.kind === 'other') {
       prevHanziTone = undefined;
@@ -963,7 +1046,9 @@ export async function convertMandarinText(
         pinyin: tok.sourceText,
         ipa: tok.sourceText,
         durationWeight: 0.9,
-        acousticClass: 'other'
+        acousticClass: 'other',
+        sourceCharStart: tok.sourceCharStart,
+        sourceCharEnd: tok.sourceCharEnd
       });
     } else if (tok.kind === 'punctuation') {
       prevHanziTone = undefined;
@@ -973,7 +1058,9 @@ export async function convertMandarinText(
         pinyin: tok.sourceText,
         ipa: tok.sourceText,
         durationWeight: 0.35,
-        acousticClass: 'other'
+        acousticClass: 'other',
+        sourceCharStart: tok.sourceCharStart,
+        sourceCharEnd: tok.sourceCharEnd
       });
     }
   }

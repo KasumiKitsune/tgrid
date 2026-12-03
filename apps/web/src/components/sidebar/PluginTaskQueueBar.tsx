@@ -56,13 +56,17 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
     ? ''
     : primaryJob.status === 'error'
       ? ' is-error'
-      : ' is-done';
+      : primaryJob.status === 'cancelled'
+        ? ' is-cancelled'
+        : ' is-done';
 
-  const summaryTitle = hasRunning
-    ? runningJobs.length > 1
-      ? `${primaryJob.pluginName} · ${primaryJob.stage} (+${runningJobs.length - 1})`
-      : `${primaryJob.pluginName} · ${primaryJob.stage}`
+  const baseSummary = primaryJob.title
+    ? `${primaryJob.pluginName} · ${primaryJob.title} · ${primaryJob.stage}`
     : `${primaryJob.pluginName} · ${primaryJob.stage}`;
+  const summaryTitle =
+    hasRunning && runningJobs.length > 1
+      ? `${baseSummary} (+${runningJobs.length - 1})`
+      : baseSummary;
 
   return (
     <div

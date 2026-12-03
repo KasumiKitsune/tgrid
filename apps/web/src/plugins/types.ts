@@ -243,11 +243,16 @@ export interface PluginMutationOptions {
   focusTime?: number;
   nextSelection?: EditorSelection;
   styleUpdater?: (prev: StyleDocument, prevTg: TextGrid, nextTg: TextGrid) => StyleDocument;
+  /** Optional target tab lock: commitMutation aborts if the active tab changed. */
+  tabId?: string;
+  /** Optional optimistic concurrency lock: commitMutation aborts if docVersion changed. */
+  expectedDocVersion?: number;
 }
 
 export interface PluginMutationResult {
   ok: boolean;
-  reason?: 'read-only' | 'no-change' | 'invalid' | 'permission-denied';
+  applied?: boolean;
+  reason?: 'read-only' | 'no-change' | 'invalid' | 'permission-denied' | 'tab-mismatch';
 }
 
 export interface PluginAudioMeta {
@@ -418,7 +423,7 @@ export interface PluginCorpusApi {
   listItems(filter?: Partial<CorpusFilterState>): CorpusItemRecord[];
   readItemTextGrid(itemId: string): Promise<TextGrid | null>;
   readItemAudioBytes(itemId: string): Promise<Uint8Array | null>;
-  resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null };
+  resolveItemNativePaths(itemId: string): { tgPath: string | null; audioPath: string | null } | null;
   writeItemAudio(
     itemId: string,
     input: PluginWriteCorpusAudioInput,

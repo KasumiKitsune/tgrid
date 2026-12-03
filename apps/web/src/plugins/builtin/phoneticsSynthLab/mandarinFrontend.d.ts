@@ -28,15 +28,33 @@ export interface PracticeQuizItem {
 export interface ParsedPinyinToken {
   kind: 'syllable' | 'pause';
   raw?: string;
+  hanzi?: string;
   pinyin?: string;
   marked?: string;
   initial?: string;
   final?: string;
   tone?: number;
   surfaceTone?: number;
+  footRole?: string;
   text?: string;
   durationSec?: number;
 }
+
+export interface MandarinResolvedItemLike {
+  kind: 'hanzi' | 'pause' | 'pinyin' | 'number' | string;
+  char?: string;
+  pinyinNum?: string;
+  pinyinMarked?: string;
+}
+
+export type MandarinInputLike =
+  | string
+  | {
+      pinyin?: string;
+      input?: string;
+      text?: string;
+      items?: readonly MandarinResolvedItemLike[];
+    };
 
 export interface MandarinCompileOverrides {
   voice?: PhoneticsVoice;
@@ -119,6 +137,12 @@ export interface CompileMandarinResult {
   };
 }
 
+export interface MandarinNumberSyllable {
+  char: string;
+  pinyinNum: string;
+  pinyinMarked: string;
+}
+
 export declare const VOWEL_FORMANTS: Readonly<
   Record<PhoneticsVoice, Readonly<Record<string, readonly [number, number, number, number]>>>
 >;
@@ -131,11 +155,20 @@ export declare const PRACTICE_BANK: Readonly<{
   L3: readonly PracticeQuizItem[];
 }>;
 
-export declare function parsePinyinSequence(
-  input: string | { pinyin?: string; input?: string; text?: string }
-): ParsedPinyinToken[];
+export declare const MANDARIN_NEUTRAL_TONE_WORDS: Readonly<Record<string, readonly [string, string]>>;
+
+export declare function convertArabicNumberToMandarin(
+  numStr: string,
+  options?: { isYear?: boolean }
+): MandarinNumberSyllable[];
+
+export declare function registerHanziResolver(
+  resolverFn: ((rawInput: string) => { items?: readonly MandarinResolvedItemLike[] }) | null
+): void;
+
+export declare function parsePinyinSequence(input: MandarinInputLike): ParsedPinyinToken[];
 
 export declare function compileMandarinUtterance(
-  input: string | { pinyin?: string; input?: string; text?: string },
+  input: MandarinInputLike,
   overrides?: MandarinCompileOverrides
 ): CompileMandarinResult;

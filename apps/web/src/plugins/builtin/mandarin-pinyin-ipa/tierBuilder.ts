@@ -1,6 +1,10 @@
 import type { Interval, TextGrid, Tier } from '../../../bridge/types.ts';
 import { computeEqualSplitCuts, roundSplitTimeClean } from '../../../utils/intervalSplit.ts';
-import { convertMandarinText, type PolyphoneOverrideMap } from './converter.ts';
+import {
+  convertMandarinText,
+  isWholeSilenceTag,
+  type PolyphoneOverrideMap
+} from './converter.ts';
 import type {
   AlignMode,
   ConversionPreviewRow,
@@ -561,23 +565,177 @@ export async function buildMandarinConversionPlan(
   if (config.inputMode === 'tier') {
     if (sourceTier) {
       const targetIndices = selectTargetIntervalIndices(sourceTier, config, options);
+      const PHRASE_GAP_MAX_SEC = 0.15;
+
+      // Group adjacent non-silence intervals (gap <= 0.15s) into continuous phrases so
+      // single-char / short-word TextGrids preserve polyphone disambiguation, neutral tone & sandhi.
+      const groups: Array<{ indices: number[]; isPhrase: boolean }> = [];
       for (const idx of targetIndices) {
         const iv = sourceTier.intervals[idx];
-        const conv = await convertMandarinText(iv.text, config, {
-          intervalIndex: idx,
-          timeSec: (iv.xmin + iv.xmax) / 2,
-          polyphoneOverrides: options?.polyphoneOverrides
+        const isSpeech = !isWholeSilenceTag(iv.text);
+        if (!isSpeech) {
+          groups.push({ indices: [idx], isPhrase: false });
+          continue;
+        }
+        const prevGroup = groups[groups.length - 1];
+        if (prevGroup && prevGroup.isPhrase) {
+          const prevIdx = prevGroup.indices[prevGroup.indices.length - 1];
+          const prevIv = sourceTier.intervals[prevIdx];
+          const gap = iv.xmin - prevIv.xmax;
+          if (idx === prevIdx + 1 && gap <= PHRASE_GAP_MAX_SEC + BOUNDARY_EPS) {
+            prevGroup.indices.push(idx);
+            continue;
+          }
+        }
+        groups.push({ indices: [idx], isPhrase: true });
+      }
+
+      const lookupOverride = (
+        overrides: PolyphoneOverrideMap | undefined,
+        ivIdx: number,
+        charIdx: number
+      ): string | undefined => {
+        if (!overrides) return undefined;
+        const key = `${ivIdx}:${charIdx}`;
+        return overrides instanceof Map
+          ? overrides.get(key)
+          : (overrides as Readonly<Record<string, string>>)[key];
+      };
+
+      for (const group of groups) {
+        if (!group.isPhrase || group.indices.length === 1) {
+          const idx = group.indices[0];
+          const iv = sourceTier.intervals[idx];
+          const conv = await convertMandarinText(iv.text, config, {
+            intervalIndex: idx,
+            timeSec: (iv.xmin + iv.xmax) / 2,
+            polyphoneOverrides: options?.polyphoneOverrides
+          });
+          rows.push({
+            intervalIndex: idx,
+            xmin: iv.xmin,
+            xmax: iv.xmax,
+            sourceText: iv.text,
+            pinyinText: conv.pinyinText,
+            ipaText: conv.ipaText,
+            polyphones: conv.polyphones,
+            syllables: conv.syllables
+          });
+          continue;
+        }
+
+        // Concatenate phrase intervals and track each interval's exact codepoint range
+        const spans: Array<{
+          intervalIndex: number;
+          iv: Interval;
+          charStart: number;
+          charEnd: number;
+          trimLeadingCount: number;
+        }> = [];
+        let phraseText = '';
+        let cursorCp = 0;
+
+        for (let g = 0; g < group.indices.length; g++) {
+          const idx = group.indices[g];
+          const iv = sourceTier.intervals[idx];
+          const rawChars = Array.from(iv.text);
+          let lead = 0;
+          while (lead < rawChars.length && /^\s+$/.test(rawChars[lead])) lead++;
+          let trail = rawChars.length;
+          while (trail > lead && /^\s+$/.test(rawChars[trail - 1])) trail--;
+          const piece = rawChars.slice(lead, trail).join('');
+          const pieceLen = trail - lead;
+
+          // Only insert a space separator when ASCII word/digit meets ASCII word/digit
+          if (
+            phraseText.length > 0 &&
+            piece.length > 0 &&
+            /[A-Za-z0-9]$/.test(phraseText) &&
+            /^[A-Za-z0-9]/.test(piece)
+          ) {
+            phraseText += ' ';
+            cursorCp += 1;
+          }
+
+          const charStart = cursorCp;
+          phraseText += piece;
+          cursorCp += pieceLen;
+          spans.push({
+            intervalIndex: idx,
+            iv,
+            charStart,
+            charEnd: cursorCp,
+            trimLeadingCount: lead
+          });
+        }
+
+        // Remap per-interval polyphoneOverrides into phrase coordinates
+        let phraseOverrides: Map<string, string> | undefined;
+        if (options?.polyphoneOverrides) {
+          phraseOverrides = new Map<string, string>();
+          for (const sp of spans) {
+            const rawLen = Array.from(sp.iv.text).length;
+            for (let localChar = 0; localChar < rawLen; localChar++) {
+              const ov = lookupOverride(options.polyphoneOverrides, sp.intervalIndex, localChar);
+              if (ov && localChar >= sp.trimLeadingCount) {
+                const phraseCharIdx = sp.charStart + (localChar - sp.trimLeadingCount);
+                if (phraseCharIdx < sp.charEnd) {
+                  phraseOverrides.set(`0:${phraseCharIdx}`, ov);
+                }
+              }
+            }
+          }
+          if (phraseOverrides.size === 0) phraseOverrides = undefined;
+        }
+
+        const conv = await convertMandarinText(phraseText, config, {
+          intervalIndex: 0,
+          polyphoneOverrides: phraseOverrides
         });
-        rows.push({
-          intervalIndex: idx,
-          xmin: iv.xmin,
-          xmax: iv.xmax,
-          sourceText: iv.text,
-          pinyinText: conv.pinyinText,
-          ipaText: conv.ipaText,
-          polyphones: conv.polyphones,
-          syllables: conv.syllables
-        });
+
+        const unitsBySpan: ConvertedSyllableUnit[][] = spans.map(() => []);
+        const polysBySpan: PolyphoneCandidate[][] = spans.map(() => []);
+
+        const findSpanIndexForChar = (cpIdx: number): number => {
+          for (let s = 0; s < spans.length; s++) {
+            if (cpIdx >= spans[s].charStart && cpIdx < spans[s].charEnd) {
+              return s;
+            }
+          }
+          return spans.length - 1;
+        };
+
+        for (const unit of conv.syllables) {
+          const cpIdx = unit.sourceCharStart ?? 0;
+          const sIdx = findSpanIndexForChar(cpIdx);
+          unitsBySpan[sIdx].push(unit);
+        }
+
+        for (const poly of conv.polyphones) {
+          const sIdx = findSpanIndexForChar(poly.charIndex);
+          const sp = spans[sIdx];
+          polysBySpan[sIdx].push({
+            ...poly,
+            intervalIndex: sp.intervalIndex,
+            charIndex: poly.charIndex - sp.charStart + sp.trimLeadingCount,
+            timeSec: (sp.iv.xmin + sp.iv.xmax) / 2
+          });
+        }
+
+        for (let s = 0; s < spans.length; s++) {
+          const sp = spans[s];
+          const slice = unitsBySpan[s];
+          rows.push({
+            intervalIndex: sp.intervalIndex,
+            xmin: sp.iv.xmin,
+            xmax: sp.iv.xmax,
+            sourceText: sp.iv.text,
+            pinyinText: slice.map((u) => u.pinyin).filter(Boolean).join(' '),
+            ipaText: slice.map((u) => u.ipa).filter(Boolean).join(' '),
+            polyphones: polysBySpan[s],
+            syllables: slice
+          });
+        }
       }
     }
   } else {

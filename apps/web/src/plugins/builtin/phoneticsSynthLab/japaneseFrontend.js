@@ -13,7 +13,11 @@
  *  - Tokyo Pitch Accent (頭高 / 中高 / 尾高 / 平板 + 初頭低下 + downstep catathesis)
  */
 
-const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const clamp = (v, lo, hi, fallback = lo) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return n < lo ? lo : n > hi ? hi : n;
+};
 const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 
 // ---------------------------------------------------------------------------
@@ -23,7 +27,7 @@ const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 // ---------------------------------------------------------------------------
 
 export const JAPANESE_VOWEL_FORMANTS = Object.freeze({
-  female: Object.freeze({
+  female: Object.freeze(Object.assign(Object.create(null), {
     a:         [825, 1485, 2960, 4100],
     i:         [312, 2775, 3455, 4200],
     u:         [344, 1445, 2765, 3985],
@@ -40,8 +44,8 @@ export const JAPANESE_VOWEL_FORMANTS = Object.freeze({
     N_ng:      [340, 1290, 2520, 3950],
     N_ng_i:    [320, 2180, 2660, 4020],
     N_uvular:  [392, 1285, 2685, 3965],
-  }),
-  male: Object.freeze({
+  })),
+  male: Object.freeze(Object.assign(Object.create(null), {
     a:         [718, 1285, 2555, 3540],
     i:         [278, 2305, 3075, 3690],
     u:         [306, 1235, 2395, 3465],
@@ -58,7 +62,7 @@ export const JAPANESE_VOWEL_FORMANTS = Object.freeze({
     N_ng:      [302, 1110, 2210, 3445],
     N_ng_i:    [285, 1860, 2340, 3510],
     N_uvular:  [346, 1105, 2360, 3455],
-  }),
+  })),
 });
 
 export const VOWEL_FORMANTS = JAPANESE_VOWEL_FORMANTS;
@@ -67,7 +71,7 @@ export const VOWEL_FORMANTS = JAPANESE_VOWEL_FORMANTS;
 // 2. Japanese Consonant Physical Acoustic Specifications (Female 1.0x base)
 // ---------------------------------------------------------------------------
 
-export const CONSONANT_SPECS_FEMALE = Object.freeze({
+export const CONSONANT_SPECS_FEMALE = Object.freeze(Object.assign(Object.create(null), {
   // Voiceless stops: medium-short VOT (~25-40 ms word-initial)
   p: {
     type: 'stop_voiceless',
@@ -831,7 +835,7 @@ export const CONSONANT_SPECS_FEMALE = Object.freeze({
     locusWeight: 0.0,
     transSec: 0.022,
   },
-});
+}));
 
 function selectConsonantSpecKey(cons, vowel) {
   if (cons === 'k') {
@@ -989,7 +993,7 @@ function katakanaToHiraganaPreserveChoon(str) {
   return out;
 }
 
-const KANA_DIGRAPHS = Object.freeze({
+const KANA_DIGRAPHS = Object.freeze(Object.assign(Object.create(null), {
   きゃ: ['kj', 'a', 'kya'], きゅ: ['kj', 'u', 'kyu'], きょ: ['kj', 'o', 'kyo'],
   ぎゃ: ['gj', 'a', 'gya'], ぎゅ: ['gj', 'u', 'gyu'], ぎょ: ['gj', 'o', 'gyo'],
   しゃ: ['ɕ',  'a', 'sha'], しゅ: ['ɕ',  'u', 'shu'], しょ: ['ɕ',  'o', 'sho'],
@@ -1007,9 +1011,9 @@ const KANA_DIGRAPHS = Object.freeze({
   しぇ: ['ɕ',  'e', 'she'], じぇ: ['dʑ', 'e', 'je'],  ちぇ: ['tɕ', 'e', 'che'],
   うぃ: ['w',  'i', 'wi'],  うぇ: ['w',  'e', 'we'],  うぉ: ['w',  'o', 'wo'],
   ゔぁ: ['b',  'a', 'va'],  ゔぃ: ['b',  'i', 'vi'],  ゔぇ: ['b',  'e', 've'],  ゔぉ: ['b',  'o', 'vo'],
-});
+}));
 
-const KANA_MONOGRAPHS = Object.freeze({
+const KANA_MONOGRAPHS = Object.freeze(Object.assign(Object.create(null), {
   あ: ['zero', 'a', 'a'],   い: ['zero', 'i', 'i'],   う: ['zero', 'u', 'u'],   え: ['zero', 'e', 'e'],   お: ['zero', 'o', 'o'],
   か: ['k',    'a', 'ka'],  き: ['k',    'i', 'ki'],  く: ['k',    'u', 'ku'],  け: ['k',    'e', 'ke'],  こ: ['k',    'o', 'ko'],
   が: ['g',    'a', 'ga'],  ぎ: ['g',    'i', 'gi'],  ぐ: ['g',    'u', 'gu'],  げ: ['g',    'e', 'ge'],  ご: ['g',    'o', 'go'],
@@ -1027,7 +1031,7 @@ const KANA_MONOGRAPHS = Object.freeze({
   わ: ['w',    'a', 'wa'],  ゐ: ['zero', 'i', 'i'],   ゑ: ['zero', 'e', 'e'],   を: ['zero', 'o', 'o'],
   ゔ: ['b',    'u', 'vu'],
   ぁ: ['zero', 'a', 'a'],   ぃ: ['zero', 'i', 'i'],   ぅ: ['zero', 'u', 'u'],   ぇ: ['zero', 'e', 'e'],   ぉ: ['zero', 'o', 'o'],
-});
+}));
 
 const ROMAJI_CV_TABLE = [
   ['shya', 'ɕ', 'a', 'しゃ', 'sha'], ['shyu', 'ɕ', 'u', 'しゅ', 'shu'], ['shyo', 'ɕ', 'o', 'しょ', 'sho'],
@@ -1070,22 +1074,52 @@ const ROMAJI_CV_TABLE = [
   ['a', 'zero', 'a', 'あ', 'a'], ['i', 'zero', 'i', 'い', 'i'], ['u', 'zero', 'u', 'う', 'u'], ['e', 'zero', 'e', 'え', 'e'], ['o', 'zero', 'o', 'お', 'o'],
 ];
 
-const MACRON_MAP = Object.freeze({
+const MACRON_MAP = Object.freeze(Object.assign(Object.create(null), {
   ā: 'a', â: 'a',
   ī: 'i', î: 'i',
   ū: 'u', û: 'u',
   ē: 'e', ê: 'e',
   ō: 'o', ô: 'o',
-});
+}));
 
 const ACCENT_CHARS = new Set(["'", '’', '↓', '＼', '˥', '*']);
 
+const JAPANESE_KANJI_RE = /\p{Script=Han}/u;
+const JAPANESE_KANJI_GLOBAL_RE = /\p{Script=Han}/gu;
+
+const KANJI_PHRASE_REPLACEMENTS_SORTED = Object.freeze(
+  [...KANJI_PHRASE_REPLACEMENTS].sort((a, b) => b[0].length - a[0].length)
+);
+
 function preprocessKanjiAndSplits(raw) {
-  let s = raw;
-  for (const [k, v] of KANJI_PHRASE_REPLACEMENTS) {
-    if (s.includes(k)) {
-      s = s.split(k).join(v);
+  let s = String(raw || '');
+  for (const [k, v] of KANJI_PHRASE_REPLACEMENTS_SORTED) {
+    if (!s.includes(k)) continue;
+    const kChars = Array.from(k);
+    const startsWithKanji = JAPANESE_KANJI_RE.test(kChars[0]);
+    const endsWithKanji = JAPANESE_KANJI_RE.test(kChars[kChars.length - 1]);
+
+    let out = '';
+    let pos = 0;
+    while (pos < s.length) {
+      const idx = s.indexOf(k, pos);
+      if (idx < 0) {
+        out += s.slice(pos);
+        break;
+      }
+      const prevChar = idx > 0 ? s[idx - 1] : '';
+      const nextChar = idx + k.length < s.length ? s[idx + k.length] : '';
+      const leftBlocked = startsWithKanji && prevChar && JAPANESE_KANJI_RE.test(prevChar);
+      const rightBlocked = endsWithKanji && nextChar && JAPANESE_KANJI_RE.test(nextChar);
+      if (leftBlocked || rightBlocked) {
+        out += s.slice(pos, idx + 1);
+        pos = idx + 1;
+      } else {
+        out += s.slice(pos, idx) + v;
+        pos = idx + k.length;
+      }
     }
+    s = out;
   }
   return s;
 }
@@ -1473,6 +1507,13 @@ export function parseJapaneseSequence(input) {
   }
 
   const prepped = preprocessKanjiAndSplits(rawStr);
+  const unsupportedKanji = prepped.match(JAPANESE_KANJI_GLOBAL_RE);
+  if (unsupportedKanji && unsupportedKanji.length > 0) {
+    const uniq = Array.from(new Set(unsupportedKanji)).slice(0, 4);
+    throw new Error(
+      `暂不支持该日语汉字（如“${uniq.join('”“')}”），请改用平假名、片假名或罗马音输入。`
+    );
+  }
   const parts = prepped
     .trim()
     .split(/([\/,，、;；|。\.?!？！\n]+|\s+)/)
@@ -1741,24 +1782,24 @@ function selectVowelKey(cons, vowel) {
 
 export function compileJapaneseUtterance(input, overrides = {}) {
   const voice = overrides.voice === 'male' ? 'male' : 'female';
-  const f0Scale = clamp(Number(overrides.f0Scale ?? 1.0), 0.7, 1.4);
-  const f0Span = clamp(Number(overrides.f0Span ?? 1.0), 0.5, 1.6);
-  const rdBias = clamp(Number(overrides.rdBias ?? 0.0), -0.5, 0.7);
-  const vtScale = clamp(Number(overrides.vtScale ?? 1.0), 0.82, 1.18);
-  const speed = clamp(Number(overrides.speed ?? 1.0), 0.6, 1.4);
-  const votBiasSec = clamp(Number(overrides.votBiasMs ?? 0.0), -30, 40) * 0.001;
-  const nasalBias = clamp(Number(overrides.nasalBias ?? 0.0), -0.4, 0.4);
+  const f0Scale = clamp(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f0Span = clamp(overrides.f0Span ?? 1.0, 0.5, 1.6, 1.0);
+  const rdBias = clamp(overrides.rdBias ?? 0.0, -0.5, 0.7, 0.0);
+  const vtScale = clamp(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
+  const speed = clamp(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
+  const votBiasSec = clamp(overrides.votBiasMs ?? 0.0, -30, 40, 0.0) * 0.001;
+  const nasalBias = clamp(overrides.nasalBias ?? 0.0, -0.4, 0.4, 0.0);
   const devoicing = overrides.devoicing !== false;
 
   const noiseFloorDb =
     typeof overrides.noiseFloorDb === 'number' && Number.isFinite(overrides.noiseFloorDb)
-      ? clamp(overrides.noiseFloorDb, -66.0, -48.0)
+      ? clamp(overrides.noiseFloorDb, -66.0, -48.0, -56.0)
       : null;
 
   const vShift = overrides.vowelFormantShift || {};
-  const f1Mul = clamp(Number(vShift.f1Scale ?? 1.0), 0.7, 1.4);
-  const f2Mul = clamp(Number(vShift.f2Scale ?? 1.0), 0.7, 1.4);
-  const f3Mul = clamp(Number(vShift.f3Scale ?? 1.0), 0.75, 1.3);
+  const f1Mul = clamp(vShift.f1Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f2Mul = clamp(vShift.f2Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f3Mul = clamp(vShift.f3Scale ?? 1.0, 0.75, 1.3, 1.0);
 
   const invVt = 1.0 / vtScale;
   const locusFreqScale = (voice === 'male' ? 0.85 : 1.0) * invVt;
@@ -1770,9 +1811,9 @@ export function compileJapaneseUtterance(input, overrides = {}) {
   const vowelTable = JAPANESE_VOWEL_FORMANTS[voice];
   const defaultNasZero = (voice === 'male' ? 1300.0 : 1520.0) * invVt;
 
-  let tokens = parseJapaneseSequence(input);
+  const tokens = parseJapaneseSequence(input);
   if (tokens.length === 0) {
-    tokens = parseWordToMoras('あ');
+    throw new Error('无法解析日语输入：未找到有效平假名、片假名或罗马音，请检查输入（如“こんにちは”或“sakura”）。');
   }
   annotatePhraseProsodyAndDevoicing(tokens, devoicing);
 

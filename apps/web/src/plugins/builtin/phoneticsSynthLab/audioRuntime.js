@@ -2,31 +2,37 @@
  * Phonetics Synth Lab — Audio Playback Runtime & Multilingual Async Synthesis Scheduler
  *
  * Provides:
- *  - Lightweight WebAudio audition manager: playPcm, stop, isPlaying, disposeAudioRuntime
+ *  - Lightweight WebAudio audition manager: playPcm, stop, isPlaying,
+ *    activateAudioRuntime, disposeAudioRuntime, getPlayGeneration
+ *  - Click-free 4 ms linear fade-out on stop and monotonic playGen / disposed guards
  *  - Async synthesis scheduler: synthesizeAsync(input, overrides, options)
  *    Supports Mandarin ('zh', default), Japanese ('ja'), and English ('en')
  *    via `overrides.lang` (or `'auto'` script detection).
- *  - Direct main-thread macrotask execution (avoiding nested Blob Worker stalls).
  */
 
 import { DEFAULT_PRINCIPLES, synthesizeFromPlan } from './dspKernel.js';
 import { compileMultilingualUtterance } from './languageRegistry.js';
 
-// Injected by build.mjs when bundled into single-file main.js; empty in direct ESM dev mode.
-const PSL_INLINE_WORKER_CODE = /* __PSL_WORKER_CODE__ */ '';
-
 // ---------------------------------------------------------------------------
 // 1. WebAudio Audition Player
 // ---------------------------------------------------------------------------
+
+const STOP_FADE_SEC = 0.004;
+const STOP_HALT_SEC = 0.005;
+const MIN_AUDIO_SR = 8000;
+const MAX_AUDIO_SR = 96000;
 
 let sharedAudioCtx = null;
 let activeSource = null;
 let activeGain = null;
 let activeStateCb = null;
+let activeFinish = null;
 let playingFlag = false;
-let playSeq = 0;
+let playGen = 0;
+let disposed = false;
 
 function getAudioContext() {
+  if (disposed) return null;
   if (typeof window === 'undefined' && typeof globalThis === 'undefined') return null;
   const g = typeof window !== 'undefined' ? window : globalThis;
   const Ctor = g.AudioContext || g.webkitAudioContext;
@@ -37,41 +43,103 @@ function getAudioContext() {
   return sharedAudioCtx;
 }
 
-function cleanupCurrentNodes(notify = true) {
+function disconnectNodesSafely(src, gain) {
+  if (src) {
+    try {
+      src.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+  }
+  if (gain) {
+    try {
+      gain.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+  }
+}
+
+function cleanupCurrentNodes(notify = true, immediate = false) {
   const prevSource = activeSource;
   const prevGain = activeGain;
   const prevCb = activeStateCb;
+  const prevFinish = activeFinish;
   activeSource = null;
   activeGain = null;
   activeStateCb = null;
+  activeFinish = null;
   const wasPlaying = playingFlag;
   playingFlag = false;
 
   if (prevSource) {
-    try {
-      prevSource.onended = null;
-      prevSource.stop();
-    } catch {
-      // Ignore already stopped source
+    const ctx = sharedAudioCtx;
+    const canRamp =
+      !immediate &&
+      ctx &&
+      ctx.state !== 'closed' &&
+      typeof ctx.currentTime === 'number' &&
+      prevGain &&
+      prevGain.gain &&
+      typeof prevGain.gain.linearRampToValueAtTime === 'function';
+
+    if (canRamp) {
+      const now = ctx.currentTime;
+      try {
+        if (typeof prevGain.gain.cancelScheduledValues === 'function') {
+          prevGain.gain.cancelScheduledValues(now);
+        }
+        const curVal =
+          typeof prevGain.gain.value === 'number' && Number.isFinite(prevGain.gain.value)
+            ? Math.max(0.0001, prevGain.gain.value)
+            : 0.96;
+        if (typeof prevGain.gain.setValueAtTime === 'function') {
+          prevGain.gain.setValueAtTime(curVal, now);
+        }
+        prevGain.gain.linearRampToValueAtTime(0.0001, now + STOP_FADE_SEC);
+      } catch {
+        // Fallback to direct stop if AudioParam scheduling fails
+      }
+
+      let cleaned = false;
+      const finalizeDisconnect = () => {
+        if (cleaned) return;
+        cleaned = true;
+        prevSource.onended = null;
+        disconnectNodesSafely(prevSource, prevGain);
+      };
+      prevSource.onended = finalizeDisconnect;
+      try {
+        prevSource.stop(now + STOP_HALT_SEC);
+        setTimeout(finalizeDisconnect, 25);
+      } catch {
+        finalizeDisconnect();
+      }
+    } else {
+      try {
+        prevSource.onended = null;
+        prevSource.stop();
+      } catch {
+        // Ignore already stopped source
+      }
+      disconnectNodesSafely(prevSource, prevGain);
     }
-    try {
-      prevSource.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
+  } else if (prevGain) {
+    disconnectNodesSafely(null, prevGain);
   }
-  if (prevGain) {
-    try {
-      prevGain.disconnect();
-    } catch {
-      // Ignore disconnect errors
-    }
-  }
+
   if (notify && wasPlaying && typeof prevCb === 'function') {
     try {
       prevCb(false);
     } catch {
       // Never let listener errors break cleanup
+    }
+  }
+  if (typeof prevFinish === 'function') {
+    try {
+      prevFinish(false);
+    } catch {
+      // Ignore settle errors
     }
   }
 }
@@ -80,9 +148,17 @@ export function isPlaying() {
   return playingFlag;
 }
 
+export function getPlayGeneration() {
+  return playGen;
+}
+
+export function activateAudioRuntime() {
+  disposed = false;
+}
+
 export function stop() {
-  playSeq++;
-  cleanupCurrentNodes(true);
+  playGen++;
+  cleanupCurrentNodes(true, false);
 }
 
 /**
@@ -94,13 +170,27 @@ export function stop() {
  * @returns {Promise<boolean>} resolves to true when playback finishes naturally, false if interrupted/failed
  */
 export async function playPcm(pcm, sampleRate = 24000, onStateChange = null) {
-  if (!pcm || pcm.length === 0) return false;
-  cleanupCurrentNodes(true);
-  const mySeq = ++playSeq;
+  const safeNotifyFalse = () => {
+    if (typeof onStateChange === 'function') {
+      try {
+        onStateChange(false);
+      } catch {
+        // Ignore callback error
+      }
+    }
+  };
+
+  if (disposed || !pcm || pcm.length === 0) {
+    safeNotifyFalse();
+    return false;
+  }
+
+  cleanupCurrentNodes(true, false);
+  const myGen = ++playGen;
 
   const ctx = getAudioContext();
-  if (!ctx) {
-    if (typeof onStateChange === 'function') onStateChange(false);
+  if (!ctx || disposed) {
+    safeNotifyFalse();
     return false;
   }
 
@@ -109,27 +199,48 @@ export async function playPcm(pcm, sampleRate = 24000, onStateChange = null) {
       await ctx.resume();
     }
   } catch {
-    if (typeof onStateChange === 'function') onStateChange(false);
+    safeNotifyFalse();
     return false;
   }
 
-  if (mySeq !== playSeq) {
+  if (disposed || myGen !== playGen) {
+    safeNotifyFalse();
     return false;
   }
 
-  const sr = Math.max(8000, Math.round(sampleRate || 24000));
-  const audioBuf = ctx.createBuffer(1, pcm.length, sr);
-  const chan = audioBuf.getChannelData(0);
-  chan.set(pcm);
+  const rawSr = Number(sampleRate);
+  const sr = Math.min(
+    MAX_AUDIO_SR,
+    Math.max(MIN_AUDIO_SR, Math.round(Number.isFinite(rawSr) && rawSr > 0 ? rawSr : 24000))
+  );
 
-  const src = ctx.createBufferSource();
-  src.buffer = audioBuf;
+  let audioBuf;
+  let src;
+  let gain;
+  try {
+    audioBuf = ctx.createBuffer(1, pcm.length, sr);
+    const chan = audioBuf.getChannelData(0);
+    chan.set(pcm);
 
-  const gain = ctx.createGain();
-  gain.gain.value = 0.96;
+    src = ctx.createBufferSource();
+    src.buffer = audioBuf;
 
-  src.connect(gain);
-  gain.connect(ctx.destination);
+    gain = ctx.createGain();
+    gain.gain.value = 0.96;
+
+    src.connect(gain);
+    gain.connect(ctx.destination);
+  } catch {
+    disconnectNodesSafely(src, gain);
+    safeNotifyFalse();
+    return false;
+  }
+
+  if (disposed || myGen !== playGen) {
+    disconnectNodesSafely(src, gain);
+    safeNotifyFalse();
+    return false;
+  }
 
   activeSource = src;
   activeGain = gain;
@@ -150,18 +261,15 @@ export async function playPcm(pcm, sampleRate = 24000, onStateChange = null) {
       if (settled) return;
       settled = true;
       if (activeSource === src) {
-        cleanupCurrentNodes(true);
-      } else if (!natural && typeof onStateChange === 'function') {
-        try {
-          onStateChange(false);
-        } catch {
-          // Ignore
-        }
+        cleanupCurrentNodes(true, true);
+      } else if (!natural) {
+        safeNotifyFalse();
       }
       resolve(natural);
     };
 
-    src.onended = () => finish(mySeq === playSeq);
+    activeFinish = finish;
+    src.onended = () => finish(!disposed && myGen === playGen);
     try {
       src.start(0);
     } catch {
@@ -173,35 +281,6 @@ export async function playPcm(pcm, sampleRate = 24000, onStateChange = null) {
 // ---------------------------------------------------------------------------
 // 2. Main-Thread Async Synthesis Scheduler (Multilingual zh / ja / en)
 // ---------------------------------------------------------------------------
-
-let synthWorker = null;
-let synthWorkerUrl = null;
-const pendingWorkerReqs = new Map();
-
-function disposeWorker(rejectPending = false) {
-  if (synthWorker) {
-    try {
-      synthWorker.terminate();
-    } catch {
-      // Ignore
-    }
-    synthWorker = null;
-  }
-  if (synthWorkerUrl) {
-    try {
-      URL.revokeObjectURL(synthWorkerUrl);
-    } catch {
-      // Ignore
-    }
-    synthWorkerUrl = null;
-  }
-  if (rejectPending && pendingWorkerReqs.size > 0) {
-    for (const entry of pendingWorkerReqs.values()) {
-      entry.fallback();
-    }
-    pendingWorkerReqs.clear();
-  }
-}
 
 function runMainThreadAsync(input, overrides, options) {
   return new Promise((resolve, reject) => {
@@ -245,7 +324,6 @@ function runMainThreadAsync(input, overrides, options) {
  * }>}
  */
 export function synthesizeAsync(input, overrides = {}, options = {}) {
-  void PSL_INLINE_WORKER_CODE;
   const safeOptions = {
     sampleRate: options.sampleRate ?? 24000,
     oversample: options.oversample ?? 4,
@@ -265,11 +343,13 @@ export function synthesizeMultilingualAsync(lang, input, overrides = {}, options
 }
 
 /**
- * Release playback nodes, AudioContext, and inline Worker on plugin deactivation.
+ * Release playback nodes and AudioContext on plugin deactivation.
+ * Marks runtime as disposed so in-flight async calls cannot spawn a zombie AudioContext.
  */
 export function disposeAudioRuntime() {
-  stop();
-  disposeWorker(false);
+  disposed = true;
+  playGen++;
+  cleanupCurrentNodes(true, true);
   if (sharedAudioCtx) {
     try {
       if (sharedAudioCtx.state !== 'closed') {

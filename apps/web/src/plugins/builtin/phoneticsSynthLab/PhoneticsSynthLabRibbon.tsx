@@ -1,7 +1,6 @@
 import React, { useEffect, useId, useState } from 'react';
 import { sanitizeAndScopePluginSvg } from '../../../components/sidebar/PluginIcon';
 import { useEditorStore } from '../../../store/useEditorStore';
-import { usePluginStore } from '../../host';
 import type {
   PluginRibbonControlSpec,
   PluginRibbonGroupSpec,
@@ -49,14 +48,6 @@ export const PhoneticsSynthLabRibbon: React.FC<PluginRibbonProps> = ({
       }
     });
 
-    let prevJobs = usePluginStore.getState().jobs;
-    const jobsSub = usePluginStore.subscribe((state) => {
-      if (state.jobs !== prevJobs) {
-        prevJobs = state.jobs;
-        bump();
-      }
-    });
-
     const onSettingChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ pluginId?: string }>).detail;
       if (!detail || !detail.pluginId || detail.pluginId === ctx.pluginId) {
@@ -69,7 +60,6 @@ export const PhoneticsSynthLabRibbon: React.FC<PluginRibbonProps> = ({
       controller.listeners.delete(bump);
       docSub.dispose();
       editorSub();
-      jobsSub();
       window.removeEventListener('tgrid-plugin-setting-changed', onSettingChange);
     };
   }, [ctx]);

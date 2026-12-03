@@ -3472,7 +3472,7 @@ export function App() {
       name: string,
       offset = 0,
       filePath?: string | null,
-      options?: { syncBlankDuration?: boolean }
+      options?: { syncBlankDuration?: boolean; abortIfTabSwitched?: boolean }
     ): Promise<{ duration: number; sampleRate: number } | null> => {
       const player = playerRef.current!;
       const bridge = getPlatformBridge();
@@ -3489,11 +3489,12 @@ export function App() {
       const { buffer, mono } = await player.decodeAudioBytes(bytes, offset);
       const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, offset);
 
-      // Guard if tab was closed while decoding asynchronously
-      const stillExists = useEditorStore.getState().tabs.some((t) => t.id === tabId);
-      if (!stillExists) {
+      // Guard if tab was closed (or user switched away when abortIfTabSwitched is set) while decoding
+      const latestState = useEditorStore.getState();
+      const stillExists = latestState.tabs.some((t) => t.id === tabId);
+      if (!stillExists || (options?.abortIfTabSwitched && latestState.activeTabId !== tabId)) {
         void bridge.removeAudioSession(analysis.sessionId).catch(() => {});
-        syncPlayerForTab(useEditorStore.getState().activeTabId);
+        syncPlayerForTab(latestState.activeTabId);
         return null;
       }
 
@@ -3549,10 +3550,16 @@ export function App() {
         useEditorStore.getState().setAudioLoadingForTab(targetTabId, true);
         try {
           const loaded = await loadAudioBytesForTab(targetTabId, bytes, name, offset, null, {
-            syncBlankDuration
+            syncBlankDuration,
+            abortIfTabSwitched: target !== 'new-tab'
           });
           if (!loaded) {
-            return { ok: false, error: '目标标签页已关闭' };
+            const st = useEditorStore.getState();
+            const exists = st.tabs.some((t) => t.id === targetTabId);
+            return {
+              ok: false,
+              error: exists ? '当前标签页已切换，已取消覆盖导入音频' : '目标标签页已关闭'
+            };
           }
           return {
             ok: true,
@@ -3589,37 +3596,48 @@ export function App() {
         const adapter = corpus ? getCorpusAdapter(projectId) : null;
 
         if (reloadIfActive && corpus && item && adapter && corpus.activeItemId === itemId) {
-          useEditorStore.getState().setAudioLoadingForTab(tabId, true);
+          const targetTabId = tabId;
+          const targetItemId = itemId;
+          useEditorStore.getState().setAudioLoadingForTab(targetTabId, true);
           try {
             const audioEntry = await loadCorpusAudioEntry(projectId, adapter, item);
             if (audioEntry) {
               loadedDuration = audioEntry.buffer.duration;
-              setTabAudioBuffer(tabId, audioEntry.buffer);
-              setAudioMetaForTab(tabId, {
-                name: audioRelPath,
-                filePath: adapter.resolveNativePath(audioRelPath),
-                offset: 0,
-                duration: audioEntry.buffer.duration,
-                sampleRate: audioEntry.buffer.sampleRate,
-                analysis: audioEntry.analysis
-              });
               useEditorStore.getState().updateCorpusItemMeta(
-                itemId,
+                targetItemId,
                 {
                   audioRelPath,
                   duration: audioEntry.buffer.duration,
                   missing: false,
                   updatedAt: Date.now()
                 },
-                tabId
+                targetTabId
               );
-              if (useEditorStore.getState().activeTabId === tabId) {
-                playerRef.current?.setBuffer(audioEntry.buffer, 0);
-                setAudioBuffer(audioEntry.buffer);
+              // Re-check tab & active corpus item after async decode to avoid overwriting a switched view
+              const postState = useEditorStore.getState();
+              const postTab = postState.tabs.find((t) => t.id === targetTabId);
+              const stillSameItem =
+                postTab?.kind === 'corpus' &&
+                postTab.corpus?.projectId === projectId &&
+                postTab.corpus?.activeItemId === targetItemId;
+              if (stillSameItem) {
+                setTabAudioBuffer(targetTabId, audioEntry.buffer);
+                setAudioMetaForTab(targetTabId, {
+                  name: audioRelPath,
+                  filePath: adapter.resolveNativePath(audioRelPath),
+                  offset: 0,
+                  duration: audioEntry.buffer.duration,
+                  sampleRate: audioEntry.buffer.sampleRate,
+                  analysis: audioEntry.analysis
+                });
+                if (postState.activeTabId === targetTabId) {
+                  playerRef.current?.setBuffer(audioEntry.buffer, 0);
+                  setAudioBuffer(audioEntry.buffer);
+                }
               }
             }
           } finally {
-            useEditorStore.getState().setAudioLoadingForTab(tabId, false);
+            useEditorStore.getState().setAudioLoadingForTab(targetTabId, false);
           }
         }
 

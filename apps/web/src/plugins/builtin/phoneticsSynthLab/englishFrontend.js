@@ -23,7 +23,11 @@
  *     zero "(闭)" labels, merged silences, exact boundaryCount, full lab overrides).
  */
 
-const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const clamp = (v, lo, hi, fallback = lo) => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return n < lo ? lo : n > hi ? hi : n;
+};
 const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 
 // ---------------------------------------------------------------------------
@@ -31,7 +35,7 @@ const dbToLin = (db) => Math.pow(10.0, db / 20.0);
 // ---------------------------------------------------------------------------
 
 export const ENGLISH_VOWEL_FORMANTS = Object.freeze({
-  female: Object.freeze({
+  female: Object.freeze(Object.assign(Object.create(null), {
     // Tense monophthongs (with subtle natural onglide/target pairs)
     IY_on:   [320, 2660, 3360, 4180],
     IY:      [290, 2840, 3490, 4220],
@@ -78,9 +82,9 @@ export const ENGLISH_VOWEL_FORMANTS = Object.freeze({
     N_CODA:     [340, 1920, 2960, 4060],
     NG_FRONT:   [365, 2060, 2420, 3980],
     NG_BACK:    [385, 1140, 2560, 3960],
-  }),
+  })),
 
-  male: Object.freeze({
+  male: Object.freeze(Object.assign(Object.create(null), {
     // Tense monophthongs
     IY_on:   [282, 2230, 2990, 3660],
     IY:      [260, 2365, 3095, 3700],
@@ -127,12 +131,12 @@ export const ENGLISH_VOWEL_FORMANTS = Object.freeze({
     N_CODA:     [298, 1640, 2600, 3530],
     NG_FRONT:   [318, 1760, 2110, 3470],
     NG_BACK:    [338,  980, 2260, 3450],
-  }),
+  })),
 });
 
 export const VOWEL_FORMANTS = ENGLISH_VOWEL_FORMANTS;
 
-const VOWEL_DEFS = Object.freeze({
+const VOWEL_DEFS = Object.freeze(Object.assign(Object.create(null), {
   IY:  { ipa: 'iː', baseSec: 0.178, tense: true,  segs: [{ k: 'IY_on', w: 0.32 }, { k: 'IY', w: 0.68 }] },
   IH:  { ipa: 'ɪ',  baseSec: 0.104, tense: false, segs: [{ k: 'IH', w: 0.72 }, { k: 'IH_off', w: 0.28 }] },
   EH:  { ipa: 'ɛ',  baseSec: 0.122, tense: false, segs: [{ k: 'EH', w: 1.0 }] },
@@ -151,13 +155,13 @@ const VOWEL_DEFS = Object.freeze({
   OY:  { ipa: 'ɔɪ', baseSec: 0.200, tense: true,  diphthong: true, segs: [{ k: 'OY_1', w: 0.50 }, { k: 'OY_2', w: 0.50 }] },
   AW:  { ipa: 'aʊ', baseSec: 0.198, tense: true,  diphthong: true, segs: [{ k: 'AW_1', w: 0.52 }, { k: 'AW_2', w: 0.48 }] },
   OW:  { ipa: 'oʊ', baseSec: 0.188, tense: true,  diphthong: true, segs: [{ k: 'OW_1', w: 0.48 }, { k: 'OW_2', w: 0.52 }] },
-});
+}));
 
 // ---------------------------------------------------------------------------
 // 2. English Consonant Acoustic Specifications (Female Base; Scaled for Male)
 // ---------------------------------------------------------------------------
 
-const CONSONANT_SPECS = Object.freeze({
+const CONSONANT_SPECS = Object.freeze(Object.assign(Object.create(null), {
   // Voiceless aspirated stops (stressed onset: VOT 67–76 ms)
   P_ASP: {
     kind: 'stop_asp',
@@ -790,13 +794,32 @@ const CONSONANT_SPECS = Object.freeze({
     locusWeight: 0.66,
     transSec: 0.042,
   },
-});
+  // American English alveolar flap /ɾ/ (ARPAbet DX)
+  DX: {
+    kind: 'tap',
+    ipa: 'ɾ',
+    voiced: true,
+    sonorant: false,
+    obstruent: false,
+    tapSec: 0.024,
+    locusF: [258, 1820, 2900, 4040],
+    locusM: [224, 1560, 2520, 3520],
+    bp: [1450, 4700],
+    peaks: [2280, 3680],
+    bw: [540, 880],
+    softLpHz: 5000,
+    burstAmp: 0.072,
+    onsetRd: 0.96,
+    locusWeight: 0.72,
+    transSec: 0.026,
+  },
+}));
 
 // ---------------------------------------------------------------------------
 // 3. Curated ~340-Word English Teaching Lexicon (ARPAbet with Stress 0/1/2)
 // ---------------------------------------------------------------------------
 
-export const ENGLISH_LEXICON = Object.freeze({
+export const ENGLISH_LEXICON = Object.freeze(Object.assign(Object.create(null), {
   // --- Stops, VOT, & Post-/s/ De-aspiration Minimal Pairs ---
   pat: 'P AE1 T',
   bat: 'B AE1 T',
@@ -1273,9 +1296,123 @@ export const ENGLISH_LEXICON = Object.freeze({
   just: 'JH AH1 S T',
   one: 'W AH1 N',
   five: 'F AY1 V',
-});
+  // --- Expanded Core Everyday Lexicon ---
+  go: 'G OW1',
+  going: 'G OW1 IH0 NG',
+  what: 'W AH1 T',
+  where: 'W EH1 R',
+  when: 'W EH1 N',
+  why: 'W AY1',
+  who: 'HH UW1',
+  want: 'W AA1 N T',
+  ready: 'R EH1 D IY0',
+  give: 'G IH1 V',
+  love: 'L AH1 V',
+  come: 'K AH1 M',
+  done: 'D AH1 N',
+  move: 'M UW1 V',
+  know: 'N OW1',
+  walk: 'W AO1 K',
+  talk: 'T AO1 K',
+  table: 'T EY1 B AX0 L',
+  orange: 'AO1 R AX0 N JH',
+  oranges: 'AO1 R AX0 N JH IH0 Z',
+  mother: 'M AH1 DH AXR0',
+  father: 'F AA1 DH AXR0',
+  brother: 'B R AH1 DH AXR0',
+  sister: 'S IH1 S T AXR0',
+  would: 'W UH1 D',
+  could: 'K UH1 D',
+  should: 'SH UH1 D',
+  though: 'DH OW1',
+  through: 'TH R UW1',
+  tough: 'T AH1 F',
+  cough: 'K AO1 F',
+  enough: 'IH0 N AH1 F',
+  nation: 'N EY1 SH AX0 N',
+  education: 'EH2 JH AX0 K EY1 SH AX0 N',
+  information: 'IH2 N F AXR0 M EY1 SH AX0 N',
+  doubt: 'D AW1 T',
+  debt: 'D EH1 T',
+  island: 'AY1 L AX0 N D',
+  often: 'AO1 F AX0 N',
+  friend: 'F R EH1 N D',
+  apples: 'AE1 P AX0 L Z',
+  constructor: 'K AX0 N S T R AH1 K T AXR0',
+  apt: 'AE1 P T',
+  act: 'AE1 K T',
+  kept: 'K EH1 P T',
+  football: 'F UH1 T B AO2 L',
+  after: 'AE1 F T AXR0',
+  again: 'AX0 G EH1 N',
+  against: 'AX0 G EH1 N S T',
+  also: 'AO1 L S OW0',
+  always: 'AO1 L W EY2 Z',
+  any: 'EH1 N IY0',
+  because: 'B IH0 K AO1 Z',
+  before: 'B IH0 F AO1 R',
+  between: 'B IH0 T W IY1 N',
+  both: 'B OW1 TH',
+  child: 'CH AY1 L D',
+  children: 'CH IH1 L D R AX0 N',
+  city: 'S IH1 T IY0',
+  country: 'K AH1 N T R IY0',
+  different: 'D IH1 F AXR0 AX0 N T',
+  does: 'D AH1 Z',
+  each: 'IY1 CH',
+  even: 'IY1 V AX0 N',
+  every: 'EH1 V R IY0',
+  family: 'F AE1 M AX0 L IY0',
+  few: 'F Y UW1',
+  find: 'F AY1 N D',
+  get: 'G EH1 T',
+  group: 'G R UW1 P',
+  hand: 'HH AE1 N D',
+  has: 'HH AE1 Z',
+  had: 'HH AE1 D',
+  into: 'IH1 N T UW0',
+  kind: 'K AY1 N D',
+  last: 'L AE1 S T',
+  make: 'M EY1 K',
+  many: 'M EH1 N IY0',
+  may: 'M EY1',
+  most: 'M OW1 S T',
+  much: 'M AH1 CH',
+  must: 'M AH1 S T',
+  name: 'N EY1 M',
+  never: 'N EH1 V AXR0',
+  new: 'N UW1',
+  next: 'N EH1 K S T',
+  number: 'N AH1 M B AXR0',
+  only: 'OW1 N L IY0',
+  other: 'AH1 DH AXR0',
+  over: 'OW1 V AXR0',
+  own: 'OW1 N',
+  place: 'P L EY1 S',
+  put: 'P UH1 T',
+  question: 'K W EH1 S CH AX0 N',
+  same: 'S EY1 M',
+  say: 'S EY1',
+  seem: 'S IY1 M',
+  something: 'S AH1 M TH IH0 NG',
+  study: 'S T AH1 D IY0',
+  such: 'S AH1 CH',
+  take: 'T EY1 K',
+  those: 'DH OW1 Z',
+  under: 'AH1 N D AXR0',
+  until: 'AX0 N T IH1 L',
+  up: 'AH1 P',
+  way: 'W EY1',
+  which: 'W IH1 CH',
+  while: 'W AY1 L',
+  without: 'W IH0 DH AW1 T',
+  woman: 'W UH1 M AX0 N',
+  women: 'W IH1 M AX0 N',
+  write: 'R AY1 T',
+  zero: 'Z IH1 R OW0',
+}));
 
-const FUNCTION_WEAK_FORMS = Object.freeze({
+const FUNCTION_WEAK_FORMS = Object.freeze(Object.assign(Object.create(null), {
   a:    'AX0',
   an:   'AX0 N',
   the:  'DH AX0',
@@ -1296,7 +1433,7 @@ const FUNCTION_WEAK_FORMS = Object.freeze({
   with: 'W IH0 DH',
   you:  'Y UW0',
   your: 'Y AXR0',
-});
+}));
 
 // ---------------------------------------------------------------------------
 // 4. Teaching Presets (>= 5 Groups) & Tiered Practice Bank (L1 / L2 / L3)
@@ -1577,7 +1714,7 @@ const IPA_TOKEN_LIST = [
   ['l',   { type: 'C', sym: 'L' }],
   ['ɡ',   { type: 'C', sym: 'G' }],
   ['g',   { type: 'C', sym: 'G' }],
-  ['ɾ',   { type: 'C', sym: 'D' }],
+  ['ɾ',   { type: 'C', sym: 'DX' }],
   ['ʍ',   { type: 'C', sym: 'W' }],
   ['p',   { type: 'C', sym: 'P' }],
   ['b',   { type: 'C', sym: 'B' }],
@@ -1863,7 +2000,7 @@ function parseArpabetTokens(arpaTokens, displayWords = []) {
     if (!m) continue;
     let base = m[1];
     const stressDigit = m[2] !== undefined ? Number(m[2]) : undefined;
-    if (base === 'DX') base = 'D';
+    // Preserve DX as alveolar flap /ɾ/
     if (ARPABET_VOWELS.has(base)) {
       const stress = stressDigit !== undefined ? stressDigit : (base === 'AX' || base === 'AXR' ? 0 : 1);
       items.push({ type: 'V', sym: base, stress });
@@ -1880,20 +2017,63 @@ function parseArpabetString(arpaStr, displayWord = '') {
   return parseArpabetTokens(arpaStr.trim().split(/\s+/), displayWord ? [displayWord] : []);
 }
 
+const EN_NUM_ONES = [
+  'Z IH1 R OW0', 'W AH1 N', 'T UW1', 'TH R IY1', 'F AO1 R',
+  'F AY1 V', 'S IH1 K S', 'S EH1 V AX0 N', 'EY1 T', 'N AY1 N',
+  'T EH1 N', 'IH0 L EH1 V AX0 N', 'T W EH1 L V', 'TH ER1 T IY1 N',
+  'F AO1 R T IY1 N', 'F IH0 F T IY1 N', 'S IH0 K S T IY1 N',
+  'S EH1 V AX0 N T IY1 N', 'EY0 T IY1 N', 'N AY0 N T IY1 N',
+];
+const EN_NUM_TENS = [
+  '', '', 'T W EH1 N T IY0', 'TH ER1 T IY0', 'F AO1 R T IY0',
+  'F IH1 F T IY0', 'S IH1 K S T IY0', 'S EH1 V AX0 N T IY0',
+  'EY1 T IY0', 'N AY1 N T IY0',
+];
+
+function englishNumberToArpabet(numStr) {
+  const digits = String(numStr || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.length > 4 || (digits.length > 1 && digits.startsWith('0'))) {
+    return Array.from(digits).map((d) => EN_NUM_ONES[Number(d)]).join(' ');
+  }
+  const n = Number(digits);
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 20) return EN_NUM_ONES[n];
+  if (n < 100) {
+    const t = Math.floor(n / 10);
+    const o = n % 10;
+    return o === 0 ? EN_NUM_TENS[t] : `${EN_NUM_TENS[t]} ${EN_NUM_ONES[o]}`;
+  }
+  if (n < 1000) {
+    const h = Math.floor(n / 100);
+    const rem = n % 100;
+    const head = `${EN_NUM_ONES[h]} HH AH1 N D R AX0 D`;
+    return rem === 0 ? head : `${head} ${englishNumberToArpabet(String(rem))}`;
+  }
+  const th = Math.floor(n / 1000);
+  const rem = n % 1000;
+  const head = `${EN_NUM_ONES[th]} TH AW1 Z AX0 N D`;
+  return rem === 0 ? head : `${head} ${englishNumberToArpabet(String(rem))}`;
+}
+
 function fallbackEnglishWordToArpabet(rawWord) {
-  const w = rawWord.toLowerCase().replace(/[^a-z']/g, '');
-  if (!w) return 'AX0';
+  const trimmedRaw = String(rawWord || '').trim();
+  if (/^\d+$/.test(trimmedRaw)) {
+    return englishNumberToArpabet(trimmedRaw);
+  }
+  const w = trimmedRaw.toLowerCase().replace(/[^a-z']/g, '');
+  if (!w) return '';
 
   const cleanW = w.replace(/'s$/, 's');
-  if (ENGLISH_LEXICON[cleanW]) return ENGLISH_LEXICON[cleanW];
+  if (Object.hasOwn(ENGLISH_LEXICON, cleanW)) return ENGLISH_LEXICON[cleanW];
 
   if (cleanW.length > 3 && cleanW.endsWith('es')) {
     const stem1 = cleanW.slice(0, -2);
     const stem2 = cleanW.slice(0, -1);
-    if (ENGLISH_LEXICON[stem1] && /(SH|CH|S|Z|ZH|JH)$/.test(ENGLISH_LEXICON[stem1])) {
+    if (Object.hasOwn(ENGLISH_LEXICON, stem1) && /(SH|CH|S|Z|ZH|JH)$/.test(ENGLISH_LEXICON[stem1])) {
       return `${ENGLISH_LEXICON[stem1]} IH0 Z`;
     }
-    if (ENGLISH_LEXICON[stem2]) {
+    if (Object.hasOwn(ENGLISH_LEXICON, stem2)) {
       const baseArpa = ENGLISH_LEXICON[stem2];
       if (/(SH|CH|S|Z|ZH|JH)$/.test(baseArpa)) return `${baseArpa} IH0 Z`;
       if (/(P|T|K|F|TH)$/.test(baseArpa)) return `${baseArpa} S`;
@@ -1902,8 +2082,9 @@ function fallbackEnglishWordToArpabet(rawWord) {
   }
   if (cleanW.length > 2 && cleanW.endsWith('s') && !cleanW.endsWith('ss')) {
     const stem = cleanW.slice(0, -1);
-    if (ENGLISH_LEXICON[stem]) {
+    if (Object.hasOwn(ENGLISH_LEXICON, stem)) {
       const baseArpa = ENGLISH_LEXICON[stem];
+      if (/(SH|CH|S|Z|ZH|JH)$/.test(baseArpa)) return `${baseArpa} IH0 Z`;
       if (/(P|T|K|F|TH)$/.test(baseArpa)) return `${baseArpa} S`;
       return `${baseArpa} Z`;
     }
@@ -1911,7 +2092,11 @@ function fallbackEnglishWordToArpabet(rawWord) {
   if (cleanW.length > 3 && cleanW.endsWith('ed')) {
     const stem = cleanW.slice(0, -2);
     const stemE = cleanW.slice(0, -1);
-    const baseArpa = ENGLISH_LEXICON[stem] || ENGLISH_LEXICON[stemE];
+    const baseArpa = Object.hasOwn(ENGLISH_LEXICON, stem)
+      ? ENGLISH_LEXICON[stem]
+      : Object.hasOwn(ENGLISH_LEXICON, stemE)
+        ? ENGLISH_LEXICON[stemE]
+        : null;
     if (baseArpa) {
       if (/(T|D)$/.test(baseArpa)) return `${baseArpa} IH0 D`;
       if (/(P|K|F|TH|S|SH|CH)$/.test(baseArpa)) return `${baseArpa} T`;
@@ -1920,17 +2105,46 @@ function fallbackEnglishWordToArpabet(rawWord) {
   }
   if (cleanW.length > 4 && cleanW.endsWith('ing')) {
     const stem = cleanW.slice(0, -3);
-    const baseArpa = ENGLISH_LEXICON[stem] || ENGLISH_LEXICON[`${stem}e`];
+    const stemE = `${stem}e`;
+    const baseArpa = Object.hasOwn(ENGLISH_LEXICON, stem)
+      ? ENGLISH_LEXICON[stem]
+      : Object.hasOwn(ENGLISH_LEXICON, stemE)
+        ? ENGLISH_LEXICON[stemE]
+        : null;
     if (baseArpa) return `${baseArpa} IH0 NG`;
   }
 
   const phones = [];
-  const hasSilentFinalE =
+  const hasSyllabicLe = cleanW.length >= 4 && /[bptdgkfvzc]le$/.test(cleanW);
+  const hasNgeEnding = cleanW.length >= 4 && /nge$/.test(cleanW);
+  const hasConsSilentE =
+    !hasSyllabicLe &&
+    !hasNgeEnding &&
+    cleanW.length >= 4 &&
+    cleanW.endsWith('e') &&
+    !cleanW.endsWith('ee') &&
+    !cleanW.endsWith('ie') &&
+    !cleanW.endsWith('ye') &&
+    /[aeiouy]/.test(cleanW.slice(0, -1));
+  const hasMagicE =
+    !hasSyllabicLe &&
+    !hasNgeEnding &&
     cleanW.length >= 4 &&
     cleanW.endsWith('e') &&
     !cleanW.endsWith('ee') &&
     /[aeiouy][^aeiouy]e$/.test(cleanW);
-  const scanLen = hasSilentFinalE ? cleanW.length - 1 : cleanW.length;
+
+  let scanLen = cleanW.length;
+  let trailingSuffixPhones = null;
+  if (hasSyllabicLe) {
+    scanLen = cleanW.length - 2; // stop before 'le'; C before 'le' is scanned normally, then append AX0 L
+    trailingSuffixPhones = ['AX0', 'L'];
+  } else if (hasNgeEnding) {
+    scanLen = cleanW.length - 3;
+    trailingSuffixPhones = ['N', 'JH'];
+  } else if (hasMagicE || hasConsSilentE) {
+    scanLen = cleanW.length - 1;
+  }
 
   const DIGRAPHS = [
     ['tch', ['CH']],
@@ -1971,11 +2185,16 @@ function fallbackEnglishWordToArpabet(rawWord) {
     ['ur', ['ER1']],
   ];
 
+  let tionStartPhoneIdx = -1;
   let i = 0;
   while (i < scanLen) {
     let hit = false;
     for (const [dg, out] of DIGRAPHS) {
-      if (cleanW.startsWith(dg, i) && i + dg.length <= scanLen + (dg === 'dge' || dg === 'ture' ? 1 : 0)) {
+      const extraAllow = dg === 'dge' || dg === 'ture' ? 1 : 0;
+      if (cleanW.startsWith(dg, i) && i + dg.length <= scanLen + extraAllow) {
+        if (dg === 'tion' || dg === 'sion') {
+          tionStartPhoneIdx = phones.length;
+        }
         phones.push(...out);
         i += dg.length;
         hit = true;
@@ -1990,7 +2209,13 @@ function fallbackEnglishWordToArpabet(rawWord) {
       continue;
     }
 
-    const isLastVowelBeforeMagicE = hasSilentFinalE && i === scanLen - 2;
+    const isOpenBeforeSyllabicLe =
+      hasSyllabicLe &&
+      i === scanLen - 2 &&
+      (i === 0 || !'aeiouy'.includes(cleanW[i - 1])) &&
+      !'aeiouy'.includes(cleanW[i + 1]);
+    const isLastVowelBeforeMagicE = (hasMagicE && i === scanLen - 2) || isOpenBeforeSyllabicLe;
+
     switch (ch) {
       case 'a': phones.push(isLastVowelBeforeMagicE ? 'EY1' : 'AE1'); break;
       case 'e': phones.push(isLastVowelBeforeMagicE ? 'IY1' : 'EH1'); break;
@@ -2004,7 +2229,7 @@ function fallbackEnglishWordToArpabet(rawWord) {
       case 'c': phones.push(i + 1 < cleanW.length && 'eiy'.includes(cleanW[i + 1]) ? 'S' : 'K'); break;
       case 'd': phones.push('D'); break;
       case 'f': phones.push('F'); break;
-      case 'g': phones.push('G'); break;
+      case 'g': phones.push(i + 1 < cleanW.length && 'eiy'.includes(cleanW[i + 1]) && (hasConsSilentE || hasMagicE) && i === scanLen - 1 ? 'JH' : 'G'); break;
       case 'h': phones.push('HH'); break;
       case 'j': phones.push('JH'); break;
       case 'k': phones.push('K'); break;
@@ -2024,18 +2249,53 @@ function fallbackEnglishWordToArpabet(rawWord) {
     i++;
   }
 
-  let seenPrimary = false;
-  for (let k = 0; k < phones.length; k++) {
-    if (/1$/.test(phones[k])) {
-      if (!seenPrimary) {
-        seenPrimary = true;
-      } else {
-        const vBase = phones[k].slice(0, -1);
-        phones[k] = vBase === 'ER' ? 'AXR0' : vBase === 'AE' || vBase === 'AA' || vBase === 'AH' ? 'AX0' : `${vBase}0`;
+  if (trailingSuffixPhones) {
+    phones.push(...trailingSuffixPhones);
+  }
+
+  // Assign primary stress: for -tion/-sion words, stress the syllable immediately preceding -tion/-sion!
+  if (tionStartPhoneIdx > 0) {
+    let penultVowelIdx = -1;
+    for (let k = tionStartPhoneIdx - 1; k >= 0; k--) {
+      if (/[012]$/.test(phones[k])) {
+        penultVowelIdx = k;
+        break;
+      }
+    }
+    if (penultVowelIdx >= 0) {
+      const pBase = phones[penultVowelIdx].slice(0, -1);
+      // Lengthen 'a' before -tion (e.g. rotation, celebration -> EY1)
+      phones[penultVowelIdx] = pBase === 'AE' ? 'EY1' : `${pBase}1`;
+      let seenEarlier = false;
+      for (let k = 0; k < phones.length; k++) {
+        if (k === penultVowelIdx) continue;
+        if (/[12]$/.test(phones[k])) {
+          const vBase = phones[k].slice(0, -1);
+          if (!seenEarlier && k < penultVowelIdx - 1) {
+            phones[k] = `${vBase}2`;
+            seenEarlier = true;
+          } else {
+            phones[k] = vBase === 'ER' ? 'AXR0' : vBase === 'AE' || vBase === 'AA' || vBase === 'AH' ? 'AX0' : `${vBase}0`;
+          }
+        }
+      }
+    }
+  } else {
+    let seenPrimary = false;
+    for (let k = 0; k < phones.length; k++) {
+      if (/1$/.test(phones[k])) {
+        if (!seenPrimary) {
+          seenPrimary = true;
+        } else {
+          const vBase = phones[k].slice(0, -1);
+          phones[k] = vBase === 'ER' ? 'AXR0' : vBase === 'AE' || vBase === 'AA' || vBase === 'AH' ? 'AX0' : `${vBase}0`;
+        }
       }
     }
   }
-  if (!seenPrimary && phones.every((p) => !/[012]$/.test(p))) {
+
+  if (phones.length === 0) return '';
+  if (phones.every((p) => !/[012]$/.test(p))) {
     phones.push('AX0');
   }
   return phones.join(' ');
@@ -2057,6 +2317,12 @@ function isArpabetSpan(words) {
   return false;
 }
 
+const WH_QUESTION_WORDS = new Set([
+  'what', 'where', 'who', 'whom', 'whose', 'when', 'why', 'which', 'how',
+  "what's", "where's", "who's", "when's", "why's", "how's",
+  'whats', 'wheres', 'whos', 'whens', 'whys', 'hows',
+]);
+
 export function parseEnglishSequence(input) {
   let rawStr = '';
   let displayWordsHint = [];
@@ -2074,7 +2340,7 @@ export function parseEnglishSequence(input) {
   }
 
   let s = rawStr.trim();
-  if (!s) return parseArpabetString('AH1', 'uh');
+  if (!s) return [];
 
   if ((s.startsWith('/') && s.endsWith('/') && s.length > 2) || (s.startsWith('[') && s.endsWith(']') && s.length > 2)) {
     s = s.slice(1, -1).trim();
@@ -2091,9 +2357,22 @@ export function parseEnglishSequence(input) {
     if (/^(\s*\/\s*|[,，、;；|。?!？！\n]+|\.)$/.test(piece)) {
       const isQuestion = /[?？]/.test(piece);
       if (isQuestion && tokens.length > 0) {
+        let clauseStart = tokens.length;
         for (let j = tokens.length - 1; j >= 0; j--) {
           if (tokens[j].kind === 'pause') break;
-          tokens[j].inQuestionPhrase = true;
+          clauseStart = j;
+        }
+        const firstClauseWord =
+          clauseStart < tokens.length
+            ? String(tokens[clauseStart].word || '').toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '')
+            : '';
+        const isWhQuestion = WH_QUESTION_WORDS.has(firstClauseWord);
+        for (let j = clauseStart; j < tokens.length; j++) {
+          if (isWhQuestion) {
+            tokens[j].isWhQuestion = true;
+          } else {
+            tokens[j].inQuestionPhrase = true;
+          }
         }
       }
       if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
@@ -2138,7 +2417,7 @@ export function parseEnglishSequence(input) {
       let nextStartsWithVowel = false;
       if (wIdx + 1 < words.length) {
         const nextClean = words[wIdx + 1].toLowerCase().replace(/[^a-z]/g, '');
-        const nextLex = ENGLISH_LEXICON[nextClean];
+        const nextLex = Object.hasOwn(ENGLISH_LEXICON, nextClean) ? ENGLISH_LEXICON[nextClean] : null;
         if (nextLex) {
           const firstSym = nextLex.split(/\s+/)[0].replace(/[012]$/, '');
           nextStartsWithVowel = ARPABET_VOWELS.has(firstSym);
@@ -2149,16 +2428,17 @@ export function parseEnglishSequence(input) {
 
       let arpa = null;
       const isClauseFinal = wIdx === words.length - 1;
-      if (isConnectedClause && !isClauseFinal && FUNCTION_WEAK_FORMS[lower]) {
+      if (isConnectedClause && !isClauseFinal && Object.hasOwn(FUNCTION_WEAK_FORMS, lower)) {
         if (lower === 'the' && nextStartsWithVowel) arpa = 'DH IY0';
         else if (lower === 'to' && nextStartsWithVowel) arpa = 'T UW0';
         else arpa = FUNCTION_WEAK_FORMS[lower];
-      } else if (ENGLISH_LEXICON[lower]) {
+      } else if (Object.hasOwn(ENGLISH_LEXICON, lower)) {
         arpa = ENGLISH_LEXICON[lower];
       } else {
         arpa = fallbackEnglishWordToArpabet(lower);
       }
 
+      if (!arpa) continue;
       const syls = parseArpabetString(arpa, stripped);
       tokens.push(...syls);
     }
@@ -2166,9 +2446,6 @@ export function parseEnglishSequence(input) {
 
   while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
     tokens.pop();
-  }
-  if (tokens.length === 0) {
-    tokens.push(...parseArpabetString('HH EH0 L OW1', 'hello'));
   }
   return tokens;
 }
@@ -2327,22 +2604,22 @@ function resolveCodaSpecKey(sym) {
 
 export function compileEnglishUtterance(input, overrides = {}) {
   const voice = overrides.voice === 'male' ? 'male' : 'female';
-  const f0Scale = clamp(Number(overrides.f0Scale ?? 1.0), 0.7, 1.4);
-  const f0Span = clamp(Number(overrides.f0Span ?? 1.0), 0.5, 1.6);
-  const rdBias = clamp(Number(overrides.rdBias ?? 0.0), -0.5, 0.7);
-  const vtScale = clamp(Number(overrides.vtScale ?? 1.0), 0.82, 1.18);
-  const speed = clamp(Number(overrides.speed ?? 1.0), 0.6, 1.4);
-  const votBiasSec = clamp(Number(overrides.votBiasMs ?? 0.0), -30, 40) * 0.001;
-  const nasalBias = clamp(Number(overrides.nasalBias ?? 0.0), -0.4, 0.4);
+  const f0Scale = clamp(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f0Span = clamp(overrides.f0Span ?? 1.0, 0.5, 1.6, 1.0);
+  const rdBias = clamp(overrides.rdBias ?? 0.0, -0.5, 0.7, 0.0);
+  const vtScale = clamp(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
+  const speed = clamp(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
+  const votBiasSec = clamp(overrides.votBiasMs ?? 0.0, -30, 40, 0.0) * 0.001;
+  const nasalBias = clamp(overrides.nasalBias ?? 0.0, -0.4, 0.4, 0.0);
   const noiseFloorDb =
     typeof overrides.noiseFloorDb === 'number' && Number.isFinite(overrides.noiseFloorDb)
       ? Math.min(-48.0, overrides.noiseFloorDb)
       : null;
 
   const vShift = overrides.vowelFormantShift || {};
-  const f1Mul = clamp(Number(vShift.f1Scale ?? 1.0), 0.7, 1.4);
-  const f2Mul = clamp(Number(vShift.f2Scale ?? 1.0), 0.7, 1.4);
-  const f3Mul = clamp(Number(vShift.f3Scale ?? 1.0), 0.75, 1.3);
+  const f1Mul = clamp(vShift.f1Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f2Mul = clamp(vShift.f2Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f3Mul = clamp(vShift.f3Scale ?? 1.0, 0.75, 1.3, 1.0);
 
   const invVt = 1.0 / vtScale;
   const consFreqScale = (voice === 'male' ? 0.90 : 1.0) * invVt;
@@ -2354,6 +2631,9 @@ export function compileEnglishUtterance(input, overrides = {}) {
   const defaultNasZero = (voice === 'male' ? 1310.0 : 1520.0) * invVt;
 
   const tokens = parseEnglishSequence(input);
+  if (tokens.length === 0) {
+    throw new Error('无法解析英语输入：未找到有效英文单词、数字、IPA 或 ARPAbet 音标，请检查输入（如“Hello world”或“/ˈʃiːp/”）。');
+  }
   annotateEnglishProsody(tokens);
 
   let seed = overrides.seed;
@@ -2803,6 +3083,63 @@ export function compileEnglishUtterance(input, overrides = {}) {
           cursor = tVoi;
           prevEndedVoiced = isIntervocalicTap;
           onsetF0Boost = isIntervocalicTap ? 1.0 : 1.020;
+        } else if (spec.kind === 'tap') {
+          const tapDur = clamp(scaleDur(spec.tapSec || 0.024), 0.018, 0.032);
+          const t0 = cursor;
+          const tMid = t0 + tapDur * 0.50;
+          const t1 = t0 + tapDur;
+
+          pushKnot(t0 + 0.003, {
+            f0: f0SylStart * 0.99,
+            av: 0.44,
+            rd: spec.onsetRd,
+            formants: blendFormants(prevFormants, locusForm, 0.70),
+          });
+          pushKnot(tMid, {
+            f0: f0SylStart * 0.985,
+            av: 0.30,
+            rd: spec.onsetRd + 0.06,
+            voicedStop: 0.55,
+            formants: locusForm,
+          });
+          pushKnot(t1 - 0.002, {
+            f0: f0SylStart,
+            av: 0.56,
+            rd: spec.onsetRd,
+            voicedStop: 0.0,
+            formants: blendFormants(locusForm, nextTargetForm, 0.42),
+          });
+
+          consonants.push({
+            start: tMid,
+            end: tMid + scaleDur(0.006),
+            kind: 'burst',
+            bpLow: spec.bp[0] * consFreqScale,
+            bpHigh: spec.bp[1] * consFreqScale,
+            peak1: spec.peaks[0] * consFreqScale,
+            peak2: spec.peaks[1] * consFreqScale,
+            bw1: spec.bw[0] * consFreqScale,
+            bw2: spec.bw[1] * consFreqScale,
+            hpStages: 1,
+            softLpHz: spec.softLpHz * consFreqScale,
+            stepMix: 0.18,
+            ampRel: spec.burstAmp * consAmpMul,
+            attackMs: 1.0,
+          });
+
+          landmarks.push(t0, t1);
+          addEvent(tMid, '闪音', 'ɾ 齿龈闪音轻弹');
+          addPhone(t0, t1, 'ɾ', 'tap', {
+            label: 'ɾ',
+            pinyinPart: 'ɾ',
+            role: 'onset',
+            hint: '约 24 ms 极短浊音凹陷 → 齿龈闪音 /ɾ/',
+          });
+
+          if (tSylStart === null) tSylStart = t0;
+          cursor = t1;
+          prevEndedVoiced = true;
+          onsetF0Boost = 1.0;
         } else if (spec.kind === 'stop_voiced') {
           const clDur = scaleDur(spec.closureSec * (syl.isPhraseInitial ? 1.08 : durMul));
           const burstDur = scaleDur(spec.burstSec);
@@ -3670,16 +4007,35 @@ export function compileEnglishUtterance(input, overrides = {}) {
         if (cIdx === 0) addEvent(cursor, '元音结束', `${vowelIpa} 闭塞截断`);
         const isPreConsonantal = !isLastCoda || (hasNextInPhrase && nextSylStartsConsonant);
         const isCodaLinkToVowel = isLastCoda && nextSylStartsVowel;
-        const clDur = scaleDur((isCodaLinkToVowel ? 0.028 : isPreConsonantal ? 0.032 : 0.050) * codaClusterMul);
-        const relDur = scaleDur(isCodaLinkToVowel ? 0.015 : isPreConsonantal ? 0.012 : 0.028);
-        const tCl0 = cursor;
-        const tRel = tCl0 + clDur;
-        const tEnd = tRel + relDur;
+        const clDur = scaleDur((isCodaLinkToVowel ? 0.028 : isPreConsonantal ? 0.042 : 0.050) * codaClusterMul);
 
-        stopClosures.push({ start: tCl0, end: tRel });
-        pushKnot(tCl0 + 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
-        pushKnot(tRel - 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
-        if (!isPreConsonantal) {
+        if (isPreConsonantal) {
+          // True phonetic unreleased stop (失爆): hold closure without burst before following consonant (apt, act, kept, football)
+          const tCl0 = cursor;
+          const tEnd = tCl0 + clDur;
+          stopClosures.push({ start: tCl0, end: tEnd });
+          pushKnot(tCl0 + 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
+          pushKnot(tEnd - 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
+          landmarks.push(tCl0, tEnd);
+          addEvent(tCl0, '失爆', `${spec.ipa}̚ 辅音前不除阻`);
+          addPhone(tCl0, tEnd, `${spec.ipa}̚`, 'coda_stop_unreleased', {
+            label: `${spec.ipa}̚`,
+            pinyinPart: `${spec.ipa}̚`,
+            role: 'coda',
+            hint: '辅音前词尾清塞音失爆（无除阻脉冲）',
+          });
+          cursor = tEnd;
+          prevFormants = codaForm;
+          prevEndedVoiced = false;
+        } else {
+          const relDur = scaleDur(isCodaLinkToVowel ? 0.015 : 0.028);
+          const tCl0 = cursor;
+          const tRel = tCl0 + clDur;
+          const tEnd = tRel + relDur;
+
+          stopClosures.push({ start: tCl0, end: tRel });
+          pushKnot(tCl0 + 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
+          pushKnot(tRel - 0.002, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.32, formants: codaForm });
           pushKnot(tRel + relDur * 0.35, {
             f0: f0Coda,
             av: 0.0,
@@ -3687,43 +4043,43 @@ export function compileEnglishUtterance(input, overrides = {}) {
             rd: 1.36,
             formants: codaForm,
           });
+          pushKnot(tEnd, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.40, formants: codaForm });
+
+          const bPeak1 = spec.velar ? clamp(codaForm[1] * 1.05, 1050 * consFreqScale, 2400 * consFreqScale) : spec.peaks[0] * consFreqScale;
+          const bPeak2 = spec.peaks[1] * consFreqScale;
+          const relAmpMul = isCodaLinkToVowel ? 0.42 : 0.64;
+
+          consonants.push({
+            start: tRel,
+            end: tRel + scaleDur(spec.burstSec),
+            kind: 'burst',
+            bpLow: spec.bp[0] * consFreqScale,
+            bpHigh: spec.bp[1] * consFreqScale,
+            peak1: bPeak1,
+            peak2: bPeak2,
+            bw1: spec.bw[0] * consFreqScale,
+            bw2: spec.bw[1] * consFreqScale,
+            hpStages: spec.hpStages,
+            softLpHz: spec.softLpHz * consFreqScale,
+            stepMix: spec.stepMix * 0.8,
+            ampRel: (spec.burstAmp * relAmpMul) * (isLastCoda && !hasNextInPhrase ? 0.36 : 0.20),
+            attackMs: 0.9,
+          });
+
+          landmarks.push(tCl0, tRel);
+          addEvent(tRel, '除阻', `${spec.ipa} 词尾轻除阻`);
+          addPhone(tRel, tEnd, spec.ipa, 'coda_stop_release', {
+            label: spec.ipa,
+            pinyinPart: spec.ipa,
+            role: 'coda',
+            hint: '词尾无声闭塞后轻巧除阻脉冲',
+          });
+
+          cursor = tEnd;
+          prevFormants = codaForm;
+          prevEndedVoiced = false;
+          if (isCodaLinkToVowel) prevEndedWithCodaLink = true;
         }
-        pushKnot(tEnd, { f0: f0Coda, av: 0.0, ah: 0.0, rd: 1.40, formants: codaForm });
-
-        const bPeak1 = spec.velar ? clamp(codaForm[1] * 1.05, 1050 * consFreqScale, 2400 * consFreqScale) : spec.peaks[0] * consFreqScale;
-        const bPeak2 = spec.peaks[1] * consFreqScale;
-        const relAmpMul = isCodaLinkToVowel ? 0.42 : isPreConsonantal ? 0.24 : 0.64;
-
-        consonants.push({
-          start: tRel,
-          end: tRel + scaleDur(spec.burstSec),
-          kind: 'burst',
-          bpLow: spec.bp[0] * consFreqScale,
-          bpHigh: spec.bp[1] * consFreqScale,
-          peak1: bPeak1,
-          peak2: bPeak2,
-          bw1: spec.bw[0] * consFreqScale,
-          bw2: spec.bw[1] * consFreqScale,
-          hpStages: spec.hpStages,
-          softLpHz: spec.softLpHz * consFreqScale,
-          stepMix: spec.stepMix * 0.8,
-          ampRel: (spec.burstAmp * relAmpMul) * (isLastCoda && nextSylStartsConsonant ? 0.10 : (isLastCoda && !hasNextInPhrase ? 0.36 : 0.20)),
-          attackMs: 0.9,
-        });
-
-        landmarks.push(tCl0, tRel);
-        addEvent(tRel, '除阻', `${spec.ipa} 词尾轻除阻`);
-        addPhone(tRel, tEnd, spec.ipa, 'coda_stop_release', {
-          label: spec.ipa,
-          pinyinPart: spec.ipa,
-          role: 'coda',
-          hint: '词尾无声闭塞后轻巧除阻脉冲',
-        });
-
-        cursor = tEnd;
-        prevFormants = codaForm;
-        prevEndedVoiced = false;
-        if (isCodaLinkToVowel) prevEndedWithCodaLink = true;
       } else if (spec.kind === 'stop_voiced') {
         if (cIdx === 0) addEvent(cursor, '元音结束', `${vowelIpa} 转入浊闭塞`);
         const isPreConsonantal = !isLastCoda || (hasNextInPhrase && nextSylStartsConsonant);

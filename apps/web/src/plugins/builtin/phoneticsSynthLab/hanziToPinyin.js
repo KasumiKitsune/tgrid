@@ -1,31 +1,41 @@
 import { pinyin } from 'pinyin-pro';
-import { parsePinyinSequence } from './mandarinFrontend.js';
+import {
+  parsePinyinSequence,
+  convertArabicNumberToMandarin,
+  MANDARIN_NEUTRAL_TONE_WORDS,
+  registerHanziResolver,
+} from './mandarinFrontend.js';
 
 const HANZI_RE = /\p{Script=Han}/u;
 const PAUSE_CHAR_RE = /^[，。、；：！？,.;!?/|\n]$/;
+const PINYIN_DIACRITIC_RE = /[āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]/i;
 
-const DIACRITIC_MAP = Object.freeze({
-  'ā': ['a', 1], 'á': ['a', 2], 'ǎ': ['a', 3], 'à': ['a', 4],
-  'ō': ['o', 1], 'ó': ['o', 2], 'ǒ': ['o', 3], 'ò': ['o', 4],
-  'ē': ['e', 1], 'é': ['e', 2], 'ě': ['e', 3], 'è': ['e', 4],
-  'ī': ['i', 1], 'í': ['i', 2], 'ǐ': ['i', 3], 'ì': ['i', 4],
-  'ū': ['u', 1], 'ú': ['u', 2], 'ǔ': ['u', 3], 'ù': ['u', 4],
-  'ǖ': ['v', 1], 'ǘ': ['v', 2], 'ǚ': ['v', 3], 'ǜ': ['v', 4],
-  'ü': ['v', 0],
-  'ń': ['n', 2], 'ň': ['n', 3], 'ǹ': ['n', 4],
-  'ḿ': ['m', 2],
-});
+const DIACRITIC_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    'ā': ['a', 1], 'á': ['a', 2], 'ǎ': ['a', 3], 'à': ['a', 4],
+    'ō': ['o', 1], 'ó': ['o', 2], 'ǒ': ['o', 3], 'ò': ['o', 4],
+    'ē': ['e', 1], 'é': ['e', 2], 'ě': ['e', 3], 'è': ['e', 4],
+    'ī': ['i', 1], 'í': ['i', 2], 'ǐ': ['i', 3], 'ì': ['i', 4],
+    'ū': ['u', 1], 'ú': ['u', 2], 'ǔ': ['u', 3], 'ù': ['u', 4],
+    'ǖ': ['v', 1], 'ǘ': ['v', 2], 'ǚ': ['v', 3], 'ǜ': ['v', 4],
+    'ü': ['v', 0],
+    'ń': ['n', 2], 'ň': ['n', 3], 'ǹ': ['n', 4],
+    'ḿ': ['m', 2],
+  })
+);
 
-const TONE_MARKS = Object.freeze({
-  a: ['a', 'ā', 'á', 'ǎ', 'à', 'a'],
-  o: ['o', 'ō', 'ó', 'ǒ', 'ò', 'o'],
-  e: ['e', 'ē', 'é', 'ě', 'è', 'e'],
-  i: ['i', 'ī', 'í', 'ǐ', 'ì', 'i'],
-  u: ['u', 'ū', 'ú', 'ǔ', 'ù', 'u'],
-  v: ['ü', 'ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü'],
-  n: ['n', 'n', 'ń', 'ň', 'ǹ', 'n'],
-  m: ['m', 'm', 'ḿ', 'm', 'm', 'm'],
-});
+const TONE_MARKS = Object.freeze(
+  Object.assign(Object.create(null), {
+    a: ['a', 'ā', 'á', 'ǎ', 'à', 'a'],
+    o: ['o', 'ō', 'ó', 'ǒ', 'ò', 'o'],
+    e: ['e', 'ē', 'é', 'ě', 'è', 'e'],
+    i: ['i', 'ī', 'í', 'ǐ', 'ì', 'i'],
+    u: ['u', 'ū', 'ú', 'ǔ', 'ù', 'u'],
+    v: ['ü', 'ǖ', 'ǘ', 'ǚ', 'ǜ', 'ü'],
+    n: ['n', 'n', 'ń', 'ň', 'ǹ', 'n'],
+    m: ['m', 'm', 'ḿ', 'm', 'm', 'm'],
+  })
+);
 
 const INITIALS_ORDERED = Object.freeze([
   'zh', 'ch', 'sh',
@@ -55,14 +65,16 @@ const ZERO_INITIAL_FINALS = new Set([
 
 const UNSYNTHESIZABLE_BASES = new Set(['r', 'ng', 'm', 'n', 'hm', 'hng', 'ê']);
 
-const INTERJECTION_FALLBACK_MAP = Object.freeze({
-  ng: 'en',
-  n: 'en',
-  m: 'en',
-  hm: 'hen',
-  hng: 'heng',
-  ê: 'ei',
-});
+const INTERJECTION_FALLBACK_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    ng: 'en',
+    n: 'en',
+    m: 'en',
+    hm: 'hen',
+    hng: 'heng',
+    ê: 'ei',
+  })
+);
 
 const NON_LABIAL_O_INITIALS = new Set(['', 'b', 'p', 'm', 'f', 'l', 'y']);
 const PALATAL_OR_ALVEOLAR_V_INITIALS = new Set(['n', 'l', 'j', 'q', 'x', 'y']);
@@ -117,7 +129,7 @@ function formatMarkedSyllable(base, tone) {
   if (idx < 0) return display;
 
   const ch = orthoBase[idx];
-  const marked = TONE_MARKS[ch] ? TONE_MARKS[ch][t] : ch;
+  const marked = Object.hasOwn(TONE_MARKS, ch) ? TONE_MARKS[ch][t] : ch;
   return (orthoBase.slice(0, idx) + marked + orthoBase.slice(idx + 1)).replace(/v/g, 'ü');
 }
 
@@ -181,7 +193,7 @@ function normalizeSyllable(rawToken, options = {}) {
 
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
-    if (DIACRITIC_MAP[ch]) {
+    if (Object.hasOwn(DIACRITIC_MAP, ch)) {
       if (seenDigit) return null;
       const [baseCh, t] = DIACRITIC_MAP[ch];
       ascii += baseCh;
@@ -216,7 +228,7 @@ function normalizeSyllable(rawToken, options = {}) {
   }
 
   if (UNSYNTHESIZABLE_BASES.has(ascii)) {
-    if (allowInterjectionFallback && INTERJECTION_FALLBACK_MAP[ascii]) {
+    if (allowInterjectionFallback && Object.hasOwn(INTERJECTION_FALLBACK_MAP, ascii)) {
       ascii = INTERJECTION_FALLBACK_MAP[ascii];
     } else {
       return null;
@@ -289,7 +301,6 @@ function resolveHanziCandidates(ch, contextRaw) {
 
   if (!defaultCand) {
     if (dictCandidates.length > 0) {
-      // Only apply interjection fallback to contextRaw if dictionary itself fell back
       const fallback = normalizeSyllable(contextRaw, { allowInterjectionFallback: true });
       const matchesDict = fallback && dictCandidates.some((c) => c.num === fallback.num);
       defaultCand = matchesDict ? fallback : dictCandidates[0];
@@ -324,7 +335,8 @@ function lookupOverride(polyphoneOverrides, index) {
     return polyphoneOverrides.get(String(index));
   }
   if (typeof polyphoneOverrides === 'object') {
-    return polyphoneOverrides[index] ?? polyphoneOverrides[String(index)];
+    if (Object.hasOwn(polyphoneOverrides, index)) return polyphoneOverrides[index];
+    if (Object.hasOwn(polyphoneOverrides, String(index))) return polyphoneOverrides[String(index)];
   }
   return undefined;
 }
@@ -344,26 +356,73 @@ function makePauseItem(ch) {
 }
 
 /**
- * Parse a contiguous non-Hanzi span into pause items and valid Pinyin tokens.
+ * Parse a contiguous non-Hanzi span into pause items, Arabic-number Mandarin readings,
+ * and valid explicit-tone Pinyin tokens (without swallowing English words like AI/LA/he/go).
  */
-function parseNonHanziSegment(segment, outItems) {
+function parseNonHanziSegment(segment, outItems, nextHanzi = '') {
   const normalized = segment.replace(/\r\n?/g, '\n');
   const chars = Array.from(normalized);
   let tokenBuf = '';
 
-  const flushToken = () => {
+  const flushToken = (isAtSegmentEnd = false) => {
     if (!tokenBuf) return;
     const rawTok = tokenBuf;
     tokenBuf = '';
 
+    // Standalone Arabic number (e.g. 2026年, 3月15日, 100块, 3.5)
+    if (/^\d+(?:\.\d+)?$/.test(rawTok)) {
+      const isYear = isAtSegmentEnd && nextHanzi === '年' && /^\d{4}$/.test(rawTok);
+      const numSyls = convertArabicNumberToMandarin(rawTok, { isYear });
+      for (const ns of numSyls) {
+        outItems.push({
+          index: -1,
+          kind: 'number',
+          char: ns.char,
+          pinyinNum: ns.pinyinNum,
+          pinyinMarked: ns.pinyinMarked,
+          defaultNum: ns.pinyinNum,
+          candidates: [{ num: ns.pinyinNum, marked: ns.pinyinMarked }],
+          isPolyphone: false,
+          overridden: false,
+        });
+      }
+      return;
+    }
+
     // Split hyphenated pinyin (e.g. ba1-pa1) like parsePinyinSequence
     const subParts = rawTok.split('-').filter(Boolean);
-    for (const part of subParts) {
+    for (let sIdx = 0; sIdx < subParts.length; sIdx++) {
+      const part = subParts[sIdx];
       let cleaned = part.normalize('NFC').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}:]+$/gu, '');
       if (cleaned.endsWith(':') && !/[uU]:$/.test(cleaned)) {
         cleaned = cleaned.replace(/:+$/, '');
       }
-      if (!cleaned || /^[A-Z]$/.test(cleaned)) continue;
+      if (!cleaned) continue;
+
+      if (/^\d+$/.test(cleaned)) {
+        const isYear =
+          isAtSegmentEnd && sIdx === subParts.length - 1 && nextHanzi === '年' && /^\d{4}$/.test(cleaned);
+        const numSyls = convertArabicNumberToMandarin(cleaned, { isYear });
+        for (const ns of numSyls) {
+          outItems.push({
+            index: -1,
+            kind: 'number',
+            char: ns.char,
+            pinyinNum: ns.pinyinNum,
+            pinyinMarked: ns.pinyinMarked,
+            defaultNum: ns.pinyinNum,
+            candidates: [{ num: ns.pinyinNum, marked: ns.pinyinMarked }],
+            isPolyphone: false,
+            overridden: false,
+          });
+        }
+        continue;
+      }
+
+      // Never swallow uppercase English acronyms (AI, LA, OK) or unmarked English words (he, go)
+      if (/^[A-Z]+$/.test(cleaned)) continue;
+      const hasExplicitTone = /[0-5]$/.test(cleaned) || PINYIN_DIACRITIC_RE.test(cleaned);
+      if (!hasExplicitTone) continue;
 
       const norm = normalizeSyllable(cleaned);
       if (!norm) continue;
@@ -384,26 +443,89 @@ function parseNonHanziSegment(segment, outItems) {
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
+    if (ch === '.' && /^\d+$/.test(tokenBuf) && i + 1 < chars.length && /\d/.test(chars[i + 1])) {
+      tokenBuf += ch;
+      continue;
+    }
     if (PAUSE_CHAR_RE.test(ch)) {
-      flushToken();
+      flushToken(false);
       outItems.push(makePauseItem(ch));
       continue;
     }
     if (ch === ':') {
       const prev = i > 0 ? chars[i - 1] : '';
       if (prev !== 'u' && prev !== 'U' && prev !== 'ü' && prev !== 'Ü') {
-        flushToken();
+        flushToken(false);
         outItems.push(makePauseItem(ch));
         continue;
       }
     }
     if (/^\s$/.test(ch)) {
-      flushToken();
+      const restIsSpace = chars.slice(i + 1).every((c) => /^\s$/.test(c));
+      flushToken(restIsSpace);
       continue;
     }
     tokenBuf += ch;
   }
-  flushToken();
+  flushToken(true);
+}
+
+/**
+ * Apply canonical neutral-tone readings (e.g. 东西, 知道, 看不见) to non-overridden Hanzi items.
+ */
+function applyLexicalNeutralTonesToItems(items) {
+  for (let i = 0; i < items.length; i++) {
+    // 2-character neutral-tone words
+    if (
+      i + 1 < items.length &&
+      items[i].kind === 'hanzi' &&
+      items[i + 1].kind === 'hanzi' &&
+      !items[i + 1].overridden
+    ) {
+      const pair = items[i].char + items[i + 1].char;
+      if (Object.hasOwn(MANDARIN_NEUTRAL_TONE_WORDS, pair)) {
+        const targetPy = MANDARIN_NEUTRAL_TONE_WORDS[pair][1];
+        const norm = normalizeSyllable(targetPy);
+        if (norm) {
+          items[i + 1].pinyinNum = norm.num;
+          items[i + 1].pinyinMarked = norm.marked;
+          items[i + 1].defaultNum = norm.num;
+          if (!items[i + 1].candidates.some((c) => c.num === norm.num)) {
+            items[i + 1].candidates.unshift({ num: norm.num, marked: norm.marked });
+          }
+        }
+      }
+    }
+    // 3-character potential complement neutral "不" (看不见 -> kan4 bu5 jian4)
+    if (
+      i + 2 < items.length &&
+      items[i].kind === 'hanzi' &&
+      items[i + 1].kind === 'hanzi' &&
+      items[i + 2].kind === 'hanzi' &&
+      items[i + 1].char === '不' &&
+      !items[i + 1].overridden
+    ) {
+      const tri = items[i].char + items[i + 1].char + items[i + 2].char;
+      if (
+        tri === '看不见' ||
+        tri === '听不见' ||
+        tri === '对不起' ||
+        tri === '来不及' ||
+        tri === '差不多' ||
+        tri === '了不起' ||
+        tri === '说不定' ||
+        tri === '买不起' ||
+        items[i].char === items[i + 2].char
+      ) {
+        items[i + 1].pinyinNum = 'bu5';
+        items[i + 1].pinyinMarked = 'bu';
+        items[i + 1].defaultNum = 'bu5';
+        if (!items[i + 1].candidates.some((c) => c.num === 'bu5')) {
+          items[i + 1].candidates.unshift({ num: 'bu5', marked: 'bu' });
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -451,7 +573,7 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = {}) {
     }
 
     if (pendingNonZh) {
-      parseNonHanziSegment(pendingNonZh, rawItems);
+      parseNonHanziSegment(pendingNonZh, rawItems, ch);
       pendingNonZh = '';
     }
 
@@ -479,7 +601,7 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = {}) {
   }
 
   if (pendingNonZh) {
-    parseNonHanziSegment(pendingNonZh, rawItems);
+    parseNonHanziSegment(pendingNonZh, rawItems, '');
   }
 
   // Collapse consecutive pauses and strip leading/trailing pauses
@@ -496,10 +618,15 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = {}) {
     items.pop();
   }
 
+  applyLexicalNeutralTonesToItems(items);
+
   const hanziItems = items.filter((it) => it.kind === 'hanzi');
   const hanziCount = hanziItems.length;
   const polyphoneCount = hanziItems.filter((it) => it.isPolyphone).length;
-  const displayText = hanziItems.map((it) => it.char).join('');
+  const displayText = items
+    .filter((it) => it.kind === 'hanzi' || it.kind === 'number')
+    .map((it) => it.char)
+    .join('');
   const pinyinStr = items.map((it) => it.pinyinNum).filter(Boolean).join(' ');
   const markedPinyin = items.map((it) => it.pinyinMarked).filter(Boolean).join(' ');
 
@@ -514,3 +641,6 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = {}) {
     items,
   };
 }
+
+// Register full pinyin-pro resolver with mandarinFrontend without creating a hard runtime dependency
+registerHanziResolver(resolveUtteranceInput);

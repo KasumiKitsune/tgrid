@@ -90,7 +90,41 @@ const STUB_MODULES = {
       setPlaybackTime() {},
       setViewDomain() {},
       setSelection() {},
-      commitTgMutation() { return false; }
+      commitTgMutation(mutator) {
+        const baseTg = state.tg;
+        const draft = { ...baseTg, tiers: [...baseTg.tiers] };
+        const clonedSet = new Set();
+        const mutCtx = {
+          editTier(tierIndex) {
+            if (tierIndex < 0 || tierIndex >= draft.tiers.length) return undefined;
+            if (!clonedSet.has(tierIndex)) {
+              const t = draft.tiers[tierIndex];
+              draft.tiers[tierIndex] = {
+                ...t,
+                intervals: (t.intervals ?? []).map((iv) => ({ ...iv })),
+                points: (t.points ?? []).map((pt) => ({ ...pt }))
+              };
+              clonedSet.add(tierIndex);
+            }
+            return draft.tiers[tierIndex];
+          },
+          setNextSelection() {},
+          setNextHiddenTiers() {},
+          setNextPlayRange() {}
+        };
+        const res = mutator(draft, mutCtx);
+        if (res === false) return false;
+        state.tg = draft;
+        state.docVersion += 1;
+        return true;
+      },
+      addCorpusItem(newItem, tabId) {
+        const tab = state.tabs.find((t) => t.id === tabId);
+        if (tab && tab.kind === 'corpus' && tab.corpus) {
+          tab.corpus.items = [...tab.corpus.items, newItem];
+          tab.corpus.itemMap = { ...tab.corpus.itemMap, [newItem.id]: newItem };
+        }
+      }
     };
     export const useEditorStore = {
       getState: () => state,
@@ -146,7 +180,7 @@ registerHooks({
     if (specifier.endsWith('/acousticSnapClient')) {
       return { url: 'virtual:stub-acoustic-snap', shortCircuit: true };
     }
-    if (specifier.endsWith('/workspaceAdapter')) {
+    if (specifier.endsWith('/workspaceAdapter') || specifier.endsWith('/workspaceAdapter.ts')) {
       return { url: 'virtual:stub-corpus-adapter', shortCircuit: true };
     }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
@@ -177,20 +211,25 @@ registerHooks({
 const { encodeMonoPcmToWav, probeWavDurationBytes } = await import('../src/plugins/audioEncode.ts');
 const { ALL_PLUGIN_PERMISSIONS, PLUGIN_PERMISSION_LABELS } = await import('../src/plugins/types.ts');
 const {
+  extractZipEntries,
   parseLocalPluginSingleJs,
-  resolveLocalPluginTrustState
+  resolveLocalPluginTrustState,
+  validatePluginManifest
 } = await import('../src/plugins/localLoader.ts');
 const {
   clearPluginHostBridgeHooks,
+  closePluginModal,
   detectHostCapabilities,
   getPluginModalMount,
   pluginHost,
   setPluginHostBridgeHooks,
   setPluginModalCleanup,
+  useModelProfileStore,
   usePluginStore
 } = await import('../src/plugins/host.ts');
 const { useEditorStore } = await import('../src/store/useEditorStore.ts');
 const { __setMockPlatformBridge } = await import('../src/bridge/PlatformBridge.ts');
+const { __setMockCorpusAdapter } = await import('../src/corpus/workspaceAdapter.ts');
 
 function readAscii(bytes, offset, len) {
   return String.fromCharCode(...bytes.subarray(offset, offset + len));
@@ -783,4 +822,490 @@ test('pluginHost openModal tracks modal descriptors, runs cleanup on dispose/clo
   assert.equal(usePluginStore.getState().activeModals.length, 0);
   assert.equal(getPluginModalMount(desc2.id), null);
   assert.equal(cleanupCalls2, 1);
+});
+
+// ============================================================================
+// 5. Security hardening: manifest deepFreeze, full permission guards, URL validation,
+//    resolveItemNativePaths, ZIP bomb limit, CoW isolation, cross-tab lock, corpus race,
+//    modelStore header validation, and per-plugin lifecycle mutex
+// ============================================================================
+
+test('validatePluginManifest and PluginContext deep-freeze manifest & permissions against self-escalation', async () => {
+  localStorage.clear();
+  await pluginHost.init();
+
+  const validated = validatePluginManifest(
+    {
+      id: 'local.freeze-check',
+      version: '1.0.0',
+      name: 'Freeze Check',
+      permissions: ['document:read']
+    },
+    'local'
+  );
+  assert.equal(Object.isFrozen(validated), true);
+  assert.equal(Object.isFrozen(validated.permissions), true);
+  assert.throws(() => {
+    validated.permissions.push('audio:write');
+  }, TypeError);
+
+  const pluginId = 'test.freeze-ctx';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'Freeze Ctx',
+        shortTitle: 'Freeze',
+        description: 'Test frozen context manifest',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: [],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+
+  assert.equal(Object.isFrozen(ctx.manifest), true);
+  assert.equal(Object.isFrozen(ctx.manifest.permissions), true);
+  assert.throws(() => {
+    ctx.manifest.permissions.push('document:read');
+  }, TypeError);
+
+  // Full runtime permission enforcement for document:read, storage:local, job:background
+  assert.throws(() => ctx.document.getSnapshot(), /缺少权限：document:read/);
+  assert.throws(() => ctx.document.onDidChange(() => {}), /缺少权限：document:read/);
+  assert.throws(() => ctx.storage.getSetting('k', 1), /缺少权限：storage:local/);
+  assert.throws(() => ctx.storage.setSetting('k', 2), /缺少权限：storage:local/);
+  assert.throws(() => ctx.storage.removeSetting('k'), /缺少权限：storage:local/);
+  await assert.rejects(() => ctx.storage.blobs.get('b'), /缺少权限：storage:local/);
+  await assert.rejects(() => ctx.storage.blobs.put('b', new Uint8Array([1])), /缺少权限：storage:local/);
+  await assert.rejects(() => ctx.storage.blobs.delete('b'), /缺少权限：storage:local/);
+  await assert.rejects(() => ctx.storage.blobs.list(), /缺少权限：storage:local/);
+  await assert.rejects(() => ctx.storage.blobs.clear(), /缺少权限：storage:local/);
+  assert.throws(
+    () => ctx.jobs.runJob('Denied Job', async () => 123),
+    /缺少权限：job:background/
+  );
+});
+
+test('openExternalUrl restricts protocol to http/https and resolveItemNativePaths returns null on web', async () => {
+  localStorage.clear();
+  await pluginHost.init();
+
+  const openedUrls = [];
+  __setMockPlatformBridge({
+    async openExternalUrl(url) {
+      openedUrls.push(url);
+    }
+  });
+
+  const pluginId = 'test.url-and-native';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'URL & Native',
+        shortTitle: 'URL',
+        description: 'Test URL validation & native paths',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['corpus:read'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+
+  await assert.rejects(() => ctx.ui.openExternalUrl('javascript:alert(1)'), /仅允许打开 http/);
+  await assert.rejects(() => ctx.ui.openExternalUrl('file:///etc/passwd'), /仅允许打开 http/);
+  await assert.rejects(() => ctx.ui.openExternalUrl('data:text/html,<script>alert(1)</script>'), /仅允许打开 http/);
+
+  await ctx.ui.openExternalUrl('https://example.com/docs');
+  assert.deepEqual(openedUrls, ['https://example.com/docs']);
+
+  // Non-desktop runtime must return null for resolveItemNativePaths
+  assert.equal(ctx.corpus.resolveItemNativePaths('item_1'), null);
+});
+
+test('commitMutation protects Undo baseline via CoW cloning, validates TextGrid invariants, and enforces tabId/docVersion lock', async () => {
+  localStorage.clear();
+  await pluginHost.init();
+
+  const pluginId = 'test.cow-guard';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'CoW Guard',
+        shortTitle: 'CoW',
+        description: 'Test CoW and invariants',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['document:read', 'document:write'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+
+  const baselineTg = {
+    name: 'demo.TextGrid',
+    xmin: 0,
+    xmax: 2,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 2,
+        intervals: [
+          { xmin: 0, xmax: 1, text: 'hello' },
+          { xmin: 1, xmax: 2, text: 'world' }
+        ],
+        points: []
+      }
+    ]
+  };
+  useEditorStore.setState({
+    activeTabId: 'tab-A',
+    docVersion: 10,
+    mode: 'edit',
+    tg: baselineTg
+  });
+
+  // 1. Direct in-place mutation without calling mutCtx.editTier(0) must NOT mutate baselineTg
+  const okRes = await ctx.document.commitMutation(
+    (draft) => {
+      draft.tiers[0].intervals[0].text = 'HELLO_MUTATED';
+    },
+    { title: 'Direct mutate', tabId: 'tab-A', expectedDocVersion: 10 }
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.applied, true);
+  assert.equal(baselineTg.tiers[0].intervals[0].text, 'hello');
+  assert.equal(useEditorStore.getState().tg.tiers[0].intervals[0].text, 'HELLO_MUTATED');
+
+  // 2. Cross-tab lock rejects stale tabId
+  const tabMismatch = await ctx.document.commitMutation(
+    (draft) => {
+      draft.tiers[0].intervals[0].text = 'STALE_TAB';
+    },
+    { title: 'Stale tab write', tabId: 'tab-OTHER' }
+  );
+  assert.equal(tabMismatch.ok, false);
+  assert.equal(tabMismatch.applied, false);
+  assert.equal(tabMismatch.reason, 'tab-mismatch');
+  assert.equal(useEditorStore.getState().tg.tiers[0].intervals[0].text, 'HELLO_MUTATED');
+
+  // 3. Optimistic docVersion lock rejects stale version
+  const verMismatch = await ctx.document.commitMutation(
+    (draft) => {
+      draft.tiers[0].intervals[0].text = 'STALE_VER';
+    },
+    { title: 'Stale ver write', expectedDocVersion: 10 }
+  );
+  assert.equal(verMismatch.ok, false);
+  assert.equal(verMismatch.applied, false);
+  assert.equal(verMismatch.reason, 'tab-mismatch');
+
+  // 4. Invalid TextGrid invariants (NaN / xmin > xmax / empty tiers) throw and abort commit
+  const preInvalidTg = useEditorStore.getState().tg;
+  await assert.rejects(
+    () =>
+      ctx.document.commitMutation(
+        (draft) => {
+          draft.tiers[0].intervals[0].xmin = Number.NaN;
+        },
+        { title: 'NaN xmin' }
+      ),
+    /无效/
+  );
+  assert.equal(useEditorStore.getState().tg, preInvalidTg);
+
+  await assert.rejects(
+    () =>
+      ctx.document.commitMutation(
+        (draft) => {
+          draft.tiers[0].intervals[0].xmin = 1.5;
+          draft.tiers[0].intervals[0].xmax = 0.5;
+        },
+        { title: 'Inverted bounds' }
+      ),
+    /无效/
+  );
+  assert.equal(useEditorStore.getState().tg, preInvalidTg);
+
+  await assert.rejects(
+    () =>
+      ctx.document.commitMutation(
+        (draft) => {
+          draft.tiers = [];
+        },
+        { title: 'Drop all tiers' }
+      ),
+    /至少需要保留一个有效层/
+  );
+  assert.equal(useEditorStore.getState().tg, preInvalidTg);
+});
+
+test('corpus.addItem blocks concurrent duplicate itemId writes via pendingCorpusAddStems', async () => {
+  localStorage.clear();
+  await pluginHost.init();
+
+  const pluginId = 'test.corpus-race';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'Corpus Race',
+        shortTitle: 'Race',
+        description: 'Test concurrent corpus.addItem',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['corpus:read', 'corpus:write'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+
+  let releaseFirstWrite;
+  let writeCount = 0;
+  __setMockCorpusAdapter('proj-race', {
+    writable: true,
+    async writeFile() {
+      writeCount += 1;
+      await new Promise((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+    },
+    resolveNativePath() {
+      return null;
+    }
+  });
+
+  useEditorStore.setState({
+    activeTabId: 'tab-corpus',
+    tabs: [
+      {
+        id: 'tab-corpus',
+        kind: 'corpus',
+        corpus: {
+          projectId: 'proj-race',
+          writable: true,
+          items: [],
+          itemMap: {},
+          activeItemId: null
+        }
+      }
+    ]
+  });
+
+  const p1 = ctx.corpus.addItem({
+    stem: 'word_01',
+    pcm: new Float32Array(160),
+    sampleRate: 16000
+  });
+  const p2 = ctx.corpus.addItem({
+    stem: 'word_01',
+    pcm: new Float32Array(160),
+    sampleRate: 16000
+  });
+
+  const res2 = await p2;
+  assert.equal(res2.ok, false);
+  assert.match(res2.error, /已存在或正在写入/);
+
+  releaseFirstWrite();
+  const res1 = await p1;
+  assert.equal(res1.ok, true);
+  assert.equal(res1.itemId, 'word_01');
+  assert.equal(writeCount, 1);
+
+  __setMockCorpusAdapter('proj-race', null);
+});
+
+test('extractZipEntries rejects ZIP entries declaring uncompressed size over 16 MiB', async () => {
+  // Build a minimal valid ZIP structure whose Central Directory declares uncompressedSize = 20 MiB
+  const name = new TextEncoder().encode('bomb.bin');
+  const localHeader = new Uint8Array(30 + name.length);
+  const ldv = new DataView(localHeader.buffer);
+  ldv.setUint32(0, 0x04034b50, true);
+  ldv.setUint16(26, name.length, true);
+  localHeader.set(name, 30);
+
+  const cdHeader = new Uint8Array(46 + name.length);
+  const cdv = new DataView(cdHeader.buffer);
+  cdv.setUint32(0, 0x02014b50, true);
+  cdv.setUint16(10, 0, true); // store
+  cdv.setUint32(20, 0, true); // compressedSize
+  cdv.setUint32(24, 20 * 1024 * 1024, true); // declared uncompressedSize = 20 MiB > 16 MiB
+  cdv.setUint16(28, name.length, true);
+  cdv.setUint32(42, 0, true);
+  cdHeader.set(name, 46);
+
+  const eocd = new Uint8Array(22);
+  const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint16(10, 1, true);
+  edv.setUint32(12, cdHeader.length, true);
+  edv.setUint32(16, localHeader.length, true);
+
+  const zipBytes = new Uint8Array(localHeader.length + cdHeader.length + eocd.length);
+  zipBytes.set(localHeader, 0);
+  zipBytes.set(cdHeader, localHeader.length);
+  zipBytes.set(eocd, localHeader.length + cdHeader.length);
+
+  await assert.rejects(() => extractZipEntries(zipBytes), /超出单文件上限/);
+});
+
+test('modelStore saveAndActivateProfile validates .tgnn v2 header & kind, and restoreModelProfile trusts binary header kind', async () => {
+  // Invalid bytes must be rejected by saveAndActivateProfile
+  await assert.rejects(
+    () =>
+      useModelProfileStore.getState().saveAndActivateProfile({
+        name: 'Bad Model',
+        kind: 'vad',
+        source: 'imported',
+        bytes: new Uint8Array([1, 2, 3, 4])
+      }),
+    /损坏|不完整|有效/
+  );
+
+  // Build a valid minimal .tgnn v2 binary for arch_id=2 (vad)
+  const headerLen = 64;
+  const numLayers = 1;
+  const channelCount = 1;
+  const weightBytes = 4;
+  const totalLen = headerLen + numLayers * 20 + channelCount * 8 + weightBytes;
+  const vadBytes = new Uint8Array(totalLen);
+  vadBytes[0] = 0x54; // T
+  vadBytes[1] = 0x47; // G
+  vadBytes[2] = 0x4e; // N
+  vadBytes[3] = 0x4e; // N
+  const dv = new DataView(vadBytes.buffer);
+  dv.setUint16(4, 2, true); // version 2
+  dv.setUint16(6, 2, true); // archId = 2 (vad)
+  dv.setUint32(8, 16000, true); // sampleRate
+  dv.setUint16(12, 160, true); // hopSamples
+  dv.setUint16(14, 16, true); // inDim
+  dv.setUint16(16, 2, true); // outDim
+  dv.setUint16(18, 16, true); // hiddenDim
+  dv.setUint16(20, numLayers, true);
+  dv.setUint32(24, weightBytes, true);
+  dv.setUint32(28, channelCount, true);
+
+  // Compute IEEE CRC32 of payload
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[i] = c >>> 0;
+  }
+  let crc = 0xffffffff;
+  for (let i = headerLen; i < vadBytes.length; i++) {
+    crc = table[(crc ^ vadBytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  dv.setUint32(32, (crc ^ 0xffffffff) >>> 0, true);
+
+  // Mismatched kind ('seg' for a 'vad' binary) must reject
+  await assert.rejects(
+    () =>
+      useModelProfileStore.getState().saveAndActivateProfile({
+        name: 'Spoofed Seg',
+        kind: 'seg',
+        source: 'imported',
+        bytes: vadBytes
+      }),
+    /不匹配/
+  );
+
+  // restoreModelProfile must override spoofed profile.kind='seg' with binary-validated 'vad'
+  await useModelProfileStore.getState().restoreModelProfile(
+    {
+      id: 'mdl_spoof_test',
+      name: 'Restored VAD',
+      kind: 'seg',
+      createdAt: 1000,
+      sizeBytes: vadBytes.byteLength,
+      source: 'imported'
+    },
+    vadBytes
+  );
+  const restored = useModelProfileStore.getState().profiles.find((p) => p.id === 'mdl_spoof_test');
+  assert.ok(restored);
+  assert.equal(restored.kind, 'vad');
+});
+
+test('closePluginModal cleans up modal cleanly and enable/disable lifecycle lock serializes concurrent toggles', async () => {
+  localStorage.clear();
+  await pluginHost.init();
+
+  const events = [];
+  const pluginId = 'test.mutex-plugin';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'Mutex Plugin',
+        shortTitle: 'Mutex',
+        description: 'Test lifecycle lock',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: [],
+        source: 'builtin'
+      },
+      async activate() {
+        events.push('activate:start');
+        await new Promise((r) => setTimeout(r, 20));
+        events.push('activate:end');
+      },
+      async deactivate() {
+        events.push('deactivate:start');
+        await new Promise((r) => setTimeout(r, 10));
+        events.push('deactivate:end');
+      }
+    },
+    undefined,
+    { defaultEnabled: false }
+  );
+
+  const pEnable = usePluginStore.getState().enablePlugin(pluginId);
+  const pDisable = usePluginStore.getState().disablePlugin(pluginId);
+  await Promise.all([pEnable, pDisable]);
+
+  // Must strictly serialize activate before deactivate (no interleaving)
+  assert.deepEqual(events, ['activate:start', 'activate:end', 'deactivate:start', 'deactivate:end']);
+  assert.equal(usePluginStore.getState().plugins[pluginId].enabled, false);
+
+  // Re-enable and verify closing modal via closePluginModal invokes cleanup once
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+  let cleanupCalls = 0;
+  ctx.ui.openModal({ title: 'X-Close Test', mount: () => {} });
+  const modalId = usePluginStore.getState().activeModals[0].id;
+  setPluginModalCleanup(modalId, () => {
+    cleanupCalls += 1;
+  });
+  closePluginModal(modalId);
+  assert.equal(cleanupCalls, 1);
+  assert.equal(usePluginStore.getState().activeModals.length, 0);
 });
