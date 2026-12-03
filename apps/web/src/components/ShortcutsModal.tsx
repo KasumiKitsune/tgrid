@@ -77,6 +77,10 @@ export const ShortcutsModal: React.FC = () => {
   const setPreferencesOpen = useEditorStore((s) => s.setPreferencesOpen);
   const backdropPointerDownRef = useRef(false);
 
+  const modalTriggerKeys = getEffectiveKeys('shortcuts-modal', customShortcuts).map(
+    formatKeyCombo
+  );
+
   const handleOpenCustomizeShortcuts = () => {
     setShortcutsOpen(false);
     setPreferencesOpen(true, 'shortcuts');
@@ -108,7 +112,7 @@ export const ShortcutsModal: React.FC = () => {
           <button
             type="button"
             className="icon-btn compact"
-            title="关闭 (Esc)"
+            title={`关闭 (${formatKeyCombo('Esc')})`}
             aria-label="关闭"
             onClick={() => setShortcutsOpen(false)}
           >
@@ -133,7 +137,7 @@ export const ShortcutsModal: React.FC = () => {
                       <div
                         key={entry.id}
                         className="shortcuts-row"
-                        title={entry.description || undefined}
+                        title={entry.description ? formatKeyCombo(entry.description) : undefined}
                       >
                         <span className="shortcuts-desc">
                           <span className="shortcuts-icon" aria-hidden="true">
@@ -188,16 +192,16 @@ export const ShortcutsModal: React.FC = () => {
                 <tr>
                   <th>选中对象</th>
                   <th>
-                    <kbd className="kbd">Backspace</kbd>
+                    <kbd className="kbd">{formatKeyCombo('Backspace')}</kbd>
                   </th>
                   <th>
-                    <kbd className="kbd">Delete</kbd>
+                    <kbd className="kbd">{formatKeyCombo('Delete')}</kbd>
                   </th>
                   <th>
-                    <kbd className="kbd">Shift+Backspace</kbd>
+                    <kbd className="kbd">{formatKeyCombo('Shift+Backspace')}</kbd>
                   </th>
                   <th>
-                    <kbd className="kbd">Shift+Delete</kbd>
+                    <kbd className="kbd">{formatKeyCombo('Shift+Delete')}</kbd>
                   </th>
                 </tr>
               </thead>
@@ -225,7 +229,7 @@ export const ShortcutsModal: React.FC = () => {
                     <div
                       key={tip.id}
                       className="shortcuts-row"
-                      title={tip.description || undefined}
+                      title={tip.description ? formatKeyCombo(tip.description) : undefined}
                     >
                       <span className="shortcuts-desc">{tip.label}</span>
                       <span className="shortcuts-keys">
@@ -240,7 +244,7 @@ export const ShortcutsModal: React.FC = () => {
                   <div
                     key={tip.id}
                     className="shortcuts-row"
-                    title={tip.description || undefined}
+                    title={tip.description ? formatKeyCombo(tip.description) : undefined}
                   >
                     <span className="shortcuts-desc">{tip.label}</span>
                     <span className="shortcuts-keys">
@@ -255,8 +259,8 @@ export const ShortcutsModal: React.FC = () => {
 
         <div className="about-modal-foot">
           <span className="about-foot-meta">
-            {IS_MAC ? 'macOS 键位（⌘）' : 'Windows / Linux 键位（Ctrl）'} · 按 ? 或{' '}
-            {formatKeyCombo('Mod+/')} 随时唤出
+            {IS_MAC ? 'macOS 键位（⌘ / ⌥）' : 'Windows / Linux 键位（Ctrl / Alt）'}
+            {modalTriggerKeys.length > 0 ? ` · 按 ${modalTriggerKeys.join(' / ')} 随时唤出` : ''}
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <button

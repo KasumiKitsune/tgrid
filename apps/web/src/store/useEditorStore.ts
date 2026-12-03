@@ -1,6 +1,14 @@
 import { create } from 'zustand';
 import { clampPlaybackRate } from '../audio/playbackRates';
-import type { AudioAnalysisSummary, TextGrid, TextGridFormat, TierKind } from '../bridge/types';
+import type {
+  AudioAnalysisSummary,
+  Interval,
+  SoundObject,
+  TextGrid,
+  TextGridFormat,
+  TextPoint,
+  TierKind
+} from '../bridge/types';
 import { createSample } from '../data/samples';
 import type { EditorSelection } from '../render/renderScoreSvg';
 import {
@@ -693,7 +701,10 @@ export interface TabRecord {
   audioSampleRate: number;
   analysis: AudioAnalysisSummary | null;
   styleDoc: StyleDocument;
+  scaleMode: GlobalScaleMode;
   tierScaleOverrides: Record<string, TierScaleMode>;
+  sourceFormat?: string;
+  collectionSounds?: SoundObject[];
   isBlankPlaceholder: boolean;
 }
 
@@ -702,8 +713,11 @@ export interface CreateTabOptions {
   corpus?: CorpusProjectState;
   tg?: TextGrid;
   styleDoc?: StyleDocument;
+  scaleMode?: GlobalScaleMode;
   filename?: string;
   collectionTgs?: TextGrid[];
+  collectionSounds?: SoundObject[];
+  sourceFormat?: string;
   activeIdx?: number;
   filePath?: string | null;
   audioFilePath?: string | null;
@@ -873,7 +887,15 @@ export interface EditorState {
   setCorpusSidebarWidth: (width: number, tabId?: string) => void;
   setCorpusSaveState: (
     patch: Partial<
-      Pick<CorpusProjectState, 'saveStatus' | 'lastSaveError' | 'dirtyCount' | 'loadSeq' | 'tierTemplate'>
+      Pick<
+        CorpusProjectState,
+        | 'saveStatus'
+        | 'lastSaveError'
+        | 'dirtyCount'
+        | 'loadSeq'
+        | 'tierTemplate'
+        | 'defaultSaveFormat'
+      >
     >,
     tabId?: string
   ) => void;
@@ -895,6 +917,7 @@ export interface EditorState {
       filePath?: string | null;
       filename?: string;
       fileFormat?: TextGridFormat;
+      sourceFormat?: string;
       markAllCollectionItems?: boolean;
     }
   ) => void;
@@ -921,6 +944,9 @@ export interface EditorState {
     meta?: {
       filePath?: string | null;
       fileFormat?: TextGridFormat;
+      sourceFormat?: string;
+      collectionSounds?: SoundObject[];
+      scaleMode?: GlobalScaleMode;
       isBlankPlaceholder?: boolean;
       baselineKind?: BaselineKind;
       styleDoc?: StyleDocument;
@@ -930,6 +956,7 @@ export interface EditorState {
     filePath?: string | null;
     filename?: string;
     fileFormat?: TextGridFormat;
+    sourceFormat?: string;
     markAllCollectionItems?: boolean;
   }) => void;
   switchCollectionItem: (idx: number) => void;
@@ -1120,7 +1147,7 @@ export interface EditorState {
   moveTier: (tierIndex: number, delta: -1 | 1) => void;
   reorderTier: (fromIdx: number, toIdx: number, overrideSelection?: EditorSelection) => void;
   deleteTier: (tierIndex: number) => void;
-  removeTierWithUndoToast: (tierIndex: number) => void;
+  removeTierWithUndoToast: (tierIndex: number) => boolean;
   clearTierText: (tierIndex: number) => void;
   projectBoundaryToTier: (targetTierIndex: number, time: number) => boolean;
   copyIntervalSpanToTier: (
@@ -1550,12 +1577,330 @@ function remapTierScaleOverrides(
   return out;
 }
 
+function buildInsertTierMap(prevCount: number, insertAt: number): Map<number, number> {
+  const map = new Map<number, number>();
+  for (let pi = 0; pi < prevCount; pi += 1) {
+    map.set(pi, pi < insertAt ? pi : pi + 1);
+  }
+  return map;
+}
+
+function buildDeleteTierMap(prevCount: number, removedIdx: number): Map<number, number> {
+  const map = new Map<number, number>();
+  for (let pi = 0; pi < prevCount; pi += 1) {
+    if (pi === removedIdx) continue;
+    map.set(pi, pi < removedIdx ? pi : pi - 1);
+  }
+  return map;
+}
+
+function collectBoundarySetForTier(tier: TextGrid['tiers'][number]): number[] {
+  const out: number[] = [];
+  if (tier.kind === 'intervalTier') {
+    for (let i = 0; i < tier.intervals.length; i += 1) {
+      if (i === 0) out.push(tier.intervals[i].xmin);
+      out.push(tier.intervals[i].xmax);
+    }
+  } else {
+    for (const pt of tier.points) out.push(pt.number);
+  }
+  return out;
+}
+
+function propagateStylesByMutatedTierRefs(
+  prevStyle: StyleDocument,
+  prevTg: TextGrid,
+  nextTg: TextGrid,
+  origIntervalsByTier: ReadonlyMap<number, Interval[]>,
+  origPointsByTier: ReadonlyMap<number, TextPoint[]>
+): StyleDocument {
+  const next = cloneStyleDocument(prevStyle);
+  const MATCH_EPS = 1e-4;
+
+  const ivRefMaps = new Map<number, Map<Interval, number>>();
+  const boundaryShiftMaps = new Map<number, Array<{ oldT: number; newT: number }>>();
+  for (const [ti, origArr] of origIntervalsByTier.entries()) {
+    const nextTier = nextTg.tiers[ti];
+    if (!nextTier || nextTier.kind !== 'intervalTier') continue;
+    const refMap = new Map<Interval, number>();
+    for (let ni = 0; ni < nextTier.intervals.length; ni += 1) {
+      refMap.set(nextTier.intervals[ni], ni);
+    }
+    ivRefMaps.set(ti, refMap);
+
+    const prevTier = prevTg.tiers[ti];
+    const shifts: Array<{ oldT: number; newT: number }> = [];
+    if (prevTier && prevTier.kind === 'intervalTier') {
+      for (let oi = 0; oi < origArr.length; oi += 1) {
+        const obj = origArr[oi];
+        const newIdx = refMap.get(obj);
+        const prevIv = prevTier.intervals[oi];
+        if (newIdx === undefined || !prevIv) continue;
+        if (Math.abs(obj.xmin - prevIv.xmin) > 1e-9) {
+          shifts.push({ oldT: prevIv.xmin, newT: obj.xmin });
+        }
+        if (Math.abs(obj.xmax - prevIv.xmax) > 1e-9) {
+          shifts.push({ oldT: prevIv.xmax, newT: obj.xmax });
+        }
+      }
+    }
+    boundaryShiftMaps.set(ti, shifts);
+  }
+
+  const ptRefMaps = new Map<number, Map<TextPoint, number>>();
+  for (const [ti] of origPointsByTier.entries()) {
+    const nextTier = nextTg.tiers[ti];
+    if (!nextTier || nextTier.kind !== 'textTier') continue;
+    const refMap = new Map<TextPoint, number>();
+    for (let ni = 0; ni < nextTier.points.length; ni += 1) {
+      refMap.set(nextTier.points[ni], ni);
+    }
+    ptRefMaps.set(ti, refMap);
+  }
+
+  const keptIntervals: StyleDocument['intervalOverrides'] = [];
+  const newlyOrphanedIntervals: StyleDocument['intervalOverrides'] = [];
+
+  for (const ov of next.intervalOverrides) {
+    const origArr = origIntervalsByTier.get(ov.tierIndex);
+    const refMap = ivRefMaps.get(ov.tierIndex);
+    if (!origArr || !refMap) {
+      keptIntervals.push(ov);
+      continue;
+    }
+    let origObj: Interval | undefined = origArr[ov.itemIndex];
+    const prevTier = prevTg.tiers[ov.tierIndex];
+    if (prevTier && prevTier.kind === 'intervalTier') {
+      const prevIv = prevTier.intervals[ov.itemIndex];
+      if (
+        !prevIv ||
+        Math.abs(prevIv.xmin - ov.xmin) > MATCH_EPS ||
+        Math.abs(prevIv.xmax - ov.xmax) > MATCH_EPS
+      ) {
+        const foundIdx = prevTier.intervals.findIndex(
+          (cand) =>
+            Math.abs(cand.xmin - ov.xmin) <= MATCH_EPS &&
+            Math.abs(cand.xmax - ov.xmax) <= MATCH_EPS
+        );
+        if (foundIdx >= 0) origObj = origArr[foundIdx];
+      }
+    }
+    const newIdx = origObj ? refMap.get(origObj) : undefined;
+    const nextTier = nextTg.tiers[ov.tierIndex];
+    if (newIdx !== undefined && nextTier && nextTier.kind === 'intervalTier') {
+      const niv = nextTier.intervals[newIdx];
+      keptIntervals.push({
+        ...ov,
+        tierName: nextTier.name,
+        itemIndex: newIdx,
+        xmin: niv.xmin,
+        xmax: niv.xmax,
+        textSnapshot: niv.text
+      });
+    } else {
+      newlyOrphanedIntervals.push(ov);
+    }
+  }
+  next.intervalOverrides = keptIntervals;
+
+  const keptPoints: StyleDocument['pointOverrides'] = [];
+  const newlyOrphanedPoints: StyleDocument['pointOverrides'] = [];
+
+  for (const ov of next.pointOverrides) {
+    const origArr = origPointsByTier.get(ov.tierIndex);
+    const refMap = ptRefMaps.get(ov.tierIndex);
+    if (!origArr || !refMap) {
+      keptPoints.push(ov);
+      continue;
+    }
+    let origPt: TextPoint | undefined = origArr[ov.itemIndex];
+    const prevTier = prevTg.tiers[ov.tierIndex];
+    if (prevTier && prevTier.kind === 'textTier') {
+      const prevPt = prevTier.points[ov.itemIndex];
+      if (!prevPt || Math.abs(prevPt.number - ov.time) > MATCH_EPS) {
+        const foundIdx = prevTier.points.findIndex(
+          (cand) => Math.abs(cand.number - ov.time) <= MATCH_EPS
+        );
+        if (foundIdx >= 0) origPt = origArr[foundIdx];
+      }
+    }
+    const newIdx = origPt ? refMap.get(origPt) : undefined;
+    const nextTier = nextTg.tiers[ov.tierIndex];
+    if (newIdx !== undefined && nextTier && nextTier.kind === 'textTier') {
+      const npt = nextTier.points[newIdx];
+      keptPoints.push({
+        ...ov,
+        tierName: nextTier.name,
+        itemIndex: newIdx,
+        time: npt.number,
+        markSnapshot: npt.mark
+      });
+    } else {
+      newlyOrphanedPoints.push(ov);
+    }
+  }
+  next.pointOverrides = keptPoints;
+
+  const keptBoundaries: StyleDocument['boundaryOverrides'] = [];
+  const newlyOrphanedBoundaries: StyleDocument['boundaryOverrides'] = [];
+
+  for (const ov of next.boundaryOverrides) {
+    if (ov.tierIndex !== null) {
+      if (!origIntervalsByTier.has(ov.tierIndex)) {
+        keptBoundaries.push(ov);
+        continue;
+      }
+      const nextTier = nextTg.tiers[ov.tierIndex];
+      if (!nextTier || nextTier.kind !== 'intervalTier') {
+        newlyOrphanedBoundaries.push(ov);
+        continue;
+      }
+      const nextTimes = collectBoundarySetForTier(nextTier);
+      const shifts = boundaryShiftMaps.get(ov.tierIndex) ?? [];
+      const shiftHit = shifts.find((s) => Math.abs(s.oldT - ov.time) <= MATCH_EPS);
+      if (shiftHit && nextTimes.some((t) => Math.abs(t - shiftHit.newT) <= MATCH_EPS)) {
+        const snapped = nextTimes.find((t) => Math.abs(t - shiftHit.newT) <= MATCH_EPS)!;
+        keptBoundaries.push({ ...ov, tierName: nextTier.name, time: snapped });
+      } else if (nextTimes.some((t) => Math.abs(t - ov.time) <= MATCH_EPS)) {
+        const snapped = nextTimes.find((t) => Math.abs(t - ov.time) <= MATCH_EPS)!;
+        keptBoundaries.push({ ...ov, tierName: nextTier.name, time: snapped });
+      } else {
+        newlyOrphanedBoundaries.push(ov);
+      }
+    } else {
+      const allNextTimes: number[] = [];
+      for (const tier of nextTg.tiers) {
+        for (const t of collectBoundarySetForTier(tier)) allNextTimes.push(t);
+      }
+      let candidateShift: number | null = null;
+      for (const shifts of boundaryShiftMaps.values()) {
+        const hit = shifts.find((s) => Math.abs(s.oldT - ov.time) <= MATCH_EPS);
+        if (hit) {
+          candidateShift = hit.newT;
+          break;
+        }
+      }
+      const stillAtOld = allNextTimes.some((t) => Math.abs(t - ov.time) <= MATCH_EPS);
+      if (
+        !stillAtOld &&
+        candidateShift !== null &&
+        allNextTimes.some((t) => Math.abs(t - candidateShift!) <= MATCH_EPS)
+      ) {
+        const snapped = allNextTimes.find((t) => Math.abs(t - candidateShift!) <= MATCH_EPS)!;
+        keptBoundaries.push({ ...ov, time: snapped });
+      } else if (stillAtOld) {
+        keptBoundaries.push(ov);
+      } else {
+        newlyOrphanedBoundaries.push(ov);
+      }
+    }
+  }
+  next.boundaryOverrides = keptBoundaries;
+
+  if (
+    newlyOrphanedIntervals.length > 0 ||
+    newlyOrphanedBoundaries.length > 0 ||
+    newlyOrphanedPoints.length > 0
+  ) {
+    next.orphaned = {
+      intervals: [...(next.orphaned?.intervals ?? []), ...newlyOrphanedIntervals],
+      boundaries: [...(next.orphaned?.boundaries ?? []), ...newlyOrphanedBoundaries],
+      points: [...(next.orphaned?.points ?? []), ...newlyOrphanedPoints]
+    };
+  }
+
+  return next;
+}
+
+function propagateStylesOnClearAndRemoveEdge(
+  prevStyle: StyleDocument,
+  prevTg: TextGrid,
+  nextTg: TextGrid,
+  prevSel: EditorSelection,
+  nextSel: EditorSelection
+): StyleDocument {
+  if (!prevSel || prevSel.kind !== 'interval') {
+    return propagateStylesOnTierChange(prevStyle, prevTg, nextTg);
+  }
+  const ti = prevSel.tierIndex;
+  const ii = prevSel.itemIndex;
+  const prevTier = prevTg.tiers[ti];
+  const nextTier = nextTg.tiers[ti];
+  if (
+    !prevTier ||
+    prevTier.kind !== 'intervalTier' ||
+    !nextTier ||
+    nextTier.kind !== 'intervalTier' ||
+    nextTier.intervals.length !== prevTier.intervals.length - 1
+  ) {
+    return propagateStylesOnTierChange(prevStyle, prevTg, nextTg);
+  }
+
+  const removedLeftEdge =
+    nextSel?.kind === 'interval' && nextSel.tierIndex === ti && nextSel.itemIndex === ii - 1;
+  const next = cloneStyleDocument(prevStyle);
+  const updatedIntervals: StyleDocument['intervalOverrides'] = [];
+
+  for (const ov of next.intervalOverrides) {
+    if (ov.tierIndex !== ti) {
+      updatedIntervals.push(ov);
+      continue;
+    }
+    if (ov.itemIndex === ii) {
+      continue;
+    }
+    const mappedIdx = ov.itemIndex > ii ? ov.itemIndex - 1 : ov.itemIndex;
+    const niv = nextTier.intervals[mappedIdx];
+    if (niv) {
+      updatedIntervals.push({
+        ...ov,
+        tierName: nextTier.name,
+        itemIndex: mappedIdx,
+        xmin: niv.xmin,
+        xmax: niv.xmax,
+        textSnapshot: niv.text
+      });
+    }
+  }
+  next.intervalOverrides = updatedIntervals;
+
+  const removedBoundaryTime = removedLeftEdge
+    ? prevTier.intervals[ii]?.xmin
+    : prevTier.intervals[ii]?.xmax;
+  if (removedBoundaryTime !== undefined) {
+    next.boundaryOverrides = next.boundaryOverrides.filter(
+      (b) => !(b.tierIndex === ti && Math.abs(b.time - removedBoundaryTime) <= 1e-4)
+    );
+  }
+
+  return next;
+}
+
+function pruneSelectionForHiddenTiers(
+  selection: EditorSelection,
+  multiSelection: IntervalRef[],
+  hiddenIndices: readonly number[]
+): { selection: EditorSelection; multiSelection: IntervalRef[] } {
+  if (hiddenIndices.length === 0) {
+    return { selection, multiSelection };
+  }
+  const hiddenSet = new Set(hiddenIndices);
+  const selTi = extractTierIndex(selection);
+  const nextSelection = selTi !== null && hiddenSet.has(selTi) ? null : selection;
+  const nextMultiSelection =
+    multiSelection.length > 0
+      ? multiSelection.filter((ref) => !hiddenSet.has(ref.tierIndex))
+      : multiSelection;
+  return { selection: nextSelection, multiSelection: nextMultiSelection };
+}
+
 function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistoryLimit()): TabRecord {
   const isDefaultBlank = !opts?.tg;
   const tg = opts?.tg ?? createSample('blank').tg;
   const styleDoc = opts?.styleDoc
     ? cloneStyleDocument(opts.styleDoc)
     : createDefaultStyleDocument();
+  const scaleMode: GlobalScaleMode = styleDoc.layoutPrefs?.scaleMode ?? opts?.scaleMode ?? 'elastic';
   const tierScaleOverrides: Record<string, TierScaleMode> = styleDoc.layoutPrefs?.tierScaleOverrides
     ? { ...styleDoc.layoutPrefs.tierScaleOverrides }
     : {};
@@ -1588,6 +1933,8 @@ function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistor
     filename,
     currentFilePath: opts?.filePath ?? null,
     currentFileFormat: opts?.fileFormat ?? 'longText',
+    sourceFormat: opts?.sourceFormat,
+    collectionSounds: opts?.collectionSounds,
     isDirty: false,
     baselineKind,
     history,
@@ -1608,6 +1955,7 @@ function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistor
     audioSampleRate: 0,
     analysis: null,
     styleDoc,
+    scaleMode,
     tierScaleOverrides,
     isBlankPlaceholder: isBlank
   };
@@ -1619,6 +1967,7 @@ function fieldsFromTab(tab: TabRecord) {
     corpusActiveEntryId: tab.corpus?.activeItemId ?? null,
     tg: tab.tg,
     styleDoc: tab.styleDoc,
+    scaleMode: tab.scaleMode,
     tierScaleOverrides: tab.tierScaleOverrides,
     collectionTgs: tab.collectionTgs,
     collectionActiveIdx: tab.collectionActiveIdx,
@@ -1924,29 +2273,34 @@ function consumeIsFirstOpen(): boolean {
   }
 }
 
-export function getBoundaryBoundsForTier(tier: TextGrid['tiers'][number], oldT: number) {
+export function getBoundaryBoundsForTier(
+  tier: TextGrid['tiers'][number],
+  oldT: number,
+  tol = 0
+) {
   let minAllowed = -Infinity;
   let maxAllowed = Infinity;
+  const edgeTol = Math.max(1e-9, tol);
   if (tier.kind === 'intervalTier' && tier.intervals.length > 0) {
     const firstIv = tier.intervals[0];
     const lastIv = tier.intervals[tier.intervals.length - 1];
     if (Math.abs(oldT - tier.xmin) <= 1e-9) {
-      // Outer start edge: only non-empty first interval may pull inward (rightward)
-      if (firstIv && Math.abs(firstIv.xmin - oldT) <= 1e-9 && firstIv.text.trim() !== '') {
+      if (firstIv && Math.abs(firstIv.xmin - oldT) <= edgeTol && firstIv.text.trim() !== '') {
         return { minAllowed: tier.xmin, maxAllowed: firstIv.xmax - 1e-6 };
       }
       return { minAllowed: -Infinity, maxAllowed: Infinity };
     }
     if (Math.abs(oldT - tier.xmax) <= 1e-9) {
-      // Outer end edge: only non-empty last interval may pull inward (leftward)
-      if (lastIv && Math.abs(lastIv.xmax - oldT) <= 1e-9 && lastIv.text.trim() !== '') {
+      if (lastIv && Math.abs(lastIv.xmax - oldT) <= edgeTol && lastIv.text.trim() !== '') {
         return { minAllowed: lastIv.xmin + 1e-6, maxAllowed: tier.xmax };
       }
       return { minAllowed: -Infinity, maxAllowed: Infinity };
     }
     for (const iv of tier.intervals) {
-      if (iv.xmax === oldT) minAllowed = Math.max(minAllowed, iv.xmin + 1e-6);
-      if (iv.xmin === oldT) maxAllowed = Math.min(maxAllowed, iv.xmax - 1e-6);
+      const matchXmax = tol > 0 ? Math.abs(iv.xmax - oldT) <= tol : iv.xmax === oldT;
+      const matchXmin = tol > 0 ? Math.abs(iv.xmin - oldT) <= tol : iv.xmin === oldT;
+      if (matchXmax) minAllowed = Math.max(minAllowed, iv.xmin + 1e-6);
+      if (matchXmin) maxAllowed = Math.min(maxAllowed, iv.xmax - 1e-6);
     }
   }
   return { minAllowed, maxAllowed };
@@ -2144,7 +2498,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const shouldActivate = opts?.activate !== false;
     set((s) => {
       const updatedTabs = s.tabs.map((t) =>
-        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime } : t
+        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime, scaleMode: s.scaleMode } : t
       );
       const nextTabs = [...updatedTabs, newTab];
       if (!shouldActivate) {
@@ -2153,9 +2507,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return {
         tabs: nextTabs,
         ...fieldsFromTab(newTab),
-        ...(newTab.styleDoc.layoutPrefs?.scaleMode
-          ? { scaleMode: newTab.styleDoc.layoutPrefs.scaleMode }
-          : {}),
         ...(newTab.kind !== 'corpus' && s.ribbonTab === 'corpus'
           ? { ribbonTab: 'annotate' as RibbonTabId }
           : {}),
@@ -2174,7 +2525,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const target = s.tabs.find((t) => t.id === tabId);
       if (!target) return s;
       const updatedTabs = s.tabs.map((t) =>
-        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime } : t
+        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime, scaleMode: s.scaleMode } : t
       );
       const smartMaxFreq =
         !s.maxFreqUserSet && target.audioSampleRate > 0
@@ -2430,7 +2781,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const shouldActivate = opts?.activate !== false;
     set((s) => {
       const updatedTabs = s.tabs.map((t) =>
-        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime } : t
+        t.id === s.activeTabId ? { ...t, currentTime: s.currentTime, scaleMode: s.scaleMode } : t
       );
       const nextTabs = [...updatedTabs, newTab];
       if (!shouldActivate) {
@@ -2557,13 +2908,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         itemMap: nextItemMap
       };
 
+      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? 'elastic';
+      const nextTierScaleOverrides: Record<string, TierScaleMode> = nextStyleDoc.layoutPrefs
+        ?.tierScaleOverrides
+        ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
+        : {};
+
       const nextTab: TabRecord = {
         ...target,
         tg: payload.tg,
         styleDoc: nextStyleDoc,
-        tierScaleOverrides: nextStyleDoc.layoutPrefs?.tierScaleOverrides
-          ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
-          : target.tierScaleOverrides,
+        scaleMode: nextScaleMode,
+        tierScaleOverrides: nextTierScaleOverrides,
         filename: payload.filename,
         currentFilePath: payload.currentFilePath,
         currentFileFormat: payload.currentFileFormat ?? target.corpus.defaultSaveFormat ?? 'longText',
@@ -2572,6 +2928,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         history: nextHistory,
         viewDomain: null,
         selection: nextSelection,
+        multiSelection: [],
         lastActiveTierIndex: nextLastActive,
         hiddenTierIndices: [],
         playRange: temporal.playRange,
@@ -2601,9 +2958,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return {
         tabs: nextTabs,
         ...fieldsFromTab(nextTab),
-        ...(nextStyleDoc.layoutPrefs?.scaleMode
-          ? { scaleMode: nextStyleDoc.layoutPrefs.scaleMode }
-          : {}),
         maxFreq: smartMaxFreq,
         pendingAutoEditTarget:
           payload.pendingAutoEditTarget !== undefined ? payload.pendingAutoEditTarget : null,
@@ -2780,36 +3134,46 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((s) => {
       const target = s.tabs.find((t) => t.id === tabId);
       if (!target) return s;
-      const activeHistory = tabId === s.activeTabId ? s.history : target.history;
-      const activeColHistories =
-        tabId === s.activeTabId ? s.collectionHistories : target.collectionHistories;
+      const isActive = tabId === s.activeTabId;
+      const activeTg = isActive ? s.tg : target.tg;
+      const activeCollectionTgs = isActive ? s.collectionTgs : target.collectionTgs;
+      const activeCollectionIdx = isActive ? s.collectionActiveIdx : target.collectionActiveIdx;
+      const syncedCollectionTgs =
+        activeCollectionTgs.length > 0
+          ? activeCollectionTgs.map((item, idx) => (idx === activeCollectionIdx ? activeTg : item))
+          : activeCollectionTgs;
+      const activeHistory = isActive ? s.history : target.history;
+      const activeColHistories = isActive ? s.collectionHistories : target.collectionHistories;
       const nextHistory = markTimelineSaved(activeHistory);
       const nextColHistories: Record<number, HistoryTimeline> = {};
-      if (target.collectionTgs.length > 0) {
+      if (syncedCollectionTgs.length > 0) {
         for (const [k, tl] of Object.entries(activeColHistories)) {
           nextColHistories[Number(k)] = meta?.markAllCollectionItems ? markTimelineSaved(tl) : tl;
         }
-        nextColHistories[target.collectionActiveIdx] = nextHistory;
+        nextColHistories[activeCollectionIdx] = nextHistory;
       }
       const nextDirty =
-        target.collectionTgs.length > 0
-          ? computeCollectionDirty(nextHistory, nextColHistories, target.collectionActiveIdx)
+        syncedCollectionTgs.length > 0
+          ? computeCollectionDirty(nextHistory, nextColHistories, activeCollectionIdx)
           : isTimelineDirty(nextHistory);
       const patch: Partial<TabRecord> = {
         isDirty: nextDirty,
         history: nextHistory,
+        collectionTgs: syncedCollectionTgs,
         collectionHistories: nextColHistories,
         isBlankPlaceholder: false,
         ...(meta?.filePath !== undefined ? { currentFilePath: meta.filePath } : {}),
         ...(meta?.filename !== undefined ? { filename: meta.filename } : {}),
-        ...(meta?.fileFormat !== undefined ? { currentFileFormat: meta.fileFormat } : {})
+        ...(meta?.fileFormat !== undefined ? { currentFileFormat: meta.fileFormat } : {}),
+        ...(meta?.sourceFormat !== undefined ? { sourceFormat: meta.sourceFormat } : {})
       };
       const nextTabs = s.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
-      if (tabId === s.activeTabId) {
+      if (isActive) {
         return {
           tabs: nextTabs,
           isDirty: nextDirty,
           history: nextHistory,
+          collectionTgs: syncedCollectionTgs,
           collectionHistories: nextColHistories,
           ...(meta?.filePath !== undefined ? { currentFilePath: meta.filePath } : {}),
           ...(meta?.filename !== undefined ? { filename: meta.filename } : {}),
@@ -2901,6 +3265,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       );
       const collectionHistories: Record<number, HistoryTimeline> =
         collectionTgs.length > 0 ? { [activeIdx]: history } : {};
+      const nextScaleMode: GlobalScaleMode =
+        styleDoc.layoutPrefs?.scaleMode ?? meta?.scaleMode ?? 'elastic';
       const nextTierScaleOverrides: Record<string, TierScaleMode> = styleDoc.layoutPrefs
         ?.tierScaleOverrides
         ? { ...styleDoc.layoutPrefs.tierScaleOverrides }
@@ -2908,10 +3274,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const patch: Partial<TabRecord> = {
         tg,
         styleDoc,
+        scaleMode: nextScaleMode,
         tierScaleOverrides: nextTierScaleOverrides,
         filename,
         currentFilePath: meta?.filePath ?? null,
         currentFileFormat: meta?.fileFormat ?? 'longText',
+        sourceFormat: meta?.sourceFormat,
+        collectionSounds: meta?.collectionSounds,
         isDirty: false,
         baselineKind,
         history,
@@ -2920,6 +3289,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         collectionActiveIdx: activeIdx,
         viewDomain: null,
         selection: null,
+        multiSelection: [],
         lastActiveTierIndex: 0,
         hiddenTierIndices: [],
         playRange: null,
@@ -2929,7 +3299,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       };
       return {
         ...syncActivePatch(s, patch),
-        ...(styleDoc.layoutPrefs?.scaleMode ? { scaleMode: styleDoc.layoutPrefs.scaleMode } : {}),
         showPlayhead: false,
         lastHistoryNav: null,
         docVersion: s.docVersion + 1
@@ -2979,11 +3348,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       nextCollection[idx] = nextTg;
       const nextSelection = validateSelectionForTg(nextTg, targetSnap.selection);
       const nextHidden = sanitizeHiddenTiers(targetSnap.hiddenTierIndices, nextTg.tiers.length);
-      const nextTierScaleOverrides = remapTierScaleOverrides(
-        s.tierScaleOverrides,
-        s.tg,
-        nextTg
-      );
+      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? s.scaleMode;
+      const nextTierScaleOverrides = nextStyleDoc.layoutPrefs?.tierScaleOverrides
+        ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
+        : remapTierScaleOverrides(s.tierScaleOverrides, s.tg, nextTg);
       const temporal = clampTabTemporalToTg(nextTg, s.currentTime, targetSnap.playRange, null);
       const selTierIdx = extractTierIndex(nextSelection);
       const nextLastActive =
@@ -2998,9 +3366,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         isDirty: nextDirty,
         tg: nextTg,
         styleDoc: nextStyleDoc,
-        filename: nextTg.name || s.filename,
+        scaleMode: nextScaleMode,
+        tierScaleOverrides: nextTierScaleOverrides,
         viewDomain: null,
         selection: nextSelection,
+        multiSelection: [],
         lastActiveTierIndex: nextLastActive,
         hiddenTierIndices: nextHidden,
         playRange: temporal.playRange,
@@ -3016,7 +3386,39 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   commitTgMutation: (mutator, nextSelection, meta, styleUpdater) => {
     let committed = false;
     set((s) => {
-      const produced = produceTgMutation(s.tg, mutator);
+      const trackMutatedRefs =
+        !styleUpdater &&
+        hasTrackableStyleState(s.styleDoc) &&
+        (meta.type === 'slide-interval' ||
+          meta.type === 'move-point' ||
+          meta.type === 'snap-zero-crossing' ||
+          meta.type === 'snap-acoustic-edge');
+      const origIntervalsByTier = new Map<number, Interval[]>();
+      const origPointsByTier = new Map<number, TextPoint[]>();
+
+      const wrappedMutator = trackMutatedRefs
+        ? (draft: TextGrid, ctx: MutationContext) => {
+            const wrappedCtx: MutationContext = {
+              ...ctx,
+              editTier: (ti: number) => {
+                const alreadyTracked =
+                  origIntervalsByTier.has(ti) || origPointsByTier.has(ti);
+                const dTier = ctx.editTier(ti);
+                if (dTier && !alreadyTracked) {
+                  if (dTier.kind === 'intervalTier') {
+                    origIntervalsByTier.set(ti, dTier.intervals.slice());
+                  } else {
+                    origPointsByTier.set(ti, dTier.points.slice());
+                  }
+                }
+                return dTier;
+              }
+            };
+            return mutator(draft, wrappedCtx);
+          }
+        : mutator;
+
+      const produced = produceTgMutation(s.tg, wrappedMutator);
       if (!produced.changed) return s;
       committed = true;
 
@@ -3026,12 +3428,36 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         s.tg,
         nextTg
       );
+      const rawSelectionPreview = produced.hasNextSelection
+        ? produced.nextSelection!
+        : nextSelection !== undefined
+          ? nextSelection
+          : s.selection;
       let nextStyleDoc = s.styleDoc;
       if (hasTrackableStyleState(s.styleDoc)) {
         if (styleUpdater) {
           nextStyleDoc = styleUpdater(s.styleDoc, s.tg, nextTg);
         } else if (PURE_TEXT_HISTORY_TYPES.has(meta.type)) {
           nextStyleDoc = syncStyleTextSnapshots(s.styleDoc, nextTg);
+        } else if (meta.type === 'clear-and-remove-edge') {
+          nextStyleDoc = propagateStylesOnClearAndRemoveEdge(
+            s.styleDoc,
+            s.tg,
+            nextTg,
+            s.selection,
+            rawSelectionPreview
+          );
+        } else if (
+          trackMutatedRefs &&
+          (origIntervalsByTier.size > 0 || origPointsByTier.size > 0)
+        ) {
+          nextStyleDoc = propagateStylesByMutatedTierRefs(
+            s.styleDoc,
+            s.tg,
+            nextTg,
+            origIntervalsByTier,
+            origPointsByTier
+          );
         } else {
           nextStyleDoc = propagateStylesOnTierChange(s.styleDoc, s.tg, nextTg);
         }
@@ -3182,9 +3608,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         toastMessage = `已重做：${targetEntry.meta.title}${suffix}`;
       }
 
+      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? s.scaleMode;
       const patch: Partial<TabRecord> = {
         tg: nextTg,
         styleDoc: nextStyleDoc,
+        scaleMode: nextScaleMode,
         tierScaleOverrides: nextTierScaleOverrides,
         collectionTgs: nextCollection,
         collectionHistories: nextCollectionHistories,
@@ -3194,6 +3622,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         playRange: temporal.playRange,
         viewDomain: temporal.viewDomain,
         selection: nextSelection,
+        multiSelection: [],
         lastActiveTierIndex: nextLastActive,
         hiddenTierIndices: nextHidden
       };
@@ -3362,7 +3791,6 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setScaleMode: (scaleMode) =>
     set((s) => {
       let nextOverrides = s.tierScaleOverrides;
-      // When entering 'mixed' for the first time with no overrides yet, seed via smart mixed allocation
       if (scaleMode === 'mixed' && Object.keys(nextOverrides).length === 0 && s.tg.tiers.length > 0) {
         nextOverrides = computeSmartMixedTierScales(s.tg, {
           targetWidth: s.stageAvailableWidth,
@@ -3370,21 +3798,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         });
       }
       const nextStyleDoc = syncStyleDocLayoutPrefs(s.styleDoc, scaleMode, nextOverrides);
-      return {
-        ...syncActivePatch(s, {
-          tierScaleOverrides: nextOverrides,
-          styleDoc: nextStyleDoc
-        }),
-        scaleMode
-      };
+      return syncActivePatch(s, {
+        scaleMode,
+        tierScaleOverrides: nextOverrides,
+        styleDoc: nextStyleDoc
+      });
     }),
 
   setTierScaleMode: (tierIndex, mode) =>
     set((s) => {
       if (tierIndex < 0 || tierIndex >= s.tg.tiers.length) return s;
       const nextOverrides: Record<string, TierScaleMode> = { ...s.tierScaleOverrides };
-      // If currently in pure global 'linear' or 'elastic', materialize current modes for all tiers
-      // before flipping the target tier so other tiers don't unexpectedly jump.
       if (s.scaleMode !== 'mixed') {
         const baseMode: TierScaleMode = s.scaleMode === 'linear' ? 'linear' : 'elastic';
         for (let i = 0; i < s.tg.tiers.length; i++) {
@@ -3395,13 +3819,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       nextOverrides[key] = mode;
       const nextScaleMode: GlobalScaleMode = 'mixed';
       const nextStyleDoc = syncStyleDocLayoutPrefs(s.styleDoc, nextScaleMode, nextOverrides);
-      return {
-        ...syncActivePatch(s, {
-          tierScaleOverrides: nextOverrides,
-          styleDoc: nextStyleDoc
-        }),
-        scaleMode: nextScaleMode
-      };
+      return syncActivePatch(s, {
+        scaleMode: nextScaleMode,
+        tierScaleOverrides: nextOverrides,
+        styleDoc: nextStyleDoc
+      });
     }),
 
   applySmartMixedScale: () => {
@@ -3420,14 +3842,13 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       else elCount++;
     }
     set((s) => {
-      const nextStyleDoc = syncStyleDocLayoutPrefs(s.styleDoc, 'mixed', computed);
-      return {
-        ...syncActivePatch(s, {
-          tierScaleOverrides: computed,
-          styleDoc: nextStyleDoc
-        }),
-        scaleMode: 'mixed' as GlobalScaleMode
-      };
+      const nextScaleMode: GlobalScaleMode = 'mixed';
+      const nextStyleDoc = syncStyleDocLayoutPrefs(s.styleDoc, nextScaleMode, computed);
+      return syncActivePatch(s, {
+        scaleMode: nextScaleMode,
+        tierScaleOverrides: computed,
+        styleDoc: nextStyleDoc
+      });
     });
     get().showToast(`已智能分配：${linCount} 层线性 (1:1)，${elCount} 层自适应双尺`);
   },
@@ -3492,7 +3913,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         title: '线性层归拢至上方',
         detail: `${linearIndices.length} 层线性移至顶部`,
         icon: 'navVertical'
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, oldToNew)
     );
     if (ok) {
       get().showToast(`已将 ${linearIndices.length} 个线性层归拢至上方`);
@@ -3862,8 +4284,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           : '对齐所选区间至整体范围';
     const bandIndex = st.selection?.bandIndex ?? 0;
 
+    const alignOrigIntervals = new Map<number, Interval[]>();
+    const alignEmptyPoints = new Map<number, TextPoint[]>();
+
     const committed = st.commitTgMutation(
       (_draft, ctx) => {
+        alignOrigIntervals.clear();
+        for (const ti of analysis.tierIndices) {
+          const dTier = ctx.editTier(ti);
+          if (dTier && dTier.kind === 'intervalTier') {
+            alignOrigIntervals.set(ti, dTier.intervals.slice());
+          }
+        }
         result = applyAlignMultiSelectionBounds(ctx.editTier, st.tg, analysis, mode, customRange);
         if (!result.changed) return false;
         const firstNext = result.nextItems[0];
@@ -3884,7 +4316,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: `${analysis.count} 项 · ${formatTimeSpan(result.targetXmin, result.targetXmax)}`,
         icon: 'nudgeShared',
         focusTime: result.targetXmin
-      }
+      },
+      (prevStyle, prevTg, nextTg) =>
+        propagateStylesByMutatedTierRefs(
+          prevStyle,
+          prevTg,
+          nextTg,
+          alignOrigIntervals,
+          alignEmptyPoints
+        )
     );
     if (!committed) {
       if (result.clampedCount > 0 && result.blockerTierName) {
@@ -3928,8 +4368,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           ? '同步调整所选左边界'
           : '同步调整所选右边界';
 
+    const syncOrigIntervals = new Map<number, Interval[]>();
+    const syncEmptyPoints = new Map<number, TextPoint[]>();
+
     const committed = st.commitTgMutation(
       (_draft, ctx) => {
+        syncOrigIntervals.clear();
+        for (const ti of analysis.tierIndices) {
+          const dTier = ctx.editTier(ti);
+          if (dTier && dTier.kind === 'intervalTier') {
+            syncOrigIntervals.set(ti, dTier.intervals.slice());
+          }
+        }
         const res = applyMultiSyncDelta(ctx.editTier, st.tg, analysis.units, action, delta);
         if (!res.changed) return false;
         nextItems = res.nextItems;
@@ -3951,7 +4401,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: `${analysis.count} 项 · ${formatDeltaTime(delta)}`,
         icon: action === 'move' ? 'navHorizontal' : 'nudgeShared',
         focusTime: analysis.envelopeXmin + delta
-      }
+      },
+      (prevStyle, prevTg, nextTg) =>
+        propagateStylesByMutatedTierRefs(
+          prevStyle,
+          prevTg,
+          nextTg,
+          syncOrigIntervals,
+          syncEmptyPoints
+        )
     );
 
     if (!committed) return false;
@@ -3977,7 +4435,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return;
     }
     const nextHidden = sanitizeHiddenTiers([...st.hiddenTierIndices, tierIndex], total);
-    set((s) => syncActivePatch(s, { hiddenTierIndices: nextHidden }));
+    set((s) => {
+      const pruned = pruneSelectionForHiddenTiers(s.selection, s.multiSelection, nextHidden);
+      return syncActivePatch(s, {
+        hiddenTierIndices: nextHidden,
+        selection: pruned.selection,
+        multiSelection: pruned.multiSelection
+      });
+    });
   },
   soloTier: (tierIndex) => {
     const st = get();
@@ -3992,7 +4457,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const nextHidden = alreadySolo
       ? []
       : st.tg.tiers.map((_, i) => i).filter((i) => i !== tierIndex);
-    set((s) => syncActivePatch(s, { hiddenTierIndices: nextHidden }));
+    set((s) => {
+      const pruned = pruneSelectionForHiddenTiers(s.selection, s.multiSelection, nextHidden);
+      return syncActivePatch(s, {
+        hiddenTierIndices: nextHidden,
+        selection: pruned.selection,
+        multiSelection: pruned.multiSelection
+      });
+    });
   },
   showAllTiers: () => set((s) => syncActivePatch(s, { hiddenTierIndices: [] })),
   setPlayRange: (playRange) => set((s) => syncActivePatch(s, { playRange })),
@@ -4437,6 +4909,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     const tierName = formatTierLabel(tier.name, tierIndex);
     const isEmptySlotShift = origIv.text.trim().length === 0;
+    const rightEnd = preview.emptiedTailIndex;
     return st.commitTgMutation(
       (_draft, ctx) => {
         const dTier = ctx.editTier(tierIndex);
@@ -4455,6 +4928,57 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         icon: isEmptySlotShift ? 'navHorizontal' : 'mergeRight',
         tierName,
         focusTime: origIv.xmin
+      },
+      (prevStyle, _prevTg, nextTg) => {
+        const nextTier = nextTg.tiers[tierIndex];
+        if (!nextTier || nextTier.kind !== 'intervalTier') return prevStyle;
+        const next = cloneStyleDocument(prevStyle);
+        const updated: StyleDocument['intervalOverrides'] = [];
+        let ovAtCurr: StyleDocument['intervalOverrides'][number] | undefined;
+        let ovAtRight: StyleDocument['intervalOverrides'][number] | undefined;
+
+        for (const ov of next.intervalOverrides) {
+          if (ov.tierIndex !== tierIndex) {
+            updated.push(ov);
+            continue;
+          }
+          if (ov.itemIndex < itemIndex || ov.itemIndex > rightEnd) {
+            updated.push(ov);
+          } else if (ov.itemIndex === itemIndex) {
+            ovAtCurr = ov;
+          } else if (ov.itemIndex === itemIndex + 1) {
+            ovAtRight = ov;
+          } else {
+            const shiftedIdx = ov.itemIndex - 1;
+            const niv = nextTier.intervals[shiftedIdx];
+            if (niv) {
+              updated.push({
+                ...ov,
+                tierName: nextTier.name,
+                itemIndex: shiftedIdx,
+                xmin: niv.xmin,
+                xmax: niv.xmax,
+                textSnapshot: niv.text
+              });
+            }
+          }
+        }
+
+        const chosen = isEmptySlotShift ? (ovAtRight ?? ovAtCurr) : (ovAtCurr ?? ovAtRight);
+        const mergedIv = nextTier.intervals[itemIndex];
+        if (chosen && mergedIv) {
+          updated.push({
+            ...chosen,
+            tierName: nextTier.name,
+            itemIndex,
+            xmin: mergedIv.xmin,
+            xmax: mergedIv.xmax,
+            textSnapshot: mergedIv.text
+          });
+        }
+
+        next.intervalOverrides = updated;
+        return next;
       }
     );
   },
@@ -4466,9 +4990,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const origIv = tier.intervals[itemIndex];
     if (!origIv) return false;
     const preview = applyShiftTextRightFrom(tier.intervals, itemIndex);
-    if (!preview.changed) return false;
+    if (!preview.changed || !preview.affectedRange) return false;
 
     const tierName = formatTierLabel(tier.name, tierIndex);
+    const mergedTail = preview.mergedTail;
+    const runEnd = mergedTail ? preview.affectedRange.end : preview.affectedRange.end - 1;
     return st.commitTgMutation(
       (_draft, ctx) => {
         const dTier = ctx.editTier(tierIndex);
@@ -4485,6 +5011,83 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         icon: 'navHorizontal',
         tierName,
         focusTime: origIv.xmin
+      },
+      (prevStyle, _prevTg, nextTg) => {
+        const nextTier = nextTg.tiers[tierIndex];
+        if (!nextTier || nextTier.kind !== 'intervalTier') return prevStyle;
+        const next = cloneStyleDocument(prevStyle);
+        const updated: StyleDocument['intervalOverrides'] = [];
+
+        if (!mergedTail) {
+          for (const ov of next.intervalOverrides) {
+            if (ov.tierIndex !== tierIndex) {
+              updated.push(ov);
+              continue;
+            }
+            if (ov.itemIndex < itemIndex || ov.itemIndex > runEnd + 1) {
+              updated.push(ov);
+            } else if (ov.itemIndex === runEnd + 1) {
+              continue;
+            } else {
+              const shiftedIdx = ov.itemIndex + 1;
+              const niv = nextTier.intervals[shiftedIdx];
+              if (niv) {
+                updated.push({
+                  ...ov,
+                  tierName: nextTier.name,
+                  itemIndex: shiftedIdx,
+                  xmin: niv.xmin,
+                  xmax: niv.xmax,
+                  textSnapshot: niv.text
+                });
+              }
+            }
+          }
+        } else {
+          let ovPenultimate: StyleDocument['intervalOverrides'][number] | undefined;
+          let ovTail: StyleDocument['intervalOverrides'][number] | undefined;
+          for (const ov of next.intervalOverrides) {
+            if (ov.tierIndex !== tierIndex) {
+              updated.push(ov);
+              continue;
+            }
+            if (ov.itemIndex < itemIndex || ov.itemIndex > runEnd) {
+              updated.push(ov);
+            } else if (ov.itemIndex === runEnd - 1) {
+              ovPenultimate = ov;
+            } else if (ov.itemIndex === runEnd) {
+              ovTail = ov;
+            } else {
+              const shiftedIdx = ov.itemIndex + 1;
+              const niv = nextTier.intervals[shiftedIdx];
+              if (niv) {
+                updated.push({
+                  ...ov,
+                  tierName: nextTier.name,
+                  itemIndex: shiftedIdx,
+                  xmin: niv.xmin,
+                  xmax: niv.xmax,
+                  textSnapshot: niv.text
+                });
+              }
+            }
+          }
+          const chosenTail = ovTail ?? ovPenultimate;
+          const tailIv = nextTier.intervals[runEnd];
+          if (chosenTail && tailIv) {
+            updated.push({
+              ...chosenTail,
+              tierName: nextTier.name,
+              itemIndex: runEnd,
+              xmin: tailIv.xmin,
+              xmax: tailIv.xmax,
+              textSnapshot: tailIv.text
+            });
+          }
+        }
+
+        next.intervalOverrides = updated;
+        return next;
       }
     );
   },
@@ -4526,17 +5129,51 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         focusTime: t
       },
       (prevStyle, _prevTg, nextTg) => {
-        const newIntervals = nextTg.tiers[tierIndex]?.intervals.slice(itemIndex, itemIndex + 2) ?? [];
-        const splitStyled = propagateStylesOnSplit(
-          prevStyle,
-          tierIndex,
-          tier.name,
-          itemIndex,
-          origXmin,
-          origXmax,
-          newIntervals
-        );
-        return syncStyleTextSnapshots(splitStyled, nextTg);
+        const nextTier = nextTg.tiers[tierIndex];
+        if (!nextTier || nextTier.kind !== 'intervalTier') return prevStyle;
+        if (preview.pulledCount === 0) {
+          const newIntervals = nextTier.intervals.slice(itemIndex, itemIndex + 2);
+          return propagateStylesOnSplit(
+            prevStyle,
+            tierIndex,
+            tier.name,
+            itemIndex,
+            origXmin,
+            origXmax,
+            newIntervals
+          );
+        }
+        const rightRunEnd = preview.emptiedTailIndex - 1;
+        const next = cloneStyleDocument(prevStyle);
+        const updated: StyleDocument['intervalOverrides'] = [];
+        for (const ov of next.intervalOverrides) {
+          if (ov.tierIndex !== tierIndex) {
+            updated.push(ov);
+            continue;
+          }
+          let mappedIdx = ov.itemIndex;
+          if (ov.itemIndex === itemIndex) {
+            if (nextTier.intervals[itemIndex]?.text.trim().length === 0) continue;
+            mappedIdx = itemIndex;
+          } else if (ov.itemIndex >= itemIndex + 1 && ov.itemIndex <= rightRunEnd) {
+            mappedIdx = ov.itemIndex;
+          } else if (ov.itemIndex > rightRunEnd) {
+            mappedIdx = ov.itemIndex + 1;
+          }
+          const niv = nextTier.intervals[mappedIdx];
+          if (niv) {
+            updated.push({
+              ...ov,
+              tierName: nextTier.name,
+              itemIndex: mappedIdx,
+              xmin: niv.xmin,
+              xmax: niv.xmax,
+              textSnapshot: niv.text
+            });
+          }
+        }
+        next.intervalOverrides = updated;
+        return next;
       }
     );
 
@@ -4554,6 +5191,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const st = get();
     const tier = st.tg.tiers[tierIndex];
     if (!tier || tier.kind !== 'intervalTier') return fail;
+    const origTierLen = tier.intervals.length;
     const preview = applyDeleteBoundaryAndPushText(tier.intervals, time);
     if (!preview.changed) return fail;
 
@@ -4578,18 +5216,92 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         focusTime: time
       },
       (prevStyle, _prevTg, nextTg) => {
-        const mergedIv = nextTg.tiers[tierIndex]?.intervals[preview.mergedIndex];
-        if (!mergedIv) return prevStyle;
-        const mergedStyled = propagateStylesOnMerge(
-          prevStyle,
-          tierIndex,
-          tier.name,
-          preview.mergedIndex,
-          preview.mergedIndex + 1,
-          mergedIv,
-          preview.mergedIndex
+        const nextTier = nextTg.tiers[tierIndex];
+        const mergedIv = nextTier?.intervals[preview.mergedIndex];
+        if (!nextTier || nextTier.kind !== 'intervalTier' || !mergedIv) return prevStyle;
+        if (preview.pushedCount === 0) {
+          const mergedStyled = propagateStylesOnMerge(
+            prevStyle,
+            tierIndex,
+            tier.name,
+            preview.mergedIndex,
+            preview.mergedIndex + 1,
+            mergedIv,
+            preview.mergedIndex
+          );
+          return syncStyleTextSnapshots(mergedStyled, nextTg);
+        }
+        const leftIdx = preview.mergedIndex;
+        const origRightRunEnd = leftIdx + preview.pushedCount;
+        const hadTrailingEmpty = origRightRunEnd + 1 < origTierLen;
+        const next = cloneStyleDocument(prevStyle);
+        const updated: StyleDocument['intervalOverrides'] = [];
+        let tailMergedPrimary: StyleDocument['intervalOverrides'][number] | undefined;
+        let tailMergedSecondary: StyleDocument['intervalOverrides'][number] | undefined;
+
+        for (const ov of next.intervalOverrides) {
+          if (ov.tierIndex !== tierIndex) {
+            updated.push(ov);
+            continue;
+          }
+          if (hadTrailingEmpty) {
+            if (ov.itemIndex === origRightRunEnd + 1) continue;
+            const mappedIdx =
+              ov.itemIndex <= origRightRunEnd ? ov.itemIndex : ov.itemIndex - 1;
+            const niv = nextTier.intervals[mappedIdx];
+            if (niv) {
+              updated.push({
+                ...ov,
+                tierName: nextTier.name,
+                itemIndex: mappedIdx,
+                xmin: niv.xmin,
+                xmax: niv.xmax,
+                textSnapshot: niv.text
+              });
+            }
+          } else {
+            if (ov.itemIndex === origRightRunEnd) {
+              tailMergedPrimary = ov;
+            } else if (ov.itemIndex === origRightRunEnd - 1 && origRightRunEnd - 1 > leftIdx) {
+              tailMergedSecondary = ov;
+            } else {
+              const mappedIdx = ov.itemIndex;
+              const niv = nextTier.intervals[mappedIdx];
+              if (niv) {
+                updated.push({
+                  ...ov,
+                  tierName: nextTier.name,
+                  itemIndex: mappedIdx,
+                  xmin: niv.xmin,
+                  xmax: niv.xmax,
+                  textSnapshot: niv.text
+                });
+              }
+            }
+          }
+        }
+
+        if (!hadTrailingEmpty) {
+          const chosenTail = tailMergedPrimary ?? tailMergedSecondary;
+          const tailIdx = nextTier.intervals.length - 1;
+          const tailIv = nextTier.intervals[tailIdx];
+          if (chosenTail && tailIv) {
+            updated.push({
+              ...chosenTail,
+              tierName: nextTier.name,
+              itemIndex: tailIdx,
+              xmin: tailIv.xmin,
+              xmax: tailIv.xmax,
+              textSnapshot: tailIv.text
+            });
+          }
+        }
+
+        next.intervalOverrides = updated;
+        next.boundaryOverrides = next.boundaryOverrides.filter(
+          (b) => !(b.tierIndex === tierIndex && Math.abs(b.time - time) <= 1e-4)
         );
-        return syncStyleTextSnapshots(mergedStyled, nextTg);
+        return next;
       }
     );
 
@@ -4854,21 +5566,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   deleteBoundaryAcrossAllTiers: (time) => {
     const st = get();
     if (!Number.isFinite(time)) return false;
-    const eps = 1e-9;
+    const eps = 1e-4;
+    const hiddenSet = new Set(st.hiddenTierIndices);
     let matchCount = 0;
     let selectedTierMergedIdx: number | null = null;
     const selTier = st.selection?.kind === 'boundary' ? st.selection.tierIndex : -1;
     const mergedTiers: Array<{ tierIndex: number; tierName: string; aIdx: number; bIdx: number }> = [];
 
     for (let ti = 0; ti < st.tg.tiers.length; ti++) {
+      if (hiddenSet.has(ti)) continue;
       const tier = st.tg.tiers[ti];
       if (tier.kind !== 'intervalTier') continue;
-      const leftIdx = tier.intervals.findIndex((iv) => Math.abs(iv.xmax - time) <= eps);
-      const rightIdx = tier.intervals.findIndex((iv) => Math.abs(iv.xmin - time) <= eps);
-      if (leftIdx !== -1 && rightIdx !== -1 && leftIdx !== rightIdx) {
+      let bestPairIdx = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < tier.intervals.length - 1; i++) {
+        const cur = tier.intervals[i];
+        const nxt = tier.intervals[i + 1];
+        if (Math.abs(cur.xmax - nxt.xmin) > 1e-9) continue;
+        const dist = Math.abs(cur.xmax - time);
+        if (dist <= eps && dist < bestDist) {
+          bestDist = dist;
+          bestPairIdx = i;
+        }
+      }
+      if (bestPairIdx !== -1) {
         matchCount++;
-        const aIdx = Math.min(leftIdx, rightIdx);
-        const bIdx = Math.max(leftIdx, rightIdx);
+        const aIdx = bestPairIdx;
+        const bIdx = bestPairIdx + 1;
         mergedTiers.push({ tierIndex: ti, tierName: tier.name, aIdx, bIdx });
         if (ti === selTier) {
           selectedTierMergedIdx = aIdx;
@@ -4879,30 +5603,23 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     if (matchCount === 0) return false;
 
     const nextSelection: EditorSelection =
-      selTier >= 0 && selectedTierMergedIdx !== null
+      selTier >= 0 && !hiddenSet.has(selTier) && selectedTierMergedIdx !== null
         ? { kind: 'interval', tierIndex: selTier, itemIndex: selectedTierMergedIdx }
         : null;
 
     return st.commitTgMutation(
-      (draft, ctx) => {
+      (_draft, ctx) => {
         let applied = 0;
-        for (let ti = 0; ti < draft.tiers.length; ti++) {
-          const origTier = draft.tiers[ti];
-          if (origTier.kind !== 'intervalTier') continue;
-          const leftIdx = origTier.intervals.findIndex((iv) => Math.abs(iv.xmax - time) <= eps);
-          const rightIdx = origTier.intervals.findIndex((iv) => Math.abs(iv.xmin - time) <= eps);
-          if (leftIdx !== -1 && rightIdx !== -1 && leftIdx !== rightIdx) {
-            const dTier = ctx.editTier(ti);
-            if (!dTier || dTier.kind !== 'intervalTier') continue;
-            const aIdx = Math.min(leftIdx, rightIdx);
-            const bIdx = Math.max(leftIdx, rightIdx);
-            const a = dTier.intervals[aIdx];
-            const b = dTier.intervals[bIdx];
-            a.xmax = b.xmax;
-            a.text = a.text && b.text ? `${a.text} ${b.text}` : a.text || b.text;
-            dTier.intervals.splice(bIdx, 1);
-            applied++;
-          }
+        for (const m of mergedTiers) {
+          const dTier = ctx.editTier(m.tierIndex);
+          if (!dTier || dTier.kind !== 'intervalTier') continue;
+          const a = dTier.intervals[m.aIdx];
+          const b = dTier.intervals[m.bIdx];
+          if (!a || !b) continue;
+          a.xmax = b.xmax;
+          a.text = a.text && b.text ? `${a.text} ${b.text}` : a.text || b.text;
+          dTier.intervals.splice(m.bIdx, 1);
+          applied++;
         }
         if (applied === 0) return false;
       },
@@ -5171,10 +5888,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const coalesceOrigin = movedLeft ? oldXmin : oldXmax;
     const coalesceLatest = movedLeft ? nextXmin : nextXmax;
 
+    const anchorOrigIntervals = new Map<number, Interval[]>();
+    const anchorEmptyPoints = new Map<number, TextPoint[]>();
+
     return st.commitTgMutation(
       (_draft, ctx) => {
+        anchorOrigIntervals.clear();
         const dTier = ctx.editTier(tierIndex);
         if (!dTier || dTier.kind !== 'intervalTier') return false;
+        anchorOrigIntervals.set(tierIndex, dTier.intervals.slice());
         const cur = dTier.intervals[itemIndex];
         if (!cur) return false;
         const dPrev = itemIndex > 0 ? dTier.intervals[itemIndex - 1] : null;
@@ -5235,7 +5957,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                   return `${tierName} · ${edgeLabel} ${formatTimeSec(o)} → ${formatTimeSec(l)} (${formatDeltaTime(l - o)}${count > 1 ? ` · ${count}次` : ''})`;
                 }
               }
-      }
+      },
+      (prevStyle, prevTg, nextTg) =>
+        propagateStylesByMutatedTierRefs(
+          prevStyle,
+          prevTg,
+          nextTg,
+          anchorOrigIntervals,
+          anchorEmptyPoints
+        )
     );
   },
 
@@ -5412,9 +6142,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   insertTierAt: (index, kind) => {
     const st = get();
-    const insertAt = Math.max(0, Math.min(st.tg.tiers.length, index));
-    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, st.tg.tiers.length + 1);
-    const n = st.tg.tiers.length + 1;
+    const prevCount = st.tg.tiers.length;
+    const insertAt = Math.max(0, Math.min(prevCount, index));
+    const tierMap = buildInsertTierMap(prevCount, insertAt);
+    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, prevCount + 1);
+    const n = prevCount + 1;
     const newName = kind === 'intervalTier' ? `区间层 ${n}` : `点层 ${n}`;
     st.commitTgMutation(
       (draft, ctx) => {
@@ -5448,18 +6180,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: `${formatQuote(newName)} · 位置 #${insertAt + 1}`,
         icon: kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
         tierName: newName
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, tierMap)
     );
   },
 
   duplicateTier: (tierIndex, opts) => {
     const st = get();
+    const prevCount = st.tg.tiers.length;
     const src = st.tg.tiers[tierIndex];
     if (!src) return -1;
     const copyText = Boolean(opts.copyText);
-    const insertAt = Math.max(0, Math.min(st.tg.tiers.length, opts.insertAt ?? tierIndex + 1));
+    const insertAt = Math.max(0, Math.min(prevCount, opts.insertAt ?? tierIndex + 1));
+    const tierMap = buildInsertTierMap(prevCount, insertAt);
     const newName = `${src.name || '层'}${copyText ? ' (副本)' : ' (同界)'}`;
-    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, st.tg.tiers.length + 1);
+    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, prevCount + 1);
 
     const srcScaleMode =
       st.scaleMode === 'mixed'
@@ -5505,7 +6240,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: formatQuote(newName),
         icon: 'duplicateTier',
         tierName: newName
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, tierMap)
     );
     if (ok && srcScaleMode) {
       set((s) => {
@@ -5523,12 +6259,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   derivePointTierFromIntervals: (tierIndex, anchor) => {
     const st = get();
+    const prevCount = st.tg.tiers.length;
     const src = st.tg.tiers[tierIndex];
     if (!src || src.kind !== 'intervalTier') return -1;
     const insertAt = tierIndex + 1;
+    const tierMap = buildInsertTierMap(prevCount, insertAt);
     const anchorLabel = anchor === 'start' ? '起点' : anchor === 'mid' ? '中点' : '终点';
     const newName = `${src.name || '层'} · ${anchorLabel}`;
-    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, st.tg.tiers.length + 1);
+    const nextHidden = remapHiddenOnInsert(st.hiddenTierIndices, insertAt, prevCount + 1);
 
     const rawTimes: number[] = [];
     for (const iv of src.intervals) {
@@ -5573,7 +6311,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: `${formatQuote(newName)} · ${dedupPoints.length} 个点`,
         icon: 'derivePointTier',
         tierName: newName
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, tierMap)
     );
     return ok ? insertAt : -1;
   },
@@ -5582,6 +6321,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const st = get();
     const n = st.tg.tiers.length;
     if (fromIdx < 0 || fromIdx >= n || toIdx < 0 || toIdx >= n || fromIdx === toIdx) return;
+    const tierMap = new Map<number, number>();
+    for (let pi = 0; pi < n; pi += 1) {
+      tierMap.set(pi, remapIndexOnReorder(pi, fromIdx, toIdx));
+    }
     const srcName = formatTierLabel(st.tg.tiers[fromIdx]?.name, fromIdx);
     const nextHidden = remapHiddenOnReorder(st.hiddenTierIndices, fromIdx, toIdx, n);
     const nextLastActive = remapIndexOnReorder(st.lastActiveTierIndex, fromIdx, toIdx);
@@ -5622,7 +6365,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           formatMergedDetail: (orig, latest) =>
             `${formatQuote(srcName)} · 第 ${Number(orig) + 1} 层 → 第 ${Number(latest) + 1} 层`
         }
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, tierMap)
     );
     if (extractTierIndex(nextSelection) === null) {
       set((s) =>
@@ -5645,12 +6389,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   removeTierWithUndoToast: (tierIndex) => {
     const st = get();
+    if (st.tg.tiers.length <= 1) {
+      st.showToast('至少保留一个标注层');
+      return false;
+    }
     const tier = st.tg.tiers[tierIndex];
-    if (!tier) return;
+    if (!tier) return false;
+    const prevCount = st.tg.tiers.length;
+    const tierMap = buildDeleteTierMap(prevCount, tierIndex);
     const name = formatTierLabel(tier.name, tierIndex);
     const itemCount = tier.kind === 'intervalTier' ? tier.intervals.length : tier.points.length;
     const itemUnit = tier.kind === 'intervalTier' ? '段区间' : '个标点';
-    const nextCount = st.tg.tiers.length - 1;
+    const nextCount = prevCount - 1;
     const nextHidden = remapHiddenOnDelete(st.hiddenTierIndices, tierIndex, nextCount);
     const nextTierIdx = nextCount > 0 ? Math.min(tierIndex, nextCount - 1) : 0;
     const nextSelection: EditorSelection =
@@ -5658,7 +6408,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     const ok = st.commitTgMutation(
       (draft, ctx) => {
-        if (!draft.tiers[tierIndex]) return false;
+        if (draft.tiers.length <= 1 || !draft.tiers[tierIndex]) return false;
         draft.tiers.splice(tierIndex, 1);
         ctx.setNextHiddenTiers(nextHidden);
         ctx.setNextSelection(nextSelection);
@@ -5670,7 +6420,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         detail: `${formatQuote(name)} · 含 ${itemCount} ${itemUnit}`,
         icon: 'trash',
         tierName: name
-      }
+      },
+      (prevStyle, prevTg, nextTg) => propagateStylesOnTierChange(prevStyle, prevTg, nextTg, tierMap)
     );
     if (ok) {
       get().showToast(`已删除层级「${name}」`, false, {
@@ -5678,6 +6429,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         onClick: () => useEditorStore.getState().undo()
       });
     }
+    return ok;
   },
 
   deleteTier: (tierIndex) => {
@@ -6651,13 +7403,18 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   moveSharedTimestamp: (oldT, newT, opts) => {
     const st = get();
+    const SHARED_TOL = 1e-4;
+    const hiddenIndices = st.hiddenTierIndices;
+    const hiddenSet = new Set(hiddenIndices);
     const isGlobalOuterStart = Math.abs(oldT - st.tg.xmin) <= 1e-9;
     const isGlobalOuterEnd = Math.abs(oldT - st.tg.xmax) <= 1e-9;
     let minAllowed = -Infinity;
     let maxAllowed = Infinity;
-    for (const tier of st.tg.tiers) {
+    for (let ti = 0; ti < st.tg.tiers.length; ti++) {
+      if (hiddenSet.has(ti)) continue;
+      const tier = st.tg.tiers[ti];
       if (tier.kind === 'intervalTier') {
-        const b = getBoundaryBoundsForTier(tier, oldT);
+        const b = getBoundaryBoundsForTier(tier, oldT, SHARED_TOL);
         minAllowed = Math.max(minAllowed, b.minAllowed);
         maxAllowed = Math.min(maxAllowed, b.maxAllowed);
       }
@@ -6721,14 +7478,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       (draft, ctx) => {
         let changed = false;
         if (isGlobalOuterStart || isGlobalOuterEnd) {
-          // Pull-inward from audio/tier outer edges: preserve tier/draft domain and insert empty lead/tail
           for (let ti = 0; ti < draft.tiers.length; ti++) {
+            if (hiddenSet.has(ti)) continue;
             const origTier = draft.tiers[ti];
             if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
               if (isGlobalOuterStart) {
                 const firstOrig = origTier.intervals[0];
                 if (
-                  Math.abs(firstOrig.xmin - oldT) <= 1e-9 &&
+                  Math.abs(firstOrig.xmin - oldT) <= SHARED_TOL &&
                   firstOrig.text.trim() !== '' &&
                   newT > firstOrig.xmin + 1e-9 &&
                   newT < firstOrig.xmax - 1e-6
@@ -6744,7 +7501,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
               } else if (isGlobalOuterEnd) {
                 const lastOrig = origTier.intervals[origTier.intervals.length - 1];
                 if (
-                  Math.abs(lastOrig.xmax - oldT) <= 1e-9 &&
+                  Math.abs(lastOrig.xmax - oldT) <= SHARED_TOL &&
                   lastOrig.text.trim() !== '' &&
                   newT < lastOrig.xmax - 1e-9 &&
                   newT > lastOrig.xmin + 1e-6
@@ -6759,11 +7516,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
                 }
               }
             } else if (origTier.kind === 'textTier') {
-              if (origTier.points.some((pt) => Math.abs(pt.number - oldT) <= 1e-9)) {
+              if (origTier.points.some((pt) => Math.abs(pt.number - oldT) <= SHARED_TOL)) {
                 const tier = ctx.editTier(ti);
                 if (!tier || tier.kind !== 'textTier') continue;
                 for (const pt of tier.points) {
-                  if (Math.abs(pt.number - oldT) <= 1e-9) {
+                  if (Math.abs(pt.number - oldT) <= SHARED_TOL) {
                     pt.number = newT;
                     changed = true;
                   }
@@ -6773,49 +7530,90 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             }
           }
         } else {
-          if (draft.xmin === oldT && newT <= draft.xmax) {
-            draft.xmin = newT;
-            changed = true;
-          }
-          if (draft.xmax === oldT && newT >= draft.xmin) {
-            draft.xmax = newT;
-            changed = true;
+          if (hiddenSet.size === 0) {
+            if (draft.xmin === oldT && newT <= draft.xmax) {
+              draft.xmin = newT;
+              changed = true;
+            }
+            if (draft.xmax === oldT && newT >= draft.xmin) {
+              draft.xmax = newT;
+              changed = true;
+            }
           }
           for (let ti = 0; ti < draft.tiers.length; ti++) {
+            if (hiddenSet.has(ti)) continue;
             const origTier = draft.tiers[ti];
             const hitsBound =
-              (origTier.xmin === oldT && newT <= origTier.xmax) ||
-              (origTier.xmax === oldT && newT >= origTier.xmin);
+              hiddenSet.size === 0 &&
+              ((origTier.xmin === oldT && newT <= origTier.xmax) ||
+                (origTier.xmax === oldT && newT >= origTier.xmin));
             const hitsItem =
               origTier.kind === 'intervalTier'
-                ? origTier.intervals.some((iv) => iv.xmax === oldT || iv.xmin === oldT)
-                : origTier.points.some((pt) => pt.number === oldT);
+                ? origTier.intervals.some(
+                    (iv) =>
+                      (Math.abs(iv.xmax - oldT) <= SHARED_TOL &&
+                        Math.abs(iv.xmax - origTier.xmax) > 1e-9) ||
+                      (Math.abs(iv.xmin - oldT) <= SHARED_TOL &&
+                        Math.abs(iv.xmin - origTier.xmin) > 1e-9)
+                  )
+                : origTier.points.some((pt) => Math.abs(pt.number - oldT) <= SHARED_TOL);
             if (!hitsBound && !hitsItem) continue;
 
             const tier = ctx.editTier(ti);
             if (!tier) continue;
-            if (tier.xmin === oldT && newT <= tier.xmax) {
-              tier.xmin = newT;
-              changed = true;
-            }
-            if (tier.xmax === oldT && newT >= tier.xmin) {
-              tier.xmax = newT;
-              changed = true;
+            if (hiddenSet.size === 0) {
+              if (tier.xmin === oldT && newT <= tier.xmax) {
+                tier.xmin = newT;
+                changed = true;
+              }
+              if (tier.xmax === oldT && newT >= tier.xmin) {
+                tier.xmax = newT;
+                changed = true;
+              }
             }
             if (tier.kind === 'intervalTier') {
-              for (const iv of tier.intervals) {
-                if (iv.xmax === oldT) {
+              for (let i = 0; i < tier.intervals.length - 1; i++) {
+                const leftIv = tier.intervals[i];
+                const rightIv = tier.intervals[i + 1];
+                if (
+                  Math.abs(leftIv.xmax - oldT) <= SHARED_TOL &&
+                  Math.abs(rightIv.xmin - oldT) <= SHARED_TOL &&
+                  newT > leftIv.xmin + 1e-6 &&
+                  newT < rightIv.xmax - 1e-6
+                ) {
+                  leftIv.xmax = newT;
+                  rightIv.xmin = newT;
+                  changed = true;
+                }
+              }
+              for (let i = 0; i < tier.intervals.length; i++) {
+                const iv = tier.intervals[i];
+                const nextIv = tier.intervals[i + 1];
+                const prevIv = i > 0 ? tier.intervals[i - 1] : null;
+                if (
+                  Math.abs(iv.xmax - oldT) <= SHARED_TOL &&
+                  Math.abs(iv.xmax - tier.xmax) > 1e-9 &&
+                  (!nextIv || Math.abs(nextIv.xmin - iv.xmax) > 1e-9) &&
+                  newT > iv.xmin + 1e-6 &&
+                  (!nextIv || newT <= nextIv.xmin)
+                ) {
                   iv.xmax = newT;
                   changed = true;
                 }
-                if (iv.xmin === oldT) {
+                if (
+                  Math.abs(iv.xmin - oldT) <= SHARED_TOL &&
+                  Math.abs(iv.xmin - tier.xmin) > 1e-9 &&
+                  (!prevIv || Math.abs(prevIv.xmax - iv.xmin) > 1e-9) &&
+                  newT < iv.xmax - 1e-6 &&
+                  (!prevIv || newT >= prevIv.xmax)
+                ) {
                   iv.xmin = newT;
                   changed = true;
                 }
               }
             } else {
               for (const pt of tier.points) {
-                if (pt.number === oldT) {
+                if (Math.abs(pt.number - oldT) <= SHARED_TOL) {
                   pt.number = newT;
                   changed = true;
                 }
@@ -6834,7 +7632,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       (prevStyle, prevTg, nextTg) =>
         isGlobalOuterStart || isGlobalOuterEnd
           ? propagateStylesOnTierChange(prevStyle, prevTg, nextTg)
-          : propagateStylesOnBoundaryMove(prevStyle, 0, '', oldT, newT, true)
+          : propagateStylesOnBoundaryMove(prevStyle, 0, '', oldT, newT, true, hiddenIndices)
     );
   },
 
@@ -6928,8 +7726,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       finalXmax: clamped.targetXmax
     };
 
+    const blockOrigIntervals = new Map<number, Interval[]>();
+    const blockOrigPoints = new Map<number, TextPoint[]>();
+
     const committed = st.commitTgMutation(
       (_draft, ctx) => {
+        blockOrigIntervals.clear();
+        blockOrigPoints.clear();
+        for (const slice of block.intervalSlices) {
+          const dTier = ctx.editTier(slice.tierIndex);
+          if (dTier && dTier.kind === 'intervalTier') {
+            blockOrigIntervals.set(slice.tierIndex, dTier.intervals.slice());
+          }
+        }
+        for (const ps of block.pointSlices) {
+          const dTier = ctx.editTier(ps.tierIndex);
+          if (dTier && dTier.kind === 'textTier') {
+            blockOrigPoints.set(ps.tierIndex, dTier.points.slice());
+          }
+        }
         appliedResult = applyBlockTransformToDraft(
           ctx.editTier,
           block,
@@ -6956,7 +7771,15 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         icon: historyIcon,
         tierName: formatTierLabel(anchorTier.name, anchorTierIndex),
         focusTime: clamped.targetXmin
-      }
+      },
+      (prevStyle, prevTg, nextTg) =>
+        propagateStylesByMutatedTierRefs(
+          prevStyle,
+          prevTg,
+          nextTg,
+          blockOrigIntervals,
+          blockOrigPoints
+        )
     );
 
     if (!committed) {
@@ -7988,12 +8811,14 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           ? computeCollectionDirty(nextHistory, nextColHistories, target.collectionActiveIdx)
           : isTimelineDirty(nextHistory);
 
+      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? 'elastic';
       const nextTierScaleOverrides = nextStyleDoc.layoutPrefs?.tierScaleOverrides
         ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
-        : target.tierScaleOverrides;
+        : {};
 
       const patch: Partial<TabRecord> = {
         styleDoc: nextStyleDoc,
+        scaleMode: nextScaleMode,
         tierScaleOverrides: nextTierScaleOverrides,
         history: nextHistory,
         collectionHistories: nextColHistories,
@@ -8004,10 +8829,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         return {
           tabs: nextTabs,
           styleDoc: nextStyleDoc,
+          scaleMode: nextScaleMode,
           tierScaleOverrides: nextTierScaleOverrides,
-          ...(nextStyleDoc.layoutPrefs?.scaleMode
-            ? { scaleMode: nextStyleDoc.layoutPrefs.scaleMode }
-            : {}),
           history: nextHistory,
           collectionHistories: nextColHistories,
           isDirty: nextDirty,

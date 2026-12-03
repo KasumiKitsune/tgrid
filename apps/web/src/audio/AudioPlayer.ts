@@ -1,3 +1,4 @@
+import type { SoundObject } from '../bridge/types.ts';
 import {
   MAX_PLAYBACK_RATE,
   MIN_PLAYBACK_RATE,
@@ -343,16 +344,30 @@ export class AudioPlayer {
     }
   }
 
-  async decodeAudioBytes(bytes: Uint8Array, offset = 0): Promise<{ buffer: AudioBuffer; mono: Float32Array }> {
+  async decodeAudioDataOnly(
+    bytes: Uint8Array
+  ): Promise<{ buffer: AudioBuffer; mono: Float32Array }> {
     const ctx = this.ensureContext(false);
-    const decoded = await decodeAudioPure(ctx, bytes);
-    this.stop(false);
-    this.buffer = decoded.buffer;
-    this.offset = offset;
-    return decoded;
+    return decodeAudioPure(ctx, bytes);
   }
 
-  loadFromSoundObject(channels: number[][], sampleRate: number, offset = 0): { buffer: AudioBuffer; mono: Float32Array } {
+  soundObjectToBuffer(
+    sound: Pick<SoundObject, 'channels' | 'dx'>
+  ): { buffer: AudioBuffer; mono: Float32Array };
+  soundObjectToBuffer(
+    channels: number[][],
+    sampleRate: number
+  ): { buffer: AudioBuffer; mono: Float32Array };
+  soundObjectToBuffer(
+    soundOrChannels: Pick<SoundObject, 'channels' | 'dx'> | number[][],
+    sampleRateArg?: number
+  ): { buffer: AudioBuffer; mono: Float32Array } {
+    const channels = Array.isArray(soundOrChannels)
+      ? soundOrChannels
+      : soundOrChannels.channels;
+    const sampleRate = Array.isArray(soundOrChannels)
+      ? (sampleRateArg ?? 16000)
+      : Math.round(1 / Math.max(1e-9, soundOrChannels.dx));
     const ctx = this.ensureContext(false);
     const ny = Math.max(1, channels.length);
     const nx = channels[0]?.length || 0;
@@ -362,11 +377,37 @@ export class AudioPlayer {
       const src = channels[ch] || [];
       for (let i = 0; i < nx; i++) dst[i] = src[i] ?? 0;
     }
-    this.stop(false);
-    this.buffer = buffer;
-    this.offset = offset;
     const mono = downmixAudioBufferToMono(buffer, nx);
     return { buffer, mono };
+  }
+
+  async decodeAudioBytes(
+    bytes: Uint8Array,
+    offset = 0,
+    opts?: { activate?: boolean }
+  ): Promise<{ buffer: AudioBuffer; mono: Float32Array }> {
+    const decoded = await this.decodeAudioDataOnly(bytes);
+    if (opts?.activate !== false) {
+      this.stop(false);
+      this.buffer = decoded.buffer;
+      this.offset = offset;
+    }
+    return decoded;
+  }
+
+  loadFromSoundObject(
+    channels: number[][],
+    sampleRate: number,
+    offset = 0,
+    opts?: { activate?: boolean }
+  ): { buffer: AudioBuffer; mono: Float32Array } {
+    const decoded = this.soundObjectToBuffer(channels, sampleRate);
+    if (opts?.activate !== false) {
+      this.stop(false);
+      this.buffer = decoded.buffer;
+      this.offset = offset;
+    }
+    return decoded;
   }
 
   setBuffer(buffer: AudioBuffer | null, offset = 0): void {

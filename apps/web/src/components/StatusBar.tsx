@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { getEffectiveShortcutHint } from '../shortcuts/registry';
+import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore, type IpaInputMode } from '../store/useEditorStore';
 import { scanTextGridQa } from '../utils/qaDiagnostics';
 import { CANVAS_SCALE_MAX, CANVAS_SCALE_MIN, stepCanvasScale } from '../utils/uiScale';
@@ -27,6 +27,10 @@ export const StatusBar: React.FC = () => {
 
   const ipaCycleHint = getEffectiveShortcutHint('ipa-cycle', customShortcuts);
   const shortcutsHint = getEffectiveShortcutHint('shortcuts-modal', customShortcuts);
+  const zoomOutCombo = formatKeyCombo('Mod+-');
+  const zoomInCombo = formatKeyCombo('Mod+=');
+  const zoomResetCombo = formatKeyCombo('Mod+0');
+  const wheelZoomCombo = formatKeyCombo('Mod+滚轮');
 
   const diag = useMemo(() => scanTextGridQa(tg).counts, [tg]);
 
@@ -150,7 +154,7 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-zoom-btn"
             disabled={canvasScale <= CANVAS_SCALE_MIN + 0.001}
-            title="缩小画布（50%–200%，Ctrl+- 或 Ctrl+滚轮）"
+            title={`缩小画布（50%–200%，${zoomOutCombo} 或 ${wheelZoomCombo}）`}
             aria-label="缩小画布"
             onClick={() => setCanvasScale(stepCanvasScale(canvasScale, -1))}
           >
@@ -161,8 +165,8 @@ export const StatusBar: React.FC = () => {
             className={`status-zoom-val ${canvasScale !== 1 ? 'is-scaled' : ''}`}
             title={
               canvasScale === 1
-                ? '画布缩放 100%（Ctrl+滚轮缩放，Ctrl+0 复原，不影响界面与导出尺寸）'
-                : '点击或按 Ctrl+0 一键复原画布缩放为 100%'
+                ? `画布缩放 100%（${wheelZoomCombo}缩放，${zoomResetCombo} 复原，不影响界面与导出尺寸）`
+                : `点击或按 ${zoomResetCombo} 一键复原画布缩放为 100%`
             }
             onClick={() => setCanvasScale(1)}
           >
@@ -172,7 +176,7 @@ export const StatusBar: React.FC = () => {
             type="button"
             className="status-zoom-btn"
             disabled={canvasScale >= CANVAS_SCALE_MAX - 0.001}
-            title="放大画布（50%–200%，Ctrl+= 或 Ctrl+滚轮）"
+            title={`放大画布（50%–200%，${zoomInCombo} 或 ${wheelZoomCombo}）`}
             aria-label="放大画布"
             onClick={() => setCanvasScale(stepCanvasScale(canvasScale, 1))}
           >

@@ -5,9 +5,9 @@ export interface SlipInterval {
 }
 
 export interface ContiguousRun {
-  /** Inclusive start index of the contiguous non-empty interval run. */
+  /** Inclusive start index of the contiguous non-empty speech interval run. */
   start: number;
-  /** Inclusive end index of the contiguous non-empty interval run. */
+  /** Inclusive end index of the contiguous non-empty speech interval run. */
   end: number;
 }
 
@@ -42,6 +42,14 @@ export interface DeleteBoundaryAndPushResult {
 
 const MIN_SPLIT_MARGIN_SEC = 1e-4;
 const DEFAULT_BOUNDARY_EPS_SEC = 1e-6;
+const CONTIGUITY_EPS_SEC = 1e-6;
+
+/**
+ * Standard phonetic / forced-alignment silence & pause markers (case-insensitive)
+ * that act as uncrossable, unmergeable firewalls during text-slip operations.
+ */
+export const SILENCE_MARKER_RE =
+  /^(?:sp|sil|pau|<sil>|<pau>|<sp>|\[sil\]|\[pau\]|\[sp\]|\{sil\}|\{pau\}|\{sp\}|<eps>|\[eps\]|#|_|\.{2,})$/i;
 
 /**
  * Matches CJK ideographs, Kana, Hangul, CJK punctuation, and fullwidth forms
@@ -59,8 +67,26 @@ const PAUSE_PUNCT_CLASS = '，。、；：！？,.;:!?—…';
 const PAUSE_GAP_RE = new RegExp(`[${PAUSE_PUNCT_CLASS}\\r\\n]|\\s{2,}`);
 const PAUSE_TRAILING_RE = new RegExp(`[${PAUSE_PUNCT_CLASS}]+\\s*$`);
 
+export function isSilenceMarkerText(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length > 0 && SILENCE_MARKER_RE.test(trimmed);
+}
+
 function isNonEmptyInterval(iv: SlipInterval | undefined): boolean {
   return Boolean(iv && iv.text.trim().length > 0);
+}
+
+function isSpeechInterval(iv: SlipInterval | undefined): boolean {
+  return Boolean(iv && iv.text.trim().length > 0 && !isSilenceMarkerText(iv.text));
+}
+
+function areIntervalsContiguous(
+  left: SlipInterval | undefined,
+  right: SlipInterval | undefined
+): boolean {
+  if (!left || !right) return false;
+  if (!Number.isFinite(left.xmax) || !Number.isFinite(right.xmin)) return false;
+  return Math.abs(left.xmax - right.xmin) <= CONTIGUITY_EPS_SEC;
 }
 
 function cloneIntervals(intervals: readonly SlipInterval[]): SlipInterval[] {
@@ -101,11 +127,13 @@ export function smartJoinText(left: string, right: string, joinSep?: string): st
 }
 
 /**
- * Find the maximal contiguous run `[start, end]` (inclusive) of non-empty
- * intervals (`text.trim().length > 0`) containing `anchorIndex`.
+ * Find the maximal time-contiguous run `[start, end]` (inclusive) of non-empty
+ * speech intervals (`text.trim().length > 0` and not a silence marker like `sil`/`sp`)
+ * containing `anchorIndex`.
  *
  * This acts as the safety brake for all text-slipping operations so shifting
- * never crosses an empty/silence interval into a following utterance.
+ * never crosses an empty interval, a silence marker (`sil`, `sp`, `pau`, etc.),
+ * or a physical time hole (`|ivs[k].xmax - ivs[k+1].xmin| > 1e-6`).
  */
 export function findContiguousNonEmptyRun(
   intervals: readonly SlipInterval[],
@@ -114,17 +142,25 @@ export function findContiguousNonEmptyRun(
   if (!Number.isInteger(anchorIndex) || anchorIndex < 0 || anchorIndex >= intervals.length) {
     return null;
   }
-  if (!isNonEmptyInterval(intervals[anchorIndex])) {
+  if (!isSpeechInterval(intervals[anchorIndex])) {
     return null;
   }
 
   let start = anchorIndex;
-  while (start > 0 && isNonEmptyInterval(intervals[start - 1])) {
+  while (
+    start > 0 &&
+    isSpeechInterval(intervals[start - 1]) &&
+    areIntervalsContiguous(intervals[start - 1], intervals[start])
+  ) {
     start -= 1;
   }
 
   let end = anchorIndex;
-  while (end + 1 < intervals.length && isNonEmptyInterval(intervals[end + 1])) {
+  while (
+    end + 1 < intervals.length &&
+    isSpeechInterval(intervals[end + 1]) &&
+    areIntervalsContiguous(intervals[end], intervals[end + 1])
+  ) {
     end += 1;
   }
 
@@ -136,6 +172,7 @@ export function findContiguousNonEmptyRun(
  * Merge `intervals[itemIndex + 1].text` into `intervals[itemIndex].text` without
  * modifying any time boundaries, then shift texts in `itemIndex + 2 .. run.end`
  * one slot to the left and clear `run.end` to `""`.
+ * Refuses to merge into/from silence markers (`sil`/`sp`) or across physical time holes.
  */
 export function absorbRightTextAndShift(
   intervals: readonly SlipInterval[],
@@ -146,7 +183,9 @@ export function absorbRightTextAndShift(
     !Number.isInteger(itemIndex) ||
     itemIndex < 0 ||
     itemIndex + 1 >= intervals.length ||
-    !isNonEmptyInterval(intervals[itemIndex + 1])
+    isSilenceMarkerText(intervals[itemIndex].text) ||
+    !isSpeechInterval(intervals[itemIndex + 1]) ||
+    !areIntervalsContiguous(intervals[itemIndex], intervals[itemIndex + 1])
   ) {
     return {
       changed: false,
@@ -190,11 +229,11 @@ export function absorbRightTextAndShift(
  * Operation 2 ("文字整体后移"):
  * Keep all time boundaries unchanged, clear `intervals[itemIndex].text` to `""`,
  * and shift texts in `itemIndex .. run.end` one slot to the right:
- * - If `run.end + 1` exists (which is guaranteed empty by the contiguous-run brake),
+ * - If `run.end + 1` exists, is genuinely empty (`""`), and is time-contiguous,
  *   the tail text moves cleanly into `run.end + 1` without touching subsequent runs.
- * - If `run.end` is already the final interval of the tier, merge the last two
- *   texts into `run.end` so no text is ever lost. (If `itemIndex` itself is the
- *   final interval of the tier, refuse as a no-op to prevent text loss.)
+ * - If `run.end` stops at the tier end, at a silence marker (`sil`/`sp`), or at a
+ *   physical time gap, merge the last two speech texts into `run.end` so zero text
+ *   is lost and silence markers remain untouched.
  */
 export function shiftTextRightFrom(
   intervals: readonly SlipInterval[],
@@ -211,8 +250,13 @@ export function shiftTextRightFrom(
     };
   }
 
-  // Case A: an empty slot exists right after the contiguous run -> spill cleanly into it
-  if (run.end + 1 < intervals.length) {
+  const canSpillIntoTrailingEmpty =
+    run.end + 1 < intervals.length &&
+    !isNonEmptyInterval(intervals[run.end + 1]) &&
+    areIntervalsContiguous(intervals[run.end], intervals[run.end + 1]);
+
+  // Case A: a time-contiguous empty slot exists right after the speech run -> spill cleanly into it
+  if (canSpillIntoTrailingEmpty) {
     const next = cloneIntervals(intervals);
     next[itemIndex].text = '';
     for (let i = itemIndex; i <= run.end; i += 1) {
@@ -226,9 +270,9 @@ export function shiftTextRightFrom(
     };
   }
 
-  // Case B: run reaches the very end of the tier
+  // Case B: run stops at tier end, silence firewall, or physical time gap
   if (itemIndex >= run.end) {
-    // Only a single tail cell remains; clearing it would discard text.
+    // Only a single tail speech cell remains before the barrier; clearing it would discard text.
     return {
       changed: false,
       intervals: cloneIntervals(intervals),
@@ -260,8 +304,8 @@ export function shiftTextRightFrom(
  * Operation 3 ("补充切分并前移文字"):
  * Insert a new boundary at `splitTime` inside `intervals[itemIndex]`
  * (requiring `xmin + 1e-4 < splitTime < xmax - 1e-4`).
- * The left half keeps `intervals[itemIndex].text`. If a contiguous non-empty
- * run immediately follows at `itemIndex + 1 .. run.end`, all of its texts pull
+ * The left half keeps `intervals[itemIndex].text`. If a time-contiguous non-empty
+ * speech run immediately follows at `itemIndex + 1 .. run.end`, all of its texts pull
  * left by one slot (filling the newly created right half and emptying the tail).
  */
 export function splitIntervalAndPullText(
@@ -300,7 +344,12 @@ export function splitIntervalAndPullText(
     };
   }
 
-  const rightRun = findContiguousNonEmptyRun(intervals, itemIndex + 1);
+  const rightNeighborContiguous =
+    itemIndex + 1 < intervals.length && areIntervalsContiguous(target, intervals[itemIndex + 1]);
+  const rightRun = rightNeighborContiguous
+    ? findContiguousNonEmptyRun(intervals, itemIndex + 1)
+    : null;
+
   const next = cloneIntervals(intervals);
   const newRightIndex = itemIndex + 1;
 
@@ -341,14 +390,15 @@ export function splitIntervalAndPullText(
 
 /**
  * Operation 4 ("删界并后移文字"):
- * Delete the interior boundary matching `boundaryTime` (within `eps`) between
- * `leftIdx` and `leftIdx + 1`, merging time span to `[left.xmin, right.xmax]`:
- * - If `left` is empty and `right` is non-empty: keep `right.text` directly.
- * - If `left` is non-empty and `right` is empty: keep `left.text` directly.
- * - If both are non-empty: keep `left.text` in the merged cell and push
- *   `right.text` together with its contiguous non-empty run one slot right
- *   (into the trailing empty slot if one exists; otherwise merging the final
- *   two texts at the tier end so zero text is ever lost).
+ * Delete the time-contiguous interior boundary matching `boundaryTime` (within `eps`)
+ * between `leftIdx` and `leftIdx + 1`, merging time span to `[left.xmin, right.xmax]`:
+ * - Enforces `|left.xmax - right.xmin| <= 1e-6` so physical time holes are never swallowed.
+ * - Refuses to merge a speech interval with a silence marker (`sil`/`sp`/`pau`).
+ * - If one side is empty and the other is non-empty: keep the non-empty text directly.
+ * - If both are speech: keep `left.text` in the merged cell and push `right.text`
+ *   together with its contiguous speech run one slot right (into the trailing empty
+ *   contiguous slot if one exists; otherwise merging the final two speech texts inside
+ *   the speech run so zero text is lost and silence barriers stay intact).
  */
 export function deleteBoundaryAndPushText(
   intervals: readonly SlipInterval[],
@@ -369,6 +419,7 @@ export function deleteBoundaryAndPushText(
   let leftIdx = -1;
   let bestDist = Infinity;
   for (let i = 0; i < intervals.length - 1; i += 1) {
+    if (!areIntervalsContiguous(intervals[i], intervals[i + 1])) continue;
     const dist = Math.abs(intervals[i].xmax - boundaryTime);
     if (dist <= safeEps && dist < bestDist) {
       bestDist = dist;
@@ -389,6 +440,20 @@ export function deleteBoundaryAndPushText(
   const right = intervals[leftIdx + 1];
   const leftNonEmpty = isNonEmptyInterval(left);
   const rightNonEmpty = isNonEmptyInterval(right);
+  const leftSilence = isSilenceMarkerText(left.text);
+  const rightSilence = isSilenceMarkerText(right.text);
+  const leftSpeech = isSpeechInterval(left);
+  const rightSpeech = isSpeechInterval(right);
+
+  // Silence firewall: never fuse speech with a silence marker (`他` + `sil` -> `他sil`) or push `sp` into speech
+  if ((leftSpeech && rightSilence) || (leftSilence && rightSpeech)) {
+    return {
+      changed: false,
+      intervals: cloneIntervals(intervals),
+      mergedIndex: -1,
+      pushedCount: 0
+    };
+  }
 
   const next = cloneIntervals(intervals);
   next[leftIdx].xmax = right.xmax;
@@ -424,16 +489,31 @@ export function deleteBoundaryAndPushText(
     };
   }
 
-  // Both left and right are non-empty.
+  if (leftSilence && rightSilence) {
+    next[leftIdx].text = left.text;
+    return {
+      changed: true,
+      intervals: next,
+      mergedIndex: leftIdx,
+      pushedCount: 0
+    };
+  }
+
+  // Both left and right are speech intervals.
   const origRightRun = findContiguousNonEmptyRun(intervals, leftIdx + 1)!;
   const textsToPush: string[] = [];
   for (let i = leftIdx + 1; i <= origRightRun.end; i += 1) {
     textsToPush.push(intervals[i].text);
   }
 
-  // Case A: there is an empty slot right after origRightRun in the original tier
+  const canSpillIntoTrailingEmpty =
+    origRightRun.end + 1 < intervals.length &&
+    !isNonEmptyInterval(intervals[origRightRun.end + 1]) &&
+    areIntervalsContiguous(intervals[origRightRun.end], intervals[origRightRun.end + 1]);
+
+  // Case A: a time-contiguous empty slot exists right after origRightRun
   // (located at index `origRightRun.end` in `next` after removing `leftIdx + 1`).
-  if (origRightRun.end + 1 < intervals.length) {
+  if (canSpillIntoTrailingEmpty) {
     next[leftIdx].text = left.text;
     for (let j = 0; j < textsToPush.length; j += 1) {
       next[leftIdx + 1 + j].text = textsToPush[j];
@@ -446,11 +526,11 @@ export function deleteBoundaryAndPushText(
     };
   }
 
-  // Case B: origRightRun reached the end of the tier -> no trailing empty slot.
-  // Available slots after mergedIndex in `next`: `next.length - 1 - leftIdx` = `textsToPush.length - 1`.
-  const availableSlots = next.length - 1 - leftIdx;
+  // Case B: origRightRun stops at tier end, silence firewall, or physical time gap -> no trailing empty slot.
+  // Available speech slots after mergedIndex in `next`: `textsToPush.length - 1`.
+  const availableSlots = textsToPush.length - 1;
   if (availableSlots <= 0) {
-    // Merged cell is itself the last cell of the tier: preserve both texts in it.
+    // Merged cell is the final cell of the speech run: preserve both speech texts in it.
     next[leftIdx].text = smartJoinText(left.text, right.text, joinSep);
     return {
       changed: true,

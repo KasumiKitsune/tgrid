@@ -268,8 +268,8 @@ export const Topbar: React.FC<TopbarProps> = ({
       className="tabstrip-area"
       onContextMenu={handleBlankStripContextMenu}
       onDoubleClick={(e) => {
-        if (isDesktop) return;
         if ((e.target as HTMLElement).closest('.tab-item, button')) return;
+        e.stopPropagation();
         onNewTab();
       }}
     >
@@ -422,9 +422,30 @@ export const Topbar: React.FC<TopbarProps> = ({
             if (!target) return;
             if (target.closest('button, a, input, [role="tab"], .tab-item, .tab-add-btn, .win-btn')) return;
             if (target.hasAttribute('data-tauri-drag-region')) return;
-            void import('@tauri-apps/api/window')
-              .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
-              .catch(() => {});
+            const startX = e.clientX;
+            const startY = e.clientY;
+            let dragged = false;
+            const cleanup = () => {
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', cleanup);
+              window.removeEventListener('blur', cleanup);
+            };
+            const onMove = (ev: MouseEvent) => {
+              if (dragged) return;
+              if ((ev.buttons & 1) === 0) {
+                cleanup();
+                return;
+              }
+              if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) return;
+              dragged = true;
+              cleanup();
+              void import('@tauri-apps/api/window')
+                .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+                .catch(() => {});
+            };
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', cleanup);
+            window.addEventListener('blur', cleanup);
           }}
           onDoubleClick={(e) => {
             if ((e.target as HTMLElement).closest('button, .tab-item, .tabstrip-area')) return;

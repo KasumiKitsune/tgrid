@@ -572,3 +572,104 @@ test('computeSequentialRefill maps exact, excess, and shortage cleanly without m
   const recovered = computeSequentialRefill(tokens, 9);
   assert.deepEqual(recovered?.texts, tokens);
 });
+
+// ============================================================================
+// 11. Silence Firewall Markers (sil / sp / pau / <sil> / [sp] / # / _) & Time Holes
+// ============================================================================
+
+test('silence markers act as uncrossable & unmergeable firewalls across all textSlip operations', () => {
+  const ivs = makeIntervals(['他', '说', 'sil', '下', '句']);
+
+  // 1. findContiguousNonEmptyRun stops before 'sil' and returns null on 'sil' itself
+  assert.deepEqual(findContiguousNonEmptyRun(ivs, 0), { start: 0, end: 1 });
+  assert.equal(findContiguousNonEmptyRun(ivs, 2), null);
+  assert.deepEqual(findContiguousNonEmptyRun(ivs, 3), { start: 3, end: 4 });
+
+  // 2. absorbRightTextAndShift refuses to fuse '说' + 'sil' into '说sil' or absorb from 'sil'
+  const absorbBeforeSil = absorbRightTextAndShift(ivs, 1);
+  assert.equal(absorbBeforeSil.changed, false);
+  assert.deepEqual(textsOf(absorbBeforeSil.intervals), ['他', '说', 'sil', '下', '句']);
+
+  const absorbOnSil = absorbRightTextAndShift(ivs, 2);
+  assert.equal(absorbOnSil.changed, false);
+
+  // Absorbing at index 0 merges '他说', leaves cell 1 '', and NEVER pulls 'sil' or '下句' left!
+  const absorbAt0 = absorbRightTextAndShift(ivs, 0);
+  assert.equal(absorbAt0.changed, true);
+  assert.deepEqual(textsOf(absorbAt0.intervals), ['他说', '', 'sil', '下', '句']);
+
+  // 3. shiftTextRightFrom stops before 'sil'/'sp' without overwriting the silence marker
+  const ivsSp = makeIntervals(['我', '爱', '[sp]', '你']);
+  const shiftBeforeSp = shiftTextRightFrom(ivsSp, 0);
+  assert.equal(shiftBeforeSp.changed, true);
+  assert.equal(shiftBeforeSp.mergedTail, true);
+  assert.deepEqual(textsOf(shiftBeforeSp.intervals), ['', '我爱', '[sp]', '你']);
+  assert.equal(shiftTextRightFrom(ivsSp, 1).changed, false);
+  assert.equal(shiftTextRightFrom(ivsSp, 2).changed, false);
+
+  // 4. splitIntervalAndPullText stops pulling before 'sp'/'<sil>'/'#'/'_'
+  const splitIvs = [
+    { xmin: 0.0, xmax: 0.6, text: '他' },
+    { xmin: 0.6, xmax: 0.9, text: '说' },
+    { xmin: 0.9, xmax: 1.2, text: 'SP' },
+    { xmin: 1.2, xmax: 1.6, text: '好' }
+  ];
+  const splitRes = splitIntervalAndPullText(splitIvs, 0, 0.3);
+  assert.equal(splitRes.changed, true);
+  assert.deepEqual(textsOf(splitRes.intervals), ['他', '说', '', 'SP', '好']);
+
+  // 5. deleteBoundaryAndPushText never merges '他' + 'sil' into '他sil' and never overwrites 'sp'
+  const delAtSil = deleteBoundaryAndPushText(
+    [
+      { xmin: 0.0, xmax: 0.4, text: '他' },
+      { xmin: 0.4, xmax: 0.8, text: 'sil' },
+      { xmin: 0.8, xmax: 1.2, text: '好' }
+    ],
+    0.4
+  );
+  assert.equal(delAtSil.changed, false);
+
+  const delPushToPau = deleteBoundaryAndPushText(
+    [
+      { xmin: 0.0, xmax: 0.2, text: '我' },
+      { xmin: 0.2, xmax: 0.5, text: '爱' },
+      { xmin: 0.5, xmax: 0.8, text: '你' },
+      { xmin: 0.8, xmax: 1.1, text: '<pau>' },
+      { xmin: 1.1, xmax: 1.5, text: '他' }
+    ],
+    0.2
+  );
+  assert.equal(delPushToPau.changed, true);
+  assert.deepEqual(textsOf(delPushToPau.intervals), ['我', '爱你', '<pau>', '他']);
+});
+
+test('physical time holes (> 1e-6s gap) block run expansion, text slip, and boundary deletion', () => {
+  // Missing [0.6, 0.8] physical gap between '爱' and '你'
+  const gapped = [
+    { xmin: 0.0, xmax: 0.3, text: '我' },
+    { xmin: 0.3, xmax: 0.6, text: '爱' },
+    { xmin: 0.8, xmax: 1.1, text: '你' },
+    { xmin: 1.1, xmax: 1.4, text: '' }
+  ];
+
+  assert.deepEqual(findContiguousNonEmptyRun(gapped, 0), { start: 0, end: 1 });
+  assert.deepEqual(findContiguousNonEmptyRun(gapped, 2), { start: 2, end: 2 });
+
+  // absorbRightTextAndShift at index 1 refuses to jump across [0.6, 0.8] gap
+  assert.equal(absorbRightTextAndShift(gapped, 1).changed, false);
+
+  // shiftTextRightFrom at index 0 stays within [0..1] and does not spill across [0.6, 0.8]
+  const shifted = shiftTextRightFrom(gapped, 0);
+  assert.equal(shifted.changed, true);
+  assert.deepEqual(textsOf(shifted.intervals), ['', '我爱', '你', '']);
+
+  // deleteBoundaryAndPushText refuses non-contiguous boundary and stops pushing before physical gap
+  assert.equal(deleteBoundaryAndPushText(gapped, 0.6).changed, false);
+  const pushed = deleteBoundaryAndPushText(gapped, 0.3);
+  assert.equal(pushed.changed, true);
+  assert.deepEqual(pushed.intervals, [
+    { xmin: 0.0, xmax: 0.6, text: '我爱' },
+    { xmin: 0.8, xmax: 1.1, text: '你' },
+    { xmin: 1.1, xmax: 1.4, text: '' }
+  ]);
+});

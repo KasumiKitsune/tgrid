@@ -2,6 +2,8 @@ import type { TextGrid, Tier } from '../bridge/types';
 
 export const BLOCK_ALIGN_EPS = 1e-5;
 export const BLOCK_MIN_SEG_DUR = 0.001;
+const FLUSH_EPS_SEC = 1e-6;
+const POINT_MIN_GAP_SEC = 1e-6;
 
 export interface BlockAnchorSpan {
   xmin: number;
@@ -15,6 +17,8 @@ export interface AlignedBlockIntervalSlice {
   tierName: string;
   startItemIndex: number;
   endItemIndex: number;
+  tierOldA: number;
+  tierOldB: number;
   isExactSingle: boolean;
   interiorTimes: number[];
   prevItemIndex: number | null;
@@ -22,6 +26,8 @@ export interface AlignedBlockIntervalSlice {
   nextItemIndex: number | null;
   nextIsEmpty: boolean;
 }
+
+export type AlignedTierSlice = AlignedBlockIntervalSlice;
 
 export interface AlignedBlockPointSlice {
   tierIndex: number;
@@ -93,18 +99,12 @@ function formatTierNameFallback(tier: Tier, tierIndex: number): string {
   return trimmed || `层 ${tierIndex + 1}`;
 }
 
-function isTierVisible(tierCount: number, tierIndex: number, hiddenSet: Set<number>): boolean {
-  if (tierCount <= 0) return false;
-  if (hiddenSet.size >= tierCount) {
-    let allHidden = true;
-    for (let i = 0; i < tierCount; i++) {
-      if (!hiddenSet.has(i)) {
-        allHidden = false;
-        break;
-      }
-    }
-    if (allHidden) return true;
-  }
+export function isTierVisible(
+  tierCount: number,
+  tierIndex: number,
+  hiddenSet: Set<number>
+): boolean {
+  if (tierCount <= 0 || tierIndex < 0 || tierIndex >= tierCount) return false;
   return !hiddenSet.has(tierIndex);
 }
 
@@ -199,6 +199,8 @@ export function findAlignedBlock(
         tierName,
         startItemIndex: startIdx,
         endItemIndex: endIdx,
+        tierOldA: ivs[startIdx].xmin,
+        tierOldB: ivs[endIdx].xmax,
         isExactSingle: startIdx === endIdx,
         interiorTimes,
         prevItemIndex,
@@ -264,6 +266,7 @@ export function findAlignedBlock(
  * participating tiers in the aligned block:
  * - Adjacent empty intervals may be consumed completely down to their far edge.
  * - Adjacent non-empty intervals act as a hard stop (Hard Clamp) at block.xmin / block.xmax.
+ * - Outside unselected TextTier points act as hard stops so moving points never cross them.
  * - Enforces minimum total width based on maximum sub-interval count across fine tiers.
  */
 export function computeBlockSafeBounds(
@@ -347,7 +350,8 @@ export function computeBlockSafeBounds(
 
   for (const ps of block.pointSlices) {
     const tier = tg.tiers[ps.tierIndex];
-    if (!tier) continue;
+    if (!tier || tier.kind !== 'textTier') continue;
+
     if (Number.isFinite(tier.xmin) && tier.xmin > minXmin + 1e-12) {
       minXmin = tier.xmin;
       leftBlockerTierIndex = ps.tierIndex;
@@ -359,6 +363,57 @@ export function computeBlockSafeBounds(
       rightBlockerTierIndex = ps.tierIndex;
       rightBlockerTierName = ps.tierName;
       rightBlockerIsNonEmpty = false;
+    }
+
+    const movingSet = new Set(ps.pointIndices);
+    const firstMovingTime =
+      ps.pointIndices.length > 0 && tier.points[ps.pointIndices[0]]
+        ? tier.points[ps.pointIndices[0]].number
+        : block.xmin;
+    const lastMovingTime =
+      ps.pointIndices.length > 0 && tier.points[ps.pointIndices[ps.pointIndices.length - 1]]
+        ? tier.points[ps.pointIndices[ps.pointIndices.length - 1]].number
+        : block.xmax;
+
+    for (let pi = 0; pi < tier.points.length; pi++) {
+      if (movingSet.has(pi)) continue;
+      const ot = tier.points[pi].number;
+      if (!Number.isFinite(ot)) continue;
+
+      if (ot <= firstMovingTime) {
+        const leftStop = Math.min(block.xmin, roundTime6(ot + POINT_MIN_GAP_SEC));
+        if (
+          leftStop > minXmin + 1e-12 ||
+          (Math.abs(leftStop - minXmin) <= 1e-12 && !leftBlockerIsNonEmpty)
+        ) {
+          minXmin = leftStop;
+          leftBlockerTierIndex = ps.tierIndex;
+          leftBlockerTierName = ps.tierName;
+          leftBlockerIsNonEmpty = true;
+        }
+      }
+      if (ot >= lastMovingTime) {
+        const rightStop = Math.max(block.xmax, roundTime6(ot - POINT_MIN_GAP_SEC));
+        if (
+          rightStop < maxXmax - 1e-12 ||
+          (Math.abs(rightStop - maxXmax) <= 1e-12 && !rightBlockerIsNonEmpty)
+        ) {
+          maxXmax = rightStop;
+          rightBlockerTierIndex = ps.tierIndex;
+          rightBlockerTierName = ps.tierName;
+          rightBlockerIsNonEmpty = true;
+        }
+      }
+    }
+
+    if (ps.pointIndices.length > 1) {
+      // Ensure compressed width can accommodate (k - 1) * 1e-6 spacing for point tier too
+      const minPointSpanCount = Math.ceil(
+        ((ps.pointIndices.length - 1) * POINT_MIN_GAP_SEC) / Math.max(1e-5, minSegDur)
+      );
+      if (minPointSpanCount > maxSubIntervalCount) {
+        maxSubIntervalCount = minPointSpanCount;
+      }
     }
   }
 
@@ -491,6 +546,69 @@ export function clampBlockTargetSpan(
 }
 
 /**
+ * Resolve any non-strictly-increasing contiguous conflict runs in `pts[0 .. m + 1]`
+ * (where `pts[0] = newA` and `pts[m + 1] = newB` are fixed endpoints) by finding each
+ * conflict segment's nearest valid anchors `(leftAnchor, rightAnchor)` and linearly
+ * re-interpolating with uniform steps between them.
+ */
+function enforceStrictMonotonicInterior(pts: number[]): void {
+  const last = pts.length - 1;
+  if (last < 2 || pts[last] <= pts[0]) return;
+
+  for (let pass = 0; pass <= last + 2; pass++) {
+    let badIdx = -1;
+    for (let k = 1; k <= last; k++) {
+      if (!(pts[k] > pts[k - 1])) {
+        badIdx = k;
+        break;
+      }
+    }
+    if (badIdx === -1) return;
+
+    // Identify contiguous conflict span around badIdx; outer bounds 0 and `last` stay anchored
+    let L = Math.max(0, badIdx - 2);
+    let R = Math.min(last, badIdx + 1);
+    while (R < last && !(pts[R] > pts[R - 1])) {
+      R++;
+    }
+
+    // Expand anchors until leftAnchor < rightAnchor and anchors sit cleanly inside [pts[0], pts[last]]
+    while (pts[R] <= pts[L]) {
+      if (R < last) R++;
+      else if (L > 0) L--;
+      else break;
+    }
+
+    // Re-interpolate evenly between (pts[L], pts[R]); if step is sub-ULP, expand anchors once more
+    for (let expandGuard = 0; expandGuard <= last; expandGuard++) {
+      const leftAnchor = pts[L];
+      const rightAnchor = pts[R];
+      const count = R - L;
+      const step = (rightAnchor - leftAnchor) / count;
+      const canRound = step >= 2e-6;
+
+      for (let j = L + 1; j < R; j++) {
+        const interp = leftAnchor + ((rightAnchor - leftAnchor) * (j - L)) / count;
+        pts[j] = canRound ? roundTime6(interp) : interp;
+      }
+
+      let localStrict = true;
+      for (let j = L + 1; j <= R; j++) {
+        if (!(pts[j] > pts[j - 1])) {
+          localStrict = false;
+          break;
+        }
+      }
+      if (localStrict || (L === 0 && R === last)) {
+        break;
+      }
+      if (L > 0) L--;
+      if (R < last) R++;
+    }
+  }
+}
+
+/**
  * Map interior boundary timestamps from [oldA, oldB] to [newA, newB] via affine scaling
  * (or exact rigid shift when width is preserved), guaranteeing strict monotonicity and
  * minimum sub-interval spacing.
@@ -505,13 +623,38 @@ export function remapInteriorBoundaries(
 ): number[] {
   const m = interiorTimes.length;
   if (m === 0) return [];
+
+  const loBound = Math.min(newA, newB);
+  const hiBound = Math.max(newA, newB);
   const oldDur = oldB - oldA;
   const newDur = newB - newA;
-  if (oldDur <= 1e-12 || newDur <= 1e-12) {
-    return interiorTimes.slice();
+
+  // Safe clamp inside [newA, newB] when target span is degenerate (never return stale out-of-range timestamps!)
+  if (!Number.isFinite(newDur) || newDur <= 1e-9) {
+    if (Number.isFinite(newA) && Number.isFinite(newB) && newB > newA) {
+      return Array.from({ length: m }, (_, i) =>
+        Math.max(newA, Math.min(newB, newA + (newDur * (i + 1)) / (m + 1)))
+      );
+    }
+    const safeVal = Number.isFinite(loBound) ? loBound : 0;
+    return new Array<number>(m).fill(safeVal);
   }
 
   const segCount = m + 1;
+  const useRound = newDur / segCount >= 1e-5;
+
+  if (!Number.isFinite(oldDur) || oldDur <= 1e-12) {
+    const evenPts = new Array<number>(m + 2);
+    evenPts[0] = newA;
+    evenPts[m + 1] = newB;
+    for (let i = 0; i < m; i++) {
+      const interp = newA + (newDur * (i + 1)) / segCount;
+      evenPts[i + 1] = useRound ? roundTime6(interp) : interp;
+    }
+    enforceStrictMonotonicInterior(evenPts);
+    return evenPts.slice(1, m + 1);
+  }
+
   const isPureShift = Math.abs(newDur - oldDur) <= 1e-9;
   const dt = newA - oldA;
   const scale = newDur / oldDur;
@@ -520,31 +663,28 @@ export function remapInteriorBoundaries(
   for (let i = 0; i < m; i++) {
     const t = interiorTimes[i];
     const mapped = isPureShift ? t + dt : newA + (t - oldA) * scale;
-    raw[i] = newDur >= 1e-4 ? roundTime6(mapped) : mapped;
+    const rounded = useRound ? roundTime6(mapped) : mapped;
+    raw[i] = Math.max(newA, Math.min(newB, rounded));
   }
 
-  // Enforce strict monotonicity with proportional minimum segment floor
-  const effMin = Math.min(minSegDur, newDur / (segCount * 2));
-  const out = new Array<number>(m);
+  // Enforce proportional minimum segment floor
+  const effMin = Math.min(Math.max(0, minSegDur), newDur / (segCount * 2));
+  const pts = new Array<number>(m + 2);
+  pts[0] = newA;
+  pts[m + 1] = newB;
   for (let i = 0; i < m; i++) {
-    const lo = (i === 0 ? newA : out[i - 1]) + effMin;
+    const lo = pts[i] + effMin;
     const hi = newB - (m - i) * effMin;
     let val = raw[i];
     if (val < lo) val = lo;
     if (val > hi) val = hi;
-    out[i] = val;
+    pts[i + 1] = Math.max(newA, Math.min(newB, val));
   }
 
-  // Final strict monotonicity safety pass against floating-point ties
-  for (let i = 0; i < m; i++) {
-    const prev = i === 0 ? newA : out[i - 1];
-    const next = i === m - 1 ? newB : out[i + 1];
-    if (out[i] <= prev || out[i] >= next) {
-      out[i] = prev + ((next - prev) * (i + 1)) / (m + 1);
-    }
-  }
+  // Guaranteed strict monotonicity via conflict-segment linear re-interpolation between valid anchors
+  enforceStrictMonotonicInterior(pts);
 
-  return out;
+  return pts.slice(1, m + 1);
 }
 
 /**
@@ -557,15 +697,19 @@ export function remapTimestampInBlock(
   newA: number,
   newB: number
 ): number {
+  const loBound = Math.min(newA, newB);
+  const hiBound = Math.max(newA, newB);
   if (Math.abs(t - oldA) <= BLOCK_ALIGN_EPS) return newA;
   if (Math.abs(t - oldB) <= BLOCK_ALIGN_EPS) return newB;
   const oldDur = oldB - oldA;
   const newDur = newB - newA;
-  if (oldDur <= 1e-12 || newDur <= 1e-12) return t;
+  if (!Number.isFinite(oldDur) || oldDur <= 1e-12 || !Number.isFinite(newDur) || newDur <= 1e-9) {
+    return Math.max(loBound, Math.min(hiBound, newA));
+  }
   const isPureShift = Math.abs(newDur - oldDur) <= 1e-9;
   const raw = isPureShift ? t + (newA - oldA) : newA + ((t - oldA) / oldDur) * newDur;
   const rounded = newDur >= 1e-4 ? roundTime6(raw) : raw;
-  return Math.max(newA, Math.min(newB, rounded));
+  return Math.max(loBound, Math.min(hiBound, rounded));
 }
 
 /**
@@ -625,7 +769,12 @@ export function resolveBlockForBoundaryDrag(
   ) {
     const selTier = tg.tiers[selection.tierIndex];
     const selIv = selTier?.kind === 'intervalTier' ? selTier.intervals[selection.itemIndex] : null;
-    if (selIv && selIv.text !== '' && selIv.xmax > selIv.xmin) {
+    if (
+      selIv &&
+      isTierVisible(tierCount, selection.tierIndex, hiddenSet) &&
+      selIv.text !== '' &&
+      selIv.xmax > selIv.xmin
+    ) {
       if (Math.abs(selIv.xmin - origTime) <= BLOCK_ALIGN_EPS) {
         tryCandidate(
           selection.tierIndex,
@@ -677,14 +826,94 @@ export function resolveBlockForBoundaryDrag(
   return { block: pool[0].block, side: pool[0].side };
 }
 
+function resolveNonCollidingPointTimes(
+  rawMapped: readonly number[],
+  ptLo: number,
+  ptHi: number,
+  outsideTimes: readonly number[]
+): number[] {
+  const k = rawMapped.length;
+  if (k === 0) return [];
+
+  const lo = Math.min(ptLo, ptHi);
+  const hi = Math.max(ptLo, ptHi);
+  const avail = hi - lo;
+  const effStep =
+    k <= 1
+      ? 0
+      : avail >= (k - 1) * POINT_MIN_GAP_SEC
+        ? POINT_MIN_GAP_SEC
+        : avail > 0
+          ? avail / (k - 1)
+          : 0;
+  const useRound = effStep >= POINT_MIN_GAP_SEC || k === 1;
+
+  const out = new Array<number>(k);
+  for (let j = 0; j < k; j++) {
+    const minJ = lo + j * effStep;
+    const maxJ = hi - (k - 1 - j) * effStep;
+    const floorJ = j === 0 ? minJ : out[j - 1] + effStep;
+    let v = Math.max(floorJ, Math.min(maxJ, rawMapped[j]));
+    if (useRound && hi - lo >= (k - 1) * POINT_MIN_GAP_SEC) {
+      v = roundTime6(v);
+      if (j > 0 && v < out[j - 1] + POINT_MIN_GAP_SEC - 1e-12) {
+        v = roundTime6(out[j - 1] + POINT_MIN_GAP_SEC);
+      }
+    }
+    out[j] = Math.max(lo, Math.min(hi, v));
+  }
+
+  // Backward pass if rounding pushed the tail past `hi`
+  for (let j = k - 1; j >= 0; j--) {
+    const maxJ = hi - (k - 1 - j) * effStep;
+    if (out[j] > maxJ + 1e-12) {
+      out[j] = useRound && effStep >= POINT_MIN_GAP_SEC ? roundTime6(maxJ) : maxJ;
+    }
+    if (j < k - 1 && out[j] > out[j + 1] - effStep + 1e-12) {
+      const pulled = out[j + 1] - effStep;
+      out[j] =
+        useRound && effStep >= POINT_MIN_GAP_SEC
+          ? Math.max(lo, roundTime6(out[j + 1] - POINT_MIN_GAP_SEC))
+          : Math.max(lo, pulled);
+    }
+  }
+
+  // Nudge single/edge points away from any outside point within 1e-6 if room exists
+  if (outsideTimes.length > 0) {
+    for (let j = 0; j < k; j++) {
+      if (!outsideTimes.some((ot) => Math.abs(ot - out[j]) < POINT_MIN_GAP_SEC - 1e-12)) {
+        continue;
+      }
+      const leftLim = j === 0 ? lo : out[j - 1] + effStep;
+      const rightLim = j === k - 1 ? hi : out[j + 1] - effStep;
+      const candRight = roundTime6(out[j] + POINT_MIN_GAP_SEC);
+      const candLeft = roundTime6(out[j] - POINT_MIN_GAP_SEC);
+      if (
+        candRight <= rightLim + 1e-12 &&
+        !outsideTimes.some((ot) => Math.abs(ot - candRight) < POINT_MIN_GAP_SEC - 1e-12)
+      ) {
+        out[j] = candRight;
+      } else if (
+        candLeft >= leftLim - 1e-12 &&
+        !outsideTimes.some((ot) => Math.abs(ot - candLeft) < POINT_MIN_GAP_SEC - 1e-12)
+      ) {
+        out[j] = candLeft;
+      }
+    }
+  }
+
+  return out;
+}
+
 /**
  * Apply the validated block transform to draft tiers (via `editTier` mutator callback,
  * compatible with `historyModel.produceTgMutation` and `useEditorStore.commitTgMutation`).
  * Handles:
+ * - Per-tier exact [tierOldA, tierOldB] preservation on fixed edges and neighbor seams (zero 8µs cross-tier overlap/gap)
  * - Rigid shift & proportional affine scaling of interior sub-boundaries
  * - Consuming adjacent empty intervals (`dropPrev` / `dropNext`) when flushed to their far edge
  * - Inserting new empty gap intervals when moving away from non-empty neighbors or tier bounds
- * - Remapping and re-sorting TextTier points inside the block without colliding outside points
+ * - Remapping, de-colliding (>= 1e-6), and re-sorting TextTier points inside the block without crossing outside points
  */
 export function applyBlockTransformToDraft(
   editTier: (tierIndex: number) => Tier | undefined,
@@ -710,84 +939,195 @@ export function applyBlockTransformToDraft(
     };
   }
 
-  let finalXmin = targetXmin;
-  let finalXmax = targetXmax;
+  const leftEdgeFixed = Math.abs(targetXmin - oldA) <= 1e-9;
+  const rightEdgeFixed = Math.abs(targetXmax - oldB) <= 1e-9;
 
-  // Snap exact flush to any empty neighbor edge across slices within tiny floating tolerance
-  // so zero-width empty neighbors are cleanly dropped without leaving 1e-12 slivers.
-  const flushedSliceMeta = new Map<
-    number,
-    { dropPrev: boolean; dropNext: boolean; prevBound?: number; nextBound?: number }
-  >();
+  let finalXmin = leftEdgeFixed ? oldA : roundTime6(targetXmin);
+  let finalXmax = rightEdgeFixed ? oldB : roundTime6(targetXmax);
+  if (finalXmax <= finalXmin + 1e-9) {
+    finalXmin = targetXmin;
+    finalXmax = targetXmax;
+  }
 
   let changed = false;
   let affectedTierCount = 0;
   let nextAnchorItemIndex = block.anchorItemIndex;
 
-  // First pass: detect exact edge flushes across all participating slices to unify finalXmin/finalXmax
+  // First pass: check if all moving edges flush cleanly to a common empty neighbor edge within 1e-6
+  let hardLeftFloor = -Infinity;
+  let hardRightCeil = Infinity;
   for (const slice of block.intervalSlices) {
     const tier = editTier(slice.tierIndex);
     if (!tier || tier.kind !== 'intervalTier') continue;
     const prevIv = slice.prevItemIndex !== null ? tier.intervals[slice.prevItemIndex] : null;
     const nextIv = slice.nextItemIndex !== null ? tier.intervals[slice.nextItemIndex] : null;
-    const dropPrev = Boolean(slice.prevIsEmpty && prevIv && finalXmin <= prevIv.xmin + 1e-9);
-    const dropNext = Boolean(slice.nextIsEmpty && nextIv && finalXmax >= nextIv.xmax - 1e-9);
-    if (dropPrev && prevIv) finalXmin = prevIv.xmin;
-    if (dropNext && nextIv) finalXmax = nextIv.xmax;
-    flushedSliceMeta.set(slice.tierIndex, {
-      dropPrev,
-      dropNext,
-      prevBound: prevIv?.xmin,
-      nextBound: nextIv?.xmax
-    });
+    const sliceMin = prevIv
+      ? slice.prevIsEmpty
+        ? prevIv.xmin
+        : prevIv.xmax
+      : slice.startItemIndex > 0
+        ? Math.max(tier.xmin, tier.intervals[slice.startItemIndex - 1].xmax)
+        : tier.xmin;
+    const sliceMax = nextIv
+      ? slice.nextIsEmpty
+        ? nextIv.xmax
+        : nextIv.xmin
+      : slice.endItemIndex + 1 < tier.intervals.length
+        ? Math.min(tier.xmax, tier.intervals[slice.endItemIndex + 1].xmin)
+        : tier.xmax;
+    if (sliceMin > hardLeftFloor) hardLeftFloor = sliceMin;
+    if (sliceMax < hardRightCeil) hardRightCeil = sliceMax;
   }
 
-  // Second pass: mutate each participating interval tier
+  if (!leftEdgeFixed) {
+    for (const slice of block.intervalSlices) {
+      const tier = editTier(slice.tierIndex);
+      if (!tier || tier.kind !== 'intervalTier') continue;
+      const prevIv = slice.prevItemIndex !== null ? tier.intervals[slice.prevItemIndex] : null;
+      if (
+        slice.prevIsEmpty &&
+        prevIv &&
+        finalXmin <= prevIv.xmin + FLUSH_EPS_SEC &&
+        prevIv.xmin >= hardLeftFloor - 1e-12
+      ) {
+        finalXmin = prevIv.xmin;
+      }
+    }
+  }
+
+  if (!rightEdgeFixed) {
+    for (const slice of block.intervalSlices) {
+      const tier = editTier(slice.tierIndex);
+      if (!tier || tier.kind !== 'intervalTier') continue;
+      const nextIv = slice.nextItemIndex !== null ? tier.intervals[slice.nextItemIndex] : null;
+      if (
+        slice.nextIsEmpty &&
+        nextIv &&
+        finalXmax >= nextIv.xmax - FLUSH_EPS_SEC &&
+        nextIv.xmax <= hardRightCeil + 1e-12
+      ) {
+        finalXmax = nextIv.xmax;
+      }
+    }
+  }
+
+  // Second pass: mutate each participating interval tier using its own exact [tierOldA, tierOldB]
   for (const slice of block.intervalSlices) {
     const tier = editTier(slice.tierIndex);
     if (!tier || tier.kind !== 'intervalTier') continue;
-
-    const meta = flushedSliceMeta.get(slice.tierIndex);
-    const prevIv = slice.prevItemIndex !== null ? tier.intervals[slice.prevItemIndex] : null;
-    const nextIv = slice.nextItemIndex !== null ? tier.intervals[slice.nextItemIndex] : null;
-    const dropPrev = Boolean(
-      meta?.dropPrev || (slice.prevIsEmpty && prevIv && finalXmin <= prevIv.xmin + 1e-9)
-    );
-    const dropNext = Boolean(
-      meta?.dropNext || (slice.nextIsEmpty && nextIv && finalXmax >= nextIv.xmax - 1e-9)
-    );
-
-    const mappedInterior = remapInteriorBoundaries(
-      oldA,
-      oldB,
-      slice.interiorTimes,
-      finalXmin,
-      finalXmax,
-      minSegDur
-    );
 
     const startIdx = slice.startItemIndex;
     const endIdx = slice.endItemIndex;
-    const subCount = endIdx - startIdx + 1;
+    const tierOldA =
+      Number.isFinite(slice.tierOldA) ? slice.tierOldA : tier.intervals[startIdx].xmin;
+    const tierOldB =
+      Number.isFinite(slice.tierOldB) ? slice.tierOldB : tier.intervals[endIdx].xmax;
 
+    const prevIv = slice.prevItemIndex !== null ? tier.intervals[slice.prevItemIndex] : null;
+    const nextIv = slice.nextItemIndex !== null ? tier.intervals[slice.nextItemIndex] : null;
+
+    let sliceA = leftEdgeFixed ? tierOldA : finalXmin;
+    let sliceB = rightEdgeFixed ? tierOldB : finalXmax;
+    let dropPrev = false;
+    let dropNext = false;
+
+    // Resolve left boundary against this tier's exact neighbor / domain
+    if (slice.prevItemIndex !== null && prevIv) {
+      if (slice.prevIsEmpty) {
+        if (sliceA <= prevIv.xmin + FLUSH_EPS_SEC) {
+          sliceA = prevIv.xmin;
+          dropPrev = true;
+        }
+      } else {
+        sliceA = Math.max(sliceA, prevIv.xmax);
+        if (sliceA - prevIv.xmax <= FLUSH_EPS_SEC) {
+          sliceA = prevIv.xmax;
+        }
+      }
+    } else {
+      const hardLeft =
+        startIdx > 0 ? Math.max(tier.xmin, tier.intervals[startIdx - 1].xmax) : tier.xmin;
+      sliceA = Math.max(sliceA, hardLeft);
+      if (Math.abs(sliceA - tierOldA) <= FLUSH_EPS_SEC) {
+        sliceA = tierOldA;
+      } else if (Math.abs(sliceA - hardLeft) <= FLUSH_EPS_SEC) {
+        sliceA = hardLeft;
+      }
+    }
+
+    // Resolve right boundary against this tier's exact neighbor / domain
+    if (slice.nextItemIndex !== null && nextIv) {
+      if (slice.nextIsEmpty) {
+        if (sliceB >= nextIv.xmax - FLUSH_EPS_SEC) {
+          sliceB = nextIv.xmax;
+          dropNext = true;
+        }
+      } else {
+        sliceB = Math.min(sliceB, nextIv.xmin);
+        if (nextIv.xmin - sliceB <= FLUSH_EPS_SEC) {
+          sliceB = nextIv.xmin;
+        }
+      }
+    } else {
+      const hardRight =
+        endIdx + 1 < tier.intervals.length
+          ? Math.min(tier.xmax, tier.intervals[endIdx + 1].xmin)
+          : tier.xmax;
+      sliceB = Math.min(sliceB, hardRight);
+      if (Math.abs(sliceB - tierOldB) <= FLUSH_EPS_SEC) {
+        sliceB = tierOldB;
+      } else if (Math.abs(sliceB - hardRight) <= FLUSH_EPS_SEC) {
+        sliceB = hardRight;
+      }
+    }
+
+    if (sliceB <= sliceA + 1e-9) {
+      continue;
+    }
+
+    const mappedInterior = remapInteriorBoundaries(
+      tierOldA,
+      tierOldB,
+      slice.interiorTimes,
+      sliceA,
+      sliceB,
+      minSegDur
+    );
+
+    const subCount = endIdx - startIdx + 1;
+    let sliceChanged = false;
     for (let k = 0; k < subCount; k++) {
       const iv = tier.intervals[startIdx + k];
-      iv.xmin = k === 0 ? finalXmin : mappedInterior[k - 1];
-      iv.xmax = k === subCount - 1 ? finalXmax : mappedInterior[k];
+      const nextIvA = k === 0 ? sliceA : mappedInterior[k - 1];
+      const nextIvB = k === subCount - 1 ? sliceB : mappedInterior[k];
+      if (Math.abs(iv.xmin - nextIvA) > 1e-12 || Math.abs(iv.xmax - nextIvB) > 1e-12) {
+        sliceChanged = true;
+      }
+      iv.xmin = nextIvA;
+      iv.xmax = nextIvB;
     }
 
     // Handle right side first (indices after endIdx do not shift startIdx)
     if (dropNext && slice.nextItemIndex !== null) {
       tier.intervals.splice(slice.nextItemIndex, 1);
-    } else if (slice.nextItemIndex !== null && slice.nextIsEmpty && tier.intervals[slice.nextItemIndex]) {
-      tier.intervals[slice.nextItemIndex].xmin = finalXmax;
-    } else if (finalXmax < oldB - 1e-9) {
-      // Moved left away from a non-empty right neighbor or tier end -> fill newly opened gap with empty interval
+      sliceChanged = true;
+    } else if (
+      slice.nextItemIndex !== null &&
+      slice.nextIsEmpty &&
+      tier.intervals[slice.nextItemIndex]
+    ) {
+      if (Math.abs(tier.intervals[slice.nextItemIndex].xmin - sliceB) > 1e-12) {
+        tier.intervals[slice.nextItemIndex].xmin = sliceB;
+        sliceChanged = true;
+      }
+    } else if (sliceB < tierOldB - FLUSH_EPS_SEC) {
+      // Moved left away from a non-empty right neighbor or tier end -> fill newly opened gap using exact tierOldB
       tier.intervals.splice(endIdx + 1, 0, {
-        xmin: finalXmax,
-        xmax: oldB,
+        xmin: sliceB,
+        xmax: tierOldB,
         text: ''
       });
+      sliceChanged = true;
     }
 
     // Handle left side (may shift indices by -1 or +1)
@@ -795,57 +1135,83 @@ export function applyBlockTransformToDraft(
     if (dropPrev && slice.prevItemIndex !== null) {
       tier.intervals.splice(slice.prevItemIndex, 1);
       indexDelta = -1;
-    } else if (slice.prevItemIndex !== null && slice.prevIsEmpty && tier.intervals[slice.prevItemIndex]) {
-      tier.intervals[slice.prevItemIndex].xmax = finalXmin;
-    } else if (finalXmin > oldA + 1e-9) {
-      // Moved right away from a non-empty left neighbor or tier start -> fill newly opened gap with empty interval
+      sliceChanged = true;
+    } else if (
+      slice.prevItemIndex !== null &&
+      slice.prevIsEmpty &&
+      tier.intervals[slice.prevItemIndex]
+    ) {
+      if (Math.abs(tier.intervals[slice.prevItemIndex].xmax - sliceA) > 1e-12) {
+        tier.intervals[slice.prevItemIndex].xmax = sliceA;
+        sliceChanged = true;
+      }
+    } else if (sliceA > tierOldA + FLUSH_EPS_SEC) {
+      // Moved right away from a non-empty left neighbor or tier start -> fill newly opened gap using exact tierOldA
       tier.intervals.splice(startIdx, 0, {
-        xmin: oldA,
-        xmax: finalXmin,
+        xmin: tierOldA,
+        xmax: sliceA,
         text: ''
       });
       indexDelta = 1;
+      sliceChanged = true;
     }
 
     if (slice.tierIndex === block.anchorTierIndex) {
       nextAnchorItemIndex = Math.max(0, block.anchorItemIndex + indexDelta);
+      finalXmin = sliceA;
+      finalXmax = sliceB;
     }
 
-    changed = true;
-    affectedTierCount++;
+    if (sliceChanged) {
+      changed = true;
+      affectedTierCount++;
+    }
   }
 
-  // Third pass: mutate participating point tiers
+  // Third pass: mutate participating point tiers with outside-blocker clamping and >= 1e-6 spacing
   for (const ps of block.pointSlices) {
     const tier = editTier(ps.tierIndex);
     if (!tier || tier.kind !== 'textTier') continue;
 
-    const movingSet = new Set(ps.pointIndices);
-    const outsideTimes = tier.points
-      .filter((_, idx) => !movingSet.has(idx))
-      .map((p) => p.number);
+    const validIndices = ps.pointIndices
+      .filter((pi) => pi >= 0 && pi < tier.points.length && Number.isFinite(tier.points[pi].number))
+      .sort((a, b) => tier.points[a].number - tier.points[b].number);
+    if (validIndices.length === 0) continue;
+
+    const movingSet = new Set(validIndices);
+    const firstOrigT = tier.points[validIndices[0]].number;
+    const lastOrigT = tier.points[validIndices[validIndices.length - 1]].number;
+
+    const outsideTimes: number[] = [];
+    let ptLo = Number.isFinite(tier.xmin) ? Math.max(tier.xmin, finalXmin) : finalXmin;
+    let ptHi = Number.isFinite(tier.xmax) ? Math.min(tier.xmax, finalXmax) : finalXmax;
+
+    for (let pi = 0; pi < tier.points.length; pi++) {
+      if (movingSet.has(pi)) continue;
+      const ot = tier.points[pi].number;
+      if (!Number.isFinite(ot)) continue;
+      outsideTimes.push(ot);
+      if (ot <= firstOrigT) {
+        ptLo = Math.max(ptLo, roundTime6(ot + POINT_MIN_GAP_SEC));
+      }
+      if (ot >= lastOrigT) {
+        ptHi = Math.min(ptHi, roundTime6(ot - POINT_MIN_GAP_SEC));
+      }
+    }
+
+    if (ptHi < ptLo) {
+      continue;
+    }
+
+    const rawMapped = validIndices.map((pi) =>
+      remapTimestampInBlock(oldA, oldB, tier.points[pi].number, finalXmin, finalXmax)
+    );
+    const resolvedTimes = resolveNonCollidingPointTimes(rawMapped, ptLo, ptHi, outsideTimes);
 
     let tierTouched = false;
-    for (const pi of ps.pointIndices) {
-      const pt = tier.points[pi];
-      if (!pt) continue;
-      let nextT = remapTimestampInBlock(oldA, oldB, pt.number, finalXmin, finalXmax);
-      // Avoid exact timestamp collision with outside points
-      if (outsideTimes.some((ot) => Math.abs(ot - nextT) < 1e-6)) {
-        const nudgedRight = nextT + 1e-5;
-        const nudgedLeft = nextT - 1e-5;
-        if (
-          nudgedRight <= finalXmax &&
-          !outsideTimes.some((ot) => Math.abs(ot - nudgedRight) < 1e-6)
-        ) {
-          nextT = roundTime6(nudgedRight);
-        } else if (
-          nudgedLeft >= finalXmin &&
-          !outsideTimes.some((ot) => Math.abs(ot - nudgedLeft) < 1e-6)
-        ) {
-          nextT = roundTime6(nudgedLeft);
-        }
-      }
+    for (let j = 0; j < validIndices.length; j++) {
+      const pt = tier.points[validIndices[j]];
+      const nextT = resolvedTimes[j];
       if (Math.abs(nextT - pt.number) > 1e-12) {
         pt.number = nextT;
         tierTouched = true;

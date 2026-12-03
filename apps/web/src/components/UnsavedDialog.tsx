@@ -45,6 +45,10 @@ interface UnsavedDialogProps {
 
 const MAX_CORPUS_PREVIEW = 8;
 
+function isCollectionFilename(filename?: string): boolean {
+  return Boolean(filename && filename.trim().toLowerCase().endsWith('.collection'));
+}
+
 function renderCorpusItemPreview(corpus: UnsavedCorpusDetail) {
   const previewNames = corpus.unsavedItemNames.slice(0, MAX_CORPUS_PREVIEW);
   const totalCount = Math.max(corpus.unsavedItemCount, corpus.unsavedItemNames.length);
@@ -111,19 +115,30 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
   const discardLabel = isWindow ? '不保存并退出' : '不保存并关闭';
 
   let saveLabel = '保存为 TextGrid';
-  if (view.mode === 'tab' && view.corpus) {
-    saveLabel = view.corpus.writable ? '保存全部并关闭' : '导出修改 (.zip) 并关闭';
+  if (view.mode === 'tab') {
+    if (view.corpus) {
+      saveLabel = view.corpus.writable ? '保存全部并关闭' : '导出修改 (.zip) 并关闭';
+    } else if (isCollectionFilename(view.filename)) {
+      saveLabel = '保存为 Collection';
+    }
   } else if (view.mode === 'batch-tabs') {
     const allReadonlyCorpus =
       view.dirtyTabs.length > 0 &&
       view.dirtyTabs.every((t) => Boolean(t.corpus) && !t.corpus!.writable);
     saveLabel = allReadonlyCorpus ? '导出修改 (.zip) 并关闭' : '全部保存并关闭';
   } else if (view.mode === 'window') {
+    const allReadonlyCorpus =
+      view.dirtyTabs.length > 0 &&
+      view.dirtyTabs.every((t) => Boolean(t.corpus) && !t.corpus!.writable);
     const hasCorpus = view.dirtyTabs.some((t) => Boolean(t.corpus));
-    if (hasCorpus) {
+    if (allReadonlyCorpus) {
+      saveLabel = '导出修改 (.zip) 并退出';
+    } else if (hasCorpus) {
       saveLabel = '保存全部并退出';
     } else if (view.dirtyTabs.length > 1) {
       saveLabel = '全部保存并退出';
+    } else if (isCollectionFilename(view.dirtyTabs[0]?.filename)) {
+      saveLabel = '保存为 Collection';
     }
   }
 
@@ -184,8 +199,8 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
               </>
             ) : (
               <p className="unsaved-desc">
-                「<strong className="unsaved-fname">{view.filename}</strong>」有未保存的修改，关闭前是否保存为
-                TextGrid 文件？
+                「<strong className="unsaved-fname">{view.filename}</strong>」有未保存的修改，关闭前是否保存为{' '}
+                {isCollectionFilename(view.filename) ? 'Collection' : 'TextGrid'} 文件？
               </p>
             )
           ) : view.mode === 'batch-tabs' ? (
@@ -254,7 +269,7 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
                 ) : (
                   <>有未保存的项目状态变更</>
                 )}
-                ，退出前是否全部保存到原文件夹？
+                ，退出前是否{view.dirtyTabs[0].corpus.writable ? '全部保存到原文件夹' : '打包导出修改 (.zip)'}？
               </p>
               {renderCorpusItemPreview(view.dirtyTabs[0].corpus)}
               <p className="unsaved-sub-note">
@@ -264,12 +279,17 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
           ) : view.dirtyTabs.length <= 1 ? (
             <p className="unsaved-desc">
               「<strong className="unsaved-fname">{view.dirtyTabs[0]?.filename ?? '未命名.TextGrid'}</strong>
-              」有未保存的修改，退出前是否保存为 TextGrid 文件？
+              」有未保存的修改，退出前是否保存为{' '}
+              {isCollectionFilename(view.dirtyTabs[0]?.filename) ? 'Collection' : 'TextGrid'} 文件？
             </p>
           ) : (
             <>
               <p className="unsaved-desc">
-                以下 <strong>{view.dirtyTabs.length}</strong> 个标签页有未保存的修改，退出前是否全部保存？
+                以下 <strong>{view.dirtyTabs.length}</strong> 个标签页有未保存的修改，退出前是否
+                {view.dirtyTabs.every((t) => Boolean(t.corpus) && !t.corpus!.writable)
+                  ? '打包导出修改 (.zip)'
+                  : '全部保存'}
+                ？
               </p>
               <ul className="unsaved-tab-list" aria-label="未保存的标签页列表">
                 {view.dirtyTabs.map((item) => {
@@ -298,6 +318,11 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
                   );
                 })}
               </ul>
+              {view.dirtyTabs.some((t) => Boolean(t.corpus)) && (
+                <p className="unsaved-sub-note">
+                  选择「{discardLabel}」将不修改原文件夹中的文件，并清理本次会话的本地恢复草稿。
+                </p>
+              )}
             </>
           )}
         </div>

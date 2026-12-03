@@ -80,26 +80,85 @@ export const EditStrip: React.FC = () => {
     }
     if (val !== tg.xmin) {
       const oldMin = tg.xmin;
+
+      for (let ti = 0; ti < tg.tiers.length; ti++) {
+        const tier = tg.tiers[ti];
+        const tierLabel = tier.name || `第 ${ti + 1} 层`;
+
+        if (tier.xmin > oldMin + 1e-9 && val > tier.xmin) {
+          showToast(
+            `全局起点不能越过「${tierLabel}」的层起点 (${formatPraatDouble(tier.xmin)} s)`,
+            true
+          );
+          setMinText(formatPraatDouble(tg.xmin));
+          return;
+        }
+        if (val >= tier.xmax) {
+          showToast(
+            `全局起点必须小于「${tierLabel}」的层终点 (${formatPraatDouble(tier.xmax)} s)`,
+            true
+          );
+          setMinText(formatPraatDouble(tg.xmin));
+          return;
+        }
+
+        if (tier.kind === 'intervalTier' && tier.intervals.length > 0) {
+          const firstIv = tier.intervals[0];
+          if (Math.abs(firstIv.xmin - oldMin) <= 1e-9) {
+            if (val >= firstIv.xmax - 1e-6) {
+              showToast(
+                `全局起点不能大于等于「${tierLabel}」首区间的右界 (${formatPraatDouble(firstIv.xmax)} s)`,
+                true
+              );
+              setMinText(formatPraatDouble(tg.xmin));
+              return;
+            }
+          } else if (val > firstIv.xmin) {
+            showToast(
+              `全局起点不能越过「${tierLabel}」首区间的左界 (${formatPraatDouble(firstIv.xmin)} s)`,
+              true
+            );
+            setMinText(formatPraatDouble(tg.xmin));
+            return;
+          }
+        } else if (tier.kind === 'textTier' && tier.points.length > 0) {
+          let firstPtTime = Infinity;
+          for (const pt of tier.points) {
+            if (Number.isFinite(pt.number) && pt.number < firstPtTime) {
+              firstPtTime = pt.number;
+            }
+          }
+          if (Number.isFinite(firstPtTime) && val > firstPtTime) {
+            showToast(
+              `全局起点不能越过「${tierLabel}」的首个标点 (${formatPraatDouble(firstPtTime)} s)`,
+              true
+            );
+            setMinText(formatPraatDouble(tg.xmin));
+            return;
+          }
+        }
+      }
+
       commitTgMutation(
         (draft, ctx) => {
           draft.xmin = val;
           for (let ti = 0; ti < draft.tiers.length; ti++) {
             const origTier = draft.tiers[ti];
-            const touchesBound = origTier.xmin === oldMin;
+            const touchesBound = Math.abs(origTier.xmin - oldMin) <= 1e-9;
             const touchesFirstIv =
               origTier.kind === 'intervalTier' &&
               origTier.intervals.length > 0 &&
-              origTier.intervals[0].xmin === oldMin &&
-              origTier.intervals[0].xmax > val;
+              Math.abs(origTier.intervals[0].xmin - oldMin) <= 1e-9 &&
+              origTier.intervals[0].xmax > val + 1e-6;
             if (!touchesBound && !touchesFirstIv) continue;
             const dTier = ctx.editTier(ti);
             if (!dTier) continue;
-            if (dTier.xmin === oldMin) dTier.xmin = val;
+            if (Math.abs(dTier.xmin - oldMin) <= 1e-9) dTier.xmin = val;
             if (
               dTier.kind === 'intervalTier' &&
               dTier.intervals.length > 0 &&
-              dTier.intervals[0].xmin === oldMin &&
-              dTier.intervals[0].xmax > val
+              Math.abs(dTier.intervals[0].xmin - oldMin) <= 1e-9 &&
+              dTier.intervals[0].xmax > val + 1e-6
             ) {
               dTier.intervals[0].xmin = val;
             }
@@ -115,6 +174,7 @@ export const EditStrip: React.FC = () => {
         }
       );
     }
+    setMinText(formatPraatDouble(val));
   };
 
   const commitGlobalMax = () => {
@@ -130,26 +190,85 @@ export const EditStrip: React.FC = () => {
     }
     if (val !== tg.xmax) {
       const oldMax = tg.xmax;
+
+      for (let ti = 0; ti < tg.tiers.length; ti++) {
+        const tier = tg.tiers[ti];
+        const tierLabel = tier.name || `第 ${ti + 1} 层`;
+
+        if (tier.xmax < oldMax - 1e-9 && val < tier.xmax) {
+          showToast(
+            `全局终点不能小于「${tierLabel}」的层终点 (${formatPraatDouble(tier.xmax)} s)`,
+            true
+          );
+          setMaxText(formatPraatDouble(tg.xmax));
+          return;
+        }
+        if (val <= tier.xmin) {
+          showToast(
+            `全局终点必须大于「${tierLabel}」的层起点 (${formatPraatDouble(tier.xmin)} s)`,
+            true
+          );
+          setMaxText(formatPraatDouble(tg.xmax));
+          return;
+        }
+
+        if (tier.kind === 'intervalTier' && tier.intervals.length > 0) {
+          const lastIv = tier.intervals[tier.intervals.length - 1];
+          if (Math.abs(lastIv.xmax - oldMax) <= 1e-9) {
+            if (val <= lastIv.xmin + 1e-6) {
+              showToast(
+                `全局终点不能小于等于「${tierLabel}」末区间的左界 (${formatPraatDouble(lastIv.xmin)} s)`,
+                true
+              );
+              setMaxText(formatPraatDouble(tg.xmax));
+              return;
+            }
+          } else if (val < lastIv.xmax) {
+            showToast(
+              `全局终点不能小于「${tierLabel}」末区间的右界 (${formatPraatDouble(lastIv.xmax)} s)`,
+              true
+            );
+            setMaxText(formatPraatDouble(tg.xmax));
+            return;
+          }
+        } else if (tier.kind === 'textTier' && tier.points.length > 0) {
+          let lastPtTime = -Infinity;
+          for (const pt of tier.points) {
+            if (Number.isFinite(pt.number) && pt.number > lastPtTime) {
+              lastPtTime = pt.number;
+            }
+          }
+          if (Number.isFinite(lastPtTime) && val < lastPtTime) {
+            showToast(
+              `全局终点不能小于「${tierLabel}」的末尾标点 (${formatPraatDouble(lastPtTime)} s)`,
+              true
+            );
+            setMaxText(formatPraatDouble(tg.xmax));
+            return;
+          }
+        }
+      }
+
       commitTgMutation(
         (draft, ctx) => {
           draft.xmax = val;
           for (let ti = 0; ti < draft.tiers.length; ti++) {
             const origTier = draft.tiers[ti];
-            const touchesBound = origTier.xmax === oldMax;
+            const touchesBound = Math.abs(origTier.xmax - oldMax) <= 1e-9;
             const lastOrig =
               origTier.kind === 'intervalTier' && origTier.intervals.length > 0
                 ? origTier.intervals[origTier.intervals.length - 1]
                 : null;
             const touchesLastIv = Boolean(
-              lastOrig && lastOrig.xmax === oldMax && lastOrig.xmin < val
+              lastOrig && Math.abs(lastOrig.xmax - oldMax) <= 1e-9 && lastOrig.xmin < val - 1e-6
             );
             if (!touchesBound && !touchesLastIv) continue;
             const dTier = ctx.editTier(ti);
             if (!dTier) continue;
-            if (dTier.xmax === oldMax) dTier.xmax = val;
+            if (Math.abs(dTier.xmax - oldMax) <= 1e-9) dTier.xmax = val;
             if (dTier.kind === 'intervalTier' && dTier.intervals.length > 0) {
               const last = dTier.intervals[dTier.intervals.length - 1];
-              if (last.xmax === oldMax && last.xmin < val) {
+              if (Math.abs(last.xmax - oldMax) <= 1e-9 && last.xmin < val - 1e-6) {
                 last.xmax = val;
               }
             }
@@ -165,6 +284,7 @@ export const EditStrip: React.FC = () => {
         }
       );
     }
+    setMaxText(formatPraatDouble(val));
   };
 
   return (

@@ -49,8 +49,10 @@ import {
   type MultiSyncAction
 } from '../../utils/multiSelection';
 import {
+  applyQaIssueFixToDraft,
   formatAlignMicroFeedback,
   scanTextGridQa,
+  type QaFixApplyResult,
   type QaIssue,
   type QaIssueKind
 } from '../../utils/qaDiagnostics';
@@ -1587,7 +1589,6 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     const handleSingleRowQaFix = (issue: QaIssue) => {
       if (isReadOnly) return;
       const ti = issue.tierIndex;
-      const eps = 1e-9;
       const tierName = formatTierLabel(issue.tierName, ti);
 
       if (issue.fixableKind === 'micro-cross') {
@@ -1602,178 +1603,67 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         return;
       }
 
-      if (issue.fixableKind === 'zero-delete' && issue.itemIndex !== undefined) {
-        const ii = issue.itemIndex;
-        const ok = commitTgMutation(
-          (_draft, ctx) => {
-            const dTier = ctx.editTier(ti);
-            if (!dTier || dTier.kind !== 'intervalTier') return false;
-            const iv = dTier.intervals[ii];
-            if (!iv || iv.xmax - iv.xmin > 1e-12) return false;
-            dTier.intervals.splice(ii, 1);
-            ctx.setNextSelection(null);
-          },
-          undefined,
-          {
-            type: 'delete-zero-interval',
-            title: '删除零时长区间',
-            detail: `${tierName} · ${formatTimeSec(issue.time)}`,
-            icon: 'trash',
-            tierName,
-            focusTime: issue.time
-          }
-        );
-        if (ok) showToast('已删除该零时长区间');
-        return;
-      }
-
-      if (issue.fixableKind === 'gap-fill') {
-        const ok = commitTgMutation(
-          (_draft, ctx) => {
-            const dTier = ctx.editTier(ti);
-            if (!dTier || dTier.kind !== 'intervalTier') return false;
-            const ivs = dTier.intervals;
-            let insertedIdx = 0;
-            let didInsert = false;
-            if (ivs.length === 0) {
-              if (dTier.xmax > dTier.xmin + eps) {
-                ivs.push({ xmin: dTier.xmin, xmax: dTier.xmax, text: '' });
-                insertedIdx = 0;
-                didInsert = true;
+      if (
+        issue.fixableKind === 'zero-delete' ||
+        issue.fixableKind === 'gap-fill' ||
+        issue.fixableKind === 'overlap-resolve' ||
+        issue.fixableKind === 'ood-tier'
+      ) {
+        let outcome: QaFixApplyResult = { changed: false, toastMessage: '', isError: false };
+        const historyMeta =
+          issue.fixableKind === 'zero-delete'
+            ? {
+                type: 'delete-zero-interval' as const,
+                title: '清理零时长区间',
+                detail: `${tierName} · ${formatTimeSec(issue.time)}`,
+                icon: 'trash' as const,
+                tierName,
+                focusTime: issue.time
               }
-            } else if (issue.itemIndex === 0 && ivs[0].xmin > dTier.xmin + eps) {
-              ivs.unshift({ xmin: dTier.xmin, xmax: ivs[0].xmin, text: '' });
-              insertedIdx = 0;
-              didInsert = true;
-            } else if (issue.itemIndex === ivs.length && ivs[ivs.length - 1].xmax < dTier.xmax - eps) {
-              ivs.push({ xmin: ivs[ivs.length - 1].xmax, xmax: dTier.xmax, text: '' });
-              insertedIdx = ivs.length - 1;
-              didInsert = true;
-            } else {
-              const ii = issue.itemIndex;
-              if (ii !== undefined && ii > 0 && ii < ivs.length) {
-                const prev = ivs[ii - 1];
-                const cur = ivs[ii];
-                if (cur.xmin > prev.xmax + eps) {
-                  ivs.splice(ii, 0, { xmin: prev.xmax, xmax: cur.xmin, text: '' });
-                  insertedIdx = ii;
-                  didInsert = true;
+            : issue.fixableKind === 'gap-fill'
+              ? {
+                  type: 'qa-fix-gap' as const,
+                  title: '补齐区间空隙',
+                  detail: `${tierName} · ${formatTimeSec(issue.time)}`,
+                  icon: 'normalize' as const,
+                  tierName,
+                  focusTime: issue.time
                 }
-              }
-            }
-            if (!didInsert) return false;
-            ctx.setNextSelection({ kind: 'interval', tierIndex: ti, itemIndex: insertedIdx });
-          },
-          undefined,
-          {
-            type: 'qa-fix-gap',
-            title: '补齐区间空隙',
-            detail: `${tierName} · ${formatTimeSec(issue.time)}`,
-            icon: 'normalize',
-            tierName,
-            focusTime: issue.time
-          }
-        );
-        if (ok) showToast('已插入空白区间填补空隙');
-        return;
-      }
+              : issue.fixableKind === 'overlap-resolve'
+                ? {
+                    type: 'qa-fix-overlap' as const,
+                    title: '消解区间重叠',
+                    detail: `${tierName} · ${formatTimeSec(issue.time)}`,
+                    icon: 'normalize' as const,
+                    tierName,
+                    focusTime: issue.time
+                  }
+                : {
+                    type: 'qa-fix-ood' as const,
+                    title: '对齐越界层级',
+                    detail: `${tierName} · ${formatTimeSec(tg.xmin)}–${formatTimeSec(tg.xmax)}`,
+                    icon: 'normalize' as const,
+                    tierName,
+                    focusTime: tg.xmin
+                  };
 
-      if (issue.fixableKind === 'overlap-resolve' && issue.itemIndex !== undefined) {
-        const ii = issue.itemIndex;
-        const ok = commitTgMutation(
-          (_draft, ctx) => {
-            const dTier = ctx.editTier(ti);
-            if (!dTier || dTier.kind !== 'intervalTier' || ii < 1 || ii >= dTier.intervals.length) {
-              return false;
-            }
-            const prev = dTier.intervals[ii - 1];
-            const cur = dTier.intervals[ii];
-            if (!(prev.xmax > cur.xmin + eps)) return false;
-
-            const oldPrevXmax = prev.xmax;
-            if (cur.xmin <= prev.xmin + eps && cur.xmax <= oldPrevXmax + eps) {
-              if (!prev.text && cur.text) prev.text = cur.text;
-              dTier.intervals.splice(ii, 1);
-              ctx.setNextSelection({ kind: 'interval', tierIndex: ti, itemIndex: Math.max(0, ii - 1) });
-              return;
-            }
-
-            let cut: number;
-            if (!prev.text && cur.text && cur.xmin > prev.xmin + eps) {
-              cut = cur.xmin;
-            } else if (prev.text && !cur.text && oldPrevXmax < cur.xmax - eps) {
-              cut = oldPrevXmax;
-            } else {
-              const ovLo = Math.max(prev.xmin, cur.xmin);
-              const ovHi = Math.min(oldPrevXmax, cur.xmax);
-              cut = Number(((ovLo + ovHi) / 2).toFixed(6));
-            }
-            cut = Math.max(prev.xmin + 1e-6, Math.min(cur.xmax - 1e-6, cut));
-            if (!(cut > prev.xmin + eps && cut < cur.xmax - eps)) return false;
-
-            prev.xmax = cut;
-            cur.xmin = cut;
-            if (oldPrevXmax > cur.xmax + eps) {
-              dTier.intervals.splice(ii + 1, 0, {
-                xmin: cur.xmax,
-                xmax: oldPrevXmax,
-                text: ''
-              });
-            }
-            ctx.setNextSelection({ kind: 'interval', tierIndex: ti, itemIndex: Math.max(0, ii - 1) });
-          },
-          undefined,
-          {
-            type: 'qa-fix-overlap',
-            title: '消解区间重叠',
-            detail: `${tierName} · ${formatTimeSec(issue.time)}`,
-            icon: 'normalize',
-            tierName,
-            focusTime: issue.time
-          }
-        );
-        if (ok) showToast('已消解该处重叠边界');
-        return;
-      }
-
-      if (issue.fixableKind === 'ood-tier') {
         const ok = commitTgMutation(
           (draft, ctx) => {
-            const dTier = ctx.editTier(ti);
-            if (!dTier) return false;
-            const gMin = draft.xmin;
-            const gMax = draft.xmax;
-            dTier.xmin = gMin;
-            dTier.xmax = gMax;
-            if (dTier.kind === 'intervalTier') {
-              const kept = [];
-              for (const iv of dTier.intervals) {
-                if (!Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax)) continue;
-                const a = Math.max(gMin, Math.min(gMax, iv.xmin));
-                const b = Math.max(a, Math.min(gMax, iv.xmax));
-                if (b > a + 1e-12 || (iv.xmin === iv.xmax && a >= gMin && a <= gMax)) {
-                  kept.push({ xmin: a, xmax: b, text: iv.text });
-                }
-              }
-              dTier.intervals = kept;
-            } else {
-              dTier.points = dTier.points.filter(
-                (p) => Number.isFinite(p.number) && p.number >= gMin && p.number <= gMax
-              );
+            outcome = applyQaIssueFixToDraft(draft, (idx) => ctx.editTier(idx), issue);
+            if (!outcome.changed) return false;
+            if (outcome.nextSelection !== undefined) {
+              ctx.setNextSelection(outcome.nextSelection);
             }
-            ctx.setNextSelection({ kind: 'tier', tierIndex: ti });
           },
           undefined,
-          {
-            type: 'qa-fix-ood',
-            title: '对齐越界层级',
-            detail: `${tierName} · ${formatTimeSec(tg.xmin)}–${formatTimeSec(tg.xmax)}`,
-            icon: 'normalize',
-            tierName,
-            focusTime: tg.xmin
-          }
+          historyMeta
         );
-        if (ok) showToast(`已将「${issue.tierName}」起止范围对齐至文档全局范围`);
+
+        if (ok && outcome.toastMessage) {
+          showToast(outcome.toastMessage, outcome.isError);
+        } else if (!ok && outcome.toastMessage) {
+          showToast(outcome.toastMessage, true);
+        }
       }
     };
 
@@ -4358,7 +4248,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                       : issue.fixableKind === 'gap-fill'
                         ? { label: '补', title: '插入空白区间填补此处空隙' }
                         : issue.fixableKind === 'zero-delete'
-                          ? { label: '删', title: '删除该零时长区间' }
+                          ? { label: '修', title: '清理该零时长区间（保留非空标注文本）' }
                           : issue.fixableKind === 'overlap-resolve'
                             ? { label: '齐', title: '截断交叠边界以消除重叠（保留非空文本）' }
                             : issue.fixableKind === 'ood-tier'

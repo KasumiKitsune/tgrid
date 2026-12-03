@@ -121,6 +121,10 @@ const TIME_COINCIDE_EPS = 1e-12;
 const STRICT_BOUND_EPS = 1e-9;
 const MAX_ACOUSTIC_SNAP_DT_SEC = 0.035;
 
+function isDynamicCursorCandidate(c: Pick<MergedCandidate, 'priority' | 'kind'>): boolean {
+  return c.priority >= 4 || c.kind === 'playhead' || c.kind === 'play-range';
+}
+
 function resolveAcousticPeakSnap(
   ctx: SnapContext,
   isAllowed: (t: number) => boolean
@@ -135,8 +139,31 @@ function resolveAcousticPeakSnap(
     : timeFromElasticX(band, pointerX);
   if (!Number.isFinite(cursorT)) return null;
 
-  const minT = cursorT - MAX_ACOUSTIC_SNAP_DT_SEC;
-  const maxT = cursorT + MAX_ACOUSTIC_SNAP_DT_SEC;
+  const baseTol = isAcoustic ? 8.5 : isLinearSpace ? 9.0 : 9.5;
+  const searchPx = baseTol + 3.0;
+  const leftEdgeT = isLinearSpace
+    ? timeFromLinearX(band, pointerX - searchPx)
+    : timeFromElasticX(band, pointerX - searchPx);
+  const rightEdgeT = isLinearSpace
+    ? timeFromLinearX(band, pointerX + searchPx)
+    : timeFromElasticX(band, pointerX + searchPx);
+  const avgSecPerPx =
+    band.bandContentW > 0 && band.endT > band.startT
+      ? (band.endT - band.startT) / band.bandContentW
+      : 0;
+  const leftDt = Math.max(
+    MAX_ACOUSTIC_SNAP_DT_SEC,
+    Number.isFinite(leftEdgeT) ? cursorT - leftEdgeT : 0,
+    searchPx * avgSecPerPx
+  );
+  const rightDt = Math.max(
+    MAX_ACOUSTIC_SNAP_DT_SEC,
+    Number.isFinite(rightEdgeT) ? rightEdgeT - cursorT : 0,
+    searchPx * avgSecPerPx
+  );
+
+  const minT = cursorT - leftDt;
+  const maxT = cursorT + rightDt;
 
   // Binary search first peak with timeSec >= minT (O(log N))
   let lo = 0;
@@ -147,8 +174,8 @@ function resolveAcousticPeakSnap(
     else hi = mid;
   }
 
-  const baseTol = isAcoustic ? 8.5 : isLinearSpace ? 9.0 : 9.5;
   let bestPeak: AcousticSnapPeak | null = null;
+  let bestSnappedT = NaN;
   let bestDistPx = Infinity;
   let bestX = 0;
   let bestLinX = 0;
@@ -157,14 +184,16 @@ function resolveAcousticPeakSnap(
   for (let i = lo; i < peaks.length; i++) {
     const p = peaks[i];
     if (p.timeSec > maxT) break;
-    if (!isAllowed(p.timeSec)) continue;
+    const candT = Number(p.timeSec.toFixed(6));
+    if (!isAllowed(p.timeSec) || !isAllowed(candT)) continue;
 
-    const x = elasticXInBand(band, p.timeSec);
-    const linX = band.linearXForTime(p.timeSec);
+    const x = elasticXInBand(band, candT);
+    const linX = band.linearXForTime(candT);
     const targetX = isLinearSpace ? linX : x;
     const distPx = Math.abs(pointerX - targetX);
     const isSticky =
-      ctx.stickyTime != null && Math.abs(p.timeSec - ctx.stickyTime) <= 1e-6;
+      ctx.stickyTime != null &&
+      (Math.abs(p.timeSec - ctx.stickyTime) <= 1e-6 || Math.abs(candT - ctx.stickyTime) <= 1e-6);
     const effTol = baseTol + (isSticky ? 2 : 0);
     if (distPx > effTol) continue;
 
@@ -175,6 +204,7 @@ function resolveAcousticPeakSnap(
       (Math.abs(distPx - bestDistPx) <= 2 && effStrength > bestEffStrength)
     ) {
       bestPeak = p;
+      bestSnappedT = candT;
       bestDistPx = distPx;
       bestX = x;
       bestLinX = linX;
@@ -182,10 +212,10 @@ function resolveAcousticPeakSnap(
     }
   }
 
-  if (!bestPeak) return null;
+  if (!bestPeak || !isAllowed(bestSnappedT)) return null;
 
   return {
-    t: Number(bestPeak.timeSec.toFixed(6)),
+    t: bestSnappedT,
     x: bestX,
     linX: bestLinX,
     kind: 'acoustic-edge',
@@ -393,17 +423,37 @@ export function resolveSnap(ctx: SnapContext): SnapResult | null {
     });
   }
 
-  // Sort by targetX to compute unique adjacent pixel gaps
+  // Sort by targetX to compute unique adjacent STRUCTURAL pixel gaps (excluding dynamic P4 playhead / playRange)
   merged.sort((a, b) => a.targetX - b.targetX || a.priority - b.priority);
   const uniqueXs: number[] = [];
   for (const c of merged) {
+    if (isDynamicCursorCandidate(c)) continue;
     if (uniqueXs.length === 0 || Math.abs(c.targetX - uniqueXs[uniqueXs.length - 1]) > 1e-6) {
       uniqueXs.push(c.targetX);
     }
   }
 
-  const getMinAdjacentGapPx = (targetX: number): number => {
+  const getMinAdjacentGapPx = (c: MergedCandidate): number => {
+    if (isDynamicCursorCandidate(c)) {
+      if (uniqueXs.length <= 1) return Infinity;
+      let lo = 0;
+      let hi = uniqueXs.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (uniqueXs[mid] < c.targetX) lo = mid + 1;
+        else hi = mid;
+      }
+      // For dynamic cursors (playhead / play-range), only measure surrounding structural crowd density
+      // (distance between adjacent structural boundaries straddling it) so sitting next to a single boundary
+      // neither kills P1 nor creates degenerate negative/zero structural gap.
+      if (lo > 0 && lo < uniqueXs.length) {
+        return Math.abs(uniqueXs[lo] - uniqueXs[lo - 1]);
+      }
+      return Infinity;
+    }
+
     if (uniqueXs.length <= 1) return Infinity;
+    const targetX = c.targetX;
     let lo = 0;
     let hi = uniqueXs.length - 1;
     while (lo < hi) {
@@ -417,19 +467,25 @@ export function resolveSnap(ctx: SnapContext): SnapResult | null {
     return Math.min(leftGap, rightGap);
   };
 
-  // Find closest candidate overall to check linear density guard if needed
-  let closestCand = merged[0];
-  for (let i = 1; i < merged.length; i++) {
-    if (merged[i].distPx < closestCand.distPx) closestCand = merged[i];
+  // Find closest structural candidate to check linear density guard if needed
+  let closestStructuralCand: MergedCandidate | null = null;
+  for (let i = 0; i < merged.length; i++) {
+    const c = merged[i];
+    if (isDynamicCursorCandidate(c)) continue;
+    if (!closestStructuralCand || c.distPx < closestStructuralCand.distPx) {
+      closestStructuralCand = c;
+    }
   }
-  const closestGap = getMinAdjacentGapPx(closestCand.targetX);
-  if (isAcoustic && closestGap < 4) {
-    return resolveAcousticPeakSnap(ctx, isAllowed);
+  if (closestStructuralCand) {
+    const closestGap = getMinAdjacentGapPx(closestStructuralCand);
+    if (isAcoustic && closestGap < 4) {
+      return resolveAcousticPeakSnap(ctx, isAllowed);
+    }
   }
 
   const inRange: MergedCandidate[] = [];
   for (const c of merged) {
-    const gap = getMinAdjacentGapPx(c.targetX);
+    const gap = getMinAdjacentGapPx(c);
     let tol: number;
     if (isAcoustic) {
       if (gap < 4) continue;

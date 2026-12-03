@@ -30,7 +30,7 @@ import {
   type VadPostprocessParams,
   type VadWriteTarget
 } from './audio/vad';
-import type { TierKind, VadPosteriorTrack } from './bridge/types';
+import type { CollectionFormat, SoundObject, TierKind, VadPosteriorTrack } from './bridge/types';
 import type { VadOverlayState, VadPreviewSegmentItem } from './render/renderVadOverlay';
 import {
   deleteTabAudioBuffer,
@@ -67,7 +67,10 @@ import {
   type CorpusFileFingerprint,
   type CorpusItemRecord,
   type CorpusItemStatus,
-  type CorpusProjectState
+  type CorpusItemStyleOverrides,
+  type CorpusProjectState,
+  type CorpusSharedStyle,
+  type CorpusTierTemplateItem
 } from './corpus/types';
 import {
   corpusDraftManager,
@@ -124,7 +127,7 @@ import {
   type TabRecord
 } from './store/useEditorStore';
 import { resolveF0RangeOverride } from './utils/f0Range';
-import { isComposingEvent, isEditableTarget, matchesShortcut } from './shortcuts/registry';
+import { getShortcutEntry, isComposingEvent, isEditableTarget, matchesShortcut } from './shortcuts/registry';
 import { applyUiScaleToDom, stepCanvasScale, syncUiScaleViewportAttrs } from './utils/uiScale';
 import {
   loadPersistedSession,
@@ -199,7 +202,7 @@ import {
   type DropOpenUnit
 } from './utils/dropIntake';
 import { hasAnyCustomStyle, hasCustomLayoutPrefs } from './style/palettes';
-import { reconcileStyleDocument } from './style/reconcileStyle';
+import { propagateStylesOnTierChange, reconcileStyleDocument } from './style/reconcileStyle';
 import {
   extractProjectFromSvgText,
   getStyleSidecarPath,
@@ -213,6 +216,216 @@ import {
   initializePluginHost,
   setPluginHostBridgeHooks
 } from './plugins';
+
+interface CorpusDiskProjectBaseline {
+  tierTemplate: CorpusTierTemplateItem[];
+  defaultSaveFormat: TextGridFormat;
+  sharedStyle?: CorpusSharedStyle;
+  itemStyles?: Record<string, CorpusItemStyleOverrides>;
+}
+
+function cloneCorpusDiskMeta(input: CorpusDiskProjectBaseline): CorpusDiskProjectBaseline {
+  return {
+    tierTemplate: input.tierTemplate.map((t) => ({ name: t.name, kind: t.kind })),
+    defaultSaveFormat: input.defaultSaveFormat,
+    ...(input.sharedStyle
+      ? { sharedStyle: JSON.parse(JSON.stringify(input.sharedStyle)) as CorpusSharedStyle }
+      : {}),
+    ...(input.itemStyles
+      ? {
+          itemStyles: JSON.parse(JSON.stringify(input.itemStyles)) as Record<
+            string,
+            CorpusItemStyleOverrides
+          >
+        }
+      : {})
+  };
+}
+
+function resolveAlignedAudioOffset(
+  tg: TextGrid | null | undefined,
+  bufDuration: number,
+  explicitOffset = 0
+): number {
+  if (Math.abs(explicitOffset) > 1e-9) return explicitOffset;
+  if (!tg || !Number.isFinite(tg.xmin) || !Number.isFinite(tg.xmax)) return explicitOffset;
+  const tgSpan = tg.xmax - tg.xmin;
+  if (
+    tgSpan > 0 &&
+    tg.xmin > 0.001 &&
+    bufDuration < tg.xmax - 0.05 &&
+    Math.abs(bufDuration - tgSpan) <= Math.max(0.25, tgSpan * 0.05)
+  ) {
+    return tg.xmin;
+  }
+  return explicitOffset;
+}
+
+function isMultiObjectCollectionTab(tab: TabRecord): boolean {
+  if (tab.kind === 'corpus') return false;
+  return (
+    (tab.collectionTgs?.length ?? 0) > 1 ||
+    tab.sourceFormat === 'collectionText' ||
+    tab.sourceFormat === 'collectionBinary' ||
+    (tab.collectionSounds?.length ?? 0) > 0 ||
+    tab.filename.trim().toLowerCase().endsWith('.collection')
+  );
+}
+
+function buildCollectionItemsForSave(
+  tab: TabRecord,
+  st: ReturnType<typeof useEditorStore.getState>,
+  opts?: { embedActiveAudioIfNoSounds?: AudioBuffer | null }
+): CollectionItem[] {
+  const isActive = tab.id === st.activeTabId;
+  const activeTg = isActive ? st.tg : tab.tg;
+  const colTgs = isActive ? st.collectionTgs : tab.collectionTgs;
+  const activeIdx = isActive ? st.collectionActiveIdx : tab.collectionActiveIdx;
+  const stem = getBaseStem(tab.filename);
+
+  const items: CollectionItem[] =
+    colTgs.length > 0
+      ? colTgs.map((t, idx) => ({
+          type: 'TextGrid',
+          ...(idx === activeIdx ? activeTg : t)
+        }))
+      : [{ type: 'TextGrid', ...activeTg, name: activeTg.name || stem }];
+
+  if (tab.collectionSounds && tab.collectionSounds.length > 0) {
+    for (const snd of tab.collectionSounds) {
+      items.push({ type: 'Sound', ...snd });
+    }
+  } else if (opts?.embedActiveAudioIfNoSounds) {
+    const buf = opts.embedActiveAudioIfNoSounds;
+    const channels: number[][] = [];
+    for (let ch = 0; ch < buf.numberOfChannels; ch++) {
+      channels.push(Array.from(buf.getChannelData(ch)));
+    }
+    const audioOffset = isActive ? st.audioOffset : tab.audioOffset;
+    const audioName = isActive ? st.audioName : tab.audioName;
+    const dx = 1 / buf.sampleRate;
+    items.push({
+      type: 'Sound',
+      name: getBaseStem(audioName || stem),
+      xmin: audioOffset,
+      xmax: audioOffset + buf.duration,
+      nx: buf.length,
+      dx,
+      x1: audioOffset + 0.5 * dx,
+      ny: buf.numberOfChannels,
+      channels
+    });
+  }
+
+  return items;
+}
+
+function remapInactiveCorpusItemStyleOnTierOp(
+  sharedStyle: CorpusSharedStyle | undefined,
+  itemOverride: CorpusItemStyleOverrides | undefined,
+  prevTg: TextGrid | null,
+  nextTg: TextGrid | null,
+  tierMap: ReadonlyMap<number, number>
+): CorpusItemStyleOverrides | undefined {
+  if (!itemOverride) return undefined;
+  if (prevTg && nextTg) {
+    const composed = composeCorpusStyleDocument(sharedStyle, itemOverride);
+    const synced = propagateStylesOnTierChange(composed, prevTg, nextTg, tierMap);
+    return extractItemStyleOverrides(synced);
+  }
+  // Fallback when item has no disk TextGrid yet: remap tierIndex directly via tierMap
+  const nextIntervals: CorpusItemStyleOverrides['intervalOverrides'] = [];
+  const orphanIntervals: NonNullable<CorpusItemStyleOverrides['orphaned']>['intervals'] = [
+    ...(itemOverride.orphaned?.intervals ?? [])
+  ];
+  for (const ov of itemOverride.intervalOverrides) {
+    const mapped = tierMap.get(ov.tierIndex);
+    if (mapped !== undefined) nextIntervals.push({ ...ov, tierIndex: mapped });
+    else orphanIntervals.push(ov);
+  }
+
+  const nextBoundaries: CorpusItemStyleOverrides['boundaryOverrides'] = [];
+  const orphanBoundaries: NonNullable<CorpusItemStyleOverrides['orphaned']>['boundaries'] = [
+    ...(itemOverride.orphaned?.boundaries ?? [])
+  ];
+  for (const ov of itemOverride.boundaryOverrides) {
+    if (ov.tierIndex === null) {
+      nextBoundaries.push(ov);
+      continue;
+    }
+    const mapped = tierMap.get(ov.tierIndex);
+    if (mapped !== undefined) nextBoundaries.push({ ...ov, tierIndex: mapped });
+    else orphanBoundaries.push(ov);
+  }
+
+  const nextPoints: CorpusItemStyleOverrides['pointOverrides'] = [];
+  const orphanPoints: NonNullable<CorpusItemStyleOverrides['orphaned']>['points'] = [
+    ...(itemOverride.orphaned?.points ?? [])
+  ];
+  for (const ov of itemOverride.pointOverrides) {
+    const mapped = tierMap.get(ov.tierIndex);
+    if (mapped !== undefined) nextPoints.push({ ...ov, tierIndex: mapped });
+    else orphanPoints.push(ov);
+  }
+
+  const hasOrphans =
+    orphanIntervals.length > 0 || orphanBoundaries.length > 0 || orphanPoints.length > 0;
+  if (
+    nextIntervals.length === 0 &&
+    nextBoundaries.length === 0 &&
+    nextPoints.length === 0 &&
+    !hasOrphans
+  ) {
+    return undefined;
+  }
+  return {
+    intervalOverrides: nextIntervals,
+    boundaryOverrides: nextBoundaries,
+    pointOverrides: nextPoints,
+    ...(hasOrphans
+      ? {
+          orphaned: {
+            intervals: orphanIntervals,
+            boundaries: orphanBoundaries,
+            points: orphanPoints
+          }
+        }
+      : {})
+  };
+}
+
+function isProtectedInputEditCombo(e: KeyboardEvent): boolean {
+  const ctrl = e.ctrlKey || e.metaKey;
+  const lower = e.key.toLowerCase();
+  if (
+    ctrl &&
+    !e.altKey &&
+    !e.shiftKey &&
+    (lower === 'a' ||
+      lower === 'c' ||
+      lower === 'x' ||
+      lower === 'v' ||
+      lower === 'z' ||
+      lower === 'y')
+  ) {
+    return true;
+  }
+  if (ctrl && !e.altKey && e.shiftKey && lower === 'z') {
+    return true;
+  }
+  if (
+    (ctrl || e.altKey) &&
+    (e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight' ||
+      e.key === 'Backspace' ||
+      e.key === 'Delete' ||
+      e.key === 'Home' ||
+      e.key === 'End')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 interface IncomingFilePayload {
   name: string;
@@ -311,13 +524,16 @@ export function App() {
   const dragDepthRef = useRef(0);
   const quickExportBusyRef = useRef(false);
   const audioLoadSeqRef = useRef<Map<string, number>>(new Map());
+  const tabAudioDecodeSeqRef = useRef<Map<string, number>>(new Map());
   const corpusLoadSeqRef = useRef<Map<string, number>>(new Map());
+  const autoReadOnlyByParseErrorRef = useRef(false);
   const corpusPreloadTimerRef = useRef<number | null>(null);
   const corpusAutoSaveTimerRef = useRef<number | null>(null);
   const corpusRecoveryTimerRef = useRef<number | null>(null);
   const corpusProjectSaveTimersRef = useRef<Map<string, number>>(new Map());
   const corpusAudioInflightRef = useRef<Map<string, Promise<CorpusAudioCacheEntry | null>>>(new Map());
   const corpusDiskItemsRef = useRef<Map<string, Record<string, CorpusItemRecord>>>(new Map());
+  const corpusDiskMetaRef = useRef<Map<string, CorpusDiskProjectBaseline>>(new Map());
   const corpusBaseFpRef = useRef<
     Map<string, Map<string, { fingerprint: CorpusFileFingerprint | null; hadDiskTextGrid: boolean }>>
   >(new Map());
@@ -590,6 +806,7 @@ export function App() {
   const buildCorpusProjectMetaDelta = useCallback(
     (corpus: CorpusProjectState): RecoveryProjectMetaDelta | undefined => {
       const diskMap = corpusDiskItemsRef.current.get(corpus.projectId);
+      const diskMeta = corpusDiskMetaRef.current.get(corpus.projectId);
       const itemMeta: NonNullable<RecoveryProjectMetaDelta['itemMeta']> = {};
       if (diskMap) {
         for (const it of corpus.items) {
@@ -606,12 +823,27 @@ export function App() {
           }
         }
       }
+      const templateChanged = Boolean(
+        diskMeta && JSON.stringify(corpus.tierTemplate) !== JSON.stringify(diskMeta.tierTemplate)
+      );
+      const formatChanged = Boolean(
+        diskMeta && corpus.defaultSaveFormat !== diskMeta.defaultSaveFormat
+      );
       const hasItems = Object.keys(itemMeta).length > 0;
-      if (!hasItems && !corpusDraftManager.isProjectIndexDirty(corpus.projectId)) {
+      if (
+        !hasItems &&
+        !templateChanged &&
+        !formatChanged &&
+        !corpusDraftManager.isProjectIndexDirty(corpus.projectId)
+      ) {
         return undefined;
       }
       return {
         activeItemId: corpus.activeItemId,
+        ...(templateChanged
+          ? { tierTemplate: corpus.tierTemplate.map((t) => ({ name: t.name, kind: t.kind })) }
+          : {}),
+        ...(formatChanged ? { defaultSaveFormat: corpus.defaultSaveFormat } : {}),
         ...(hasItems ? { itemMeta } : {})
       };
     },
@@ -893,6 +1125,15 @@ export function App() {
         await adapter.writeFile(CORPUS_PROJECT_FILENAME, bytes);
         if (opts?.commitAllMeta) {
           corpusDiskItemsRef.current.set(corpus.projectId, mergedItemMap);
+          corpusDiskMetaRef.current.set(
+            corpus.projectId,
+            cloneCorpusDiskMeta({
+              tierTemplate: corpus.tierTemplate,
+              defaultSaveFormat: corpus.defaultSaveFormat,
+              sharedStyle: corpus.sharedStyle,
+              itemStyles: corpus.itemStyles
+            })
+          );
           corpusDraftManager.setProjectIndexDirty(corpus.projectId, false);
         }
         syncCorpusUnsavedToStore(tabId);
@@ -1389,6 +1630,28 @@ export function App() {
     [releaseAudioSessionResources]
   );
 
+  const syncParseErrorModeForTab = useCallback((tabId: string) => {
+    const st = useEditorStore.getState();
+    if (st.activeTabId !== tabId) return;
+    const tab = st.tabs.find((t) => t.id === tabId);
+    const hasParseError = Boolean(
+      tab?.kind === 'corpus' &&
+        tab.corpus?.activeItemId &&
+        tab.corpus.itemMap[tab.corpus.activeItemId]?.parseError
+    );
+    if (hasParseError) {
+      if (st.mode !== 'read') {
+        autoReadOnlyByParseErrorRef.current = true;
+        st.setMode('read');
+      }
+    } else if (autoReadOnlyByParseErrorRef.current) {
+      autoReadOnlyByParseErrorRef.current = false;
+      if (st.mode === 'read') {
+        st.setMode('edit');
+      }
+    }
+  }, []);
+
   const syncPlayerForTab = useCallback((tabId: string) => {
     const st = useEditorStore.getState();
     const tab = st.tabs.find((t) => t.id === tabId);
@@ -1668,9 +1931,19 @@ export function App() {
         initialDirty: loadedFromDraft
       });
 
-      if (parseError) {
-        useEditorStore.getState().setMode('read');
-        showToast(`原文件解析损坏，已开启只读保护以防覆盖：${item.tgRelPath}`, true);
+      if (useEditorStore.getState().activeTabId === tabId) {
+        if (parseError) {
+          if (useEditorStore.getState().mode !== 'read') {
+            autoReadOnlyByParseErrorRef.current = true;
+            useEditorStore.getState().setMode('read');
+          }
+          showToast(`原文件解析损坏，已开启只读保护以防覆盖：${item.tgRelPath}`, true);
+        } else if (autoReadOnlyByParseErrorRef.current) {
+          autoReadOnlyByParseErrorRef.current = false;
+          if (useEditorStore.getState().mode === 'read') {
+            useEditorStore.getState().setMode('edit');
+          }
+        }
       }
 
       if (useEditorStore.getState().activeTabId === tabId) {
@@ -1768,12 +2041,14 @@ export function App() {
       }
       playerRef.current?.stop(false);
       useEditorStore.getState().switchTab(tabId);
+      syncParseErrorModeForTab(tabId);
       syncPlayerForTab(tabId);
     },
     [
       flushActiveEdits,
       persistDiskProjectIndex,
       stageCorpusItem,
+      syncParseErrorModeForTab,
       syncPlayerForTab,
       writeCorpusItemToDisk
     ]
@@ -1843,12 +2118,21 @@ export function App() {
 
         const reconciled = reconcileProjectWithScan(scan, existingProject, sniffedTemplate);
 
-        // 记录磁盘基线词条元数据（供单条保存索引合并与单条/批量还原使用）
+        // 记录磁盘基线词条元数据与项目配置/样式（供单条保存索引合并、放弃修改还原与崩溃恢复对比使用）
         const diskBaselineMap: Record<string, CorpusItemRecord> = {};
         for (const it of reconciled.items) {
           diskBaselineMap[it.id] = { ...it };
         }
         corpusDiskItemsRef.current.set(adapter.projectId, diskBaselineMap);
+        corpusDiskMetaRef.current.set(
+          adapter.projectId,
+          cloneCorpusDiskMeta({
+            tierTemplate: reconciled.tierTemplate,
+            defaultSaveFormat: reconciled.defaultSaveFormat,
+            sharedStyle: reconciled.sharedStyle,
+            itemStyles: reconciled.itemStyles
+          })
+        );
 
         // 检测异常退出残留恢复草稿（非破坏性，绝不自动覆盖原文件）
         let pendingRecovery: PendingCorpusRecoveryInfo | null = null;
@@ -1917,6 +2201,7 @@ export function App() {
 
         flushActiveEdits();
         playerRef.current?.stop(false);
+        autoReadOnlyByParseErrorRef.current = false;
         const tabId = useEditorStore.getState().openCorpusTab(corpusState, { activate: true });
 
         if (pendingRecovery) {
@@ -2061,6 +2346,29 @@ export function App() {
           return true;
         }
         const zipName = `${corpus.projectName || 'corpus'}_modified.zip`;
+        if (isDesktop && typeof bridge.saveNativeFileDialog === 'function') {
+          const savedPath = await bridge.saveNativeFileDialog(
+            zipName,
+            [{ name: 'ZIP 压缩包', extensions: ['zip'] }],
+            bytes,
+            { title: '导出修改文件包 (.zip)' }
+          );
+          if (!savedPath) return false;
+          const savedName = getPathBaseName(savedPath);
+          if (!corpus.writable) {
+            showToast(`已导出修改包 ${savedName}（含 ${fileCount} 个文件）`, false, {
+              label: '清空已导出暂存',
+              onClick: () => void clearExportedCorpusDrafts(targetTabId)
+            });
+          } else {
+            showToast(
+              `已导出草稿备份包 ${savedName}（含 ${fileCount} 个文件）`,
+              false,
+              makeRevealAction(savedPath)
+            );
+          }
+          return true;
+        }
         triggerBlobDownload(new Blob([bytes as BlobPart], { type: 'application/zip' }), zipName);
         if (!corpus.writable) {
           showToast(`已导出修改包 ${zipName}（含 ${fileCount} 个文件）`, false, {
@@ -2078,7 +2386,7 @@ export function App() {
         setExportingCorpusZip(false);
       }
     },
-    [clearExportedCorpusDrafts, flushActiveEdits, showToast, stageCorpusItem]
+    [clearExportedCorpusDrafts, flushActiveEdits, isDesktop, makeRevealAction, showToast, stageCorpusItem]
   );
 
   handleExportCorpusZipRef.current = handleExportCorpusZip;
@@ -2179,6 +2487,24 @@ export function App() {
           }
           useEditorStore.getState().clearCorpusEntryHistory(it.id, tabId);
         }
+      }
+      const diskMeta = corpusDiskMetaRef.current.get(projectId);
+      if (diskMeta) {
+        const restoredMeta = cloneCorpusDiskMeta(diskMeta);
+        useEditorStore.getState().setCorpusStyleData(
+          {
+            sharedStyle: restoredMeta.sharedStyle,
+            itemStyles: restoredMeta.itemStyles
+          },
+          tabId
+        );
+        useEditorStore.getState().setCorpusSaveState(
+          {
+            tierTemplate: restoredMeta.tierTemplate,
+            defaultSaveFormat: restoredMeta.defaultSaveFormat
+          },
+          tabId
+        );
       }
       syncCorpusUnsavedToStore(tabId);
 
@@ -2377,9 +2703,26 @@ export function App() {
           }
         }
 
-        const itemMetaDelta = pending.bundle.project?.metaDelta?.itemMeta;
+        const projMetaDelta = pending.bundle.project?.metaDelta;
+        let appliedProjectMeta = false;
+        if (projMetaDelta?.tierTemplate && projMetaDelta.tierTemplate.length > 0) {
+          useEditorStore.getState().setCorpusSaveState(
+            {
+              tierTemplate: projMetaDelta.tierTemplate.map((t) => ({ name: t.name, kind: t.kind }))
+            },
+            tabId
+          );
+          appliedProjectMeta = true;
+        }
+        if (projMetaDelta?.defaultSaveFormat) {
+          useEditorStore.getState().setCorpusSaveState(
+            { defaultSaveFormat: projMetaDelta.defaultSaveFormat },
+            tabId
+          );
+          appliedProjectMeta = true;
+        }
+        const itemMetaDelta = projMetaDelta?.itemMeta;
         if (itemMetaDelta) {
-          let appliedMeta = false;
           for (const [itemId, delta] of Object.entries(itemMetaDelta)) {
             if (!corpus.itemMap[itemId]) continue;
             useEditorStore.getState().updateCorpusItemMeta(
@@ -2391,11 +2734,11 @@ export function App() {
               },
               tabId
             );
-            appliedMeta = true;
+            appliedProjectMeta = true;
           }
-          if (appliedMeta) {
-            corpusDraftManager.setProjectIndexDirty(corpus.projectId, true);
-          }
+        }
+        if (appliedProjectMeta) {
+          corpusDraftManager.setProjectIndexDirty(corpus.projectId, true);
         }
 
         setCorpusPendingRecoveries((prev) => {
@@ -2829,7 +3172,35 @@ export function App() {
         nativeDirPath: adapter.nativeDirPath
       };
 
+      const prevTargetTierIdx = corpus.options.targetTierIndex;
+      let nextTargetTierIdx = prevTargetTierIdx;
+      if (tierIndex < prevTargetTierIdx) {
+        nextTargetTierIdx = Math.max(0, prevTargetTierIdx - 1);
+      } else if (tierIndex === prevTargetTierIdx) {
+        const survivingTiers = st0.tg.tiers.filter((_, i) => i !== tierIndex);
+        const firstIv = survivingTiers.findIndex((t) => t.kind === 'intervalTier');
+        nextTargetTierIdx =
+          firstIv >= 0 ? firstIv : Math.max(0, Math.min(prevTargetTierIdx, survivingTiers.length - 1));
+      }
+
+      const buildDeleteMap = (prevLen: number, delIdx: number) => {
+        const m = new Map<number, number>();
+        for (let pi = 0; pi < prevLen; pi += 1) {
+          if (pi === delIdx) continue;
+          m.set(pi, pi < delIdx ? pi : pi - 1);
+        }
+        return m;
+      };
+
       try {
+        if (nextTargetTierIdx !== prevTargetTierIdx) {
+          useEditorStore.getState().setCorpusOptions({ targetTierIndex: nextTargetTierIdx }, tabId);
+          corpusDraftManager.setProjectIndexDirty(projectId, true);
+        }
+
+        const remappedInactiveStyles: Record<string, CorpusItemStyleOverrides | undefined> = {};
+        let inactiveStyleTouched = false;
+
         for (const item of corpus.items) {
           if (item.missing || item.parseError) {
             skippedErrorCount += 1;
@@ -2847,6 +3218,7 @@ export function App() {
               skippedNotFoundCount += 1;
               continue;
             }
+            const activeMap = buildDeleteMap(curSt.tg.tiers.length, res.deletedIndex);
             const nextCount = curSt.tg.tiers.length - 1;
             const nextHidden = curSt.hiddenTierIndices
               .filter((i) => i !== res.deletedIndex)
@@ -2866,7 +3238,9 @@ export function App() {
                 detail: `${formatQuote(tierLabel)} · 词库批量操作`,
                 icon: 'trash',
                 tierName: tierLabel
-              }
+              },
+              (prevStyle, prevTg, nextTg) =>
+                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
             );
             if (ok) {
               stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
@@ -2875,9 +3249,14 @@ export function App() {
             continue;
           }
 
+          const curCorpusForStyle =
+            useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus ?? corpus;
+          const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
+
           const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
           if (existingDraft) {
-            const res = applyBatchDeleteTierToTg(existingDraft.tg, spec);
+            const prevDraftTg = existingDraft.tg;
+            const res = applyBatchDeleteTierToTg(prevDraftTg, spec);
             if (res.status === 'skipped-last-tier') {
               skippedLastTierCount += 1;
               continue;
@@ -2886,8 +3265,19 @@ export function App() {
               skippedNotFoundCount += 1;
               continue;
             }
+            if (prevItemOverride) {
+              const itemMap = buildDeleteMap(prevDraftTg.tiers.length, res.deletedIndex);
+              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+                curCorpusForStyle.sharedStyle,
+                prevItemOverride,
+                prevDraftTg,
+                res.tg,
+                itemMap
+              );
+              inactiveStyleTouched = true;
+            }
             const now = Date.now();
-            const nextPreview = extractIpaPreview(res.tg, corpus.options.targetTierIndex);
+            const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
             const nextDraft: CorpusItemDraft = {
               ...existingDraft,
               tg: res.tg,
@@ -2933,7 +3323,22 @@ export function App() {
             continue;
           }
           if (!tgBytes || tgBytes.length === 0) {
-            // 尚未生成 TextGrid 的词条将自动沿用下方同步更新后的 tierTemplate
+            if (prevItemOverride) {
+              const tplLen = (
+                useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus?.tierTemplate ??
+                corpus.tierTemplate
+              ).length;
+              if (tplLen > 1 && tierIndex < tplLen) {
+                remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+                  curCorpusForStyle.sharedStyle,
+                  prevItemOverride,
+                  null,
+                  null,
+                  buildDeleteMap(tplLen, tierIndex)
+                );
+                inactiveStyleTouched = true;
+              }
+            }
             continue;
           }
 
@@ -2970,8 +3375,20 @@ export function App() {
             continue;
           }
 
+          if (prevItemOverride) {
+            const itemMap = buildDeleteMap(parsedTg.tiers.length, res.deletedIndex);
+            remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+              curCorpusForStyle.sharedStyle,
+              prevItemOverride,
+              parsedTg,
+              res.tg,
+              itemMap
+            );
+            inactiveStyleTouched = true;
+          }
+
           const now = Date.now();
-          const nextPreview = extractIpaPreview(res.tg, corpus.options.targetTierIndex);
+          const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
           const nextDraft: CorpusItemDraft = {
             itemId: item.id,
             tgRelPath: item.tgRelPath,
@@ -3006,6 +3423,26 @@ export function App() {
           deletedCount += 1;
         }
 
+        if (inactiveStyleTouched) {
+          const curTabAfter = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (curTabAfter?.corpus) {
+            const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
+              ...(curTabAfter.corpus.itemStyles ?? {})
+            };
+            for (const [id, nextOv] of Object.entries(remappedInactiveStyles)) {
+              if (nextOv) mergedItemStyles[id] = nextOv;
+              else delete mergedItemStyles[id];
+            }
+            useEditorStore.getState().setCorpusStyleData(
+              {
+                itemStyles: Object.keys(mergedItemStyles).length > 0 ? mergedItemStyles : undefined
+              },
+              tabId
+            );
+            corpusDraftManager.setProjectIndexDirty(projectId, true);
+          }
+        }
+
         const latestTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
         const latestTemplate = latestTab?.corpus?.tierTemplate ?? corpus.tierTemplate;
         const tplRes = applyBatchDeleteTierToTemplate(latestTemplate, spec);
@@ -3014,6 +3451,9 @@ export function App() {
           corpusDraftManager.setProjectIndexDirty(projectId, true);
         }
         syncCorpusUnsavedToStore(tabId);
+        if (!skipRecovery && corpusDraftManager.isProjectIndexDirty(projectId)) {
+          void persistRecoveryForProjectMeta(tabId);
+        }
 
         const fb = formatBatchDeleteTierToast({
           tierLabel,
@@ -3028,7 +3468,7 @@ export function App() {
         corpusBatchTierBusyRef.current = false;
       }
     },
-    [flushActiveEdits, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
+    [flushActiveEdits, persistRecoveryForProjectMeta, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
   );
 
   const handleBatchInsertCorpusTier = useCallback(
@@ -3078,7 +3518,30 @@ export function App() {
         nativeDirPath: adapter.nativeDirPath
       };
 
+      const activePreviewInsert = applyBatchInsertTierToTg(st0.tg, spec);
+      const prevTargetTierIdx = corpus.options.targetTierIndex;
+      const nextTargetTierIdx =
+        activePreviewInsert.insertedIndex <= prevTargetTierIdx
+          ? prevTargetTierIdx + 1
+          : prevTargetTierIdx;
+
+      const buildInsertMap = (prevLen: number, insIdx: number) => {
+        const m = new Map<number, number>();
+        for (let pi = 0; pi < prevLen; pi += 1) {
+          m.set(pi, pi < insIdx ? pi : pi + 1);
+        }
+        return m;
+      };
+
       try {
+        if (nextTargetTierIdx !== prevTargetTierIdx) {
+          useEditorStore.getState().setCorpusOptions({ targetTierIndex: nextTargetTierIdx }, tabId);
+          corpusDraftManager.setProjectIndexDirty(projectId, true);
+        }
+
+        const remappedInactiveStyles: Record<string, CorpusItemStyleOverrides | undefined> = {};
+        let inactiveStyleTouched = false;
+
         for (const item of corpus.items) {
           if (item.missing || item.parseError) {
             skippedErrorCount += 1;
@@ -3088,6 +3551,7 @@ export function App() {
           if (item.id === activeItemId) {
             const curSt = useEditorStore.getState();
             const res = applyBatchInsertTierToTg(curSt.tg, spec);
+            const activeMap = buildInsertMap(curSt.tg.tiers.length, res.insertedIndex);
             const nextCount = curSt.tg.tiers.length + 1;
             const nextHidden = curSt.hiddenTierIndices
               .map((i) => (i >= res.insertedIndex ? i + 1 : i))
@@ -3127,7 +3591,9 @@ export function App() {
                 detail: `${formatQuote(res.tierName)} · 词库批量操作`,
                 icon: spec.kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
                 tierName: res.tierName
-              }
+              },
+              (prevStyle, prevTg, nextTg) =>
+                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
             );
             if (ok) {
               stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
@@ -3136,11 +3602,29 @@ export function App() {
             continue;
           }
 
+          const curCorpusForStyle =
+            useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus ?? corpus;
+          const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
+
           const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
           if (existingDraft) {
-            const res = applyBatchInsertTierToTg(existingDraft.tg, spec);
+            const prevDraftTg = existingDraft.tg;
+            const res = applyBatchInsertTierToTg(prevDraftTg, spec);
+            if (prevItemOverride) {
+              const itemMap = buildInsertMap(prevDraftTg.tiers.length, res.insertedIndex);
+              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+                curCorpusForStyle.sharedStyle,
+                prevItemOverride,
+                prevDraftTg,
+                res.tg,
+                itemMap
+              );
+              inactiveStyleTouched = true;
+            }
+            const itemTargetIdx =
+              res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
             const now = Date.now();
-            const nextPreview = extractIpaPreview(res.tg, corpus.options.targetTierIndex);
+            const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
             const nextDraft: CorpusItemDraft = {
               ...existingDraft,
               tg: res.tg,
@@ -3186,7 +3670,20 @@ export function App() {
             continue;
           }
           if (!tgBytes || tgBytes.length === 0) {
-            // 尚未生成 TextGrid 的词条将自动沿用下方同步更新后的 tierTemplate
+            if (prevItemOverride) {
+              const tplLen = (
+                useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus?.tierTemplate ??
+                corpus.tierTemplate
+              ).length;
+              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+                curCorpusForStyle.sharedStyle,
+                prevItemOverride,
+                null,
+                null,
+                buildInsertMap(tplLen, Math.min(tplLen, activePreviewInsert.insertedIndex))
+              );
+              inactiveStyleTouched = true;
+            }
             continue;
           }
 
@@ -3214,8 +3711,21 @@ export function App() {
           setItemBaseInfo(projectId, item.id, baseFp, true);
 
           const res = applyBatchInsertTierToTg(parsedTg, spec);
+          if (prevItemOverride) {
+            const itemMap = buildInsertMap(parsedTg.tiers.length, res.insertedIndex);
+            remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+              curCorpusForStyle.sharedStyle,
+              prevItemOverride,
+              parsedTg,
+              res.tg,
+              itemMap
+            );
+            inactiveStyleTouched = true;
+          }
+          const itemTargetIdx =
+            res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
           const now = Date.now();
-          const nextPreview = extractIpaPreview(res.tg, corpus.options.targetTierIndex);
+          const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
           const nextDraft: CorpusItemDraft = {
             itemId: item.id,
             tgRelPath: item.tgRelPath,
@@ -3250,12 +3760,34 @@ export function App() {
           insertedCount += 1;
         }
 
+        if (inactiveStyleTouched) {
+          const curTabAfter = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (curTabAfter?.corpus) {
+            const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
+              ...(curTabAfter.corpus.itemStyles ?? {})
+            };
+            for (const [id, nextOv] of Object.entries(remappedInactiveStyles)) {
+              if (nextOv) mergedItemStyles[id] = nextOv;
+              else delete mergedItemStyles[id];
+            }
+            useEditorStore.getState().setCorpusStyleData(
+              {
+                itemStyles: Object.keys(mergedItemStyles).length > 0 ? mergedItemStyles : undefined
+              },
+              tabId
+            );
+          }
+        }
+
         const latestTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
         const latestTemplate = latestTab?.corpus?.tierTemplate ?? corpus.tierTemplate;
         const nextTemplate = applyBatchInsertTierToTemplate(latestTemplate, spec, resolvedName);
         useEditorStore.getState().setCorpusSaveState({ tierTemplate: nextTemplate }, tabId);
         corpusDraftManager.setProjectIndexDirty(projectId, true);
         syncCorpusUnsavedToStore(tabId);
+        if (!skipRecovery) {
+          void persistRecoveryForProjectMeta(tabId);
+        }
 
         const hasUnannotated = corpus.items.some((it) => !it.missing && !it.hasTextGrid && it.id !== activeItemId);
         const fb = formatBatchInsertTierToast({
@@ -3270,7 +3802,7 @@ export function App() {
         corpusBatchTierBusyRef.current = false;
       }
     },
-    [flushActiveEdits, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
+    [flushActiveEdits, persistRecoveryForProjectMeta, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
   );
 
   const handleCorpusRevealItem = useCallback(
@@ -3420,6 +3952,7 @@ export function App() {
     playerRef.current?.stop(false);
     const st = useEditorStore.getState();
     const newId = st.createNewTab({ isBlankPlaceholder: true });
+    autoReadOnlyByParseErrorRef.current = false;
     if (st.mode === 'read') {
       st.setMode('edit');
     }
@@ -3428,6 +3961,10 @@ export function App() {
 
   const evictTabAudio = useCallback(
     async (tabId: string) => {
+      tabAudioDecodeSeqRef.current.set(
+        tabId,
+        (tabAudioDecodeSeqRef.current.get(tabId) ?? 0) + 1
+      );
       const st = useEditorStore.getState();
       const tab = st.tabs.find((t) => t.id === tabId);
       const prevSessionId = tab?.analysis?.sessionId ?? null;
@@ -3476,54 +4013,70 @@ export function App() {
     ): Promise<{ duration: number; sampleRate: number } | null> => {
       const player = playerRef.current!;
       const bridge = getPlatformBridge();
+      const decodeSeq = (tabAudioDecodeSeqRef.current.get(tabId) ?? 0) + 1;
+      tabAudioDecodeSeqRef.current.set(tabId, decodeSeq);
 
-      // Evict only this tab's previous audio session
-      const prevTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-      const prevSessionId = prevTab?.analysis?.sessionId ?? null;
-      if (prevSessionId !== null) {
-        stageRef.current?.pruneSpecCacheForSession(prevSessionId);
-        prunePolarSpecCacheForSession(prevSessionId);
-        void bridge.removeAudioSession(prevSessionId).catch(() => {});
-      }
+      // Pure decode: never calls player.stop() or overwrites foreground player.buffer!
+      const { buffer, mono } = await player.decodeAudioDataOnly(bytes);
 
-      const { buffer, mono } = await player.decodeAudioBytes(bytes, offset);
-      const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, offset);
-
-      // Guard if tab was closed (or user switched away when abortIfTabSwitched is set) while decoding
-      const latestState = useEditorStore.getState();
-      const stillExists = latestState.tabs.some((t) => t.id === tabId);
-      if (!stillExists || (options?.abortIfTabSwitched && latestState.activeTabId !== tabId)) {
-        void bridge.removeAudioSession(analysis.sessionId).catch(() => {});
-        syncPlayerForTab(latestState.activeTabId);
+      const midState = useEditorStore.getState();
+      const midTab = midState.tabs.find((t) => t.id === tabId);
+      if (
+        !midTab ||
+        tabAudioDecodeSeqRef.current.get(tabId) !== decodeSeq ||
+        (options?.abortIfTabSwitched && midState.activeTabId !== tabId)
+      ) {
         return null;
       }
 
-      const curActiveId = useEditorStore.getState().activeTabId;
-      if (curActiveId === tabId && options?.syncBlankDuration !== false) {
-        useEditorStore.getState().updateBlankTabDuration(offset, buffer.duration);
+      const midTg = tabId === midState.activeTabId ? midState.tg : midTab.tg;
+      const effectiveOffset = midTab.isBlankPlaceholder
+        ? offset
+        : resolveAlignedAudioOffset(midTg, buffer.duration, offset);
+
+      const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, effectiveOffset);
+
+      // Guard if tab was closed, superseded by a newer audio load, or switched away
+      const latestState = useEditorStore.getState();
+      const latestTab = latestState.tabs.find((t) => t.id === tabId);
+      if (
+        !latestTab ||
+        tabAudioDecodeSeqRef.current.get(tabId) !== decodeSeq ||
+        (options?.abortIfTabSwitched && latestState.activeTabId !== tabId)
+      ) {
+        releaseAudioSessionResources(analysis.sessionId);
+        return null;
+      }
+
+      // Evict previous audio session of this tab atomically at commit time
+      const prevSessionId = latestTab.analysis?.sessionId ?? null;
+      if (prevSessionId !== null && prevSessionId !== analysis.sessionId) {
+        releaseAudioSessionResources(prevSessionId);
+      }
+
+      if (latestState.activeTabId === tabId && options?.syncBlankDuration !== false) {
+        useEditorStore.getState().updateBlankTabDuration(effectiveOffset, buffer.duration);
       }
 
       setTabAudioBuffer(tabId, buffer);
       setAudioMetaForTab(tabId, {
         name,
-        offset,
+        offset: effectiveOffset,
         duration: buffer.duration,
         sampleRate: buffer.sampleRate,
         analysis,
         filePath: filePath ?? null
       });
 
-      const postActiveId = useEditorStore.getState().activeTabId;
-      if (postActiveId === tabId) {
-        player.setBuffer(buffer, offset);
+      // Only bind to AudioPlayer when target tab is currently active in foreground
+      if (useEditorStore.getState().activeTabId === tabId) {
+        player.setBuffer(buffer, effectiveOffset);
         setAudioBuffer(buffer);
-      } else {
-        syncPlayerForTab(postActiveId);
       }
 
       return { duration: buffer.duration, sampleRate: buffer.sampleRate };
     },
-    [setAudioMetaForTab, syncPlayerForTab]
+    [releaseAudioSessionResources, setAudioMetaForTab]
   );
 
   // Register Plugin Host runtime bridge hooks (audio import + corpus audio/item sync)
@@ -3682,20 +4235,34 @@ export function App() {
 
   const closeTabAndCleanup = useCallback(
     (tabId: string) => {
-      playerRef.current?.stop(false);
+      const closingActive = useEditorStore.getState().activeTabId === tabId;
+      if (closingActive) {
+        playerRef.current?.stop(false);
+      }
       const pendingProjTimer = corpusProjectSaveTimersRef.current.get(tabId);
       if (pendingProjTimer !== undefined) {
         window.clearTimeout(pendingProjTimer);
         corpusProjectSaveTimersRef.current.delete(tabId);
       }
       corpusLoadSeqRef.current.delete(tabId);
+      audioLoadSeqRef.current.delete(tabId);
+      tabAudioDecodeSeqRef.current.delete(tabId);
       const { removedSessionId, removedCorpusProjectId, nextActiveTabId } = useEditorStore
         .getState()
         .closeTabImmediate(tabId);
       deleteTabAudioBuffer(tabId);
+
+      const releasedSessions = new Set<number>();
+      const releaseOnce = (sid: number) => {
+        if (releasedSessions.has(sid)) return;
+        releasedSessions.add(sid);
+        releaseAudioSessionResources(sid);
+      };
+
       if (removedCorpusProjectId) {
         corpusDraftManager.clearProject(removedCorpusProjectId);
         corpusDiskItemsRef.current.delete(removedCorpusProjectId);
+        corpusDiskMetaRef.current.delete(removedCorpusProjectId);
         corpusBaseFpRef.current.delete(removedCorpusProjectId);
         corpusSaveLockRef.current.delete(removedCorpusProjectId);
         setCorpusPendingRecoveries((prev) => {
@@ -3710,15 +4277,18 @@ export function App() {
           delete next[removedCorpusProjectId];
           return next;
         });
-        corpusAudioCache.clearProject(removedCorpusProjectId);
+        corpusAudioCache.clearProject(removedCorpusProjectId, (sid) => releaseOnce(sid));
         disposeCorpusAdapter(removedCorpusProjectId);
       }
       if (removedSessionId !== null) {
-        releaseAudioSessionResources(removedSessionId);
+        releaseOnce(removedSessionId);
       }
-      syncPlayerForTab(nextActiveTabId);
+      if (closingActive) {
+        syncParseErrorModeForTab(nextActiveTabId);
+        syncPlayerForTab(nextActiveTabId);
+      }
     },
-    [releaseAudioSessionResources, syncPlayerForTab]
+    [releaseAudioSessionResources, syncParseErrorModeForTab, syncPlayerForTab]
   );
 
   const closeTabsAndCleanup = useCallback(
@@ -3736,6 +4306,8 @@ export function App() {
           corpusProjectSaveTimersRef.current.delete(tabId);
         }
         corpusLoadSeqRef.current.delete(tabId);
+        audioLoadSeqRef.current.delete(tabId);
+        tabAudioDecodeSeqRef.current.delete(tabId);
       }
       const {
         removedTabIds,
@@ -3748,13 +4320,22 @@ export function App() {
       for (const removedId of removedTabIds) {
         deleteTabAudioBuffer(removedId);
       }
+
+      const releasedSessions = new Set<number>();
+      const releaseOnce = (sid: number) => {
+        if (releasedSessions.has(sid)) return;
+        releasedSessions.add(sid);
+        releaseAudioSessionResources(sid);
+      };
+
       if (removedCorpusProjectIds.length > 0) {
         for (const projId of removedCorpusProjectIds) {
           corpusDraftManager.clearProject(projId);
           corpusDiskItemsRef.current.delete(projId);
+          corpusDiskMetaRef.current.delete(projId);
           corpusBaseFpRef.current.delete(projId);
           corpusSaveLockRef.current.delete(projId);
-          corpusAudioCache.clearProject(projId);
+          corpusAudioCache.clearProject(projId, (sid) => releaseOnce(sid));
           disposeCorpusAdapter(projId);
         }
         const removedProjSet = new Set(removedCorpusProjectIds);
@@ -3782,13 +4363,14 @@ export function App() {
         });
       }
       for (const sessionId of removedSessionIds) {
-        releaseAudioSessionResources(sessionId);
+        releaseOnce(sessionId);
       }
       if (activeTabChanged || closingActive) {
+        syncParseErrorModeForTab(nextActiveTabId);
         syncPlayerForTab(nextActiveTabId);
       }
     },
-    [releaseAudioSessionResources, syncPlayerForTab]
+    [releaseAudioSessionResources, syncParseErrorModeForTab, syncPlayerForTab]
   );
 
   const buildUnsavedCorpusDetail = useCallback((tabId: string): UnsavedCorpusDetail | null => {
@@ -4035,11 +4617,12 @@ export function App() {
 
   const saveTabAsTextGrid = useCallback(
     async (tabId: string): Promise<boolean> => {
-      const st = useEditorStore.getState();
-      if (tabId === st.activeTabId) {
+      const st0 = useEditorStore.getState();
+      if (tabId === st0.activeTabId) {
         flushActiveEdits();
       }
-      const tab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+      const st = useEditorStore.getState();
+      const tab = st.tabs.find((t) => t.id === tabId);
       if (!tab) return true;
 
       if (tab.kind === 'corpus' && tab.corpus) {
@@ -4047,15 +4630,78 @@ export function App() {
       }
 
       const bridge = getPlatformBridge();
+      const isActive = tabId === st.activeTabId;
+      const activeTg = isActive ? st.tg : tab.tg;
+      const activeStyleDoc = isActive ? st.styleDoc : tab.styleDoc;
       const stem = getBaseStem(tab.filename);
-      const fmt = tab.currentFileFormat;
 
       try {
-        const bytes = await bridge.serializeTextGrid(tab.tg, fmt);
+        if (isMultiObjectCollectionTab(tab)) {
+          const colItems = buildCollectionItemsForSave(tab, st);
+          const colFmt: CollectionFormat =
+            tab.sourceFormat === 'collectionBinary' ? 'binary' : 'longText';
+          const nextSourceFmt = colFmt === 'binary' ? 'collectionBinary' : 'collectionText';
+          const bytes = await bridge.serializeCollection(colItems, colFmt);
+
+          if (isDesktop) {
+            if (tab.currentFilePath) {
+              await bridge.writeNativeFile(tab.currentFilePath, bytes);
+              await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc);
+              markTabSaved(tabId, {
+                sourceFormat: nextSourceFmt,
+                markAllCollectionItems: true
+              });
+              showToast(
+                `已保存集合：${tab.filename}（含 ${colItems.length} 个对象）`,
+                false,
+                makeRevealAction(tab.currentFilePath)
+              );
+              return true;
+            }
+            const defaultName = `${stem}.Collection`;
+            const savedPath = await bridge.saveNativeFileDialog(
+              defaultName,
+              [{ name: 'Praat Collection 集合', extensions: ['Collection', 'collection'] }],
+              bytes,
+              { title: `保存 ${tab.filename}` }
+            );
+            if (!savedPath) return false;
+            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
+            const savedName = getPathBaseName(savedPath);
+            markTabSaved(tabId, {
+              filePath: savedPath,
+              filename: savedName,
+              sourceFormat: nextSourceFmt,
+              markAllCollectionItems: true
+            });
+            showToast(
+              `已保存集合：${savedName}（含 ${colItems.length} 个对象）`,
+              false,
+              makeRevealAction(savedPath)
+            );
+            return true;
+          }
+
+          const defaultName = `${stem}.Collection`;
+          triggerBlobDownload(
+            new Blob([bytes as BlobPart], { type: 'application/octet-stream' }),
+            defaultName
+          );
+          markTabSaved(tabId, {
+            filename: defaultName,
+            sourceFormat: nextSourceFmt,
+            markAllCollectionItems: true
+          });
+          showToast(`已保存集合 ${defaultName}（含 ${colItems.length} 个对象）`);
+          return true;
+        }
+
+        const fmt = tab.currentFileFormat;
+        const bytes = await bridge.serializeTextGrid(activeTg, fmt);
         if (isDesktop) {
           if (tab.currentFilePath) {
             await bridge.writeNativeFile(tab.currentFilePath, bytes);
-            await persistStyleSidecarForDesktop(tab.currentFilePath, tab.styleDoc);
+            await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc);
             markTabSaved(tabId);
             showToast(`已保存：${tab.filename}`, false, makeRevealAction(tab.currentFilePath));
             return true;
@@ -4068,7 +4714,7 @@ export function App() {
             { title: `保存 ${tab.filename}` }
           );
           if (!savedPath) return false;
-          await persistStyleSidecarForDesktop(savedPath, tab.styleDoc);
+          await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
           const savedName = getPathBaseName(savedPath);
           markTabSaved(tabId, { filePath: savedPath, filename: savedName, fileFormat: fmt });
           showToast(`已保存：${savedName}`, false, makeRevealAction(savedPath));
@@ -4101,31 +4747,90 @@ export function App() {
 
   const saveTabAsNewFile = useCallback(
     async (tabId: string): Promise<boolean> => {
-      const st = useEditorStore.getState();
-      if (tabId === st.activeTabId) {
+      const st0 = useEditorStore.getState();
+      if (tabId === st0.activeTabId) {
         flushActiveEdits();
       }
-      const tab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+      const st = useEditorStore.getState();
+      const tab = st.tabs.find((t) => t.id === tabId);
       if (!tab) return false;
 
+      const isCorpus = tab.kind === 'corpus' && Boolean(tab.corpus);
+      const isActive = tabId === st.activeTabId;
+      const activeTg = isActive ? st.tg : tab.tg;
+      const activeStyleDoc = isActive ? st.styleDoc : tab.styleDoc;
       const bridge = getPlatformBridge();
-      const stem = getBaseStem(tab.filename);
-      const fmt = tab.currentFileFormat;
-      const defaultName = `${stem}.TextGrid`;
 
       try {
-        const bytes = await bridge.serializeTextGrid(tab.tg, fmt);
+        if (!isCorpus && isMultiObjectCollectionTab(tab)) {
+          const stem = getBaseStem(tab.filename);
+          const defaultName = `${stem}.Collection`;
+          const colItems = buildCollectionItemsForSave(tab, st);
+          const colFmt: CollectionFormat =
+            tab.sourceFormat === 'collectionBinary' ? 'binary' : 'longText';
+          const nextSourceFmt = colFmt === 'binary' ? 'collectionBinary' : 'collectionText';
+          const bytes = await bridge.serializeCollection(colItems, colFmt);
+
+          if (isDesktop) {
+            const savedPath = await bridge.saveNativeFileDialog(
+              defaultName,
+              [{ name: 'Praat Collection 集合', extensions: ['Collection', 'collection'] }],
+              bytes,
+              { title: `另存为 ${tab.filename}` }
+            );
+            if (!savedPath) return false;
+            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
+            const savedName = getPathBaseName(savedPath);
+            markTabSaved(tabId, {
+              filePath: savedPath,
+              filename: savedName,
+              sourceFormat: nextSourceFmt,
+              markAllCollectionItems: true
+            });
+            showToast(
+              `已另存为集合：${savedName}（含 ${colItems.length} 个对象）`,
+              false,
+              makeRevealAction(savedPath)
+            );
+            return true;
+          }
+          triggerBlobDownload(
+            new Blob([bytes as BlobPart], { type: 'application/octet-stream' }),
+            defaultName
+          );
+          markTabSaved(tabId, {
+            filename: defaultName,
+            sourceFormat: nextSourceFmt,
+            markAllCollectionItems: true
+          });
+          showToast(`已保存集合 ${defaultName}（含 ${colItems.length} 个对象）`);
+          return true;
+        }
+
+        const activeEntry =
+          isCorpus && tab.corpus?.activeItemId ? tab.corpus.itemMap[tab.corpus.activeItemId] : null;
+        const baseLabel = activeEntry
+          ? getPathBaseName(activeEntry.tgRelPath || activeEntry.label || tab.filename)
+          : tab.filename;
+        const stem = getBaseStem(baseLabel);
+        const fmt = tab.currentFileFormat;
+        const defaultName = `${stem}.TextGrid`;
+        const bytes = await bridge.serializeTextGrid(activeTg, fmt);
+
         if (isDesktop) {
           const savedPath = await bridge.saveNativeFileDialog(
             defaultName,
             [{ name: 'Praat TextGrid 文件', extensions: ['TextGrid', 'textgrid'] }],
             bytes,
-            { title: `另存为 ${tab.filename}` }
+            { title: `另存为 ${baseLabel}` }
           );
           if (!savedPath) return false;
-          await persistStyleSidecarForDesktop(savedPath, tab.styleDoc);
+          await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
           const savedName = getPathBaseName(savedPath);
-          markTabSaved(tabId, { filePath: savedPath, filename: savedName, fileFormat: fmt });
+          // 语料库模式下严禁改写标签页 filename/currentFilePath 或清除词条脏标记/草稿
+          if (!isCorpus) {
+            markTabSaved(tabId, { filePath: savedPath, filename: savedName, fileFormat: fmt });
+          }
           showToast(`已另存为：${savedName}`, false, makeRevealAction(savedPath));
           return true;
         }
@@ -4133,8 +4838,10 @@ export function App() {
           new Blob([bytes as BlobPart], { type: 'application/octet-stream' }),
           defaultName
         );
-        markTabSaved(tabId);
-        showToast(`已保存 ${defaultName}`);
+        if (!isCorpus) {
+          markTabSaved(tabId);
+        }
+        showToast(`已导出 ${defaultName}`);
         return true;
       } catch (err) {
         showToast(`保存失败：${String(err)}`, true);
@@ -4635,35 +5342,53 @@ export function App() {
         try {
           const doc = await bridge.parsePraatFile(file.bytes, file.name);
           const tgs: TextGrid[] = [];
-          let firstSound: Extract<CollectionItem, { type: 'Sound' }> | null = null;
+          const sounds: SoundObject[] = [];
           for (const item of doc.items) {
             if (item.type === 'TextGrid') tgs.push(item);
-            else if (item.type === 'Sound' && !firstSound) firstSound = item;
+            else if (item.type === 'Sound') {
+              const { type: _ignoredType, ...snd } = item;
+              sounds.push(snd);
+            }
           }
+          const firstSound = sounds[0] ?? null;
           if (tgs.length === 0) {
             if (firstSound) {
               const targetTabId = useEditorStore.getState().activeTabId;
-              const sr = firstSound.dx > 0 ? 1 / firstSound.dx : 16000;
-              const { buffer, mono } = playerRef.current!.loadFromSoundObject(
-                firstSound.channels,
-                sr,
-                firstSound.xmin
-              );
-              const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, firstSound.xmin);
-              if (useEditorStore.getState().activeTabId === targetTabId) {
-                useEditorStore.getState().updateBlankTabDuration(firstSound.xmin, buffer.duration);
+              const decodeSeq = (tabAudioDecodeSeqRef.current.get(targetTabId) ?? 0) + 1;
+              tabAudioDecodeSeqRef.current.set(targetTabId, decodeSeq);
+              const { buffer, mono } = playerRef.current!.soundObjectToBuffer(firstSound);
+              const midSt = useEditorStore.getState();
+              const midTab = midSt.tabs.find((t) => t.id === targetTabId);
+              const midTg = targetTabId === midSt.activeTabId ? midSt.tg : midTab?.tg;
+              const effectiveOffset =
+                midTab && !midTab.isBlankPlaceholder
+                  ? resolveAlignedAudioOffset(midTg, buffer.duration, firstSound.xmin)
+                  : firstSound.xmin;
+              const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, effectiveOffset);
+              const latestSt = useEditorStore.getState();
+              const latestTab = latestSt.tabs.find((t) => t.id === targetTabId);
+              if (!latestTab || tabAudioDecodeSeqRef.current.get(targetTabId) !== decodeSeq) {
+                releaseAudioSessionResources(analysis.sessionId);
+                continue;
+              }
+              const prevSessionId = latestTab.analysis?.sessionId ?? null;
+              if (prevSessionId !== null && prevSessionId !== analysis.sessionId) {
+                releaseAudioSessionResources(prevSessionId);
+              }
+              if (latestSt.activeTabId === targetTabId) {
+                useEditorStore.getState().updateBlankTabDuration(effectiveOffset, buffer.duration);
               }
               setTabAudioBuffer(targetTabId, buffer);
               setAudioMetaForTab(targetTabId, {
                 name: firstSound.name || file.name,
-                offset: firstSound.xmin,
+                offset: effectiveOffset,
                 duration: buffer.duration,
                 sampleRate: buffer.sampleRate,
                 analysis,
                 filePath: file.path ?? null
               });
               if (useEditorStore.getState().activeTabId === targetTabId) {
-                playerRef.current!.setBuffer(buffer, firstSound.xmin);
+                playerRef.current!.setBuffer(buffer, effectiveOffset);
                 setAudioBuffer(buffer);
               }
               if (!silent) showToast(`已从 Praat 文件载入音频：${firstSound.name || file.name}`);
@@ -4674,8 +5399,12 @@ export function App() {
           }
           await prefetchTrigraphCache(tgs[0], bridge);
           const fileFormat = inferTextGridFormat(doc.sourceFormat);
-          const isCollection = doc.items.length > 1 || lower.endsWith('.collection');
-          const resolvedPath = !isCollection && file.path ? file.path : null;
+          const isCollection =
+            doc.items.length > 1 ||
+            doc.sourceFormat === 'collectionText' ||
+            doc.sourceFormat === 'collectionBinary' ||
+            lower.endsWith('.collection');
+          const resolvedPath = file.path ?? null;
 
           flushActiveEdits();
           const st = useEditorStore.getState();
@@ -4696,26 +5425,32 @@ export function App() {
             if (curActiveTab.audioName || curActiveTab.analysis) {
               await evictTabAudio(curActiveTab.id);
             }
-            setDocument(tgs[0], file.name, tgs.length > 1 ? tgs : [], 0, {
+            setDocument(tgs[0], file.name, isCollection ? tgs : [], 0, {
               filePath: resolvedPath,
               fileFormat,
+              sourceFormat: doc.sourceFormat,
+              collectionSounds: sounds.length > 0 ? sounds : undefined,
               isBlankPlaceholder: false,
               baselineKind: 'open'
             });
             targetTabId = curActiveTab.id;
+            syncParseErrorModeForTab(targetTabId);
             syncPlayerForTab(targetTabId);
           } else {
             playerRef.current?.stop(false);
             targetTabId = useEditorStore.getState().createNewTab({
               tg: tgs[0],
               filename: file.name,
-              collectionTgs: tgs.length > 1 ? tgs : [],
+              collectionTgs: isCollection ? tgs : [],
+              collectionSounds: sounds.length > 0 ? sounds : undefined,
+              sourceFormat: doc.sourceFormat,
               activeIdx: 0,
               filePath: resolvedPath,
               fileFormat,
               isBlankPlaceholder: false,
               baselineKind: 'open'
             });
+            syncParseErrorModeForTab(targetTabId);
             syncPlayerForTab(targetTabId);
           }
           openedTabIds.push(targetTabId);
@@ -4757,27 +5492,39 @@ export function App() {
           }
 
           if (firstSound) {
-            const sr = firstSound.dx > 0 ? 1 / firstSound.dx : 16000;
-            const { buffer, mono } = playerRef.current!.loadFromSoundObject(
-              firstSound.channels,
-              sr,
+            const decodeSeq = (tabAudioDecodeSeqRef.current.get(targetTabId) ?? 0) + 1;
+            tabAudioDecodeSeqRef.current.set(targetTabId, decodeSeq);
+            const { buffer, mono } = playerRef.current!.soundObjectToBuffer(firstSound);
+            const effectiveOffset = resolveAlignedAudioOffset(
+              tgs[0],
+              buffer.duration,
               firstSound.xmin
             );
-            const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, firstSound.xmin);
-            setTabAudioBuffer(targetTabId, buffer);
-            setAudioMetaForTab(targetTabId, {
-              name: firstSound.name || `${file.name} (Sound)`,
-              offset: firstSound.xmin,
-              duration: buffer.duration,
-              sampleRate: buffer.sampleRate,
-              analysis,
-              filePath: file.path ?? null
-            });
-            if (useEditorStore.getState().activeTabId === targetTabId) {
-              playerRef.current!.setBuffer(buffer, firstSound.xmin);
-              setAudioBuffer(buffer);
+            const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, effectiveOffset);
+            const postSt = useEditorStore.getState();
+            const postTab = postSt.tabs.find((t) => t.id === targetTabId);
+            if (!postTab || tabAudioDecodeSeqRef.current.get(targetTabId) !== decodeSeq) {
+              releaseAudioSessionResources(analysis.sessionId);
+            } else {
+              const prevSessionId = postTab.analysis?.sessionId ?? null;
+              if (prevSessionId !== null && prevSessionId !== analysis.sessionId) {
+                releaseAudioSessionResources(prevSessionId);
+              }
+              setTabAudioBuffer(targetTabId, buffer);
+              setAudioMetaForTab(targetTabId, {
+                name: firstSound.name || `${file.name} (Sound)`,
+                offset: effectiveOffset,
+                duration: buffer.duration,
+                sampleRate: buffer.sampleRate,
+                analysis,
+                filePath: file.path ?? null
+              });
+              if (useEditorStore.getState().activeTabId === targetTabId) {
+                playerRef.current!.setBuffer(buffer, effectiveOffset);
+                setAudioBuffer(buffer);
+              }
+              if (!silent) showToast(`已载入集合：${tgs.length} 个 TextGrid + 配套音频`);
             }
-            if (!silent) showToast(`已载入集合：${tgs.length} 个 TextGrid + 配套音频`);
           } else if (matchedExplicitAudio) {
             try {
               await loadAudioBytesForTab(
@@ -4998,9 +5745,11 @@ export function App() {
       handleSwitchTab,
       isDesktop,
       loadAudioBytesForTab,
+      releaseAudioSessionResources,
       setAudioMetaForTab,
       setDocument,
       showToast,
+      syncParseErrorModeForTab,
       syncPlayerForTab
     ]
   );
@@ -6821,6 +7570,22 @@ export function App() {
         showToast('请先切换至编辑模式');
         return;
       }
+      const startTabId = st.activeTabId;
+      const startDocVersion = st.docVersion;
+      const startTab = st.tabs.find((t) => t.id === startTabId);
+      const startCorpusItemId =
+        startTab?.kind === 'corpus' ? (startTab.corpus?.activeItemId ?? null) : null;
+      const isStillSameTarget = () => {
+        const cur = useEditorStore.getState();
+        if (cur.activeTabId !== startTabId || cur.docVersion !== startDocVersion || cur.mode === 'read') {
+          return false;
+        }
+        const curTab = cur.tabs.find((t) => t.id === cur.activeTabId);
+        const curCorpusItemId =
+          curTab?.kind === 'corpus' ? (curTab.corpus?.activeItemId ?? null) : null;
+        return curCorpusItemId === startCorpusItemId;
+      };
+
       const convertedTiers = new Map<number, TextGrid['tiers'][number]>();
       let changedCount = 0;
 
@@ -6835,6 +7600,7 @@ export function App() {
               direction === 'toUnicode'
                 ? await bridge.decodePraatTrigraphs(iv.text)
                 : await bridge.encodePraatTrigraphs(iv.text);
+            if (!isStillSameTarget()) return;
             if (res.changed) {
               if (!cloned) cloned = cloneTier(origTier);
               cloned.intervals[ii].text = res.text;
@@ -6849,6 +7615,7 @@ export function App() {
               direction === 'toUnicode'
                 ? await bridge.decodePraatTrigraphs(pt.mark)
                 : await bridge.encodePraatTrigraphs(pt.mark);
+            if (!isStillSameTarget()) return;
             if (res.changed) {
               if (!cloned) cloned = cloneTier(origTier);
               cloned.points[pi].mark = res.text;
@@ -6861,6 +7628,7 @@ export function App() {
         }
       }
 
+      if (!isStillSameTarget()) return;
       if (changedCount === 0) {
         showToast(direction === 'toUnicode' ? '未发现可转换的 Praat 音标编码' : '未发现可转换的 Unicode 音标');
         return;
@@ -6870,6 +7638,7 @@ export function App() {
         tiers: st.tg.tiers.map((t, i) => convertedTiers.get(i) ?? t)
       };
       await prefetchTrigraphCache(previewTg, bridge);
+      if (!isStillSameTarget()) return;
       useEditorStore.getState().commitTgMutation(
         (d) => {
           for (const [ti, nextTier] of convertedTiers) {
@@ -7027,6 +7796,10 @@ export function App() {
         return;
       }
 
+      const curTab = st.tabs.find((t) => t.id === st.activeTabId);
+      const isCorpus = curTab?.kind === 'corpus' && Boolean(curTab.corpus);
+      const isCollectionTab = Boolean(curTab && isMultiObjectCollectionTab(curTab));
+
       try {
         if (kind === 'save') {
           await saveTabAsTextGrid(st.activeTabId);
@@ -7034,26 +7807,7 @@ export function App() {
         }
 
         if (kind === 'save-as') {
-          const bytes = await bridge.serializeTextGrid(st.tg, st.currentFileFormat);
-          const defaultName = `${stem}.TextGrid`;
-          if (isDesktop) {
-            const savedPath = await bridge.saveNativeFileDialog(
-              defaultName,
-              [{ name: 'Praat TextGrid 文件', extensions: ['TextGrid', 'textgrid'] }],
-              bytes,
-              { title: '另存为 TextGrid 文件' }
-            );
-            if (savedPath) {
-              await persistStyleSidecarForDesktop(savedPath, st.styleDoc);
-              const savedName = getPathBaseName(savedPath);
-              markSaved({ filePath: savedPath, filename: savedName, fileFormat: st.currentFileFormat });
-              showToast(`已另存为：${savedName}`, false, makeRevealAction(savedPath));
-            }
-          } else {
-            triggerBlobDownload(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), defaultName);
-            markSaved();
-            showToast(`已保存 ${defaultName}`);
-          }
+          await saveTabAsNewFile(st.activeTabId);
           return;
         }
 
@@ -7085,52 +7839,37 @@ export function App() {
             if (savedPath) {
               await persistStyleSidecarForDesktop(savedPath, st.styleDoc);
               const savedName = getPathBaseName(savedPath);
-              markSaved({ filePath: savedPath, filename: savedName, fileFormat: targetFmt });
-              showToast(`已保存：${savedName}`, false, makeRevealAction(savedPath));
+              // 语料库模式与多对象集合模式下，导出单份指定格式 TextGrid 不得篡改原标签页路径或清除未保存草稿
+              if (!isCorpus && !isCollectionTab) {
+                markSaved({ filePath: savedPath, filename: savedName, fileFormat: targetFmt });
+              }
+              showToast(
+                isCorpus || isCollectionTab ? `已导出：${savedName}` : `已保存：${savedName}`,
+                false,
+                makeRevealAction(savedPath)
+              );
             }
           } else {
             triggerBlobDownload(
               new Blob([bytes as BlobPart], { type: 'application/octet-stream' }),
               defaultName
             );
-            markSaved();
-            showToast(`已保存 ${defaultName}`);
+            if (!isCorpus && !isCollectionTab) {
+              markSaved();
+            }
+            showToast(isCorpus || isCollectionTab ? `已导出 ${defaultName}` : `已保存 ${defaultName}`);
           }
           return;
         }
 
         // Collection export
-        const colItems: CollectionItem[] =
-          st.collectionTgs.length > 0
-            ? st.collectionTgs.map((t, i) => ({
-                type: 'TextGrid',
-                ...(i === st.collectionActiveIdx ? st.tg : t)
-              }))
-            : [{ type: 'TextGrid', ...st.tg, name: st.tg.name || stem }];
+        const colItems: CollectionItem[] = curTab
+          ? buildCollectionItemsForSave(curTab, st, { embedActiveAudioIfNoSounds: audioBuffer })
+          : [{ type: 'TextGrid', ...st.tg, name: st.tg.name || stem }];
 
-        if (audioBuffer) {
-          const channels: number[][] = [];
-          for (let ch = 0; ch < audioBuffer.numberOfChannels; ch++) {
-            channels.push(Array.from(audioBuffer.getChannelData(ch)));
-          }
-          const dx = 1 / audioBuffer.sampleRate;
-          colItems.push({
-            type: 'Sound',
-            name: getBaseStem(st.audioName || stem),
-            xmin: st.audioOffset,
-            xmax: st.audioOffset + audioBuffer.duration,
-            nx: audioBuffer.length,
-            dx,
-            x1: st.audioOffset + 0.5 * dx,
-            ny: audioBuffer.numberOfChannels,
-            channels
-          });
-        }
-
-        const bytes = await bridge.serializeCollection(
-          colItems,
-          kind === 'col-bin' ? 'binary' : 'longText'
-        );
+        const colFmt: CollectionFormat = kind === 'col-bin' ? 'binary' : 'longText';
+        const nextSourceFmt = colFmt === 'binary' ? 'collectionBinary' : 'collectionText';
+        const bytes = await bridge.serializeCollection(colItems, colFmt);
         const fname = `${stem}.Collection`;
         if (isDesktop) {
           const savedPath = await bridge.saveNativeFileDialog(
@@ -7140,16 +7879,25 @@ export function App() {
             { title: '保存 Collection 集合' }
           );
           if (savedPath) {
-            markSaved({ markAllCollectionItems: true });
+            const savedName = getPathBaseName(savedPath);
+            if (!isCorpus) {
+              markSaved({
+                ...(isCollectionTab ? { filePath: savedPath, filename: savedName } : {}),
+                sourceFormat: nextSourceFmt,
+                markAllCollectionItems: true
+              });
+            }
             showToast(
-              `已保存集合 ${getPathBaseName(savedPath)}（含 ${colItems.length} 个对象）`,
+              `已保存集合 ${savedName}（含 ${colItems.length} 个对象）`,
               false,
               makeRevealAction(savedPath)
             );
           }
         } else {
           triggerBlobDownload(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }), fname);
-          markSaved({ markAllCollectionItems: true });
+          if (!isCorpus) {
+            markSaved({ sourceFormat: nextSourceFmt, markAllCollectionItems: true });
+          }
           showToast(`已保存集合 ${fname}（含 ${colItems.length} 个对象）`);
         }
       } catch (err) {
@@ -7164,6 +7912,7 @@ export function App() {
       markSaved,
       persistStyleSidecarForDesktop,
       quickExportImage,
+      saveTabAsNewFile,
       saveTabAsTextGrid,
       setExportOpen,
       setPosterOpen,
@@ -7181,12 +7930,6 @@ export function App() {
       const lower = e.key.toLowerCase();
 
       if (e.key === 'Escape') {
-        if (useEditorStore.getState().styleBrush) {
-          e.preventDefault();
-          e.stopPropagation();
-          useEditorStore.getState().clearStyleBrush();
-          return;
-        }
         if (tabCtxMenuRef.current) {
           e.preventDefault();
           e.stopPropagation();
@@ -7272,6 +8015,16 @@ export function App() {
           st.setShortcutsOpen(false);
           return;
         }
+        // Let child modals (e.g. SplitEqualModal / PluginModalHost), open context menus/popovers,
+        // and active text inputs handle Escape before clearing styleBrush.
+        if (
+          document.querySelector(
+            '.modal-backdrop.open, .context-menu.open, .tg-select-menu, .ipa-popover.visible'
+          ) ||
+          isEditableTarget(e.target)
+        ) {
+          return;
+        }
         if (st.findBarOpen) {
           if (document.querySelector('.find-replace-tier-menu')) {
             return;
@@ -7288,6 +8041,12 @@ export function App() {
           e.preventDefault();
           e.stopPropagation();
           vadCloseFnRef.current();
+          return;
+        }
+        if (st.styleBrush) {
+          e.preventDefault();
+          e.stopPropagation();
+          st.clearStyleBrush();
           return;
         }
       }
@@ -7307,6 +8066,15 @@ export function App() {
           document.querySelector('.modal-backdrop.open')
       );
 
+      const isFnKey = /^F([1-9]|1[0-2])$/i.test(e.key);
+      const isBareEvent = !ctrl && !e.altKey && !isFnKey;
+      const isEditingInput = isEditableTarget(e.target);
+
+      // Never intercept standard text-editing combos (Mod+A/C/X/V/Z/Y, Alt/Mod+Arrow/Backspace/Delete/Home/End) inside inputs
+      if (isEditingInput && isProtectedInputEditCombo(e)) {
+        return;
+      }
+
       // Preferences center toggle (Mod+,)
       if (ctrl && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
         e.preventDefault();
@@ -7324,11 +8092,14 @@ export function App() {
         return;
       }
 
-      const isFnKey = /^F([1-9]|1[0-2])$/i.test(e.key);
-      const isBareEvent = !ctrl && !e.altKey && !isFnKey;
-      const isEditingInput = isEditableTarget(e.target);
       const matchGlobalShortcut = (id: string): boolean => {
-        if (isBareEvent && isEditingInput) return false;
+        if (isEditingInput) {
+          if (isBareEvent) return false;
+          const entry = getShortcutEntry(id);
+          const allowedInInput =
+            entry?.scope === 'input' || id === 'find-open' || id === 'replace-open';
+          if (!allowedInInput) return false;
+        }
         return matchesShortcut(id, e, customShortcuts);
       };
 
@@ -7349,8 +8120,14 @@ export function App() {
           e.preventDefault();
           return;
         }
-        // Only suppress browser-back Alt+Arrow when Shift is NOT held (preserve Shift+Alt+Arrow ±1ms nudge)
-        if (e.altKey && !e.shiftKey && !ctrl && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        // Only suppress browser-back Alt+Arrow outside inputs when Shift is NOT held (preserve word-jump inside inputs & Shift+Alt+Arrow ±1ms nudge)
+        if (
+          !isEditingInput &&
+          e.altKey &&
+          !e.shiftKey &&
+          !ctrl &&
+          (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+        ) {
           e.preventDefault();
           return;
         }

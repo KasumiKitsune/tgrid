@@ -15,7 +15,7 @@ export interface AcousticSplitRequest {
   useNn?: boolean;
   pauseAfterIndices?: readonly number[];
   pinnedCuts?: readonly PinnedCut[];
-  /** Document audio timeline offset in seconds (defaults to 0 when omitted) */
+  /** Document audio timeline offset in seconds (falls back to store audioOffset when omitted) */
   audioOffset?: number;
 }
 
@@ -41,13 +41,13 @@ export async function alignSplitBoundariesAcoustically(
     return null;
   }
 
-  const sampleRate = audioBuffer.sampleRate;
+  const rawSampleRate = audioBuffer.sampleRate;
+  const roundedSampleRate = Number.isFinite(rawSampleRate) ? Math.round(rawSampleRate) : 0;
   const totalSamples = audioBuffer.length;
   const numChannels = audioBuffer.numberOfChannels;
 
   if (
-    !Number.isFinite(sampleRate) ||
-    sampleRate < 4000 ||
+    roundedSampleRate < 4000 ||
     totalSamples <= 0 ||
     numChannels <= 0 ||
     !Number.isFinite(xmin) ||
@@ -57,16 +57,25 @@ export async function alignSplitBoundariesAcoustically(
     return null;
   }
 
-  const audioOffset = Number.isFinite(req.audioOffset) ? req.audioOffset! : 0;
+  const storeState = useEditorStore.getState();
+  const rawAudioOffset = req.audioOffset !== undefined ? req.audioOffset : storeState?.audioOffset;
+  const audioOffset =
+    typeof rawAudioOffset === 'number' && Number.isFinite(rawAudioOffset) ? rawAudioOffset : 0;
+
   const relXmin = xmin - audioOffset;
   const relXmax = xmax - audioOffset;
+  const audioDurationSec = totalSamples / roundedSampleRate;
+  if (relXmax <= 0 || relXmin >= audioDurationSec) {
+    return null;
+  }
+
   const startIdx = Math.max(
     0,
-    Math.min(totalSamples, Math.floor((relXmin - SLICE_PAD_SEC) * sampleRate))
+    Math.min(totalSamples, Math.floor((relXmin - SLICE_PAD_SEC) * roundedSampleRate))
   );
   const endIdx = Math.max(
     startIdx,
-    Math.min(totalSamples, Math.ceil((relXmax + SLICE_PAD_SEC) * sampleRate))
+    Math.min(totalSamples, Math.ceil((relXmax + SLICE_PAD_SEC) * roundedSampleRate))
   );
   const sliceLen = endIdx - startIdx;
   if (sliceLen <= 0) {
@@ -88,14 +97,13 @@ export async function alignSplitBoundariesAcoustically(
   }
 
   const useNn =
-    req.useNn !== undefined
-      ? req.useNn
-      : useEditorStore.getState().acousticEngineMode === 'neural';
+    req.useNn !== undefined ? req.useNn : storeState?.acousticEngineMode === 'neural';
 
+  const samplesOriginSec = audioOffset + startIdx / roundedSampleRate;
   const bridge = getPlatformBridge();
   const res = await bridge.alignSplitBoundaries(mono, {
-    sampleRate: Math.round(sampleRate),
-    samplesOriginSec: audioOffset + startIdx / sampleRate,
+    sampleRate: roundedSampleRate,
+    samplesOriginSec,
     xmin,
     xmax,
     granularity,
@@ -112,14 +120,26 @@ export async function alignSplitBoundariesAcoustically(
         : undefined
   });
 
+  const cuts = Array.isArray(res.cuts) ? res.cuts : [];
+  for (let i = 0; i < cuts.length; i++) {
+    const c = cuts[i];
+    if (!Number.isFinite(c) || c <= xmin || c >= xmax || (i > 0 && c <= cuts[i - 1])) {
+      return null;
+    }
+  }
+
   const cutConfidences =
-    Array.isArray(res.cutConfidences) && res.cutConfidences.length === res.cuts.length
+    Array.isArray(res.cutConfidences) && res.cutConfidences.length === cuts.length
       ? res.cutConfidences
-      : res.cuts.map(() => (res.fallbackToEqual ? 0 : res.confidence));
-  const candidatePeaks = Array.isArray(res.candidatePeaks) ? res.candidatePeaks : [];
+      : cuts.map(() => (res.fallbackToEqual ? 0 : res.confidence));
+  const candidatePeaks = Array.isArray(res.candidatePeaks)
+    ? res.candidatePeaks.filter(
+        (p) => Number.isFinite(p.timeSec) && p.timeSec > xmin && p.timeSec < xmax
+      )
+    : [];
 
   return {
-    cuts: res.cuts,
+    cuts,
     confidence: res.confidence,
     usedAcoustic: !res.fallbackToEqual,
     cutConfidences,

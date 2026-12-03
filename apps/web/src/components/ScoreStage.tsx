@@ -61,11 +61,15 @@ import {
 } from '../interaction/snapEngine';
 import {
   IS_MAC,
+  SHORTCUT_GROUPS,
   formatKeyCombo,
+  getEffectiveKeys,
   getEffectiveShortcutHint,
   isComposingEvent,
   isEditableTarget,
-  matchesShortcut
+  matchesKeyCombo,
+  matchesShortcut,
+  normalizeKeyCombo
 } from '../shortcuts/registry';
 import { rgbaToPngDataUrl } from '../render/exporter';
 import {
@@ -202,12 +206,14 @@ interface ContextMenuItem {
 }
 
 const UNCERTAIN_CUT_THRESHOLD = 0.42;
+const MAX_SPEC_CACHE_ENTRIES = 48;
 
 interface SmartSplitBarState {
   sessionId: number;
   originCursor: number;
   originEntryId: string;
   tierIndex: number;
+  tierName: string;
   startItemIndex: number;
   currentCount: number;
   originalXmin: number;
@@ -333,8 +339,151 @@ const CtxSubmenuPanel: React.FC<{
   );
 };
 
-function snapToEdgeVisual(snap: SnapResult | null): EdgeSnapVisual | null {
-  return snap ? { x: snap.x, linX: snap.linX, t: snap.t, label: snap.label } : null;
+function snapToEdgeVisual(
+  snap: SnapResult | null,
+  coordSpace: 'linear' | 'elastic' = 'elastic'
+): EdgeSnapVisual | null {
+  return snap
+    ? { x: getSnapCoordX(snap, coordSpace), linX: snap.linX, t: snap.t, label: snap.label }
+    : null;
+}
+
+function continuousTimeFromBandX(
+  band: BandLayout,
+  tierIndex: number,
+  x: number,
+  fromSpec = false
+): number {
+  const avgSecPerPx =
+    band.bandContentW > 0 && band.endT > band.startT
+      ? (band.endT - band.startT) / band.bandContentW
+      : 0.005;
+  const clampSlope = (rawSlope: number) =>
+    Number.isFinite(rawSlope) && rawSlope > 0
+      ? Math.max(avgSecPerPx * 0.25, Math.min(avgSecPerPx * 2.5, rawSlope))
+      : avgSecPerPx;
+
+  const isLinear = fromSpec || getTierScaleInBand(band, tierIndex) === 'linear';
+  if (isLinear) {
+    const segs = band.linearSegs;
+    if (!segs.length) return band.startT + (x - band.originX) * avgSecPerPx;
+    const first = segs[0];
+    if (x < first.x0) {
+      const refSeg =
+        segs.find((s) => !s.collapsed && s.x1 > s.x0 && s.t1 > s.t0) ??
+        segs.find((s) => s.x1 > s.x0 && s.t1 > s.t0);
+      const slope = clampSlope(refSeg ? (refSeg.t1 - refSeg.t0) / (refSeg.x1 - refSeg.x0) : avgSecPerPx);
+      return first.t0 + (x - first.x0) * slope;
+    }
+    const last = segs[segs.length - 1];
+    if (x > last.x1) {
+      let refSeg: (typeof segs)[number] | undefined;
+      for (let i = segs.length - 1; i >= 0; i--) {
+        const s = segs[i];
+        if (!s.collapsed && s.x1 > s.x0 && s.t1 > s.t0) {
+          refSeg = s;
+          break;
+        }
+      }
+      if (!refSeg) {
+        for (let i = segs.length - 1; i >= 0; i--) {
+          const s = segs[i];
+          if (s.x1 > s.x0 && s.t1 > s.t0) {
+            refSeg = s;
+            break;
+          }
+        }
+      }
+      const slope = clampSlope(refSeg ? (refSeg.t1 - refSeg.t0) / (refSeg.x1 - refSeg.x0) : avgSecPerPx);
+      return last.t1 + (x - last.x1) * slope;
+    }
+    return timeFromLinearX(band, x);
+  }
+
+  const cols = band.spineCols;
+  if (!cols.length) return band.startT + (x - band.originX) * avgSecPerPx;
+  const firstCol = cols[0];
+  if (x < firstCol.x) {
+    let slope = avgSecPerPx;
+    for (let i = 0; i < cols.length - 1; i++) {
+      const dx = cols[i + 1].x - cols[i].x;
+      const dt = cols[i + 1].t - cols[i].t;
+      if (dx > 0.5 && dt > 0 && !band.linearSegs[i]?.collapsed) {
+        slope = clampSlope(dt / dx);
+        break;
+      }
+    }
+    return firstCol.t + (x - firstCol.x) * slope;
+  }
+  const lastCol = cols[cols.length - 1];
+  if (x > lastCol.x) {
+    let slope = avgSecPerPx;
+    for (let i = cols.length - 2; i >= 0; i--) {
+      const dx = cols[i + 1].x - cols[i].x;
+      const dt = cols[i + 1].t - cols[i].t;
+      if (dx > 0.5 && dt > 0 && !band.linearSegs[i]?.collapsed) {
+        slope = clampSlope(dt / dx);
+        break;
+      }
+    }
+    return lastCol.t + (x - lastCol.x) * slope;
+  }
+  return timeFromElasticX(band, x);
+}
+
+function resolveBandForTime(
+  curLayout: ScoreLayout,
+  t: number,
+  preferredBand: BandLayout
+): BandLayout {
+  const pref = curLayout.bands[preferredBand.bandIndex] ?? curLayout.bands[0] ?? preferredBand;
+  if (!curLayout.bands.length || !Number.isFinite(t)) return pref;
+  if (t >= pref.startT - 1e-9 && t <= pref.endT + 1e-9) return pref;
+  for (const b of curLayout.bands) {
+    if (t >= b.startT - 1e-9 && t <= b.endT + 1e-9) return b;
+  }
+  return t < curLayout.bands[0].startT
+    ? curLayout.bands[0]
+    : curLayout.bands[curLayout.bands.length - 1];
+}
+
+function resolveBandForSpan(
+  curLayout: ScoreLayout,
+  t0: number,
+  t1: number,
+  preferredBand: BandLayout
+): BandLayout {
+  const pref = curLayout.bands[preferredBand.bandIndex] ?? curLayout.bands[0] ?? preferredBand;
+  if (!curLayout.bands.length) return pref;
+  if (t1 >= pref.startT - 1e-9 && t0 <= pref.endT + 1e-9) return pref;
+  return resolveBandForTime(curLayout, (t0 + t1) * 0.5, pref);
+}
+
+function resolveSingleEdgeInputBand(
+  curLayout: ScoreLayout,
+  y: number,
+  originBand: BandLayout,
+  minAllowed: number,
+  maxAllowed: number,
+  fromSpec: boolean
+): { inputBand: BandLayout; isOriginBand: boolean } {
+  const orig = curLayout.bands[originBand.bandIndex] ?? curLayout.bands[0] ?? originBand;
+  const spansMultipleBands =
+    curLayout.bands.length > 1 &&
+    (minAllowed < orig.startT - 1e-6 || maxAllowed > orig.endT + 1e-6);
+  if (spansMultipleBands) {
+    for (const b of curLayout.bands) {
+      if (b.bandIndex === orig.bandIndex) continue;
+      if (b.endT <= minAllowed + 1e-6 || b.startT >= maxAllowed - 1e-6) continue;
+      const inZone = fromSpec
+        ? y >= b.linearY + 4 && y <= b.linearY + b.linearH - 4
+        : y >= b.tiersTopY + 4 && y <= b.tiersBottomY - 4;
+      if (inZone) {
+        return { inputBand: b, isOriginBand: false };
+      }
+    }
+  }
+  return { inputBand: orig, isOriginBand: true };
 }
 
 function resolveBandAtY(curLayout: ScoreLayout, y: number, fallbackBand: BandLayout): BandLayout {
@@ -354,6 +503,172 @@ function resolveBandAtY(curLayout: ScoreLayout, y: number, fallbackBand: BandLay
   return best;
 }
 
+function isSpaceReboundToOtherAction(
+  mode: 'read' | 'edit',
+  overrides?: Record<string, string[]>
+): boolean {
+  if (!overrides) return false;
+  for (const group of SHORTCUT_GROUPS) {
+    for (const entry of group.entries) {
+      if (entry.id === 'play-toggle' || entry.rebindable === false) continue;
+      const scope = entry.scope ?? 'all';
+      if (mode === 'read' && scope === 'edit') continue;
+      if (mode === 'edit' && scope === 'read') continue;
+      const effKeys = getEffectiveKeys(entry.id, overrides);
+      if (effKeys.some((k) => normalizeKeyCombo(k) === 'Space')) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function matchesAltVariantOfShortcut(
+  id: string,
+  e: KeyboardEvent,
+  overrides?: Record<string, string[]>
+): boolean {
+  if (!e.altKey) return false;
+  const keys = getEffectiveKeys(id, overrides);
+  for (const k of keys) {
+    const norm = normalizeKeyCombo(k);
+    if (!norm || norm.startsWith('Alt+') || norm.includes('+Alt+')) continue;
+    if (matchesKeyCombo(`Alt+${norm}`, e)) return true;
+  }
+  return false;
+}
+
+function resolvePhysicalBaseKey(ev: KeyboardEvent): string {
+  const code = ev.code || '';
+  const letter = /^Key([A-Z])$/.exec(code);
+  if (letter) return letter[1];
+  const digit = /^Digit([0-9])$/.exec(code);
+  if (digit) return digit[1];
+  return normalizeKeyCombo(ev.key || '');
+}
+
+function matchesZeroCrossingHoldDown(
+  ev: KeyboardEvent,
+  isDragging: boolean,
+  overrides?: Record<string, string[]>
+): boolean {
+  const effKeys = getEffectiveKeys('snap-zero-crossing', overrides);
+  if (effKeys.length === 0) return false;
+  if (matchesShortcut('snap-zero-crossing', ev, overrides)) return true;
+  if (!isDragging) return false;
+  const baseKey = resolvePhysicalBaseKey(ev);
+  if (!baseKey) return false;
+  for (const k of effKeys) {
+    const norm = normalizeKeyCombo(k);
+    if (!norm) continue;
+    if (!norm.includes('+') && norm === baseKey) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesZeroCrossingHoldUp(
+  ev: KeyboardEvent,
+  overrides?: Record<string, string[]>
+): boolean {
+  const effKeys = getEffectiveKeys('snap-zero-crossing', overrides);
+  if (effKeys.length === 0) return true;
+  const baseKey = resolvePhysicalBaseKey(ev);
+  for (const k of effKeys) {
+    const norm = normalizeKeyCombo(k);
+    if (!norm) continue;
+    const parts = norm.split('+');
+    const mainKey = parts[parts.length - 1];
+    if (baseKey && mainKey === baseKey) return true;
+    if (parts.includes('Alt') && ev.key === 'Alt') return true;
+    if (parts.includes('Shift') && ev.key === 'Shift') return true;
+    if (parts.includes('Mod') && (ev.key === 'Control' || ev.key === 'Meta')) return true;
+  }
+  return false;
+}
+
+function createZeroCrossingDragGate(retrigger: (cx: number, cy: number) => void) {
+  let inFlight = false;
+  let pending: { cx: number; cy: number } | null = null;
+  let cancelled = false;
+
+  return {
+    isInFlight: () => inFlight,
+    queueLatest: (cx: number, cy: number) => {
+      if (!cancelled) {
+        pending = { cx, cy };
+      }
+    },
+    clearPending: () => {
+      pending = null;
+    },
+    cancel: () => {
+      cancelled = true;
+      pending = null;
+    },
+    run: async (sessionId: number, targetT: number, windowSec: number): Promise<number | null> => {
+      if (cancelled) return null;
+      inFlight = true;
+      try {
+        const zt = await getPlatformBridge().findZeroCrossing(sessionId, targetT, windowSec);
+        if (cancelled) return null;
+        return zt;
+      } catch {
+        return null;
+      } finally {
+        inFlight = false;
+        if (!cancelled && pending) {
+          const next = pending;
+          pending = null;
+          queueMicrotask(() => {
+            if (!cancelled && !inFlight) {
+              retrigger(next.cx, next.cy);
+            }
+          });
+        }
+      }
+    }
+  };
+}
+
+function resolveSmartSplitBarTierIndex(
+  tg: TextGrid,
+  bar: Pick<
+    SmartSplitBarState,
+    | 'tierIndex'
+    | 'tierName'
+    | 'originalXmin'
+    | 'originalXmax'
+    | 'activeXmin'
+    | 'activeXmax'
+    | 'cuts'
+    | 'cutConfidences'
+    | 'pinnedCutTimes'
+  >
+): number {
+  const direct = tg.tiers[bar.tierIndex];
+  if (direct && direct.kind === 'intervalTier' && direct.name === bar.tierName) {
+    return bar.tierIndex;
+  }
+  const matches: number[] = [];
+  for (let ti = 0; ti < tg.tiers.length; ti++) {
+    const t = tg.tiers[ti];
+    if (t.kind !== 'intervalTier' || t.name !== bar.tierName) continue;
+    const synced = syncReviewCutsWithIntervals(t.intervals, {
+      originalXmin: bar.originalXmin,
+      originalXmax: bar.originalXmax,
+      activeXmin: bar.activeXmin,
+      activeXmax: bar.activeXmax,
+      prevCuts: bar.cuts,
+      prevConfidences: bar.cutConfidences,
+      prevPinnedCutTimes: bar.pinnedCutTimes
+    });
+    if (synced) matches.push(ti);
+  }
+  return matches.length === 1 ? matches[0] : -1;
+}
+
 function getTargetIntervalTierIndex(
   tg: TextGrid,
   selection: EditorSelection,
@@ -361,25 +676,30 @@ function getTargetIntervalTierIndex(
   hiddenTierIndices: number[],
   fallbackFinest = -1
 ): number {
+  const hiddenSet = new Set(hiddenTierIndices);
   if (
     selection &&
     'tierIndex' in selection &&
+    !hiddenSet.has(selection.tierIndex) &&
     tg.tiers[selection.tierIndex]?.kind === 'intervalTier'
   ) {
     return selection.tierIndex;
   }
-  if (tg.tiers[lastActiveTierIndex]?.kind === 'intervalTier') {
+  if (
+    !hiddenSet.has(lastActiveTierIndex) &&
+    tg.tiers[lastActiveTierIndex]?.kind === 'intervalTier'
+  ) {
     return lastActiveTierIndex;
   }
-  if (fallbackFinest >= 0 && tg.tiers[fallbackFinest]?.kind === 'intervalTier') {
+  if (
+    fallbackFinest >= 0 &&
+    !hiddenSet.has(fallbackFinest) &&
+    tg.tiers[fallbackFinest]?.kind === 'intervalTier'
+  ) {
     return fallbackFinest;
   }
-  const hiddenSet = new Set(hiddenTierIndices);
   for (let i = 0; i < tg.tiers.length; i++) {
     if (tg.tiers[i].kind === 'intervalTier' && !hiddenSet.has(i)) return i;
-  }
-  for (let i = 0; i < tg.tiers.length; i++) {
-    if (tg.tiers[i].kind === 'intervalTier') return i;
   }
   return -1;
 }
@@ -390,22 +710,23 @@ function getTargetTextTierIndex(
   lastActiveTierIndex: number,
   hiddenTierIndices: number[]
 ): number {
+  const hiddenSet = new Set(hiddenTierIndices);
   if (
     selection &&
     'tierIndex' in selection &&
+    !hiddenSet.has(selection.tierIndex) &&
     tg.tiers[selection.tierIndex]?.kind === 'textTier'
   ) {
     return selection.tierIndex;
   }
-  if (tg.tiers[lastActiveTierIndex]?.kind === 'textTier') {
+  if (
+    !hiddenSet.has(lastActiveTierIndex) &&
+    tg.tiers[lastActiveTierIndex]?.kind === 'textTier'
+  ) {
     return lastActiveTierIndex;
   }
-  const hiddenSet = new Set(hiddenTierIndices);
   for (let i = 0; i < tg.tiers.length; i++) {
     if (tg.tiers[i].kind === 'textTier' && !hiddenSet.has(i)) return i;
-  }
-  for (let i = 0; i < tg.tiers.length; i++) {
-    if (tg.tiers[i].kind === 'textTier') return i;
   }
   return -1;
 }
@@ -488,16 +809,53 @@ function getBoundaryDragBounds(
   tg: TextGrid,
   tierIndex: number,
   oldT: number,
-  shared: boolean
+  shared: boolean,
+  hiddenTierIndices: number[] = []
 ): { minAllowed: number; maxAllowed: number } {
   let minAllowed = -Infinity;
   let maxAllowed = Infinity;
   if (shared) {
-    for (const t of tg.tiers) {
-      if (t.kind === 'intervalTier') {
-        const b = getBoundaryBoundsForTier(t, oldT);
-        minAllowed = Math.max(minAllowed, b.minAllowed);
-        maxAllowed = Math.min(maxAllowed, b.maxAllowed);
+    const SPINE_TOL = 1e-4;
+    const hiddenSet = new Set(hiddenTierIndices);
+    const allHidden = tg.tiers.length > 0 && tg.tiers.every((_, i) => hiddenSet.has(i));
+    for (let ti = 0; ti < tg.tiers.length; ti++) {
+      if (!allHidden && hiddenSet.has(ti) && ti !== tierIndex) continue;
+      const t = tg.tiers[ti];
+      if (t.kind !== 'intervalTier' || t.intervals.length === 0) continue;
+      const firstIv = t.intervals[0];
+      const lastIv = t.intervals[t.intervals.length - 1];
+      if (Math.abs(oldT - t.xmin) <= SPINE_TOL) {
+        if (
+          firstIv &&
+          Math.abs(firstIv.xmin - t.xmin) <= SPINE_TOL &&
+          firstIv.text.trim() !== ''
+        ) {
+          minAllowed = Math.max(minAllowed, t.xmin);
+          maxAllowed = Math.min(maxAllowed, firstIv.xmax - 1e-6);
+        }
+        continue;
+      }
+      if (Math.abs(oldT - t.xmax) <= SPINE_TOL) {
+        if (
+          lastIv &&
+          Math.abs(lastIv.xmax - t.xmax) <= SPINE_TOL &&
+          lastIv.text.trim() !== ''
+        ) {
+          minAllowed = Math.max(minAllowed, lastIv.xmin + 1e-6);
+          maxAllowed = Math.min(maxAllowed, t.xmax);
+        }
+        continue;
+      }
+      for (const iv of t.intervals) {
+        if (iv.xmax <= iv.xmin) continue;
+        const dMin = Math.abs(iv.xmin - oldT);
+        const dMax = Math.abs(iv.xmax - oldT);
+        if (dMax <= SPINE_TOL && dMax <= dMin) {
+          minAllowed = Math.max(minAllowed, iv.xmin + 1e-6);
+        }
+        if (dMin <= SPINE_TOL && dMin < dMax) {
+          maxAllowed = Math.min(maxAllowed, iv.xmax - 1e-6);
+        }
       }
     }
   } else {
@@ -750,7 +1108,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const hiddenTierIndices = useEditorStore((s) => s.hiddenTierIndices);
     const playRange = useEditorStore((s) => s.playRange);
     const setPlayRange = useEditorStore((s) => s.setPlayRange);
-    const currentTime = useEditorStore((s) => s.currentTime);
+    const currentTimeRef = useRef<number>(useEditorStore.getState().currentTime);
     const setPlaybackTime = useEditorStore((s) => s.setPlaybackTime);
     const showPlayhead = useEditorStore((s) => s.showPlayhead);
     const playing = useEditorStore((s) => s.playing);
@@ -865,6 +1223,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const altKeyDownRef = useRef(false);
     const shiftKeyDownRef = useRef(false);
     const draggingRef = useRef(false);
+    const activeDragCancelRef = useRef<(() => void) | null>(null);
+    const hoverRafRef = useRef<number | null>(null);
+    const pendingHoverEventRef = useRef<{
+      clientX: number;
+      clientY: number;
+      shiftKey: boolean;
+      altKey: boolean;
+      target: Element | null;
+    } | null>(null);
     const spacePanRef = useRef<{
       held: boolean;
       dragging: boolean;
@@ -1012,6 +1379,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const [inlineTarget, setInlineTarget] = useState<InlineTarget | null>(null);
     const [inlineBox, setInlineBox] = useState<(BoxRect & { align: 'center' | 'left' }) | null>(null);
     const [inlineVal, setInlineVal] = useState('');
+    const inlineValRef = useRef('');
+    inlineValRef.current = inlineVal;
+    const inlineOwnerRef = useRef<{
+      tabId: string;
+      corpusEntryId: string | null;
+      origXmin?: number;
+      origXmax?: number;
+      origTime?: number;
+    } | null>(null);
 
     // Refs to break circular callbacks with useIpaIme & stationary modifier hover refresh
     const closeInlineRef = useRef<(commit: boolean) => void>(() => {});
@@ -1021,6 +1397,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const refreshHoverGuideRef = useRef<() => void>(() => {});
     const inlineTargetRef = useRef<InlineTarget | null>(null);
     inlineTargetRef.current = inlineTarget;
+    const ipaImeRef = useRef<ReturnType<typeof useIpaIme> | null>(null);
 
     const exitSpacePan = useCallback((allowTogglePlay: boolean) => {
       const pan = spacePanRef.current;
@@ -1064,12 +1441,29 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       };
     }, [exitSpacePan]);
 
-    // Exit Space-pan cleanly if any modal opens
+    // Force-cancel active canvas drags & exit Space-pan cleanly if any modal opens
     useEffect(() => {
-      if (exportOpen || posterOpen || aboutOpen || shortcutsOpen) {
+      if (exportOpen || posterOpen || aboutOpen || shortcutsOpen || splitEqualDialog) {
+        activeDragCancelRef.current?.();
         exitSpacePan(false);
       }
-    }, [exportOpen, posterOpen, aboutOpen, shortcutsOpen, exitSpacePan]);
+    }, [exportOpen, posterOpen, aboutOpen, shortcutsOpen, splitEqualDialog, exitSpacePan]);
+
+    // Ensure active drags & pending hover rAF are cancelled on unmount
+    useEffect(() => {
+      return () => {
+        activeDragCancelRef.current?.();
+        if (hoverRafRef.current !== null) {
+          cancelAnimationFrame(hoverRafRef.current);
+          hoverRafRef.current = null;
+        }
+      };
+    }, []);
+
+    // Reset held zero-crossing flag if custom shortcuts change
+    useEffect(() => {
+      zKeyDownRef.current = false;
+    }, [customShortcuts]);
 
     const handleInlineUnhandledKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (isComposingEvent(e)) return;
@@ -1102,6 +1496,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (cur) stepSelectionRef.current(e.key === 'ArrowUp' ? -1 : 1, 'y', true, cur);
         }
       } else if (isEnter && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const lastCompEnd = ipaImeRef.current?.lastCompositionEndAtRef.current ?? -Infinity;
+        if (
+          e.keyCode === 229 ||
+          e.nativeEvent.keyCode === 229 ||
+          performance.now() - lastCompEnd < 80
+        ) {
+          if (e.keyCode !== 229 && e.nativeEvent.keyCode !== 229) {
+            e.preventDefault();
+          }
+          e.stopPropagation();
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         closeInlineRef.current(true);
@@ -1115,6 +1521,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       active: Boolean(inlineTarget),
       onUnhandledKeyDown: handleInlineUnhandledKeyDown
     });
+    ipaImeRef.current = ipaIme;
 
     // Context menu state
     const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
@@ -1145,8 +1552,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       []
     );
 
-    // Clear transient UI overlays when switching / closing document tabs or corpus entries
+    // Clear transient UI overlays & force-cancel active drags / inline session when switching tabs or corpus entries
     useEffect(() => {
+      activeDragCancelRef.current?.();
+      ipaImeRef.current?.reset();
+      inlineTargetRef.current = null;
+      inlineOwnerRef.current = null;
       pendingDragAnchorRef.current = null;
       pendingInlineOpenRef.current = null;
       hoverSnapRef.current = null;
@@ -1197,8 +1608,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           saved.tabId === st.activeTabId &&
           saved.corpusEntryId === st.corpusActiveEntryId
         ) {
-          const tier = st.tg.tiers[saved.tierIndex];
-          if (tier && tier.kind === 'intervalTier') {
+          const resolvedTi = resolveSmartSplitBarTierIndex(st.tg, saved);
+          const tier = resolvedTi >= 0 ? st.tg.tiers[resolvedTi] : undefined;
+          if (tier && tier.kind === 'intervalTier' && tier.name === saved.tierName) {
             const synced = syncReviewCutsWithIntervals(tier.intervals, {
               originalXmin: saved.originalXmin,
               originalXmax: saved.originalXmax,
@@ -1211,6 +1623,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             if (synced) {
               const restored: SmartSplitBarState = {
                 ...cloneSmartSplitBar(saved),
+                tierIndex: resolvedTi,
+                tierName: tier.name,
                 startItemIndex: synced.startItemIndex,
                 currentCount: synced.currentCount,
                 cuts: saved.usedAcoustic ? synced.cuts : [],
@@ -1253,8 +1667,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         return;
       }
 
-      const tier = st.tg.tiers[curBar.tierIndex];
-      if (!tier || tier.kind !== 'intervalTier') {
+      const resolvedTi = resolveSmartSplitBarTierIndex(st.tg, curBar);
+      const tier = resolvedTi >= 0 ? st.tg.tiers[resolvedTi] : undefined;
+      if (!tier || tier.kind !== 'intervalTier' || tier.name !== curBar.tierName) {
         smartSplitBarRef.current = null;
         setSmartSplitBar(null);
         setHoveredReviewIntervalIdx(null);
@@ -1279,6 +1694,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       const nextBar: SmartSplitBarState = {
         ...curBar,
+        tierIndex: resolvedTi,
+        tierName: tier.name,
         startItemIndex: synced.startItemIndex,
         currentCount: synced.currentCount,
         cuts: curBar.usedAcoustic ? synced.cuts : [],
@@ -1310,8 +1727,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (matchIdx === -1) return;
 
         const postState = useEditorStore.getState();
+        if (
+          postState.activeTabId !== bar.tabId ||
+          postState.corpusActiveEntryId !== bar.corpusEntryId
+        ) {
+          return;
+        }
         const postTier = postState.tg.tiers[tierIndex];
-        if (!postTier || postTier.kind !== 'intervalTier') return;
+        if (!postTier || postTier.kind !== 'intervalTier' || postTier.name !== bar.tierName) return;
 
         const range = findIntervalRangeByBounds(
           postTier.intervals,
@@ -1394,6 +1817,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, candidate.texts);
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
+              audioOffset: startState.audioOffset,
               xmin: ivSnapshot.xmin,
               xmax: ivSnapshot.xmax,
               granularity: candidate.granularity,
@@ -1460,6 +1884,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               originCursor,
               originEntryId,
               tierIndex,
+              tierName: postTier?.name ?? '',
               startItemIndex: itemIndex,
               currentCount: candidate.texts.length,
               originalXmin: ivSnapshot.xmin,
@@ -1523,6 +1948,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, texts);
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
+              audioOffset: startState.audioOffset,
               xmin: dlg.xmin,
               xmax: dlg.xmax,
               granularity,
@@ -1604,6 +2030,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               originCursor,
               originEntryId,
               tierIndex: dlg.tierIndex,
+              tierName: postTier?.name ?? dlg.tierName,
               startItemIndex: dlg.itemIndex,
               currentCount: texts.length,
               originalXmin: dlg.xmin,
@@ -1639,6 +2066,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       async (nextCandidate: SmartSplitCandidate) => {
         const bar = smartSplitBarRef.current;
         if (!bar || bar.busy) return;
+        const initState = useEditorStore.getState();
+        const initTier = initState.tg.tiers[bar.tierIndex];
+        if (
+          initState.activeTabId !== bar.tabId ||
+          initState.corpusActiveEntryId !== bar.corpusEntryId ||
+          !initTier ||
+          initTier.kind !== 'intervalTier' ||
+          initTier.name !== bar.tierName
+        ) {
+          commitSmartSplitBarState(null);
+          return;
+        }
         const seq = ++smartSplitRunSeqRef.current;
 
         let cuts: number[] | null = null;
@@ -1655,6 +2094,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             );
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
+              audioOffset: initState.audioOffset,
               xmin: bar.originalXmin,
               xmax: bar.originalXmax,
               granularity: nextCandidate.granularity,
@@ -1680,7 +2120,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (
             latest.docVersion !== bar.docVersionAtCommit ||
             latest.activeTabId !== bar.tabId ||
-            latest.corpusActiveEntryId !== bar.corpusEntryId
+            latest.corpusActiveEntryId !== bar.corpusEntryId ||
+            latest.tg.tiers[bar.tierIndex]?.name !== bar.tierName
           ) {
             commitSmartSplitBarState(null);
             return;
@@ -1746,7 +2187,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       if (!bar || bar.busy || !bar.usedAcoustic) return;
       const curState = useEditorStore.getState();
       const curTier = curState.tg.tiers[bar.tierIndex];
-      if (!curTier || curTier.kind !== 'intervalTier') {
+      if (
+        curState.activeTabId !== bar.tabId ||
+        curState.corpusActiveEntryId !== bar.corpusEntryId ||
+        !curTier ||
+        curTier.kind !== 'intervalTier' ||
+        curTier.name !== bar.tierName
+      ) {
         commitSmartSplitBarState(null);
         return;
       }
@@ -1795,7 +2242,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (cutIndex < 0 || cutIndex >= bar.cuts.length) return;
         const preState = useEditorStore.getState();
         const preTier = preState.tg.tiers[bar.tierIndex];
-        if (!preTier || preTier.kind !== 'intervalTier') return;
+        if (
+          preState.activeTabId !== bar.tabId ||
+          preState.corpusActiveEntryId !== bar.corpusEntryId ||
+          !preTier ||
+          preTier.kind !== 'intervalTier' ||
+          preTier.name !== bar.tierName
+        ) {
+          commitSmartSplitBarState(null);
+          return;
+        }
 
         // Resolve exact interval boundary time so deleteBoundaryAt matches bit-for-bit
         const exactIv = preTier.intervals.find((iv) => Math.abs(iv.xmax - cutTime) <= 1e-4);
@@ -1850,7 +2306,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (!bar || bar.busy || !bar.usedAcoustic) return;
         const curState = useEditorStore.getState();
         const tier = curState.tg.tiers[bar.tierIndex];
-        if (!tier || tier.kind !== 'intervalTier') return;
+        if (
+          curState.activeTabId !== bar.tabId ||
+          curState.corpusActiveEntryId !== bar.corpusEntryId ||
+          !tier ||
+          tier.kind !== 'intervalTier' ||
+          tier.name !== bar.tierName
+        ) {
+          commitSmartSplitBarState(null);
+          return;
+        }
 
         const range = findIntervalRangeByBounds(tier.intervals, bar.originalXmin, bar.originalXmax);
         if (!range) return;
@@ -1913,7 +2378,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (!bar || bar.busy || bar.originalTokens.length < 2) return;
         const curState = useEditorStore.getState();
         const curTier = curState.tg.tiers[bar.tierIndex];
-        if (!curTier || curTier.kind !== 'intervalTier') return;
+        if (
+          curState.activeTabId !== bar.tabId ||
+          curState.corpusActiveEntryId !== bar.corpusEntryId ||
+          !curTier ||
+          curTier.kind !== 'intervalTier' ||
+          curTier.name !== bar.tierName
+        ) {
+          commitSmartSplitBarState(null);
+          return;
+        }
 
         const activeRange = findIntervalRangeByBounds(
           curTier.intervals,
@@ -1960,6 +2434,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             const pauseAfterIndices = detectPauseAfterTokenIndices(bar.originalSourceText, tokens);
             const res = await alignSplitBoundariesAcoustically({
               audioBuffer,
+              audioOffset: curState.audioOffset,
               xmin: newActiveXmin,
               xmax: newActiveXmax,
               granularity: bar.activeCandidate.granularity,
@@ -1980,9 +2455,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (
             latest.docVersion !== startDocVersion ||
             latest.activeTabId !== bar.tabId ||
-            latest.corpusActiveEntryId !== bar.corpusEntryId
+            latest.corpusActiveEntryId !== bar.corpusEntryId ||
+            latest.tg.tiers[bar.tierIndex]?.name !== bar.tierName
           ) {
-            setSmartSplitBar((prev) => (prev ? { ...prev, busy: false } : null));
+            commitSmartSplitBarState(null);
             return;
           }
 
@@ -2075,7 +2551,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       if (!bar || bar.busy || bar.originalTokens.length === 0) return;
       const curState = useEditorStore.getState();
       const curTier = curState.tg.tiers[bar.tierIndex];
-      if (!curTier || curTier.kind !== 'intervalTier') return;
+      if (
+        curState.activeTabId !== bar.tabId ||
+        curState.corpusActiveEntryId !== bar.corpusEntryId ||
+        !curTier ||
+        curTier.kind !== 'intervalTier' ||
+        curTier.name !== bar.tierName
+      ) {
+        commitSmartSplitBarState(null);
+        return;
+      }
 
       const activeRange = findIntervalRangeByBounds(
         curTier.intervals,
@@ -2133,7 +2618,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
       const curState = useEditorStore.getState();
       const curTier = curState.tg.tiers[bar.tierIndex];
-      if (!curTier || curTier.kind !== 'intervalTier') {
+      if (
+        curState.activeTabId !== bar.tabId ||
+        curState.corpusActiveEntryId !== bar.corpusEntryId ||
+        !curTier ||
+        curTier.kind !== 'intervalTier' ||
+        curTier.name !== bar.tierName
+      ) {
         commitSmartSplitBarState(null);
         return;
       }
@@ -2185,6 +2676,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         );
         const res = await alignSplitBoundariesAcoustically({
           audioBuffer,
+          audioOffset: curState.audioOffset,
           xmin: bar.activeXmin,
           xmax: bar.activeXmax,
           granularity: bar.activeCandidate.granularity,
@@ -2199,7 +2691,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (
           latest.docVersion !== bar.docVersionAtCommit ||
           latest.activeTabId !== bar.tabId ||
-          latest.corpusActiveEntryId !== bar.corpusEntryId
+          latest.corpusActiveEntryId !== bar.corpusEntryId ||
+          latest.tg.tiers[bar.tierIndex]?.name !== bar.tierName
         ) {
           commitSmartSplitBarState(null);
           return;
@@ -2378,6 +2871,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, targetTexts);
         const res = await alignSplitBoundariesAcoustically({
           audioBuffer,
+          audioOffset: startState.audioOffset,
           xmin: spanXmin,
           xmax: spanXmax,
           granularity,
@@ -2428,6 +2922,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           originCursor,
           originEntryId,
           tierIndex: unit.tierIndex,
+          tierName: postTier?.name ?? tier.name,
           startItemIndex: startIndex,
           currentCount: targetTexts.length,
           originalXmin: spanXmin,
@@ -2467,6 +2962,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     // Close inline editor & drag overlays immediately when entering read-only mode
     useEffect(() => {
       if (mode === 'read') {
+        activeDragCancelRef.current?.();
         pendingInlineOpenRef.current = null;
         hoverSnapRef.current = null;
         svgRef.current?.classList.remove('shift-split');
@@ -2642,83 +3138,159 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       autoSwitchedToSingleRef.current = false;
     }, [activeTabId]);
 
-    // Playhead Auto-Follow Scroll (throttled cleanly; half-open [startT, endT) band lookup + tall-band guard prevents bounce/jitter)
-    useEffect(() => {
-      if (!playing || !followPlayhead || !Number.isFinite(currentTime)) return;
-      const now = performance.now();
-      if (now - lastAutoScrollMsRef.current < 240) return;
+    const syncPlayheadDom = useCallback(
+      (
+        t: number,
+        isVisible: boolean,
+        curPlayRange: { start: number; end: number } | null
+      ) => {
+        const svg = svgRef.current;
+        const curLayout = layoutRef.current;
+        if (!svg) return;
+        const interG = svg.querySelector('#interactive-layer');
+        if (!interG) return;
+        let phLayer = interG.querySelector('#playhead-live-layer');
+        if (!phLayer) {
+          phLayer = svgEl('g', { id: 'playhead-live-layer' }, interG);
+        }
+        while (phLayer.firstChild) phLayer.removeChild(phLayer.firstChild);
+        if (!isVisible || !Number.isFinite(t) || curLayout.bands.length === 0) return;
 
-      const stageEl = stageRef.current;
-      const sheetEl = sheetRef.current;
-      if (!stageEl || !sheetEl || layout.bands.length === 0) return;
-
-      const lastBandIdx = layout.bands.length - 1;
-      const band =
-        layout.bands.find(
-          (b, idx) =>
-            currentTime >= b.startT &&
-            (idx === lastBandIdx ? currentTime <= b.endT : currentTime < b.endT)
-        ) ?? (layout.bands.length === 1 ? layout.bands[0] : undefined);
-      if (!band) return;
-
-      const zStage = getElementRectScale(stageEl);
-      const zSheet = getElementRectScale(sheetEl);
-      const stageRect = stageEl.getBoundingClientRect();
-      const sheetRect = sheetEl.getBoundingClientRect();
-      const x = elasticXInBand(band, currentTime);
-      const pxInStage = (sheetRect.left + x * zSheet - stageRect.left) / zStage;
-      const bandTopInStage = (sheetRect.top + band.linearY * zSheet - stageRect.top) / zStage;
-      const bandBotInStage = (sheetRect.top + band.tiersBottomY * zSheet - stageRect.top) / zStage;
-
-      const viewW = stageEl.clientWidth;
-      const viewH = stageEl.clientHeight;
-      const maxScrollLeft = Math.max(0, stageEl.scrollWidth - viewW);
-      const maxScrollTop = Math.max(0, stageEl.scrollHeight - viewH);
-      const marginX = Math.min(84, viewW * 0.18);
-      const marginY = 24;
-
-      let nextLeft = stageEl.scrollLeft;
-      let nextTop = stageEl.scrollTop;
-
-      if (maxScrollLeft > 0 && (pxInStage < marginX || pxInStage > viewW - marginX)) {
-        nextLeft = Math.max(
-          0,
-          Math.min(maxScrollLeft, stageEl.scrollLeft + (pxInStage - viewW * 0.25))
+        const isRangeEndEdge = Boolean(
+          curPlayRange &&
+            curPlayRange.end > curPlayRange.start &&
+            Math.abs(t - curPlayRange.end) < 1e-9
         );
-      }
-
-      if (maxScrollTop > 0) {
-        const bandH = Math.max(0, bandBotInStage - bandTopInStage);
-        if (bandH >= viewH - marginY * 2) {
-          // Tall band (taller than or nearly filling #stage): only scroll if the band isn't already covering the viewport
-          const alreadyCoveringView = bandTopInStage <= viewH * 0.35 && bandBotInStage >= viewH * 0.65;
-          if (!alreadyCoveringView) {
-            nextTop = Math.max(
-              0,
-              Math.min(maxScrollTop, stageEl.scrollTop + (bandTopInStage - 16))
-            );
-          }
-        } else if (bandTopInStage < marginY) {
-          nextTop = Math.max(
-            0,
-            Math.min(maxScrollTop, stageEl.scrollTop + (bandTopInStage - marginY))
-          );
-        } else if (bandBotInStage > viewH - marginY) {
-          nextTop = Math.max(
-            0,
-            Math.min(maxScrollTop, stageEl.scrollTop + (bandBotInStage - (viewH - marginY)))
+        const lastBandIdx = curLayout.bands.length - 1;
+        for (let bi = 0; bi < curLayout.bands.length; bi++) {
+          const band = curLayout.bands[bi];
+          const inBand = isRangeEndEdge
+            ? (bi === 0 ? t >= band.startT : t > band.startT) && t <= band.endT
+            : t >= band.startT && (bi === lastBandIdx ? t <= band.endT : t < band.endT);
+          if (!inBand && !(curLayout.bands.length === 1 && t === band.startT)) continue;
+          const lx = band.linearXForTime(t);
+          renderTimePolyline(phLayer, band, t, band.linearY - 2, band.tiersBottomY + 2, {
+            stroke: '#B91C1C',
+            strokeWidth: 1.6,
+            hideTicks: curLayout.hideTicks
+          });
+          svgEl(
+            'polygon',
+            {
+              points: `${lx - 4},${band.linearY - 5} ${lx + 4},${band.linearY - 5} ${lx},${band.linearY}`,
+              fill: '#B91C1C'
+            },
+            phLayer
           );
         }
-      }
+      },
+      []
+    );
 
-      const needsScroll =
-        Math.abs(nextLeft - stageEl.scrollLeft) > 8 || Math.abs(nextTop - stageEl.scrollTop) > 8;
+    const maybeAutoFollowPlayhead = useCallback(
+      (t: number, isPlaying: boolean, shouldFollow: boolean) => {
+        if (!isPlaying || !shouldFollow || !Number.isFinite(t)) return;
+        const now = performance.now();
+        if (now - lastAutoScrollMsRef.current < 240) return;
 
-      if (needsScroll) {
-        lastAutoScrollMsRef.current = now;
-        stageEl.scrollTo({ left: nextLeft, top: nextTop, behavior: 'smooth' });
-      }
-    }, [playing, followPlayhead, currentTime, layout, canvasScale]);
+        const curLayout = layoutRef.current;
+        const stageEl = stageRef.current;
+        const sheetEl = sheetRef.current;
+        if (!stageEl || !sheetEl || curLayout.bands.length === 0) return;
+
+        const lastBandIdx = curLayout.bands.length - 1;
+        const band =
+          curLayout.bands.find(
+            (b, idx) =>
+              t >= b.startT && (idx === lastBandIdx ? t <= b.endT : t < b.endT)
+          ) ?? (curLayout.bands.length === 1 ? curLayout.bands[0] : undefined);
+        if (!band) return;
+
+        const zStage = getElementRectScale(stageEl);
+        const zSheet = getElementRectScale(sheetEl);
+        const stageRect = stageEl.getBoundingClientRect();
+        const sheetRect = sheetEl.getBoundingClientRect();
+        const x = elasticXInBand(band, t);
+        const pxInStage = (sheetRect.left + x * zSheet - stageRect.left) / zStage;
+        const bandTopInStage = (sheetRect.top + band.linearY * zSheet - stageRect.top) / zStage;
+        const bandBotInStage = (sheetRect.top + band.tiersBottomY * zSheet - stageRect.top) / zStage;
+
+        const viewW = stageEl.clientWidth;
+        const viewH = stageEl.clientHeight;
+        const maxScrollLeft = Math.max(0, stageEl.scrollWidth - viewW);
+        const maxScrollTop = Math.max(0, stageEl.scrollHeight - viewH);
+        const marginX = Math.min(84, viewW * 0.18);
+        const marginY = 24;
+
+        let nextLeft = stageEl.scrollLeft;
+        let nextTop = stageEl.scrollTop;
+
+        if (maxScrollLeft > 0 && (pxInStage < marginX || pxInStage > viewW - marginX)) {
+          nextLeft = Math.max(
+            0,
+            Math.min(maxScrollLeft, stageEl.scrollLeft + (pxInStage - viewW * 0.25))
+          );
+        }
+
+        if (maxScrollTop > 0) {
+          const bandH = Math.max(0, bandBotInStage - bandTopInStage);
+          if (bandH >= viewH - marginY * 2) {
+            const alreadyCoveringView = bandTopInStage <= viewH * 0.35 && bandBotInStage >= viewH * 0.65;
+            if (!alreadyCoveringView) {
+              nextTop = Math.max(
+                0,
+                Math.min(maxScrollTop, stageEl.scrollTop + (bandTopInStage - 16))
+              );
+            }
+          } else if (bandTopInStage < marginY) {
+            nextTop = Math.max(
+              0,
+              Math.min(maxScrollTop, stageEl.scrollTop + (bandTopInStage - marginY))
+            );
+          } else if (bandBotInStage > viewH - marginY) {
+            nextTop = Math.max(
+              0,
+              Math.min(maxScrollTop, stageEl.scrollTop + (bandBotInStage - (viewH - marginY)))
+            );
+          }
+        }
+
+        const needsScroll =
+          Math.abs(nextLeft - stageEl.scrollLeft) > 8 || Math.abs(nextTop - stageEl.scrollTop) > 8;
+
+        if (needsScroll) {
+          lastAutoScrollMsRef.current = now;
+          stageEl.scrollTo({ left: nextLeft, top: nextTop, behavior: 'smooth' });
+        }
+      },
+      []
+    );
+
+    // Lightweight 60fps store subscription: updates playhead SVG DOM & auto-follow directly without React re-renders
+    useEffect(() => {
+      const init = useEditorStore.getState();
+      currentTimeRef.current = init.currentTime;
+      syncPlayheadDom(init.currentTime, init.showPlayhead, init.playRange);
+      const unsub = useEditorStore.subscribe((state, prevState) => {
+        currentTimeRef.current = state.currentTime;
+        if (
+          state.currentTime !== prevState.currentTime ||
+          state.showPlayhead !== prevState.showPlayhead ||
+          state.playRange !== prevState.playRange
+        ) {
+          syncPlayheadDom(state.currentTime, state.showPlayhead, state.playRange);
+        }
+        if (state.currentTime !== prevState.currentTime) {
+          maybeAutoFollowPlayhead(state.currentTime, state.playing, state.followPlayhead);
+        }
+      });
+      return unsub;
+    }, [syncPlayheadDom, maybeAutoFollowPlayhead]);
+
+    // Trigger auto-follow check if playing/followPlayhead/layout/canvasScale toggles mid-playback
+    useEffect(() => {
+      maybeAutoFollowPlayhead(currentTimeRef.current, playing, followPlayhead);
+    }, [playing, followPlayhead, layout, canvasScale, maybeAutoFollowPlayhead]);
 
     // P1-4: Preserve visual screen anchor after boundary/point drag commit triggers elastic layout reflow
     useLayoutEffect(() => {
@@ -2780,6 +3352,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       (async () => {
         const nextMap = new Map<number, string>();
         for (const band of layout.bands) {
+          if (cancelled) return;
           if (band.specH <= 0) continue;
           const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
           const bandDpr = Math.min(dpr, maxBandDpr);
@@ -2787,7 +3360,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
           const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
           let url = specCacheRef.current.get(key);
-          if (!url) {
+          if (url) {
+            // Refresh LRU order on cache hit
+            specCacheRef.current.delete(key);
+            specCacheRef.current.set(key, url);
+          } else {
             const segs = band.linearSegs.map((s) => ({
               x0: s.x0,
               x1: s.x1,
@@ -2806,8 +3383,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               52,
               'warm'
             );
+            if (cancelled) return;
             url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
-            if (url) specCacheRef.current.set(key, url);
+            if (url) {
+              if (specCacheRef.current.has(key)) {
+                specCacheRef.current.delete(key);
+              }
+              specCacheRef.current.set(key, url);
+              while (specCacheRef.current.size > MAX_SPEC_CACHE_ENTRIES) {
+                const oldestKey = specCacheRef.current.keys().next().value;
+                if (oldestKey === undefined) break;
+                specCacheRef.current.delete(oldestKey);
+              }
+            }
           }
           if (url) nextMap.set(band.bandIndex, url);
         }
@@ -2828,6 +3416,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
+      const st = useEditorStore.getState();
       renderScoreSvg(svg, {
         tg,
         layout,
@@ -2841,8 +3430,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         selection,
         multiSelection,
         playRange,
-        currentTime,
-        showPlayhead,
+        currentTime: currentTimeRef.current,
+        showPlayhead: false,
         dragPreview,
         intervalDragPreview,
         screenSpecUrls: specUrls,
@@ -2850,6 +3439,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         showStyleLegendPreview: styleDoc.showLegendInExport,
         vadOverlay
       });
+      syncPlayheadDom(currentTimeRef.current, st.showPlayhead, st.playRange);
     }, [
       tg,
       layout,
@@ -2861,10 +3451,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       f0RangeOverride,
       mode,
       specUrls,
-      styleDoc
+      styleDoc,
+      syncPlayheadDom
     ]);
 
-    // Fast overlay-only updates for playhead, selection, and boundary/interval drag
+    // Fast overlay-only updates for selection, playRange, VAD, and boundary/interval drag (decoupled from 60fps currentTime)
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
@@ -2875,13 +3466,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         selection,
         multiSelection,
         playRange,
-        currentTime,
-        showPlayhead,
+        currentTime: currentTimeRef.current,
+        showPlayhead: false,
         dragPreview,
         intervalDragPreview,
         hasAudio: Boolean(audioName && audioBuffer),
         vadOverlay
       });
+      syncPlayheadDom(currentTimeRef.current, showPlayhead, playRange);
     }, [
       layout,
       tg,
@@ -2889,13 +3481,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       selection,
       multiSelection,
       playRange,
-      currentTime,
       showPlayhead,
       dragPreview,
       intervalDragPreview,
       audioName,
       audioBuffer,
-      vadOverlay
+      vadOverlay,
+      syncPlayheadDom
     ]);
 
     // Cloak underlying SVG text while inline-editing so text never bleeds/doubles behind <textarea>
@@ -3115,95 +3707,126 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     const closeInline = useCallback(
       (commit: boolean) => {
-        if (!inlineTarget) return;
-        const tgt = inlineTarget;
-        const finalVal = commit ? ipaIme.resolvePendingValue() : inlineVal;
-        ipaIme.clearComposing();
+        const tgt = inlineTargetRef.current;
+        if (!tgt) return;
+        const owner = inlineOwnerRef.current;
+        const finalVal = commit ? ipaIme.resolvePendingValue() : inlineValRef.current;
+        ipaIme.reset();
+        inlineTargetRef.current = null;
+        inlineOwnerRef.current = null;
         setInlineTarget(null);
         setInlineBox(null);
 
-        if (commit) {
-          void primeTrigraphString(finalVal, getPlatformBridge()).then(() =>
-            setTrigraphTick((n) => n + 1)
-          );
-          if (tgt.kind === 'interval') {
-            const tier = tg.tiers[tgt.tierIndex];
-            const cur = tier?.intervals[tgt.itemIndex];
-            if (tier && cur && cur.text !== finalVal) {
-              const tierName = formatTierLabel(tier.name, tgt.tierIndex);
-              const oldText = cur.text;
-              const focusT = cur.xmin;
-              commitTgMutation(
-                (_draft, ctx) => {
-                  const dTier = ctx.editTier(tgt.tierIndex);
-                  const target = dTier?.intervals[tgt.itemIndex];
-                  if (!target || target.text === finalVal) return false;
-                  target.text = finalVal;
-                },
-                undefined,
-                {
-                  type: 'edit-interval-text',
-                  title: '编辑区间文本',
-                  detail: `${tierName} · ${formatQuote(oldText)}→${formatQuote(finalVal)}`,
-                  icon: 'edit',
-                  tierName,
-                  focusTime: focusT
-                }
-              );
-            }
-          } else if (tgt.kind === 'point') {
-            const tier = tg.tiers[tgt.tierIndex];
-            const cur = tier?.points[tgt.itemIndex];
-            if (tier && cur && cur.mark !== finalVal) {
-              const tierName = formatTierLabel(tier.name, tgt.tierIndex);
-              const oldMark = cur.mark;
-              const ptTime = cur.number;
-              commitTgMutation(
-                (_draft, ctx) => {
-                  const dTier = ctx.editTier(tgt.tierIndex);
-                  const target = dTier?.points[tgt.itemIndex];
-                  if (!target || target.mark === finalVal) return false;
-                  target.mark = finalVal;
-                },
-                undefined,
-                {
-                  type: 'edit-point-text',
-                  title: '编辑标点文本',
-                  detail: `${tierName} · ${formatTimeSec(ptTime)} ${formatQuote(oldMark)}→${formatQuote(finalVal)}`,
-                  icon: 'edit',
-                  tierName,
-                  focusTime: ptTime
-                }
-              );
-            }
-          } else if (tgt.kind === 'tier-name') {
-            const cur = tg.tiers[tgt.tierIndex];
-            if (cur && cur.name !== finalVal) {
-              const prevName = cur.name;
-              commitTgMutation(
-                (_draft, ctx) => {
-                  const dTier = ctx.editTier(tgt.tierIndex);
-                  if (!dTier || dTier.name === finalVal) return false;
-                  dTier.name = finalVal;
-                },
-                undefined,
-                {
-                  type: 'rename-tier',
-                  title: '重命名层级',
-                  detail: `${formatQuote(prevName)}→${formatQuote(finalVal)}`,
-                  icon: 'edit',
-                  tierName: formatTierLabel(finalVal, tgt.tierIndex)
-                }
-              );
-            }
+        if (!commit) return;
+        const st = useEditorStore.getState();
+        // Never write back an unfocused edit from a previous tab or corpus entry into the newly active document!
+        if (
+          !owner ||
+          st.activeTabId !== owner.tabId ||
+          st.corpusActiveEntryId !== owner.corpusEntryId
+        ) {
+          return;
+        }
+
+        const liveTg = st.tg;
+        void primeTrigraphString(finalVal, getPlatformBridge()).then(() =>
+          setTrigraphTick((n) => n + 1)
+        );
+        if (tgt.kind === 'interval') {
+          const tier = liveTg.tiers[tgt.tierIndex];
+          const cur = tier?.kind === 'intervalTier' ? tier.intervals[tgt.itemIndex] : undefined;
+          if (
+            tier &&
+            cur &&
+            (owner.origXmin === undefined || Math.abs(cur.xmin - owner.origXmin) <= 1e-6) &&
+            (owner.origXmax === undefined || Math.abs(cur.xmax - owner.origXmax) <= 1e-6) &&
+            cur.text !== finalVal
+          ) {
+            const tierName = formatTierLabel(tier.name, tgt.tierIndex);
+            const oldText = cur.text;
+            const focusT = cur.xmin;
+            commitTgMutation(
+              (_draft, ctx) => {
+                const dTier = ctx.editTier(tgt.tierIndex);
+                const target =
+                  dTier?.kind === 'intervalTier' ? dTier.intervals[tgt.itemIndex] : undefined;
+                if (!target || target.text === finalVal) return false;
+                target.text = finalVal;
+              },
+              undefined,
+              {
+                type: 'edit-interval-text',
+                title: '编辑区间文本',
+                detail: `${tierName} · ${formatQuote(oldText)}→${formatQuote(finalVal)}`,
+                icon: 'edit',
+                tierName,
+                focusTime: focusT
+              }
+            );
+          }
+        } else if (tgt.kind === 'point') {
+          const tier = liveTg.tiers[tgt.tierIndex];
+          const cur = tier?.kind === 'textTier' ? tier.points[tgt.itemIndex] : undefined;
+          if (
+            tier &&
+            cur &&
+            (owner.origTime === undefined || Math.abs(cur.number - owner.origTime) <= 1e-6) &&
+            cur.mark !== finalVal
+          ) {
+            const tierName = formatTierLabel(tier.name, tgt.tierIndex);
+            const oldMark = cur.mark;
+            const ptTime = cur.number;
+            commitTgMutation(
+              (_draft, ctx) => {
+                const dTier = ctx.editTier(tgt.tierIndex);
+                const target =
+                  dTier?.kind === 'textTier' ? dTier.points[tgt.itemIndex] : undefined;
+                if (!target || target.mark === finalVal) return false;
+                target.mark = finalVal;
+              },
+              undefined,
+              {
+                type: 'edit-point-text',
+                title: '编辑标点文本',
+                detail: `${tierName} · ${formatTimeSec(ptTime)} ${formatQuote(oldMark)}→${formatQuote(finalVal)}`,
+                icon: 'edit',
+                tierName,
+                focusTime: ptTime
+              }
+            );
+          }
+        } else if (tgt.kind === 'tier-name') {
+          const cur = liveTg.tiers[tgt.tierIndex];
+          if (cur && cur.name !== finalVal) {
+            const prevName = cur.name;
+            commitTgMutation(
+              (_draft, ctx) => {
+                const dTier = ctx.editTier(tgt.tierIndex);
+                if (!dTier || dTier.name === finalVal) return false;
+                dTier.name = finalVal;
+              },
+              undefined,
+              {
+                type: 'rename-tier',
+                title: '重命名层级',
+                detail: `${formatQuote(prevName)}→${formatQuote(finalVal)}`,
+                icon: 'edit',
+                tierName: formatTierLabel(finalVal, tgt.tierIndex)
+              }
+            );
           }
         }
       },
-      [inlineTarget, inlineVal, ipaIme, tg, commitTgMutation]
+      [ipaIme, commitTgMutation]
     );
     closeInlineRef.current = closeInline;
 
     const clearHoverGuide = useCallback(() => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+      pendingHoverEventRef.current = null;
       hoverSnapRef.current = null;
       const svg = svgRef.current;
       if (!svg) return;
@@ -3218,13 +3841,20 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     const openInline = useCallback(
       (tgt: InlineTarget, caretAtEnd = false) => {
+        const st = useEditorStore.getState();
+        const liveTg = st.tg;
         let box: (BoxRect & { align: 'center' | 'left' }) | null = null;
         let val = '';
+        let origXmin: number | undefined;
+        let origXmax: number | undefined;
+        let origTime: number | undefined;
 
         if (tgt.kind === 'interval') {
-          const iv = tg.tiers[tgt.tierIndex]?.intervals[tgt.itemIndex];
+          const iv = liveTg.tiers[tgt.tierIndex]?.intervals[tgt.itemIndex];
           if (!iv) return;
           val = iv.text;
+          origXmin = iv.xmin;
+          origXmax = iv.xmax;
           for (const band of layout.bands) {
             const tl = band.tiersLayout[tgt.tierIndex];
             if (!tl) continue;
@@ -3253,9 +3883,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
           }
         } else if (tgt.kind === 'point') {
-          const pt = tg.tiers[tgt.tierIndex]?.points[tgt.itemIndex];
+          const pt = liveTg.tiers[tgt.tierIndex]?.points[tgt.itemIndex];
           if (!pt) return;
           val = pt.mark;
+          origTime = pt.number;
           for (const band of layout.bands) {
             const tl = band.tiersLayout[tgt.tierIndex];
             if (!tl || tl.wireY === undefined) continue;
@@ -3271,7 +3902,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
           }
         } else if (tgt.kind === 'tier-name') {
-          const tier = tg.tiers[tgt.tierIndex];
+          const tier = liveTg.tiers[tgt.tierIndex];
           if (!tier) return;
           val = tier.name;
           const tl = layout.bands[0]?.tiersLayout[tgt.tierIndex];
@@ -3282,19 +3913,29 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (!box) return;
         clearHoverGuide();
-        ipaIme.clearComposing();
+        ipaIme.reset();
+        const sessionOwner = {
+          tabId: st.activeTabId,
+          corpusEntryId: st.corpusActiveEntryId,
+          origXmin,
+          origXmax,
+          origTime
+        };
+        inlineOwnerRef.current = sessionOwner;
+        inlineTargetRef.current = tgt;
+        inlineValRef.current = val;
         setInlineTarget(tgt);
         setInlineBox(box);
         setInlineVal(val);
         requestAnimationFrame(() => {
           const el = inlineRef.current;
-          if (!el) return;
+          if (!el || inlineOwnerRef.current !== sessionOwner) return;
           el.focus();
           if (caretAtEnd) el.setSelectionRange(val.length, val.length);
           else el.select();
         });
       },
-      [tg, layout, ipaIme, clearHoverGuide]
+      [layout, ipaIme, clearHoverGuide]
     );
 
     // Open inline editor synchronously before paint so the floating bar never flashes
@@ -3725,7 +4366,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const selectInitialItemForKeyboard = useCallback(() => {
       if (!layout.bands.length) return;
       const order = layout.bands[0].displayOrder;
-      const refT = Number.isFinite(currentTime) ? currentTime : Number.isFinite(tg.xmin) ? tg.xmin : 0;
+      const curT = currentTimeRef.current;
+      const refT = Number.isFinite(curT) ? curT : Number.isFinite(tg.xmin) ? tg.xmin : 0;
       for (const ti of order) {
         const hit = findBestVisibleItemInTier(ti, refT);
         if (hit) {
@@ -3749,7 +4391,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
     }, [
       layout,
-      currentTime,
       tg,
       findBestVisibleItemInTier,
       setSelection,
@@ -4381,7 +5022,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (editable || hasOpenModal) return;
 
-        if (e.code === 'KeyZ' && !e.ctrlKey && !e.metaKey) zKeyDownRef.current = true;
+        if (matchesZeroCrossingHoldDown(e, draggingRef.current, customShortcuts)) {
+          zKeyDownRef.current = true;
+        }
         if (e.key === 'Alt') {
           altKeyDownRef.current = true;
           if (!draggingRef.current && !inlineTargetRef.current && lastPointerRef.current) {
@@ -4399,8 +5042,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const mod = e.ctrlKey || e.metaKey;
         const lower = e.key.toLowerCase();
 
-        // Layered Escape: spacePan -> styleBrush -> ctxMenu -> inline -> playRange -> selection (one layer per press)
+        // Layered Escape: activeDrag -> spacePan -> styleBrush -> ctxMenu -> inline -> playRange -> selection (one layer per press)
         if (e.key === 'Escape' && !mod && !e.altKey && !e.shiftKey) {
+          if (activeDragCancelRef.current) {
+            e.preventDefault();
+            activeDragCancelRef.current();
+            return;
+          }
           if (spacePanRef.current.held) {
             e.preventDefault();
             exitSpacePan(false);
@@ -4661,14 +5309,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           setPlaybackTime(resetT, true);
           return;
         }
-        // Hold Space + Drag Canvas Panning (quick tap <400ms without drag triggers play-toggle when bound to Space)
+        // Hold Space + Drag Canvas Panning (only intercept when bare Space isn't rebound to another non-play-toggle action)
         const isPlainSpace =
           (e.code === 'Space' || e.key === ' ') &&
           !e.ctrlKey &&
           !e.metaKey &&
           !e.altKey &&
           !e.shiftKey;
-        if (isPlainSpace) {
+        if (isPlainSpace && !isSpaceReboundToOtherAction(mode, customShortcuts)) {
           e.preventDefault();
           if (document.activeElement instanceof HTMLButtonElement) {
             document.activeElement.blur();
@@ -4723,7 +5371,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (isSeekBack || isSeekForward) {
           e.preventDefault();
           const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
-          const base = Number.isFinite(currentTime) ? currentTime : fullBounds.min;
+          const liveCurT = currentTimeRef.current;
+          const base = Number.isFinite(liveCurT) ? liveCurT : fullBounds.min;
           const nextT = Math.max(
             fullBounds.min,
             Math.min(fullBounds.max, Number((base + (isSeekBack ? -0.1 : 0.1)).toFixed(6)))
@@ -4830,12 +5479,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         // Locate playhead & select containing interval (default: G)
         if (matchesShortcut('locate-playhead', e, customShortcuts)) {
           e.preventDefault();
-          const t = Number.isFinite(currentTime) ? currentTime : tg.xmin;
+          const liveCurT = currentTimeRef.current;
+          const t = Number.isFinite(liveCurT) ? liveCurT : tg.xmin;
           setPlaybackTime(t, true);
+          const hiddenSet = new Set(hiddenTierIndices);
           const ti =
-            selection && 'tierIndex' in selection && tg.tiers[selection.tierIndex]
+            selection &&
+            'tierIndex' in selection &&
+            !hiddenSet.has(selection.tierIndex) &&
+            tg.tiers[selection.tierIndex]
               ? selection.tierIndex
-              : tg.tiers[lastActiveTierIndex]
+              : !hiddenSet.has(lastActiveTierIndex) && tg.tiers[lastActiveTierIndex]
                 ? lastActiveTierIndex
                 : layout.bands[0]?.displayOrder[0] ?? 0;
           const hit = findBestVisibleItemInTier(ti, t);
@@ -4930,7 +5584,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        // Inline edit (default: Enter, F2; in read mode Enter plays selected item)
+        // Inline edit (default: Enter, F2; in read mode plays selected item)
         if (matchesShortcut('inline-edit', e, customShortcuts) && selection) {
           if (mode === 'edit') {
             if (selection.kind === 'interval' || selection.kind === 'point') {
@@ -4941,7 +5595,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               openInline({ kind: 'tier-name', tierIndex: selection.tierIndex });
             }
             return;
-          } else if (mode === 'read' && e.key === 'Enter') {
+          } else if (mode === 'read') {
             if (selection.kind === 'interval') {
               const iv = tg.tiers[selection.tierIndex]?.intervals[selection.itemIndex];
               if (iv && iv.xmax > iv.xmin) {
@@ -4966,31 +5620,39 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         // Edit-only rebindable canvas actions
         if (mode === 'edit') {
-          // Drop boundary across all interval tiers at playhead (default: Shift+B)
+          // Drop boundary across all visible interval tiers at playhead (default: Shift+B)
           if (matchesShortcut('tap-split-all-tiers', e, customShortcuts)) {
             e.preventDefault();
-            const splitT = Number(currentTime.toFixed(6));
+            const splitT = Number(currentTimeRef.current.toFixed(6));
             if (!Number.isFinite(splitT) || splitT <= tg.xmin + 1e-6 || splitT >= tg.xmax - 1e-6) {
               showToast('请先将播放头定位到文档内部时刻', true);
               return;
             }
+            const hiddenSet = new Set(hiddenTierIndices);
+            let visibleIntervalTiers = 0;
             let splitCount = 0;
-            for (const t of tg.tiers) {
-              if (
-                t.kind === 'intervalTier' &&
-                t.intervals.some((iv) => iv.xmin < splitT - 1e-6 && iv.xmax > splitT + 1e-6)
-              ) {
+            for (let ti = 0; ti < tg.tiers.length; ti++) {
+              if (hiddenSet.has(ti)) continue;
+              const t = tg.tiers[ti];
+              if (t.kind !== 'intervalTier') continue;
+              visibleIntervalTiers++;
+              if (t.intervals.some((iv) => iv.xmin < splitT - 1e-6 && iv.xmax > splitT + 1e-6)) {
                 splitCount++;
               }
             }
+            if (visibleIntervalTiers === 0) {
+              showToast('当前没有可见的区间层', true);
+              return;
+            }
             if (splitCount === 0) {
-              showToast('该时刻在全部区间层已存在边界');
+              showToast('该时刻在全部可见区间层已存在边界');
               return;
             }
             commitTgMutation(
               (draft, ctx) => {
                 let applied = 0;
                 for (let ti = 0; ti < draft.tiers.length; ti++) {
+                  if (hiddenSet.has(ti)) continue;
                   const origTier = draft.tiers[ti];
                   if (origTier.kind !== 'intervalTier') continue;
                   const idx = origTier.intervals.findIndex(
@@ -5024,7 +5686,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           // Drop boundary at playhead on active interval tier (default: B)
           if (matchesShortcut('tap-split-playhead', e, customShortcuts)) {
             e.preventDefault();
-            const splitT = Number(currentTime.toFixed(6));
+            const splitT = Number(currentTimeRef.current.toFixed(6));
             const ti = getTargetIntervalTierIndex(
               tg,
               selection,
@@ -5034,7 +5696,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             );
             const tier = tg.tiers[ti];
             if (!tier || tier.kind !== 'intervalTier') {
-              showToast('当前文档没有区间层', true);
+              showToast('当前没有可见的区间层', true);
               return;
             }
             const idx = tier.intervals.findIndex(
@@ -5042,7 +5704,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             );
             if (idx !== -1) {
               splitInterval(ti, idx, splitT);
-            } else if (selection?.kind === 'interval') {
+            } else if (
+              selection?.kind === 'interval' &&
+              !hiddenTierIndices.includes(selection.tierIndex)
+            ) {
               splitInterval(selection.tierIndex, selection.itemIndex);
             } else {
               showToast('播放头未位于可切分区间内部');
@@ -5052,7 +5717,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
           // Split selected interval at midpoint (default: S)
           if (matchesShortcut('split-mid', e, customShortcuts)) {
-            if (selection?.kind === 'interval') {
+            if (selection?.kind === 'interval' && !hiddenTierIndices.includes(selection.tierIndex)) {
               e.preventDefault();
               splitInterval(selection.tierIndex, selection.itemIndex);
             }
@@ -5064,10 +5729,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             e.preventDefault();
             const ti = getTargetTextTierIndex(tg, selection, lastActiveTierIndex, hiddenTierIndices);
             if (ti < 0) {
-              showToast('当前文档没有点层 (TextTier)');
+              showToast('当前没有可见的点层 (TextTier)');
               return;
             }
-            const idx = addPointAt(ti, Number.isFinite(currentTime) ? currentTime : tg.xmin);
+            const liveCurT = currentTimeRef.current;
+            const idx = addPointAt(ti, Number.isFinite(liveCurT) ? liveCurT : tg.xmin);
             if (idx !== null && !playing) {
               pendingInlineOpenRef.current = { kind: 'point', tierIndex: ti, itemIndex: idx };
             }
@@ -5204,22 +5870,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         }
 
-        // Alt + seek-back / seek-forward -> fine ±10 ms playhead seek
+        // Alt + seek-back / seek-forward -> fine ±10 ms playhead seek (preserves e.altKey + physical e.code on macOS!)
         if (!mod && e.altKey && !e.shiftKey) {
-          const noAltEv = {
-            key: e.key,
-            code: e.code,
-            ctrlKey: false,
-            metaKey: false,
-            shiftKey: false,
-            altKey: false
-          } as KeyboardEvent;
-          const isFineBack = matchesShortcut('seek-back', noAltEv, customShortcuts);
-          const isFineFwd = !isFineBack && matchesShortcut('seek-forward', noAltEv, customShortcuts);
+          const isFineBack = matchesAltVariantOfShortcut('seek-back', e, customShortcuts);
+          const isFineFwd =
+            !isFineBack && matchesAltVariantOfShortcut('seek-forward', e, customShortcuts);
           if (isFineBack || isFineFwd) {
             e.preventDefault();
             const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
-            const base = Number.isFinite(currentTime) ? currentTime : fullBounds.min;
+            const liveCurT = currentTimeRef.current;
+            const base = Number.isFinite(liveCurT) ? liveCurT : fullBounds.min;
             const nextT = Math.max(
               fullBounds.min,
               Math.min(fullBounds.max, Number((base + (isFineBack ? -0.01 : 0.01)).toFixed(6)))
@@ -5440,10 +6100,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         // Structural Home / End -> first / last item in active tier
         if ((e.key === 'Home' || e.key === 'End') && !e.altKey && !e.shiftKey) {
           e.preventDefault();
+          const hiddenSet = new Set(hiddenTierIndices);
           const ti =
-            selection && 'tierIndex' in selection && tg.tiers[selection.tierIndex]
+            selection &&
+            'tierIndex' in selection &&
+            !hiddenSet.has(selection.tierIndex) &&
+            tg.tiers[selection.tierIndex]
               ? selection.tierIndex
-              : tg.tiers[lastActiveTierIndex]
+              : !hiddenSet.has(lastActiveTierIndex) && tg.tiers[lastActiveTierIndex]
                 ? lastActiveTierIndex
                 : layout.bands[0]?.displayOrder[0] ?? 0;
           const tier = tg.tiers[ti];
@@ -5779,7 +6443,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       };
 
       const onKeyUp = (e: KeyboardEvent) => {
-        if (e.code === 'KeyZ' || e.key === 'z' || e.key === 'Z') zKeyDownRef.current = false;
+        if (matchesZeroCrossingHoldUp(e, customShortcuts)) zKeyDownRef.current = false;
         if (e.key === 'Alt') {
           altKeyDownRef.current = false;
           if (!draggingRef.current && !inlineTargetRef.current && lastPointerRef.current) {
@@ -5822,7 +6486,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       hiddenTierIndices,
       playRange,
       viewDomain,
-      currentTime,
       playing,
       loop,
       rate,
@@ -6355,51 +7018,85 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     const handleSvgPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
       lastPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
-      if (spacePanRef.current.held) {
+      shiftKeyDownRef.current = e.shiftKey;
+      altKeyDownRef.current = e.altKey;
+      if (spacePanRef.current.held || draggingRef.current) {
         clearHoverGuide();
         if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
         return;
       }
-      shiftKeyDownRef.current = e.shiftKey;
-      altKeyDownRef.current = e.altKey;
-      svgRef.current?.classList.toggle('shift-split', mode === 'edit' && e.shiftKey);
-      renderHoverAt(e.clientX, e.clientY, e.shiftKey, e.altKey, e.target as Element);
 
-      // On-demand candidate peak reveal: track hovered interval inside active acoustic review span
-      const bar = smartSplitBarRef.current;
-      if (!bar || !bar.usedAcoustic || mode !== 'edit' || draggingRef.current) {
-        if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
-      } else {
-        let nextHoverIdx: number | null = null;
-        const pt = svgPointFromEvent(e);
-        const curLayout = layoutRef.current;
+      pendingHoverEventRef.current = {
+        clientX: e.clientX,
+        clientY: e.clientY,
+        shiftKey: e.shiftKey,
+        altKey: e.altKey,
+        target: e.target as Element | null
+      };
+
+      if (hoverRafRef.current !== null) return;
+      hoverRafRef.current = requestAnimationFrame(() => {
+        hoverRafRef.current = null;
+        const ev = pendingHoverEventRef.current;
+        pendingHoverEventRef.current = null;
+        if (!ev || !lastPointerRef.current) return;
+        if (spacePanRef.current.held || draggingRef.current || inlineTargetRef.current) {
+          clearHoverGuide();
+          if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
+          return;
+        }
         const st = useEditorStore.getState();
-        const tier = st.tg.tiers[bar.tierIndex];
-        if (tier && tier.kind === 'intervalTier') {
-          for (const band of curLayout.bands) {
-            const tl = band.tiersLayout[bar.tierIndex];
-            if (!tl) continue;
-            if (pt.y >= tl.y - 11 && pt.y <= tl.y + tl.h) {
-              const t = timeFromTierX(band, bar.tierIndex, pt.x);
-              const endIdx = Math.min(
-                tier.intervals.length - 1,
-                bar.startItemIndex + bar.currentCount - 1
-              );
-              for (let i = bar.startItemIndex; i <= endIdx; i += 1) {
-                const iv = tier.intervals[i];
-                if (iv && t >= iv.xmin && t <= iv.xmax) {
-                  nextHoverIdx = i;
-                  break;
+        svgRef.current?.classList.toggle('shift-split', st.mode === 'edit' && ev.shiftKey);
+        renderHoverAt(
+          ev.clientX,
+          ev.clientY,
+          ev.shiftKey,
+          ev.altKey,
+          ev.target?.isConnected ? ev.target : null
+        );
+
+        // On-demand candidate peak reveal: track hovered interval inside active acoustic review span
+        const bar = smartSplitBarRef.current;
+        if (
+          !bar ||
+          !bar.usedAcoustic ||
+          st.mode !== 'edit' ||
+          draggingRef.current ||
+          st.activeTabId !== bar.tabId ||
+          st.corpusActiveEntryId !== bar.corpusEntryId
+        ) {
+          if (hoveredReviewIntervalIdxRef.current !== null) setHoveredReviewIntervalIdx(null);
+        } else {
+          let nextHoverIdx: number | null = null;
+          const pt = svgPointFromEvent({ clientX: ev.clientX, clientY: ev.clientY });
+          const curLayout = layoutRef.current;
+          const tier = st.tg.tiers[bar.tierIndex];
+          if (tier && tier.kind === 'intervalTier' && tier.name === bar.tierName) {
+            for (const band of curLayout.bands) {
+              const tl = band.tiersLayout[bar.tierIndex];
+              if (!tl) continue;
+              if (pt.y >= tl.y - 11 && pt.y <= tl.y + tl.h) {
+                const t = timeFromTierX(band, bar.tierIndex, pt.x);
+                const endIdx = Math.min(
+                  tier.intervals.length - 1,
+                  bar.startItemIndex + bar.currentCount - 1
+                );
+                for (let i = bar.startItemIndex; i <= endIdx; i += 1) {
+                  const iv = tier.intervals[i];
+                  if (iv && t >= iv.xmin && t <= iv.xmax) {
+                    nextHoverIdx = i;
+                    break;
+                  }
                 }
+                break;
               }
-              break;
             }
           }
+          if (nextHoverIdx !== hoveredReviewIntervalIdxRef.current) {
+            setHoveredReviewIntervalIdx(nextHoverIdx);
+          }
         }
-        if (nextHoverIdx !== hoveredReviewIntervalIdxRef.current) {
-          setHoveredReviewIntervalIdx(nextHoverIdx);
-        }
-      }
+      });
     };
 
     const beginDragAcousticSnapPeaks = (
@@ -6458,11 +7155,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const { band, bandIdx, ti, origTime, shared, fromSpec, startClientX, startClientY } = opts;
       const tl = band.tiersLayout[ti];
       if (!tl) return;
+      activeDragCancelRef.current?.();
       const initY0 = shared ? band.tiersTopY : tl.y;
       const initY1 = shared ? band.tiersBottomY : tl.y + tl.h;
-      const { minAllowed, maxAllowed } = getBoundaryDragBounds(tg, ti, origTime, shared);
+      const { minAllowed, maxAllowed } = getBoundaryDragBounds(
+        tg,
+        ti,
+        origTime,
+        shared,
+        hiddenTierIndices
+      );
       const singleTierBounds = shared
-        ? getBoundaryDragBounds(tg, ti, origTime, false)
+        ? getBoundaryDragBounds(tg, ti, origTime, false, hiddenTierIndices)
         : { minAllowed, maxAllowed };
       let subBoundaryHintShown = false;
 
@@ -6481,19 +7185,27 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       let dragActive = true;
       let moveSeq = 0;
       const acousticSnapSession = beginDragAcousticSnapPeaks(band, origTime);
+      const zcGate = createZeroCrossingDragGate((cx, cy) => {
+        void updateBoundaryAt(cx, cy);
+      });
 
       const updateBoundaryAt = async (clientX: number, clientY: number) => {
-        const seq = ++moveSeq;
         const curLayout = layoutRef.current;
         const curPt = svgPointFromEvent({ clientX, clientY });
-        const activeBand = resolveBandAtY(curLayout, curPt.y, band);
-        const activeTl = activeBand.tiersLayout[ti];
-        if (!activeTl) return;
-        const y0 = shared ? activeBand.tiersTopY : activeTl.y;
-        const y1 = shared ? activeBand.tiersBottomY : activeTl.y + activeTl.h;
+        const { inputBand, isOriginBand } = resolveSingleEdgeInputBand(
+          curLayout,
+          curPt.y,
+          band,
+          minAllowed,
+          maxAllowed,
+          fromSpec
+        );
+        const rawT = isOriginBand
+          ? continuousTimeFromBandX(inputBand, ti, curPt.x, fromSpec)
+          : fromSpec
+            ? timeFromLinearX(inputBand, curPt.x)
+            : timeFromTierX(inputBand, ti, curPt.x);
 
-        const tierScale = fromSpec ? 'linear' : getTierScaleInBand(activeBand, ti);
-        const rawT = fromSpec ? timeFromLinearX(activeBand, curPt.x) : timeFromTierX(activeBand, ti, curPt.x);
         if (shared && !subBoundaryHintShown) {
           const hitRightSub =
             rawT > maxAllowed + 0.004 && maxAllowed < singleTierBounds.maxAllowed - 1e-6;
@@ -6511,25 +7223,46 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         }
         let t = Math.max(minAllowed, Math.min(maxAllowed, rawT));
+        const activeBand = resolveBandForTime(curLayout, t, inputBand);
+        const activeTl = activeBand.tiersLayout[ti];
+        if (!activeTl) return;
+        const y0 = shared ? activeBand.tiersTopY : activeTl.y;
+        const y1 = shared ? activeBand.tiersBottomY : activeTl.y + activeTl.h;
+        const tierScale = fromSpec ? 'linear' : getTierScaleInBand(activeBand, ti);
+
         let snapX: number | null = null;
         let snapTime: number | null = null;
         let snapMode = false;
         let snapLabel: string | null = null;
         let exactSnapped = false;
+        let seq = 0;
 
         if (zKeyDownRef.current && analysis) {
           stickyTime = null;
-          const zt = await getPlatformBridge().findZeroCrossing(analysis.sessionId, t, 0.008);
-          if (!dragActive || seq !== moveSeq) return;
+          if (zcGate.isInFlight()) {
+            zcGate.queueLatest(clientX, clientY);
+            return;
+          }
+          seq = ++moveSeq;
+          const zt = await zcGate.run(analysis.sessionId, t, 0.008);
+          if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
           t = Math.max(minAllowed, Math.min(maxAllowed, zt));
           snapMode = true;
           snapTime = t;
           snapLabel = '已吸附过零';
         } else {
+          zcGate.clearPending();
+          seq = ++moveSeq;
+          const snapPtrX =
+            activeBand.bandIndex === inputBand.bandIndex
+              ? curPt.x
+              : fromSpec
+                ? activeBand.linearXForTime(t)
+                : xForTierTime(activeBand, ti, t);
           const hit = resolveSnap({
             tg,
             band: activeBand,
-            pointerX: curPt.x,
+            pointerX: snapPtrX,
             fromSpec,
             coordSpace: tierScale,
             isAcousticTrack: fromSpec,
@@ -6539,7 +7272,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             activeTierIndex: ti,
             excludeOwnBoundaryTime: origTime,
             playRange,
-            currentTime,
+            currentTime: currentTimeRef.current,
             showPlayhead,
             bypassAlt: altKeyDownRef.current,
             stickyTime,
@@ -6614,6 +7347,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
 
       const onMove = (ev: PointerEvent) => {
+        if ((ev.buttons & 1) === 0) {
+          cleanup(false);
+          return;
+        }
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
@@ -6625,7 +7362,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           cleanup(false);
           return;
         }
-        if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+        const curOverrides = useEditorStore.getState().customShortcuts;
+        if (
+          ev.type === 'keydown'
+            ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+            : matchesZeroCrossingHoldUp(ev, curOverrides)
+        ) {
           zKeyDownRef.current = ev.type === 'keydown';
           void updateBoundaryAt(lastClientX, lastClientY);
         } else if (ev.key === 'Alt') {
@@ -6634,9 +7376,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           void updateBoundaryAt(lastClientX, lastClientY);
         }
       };
+      const cancelSelf = () => cleanup(false);
+      activeDragCancelRef.current = cancelSelf;
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        if (activeDragCancelRef.current === cancelSelf) {
+          activeDragCancelRef.current = null;
+        }
+        zcGate.cancel();
         acousticSnapSession.cancel();
         draggingRef.current = false;
         document.body.style.cursor = prevBodyCursor;
@@ -6695,6 +7443,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const anchorIv = tg.tiers[anchorTi]?.intervals[anchorIi];
       const anchorTl = band.tiersLayout[anchorTi];
       if (!anchorIv || !anchorTl) return;
+      activeDragCancelRef.current?.();
 
       const safe = computeBlockSafeBounds(tg, block);
       const dragMin = side === 'left' ? safe.minXmin : block.xmin + safe.minDuration;
@@ -6717,19 +7466,26 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       let dragActive = true;
       let moveSeq = 0;
       const resizeAcousticSnap = beginDragAcousticSnapPeaks(band, origEdgeT);
+      const zcGate = createZeroCrossingDragGate((cx, cy) => {
+        void updateResizeAt(cx, cy);
+      });
 
       const updateResizeAt = async (clientX: number, clientY: number) => {
-        const seq = ++moveSeq;
         const curLayout = layoutRef.current;
         const curPt = svgPointFromEvent({ clientX, clientY });
-        const activeBand = resolveBandAtY(curLayout, curPt.y, band);
-        const activeTl = activeBand.tiersLayout[anchorTi];
-        if (!activeTl) return;
-
-        const tierScale = fromSpec ? 'linear' : getTierScaleInBand(activeBand, anchorTi);
-        const rawT = fromSpec
-          ? timeFromLinearX(activeBand, curPt.x)
-          : timeFromTierX(activeBand, anchorTi, curPt.x);
+        const { inputBand, isOriginBand } = resolveSingleEdgeInputBand(
+          curLayout,
+          curPt.y,
+          band,
+          dragMin,
+          dragMax,
+          fromSpec
+        );
+        const rawT = isOriginBand
+          ? continuousTimeFromBandX(inputBand, anchorTi, curPt.x, fromSpec)
+          : fromSpec
+            ? timeFromLinearX(inputBand, curPt.x)
+            : timeFromTierX(inputBand, anchorTi, curPt.x);
 
         let blockedSide: 'left' | 'right' | null = null;
         let blockerTierIndex: number | null = null;
@@ -6760,26 +7516,46 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         let t = Math.max(dragMin, Math.min(dragMax, rawT));
+        const activeBand = resolveBandForTime(curLayout, t, inputBand);
+        const activeTl = activeBand.tiersLayout[anchorTi];
+        if (!activeTl) return;
+        const tierScale = fromSpec ? 'linear' : getTierScaleInBand(activeBand, anchorTi);
+        const tierDisplayScale = getTierScaleInBand(activeBand, anchorTi);
+
         let edgeSnapVisual: EdgeSnapVisual | null = null;
         let exactSnapped = false;
+        let seq = 0;
 
         if (zKeyDownRef.current && analysis) {
           stickyTime = null;
-          const zt = await getPlatformBridge().findZeroCrossing(analysis.sessionId, t, 0.008);
-          if (!dragActive || seq !== moveSeq) return;
+          if (zcGate.isInFlight()) {
+            zcGate.queueLatest(clientX, clientY);
+            return;
+          }
+          seq = ++moveSeq;
+          const zt = await zcGate.run(analysis.sessionId, t, 0.008);
+          if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
           t = Math.max(dragMin, Math.min(dragMax, zt));
           exactSnapped = true;
           edgeSnapVisual = {
-            x: elasticXInBand(activeBand, t),
+            x: xForTierTime(activeBand, anchorTi, t),
             linX: activeBand.linearXForTime(t),
             t,
             label: '已吸附过零'
           };
         } else if (!blockedSide) {
+          zcGate.clearPending();
+          seq = ++moveSeq;
+          const snapPtrX =
+            activeBand.bandIndex === inputBand.bandIndex
+              ? curPt.x
+              : fromSpec
+                ? activeBand.linearXForTime(t)
+                : xForTierTime(activeBand, anchorTi, t);
           const hit = resolveSnap({
             tg,
             band: activeBand,
-            pointerX: curPt.x,
+            pointerX: snapPtrX,
             fromSpec,
             coordSpace: tierScale,
             isAcousticTrack: fromSpec,
@@ -6789,7 +7565,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             activeTierIndex: anchorTi,
             excludeOwnBoundaryTime: origEdgeT,
             playRange,
-            currentTime,
+            currentTime: currentTimeRef.current,
             showPlayhead,
             bypassAlt: altKeyDownRef.current,
             stickyTime,
@@ -6800,11 +7576,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             t = hit.t;
             stickyTime = hit.t;
             exactSnapped = true;
-            edgeSnapVisual = snapToEdgeVisual(hit);
+            edgeSnapVisual = snapToEdgeVisual(hit, tierDisplayScale);
           } else {
             stickyTime = null;
           }
         } else {
+          zcGate.clearPending();
+          seq = ++moveSeq;
           stickyTime = null;
         }
 
@@ -6882,6 +7660,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       void updateResizeAt(startClientX, startClientY);
 
       const onMove = (ev: PointerEvent) => {
+        if ((ev.buttons & 1) === 0) {
+          cleanup(false);
+          return;
+        }
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
@@ -6893,7 +7675,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           cleanup(false);
           return;
         }
-        if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+        const curOverrides = useEditorStore.getState().customShortcuts;
+        if (
+          ev.type === 'keydown'
+            ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+            : matchesZeroCrossingHoldUp(ev, curOverrides)
+        ) {
           zKeyDownRef.current = ev.type === 'keydown';
           void updateResizeAt(lastClientX, lastClientY);
         } else if (ev.key === 'Alt') {
@@ -6902,9 +7689,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           void updateResizeAt(lastClientX, lastClientY);
         }
       };
+      const cancelSelf = () => cleanup(false);
+      activeDragCancelRef.current = cancelSelf;
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        if (activeDragCancelRef.current === cancelSelf) {
+          activeDragCancelRef.current = null;
+        }
+        zcGate.cancel();
+        resizeAcousticSnap.cancel();
         draggingRef.current = false;
         document.body.style.cursor = prevBodyCursor;
         window.removeEventListener('pointermove', onMove);
@@ -6968,12 +7762,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         initialClientY
       } = opts;
       if (units.length === 0) return;
+      activeDragCancelRef.current?.();
 
       const bounds = computeMultiSyncDeltaBounds(tg, units, action);
       const startPt = svgPointFromEvent({ clientX: startClientX, clientY: startClientY });
-      const startT = fromSpec
-        ? timeFromLinearX(band, startPt.x)
-        : timeFromTierX(band, leadUnit.tierIndex, startPt.x);
+      const startT = continuousTimeFromBandX(band, leadUnit.tierIndex, startPt.x, fromSpec);
       const leadOrigEdgeT =
         action === 'left-edge'
           ? leadUnit.xmin
@@ -6993,6 +7786,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       let lastClientY = initialClientY ?? startClientY;
       let dragActive = true;
       let moveSeq = 0;
+      const zcGate = createZeroCrossingDragGate((cx, cy) => {
+        void updateSyncAt(cx, cy);
+      });
 
       const syncLabelPrefix =
         action === 'move'
@@ -7002,16 +7798,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             : `复选同步调右界 (${multiAnalysis.count}项)`;
 
       const updateSyncAt = async (clientX: number, clientY: number) => {
-        const seq = ++moveSeq;
         const curLayout = layoutRef.current;
         const curPt = svgPointFromEvent({ clientX, clientY });
-        const activeBand = resolveBandAtY(curLayout, curPt.y, band);
-        const leadTl = activeBand.tiersLayout[leadUnit.tierIndex];
-        if (!leadTl) return;
-
-        const curT = fromSpec
-          ? timeFromLinearX(activeBand, curPt.x)
-          : timeFromTierX(activeBand, leadUnit.tierIndex, curPt.x);
+        const originBand = curLayout.bands[band.bandIndex] ?? band;
+        const curT = continuousTimeFromBandX(originBand, leadUnit.tierIndex, curPt.x, fromSpec);
         const rawDelta = curT - startT;
 
         let blockedSide: 'left' | 'right' | null = null;
@@ -7040,21 +7830,33 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         let delta = Math.max(bounds.minDelta, Math.min(bounds.maxDelta, rawDelta));
         let snapLabel: string | null = null;
+        let seq = 0;
 
         if (zKeyDownRef.current && analysis) {
+          if (zcGate.isInFlight()) {
+            zcGate.queueLatest(clientX, clientY);
+            return;
+          }
+          seq = ++moveSeq;
           const leadTargetT = leadOrigEdgeT + delta;
-          const zt = await getPlatformBridge().findZeroCrossing(
-            analysis.sessionId,
-            leadTargetT,
-            0.008
-          );
-          if (!dragActive || seq !== moveSeq) return;
+          const zt = await zcGate.run(analysis.sessionId, leadTargetT, 0.008);
+          if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
           delta = Math.max(bounds.minDelta, Math.min(bounds.maxDelta, zt - leadOrigEdgeT));
           snapLabel = '已吸附过零';
+        } else {
+          zcGate.clearPending();
+          seq = ++moveSeq;
         }
 
         if (!dragActive || seq !== moveSeq) return;
         latestDelta = Number(delta.toFixed(6));
+        const prelimLeadA =
+          action === 'right-edge' ? leadUnit.xmin : Number((leadUnit.xmin + latestDelta).toFixed(6));
+        const prelimLeadB =
+          action === 'left-edge' ? leadUnit.xmax : Number((leadUnit.xmax + latestDelta).toFixed(6));
+        const activeBand = resolveBandForSpan(curLayout, prelimLeadA, prelimLeadB, originBand);
+        const leadTl = activeBand.tiersLayout[leadUnit.tierIndex];
+        if (!leadTl) return;
         latestBand = activeBand;
         latestBandIdx = activeBand.bandIndex;
 
@@ -7148,6 +7950,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       void updateSyncAt(lastClientX, lastClientY);
 
       const onMove = (ev: PointerEvent) => {
+        if ((ev.buttons & 1) === 0) {
+          cleanup(false);
+          return;
+        }
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
@@ -7159,7 +7965,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           cleanup(false);
           return;
         }
-        if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+        const curOverrides = useEditorStore.getState().customShortcuts;
+        if (
+          ev.type === 'keydown'
+            ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+            : matchesZeroCrossingHoldUp(ev, curOverrides)
+        ) {
           zKeyDownRef.current = ev.type === 'keydown';
           void updateSyncAt(lastClientX, lastClientY);
         } else if (ev.key === 'Alt') {
@@ -7168,9 +7979,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           void updateSyncAt(lastClientX, lastClientY);
         }
       };
+      const cancelSelf = () => cleanup(false);
+      activeDragCancelRef.current = cancelSelf;
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        if (activeDragCancelRef.current === cancelSelf) {
+          activeDragCancelRef.current = null;
+        }
+        zcGate.cancel();
         draggingRef.current = false;
         document.body.style.cursor = prevBodyCursor;
         window.removeEventListener('pointermove', onMove);
@@ -7222,6 +8039,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         hiddenTierIndices
       );
       if (!block) return;
+      activeDragCancelRef.current?.();
 
       const safe = computeBlockSafeBounds(tg, block);
       const dur = block.xmax - block.xmin;
@@ -7234,7 +8052,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       if (safe.maxXmax > block.xmax + 1e-9) blockSlotEdges.push(safe.maxXmax);
 
       const startPt = svgPointFromEvent({ clientX: startClientX, clientY: startClientY });
-      const startDragT = timeFromTierX(band, ti, startPt.x);
+      const startDragT = continuousTimeFromBandX(band, ti, startPt.x);
       let latestXmin = block.xmin;
       let latestXmax = block.xmax;
       let latestBand = band;
@@ -7245,6 +8063,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       let lastClientY = currentClientY;
       let dragActive = true;
       let moveSeq = 0;
+      const zcGate = createZeroCrossingDragGate((cx, cy) => {
+        void updateBlockMoveAt(cx, cy);
+      });
 
       clearHoverGuide();
       draggingRef.current = true;
@@ -7252,15 +8073,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       document.body.style.cursor = 'grabbing';
 
       const updateBlockMoveAt = async (clientX: number, clientY: number) => {
-        const seq = ++moveSeq;
         const curLayout = layoutRef.current;
         const curPt = svgPointFromEvent({ clientX, clientY });
-        const activeBand = resolveBandAtY(curLayout, curPt.y, band);
-        const activeTl = activeBand.tiersLayout[ti];
-        if (!activeTl) return;
-
-        const tierScale = getTierScaleInBand(activeBand, ti);
-        const dt = timeFromTierX(activeBand, ti, curPt.x) - startDragT;
+        const originBand = curLayout.bands[band.bandIndex] ?? band;
+        const dt = continuousTimeFromBandX(originBand, ti, curPt.x) - startDragT;
         const uncXmin = block.xmin + dt;
         const uncXmax = block.xmax + dt;
 
@@ -7293,32 +8109,39 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             : Math.max(minXmin, Math.min(maxXmin, uncXmin));
         const rawNewXmax = rawNewXmin + dur;
 
+        const activeBand = resolveBandForSpan(curLayout, rawNewXmin, rawNewXmax, originBand);
+        const activeTl = activeBand.tiersLayout[ti];
+        if (!activeTl) return;
+        const tierScale = getTierScaleInBand(activeBand, ti);
+
         let newXmin = rawNewXmin;
         let newXmax = rawNewXmax;
         let startSnapVisual: EdgeSnapVisual | null = null;
         let endSnapVisual: EdgeSnapVisual | null = null;
         let snappedStart = false;
         let snappedEnd = false;
+        let seq = 0;
 
         if (maxXmin > minXmin + 1e-9) {
           if (zKeyDownRef.current && analysis) {
             stickyStartTime = null;
             stickyEndTime = null;
+            if (zcGate.isInFlight()) {
+              zcGate.queueLatest(clientX, clientY);
+              return;
+            }
+            seq = ++moveSeq;
             const leadingRight = dt >= 0;
             const targetEdgeT = leadingRight ? rawNewXmax : rawNewXmin;
-            const zt = await getPlatformBridge().findZeroCrossing(
-              analysis.sessionId,
-              targetEdgeT,
-              0.008
-            );
-            if (!dragActive || seq !== moveSeq) return;
+            const zt = await zcGate.run(analysis.sessionId, targetEdgeT, 0.008);
+            if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
             const candidateXmin = leadingRight ? zt - dur : zt;
             newXmin = Math.max(minXmin, Math.min(maxXmin, candidateXmin));
             newXmax = newXmin + dur;
             if (leadingRight) {
               snappedEnd = true;
               endSnapVisual = {
-                x: elasticXInBand(activeBand, newXmax),
+                x: xForTierTime(activeBand, ti, newXmax),
                 linX: activeBand.linearXForTime(newXmax),
                 t: newXmax,
                 label: '已吸附过零'
@@ -7326,13 +8149,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             } else {
               snappedStart = true;
               startSnapVisual = {
-                x: elasticXInBand(activeBand, newXmin),
+                x: xForTierTime(activeBand, ti, newXmin),
                 linX: activeBand.linearXForTime(newXmin),
                 t: newXmin,
                 label: '已吸附过零'
               };
             }
           } else if (!blockedSide) {
+            zcGate.clearPending();
+            seq = ++moveSeq;
             const dual = resolveDualEdgeSnap({
               tg,
               band: activeBand,
@@ -7347,7 +8172,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               excludeEndTime: block.xmax,
               slotEdges: blockSlotEdges,
               playRange,
-              currentTime,
+              currentTime: currentTimeRef.current,
               showPlayhead,
               bypassAlt: altKeyDownRef.current,
               stickyStartTime,
@@ -7356,16 +8181,21 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             });
             newXmin = dual.newXmin;
             newXmax = dual.newXmax;
-            startSnapVisual = snapToEdgeVisual(dual.startSnap);
-            endSnapVisual = snapToEdgeVisual(dual.endSnap);
+            startSnapVisual = snapToEdgeVisual(dual.startSnap, tierScale);
+            endSnapVisual = snapToEdgeVisual(dual.endSnap, tierScale);
             snappedStart = Boolean(dual.startSnap);
             snappedEnd = Boolean(dual.endSnap);
             stickyStartTime = dual.startSnap?.t ?? null;
             stickyEndTime = dual.endSnap?.t ?? null;
           } else {
+            zcGate.clearPending();
+            seq = ++moveSeq;
             stickyStartTime = null;
             stickyEndTime = null;
           }
+        } else {
+          zcGate.clearPending();
+          seq = ++moveSeq;
         }
 
         if (!dragActive || seq !== moveSeq) return;
@@ -7461,6 +8291,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       void updateBlockMoveAt(currentClientX, currentClientY);
 
       const onMove = (ev: PointerEvent) => {
+        if ((ev.buttons & 1) === 0) {
+          cleanup(false);
+          return;
+        }
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
@@ -7472,7 +8306,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           cleanup(false);
           return;
         }
-        if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+        const curOverrides = useEditorStore.getState().customShortcuts;
+        if (
+          ev.type === 'keydown'
+            ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+            : matchesZeroCrossingHoldUp(ev, curOverrides)
+        ) {
           zKeyDownRef.current = ev.type === 'keydown';
           void updateBlockMoveAt(lastClientX, lastClientY);
         } else if (ev.key === 'Alt') {
@@ -7481,9 +8320,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           void updateBlockMoveAt(lastClientX, lastClientY);
         }
       };
+      const cancelSelf = () => cleanup(false);
+      activeDragCancelRef.current = cancelSelf;
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        if (activeDragCancelRef.current === cancelSelf) {
+          activeDragCancelRef.current = null;
+        }
+        zcGate.cancel();
         draggingRef.current = false;
         document.body.style.cursor = prevBodyCursor;
         window.removeEventListener('pointermove', onMove);
@@ -7759,6 +8604,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const origPt = tg.tiers[ti]?.points[pi];
         const initTl = band.tiersLayout[ti];
         if (!origPt || !initTl) return;
+        activeDragCancelRef.current?.();
 
         const startX = e.clientX;
         let moved = false;
@@ -7774,36 +8620,61 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const tierMin = tg.tiers[ti].xmin;
         const tierMax = tg.tiers[ti].xmax;
         const pointAcousticSnap = beginDragAcousticSnapPeaks(band, origPt.number);
+        const zcGate = createZeroCrossingDragGate((cx, cy) => {
+          void updatePointAt(cx, cy);
+        });
 
         const updatePointAt = async (clientX: number, clientY: number) => {
-          const seq = ++moveSeq;
           const curLayout = layoutRef.current;
           const curPt = svgPointFromEvent({ clientX, clientY });
-          const activeBand = resolveBandAtY(curLayout, curPt.y, band);
+          const { inputBand, isOriginBand } = resolveSingleEdgeInputBand(
+            curLayout,
+            curPt.y,
+            band,
+            tierMin,
+            tierMax,
+            false
+          );
+          const rawT = isOriginBand
+            ? continuousTimeFromBandX(inputBand, ti, curPt.x, false)
+            : timeFromTierX(inputBand, ti, curPt.x);
+          let t = Math.max(tierMin, Math.min(tierMax, rawT));
+          const activeBand = resolveBandForTime(curLayout, t, inputBand);
           const activeTl = activeBand.tiersLayout[ti];
           if (!activeTl) return;
 
           const tierScale = getTierScaleInBand(activeBand, ti);
-          let t = Math.max(tierMin, Math.min(tierMax, timeFromTierX(activeBand, ti, curPt.x)));
           let snapX: number | null = null;
           let snapTime: number | null = null;
           let snapMode = false;
           let snapLabel: string | null = null;
           let exactSnapped = false;
+          let seq = 0;
 
           if (zKeyDownRef.current && analysis) {
             stickyTime = null;
-            const zt = await getPlatformBridge().findZeroCrossing(analysis.sessionId, t, 0.008);
-            if (!dragActive || seq !== moveSeq) return;
+            if (zcGate.isInFlight()) {
+              zcGate.queueLatest(clientX, clientY);
+              return;
+            }
+            seq = ++moveSeq;
+            const zt = await zcGate.run(analysis.sessionId, t, 0.008);
+            if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
             t = Math.max(tierMin, Math.min(tierMax, zt));
             snapMode = true;
             snapTime = t;
             snapLabel = '已吸附过零';
           } else {
+            zcGate.clearPending();
+            seq = ++moveSeq;
+            const snapPtrX =
+              activeBand.bandIndex === inputBand.bandIndex
+                ? curPt.x
+                : xForTierTime(activeBand, ti, t);
             const hit = resolveSnap({
               tg,
               band: activeBand,
-              pointerX: curPt.x,
+              pointerX: snapPtrX,
               coordSpace: tierScale,
               isAcousticTrack: false,
               minAllowed: tierMin,
@@ -7812,7 +8683,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               activeTierIndex: ti,
               excludePoint: { tierIndex: ti, time: origPt.number },
               playRange,
-              currentTime,
+              currentTime: currentTimeRef.current,
               showPlayhead,
               bypassAlt: altKeyDownRef.current,
               stickyTime,
@@ -7877,6 +8748,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         };
 
         const onMove = (ev: PointerEvent) => {
+          if ((ev.buttons & 1) === 0) {
+            cleanup(false);
+            return;
+          }
           lastClientX = ev.clientX;
           lastClientY = ev.clientY;
           altKeyDownRef.current = ev.altKey;
@@ -7896,7 +8771,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             cleanup(false);
             return;
           }
-          if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+          const curOverrides = useEditorStore.getState().customShortcuts;
+          if (
+            ev.type === 'keydown'
+              ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+              : matchesZeroCrossingHoldUp(ev, curOverrides)
+          ) {
             zKeyDownRef.current = ev.type === 'keydown';
             if (moved) void updatePointAt(lastClientX, lastClientY);
           } else if (ev.key === 'Alt') {
@@ -7905,9 +8785,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             if (moved) void updatePointAt(lastClientX, lastClientY);
           }
         };
+        const cancelSelf = () => cleanup(false);
+        activeDragCancelRef.current = cancelSelf;
         const cleanup = (commit: boolean) => {
           if (!dragActive) return;
           dragActive = false;
+          if (activeDragCancelRef.current === cancelSelf) {
+            activeDragCancelRef.current = null;
+          }
+          zcGate.cancel();
           pointAcousticSnap.cancel();
           draggingRef.current = false;
           if (moved) {
@@ -8005,7 +8891,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               allowEndpoints: false,
               activeTierIndex: ti,
               playRange,
-              currentTime,
+              currentTime: currentTimeRef.current,
               showPlayhead,
               bypassAlt: e.altKey,
               hiddenTierIndices
@@ -8023,18 +8909,28 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           multiAnalysis.count >= 2 && isIntervalInMultiSelection(multiAnalysis.items, ti, ii);
         if (mode === 'edit' && (isModGesture || isInActiveMulti)) {
           e.preventDefault();
+          activeDragCancelRef.current?.();
           const downClientX = e.clientX;
           const downClientY = e.clientY;
           let resolvedGesture = false;
 
           const detachWait = () => {
+            if (activeDragCancelRef.current === onWaitCancel) {
+              activeDragCancelRef.current = null;
+            }
             window.removeEventListener('pointermove', onWaitMove);
             window.removeEventListener('pointerup', onWaitUp);
             window.removeEventListener('pointercancel', onWaitCancel);
+            window.removeEventListener('keydown', onWaitKey);
+            window.removeEventListener('blur', onWaitCancel);
           };
 
           const onWaitMove = (ev: PointerEvent) => {
             if (resolvedGesture) return;
+            if ((ev.buttons & 1) === 0) {
+              onWaitCancel();
+              return;
+            }
             const dist = Math.hypot(ev.clientX - downClientX, ev.clientY - downClientY);
             if (dist < 4) return;
             resolvedGesture = true;
@@ -8100,9 +8996,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             detachWait();
           };
 
+          const onWaitKey = (ev: KeyboardEvent) => {
+            if (ev.key === 'Escape') {
+              ev.preventDefault();
+              onWaitCancel();
+            }
+          };
+
+          activeDragCancelRef.current = onWaitCancel;
           window.addEventListener('pointermove', onWaitMove);
           window.addEventListener('pointerup', onWaitUp);
           window.addEventListener('pointercancel', onWaitCancel);
+          window.addEventListener('keydown', onWaitKey);
+          window.addEventListener('blur', onWaitCancel);
           return;
         }
 
@@ -8139,6 +9045,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (iv.text === '') {
           // Empty-interval horizontal sweep-create with persistent startSnap + cross-band support
+          activeDragCancelRef.current?.();
           let startT: number;
           let startSnapped = false;
           let startSnapLabel = '';
@@ -8167,7 +9074,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               activeTierIndex: ti,
               slotEdges: [iv.xmin, iv.xmax],
               playRange,
-              currentTime,
+              currentTime: currentTimeRef.current,
               showPlayhead,
               bypassAlt: e.altKey,
               hiddenTierIndices
@@ -8193,12 +9100,26 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           let dragActive = true;
           let moveSeq = 0;
           const createAcousticSnap = beginDragAcousticSnapPeaks(band, startT);
+          const zcGate = createZeroCrossingDragGate((cx, cy) => {
+            void updateCreateAt(cx, cy);
+          });
 
           const updateCreateAt = async (clientX: number, clientY: number) => {
-            const seq = ++moveSeq;
             const curLayout = layoutRef.current;
             const curPt = svgPointFromEvent({ clientX, clientY });
-            const activeBand = resolveBandAtY(curLayout, curPt.y, band);
+            const { inputBand, isOriginBand } = resolveSingleEdgeInputBand(
+              curLayout,
+              curPt.y,
+              band,
+              iv.xmin,
+              iv.xmax,
+              false
+            );
+            const rawEndT = isOriginBand
+              ? continuousTimeFromBandX(inputBand, ti, curPt.x, false)
+              : timeFromTierX(inputBand, ti, curPt.x);
+            let endT = Math.max(iv.xmin, Math.min(iv.xmax, rawEndT));
+            const activeBand = resolveBandForTime(curLayout, endT, inputBand);
             const activeTl = activeBand.tiersLayout[ti];
             if (!activeTl) return;
             const activeVi = activeTl.visibleIvs?.find((v) => v.iv.origIdx === ii);
@@ -8210,28 +9131,39 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               : activeTl.y + activeTl.h;
 
             const tierScale = getTierScaleInBand(activeBand, ti);
-            let endT = Math.max(iv.xmin, Math.min(iv.xmax, timeFromTierX(activeBand, ti, curPt.x)));
             let endSnapVisual: EdgeSnapVisual | null = null;
             let exactEnd = false;
             let curEndSnapped = false;
+            let seq = 0;
 
             if (zKeyDownRef.current && analysis) {
               stickyEndTime = null;
-              const zt = await getPlatformBridge().findZeroCrossing(analysis.sessionId, endT, 0.008);
-              if (!dragActive || seq !== moveSeq) return;
+              if (zcGate.isInFlight()) {
+                zcGate.queueLatest(clientX, clientY);
+                return;
+              }
+              seq = ++moveSeq;
+              const zt = await zcGate.run(analysis.sessionId, endT, 0.008);
+              if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
               endT = Math.max(iv.xmin, Math.min(iv.xmax, zt));
               curEndSnapped = true;
               endSnapVisual = {
-                x: elasticXInBand(activeBand, endT),
+                x: xForTierTime(activeBand, ti, endT),
                 linX: activeBand.linearXForTime(endT),
                 t: endT,
                 label: '已吸附过零'
               };
             } else {
+              zcGate.clearPending();
+              seq = ++moveSeq;
+              const snapPtrX =
+                activeBand.bandIndex === inputBand.bandIndex
+                  ? curPt.x
+                  : xForTierTime(activeBand, ti, endT);
               const hit = resolveSnap({
                 tg,
                 band: activeBand,
-                pointerX: curPt.x,
+                pointerX: snapPtrX,
                 coordSpace: tierScale,
                 isAcousticTrack: false,
                 minAllowed: iv.xmin,
@@ -8240,7 +9172,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 activeTierIndex: ti,
                 slotEdges: [iv.xmin, iv.xmax],
                 playRange,
-                currentTime,
+                currentTime: currentTimeRef.current,
                 showPlayhead,
                 bypassAlt: altKeyDownRef.current,
                 stickyTime: stickyEndTime,
@@ -8252,7 +9184,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 stickyEndTime = hit.t;
                 exactEnd = true;
                 curEndSnapped = true;
-                endSnapVisual = snapToEdgeVisual(hit);
+                endSnapVisual = snapToEdgeVisual(hit, tierScale);
               } else {
                 stickyEndTime = null;
               }
@@ -8275,7 +9207,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             const liveStartSnapVisual: EdgeSnapVisual | null =
               startSnapped && startInActiveBand
                 ? {
-                    x: elasticXInBand(activeBand, startT),
+                    x: xForTierTime(activeBand, ti, startT),
                     linX: activeBand.linearXForTime(startT),
                     t: startT,
                     label: startSnapLabel
@@ -8320,6 +9252,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           };
 
           const onMove = (ev: PointerEvent) => {
+            if ((ev.buttons & 1) === 0) {
+              cleanup(false);
+              return;
+            }
             lastClientX = ev.clientX;
             lastClientY = ev.clientY;
             altKeyDownRef.current = ev.altKey;
@@ -8340,7 +9276,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               cleanup(false);
               return;
             }
-            if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+            const curOverrides = useEditorStore.getState().customShortcuts;
+            if (
+              ev.type === 'keydown'
+                ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+                : matchesZeroCrossingHoldUp(ev, curOverrides)
+            ) {
               zKeyDownRef.current = ev.type === 'keydown';
               if (moved) void updateCreateAt(lastClientX, lastClientY);
             } else if (ev.key === 'Alt') {
@@ -8350,9 +9291,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
           };
 
+          const cancelSelf = () => cleanup(false);
+          activeDragCancelRef.current = cancelSelf;
           const cleanup = (commit: boolean) => {
             if (!dragActive) return;
             dragActive = false;
+            if (activeDragCancelRef.current === cancelSelf) {
+              activeDragCancelRef.current = null;
+            }
+            zcGate.cancel();
+            createAcousticSnap.cancel();
             draggingRef.current = false;
             if (moved) {
               document.body.style.cursor = prevBodyCursor;
@@ -8412,329 +9360,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        // Mod + Drag non-empty interval -> cross-tier aligned nested block rigid translation
-        if (e.ctrlKey || e.metaKey) {
-          const block = findAlignedBlock(
-            tg,
-            { xmin: iv.xmin, xmax: iv.xmax, tierIndex: ti, itemIndex: ii },
-            hiddenTierIndices
-          );
-          if (block) {
-            const safe = computeBlockSafeBounds(tg, block);
-            const dur = block.xmax - block.xmin;
-            const minXmin = safe.minXmin;
-            const maxXmax = safe.maxXmax;
-            const maxXmin = maxXmax - dur;
-
-            const blockSlotEdges: number[] = [];
-            if (safe.minXmin < block.xmin - 1e-9) blockSlotEdges.push(safe.minXmin);
-            if (safe.maxXmax > block.xmax + 1e-9) blockSlotEdges.push(safe.maxXmax);
-
-            const startDragT = timeFromTierX(band, ti, pt.x);
-            let moved = false;
-            let prevBodyCursor = '';
-            let latestXmin = block.xmin;
-            let latestXmax = block.xmax;
-            let latestBand = band;
-            let latestBandIdx = bandIdx;
-            let stickyStartTime: number | null = null;
-            let stickyEndTime: number | null = null;
-            let lastClientX = e.clientX;
-            let lastClientY = e.clientY;
-            let dragActive = true;
-            let moveSeq = 0;
-
-            const updateBlockMoveAt = async (clientX: number, clientY: number) => {
-              const seq = ++moveSeq;
-              const curLayout = layoutRef.current;
-              const curPt = svgPointFromEvent({ clientX, clientY });
-              const activeBand = resolveBandAtY(curLayout, curPt.y, band);
-              const activeTl = activeBand.tiersLayout[ti];
-              if (!activeTl) return;
-
-              const tierScale = getTierScaleInBand(activeBand, ti);
-        const dt = timeFromTierX(activeBand, ti, curPt.x) - startDragT;
-              const uncXmin = block.xmin + dt;
-              const uncXmax = block.xmax + dt;
-
-              let blockedSide: 'left' | 'right' | null = null;
-              let blockerTierIndex: number | null = null;
-              let blockedLabel: string | null = null;
-
-              if (maxXmin <= minXmin + 1e-9) {
-                blockedSide = dt < 0 ? 'left' : 'right';
-                blockerTierIndex =
-                  dt < 0 ? safe.leftBlockerTierIndex : safe.rightBlockerTierIndex;
-                const bName =
-                  dt < 0 ? safe.leftBlockerTierName : safe.rightBlockerTierName;
-                blockedLabel = bName ? `受「${bName}」非空区间阻挡` : '两侧均受阻挡';
-              } else if (uncXmin < minXmin - 1e-6) {
-                blockedSide = 'left';
-                blockerTierIndex = safe.leftBlockerTierIndex;
-                blockedLabel = safe.leftBlockerTierName
-                  ? `受「${safe.leftBlockerTierName}」阻挡`
-                  : '已达左边界';
-              } else if (uncXmax > maxXmax + 1e-6) {
-                blockedSide = 'right';
-                blockerTierIndex = safe.rightBlockerTierIndex;
-                blockedLabel = safe.rightBlockerTierName
-                  ? `受「${safe.rightBlockerTierName}」阻挡`
-                  : '已达右边界';
-              }
-
-              const rawNewXmin =
-                maxXmin <= minXmin + 1e-9
-                  ? block.xmin
-                  : Math.max(minXmin, Math.min(maxXmin, uncXmin));
-              const rawNewXmax = rawNewXmin + dur;
-
-              let newXmin = rawNewXmin;
-              let newXmax = rawNewXmax;
-              let startSnapVisual: EdgeSnapVisual | null = null;
-              let endSnapVisual: EdgeSnapVisual | null = null;
-              let snappedStart = false;
-              let snappedEnd = false;
-
-              if (maxXmin > minXmin + 1e-9) {
-                if (zKeyDownRef.current && analysis) {
-                  stickyStartTime = null;
-                  stickyEndTime = null;
-                  const leadingRight = dt >= 0;
-                  const targetEdgeT = leadingRight ? rawNewXmax : rawNewXmin;
-                  const zt = await getPlatformBridge().findZeroCrossing(
-                    analysis.sessionId,
-                    targetEdgeT,
-                    0.008
-                  );
-                  if (!dragActive || seq !== moveSeq) return;
-                  const candidateXmin = leadingRight ? zt - dur : zt;
-                  newXmin = Math.max(minXmin, Math.min(maxXmin, candidateXmin));
-                  newXmax = newXmin + dur;
-                  if (leadingRight) {
-                    snappedEnd = true;
-                    endSnapVisual = {
-                      x: elasticXInBand(activeBand, newXmax),
-                      linX: activeBand.linearXForTime(newXmax),
-                      t: newXmax,
-                      label: '已吸附过零'
-                    };
-                  } else {
-                    snappedStart = true;
-                    startSnapVisual = {
-                      x: elasticXInBand(activeBand, newXmin),
-                      linX: activeBand.linearXForTime(newXmin),
-                      t: newXmin,
-                      label: '已吸附过零'
-                    };
-                  }
-                } else if (!blockedSide) {
-                  const dual = resolveDualEdgeSnap({
-                    tg,
-                    band: activeBand,
-                    rawXmin: rawNewXmin,
-                    duration: dur,
-                    coordSpace: tierScale,
-                    isAcousticTrack: false,
-                    minXmin,
-                    maxXmax,
-                    activeTierIndex: ti,
-                    excludeStartTime: block.xmin,
-                    excludeEndTime: block.xmax,
-                    slotEdges: blockSlotEdges,
-                    playRange,
-                    currentTime,
-                    showPlayhead,
-                    bypassAlt: altKeyDownRef.current,
-                    stickyStartTime,
-                    stickyEndTime,
-                    hiddenTierIndices
-                  });
-                  newXmin = dual.newXmin;
-                  newXmax = dual.newXmax;
-                  startSnapVisual = snapToEdgeVisual(dual.startSnap);
-                  endSnapVisual = snapToEdgeVisual(dual.endSnap);
-                  snappedStart = Boolean(dual.startSnap);
-                  snappedEnd = Boolean(dual.endSnap);
-                  stickyStartTime = dual.startSnap?.t ?? null;
-                  stickyEndTime = dual.endSnap?.t ?? null;
-                } else {
-                  stickyStartTime = null;
-                  stickyEndTime = null;
-                }
-              }
-
-              if (!dragActive || seq !== moveSeq) return;
-              if (!snappedStart && !snappedEnd) {
-                newXmin = Math.max(
-                  minXmin,
-                  Math.min(Math.max(minXmin, maxXmin), Number(newXmin.toFixed(6)))
-                );
-                newXmax = dur >= 1e-5 ? Number((newXmin + dur).toFixed(6)) : newXmin + dur;
-                if (newXmax > maxXmax) {
-                  newXmax = maxXmax;
-                  newXmin = Math.max(minXmin, newXmax - dur);
-                }
-              } else if (snappedStart && !snappedEnd) {
-                newXmax = dur >= 1e-5 ? Number((newXmin + dur).toFixed(6)) : newXmin + dur;
-                if (newXmax > maxXmax) newXmax = maxXmax;
-              } else if (snappedEnd && !snappedStart) {
-                newXmin = dur >= 1e-5 ? Number((newXmax - dur).toFixed(6)) : newXmax - dur;
-                if (newXmin < minXmin) newXmin = minXmin;
-              }
-
-              latestXmin = newXmin;
-              latestXmax = newXmax;
-              latestBand = activeBand;
-              latestBandIdx = activeBand.bandIndex;
-
-              const clampedXmin = Math.max(activeBand.startT, Math.min(activeBand.endT, latestXmin));
-              const clampedXmax = Math.max(activeBand.startT, Math.min(activeBand.endT, latestXmax));
-              const x0 = xForTierTime(activeBand, ti, clampedXmin);
-              const x1 = xForTierTime(activeBand, ti, clampedXmax);
-              const linX0 = startSnapVisual
-                ? startSnapVisual.linX
-                : activeBand.linearXForTime(clampedXmin);
-              const linX1 = endSnapVisual
-                ? endSnapVisual.linX
-                : activeBand.linearXForTime(clampedXmax);
-
-              const blockSlices = buildBlockPreviewSlices(
-                activeBand,
-                block,
-                latestXmin,
-                latestXmax,
-                blockedSide,
-                blockerTierIndex
-              );
-
-              setIntervalDragPreview({
-                bandIndex: activeBand.bandIndex,
-                tierIndex: ti,
-                mode: 'block-move',
-                tStart: latestXmin,
-                tEnd: latestXmax,
-                x0,
-                x1,
-                linX0,
-                linX1,
-                y0: activeTl.y,
-                y1: activeTl.y + activeTl.h,
-                startSnap: startSnapVisual,
-                endSnap: endSnapVisual,
-                blockSlices,
-                blockCount: block.tierIndices.length,
-                blockedSide,
-                blockedLabel,
-                text: iv.text
-              });
-
-              if (audioBuffer && showMicroLoupe) {
-                const anchorRight =
-                  endSnapVisual && !startSnapVisual
-                    ? true
-                    : startSnapVisual && !endSnapVisual
-                      ? false
-                      : dt >= 0;
-                const loupeSnapLabel =
-                  blockedLabel ??
-                  (startSnapVisual && endSnapVisual
-                    ? '双端对齐'
-                    : (anchorRight ? endSnapVisual?.label : startSnapVisual?.label) ??
-                      startSnapVisual?.label ??
-                      endSnapVisual?.label ??
-                      null);
-                setLoupeAnchor({
-                  centerT: anchorRight ? latestXmax : latestXmin,
-                  anchorX: anchorRight ? x1 : x0,
-                  anchorTopY: activeTl.y,
-                  anchorBottomY: activeTl.y + activeTl.h,
-                  snapLabel: loupeSnapLabel
-                });
-              }
-            };
-
-            const onMove = (ev: PointerEvent) => {
-              lastClientX = ev.clientX;
-              lastClientY = ev.clientY;
-              altKeyDownRef.current = ev.altKey;
-              if (!moved && Math.abs(ev.clientX - startClientX) < 5) return;
-              if (!moved) {
-                moved = true;
-                draggingRef.current = true;
-                clearHoverGuide();
-                prevBodyCursor = document.body.style.cursor;
-                document.body.style.cursor = 'grabbing';
-              }
-              void updateBlockMoveAt(ev.clientX, ev.clientY);
-            };
-            const onModKey = (ev: KeyboardEvent) => {
-              if (ev.type === 'keydown' && ev.key === 'Escape') {
-                ev.preventDefault();
-                cleanup(false);
-                return;
-              }
-              if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
-                zKeyDownRef.current = ev.type === 'keydown';
-                if (moved) void updateBlockMoveAt(lastClientX, lastClientY);
-              } else if (ev.key === 'Alt') {
-                ev.preventDefault();
-                altKeyDownRef.current = ev.type === 'keydown';
-                if (moved) void updateBlockMoveAt(lastClientX, lastClientY);
-              }
-            };
-            const cleanup = (commit: boolean) => {
-              if (!dragActive) return;
-              dragActive = false;
-              draggingRef.current = false;
-              if (moved) {
-                document.body.style.cursor = prevBodyCursor;
-              }
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-              window.removeEventListener('pointercancel', onCancel);
-              window.removeEventListener('keydown', onModKey);
-              window.removeEventListener('keyup', onModKey);
-              window.removeEventListener('blur', onCancel);
-              setIntervalDragPreview(null);
-              setLoupeAnchor(null);
-
-              if (commit && !moved) {
-                maybeAutoOpenInspector();
-                if (startedWithAlt && iv.xmax > iv.xmin) {
-                  setPlayRange({ start: iv.xmin, end: iv.xmax });
-                  onStartPlayback(iv.xmin, iv.xmax);
-                }
-              } else if (commit && moved) {
-                if (maxXmin <= minXmin + 1e-9) {
-                  showToast('两侧相邻区间均为非空，无法跨层平移', true);
-                } else if (Math.abs(latestXmin - block.xmin) > 1e-9) {
-                  captureDragAnchor(latestBand, latestBandIdx, (latestXmin + latestXmax) / 2, ti);
-                  const res = transformAlignedBlock(ti, ii, latestXmin, latestXmax, {
-                    mode: 'move',
-                    bandIndex: latestBandIdx,
-                    silentToast: true
-                  });
-                  if (!res.ok) {
-                    pendingDragAnchorRef.current = null;
-                  } else if (!useEditorStore.getState().playing) {
-                    setPlaybackTime(res.finalXmin, true);
-                  }
-                }
-              }
-            };
-            const onUp = () => cleanup(true);
-            const onCancel = () => cleanup(false);
-
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-            window.addEventListener('pointercancel', onCancel);
-            window.addEventListener('keydown', onModKey);
-            window.addEventListener('keyup', onModKey);
-            window.addEventListener('blur', onCancel);
-            return;
-          }
-        }
-
         // Non-empty interval whole-interval horizontal translation / slide (with empty-neighbor flush & dual-edge snap)
         const prevIv =
           ii > 0 && Math.abs(tier.intervals[ii - 1].xmax - iv.xmin) < 1e-7
@@ -8779,11 +9404,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
+        activeDragCancelRef.current?.();
         const slotEdges: number[] = [];
         if (prevIsEmpty && prevIv) slotEdges.push(prevIv.xmin);
         if (nextIsEmpty && nextIv) slotEdges.push(nextIv.xmax);
 
-        const startDragT = timeFromTierX(band, ti, pt.x);
+        const startDragT = continuousTimeFromBandX(band, ti, pt.x);
         let moved = false;
         let prevBodyCursor = '';
         let latestXmin = iv.xmin;
@@ -8796,12 +9422,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         let lastClientY = e.clientY;
         let dragActive = true;
         let moveSeq = 0;
+        const zcGate = createZeroCrossingDragGate((cx, cy) => {
+          void updateMoveAt(cx, cy);
+        });
 
         const updateMoveAt = async (clientX: number, clientY: number) => {
-          const seq = ++moveSeq;
           const curLayout = layoutRef.current;
           const curPt = svgPointFromEvent({ clientX, clientY });
-          const activeBand = resolveBandAtY(curLayout, curPt.y, band);
+          const originBand = curLayout.bands[band.bandIndex] ?? band;
+          const dt = continuousTimeFromBandX(originBand, ti, curPt.x) - startDragT;
+          const rawNewXmin = Math.max(minXmin, Math.min(maxXmin, iv.xmin + dt));
+          const rawNewXmax = rawNewXmin + dur;
+
+          const activeBand = resolveBandForSpan(curLayout, rawNewXmin, rawNewXmax, originBand);
           const activeTl = activeBand.tiersLayout[ti];
           if (!activeTl) return;
           const activeVi = activeTl.visibleIvs?.find((v) => v.iv.origIdx === ii);
@@ -8813,9 +9446,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             : activeTl.y + activeTl.h;
 
           const tierScale = getTierScaleInBand(activeBand, ti);
-        const dt = timeFromTierX(activeBand, ti, curPt.x) - startDragT;
-          const rawNewXmin = Math.max(minXmin, Math.min(maxXmin, iv.xmin + dt));
-          const rawNewXmax = rawNewXmin + dur;
 
           let newXmin = rawNewXmin;
           let newXmax = rawNewXmax;
@@ -8823,25 +9453,27 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           let endSnapVisual: EdgeSnapVisual | null = null;
           let snappedStart = false;
           let snappedEnd = false;
+          let seq = 0;
 
           if (zKeyDownRef.current && analysis) {
             stickyStartTime = null;
             stickyEndTime = null;
+            if (zcGate.isInFlight()) {
+              zcGate.queueLatest(clientX, clientY);
+              return;
+            }
+            seq = ++moveSeq;
             const leadingRight = dt >= 0;
             const targetEdgeT = leadingRight ? rawNewXmax : rawNewXmin;
-            const zt = await getPlatformBridge().findZeroCrossing(
-              analysis.sessionId,
-              targetEdgeT,
-              0.008
-            );
-            if (!dragActive || seq !== moveSeq) return;
+            const zt = await zcGate.run(analysis.sessionId, targetEdgeT, 0.008);
+            if (!dragActive || seq !== moveSeq || zt === null || !Number.isFinite(zt)) return;
             const candidateXmin = leadingRight ? zt - dur : zt;
             newXmin = Math.max(minXmin, Math.min(maxXmin, candidateXmin));
             newXmax = newXmin + dur;
             if (leadingRight) {
               snappedEnd = true;
               endSnapVisual = {
-                x: elasticXInBand(activeBand, newXmax),
+                x: xForTierTime(activeBand, ti, newXmax),
                 linX: activeBand.linearXForTime(newXmax),
                 t: newXmax,
                 label: '已吸附过零'
@@ -8849,13 +9481,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             } else {
               snappedStart = true;
               startSnapVisual = {
-                x: elasticXInBand(activeBand, newXmin),
+                x: xForTierTime(activeBand, ti, newXmin),
                 linX: activeBand.linearXForTime(newXmin),
                 t: newXmin,
                 label: '已吸附过零'
               };
             }
           } else {
+            zcGate.clearPending();
+            seq = ++moveSeq;
             const dual = resolveDualEdgeSnap({
               tg,
               band: activeBand,
@@ -8870,7 +9504,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               excludeEndTime: iv.xmax,
               slotEdges,
               playRange,
-              currentTime,
+              currentTime: currentTimeRef.current,
               showPlayhead,
               bypassAlt: altKeyDownRef.current,
               stickyStartTime,
@@ -8879,8 +9513,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             });
             newXmin = dual.newXmin;
             newXmax = dual.newXmax;
-            startSnapVisual = snapToEdgeVisual(dual.startSnap);
-            endSnapVisual = snapToEdgeVisual(dual.endSnap);
+            startSnapVisual = snapToEdgeVisual(dual.startSnap, tierScale);
+            endSnapVisual = snapToEdgeVisual(dual.endSnap, tierScale);
             snappedStart = Boolean(dual.startSnap);
             snappedEnd = Boolean(dual.endSnap);
             stickyStartTime = dual.startSnap?.t ?? null;
@@ -8960,6 +9594,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         };
 
         const onMove = (ev: PointerEvent) => {
+          if ((ev.buttons & 1) === 0) {
+            cleanup(false);
+            return;
+          }
           lastClientX = ev.clientX;
           lastClientY = ev.clientY;
           altKeyDownRef.current = ev.altKey;
@@ -8980,7 +9618,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             cleanup(false);
             return;
           }
-          if (ev.code === 'KeyZ' || ev.key === 'z' || ev.key === 'Z') {
+          const curOverrides = useEditorStore.getState().customShortcuts;
+          if (
+            ev.type === 'keydown'
+              ? matchesZeroCrossingHoldDown(ev, true, curOverrides)
+              : matchesZeroCrossingHoldUp(ev, curOverrides)
+          ) {
             zKeyDownRef.current = ev.type === 'keydown';
             if (moved) void updateMoveAt(lastClientX, lastClientY);
           } else if (ev.key === 'Alt') {
@@ -8990,9 +9633,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         };
 
+        const cancelSelf = () => cleanup(false);
+        activeDragCancelRef.current = cancelSelf;
         const cleanup = (commit: boolean) => {
           if (!dragActive) return;
           dragActive = false;
+          if (activeDragCancelRef.current === cancelSelf) {
+            activeDragCancelRef.current = null;
+          }
+          zcGate.cancel();
           draggingRef.current = false;
           if (moved) {
             document.body.style.cursor = prevBodyCursor;
@@ -9126,7 +9775,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             allowEndpoints: true,
             activeTierIndex: ti,
             playRange,
-            currentTime,
+            currentTime: currentTimeRef.current,
             showPlayhead,
             bypassAlt: e.altKey,
             hiddenTierIndices
@@ -9211,6 +9860,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         }
 
+        activeDragCancelRef.current?.();
         clearHoverGuide();
         draggingRef.current = true;
         const prevBodyCursor = document.body.style.cursor;
@@ -9224,7 +9874,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           minAllowed: tg.xmin,
           maxAllowed: tg.xmax,
           allowEndpoints: true,
-          currentTime,
+          currentTime: currentTimeRef.current,
           showPlayhead,
           bypassAlt: e.altKey,
           hiddenTierIndices
@@ -9245,6 +9895,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         const onMove = (ev: PointerEvent) => {
           if (!sweepActive) return;
+          if ((ev.buttons & 1) === 0) {
+            cleanupSweep(false);
+            return;
+          }
           if (!dragged && Math.abs(ev.clientX - startClientX) < 4) return;
           dragged = true;
           const curPt = svgPointFromEvent(ev);
@@ -9257,7 +9911,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             minAllowed: tg.xmin,
             maxAllowed: tg.xmax,
             allowEndpoints: true,
-            currentTime,
+            currentTime: currentTimeRef.current,
             showPlayhead,
             bypassAlt: ev.altKey,
             stickyTime: stickyEndTime,
@@ -9276,9 +9930,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         };
 
+        const cancelSweepSelf = () => cleanupSweep(false);
+        activeDragCancelRef.current = cancelSweepSelf;
         const cleanupSweep = (commit: boolean) => {
           if (!sweepActive) return;
           sweepActive = false;
+          if (activeDragCancelRef.current === cancelSweepSelf) {
+            activeDragCancelRef.current = null;
+          }
           draggingRef.current = false;
           document.body.style.cursor = prevBodyCursor;
           window.removeEventListener('pointermove', onMove);
@@ -9368,6 +10027,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     };
 
     const handleContextMenu = (e: React.MouseEvent<SVGSVGElement>) => {
+      if (draggingRef.current) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       if (spacePanRef.current.held) return;
       if (inlineTarget) closeInline(true);
@@ -9573,7 +10236,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                       allowEndpoints: false,
                       activeTierIndex: ti,
                       playRange,
-                      currentTime,
+                      currentTime: currentTimeRef.current,
                       showPlayhead,
                       bypassAlt: false,
                       hiddenTierIndices
@@ -10009,7 +10672,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                   allowEndpoints: true,
                   activeTierIndex: ti,
                   playRange,
-                  currentTime,
+                  currentTime: currentTimeRef.current,
                   showPlayhead,
                   bypassAlt: false,
                   hiddenTierIndices
@@ -10389,6 +11052,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         let moved = false;
 
         const onMove = (ev: PointerEvent) => {
+          if ((ev.buttons & 1) === 0) {
+            finish();
+            return;
+          }
           const z = wrapEl ? getElementRectScale(wrapEl) : 1;
           const dx = (ev.clientX - startClientX) / z;
           const dy = (ev.clientY - startClientY) / z;
@@ -10402,10 +11069,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           setFloatingManualPos(clampFloatingPosToStage(originLeft + dx, originTop + dy));
         };
 
+        const onKey = (ev: KeyboardEvent) => {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            finish();
+          }
+        };
+
         const finish = () => {
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', finish);
           window.removeEventListener('pointercancel', finish);
+          window.removeEventListener('keydown', onKey);
+          window.removeEventListener('blur', finish);
           document.body.style.cursor = prevCursor;
           document.body.style.userSelect = prevSelect;
           setIsFloatingBarDragging(false);
@@ -10416,6 +11092,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', finish);
         window.addEventListener('pointercancel', finish);
+        window.addEventListener('keydown', onKey);
+        window.addEventListener('blur', finish);
       },
       [clampFloatingPosToStage]
     );
@@ -10730,9 +11408,21 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       const onMove = (ev: PointerEvent) => {
         if (!active) return;
+        if ((ev.buttons & 1) === 0) {
+          stopDrag();
+          return;
+        }
         const z = getElementRectScale(stageEl);
         stageEl.scrollLeft = startScrollLeft - (ev.clientX - startClientX) / z;
         stageEl.scrollTop = startScrollTop - (ev.clientY - startClientY) / z;
+      };
+
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          stopDrag();
+          exitSpacePan(false);
+        }
       };
 
       const stopDrag = () => {
@@ -10751,6 +11441,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', stopDrag);
         window.removeEventListener('pointercancel', stopDrag);
+        window.removeEventListener('keydown', onKey);
+        window.removeEventListener('blur', stopDrag);
         spacePanDragCleanupRef.current = null;
         window.setTimeout(() => {
           suppressNextStageClickRef.current = false;
@@ -10761,6 +11453,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', stopDrag);
       window.addEventListener('pointercancel', stopDrag);
+      window.addEventListener('keydown', onKey);
+      window.addEventListener('blur', stopDrag);
     };
 
     return (
@@ -10790,6 +11484,29 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               <span className="vad-stage-banner-hint">单击预览段试听 · Alt+单击剔除</span>
             </div>
             <div className="vad-stage-banner-actions">
+              {onApplyVad && (
+                <button
+                  type="button"
+                  className="vad-stage-banner-btn"
+                  style={{
+                    background: '#2563EB',
+                    borderColor: '#1D4ED8',
+                    color: '#FFFFFF',
+                    fontWeight: 600
+                  }}
+                  disabled={vadBanner.extracting || vadBanner.keptCount <= 0}
+                  title={
+                    vadBanner.isReadOnly
+                      ? '自动切换至编辑模式并将预览边界写入 TextGrid (Enter)'
+                      : '将预览边界写入 TextGrid (Enter)'
+                  }
+                  onClick={() => onApplyVad()}
+                >
+                  {vadBanner.isReadOnly
+                    ? `进入编辑并写入 (${vadBanner.keptCount}) Enter`
+                    : `应用写入 (${vadBanner.keptCount}) Enter`}
+                </button>
+              )}
               <button
                 type="button"
                 className="vad-stage-banner-btn"
@@ -10969,7 +11686,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             />
 
             {/* Post-split acoustic review overlay: aligned via exact band & tier coordinate mapping */}
-            {smartSplitBar && smartSplitBar.usedAcoustic && mode === 'edit' && (
+            {smartSplitBar &&
+              smartSplitBar.usedAcoustic &&
+              mode === 'edit' &&
+              activeTabId === smartSplitBar.tabId &&
+              corpusActiveEntryId === smartSplitBar.corpusEntryId &&
+              tg.tiers[smartSplitBar.tierIndex]?.kind === 'intervalTier' &&
+              tg.tiers[smartSplitBar.tierIndex]?.name === smartSplitBar.tierName && (
               <svg
                 className="smart-split-review-svg"
                 width={layout.width}
@@ -11377,6 +12100,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         {/* Post-split acoustic review & strategy floating bar */}
         {smartSplitBar &&
+          activeTabId === smartSplitBar.tabId &&
+          corpusActiveEntryId === smartSplitBar.corpusEntryId &&
+          tg.tiers[smartSplitBar.tierIndex]?.kind === 'intervalTier' &&
+          tg.tiers[smartSplitBar.tierIndex]?.name === smartSplitBar.tierName &&
           (() => {
             const canUndoNow = canUndoTimeline(history);
             const canRedoNow = canRedoTimeline(history);

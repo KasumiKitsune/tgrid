@@ -2,11 +2,16 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   SHORTCUT_GROUPS,
   eventToKeyCombo,
+  expandRangeKeyTokens,
+  extractEventCombo,
   findShortcutConflicts,
   formatKeyCombo,
   getEffectiveKeys,
   isComposingEvent,
+  isInputSafeCombo,
+  isReservedRecordingCombo,
   isShortcutCustomized,
+  resolveReboundShortcutKeys,
   type ShortcutEntry
 } from '../../shortcuts/registry';
 import {
@@ -179,11 +184,13 @@ const FLOATING_ITEM_ICONS: Partial<Record<string, IconName>> = {
   'iv-copy-text': 'copy',
   'iv-clear': 'clear',
   'ml-merge': 'mergeRight',
+  'ml-realign': 'splitEqual',
   'ml-align': 'nudgeShared',
   'ml-play': 'play',
   'ml-nudge': 'nudgeFine',
   'ml-clear': 'clear',
   'ml-zoom': 'zoomIn',
+  'bnd-acoustic': 'nudgeBoundary',
   'bnd-zero': 'zeroCross',
   'bnd-link': 'nudgeShared',
   'bnd-audition': 'playContext',
@@ -199,6 +206,7 @@ const FLOATING_ITEM_ICONS: Partial<Record<string, IconName>> = {
   'pt-move-mid': 'split',
   'pt-play': 'play',
   'tier-name': 'edit',
+  'tier-scale': 'toggleScale',
   'tier-visibility': 'hideTier',
   'tier-solo': 'layers',
   'tier-insert': 'addIntervalTier',
@@ -208,10 +216,24 @@ const FLOATING_ITEM_ICONS: Partial<Record<string, IconName>> = {
   'tier-delete': 'trash'
 };
 
-const PRIMARY_ITEM_IDS = new Set(['iv-play', 'ml-merge', 'bnd-zero', 'pt-edit', 'tier-name']);
-const DANGER_ITEM_IDS = new Set(['iv-clear', 'ml-clear', 'bnd-delete', 'pt-delete', 'tier-clear', 'tier-delete']);
+const PRIMARY_ITEM_IDS = new Set(['iv-play', 'ml-merge', 'bnd-acoustic', 'pt-edit', 'tier-name']);
+const DANGER_ITEM_IDS = new Set([
+  'iv-clear',
+  'ml-clear',
+  'bnd-delete',
+  'pt-delete',
+  'tier-clear',
+  'tier-delete'
+]);
 const ICON_ONLY_ITEM_IDS = new Set(['iv-merge-left', 'iv-merge-right', 'iv-zoom', 'ml-zoom']);
-const DROPDOWN_ITEM_IDS = new Set(['iv-copy-to-tier', 'ml-align', 'bnd-project', 'pt-align', 'tier-insert', 'tier-duplicate']);
+const DROPDOWN_ITEM_IDS = new Set([
+  'iv-copy-to-tier',
+  'ml-align',
+  'bnd-project',
+  'pt-align',
+  'tier-insert',
+  'tier-duplicate'
+]);
 
 interface PendingConflict {
   actionId: string;
@@ -281,10 +303,38 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
   const setCustomShortcut = useEditorStore((s) => s.setCustomShortcut);
   const resetCustomShortcut = useEditorStore((s) => s.resetCustomShortcut);
   const resetAllCustomShortcuts = useEditorStore((s) => s.resetAllCustomShortcuts);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [recordingId, setRecordingId] = useState<string | null>(null);
   const [pendingConflict, setPendingConflict] = useState<PendingConflict | null>(null);
+
+  const applyResolvedRebind = (
+    actionId: string,
+    combo: string,
+    clearConflictIds?: string[]
+  ) => {
+    // Build a temporary overrides snapshot reflecting cleared conflicts so secondary key checks stay accurate
+    const nextOverrides = { ...customShortcuts };
+    if (clearConflictIds) {
+      for (const cid of clearConflictIds) {
+        if (cid !== actionId) nextOverrides[cid] = [];
+      }
+    }
+    const rebound = resolveReboundShortcutKeys(actionId, combo, nextOverrides);
+    setCustomShortcut(actionId, rebound.keys, clearConflictIds);
+    if (rebound.preservedSecondary.length > 0) {
+      showToast(
+        `已设为 ${formatKeyCombo(combo)}，并自动保留输入框内副键 ${rebound.preservedSecondary
+          .map(formatKeyCombo)
+          .join(' / ')}`
+      );
+    } else if (rebound.lacksInputSafeKey) {
+      showToast(
+        `提示：${formatKeyCombo(combo)} 在输入框打字时不会触发，建议配合 ${formatKeyCombo('Mod')} / ${formatKeyCombo('Alt')} 或 F1–F12`
+      );
+    }
+  };
 
   // Cancel recording when switching away from shortcuts subtab
   useEffect(() => {
@@ -325,12 +375,19 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
         return;
       }
 
+      const rawCombo = extractEventCombo(e);
+      if (!rawCombo) return;
+      if (isReservedRecordingCombo(rawCombo)) {
+        showToast(`${formatKeyCombo(rawCombo)} 为桌面端或系统保留组合键，请换用其他按键`);
+        return;
+      }
+
       const combo = eventToKeyCombo(e);
       if (!combo) return;
 
       const conflicts = findShortcutConflicts(recordingId, combo, customShortcuts);
       if (conflicts.length === 0) {
-        setCustomShortcut(recordingId, [combo]);
+        applyResolvedRebind(recordingId, combo);
         setRecordingId(null);
         setPendingConflict(null);
       } else {
@@ -347,7 +404,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
     return () => {
       window.removeEventListener('keydown', handleCaptureKeyDown, true);
     };
-  }, [recordingId, customShortcuts, setCustomShortcut]);
+  }, [recordingId, customShortcuts, setCustomShortcut, showToast]);
 
   // Catalog map for active floating bar target
   const activeCatalogMap = useMemo(() => {
@@ -543,9 +600,15 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
       const entries = group.entries.filter((entry) => {
         if (groupTitleHit) return true;
         if (entry.label.toLowerCase().includes(q)) return true;
-        if (entry.description && entry.description.toLowerCase().includes(q)) return true;
+        if (
+          entry.description &&
+          (entry.description.toLowerCase().includes(q) ||
+            formatKeyCombo(entry.description).toLowerCase().includes(q))
+        ) {
+          return true;
+        }
         const effectiveKeys = getEffectiveKeys(entry.id, customShortcuts);
-        const allKeys = [...entry.keys, ...effectiveKeys];
+        const allKeys = [...entry.keys, ...effectiveKeys].flatMap(expandRangeKeyTokens);
         return allKeys.some(
           (k) => k.toLowerCase().includes(q) || formatKeyCombo(k).toLowerCase().includes(q)
         );
@@ -1051,6 +1114,12 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                     const customized = isShortcutCustomized(entry.id, customShortcuts);
                     const isRecording = recordingId === entry.id;
                     const isUnbound = effectiveKeys.length === 0;
+                    const hasInputSecondary =
+                      entry.scope === 'input' && entry.keys.slice(1).some(isInputSafeCombo);
+                    const lacksInputSafe =
+                      entry.scope === 'input' &&
+                      effectiveKeys.length > 0 &&
+                      !effectiveKeys.some(isInputSafeCombo);
                     const conflictHere =
                       pendingConflict && pendingConflict.actionId === entry.id
                         ? pendingConflict
@@ -1064,7 +1133,9 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                         <div className="cust-key-row">
                           <div
                             className="cust-key-label-wrap"
-                            title={entry.description || entry.label}
+                            title={
+                              entry.description ? formatKeyCombo(entry.description) : entry.label
+                            }
                           >
                             <span className="cust-key-icon" aria-hidden="true">
                               {entry.icon ? <UiIcon name={entry.icon} size={13} /> : null}
@@ -1077,6 +1148,18 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                                   title="已自定义快捷键"
                                   aria-label="已自定义"
                                 />
+                              )}
+                              {lacksInputSafe && (
+                                <span
+                                  style={{
+                                    fontSize: 10,
+                                    color: '#B45309',
+                                    marginLeft: 4
+                                  }}
+                                  title={`当前绑定键在文本输入框内打字时不会触发；若需在输入框内使用，请绑定含 ${formatKeyCombo('Mod')} / ${formatKeyCombo('Alt')} 或 F1–F12 的组合键`}
+                                >
+                                  (输入框内不触发)
+                                </span>
                               )}
                             </span>
                           </div>
@@ -1122,7 +1205,9 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                                 }`}
                                 title={
                                   isRecording
-                                    ? '按下新快捷键，Esc 取消，Backspace 清除绑定'
+                                    ? hasInputSecondary
+                                      ? '按下新快捷键（录制单键时自动保留输入框安全副键；Esc 取消，Backspace 清除）'
+                                      : '按下新快捷键，Esc 取消，Backspace 清除绑定'
                                     : isUnbound
                                       ? '点击录制快捷键'
                                       : `${effectiveKeys.map(formatKeyCombo).join(' / ')} — 点击修改`
@@ -1176,9 +1261,9 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                                   className="compact primary"
                                   style={{ height: 22, padding: '0 8px', fontSize: 11 }}
                                   onClick={() => {
-                                    setCustomShortcut(
+                                    applyResolvedRebind(
                                       conflictHere.actionId,
-                                      [conflictHere.combo],
+                                      conflictHere.combo,
                                       conflictHere.conflicts.map((c) => c.id)
                                     );
                                     setPendingConflict(null);

@@ -6,7 +6,8 @@ export const IS_MAC: boolean =
   /Mac|iPod|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 
 export function formatKeyCombo(combo: string): string {
-  return combo.replace(/\bMod\b/g, IS_MAC ? '⌘' : 'Ctrl');
+  const withMod = combo.replace(/\bMod\b/g, IS_MAC ? '⌘' : 'Ctrl');
+  return IS_MAC ? withMod.replace(/\bAlt\b/g, '⌥') : withMod;
 }
 
 export function isEditableTarget(target: EventTarget | null): boolean {
@@ -184,7 +185,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'nav-home-end',
-        keys: ['Home', 'End'],
+        keys: ['Home', 'End', 'Mod+Home', 'Mod+End'],
         label: '本层首项 / 末项',
         description: 'Mod+Home / Mod+End 跳至全篇起点 / 终点',
         icon: 'navHorizontal',
@@ -339,11 +340,11 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'clipboard-text',
-        keys: ['Mod+C', 'Mod+X', 'Mod+V'],
-        label: '复制 / 剪切 / 粘贴选中文本',
+        keys: ['Mod+C', 'Mod+X', 'Mod+V', 'Mod+Shift+C'],
+        label: '复制 / 剪切 / 粘贴选中文本或时间',
         description: 'Mod+Shift+C 复制区间起止时间或声学 TSV',
         icon: 'copy',
-        scope: 'edit',
+        scope: 'all',
         rebindable: false
       },
       {
@@ -403,7 +404,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'nudge-shared',
-        keys: ['Mod+Shift+←', 'Mod+Shift+→'],
+        keys: ['Mod+Shift+←', 'Mod+Shift+→', 'Mod+Alt+Shift+←', 'Mod+Alt+Shift+→'],
         label: '跨层联动平移对齐边界（±10 ms）',
         description: '加 Alt 为 ±1 ms 超精跨层平移',
         icon: 'nudgeShared',
@@ -487,7 +488,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'sidebar-tabs',
-        keys: ['Alt+1', 'Alt+2', 'Alt+3', 'Alt+4', 'Alt+5', 'Alt+6'],
+        keys: ['Alt+1..6'],
         label: '直达 属性 / 样式 / 层级 / 历史 / 画布与声学 / 扩展插件',
         icon: 'inspector',
         scope: 'all',
@@ -495,7 +496,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'sidebar-pinned-plugins',
-        keys: ['Alt+7', 'Alt+8', 'Alt+9'],
+        keys: ['Alt+7..9'],
         label: '直达已固定的右侧栏插件（第 1–3 个）',
         description: '在插件中心将插件固定到右侧栏后，可按对应数字快速打开或收起',
         icon: 'plugins',
@@ -577,8 +578,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       },
       {
         id: 'tab-manage',
-        keys: ['Mod+T', 'Mod+W', 'Mod+1..9'],
-        label: '新建标签 / 关闭标签 / 跳转指定标签',
+        keys: ['Mod+T', 'Mod+W', 'Mod+Tab', 'Mod+Shift+Tab', 'Mod+1..9'],
+        label: '新建标签 / 关闭标签 / 切换或跳转标签',
         icon: 'tab-add',
         scope: 'all',
         rebindable: false
@@ -616,7 +617,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     entries: [
       {
         id: 'corpus-done-next',
-        keys: ['Alt+Enter'],
+        keys: ['Alt+Enter', 'Mod+Enter'],
         label: '标记已完成并下一条',
         description: '标记当前词条为已完成并跳到下一条（音标候选窗未打开时也支持 Mod+Enter）',
         icon: 'check',
@@ -972,7 +973,7 @@ function resolveEventKey(e: KeyboardEvent | React.KeyboardEvent): string | null 
   return normalized || null;
 }
 
-function extractEventCombo(e: KeyboardEvent | React.KeyboardEvent): string | null {
+export function extractEventCombo(e: KeyboardEvent | React.KeyboardEvent): string | null {
   const key = resolveEventKey(e);
   if (!key) return null;
   const mod = Boolean(e.ctrlKey || e.metaKey);
@@ -981,13 +982,33 @@ function extractEventCombo(e: KeyboardEvent | React.KeyboardEvent): string | nul
   return buildCanonicalCombo(mod, alt, shift, key);
 }
 
-function isReservedRecordingCombo(combo: string): boolean {
+const RESERVED_RECORDING_COMBOS = new Set([
+  'Mod+Q',
+  'Alt+F4',
+  'F5',
+  'Mod+R',
+  'Mod+Shift+R',
+  'Mod+Alt+R',
+  'Mod+Alt+Shift+R',
+  'Mod+G',
+  'Mod+Shift+G',
+  'Mod+Alt+G',
+  'Mod+Alt+Shift+G',
+  'Mod+U',
+  'Mod+Shift+U',
+  'Mod+Alt+U',
+  'Mod+Alt+Shift+U',
+  'Alt+←',
+  'Alt+→'
+]);
+
+export function isReservedRecordingCombo(combo: string): boolean {
   const norm = normalizeKeyCombo(combo);
   if (!norm) return true;
   if (norm === 'Esc' || norm.endsWith('+Esc')) return true;
   if (norm === 'Tab' || norm.endsWith('+Tab')) return true;
-  if (norm === 'Mod+Q') return true;
-  if (norm === 'Alt+F4') return true;
+  if (norm === 'F5' || norm.endsWith('+F5')) return true;
+  if (RESERVED_RECORDING_COMBOS.has(norm)) return true;
   return false;
 }
 
@@ -996,6 +1017,30 @@ export function eventToKeyCombo(e: KeyboardEvent | React.KeyboardEvent): string 
   if (!combo) return null;
   if (isReservedRecordingCombo(combo)) return null;
   return combo;
+}
+
+export function isInputSafeCombo(combo: string): boolean {
+  const norm = normalizeKeyCombo(combo);
+  if (!norm) return false;
+  const parts = norm.split('+');
+  const hasModOrAlt = parts.slice(0, -1).some((p) => p === 'Mod' || p === 'Alt');
+  if (hasModOrAlt) return true;
+  const mainKey = parts[parts.length - 1] || '';
+  return /^F([1-9]|1[0-9]|2[0-4])$/.test(mainKey);
+}
+
+export function expandRangeKeyTokens(entryKey: string): string[] {
+  const rangeMatch = /^((?:(?:Mod|Alt|Shift)\+)*)([0-9])\.\.([0-9])$/.exec(entryKey.trim());
+  if (!rangeMatch) return [entryKey];
+  const prefix = rangeMatch[1];
+  const lo = Number(rangeMatch[2]);
+  const hi = Number(rangeMatch[3]);
+  if (lo > hi) return [entryKey];
+  const out: string[] = [entryKey];
+  for (let d = lo; d <= hi; d++) {
+    out.push(`${prefix}${d}`);
+  }
+  return out;
 }
 
 export function getEffectiveKeys(id: string, overrides?: Record<string, string[]>): string[] {
@@ -1054,8 +1099,21 @@ function scopesOverlap(a: ShortcutScope = 'all', b: ShortcutScope = 'all'): bool
 }
 
 function comboMatchesEntryKey(normCombo: string, entryKey: string): boolean {
-  if (entryKey === 'Mod+1..9') {
-    return /^Mod\+[1-9]$/.test(normCombo);
+  const rangeMatch = /^((?:(?:Mod|Alt|Shift)\+)*)([0-9])\.\.([0-9])$/.exec(entryKey.trim());
+  if (rangeMatch) {
+    const normPrefix = rangeMatch[1]
+      ? normalizeKeyCombo(`${rangeMatch[1]}0`).slice(0, -1)
+      : '';
+    const lo = Number(rangeMatch[2]);
+    const hi = Number(rangeMatch[3]);
+    if (normCombo.startsWith(normPrefix)) {
+      const tail = normCombo.slice(normPrefix.length);
+      if (/^[0-9]$/.test(tail)) {
+        const d = Number(tail);
+        return d >= lo && d <= hi;
+      }
+    }
+    return false;
   }
   return normalizeKeyCombo(entryKey) === normCombo;
 }
@@ -1076,10 +1134,50 @@ export function findShortcutConflicts(
       if (entry.id === actionId) continue;
       if (!scopesOverlap(targetScope, entry.scope ?? 'all')) continue;
       const effKeys = getEffectiveKeys(entry.id, overrides);
-      if (effKeys.some((k) => comboMatchesEntryKey(normCombo, k))) {
+      const hitEffective = effKeys.some((k) => comboMatchesEntryKey(normCombo, k));
+      const hitModEnterFallback = entry.id === 'corpus-done-next' && normCombo === 'Mod+Enter';
+      if (hitEffective || hitModEnterFallback) {
         conflicts.push(entry);
       }
     }
   }
   return conflicts;
+}
+
+export function resolveReboundShortcutKeys(
+  actionId: string,
+  newCombo: string,
+  overrides?: Record<string, string[]>
+): {
+  keys: string[];
+  preservedSecondary: string[];
+  lacksInputSafeKey: boolean;
+} {
+  const norm = normalizeKeyCombo(newCombo);
+  if (!norm) {
+    return { keys: [], preservedSecondary: [], lacksInputSafeKey: false };
+  }
+  const entry = ENTRY_MAP.get(actionId);
+  if (!entry || entry.scope !== 'input') {
+    return { keys: [norm], preservedSecondary: [], lacksInputSafeKey: false };
+  }
+  if (isInputSafeCombo(norm)) {
+    return { keys: [norm], preservedSecondary: [], lacksInputSafeKey: false };
+  }
+  const preservedSecondary = entry.keys
+    .slice(1)
+    .map(normalizeKeyCombo)
+    .filter(
+      (sec) =>
+        Boolean(sec) &&
+        sec !== norm &&
+        isInputSafeCombo(sec) &&
+        findShortcutConflicts(actionId, sec, overrides).length === 0
+    );
+  const keys = [norm, ...Array.from(new Set(preservedSecondary))];
+  return {
+    keys,
+    preservedSecondary: keys.slice(1),
+    lacksInputSafeKey: !keys.some(isInputSafeCombo)
+  };
 }

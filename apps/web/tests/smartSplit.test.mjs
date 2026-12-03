@@ -419,3 +419,241 @@ test('classic rule upgrade: whitespace atomic IPA phones route to phone granular
   assert.ok(checked.primary);
   assert.equal(checked.primary.durationWeights[2], 0.5);
 });
+
+// ---------------------------------------------------------------------------
+// 7. Phonetic Upgrades: Nasalized Post-Modifiers, Nucleus-Tone Codas, Syllabic Fricatives,
+//    Single-Digit 1-9 Tones, Korean Zero-Onset 'ㅇ', English Guard & Acoustic Clients
+// ---------------------------------------------------------------------------
+
+import { register } from 'node:module';
+import { estimateSplitSegmentsAcousticProfile } from '../src/utils/smartSplit.ts';
+
+test('tokenizeIpaAtoms keeps nasalized rhotic ɑ˞̃ & nasalized long aː̃ intact and splits syllabic fricatives dz̩ / ts̩', () => {
+  // Single nasalized rhotic or nasalized long vowel is 1 atom (NOT torn into ['ɑ', '˞̃'])
+  assert.equal(inferSmartSplit('ɑ\u02DE\u0303').primary, null);
+  assert.equal(inferSmartSplit('a\u02D0\u0303').primary, null);
+
+  assert.deepEqual(inferSmartSplit('tɑ\u02DE\u0303').primary.texts, ['t', 'ɑ\u02DE\u0303']);
+  assert.deepEqual(inferSmartSplit('pa\u02D0\u0303').primary.texts, ['p', 'a\u02D0\u0303']);
+  assert.deepEqual(inferSmartSplit('pa\u02D0\u0303tɑ\u02DE\u0303').primary.texts, [
+    'pa\u02D0\u0303',
+    'tɑ\u02DE\u0303'
+  ]);
+
+  // Stop + syllabic fricative (dz̩, ts̩, tʂ̩, dʐ̩) splits into stop onset + syllabic nucleus
+  assert.deepEqual(inferSmartSplit('dz\u0329').primary.texts, ['d', 'z\u0329']);
+  assert.deepEqual(inferSmartSplit('ts\u0329').primary.texts, ['t', 's\u0329']);
+  assert.deepEqual(inferSmartSplit('tʂ\u0329').primary.texts, ['t', 'ʂ\u0329']);
+  assert.deepEqual(inferSmartSplit('dʐ\u0329').primary.texts, ['d', 'ʐ\u0329']);
+  assert.deepEqual(inferSmartSplit('dz\u030D').primary.texts, ['d', 'z\u030D']);
+});
+
+test('splitByToneAnchors attaches post-Chao-tone legal codas (n, ŋ, m, p̚, t̚, k̚, ʔ) to current syllable', () => {
+  const xiangting = inferSmartSplit('ɕja˥˩ŋtʰi˥ŋ');
+  assertCandidateInvariants(xiangting.primary);
+  assert.deepEqual(xiangting.primary.texts, ['ɕja˥˩ŋ', 'tʰi˥ŋ']);
+
+  const phoneAlt = xiangting.alternatives.find((a) => a.granularity === 'phone');
+  assert.ok(phoneAlt);
+  assert.deepEqual(phoneAlt.texts, ['ɕ', 'j', 'a˥˩', 'ŋ', 'tʰ', 'i˥', 'ŋ']);
+
+  const orAlt = xiangting.alternatives.find((a) => a.granularity === 'onset-rime');
+  assert.ok(orAlt);
+  assert.deepEqual(orAlt.texts, ['ɕ', 'ja˥˩ŋ', 'tʰ', 'i˥ŋ']);
+
+  // Checked stops p̚, t̚, k̚ and glottal stop ʔ after nucleus Chao tone
+  assert.deepEqual(inferSmartSplit('ka˥p̚ta˥t̚ba˥k̚').primary.texts, ['ka˥p̚', 'ta˥t̚', 'ba˥k̚']);
+  assert.deepEqual(inferSmartSplit('pa˥ʔma˥ŋ').primary.texts, ['pa˥ʔ', 'ma˥ŋ']);
+});
+
+test('supports Cantonese Jyutping / Min / Hakka / Kra-Dai single-digit tones 1-9 while preserving Mandarin pitch contours', () => {
+  assert.deepEqual(inferSmartSplit('waa6gwong2dung1').primary.texts, ['waa6', 'gwong2', 'dung1']);
+  assert.deepEqual(inferSmartSplit('jat7baat8').primary.texts, ['jat7', 'baat8']);
+  assert.deepEqual(inferSmartSplit('sik9fan6').primary.texts, ['sik9', 'fan6']);
+  assert.deepEqual(inferSmartSplit('粤6语5').primary.texts, ['粤6', '语5']);
+
+  // Retains Mandarin multi-digit pitch contours
+  assert.deepEqual(inferSmartSplit('ma55mi35mu214me51mo21').primary.texts, [
+    'ma55',
+    'mi35',
+    'mu214',
+    'me51',
+    'mo21'
+  ]);
+});
+
+test('Korean Hangul zero-onset initial ㅇ does not add consonant onset weight, while coda ㅇ ([ŋ]) does', () => {
+  const zeroOnset = inferSmartSplit('안'); // ['ㅇ', 'ㅏ', 'ㄴ']
+  const consOnset = inferSmartSplit('한'); // ['ㅎ', 'ㅏ', 'ㄴ']
+  const codaNg = inferSmartSplit('강'); // ['ㄱ', 'ㅏ', 'ㅇ']
+  assert.deepEqual(zeroOnset.primary.texts, ['ㅇ', 'ㅏ', 'ㄴ']);
+  assert.deepEqual(consOnset.primary.texts, ['ㅎ', 'ㅏ', 'ㄴ']);
+  assert.deepEqual(codaNg.primary.texts, ['ㄱ', 'ㅏ', 'ㅇ']);
+
+  assert.ok(
+    zeroOnset.primary.durationWeights[0] < consOnset.primary.durationWeights[0] * 0.3,
+    `initial zero-onset ㅇ weight (${zeroOnset.primary.durationWeights[0]}) should be much smaller than consonant ㅎ (${consOnset.primary.durationWeights[0]})`
+  );
+  assert.ok(
+    codaNg.primary.durationWeights[2] > zeroOnset.primary.durationWeights[0] * 3,
+    'coda ㅇ ([ŋ]) must keep full nasal coda weight'
+  );
+
+  // Syllable-level Hangul weight: 아 < 하 and 안 < 한
+  const sylPair = inferSmartSplit('아하');
+  assert.ok(sylPair.primary.durationWeights[0] < sylPair.primary.durationWeights[1]);
+
+  // Direct profile estimation on Jamo array also treats initial ㅇ before vowel as zero-onset
+  const prof = estimateSplitSegmentsAcousticProfile(['ㅇ', 'ㅏ', 'ㅇ'], 'phone');
+  assert.ok(prof.durationWeights[0] < prof.durationWeights[2]);
+});
+
+test('common English orthographic words (silent-e & everyday lexicon) are protected from false Pinyin/IPA splitting', () => {
+  const englishWords = ['cake', 'apple', 'make', 'time', 'name', 'take', 'like', 'home', 'water', 'table'];
+  for (const w of englishWords) {
+    const plan = inferSmartSplit(w);
+    assert.equal(plan.primary, null, `English word "${w}" should not be falsely split into ${JSON.stringify(plan.primary?.texts)}`);
+  }
+
+  // Explicit phonemic slashes still allow IPA segmentation
+  assert.deepEqual(inferSmartSplit('/keɪk/').primary.texts, ['k', 'e', 'ɪ', 'k']);
+});
+
+test('acousticSplitClient & acousticSnapClient honor non-zero audioOffset, roundedSampleRate, cache precision & coverage bounds', async () => {
+  const loaderSrc = `
+    export async function resolve(specifier, context, nextResolve) {
+      if (specifier.endsWith('/bridge/PlatformBridge') || specifier.endsWith('/bridge/PlatformBridge.ts')) {
+        return { url: 'data:text/javascript,export function getPlatformBridge(){return globalThis.__TEST_BRIDGE__;}', shortCircuit: true };
+      }
+      if (specifier.endsWith('/store/useEditorStore') || specifier.endsWith('/store/useEditorStore.ts')) {
+        return { url: 'data:text/javascript,export const useEditorStore={getState:()=>globalThis.__TEST_STORE_STATE__};', shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    }
+  `;
+  register('data:text/javascript,' + encodeURIComponent(loaderSrc), import.meta.url);
+
+  const { alignSplitBoundariesAcoustically } = await import('../src/utils/acousticSplitClient.ts');
+  const {
+    getCachedAcousticSnapPeaks,
+    invalidateAcousticSnapCache,
+    prefetchAcousticSnapPeaks,
+    snapBoundaryAcoustically
+  } = await import('../src/utils/acousticSnapClient.ts');
+
+  function makeFakeAudioBuffer(durationSec = 5.0, sampleRate = 44099.7) {
+    const roundedSr = Math.round(sampleRate);
+    const length = Math.round(durationSec * roundedSr);
+    const channel = new Float32Array(length);
+    for (let i = 0; i < length; i++) channel[i] = Math.sin(i * 0.05) * 0.2;
+    return {
+      sampleRate,
+      length,
+      duration: length / roundedSr,
+      numberOfChannels: 1,
+      getChannelData: () => channel
+    };
+  }
+
+  // 1. acousticSplitClient: falls back to store audioOffset=10.0, uses roundedSampleRate=44100, and returns cuts in [10, 15]
+  const buf5s = makeFakeAudioBuffer(5.0, 44099.7);
+  let capturedSplitParams = null;
+  globalThis.__TEST_STORE_STATE__ = { audioOffset: 10.0, acousticEngineMode: 'classic' };
+  globalThis.__TEST_BRIDGE__ = {
+    alignSplitBoundaries: async (_mono, params) => {
+      capturedSplitParams = params;
+      // Simulate Rust tg_core returning global cuts inside [xmin, xmax] = [10, 15]
+      return {
+        cuts: [11.5, 13.2],
+        confidence: 0.88,
+        fallbackToEqual: false,
+        cutConfidences: [0.9, 0.86],
+        candidatePeaks: [{ timeSec: 12.4, strength: 0.72 }]
+      };
+    }
+  };
+
+  const splitRes = await alignSplitBoundariesAcoustically({
+    audioBuffer: buf5s,
+    xmin: 10.0,
+    xmax: 15.0,
+    granularity: 'syllable',
+    durationWeights: [1, 1, 1],
+    acousticClasses: ['syllable', 'syllable', 'syllable']
+    // req.audioOffset intentionally omitted -> must read store audioOffset = 10.0!
+  });
+  assert.ok(splitRes);
+  assert.equal(capturedSplitParams.sampleRate, 44100);
+  assert.equal(capturedSplitParams.samplesOriginSec, 10.0);
+  assert.equal(capturedSplitParams.xmin, 10.0);
+  assert.equal(capturedSplitParams.xmax, 15.0);
+  assert.deepEqual(splitRes.cuts, [11.5, 13.2]);
+  assert.ok(splitRes.cuts.every((c) => c > 10.0 && c < 15.0));
+
+  // Non-finite audioOffset in store falls back safely to 0
+  globalThis.__TEST_STORE_STATE__ = { audioOffset: Number.NaN, acousticEngineMode: 'classic' };
+  const outOfAudio = await alignSplitBoundariesAcoustically({
+    audioBuffer: buf5s,
+    xmin: 10.0,
+    xmax: 15.0,
+    granularity: 'syllable',
+    durationWeights: [1, 1],
+    acousticClasses: ['syllable', 'syllable']
+  });
+  assert.equal(outOfAudio, null, 'when fallback audioOffset=0 and audio is [0, 5], [10, 15] is outside audio and returns null');
+
+  // 2. acousticSnapClient: out-of-coverage guard, toFixed(4) inflight precision, ±1ms outer peak retention & cache reuse
+  invalidateAcousticSnapCache();
+  let extractCalls = 0;
+  let snapBridgeCalls = 0;
+  globalThis.__TEST_BRIDGE__ = {
+    extractAcousticSnapPeaks: async (_mono, _sr, _origin, localMin, localMax) => {
+      extractCalls++;
+      await new Promise((r) => setTimeout(r, 5));
+      // Deterministic physical waveform peaks in local audio time [0, 5]
+      const physicalPeaks = [
+        { timeSec: 1.0005, strength: 0.82, kind: 'phone' },
+        { timeSec: 1.0015, strength: 0.84, kind: 'phone' },
+        { timeSec: 2.0, strength: 0.91, kind: 'syllable' }
+      ];
+      return physicalPeaks.filter((pk) => pk.timeSec >= localMin && pk.timeSec <= localMax);
+    },
+    snapAcousticBoundary: async () => {
+      snapBridgeCalls++;
+      return { found: true, snappedTimeSec: 0.0, confidence: 0.99, kind: 'syllable' };
+    }
+  };
+
+  // Pre-audio target (9.98s < audioOffset 10.0s) and post-audio target (15.02s > 15.0s) MUST NOT snap into audio!
+  const preAudioSnap = await snapBoundaryAcoustically(buf5s, 10.0, 9.98, 0.045);
+  assert.equal(preAudioSnap.found, false);
+  assert.equal(preAudioSnap.snappedTimeSec, 9.98);
+  const postAudioSnap = await snapBoundaryAcoustically(buf5s, 10.0, 15.02, 0.045);
+  assert.equal(postAudioSnap.found, false);
+  assert.equal(postAudioSnap.snappedTimeSec, 15.02);
+  const nanOffsetSnap = await snapBoundaryAcoustically(buf5s, Number.NaN, 12.0, 0.045);
+  assert.equal(nanOffsetSnap.found, false);
+  assert.equal(snapBridgeCalls, 0);
+
+  // Concurrent prefetch of windows differing by 1ms ([11.000, 13.000] vs [11.001, 13.001]) must NOT collide under toFixed(4)
+  const [peaksA, peaksB] = await Promise.all([
+    prefetchAcousticSnapPeaks(buf5s, 10.0, 11.0, 13.0),
+    prefetchAcousticSnapPeaks(buf5s, 10.0, 11.001, 13.001)
+  ]);
+  assert.equal(extractCalls, 2);
+  assert.deepEqual(peaksA.map((pk) => pk.timeSec), [11.0005, 11.0015, 12.0]);
+  assert.deepEqual(peaksB.map((pk) => pk.timeSec), [11.0015, 12.0]);
+
+  // Requesting a wider window [10.9992, 13.0] (0.8ms wider than cached [11.0, 13.0]) must NOT falsely hit [11.0, 13.0] cache
+  assert.equal(getCachedAcousticSnapPeaks(buf5s, 10.0, 10.9992, 13.0), null);
+  // Sub-window [11.5, 12.5] hits [11.0, 13.0] cache cleanly and filters peaks to [11.5, 12.5]
+  const subCached = getCachedAcousticSnapPeaks(buf5s, 10.0, 11.5, 12.5);
+  assert.ok(subCached);
+  assert.deepEqual(subCached.map((p) => p.timeSec), [12.0]);
+
+  // snapBoundaryAcoustically at 12.01s reuses peakCacheByBuffer without calling snapAcousticBoundary bridge!
+  const cachedSnap = await snapBoundaryAcoustically(buf5s, 10.0, 12.01, 0.045);
+  assert.equal(cachedSnap.found, true);
+  assert.equal(cachedSnap.snappedTimeSec, 12.0);
+  assert.equal(snapBridgeCalls, 0, 'reused peakCacheByBuffer without redundant bridge call');
+});

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
+import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import { UiIcon, type IconName } from './Icons';
@@ -18,18 +19,38 @@ interface GlobalContextMenuProps {
   onOpenAudioPicker: () => void;
 }
 
-function isEditableField(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+function isEditableField(el: Element | null): el is HTMLElement {
   if (!el) return false;
   if (el instanceof HTMLTextAreaElement) return true;
   if (el instanceof HTMLInputElement) {
     const t = (el.type || 'text').toLowerCase();
     return ['text', 'number', 'search', 'url', 'email', 'tel', 'password'].includes(t);
   }
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
   return false;
 }
 
+function resolveEditableElement(
+  target: HTMLElement | null
+): HTMLInputElement | HTMLTextAreaElement | HTMLElement | null {
+  if (!target) return null;
+  const inputOrTextarea = target.closest('input, textarea');
+  if (inputOrTextarea instanceof HTMLTextAreaElement) return inputOrTextarea;
+  if (inputOrTextarea instanceof HTMLInputElement) {
+    return isEditableField(inputOrTextarea) ? inputOrTextarea : null;
+  }
+  if (target.isContentEditable) {
+    const host = target.closest(
+      '[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'
+    );
+    return host instanceof HTMLElement ? host : target;
+  }
+  return null;
+}
+
 function setReactInputValue(el: HTMLInputElement | HTMLTextAreaElement, nextValue: string): void {
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
   if (setter) {
     setter.call(el, nextValue);
@@ -72,7 +93,12 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
   onOpenTextGridPicker,
   onOpenAudioPicker
 }) => {
-  const [menu, setMenu] = useState<{ x: number; y: number; items: GlobalMenuItem[] } | null>(null);
+  const [menu, setMenu] = useState<{
+    x: number;
+    y: number;
+    maxHeight?: number;
+    items: GlobalMenuItem[];
+  } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -88,123 +114,317 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
       }
 
       const target = e.target as HTMLElement | null;
+      const editableEl = resolveEditableElement(target);
 
-      // 1. Editable text/number inputs and textareas (Desktop takes over browser menu)
-      if (isDesktop && isEditableField(target)) {
+      // 1. Editable text/number inputs, textareas, and contenteditable elements
+      if (editableEl) {
+        if (!isDesktop) {
+          // On Web, allow the browser's native editing menu rather than swallowing it with stage menu
+          setMenu(null);
+          return;
+        }
+
         e.preventDefault();
         window.dispatchEvent(new Event('tg-close-stage-ctx'));
 
-        const el = target;
-        el.focus();
-        const readonlyOrDisabled = el.readOnly || el.disabled;
-        const sel = getEditableSelection(el);
-        const hasSel = sel.selectedText.length > 0;
-        const hasValue = el.value.length > 0;
+        const cutShortcut = formatKeyCombo('Mod+X');
+        const copyShortcut = formatKeyCombo('Mod+C');
+        const pasteShortcut = formatKeyCombo('Mod+V');
+        const selectAllShortcut = formatKeyCombo('Mod+A');
 
-        const items: GlobalMenuItem[] = [
-          {
-            label: '剪切',
-            icon: 'cut',
-            shortcut: 'Ctrl+X',
-            disabled: readonlyOrDisabled || (!hasSel && sel.supported),
-            action: () => {
-              const cur = getEditableSelection(el);
-              const textToCopy = cur.supported ? cur.selectedText : cur.selectedText || el.value;
-              if (!textToCopy) return;
-              void getPlatformBridge().writeClipboardText(textToCopy).catch(() => {});
-              if (cur.supported) {
-                const next = el.value.slice(0, cur.start) + el.value.slice(cur.end);
-                setReactInputValue(el, next);
-                requestAnimationFrame(() => {
-                  el.focus();
-                  el.setSelectionRange(cur.start, cur.start);
-                });
-              } else {
-                setReactInputValue(el, '');
+        let items: GlobalMenuItem[];
+
+        if (editableEl instanceof HTMLInputElement || editableEl instanceof HTMLTextAreaElement) {
+          const el = editableEl;
+          const initialSel = getEditableSelection(el);
+          if (document.activeElement !== el) {
+            el.focus({ preventScroll: true });
+          }
+          const sel =
+            initialSel.selectedText.length > 0 ? initialSel : getEditableSelection(el);
+          const readonlyOrDisabled = el.readOnly || el.disabled;
+          const hasSel = sel.selectedText.length > 0;
+          const hasValue = el.value.length > 0;
+
+          items = [
+            {
+              label: '剪切',
+              icon: 'cut',
+              shortcut: cutShortcut,
+              disabled: readonlyOrDisabled || (sel.supported ? !hasSel : !hasValue),
+              action: () => {
+                const cur = getEditableSelection(el);
+                if (cur.supported) {
+                  if (!cur.selectedText) return;
+                  void getPlatformBridge().writeClipboardText(cur.selectedText).catch(() => {});
+                  const next = el.value.slice(0, cur.start) + el.value.slice(cur.end);
+                  setReactInputValue(el, next);
+                  requestAnimationFrame(() => {
+                    el.focus();
+                    el.setSelectionRange(cur.start, cur.start);
+                  });
+                  return;
+                }
+
+                // Unsupported selection indices (e.g. <input type="number">):
+                // Never clear the whole box unless the full value is selected.
+                const selectedPart = cur.selectedText || sel.selectedText;
+                if (selectedPart.length > 0 && selectedPart === el.value) {
+                  void getPlatformBridge().writeClipboardText(el.value).catch(() => {});
+                  setReactInputValue(el, '');
+                  requestAnimationFrame(() => el.focus());
+                  return;
+                }
+
+                el.focus({ preventScroll: true });
+                const beforeVal = el.value;
+                let execCutOk = false;
+                try {
+                  execCutOk = document.execCommand('cut');
+                } catch {
+                  execCutOk = false;
+                }
+
+                if (selectedPart) {
+                  void getPlatformBridge().writeClipboardText(selectedPart).catch(() => {});
+                }
+
+                if (execCutOk && el.value !== beforeVal) {
+                  setReactInputValue(el, el.value);
+                  requestAnimationFrame(() => el.focus());
+                  return;
+                }
+
+                // Fallback when execCommand('cut') is unavailable: safely copy selection without destroying unselected digits
+                const safeCopy = selectedPart || el.value;
+                if (safeCopy) {
+                  void getPlatformBridge().writeClipboardText(safeCopy).catch(() => {});
+                }
                 requestAnimationFrame(() => el.focus());
               }
-            }
-          },
-          {
-            label: '复制',
-            icon: 'copy',
-            shortcut: 'Ctrl+C',
-            disabled: !hasSel && !(!sel.supported && hasValue),
-            action: () => {
-              const cur = getEditableSelection(el);
-              const textToCopy = cur.supported ? cur.selectedText : cur.selectedText || el.value;
-              if (textToCopy) {
-                void getPlatformBridge().writeClipboardText(textToCopy).catch(() => {});
+            },
+            {
+              label: '复制',
+              icon: 'copy',
+              shortcut: copyShortcut,
+              disabled: !hasSel && !(!sel.supported && hasValue),
+              action: () => {
+                const cur = getEditableSelection(el);
+                const textToCopy = cur.supported
+                  ? cur.selectedText
+                  : cur.selectedText || sel.selectedText || el.value;
+                if (textToCopy) {
+                  void getPlatformBridge().writeClipboardText(textToCopy).catch(() => {});
+                }
+              }
+            },
+            {
+              label: '粘贴',
+              icon: 'paste',
+              shortcut: pasteShortcut,
+              disabled: readonlyOrDisabled,
+              action: () => {
+                void getPlatformBridge()
+                  .readClipboardText()
+                  .then((clip) => {
+                    if (clip === undefined || clip === null) return;
+                    const cur = getEditableSelection(el);
+                    if (cur.supported) {
+                      const next = el.value.slice(0, cur.start) + clip + el.value.slice(cur.end);
+                      const caret = cur.start + clip.length;
+                      setReactInputValue(el, next);
+                      requestAnimationFrame(() => {
+                        el.focus();
+                        el.setSelectionRange(caret, caret);
+                      });
+                    } else {
+                      const trimmed = clip.trim();
+                      el.focus({ preventScroll: true });
+                      let inserted = false;
+                      try {
+                        inserted = document.execCommand('insertText', false, trimmed);
+                      } catch {
+                        inserted = false;
+                      }
+                      if (inserted) {
+                        setReactInputValue(el, el.value);
+                      } else {
+                        setReactInputValue(el, trimmed);
+                      }
+                      requestAnimationFrame(() => el.focus());
+                    }
+                  })
+                  .catch(() => {
+                    useEditorStore.getState().showToast('无法读取剪贴板内容', true);
+                  });
+              }
+            },
+            { divider: true },
+            {
+              label: '全选',
+              icon: 'selectAll',
+              shortcut: selectAllShortcut,
+              disabled: !hasValue,
+              action: () => {
+                el.focus();
+                el.select();
               }
             }
-          },
-          {
-            label: '粘贴',
-            icon: 'paste',
-            shortcut: 'Ctrl+V',
-            disabled: readonlyOrDisabled,
-            action: () => {
-              void getPlatformBridge()
-                .readClipboardText()
-                .then((clip) => {
-                  if (clip === undefined || clip === null) return;
-                  const cur = getEditableSelection(el);
-                  if (cur.supported) {
-                    const next = el.value.slice(0, cur.start) + clip + el.value.slice(cur.end);
-                    const caret = cur.start + clip.length;
-                    setReactInputValue(el, next);
-                    requestAnimationFrame(() => {
-                      el.focus();
-                      el.setSelectionRange(caret, caret);
-                    });
-                  } else {
-                    setReactInputValue(el, clip.trim());
-                    requestAnimationFrame(() => el.focus());
-                  }
-                })
-                .catch(() => {
-                  useEditorStore.getState().showToast('无法读取剪贴板内容', true);
-                });
+          ];
+        } else {
+          // contenteditable element on Desktop
+          const ce = editableEl;
+          const winSel = window.getSelection();
+          const savedRange =
+            winSel &&
+            winSel.rangeCount > 0 &&
+            (ce === winSel.anchorNode || ce.contains(winSel.anchorNode))
+              ? winSel.getRangeAt(0).cloneRange()
+              : null;
+          const selectedText = savedRange ? savedRange.toString() : '';
+          const readonlyOrDisabled =
+            ce.getAttribute('aria-readonly') === 'true' ||
+            ce.getAttribute('aria-disabled') === 'true';
+          const hasSel = selectedText.length > 0;
+          const hasValue = (ce.textContent || '').length > 0;
+
+          const restoreRange = () => {
+            ce.focus({ preventScroll: true });
+            if (savedRange) {
+              const s = window.getSelection();
+              if (s) {
+                s.removeAllRanges();
+                s.addRange(savedRange);
+              }
             }
-          },
-          { divider: true },
-          {
-            label: '全选',
-            icon: 'selectAll',
-            shortcut: 'Ctrl+A',
-            disabled: !hasValue,
-            action: () => {
-              el.focus();
-              el.select();
+          };
+
+          items = [
+            {
+              label: '剪切',
+              icon: 'cut',
+              shortcut: cutShortcut,
+              disabled: readonlyOrDisabled || !hasSel,
+              action: () => {
+                if (!selectedText) return;
+                void getPlatformBridge().writeClipboardText(selectedText).catch(() => {});
+                restoreRange();
+                let deleted = false;
+                try {
+                  deleted = document.execCommand('delete');
+                } catch {
+                  deleted = false;
+                }
+                if (!deleted && savedRange) {
+                  savedRange.deleteContents();
+                  ce.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+              }
+            },
+            {
+              label: '复制',
+              icon: 'copy',
+              shortcut: copyShortcut,
+              disabled: !hasSel,
+              action: () => {
+                if (selectedText) {
+                  void getPlatformBridge().writeClipboardText(selectedText).catch(() => {});
+                }
+              }
+            },
+            {
+              label: '粘贴',
+              icon: 'paste',
+              shortcut: pasteShortcut,
+              disabled: readonlyOrDisabled,
+              action: () => {
+                void getPlatformBridge()
+                  .readClipboardText()
+                  .then((clip) => {
+                    if (clip === undefined || clip === null) return;
+                    restoreRange();
+                    let inserted = false;
+                    try {
+                      inserted = document.execCommand('insertText', false, clip);
+                    } catch {
+                      inserted = false;
+                    }
+                    if (!inserted) {
+                      const s = window.getSelection();
+                      if (s && s.rangeCount > 0) {
+                        const r = s.getRangeAt(0);
+                        r.deleteContents();
+                        const node = document.createTextNode(clip);
+                        r.insertNode(node);
+                        r.setStartAfter(node);
+                        r.collapse(true);
+                        s.removeAllRanges();
+                        s.addRange(r);
+                      } else {
+                        ce.append(clip);
+                      }
+                      ce.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                  })
+                  .catch(() => {
+                    useEditorStore.getState().showToast('无法读取剪贴板内容', true);
+                  });
+              }
+            },
+            { divider: true },
+            {
+              label: '全选',
+              icon: 'selectAll',
+              shortcut: selectAllShortcut,
+              disabled: !hasValue,
+              action: () => {
+                ce.focus({ preventScroll: true });
+                const range = document.createRange();
+                range.selectNodeContents(ce);
+                const s = window.getSelection();
+                if (s) {
+                  s.removeAllRanges();
+                  s.addRange(range);
+                }
+              }
             }
-          }
-        ];
+          ];
+        }
 
         const z = getViewportZoom();
         const { width: vw, height: vh } = getLogicalViewportSize();
+        const estH = Math.min(items.length * 32 + 12, Math.max(120, vh - 16));
         const x = Math.max(8, Math.min(e.clientX / z, vw - 204));
-        const y = Math.max(8, Math.min(e.clientY / z, vh - items.length * 32 - 16));
-        setMenu({ x, y, items });
+        const y = Math.max(8, Math.min(e.clientY / z, vh - estH - 8));
+        setMenu({ x, y, maxHeight: Math.max(120, Math.floor(vh - 16)), items });
         return;
       }
 
       // 2. Blank stage / canvas area (.stage or empty #score-svg background)
       const inStage = Boolean(target?.closest('.stage'));
-      if (inStage && !target?.closest('.floating-bar, .ipa-popover, .context-menu')) {
+      if (inStage && !target?.closest('.floating-bar, .fb-arch-host, .ipa-popover, .context-menu')) {
         e.preventDefault();
         window.dispatchEvent(new Event('tg-close-stage-ctx'));
 
         const st = useEditorStore.getState();
+        const openFilesHint = getEffectiveShortcutHint('open-files', st.customShortcuts);
+        const openAudioHint = getEffectiveShortcutHint('open-audio', st.customShortcuts);
+        const zoomResetHint = getEffectiveShortcutHint('zoom-reset', st.customShortcuts);
+        const scaleToggleHint = getEffectiveShortcutHint('scale-toggle', st.customShortcuts);
+        const legendToggleHint = getEffectiveShortcutHint('legend-toggle', st.customShortcuts);
+        const exportFigureHint = getEffectiveShortcutHint('export-figure', st.customShortcuts);
+
         const items: GlobalMenuItem[] = [
           {
             label: '打开文件…',
             icon: 'folder',
-            shortcut: isDesktop ? 'Ctrl+O' : undefined,
+            shortcut: openFilesHint || undefined,
             action: onOpenTextGridPicker
           },
           {
             label: '加载音频…',
             icon: 'waveform',
+            shortcut: openAudioHint || undefined,
             action: onOpenAudioPicker
           },
           { divider: true }
@@ -214,6 +434,7 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
           items.push({
             label: '显示全长',
             icon: 'zoomReset',
+            shortcut: zoomResetHint || undefined,
             action: () => useEditorStore.getState().setViewDomain(null)
           });
         }
@@ -227,6 +448,7 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
                   ? '切换全线性对齐 (1:1)'
                   : '切换自适应双尺',
             icon: 'toggleScale',
+            shortcut: scaleToggleHint || undefined,
             action: () =>
               useEditorStore
                 .getState()
@@ -241,13 +463,14 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
           {
             label: st.legendOpen ? '隐藏图例导读' : '图例导读',
             icon: 'legend',
+            shortcut: legendToggleHint || undefined,
             action: () => useEditorStore.getState().toggleLegend()
           },
           { divider: true },
           {
             label: '导出谱面图像…',
             icon: 'export',
-            shortcut: isDesktop ? 'Ctrl+P' : undefined,
+            shortcut: exportFigureHint || undefined,
             action: () => useEditorStore.getState().setExportOpen(true)
           },
           { divider: true },
@@ -260,9 +483,10 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
 
         const z = getViewportZoom();
         const { width: vw, height: vh } = getLogicalViewportSize();
+        const estH = Math.min(items.length * 32 + 16, Math.max(120, vh - 16));
         const x = Math.max(8, Math.min(e.clientX / z, vw - 210));
-        const y = Math.max(8, Math.min(e.clientY / z, vh - items.length * 32 - 20));
-        setMenu({ x, y, items });
+        const y = Math.max(8, Math.min(e.clientY / z, vh - estH - 8));
+        setMenu({ x, y, maxHeight: Math.max(120, Math.floor(vh - 16)), items });
         return;
       }
 
@@ -303,7 +527,11 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
     <div
       ref={menuRef}
       className="context-menu open"
-      style={{ left: menu.x, top: menu.y }}
+      style={{
+        left: menu.x,
+        top: menu.y,
+        ...(menu.maxHeight ? { maxHeight: menu.maxHeight } : undefined)
+      }}
       onMouseDown={(e) => e.preventDefault()}
     >
       {menu.items.map((item, idx) =>

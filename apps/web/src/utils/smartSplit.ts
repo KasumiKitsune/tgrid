@@ -68,11 +68,13 @@ const SENTENCE_END_PUNCT_RE = /[。！？!?…]/;
 const SENTENCE_EDGE_PUNCT_RE = /^[.,!?;:，。！？；：、…“”‘’"'（）()《》【】「」『』]+|[.,!?;:，。！？；：、…“”‘’"'（）()《》【】「」『』]+$/g;
 
 const CHAO_TONE_CHAR_RE = /[˥˦˧˨˩]/;
-const NUMERIC_TONE_SEQ_RE = /^[0-5]{1,3}(?:[-/][0-5]{1,3})?$/;
-const PURE_TONE_TEXT_RE = /^(?:[˥˦˧˨˩]+(?:[-/][˥˦˧˨˩]+)?|[0-5]{1,3}(?:[-/][0-5]{1,3})?)$/;
+const NUMERIC_TONE_SEQ_RE = /^(?:[0-5]{2,3}|[0-9])(?:[-/](?:[0-5]{2,3}|[0-9]))?$/;
+const PURE_TONE_TEXT_RE =
+  /^(?:[˥˦˧˨˩]+(?:[-/][˥˦˧˨˩]+)?|(?:[0-5]{2,3}|[0-9])(?:[-/](?:[0-5]{2,3}|[0-9]))?)$/;
 
 const TRAILING_CHAO_TONE_RE = /([˥˦˧˨˩]+(?:[-/][˥˦˧˨˩]+)?)$/;
-const TRAILING_NUMERIC_TONE_RE = /([0-5]{1,3}(?:[-/][0-5]{1,3})?)$/;
+const TRAILING_NUMERIC_TONE_RE =
+  /(?<![0-9])((?:[0-5]{2,3}|[0-9])(?:[-/](?:[0-5]{2,3}|[0-9]))?)$/;
 
 // Combining tone diacritics (acute, grave, circumflex, macron, caron, double acute/grave)
 const COMBINING_TONE_MARK_RE = /[\u0300\u0301\u0302\u0304\u030B\u030C\u030F\u1DC4-\u1DC9]/;
@@ -231,6 +233,94 @@ const PINYIN_TONE_CHAR_MAP: Record<string, string> = {
   'Ū': 'u', 'Ú': 'u', 'Ǔ': 'u', 'Ù': 'u',
   'Ǖ': 'v', 'Ǘ': 'v', 'Ǚ': 'v', 'Ǜ': 'v', 'Ü': 'v'
 };
+
+// Common English orthographic words (especially silent-e VCe words & everyday lexicon)
+// protected from false Pinyin / continuous-IPA syllabification when unbracketed.
+const COMMON_ENGLISH_WORDS = new Set<string>([
+  // Silent-e words (including those whose spelling collides with Pinyin CV+Ce)
+  'cake', 'bake', 'lake', 'make', 'take', 'wake', 'sake', 'fake', 'rake', 'shake', 'snake', 'brake',
+  'time', 'lime', 'dime', 'mime', 'name', 'game', 'same', 'came', 'fame', 'tame', 'lame', 'frame',
+  'like', 'bike', 'hike', 'mike', 'pike', 'strike', 'duke', 'juke',
+  'home', 'dome', 'rome', 'come', 'some',
+  'late', 'date', 'gate', 'mate', 'rate', 'hate', 'fate', 'state', 'plate', 'create',
+  'site', 'bite', 'kite', 'rite', 'cite', 'white', 'write', 'quite', 'polite',
+  'note', 'vote', 'quote', 'wrote', 'mute', 'cute', 'lute', 'flute',
+  'made', 'fade', 'wade', 'jade', 'shade', 'grade', 'trade', 'spade',
+  'side', 'ride', 'wide', 'hide', 'tide', 'guide', 'slide', 'pride', 'bride',
+  'code', 'mode', 'node', 'rode', 'rude', 'nude', 'dude',
+  'male', 'sale', 'pale', 'tale', 'scale', 'whale',
+  'mile', 'pile', 'tile', 'file', 'smile', 'while', 'style',
+  'hole', 'pole', 'role', 'mole', 'sole', 'whole', 'stole', 'rule', 'mule',
+  'line', 'mine', 'nine', 'pine', 'dine', 'fine', 'wine', 'vine', 'shine', 'spine',
+  'cane', 'lane', 'mane', 'pane', 'sane', 'plane', 'crane',
+  'bone', 'cone', 'done', 'gone', 'lone', 'none', 'tone', 'zone', 'phone', 'stone', 'alone',
+  'june', 'tune', 'dune',
+  'face', 'lace', 'mace', 'pace', 'race', 'place', 'space', 'grace', 'trace',
+  'mice', 'nice', 'rice', 'dice', 'slice', 'price', 'twice', 'voice', 'noise', 'choice',
+  'case', 'base', 'vase', 'chase', 'phase', 'lose', 'nose', 'rose', 'pose', 'close', 'those', 'chose',
+  'use', 'fuse', 'muse', 'house', 'mouse', 'pause', 'cause', 'sense', 'dense', 'tense',
+  'tape', 'cape', 'shape', 'grape', 'wipe', 'pipe', 'ripe', 'type', 'hope', 'rope', 'scope', 'slope',
+  'here', 'there', 'where', 'were', 'mere',
+  'bare', 'care', 'dare', 'fare', 'hare', 'mare', 'pare', 'rare', 'ware', 'share', 'spare', 'stare', 'square',
+  'more', 'core', 'bore', 'sore', 'tore', 'wore', 'store', 'score', 'shore', 'before',
+  'fire', 'hire', 'tire', 'wire', 'pure', 'cure', 'sure',
+  'page', 'cage', 'rage', 'sage', 'wage', 'stage', 'image', 'large', 'charge', 'change', 'orange', 'range', 'bridge', 'judge',
+  'give', 'live', 'love', 'dove', 'move', 'above', 'glove',
+  'have', 'save', 'wave', 'cave', 'gave', 'brave', 'grave', 'shave', 'slave',
+  'five', 'dive', 'hive', 'alive', 'drive', 'life', 'wife', 'safe', 'knife',
+  'tube', 'cube', 'robe', 'globe', 'huge',
+  'blue', 'true', 'glue', 'clue', 'free', 'tree', 'three', 'knee', 'see', 'bee', 'coffee',
+  'leave', 'peace', 'piece', 'please', 'cheese', 'freeze', 'breeze', 'squeeze',
+  'apple', 'maple', 'table', 'cable', 'fable', 'stable', 'able', 'title', 'little', 'middle', 'bottle',
+  'simple', 'sample', 'temple', 'single', 'double', 'couple', 'people', 'purple', 'circle', 'uncle', 'angle', 'ankle',
+  // Common multi-syllable & everyday English words
+  'water', 'paper', 'later', 'after', 'under', 'other', 'never', 'ever', 'over', 'super', 'tiger', 'river',
+  'power', 'tower', 'lower', 'flower', 'shower', 'mother', 'father', 'sister', 'brother',
+  'letter', 'better', 'matter', 'butter', 'summer', 'winter', 'number', 'member', 'center', 'finger', 'dinner',
+  'order', 'border', 'folder', 'header', 'footer', 'player', 'layer', 'speaker', 'listener',
+  'open', 'even', 'seven', 'given', 'taken', 'token', 'broken', 'spoken',
+  'lemon', 'melon', 'human', 'woman', 'model', 'hotel', 'novel', 'level', 'label', 'panel', 'camel',
+  'only', 'very', 'many', 'body', 'city', 'copy', 'duty', 'easy', 'busy', 'lazy', 'lady', 'baby', 'story', 'study',
+  'happy', 'party', 'early', 'every', 'money', 'honey', 'monkey', 'family',
+  'audio', 'video', 'radio', 'media', 'data', 'info', 'menu', 'zero', 'hero', 'echo', 'demo', 'memo', 'photo',
+  'hello', 'world', 'english', 'speech', 'sound', 'pitch', 'vowel', 'onset', 'coda', 'tier', 'point', 'grid',
+  'music', 'magic', 'topic', 'basic', 'logic', 'public',
+  'window', 'yellow', 'follow', 'shadow', 'morning', 'evening', 'nothing', 'something', 'anything',
+  'because', 'about', 'again', 'below', 'today', 'tonight', 'school', 'student', 'teacher', 'friend', 'system'
+]);
+
+function isProtectedEnglishBeforePinyin(body: string, strippedPhoneticBracket: boolean, contextHint: ContextTierHint): boolean {
+  if (strippedPhoneticBracket || contextHint === 'PHONE' || contextHint === 'ONSET_RIME') {
+    return false;
+  }
+  if (!/^[A-Za-z]+$/.test(body) || body.length < 3) return false;
+  return COMMON_ENGLISH_WORDS.has(body.toLowerCase());
+}
+
+function isProtectedEnglishBeforeStage4Ipa(body: string, strippedPhoneticBracket: boolean, contextHint: ContextTierHint): boolean {
+  if (strippedPhoneticBracket || contextHint === 'PHONE' || contextHint === 'ONSET_RIME') {
+    return false;
+  }
+  // Only inspect pure unaccented ASCII alphabetic words (already rejected by Stage 3 Pinyin)
+  if (!/^[A-Za-z]+$/.test(body) || body.length < 3) return false;
+  const lower = body.toLowerCase();
+  if (COMMON_ENGLISH_WORDS.has(lower)) return true;
+  // Capitalized ASCII words (e.g. Apple, Praat, TextGrid, London) are orthographic words, never IPA
+  if (/[A-Z]/.test(body)) return true;
+  if (body.length >= 4) {
+    // Silent-e & syllabic -le patterns (home, phone, table, apple, house, voice, ...)
+    if (/[aeiouy][bcdfghjklmnpqrstvwxyz]+e$/i.test(lower)) return true;
+    if (/[bcdfghjklmnpqrstvwxyz]le$/i.test(lower)) return true;
+    // Geminate consonants
+    if (/(bb|cc|dd|ff|gg|ll|mm|nn|pp|rr|ss|tt|zz)/i.test(lower)) return true;
+    // Distinctively English digraphs & suffixes
+    if (/(ck|dg|gh|ph|sh|th|wh|wr|kn|qu|ch|ea|ee|oa|oo|ou|ow|ew|aw|ay|ey|oy)/i.test(lower)) return true;
+    if (/(tion|sion|ture|ight|ough|ould|ment|ness|less|able|ible|ing|ed|er|or|ar|ur|ir|ly|al|ic|el)$/i.test(lower)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // IPA Atomic Segmenter
@@ -464,9 +554,20 @@ function tokenizeIpaAtoms(text: string): IpaAtom[] {
       continue;
     }
 
-    // Post-posed IPA modifiers, unreleased corner, brevity mark, and nucleus-attached Chao tone letters left-attach
+    // Post-posed IPA modifiers (checked via stripCombiningToBase so nasalized rhotic 'ɑ˞̃' and
+    // nasalized long 'aː̃' stay attached to the preceding vowel), unreleased corner, brevity mark,
+    // and nucleus-attached Chao tone letters left-attach
+    const uBaseForMod = stripCombiningToBase(u);
+    const uStrippedMark = u.normalize('NFD').replace(/\p{M}+/gu, '');
     if (
-      (IPA_POST_MODIFIERS.has(u) || u === '̚' || u === '˘' || CHAO_TONE_CHAR_RE.test(u)) &&
+      (IPA_POST_MODIFIERS.has(u) ||
+        (uBaseForMod.length === 1 && IPA_POST_MODIFIERS.has(uBaseForMod)) ||
+        (uStrippedMark.length === 1 && IPA_POST_MODIFIERS.has(uStrippedMark)) ||
+        u === '̚' ||
+        uStrippedMark === '̚' ||
+        u === '˘' ||
+        uStrippedMark === '˘' ||
+        CHAO_TONE_CHAR_RE.test(uStrippedMark || u)) &&
       rawAtoms.length > 0 &&
       pendingPrefix.length === 0
     ) {
@@ -505,13 +606,16 @@ function tokenizeIpaAtoms(text: string): IpaAtom[] {
       continue;
     }
 
-    // Check implicit affricate whitelist with next unit (only when current unit has no tie-bar yet)
+    // Check implicit affricate whitelist with next unit (only when current unit has no tie-bar yet
+    // and neither segment bears a syllabic diacritic, so dz̩ / ts̩ / tʂ̩ / dʐ̩ split into stop + syllabic nucleus)
     const curBase = stripCombiningToBase(u);
     const nextBase = next ? stripCombiningToBase(next) : '';
     if (
       next &&
       !u.includes('\u0361') &&
       !u.includes('\u035C') &&
+      !SYLLABIC_MARK_RE.test(u) &&
+      !SYLLABIC_MARK_RE.test(next) &&
       IMPLICIT_AFFRICATES.has(curBase + nextBase)
     ) {
       const combinedCore = u + next;
@@ -926,24 +1030,12 @@ function estimateSegmentWeightAndClass(
     return { weight: 0.35, acousticClass: 'other' };
   }
 
-  if (CJK_SCRIPT_RE.test(trimmed)) {
-    const cleaned = trimmed.replace(SENTENCE_EDGE_PUNCT_RE, '');
-    const { core } = splitTrailingTone(cleaned);
-    const chars = Array.from(core);
-    if (chars.length <= 1) {
-      const hasExplicitTone = core.length < cleaned.length;
-      const wCjk = !hasExplicitTone && chars.length === 1 && CJK_LIGHT_CLITICS.has(chars[0]) ? 0.72 : 1.04;
-      return { weight: wCjk, acousticClass: 'syllable' };
-    }
-    // Hangul single jamo
-    if (chars.length === 1 && /[\u3131-\u3163]/.test(chars[0])) {
-      return { weight: 0.85, acousticClass: 'other' };
-    }
-    return { weight: Math.max(1.0, chars.length), acousticClass: 'syllable' };
+  // Hangul Choseong / Jungseong / Jongseong & Compatibility Jamo (evaluated BEFORE CJK_SCRIPT_RE)
+  if (trimmed === '\u110B') {
+    // Explicit Hangul choseong ieung (zero-onset silent placeholder)
+    return { weight: 0.15, acousticClass: 'other' };
   }
-
-  // Hangul compatibility Jamo
-  if (/^[\u3131-\u314E]$/.test(trimmed)) {
+  if (/^[\u3131-\u314E\u1100-\u1112\u11A8-\u11C2]$/.test(trimmed)) {
     const voicelessJamo = new Set(['ㄱ', 'ㄲ', 'ㄷ', 'ㄸ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']);
     const nasalLiquidJamo = new Set(['ㄴ', 'ㄹ', 'ㅁ', 'ㅇ']);
     return {
@@ -955,8 +1047,27 @@ function estimateSegmentWeightAndClass(
           : 'voiced-obs'
     };
   }
-  if (/^[\u314F-\u3163]$/.test(trimmed)) {
+  if (/^[\u314F-\u3163\u1161-\u1175]$/.test(trimmed)) {
     return { weight: 1.4, acousticClass: 'vowel' };
+  }
+
+  if (CJK_SCRIPT_RE.test(trimmed)) {
+    const cleaned = trimmed.replace(SENTENCE_EDGE_PUNCT_RE, '');
+    const { core } = splitTrailingTone(cleaned);
+    const chars = Array.from(core);
+    if (chars.length > 0 && chars.every((ch) => HANGUL_SYLLABLE_RE.test(ch))) {
+      let sum = 0;
+      for (const ch of chars) {
+        sum += computeHangulSyllableWeight(ch);
+      }
+      return { weight: Number(Math.max(0.5, sum).toFixed(2)), acousticClass: 'syllable' };
+    }
+    if (chars.length <= 1) {
+      const hasExplicitTone = core.length < cleaned.length;
+      const wCjk = !hasExplicitTone && chars.length === 1 && CJK_LIGHT_CLITICS.has(chars[0]) ? 0.72 : 1.04;
+      return { weight: wCjk, acousticClass: 'syllable' };
+    }
+    return { weight: Math.max(1.0, chars.length), acousticClass: 'syllable' };
   }
 
   const { body } = unwrapOuterPairs(trimmed);
@@ -1084,11 +1195,11 @@ function buildPlan(
 const SANDHI_PLACEHOLDER = '\uE001';
 
 function maskToneSandhiSlash(text: string): string {
-  // Mask '/' between tone digits or Chao tone letters attached to a preceding non-empty base
-  // e.g. 马214/35, tɕʰyən35/55, ma55/21, 妈˥/˧˥
+  // Mask '/' between tone digits (1-9 or multi-digit 0-5) or Chao tone letters attached to a preceding base
+  // e.g. 马214/35, waa6/2, tɕʰyən35/55, ma55/21, 妈˥/˧˥
   return text
     .replace(
-      /([^\s/\d][0-5]{1,3})\/([0-5]{1,3})(?=$|[^\d/])/g,
+      /([^\s/\d](?:[0-5]{2,3}|[0-9]))\/((?:[0-5]{2,3}|[0-9]))(?=$|[^\d/])/g,
       `$1${SANDHI_PLACEHOLDER}$2`
     )
     .replace(
@@ -1098,9 +1209,12 @@ function maskToneSandhiSlash(text: string): string {
 }
 
 function maskToneSandhiHyphen(text: string): string {
-  // Mask '-' between tone digits or Chao tone letters (e.g. ma55-21, 55-21, ˥-˨˩)
+  // Mask '-' between tone digits or Chao tone letters (e.g. ma55-21, jat7-8, 55-21, ˥-˨˩)
   return text
-    .replace(/([0-5]{1,3})-([0-5]{1,3})(?=$|[^\d-])/g, `$1${SANDHI_PLACEHOLDER}$2`)
+    .replace(
+      /(?<![0-9])([0-5]{2,3}|[0-9])-([0-5]{2,3}|[0-9])(?=$|[^\d-])/g,
+      `$1${SANDHI_PLACEHOLDER}$2`
+    )
     .replace(/([˥˦˧˨˩]+)-([˥˦˧˨˩]+)(?=$|[^˥˦˧˨˩-])/g, `$1${SANDHI_PLACEHOLDER}$2`);
 }
 
@@ -1119,7 +1233,7 @@ function isPhoneticTokenList(tokens: readonly string[]): boolean {
   // Also recognize short ASCII IPA syllables like 'ba da ga' when every token is short lowercase letters
   return tokens.every((t) => {
     const { body } = unwrapOuterPairs(t);
-    return /^[a-z0-5'ː:]+$/.test(body) && body.length <= 6;
+    return /^[a-z0-9'ː:]+$/.test(body) && body.length <= 6;
   });
 }
 
@@ -1472,8 +1586,10 @@ function isToneSuffixAt(
     return false;
   }
 
-  // Single digit followed by a measure/counter word (e.g. 买3个, 等2秒) is a numeral, not tone
-  if (digitStr.length === 1 && nextChar && HANZI_MEASURE_AFTER_NUM.has(nextChar)) {
+  // Single digit followed by a measure/counter word without its own tone (e.g. 买3个, 等2秒) is a numeral, not tone
+  const charAfterNext = digitEnd + 1 < chars.length ? chars[digitEnd + 1] : '';
+  const nextHasOwnTone = /[0-9˥˦˧˨˩]/.test(charAfterNext);
+  if (!nextHasOwnTone && digitStr.length === 1 && nextChar && HANZI_MEASURE_AFTER_NUM.has(nextChar)) {
     return false;
   }
 
@@ -1589,16 +1705,58 @@ function tokenizeCjkUnits(
   return applyPunctuationMode(units, punctPref);
 }
 
-function decomposeSingleHangul(ch: string): string[] | null {
+const HANGUL_FORTIS_ASP_L = new Set([1, 4, 8, 10, 13, 14, 15, 16, 17]);
+const HANGUL_DIPHTHONG_V = new Set([2, 3, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 19]);
+const HANGUL_SONORANT_T = new Set([4, 8, 16, 21]); // ㄴ, ㄹ, ㅁ, ㅇ([ŋ])
+
+function computeHangulSyllableWeight(ch: string): number {
+  const code = ch.charCodeAt(0);
+  if (code < 0xAC00 || code > 0xD7A3) return 1.04;
+  const offset = code - 0xAC00;
+  const l = Math.floor(offset / 588);
+  const v = Math.floor((offset % 588) / 28);
+  const t = offset % 28;
+  // Zero-onset initial 'ㅇ' (l === 11) contributes ZERO consonant-onset weight!
+  const onsetW = l === 11 ? 0 : HANGUL_FORTIS_ASP_L.has(l) ? 0.52 : 0.42;
+  const vowelW = HANGUL_DIPHTHONG_V.has(v) ? 1.05 : 0.90;
+  const codaW = t === 0 ? 0 : HANGUL_SONORANT_T.has(t) ? 0.42 : 0.32;
+  return Number((onsetW + vowelW + codaW).toFixed(2));
+}
+
+function decomposeSingleHangul(ch: string): {
+  jamo: string[];
+  weights: number[];
+  classes: AcousticSegmentClass[];
+} | null {
   const code = ch.charCodeAt(0);
   if (code < 0xAC00 || code > 0xD7A3) return null;
   const offset = code - 0xAC00;
   const l = Math.floor(offset / 588);
   const v = Math.floor((offset % 588) / 28);
   const t = offset % 28;
-  const out = [HANGUL_L[l], HANGUL_V[v]];
-  if (t > 0) out.push(HANGUL_T[t]);
-  return out;
+
+  const jamo = [HANGUL_L[l], HANGUL_V[v]];
+  // Initial 'ㅇ' (l === 11) is a silent zero-onset placeholder, NOT a consonant onset
+  const onsetWeight = l === 11 ? 0.15 : HANGUL_FORTIS_ASP_L.has(l) ? 0.92 : 0.85;
+  const onsetClass: AcousticSegmentClass =
+    l === 11
+      ? 'other'
+      : l === 2 || l === 5 || l === 6
+        ? 'nasal-liquid'
+        : 'voiceless-obs';
+  const vowelWeight = HANGUL_DIPHTHONG_V.has(v) ? 1.52 : 1.4;
+  const weights = [onsetWeight, vowelWeight];
+  const classes: AcousticSegmentClass[] = [onsetClass, 'vowel'];
+
+  if (t > 0) {
+    jamo.push(HANGUL_T[t]);
+    // Coda 'ㅇ' (t === 21) is velar nasal [ŋ], which DOES carry nasal coda weight
+    const isSonorantCoda = HANGUL_SONORANT_T.has(t);
+    weights.push(isSonorantCoda ? 0.95 : 0.55);
+    classes.push(isSonorantCoda ? 'nasal-liquid' : 'voiceless-obs');
+  }
+
+  return { jamo, weights, classes };
 }
 
 function mergeErhua(units: readonly string[]): string[] | null {
@@ -1669,15 +1827,17 @@ function tryStage2Cjk(
       });
       return cand ? [cand] : null;
     }
-    // N=1 Hangul drilldown into Jamo (e.g. 한 -> ㅎ | ㅏ | ㄴ)
+    // N=1 Hangul drilldown into Jamo (e.g. 한 -> ㅎ | ㅏ | ㄴ; 안 -> ㅇ(零声母极轻占位) | ㅏ | ㄴ)
     if (syls.length === 1 && Array.from(syls[0]).length === 1) {
-      const jamo = decomposeSingleHangul(syls[0]);
-      if (jamo && jamo.length >= 2) {
+      const dec = decomposeSingleHangul(syls[0]);
+      if (dec && dec.jamo.length >= 2) {
         const cand = makeCandidate({
           id: 'hangul-jamo',
           strategyLabel: '按字母',
           granularity: 'phone',
-          texts: jamo,
+          texts: dec.jamo,
+          weightsOverride: dec.weights,
+          classesOverride: dec.classes,
           confidence: 0.9,
           reason: '单韩文音节自动下钻拆分为初声、中声与终声'
         });
@@ -1779,26 +1939,104 @@ function tryStage2Cjk(
 // Stage 3: Tone-Anchored Polysyllabic Strings & Continuous Pinyin
 // ---------------------------------------------------------------------------
 
+function absorbPostChaoToneCoda(
+  text: string,
+  sylStart: number,
+  toneStart: number,
+  toneEnd: number
+): number {
+  const preBody = text.slice(sylStart, toneStart);
+  if (!preBody) return toneEnd;
+  const preAtoms = tokenizeIpaAtoms(preBody);
+  if (preAtoms.length === 0 || preAtoms[preAtoms.length - 1].kind !== 'vowel') {
+    return toneEnd;
+  }
+
+  const afterTone = text.slice(toneEnd);
+  if (!afterTone) return toneEnd;
+  const restAtoms = tokenizeIpaAtoms(afterTone);
+  if (restAtoms.length === 0) return toneEnd;
+
+  const c0 = restAtoms[0];
+  if (
+    c0.kind !== 'consonant' ||
+    c0.isStressed ||
+    CHAO_TONE_CHAR_RE.test(c0.text) ||
+    /[0-9]/.test(c0.text) ||
+    COMBINING_TONE_MARK_RE.test(c0.text.normalize('NFD'))
+  ) {
+    return toneEnd;
+  }
+
+  const isUnreleasedStop =
+    (c0.base === 'p' || c0.base === 't' || c0.base === 'k') &&
+    (c0.text.includes('\u031A') || c0.text.includes('̚'));
+  const isPlainStop = !c0.hasAspiration && (c0.base === 'p' || c0.base === 't' || c0.base === 'k');
+  const isNasalOrGlottal =
+    c0.base === 'n' || c0.base === 'ŋ' || c0.base === 'm' || c0.base === 'ʔ';
+
+  if (!isUnreleasedStop && !isPlainStop && !isNasalOrGlottal) {
+    return toneEnd;
+  }
+
+  // End of word: legal coda consonant after nucleus tone belongs to this final syllable (e.g. tʰi˥ŋ, ka˥p̚, pa˥ʔ)
+  if (restAtoms.length === 1) {
+    return toneEnd + c0.text.length;
+  }
+
+  const c1 = restAtoms[1];
+  // Unreleased stops (p̚, t̚, k̚) never serve as syllable onsets
+  if (isUnreleasedStop) {
+    return toneEnd + c0.text.length;
+  }
+  // Followed by next syllable's consonant onset (e.g. ɕja˥˩ŋtʰi˥ŋ -> ɕja˥˩ŋ + tʰi˥ŋ)
+  if (c1.kind === 'consonant') {
+    return toneEnd + c0.text.length;
+  }
+  // Velar nasal ŋ or glottal stop ʔ before glide onset (w/j/ɥ) also closes the preceding syllable
+  if ((c0.base === 'ŋ' || c0.base === 'ʔ') && c1.kind === 'glide') {
+    return toneEnd + c0.text.length;
+  }
+
+  return toneEnd;
+}
+
 function splitByToneAnchors(text: string): string[] | null {
-  // Match either Chao tone clusters or numeric tone clusters (including sandhi 214/35 or 55-21)
-  const toneRe = /[˥˦˧˨˩]+(?:[-/][˥˦˧˨˩]+)?|[0-5]{1,3}(?:[-/][0-5]{1,3})?/g;
-  const matches: Array<{ start: number; end: number }> = [];
+  // Match Chao tone clusters OR numeric tone clusters (1-9 single-digit Jyutping/Min/Hakka/Kra-Dai
+  // and 2-3 digit Mandarin pitch contours like 55/35/214/51/21, including sandhi 214/35 or 55-21)
+  const toneRe =
+    /[˥˦˧˨˩]+(?:[-/][˥˦˧˨˩]+)?|(?<![0-9])(?:[0-5]{2,3}|[0-9])(?:[-/](?:[0-5]{2,3}|[0-9]))?(?![0-9])/g;
+  const matches: Array<{ start: number; end: number; isChao: boolean }> = [];
   let m: RegExpExecArray | null;
   while ((m = toneRe.exec(text)) !== null) {
-    matches.push({ start: m.index, end: m.index + m[0].length });
+    matches.push({
+      start: m.index,
+      end: m.index + m[0].length,
+      isChao: CHAO_TONE_CHAR_RE.test(m[0])
+    });
   }
 
   if (matches.length === 0) return null;
 
-  // Must either have >= 2 tone groups, or 1 internal tone group followed by a valid trailing syllable
-  const hasTrailingAfterSingle =
-    matches.length === 1 &&
-    matches[0].start > 0 &&
-    matches[0].end < text.length &&
-    tokenizeIpaAtoms(text.slice(matches[0].end)).some((a) => a.kind === 'vowel');
-
-  if (matches.length < 2 && !hasTrailingAfterSingle) {
+  // Reject single-code uppercase prefixes like "F0V2" if any segment core is a bare single uppercase letter
+  if (matches.every((mt, idx) => {
+    const prevEnd = idx === 0 ? 0 : matches[idx - 1].end;
+    return /^[A-Z]$/.test(text.slice(prevEnd, mt.start));
+  })) {
     return null;
+  }
+
+  // Must either have >= 2 tone groups, or 1 internal tone group followed by a valid trailing syllable
+  if (matches.length === 1) {
+    const m0 = matches[0];
+    if (m0.start <= 0) return null;
+    const effEnd0 = m0.isChao ? absorbPostChaoToneCoda(text, 0, m0.start, m0.end) : m0.end;
+    if (
+      effEnd0 >= text.length ||
+      !tokenizeIpaAtoms(text.slice(effEnd0)).some((a) => a.kind === 'vowel')
+    ) {
+      return null;
+    }
   }
 
   const segments: string[] = [];
@@ -1808,9 +2046,12 @@ function splitByToneAnchors(text: string): string[] | null {
       // Tone without preceding phonetic body: invalid as tone-anchored syllable stream
       return null;
     }
-    const seg = text.slice(cursor, match.end);
+    const segEnd = match.isChao
+      ? absorbPostChaoToneCoda(text, cursor, match.start, match.end)
+      : match.end;
+    const seg = text.slice(cursor, segEnd);
     segments.push(seg);
-    cursor = match.end;
+    cursor = segEnd;
   }
 
   if (cursor < text.length) {
@@ -1829,10 +2070,14 @@ function splitSyllablesIntoOnsetRime(syllables: readonly string[]): string[] | n
   for (const syl of syllables) {
     const { core, tone } = splitTrailingTone(syl);
     const atoms = tokenizeIpaAtoms(core);
+    const sylHasTone =
+      tone.length > 0 ||
+      CHAO_TONE_CHAR_RE.test(core) ||
+      COMBINING_TONE_MARK_RE.test(core.normalize('NFD'));
     const firstVowel = atoms.findIndex((a) => a.kind === 'vowel');
     if (firstVowel > 0) {
       let splitIdx = firstVowel;
-      if (splitIdx >= 2 && atoms[splitIdx - 1].kind === 'glide' && tone.length > 0) {
+      if (splitIdx >= 2 && atoms[splitIdx - 1].kind === 'glide' && sylHasTone) {
         splitIdx--;
       }
       const onset = atoms
@@ -1946,7 +2191,8 @@ function segmentContinuousPinyin(text: string): { syllables: string[]; hasToneMa
 
 function tryStage3ToneAndPinyin(
   body: string,
-  contextHint: ContextTierHint
+  contextHint: ContextTierHint,
+  strippedPhoneticBracket = false
 ): SmartSplitCandidate[] | null {
   // 3a. Tone-anchored polysyllabic string (e.g. tɕʰyən˥miɛn˧˥, ma214mi51, zhong1guo2)
   const toneSegments = splitByToneAnchors(body);
@@ -1998,8 +2244,11 @@ function tryStage3ToneAndPinyin(
     ];
   }
 
-  // 3b. Continuous Mandarin Pinyin (e.g. chunmian, zhōngguó)
-  if (contextHint !== 'PHONE') {
+  // 3b. Continuous Mandarin Pinyin (e.g. chunmian, zhōngguó) — guard common English words first
+  if (
+    contextHint !== 'PHONE' &&
+    !isProtectedEnglishBeforePinyin(body, strippedPhoneticBracket, contextHint)
+  ) {
     const py = segmentContinuousPinyin(body);
     if (py) {
       const pyCand = makeCandidate({
@@ -2136,8 +2385,12 @@ function syllabifyIpaAtoms(atoms: readonly IpaAtom[], peaks: readonly VowelPeak[
 function tryStage4Ipa(
   body: string,
   contextHint: ContextTierHint,
-  ctx?: SmartSplitContext
+  ctx?: SmartSplitContext,
+  strippedPhoneticBracket = false
 ): SmartSplitCandidate[] {
+  if (isProtectedEnglishBeforeStage4Ipa(body, strippedPhoneticBracket, contextHint)) {
+    return [];
+  }
   // Explicit IPA syllable dot separator (e.g. pʰaː.kʷuː)
   if (body.includes('.') && !/^\.|\.$/.test(body)) {
     const dotParts = body.split('.').filter(Boolean);
@@ -2506,7 +2759,14 @@ export function estimateSplitSegmentsAcousticProfile(
   const durationWeights: number[] = [];
   const acousticClasses: AcousticSegmentClass[] = [];
   for (let i = 0; i < texts.length; i++) {
-    const est = estimateSegmentWeightAndClass(texts[i], granularity);
+    const curTrim = texts[i].trim();
+    const isInitialZeroOnsetIeung =
+      curTrim === 'ㅇ' &&
+      i + 1 < texts.length &&
+      /^[\u314F-\u3163\u1161-\u1175]$/.test(texts[i + 1].trim());
+    const est = isInitialZeroOnsetIeung
+      ? { weight: 0.15, acousticClass: 'other' as AcousticSegmentClass }
+      : estimateSegmentWeightAndClass(texts[i], granularity);
     let w = est.weight;
     if (granularity === 'syllable' && texts.length >= 3 && i === texts.length - 1) {
       w = Number((w * 1.16).toFixed(3));
@@ -2609,12 +2869,21 @@ export function inferSmartSplit(
   }
 
   // Stage 3: Tone-anchored polysyllabic strings & Continuous Pinyin
-  const stage3 = tryStage3ToneAndPinyin(unwrapped.body, contextHint);
+  const stage3 = tryStage3ToneAndPinyin(
+    unwrapped.body,
+    contextHint,
+    unwrapped.strippedPhoneticBracket
+  );
   if (stage3 && stage3.length > 0) {
     return buildPlan(sourceText, usedDecodedPraat, contextHint, stage3);
   }
 
   // Stage 4: IPA atomic state machine & granularity tradeoff
-  const stage4 = tryStage4Ipa(unwrapped.body, contextHint, ctx);
+  const stage4 = tryStage4Ipa(
+    unwrapped.body,
+    contextHint,
+    ctx,
+    unwrapped.strippedPhoneticBracket
+  );
   return buildPlan(sourceText, usedDecodedPraat, contextHint, stage4);
 }

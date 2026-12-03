@@ -3,6 +3,7 @@ import type { AcousticSnapPeak, AcousticSnapResult } from '../bridge/types';
 
 const SNAP_CONTEXT_PAD_SEC = 0.65;
 const MAX_CACHE_ENTRIES_PER_BUFFER = 24;
+const CACHE_COVER_EPS_SEC = 1e-6;
 
 interface CachedPeakWindow {
   audioOffset: number;
@@ -32,16 +33,27 @@ export function invalidateAcousticSnapCache(): void {
   inflightByBuffer = new WeakMap<AudioBuffer, Map<string, Promise<AcousticSnapPeak[]>>>();
 }
 
+function resolveAudioDurationSec(audioBuffer: AudioBuffer): number {
+  if (Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
+    return audioBuffer.duration;
+  }
+  const sr = Number.isFinite(audioBuffer.sampleRate) ? Math.round(audioBuffer.sampleRate) : 0;
+  if (sr >= 4000 && audioBuffer.length > 0) {
+    return audioBuffer.length / sr;
+  }
+  return 0;
+}
+
 function extractMonoSlice(
   audioBuffer: AudioBuffer,
   startSec: number,
   endSec: number
 ): { mono: Float32Array; sampleRate: number; originSec: number } | null {
-  const sampleRate = Math.round(audioBuffer.sampleRate);
+  const rawSampleRate = audioBuffer.sampleRate;
+  const sampleRate = Number.isFinite(rawSampleRate) ? Math.round(rawSampleRate) : 0;
   const totalSamples = audioBuffer.length;
   const numChannels = audioBuffer.numberOfChannels;
   if (
-    !Number.isFinite(sampleRate) ||
     sampleRate < 4000 ||
     totalSamples <= 0 ||
     numChannels <= 0 ||
@@ -89,17 +101,39 @@ export function getCachedAcousticSnapPeaks(
   xmin: number,
   xmax: number
 ): AcousticSnapPeak[] | null {
-  if (!audioBuffer) return null;
+  if (
+    !audioBuffer ||
+    !Number.isFinite(audioOffset) ||
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(xmax) ||
+    xmax <= xmin
+  ) {
+    return null;
+  }
+  const audioDur = resolveAudioDurationSec(audioBuffer);
+  if (audioDur <= 0) return null;
+  const qMin = Math.max(audioOffset, xmin);
+  const qMax = Math.min(audioOffset + audioDur, xmax);
+  if (qMax <= qMin) return null;
+
   const entries = peakCacheByBuffer.get(audioBuffer);
   if (!entries || entries.length === 0) return null;
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
     if (
-      Math.abs(e.audioOffset - audioOffset) <= 1e-6 &&
-      e.xmin <= xmin + 1e-3 &&
-      e.xmax >= xmax - 1e-3
+      Math.abs(e.audioOffset - audioOffset) <= CACHE_COVER_EPS_SEC &&
+      e.xmin <= qMin + CACHE_COVER_EPS_SEC &&
+      e.xmax >= qMax - CACHE_COVER_EPS_SEC
     ) {
-      return e.peaks;
+      if (
+        Math.abs(e.xmin - qMin) <= CACHE_COVER_EPS_SEC &&
+        Math.abs(e.xmax - qMax) <= CACHE_COVER_EPS_SEC
+      ) {
+        return e.peaks;
+      }
+      return e.peaks.filter(
+        (p) => p.timeSec >= qMin - CACHE_COVER_EPS_SEC && p.timeSec <= qMax + CACHE_COVER_EPS_SEC
+      );
     }
   }
   return null;
@@ -115,11 +149,20 @@ export async function prefetchAcousticSnapPeaks(
   xmin: number,
   xmax: number
 ): Promise<AcousticSnapPeak[]> {
-  if (!audioBuffer || !Number.isFinite(xmin) || !Number.isFinite(xmax) || xmax <= xmin) {
+  if (
+    !audioBuffer ||
+    !Number.isFinite(audioOffset) ||
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(xmax) ||
+    xmax <= xmin
+  ) {
     return [];
   }
 
-  const audioDur = audioBuffer.duration;
+  const audioDur = resolveAudioDurationSec(audioBuffer);
+  if (audioDur <= 0) {
+    return [];
+  }
   const clampedMin = Math.max(audioOffset, xmin);
   const clampedMax = Math.min(audioOffset + audioDur, xmax);
   if (clampedMax <= clampedMin + 0.01) {
@@ -129,7 +172,7 @@ export async function prefetchAcousticSnapPeaks(
   const cached = getCachedAcousticSnapPeaks(audioBuffer, audioOffset, clampedMin, clampedMax);
   if (cached) return cached;
 
-  const key = `${audioOffset.toFixed(4)}:${clampedMin.toFixed(2)}:${clampedMax.toFixed(2)}`;
+  const key = `${audioOffset.toFixed(4)}:${clampedMin.toFixed(4)}:${clampedMax.toFixed(4)}`;
   let inflightMap = inflightByBuffer.get(audioBuffer);
   if (!inflightMap) {
     inflightMap = new Map();
@@ -154,7 +197,7 @@ export async function prefetchAcousticSnapPeaks(
 
       const rawPeaks = await getPlatformBridge().extractAcousticSnapPeaks(
         slice.mono,
-        Math.round(slice.sampleRate),
+        slice.sampleRate,
         slice.originSec,
         localMin,
         localMax
@@ -194,6 +237,53 @@ export async function prefetchAcousticSnapPeaks(
   return promise;
 }
 
+function selectBestPeakFromCached(
+  peaks: readonly AcousticSnapPeak[],
+  targetTimeSec: number,
+  win: number,
+  minBound: number,
+  maxBound: number
+): AcousticSnapResult {
+  const sigma = Math.max(0.012, win * 0.65);
+  let bestPeak: AcousticSnapPeak | null = null;
+  let bestScore = -Infinity;
+
+  for (const peak of peaks) {
+    if (
+      !Number.isFinite(peak.timeSec) ||
+      peak.timeSec < minBound - CACHE_COVER_EPS_SEC ||
+      peak.timeSec > maxBound + CACHE_COVER_EPS_SEC ||
+      Math.abs(peak.timeSec - targetTimeSec) > win + CACHE_COVER_EPS_SEC
+    ) {
+      continue;
+    }
+    const dt = peak.timeSec - targetTimeSec;
+    const gauss = Math.exp(-0.5 * (dt / sigma) * (dt / sigma));
+    const kindBoost = peak.kind === 'syllable' ? 1.06 : 1.0;
+    const score = peak.strength * gauss * kindBoost;
+    if (score > bestScore) {
+      bestScore = score;
+      bestPeak = peak;
+    }
+  }
+
+  if (!bestPeak) {
+    return {
+      found: false,
+      snappedTimeSec: targetTimeSec,
+      confidence: 0,
+      kind: 'none'
+    };
+  }
+
+  return {
+    found: true,
+    snappedTimeSec: Number(bestPeak.timeSec.toFixed(6)),
+    confidence: bestPeak.strength,
+    kind: bestPeak.kind
+  };
+}
+
 /**
  * One-click snap of a single grid timestamp to the strongest nearby `TGrid-AcouSeg 2.0`
  * phone/syllable boundary within `±windowSec` (default 45 ms).
@@ -204,7 +294,7 @@ export async function snapBoundaryAcoustically(
   targetTimeSec: number,
   windowSec = 0.045
 ): Promise<AcousticSnapResult> {
-  if (!audioBuffer || !Number.isFinite(targetTimeSec)) {
+  if (!audioBuffer || !Number.isFinite(audioOffset) || !Number.isFinite(targetTimeSec)) {
     return {
       found: false,
       snappedTimeSec: targetTimeSec,
@@ -213,8 +303,34 @@ export async function snapBoundaryAcoustically(
     };
   }
 
+  const audioDur = resolveAudioDurationSec(audioBuffer);
+  const audioStart = audioOffset;
+  const audioEnd = audioOffset + audioDur;
+  if (audioDur <= 0 || targetTimeSec < audioStart || targetTimeSec > audioEnd) {
+    return {
+      found: false,
+      snappedTimeSec: targetTimeSec,
+      confidence: 0,
+      kind: 'none'
+    };
+  }
+
+  const win =
+    Number.isFinite(windowSec) && windowSec > 0
+      ? Math.max(0.005, Math.min(0.5, windowSec))
+      : 0.045;
+  const searchMin = Math.max(audioStart, targetTimeSec - win);
+  const searchMax = Math.min(audioEnd, targetTimeSec + win);
+
+  if (searchMax > searchMin) {
+    const cachedPeaks = getCachedAcousticSnapPeaks(audioBuffer, audioOffset, searchMin, searchMax);
+    if (cachedPeaks !== null) {
+      return selectBestPeakFromCached(cachedPeaks, targetTimeSec, win, audioStart, audioEnd);
+    }
+  }
+
   const localTarget = targetTimeSec - audioOffset;
-  const pad = windowSec + SNAP_CONTEXT_PAD_SEC;
+  const pad = win + SNAP_CONTEXT_PAD_SEC;
   const slice = extractMonoSlice(audioBuffer, localTarget - pad, localTarget + pad);
   if (!slice) {
     return {
@@ -227,10 +343,10 @@ export async function snapBoundaryAcoustically(
 
   const res = await getPlatformBridge().snapAcousticBoundary(
     slice.mono,
-    Math.round(slice.sampleRate),
+    slice.sampleRate,
     slice.originSec,
     localTarget,
-    windowSec
+    win
   );
 
   if (!res.found || !Number.isFinite(res.snappedTimeSec)) {
@@ -242,9 +358,19 @@ export async function snapBoundaryAcoustically(
     };
   }
 
+  const snappedGridSec = Number((res.snappedTimeSec + audioOffset).toFixed(6));
+  if (snappedGridSec < audioStart - CACHE_COVER_EPS_SEC || snappedGridSec > audioEnd + CACHE_COVER_EPS_SEC) {
+    return {
+      found: false,
+      snappedTimeSec: targetTimeSec,
+      confidence: 0,
+      kind: 'none'
+    };
+  }
+
   return {
     found: true,
-    snappedTimeSec: Number((res.snappedTimeSec + audioOffset).toFixed(6)),
+    snappedTimeSec: Math.max(audioStart, Math.min(audioEnd, snappedGridSec)),
     confidence: res.confidence,
     kind: res.kind
   };

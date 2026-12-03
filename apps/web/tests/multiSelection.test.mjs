@@ -291,3 +291,145 @@ test('topology 4: disjoint intervals hide merge/align and support sync move, syn
   assert.equal(getCurrentSnapshot(timeline).tg.tiers[0].intervals[1].text, '你好');
   assert.equal(getCurrentSnapshot(timeline).tg.tiers[0].intervals[3].text, '听得清');
 });
+
+// ---------------------------------------------------------------------------
+// Bug-Fix Regressions: Same-Tier Disjoint Align, Zeroed Shared Gap & 0.33µs Slivers
+// ---------------------------------------------------------------------------
+
+test('same-tier disjoint selection never produces negative-duration overlapping intervals on alignBounds', () => {
+  const tg = makeMultiTierTg();
+  // Select 2 disjoint units on Tier 0: [1.0, 2.0] "你好" and [4.75, 6.10] "听得清"
+  const disjointSameTier = [
+    { tierIndex: 0, itemIndex: 1 },
+    { tierIndex: 0, itemIndex: 3 }
+  ];
+  const analysis = analyzeMultiSelection(tg, disjointSameTier, disjointSameTier[0]);
+  assert.equal(analysis.capabilities.canAlignBounds, false);
+  assert.equal(analysis.capabilities.canRemapToPlayRange, false);
+
+  // Even if applyAlignMultiSelectionBounds is invoked directly with 'to-range',
+  // it proportionally remaps within [1.0, 6.10] -> [1.2, 5.8] preserving positive gap and NEVER creating iv.xmin > iv.xmax
+  const remapped = produceTgMutation(tg, (_draft, ctx) => {
+    const res = applyAlignMultiSelectionBounds(ctx.editTier, tg, analysis, 'to-range', {
+      start: 1.2,
+      end: 5.8
+    });
+    assert.equal(res.changed, true);
+  });
+  const t0 = remapped.nextTg.tiers[0];
+  assertContiguousTier(t0);
+  assert.equal(t0.intervals[1].xmin, 1.2);
+  assert.equal(t0.intervals[3].xmax, 5.8);
+  assert.ok(t0.intervals[2].xmax > t0.intervals[2].xmin, 'intervening empty gap remains strictly positive');
+
+  // If a non-empty unselected interval sits between 2 selected units on the same tier, alignBounds safely refuses
+  const tgBlocked = makeMultiTierTg();
+  tgBlocked.tiers[0].intervals[2].text = '中间实词';
+  const blockedAnalysis = analyzeMultiSelection(tgBlocked, disjointSameTier, disjointSameTier[0]);
+  assert.equal(blockedAnalysis.capabilities.canAlignBounds, false);
+  const refused = produceTgMutation(tgBlocked, (_draft, ctx) => {
+    const res = applyAlignMultiSelectionBounds(ctx.editTier, tgBlocked, blockedAnalysis, 'to-envelope');
+    assert.equal(res.changed, false);
+    return res.changed;
+  });
+  assert.equal(refused.changed, false);
+});
+
+test('squeezing shared empty gap to 0ms in right-edge / left-edge removes degenerate 0ms interval cleanly', () => {
+  const tg = {
+    name: 'squeeze.TextGrid',
+    xmin: 0,
+    xmax: 4.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '词',
+        xmin: 0,
+        xmax: 4.0,
+        intervals: [
+          { xmin: 0, xmax: 0.5, text: '' },
+          { xmin: 0.5, xmax: 1.5, text: '甲' },
+          { xmin: 1.5, xmax: 2.0, text: '' }, // 0.5s shared empty gap
+          { xmin: 2.0, xmax: 3.0, text: '乙' },
+          { xmin: 3.0, xmax: 4.0, text: '' }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  const items = [
+    { tierIndex: 0, itemIndex: 1 },
+    { tierIndex: 0, itemIndex: 3 }
+  ];
+  const analysis = analyzeMultiSelection(tg, items, items[0]);
+
+  // Right-edge +0.5s pushes "甲".xmax from 1.5 -> 2.0 (touching "乙".xmin = 2.0) and "乙".xmax from 3.0 -> 3.5
+  const rightFlush = produceTgMutation(tg, (_draft, ctx) => {
+    const res = applyMultiSyncDelta(ctx.editTier, tg, analysis.units, 'right-edge', 0.5);
+    assert.equal(res.changed, true);
+  });
+  const ivsRight = rightFlush.nextTg.tiers[0].intervals;
+  assertContiguousTier(rightFlush.nextTg.tiers[0]);
+  assert.deepEqual(
+    ivsRight.map((iv) => [iv.xmin, iv.xmax, iv.text]),
+    [
+      [0, 0.5, ''],
+      [0.5, 2.0, '甲'],
+      [2.0, 3.5, '乙'],
+      [3.5, 4.0, '']
+    ]
+  );
+
+  // Left-edge -0.5s pulls "甲".xmin from 0.5 -> 0.0 and "乙".xmin from 2.0 -> 1.5 (touching "甲".xmax = 1.5)
+  const leftFlush = produceTgMutation(tg, (_draft, ctx) => {
+    const res = applyMultiSyncDelta(ctx.editTier, tg, analysis.units, 'left-edge', -0.5);
+    assert.equal(res.changed, true);
+  });
+  const ivsLeft = leftFlush.nextTg.tiers[0].intervals;
+  assertContiguousTier(leftFlush.nextTg.tiers[0]);
+  assert.deepEqual(
+    ivsLeft.map((iv) => [iv.xmin, iv.xmax, iv.text]),
+    [
+      [0, 1.5, '甲'],
+      [1.5, 3.0, '乙'],
+      [3.0, 4.0, '']
+    ]
+  );
+});
+
+test('roundTime6 sub-microsecond (0.33µs) boundary residue is absorbed without leaving sliver intervals', () => {
+  const outerMax = 2 + 1 / 3; // 2.3333333333333335, differs from roundTime6(2.333333) by 0.33µs!
+  const tg = {
+    name: 'sliver.TextGrid',
+    xmin: 0,
+    xmax: outerMax,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '词',
+        xmin: 0,
+        xmax: outerMax,
+        intervals: [
+          { xmin: 0, xmax: 1.0, text: '' },
+          { xmin: 1.0, xmax: 2.0, text: '词块' },
+          { xmin: 2.0, xmax: outerMax, text: '' }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  const items = [{ tierIndex: 0, itemIndex: 1 }];
+  const analysis = analyzeMultiSelection(tg, items, items[0]);
+  const moved = produceTgMutation(tg, (_draft, ctx) => {
+    const res = applyMultiSyncDelta(ctx.editTier, tg, analysis.units, 'right-edge', 1 / 3);
+    assert.equal(res.changed, true);
+  });
+  const ivs = moved.nextTg.tiers[0].intervals;
+  assertContiguousTier(moved.nextTg.tiers[0]);
+  // Trailing empty interval must be absorbed completely rather than leaving a 0.33µs sliver!
+  assert.equal(ivs.length, 2);
+  assert.equal(ivs[1].text, '词块');
+  assert.equal(ivs[1].xmax, outerMax);
+});

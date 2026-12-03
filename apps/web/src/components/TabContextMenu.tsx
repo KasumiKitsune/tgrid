@@ -194,6 +194,8 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
 
     if (isCorpus && targetTab.corpus) {
       const corpus = targetTab.corpus;
+      const activeEntry = corpus.activeItemId ? corpus.itemMap[corpus.activeItemId] : null;
+      const canExportCurrentEntry = Boolean(activeEntry && !activeEntry.parseError);
       const nativeDirPath =
         isDesktop && !corpus.rootKey.startsWith('sample:')
           ? (getCorpusNativeDirPath?.(targetTab.id) ?? null)
@@ -216,6 +218,13 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
           action: () => onExportCorpusZip(targetTab.id)
         });
       }
+
+      list.push({
+        label: '当前词条另存为…',
+        icon: 'saveAs',
+        disabled: !canExportCurrentEntry,
+        action: () => onSaveTabAs(targetTab.id)
+      });
 
       list.push(
         { divider: true },
@@ -287,12 +296,16 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
       return list;
     }
 
-    // 普通文档标签页
+    // 普通文档 / Collection 标签页
     const revealFileLabel = isMac ? '在访达中显示' : '在资源管理器中显示';
     const filePath = targetTab.currentFilePath;
+    const isMultiCollection =
+      (targetTab.collectionTgs?.length ?? 0) > 1 ||
+      targetTab.sourceFormat === 'collectionText' ||
+      targetTab.sourceFormat === 'collectionBinary';
     const list: TabMenuItem[] = [
       {
-        label: '保存',
+        label: isMultiCollection ? '保存集合' : '保存',
         icon: 'save',
         shortcut: isActive ? formatKeyCombo('Mod+S') : undefined,
         disabled: !tabUnsaved && Boolean(filePath),

@@ -5,6 +5,8 @@ import {
   remapInteriorBoundaries
 } from './blockTransform.ts';
 
+const FLUSH_EPS_SEC = 1e-6;
+
 export interface IntervalRef {
   tierIndex: number;
   itemIndex: number;
@@ -321,8 +323,15 @@ export function analyzeMultiSelection(
         Math.abs(playRange.end - envelopeXmax) > 1e-4)
   );
 
+  // Check if any single tier has >= 2 non-contiguous units (cannot flatten same-tier intervals onto one span)
+  const unitsPerTierCount = new Map<number, number>();
+  for (const u of units) {
+    unitsPerTierCount.set(u.tierIndex, (unitsPerTierCount.get(u.tierIndex) ?? 0) + 1);
+  }
+  const hasSameTierDisjointUnits = Array.from(unitsPerTierCount.values()).some((c) => c >= 2);
+
   // 1. Single-tier contiguous
-  if (tierIndices.length === 1 && units.length === 1) {
+  if (!hasSameTierDisjointUnits && tierIndices.length === 1 && units.length === 1) {
     return {
       topology: 'single-tier-contiguous',
       items,
@@ -347,7 +356,8 @@ export function analyzeMultiSelection(
   }
 
   // Check if every participating tier has exactly 1 contiguous run
-  const oneUnitPerTier = tierIndices.length >= 2 && units.length === tierIndices.length;
+  const oneUnitPerTier =
+    !hasSameTierDisjointUnits && tierIndices.length >= 2 && units.length === tierIndices.length;
 
   if (oneUnitPerTier) {
     const firstXmin = units[0].xmin;
@@ -422,6 +432,7 @@ export function analyzeMultiSelection(
   }
 
   // Otherwise: disjoint intervals (same-tier non-contiguous or cross-tier non-overlapping)
+  // Marked canAlignBounds: false and canRemapToPlayRange: false so UI never flattens same-tier intervals
   return {
     topology: 'disjoint',
     items,
@@ -622,9 +633,26 @@ interface UnitTarget {
   newXmax: number;
 }
 
+interface ResolvedTierUnitTarget {
+  unit: MultiSelectionUnit;
+  oldA: number;
+  oldB: number;
+  finalA: number;
+  finalB: number;
+  dropPrev: boolean;
+  dropNext: boolean;
+  hasSharedLeft: boolean;
+  hasSharedRight: boolean;
+  collapseSharedRight: boolean;
+}
+
 /**
  * Internal helper that applies per-unit [newXmin, newXmax] targets across tiers safely
  * (processing right-to-left within each tier to preserve lower indices during splice).
+ * Guarantees:
+ * - Zero negative-duration or overlapping intervals (`iv.xmin < iv.xmax`, `ivs[i].xmin === ivs[i-1].xmax`)
+ * - Shared empty intervals squeezed down to <= 1e-6 (e.g. in 'right-edge'/'left-edge' modes) are cleanly deleted
+ * - Uniform 1e-6 flush threshold after roundTime6 eliminates 0.33µs sliver intervals
  */
 function applyPerUnitTargets(
   editTier: (tierIndex: number) => Tier | undefined,
@@ -660,59 +688,217 @@ function applyPerUnitTargets(
       }
     }
 
-    let tierChanged = false;
-    // Process right-to-left so splices at higher indices never shift lower unit indices
-    for (let idx = targets.length - 1; idx >= 0; idx--) {
+    // Pre-resolve and validate all units on this tier before mutating anything
+    const resolved: ResolvedTierUnitTarget[] = [];
+    let tierValid = true;
+
+    for (let idx = 0; idx < targets.length; idx++) {
       const { unit, newXmin: rawNewA, newXmax: rawNewB } = targets[idx];
       const oldA = unit.xmin;
       const oldB = unit.xmax;
-      if (
-        !Number.isFinite(rawNewA) ||
-        !Number.isFinite(rawNewB) ||
-        rawNewB <= rawNewA + 1e-9 ||
-        (Math.abs(rawNewA - oldA) <= 1e-9 && Math.abs(rawNewB - oldB) <= 1e-9)
-      ) {
-        continue;
+
+      if (!Number.isFinite(rawNewA) || !Number.isFinite(rawNewB)) {
+        tierValid = false;
+        break;
       }
+
+      const prevTarget = idx > 0 ? targets[idx - 1] : null;
+      const nextTarget = idx + 1 < targets.length ? targets[idx + 1] : null;
+      const hasSharedLeft = Boolean(
+        prevTarget &&
+          unit.prevItemIndex !== null &&
+          unit.prevIsEmpty &&
+          prevTarget.unit.nextItemIndex === unit.prevItemIndex
+      );
+      const hasSharedRight = Boolean(
+        nextTarget &&
+          unit.nextItemIndex !== null &&
+          unit.nextIsEmpty &&
+          unit.nextItemIndex === nextTarget.unit.prevItemIndex
+      );
+
+      let finalA = Math.abs(rawNewA - oldA) <= FLUSH_EPS_SEC ? oldA : roundTime6(rawNewA);
+      let finalB = Math.abs(rawNewB - oldB) <= FLUSH_EPS_SEC ? oldB : roundTime6(rawNewB);
+      let dropPrev = false;
+      let dropNext = false;
 
       const prevIv = unit.prevItemIndex !== null ? tier.intervals[unit.prevItemIndex] : null;
       const nextIv = unit.nextItemIndex !== null ? tier.intervals[unit.nextItemIndex] : null;
-      const prevIsSharedEmpty = unit.prevSharedWithUnitIdx !== null;
-      const nextIsSharedEmpty = unit.nextSharedWithUnitIdx !== null;
 
-      let finalA = rawNewA;
-      let finalB = rawNewB;
-
-      const dropPrev = Boolean(
-        !prevIsSharedEmpty && unit.prevIsEmpty && prevIv && finalA <= prevIv.xmin + 1e-9
-      );
-      const dropNext = Boolean(
-        !nextIsSharedEmpty && unit.nextIsEmpty && nextIv && finalB >= nextIv.xmax - 1e-9
-      );
-      if (dropPrev && prevIv) finalA = prevIv.xmin;
-      if (dropNext && nextIv) finalB = nextIv.xmax;
-
-      const mappedInterior = remapInteriorBoundaries(
-        oldA,
-        oldB,
-        unit.interiorTimes,
-        finalA,
-        finalB,
-        minSegDur
-      );
-      const subCount = unit.endItemIndex - unit.startItemIndex + 1;
-      for (let k = 0; k < subCount; k++) {
-        const iv = tier.intervals[unit.startItemIndex + k];
-        iv.xmin = k === 0 ? finalA : mappedInterior[k - 1];
-        iv.xmax = k === subCount - 1 ? finalB : mappedInterior[k];
+      if (!hasSharedLeft) {
+        if (unit.prevItemIndex !== null && prevIv) {
+          if (unit.prevIsEmpty) {
+            if (finalA <= prevIv.xmin + FLUSH_EPS_SEC) {
+              finalA = prevIv.xmin;
+              dropPrev = true;
+            }
+          } else {
+            finalA = Math.max(finalA, prevIv.xmax);
+            if (finalA - prevIv.xmax <= FLUSH_EPS_SEC) {
+              finalA = prevIv.xmax;
+            }
+          }
+        } else {
+          const hardMin =
+            unit.startItemIndex > 0
+              ? Math.max(tier.xmin, tier.intervals[unit.startItemIndex - 1].xmax)
+              : tier.xmin;
+          finalA = Math.max(finalA, hardMin);
+          if (Math.abs(finalA - oldA) <= FLUSH_EPS_SEC) {
+            finalA = oldA;
+          } else if (Math.abs(finalA - hardMin) <= FLUSH_EPS_SEC) {
+            finalA = hardMin;
+          }
+        }
       }
 
-      // Right neighbor
-      if (dropNext && unit.nextItemIndex !== null) {
+      if (!hasSharedRight) {
+        if (unit.nextItemIndex !== null && nextIv) {
+          if (unit.nextIsEmpty) {
+            if (finalB >= nextIv.xmax - FLUSH_EPS_SEC) {
+              finalB = nextIv.xmax;
+              dropNext = true;
+            }
+          } else {
+            finalB = Math.min(finalB, nextIv.xmin);
+            if (nextIv.xmin - finalB <= FLUSH_EPS_SEC) {
+              finalB = nextIv.xmin;
+            }
+          }
+        } else {
+          const hardMax =
+            unit.endItemIndex + 1 < tier.intervals.length
+              ? Math.min(tier.xmax, tier.intervals[unit.endItemIndex + 1].xmin)
+              : tier.xmax;
+          finalB = Math.min(finalB, hardMax);
+          if (Math.abs(finalB - oldB) <= FLUSH_EPS_SEC) {
+            finalB = oldB;
+          } else if (Math.abs(finalB - hardMax) <= FLUSH_EPS_SEC) {
+            finalB = hardMax;
+          }
+        }
+      }
+
+      resolved.push({
+        unit,
+        oldA,
+        oldB,
+        finalA,
+        finalB,
+        dropPrev,
+        dropNext,
+        hasSharedLeft,
+        hasSharedRight,
+        collapseSharedRight: false
+      });
+    }
+
+    if (!tierValid) {
+      for (const obj of trackedObjects) {
+        const finalIdx = tier.intervals.indexOf(obj);
+        if (finalIdx !== -1) nextItems.push({ tierIndex: ti, itemIndex: finalIdx });
+      }
+      continue;
+    }
+
+    // Reconcile sibling units on the same tier so shared empty intervals either stay > 1e-6 or collapse cleanly
+    for (let idx = 0; idx < resolved.length - 1; idx++) {
+      const leftR = resolved[idx];
+      const rightR = resolved[idx + 1];
+
+      if (leftR.hasSharedRight && rightR.hasSharedLeft) {
+        const gap = rightR.finalA - leftR.finalB;
+        if (gap < -FLUSH_EPS_SEC) {
+          tierValid = false;
+          break;
+        }
+        if (gap <= FLUSH_EPS_SEC) {
+          const rightLeftFixed = Math.abs(rightR.finalA - rightR.oldA) <= 1e-9;
+          const leftRightFixed = Math.abs(leftR.finalB - leftR.oldB) <= 1e-9;
+          const seam = rightLeftFixed
+            ? rightR.oldA
+            : leftRightFixed
+              ? leftR.oldB
+              : roundTime6((leftR.finalB + rightR.finalA) * 0.5);
+          leftR.finalB = seam;
+          rightR.finalA = seam;
+          leftR.collapseSharedRight = true;
+        }
+      } else if (leftR.finalB > rightR.finalA + 1e-12) {
+        tierValid = false;
+        break;
+      }
+    }
+
+    for (const r of resolved) {
+      if (r.finalB <= r.finalA + FLUSH_EPS_SEC) {
+        tierValid = false;
+        break;
+      }
+    }
+
+    if (!tierValid) {
+      for (const obj of trackedObjects) {
+        const finalIdx = tier.intervals.indexOf(obj);
+        if (finalIdx !== -1) nextItems.push({ tierIndex: ti, itemIndex: finalIdx });
+      }
+      continue;
+    }
+
+    let tierChanged = false;
+    // Process right-to-left so splices at higher indices never shift lower unit indices
+    for (let idx = resolved.length - 1; idx >= 0; idx--) {
+      const r = resolved[idx];
+      const { unit, oldA, oldB, finalA, finalB, dropPrev, dropNext } = r;
+      const rightSibling = idx + 1 < resolved.length ? resolved[idx + 1] : null;
+      const ownBoundsChanged =
+        Math.abs(finalA - oldA) > 1e-9 || Math.abs(finalB - oldB) > 1e-9;
+      const sharedRightChanged = Boolean(
+        r.hasSharedRight &&
+          rightSibling &&
+          (r.collapseSharedRight ||
+            Math.abs(finalB - oldB) > 1e-9 ||
+            Math.abs(rightSibling.finalA - rightSibling.oldA) > 1e-9)
+      );
+
+      if (!ownBoundsChanged && !sharedRightChanged) {
+        continue;
+      }
+
+      if (ownBoundsChanged) {
+        const mappedInterior = remapInteriorBoundaries(
+          oldA,
+          oldB,
+          unit.interiorTimes,
+          finalA,
+          finalB,
+          minSegDur
+        );
+        const subCount = unit.endItemIndex - unit.startItemIndex + 1;
+        for (let k = 0; k < subCount; k++) {
+          const iv = tier.intervals[unit.startItemIndex + k];
+          iv.xmin = k === 0 ? finalA : mappedInterior[k - 1];
+          iv.xmax = k === subCount - 1 ? finalB : mappedInterior[k];
+        }
+      }
+
+      // Right neighbor (also owns any shared empty interval between unit[idx] and unit[idx + 1])
+      if (r.hasSharedRight && unit.nextItemIndex !== null && rightSibling) {
+        if (r.collapseSharedRight) {
+          tier.intervals.splice(unit.nextItemIndex, 1);
+        } else if (tier.intervals[unit.nextItemIndex]) {
+          tier.intervals[unit.nextItemIndex].xmin = finalB;
+          tier.intervals[unit.nextItemIndex].xmax = rightSibling.finalA;
+        }
+      } else if (dropNext && unit.nextItemIndex !== null) {
         tier.intervals.splice(unit.nextItemIndex, 1);
-      } else if (unit.nextItemIndex !== null && unit.nextIsEmpty && tier.intervals[unit.nextItemIndex]) {
+      } else if (
+        unit.nextItemIndex !== null &&
+        unit.nextIsEmpty &&
+        tier.intervals[unit.nextItemIndex]
+      ) {
         tier.intervals[unit.nextItemIndex].xmin = finalB;
-      } else if (finalB < oldB - 1e-9) {
+      } else if (finalB < oldB - FLUSH_EPS_SEC) {
         tier.intervals.splice(unit.endItemIndex + 1, 0, {
           xmin: finalB,
           xmax: oldB,
@@ -720,17 +906,23 @@ function applyPerUnitTargets(
         });
       }
 
-      // Left neighbor
-      if (dropPrev && unit.prevItemIndex !== null) {
-        tier.intervals.splice(unit.prevItemIndex, 1);
-      } else if (unit.prevItemIndex !== null && unit.prevIsEmpty && tier.intervals[unit.prevItemIndex]) {
-        tier.intervals[unit.prevItemIndex].xmax = finalA;
-      } else if (finalA > oldA + 1e-9) {
-        tier.intervals.splice(unit.startItemIndex, 0, {
-          xmin: oldA,
-          xmax: finalA,
-          text: ''
-        });
+      // Left neighbor (skip if shared empty interval, since left sibling owns it)
+      if (!r.hasSharedLeft) {
+        if (dropPrev && unit.prevItemIndex !== null) {
+          tier.intervals.splice(unit.prevItemIndex, 1);
+        } else if (
+          unit.prevItemIndex !== null &&
+          unit.prevIsEmpty &&
+          tier.intervals[unit.prevItemIndex]
+        ) {
+          tier.intervals[unit.prevItemIndex].xmax = finalA;
+        } else if (finalA > oldA + FLUSH_EPS_SEC) {
+          tier.intervals.splice(unit.startItemIndex, 0, {
+            xmin: oldA,
+            xmax: finalA,
+            text: ''
+          });
+        }
       }
 
       tierChanged = true;
@@ -775,15 +967,33 @@ export function applyMultiSyncDelta(
   }
 
   const unitTargets: UnitTarget[] = units.map((unit) => {
-    const newXmin =
-      action === 'right-edge' ? unit.xmin : roundTime6(unit.xmin + clampedDelta);
-    const newXmax =
-      action === 'left-edge' ? unit.xmax : roundTime6(unit.xmax + clampedDelta);
+    const newXmin = action === 'right-edge' ? unit.xmin : roundTime6(unit.xmin + clampedDelta);
+    const newXmax = action === 'left-edge' ? unit.xmax : roundTime6(unit.xmax + clampedDelta);
     return { unit, newXmin, newXmax };
   });
 
   const res = applyPerUnitTargets(editTier, unitTargets, minSegDur);
-  return { ...res, finalDelta: clampedDelta };
+  return { ...res, finalDelta: res.changed ? clampedDelta : 0 };
+}
+
+function getUnitOuterMinAllowed(tier: Tier, unit: MultiSelectionUnit): number {
+  return unit.prevItemIndex !== null
+    ? unit.prevIsEmpty
+      ? tier.intervals[unit.prevItemIndex].xmin
+      : unit.xmin
+    : unit.startItemIndex > 0
+      ? Math.max(tier.xmin, tier.intervals[unit.startItemIndex - 1].xmax)
+      : tier.xmin;
+}
+
+function getUnitOuterMaxAllowed(tier: Tier, unit: MultiSelectionUnit): number {
+  return unit.nextItemIndex !== null
+    ? unit.nextIsEmpty
+      ? tier.intervals[unit.nextItemIndex].xmax
+      : unit.xmax
+    : unit.endItemIndex + 1 < tier.intervals.length
+      ? Math.min(tier.xmax, tier.intervals[unit.endItemIndex + 1].xmin)
+      : tier.xmax;
 }
 
 /**
@@ -791,6 +1001,12 @@ export function applyMultiSyncDelta(
  * - 'to-primary': primary selected interval's [xmin, xmax]
  * - 'to-envelope': union envelope [envelopeXmin, envelopeXmax]
  * - 'to-range': explicit custom range [start, end] (e.g. spectrogram playRange)
+ *
+ * If a tier has >= 2 non-contiguous units:
+ * - Never flattens multiple same-tier units onto the identical [targetXmin, targetXmax] span!
+ * - When all intervening unselected intervals on that tier are single shared empty intervals and
+ *   [targetXmin, targetXmax] has room for every unit plus minimum intervening empty spans, remaps
+ *   them proportionally from [envelopeXmin, envelopeXmax]; otherwise safely refuses that tier.
  */
 export function applyAlignMultiSelectionBounds(
   editTier: (tierIndex: number) => Tier | undefined,
@@ -835,58 +1051,180 @@ export function applyAlignMultiSelectionBounds(
     targetXmax = roundTime6(customRange.end);
   }
 
+  const unitsByTier = new Map<number, MultiSelectionUnit[]>();
+  for (const unit of analysis.units) {
+    let list = unitsByTier.get(unit.tierIndex);
+    if (!list) {
+      list = [];
+      unitsByTier.set(unit.tierIndex, list);
+    }
+    list.push(unit);
+  }
+
   let clampedCount = 0;
   let blockerTierName: string | null = null;
   const unitTargets: UnitTarget[] = [];
+  const baseMinSeg = Math.max(1e-5, minSegDur);
+  const envStart = analysis.envelopeXmin;
+  const envEnd = analysis.envelopeXmax;
+  const envDur = envEnd - envStart;
 
-  for (const unit of analysis.units) {
-    const tier = tg.tiers[unit.tierIndex];
-    if (!tier || tier.kind !== 'intervalTier') continue;
-    const subCount = unit.endItemIndex - unit.startItemIndex + 1;
-    const minDur = Math.min(unit.xmax - unit.xmin, subCount * Math.max(1e-5, minSegDur));
+  for (const [ti, tierUnits] of unitsByTier.entries()) {
+    const tier = tg.tiers[ti];
+    if (!tier || tier.kind !== 'intervalTier' || tierUnits.length === 0) continue;
+    tierUnits.sort((a, b) => a.startItemIndex - b.startItemIndex);
 
-    const minAllowed =
-      unit.prevItemIndex !== null
-        ? unit.prevIsEmpty
-          ? tier.intervals[unit.prevItemIndex].xmin
-          : unit.xmin
-        : unit.startItemIndex > 0
-          ? Math.max(tier.xmin, tier.intervals[unit.startItemIndex - 1].xmax)
-          : tier.xmin;
+    if (tierUnits.length === 1) {
+      const unit = tierUnits[0];
+      const subCount = unit.endItemIndex - unit.startItemIndex + 1;
+      const minDur = Math.min(unit.xmax - unit.xmin, subCount * baseMinSeg);
+      const minAllowed = getUnitOuterMinAllowed(tier, unit);
+      const maxAllowed = getUnitOuterMaxAllowed(tier, unit);
 
-    const maxAllowed =
-      unit.nextItemIndex !== null
-        ? unit.nextIsEmpty
-          ? tier.intervals[unit.nextItemIndex].xmax
-          : unit.xmax
-        : unit.endItemIndex + 1 < tier.intervals.length
-          ? Math.min(tier.xmax, tier.intervals[unit.endItemIndex + 1].xmin)
-          : tier.xmax;
-
-    let a = targetXmin;
-    let b = targetXmax;
-    let clampedThis = false;
-    if (a < minAllowed - 1e-12) {
-      a = minAllowed;
-      clampedThis = true;
+      let a = targetXmin;
+      let b = targetXmax;
+      let clampedThis = false;
+      if (a < minAllowed - 1e-12) {
+        a = minAllowed;
+        clampedThis = true;
+      }
+      if (b > maxAllowed + 1e-12) {
+        b = maxAllowed;
+        clampedThis = true;
+      }
+      if (b - a < minDur) {
+        clampedThis = true;
+        if (a + minDur <= maxAllowed) {
+          b = a + minDur;
+        } else {
+          a = Math.max(minAllowed, b - minDur);
+        }
+      }
+      if (clampedThis) {
+        clampedCount++;
+        if (!blockerTierName) blockerTierName = unit.tierName;
+      }
+      unitTargets.push({ unit, newXmin: a, newXmax: b });
+      continue;
     }
-    if (b > maxAllowed + 1e-12) {
-      b = maxAllowed;
-      clampedThis = true;
-    }
-    if (b - a < minDur) {
-      clampedThis = true;
-      if (a + minDur <= maxAllowed) {
-        b = a + minDur;
-      } else {
-        a = Math.max(minAllowed, b - minDur);
+
+    // Multiple non-contiguous units on the same tier:
+    // Never map multiple units on the same tier to the identical [targetXmin, targetXmax].
+    // Only remap proportionally when all gaps between units on this tier are shared empty intervals
+    // (no unselected non-empty intervals in between) and [spanA, spanB] fits all units + safe gaps.
+    let allSharedEmptyBetween = true;
+    for (let j = 0; j < tierUnits.length - 1; j++) {
+      const curU = tierUnits[j];
+      const nextU = tierUnits[j + 1];
+      if (
+        curU.nextItemIndex === null ||
+        !curU.nextIsEmpty ||
+        curU.nextItemIndex !== nextU.prevItemIndex
+      ) {
+        allSharedEmptyBetween = false;
+        break;
       }
     }
-    if (clampedThis) {
-      clampedCount++;
-      if (!blockerTierName) blockerTierName = unit.tierName;
+
+    if (!allSharedEmptyBetween || envDur <= 1e-9) {
+      clampedCount += tierUnits.length;
+      if (!blockerTierName) blockerTierName = tierUnits[0].tierName;
+      continue;
     }
-    unitTargets.push({ unit, newXmin: a, newXmax: b });
+
+    const firstUnit = tierUnits[0];
+    const lastUnit = tierUnits[tierUnits.length - 1];
+    const outerMin = getUnitOuterMinAllowed(tier, firstUnit);
+    const outerMax = getUnitOuterMaxAllowed(tier, lastUnit);
+
+    let spanA = targetXmin;
+    let spanB = targetXmax;
+    let tierClamped = false;
+    if (spanA < outerMin - 1e-12) {
+      spanA = outerMin;
+      tierClamped = true;
+    }
+    if (spanB > outerMax + 1e-12) {
+      spanB = outerMax;
+      tierClamped = true;
+    }
+
+    const k = tierUnits.length;
+    const reqSteps = new Array<number>(2 * k - 1);
+    let totalMinWidth = 0;
+    for (let m = 0; m < k; m++) {
+      const u = tierUnits[m];
+      const subCount = u.endItemIndex - u.startItemIndex + 1;
+      const minDur = Math.min(u.xmax - u.xmin, subCount * baseMinSeg);
+      reqSteps[2 * m] = minDur;
+      totalMinWidth += minDur;
+      if (m < k - 1) {
+        const origGap = Math.max(0, tierUnits[m + 1].xmin - u.xmax);
+        const minGap = Math.min(origGap, Math.max(baseMinSeg, FLUSH_EPS_SEC * 2));
+        reqSteps[2 * m + 1] = minGap;
+        totalMinWidth += minGap;
+      }
+    }
+
+    if (spanB - spanA < totalMinWidth - 1e-12) {
+      clampedCount += k;
+      if (!blockerTierName) blockerTierName = firstUnit.tierName;
+      continue;
+    }
+
+    const origPositions = new Array<number>(2 * k);
+    for (let m = 0; m < k; m++) {
+      origPositions[2 * m] = tierUnits[m].xmin;
+      origPositions[2 * m + 1] = tierUnits[m].xmax;
+    }
+
+    const spanDur = spanB - spanA;
+    const rawPos = origPositions.map((p) => {
+      const mapped = spanA + ((p - envStart) / envDur) * spanDur;
+      return Math.max(spanA, Math.min(spanB, roundTime6(mapped)));
+    });
+
+    const prefixMin = new Array<number>(2 * k);
+    prefixMin[0] = spanA;
+    for (let j = 0; j < 2 * k - 1; j++) {
+      prefixMin[j + 1] = prefixMin[j] + reqSteps[j];
+    }
+    const suffixMax = new Array<number>(2 * k);
+    suffixMax[2 * k - 1] = spanB;
+    for (let j = 2 * k - 2; j >= 0; j--) {
+      suffixMax[j] = suffixMax[j + 1] - reqSteps[j];
+    }
+
+    const pos = new Array<number>(2 * k);
+    for (let j = 0; j < 2 * k; j++) {
+      const prevFloor = j === 0 ? prefixMin[0] : Math.max(prefixMin[j], pos[j - 1] + reqSteps[j - 1]);
+      pos[j] = Math.max(prevFloor, Math.min(suffixMax[j], rawPos[j]));
+    }
+
+    if (tierClamped) {
+      clampedCount += k;
+      if (!blockerTierName) blockerTierName = firstUnit.tierName;
+    }
+
+    for (let m = 0; m < k; m++) {
+      unitTargets.push({
+        unit: tierUnits[m],
+        newXmin: pos[2 * m],
+        newXmax: pos[2 * m + 1]
+      });
+    }
+  }
+
+  if (unitTargets.length === 0) {
+    return {
+      changed: false,
+      nextItems: analysis.items,
+      affectedTierCount: 0,
+      clampedCount,
+      blockerTierName,
+      targetXmin,
+      targetXmax
+    };
   }
 
   const applied = applyPerUnitTargets(editTier, unitTargets, minSegDur);

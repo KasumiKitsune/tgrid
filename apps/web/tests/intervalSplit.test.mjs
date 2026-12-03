@@ -319,3 +319,37 @@ test('splitTextByDelimiter supports presets, custom literal delimiters, and edge
     ]);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Phonetic Precision Upgrades: Rhotic Hook, Chao Tones, Pre-Stress & Affricates
+// ---------------------------------------------------------------------------
+
+test('splitTextIntoChars left-attaches rhotic hook U+02DE, nasalized post-modifiers, and continuous Chao tones', () => {
+  // Rhotic hook U+02DE ('˞') & nasalized rhotic ('ɑ˞̃') & nasalized long ('aː̃')
+  assert.deepEqual(splitTextIntoChars('ɑ˞tʰaː'), ['ɑ˞', 'tʰ', 'aː']);
+  assert.deepEqual(splitTextIntoChars('tɑ\u02DE\u0303pa\u02D0\u0303'), [
+    't',
+    'ɑ\u02DE\u0303',
+    'p',
+    'a\u02D0\u0303'
+  ]);
+
+  // Continuous Chao five-level tone letters ([˥˦˧˨˩]+) coalesce onto preceding phone/character
+  assert.deepEqual(splitTextIntoChars('ma˥˩tʰi˧˥'), ['m', 'a˥˩', 'tʰ', 'i˧˥']);
+  assert.deepEqual(splitTextIntoChars('妈˥˩麻˧˥马˨˩˦'), ['妈˥˩', '麻˧˥', '马˨˩˦']);
+});
+
+test('splitTextIntoChars right-attaches pre-posed stress marks and keeps non-syllabic affricates intact', () => {
+  // Pre-posed primary ('ˈ') and secondary ('ˌ') stress marks attach right
+  assert.deepEqual(splitTextIntoChars('ˈtʰiŋ'), ['ˈtʰ', 'i', 'ŋ']);
+  assert.deepEqual(splitTextIntoChars('ˌɪntəˈnæʃ'), ['ˌɪ', 'n', 't', 'ə', 'ˈn', 'æ', 'ʃ']);
+
+  // Implicit affricates (tɕʰ, tsʰ, dz, tʂ, dʐ, tʃ, dʒ) stay intact without tie-bars
+  assert.deepEqual(splitTextIntoChars('tɕʰyən˥'), ['tɕʰ', 'y', 'ə', 'n˥']);
+  assert.deepEqual(splitTextIntoChars('tsʰadʒu'), ['tsʰ', 'a', 'dʒ', 'u']);
+
+  // Stop + syllabic fricative (dz̩, ts̩, tʂ̩, dʐ̩) must NOT merge into a single affricate
+  assert.deepEqual(splitTextIntoChars('dz\u0329'), ['d', 'z\u0329']);
+  assert.deepEqual(splitTextIntoChars('ts\u0329'), ['t', 's\u0329']);
+  assert.deepEqual(splitTextIntoChars('tʂ\u0329dʐ\u0329'), ['t', 'ʂ\u0329', 'd', 'ʐ\u0329']);
+});

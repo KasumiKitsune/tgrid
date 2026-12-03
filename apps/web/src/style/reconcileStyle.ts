@@ -11,6 +11,7 @@ import type {
 } from './types.ts';
 
 const FUZZY_THRESHOLD = 0.45;
+const MIN_FUZZY_INTERVAL_IOU = 0.25;
 const BOUNDARY_INSIDE_EPS = 1e-6;
 
 let splitIdSeq = 0;
@@ -206,7 +207,7 @@ export function propagateStylesOnMerge(
 /**
  * Propagate boundary & adjacent interval overrides when a boundary moves from
  * `oldTime` to `newTime`. When `linked` is true, aligned boundaries & adjacent
- * interval edges across all tiers (plus shared global boundary overrides) move together.
+ * interval edges across visible tiers (plus shared global boundary overrides) move together.
  */
 export function propagateStylesOnBoundaryMove(
   doc: StyleDocument,
@@ -214,12 +215,16 @@ export function propagateStylesOnBoundaryMove(
   _tierName: string,
   oldTime: number,
   newTime: number,
-  linked: boolean
+  linked: boolean,
+  hiddenTierIndices?: readonly number[]
 ): StyleDocument {
   if (Math.abs(newTime - oldTime) <= 1e-12) return doc;
+  const hiddenSet =
+    hiddenTierIndices && hiddenTierIndices.length > 0 ? new Set(hiddenTierIndices) : null;
   const next = cloneStyleDocument(doc);
 
   next.boundaryOverrides = next.boundaryOverrides.map((ov) => {
+    if (ov.tierIndex !== null && hiddenSet?.has(ov.tierIndex)) return ov;
     const matchesTier = linked ? true : ov.tierIndex === tierIndex;
     if (matchesTier && Math.abs(ov.time - oldTime) <= TIME_MATCH_EPS) {
       return { ...ov, time: newTime };
@@ -228,6 +233,7 @@ export function propagateStylesOnBoundaryMove(
   });
 
   next.intervalOverrides = next.intervalOverrides.map((ov) => {
+    if (hiddenSet?.has(ov.tierIndex)) return ov;
     if (!linked && ov.tierIndex !== tierIndex) return ov;
     let xmin = ov.xmin;
     let xmax = ov.xmax;
@@ -246,46 +252,79 @@ export function propagateStylesOnBoundaryMove(
   return next;
 }
 
+export interface ReconcileOptions {
+  pinnedIntervalTiers?: ReadonlyMap<string, number>;
+  pinnedBoundaryTiers?: ReadonlyMap<string, number | null>;
+  pinnedPointTiers?: ReadonlyMap<string, number>;
+  protectedIntervals?: ReadonlySet<string>;
+  protectedBoundaries?: ReadonlySet<string>;
+  protectedPoints?: ReadonlySet<string>;
+  skipOrphanedFuzzyRecovery?: boolean;
+}
+
 /**
  * General structural change synchronizer (tier add/delete/reorder/rename,
  * arbitrary interval/point insert/delete). Remaps `#<index>` tier styles and
  * reconciles all object overrides against `nextTg`.
+ *
+ * When `explicitTierMap` is provided (mapping surviving `prevTierIndex -> nextTierIndex`),
+ * exact tier identity is used instead of name/kind heuristics so duplicate-named or
+ * empty-named tiers never swap or inherit deleted-tier styles.
  */
 export function propagateStylesOnTierChange(
   doc: StyleDocument,
   prevTg: TextGrid,
-  nextTg: TextGrid
+  nextTg: TextGrid,
+  explicitTierMap?: ReadonlyMap<number, number>
 ): StyleDocument {
   const next = cloneStyleDocument(doc);
 
-  // Build prevTierIndex -> nextTierIndex map by (name, kind) occurrence order
   const prevToNextTier = new Map<number, number>();
   const usedNextTiers = new Set<number>();
 
-  for (let pi = 0; pi < prevTg.tiers.length; pi += 1) {
-    const pt = prevTg.tiers[pi];
-    for (let ni = 0; ni < nextTg.tiers.length; ni += 1) {
-      if (usedNextTiers.has(ni)) continue;
-      const nt = nextTg.tiers[ni];
-      if (nt.name === pt.name && nt.kind === pt.kind) {
+  if (explicitTierMap) {
+    for (const [pi, ni] of explicitTierMap.entries()) {
+      if (
+        Number.isInteger(pi) &&
+        Number.isInteger(ni) &&
+        pi >= 0 &&
+        pi < prevTg.tiers.length &&
+        ni >= 0 &&
+        ni < nextTg.tiers.length &&
+        !usedNextTiers.has(ni) &&
+        prevTg.tiers[pi].kind === nextTg.tiers[ni].kind
+      ) {
         prevToNextTier.set(pi, ni);
         usedNextTiers.add(ni);
-        break;
       }
     }
-  }
+  } else {
+    // Build prevTierIndex -> nextTierIndex map by (name, kind) occurrence order
+    for (let pi = 0; pi < prevTg.tiers.length; pi += 1) {
+      const pt = prevTg.tiers[pi];
+      for (let ni = 0; ni < nextTg.tiers.length; ni += 1) {
+        if (usedNextTiers.has(ni)) continue;
+        const nt = nextTg.tiers[ni];
+        if (nt.name === pt.name && nt.kind === pt.kind) {
+          prevToNextTier.set(pi, ni);
+          usedNextTiers.add(ni);
+          break;
+        }
+      }
+    }
 
-  // Fallback for renamed tier at the same position with same kind
-  for (let pi = 0; pi < prevTg.tiers.length; pi += 1) {
-    if (prevToNextTier.has(pi)) continue;
-    const pt = prevTg.tiers[pi];
-    if (
-      pi < nextTg.tiers.length &&
-      !usedNextTiers.has(pi) &&
-      nextTg.tiers[pi].kind === pt.kind
-    ) {
-      prevToNextTier.set(pi, pi);
-      usedNextTiers.add(pi);
+    // Fallback for renamed tier at the same position with same kind
+    for (let pi = 0; pi < prevTg.tiers.length; pi += 1) {
+      if (prevToNextTier.has(pi)) continue;
+      const pt = prevTg.tiers[pi];
+      if (
+        pi < nextTg.tiers.length &&
+        !usedNextTiers.has(pi) &&
+        nextTg.tiers[pi].kind === pt.kind
+      ) {
+        prevToNextTier.set(pi, pi);
+        usedNextTiers.add(pi);
+      }
     }
   }
 
@@ -300,12 +339,22 @@ export function propagateStylesOnTierChange(
         remappedTierStyles[`#${newIdx}`] = patch;
       }
     } else {
-      // Check if tier was renamed from key -> newName
-      const prevIdx = prevTg.tiers.findIndex((t) => t.name === key);
-      if (prevIdx >= 0) {
-        const mappedIdx = prevToNextTier.get(prevIdx);
-        if (mappedIdx !== undefined) {
-          remappedTierStyles[nextTg.tiers[mappedIdx].name] = patch;
+      const prevMatchingIndices: number[] = [];
+      for (let pi = 0; pi < prevTg.tiers.length; pi += 1) {
+        if (prevTg.tiers[pi].name === key) prevMatchingIndices.push(pi);
+      }
+      if (prevMatchingIndices.length > 0) {
+        const mappedNextIndices = prevMatchingIndices
+          .map((pi) => prevToNextTier.get(pi))
+          .filter((ni): ni is number => ni !== undefined);
+        if (mappedNextIndices.length > 0) {
+          const sameNameSurvives = mappedNextIndices.some(
+            (ni) => nextTg.tiers[ni].name === key
+          );
+          const targetName = sameNameSurvives
+            ? key
+            : nextTg.tiers[mappedNextIndices[0]].name;
+          remappedTierStyles[targetName] = patch;
         }
       } else if (nextTg.tiers.some((t) => t.name === key)) {
         remappedTierStyles[key] = patch;
@@ -314,31 +363,217 @@ export function propagateStylesOnTierChange(
   }
   next.tierStyles = remappedTierStyles;
 
-  // Update tier hints on overrides before running reconciliation
-  next.intervalOverrides = next.intervalOverrides.map((ov) => {
-    const mapped = prevToNextTier.get(ov.tierIndex);
-    if (mapped !== undefined) {
-      return { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
-    }
-    return ov;
-  });
-  next.boundaryOverrides = next.boundaryOverrides.map((ov) => {
-    if (ov.tierIndex === null) return ov;
-    const mapped = prevToNextTier.get(ov.tierIndex);
-    if (mapped !== undefined) {
-      return { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
-    }
-    return ov;
-  });
-  next.pointOverrides = next.pointOverrides.map((ov) => {
-    const mapped = prevToNextTier.get(ov.tierIndex);
-    if (mapped !== undefined) {
-      return { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
-    }
-    return ov;
-  });
+  // Identify pre-existing unstyled elements in prevTg that survived unchanged in nextTg,
+  // preventing deleted overrides from fuzzy-hijacking adjacent uncolored bystanders.
+  const protectedIntervals = new Set<string>();
+  const protectedBoundaries = new Set<string>();
+  const protectedPoints = new Set<string>();
 
-  return reconcileStyleDocument(next, nextTg).doc;
+  for (const [prevTi, nextTi] of prevToNextTier.entries()) {
+    const prevTier = prevTg.tiers[prevTi];
+    const nextTier = nextTg.tiers[nextTi];
+    if (prevTier.kind === 'intervalTier' && nextTier.kind === 'intervalTier') {
+      const unstyledPrevIntervals = prevTier.intervals.filter((iv, pi) => {
+        return !doc.intervalOverrides.some(
+          (ov) =>
+            ov.tierIndex === prevTi &&
+            (ov.itemIndex === pi ||
+              (Math.abs(ov.xmin - iv.xmin) <= TIME_MATCH_EPS &&
+                Math.abs(ov.xmax - iv.xmax) <= TIME_MATCH_EPS))
+        );
+      });
+      for (let ni = 0; ni < nextTier.intervals.length; ni += 1) {
+        const niv = nextTier.intervals[ni];
+        if (
+          unstyledPrevIntervals.some(
+            (piv) =>
+              Math.abs(piv.xmin - niv.xmin) <= TIME_MATCH_EPS &&
+              Math.abs(piv.xmax - niv.xmax) <= TIME_MATCH_EPS
+          )
+        ) {
+          protectedIntervals.add(`${nextTi}:${ni}`);
+        }
+      }
+
+      const prevTimes = collectTierBoundaryTimes(prevTier);
+      const unstyledPrevTimes = prevTimes.filter(
+        (t) =>
+          !doc.boundaryOverrides.some(
+            (ov) => ov.tierIndex === prevTi && Math.abs(ov.time - t) <= TIME_MATCH_EPS
+          )
+      );
+      const nextTimes = collectTierBoundaryTimes(nextTier);
+      for (let ci = 0; ci < nextTimes.length; ci += 1) {
+        const nt = nextTimes[ci];
+        if (unstyledPrevTimes.some((pt) => Math.abs(pt - nt) <= TIME_MATCH_EPS)) {
+          protectedBoundaries.add(`${nextTi}:${ci}`);
+        }
+      }
+    } else if (prevTier.kind === 'textTier' && nextTier.kind === 'textTier') {
+      const unstyledPrevPoints = prevTier.points.filter(
+        (pt, pi) =>
+          !doc.pointOverrides.some(
+            (ov) =>
+              ov.tierIndex === prevTi &&
+              (ov.itemIndex === pi || Math.abs(ov.time - pt.number) <= TIME_MATCH_EPS)
+          )
+      );
+      for (let ni = 0; ni < nextTier.points.length; ni += 1) {
+        const npt = nextTier.points[ni];
+        if (unstyledPrevPoints.some((ppt) => Math.abs(ppt.number - npt.number) <= TIME_MATCH_EPS)) {
+          protectedPoints.add(`${nextTi}:${ni}`);
+        }
+      }
+    }
+  }
+
+  const prevGlobalTimes = collectAllBoundaryTimes(prevTg);
+  const unstyledGlobalTimes = prevGlobalTimes.filter(
+    (t) =>
+      !doc.boundaryOverrides.some(
+        (ov) => ov.tierIndex === null && Math.abs(ov.time - t) <= TIME_MATCH_EPS
+      )
+  );
+  const nextGlobalTimes = collectAllBoundaryTimes(nextTg);
+  for (let ci = 0; ci < nextGlobalTimes.length; ci += 1) {
+    const nt = nextGlobalTimes[ci];
+    if (unstyledGlobalTimes.some((pt) => Math.abs(pt - nt) <= TIME_MATCH_EPS)) {
+      protectedBoundaries.add(`global:${ci}`);
+    }
+  }
+
+  // Partition active overrides: mapped tiers are pinned to their exact mapped tier;
+  // unmapped (deleted) tiers are moved straight to orphaned so they never bleed into
+  // surviving duplicate/empty-named tiers.
+  const pinnedIntervalTiers = new Map<string, number>();
+  const pinnedBoundaryTiers = new Map<string, number | null>();
+  const pinnedPointTiers = new Map<string, number>();
+
+  const activeIntervals: IntervalStyleOverride[] = [];
+  const deletedTierIntervals: IntervalStyleOverride[] = [];
+  for (const ov of next.intervalOverrides) {
+    const mapped = prevToNextTier.get(ov.tierIndex);
+    if (mapped !== undefined) {
+      const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+      activeIntervals.push(remapped);
+      pinnedIntervalTiers.set(remapped.id, mapped);
+    } else {
+      deletedTierIntervals.push(ov);
+    }
+  }
+  next.intervalOverrides = activeIntervals;
+
+  const activeBoundaries: BoundaryStyleOverride[] = [];
+  const deletedTierBoundaries: BoundaryStyleOverride[] = [];
+  for (const ov of next.boundaryOverrides) {
+    if (ov.tierIndex === null) {
+      activeBoundaries.push(ov);
+      pinnedBoundaryTiers.set(ov.id, null);
+      continue;
+    }
+    const mapped = prevToNextTier.get(ov.tierIndex);
+    if (mapped !== undefined) {
+      const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+      activeBoundaries.push(remapped);
+      pinnedBoundaryTiers.set(remapped.id, mapped);
+    } else {
+      deletedTierBoundaries.push(ov);
+    }
+  }
+  next.boundaryOverrides = activeBoundaries;
+
+  const activePoints: PointStyleOverride[] = [];
+  const deletedTierPoints: PointStyleOverride[] = [];
+  for (const ov of next.pointOverrides) {
+    const mapped = prevToNextTier.get(ov.tierIndex);
+    if (mapped !== undefined) {
+      const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+      activePoints.push(remapped);
+      pinnedPointTiers.set(remapped.id, mapped);
+    } else {
+      deletedTierPoints.push(ov);
+    }
+  }
+  next.pointOverrides = activePoints;
+
+  // Remap existing orphaned overrides that belong to surviving mapped tiers;
+  // hold aside unmapped orphans so they don't cross-match duplicate-named tiers.
+  const heldOrphanIntervals: IntervalStyleOverride[] = [];
+  const heldOrphanBoundaries: BoundaryStyleOverride[] = [];
+  const heldOrphanPoints: PointStyleOverride[] = [];
+
+  if (next.orphaned) {
+    const remappedOrphanIntervals: IntervalStyleOverride[] = [];
+    for (const ov of next.orphaned.intervals) {
+      const mapped = prevToNextTier.get(ov.tierIndex);
+      if (mapped !== undefined) {
+        const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+        remappedOrphanIntervals.push(remapped);
+        pinnedIntervalTiers.set(remapped.id, mapped);
+      } else {
+        heldOrphanIntervals.push(ov);
+      }
+    }
+
+    const remappedOrphanBoundaries: BoundaryStyleOverride[] = [];
+    for (const ov of next.orphaned.boundaries) {
+      if (ov.tierIndex === null) {
+        remappedOrphanBoundaries.push(ov);
+        pinnedBoundaryTiers.set(ov.id, null);
+        continue;
+      }
+      const mapped = prevToNextTier.get(ov.tierIndex);
+      if (mapped !== undefined) {
+        const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+        remappedOrphanBoundaries.push(remapped);
+        pinnedBoundaryTiers.set(remapped.id, mapped);
+      } else {
+        heldOrphanBoundaries.push(ov);
+      }
+    }
+
+    const remappedOrphanPoints: PointStyleOverride[] = [];
+    for (const ov of next.orphaned.points) {
+      const mapped = prevToNextTier.get(ov.tierIndex);
+      if (mapped !== undefined) {
+        const remapped = { ...ov, tierIndex: mapped, tierName: nextTg.tiers[mapped].name };
+        remappedOrphanPoints.push(remapped);
+        pinnedPointTiers.set(remapped.id, mapped);
+      } else {
+        heldOrphanPoints.push(ov);
+      }
+    }
+
+    next.orphaned = {
+      intervals: remappedOrphanIntervals,
+      boundaries: remappedOrphanBoundaries,
+      points: remappedOrphanPoints
+    };
+  }
+
+  const reconciled = reconcileStyleDocument(next, nextTg, {
+    pinnedIntervalTiers,
+    pinnedBoundaryTiers,
+    pinnedPointTiers,
+    protectedIntervals,
+    protectedBoundaries,
+    protectedPoints,
+    skipOrphanedFuzzyRecovery: true
+  }).doc;
+
+  const extraIntervals = [...deletedTierIntervals, ...heldOrphanIntervals];
+  const extraBoundaries = [...deletedTierBoundaries, ...heldOrphanBoundaries];
+  const extraPoints = [...deletedTierPoints, ...heldOrphanPoints];
+
+  if (extraIntervals.length > 0 || extraBoundaries.length > 0 || extraPoints.length > 0) {
+    reconciled.orphaned = {
+      intervals: [...(reconciled.orphaned?.intervals ?? []), ...extraIntervals],
+      boundaries: [...(reconciled.orphaned?.boundaries ?? []), ...extraBoundaries],
+      points: [...(reconciled.orphaned?.points ?? []), ...extraPoints]
+    };
+  }
+
+  return reconciled;
 }
 
 // ============================================================================
@@ -415,13 +650,15 @@ function collectAllBoundaryTimes(tg: TextGrid): number[] {
  * Three-tier reconciliation of a StyleDocument against an externally edited TextGrid:
  * - Level 1 (Exact): same tier + time within 1e-4s (or same index & time).
  * - Level 2 (Fuzzy):
- *     - Intervals: IoU * 0.65 + textSimilarity * 0.25 + indexProximity * 0.10 >= 0.45
- *     - Boundaries / Points: proximity + text similarity within adaptive time window >= 0.45
+ *     - Intervals: IoU >= 0.25 and IoU * 0.65 + textSimilarity * 0.25 + indexProximity * 0.10 >= 0.45
+ *     - Boundaries / Points: proximity + text similarity within adaptive time window >= 0.45,
+ *       with 1-to-1 occupancy deduplication so multiple overrides never claim the same target.
  * - Level 3 (Orphaned): unmatched overrides are preserved in `doc.orphaned` instead of discarded.
  */
 export function reconcileStyleDocument(
   doc: StyleDocument,
-  tg: TextGrid
+  tg: TextGrid,
+  opts?: ReconcileOptions
 ): { doc: StyleDocument; report: ReconcileReport } {
   const next = cloneStyleDocument(doc);
   const domainDuration = Math.max(0.1, tg.xmax - tg.xmin);
@@ -455,7 +692,15 @@ export function reconcileStyleDocument(
 
   for (const entry of intervalInputs) {
     const { ov, fromOrphaned } = entry;
-    const targetTierIdx = findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'intervalTier');
+    const pinnedTier = opts?.pinnedIntervalTiers?.get(ov.id);
+    const targetTierIdx =
+      pinnedTier !== undefined
+        ? pinnedTier >= 0 &&
+          pinnedTier < tg.tiers.length &&
+          tg.tiers[pinnedTier].kind === 'intervalTier'
+          ? pinnedTier
+          : -1
+        : findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'intervalTier');
     if (targetTierIdx < 0) {
       orphanedIntervals.push(ov);
       continue;
@@ -464,7 +709,6 @@ export function reconcileStyleDocument(
 
     // Level 1: exact match
     let exactIdx = -1;
-    // Check same itemIndex first
     if (ov.itemIndex >= 0 && ov.itemIndex < tier.intervals.length) {
       const iv = tier.intervals[ov.itemIndex];
       const key = `${targetTierIdx}:${ov.itemIndex}`;
@@ -505,12 +749,14 @@ export function reconcileStyleDocument(
       });
       report.details.intervals.exact += 1;
       if (fromOrphaned) report.recoveredFromOrphaned += 1;
+    } else if (fromOrphaned && opts?.skipOrphanedFuzzyRecovery) {
+      orphanedIntervals.push(ov);
     } else {
       pendingIntervalFuzzy.push({ ov, targetTierIdx, fromOrphaned });
     }
   }
 
-  // Level 2: fuzzy interval matching (greedy best score >= 0.45)
+  // Level 2: fuzzy interval matching (greedy best score >= 0.45 with IoU >= 0.25)
   const intervalCandidates: Array<{
     pendingIdx: number;
     targetTierIdx: number;
@@ -521,11 +767,18 @@ export function reconcileStyleDocument(
   for (let p = 0; p < pendingIntervalFuzzy.length; p += 1) {
     const { ov, targetTierIdx } = pendingIntervalFuzzy[p];
     const tier = tg.tiers[targetTierIdx];
+    const ovEmpty = ov.textSnapshot.trim().length === 0;
     for (let ii = 0; ii < tier.intervals.length; ii += 1) {
-      if (occupiedIntervals.has(`${targetTierIdx}:${ii}`)) continue;
+      const key = `${targetTierIdx}:${ii}`;
+      if (occupiedIntervals.has(key)) continue;
+      if (opts?.protectedIntervals?.has(key)) continue;
       const iv = tier.intervals[ii];
       const iou = intervalIoU(ov.xmin, ov.xmax, iv.xmin, iv.xmax);
-      const textSim = normalizedLevenshteinSimilarity(ov.textSnapshot, iv.text);
+      if (iou < MIN_FUZZY_INTERVAL_IOU) continue;
+      const ivEmpty = iv.text.trim().length === 0;
+      // Avoid awarding full 1.0 text similarity on two empty silence spans when overlap is weak
+      const textSim =
+        ovEmpty && ivEmpty ? 0.5 : normalizedLevenshteinSimilarity(ov.textSnapshot, iv.text);
       const idxProx = 1 / (1 + Math.abs(ii - ov.itemIndex));
       const score = iou * 0.65 + textSim * 0.25 + idxProx * 0.1;
       if (score >= FUZZY_THRESHOLD) {
@@ -568,68 +821,145 @@ export function reconcileStyleDocument(
   }
   report.details.intervals.orphaned = orphanedIntervals.length;
 
-  // --- 2. Boundaries ---
+  // --- 2. Boundaries (with 1-to-1 occupancy deduplication & greedy best-score matching) ---
   const boundaryInputs: Array<{ ov: BoundaryStyleOverride; fromOrphaned: boolean }> = [
     ...next.boundaryOverrides.map((ov) => ({ ov, fromOrphaned: false })),
     ...(next.orphaned?.boundaries ?? []).map((ov) => ({ ov, fromOrphaned: true }))
   ];
   const matchedBoundaries: BoundaryStyleOverride[] = [];
   const orphanedBoundaries: BoundaryStyleOverride[] = [];
+  const occupiedBoundaries = new Set<string>();
   const allTimes = collectAllBoundaryTimes(tg);
+  const tierTimesCache = new Map<number, number[]>();
+  const getTierTimes = (ti: number): number[] => {
+    let cached = tierTimesCache.get(ti);
+    if (!cached) {
+      cached = collectTierBoundaryTimes(tg.tiers[ti]);
+      tierTimesCache.set(ti, cached);
+    }
+    return cached;
+  };
+
+  const pendingBoundaryFuzzy: Array<{
+    ov: BoundaryStyleOverride;
+    targetTierIdx: number | null;
+    targetTierName: string;
+    candidateTimes: number[];
+    scopePrefix: string;
+    fromOrphaned: boolean;
+  }> = [];
 
   for (const { ov, fromOrphaned } of boundaryInputs) {
     let targetTierIdx: number | null = null;
     let targetTierName = '';
     let candidateTimes: number[];
+    let scopePrefix: string;
 
     if (ov.tierIndex === null) {
       candidateTimes = allTimes;
+      scopePrefix = 'global';
     } else {
-      const foundIdx = findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'intervalTier');
+      const hasPinned = opts?.pinnedBoundaryTiers?.has(ov.id);
+      const pinnedVal = hasPinned ? opts!.pinnedBoundaryTiers!.get(ov.id) : undefined;
+      const foundIdx = hasPinned
+        ? typeof pinnedVal === 'number' &&
+          pinnedVal >= 0 &&
+          pinnedVal < tg.tiers.length &&
+          tg.tiers[pinnedVal].kind === 'intervalTier'
+          ? pinnedVal
+          : -1
+        : findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'intervalTier');
       if (foundIdx < 0) {
         orphanedBoundaries.push(ov);
         continue;
       }
       targetTierIdx = foundIdx;
       targetTierName = tg.tiers[foundIdx].name;
-      candidateTimes = collectTierBoundaryTimes(tg.tiers[foundIdx]);
+      candidateTimes = getTierTimes(foundIdx);
+      scopePrefix = String(foundIdx);
     }
 
-    let bestTime: number | null = null;
-    let bestDiff = Infinity;
-    for (const t of candidateTimes) {
-      const diff = Math.abs(t - ov.time);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestTime = t;
+    let exactCandIdx = -1;
+    let bestExactDiff = Infinity;
+    for (let ci = 0; ci < candidateTimes.length; ci += 1) {
+      const key = `${scopePrefix}:${ci}`;
+      if (occupiedBoundaries.has(key)) continue;
+      const diff = Math.abs(candidateTimes[ci] - ov.time);
+      if (diff <= TIME_MATCH_EPS && diff < bestExactDiff) {
+        bestExactDiff = diff;
+        exactCandIdx = ci;
       }
     }
 
-    if (bestTime !== null && bestDiff <= TIME_MATCH_EPS) {
+    if (exactCandIdx >= 0) {
+      occupiedBoundaries.add(`${scopePrefix}:${exactCandIdx}`);
       matchedBoundaries.push({
         ...ov,
         tierIndex: targetTierIdx,
         tierName: targetTierName,
-        time: bestTime
+        time: candidateTimes[exactCandIdx]
       });
       report.details.boundaries.exact += 1;
       if (fromOrphaned) report.recoveredFromOrphaned += 1;
-    } else if (bestTime !== null && bestDiff <= boundaryWindow) {
-      const score = 1 - bestDiff / boundaryWindow;
-      if (score >= FUZZY_THRESHOLD) {
-        matchedBoundaries.push({
-          ...ov,
-          tierIndex: targetTierIdx,
-          tierName: targetTierName,
-          time: bestTime
-        });
-        report.details.boundaries.fuzzy += 1;
-        if (fromOrphaned) report.recoveredFromOrphaned += 1;
-      } else {
-        orphanedBoundaries.push(ov);
-      }
-    } else {
+    } else if (fromOrphaned && opts?.skipOrphanedFuzzyRecovery) {
       orphanedBoundaries.push(ov);
+    } else {
+      pendingBoundaryFuzzy.push({
+        ov,
+        targetTierIdx,
+        targetTierName,
+        candidateTimes,
+        scopePrefix,
+        fromOrphaned
+      });
+    }
+  }
+
+  const boundaryCandidates: Array<{
+    pendingIdx: number;
+    candIdx: number;
+    score: number;
+  }> = [];
+
+  for (let p = 0; p < pendingBoundaryFuzzy.length; p += 1) {
+    const { ov, candidateTimes, scopePrefix } = pendingBoundaryFuzzy[p];
+    for (let ci = 0; ci < candidateTimes.length; ci += 1) {
+      const key = `${scopePrefix}:${ci}`;
+      if (occupiedBoundaries.has(key)) continue;
+      if (opts?.protectedBoundaries?.has(key)) continue;
+      const diff = Math.abs(candidateTimes[ci] - ov.time);
+      if (diff > boundaryWindow) continue;
+      const score = 1 - diff / boundaryWindow;
+      if (score >= FUZZY_THRESHOLD) {
+        boundaryCandidates.push({ pendingIdx: p, candIdx: ci, score });
+      }
+    }
+  }
+
+  boundaryCandidates.sort((a, b) => b.score - a.score);
+  const matchedPendingBoundaries = new Set<number>();
+
+  for (const cand of boundaryCandidates) {
+    if (matchedPendingBoundaries.has(cand.pendingIdx)) continue;
+    const entry = pendingBoundaryFuzzy[cand.pendingIdx];
+    const key = `${entry.scopePrefix}:${cand.candIdx}`;
+    if (occupiedBoundaries.has(key)) continue;
+
+    occupiedBoundaries.add(key);
+    matchedPendingBoundaries.add(cand.pendingIdx);
+    matchedBoundaries.push({
+      ...entry.ov,
+      tierIndex: entry.targetTierIdx,
+      tierName: entry.targetTierName,
+      time: entry.candidateTimes[cand.candIdx]
+    });
+    report.details.boundaries.fuzzy += 1;
+    if (entry.fromOrphaned) report.recoveredFromOrphaned += 1;
+  }
+
+  for (let p = 0; p < pendingBoundaryFuzzy.length; p += 1) {
+    if (!matchedPendingBoundaries.has(p)) {
+      orphanedBoundaries.push(pendingBoundaryFuzzy[p].ov);
     }
   }
   report.details.boundaries.orphaned = orphanedBoundaries.length;
@@ -649,7 +979,15 @@ export function reconcileStyleDocument(
   }> = [];
 
   for (const { ov, fromOrphaned } of pointInputs) {
-    const targetTierIdx = findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'textTier');
+    const pinnedTier = opts?.pinnedPointTiers?.get(ov.id);
+    const targetTierIdx =
+      pinnedTier !== undefined
+        ? pinnedTier >= 0 &&
+          pinnedTier < tg.tiers.length &&
+          tg.tiers[pinnedTier].kind === 'textTier'
+          ? pinnedTier
+          : -1
+        : findTargetTierIndex(tg, ov.tierName, ov.tierIndex, 'textTier');
     if (targetTierIdx < 0) {
       orphanedPoints.push(ov);
       continue;
@@ -679,6 +1017,8 @@ export function reconcileStyleDocument(
       });
       report.details.points.exact += 1;
       if (fromOrphaned) report.recoveredFromOrphaned += 1;
+    } else if (fromOrphaned && opts?.skipOrphanedFuzzyRecovery) {
+      orphanedPoints.push(ov);
     } else {
       pendingPointFuzzy.push({ ov, targetTierIdx, fromOrphaned });
     }
@@ -695,13 +1035,18 @@ export function reconcileStyleDocument(
   for (let p = 0; p < pendingPointFuzzy.length; p += 1) {
     const { ov, targetTierIdx } = pendingPointFuzzy[p];
     const tier = tg.tiers[targetTierIdx];
+    const ovEmpty = ov.markSnapshot.trim().length === 0;
     for (let pi = 0; pi < tier.points.length; pi += 1) {
-      if (occupiedPoints.has(`${targetTierIdx}:${pi}`)) continue;
+      const key = `${targetTierIdx}:${pi}`;
+      if (occupiedPoints.has(key)) continue;
+      if (opts?.protectedPoints?.has(key)) continue;
       const pt = tier.points[pi];
       const diff = Math.abs(pt.number - ov.time);
       if (diff > boundaryWindow) continue;
       const timeProx = Math.max(0, 1 - diff / boundaryWindow);
-      const textSim = normalizedLevenshteinSimilarity(ov.markSnapshot, pt.mark);
+      const ptEmpty = pt.mark.trim().length === 0;
+      const textSim =
+        ovEmpty && ptEmpty ? 0.5 : normalizedLevenshteinSimilarity(ov.markSnapshot, pt.mark);
       const idxProx = 1 / (1 + Math.abs(pi - ov.itemIndex));
       const score = timeProx * 0.65 + textSim * 0.25 + idxProx * 0.1;
       if (score >= FUZZY_THRESHOLD) {

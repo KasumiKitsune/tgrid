@@ -19,7 +19,7 @@ import {
   primeTrigraphString
 } from '../layout/richText';
 import type { EditorSelection } from '../render/renderScoreSvg';
-import { getEffectiveShortcutHint, isComposingEvent } from '../shortcuts/registry';
+import { formatKeyCombo, getEffectiveShortcutHint, isComposingEvent } from '../shortcuts/registry';
 import {
   formatDeltaTime,
   formatQuote,
@@ -544,11 +544,13 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     },
     ref
   ) => {
+    const isReadOnly = useEditorStore((s) => s.mode === 'read');
     const tg = useEditorStore((s) => s.tg);
     const viewDomain = useEditorStore((s) => s.viewDomain);
     const setViewDomain = useEditorStore((s) => s.setViewDomain);
     const playRange = useEditorStore((s) => s.playRange);
     const setPlayRange = useEditorStore((s) => s.setPlayRange);
+    const setPlaybackTime = useEditorStore((s) => s.setPlaybackTime);
     const audioOffset = useEditorStore((s) => s.audioOffset);
     const analysis = useEditorStore((s) => s.analysis);
     const hiddenTierIndices = useEditorStore((s) => s.hiddenTierIndices);
@@ -582,6 +584,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     const movePointToTime = useEditorStore((s) => s.movePointToTime);
     const projectBoundaryToTier = useEditorStore((s) => s.projectBoundaryToTier);
     const copyIntervalSpanToTier = useEditorStore((s) => s.copyIntervalSpanToTier);
+    const transformAlignedBlock = useEditorStore((s) => s.transformAlignedBlock);
     const alignMicroBoundaries = useEditorStore((s) => s.alignMicroBoundaries);
     const convertSelectionIpa = useEditorStore((s) => s.convertSelectionIpa);
 
@@ -626,6 +629,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     const [collapsed, setCollapsed] = useState(false);
     const [boundaryLinked, setBoundaryLinked] = useState<boolean>(selection.kind === 'spine');
     const [trigraphRev, setTrigraphRev] = useState(0);
+    const [confirmBatchDeleteTier, setConfirmBatchDeleteTier] = useState(false);
+    const skipTierNameBlurRef = useRef(false);
 
     const isMulti = multiAnalysis.count >= 2 && selection.kind === 'interval';
 
@@ -648,12 +653,17 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     // Close popovers on target switch & sync default boundary linkage
     useEffect(() => {
       setOpenPop(null);
+      setConfirmBatchDeleteTier(false);
       if (selection.kind === 'spine') {
         setBoundaryLinked(true);
       } else if (selection.kind === 'boundary') {
         setBoundaryLinked(false);
       }
     }, [selectionIdentity, selection.kind]);
+
+    useEffect(() => {
+      setConfirmBatchDeleteTier(false);
+    }, [openPop]);
 
     // Close open popover when clicking outside or pressing Escape
     useEffect(() => {
@@ -887,17 +897,10 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       );
     };
 
-    const blurOnEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-      if (isComposingEvent(e)) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        e.currentTarget.blur();
-      }
-    };
-
     // --- Action Helpers for Interval ---
     const commitIntervalStart = useCallback(
       (ti: number, ii: number, val: number): boolean => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return false;
         const tier = tg.tiers[ti];
         const iv = tier?.intervals[ii];
         if (!tier || !iv) return false;
@@ -947,11 +950,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         );
         return true;
       },
-      [tg, showToast, commitTgMutation]
+      [isReadOnly, tg, showToast, commitTgMutation]
     );
 
     const commitIntervalEnd = useCallback(
       (ti: number, ii: number, val: number): boolean => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return false;
         const tier = tg.tiers[ti];
         const iv = tier?.intervals[ii];
         if (!tier || !iv) return false;
@@ -1001,11 +1005,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         );
         return true;
       },
-      [tg, showToast, commitTgMutation]
+      [isReadOnly, tg, showToast, commitTgMutation]
     );
 
     const nudgeIntervalSpan = useCallback(
       (ti: number, ii: number, delta: number) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         const tier = tg.tiers[ti];
         const iv = tier?.intervals[ii];
         if (!tier || !iv) return;
@@ -1051,11 +1056,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           }
         );
       },
-      [tg, showToast, commitTgMutation]
+      [isReadOnly, tg, showToast, commitTgMutation]
     );
 
     const snapIntervalEdgeZeroCrossing = useCallback(
       async (ti: number, ii: number, edge: 'start' | 'end') => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (!analysis) {
           showToast('请先载入录音以使用过零点吸附');
           return;
@@ -1081,11 +1087,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('过零点吸附失败', true);
         }
       },
-      [analysis, tg, showToast, commitIntervalStart, commitIntervalEnd]
+      [isReadOnly, analysis, tg, showToast, commitIntervalStart, commitIntervalEnd]
     );
 
     const snapIntervalEdgeAcoustic = useCallback(
       async (ti: number, ii: number, edge: 'start' | 'end') => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (!audioBuffer) {
           showToast('请先载入录音以使用声学边界吸附');
           return;
@@ -1122,62 +1129,33 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('声学边界吸附失败', true);
         }
       },
-      [audioBuffer, audioOffset, tg, showToast, commitIntervalStart, commitIntervalEnd]
+      [isReadOnly, audioBuffer, audioOffset, tg, showToast, commitIntervalStart, commitIntervalEnd]
     );
 
     const moveIntervalToPlayRange = useCallback(
       (ti: number, ii: number) => {
-        if (!playRange || playRange.end <= playRange.start) {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
+        if (!playRange || playRange.end - playRange.start < 0.001) {
           showToast('当前没有有效的播放选区', true);
           return;
         }
-        const tier = tg.tiers[ti];
-        const iv = tier?.intervals[ii];
-        if (!tier || !iv) return;
-        const prev = tier.intervals[ii - 1];
-        const next = tier.intervals[ii + 1];
-        const t0 = round6(playRange.start);
-        const t1 = round6(playRange.end);
-        if (prev && prev.xmax === iv.xmin && t0 <= prev.xmin + 1e-4) {
-          showToast('选区起点超出左侧相邻区间，无法移入', true);
-          return;
+        const targetStart = round6(playRange.start);
+        const targetEnd = round6(playRange.end);
+        const res = transformAlignedBlock(ti, ii, targetStart, targetEnd, {
+          mode: 'remap',
+          bandIndex: selection.bandIndex ?? 0
+        });
+        if (res.ok && res.changed && !useEditorStore.getState().playing) {
+          setPlaybackTime(res.finalXmin, true);
         }
-        if (next && next.xmin === iv.xmax && t1 >= next.xmax - 1e-4) {
-          showToast('选区终点超出右侧相邻区间，无法移入', true);
-          return;
-        }
-        const tierName = formatTierLabel(tier.name, ti);
-        commitTgMutation(
-          (_d, ctx) => {
-            const dTier = ctx.editTier(ti);
-            if (!dTier || dTier.kind !== 'intervalTier') return false;
-            const dPrev = dTier.intervals[ii - 1];
-            const dNext = dTier.intervals[ii + 1];
-            const cur = dTier.intervals[ii];
-            if (!cur) return false;
-            if (dPrev && dPrev.xmax === cur.xmin) dPrev.xmax = t0;
-            if (dNext && dNext.xmin === cur.xmax) dNext.xmin = t1;
-            cur.xmin = t0;
-            cur.xmax = t1;
-          },
-          undefined,
-          {
-            type: 'edit-interval-edge',
-            title: '移到当前选区',
-            detail: `${tierName} · ${formatTimeSec(t0)}–${formatTimeSec(t1)}`,
-            icon: 'nudgeShared',
-            tierName,
-            focusTime: t0
-          }
-        );
-        showToast('已将区间边界移到当前选区');
       },
-      [playRange, tg, showToast, commitTgMutation]
+      [isReadOnly, playRange, showToast, transformAlignedBlock, selection.bandIndex, setPlaybackTime]
     );
 
     // --- Action Helpers for Boundary / Spine ---
     const snapBoundaryOrSpineZeroCrossing = useCallback(
       async (linked: boolean) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (selection.kind !== 'boundary' && selection.kind !== 'spine') return;
         if (!analysis) {
           showToast('请先载入录音以使用过零点吸附');
@@ -1192,6 +1170,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             return;
           }
           let ok = false;
+          if (useEditorStore.getState().mode === 'read') return;
           if (selection.kind === 'boundary') {
             ok = moveTierBoundary(selection.tierIndex, selection.time, zt, linked, {
               coalesce: false,
@@ -1225,11 +1204,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('过零点吸附失败', true);
         }
       },
-      [selection, analysis, moveTierBoundary, moveSharedTimestamp, showToast]
+      [isReadOnly, selection, analysis, moveTierBoundary, moveSharedTimestamp, showToast]
     );
 
     const snapBoundaryOrSpineAcoustic = useCallback(
       async (linked: boolean) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (selection.kind !== 'boundary' && selection.kind !== 'spine') return;
         if (!audioBuffer) {
           showToast('请先载入录音以使用声学边界吸附');
@@ -1247,6 +1227,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             return;
           }
           let ok = false;
+          if (useEditorStore.getState().mode === 'read') return;
           if (selection.kind === 'boundary') {
             ok = moveTierBoundary(selection.tierIndex, selection.time, snapped, linked, {
               coalesce: false,
@@ -1282,11 +1263,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('声学边界吸附失败', true);
         }
       },
-      [selection, audioBuffer, audioOffset, moveTierBoundary, moveSharedTimestamp, showToast]
+      [isReadOnly, selection, audioBuffer, audioOffset, moveTierBoundary, moveSharedTimestamp, showToast]
     );
 
     const nudgeBoundaryOrSpine = useCallback(
       (delta: number, linked: boolean) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (selection.kind !== 'boundary' && selection.kind !== 'spine') return;
         const { minAllowed, maxAllowed } = getBoundaryBounds(
           tg,
@@ -1323,11 +1305,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           });
         }
       },
-      [selection, tg, moveTierBoundary, moveSharedTimestamp, showToast]
+      [isReadOnly, selection, tg, moveTierBoundary, moveSharedTimestamp, showToast]
     );
 
     // --- Action Helpers for Point ---
     const snapPointZeroCrossing = useCallback(async () => {
+      if (isReadOnly || useEditorStore.getState().mode === 'read') return;
       if (selection.kind !== 'point') return;
       const tier = tg.tiers[selection.tierIndex];
       const pt = tier?.points[selection.itemIndex];
@@ -1344,15 +1327,17 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('当前标点已位于最近过零点');
           return;
         }
+        if (useEditorStore.getState().mode === 'read') return;
         if (movePointToTime(selection.tierIndex, selection.itemIndex, zt, '吸附过零点')) {
           showToast(`已吸附至过零点 (${formatPraatDouble(zt)} s)`);
         }
       } catch {
         showToast('过零点吸附失败', true);
       }
-    }, [selection, tg, analysis, movePointToTime, showToast]);
+    }, [isReadOnly, selection, tg, analysis, movePointToTime, showToast]);
 
     const snapPointAcoustic = useCallback(async () => {
+      if (isReadOnly || useEditorStore.getState().mode === 'read') return;
       if (selection.kind !== 'point') return;
       const tier = tg.tiers[selection.tierIndex];
       const pt = tier?.points[selection.itemIndex];
@@ -1372,15 +1357,17 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           showToast('当前标点已位于最近声学边界');
           return;
         }
+        if (useEditorStore.getState().mode === 'read') return;
         if (movePointToTime(selection.tierIndex, selection.itemIndex, snapped, '吸附声学边界')) {
           showToast(formatAcousticSnapToast(pt.number, snapped));
         }
       } catch {
         showToast('声学边界吸附失败', true);
       }
-    }, [selection, tg, audioBuffer, audioOffset, movePointToTime, showToast]);
+    }, [isReadOnly, selection, tg, audioBuffer, audioOffset, movePointToTime, showToast]);
 
     const snapPointNearestBoundary = useCallback(() => {
+      if (isReadOnly || useEditorStore.getState().mode === 'read') return;
       if (selection.kind !== 'point') return;
       const tier = tg.tiers[selection.tierIndex];
       const pt = tier?.points[selection.itemIndex];
@@ -1415,9 +1402,10 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       if (movePointToTime(selection.tierIndex, selection.itemIndex, round6(bestT), '吸附附近边界')) {
         showToast(`已吸附至附近边界 (${bestT.toFixed(4)} s)`);
       }
-    }, [selection, tg, hiddenTierIndices, movePointToTime, showToast]);
+    }, [isReadOnly, selection, tg, hiddenTierIndices, movePointToTime, showToast]);
 
     const movePointToIntervalMid = useCallback(() => {
+      if (isReadOnly || useEditorStore.getState().mode === 'read') return;
       if (selection.kind !== 'point') return;
       const tier = tg.tiers[selection.tierIndex];
       const pt = tier?.points[selection.itemIndex];
@@ -1450,10 +1438,11 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       if (movePointToTime(selection.tierIndex, selection.itemIndex, targetMid, '移到区间中点')) {
         showToast(`已移至区间中点 (${targetMid.toFixed(4)} s)`);
       }
-    }, [selection, tg, hiddenTierIndices, movePointToTime, showToast]);
+    }, [isReadOnly, selection, tg, hiddenTierIndices, movePointToTime, showToast]);
 
     const nudgePointTime = useCallback(
       (delta: number) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (selection.kind !== 'point') return;
         const tier = tg.tiers[selection.tierIndex];
         const pt = tier?.points[selection.itemIndex];
@@ -1466,8 +1455,13 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         }
         movePointToTime(selection.tierIndex, selection.itemIndex, nextT, '微调标点时刻');
       },
-      [selection, tg, movePointToTime, showToast]
+      [isReadOnly, selection, tg, movePointToTime, showToast]
     );
+
+    // Never render writable floating bar in read-only mode
+    if (isReadOnly) {
+      return null;
+    }
 
     // =========================================================================
     // Resolve Object Kind, Metadata, Mini Action, Time Popover & Action Body
@@ -2544,7 +2538,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   type="button"
                   className={`fb-arch-btn ${openPop === 'project' ? 'is-open' : ''}`}
                   disabled={otherIntervalTiers.length === 0}
-                  title="将当前区间与文本复制到其他区间层"
+                  title="将当前区间的边界（或含文本）复制到其他区间层"
                   onClick={() => togglePop('project')}
                 >
                   <UiIcon name="projectToTier" size={13} />
@@ -2552,23 +2546,40 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <ChevronIcon size={10} />
                 </button>
                 <AnchoredPopover open={openPop === 'project'}>
-                  <div className="fb-arch-pop-title">复制到其他层</div>
+                  <div className="fb-arch-pop-title">复制区间到其他层</div>
                   {otherIntervalTiers.map(({ t, idx }) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      className="fb-arch-pop-item"
-                      onClick={() => {
-                        setOpenPop(null);
-                        copyIntervalSpanToTier(ti, ii, idx, true);
-                      }}
-                    >
-                      <span className="fb-arch-pop-lead">
-                        <UiIcon name="projectToTier" size={13} />
-                        <span>{formatTierLabel(t.name, idx)}</span>
+                    <div key={idx} className="fb-arch-tier-copy-row">
+                      <span
+                        className="fb-arch-tier-copy-name"
+                        title={formatTierLabel(t.name, idx)}
+                      >
+                        {idx + 1}. {t.name || '未命名层'}
                       </span>
-                      <span className="fb-arch-pop-sub">第 {idx + 1} 层</span>
-                    </button>
+                      <div className="fb-arch-tier-copy-actions">
+                        <button
+                          type="button"
+                          className="fb-arch-tier-copy-btn"
+                          title="复制起止边界并保留文本"
+                          onClick={() => {
+                            setOpenPop(null);
+                            copyIntervalSpanToTier(ti, ii, idx, true);
+                          }}
+                        >
+                          含文本
+                        </button>
+                        <button
+                          type="button"
+                          className="fb-arch-tier-copy-btn"
+                          title="仅复制起止边界，不覆盖文本"
+                          onClick={() => {
+                            setOpenPop(null);
+                            copyIntervalSpanToTier(ti, ii, idx, false);
+                          }}
+                        >
+                          仅边界
+                        </button>
+                      </div>
+                    </div>
                   ))}
                 </AnchoredPopover>
               </div>
@@ -2740,23 +2751,40 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             if (otherIntervalTiers.length === 0) return null;
             return (
               <React.Fragment key={id}>
-                <div className="fb-arch-pop-title">复制到其他层</div>
+                <div className="fb-arch-pop-title">复制区间到其他层</div>
                 {otherIntervalTiers.map(({ t, idx }) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    className="fb-arch-pop-item"
-                    onClick={() => {
-                      setOpenPop(null);
-                      copyIntervalSpanToTier(ti, ii, idx, true);
-                    }}
-                  >
-                    <span className="fb-arch-pop-lead">
-                      <UiIcon name="projectToTier" size={13} />
-                      <span>{formatTierLabel(t.name, idx)}</span>
+                  <div key={idx} className="fb-arch-tier-copy-row">
+                    <span
+                      className="fb-arch-tier-copy-name"
+                      title={formatTierLabel(t.name, idx)}
+                    >
+                      {idx + 1}. {t.name || '未命名层'}
                     </span>
-                    <span className="fb-arch-pop-sub">第 {idx + 1} 层</span>
-                  </button>
+                    <div className="fb-arch-tier-copy-actions">
+                      <button
+                        type="button"
+                        className="fb-arch-tier-copy-btn"
+                        title="复制起止边界并保留文本"
+                        onClick={() => {
+                          setOpenPop(null);
+                          copyIntervalSpanToTier(ti, ii, idx, true);
+                        }}
+                      >
+                        含文本
+                      </button>
+                      <button
+                        type="button"
+                        className="fb-arch-tier-copy-btn"
+                        title="仅复制起止边界，不覆盖文本"
+                        onClick={() => {
+                          setOpenPop(null);
+                          copyIntervalSpanToTier(ti, ii, idx, false);
+                        }}
+                      >
+                        仅边界
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </React.Fragment>
             );
@@ -2955,15 +2983,24 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
               <button
                 type="button"
                 className="fb-arch-pop-item"
-                disabled={!playRange || playRange.end <= playRange.start}
+                disabled={
+                  !playRange ||
+                  playRange.end - playRange.start < 0.001 ||
+                  iv.xmax <= iv.xmin ||
+                  (Math.abs(playRange.start - iv.xmin) <= 1e-4 &&
+                    Math.abs(playRange.end - iv.xmax) <= 1e-4)
+                }
                 onClick={() => {
                   setOpenPop(null);
                   moveIntervalToPlayRange(ti, ii);
                 }}
               >
                 <span className="fb-arch-pop-lead">
-                  <UiIcon name="createFromRange" size={13} />
+                  <UiIcon name="nudgeShared" size={13} />
                   <span>移到当前选区</span>
+                </span>
+                <span className="fb-arch-pop-sub">
+                  {getEffectiveShortcutHint('remap-block-to-playrange', customShortcuts)}
                 </span>
               </button>
               <div className="fb-arch-pop-div" />
@@ -3249,14 +3286,18 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     className="fb-arch-pop-item"
                     onClick={() => {
                       setOpenPop(null);
-                      const res = alignMicroBoundaries(undefined, 0.005);
-                      const fb = formatAlignMicroFeedback(res);
+                      const targetTi =
+                        selection.kind === 'boundary' ? selection.tierIndex : undefined;
+                      const targetTierName =
+                        targetTi !== undefined ? tg.tiers[targetTi]?.name : undefined;
+                      const res = alignMicroBoundaries(targetTi, 0.005);
+                      const fb = formatAlignMicroFeedback(res, targetTierName);
                       showToast(fb.message, fb.isError);
                     }}
                   >
                     <span className="fb-arch-pop-lead">
                       <UiIcon name="nudgeShared" size={13} />
-                      <span>对齐附近跨层微偏</span>
+                      <span>{isSpine ? '对齐附近跨层微偏' : '对齐本层附近微偏'}</span>
                     </span>
                     <span className="fb-arch-pop-sub">&lt;5ms</span>
                   </button>
@@ -3438,14 +3479,18 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   className="fb-arch-pop-item"
                   onClick={() => {
                     setOpenPop(null);
-                    const res = alignMicroBoundaries(undefined, 0.005);
-                    const fb = formatAlignMicroFeedback(res);
+                    const targetTi =
+                      selection.kind === 'boundary' ? selection.tierIndex : undefined;
+                    const targetTierName =
+                      targetTi !== undefined ? tg.tiers[targetTi]?.name : undefined;
+                    const res = alignMicroBoundaries(targetTi, 0.005);
+                    const fb = formatAlignMicroFeedback(res, targetTierName);
                     showToast(fb.message, fb.isError);
                   }}
                 >
                   <span className="fb-arch-pop-lead">
                     <UiIcon name="nudgeShared" size={13} />
-                    <span>对齐附近跨层微偏</span>
+                    <span>{isSpine ? '对齐附近跨层微偏' : '对齐本层附近微偏'}</span>
                   </span>
                   <span className="fb-arch-pop-sub">&lt;5ms</span>
                 </button>
@@ -4329,6 +4374,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       };
 
       const commitTierName = (nextName: string) => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return;
         if (nextName === tier.name) return;
         const prevName = tier.name;
         commitTgMutation(
@@ -4348,7 +4394,32 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         );
       };
 
+      const handleTierNameKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+        if (isComposingEvent(e)) return;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          e.currentTarget.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          skipTierNameBlurRef.current = true;
+          e.currentTarget.value = tier.name;
+          e.currentTarget.blur();
+        }
+      };
+
+      const handleTierNameBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+        if (skipTierNameBlurRef.current) {
+          skipTierNameBlurRef.current = false;
+          e.currentTarget.value = tier.name;
+          return;
+        }
+        commitTierName(e.currentTarget.value);
+      };
+
       const commitTierBound = (which: 'min' | 'max', val: number): boolean => {
+        if (isReadOnly || useEditorStore.getState().mode === 'read') return false;
+        const eps = 1e-9;
         if (which === 'min') {
           if (!Number.isFinite(val) || val >= tier.xmax) {
             showToast('起点必须严格小于终点', true);
@@ -4356,11 +4427,48 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
           }
           if (val === tier.xmin) return true;
           const oldV = tier.xmin;
+          if (tier.kind === 'intervalTier') {
+            const ivs = tier.intervals;
+            if (ivs.length > 0) {
+              if (ivs.some((iv) => iv.text !== '' && val > iv.xmin + eps)) {
+                showToast('层起点不能截断层内非空区间', true);
+                return false;
+              }
+              const first = ivs[0];
+              const touchesOldMin = Math.abs(first.xmin - oldV) <= eps;
+              if (touchesOldMin) {
+                if (val >= first.xmax - 1e-6) {
+                  showToast('层起点不能越过层内切分边界', true);
+                  return false;
+                }
+              } else if (val > first.xmin + eps) {
+                showToast('层起点不能越过层内首段边界', true);
+                return false;
+              }
+              for (let k = 1; k < ivs.length; k++) {
+                if (val >= ivs[k].xmin - 1e-6) {
+                  showToast('层起点不能越过层内切分边界', true);
+                  return false;
+                }
+              }
+            }
+          } else {
+            if (tier.points.some((pt) => pt.number < val - eps)) {
+              showToast('层起点不能越过层内已有标点', true);
+              return false;
+            }
+          }
           commitTgMutation(
             (_d, ctx) => {
               const dTier = ctx.editTier(ti);
               if (!dTier || dTier.xmin === val) return false;
               dTier.xmin = val;
+              if (dTier.kind === 'intervalTier' && dTier.intervals.length > 0) {
+                const first = dTier.intervals[0];
+                if (Math.abs(first.xmin - oldV) <= eps && first.xmax > val) {
+                  first.xmin = val;
+                }
+              }
             },
             undefined,
             {
@@ -4380,11 +4488,48 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         }
         if (val === tier.xmax) return true;
         const oldV = tier.xmax;
+        if (tier.kind === 'intervalTier') {
+          const ivs = tier.intervals;
+          if (ivs.length > 0) {
+            if (ivs.some((iv) => iv.text !== '' && val < iv.xmax - eps)) {
+              showToast('层终点不能截断层内非空区间', true);
+              return false;
+            }
+            const last = ivs[ivs.length - 1];
+            const touchesOldMax = Math.abs(last.xmax - oldV) <= eps;
+            if (touchesOldMax) {
+              if (val <= last.xmin + 1e-6) {
+                showToast('层终点不能越过层内切分边界', true);
+                return false;
+              }
+            } else if (val < last.xmax - eps) {
+              showToast('层终点不能越过层内末段边界', true);
+              return false;
+            }
+            for (let k = 0; k < ivs.length - 1; k++) {
+              if (val <= ivs[k].xmax + 1e-6) {
+                showToast('层终点不能越过层内切分边界', true);
+                return false;
+              }
+            }
+          }
+        } else {
+          if (tier.points.some((pt) => pt.number > val + eps)) {
+            showToast('层终点不能越过层内已有标点', true);
+            return false;
+          }
+        }
         commitTgMutation(
           (_d, ctx) => {
             const dTier = ctx.editTier(ti);
             if (!dTier || dTier.xmax === val) return false;
             dTier.xmax = val;
+            if (dTier.kind === 'intervalTier' && dTier.intervals.length > 0) {
+              const last = dTier.intervals[dTier.intervals.length - 1];
+              if (Math.abs(last.xmax - oldV) <= eps && last.xmin < val) {
+                last.xmax = val;
+              }
+            }
           },
           undefined,
           {
@@ -4446,8 +4591,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     type="text"
                     defaultValue={tier.name}
                     key={`fb-tn-${ti}-${tier.name}`}
-                    onKeyDown={blurOnEnter}
-                    onBlur={(e) => commitTierName(e.target.value)}
+                    onKeyDown={handleTierNameKeyDown}
+                    onBlur={handleTierNameBlur}
                   />
                 </label>
               );
@@ -4779,20 +4924,46 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                       </span>
                     </button>
                     <div className="fb-arch-pop-div" />
-                    <button
-                      type="button"
-                      className="fb-arch-pop-item is-danger"
-                      disabled={tg.tiers.length <= 1}
-                      onClick={() => {
-                        setOpenPop(null);
-                        onBatchDeleteCorpusTier(ti);
-                      }}
-                    >
-                      <span className="fb-arch-pop-lead">
-                        <UiIcon name="trash" size={13} />
-                        <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
-                      </span>
-                    </button>
+                    {confirmBatchDeleteTier ? (
+                      <div className="fb-arch-batch-confirm" role="alert">
+                        <div className="fb-arch-batch-confirm-msg">
+                          将修改全词库全部 {corpusItemCount} 条词条，删除「{tierName}」，且其他词条不可通过单次{' '}
+                          {formatKeyCombo('Mod+Z')} 撤回。确定继续吗？
+                        </div>
+                        <div className="fb-arch-batch-confirm-actions">
+                          <button
+                            type="button"
+                            className="fb-arch-batch-confirm-btn"
+                            onClick={() => setConfirmBatchDeleteTier(false)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            type="button"
+                            className="fb-arch-batch-confirm-btn is-danger-solid"
+                            onClick={() => {
+                              setConfirmBatchDeleteTier(false);
+                              setOpenPop(null);
+                              onBatchDeleteCorpusTier(ti);
+                            }}
+                          >
+                            确认批量删除
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fb-arch-pop-item is-danger"
+                        disabled={tg.tiers.length <= 1}
+                        onClick={() => setConfirmBatchDeleteTier(true)}
+                      >
+                        <span className="fb-arch-pop-lead">
+                          <UiIcon name="trash" size={13} />
+                          <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
+                        </span>
+                      </button>
+                    )}
                   </AnchoredPopover>
                 </div>
               );
@@ -5073,22 +5244,48 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     <span>{isCorpusMultiItem ? '仅删除当前词条该层' : '删除此层级'}</span>
                   </span>
                 </button>
-                {isCorpusMultiItem && onBatchDeleteCorpusTier && (
-                  <button
-                    type="button"
-                    className="fb-arch-pop-item is-danger"
-                    disabled={tg.tiers.length <= 1}
-                    onClick={() => {
-                      setOpenPop(null);
-                      onBatchDeleteCorpusTier(ti);
-                    }}
-                  >
-                    <span className="fb-arch-pop-lead">
-                      <UiIcon name="trash" size={13} />
-                      <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
-                    </span>
-                  </button>
-                )}
+                {isCorpusMultiItem &&
+                  onBatchDeleteCorpusTier &&
+                  (confirmBatchDeleteTier ? (
+                    <div className="fb-arch-batch-confirm" role="alert">
+                      <div className="fb-arch-batch-confirm-msg">
+                        将修改全词库全部 {corpusItemCount} 条词条，删除「{tierName}」，且其他词条不可通过单次{' '}
+                        {formatKeyCombo('Mod+Z')} 撤回。确定继续吗？
+                      </div>
+                      <div className="fb-arch-batch-confirm-actions">
+                        <button
+                          type="button"
+                          className="fb-arch-batch-confirm-btn"
+                          onClick={() => setConfirmBatchDeleteTier(false)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="fb-arch-batch-confirm-btn is-danger-solid"
+                          onClick={() => {
+                            setConfirmBatchDeleteTier(false);
+                            setOpenPop(null);
+                            onBatchDeleteCorpusTier(ti);
+                          }}
+                        >
+                          确认批量删除
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="fb-arch-pop-item is-danger"
+                      disabled={tg.tiers.length <= 1}
+                      onClick={() => setConfirmBatchDeleteTier(true)}
+                    >
+                      <span className="fb-arch-pop-lead">
+                        <UiIcon name="trash" size={13} />
+                        <span>批量删除该层（全部 {corpusItemCount} 条词条）</span>
+                      </span>
+                    </button>
+                  ))}
               </React.Fragment>
             );
           default:
@@ -5106,8 +5303,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   type="text"
                   defaultValue={tier.name}
                   key={`fb-tn-hd-${ti}-${tier.name}`}
-                  onKeyDown={blurOnEnter}
-                  onBlur={(e) => commitTierName(e.target.value)}
+                  onKeyDown={handleTierNameKeyDown}
+                  onBlur={handleTierNameBlur}
                 />
               </label>
               {tierVisible.length > 0 && <div className="fb-arch-sep" />}

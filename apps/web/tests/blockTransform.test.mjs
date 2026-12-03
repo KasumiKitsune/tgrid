@@ -525,3 +525,318 @@ test('elastic pull-inward from tier.xmax (6.58s) and tier.xmin (0.0s) generates 
   assert.equal(producedLeft.nextTg.tiers[1].intervals[1].xmin, 0.2);
   assert.equal(producedLeft.nextTg.tiers[1].intervals[1].xmax, 0.52);
 });
+
+// ---------------------------------------------------------------------------
+// Bug-Fix Regressions: 8µs Cross-Tier Micro-Offset, Monotonic Remap, TextTier & QA Auto-Fix
+// ---------------------------------------------------------------------------
+
+import { applyQaIssueFixToDraft, scanTextGridQa } from '../src/utils/qaDiagnostics.ts';
+
+test('per-tier [tierOldA, tierOldB] eliminates 8µs cross-tier overlap/gap when touching outside neighbors', () => {
+  // Tier 0 is [1.000000, 2.000000], Tier 1 is [1.000008, 1.999992] (within BLOCK_ALIGN_EPS = 1e-5!)
+  // Both tiers touch non-empty outside neighbors on left & right!
+  const tg = {
+    name: 'micro8us.TextGrid',
+    xmin: 0,
+    xmax: 3.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '词',
+        xmin: 0,
+        xmax: 3.0,
+        intervals: [
+          { xmin: 0, xmax: 1.0, text: '左词' },
+          { xmin: 1.0, xmax: 2.0, text: '中词' },
+          { xmin: 2.0, xmax: 3.0, text: '右词' }
+        ],
+        points: []
+      },
+      {
+        kind: 'intervalTier',
+        name: '音节',
+        xmin: 0,
+        xmax: 3.0,
+        intervals: [
+          { xmin: 0, xmax: 1.000008, text: 'tso' },
+          { xmin: 1.000008, xmax: 1.5, text: 'tʂʊŋ' },
+          { xmin: 1.5, xmax: 1.999992, text: 'tsʰɿ' },
+          { xmin: 1.999992, xmax: 3.0, text: 'jou' }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  const block = findAlignedBlock(tg, { xmin: 1.0, xmax: 2.0, tierIndex: 0, itemIndex: 1 });
+  assert.ok(block);
+  assert.equal(block.intervalSlices[0].tierOldA, 1.0);
+  assert.equal(block.intervalSlices[0].tierOldB, 2.0);
+  assert.equal(block.intervalSlices[1].tierOldA, 1.000008);
+  assert.equal(block.intervalSlices[1].tierOldB, 1.999992);
+
+  // Shrink block inward to [1.2, 1.8]: compensation empty cells must start at 1.000008 and end at 1.999992 on Tier 1!
+  const shrunk = produceTgMutation(tg, (_draft, ctx) => {
+    applyBlockTransformToDraft(ctx.editTier, block, 1.2, 1.8);
+  });
+  for (const tier of shrunk.nextTg.tiers) {
+    assertContiguousTier(tier);
+  }
+  assert.equal(shrunk.nextTg.tiers[1].intervals[1].xmin, 1.000008);
+  assert.equal(shrunk.nextTg.tiers[1].intervals[1].xmax, 1.2);
+  assert.equal(shrunk.nextTg.tiers[1].intervals[4].xmin, 1.8);
+  assert.equal(shrunk.nextTg.tiers[1].intervals[4].xmax, 1.999992);
+
+  // Single-edge left resize (keeping right edge fixed at anchor oldB=2.0) must keep Tier 1's right edge at 1.999992 (zero 8µs overlap with 'jou')!
+  const leftOnly = produceTgMutation(tg, (_draft, ctx) => {
+    applyBlockTransformToDraft(ctx.editTier, block, 1.15, 2.0);
+  });
+  for (const tier of leftOnly.nextTg.tiers) {
+    assertContiguousTier(tier);
+  }
+  const qaAfter = scanTextGridQa(leftOnly.nextTg);
+  assert.equal(qaAfter.counts.overlaps, 0);
+  assert.equal(qaAfter.counts.gaps, 0);
+});
+
+test('remapInteriorBoundaries clamps when newB - newA <= 1e-9 and linearly interpolates conflict runs monotonically', () => {
+  // Degenerate target span newB - newA <= 1e-9 must clamp inside [newA, newB], never returning old timestamps [1.2, 1.6]
+  const deg = remapInteriorBoundaries(1.0, 2.0, [1.2, 1.6], 5.0, 5.0);
+  assert.equal(deg.length, 2);
+  for (const t of deg) {
+    assert.ok(t >= 5.0 && t <= 5.0, `expected clamped at 5.0, got ${t}`);
+  }
+
+  // Extreme compression of 5 interior boundaries into a 12µs span: all outputs must be strictly monotonic inside (newA, newB)
+  const tight = remapInteriorBoundaries(
+    0.0,
+    10.0,
+    [0.001, 0.002, 0.003, 5.0, 9.999],
+    2.0,
+    2.000012,
+    0.005
+  );
+  assert.equal(tight.length, 5);
+  assert.ok(tight[0] > 2.0);
+  for (let i = 1; i < tight.length; i++) {
+    assert.ok(tight[i] > tight[i - 1], `not strictly increasing at ${i}: ${tight[i - 1]} >= ${tight[i]}`);
+  }
+  assert.ok(tight[tight.length - 1] < 2.000012);
+});
+
+test('TextTier outside blockers, 1e-6 anti-collision spacing, and all-tiers-hidden safety', () => {
+  const tg = makeScreenshotTg();
+  tg.tiers.push({
+    kind: 'textTier',
+    name: '事件点',
+    xmin: 0,
+    xmax: 6.58,
+    intervals: [],
+    points: [
+      { number: 4.2, mark: '左外阻挡' },
+      { number: 4.8, mark: 'p1' },
+      { number: 4.8001, mark: 'p2' },
+      { number: 4.8002, mark: 'p3' },
+      { number: 6.25, mark: '右外阻挡' }
+    ]
+  });
+
+  // All tiers hidden -> findAlignedBlock MUST return null (never mutating hidden tiers!)
+  assert.equal(
+    findAlignedBlock(tg, { xmin: 4.75, xmax: 6.1, tierIndex: 0, itemIndex: 1 }, [0, 1, 2, 3]),
+    null
+  );
+
+  const block = findAlignedBlock(tg, { xmin: 4.75, xmax: 6.1, tierIndex: 0, itemIndex: 1 });
+  assert.ok(block);
+  const safe = computeBlockSafeBounds(tg, block);
+  // Outside TextTier points at 4.20 and 6.25 must block the block from crossing them!
+  assert.ok(safe.minXmin > 4.2);
+  assert.ok(safe.maxXmax < 6.25);
+  assert.equal(safe.leftBlockerTierIndex, 3);
+  assert.equal(safe.rightBlockerTierIndex, 3);
+
+  // Compress [4.75, 6.10] into [5.0, 5.004] so p1, p2, p3 collide at roundTime6 -> must de-collide with >= 1e-6 spacing!
+  const compressed = produceTgMutation(tg, (_draft, ctx) => {
+    applyBlockTransformToDraft(ctx.editTier, block, 5.0, 5.004);
+  });
+  const pts = compressed.nextTg.tiers[3].points;
+  assert.equal(pts[0].number, 4.2);
+  assert.equal(pts[4].number, 6.25);
+  assert.ok(pts[2].number - pts[1].number >= 1e-6 - 1e-12);
+  assert.ok(pts[3].number - pts[2].number >= 1e-6 - 1e-12);
+});
+
+test('qaDiagnostics detects NaN/Infinity safely, distinguishes negative inverted intervals, containing overlaps, and tier OOD', () => {
+  const tg = {
+    name: 'qa.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '异常层',
+        xmin: 0.5,
+        xmax: 4.5,
+        intervals: [
+          { xmin: 0.2, xmax: 3.0, text: '越界且包含重叠母段' }, // < tier.xmin (0.5) AND spans to 3.0
+          { xmin: 1.0, xmax: 1.5, text: '相邻重叠段' }, // overlaps #1
+          { xmin: 2.0, xmax: 1.8, text: '反转负时长' }, // dur = -0.2 < 0 -> 'overlap' (NOT 'zero'), plus contained inside #1 (maxXmax=3.0)!
+          { xmin: 2.2, xmax: 2.5, text: '非相邻被包含重叠' }, // prev xmax=1.8 <= 2.2, but maxXmax=3.0 > 2.2!
+          { xmin: 3.0, xmax: 3.0, text: '零长' },
+          { xmin: Number.NaN, xmax: 4.0, text: 'NaN段' },
+          { xmin: 4.002, xmax: 4.5, text: '尾段' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: '参考点层',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: Number.POSITIVE_INFINITY, mark: 'Inf点' },
+          { number: 4.0, mark: '参考4s' }, // 2ms from 4.002 on tier 0 -> cross-tier micro must STILL work despite NaN/Inf!
+          { number: 5.5, mark: '越界点' }
+        ]
+      }
+    ]
+  };
+
+  const scan = scanTextGridQa(tg);
+  assert.ok(scan.counts.nonFinite >= 2, 'detects NaN interval and Infinity point');
+  assert.equal(scan.counts.zeros, 1, 'only true 0ms interval is counted as zero, NOT inverted -200ms interval');
+  assert.ok(scan.issues.some((i) => i.id === 'inv-iv-0-2' && i.kind === 'overlap' && i.badge === '反转'));
+  assert.ok(scan.issues.some((i) => i.id === 'overlap-contain-0-3' && i.kind === 'overlap'));
+  assert.ok(scan.issues.some((i) => i.id === 'ood-iv-0-0' && i.kind === 'ood'));
+  assert.ok(scan.issues.some((i) => i.id === 'ood-pt-1-2' && i.kind === 'ood'));
+  assert.equal(scan.counts.crossMicros, 1, 'NaN/Inf filtered before sort so cross-tier micro 4.0 vs 4.002 is still detected');
+});
+
+test('applyQaIssueFixToDraft (InspectorPanel one-click QA fix) NEVER deletes user non-empty annotation text', () => {
+  // 1. zero-delete with non-empty text merges into neighbor instead of deleting text
+  const tgZero = {
+    name: 'zero.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '字',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 0, xmax: 1.0, text: '春' },
+          { xmin: 1.0, xmax: 1.0, text: '眠' },
+          { xmin: 1.0, xmax: 2.0, text: '' }
+        ],
+        points: []
+      }
+    ]
+  };
+  const zeroIssue = scanTextGridQa(tgZero).issues.find((i) => i.fixableKind === 'zero-delete');
+  assert.ok(zeroIssue);
+  const fixedZero = produceTgMutation(tgZero, (draft, ctx) => {
+    const res = applyQaIssueFixToDraft(draft, ctx.editTier, zeroIssue);
+    assert.equal(res.changed, true);
+  });
+  assertContiguousTier(fixedZero.nextTg.tiers[0]);
+  assert.deepEqual(
+    fixedZero.nextTg.tiers[0].intervals.map((iv) => iv.text),
+    ['春', '眠']
+  );
+
+  // 2. overlap-resolve when BOTH cells have non-empty text ("春" & "眠") — including containment — preserves BOTH!
+  const tgOverlap = {
+    name: 'overlap.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '字',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 0, xmax: 2.0, text: '春' },
+          { xmin: 0, xmax: 1.4, text: '眠' }
+        ],
+        points: []
+      }
+    ]
+  };
+  const ovIssue = scanTextGridQa(tgOverlap).issues.find((i) => i.fixableKind === 'overlap-resolve');
+  assert.ok(ovIssue);
+  const fixedOv = produceTgMutation(tgOverlap, (draft, ctx) => {
+    const res = applyQaIssueFixToDraft(draft, ctx.editTier, ovIssue);
+    assert.equal(res.changed, true);
+  });
+  assertContiguousTier(fixedOv.nextTg.tiers[0]);
+  assert.deepEqual(
+    fixedOv.nextTg.tiers[0].intervals.map((iv) => iv.text),
+    ['春', '眠']
+  );
+
+  // 3. ood-tier pads leading/trailing empty cells with zero new gaps, and refuses truncating outside non-empty text
+  const tgOodSafe = {
+    name: 'ood-safe.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '字',
+        xmin: 0.5,
+        xmax: 4.5,
+        intervals: [{ xmin: 0.5, xmax: 4.5, text: '保留' }],
+        points: []
+      }
+    ]
+  };
+  const oodIssue = scanTextGridQa(tgOodSafe).issues.find((i) => i.fixableKind === 'ood-tier');
+  assert.ok(oodIssue);
+  const fixedOod = produceTgMutation(tgOodSafe, (draft, ctx) => {
+    const res = applyQaIssueFixToDraft(draft, ctx.editTier, oodIssue);
+    assert.equal(res.changed, true);
+  });
+  assertContiguousTier(fixedOod.nextTg.tiers[0]);
+  assert.equal(scanTextGridQa(fixedOod.nextTg).counts.total, 0);
+  assert.deepEqual(
+    fixedOod.nextTg.tiers[0].intervals.map((iv) => [iv.xmin, iv.xmax, iv.text]),
+    [
+      [0, 0.5, ''],
+      [0.5, 4.5, '保留'],
+      [4.5, 5.0, '']
+    ]
+  );
+
+  const tgOodUnsafe = {
+    name: 'ood-unsafe.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: '字',
+        xmin: 0,
+        xmax: 6.0,
+        intervals: [
+          { xmin: 0, xmax: 5.0, text: '内' },
+          { xmin: 5.0, xmax: 6.0, text: '外侧重要标注' }
+        ],
+        points: []
+      }
+    ]
+  };
+  const unsafeIssue = scanTextGridQa(tgOodUnsafe).issues.find((i) => i.fixableKind === 'ood-tier');
+  assert.ok(unsafeIssue);
+  const refusedOod = produceTgMutation(tgOodUnsafe, (draft, ctx) => {
+    const res = applyQaIssueFixToDraft(draft, ctx.editTier, unsafeIssue);
+    assert.equal(res.changed, false);
+    assert.equal(res.isError, true);
+    return res.changed;
+  });
+  assert.equal(refusedOod.changed, false);
+  assert.equal(tgOodUnsafe.tiers[0].intervals[1].text, '外侧重要标注');
+});

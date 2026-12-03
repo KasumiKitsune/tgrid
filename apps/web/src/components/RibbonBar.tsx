@@ -150,6 +150,7 @@ type RibbonPopoutMenuId =
 interface PopoutPos {
   left: number;
   top: number;
+  maxHeight?: number;
 }
 
 const BASE_TABS: Array<{ id: RibbonTabId; label: string }> = [
@@ -911,6 +912,23 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const ipaCycleHint = getEffectiveShortcutHint('ipa-cycle', customShortcuts);
   const ipaTempEnHint = getEffectiveShortcutHint('ipa-temp-en', customShortcuts);
   const ipaDockHint = getEffectiveShortcutHint('ipa-dock-toggle', customShortcuts);
+  const toggleVadHint = getEffectiveShortcutHint('toggle-vad-panel', customShortcuts);
+  const corpusPrevHint = getEffectiveShortcutHint('corpus-prev', customShortcuts);
+  const corpusNextHint = getEffectiveShortcutHint('corpus-next', customShortcuts);
+  const remapRangeHint = getEffectiveShortcutHint('remap-block-to-playrange', customShortcuts);
+  const modeToggleHint = getEffectiveShortcutHint('mode-toggle', customShortcuts);
+  const alt1Combo = formatKeyCombo('Alt+1');
+  const alt2Combo = formatKeyCombo('Alt+2');
+  const alt3Combo = formatKeyCombo('Alt+3');
+  const alt4Combo = formatKeyCombo('Alt+4');
+  const alt5Combo = formatKeyCombo('Alt+5');
+  const altWheelCombo = formatKeyCombo('Alt+滚轮');
+
+  useEffect(() => {
+    if (isReadOnly && styleBrush) {
+      clearStyleBrush();
+    }
+  }, [isReadOnly, styleBrush, clearStyleBrush]);
 
   // Undo / Redo state
   const canUndo = canUndoTimeline(history);
@@ -958,6 +976,43 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
     if (val !== tg.xmin) {
       const oldMin = tg.xmin;
+      const eps = 1e-9;
+      for (let ti = 0; ti < tg.tiers.length; ti++) {
+        const origTier = tg.tiers[ti];
+        if (origTier.xmin !== oldMin) continue;
+        if (val >= origTier.xmax) {
+          showToast(`全局起点不能大于或等于「${origTier.name || `第 ${ti + 1} 层`}」终点`, true);
+          setMinText(formatPraatDouble(tg.xmin));
+          return;
+        }
+        if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
+          const ivs = origTier.intervals;
+          if (ivs.some((iv) => iv.text !== '' && val > iv.xmin + eps)) {
+            showToast(`全局起点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
+            setMinText(formatPraatDouble(tg.xmin));
+            return;
+          }
+          const first = ivs[0];
+          const touchesOldMin = Math.abs(first.xmin - oldMin) <= eps;
+          if (touchesOldMin) {
+            if (val >= first.xmax - 1e-6) {
+              showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
+              setMinText(formatPraatDouble(tg.xmin));
+              return;
+            }
+          } else if (val > first.xmin + eps) {
+            showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的首段边界`, true);
+            setMinText(formatPraatDouble(tg.xmin));
+            return;
+          }
+        } else if (origTier.kind === 'textTier') {
+          if (origTier.points.some((pt) => pt.number < val - eps)) {
+            showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
+            setMinText(formatPraatDouble(tg.xmin));
+            return;
+          }
+        }
+      }
       commitTgMutation(
         (draft, ctx) => {
           draft.xmin = val;
@@ -1012,6 +1067,43 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
     if (val !== tg.xmax) {
       const oldMax = tg.xmax;
+      const eps = 1e-9;
+      for (let ti = 0; ti < tg.tiers.length; ti++) {
+        const origTier = tg.tiers[ti];
+        if (origTier.xmax !== oldMax) continue;
+        if (val <= origTier.xmin) {
+          showToast(`全局终点不能小于或等于「${origTier.name || `第 ${ti + 1} 层`}」起点`, true);
+          setMaxText(formatPraatDouble(tg.xmax));
+          return;
+        }
+        if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
+          const ivs = origTier.intervals;
+          if (ivs.some((iv) => iv.text !== '' && val < iv.xmax - eps)) {
+            showToast(`全局终点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
+            setMaxText(formatPraatDouble(tg.xmax));
+            return;
+          }
+          const last = ivs[ivs.length - 1];
+          const touchesOldMax = Math.abs(last.xmax - oldMax) <= eps;
+          if (touchesOldMax) {
+            if (val <= last.xmin + 1e-6) {
+              showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
+              setMaxText(formatPraatDouble(tg.xmax));
+              return;
+            }
+          } else if (val < last.xmax - eps) {
+            showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的末段边界`, true);
+            setMaxText(formatPraatDouble(tg.xmax));
+            return;
+          }
+        } else if (origTier.kind === 'textTier') {
+          if (origTier.points.some((pt) => pt.number > val + eps)) {
+            showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
+            setMaxText(formatPraatDouble(tg.xmax));
+            return;
+          }
+        }
+      }
       commitTgMutation(
         (draft, ctx) => {
           draft.xmax = val;
@@ -1053,6 +1145,11 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   // while panel menus are detached popouts inside .ribbon-bar to never clip on .ribbon-panel scroll.
   const [openMenu, setOpenMenu] = useState<RibbonPopoutMenuId | null>(null);
   const [popoutPos, setPopoutPos] = useState<PopoutPos | null>(null);
+  const [exportMaxHeight, setExportMaxHeight] = useState<number | undefined>(undefined);
+  const openMenuRef = useRef<RibbonPopoutMenuId | null>(null);
+  openMenuRef.current = openMenu;
+  const popoutTriggerRef = useRef<HTMLElement | null>(null);
+  const exportWrapRef = useRef<HTMLDivElement>(null);
   const ribbonBarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const tabsScrollRef = useRef<HTMLDivElement>(null);
@@ -1112,13 +1209,34 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   }, []);
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (ribbonBarRef.current && !ribbonBarRef.current.contains(e.target as Node)) {
+    const onDocPointerDown = (e: PointerEvent) => {
+      const curMenu = openMenuRef.current;
+      if (!curMenu) return;
+      const target = e.target as HTMLElement | null;
+      if (!target) {
+        popoutTriggerRef.current = null;
         setOpenMenu(null);
+        return;
       }
+      if (curMenu === 'export') {
+        if (exportWrapRef.current && exportWrapRef.current.contains(target)) {
+          return;
+        }
+        setOpenMenu(null);
+        return;
+      }
+      if (target.closest('.ribbon-popout-menu')) {
+        return;
+      }
+      if (popoutTriggerRef.current && popoutTriggerRef.current.contains(target)) {
+        return;
+      }
+      popoutTriggerRef.current = null;
+      setOpenMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        popoutTriggerRef.current = null;
         setOpenMenu(null);
         if (useEditorStore.getState().styleBrush) {
           useEditorStore.getState().clearStyleBrush();
@@ -1126,19 +1244,32 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       }
     };
     const onResize = () => {
-      setOpenMenu((cur) => (cur && cur !== 'export' ? null : cur));
+      setOpenMenu((cur) => {
+        if (cur && cur !== 'export') {
+          popoutTriggerRef.current = null;
+          return null;
+        }
+        return cur;
+      });
+      if (openMenuRef.current === 'export' && exportWrapRef.current) {
+        const z = getViewportZoom();
+        const { height: vh } = getLogicalViewportSize();
+        const wrapBottom = exportWrapRef.current.getBoundingClientRect().bottom / z + 4;
+        setExportMaxHeight(Math.max(120, Math.floor(vh - wrapBottom - 12)));
+      }
     };
-    document.addEventListener('click', onDocClick);
+    document.addEventListener('pointerdown', onDocPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('click', onDocClick);
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
     };
   }, []);
 
   useEffect(() => {
+    popoutTriggerRef.current = null;
     setOpenMenu(null);
   }, [effectiveTab, isContextualViewActive, contextualKind, ribbonCollapsed]);
 
@@ -1147,20 +1278,26 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     triggerEl: HTMLElement
   ) => {
     if (openMenu === menu) {
+      popoutTriggerRef.current = null;
       setOpenMenu(null);
       return;
     }
+    popoutTriggerRef.current = triggerEl;
     const barEl = ribbonBarRef.current;
     if (barEl) {
       const barRect = barEl.getBoundingClientRect();
       const btnRect = triggerEl.getBoundingClientRect();
       const scale = getElementRectScale(barEl);
+      const { height: vh } = getLogicalViewportSize();
       const rawLeft = (btnRect.left - barRect.left) / scale;
       const barLogicalW = barRect.width / scale;
       const clampedLeft = Math.max(4, Math.min(rawLeft, Math.max(4, barLogicalW - 260)));
+      const menuViewportTop = btnRect.bottom / scale + 4;
+      const availMaxH = Math.min(360, Math.max(120, Math.floor(vh - menuViewportTop - 12)));
       setPopoutPos({
         left: clampedLeft,
-        top: (btnRect.bottom - barRect.top) / scale + 4
+        top: (btnRect.bottom - barRect.top) / scale + 4,
+        maxHeight: availMaxH
       });
     }
     setOpenMenu(menu);
@@ -1344,6 +1481,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         const pauseAfterIndices = detectPauseAfterTokenIndices(sourceText, candidate.texts);
         const res = await alignSplitBoundariesAcoustically({
           audioBuffer,
+          audioOffset: startState.audioOffset,
           xmin: ivSnapshot.xmin,
           xmax: ivSnapshot.xmax,
           granularity: candidate.granularity,
@@ -1808,21 +1946,28 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     </>
   );
 
-  const renderAnnotateTab = () => (
+  const renderAnnotateTab = () => {
+    const readOnlyHint = '仅编辑模式下可用，请先切至编辑模式';
+    return (
     <>
       <div className="ribbon-group">
         <div className="ribbon-group-body">
           <button
             type="button"
-            className={`ribbon-big-btn ipa-ctrl-noblur ${ipaDockOpen ? 'ribbon-soft-active' : ''}`}
-            aria-pressed={ipaDockOpen}
+            className={`ribbon-big-btn ipa-ctrl-noblur ${!isReadOnly && ipaDockOpen ? 'ribbon-soft-active' : ''}`}
+            disabled={isReadOnly}
+            aria-pressed={!isReadOnly && ipaDockOpen}
             title={
-              ipaDockHint
-                ? `打开 / 关闭交互式国际音标虚拟键盘 (${ipaDockHint})`
-                : '打开 / 关闭交互式国际音标虚拟键盘'
+              isReadOnly
+                ? readOnlyHint
+                : ipaDockHint
+                  ? `打开 / 关闭交互式国际音标虚拟键盘 (${ipaDockHint})`
+                  : '打开 / 关闭交互式国际音标虚拟键盘'
             }
             onMouseDown={preventBlur}
-            onClick={() => setIpaDockOpen(!ipaDockOpen)}
+            onClick={() => {
+              if (!isReadOnly) setIpaDockOpen(!ipaDockOpen);
+            }}
           >
             <UiIcon name="keyboard" size={22} />
             <span>音标盘</span>
@@ -1879,9 +2024,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn ipa-ctrl-noblur"
-                title="将全文 Praat 转义音标批量转为 Unicode IPA"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyHint : '将全文 Praat 转义音标批量转为 Unicode IPA'}
                 onMouseDown={preventBlur}
-                onClick={() => onBatchConvertIpa('toUnicode')}
+                onClick={() => {
+                  if (!isReadOnly) onBatchConvertIpa('toUnicode');
+                }}
               >
                 <UiIcon name="convertUnicode" size={13} />
                 <span>转 Unicode</span>
@@ -1889,9 +2037,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn ipa-ctrl-noblur"
-                title="将全文 Unicode IPA 批量转为 Praat 转义编码"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyHint : '将全文 Unicode IPA 批量转为 Praat 转义编码'}
                 onMouseDown={preventBlur}
-                onClick={() => onBatchConvertIpa('toPraat')}
+                onClick={() => {
+                  if (!isReadOnly) onBatchConvertIpa('toPraat');
+                }}
               >
                 <UiIcon name="convertPraat" size={13} />
                 <span>转 Praat</span>
@@ -1908,7 +2059,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             type="button"
             className={`ribbon-big-btn ipa-ctrl-noblur ${vadOpen ? 'ribbon-soft-active' : ''}`}
             aria-pressed={vadOpen}
-            title="语音活动检测 VAD (Alt+V)"
+            title={toggleVadHint ? `语音活动检测 VAD (${toggleVadHint})` : '语音活动检测 VAD'}
             onMouseDown={preventBlur}
             onClick={() => onOpenVad?.({ toggle: true })}
           >
@@ -1945,7 +2096,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   sidebarOpen && sidebarTab === 'history' ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={sidebarOpen && sidebarTab === 'history'}
-                title="打开 / 收起操作历史面板 (Alt+4)"
+                title={`打开 / 收起操作历史面板 (${alt4Combo})`}
                 onMouseDown={preventBlur}
                 onClick={() => toggleSidebarTab('history')}
               >
@@ -1980,7 +2131,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   sidebarOpen && sidebarTab === 'inspector' ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={sidebarOpen && sidebarTab === 'inspector'}
-                title="在右侧边栏打开或收起属性面板 (Alt+1)"
+                title={`在右侧边栏打开或收起属性面板 (${alt1Combo})`}
                 onMouseDown={preventBlur}
                 onClick={() => toggleSidebarTab('inspector')}
               >
@@ -1995,7 +2146,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   sidebarOpen && sidebarTab === 'settings' ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={sidebarOpen && sidebarTab === 'settings'}
-                title="在右侧边栏打开画布排版与声学图谱 (Alt+5)"
+                title={`在右侧边栏打开画布排版与声学图谱 (${alt5Combo})`}
                 onMouseDown={preventBlur}
                 onClick={() => toggleSidebarTab('settings')}
               >
@@ -2008,7 +2159,8 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div className="ribbon-group-label">参考与面板</div>
       </div>
     </>
-  );
+    );
+  };
 
   const renderTiersTab = () => {
     const readOnlyHint = '仅编辑模式下可用，请先切至编辑模式';
@@ -2041,10 +2193,15 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             <button
               type="button"
               className={`ribbon-big-btn ipa-ctrl-noblur ${vadOpen ? 'ribbon-soft-active' : ''}`}
-              title="检测录音中的有声段与停顿并生成区间层 (VAD · Alt+V)"
+              aria-pressed={vadOpen}
+              title={
+                toggleVadHint
+                  ? `检测录音中的有声段与停顿并生成区间层 (VAD · ${toggleVadHint})`
+                  : '检测录音中的有声段与停顿并生成区间层 (VAD)'
+              }
               onMouseDown={preventBlur}
               onClick={() =>
-                onOpenVad?.({ scopeMode: 'all', writeMode: 'new-tier' })
+                onOpenVad?.({ scopeMode: 'all', writeMode: 'new-tier', toggle: true })
               }
             >
               <UiIcon name="vadDetect" size={22} />
@@ -2075,7 +2232,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     sidebarOpen && sidebarTab === 'tiers' ? 'ribbon-soft-active' : ''
                   }`}
                   aria-pressed={sidebarOpen && sidebarTab === 'tiers'}
-                  title="打开 / 收起层管理面板 (Alt+3)"
+                  title={`打开 / 收起层管理面板 (${alt3Combo})`}
                   onMouseDown={preventBlur}
                   onClick={() => toggleSidebarTab('tiers')}
                 >
@@ -2090,7 +2247,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     sidebarOpen && sidebarTab === 'inspector' ? 'ribbon-soft-active' : ''
                   }`}
                   aria-pressed={sidebarOpen && sidebarTab === 'inspector'}
-                  title="打开 / 收起属性面板 (Alt+1)"
+                  title={`打开 / 收起属性面板 (${alt1Combo})`}
                   onMouseDown={preventBlur}
                   onClick={() => toggleSidebarTab('inspector')}
                 >
@@ -2222,11 +2379,11 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       ? '当前为自动折行；点击切至单行展开（100% 视口宽度），或直接拖动下方滑块调宽'
       : widthState.isCustom
         ? `单行宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}）\n点击恢复默认自动适配`
-        : `当前为自动适配宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}）\n拖动滑块或按 Alt+滚轮可自由拉伸/压缩`;
+        : `当前为自动适配宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}）\n拖动滑块或按 ${altWheelCombo}可自由拉伸/压缩`;
 
     const widthSliderTitle = !widthState.isSingleMode
       ? '单行展开宽度（拖动滑块即自动切至单行展开；线性模式下可宽幅横向拉伸）'
-      : `单行展开宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}；双击或点击数值复位，Alt+滚轮亦可调节）`;
+      : `单行展开宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}；双击或点击数值复位，${altWheelCombo}亦可调节）`;
 
     const minusTitle = widthState.hitElasticFloor
       ? '已达文字可读性最小宽度（切至线性模式可继续压缩）'
@@ -2524,7 +2681,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     sidebarOpen && sidebarTab === 'style' ? 'ribbon-soft-active' : ''
                   }`}
                   aria-pressed={sidebarOpen && sidebarTab === 'style'}
-                  title="打开 / 收起样式面板 (Alt+2)"
+                  title={`打开 / 收起样式面板 (${alt2Combo})`}
                   onMouseDown={preventBlur}
                   onClick={() => toggleSidebarTab('style')}
                 >
@@ -2563,7 +2720,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     sidebarOpen && sidebarTab === 'settings' ? 'ribbon-soft-active' : ''
                   }`}
                   aria-pressed={sidebarOpen && sidebarTab === 'settings'}
-                  title="打开 / 收起画布与声学面板 (Alt+5)"
+                  title={`打开 / 收起画布与声学面板 (${alt5Combo})`}
                   onClick={() => toggleSidebarTab('settings')}
                 >
                   <UiIcon name="waveform" size={13} />
@@ -2578,7 +2735,9 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     );
   };
 
-  const renderToolsTab = () => (
+  const renderToolsTab = () => {
+    const readOnlyHint = '仅编辑模式下可用，请先切至编辑模式';
+    return (
     <>
       <div className="ribbon-group">
         <div className="ribbon-group-body">
@@ -2597,9 +2756,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn ipa-ctrl-noblur"
-                title="将全文 Praat 转义音标批量转为 Unicode IPA"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyHint : '将全文 Praat 转义音标批量转为 Unicode IPA'}
                 onMouseDown={preventBlur}
-                onClick={() => onBatchConvertIpa('toUnicode')}
+                onClick={() => {
+                  if (!isReadOnly) onBatchConvertIpa('toUnicode');
+                }}
               >
                 <UiIcon name="convertUnicode" size={13} />
                 <span>转 Unicode IPA</span>
@@ -2609,9 +2771,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn ipa-ctrl-noblur"
-                title="将全文 Unicode IPA 批量转为 Praat 转义编码"
+                disabled={isReadOnly}
+                title={isReadOnly ? readOnlyHint : '将全文 Unicode IPA 批量转为 Praat 转义编码'}
                 onMouseDown={preventBlur}
-                onClick={() => onBatchConvertIpa('toPraat')}
+                onClick={() => {
+                  if (!isReadOnly) onBatchConvertIpa('toPraat');
+                }}
               >
                 <UiIcon name="convertPraat" size={13} />
                 <span>转 Praat 转义</span>
@@ -2659,7 +2824,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   sidebarOpen && sidebarTab === 'history' ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={sidebarOpen && sidebarTab === 'history'}
-                title="操作历史记录 (Alt+4)"
+                title={`操作历史记录 (${alt4Combo})`}
                 onClick={() => toggleSidebarTab('history')}
               >
                 <UiIcon name="history" size={13} />
@@ -2692,7 +2857,8 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div className="ribbon-group-label">效率与关于</div>
       </div>
     </>
-  );
+    );
+  };
 
   const renderCorpusTab = () => {
     if (!activeCorpus) return null;
@@ -2894,7 +3060,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   type="button"
                   className="ribbon-sm-btn"
                   disabled={!resolvedCorpusCanPrev || !onCorpusPrev}
-                  title="切换至上一条词条 (Alt+[)"
+                  title={corpusPrevHint ? `切换至上一条词条 (${corpusPrevHint})` : '切换至上一条词条'}
                   onClick={() => onCorpusPrev?.()}
                 >
                   <CorpusPrevIcon size={13} />
@@ -2906,7 +3072,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   type="button"
                   className="ribbon-sm-btn"
                   disabled={!resolvedCorpusCanNext || !onCorpusNext}
-                  title="切换至下一条词条 (Alt+])"
+                  title={corpusNextHint ? `切换至下一条词条 (${corpusNextHint})` : '切换至下一条词条'}
                   onClick={() => onCorpusNext?.()}
                 >
                   <CorpusNextIcon size={13} />
@@ -2931,7 +3097,8 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     buildBrush: (sticky: boolean) => StyleBrush;
     hasCustom: boolean;
   }) => {
-    const isBrushActive = styleBrush?.kind === opts.brushKind;
+    const readOnlyHint = '仅编辑模式下可用，请先切至编辑模式';
+    const isBrushActive = !isReadOnly && styleBrush?.kind === opts.brushKind;
     const isBrushSticky = Boolean(isBrushActive && styleBrush?.sticky);
 
     return (
@@ -2953,11 +3120,14 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     <button
                       key={`rb-sw-${sw.id}`}
                       type="button"
+                      disabled={isReadOnly}
                       className={`rb-swatch-dot${selected ? ' is-active' : ''}`}
-                      title={tip}
+                      title={isReadOnly ? readOnlyHint : tip}
                       aria-label={tip}
                       aria-pressed={selected}
-                      onClick={() => opts.onPickSwatch(sw.id)}
+                      onClick={() => {
+                        if (!isReadOnly) opts.onPickSwatch(sw.id);
+                      }}
                     >
                       <SwatchVisualFill
                         swatch={sw}
@@ -2974,14 +3144,19 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               {opts.quickControl}
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn rb-brush-btn ipa-ctrl-noblur${
                   isBrushSticky ? ' is-sticky' : isBrushActive ? ' is-active' : ''
                 }`}
                 aria-pressed={isBrushActive}
-                title="单击吸取样式单次刷；双击锁定连续刷；再次点击或按 Esc 退出"
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : '单击吸取样式单次刷；双击锁定连续刷；再次点击或按 Esc 退出'
+                }
                 onMouseDown={preventBlur}
                 onClick={(e) => {
-                  if (e.detail >= 2) return;
+                  if (isReadOnly || e.detail >= 2) return;
                   if (styleBrush) {
                     clearStyleBrush();
                     return;
@@ -2990,6 +3165,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   showToast('已开启格式刷：点击画布中同类对象应用样式（双击可锁定连续刷）');
                 }}
                 onDoubleClick={() => {
+                  if (isReadOnly) return;
                   setStyleBrush(opts.buildBrush(true));
                   showToast('已锁定连续格式刷：可连续刷入多个对象，按 Esc 退出');
                 }}
@@ -3000,10 +3176,18 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn ipa-ctrl-noblur"
-                disabled={!opts.hasCustom}
-                title={opts.hasCustom ? '清除当前选中对象的自定义外观' : '当前对象为默认样式'}
+                disabled={isReadOnly || !opts.hasCustom}
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : opts.hasCustom
+                      ? '清除当前选中对象的自定义外观'
+                      : '当前对象为默认样式'
+                }
                 onMouseDown={preventBlur}
-                onClick={() => clearSelectionStyle()}
+                onClick={() => {
+                  if (!isReadOnly) clearSelectionStyle();
+                }}
               >
                 <UiIcon name="clear" size={13} />
                 <span>清除样式</span>
@@ -3014,7 +3198,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   sidebarOpen && sidebarTab === 'style' ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={sidebarOpen && sidebarTab === 'style'}
-                title="打开 / 收起样式面板 (Alt+2)"
+                title={`打开 / 收起样式面板 (${alt2Combo})`}
                 onMouseDown={preventBlur}
                 onClick={() => toggleSidebarTab('style')}
               >
@@ -3295,16 +3479,25 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     isReadOnly
                       ? readOnlyHint
                       : canRemapToRange && playRange
-                        ? `将当前区间及对齐层整体调整到选区 (${playRange.start.toFixed(2)}–${playRange.end.toFixed(2)} s，Shift+I)`
-                        : '请先在时间轴拖选目标范围，再一键贴合 (Shift+I)'
+                        ? `将当前区间及对齐层整体调整到选区 (${playRange.start.toFixed(2)}–${playRange.end.toFixed(2)} s${remapRangeHint ? `，${remapRangeHint}` : ''})`
+                        : `请先在时间轴拖选目标范围，再一键贴合${remapRangeHint ? ` (${remapRangeHint})` : ''}`
                   }
                   onMouseDown={preventBlur}
                   onClick={() => {
                     if (!canRemapToRange || !playRange) return;
-                    transformAlignedBlock(ti, ii, playRange.start, playRange.end, {
-                      mode: 'remap',
-                      bandIndex: selection.bandIndex
-                    });
+                    const res = transformAlignedBlock(
+                      ti,
+                      ii,
+                      round6(playRange.start),
+                      round6(playRange.end),
+                      {
+                        mode: 'remap',
+                        bandIndex: selection.bandIndex
+                      }
+                    );
+                    if (res.ok && res.changed && !useEditorStore.getState().playing) {
+                      setPlaybackTime(res.finalXmin, true);
+                    }
                   }}
                 >
                   <UiIcon name="nudgeShared" size={13} />
@@ -3531,14 +3724,26 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             quickControl: (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   ivStyle.pattern !== 'none' ? 'ribbon-soft-active' : ''
                 }`}
-                title={`点击循环切换矢量底纹（当前：${patOpt?.label ?? '无底纹'}）`}
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setIntervalStyle(ti, ii, { pattern: cycleNextPattern(ivStyle.pattern) })
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : `点击循环切换矢量底纹（当前：${patOpt?.label ?? '无底纹'}）`
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setIntervalStyle(
+                      ti,
+                      ii,
+                      { pattern: cycleNextPattern(ivStyle.pattern) },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <span>底纹: {patOpt?.shortLabel ?? '无'}</span>
               </button>
@@ -3559,6 +3764,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const renderMultiCtxTab = () => {
     if (!multiAnalysis || multiSelection.length < 2) return null;
     const { capabilities, envelopeXmin, envelopeXmax, nonEmptyCount } = multiAnalysis;
+    const canShiftMulti = capabilities.canSyncMove || capabilities.canGroupMove;
     const spanValid = envelopeXmax > envelopeXmin;
     const readOnlyHint = '仅编辑模式下可用，请先切至编辑模式';
     const isZoomedSpan = Boolean(
@@ -3699,32 +3905,32 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 <button
                   type="button"
                   className="ribbon-sm-btn ipa-ctrl-noblur"
-                  disabled={isReadOnly || !capabilities.canSyncMove}
-                  title={isReadOnly ? readOnlyHint : '将全部已选区间同步向左平移 10 ms'}
+                  disabled={isReadOnly || !canShiftMulti}
+                  title={isReadOnly ? readOnlyHint : '将全部已选区间同步向左平移 5 ms'}
                   onMouseDown={preventBlur}
                   onClick={() => {
-                    if (!isReadOnly && capabilities.canSyncMove) {
-                      syncTransformMultiSelection('move', -0.01);
+                    if (!isReadOnly && canShiftMulti) {
+                      syncTransformMultiSelection('move', -0.005);
                     }
                   }}
                 >
                   <UiIcon name="seekBack" size={13} />
-                  <span>整体左移 10ms</span>
+                  <span>整体左移 5ms</span>
                 </button>
                 <button
                   type="button"
                   className="ribbon-sm-btn ipa-ctrl-noblur"
-                  disabled={isReadOnly || !capabilities.canSyncMove}
-                  title={isReadOnly ? readOnlyHint : '将全部已选区间同步向右平移 10 ms'}
+                  disabled={isReadOnly || !canShiftMulti}
+                  title={isReadOnly ? readOnlyHint : '将全部已选区间同步向右平移 5 ms'}
                   onMouseDown={preventBlur}
                   onClick={() => {
-                    if (!isReadOnly && capabilities.canSyncMove) {
-                      syncTransformMultiSelection('move', 0.01);
+                    if (!isReadOnly && canShiftMulti) {
+                      syncTransformMultiSelection('move', 0.005);
                     }
                   }}
                 >
                   <UiIcon name="seekForward" size={13} />
-                  <span>整体右移 10ms</span>
+                  <span>整体右移 5ms</span>
                 </button>
               </div>
               <div className="ribbon-row">
@@ -3838,14 +4044,25 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             quickControl: (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   curPattern !== 'none' ? 'ribbon-soft-active' : ''
                 }`}
-                title={`批量循环切换所选区间矢量底纹（当前：${patOpt?.label ?? '无底纹'}）`}
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setMultiIntervalStyle(multiSelection, { pattern: cycleNextPattern(curPattern) })
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : `批量循环切换所选区间矢量底纹（当前：${patOpt?.label ?? '无底纹'}）`
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setMultiIntervalStyle(
+                      multiSelection,
+                      { pattern: cycleNextPattern(curPattern) },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <span>底纹: {patOpt?.shortLabel ?? '无'}</span>
               </button>
@@ -4157,17 +4374,25 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             quickControl: (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   bndStyle.extendToAcoustic ? 'ribbon-soft-active' : ''
                 }`}
                 aria-pressed={bndStyle.extendToAcoustic}
-                title="向上贯穿至波形与语谱图，绘制垂直对齐参考线"
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setBoundaryStyle(targetTierIndex, t, {
-                    extendToAcoustic: !bndStyle.extendToAcoustic
-                  })
+                title={
+                  isReadOnly ? readOnlyHint : '向上贯穿至波形与语谱图，绘制垂直对齐参考线'
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setBoundaryStyle(
+                      targetTierIndex,
+                      t,
+                      { extendToAcoustic: !bndStyle.extendToAcoustic },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <span>贯穿声学区</span>
               </button>
@@ -4459,14 +4684,26 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             quickControl: (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   ptStyle.shape !== 'circle' ? 'ribbon-soft-active' : ''
                 }`}
-                title={`点击循环切换标点形状（当前：${shapeOpt?.label ?? '圆点'}）`}
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setPointStyle(ti, pi, { shape: cycleNextPointShape(ptStyle.shape) })
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : `点击循环切换标点形状（当前：${shapeOpt?.label ?? '圆点'}）`
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setPointStyle(
+                      ti,
+                      pi,
+                      { shape: cycleNextPointShape(ptStyle.shape) },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <PointShapeIcon shape={ptStyle.shape} size={12} />
                 <span>{shapeOpt?.label ?? '圆点'}</span>
@@ -4754,28 +4991,50 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             quickControl: isIntervalTier ? (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   curPat !== 'none' ? 'ribbon-soft-active' : ''
                 }`}
-                title={`点击循环切换本层默认底纹（当前：${patOpt?.label ?? '无底纹'}）`}
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setTierStyle(ti, { intervalDefault: { pattern: cycleNextPattern(curPat) } })
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : `点击循环切换本层默认底纹（当前：${patOpt?.label ?? '无底纹'}）`
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setTierStyle(
+                      ti,
+                      { intervalDefault: { pattern: cycleNextPattern(curPat) } },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <span>底纹: {patOpt?.shortLabel ?? '无'}</span>
               </button>
             ) : (
               <button
                 type="button"
+                disabled={isReadOnly}
                 className={`ribbon-sm-btn ipa-ctrl-noblur ${
                   curShape !== 'circle' ? 'ribbon-soft-active' : ''
                 }`}
-                title={`点击循环切换本层默认标点形状（当前：${shapeOpt?.label ?? '圆点'}）`}
-                onMouseDown={preventBlur}
-                onClick={() =>
-                  setTierStyle(ti, { pointDefault: { shape: cycleNextPointShape(curShape) } })
+                title={
+                  isReadOnly
+                    ? readOnlyHint
+                    : `点击循环切换本层默认标点形状（当前：${shapeOpt?.label ?? '圆点'}）`
                 }
+                onMouseDown={preventBlur}
+                onClick={() => {
+                  if (!isReadOnly) {
+                    setTierStyle(
+                      ti,
+                      { pointDefault: { shape: cycleNextPointShape(curShape) } },
+                      { coalesce: true }
+                    );
+                  }
+                }}
               >
                 <PointShapeIcon shape={curShape} size={12} />
                 <span>{shapeOpt?.label ?? '圆点'}</span>
@@ -4966,7 +5225,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               type="button"
               className={mode === 'read' ? 'is-active' : ''}
               aria-pressed={mode === 'read'}
-              title="只读浏览模式"
+              title={modeToggleHint ? `只读浏览模式 (${modeToggleHint})` : '只读浏览模式'}
               onClick={() => setMode('read')}
             >
               <UiIcon name="readMode" size={12} />
@@ -4976,7 +5235,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               type="button"
               className={mode === 'edit' ? 'is-active' : ''}
               aria-pressed={mode === 'edit'}
-              title="编辑标注模式 (E)"
+              title={modeToggleHint ? `编辑标注模式 (${modeToggleHint})` : '编辑标注模式'}
               onClick={() => setMode('edit')}
             >
               <UiIcon name="edit" size={12} />
@@ -4986,12 +5245,28 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
 
           <span className="ribbon-pin-sep" aria-hidden="true" />
 
-          <div className={`menu-wrap ribbon-export-wrap ${openMenu === 'export' ? 'open' : ''}`}>
+          <div
+            ref={exportWrapRef}
+            className={`menu-wrap ribbon-export-wrap ${openMenu === 'export' ? 'open' : ''}`}
+          >
             <button
               type="button"
               className="ribbon-export-btn ribbon-ink-primary"
               aria-expanded={openMenu === 'export'}
-              onClick={() => setOpenMenu(openMenu === 'export' ? null : 'export')}
+              onClick={() => {
+                if (openMenu === 'export') {
+                  setOpenMenu(null);
+                  return;
+                }
+                popoutTriggerRef.current = null;
+                if (exportWrapRef.current) {
+                  const z = getViewportZoom();
+                  const { height: vh } = getLogicalViewportSize();
+                  const wrapBottom = exportWrapRef.current.getBoundingClientRect().bottom / z + 4;
+                  setExportMaxHeight(Math.max(120, Math.floor(vh - wrapBottom - 12)));
+                }
+                setOpenMenu('export');
+              }}
             >
               <span className="btn-lead">
                 <UiIcon name="export" size={13} />
@@ -4999,7 +5274,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               </span>
               <ChevronIcon size={10} />
             </button>
-            <div className="dropdown">
+            <div
+              className="dropdown"
+              style={exportMaxHeight ? { maxHeight: exportMaxHeight } : undefined}
+            >
               <button
                 type="button"
                 onClick={() => {
@@ -5270,7 +5548,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div
           className="ribbon-popout-menu"
           role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top }}
+          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
         >
           <button
             type="button"
@@ -5353,7 +5631,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div
           className="ribbon-popout-menu"
           role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top }}
+          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
         >
           {collectionTgs.map((item, idx) => (
             <button
@@ -5380,6 +5658,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         activeIntervalTier?.kind === 'intervalTier' && (() => {
           const recommendVadTop = Boolean(
             onOpenVad &&
+              audioBuffer &&
               activeInterval.text.trim().length === 0 &&
               activeInterval.xmax - activeInterval.xmin >= 0.3
           );
@@ -5396,7 +5675,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           <div
             className="ribbon-popout-menu ipa-ctrl-noblur"
             role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top }}
+            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
             onMouseDown={preventBlur}
           >
             {recommendVadTop && (
@@ -5555,7 +5834,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           <div
             className="ribbon-popout-menu ipa-ctrl-noblur"
             role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top }}
+            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
             onMouseDown={preventBlur}
           >
             <div className="ribbon-menu-heading">复制区间到其他层</div>
@@ -5604,7 +5883,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           <div
             className="ribbon-popout-menu ipa-ctrl-noblur"
             role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top }}
+            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
             onMouseDown={preventBlur}
           >
             <div className="ribbon-menu-heading">复制边界到其他区间层</div>
@@ -5660,7 +5939,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           <div
             className="ribbon-popout-menu ipa-ctrl-noblur"
             role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top }}
+            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
             onMouseDown={preventBlur}
           >
             <div className="ribbon-menu-heading">按区间位置生成点层</div>
@@ -5707,7 +5986,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div
           className="ribbon-popout-menu ipa-ctrl-noblur"
           role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top }}
+          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
           onMouseDown={preventBlur}
         >
           <div className="ribbon-menu-heading">选择学术配色方案</div>
@@ -5759,7 +6038,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         <div
           className="ribbon-popout-menu ipa-ctrl-noblur"
           role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top }}
+          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
           onMouseDown={preventBlur}
         >
           <div className="ribbon-menu-heading">功能页签</div>

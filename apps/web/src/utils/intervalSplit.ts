@@ -19,10 +19,46 @@ function getGraphemeSegmenter(): Intl.Segmenter | null {
 
 /**
  * IPA post-posed spacing modifiers (aspiration, palatalization, labialization,
- * length, ejective, nasal/lateral release, glottalization, etc.) that belong
- * to the immediately preceding base phonetic symbol rather than standing alone.
+ * rhotic hook U+02DE `˞`, length, ejective, nasal/lateral release, glottalization,
+ * unreleased corner, brevity, etc.) that belong to the immediately preceding
+ * base phonetic symbol rather than standing alone.
  */
-const IPA_POST_MODIFIER_RE = /^[ʰʱʲʳʴʵʶʷʸˠˡˢˣˤːˑʼⁿᵐᵑᶿᶹˀˁᶣᶢᶭᶠ]+$/;
+const IPA_POST_MODIFIER_BASE_RE =
+  /^[ʰʱʲʳʴʵʶʷʸˠˡˢˣˤːˑʼⁿᵐᵑᶿᶹˀˁᶣᶢᶭᶠᵈᵗᶮᶯ˞̚˘]+$/;
+
+/** Chao five-level tone letters (left-attaching to preceding phone/syllable). */
+const CHAO_TONE_UNIT_RE = /^[˥˦˧˨˩]+$/;
+
+/** Pre-posed IPA primary & secondary stress marks (right-attaching to following phone). */
+const IPA_PRE_STRESS_RE = /^[ˈˌ]+$/;
+
+/** Pre-nasalized superscripts that right-attach when immediately preceding a stop. */
+const PRE_NASAL_SUPER_SET = new Set(['ᵐ', 'ⁿ', 'ᵑ', 'ᶮ', 'ᶯ']);
+
+/** Oral stops that can host pre-nasalization or initial pre-aspiration. */
+const STOP_BASE_SET = new Set([
+  'p', 't', 'ʈ', 'c', 'k', 'q', 'ʡ', 'ʔ',
+  'b', 'd', 'ɖ', 'ɟ', 'g', 'ɡ', 'ɢ', 'ɓ', 'ɗ', 'ᶑ', 'ʄ', 'ɠ', 'ʛ'
+]);
+
+/** Common IPA vowels for contextual pre-nasalization detection. */
+const VOWEL_BASE_SET = new Set([
+  'a', 'e', 'i', 'o', 'u', 'y',
+  'ɪ', 'ʏ', 'ʊ', 'ø', 'ɘ', 'ɵ', 'ɤ', 'ə', 'ɛ', 'œ', 'ɜ', 'ɞ',
+  'ʌ', 'ɔ', 'æ', 'ɐ', 'ɶ', 'ɑ', 'ɒ', 'ɨ', 'ʉ', 'ɯ',
+  'ɚ', 'ɝ', 'ɿ', 'ʅ', 'ʮ', 'ʯ'
+]);
+
+/**
+ * Common tie-bar-less affricates kept intact as a single phonetic segment
+ * unless the fricative carries a syllabic diacritic (U+0329 / U+030D).
+ */
+const IMPLICIT_AFFRICATES = new Set([
+  'ts', 'dz', 'tʂ', 'dʐ', 'ʈʂ', 'ɖʐ', 'tɕ', 'dʑ', 'tʃ', 'dʒ',
+  'pf', 'bv', 'tɬ', 'dɮ', 'cç', 'ɟʝ'
+]);
+
+const SYLLABIC_DIACRITIC_RE = /[\u0329\u030D]/;
 
 /** Matches a unit composed solely of Unicode punctuation characters. */
 const PUNCTUATION_UNIT_RE = /^\p{P}+$/u;
@@ -57,6 +93,24 @@ export interface ResolvedSplitSource {
   usedDecodedPraat: boolean;
 }
 
+function stripCombiningToBase(unit: string): string {
+  return unit.normalize('NFD').replace(/\p{M}+/gu, '').toLowerCase();
+}
+
+function isPostModifierUnit(unit: string): boolean {
+  if (!unit) return false;
+  if (IPA_POST_MODIFIER_BASE_RE.test(unit)) return true;
+  const base = unit.normalize('NFD').replace(/\p{M}+/gu, '');
+  return base.length > 0 && IPA_POST_MODIFIER_BASE_RE.test(base);
+}
+
+function isChaoToneUnit(unit: string): boolean {
+  if (!unit) return false;
+  if (CHAO_TONE_UNIT_RE.test(unit)) return true;
+  const base = unit.normalize('NFD').replace(/\p{M}+/gu, '');
+  return base.length > 0 && CHAO_TONE_UNIT_RE.test(base);
+}
+
 /**
  * Resolve the effective text used for splitting.
  * When Praat trigraph codes have a translated IPA form, split on the translated IPA.
@@ -78,8 +132,12 @@ export function isPunctuationUnit(unit: string): boolean {
 /**
  * Split text into character / phonetic units:
  * - Preserves surrogate pairs & combining diacritics via Intl.Segmenter.
- * - Keeps IPA tie-bar affricates/co-articulations (U+0361 / U+035C) joined.
- * - Attaches IPA post-posed modifiers (e.g. tʰ, aː, kʷ) to the preceding base symbol.
+ * - Keeps explicit IPA tie-bar affricates/co-articulations (U+0361 / U+035C) joined.
+ * - Keeps common implicit IPA affricates (ts, dz, tʂ, dʐ, tɕ, dʑ, tʃ, dʒ, ...) intact
+ *   unless the fricative bears a syllabic diacritic (e.g. dz̩ -> ['d', 'z̩']).
+ * - Right-attaches pre-posed stress marks ('ˈ', 'ˌ') & pre-nasal superscripts to the following phone.
+ * - Left-attaches IPA post-posed modifiers (including rhotic hook '˞' & nasalized modifiers 'ɑ˞̃', 'aː̃')
+ *   and continuous Chao tone letters ([˥˦˧˨˩]+) to the preceding base symbol.
  * - Ignores whitespace.
  * - Handles punctuation via `options.punctuation` (defaults to 'ignore').
  */
@@ -94,10 +152,19 @@ export function splitTextIntoChars(
     ? Array.from(segmenter.segment(text), (item) => item.segment)
     : Array.from(text);
 
-  // Step 1: Join IPA tie-bars (U+0361 / U+035C) with the immediately following non-whitespace grapheme
+  // Step 1: Join explicit IPA tie-bars (U+0361 / U+035C) with the immediately following non-whitespace grapheme.
+  // Note: Intl.Segmenter groups a trailing tie-bar with the preceding grapheme (g.endsWith('\u0361'));
+  // fallback Array.from leaves '\u0361' as its own element, so handle both shapes cleanly.
   const tieJoined: string[] = [];
   for (let i = 0; i < rawGraphemes.length; i++) {
     let g = rawGraphemes[i];
+    if ((g === '\u0361' || g === '\u035C') && tieJoined.length > 0) {
+      tieJoined[tieJoined.length - 1] += g;
+      if (i + 1 < rawGraphemes.length && !/^\s+$/.test(rawGraphemes[i + 1])) {
+        tieJoined[tieJoined.length - 1] += rawGraphemes[++i];
+      }
+      continue;
+    }
     while (
       (g.endsWith('\u0361') || g.endsWith('\u035C')) &&
       i + 1 < rawGraphemes.length &&
@@ -108,26 +175,119 @@ export function splitTextIntoChars(
     tieJoined.push(g);
   }
 
-  // Step 2: Strip whitespace and attach IPA post-modifiers to preceding non-punctuation base unit
+  // Step 2: Strip whitespace, right-attach pre-posed stress/pre-nasal marks,
+  // merge non-syllabic implicit affricates, and left-attach IPA post-modifiers & Chao tones.
   const units: string[] = [];
+  const unitBases: string[] = [];
   let afterWhitespace = true;
-  for (const unit of tieJoined) {
+  let pendingPrefix = '';
+
+  const flushDanglingPrefix = () => {
+    if (!pendingPrefix) return;
+    if (!afterWhitespace && units.length > 0 && !isPunctuationUnit(units[units.length - 1])) {
+      units[units.length - 1] += pendingPrefix;
+    } else {
+      units.push(pendingPrefix);
+      unitBases.push('');
+    }
+    pendingPrefix = '';
+  };
+
+  for (let i = 0; i < tieJoined.length; i++) {
+    const unit = tieJoined[i];
     if (!unit || /^\s+$/.test(unit)) {
+      flushDanglingPrefix();
       afterWhitespace = true;
       continue;
     }
+
+    if (isPunctuationUnit(unit)) {
+      // Allow ':' after a vowel to attach as IPA length mark when in phonetic context?
+      // Keep standard punctuation behavior for '.', ',', '/', etc. so punctuation modes stay exact.
+      flushDanglingPrefix();
+      units.push(unit);
+      unitBases.push('');
+      afterWhitespace = false;
+      continue;
+    }
+
+    // Pre-posed primary/secondary stress marks ('ˈ', 'ˌ') right-attach to following phonetic unit
+    if (IPA_PRE_STRESS_RE.test(unit)) {
+      pendingPrefix += unit;
+      afterWhitespace = false;
+      continue;
+    }
+
+    const next = i + 1 < tieJoined.length ? tieJoined[i + 1] : '';
+    const nextIsNonWs = Boolean(next && !/^\s+$/.test(next) && !isPunctuationUnit(next));
+    const nextBase = nextIsNonWs ? stripCombiningToBase(next) : '';
+
+    // Pre-nasal superscripts (ᵐb, ⁿd, ᵑɡ) or word/token-initial pre-aspiration (ʰp) before a stop
+    if (
+      PRE_NASAL_SUPER_SET.has(unit) &&
+      nextIsNonWs &&
+      STOP_BASE_SET.has(nextBase) &&
+      (afterWhitespace ||
+        units.length === 0 ||
+        pendingPrefix.length > 0 ||
+        VOWEL_BASE_SET.has(unitBases[unitBases.length - 1] ?? ''))
+    ) {
+      pendingPrefix += unit;
+      afterWhitespace = false;
+      continue;
+    }
+    if (
+      unit === 'ʰ' &&
+      (afterWhitespace || units.length === 0 || pendingPrefix.length > 0) &&
+      nextIsNonWs &&
+      STOP_BASE_SET.has(nextBase)
+    ) {
+      pendingPrefix += unit;
+      afterWhitespace = false;
+      continue;
+    }
+
+    // Left-attach IPA post-posed modifiers (including rhotic hook '˞', '˞̃', 'ː̃') and Chao tone letters ([˥˦˧˨˩]+)
     if (
       !afterWhitespace &&
+      pendingPrefix.length === 0 &&
       units.length > 0 &&
-      IPA_POST_MODIFIER_RE.test(unit) &&
-      !isPunctuationUnit(units[units.length - 1])
+      !isPunctuationUnit(units[units.length - 1]) &&
+      (isPostModifierUnit(unit) || isChaoToneUnit(unit))
     ) {
       units[units.length - 1] += unit;
-    } else {
-      units.push(unit);
+      afterWhitespace = false;
+      continue;
     }
+
+    // Implicit affricate (ts, dz, tʂ, dʐ, tɕ, dʑ, tʃ, dʒ, ...) when adjacent without whitespace
+    // and when neither half carries a syllabic diacritic (so dz̩ -> ['d', 'z̩'] stays separate).
+    const curBase = stripCombiningToBase(unit);
+    if (
+      nextIsNonWs &&
+      !unit.includes('\u0361') &&
+      !unit.includes('\u035C') &&
+      !next.includes('\u0361') &&
+      !next.includes('\u035C') &&
+      !SYLLABIC_DIACRITIC_RE.test(unit) &&
+      !SYLLABIC_DIACRITIC_RE.test(next) &&
+      IMPLICIT_AFFRICATES.has(curBase + nextBase)
+    ) {
+      units.push(pendingPrefix + unit + next);
+      unitBases.push(curBase + nextBase);
+      pendingPrefix = '';
+      afterWhitespace = false;
+      i++; // consumed next
+      continue;
+    }
+
+    units.push(pendingPrefix + unit);
+    unitBases.push(curBase);
+    pendingPrefix = '';
     afterWhitespace = false;
   }
+
+  flushDanglingPrefix();
 
   if (punctuationMode === 'keep') {
     return units;
@@ -151,6 +311,9 @@ export function splitTextIntoChars(
       out.push(pendingLeadingPunct ? pendingLeadingPunct + unit : unit);
       pendingLeadingPunct = '';
     }
+  }
+  if (pendingLeadingPunct && out.length > 0) {
+    out[out.length - 1] += pendingLeadingPunct;
   }
   return out;
 }
