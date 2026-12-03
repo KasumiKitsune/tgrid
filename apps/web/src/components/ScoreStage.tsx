@@ -29,12 +29,14 @@ import {
 } from '../layout/computeLayout';
 import {
   MONO_FONT_STACK,
+  SANS_FONT_STACK,
   decodeTrigraphGlossSync,
   formatPraatDouble,
   measurePx,
   prefetchTrigraphCache,
   primeTrigraphString
 } from '../layout/richText';
+import { buildStyleLegendItems } from '../style/resolveStyle';
 import { svgEl } from '../layout/legendCore';
 import {
   renderInteractiveOverlay,
@@ -898,6 +900,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       clientY: number;
     } | null>(null);
     const pendingInlineOpenRef = useRef<InlineTarget | null>(null);
+    const autoSwitchedToSingleRef = useRef<boolean>(false);
     const lastBlockAnchorRef = useRef<{
       tabId: string;
       tierIndex: number;
@@ -2594,6 +2597,51 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const layoutRef = useRef<ScoreLayout>(layout);
     layoutRef.current = layout;
 
+    const svgHeight = useMemo(() => {
+      if (!styleDoc.showLegendInExport || layout.width <= 0 || layout.height <= 0) {
+        return layout.height;
+      }
+      const items = buildStyleLegendItems(styleDoc, tg);
+      if (items.length === 0) return layout.height;
+      const boxX = layout.padX;
+      const innerAvailW = Math.max(180, layout.width - layout.padX * 2);
+      const boxW = layout.width > 1200 ? Math.min(840, innerAvailW) : innerAvailW;
+      const itemFont = `9px ${SANS_FONT_STACK}`;
+      const swatchW = 14;
+      const swatchGap = 5;
+      const itemGapX = 14;
+      const rowH = 16;
+      const baseBottom = layout.height - layout.padBottom;
+      const rowsTopY = baseBottom + 8 + 9;
+      let curX = boxX;
+      let curRow = 0;
+      for (const item of items) {
+        const labelW = Math.ceil(measurePx(item.label, itemFont));
+        const entryW = swatchW + swatchGap + labelW;
+        if (curX > boxX && curX + entryW > boxX + boxW) {
+          curX = boxX;
+          curRow += 1;
+        }
+        curX += entryW + itemGapX;
+      }
+      const contentEndY = rowsTopY + (curRow + 1) * rowH;
+      const extraHeight = Math.ceil(contentEndY + 6 - baseBottom);
+      return Math.ceil(layout.height + extraHeight);
+    }, [layout, styleDoc, tg]);
+
+    const svgHeightRef = useRef<number>(svgHeight);
+    svgHeightRef.current = svgHeight;
+
+    useEffect(() => {
+      if (wrapMode === 'auto') {
+        autoSwitchedToSingleRef.current = false;
+      }
+    }, [wrapMode]);
+
+    useEffect(() => {
+      autoSwitchedToSingleRef.current = false;
+    }, [activeTabId]);
+
     // Playhead Auto-Follow Scroll (throttled cleanly; half-open [startT, endT) band lookup + tall-band guard prevents bounce/jitter)
     useEffect(() => {
       if (!playing || !followPlayhead || !Number.isFinite(currentTime)) return;
@@ -2696,7 +2744,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const rect = svg.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const scaleX = rect.width / layout.width;
-      const scaleY = rect.height / layout.height;
+      const scaleY = rect.height / (svgHeightRef.current || layout.height);
       const newSvgX =
         anchor.tierIndex !== undefined
           ? xForTierTime(updatedBand, anchor.tierIndex, anchor.time)
@@ -3017,6 +3065,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               // Already at full viewport auto-wrap width: unfold cleanly into single-line timeline
               const startW = Math.max(availW, renderedW);
               const nextW = Math.min(maxSingleW, Math.max(startW + 120, Math.round(startW * factor)));
+              autoSwitchedToSingleRef.current = true;
               setWrapMode('single');
               setTargetWidth(nextW);
             }
@@ -3028,6 +3077,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         } else {
           // Single-line timeline mode
           if (dir < 0 && !st.widthAutoFit && st.targetWidth < renderedW - 2) {
+            if (autoSwitchedToSingleRef.current) {
+              autoSwitchedToSingleRef.current = false;
+              setWrapMode('auto');
+              pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+            }
             // Already hit readability floor; zooming back in starts from renderedW with zero dead ticks
             return;
           }
@@ -3040,6 +3094,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             dir > 0
               ? Math.min(maxSingleW, Math.max(baseW + 32, Math.round(baseW * factor)))
               : Math.max(280, Math.min(baseW - 32, Math.round(baseW * factor)));
+          if (dir < 0 && autoSwitchedToSingleRef.current && nextW <= availW) {
+            autoSwitchedToSingleRef.current = false;
+            setWrapMode('auto');
+            pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+            return;
+          }
           if (!st.widthAutoFit && nextW === st.targetWidth) return;
           setTargetWidth(nextW);
         }
@@ -3940,7 +4000,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
         const scaleX = rect.width / curLayout.width;
-        const scaleY = rect.height / curLayout.height;
+        const scaleY = rect.height / (svgHeightRef.current || curLayout.height);
         const svgX =
           tierIndex !== undefined
             ? xForTierTime(band, tierIndex, time)
@@ -4849,6 +4909,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (matchesShortcut('wrap-toggle', e, customShortcuts)) {
           e.preventDefault();
           const next = wrapMode === 'auto' ? 'single' : 'auto';
+          autoSwitchedToSingleRef.current = false;
           setWrapMode(next);
           showToast(next === 'single' ? '排版：单行长卷展开' : '排版：自动折行');
           return;
@@ -5840,9 +5901,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const curLayout = layoutRef.current;
       if (!svg || curLayout.width <= 0 || curLayout.height <= 0) return { x: 0, y: 0 };
       const rect = svg.getBoundingClientRect();
+      const viewH = svgHeightRef.current || curLayout.height;
       return {
         x: ((e.clientX - rect.left) / Math.max(1, rect.width)) * curLayout.width,
-        y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * curLayout.height
+        y: ((e.clientY - rect.top) / Math.max(1, rect.height)) * viewH
       };
     }, []);
 
@@ -10887,8 +10949,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               id="score-svg"
               xmlns="http://www.w3.org/2000/svg"
               width={layout.width}
-              height={layout.height}
-              viewBox={`0 0 ${layout.width} ${layout.height}`}
+              height={svgHeight}
+              viewBox={`0 0 ${layout.width} ${svgHeight}`}
               className={`${mode === 'edit' ? 'mode-edit' : ''} cue-${cueMode} ${focusClass}${styleBrush ? ' is-style-brush' : ''}`}
               onPointerDown={handleSvgPointerDown}
               onPointerMove={handleSvgPointerMove}

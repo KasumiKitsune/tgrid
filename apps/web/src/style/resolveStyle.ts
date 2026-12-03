@@ -5,6 +5,8 @@ import {
   DEFAULT_PALETTE_ID,
   cloneStyleDocument,
   createDefaultStyleDocument,
+  getLocalizedRuleName,
+  getLocalizedSwatchName,
   getPalette,
   getSwatch
 } from './palettes.ts';
@@ -119,6 +121,80 @@ export interface BwColorMapping {
   pattern: PatternKind;
   stroke: string;
   text: string;
+}
+
+export type StyleColorMode = 'color' | 'bw-gray' | 'bw-pattern';
+
+export interface ResolveStyleOptions {
+  colorMode?: StyleColorMode;
+  bwNoPattern?: boolean;
+  transparentBg?: boolean;
+}
+
+const BW_POINT_SHAPES: readonly PointShape[] = [
+  'circle',
+  'diamond',
+  'triangle',
+  'square',
+  'cross'
+] as const;
+
+export function toGrayscaleHex(hex: string): string {
+  const rgb = parseColorRgb(hex);
+  if (!rgb) return hex;
+  const [r, g, b] = rgb;
+  const lum = Math.max(0, Math.min(255, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
+  const byte = lum.toString(16).padStart(2, '0').toUpperCase();
+  return `#${byte}${byte}${byte}`;
+}
+
+function resolveEffectiveColorMode(
+  doc: StyleDocument,
+  options?: ResolveStyleOptions
+): StyleColorMode {
+  if (options?.colorMode) return options.colorMode;
+  if (doc.bwPrintMode) return options?.bwNoPattern ? 'bw-gray' : 'bw-pattern';
+  return 'color';
+}
+
+function resolveBwPointShape(
+  doc: StyleDocument,
+  swatchId: string | null,
+  explicitColor: string | undefined,
+  explicitShape: PointShape | undefined,
+  colorMode: StyleColorMode
+): PointShape {
+  if (explicitShape !== undefined) return explicitShape;
+  const isMonochrome = colorMode !== 'color' || doc.paletteId === 'journal-bw';
+  if (!isMonochrome) return 'circle';
+
+  if (swatchId) {
+    const palette = getPalette(doc.paletteId);
+    const idx = palette.swatches.findIndex((s) => s.id === swatchId);
+    if (idx >= 0) {
+      return BW_POINT_SHAPES[idx % BW_POINT_SHAPES.length];
+    }
+    const numMatch = /(\d+)$/.exec(swatchId);
+    if (numMatch) {
+      const parsedIdx = Math.max(0, Number(numMatch[1]) - 1);
+      return BW_POINT_SHAPES[parsedIdx % BW_POINT_SHAPES.length];
+    }
+  }
+
+  if (explicitColor) {
+    const rgb = parseColorRgb(explicitColor);
+    if (rgb) {
+      const { h, s } = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+      if (s >= 0.12) {
+        const sector = Math.floor((((h % 360) + 360) % 360) / 72);
+        return BW_POINT_SHAPES[sector % BW_POINT_SHAPES.length];
+      }
+      const lumIdx = Math.floor(((rgb[0] + rgb[1] + rgb[2]) / 765) * BW_POINT_SHAPES.length);
+      return BW_POINT_SHAPES[Math.min(BW_POINT_SHAPES.length - 1, Math.max(0, lumIdx))];
+    }
+  }
+
+  return 'circle';
 }
 
 /**
@@ -363,9 +439,11 @@ function finalizeIntervalAcc(
   acc: EffectiveIntervalAcc,
   doc: StyleDocument,
   isEmptyInterval: boolean,
-  matchedRuleId: string | null
+  matchedRuleId: string | null,
+  options?: ResolveStyleOptions
 ): ResolvedIntervalStyle {
-  const bw = doc.bwPrintMode;
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  const bw = colorMode !== 'color';
   const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
 
   const hasCustomFill =
@@ -393,7 +471,25 @@ function finalizeIntervalAcc(
   let patternColor = borderColor;
   let textColor = acc.textColor ?? (bw ? DEFAULT_TEXT_BW : DEFAULT_TEXT_COLOR);
 
-  if (bw && acc.hasCustom) {
+  if (colorMode === 'bw-gray' && acc.hasCustom) {
+    if (acc.fillColor !== undefined) {
+      fill = toGrayscaleHex(acc.fillColor);
+    } else if (swatch) {
+      fill = toGrayscaleHex(swatch.fill);
+    }
+    pattern = acc.patternExplicit && acc.pattern !== undefined ? acc.pattern : 'none';
+    borderColor =
+      acc.borderColorExplicit && acc.borderColor
+        ? toGrayscaleHex(acc.borderColor)
+        : swatch
+          ? toGrayscaleHex(swatch.stroke)
+          : DEFAULT_BORDER_BW;
+    patternColor = borderColor;
+    textColor =
+      acc.textColorExplicit && acc.textColor
+        ? toGrayscaleHex(acc.textColor)
+        : DEFAULT_TEXT_BW;
+  } else if (colorMode === 'bw-pattern' && acc.hasCustom) {
     if (swatch && !acc.fillColorExplicit) {
       fill = swatch.bwGray;
       pattern = acc.patternExplicit && acc.pattern !== undefined ? acc.pattern : swatch.bwPattern;
@@ -412,6 +508,9 @@ function finalizeIntervalAcc(
       patternColor = DEFAULT_BORDER_BW;
       textColor = DEFAULT_TEXT_BW;
     }
+  } else if (colorMode === 'color' && doc.bwPrintMode && swatch && !acc.patternExplicit && doc.paletteId !== 'journal-bw') {
+    // Forced colorMode === 'color' overrides doc.bwPrintMode cleanly
+    pattern = acc.pattern ?? 'none';
   }
 
   return {
@@ -438,7 +537,8 @@ export function resolveIntervalStyle(
   doc: StyleDocument,
   tg: TextGrid,
   tierIndex: number,
-  itemIndex: number
+  itemIndex: number,
+  options?: ResolveStyleOptions
 ): ResolvedIntervalStyle {
   const tier = tg.tiers[tierIndex];
   const interval = tier?.intervals[itemIndex];
@@ -487,7 +587,7 @@ export function resolveIntervalStyle(
     }
   }
 
-  return finalizeIntervalAcc(acc, doc, isEmpty, matchedRuleId);
+  return finalizeIntervalAcc(acc, doc, isEmpty, matchedRuleId, options);
 }
 
 interface EffectiveBoundaryAcc {
@@ -547,7 +647,8 @@ export function resolveBoundaryStyle(
   doc: StyleDocument,
   tg: TextGrid,
   tierIndex: number,
-  time: number
+  time: number,
+  options?: ResolveStyleOptions
 ): ResolvedBoundaryStyle {
   const tier = tg.tiers[tierIndex];
   const tierName = tier?.name ?? '';
@@ -581,10 +682,13 @@ export function resolveBoundaryStyle(
     }
   }
 
-  const bw = doc.bwPrintMode;
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  const bw = colorMode !== 'color';
   const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
   let strokeColor = acc.strokeColor ?? (bw ? DEFAULT_BOUNDARY_BW : DEFAULT_BOUNDARY_COLOR);
-  if (bw && acc.hasCustom) {
+  if (colorMode === 'bw-gray' && acc.hasCustom) {
+    strokeColor = acc.strokeColor ? toGrayscaleHex(acc.strokeColor) : DEFAULT_BOUNDARY_BW;
+  } else if (colorMode === 'bw-pattern' && acc.hasCustom) {
     strokeColor = swatch && !acc.strokeColorExplicit ? swatch.bwStroke : '#141414';
   }
 
@@ -694,7 +798,8 @@ export function resolvePointStyle(
   doc: StyleDocument,
   tg: TextGrid,
   tierIndex: number,
-  itemIndex: number
+  itemIndex: number,
+  options?: ResolveStyleOptions
 ): ResolvedPointStyle {
   const tier = tg.tiers[tierIndex];
   const point = tier?.points[itemIndex];
@@ -731,23 +836,41 @@ export function resolvePointStyle(
     }
   }
 
-  const bw = doc.bwPrintMode;
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  const bw = colorMode !== 'color';
   const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
   let color = acc.color ?? (bw ? DEFAULT_POINT_BW : DEFAULT_POINT_COLOR);
   let stemColor = acc.stemColor ?? color;
   let textColor = acc.textColor ?? (bw ? DEFAULT_TEXT_BW : DEFAULT_TEXT_COLOR);
 
-  if (bw && acc.hasCustom) {
+  if (colorMode === 'bw-gray' && acc.hasCustom) {
+    const grayColor = acc.color
+      ? toGrayscaleHex(acc.color)
+      : swatch
+        ? toGrayscaleHex(swatch.stroke)
+        : DEFAULT_POINT_BW;
+    color = grayColor;
+    stemColor = acc.stemColor ? toGrayscaleHex(acc.stemColor) : grayColor;
+    textColor = acc.textColor ? toGrayscaleHex(acc.textColor) : DEFAULT_TEXT_BW;
+  } else if (colorMode === 'bw-pattern' && acc.hasCustom) {
     const bwStroke = swatch && !acc.colorExplicit ? swatch.bwStroke : '#141414';
     color = bwStroke;
     stemColor = bwStroke;
     textColor = DEFAULT_TEXT_BW;
   }
 
+  const shape = resolveBwPointShape(
+    doc,
+    acc.swatchId,
+    acc.colorExplicit ? acc.color : undefined,
+    acc.shape,
+    colorMode
+  );
+
   return {
     swatchId: acc.swatchId,
     color,
-    shape: acc.shape ?? 'circle',
+    shape,
     size: acc.size ?? 4,
     stemColor,
     stemDash: acc.stemDash ?? 'solid',
@@ -761,7 +884,8 @@ export function resolvePointStyle(
 export function resolveTierStyle(
   doc: StyleDocument,
   tg: TextGrid,
-  tierIndex: number
+  tierIndex: number,
+  options?: ResolveStyleOptions
 ): ResolvedTierStyle {
   const tier = tg.tiers[tierIndex];
   const tierName = tier?.name ?? '';
@@ -769,8 +893,13 @@ export function resolveTierStyle(
   if (!patch || (patch.labelBg === undefined && patch.labelColor === undefined)) {
     return { labelBg: null, labelColor: null, hasCustom: false };
   }
-  if (doc.bwPrintMode) {
-    const mappedBg = patch.labelBg ? mapColorToBwPrint(patch.labelBg).gray : null;
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  if (colorMode !== 'color') {
+    const mappedBg = patch.labelBg
+      ? colorMode === 'bw-gray'
+        ? toGrayscaleHex(patch.labelBg)
+        : mapColorToBwPrint(patch.labelBg).gray
+      : null;
     return {
       labelBg: mappedBg,
       labelColor: patch.labelColor ? '#000000' : null,
@@ -802,10 +931,15 @@ export function makeSvgPatternId(
   return `${idPrefix}-${kind}-${sanitizeColorToken(bgColor)}-${sanitizeColorToken(fgColor)}-${opToken}`;
 }
 
+export interface BuildSvgPatternDefsOptions {
+  transparentBg?: boolean;
+}
+
 export function collectUsedPatternSpecs(
   doc: StyleDocument,
   tg: TextGrid,
-  idPrefix = 'tg-pat'
+  idPrefix = 'tg-pat',
+  options?: ResolveStyleOptions
 ): SvgPatternSpec[] {
   const seen = new Map<string, SvgPatternSpec>();
 
@@ -813,7 +947,7 @@ export function collectUsedPatternSpecs(
     const tier = tg.tiers[ti];
     if (tier.kind !== 'intervalTier') continue;
     for (let ii = 0; ii < tier.intervals.length; ii += 1) {
-      const resolved = resolveIntervalStyle(doc, tg, ti, ii);
+      const resolved = resolveIntervalStyle(doc, tg, ti, ii, options);
       if (resolved.pattern === 'none') continue;
       const id = makeSvgPatternId(
         resolved.pattern,
@@ -837,6 +971,63 @@ export function collectUsedPatternSpecs(
   return Array.from(seen.values());
 }
 
+function collectDocumentPatternSpecs(
+  doc: StyleDocument,
+  idPrefix = 'tg-pat',
+  options?: ResolveStyleOptions
+): SvgPatternSpec[] {
+  const seen = new Map<string, SvgPatternSpec>();
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  const addPatch = (patch: IntervalStylePatch | undefined) => {
+    if (!patch) return;
+    const acc: EffectiveIntervalAcc = {
+      swatchId: null,
+      swatchIdExplicit: false,
+      fillColorExplicit: false,
+      patternExplicit: false,
+      borderColorExplicit: false,
+      textColorExplicit: false,
+      hasCustom: false
+    };
+    applyIntervalPatch(acc, patch, doc.paletteId);
+    const resolved = finalizeIntervalAcc(acc, doc, false, null, options);
+    if (resolved.pattern === 'none') return;
+    const id = makeSvgPatternId(
+      resolved.pattern,
+      resolved.fill,
+      resolved.patternColor,
+      resolved.fillOpacity,
+      idPrefix
+    );
+    if (!seen.has(id)) {
+      seen.set(id, {
+        id,
+        kind: resolved.pattern,
+        bgColor: resolved.fill,
+        fgColor: resolved.patternColor,
+        opacity: resolved.fillOpacity
+      });
+    }
+  };
+
+  addPatch(doc.globalInterval);
+  for (const ts of Object.values(doc.tierStyles)) {
+    addPatch(ts.intervalDefault);
+  }
+  for (const r of doc.rules) {
+    addPatch(r.intervalStyle);
+  }
+  for (const ov of doc.intervalOverrides) {
+    addPatch(ov.style);
+  }
+  if (colorMode === 'bw-pattern' || doc.paletteId === 'journal-bw') {
+    for (const sw of getPalette(doc.paletteId).swatches) {
+      addPatch({ swatchId: sw.id });
+    }
+  }
+  return Array.from(seen.values());
+}
+
 function escapeXmlAttr(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -845,7 +1036,11 @@ function escapeXmlAttr(value: string): string {
     .replace(/>/g, '&gt;');
 }
 
-export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?: string): string {
+export function buildSvgPatternDefs(
+  specs: readonly SvgPatternSpec[],
+  idPrefix?: string,
+  options?: BuildSvgPatternDefsOptions
+): string {
   if (specs.length === 0) return '';
   const parts: string[] = [];
 
@@ -859,12 +1054,17 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
     const fg = escapeXmlAttr(spec.fgColor);
     const op = Number(clampOpacity(spec.opacity, 1).toFixed(3));
     const bgOpAttr = op < 1 ? ` fill-opacity="${op}"` : '';
+    const isTransparentBg =
+      bg.toLowerCase() === 'none' ||
+      (Boolean(options?.transparentBg) && bg.toUpperCase() === '#FFFFFF');
+    const bgRect = (w: number, h: number) =>
+      isTransparentBg ? '' : `<rect width="${w}" height="${h}" fill="${bg}"${bgOpAttr}/>`;
 
     switch (spec.kind) {
       case 'hatch-diag':
         parts.push(
           `<pattern id="${pid}" width="8" height="8" patternUnits="userSpaceOnUse">` +
-            `<rect width="8" height="8" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(8, 8) +
             `<path d="M-2,2 l4,-4 M0,8 l8,-8 M6,10 l4,-4" stroke="${fg}" stroke-width="0.9" stroke-opacity="0.55" fill="none"/>` +
             `</pattern>`
         );
@@ -872,7 +1072,7 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
       case 'hatch-back':
         parts.push(
           `<pattern id="${pid}" width="8" height="8" patternUnits="userSpaceOnUse">` +
-            `<rect width="8" height="8" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(8, 8) +
             `<path d="M-2,6 l4,4 M0,0 l8,8 M6,-2 l4,4" stroke="${fg}" stroke-width="0.9" stroke-opacity="0.55" fill="none"/>` +
             `</pattern>`
         );
@@ -880,7 +1080,7 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
       case 'crosshatch':
         parts.push(
           `<pattern id="${pid}" width="8" height="8" patternUnits="userSpaceOnUse">` +
-            `<rect width="8" height="8" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(8, 8) +
             `<path d="M0,8 l8,-8 M-2,2 l4,-4 M6,10 l4,-4 M0,0 l8,8 M-2,6 l4,4 M6,-2 l4,4" stroke="${fg}" stroke-width="0.8" stroke-opacity="0.5" fill="none"/>` +
             `</pattern>`
         );
@@ -888,7 +1088,7 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
       case 'dots':
         parts.push(
           `<pattern id="${pid}" width="8" height="8" patternUnits="userSpaceOnUse">` +
-            `<rect width="8" height="8" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(8, 8) +
             `<circle cx="2" cy="2" r="1.05" fill="${fg}" fill-opacity="0.55"/>` +
             `<circle cx="6" cy="6" r="1.05" fill="${fg}" fill-opacity="0.55"/>` +
             `</pattern>`
@@ -897,7 +1097,7 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
       case 'stripes-v':
         parts.push(
           `<pattern id="${pid}" width="6" height="6" patternUnits="userSpaceOnUse">` +
-            `<rect width="6" height="6" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(6, 6) +
             `<line x1="3" y1="0" x2="3" y2="6" stroke="${fg}" stroke-width="0.9" stroke-opacity="0.55"/>` +
             `</pattern>`
         );
@@ -905,7 +1105,7 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
       case 'stripes-h':
         parts.push(
           `<pattern id="${pid}" width="6" height="6" patternUnits="userSpaceOnUse">` +
-            `<rect width="6" height="6" fill="${bg}"${bgOpAttr}/>` +
+            bgRect(6, 6) +
             `<line x1="0" y1="3" x2="6" y2="3" stroke="${fg}" stroke-width="0.9" stroke-opacity="0.55"/>` +
             `</pattern>`
         );
@@ -916,35 +1116,49 @@ export function buildSvgPatternDefs(specs: readonly SvgPatternSpec[], idPrefix?:
   return parts.join('');
 }
 
-export function buildStyleLegendItems(doc: StyleDocument, tg: TextGrid): StyleLegendItem[] {
-  const items: StyleLegendItem[] = [];
-  const usedRuleIds = new Set<string>();
-  const usedSwatchIds = new Set<string>();
-  const ruleCoveredSwatches = new Set<string>();
-
-  for (let ti = 0; ti < tg.tiers.length; ti += 1) {
-    const tier = tg.tiers[ti];
-    if (tier.kind === 'intervalTier') {
-      for (let ii = 0; ii < tier.intervals.length; ii += 1) {
-        const res = resolveIntervalStyle(doc, tg, ti, ii);
-        if (res.matchedRuleId) usedRuleIds.add(res.matchedRuleId);
-        if (res.swatchId) usedSwatchIds.add(res.swatchId);
-      }
-    } else {
-      for (let pi = 0; pi < tier.points.length; pi += 1) {
-        const res = resolvePointStyle(doc, tg, ti, pi);
-        if (res.matchedRuleId) usedRuleIds.add(res.matchedRuleId);
-        if (res.swatchId) usedSwatchIds.add(res.swatchId);
+export function injectStylePatternDefs(
+  defs: Element,
+  doc: StyleDocument,
+  prefix = 'tg-pat',
+  options?: { transparentBg?: boolean; tg?: TextGrid; colorMode?: StyleColorMode }
+): void {
+  const specs = options?.tg
+    ? collectUsedPatternSpecs(doc, options.tg, prefix, options)
+    : collectDocumentPatternSpecs(doc, prefix, options);
+  const markup = buildSvgPatternDefs(specs, prefix, {
+    transparentBg: options?.transparentBg
+  });
+  if (!markup || typeof DOMParser === 'undefined') return;
+  try {
+    const parsed = new DOMParser().parseFromString(
+      `<svg xmlns="http://www.w3.org/2000/svg"><defs>${markup}</defs></svg>`,
+      'image/svg+xml'
+    );
+    const parsedDefs = parsed.documentElement.firstElementChild;
+    if (parsedDefs && !parsed.querySelector('parsererror')) {
+      for (const child of Array.from(parsedDefs.children)) {
+        defs.appendChild(defs.ownerDocument.importNode(child, true));
       }
     }
+  } catch {
+    // Ignore XML parsing errors in non-DOM environments
   }
+}
 
-  // 1. Named matching rules
+export function buildStyleLegendItems(
+  doc: StyleDocument,
+  tg: TextGrid,
+  lang: 'zh' | 'en' = 'zh',
+  options?: ResolveStyleOptions
+): StyleLegendItem[] {
+  const items: StyleLegendItem[] = [];
+  const colorMode = resolveEffectiveColorMode(doc, options);
+  const ruleMap = new Map<string, StyleRule>(doc.rules.map((r) => [r.id, r]));
+  const ruleIntervalResolved = new Map<string, ResolvedIntervalStyle>();
+  const rulePointResolved = new Map<string, { color: string; shape: PointShape; stemDash: LineDash }>();
+
   for (const rule of doc.rules) {
-    if (!rule.enabled || !usedRuleIds.has(rule.id)) continue;
-    const label = rule.name.trim();
-    if (!label) continue;
-
+    if (!rule.enabled) continue;
     if (rule.intervalStyle) {
       const acc: EffectiveIntervalAcc = {
         swatchId: null,
@@ -956,21 +1170,9 @@ export function buildStyleLegendItems(doc: StyleDocument, tg: TextGrid): StyleLe
         hasCustom: false
       };
       applyIntervalPatch(acc, rule.intervalStyle, doc.paletteId);
-      const resolved = finalizeIntervalAcc(acc, doc, false, rule.id);
-      if (resolved.swatchId) ruleCoveredSwatches.add(resolved.swatchId);
-      items.push({
-        id: `rule:${rule.id}`,
-        label,
-        source: 'rule',
-        kind: 'interval',
-        fill: resolved.fill,
-        fillOpacity: resolved.fillOpacity,
-        pattern: resolved.pattern,
-        patternColor: resolved.patternColor,
-        borderColor: resolved.borderColor,
-        borderDash: resolved.borderDash
-      });
-    } else if (rule.pointStyle) {
+      ruleIntervalResolved.set(rule.id, finalizeIntervalAcc(acc, doc, false, rule.id, options));
+    }
+    if (rule.pointStyle) {
       const acc: EffectivePointAcc = {
         swatchId: null,
         colorExplicit: false,
@@ -978,66 +1180,319 @@ export function buildStyleLegendItems(doc: StyleDocument, tg: TextGrid): StyleLe
       };
       applyPointPatch(acc, rule.pointStyle, doc.paletteId);
       const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
-      const color = doc.bwPrintMode
-        ? swatch && !acc.colorExplicit
-          ? swatch.bwStroke
-          : '#141414'
-        : acc.color ?? DEFAULT_POINT_COLOR;
-      if (acc.swatchId) ruleCoveredSwatches.add(acc.swatchId);
+      let color = acc.color ?? (colorMode !== 'color' ? DEFAULT_POINT_BW : DEFAULT_POINT_COLOR);
+      if (colorMode === 'bw-gray') {
+        color = acc.color
+          ? toGrayscaleHex(acc.color)
+          : swatch
+            ? toGrayscaleHex(swatch.stroke)
+            : DEFAULT_POINT_BW;
+      } else if (colorMode === 'bw-pattern') {
+        color = swatch && !acc.colorExplicit ? swatch.bwStroke : '#141414';
+      }
+      const shape = resolveBwPointShape(
+        doc,
+        acc.swatchId,
+        acc.colorExplicit ? acc.color : undefined,
+        acc.shape,
+        colorMode
+      );
+      rulePointResolved.set(rule.id, {
+        color,
+        shape,
+        stemDash: acc.stemDash ?? 'solid'
+      });
+    }
+  }
+
+  const usedRuleIds = new Set<string>();
+  const directIntervalSwatchIds = new Set<string>();
+  const directPointSwatchIds = new Set<string>();
+  const ruleCoveredSwatches = new Set<string>();
+  const customIntervalGroups = new Map<string, ResolvedIntervalStyle>();
+  const customPointGroups = new Map<string, ResolvedPointStyle>();
+
+  for (let ti = 0; ti < tg.tiers.length; ti += 1) {
+    const tier = tg.tiers[ti];
+    if (tier.kind === 'intervalTier') {
+      for (let ii = 0; ii < tier.intervals.length; ii += 1) {
+        const res = resolveIntervalStyle(doc, tg, ti, ii, options);
+        if (!res.hasCustom) continue;
+
+        const matchedRule = res.matchedRuleId ? ruleMap.get(res.matchedRuleId) ?? null : null;
+        const ruleRes = res.matchedRuleId ? ruleIntervalResolved.get(res.matchedRuleId) ?? null : null;
+
+        if (res.swatchId) {
+          const sameRuleSwatch = Boolean(
+            matchedRule && ruleRes && ruleRes.swatchId === res.swatchId
+          );
+          if (sameRuleSwatch && res.matchedRuleId) {
+            usedRuleIds.add(res.matchedRuleId);
+          } else {
+            directIntervalSwatchIds.add(res.swatchId);
+          }
+        } else if (res.hasCustomFill) {
+          const matchesRuleDirect = Boolean(
+            matchedRule &&
+              ruleRes &&
+              !ruleRes.swatchId &&
+              ruleRes.fill.toUpperCase() === res.fill.toUpperCase() &&
+              ruleRes.pattern === res.pattern
+          );
+          if (matchesRuleDirect && res.matchedRuleId) {
+            usedRuleIds.add(res.matchedRuleId);
+          } else {
+            const key = `${res.fill.toUpperCase()}|${res.pattern}`;
+            if (!customIntervalGroups.has(key)) {
+              customIntervalGroups.set(key, res);
+            }
+          }
+        } else if (res.matchedRuleId) {
+          usedRuleIds.add(res.matchedRuleId);
+        }
+      }
+    } else {
+      for (let pi = 0; pi < tier.points.length; pi += 1) {
+        const res = resolvePointStyle(doc, tg, ti, pi, options);
+        if (!res.hasCustom) continue;
+
+        const matchedRule = res.matchedRuleId ? ruleMap.get(res.matchedRuleId) ?? null : null;
+        const ruleRes = res.matchedRuleId ? rulePointResolved.get(res.matchedRuleId) ?? null : null;
+
+        if (res.swatchId) {
+          const sameRuleSwatch = Boolean(
+            matchedRule && matchedRule.pointStyle?.swatchId === res.swatchId
+          );
+          if (sameRuleSwatch && res.matchedRuleId) {
+            usedRuleIds.add(res.matchedRuleId);
+          } else {
+            directPointSwatchIds.add(res.swatchId);
+          }
+        } else if (
+          matchedRule &&
+          ruleRes &&
+          ruleRes.color.toUpperCase() === res.color.toUpperCase() &&
+          ruleRes.shape === res.shape
+        ) {
+          if (res.matchedRuleId) usedRuleIds.add(res.matchedRuleId);
+        } else {
+          const key = `${res.color.toUpperCase()}|${res.shape}`;
+          if (!customPointGroups.has(key)) {
+            customPointGroups.set(key, res);
+          }
+        }
+      }
+    }
+  }
+
+  // 1. Named matching rules
+  for (const rule of doc.rules) {
+    if (!rule.enabled || !usedRuleIds.has(rule.id)) continue;
+    const rawName = rule.name.trim();
+    if (!rawName) continue;
+    const label = getLocalizedRuleName(rawName, lang);
+
+    const ivRes = ruleIntervalResolved.get(rule.id);
+    const ptRes = rulePointResolved.get(rule.id);
+    if (ivRes) {
+      if (ivRes.swatchId) ruleCoveredSwatches.add(ivRes.swatchId);
+      items.push({
+        id: `rule:${rule.id}`,
+        label,
+        source: 'rule',
+        kind: 'interval',
+        fill: ivRes.fill,
+        fillOpacity: ivRes.fillOpacity,
+        pattern: ivRes.pattern,
+        patternColor: ivRes.patternColor,
+        borderColor: ivRes.borderColor,
+        borderDash: ivRes.borderDash
+      });
+    } else if (ptRes) {
+      const swatchId = rule.pointStyle?.swatchId ?? null;
+      if (swatchId) ruleCoveredSwatches.add(swatchId);
       items.push({
         id: `rule:${rule.id}`,
         label,
         source: 'rule',
         kind: 'point',
-        fill: color,
+        fill: ptRes.color,
         fillOpacity: 1,
         pattern: 'none',
-        patternColor: color,
-        borderColor: color,
-        borderDash: acc.stemDash ?? 'solid',
-        pointShape: acc.shape ?? 'circle'
+        patternColor: ptRes.color,
+        borderColor: ptRes.color,
+        borderDash: ptRes.stemDash,
+        pointShape: ptRes.shape
       });
     }
   }
 
-  // 2. Named swatches actually used in the document
+  // 2. Swatches actually used directly in the document (custom label or localized swatch name fallback)
   const palette = getPalette(doc.paletteId);
   for (const swatch of palette.swatches) {
     const customLabel = doc.swatchLabels[swatch.id]?.trim();
-    if (!customLabel) continue;
-    if (!usedSwatchIds.has(swatch.id)) continue;
-    if (ruleCoveredSwatches.has(swatch.id)) {
-      const sameNameRule = items.some((it) => it.label === customLabel);
-      if (sameNameRule) continue;
+    const label = customLabel || getLocalizedSwatchName(swatch, lang);
+
+    if (directIntervalSwatchIds.has(swatch.id)) {
+      const duplicateWithRule =
+        ruleCoveredSwatches.has(swatch.id) &&
+        (!customLabel || items.some((it) => it.kind === 'interval' && it.label === label));
+      if (!duplicateWithRule) {
+        const acc: EffectiveIntervalAcc = {
+          swatchId: null,
+          swatchIdExplicit: false,
+          fillColorExplicit: false,
+          patternExplicit: false,
+          borderColorExplicit: false,
+          textColorExplicit: false,
+          hasCustom: false
+        };
+        applyIntervalPatch(acc, { swatchId: swatch.id }, doc.paletteId);
+        const resolved = finalizeIntervalAcc(acc, doc, false, null, options);
+
+        items.push({
+          id: `swatch:${swatch.id}`,
+          label,
+          source: 'swatch',
+          kind: 'interval',
+          fill: resolved.fill,
+          fillOpacity: resolved.fillOpacity,
+          pattern: resolved.pattern,
+          patternColor: resolved.patternColor,
+          borderColor: resolved.borderColor,
+          borderDash: resolved.borderDash
+        });
+      }
     }
 
-    const acc: EffectiveIntervalAcc = {
-      swatchId: null,
-      swatchIdExplicit: false,
-      fillColorExplicit: false,
-      patternExplicit: false,
-      borderColorExplicit: false,
-      textColorExplicit: false,
-      hasCustom: false
-    };
-    applyIntervalPatch(acc, { swatchId: swatch.id }, doc.paletteId);
-    const resolved = finalizeIntervalAcc(acc, doc, false, null);
+    if (directPointSwatchIds.has(swatch.id)) {
+      const pointDuplicateWithRule =
+        ruleCoveredSwatches.has(swatch.id) &&
+        (!customLabel || items.some((it) => it.kind === 'point' && it.label === label));
+      if (!pointDuplicateWithRule) {
+        const ptColor =
+          colorMode === 'bw-gray'
+            ? toGrayscaleHex(swatch.stroke)
+            : colorMode === 'bw-pattern'
+              ? swatch.bwStroke
+              : swatch.stroke;
+        const pointShape = resolveBwPointShape(doc, swatch.id, undefined, undefined, colorMode);
+        items.push({
+          id: `swatch-pt:${swatch.id}`,
+          label,
+          source: 'swatch',
+          kind: 'point',
+          fill: ptColor,
+          fillOpacity: 1,
+          pattern: 'none',
+          patternColor: ptColor,
+          borderColor: ptColor,
+          borderDash: 'solid',
+          pointShape
+        });
+      }
+    }
+  }
 
+  // 3. Direct custom HEX interval fills (grouped by fillColor + pattern)
+  for (const [key, res] of customIntervalGroups.entries()) {
+    const hex = res.fill.toUpperCase();
+    const label = lang === 'en' ? `Custom ${hex}` : `自定义色 ${hex}`;
     items.push({
-      id: `swatch:${swatch.id}`,
-      label: customLabel,
+      id: `custom:${key}`,
+      label,
       source: 'swatch',
       kind: 'interval',
-      fill: resolved.fill,
-      fillOpacity: resolved.fillOpacity,
-      pattern: resolved.pattern,
-      patternColor: resolved.patternColor,
-      borderColor: resolved.borderColor,
-      borderDash: resolved.borderDash
+      fill: res.fill,
+      fillOpacity: res.fillOpacity,
+      pattern: res.pattern,
+      patternColor: res.patternColor,
+      borderColor: res.borderColor,
+      borderDash: res.borderDash
+    });
+  }
+
+  // 4. Direct custom HEX point styles (grouped by color + shape)
+  for (const [key, res] of customPointGroups.entries()) {
+    const hex = res.color.toUpperCase();
+    const label = lang === 'en' ? `Custom ${hex}` : `自定义色 ${hex}`;
+    items.push({
+      id: `custom-pt:${key}`,
+      label,
+      source: 'swatch',
+      kind: 'point',
+      fill: res.color,
+      fillOpacity: 1,
+      pattern: 'none',
+      patternColor: res.color,
+      borderColor: res.color,
+      borderDash: res.stemDash,
+      pointShape: res.shape
     });
   }
 
   return items;
+}
+
+export function countRuleMatches(
+  doc: StyleDocument,
+  tg: TextGrid,
+  ruleId: string
+): number {
+  const rule = doc.rules.find((r) => r.id === ruleId);
+  if (!rule || !rule.enabled) return 0;
+  let count = 0;
+  for (const tier of tg.tiers) {
+    if (tier.kind === 'intervalTier') {
+      if (!rule.intervalStyle) continue;
+      for (const iv of tier.intervals) {
+        if (matchesStyleRule(rule, tier.name, iv.text)) count += 1;
+      }
+    } else {
+      if (!rule.pointStyle) continue;
+      for (const pt of tier.points) {
+        if (matchesStyleRule(rule, tier.name, pt.mark)) count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+export function countAllRuleMatches(
+  doc: StyleDocument,
+  tg: TextGrid
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const rule of doc.rules) {
+    counts.set(rule.id, 0);
+  }
+  if (doc.rules.length === 0) return counts;
+
+  const ivRules = doc.rules.filter((r) => r.enabled && Boolean(r.intervalStyle));
+  const ptRules = doc.rules.filter((r) => r.enabled && Boolean(r.pointStyle));
+
+  for (const tier of tg.tiers) {
+    if (tier.kind === 'intervalTier') {
+      if (ivRules.length === 0) continue;
+      for (const iv of tier.intervals) {
+        for (const rule of ivRules) {
+          if (matchesStyleRule(rule, tier.name, iv.text)) {
+            counts.set(rule.id, (counts.get(rule.id) ?? 0) + 1);
+          }
+        }
+      }
+    } else {
+      if (ptRules.length === 0) continue;
+      for (const pt of tier.points) {
+        for (const rule of ptRules) {
+          if (matchesStyleRule(rule, tier.name, pt.mark)) {
+            counts.set(rule.id, (counts.get(rule.id) ?? 0) + 1);
+          }
+        }
+      }
+    }
+  }
+  return counts;
 }
 
 // ============================================================================

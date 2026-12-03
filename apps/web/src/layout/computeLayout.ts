@@ -18,10 +18,132 @@ import {
   collectActiveLegendItems,
   computeLegendLayout,
   type EmbeddedLegendLayout,
+  type F0ScaleMode,
   type LegendCatalogItem
 } from './legendCore.ts';
 
 export type { RichTextLayout };
+
+/** Floating-point boundary clustering tolerance (0.1 ms = 1e-4 s). */
+export const TIME_EPS = 1e-4;
+
+/**
+ * Binary-search lookup for the nearest clustered spine timestamp within `eps`.
+ */
+export function findNearestSpineIndex(
+  spineT: readonly number[],
+  t: number,
+  eps = TIME_EPS
+): number | undefined {
+  const n = spineT.length;
+  if (n === 0 || !Number.isFinite(t)) return undefined;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (spineT[mid] < t) lo = mid + 1;
+    else hi = mid;
+  }
+  let bestIdx = lo;
+  let bestDist = Math.abs(spineT[lo] - t);
+  if (lo > 0) {
+    const prevDist = Math.abs(spineT[lo - 1] - t);
+    if (prevDist < bestDist) {
+      bestDist = prevDist;
+      bestIdx = lo - 1;
+    }
+  }
+  return bestDist <= eps ? bestIdx : undefined;
+}
+
+function clusterSpineTimestamps(
+  rawTs: number[],
+  pinnedEdges: number[],
+  eps = TIME_EPS
+): { spineT: number[]; tToIdx: Map<number, number> } {
+  const sorted = rawTs.filter((t) => Number.isFinite(t)).sort((a, b) => a - b);
+  const tToIdx = new Map<number, number>();
+  if (sorted.length === 0) {
+    tToIdx.set(0, 0);
+    return { spineT: [0], tToIdx };
+  }
+
+  // Guard degenerate ultra-short domains (e.g., total duration <= TIME_EPS) so two distinct
+  // pinned domain endpoints never collapse into a single zero-width column.
+  const sortedPinned = Array.from(new Set(pinnedEdges.filter((t) => Number.isFinite(t)))).sort(
+    (a, b) => a - b
+  );
+  if (
+    sortedPinned.length === 2 &&
+    sortedPinned[1] > sortedPinned[0] &&
+    sortedPinned[1] - sortedPinned[0] <= eps &&
+    sorted[0] >= sortedPinned[0] - 1e-12 &&
+    sorted[sorted.length - 1] <= sortedPinned[1] + 1e-12
+  ) {
+    const spineT = [sortedPinned[0], sortedPinned[1]];
+    tToIdx.set(spineT[0], 0);
+    tToIdx.set(spineT[1], 1);
+    for (const t of sorted) {
+      const idx = Math.abs(t - spineT[0]) <= Math.abs(t - spineT[1]) ? 0 : 1;
+      if (!tToIdx.has(t)) tToIdx.set(t, idx);
+    }
+    return { spineT, tToIdx };
+  }
+
+  const pinnedSet = new Set(sortedPinned);
+  const spineT: number[] = [];
+
+  let i = 0;
+  while (i < sorted.length) {
+    const anchor = sorted[i];
+    let j = i + 1;
+    while (j < sorted.length && sorted[j] - anchor <= eps) {
+      j++;
+    }
+    // Choose canonical representative for cluster sorted[i..j-1]:
+    // 1. Prefer an exact pinned global/view endpoint if present in the cluster.
+    // 2. Otherwise pick the most frequent exact timestamp (tie-break: earliest).
+    let rep: number | null = null;
+    for (let k = i; k < j; k++) {
+      if (pinnedSet.has(sorted[k])) {
+        rep = sorted[k];
+        break;
+      }
+    }
+    if (rep === null) {
+      let bestVal = sorted[i];
+      let bestCount = 0;
+      let curVal = sorted[i];
+      let curCount = 0;
+      for (let k = i; k < j; k++) {
+        if (sorted[k] === curVal) {
+          curCount++;
+        } else {
+          if (curCount > bestCount) {
+            bestCount = curCount;
+            bestVal = curVal;
+          }
+          curVal = sorted[k];
+          curCount = 1;
+        }
+      }
+      if (curCount > bestCount) {
+        bestVal = curVal;
+      }
+      rep = bestVal;
+    }
+
+    const colIdx = spineT.length;
+    spineT.push(rep);
+    tToIdx.set(rep, colIdx);
+    for (let k = i; k < j; k++) {
+      tToIdx.set(sorted[k], colIdx);
+    }
+    i = j;
+  }
+
+  return { spineT, tToIdx };
+}
 
 export type TierScaleMode = 'linear' | 'elastic';
 export type GlobalScaleMode = 'elastic' | 'mixed' | 'linear';
@@ -198,6 +320,9 @@ export interface ScoreLayout {
   captionHeight: number;
   scaleBarExtraH: number;
   hideTicks: boolean;
+  tickPrecision?: '2' | '3' | '4' | 'full' | 'none';
+  tickFixedDecimals?: boolean;
+  zeroTimeOffset?: number;
   isTinyView: boolean;
   scaleMode: GlobalScaleMode;
   effectiveScaleMode: GlobalScaleMode;
@@ -217,12 +342,14 @@ export interface ComputeLayoutOptions {
   hasAudio: boolean;
   audioBuffer?: AudioBuffer | null;
   audioOffset?: number;
+  showWaveform?: boolean;
   showSpectrogram?: boolean;
   tierOrder?: 'raw' | 'spec';
   scaleMode?: GlobalScaleMode;
   tierScaleOverrides?: Record<string, TierScaleMode> | null;
   tickPrecision?: '2' | '3' | '4' | 'full' | 'none';
   tickFixedDecimals?: boolean;
+  zeroTimeOffset?: number;
   viewDomain?: { min: number; max: number } | null;
   mode?: 'read' | 'edit';
   marginPreset?: 'tight' | 'standard' | 'wide';
@@ -245,9 +372,11 @@ export interface ComputeLayoutOptions {
     analysis: AudioAnalysisSummary | null;
     maxFreq: number;
     specStrategy: string;
+    waveformOpacity?: number;
     specOpacity: number;
     pitchOpacity: number;
     formantOpacity: number;
+    f0ScaleMode?: F0ScaleMode;
     trigraphMode: 'ipa-only' | 'dual' | 'raw-only';
     hideMetaSymbols: boolean;
     hideStretchCues: boolean;
@@ -363,12 +492,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     hasAudio,
     audioBuffer = null,
     audioOffset = 0,
+    showWaveform = true,
     showSpectrogram = true,
     tierOrder = 'raw',
     scaleMode = 'elastic',
     tierScaleOverrides = null,
     tickPrecision = '3',
     tickFixedDecimals = false,
+    zeroTimeOffset = 0,
     viewDomain = null,
     mode = 'read',
     marginPreset = 'standard',
@@ -415,6 +546,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         : scaleMode;
   const isLinear = effectiveScaleMode === 'linear';
   const showSpec = hasAudio && showSpectrogram;
+  const showWave = hasAudio && showWaveform;
   const isCompactView = targetWidth < 680;
   const isTinyView = targetWidth < 460;
   const basePadX = isTinyView ? 10 : isCompactView ? 14 : 24;
@@ -424,7 +556,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const PAD_TOP = marginPreset === 'tight' ? 10 : marginPreset === 'wide' ? 28 : basePadTop;
   const PAD_BOTTOM = marginPreset === 'tight' ? 12 : marginPreset === 'wide' ? 32 : basePadBot;
 
-  const WAVE_H = showSpec ? (isTinyView ? 20 : 24) : hasAudio ? 34 : 0;
+  const WAVE_H = showSpec ? (showWave ? (isTinyView ? 20 : 24) : 0) : showWave ? 34 : 0;
   const LINEAR_NECK_H = 8;
   const TIER_GAP = 7;
   const baseBandGap =
@@ -461,16 +593,22 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const vMin = hasViewSlice ? viewDomain!.min : -Infinity;
   const vMax = hasViewSlice ? viewDomain!.max : Infinity;
 
-  const tsSet = new Set<number>();
+  const rawTs: number[] = [];
   const addTs = (t: number) => {
-    if (Number.isFinite(t) && t >= vMin && t <= vMax) tsSet.add(t);
+    if (Number.isFinite(t) && t >= vMin - TIME_EPS && t <= vMax + TIME_EPS) {
+      const clamped = hasViewSlice ? Math.max(vMin, Math.min(vMax, t)) : t;
+      rawTs.push(clamped);
+    }
   };
+  const pinnedEdges: number[] = [];
   if (hasViewSlice) {
-    tsSet.add(vMin);
-    tsSet.add(vMax);
+    rawTs.push(vMin, vMax);
+    pinnedEdges.push(vMin, vMax);
   } else {
     addTs(tg.xmin);
     addTs(tg.xmax);
+    if (Number.isFinite(tg.xmin)) pinnedEdges.push(tg.xmin);
+    if (Number.isFinite(tg.xmax)) pinnedEdges.push(tg.xmax);
   }
   for (let ti = 0; ti < tg.tiers.length; ti++) {
     if (!isTierVisible(ti)) continue;
@@ -484,7 +622,9 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       }
     }
   }
-  if (tsSet.size <= 2) {
+
+  let clustered = clusterSpineTimestamps(rawTs, pinnedEdges, TIME_EPS);
+  if (clustered.spineT.length <= 2) {
     const ptTimes: number[] = [];
     for (let ti = 0; ti < tg.tiers.length; ti++) {
       if (!isTierVisible(ti)) continue;
@@ -498,19 +638,31 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     }
     ptTimes.sort((a, b) => a - b);
     let lastAdded = -Infinity;
+    let addedAny = false;
     for (const t of ptTimes) {
       if (t - lastAdded >= 0.25) {
-        tsSet.add(t);
+        rawTs.push(t);
         lastAdded = t;
+        addedAny = true;
       }
+    }
+    if (addedAny) {
+      clustered = clusterSpineTimestamps(rawTs, pinnedEdges, TIME_EPS);
     }
   }
 
-  const spineT = Array.from(tsSet).sort((a, b) => a - b);
-  if (spineT.length === 0) spineT.push(0);
+  const spineT = clustered.spineT;
   const totalDur = Math.max(0, spineT[spineT.length - 1] - spineT[0]);
-  const tToIdx = new Map<number, number>();
-  spineT.forEach((t, i) => tToIdx.set(t, i));
+  const tToIdx = clustered.tToIdx;
+  const snapIdx = (t: number): number | undefined => {
+    const direct = tToIdx.get(t);
+    if (direct !== undefined) return direct;
+    return findNearestSpineIndex(spineT, t, TIME_EPS);
+  };
+  const snapT = (t: number): number => {
+    const idx = snapIdx(t);
+    return idx !== undefined ? spineT[idx] : t;
+  };
 
   const spineUsage = new Array<number>(spineT.length).fill(0);
   const spineLinearUsage = new Array<number>(spineT.length).fill(0);
@@ -520,20 +672,25 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     const tier = tg.tiers[ti];
     const isTierLin = tierScales[ti] === 'linear';
     const used = new Set<number>();
-    if (Number.isFinite(tier.xmin) && tier.xmin !== tg.xmin && tToIdx.has(tier.xmin)) {
-      used.add(tToIdx.get(tier.xmin)!);
+    if (Number.isFinite(tier.xmin) && Math.abs(tier.xmin - tg.xmin) > TIME_EPS) {
+      const idx = snapIdx(tier.xmin);
+      if (idx !== undefined) used.add(idx);
     }
-    if (Number.isFinite(tier.xmax) && tier.xmax !== tg.xmax && tToIdx.has(tier.xmax)) {
-      used.add(tToIdx.get(tier.xmax)!);
+    if (Number.isFinite(tier.xmax) && Math.abs(tier.xmax - tg.xmax) > TIME_EPS) {
+      const idx = snapIdx(tier.xmax);
+      if (idx !== undefined) used.add(idx);
     }
     if (tier.kind === 'intervalTier') {
       for (const iv of tier.intervals) {
-        if (tToIdx.has(iv.xmin)) used.add(tToIdx.get(iv.xmin)!);
-        if (tToIdx.has(iv.xmax)) used.add(tToIdx.get(iv.xmax)!);
+        const aIdx = snapIdx(iv.xmin);
+        if (aIdx !== undefined) used.add(aIdx);
+        const bIdx = snapIdx(iv.xmax);
+        if (bIdx !== undefined) used.add(bIdx);
       }
     } else {
       for (const pt of tier.points) {
-        if (tToIdx.has(pt.number)) used.add(tToIdx.get(pt.number)!);
+        const pIdx = snapIdx(pt.number);
+        if (pIdx !== undefined) used.add(pIdx);
       }
     }
     used.forEach((idx) => {
@@ -560,9 +717,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const GUTTER_SUBSEQUENT = isTinyView ? 44 : GUTTER_FULL;
 
   const ANGLE_RAD = (52 * Math.PI) / 180;
+  const timeOffset = Number.isFinite(zeroTimeOffset) ? zeroTimeOffset : 0;
+  const displaySpineT = timeOffset !== 0 ? spineT.map((t) => t - timeOffset) : spineT;
   const tickStrings = hideTicks
     ? spineT.map(() => '')
-    : buildDisplayTickStrings(spineT, tickPrecision, tickFixedDecimals);
+    : buildDisplayTickStrings(displaySpineT, tickPrecision, tickFixedDecimals);
   const isoTickFontMeasure =
     fontScale !== 1 ? `${(9.5 * fontScale).toFixed(2)}px ${MONO_FONT_STACK}` : `9.5px ${MONO_FONT_STACK}`;
 
@@ -579,7 +738,12 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     if (tier.kind !== 'textTier') continue;
     for (const pt of tier.points) {
       const t = pt.number;
-      if (Number.isFinite(t) && t >= globalMinT && t <= globalMaxT && !tToIdx.has(t)) {
+      if (
+        Number.isFinite(t) &&
+        t >= globalMinT - TIME_EPS &&
+        t <= globalMaxT + TIME_EPS &&
+        snapIdx(t) === undefined
+      ) {
         globalIsoTimeSet.add(t);
       }
     }
@@ -587,7 +751,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const globalIsoTimes = Array.from(globalIsoTimeSet).sort((a, b2) => a - b2);
   const globalIsoLabels: string[] = hideTicks
     ? globalIsoTimes.map(() => '')
-    : globalIsoTimes.map((t) => formatDisplayTick(t, tickPrecision, tickFixedDecimals));
+    : globalIsoTimes.map((t) => formatDisplayTick(t - timeOffset, tickPrecision, tickFixedDecimals));
   if (!hideTicks && globalIsoTimes.length > 0 && tickPrecision !== 'full') {
     const allSpineLabelSet = new Set<string>(tickStrings);
     const baseDigits = parseInt(tickPrecision, 10) || 3;
@@ -602,7 +766,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       }
       if (colliding.size === 0) break;
       colliding.forEach((idx) => {
-        globalIsoLabels[idx] = formatDisplayTick(globalIsoTimes[idx], String(d), tickFixedDecimals);
+        globalIsoLabels[idx] = formatDisplayTick(
+          globalIsoTimes[idx] - timeOffset,
+          String(d),
+          tickFixedDecimals
+        );
       });
     }
   }
@@ -624,9 +792,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   }
   // +17 reserves a clean ~9 px breathing gap above -52° tick tops below the neck separator rule
   const SPINE_H = hideTicks ? 8 : Math.ceil(maxTickW * Math.sin(ANGLE_RAD)) + 17;
+  // Reserve clean right margin for the right-side F0 vertical axis when spectrogram is shown
+  const minSpecRightOverhang = showSpec ? (isTinyView ? 26 : 36) : 10;
   const RIGHT_OVERHANG = hideTicks
-    ? 10
-    : Math.min(isTinyView ? 24 : 58, Math.ceil(maxTickW * Math.cos(ANGLE_RAD)) + (isTinyView ? 8 : 18));
+    ? minSpecRightOverhang
+    : Math.max(
+        minSpecRightOverhang,
+        Math.min(isTinyView ? 26 : 58, Math.ceil(maxTickW * Math.cos(ANGLE_RAD)) + (isTinyView ? 8 : 18))
+      );
 
   const tierMeta: TierMeta[] = tg.tiers.map((tier) => {
     if (tier.kind === 'intervalTier') {
@@ -744,10 +917,12 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         const tm = tierMeta[ti];
         if (tm.kind === 'intervalTier') {
           for (const iv of tm.normalIvs) {
-            if (isElasticTier && Math.abs(iv.xmin - a) <= 1e-12 && Math.abs(iv.xmax - b) <= 1e-12) {
+            const sA = snapT(iv.xmin);
+            const sB = snapT(iv.xmax);
+            if (isElasticTier && Math.abs(sA - a) <= 1e-12 && Math.abs(sB - b) <= 1e-12) {
               colExactAtom[i] = true;
             }
-            if (iv.xmin <= a && iv.xmax >= b && iv.text !== '') {
+            if (sA <= a && sB >= b && iv.text !== '') {
               colHasAnyVisibleText[i] = true;
               if (isElasticTier) colHasActiveText[i] = true;
             }
@@ -770,7 +945,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
           if (!colHasAnomaly[i]) {
             for (const z of tm.zeroIvs) {
-              if (z.xmin >= a - 1e-12 && z.xmin <= b + 1e-12) {
+              const sZ = snapT(z.xmin);
+              if (sZ >= a - 1e-12 && sZ <= b + 1e-12) {
                 colHasAnomaly[i] = true;
                 break;
               }
@@ -778,8 +954,9 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
         } else {
           for (const pt of tm.finitePts) {
-            if (pt.number >= b) break;
-            if (pt.number > a) {
+            const ptT = snapT(pt.number);
+            if (ptT >= b) break;
+            if (ptT > a) {
               colHasAnyVisibleText[i] = true;
               if (isElasticTier) {
                 colHasActiveText[i] = true;
@@ -863,8 +1040,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (tm.kind === 'intervalTier') {
         for (const iv of tm.normalIvs) {
           if (iv.text === '') continue;
-          const aIdx = tToIdx.get(Math.max(vMin, iv.xmin));
-          const bIdx = tToIdx.get(Math.min(vMax, iv.xmax));
+          const aIdx = snapIdx(Math.max(vMin, iv.xmin));
+          const bIdx = snapIdx(Math.min(vMax, iv.xmax));
           if (aIdx === undefined || bIdx === undefined || bIdx <= aIdx) continue;
           let curSpanW = 0;
           let curFloorSpanW = 0;
@@ -906,7 +1083,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         }
         for (const zIv of tm.zeroIvs) {
           if (zIv.text === '') continue;
-          const zIdx = tToIdx.get(zIv.xmin);
+          const zIdx = snapIdx(zIv.xmin);
           if (zIdx === undefined) continue;
           const zRich = layoutRichText(zIv.text, 120, ptFontMeasure, mode, effectiveRichOpts);
           const halfNeed = Math.min(84, Math.ceil((zRich.width + 8) / 2) + 4);
@@ -914,7 +1091,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           const cR = zIdx;
           if (cL >= 0 && !colCollapsed[cL]) {
             const hasLabeledLeft = tm.normalIvs.some(
-              (iv) => Math.abs(iv.xmax - zIv.xmin) <= 1e-12 && iv.text !== ''
+              (iv) => Math.abs(iv.xmax - zIv.xmin) <= TIME_EPS && iv.text !== ''
             );
             const targetL = hasLabeledLeft
               ? dx[cL] + Math.min(36, Math.ceil(halfNeed * 0.65))
@@ -927,7 +1104,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
           if (cR < numCols && !colCollapsed[cR]) {
             const hasLabeledRight = tm.normalIvs.some(
-              (iv) => Math.abs(iv.xmin - zIv.xmin) <= 1e-12 && iv.text !== ''
+              (iv) => Math.abs(iv.xmin - zIv.xmin) <= TIME_EPS && iv.text !== ''
             );
             const targetR = hasLabeledRight
               ? dx[cR] + Math.min(36, Math.ceil(halfNeed * 0.65))
@@ -1087,8 +1264,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (tm.kind !== 'intervalTier') continue;
       for (const iv of tm.normalIvs) {
         if (iv.xmax <= vMin || iv.xmin >= vMax) continue;
-        const aIdx = iv.xmin < vMin ? 0 : tToIdx.get(Math.max(vMin, iv.xmin));
-        const bIdx = iv.xmax > vMax ? numCols : tToIdx.get(Math.min(vMax, iv.xmax));
+        const aIdx = iv.xmin < vMin ? 0 : snapIdx(Math.max(vMin, iv.xmin));
+        const bIdx = iv.xmax > vMax ? numCols : snapIdx(Math.min(vMax, iv.xmax));
         if (aIdx !== undefined && bIdx !== undefined && bIdx - aIdx >= 2) {
           const ivW = prefW[bIdx] - prefW[aIdx];
           const spanRatio = ivW / Math.max(1, availWRest);
@@ -1240,7 +1417,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       : baseSpecH
     : 0;
   const ANCHOR_H = showSpec ? 8 : 0;
-  const LINEAR_H = showSpec ? WAVE_H + SPEC_H + ANCHOR_H : hasAudio ? 34 : 11;
+  const LINEAR_H = showSpec ? WAVE_H + SPEC_H + ANCHOR_H : showWave ? 34 : 11;
 
   // Helper for P0-4: does any visible IntervalTier start a non-empty interval at `breakT`?
   const hasNonEmptyOnsetAt = (breakT: number): boolean => {
@@ -1249,7 +1426,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const tm = tierMeta[ti];
       if (tm.kind !== 'intervalTier') continue;
       for (const iv of tm.normalIvs) {
-        if (Math.abs(iv.xmin - breakT) <= 1e-12 && iv.text !== '') {
+        if (Math.abs(iv.xmin - breakT) <= TIME_EPS && iv.text !== '') {
           return true;
         }
       }
@@ -1645,7 +1822,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const minEndpointGap = Math.ceil(18 * fontScale);
       const tickOrder = spineCols.map((col, idx) => {
         let prio = 0;
-        if (col.t === tg.xmin || col.t === tg.xmax) prio = 4;
+        if (Math.abs(col.t - tg.xmin) <= TIME_EPS || Math.abs(col.t - tg.xmax) <= TIME_EPS) prio = 4;
         else if (idx === 0 || idx === spineCols.length - 1) prio = 3;
         else if (col.usage >= 3) prio = 2;
         else if (col.usage >= 2) prio = 1;
@@ -1677,7 +1854,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (tm.kind !== 'textTier') continue;
       for (const pt of tm.finitePts) {
         const t = pt.number;
-        if ((bandIndex === 0 ? t >= startT : t > startT) && t <= endT && !tToIdx.has(t)) {
+        if ((bandIndex === 0 ? t >= startT - TIME_EPS : t > startT) && t <= endT + TIME_EPS && snapIdx(t) === undefined) {
           isoTimeSet.add(t);
         }
       }
@@ -1686,7 +1863,9 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     const isoLabels: string[] = hideTicks
       ? isoTimes.map(() => '')
       : isoTimes.map(
-          (t) => globalIsoLabelMap.get(t) ?? formatDisplayTick(t, tickPrecision, tickFixedDecimals)
+          (t) =>
+            globalIsoLabelMap.get(t) ??
+            formatDisplayTick(t - timeOffset, tickPrecision, tickFixedDecimals)
         );
     const isolatedPointTicks: IsolatedPointTick[] = [];
     const isoTickGap = Math.ceil(19 * fontScale);
@@ -1744,7 +1923,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const isTierLinear = tierScale === 'linear';
       const xForT = (t: number) => {
         if (isTierLinear) return linearXForTime(t);
-        const gi = tToIdx.get(t);
+        const gi = snapIdx(t);
         if (gi !== undefined && gi >= b.startIdx && gi <= b.endIdx) return xForGlobalIdx(gi);
         return elasticXLocal(t);
       };
@@ -1754,9 +1933,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         const baseLaneH = Math.round(32 * fontScale);
         const laneMaxH = new Array<number>(tm.laneCount).fill(baseLaneH);
         for (const iv of tm.normalIvs) {
-          if (iv.xmax <= startT || iv.xmin >= endT) continue;
-          const clippedLeft = iv.xmin < startT;
-          const clippedRight = iv.xmax > endT;
+          const ivMinT = snapT(iv.xmin);
+          const ivMaxT = snapT(iv.xmax);
+          if (ivMaxT <= startT || ivMinT >= endT) continue;
+          const clippedLeft = ivMinT < startT;
+          const clippedRight = ivMaxT > endT;
           const x0 = clippedLeft ? originX : xForT(iv.xmin);
           const x1 = clippedRight ? originX + bandContentW : xForT(iv.xmax);
           const w = Math.max(1.5, x1 - x0);
@@ -1773,8 +1954,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             : baseLaneH;
           if (needH > laneMaxH[iv.lane]) laneMaxH[iv.lane] = needH;
 
-          const segT0 = Math.max(iv.xmin, startT);
-          const segT1 = Math.min(iv.xmax, endT);
+          const segT0 = Math.max(ivMinT, startT);
+          const segT1 = Math.min(ivMaxT, endT);
           const linW = Math.max(0, linearXForTime(segT1) - linearXForTime(segT0));
           let hasCollapsedCol = false;
           for (let c = b.startIdx; c < b.endIdx; c++) {
@@ -1802,7 +1983,10 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         }
 
         const visibleZeros: VisibleZero[] = tm.zeroIvs
-          .filter((iv) => (bandIndex === 0 ? iv.xmin >= startT : iv.xmin > startT) && iv.xmin <= endT)
+          .filter((iv) => {
+            const zt = snapT(iv.xmin);
+            return (bandIndex === 0 ? zt >= startT : zt > startT) && zt <= endT;
+          })
           .map((iv) => ({
             iv,
             x: xForT(iv.xmin),
@@ -1851,13 +2035,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
 
       const maxFlagW = Math.min(184, Math.max(88, bandContentW));
       const visiblePts: VisiblePoint[] = tm.finitePts
-        .filter(
-          (pt) =>
-            (includeStartBoundary ? pt.number >= startT : pt.number > startT) &&
-            (deferEndBoundary ? pt.number < endT : pt.number <= endT)
-        )
+        .filter((pt) => {
+          const pT = snapT(pt.number);
+          return (
+            (includeStartBoundary ? pT >= startT : pT > startT) &&
+            (deferEndBoundary ? pT < endT : pT <= endT)
+          );
+        })
         .map((pt) => {
-          const x = isTierLinear ? linearXForTime(pt.number) : elasticXLocal(pt.number);
+          const x = isTierLinear ? linearXForTime(pt.number) : xForT(pt.number);
           const rich =
             pt.mark !== ''
               ? layoutRichText(pt.mark, Math.max(48, maxFlagW - 10), ptFontMeasure, mode, effectiveRichOpts)
@@ -2128,9 +2314,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         analysis: legendConfig.analysis,
         maxFreq: legendConfig.maxFreq,
         specStrategy: legendConfig.specStrategy,
+        waveformOpacity: legendConfig.waveformOpacity,
         specOpacity: legendConfig.specOpacity,
         pitchOpacity: legendConfig.pitchOpacity,
         formantOpacity: legendConfig.formantOpacity,
+        f0ScaleMode: legendConfig.f0ScaleMode,
         trigraphMode: legendConfig.trigraphMode,
         hideMetaSymbols: legendConfig.hideMetaSymbols,
         hideStretchCues: legendConfig.hideStretchCues
@@ -2158,6 +2346,9 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     captionHeight,
     scaleBarExtraH,
     hideTicks,
+    tickPrecision,
+    tickFixedDecimals,
+    zeroTimeOffset: timeOffset,
     isTinyView,
     scaleMode,
     effectiveScaleMode,

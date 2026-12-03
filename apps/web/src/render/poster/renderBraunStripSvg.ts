@@ -207,7 +207,7 @@ function renderRamsAnalogDial(opts: {
   const { idPfx, cx, cy, radius, normVal, hasValue, title, valStr, minLbl, maxLbl, pureVisual } = opts;
   const startDeg = 135.0;
   const sweepDeg = 270.0;
-  const clampedNorm = clamp(normVal, 0, 1);
+  const clampedNorm = hasValue ? clamp(normVal, 0, 1) : 0;
   const ptrDeg = startDeg + clampedNorm * sweepDeg;
 
   const ptAt = (r: number, deg: number): [number, number] => {
@@ -244,11 +244,11 @@ function renderRamsAnalogDial(opts: {
     );
   }
 
-  // 4. Signal Orange precision pointer needle + counterweight tail
+  // 4. Signal Orange precision pointer needle + counterweight tail (parked at zero-stop when inactive)
   const [nx0, ny0] = ptAt(-7.0, ptrDeg);
   const [nx1, ny1] = ptAt(radius - 8.0, ptrDeg);
   parts.push(
-    `<line x1="${fmtNum(nx0)}" y1="${fmtNum(ny0)}" x2="${fmtNum(nx1)}" y2="${fmtNum(ny1)}" stroke="${hasValue ? BRAUN.orange : BRAUN.slate}" stroke-width="1.85" stroke-linecap="round"/>`
+    `<line x1="${fmtNum(nx0)}" y1="${fmtNum(ny0)}" x2="${fmtNum(nx1)}" y2="${fmtNum(ny1)}" stroke="${hasValue ? BRAUN.orange : BRAUN.slate}"${hasValue ? '' : ' stroke-opacity="0.45"'} stroke-width="1.85" stroke-linecap="round"/>`
   );
 
   // 5. Center machined spindle cap
@@ -261,7 +261,7 @@ function renderRamsAnalogDial(opts: {
   if (!pureVisual) {
     parts.push(
       `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 18.5)}" text-anchor="middle" font-size="6.8" font-weight="600" letter-spacing="0.5" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(title)}</text>`,
-      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 23.5)}" text-anchor="middle" font-size="10.2" font-weight="700" letter-spacing="0.2" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(valStr)}</text>`,
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 23.5)}" text-anchor="middle" font-size="10.2" font-weight="700" letter-spacing="0.2" fill="${hasValue ? BRAUN.graphite : BRAUN.slate}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${escapeXml(valStr)}</text>`,
       `<text x="${fmtNum(cx - radius + 8)}" y="${fmtNum(cy + radius - 6)}" text-anchor="start" font-size="5.6" font-weight="600" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(minLbl)}</text>`,
       `<text x="${fmtNum(cx + radius - 8)}" y="${fmtNum(cy + radius - 6)}" text-anchor="end" font-size="5.6" font-weight="600" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(maxLbl)}</text>`
     );
@@ -289,7 +289,8 @@ function renderBraunCircleGrille(xStart: number, xEnd: number, yStart: number, y
 }
 
 /**
- * Pick the primary lexical/syllable tier and secondary IPA/phoneme tier from selected interval tiers.
+ * Pick the primary and secondary interval tiers strictly preserving the user's selected
+ * `intervalTierIndices` order (up to 2 tracks). Returns nulls when 0 tiers are selected.
  */
 function selectStripTiers(intervalTiers: Tier[]): {
   primaryTier: Tier | null;
@@ -299,37 +300,9 @@ function selectStripTiers(intervalTiers: Tier[]): {
   if (intervalTiers.length === 0) {
     return { primaryTier: null, secondaryTier: null, isPhonemeChild: false };
   }
-  const nonVad = intervalTiers.filter((t) => !isAuxiliaryVadTier(t));
-  const pool = nonVad.length > 0 ? nonVad : intervalTiers;
 
-  const nonIpa = pool.filter((t) => !isTierIpaLike(t));
-  const ipaTiers = pool.filter((t) => isTierIpaLike(t));
-
-  // Prefer a syllable/word tier as primary; if multiple non-IPA tiers exist, pick the one with finest non-silent granularity (e.g. syllable over sentence)
-  let primaryTier: Tier = pool[0];
-  if (nonIpa.length === 1) {
-    primaryTier = nonIpa[0];
-  } else if (nonIpa.length >= 2) {
-    const sylCandidate = nonIpa.find((t) => /syl|word|词|音节|字|token/i.test(t.name || ''));
-    if (sylCandidate) {
-      primaryTier = sylCandidate;
-    } else {
-      // Pick the non-IPA tier with the highest non-silent interval count
-      primaryTier = [...nonIpa].sort((a, b) => {
-        const ca = a.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
-        const cb = b.intervals.filter((iv) => !isSilentOrPauseToken(iv.text)).length;
-        return cb - ca;
-      })[0];
-    }
-  }
-
-  // Pick secondary tier: prefer IPA tier, else another non-primary tier
-  let secondaryTier: Tier | null = null;
-  if (ipaTiers.length > 0 && ipaTiers[0] !== primaryTier) {
-    secondaryTier = ipaTiers[0];
-  } else {
-    secondaryTier = pool.find((t) => t !== primaryTier) ?? null;
-  }
+  const primaryTier = intervalTiers[0];
+  const secondaryTier = intervalTiers[1] ?? null;
 
   let isPhonemeChild = false;
   if (secondaryTier && isTierIpaLike(secondaryTier)) {
@@ -410,13 +383,42 @@ function buildTelemetryHighlights(opts: {
   const { primaryTier, secondaryTier, indexedPoints, tMin, tMax } = opts;
   const ipaTier = secondaryTier && isTierIpaLike(secondaryTier) ? secondaryTier : null;
 
-  if (primaryTier && primaryTier.kind === 'intervalTier') {
-    const activeIvs = primaryTier.intervals.filter((iv) => {
-      if (iv.xmax <= tMin + 1e-4 || iv.xmin >= tMax - 1e-4) return false;
-      return !isSilentOrPauseToken(iv.text) && formatPosterCellText(iv.text) !== '';
-    });
+  const activeIvs =
+    primaryTier && primaryTier.kind === 'intervalTier'
+      ? primaryTier.intervals.filter((iv) => {
+          if (iv.xmax <= tMin + 1e-4 || iv.xmin >= tMax - 1e-4) return false;
+          return !isSilentOrPauseToken(iv.text) && formatPosterCellText(iv.text) !== '';
+        })
+      : [];
 
-    // 1. Bilingual CJK + English Code-Switch Detection (1:1 match with Python poster!)
+  // 1. Keep point cards visible whenever a point tier has active points (never swallowed by codeswitch mode)
+  if (indexedPoints.length > 0) {
+    const step = indexedPoints.length <= 5 ? 1 : indexedPoints.length / 5;
+    const chosenPts: IndexedPointEntry[] = [];
+    for (let i = 0; i < Math.min(5, indexedPoints.length); i++) {
+      chosenPts.push(indexedPoints[Math.min(indexedPoints.length - 1, Math.floor(i * step))]);
+    }
+    const highlightSpans: Array<{ t0: number; t1: number }> = [];
+    const cards: TelemetryCard[] = chosenPts.map((pt) => {
+      const host = activeIvs.find((iv) => pt.time >= iv.xmin - 0.02 && pt.time <= iv.xmax + 0.02);
+      const t0 = host ? Math.max(tMin, host.xmin) : Math.max(tMin, pt.time - 0.06);
+      const t1 = host ? Math.min(tMax, host.xmax) : Math.min(tMax, pt.time + 0.06);
+      highlightSpans.push({ t0, t1 });
+      const rawIpa = gatherIpaForSpan(ipaTier, t0, t1);
+      return {
+        tag: `PT-${pt.badge}`,
+        word: pt.shortLabel || pt.rawMark,
+        ipa: rawIpa ? `/${rawIpa}/` : pt.fullLabel !== pt.shortLabel ? pt.fullLabel : '',
+        t0,
+        t1,
+        durMs: Math.max(1, Math.round((t1 - t0) * 1000))
+      };
+    });
+    return { mode: 'points', highlightSpans, cards };
+  }
+
+  if (primaryTier && primaryTier.kind === 'intervalTier') {
+    // 2. Bilingual CJK + English Code-Switch Detection (when no point tier is active)
     const hasCjk = hasCjkText(activeIvs);
     const latinIvs = activeIvs.filter((iv) => isPureLatinToken(formatPosterCellText(iv.text)));
     if (hasCjk && latinIvs.length > 0) {
@@ -453,32 +455,6 @@ function buildTelemetryHighlights(opts: {
         };
       });
       return { mode: 'codeswitch', highlightSpans, cards };
-    }
-
-    // 2. Point-tier driven highlights if points exist
-    if (indexedPoints.length > 0) {
-      const step = indexedPoints.length <= 5 ? 1 : indexedPoints.length / 5;
-      const chosenPts: IndexedPointEntry[] = [];
-      for (let i = 0; i < Math.min(5, indexedPoints.length); i++) {
-        chosenPts.push(indexedPoints[Math.min(indexedPoints.length - 1, Math.floor(i * step))]);
-      }
-      const highlightSpans: Array<{ t0: number; t1: number }> = [];
-      const cards: TelemetryCard[] = chosenPts.map((pt, idx) => {
-        const host = activeIvs.find((iv) => pt.time >= iv.xmin - 0.02 && pt.time <= iv.xmax + 0.02);
-        const t0 = host ? Math.max(tMin, host.xmin) : Math.max(tMin, pt.time - 0.06);
-        const t1 = host ? Math.min(tMax, host.xmax) : Math.min(tMax, pt.time + 0.06);
-        highlightSpans.push({ t0, t1 });
-        const rawIpa = gatherIpaForSpan(ipaTier, t0, t1);
-        return {
-          tag: `PT-${String(idx + 1).padStart(2, '0')}`,
-          word: pt.shortLabel || pt.rawMark,
-          ipa: rawIpa ? `/${rawIpa}/` : pt.fullLabel !== pt.shortLabel ? pt.fullLabel : '',
-          t0,
-          t1,
-          durMs: Math.max(1, Math.round((t1 - t0) * 1000))
-        };
-      });
-      return { mode: 'points', highlightSpans, cards };
     }
 
     // 3. General monolingual TextGrid: pick up to 5 longest/prominent content intervals evenly across utterance
@@ -562,16 +538,23 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
       ? { tierIdx: config.pointTierIndex, tier: tg.tiers[config.pointTierIndex] }
       : null;
 
+  // Preserve original sorted point index BEFORE filtering empty marks so pointNotes keys align 1:1 with PosterModal
   const indexedPoints: IndexedPointEntry[] = pointTier
     ? pointTier.tier.points
-        .filter((pt) => pt.number >= tMin - 1e-7 && pt.number <= tMax + 1e-7 && resolvePosterText(pt.mark) !== '')
+        .filter((pt) => pt.number >= tMin - 1e-7 && pt.number <= tMax + 1e-7)
         .sort((a, b) => a.number - b.number)
-        .map((pt, idx) => {
-          const customNote = config.copy.pointNotes[String(idx)];
+        .map((pt, origIdx) => ({ pt, origIdx }))
+        .filter(
+          ({ pt, origIdx }) =>
+            resolvePosterText(pt.mark) !== '' ||
+            Boolean((config.copy.pointNotes[String(origIdx)] || '').trim())
+        )
+        .map(({ pt, origIdx }) => {
+          const customNote = config.copy.pointNotes[String(origIdx)];
           const hm = humanizePosterPointMark(pt.mark, customNote);
           return {
-            idx,
-            badge: String(idx + 1).padStart(2, '0'),
+            idx: origIdx,
+            badge: String(origIdx + 1).padStart(2, '0'),
             time: pt.number,
             rawMark: pt.mark,
             shortLabel: hm.shortTag || resolvePosterText(pt.mark),
@@ -660,7 +643,10 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
     instrumentParts.push(`<rect x="${xL}" y="63" width="103" height="18" fill="${BRAUN.orange}"/>`);
 
     if (!config.pureVisual) {
-      const kHzStr = audioSampleRate > 0 ? `${(audioSampleRate / 1000).toFixed(1).replace(/\.0$/, '')} KHZ` : 'TEXTGRID';
+      const kHzStr =
+        hasAudio && audioSampleRate > 0
+          ? `${(audioSampleRate / 1000).toFixed(1).replace(/\.0$/, '')} KHZ`
+          : 'TEXTGRID';
       editorialParts.push(
         `<text x="${xL + 51.5}" y="72.4" text-anchor="middle" dominant-baseline="central" font-size="8.4" font-weight="700" letter-spacing="0.6" fill="${BRAUN.creamKo}" font-family="${escapeXml(POSTER_MONO_STACK)}">BRAUN · TG-03</text>`,
         `<text x="${xL + 113}" y="75.5" font-size="7.3" font-weight="600" letter-spacing="0.5" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">KRONBERG PRECISION CHART RECORDER  ·  ${escapeXml(kHzStr)}</text>`
@@ -717,8 +703,14 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
     }
 
     // Center-Right Bay (x = 495..738): Dual Flush-Mounted Dieter Rams Analog Rotary Dials
-    const peakNorm = metrics.peakDb !== null ? (metrics.peakDb + 30.0) / 30.0 : 0.08;
-    const f0Norm = metrics.meanF0 !== null ? (metrics.meanF0 - 50.0) / 250.0 : 0.12;
+    const extMetrics = metrics as PosterAcousticMetrics & { medianF0?: number | null; meanF0?: number | null };
+    const hasMedianMetric = 'medianF0' in extMetrics && extMetrics.medianF0 !== undefined;
+    const rawF0 = hasMedianMetric ? (extMetrics.medianF0 ?? null) : (extMetrics.meanF0 ?? null);
+    const pitchEnabled = hasAudio && config.showPitch;
+    const activeF0 = pitchEnabled && rawF0 !== null && Number.isFinite(rawF0) ? rawF0 : null;
+    const peakActive = hasAudio && metrics.peakDb !== null && Number.isFinite(metrics.peakDb);
+    const peakNorm = peakActive && metrics.peakDb !== null ? (metrics.peakDb + 30.0) / 30.0 : 0;
+    const f0Norm = activeF0 !== null ? (activeF0 - 50.0) / 250.0 : 0;
     instrumentParts.push(
       renderRamsAnalogDial({
         idPfx,
@@ -726,9 +718,9 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
         cy: 162,
         radius: 56,
         normVal: peakNorm,
-        hasValue: metrics.peakDb !== null,
+        hasValue: peakActive,
         title: 'PEAK dBFS',
-        valStr: metrics.peakDb !== null ? metrics.peakDb.toFixed(2) : '—',
+        valStr: peakActive && metrics.peakDb !== null ? metrics.peakDb.toFixed(2) : '—',
         minLbl: '-30',
         maxLbl: '0dB',
         pureVisual: config.pureVisual
@@ -739,9 +731,9 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
         cy: 162,
         radius: 56,
         normVal: f0Norm,
-        hasValue: metrics.meanF0 !== null,
-        title: 'MED F0 HZ',
-        valStr: metrics.meanF0 !== null ? metrics.meanF0.toFixed(1) : '—',
+        hasValue: activeF0 !== null,
+        title: hasMedianMetric ? 'MED F0 HZ' : 'MEAN F0 HZ',
+        valStr: !pitchEnabled ? 'OFF' : activeF0 !== null ? activeF0.toFixed(1) : '—',
         minLbl: '50',
         maxLbl: '300',
         pureVisual: config.pureVisual
@@ -956,13 +948,20 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
     }
 
     // 4. Track Structural Borders & Time Ruler Ticks
+    const hasIntervalTrack = Boolean(primaryTier && primaryTier.kind === 'intervalTier');
+    const yRulerBase = hasIntervalTrack ? yIpa1 : yWave1;
+    const yRulerLbl = hasIntervalTrack ? yRuler : yWave1 + 15;
     acousticParts.push(
       `<rect x="${passX0}" y="${fmtNum(ySpec0)}" width="${passSpanW}" height="${fmtNum(specH)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.86" stroke-width="0.8"/>`,
       `<rect x="${passX0}" y="${fmtNum(yWave0)}" width="${passSpanW}" height="${fmtNum(waveH)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.82" stroke-width="0.6"/>`,
       `<line x1="${passX0}" y1="${fmtNum(yWmid)}" x2="${passX1}" y2="${fmtNum(yWmid)}" stroke="${BRAUN.graphite}" stroke-opacity="0.34" stroke-width="0.45" stroke-dasharray="1.5 2.5"/>`,
-      `<rect x="${passX0}" y="${fmtNum(ySyl0)}" width="${passSpanW}" height="${fmtNum(yIpa1 - ySyl0)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.85" stroke-width="0.72"/>`,
-      ...(secondaryTier
-        ? [`<line x1="${passX0}" y1="${fmtNum(ySyl1)}" x2="${passX1}" y2="${fmtNum(ySyl1)}" stroke="${BRAUN.graphite}" stroke-opacity="0.78" stroke-width="0.65"/>`]
+      ...(hasIntervalTrack
+        ? [
+            `<rect x="${passX0}" y="${fmtNum(ySyl0)}" width="${passSpanW}" height="${fmtNum(yIpa1 - ySyl0)}" fill="none" stroke="${BRAUN.graphite}" stroke-opacity="0.85" stroke-width="0.72"/>`,
+            ...(secondaryTier
+              ? [`<line x1="${passX0}" y1="${fmtNum(ySyl1)}" x2="${passX1}" y2="${fmtNum(ySyl1)}" stroke="${BRAUN.graphite}" stroke-opacity="0.78" stroke-width="0.65"/>`]
+              : [])
+          ]
         : [])
     );
 
@@ -975,7 +974,7 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
       const px = clamp(tToX(tv), passX0, passX1);
       const isMaj = Math.abs(tv / majorStep - Math.round(tv / majorStep)) < 1e-2;
       acousticParts.push(
-        `<line x1="${fmtNum(px)}" y1="${fmtNum(yIpa1)}" x2="${fmtNum(px)}" y2="${fmtNum(yIpa1 + (isMaj ? 6.5 : 3.0))}" stroke="${BRAUN.graphite}" stroke-opacity="0.82" stroke-width="${isMaj ? '0.8' : '0.45'}"/>`
+        `<line x1="${fmtNum(px)}" y1="${fmtNum(yRulerBase)}" x2="${fmtNum(px)}" y2="${fmtNum(yRulerBase + (isMaj ? 6.5 : 3.0))}" stroke="${BRAUN.graphite}" stroke-opacity="0.82" stroke-width="${isMaj ? '0.8' : '0.45'}"/>`
       );
       if (isMaj && !config.pureVisual) {
         const lbl = `${tv.toFixed(1)}s`;
@@ -983,7 +982,7 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
         const tx = clamp(px, passX0 + lw * 0.5, passX1 - lw * 0.5);
         if (tx - lw * 0.5 >= lastLabelRight + 6) {
           acousticParts.push(
-            `<text x="${fmtNum(tx)}" y="${fmtNum(yRuler)}" text-anchor="middle" font-size="6.5" font-weight="500" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(lbl)}</text>`
+            `<text x="${fmtNum(tx)}" y="${fmtNum(yRulerLbl)}" text-anchor="middle" font-size="6.5" font-weight="500" fill="${BRAUN.slate}" font-family="${escapeXml(POSTER_MONO_STACK)}">${escapeXml(lbl)}</text>`
           );
           lastLabelRight = tx + lw * 0.5;
         }
@@ -1119,11 +1118,12 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
     // Optional Point Tier Pinhead Needles along the spectrogram/waveform bridge
     if (indexedPoints.length > 0) {
       const passPts = indexedPoints.filter((pt) => pt.time >= tStart - 1e-4 && pt.time <= tEnd + 1e-4);
+      const pinTipY = hasIntervalTrack ? ySyl0 : yWave1 + 5;
       for (const pt of passPts) {
         const px = clamp(tToX(pt.time), passX0, passX1);
         pointParts.push(
-          `<line x1="${fmtNum(px)}" y1="${fmtNum(yWave1)}" x2="${fmtNum(px)}" y2="${fmtNum(ySyl0)}" stroke="${BRAUN.orange}" stroke-width="0.9"/>`,
-          `<circle cx="${fmtNum(px)}" cy="${fmtNum(ySyl0)}" r="2.2" fill="${BRAUN.orange}"/>`
+          `<line x1="${fmtNum(px)}" y1="${fmtNum(yWave1)}" x2="${fmtNum(px)}" y2="${fmtNum(pinTipY)}" stroke="${BRAUN.orange}" stroke-width="0.9"/>`,
+          `<circle cx="${fmtNum(px)}" cy="${fmtNum(pinTipY)}" r="2.2" fill="${BRAUN.orange}"/>`
         );
       }
     }
@@ -1164,7 +1164,10 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
         : telemetry.mode === 'points'
           ? 'EVENT TELEMETRY LOG  ·  声学标点事件索引'
           : 'ACOUSTIC TELEMETRY LOG  ·  重点声学节点索引';
-    const matCount = `${telemetry.cards.length} TOKENS DETECTED  ·  ORANGE HIGHLIGHTS`;
+    const matCount =
+      telemetry.mode === 'points'
+        ? `${telemetry.cards.length} / ${indexedPoints.length} POINTS  ·  ORANGE HIGHLIGHTS`
+        : `${telemetry.cards.length} TOKENS DETECTED  ·  ORANGE HIGHLIGHTS`;
 
     editorialParts.push(
       `<text x="${passX0}" y="${matTop + 16}" font-size="9.0" font-weight="700" letter-spacing="0.4" fill="${BRAUN.graphite}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(matTitle)}</text>`,

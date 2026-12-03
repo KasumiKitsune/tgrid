@@ -10,7 +10,6 @@ import {
 } from '../exporter';
 import type { EditorSelection } from '../renderScoreSvg';
 import {
-  BAUHAUS_R_SPEC0,
   BAUHAUS_R_SPEC1,
   BAUHAUS_START_DEG,
   BAUHAUS_TOTAL_DEG,
@@ -21,19 +20,23 @@ import {
   VINYL_R_WAVE_IN,
   VINYL_START_DEG,
   VINYL_TOTAL_DEG,
+  cleanPosterTierName,
   derivePosterAutoCopy,
   extractPolarWaveformBins,
   extractVoicedPitchRuns,
   isAuxiliaryVadTier,
+  isSilentOrPauseToken,
   isTierIpaLike,
   parseWaveformPathToBins,
-  solvePolarLayout,
+  resolvePosterText,
   tierHasCombiningMarks
 } from './polarSolver';
 import { renderPolarSpectrogramRaster } from './polarSpectrogram';
 import {
   computePosterAcousticMetrics,
-  fetchPosterSpecMatrix
+  fetchPosterSpecMatrix,
+  type PosterAcousticMetrics,
+  type PosterSpecMatrix
 } from './posterAcoustics';
 import { renderBauhausPosterSvg } from './renderBauhausSvg';
 import { renderBraunStripPosterSvg } from './renderBraunStripSvg';
@@ -42,6 +45,9 @@ import { renderRisographPosterSvg } from './renderRisographSvg';
 import { renderVinylPosterSvg } from './renderVinylSvg';
 import {
   POSTER_TEMPLATE_ORDER,
+  type PolarDiscRasterResult,
+  type PolarLayout,
+  type PolarPointPlacement,
   type PolarRingBand,
   type PosterPrefs,
   type PosterRangeMode,
@@ -165,8 +171,159 @@ export function resolvePosterTimeRange(
   return { tMin, tMax, duration: Math.max(1e-4, tMax - tMin) };
 }
 
+interface PosterAcousticBundle {
+  slicedTg: TextGrid;
+  specMatrix: PosterSpecMatrix | null;
+  discRaster: PolarDiscRasterResult | null;
+  waveformBins: Array<[number, number]> | null;
+  f0Runs: Array<Array<{ t: number; normF0: number }>>;
+  metrics: PosterAcousticMetrics;
+}
+
+const MAX_POSTER_ACOUSTIC_CACHE = 6;
+const posterAcousticCache = new Map<string, PosterAcousticBundle>();
+const objectIds = new WeakMap<object, number>();
+let nextObjectId = 1;
+
+function getObjectId(obj: object | null | undefined): number {
+  if (!obj) return 0;
+  let id = objectIds.get(obj);
+  if (id === undefined) {
+    id = nextObjectId++;
+    objectIds.set(obj, id);
+  }
+  return id;
+}
+
+function setPosterAcousticCache(key: string, bundle: PosterAcousticBundle): void {
+  if (posterAcousticCache.has(key)) {
+    posterAcousticCache.delete(key);
+  }
+  posterAcousticCache.set(key, bundle);
+  while (posterAcousticCache.size > MAX_POSTER_ACOUSTIC_CACHE) {
+    const oldestKey = posterAcousticCache.keys().next().value;
+    if (oldestKey !== undefined) posterAcousticCache.delete(oldestKey);
+    else break;
+  }
+}
+
+function buildPolarLayoutMeta(params: {
+  template: 'vinyl' | 'bauhaus';
+  tg: TextGrid;
+  tMin: number;
+  tMax: number;
+  intervalTierIndices: number[];
+  pointTierIndex: number | null;
+  pointNotes: Record<string, string>;
+  cx: number;
+  cy: number;
+}): PolarLayout {
+  const { template, tg, tMin, tMax, intervalTierIndices, pointTierIndex, pointNotes, cx, cy } = params;
+  const duration = Math.max(1e-4, tMax - tMin);
+  const startDeg = template === 'vinyl' ? VINYL_START_DEG : BAUHAUS_START_DEG;
+  const totalDeg = template === 'vinyl' ? VINYL_TOTAL_DEG : BAUHAUS_TOTAL_DEG;
+  const endDeg = startDeg + totalDeg;
+
+  const rings: PolarRingBand[] = intervalTierIndices
+    .filter((idx) => idx >= 0 && idx < tg.tiers.length && tg.tiers[idx].kind === 'intervalTier')
+    .slice(0, 6)
+    .map((tierIdx, ringIndex) => {
+      const tier = tg.tiers[tierIdx];
+      return {
+        tierIdx,
+        ringIndex,
+        name: cleanPosterTierName(tier.name, `层 ${ringIndex + 1}`),
+        rIn: 0,
+        rOut: 0,
+        rMid: 0,
+        fontSize: 10,
+        isIpaLike: isTierIpaLike(tier),
+        hasCombining: tierHasCombiningMarks(tier)
+      };
+    });
+
+  let ring0IsUmbrella = false;
+  if (rings.length >= 3 && !isAuxiliaryVadTier(tg.tiers[rings[0].tierIdx])) {
+    const r0Tier = tg.tiers[rings[0].tierIdx];
+    const r1Tier = tg.tiers[rings[1].tierIdx];
+    const r0Active = r0Tier.intervals.filter(
+      (iv) => iv.xmax > tMin + 1e-8 && iv.xmin < tMax - 1e-8 && !isSilentOrPauseToken(iv.text)
+    );
+    const r1Active = r1Tier.intervals.filter(
+      (iv) => iv.xmax > tMin + 1e-8 && iv.xmin < tMax - 1e-8 && !isSilentOrPauseToken(iv.text)
+    );
+    if (r0Active.length <= 2 && r1Active.length >= Math.max(4, r0Active.length * 3)) {
+      const cov = r0Active.reduce(
+        (acc, iv) => acc + Math.max(0, Math.min(tMax, iv.xmax) - Math.max(tMin, iv.xmin)),
+        0
+      );
+      if (cov / duration > 0.55) {
+        ring0IsUmbrella = true;
+      }
+    }
+  }
+
+  const pointTier =
+    pointTierIndex !== null &&
+    pointTierIndex >= 0 &&
+    pointTierIndex < tg.tiers.length &&
+    tg.tiers[pointTierIndex].kind === 'textTier'
+      ? tg.tiers[pointTierIndex]
+      : null;
+
+  const points: PolarPointPlacement[] = [];
+  if (pointTier) {
+    const rawPts = pointTier.points
+      .filter((pt) => pt.number >= tMin - 1e-7 && pt.number <= tMax + 1e-7)
+      .sort((a, b) => a.number - b.number);
+    for (let i = 0; i < rawPts.length; i++) {
+      const pt = rawPts[i];
+      points.push({
+        idx: i,
+        time: pt.number,
+        rawMark: pt.mark,
+        mark: resolvePosterText(pt.mark) || `P${i + 1}`,
+        note: (pointNotes[String(i)] || '').trim(),
+        trueAngleDeg: 0,
+        badgeAngleDeg: 0
+      });
+    }
+  }
+
+  return {
+    template,
+    cx,
+    cy,
+    startDeg,
+    totalDeg,
+    endDeg,
+    tMin,
+    tMax,
+    duration,
+    bnds: [],
+    cols: [],
+    thetaLin: [],
+    thetaVar: [],
+    rings,
+    pointTierIdx: pointTier ? pointTierIndex : null,
+    pointTierName: pointTier ? cleanPosterTierName(pointTier.name, '标点层') : null,
+    points,
+    rTone: 0,
+    rTimeAxis: 0,
+    rPlatter: 0,
+    rBadge: 0,
+    rBridgeOut: 0,
+    ring0IsUmbrella,
+    wordBoundaries: [],
+    sylBoundaries: [],
+    broadBoundaries: []
+  };
+}
+
 /**
  * Main entry: renders the complete artistic voiceprint poster SVG (preview or full export quality).
+ * Decouples heavy acoustic/spectrogram raster synthesis from lightweight copy/text SVG assembly
+ * via a bounded LRU cache so copy/pureVisual edits do not recompute acoustic rasters.
  */
 export async function renderPoster(input: PosterRenderInput): Promise<PosterResult> {
   const { bridge, tg, config, previewMode } = input;
@@ -178,45 +335,165 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
     input.selection
   );
 
-  // Slice to active time range while preserving original tier indices 1:1
-  const [slicedTg] = await Promise.all([
-    bridge.sliceTextGrid(tg, { tMin, tMax }),
-    ensureIpaFontsLoaded(['sans'])
-  ]);
-  await prefetchTrigraphCache(slicedTg, bridge);
-
   const isEmblem = config.framing === 'emblem_1_1';
   const sampleRate = input.audioSampleRate || input.analysis?.sampleRate || 0;
   const maxFreq = input.maxFreq || 8000;
+  const isPolarTemplate = config.template === 'vinyl' || config.template === 'bauhaus';
+  const cx = config.template === 'vinyl' ? 450.0 : isEmblem ? 450.0 : 472.0;
+  const cy = config.template === 'vinyl' ? (isEmblem ? 478.0 : 568.0) : isEmblem ? 560.0 : 574.0;
 
-  // Extract waveform bins (shared across all 5 templates)
-  const extractWaveform = async (nBins: number): Promise<Array<[number, number]> | null> => {
-    if (!input.hasAudio || !config.showWaveform) return null;
-    let bins = extractPolarWaveformBins(input.audioBuffer, input.audioOffset, tMin, tMax, nBins);
-    if (!bins && input.analysis) {
-      try {
-        const wfPath = await bridge.computeWaveformPath(
-          input.analysis.sessionId,
-          [{ x0: 0, x1: nBins, t0: tMin, t1: tMax, collapsed: false }],
-          0,
-          100
-        );
-        bins = parseWaveformPathToBins(wfPath, 0, 100, nBins);
-      } catch {
-        bins = null;
+  const dynKey = input.dynRange ?? '';
+  const f0Key = input.f0RangeOverride
+    ? `${input.f0RangeOverride.floor}:${input.f0RangeOverride.ceil}`
+    : 'auto';
+  const analysisKey = input.analysis
+    ? `${input.analysis.sessionId}:${getObjectId(input.analysis)}:${input.analysis.f0Floor}:${input.analysis.f0Ceil}:${input.analysis.pitchTrack?.length ?? 0}`
+    : '0';
+
+  const acousticCacheKey = [
+    getObjectId(tg),
+    tg.tiers.length,
+    input.hasAudio ? 1 : 0,
+    getObjectId(input.audioBuffer),
+    analysisKey,
+    input.audioOffset,
+    sampleRate,
+    tMin.toFixed(6),
+    tMax.toFixed(6),
+    config.template,
+    config.framing,
+    config.bgMode,
+    config.showSpectrogram ? 1 : 0,
+    config.showWaveform ? 1 : 0,
+    config.showPitch ? 1 : 0,
+    dynKey,
+    maxFreq,
+    f0Key,
+    previewMode ? 1 : 0
+  ].join('|');
+
+  let bundle = posterAcousticCache.get(acousticCacheKey);
+  if (bundle) {
+    // Refresh LRU order
+    setPosterAcousticCache(acousticCacheKey, bundle);
+  } else {
+    // Slice to active time range while preserving original tier indices 1:1
+    const [slicedTg] = await Promise.all([
+      bridge.sliceTextGrid(tg, { tMin, tMax }),
+      ensureIpaFontsLoaded(['sans'])
+    ]);
+    await prefetchTrigraphCache(slicedTg, bridge);
+
+    const extractWaveform = async (nBins: number): Promise<Array<[number, number]> | null> => {
+      if (!input.hasAudio || !config.showWaveform) return null;
+      let bins = extractPolarWaveformBins(input.audioBuffer, input.audioOffset, tMin, tMax, nBins);
+      if (!bins && input.analysis) {
+        try {
+          const wfPath = await bridge.computeWaveformPath(
+            input.analysis.sessionId,
+            [{ x0: 0, x1: nBins, t0: tMin, t1: tMax, collapsed: false }],
+            0,
+            100
+          );
+          bins = parseWaveformPathToBins(wfPath, 0, 100, nBins);
+        } catch {
+          bins = null;
+        }
       }
-    }
-    return bins;
-  };
+      return bins;
+    };
 
-  // Voiced F0 pitch runs (shared across all 5 templates)
-  const f0Runs =
-    input.hasAudio && config.showPitch
-      ? extractVoicedPitchRuns(input.analysis, tMin, tMax, input.f0RangeOverride)
-      : [];
+    const f0Runs =
+      input.hasAudio && config.showPitch
+        ? extractVoicedPitchRuns(input.analysis, tMin, tMax, input.f0RangeOverride)
+        : [];
+
+    if (!isPolarTemplate) {
+      const [specMatrix, waveformBins] = await Promise.all([
+        config.showSpectrogram && input.hasAudio && input.analysis
+          ? fetchPosterSpecMatrix({
+              bridge,
+              analysis: input.analysis,
+              hasAudio: input.hasAudio,
+              showSpectrogram: config.showSpectrogram,
+              tMin,
+              tMax,
+              maxFreq,
+              dynRange: input.dynRange ?? 54,
+              previewMode
+            })
+          : Promise.resolve(null),
+        extractWaveform(previewMode ? 360 : 540)
+      ]);
+      const metrics =
+        config.template === 'braun_strip'
+          ? computePosterAcousticMetrics({
+              hasAudio: input.hasAudio,
+              audioBuffer: input.audioBuffer,
+              audioOffset: input.audioOffset,
+              analysis: input.analysis,
+              tMin,
+              tMax
+            })
+          : { peakDb: null, meanF0: null, medianF0: null };
+
+      bundle = {
+        slicedTg,
+        specMatrix,
+        discRaster: null,
+        waveformBins,
+        f0Runs,
+        metrics
+      };
+    } else {
+      // Bauhaus inner radius scaled so `R_SPEC1 / BAUHAUS_R_SPEC1` covers full `[96..189]` radial span
+      const bauhausSpecIn = (96.0 / 189.0) * BAUHAUS_R_SPEC1;
+      const [discRaster, waveformBins] = await Promise.all([
+        config.showSpectrogram && input.hasAudio && input.analysis
+          ? renderPolarSpectrogramRaster({
+              style: config.template,
+              bridge,
+              analysis: input.analysis,
+              hasAudio: input.hasAudio,
+              showSpectrogram: config.showSpectrogram,
+              tMin,
+              tMax,
+              maxFreq,
+              dynRange: input.dynRange ?? (config.template === 'vinyl' ? 60 : 52),
+              previewMode,
+              cx,
+              cy,
+              startDeg: config.template === 'vinyl' ? VINYL_START_DEG : BAUHAUS_START_DEG,
+              totalDeg: config.template === 'vinyl' ? VINYL_TOTAL_DEG : BAUHAUS_TOTAL_DEG,
+              rLabel: VINYL_R_LABEL,
+              rWaveIn: VINYL_R_WAVE_IN,
+              rSpecIn: config.template === 'vinyl' ? VINYL_R_SPEC_IN : bauhausSpecIn,
+              rSpecOut: config.template === 'vinyl' ? VINYL_R_SPEC_OUT : BAUHAUS_R_SPEC1,
+              rVinylEdge: VINYL_R_VINYL_EDGE
+            })
+          : Promise.resolve(null),
+        extractWaveform(
+          config.template === 'vinyl' ? (previewMode ? 480 : 720) : previewMode ? 420 : 620
+        )
+      ]);
+
+      bundle = {
+        slicedTg,
+        specMatrix: null,
+        discRaster,
+        waveformBins,
+        f0Runs,
+        metrics: { peakDb: null, meanF0: null, medianF0: null }
+      };
+    }
+
+    setPosterAcousticCache(acousticCacheKey, bundle);
+  }
+
+  const { slicedTg, specMatrix, discRaster, waveformBins, f0Runs, metrics } = bundle;
 
   // --------------------------------------------------------------------------
-  // Branch A: New Hybrid Templates (`braun_strip`, `folding_fan`, `risograph`)
+  // Branch A: Linear & Fan Templates (`braun_strip`, `folding_fan`, `risograph`)
   // --------------------------------------------------------------------------
   if (
     config.template === 'braun_strip' ||
@@ -231,7 +508,7 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
         return {
           tierIdx,
           ringIndex,
-          name: tier.name || `层 ${ringIndex + 1}`,
+          name: cleanPosterTierName(tier.name, `层 ${ringIndex + 1}`),
           rIn: 0,
           rOut: 0,
           rMid: 0,
@@ -261,21 +538,6 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
       audioSampleRate: sampleRate
     });
 
-    const [specMatrix, waveformBins] = await Promise.all([
-      fetchPosterSpecMatrix({
-        bridge,
-        analysis: input.analysis,
-        hasAudio: input.hasAudio,
-        showSpectrogram: config.showSpectrogram,
-        tMin,
-        tMax,
-        maxFreq,
-        dynRange: input.dynRange ?? 54,
-        previewMode
-      }),
-      extractWaveform(previewMode ? 360 : 540)
-    ]);
-
     const rendered =
       config.template === 'braun_strip'
         ? renderBraunStripPosterSvg({
@@ -287,14 +549,7 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
             specMatrix,
             waveformBins,
             f0Runs,
-            metrics: computePosterAcousticMetrics({
-              hasAudio: input.hasAudio,
-              audioBuffer: input.audioBuffer,
-              audioOffset: input.audioOffset,
-              analysis: input.analysis,
-              tMin,
-              tMax
-            }),
+            metrics,
             hasAudio: input.hasAudio,
             audioSampleRate: sampleRate,
             maxFreq,
@@ -349,10 +604,7 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
   // --------------------------------------------------------------------------
   // Branch B: Polar Exhibition Templates (`vinyl`, `bauhaus`)
   // --------------------------------------------------------------------------
-  const cx = config.template === 'vinyl' ? 450.0 : isEmblem ? 450.0 : 472.0;
-  const cy = config.template === 'vinyl' ? (isEmblem ? 478.0 : 568.0) : isEmblem ? 560.0 : 574.0;
-
-  const layout = solvePolarLayout({
+  const layout = buildPolarLayoutMeta({
     template: config.template,
     tg: slicedTg,
     tMin,
@@ -376,35 +628,6 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
     audioSampleRate: sampleRate
   });
 
-  // 1. Polar spectrogram / vinyl disc raster (inline Blob Worker + preview cache)
-  const discRaster = await renderPolarSpectrogramRaster({
-    style: config.template,
-    bridge,
-    analysis: input.analysis,
-    hasAudio: input.hasAudio,
-    showSpectrogram: config.showSpectrogram,
-    tMin,
-    tMax,
-    maxFreq,
-    dynRange: input.dynRange ?? (config.template === 'vinyl' ? 60 : 52),
-    previewMode,
-    cx,
-    cy,
-    startDeg: config.template === 'vinyl' ? VINYL_START_DEG : BAUHAUS_START_DEG,
-    totalDeg: config.template === 'vinyl' ? VINYL_TOTAL_DEG : BAUHAUS_TOTAL_DEG,
-    rLabel: VINYL_R_LABEL,
-    rWaveIn: VINYL_R_WAVE_IN,
-    rSpecIn: config.template === 'vinyl' ? VINYL_R_SPEC_IN : BAUHAUS_R_SPEC0,
-    rSpecOut: config.template === 'vinyl' ? VINYL_R_SPEC_OUT : BAUHAUS_R_SPEC1,
-    rVinylEdge: VINYL_R_VINYL_EDGE
-  });
-
-  // 2. Polar waveform bins (direct AudioBuffer extraction with Rust path fallback)
-  const waveformBins = await extractWaveform(
-    config.template === 'vinyl' ? (previewMode ? 480 : 720) : previewMode ? 420 : 620
-  );
-
-  // 3. Assemble full SVG poster
   const rendered =
     config.template === 'vinyl'
       ? renderVinylPosterSvg({
@@ -453,112 +676,6 @@ export async function renderPosterPreview(input: PosterRenderInput): Promise<Pos
 }
 
 
-const physicalTileCache = new Map<string, HTMLCanvasElement>();
-
-/**
- * Synthesize a seamless 256x256 procedural substrate tile (46-deg raking paper fibers
- * or brushed anodized aluminum) for high-res PNG/PDF export, while keeping SVG 100% vector.
- */
-function getPhysicalSubstrateTile(template: string): HTMLCanvasElement | null {
-  const cached = physicalTileCache.get(template);
-  if (cached) return cached;
-  if (typeof document === 'undefined') return null;
-  const N = 256;
-  const tile = document.createElement('canvas');
-  tile.width = N;
-  tile.height = N;
-  const tctx = tile.getContext('2d');
-  if (!tctx) return null;
-
-  // Deterministic LCG PRNG for reproducible archival paper tooth
-  let seed = template === 'folding_fan' ? 1127 : template === 'braun_strip' ? 1962 : template === 'bauhaus' ? 1923 : 2026;
-  const rand = (): number => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return seed / 4294967296;
-  };
-
-  const hField = new Float32Array(N * N);
-  for (let i = 0; i < N * N; i++) {
-    hField[i] = (rand() - 0.5) * 2.0;
-  }
-
-  // Fast separable 1D box blur (periodic wrap) to create directional fibers + medium pulp tooth
-  const isHorizontalFiber = template === 'folding_fan' || template === 'braun_strip';
-  const rx = isHorizontalFiber ? 6 : 2;
-  const ry = isHorizontalFiber ? 1 : 2;
-  const tmp = new Float32Array(N * N);
-  const smooth = new Float32Array(N * N);
-  const wx = rx * 2 + 1;
-  const wy = ry * 2 + 1;
-
-  for (let y = 0; y < N; y++) {
-    const row = y * N;
-    for (let x = 0; x < N; x++) {
-      let acc = 0;
-      for (let k = -rx; k <= rx; k++) {
-        acc += hField[row + ((x + k + N) % N)];
-      }
-      tmp[row + x] = acc / wx;
-    }
-  }
-  for (let y = 0; y < N; y++) {
-    for (let x = 0; x < N; x++) {
-      let acc = 0;
-      for (let k = -ry; k <= ry; k++) {
-        acc += tmp[((y + k + N) % N) * N + x];
-      }
-      smooth[y * N + x] = acc / wy;
-    }
-  }
-
-  const img = tctx.createImageData(N, N);
-  const data = img.data;
-  const strength = template === 'braun_strip' ? 11.0 : template === 'risograph' ? 18.0 : 14.5;
-  const cos46 = Math.cos((46 * Math.PI) / 180);
-  const sin46 = Math.sin((46 * Math.PI) / 180);
-
-  for (let y = 0; y < N; y++) {
-    const yPrev = ((y - 1 + N) % N) * N;
-    const yNext = ((y + 1) % N) * N;
-    const row = y * N;
-    for (let x = 0; x < N; x++) {
-      const gx = smooth[row + ((x + 1) % N)] - smooth[row + ((x - 1 + N) % N)];
-      const gy = smooth[yNext + x] - smooth[yPrev + x];
-      const raking = gx * cos46 + gy * sin46;
-      const tooth = smooth[row + x] * 0.55 + hField[row + x] * 0.22;
-      const v = Math.max(216, Math.min(255, Math.round(244 + (raking * 1.45 + tooth * 0.55) * strength)));
-      const off = (row + x) * 4;
-      data[off] = v;
-      data[off + 1] = Math.max(214, v - (template === 'braun_strip' ? 0 : 1));
-      data[off + 2] = Math.max(210, v - (template === 'braun_strip' ? 1 : 3));
-      data[off + 3] = 255;
-    }
-  }
-  tctx.putImageData(img, 0, 0);
-  physicalTileCache.set(template, tile);
-  return tile;
-}
-
-function applyPhysicalPrintFinish(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  template: string,
-  bgMode: string
-): void {
-  if (bgMode === 'transparent') return;
-  const tile = getPhysicalSubstrateTile(template);
-  if (!tile) return;
-  const pat = ctx.createPattern(tile, 'repeat');
-  if (!pat) return;
-  ctx.save();
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.globalAlpha = template === 'braun_strip' ? 0.55 : 0.72;
-  ctx.fillStyle = pat;
-  ctx.fillRect(0, 0, w, h);
-  ctx.restore();
-}
-
 export async function renderPosterPngBlob(input: PosterRenderInput): Promise<{
   blob: Blob;
   width: number;
@@ -592,7 +709,6 @@ export async function renderPosterPngBlob(input: PosterRenderInput): Promise<{
           return;
         }
         ctx.drawImage(img, 0, 0, w, h);
-        applyPhysicalPrintFinish(ctx, w, h, input.config.template, input.config.bgMode);
         URL.revokeObjectURL(url);
         canvas.toBlob((blob) => {
           if (!blob) {
@@ -700,8 +816,23 @@ export async function copyPosterPngToClipboard(
   if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) {
     throw new Error('当前环境不支持复制图片到剪贴板');
   }
-  const png = await renderPosterPngBlob(input);
-  await navigator.clipboard.write([new ClipboardItem({ 'image/png': png.blob })]);
+  // Start rendering synchronously and pass Promise<Blob> into ClipboardItem before any await
+  // so Safari / macOS WKWebView user-activation gesture tokens do not expire during rasterization.
+  const pngPromise = renderPosterPngBlob(input);
+  const blobPromise = pngPromise.then((res) => res.blob);
+  blobPromise.catch(() => {});
+
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'NotAllowedError') {
+      throw err;
+    }
+    const png = await pngPromise;
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png.blob })]);
+  }
+
+  const png = await pngPromise;
   return { width: png.width, height: png.height };
 }
 
@@ -752,7 +883,6 @@ export async function exportPosterPdf(input: PosterRenderInput): Promise<{
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
-        applyPhysicalPrintFinish(ctx, w, h, input.config.template, input.config.bgMode);
         URL.revokeObjectURL(url);
         canvas.toBlob(
           (blob) => {

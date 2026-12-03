@@ -22,6 +22,12 @@ export interface PosterTemplateMeta {
   sweepDeg: number;
   paperColor: string;
   accentColor: string;
+  maxIntervalTiers: number;
+  supportsTierReorder: boolean;
+  supportsPointTier: boolean;
+  supportsFooter: boolean;
+  supportsBgSeed: boolean;
+  supportsPureVisual: boolean;
 }
 
 export const POSTER_TEMPLATE_ORDER: PosterTemplateId[] = [
@@ -41,7 +47,13 @@ export const POSTER_TEMPLATE_REGISTRY: Record<PosterTemplateId, PosterTemplateMe
     layoutKind: 'polar',
     sweepDeg: 324,
     paperColor: '#F4F0E8',
-    accentColor: '#D64028'
+    accentColor: '#D64028',
+    maxIntervalTiers: 2,
+    supportsTierReorder: true,
+    supportsPointTier: true,
+    supportsFooter: true,
+    supportsBgSeed: false,
+    supportsPureVisual: true
   },
   bauhaus: {
     id: 'bauhaus',
@@ -51,7 +63,13 @@ export const POSTER_TEMPLATE_REGISTRY: Record<PosterTemplateId, PosterTemplateMe
     layoutKind: 'polar',
     sweepDeg: 224,
     paperColor: '#F2ECE1',
-    accentColor: '#1B4F9C'
+    accentColor: '#1B4F9C',
+    maxIntervalTiers: 1,
+    supportsTierReorder: false,
+    supportsPointTier: true,
+    supportsFooter: true,
+    supportsBgSeed: false,
+    supportsPureVisual: true
   },
   braun_strip: {
     id: 'braun_strip',
@@ -61,7 +79,13 @@ export const POSTER_TEMPLATE_REGISTRY: Record<PosterTemplateId, PosterTemplateMe
     layoutKind: 'linear',
     sweepDeg: 0,
     paperColor: '#EAE9E4',
-    accentColor: '#E84A27'
+    accentColor: '#E84A27',
+    maxIntervalTiers: 2,
+    supportsTierReorder: true,
+    supportsPointTier: true,
+    supportsFooter: true,
+    supportsBgSeed: false,
+    supportsPureVisual: true
   },
   folding_fan: {
     id: 'folding_fan',
@@ -71,7 +95,13 @@ export const POSTER_TEMPLATE_REGISTRY: Record<PosterTemplateId, PosterTemplateMe
     layoutKind: 'polar',
     sweepDeg: 135,
     paperColor: '#F7F5EE',
-    accentColor: '#2D666B'
+    accentColor: '#2D666B',
+    maxIntervalTiers: 6,
+    supportsTierReorder: true,
+    supportsPointTier: true,
+    supportsFooter: true,
+    supportsBgSeed: true,
+    supportsPureVisual: true
   },
   risograph: {
     id: 'risograph',
@@ -81,7 +111,13 @@ export const POSTER_TEMPLATE_REGISTRY: Record<PosterTemplateId, PosterTemplateMe
     layoutKind: 'linear',
     sweepDeg: 0,
     paperColor: '#F8F4EA',
-    accentColor: '#FF5277'
+    accentColor: '#FF5277',
+    maxIntervalTiers: 3,
+    supportsTierReorder: true,
+    supportsPointTier: true,
+    supportsFooter: true,
+    supportsBgSeed: false,
+    supportsPureVisual: true
   }
 };
 

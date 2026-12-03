@@ -149,6 +149,8 @@ export function svgEl(
   return node;
 }
 
+export type F0ScaleMode = 'hz' | 'log' | 'semitone' | 't-value';
+
 export interface LegendCatalogItem {
   key: string;
   zh: string;
@@ -166,6 +168,7 @@ export const LEGEND_CATALOG: Array<{ key: string; zh: string; en: string }> = [
   { key: 'stretch', zh: '短音段加宽显示', en: 'Widened short segment' },
   { key: 'collapsed-pause', zh: '长静音省略 (≥0.5 s)', en: 'Folded silence (≥0.5 s)' },
   { key: 'continuation', zh: '跨行延续区间', en: 'Wrapped continuation' },
+  { key: 'waveform', zh: '声波波形', en: 'Acoustic waveform' },
   { key: 'spectrogram', zh: '宽带语谱图', en: 'Broadband spectrogram' },
   { key: 'pitch-f0', zh: '基频曲线 (F₀)', en: 'Pitch contour (F₀)' },
   { key: 'formants', zh: '共振峰 (F₁–F₃)', en: 'Formants (F₁–F₃)' },
@@ -248,6 +251,63 @@ export function resolveScreenCueOpacities(
   return { spec: 1, pitch: 0.6, formant: 0 };
 }
 
+export interface AcousticLayerOpacityOpts {
+  showWaveform?: boolean;
+  showSpectrogram?: boolean;
+  showPitch?: boolean;
+  showFormants?: boolean;
+  cueMode?: 'auto' | 'pitch' | 'formant' | 'plain';
+  selectionKind?: string | null;
+}
+
+export interface AcousticLayerOpacities {
+  waveform: number;
+  spec: number;
+  pitch: number;
+  formant: number;
+}
+
+/**
+ * Resolves independent acoustic layer opacities so Spectrogram + F0 + Formants + Waveform
+ * can be combined freely in publication figures with crisp academic contrast.
+ */
+export function resolveAcousticLayerOpacities(
+  opts: AcousticLayerOpacityOpts
+): AcousticLayerOpacities {
+  const base = resolveScreenCueOpacities(opts.cueMode ?? 'auto', opts.selectionKind);
+  const waveform = opts.showWaveform === false ? 0 : 1;
+
+  const hasExplicitAcousticToggles =
+    opts.showSpectrogram !== undefined ||
+    opts.showPitch !== undefined ||
+    opts.showFormants !== undefined;
+
+  if (!hasExplicitAcousticToggles) {
+    return {
+      waveform,
+      spec: base.spec,
+      pitch: base.pitch,
+      formant: base.formant
+    };
+  }
+
+  const wantSpec = opts.showSpectrogram ?? base.spec > 0.001;
+  const wantPitch = opts.showPitch ?? base.pitch > 0.001;
+  const wantFormants = opts.showFormants ?? base.formant > 0.001;
+
+  const pitch = wantPitch ? 1 : 0;
+  const formant = wantFormants ? 0.92 : 0;
+  let spec = 0;
+  if (wantSpec) {
+    if (wantPitch && wantFormants) spec = 0.82;
+    else if (wantPitch) spec = 0.86;
+    else if (wantFormants) spec = 0.92;
+    else spec = 1;
+  }
+
+  return { waveform, spec, pitch, formant };
+}
+
 function richHasMetaTokens(rich: RichTextLayout | null): boolean {
   if (!rich) return false;
   for (const line of rich.lines) {
@@ -265,9 +325,11 @@ export interface CollectLegendOpts {
   hideMetaSymbols?: boolean;
   trigraphMode?: 'ipa-only' | 'dual' | 'raw-only';
   specStrategy?: string;
+  waveformOpacity?: number;
   specOpacity?: number;
   pitchOpacity?: number;
   formantOpacity?: number;
+  f0ScaleMode?: F0ScaleMode;
   cueMode?: 'auto' | 'pitch' | 'formant' | 'plain';
   selectionKind?: string | null;
   hasAudio?: boolean;
@@ -287,14 +349,16 @@ export function collectActiveLegendItems(
   const trigraphMode = opts.trigraphMode || (isExport ? 'ipa-only' : 'dual');
   const specStrategy = opts.specStrategy || 'raster';
   const effectiveScaleMode = layout.scaleMode || 'elastic';
+  const f0ScaleMode: F0ScaleMode = opts.f0ScaleMode || 'hz';
 
-  let { specOpacity, pitchOpacity, formantOpacity } = opts;
+  let { waveformOpacity, specOpacity, pitchOpacity, formantOpacity } = opts;
   if (!isExport && (specOpacity === undefined || pitchOpacity === undefined || formantOpacity === undefined)) {
     const sc = resolveScreenCueOpacities(opts.cueMode || 'auto', opts.selectionKind);
     specOpacity ??= sc.spec;
     pitchOpacity ??= sc.pitch;
     formantOpacity ??= sc.formant;
   }
+  waveformOpacity ??= 1;
   specOpacity ??= 1;
   pitchOpacity ??= 0.6;
   formantOpacity ??= 0;
@@ -306,6 +370,14 @@ export function collectActiveLegendItems(
   const analysis = opts.analysis || null;
   const maxFreq = opts.maxFreq || 5000;
   const hasSpecBand = hasAudio && layout.bands.some((b) => b.specH > 0);
+  const hasWaveBand =
+    hasAudio &&
+    waveformOpacity > 0.001 &&
+    layout.bands.some((b) => (b.specH > 0 ? b.waveH > 0 : b.linearH >= 24));
+
+  if (hasWaveBand) {
+    flags['waveform'] = true;
+  }
 
   if (hasSpecBand && analysis && specStrategy !== 'curves-only' && specOpacity > 0.001) {
     flags['spectrogram'] = true;
@@ -417,11 +489,25 @@ export function collectActiveLegendItems(
   const items: LegendCatalogItem[] = [];
   for (const spec of LEGEND_CATALOG) {
     if (!flags[spec.key]) continue;
+    let zh = spec.zh;
+    let en = spec.en;
+    if (spec.key === 'pitch-f0') {
+      if (f0ScaleMode === 'log') {
+        zh = '基频曲线 (F₀, 对数 Hz)';
+        en = 'Pitch contour (F₀, log Hz)';
+      } else if (f0ScaleMode === 'semitone') {
+        zh = '基频曲线 (F₀, 半音 st)';
+        en = 'Pitch contour (F₀, st)';
+      } else if (f0ScaleMode === 't-value') {
+        zh = '基频曲线 (五度值 T)';
+        en = 'Pitch contour (T-value 1–5)';
+      }
+    }
     const item: LegendCatalogItem = {
       key: spec.key,
-      zh: spec.zh,
-      en: spec.en,
-      label: lang === 'en' ? spec.en : spec.zh
+      zh,
+      en,
+      label: lang === 'en' ? en : zh
     };
     if (spec.key === 'spectrogram') {
       item.swatchVariant = specStrategy === 'contour' ? 'contour' : 'raster';
@@ -785,6 +871,7 @@ export function renderBand0AxisLabels(
     lang: 'zh' | 'en';
     hasAudio: boolean;
     showSpec: boolean;
+    showWaveform?: boolean;
     hideTicks: boolean;
     padX: number;
     isTinyView: boolean;
@@ -804,6 +891,7 @@ export function renderBand0AxisLabels(
   const fontSize = (opts.isTinyView ? 8.5 : 9) * opts.fScale;
   const font = `${fontSize.toFixed(1)}px ${SANS_FONT_STACK}`;
   const isEn = opts.lang === 'en';
+  const showWave = opts.showWaveform ?? true;
   const pickFit = (full: string, compact: string, minFullW: number) => {
     if (gutterW >= minFullW && measurePx(full, font) <= gutterAvail) return full;
     if (measurePx(compact, font) <= gutterAvail) return compact;
@@ -815,11 +903,13 @@ export function renderBand0AxisLabels(
     : pickFit(isEn ? 'Time (s)' : '时间 (s)', 't (s)', isEn ? 62 : 58);
 
   let physicalTrack: string | null = null;
-  if (!opts.hasAudio) {
-    physicalTrack = pickFit(isEn ? 'True time (1:1)' : '原始时间 (1:1)', '1:1', isEn ? 68 : 66);
+  if (!opts.hasAudio || !showWave) {
+    if (!opts.showSpec) {
+      physicalTrack = pickFit(isEn ? 'True time (1:1)' : '原始时间 (1:1)', '1:1', isEn ? 68 : 66);
+    }
   } else if (!opts.showSpec) {
     physicalTrack = pickFit(isEn ? 'Waveform (1:1)' : '波形 (1:1)', isEn ? 'Wave' : '波形', isEn ? 72 : 52);
-  } else {
+  } else if (band.waveH > 0) {
     physicalTrack = pickFit(isEn ? 'Waveform' : '波形', isEn ? 'Wave' : '波', isEn ? 50 : 24);
   }
 
@@ -1029,6 +1119,13 @@ export function renderSwatchSVG(
     svgEl('polygon', { points: `${x + 1},${y + 3.2} ${x + 5},${y + 6} ${x + 1},${y + 8.8}`, fill: pal.mutedAlt }, g);
     svgEl('polygon', { points: `${x + 21},${y + 3.2} ${x + 17},${y + 6} ${x + 21},${y + 8.8}`, fill: pal.mutedAlt }, g);
     svgEl('line', { x1: x + 7.5, y1: y + 6, x2: x + 14.5, y2: y + 6, stroke: pal.faint, 'stroke-width': sw(0.9), 'stroke-dasharray': '1.6 1.6' }, g);
+  } else if (key === 'waveform') {
+    svgEl('rect', { x: x + 1, y: y + 1, width: 20, height: 10, fill: pal.waveBg, stroke: pal.rule, 'stroke-width': sw(0.75) }, g);
+    svgEl('line', { x1: x + 1.5, y1: y + 6, x2: x + 20.5, y2: y + 6, stroke: pal.waveMid, 'stroke-width': sw(0.6) }, g);
+    const waveBars: Array<[number, number]> = [[3.5, 1.4], [6, 3.1], [8.5, 4.0], [11, 2.5], [13.5, 3.7], [16, 2.1], [18.5, 1.2]];
+    for (const [bx, bh] of waveBars) {
+      svgEl('line', { x1: x + bx, y1: y + 6 - bh, x2: x + bx, y2: y + 6 + bh, stroke: pal.waveFill, 'stroke-width': sw(1.15) }, g);
+    }
   } else if (key === 'spectrogram') {
     if (item.swatchVariant === 'contour') {
       svgEl('rect', { x: x + 1, y: y + 1, width: 20, height: 10, fill: pal.paper, stroke: pal.ink, 'stroke-width': sw(0.85) }, g);

@@ -284,9 +284,17 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     return () => cancelAnimationFrame(raf);
   }, [open]);
 
+  const activeTemplateMeta = POSTER_TEMPLATE_REGISTRY[prefs.template];
+  const maxIntervalTiers = activeTemplateMeta.maxIntervalTiers;
+  const effectivePureVisual = activeTemplateMeta.supportsPureVisual && prefs.pureVisual;
+  const effectivePointTierIndex = activeTemplateMeta.supportsPointTier ? pointTierIndex : null;
+
   const activeIntervalTierIndices = useMemo(
-    () => orderedIntervalTiers.filter((idx) => enabledIntervalTiers.includes(idx)).slice(0, 6),
-    [orderedIntervalTiers, enabledIntervalTiers]
+    () =>
+      orderedIntervalTiers
+        .filter((idx) => enabledIntervalTiers.includes(idx))
+        .slice(0, maxIntervalTiers),
+    [orderedIntervalTiers, enabledIntervalTiers, maxIntervalTiers]
   );
 
   const activeRange = useMemo(
@@ -295,60 +303,124 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
   );
 
   const activePointsForNotes = useMemo(() => {
-    if (pointTierIndex === null) return [];
-    const tier = tg.tiers[pointTierIndex];
+    if (effectivePointTierIndex === null) return [];
+    const tier = tg.tiers[effectivePointTierIndex];
     if (!tier || tier.kind !== 'textTier') return [];
     return tier.points
       .filter((pt) => pt.number >= activeRange.tMin - 1e-7 && pt.number <= activeRange.tMax + 1e-7)
       .sort((a, b) => a.number - b.number)
       .slice(0, 30);
-  }, [tg.tiers, pointTierIndex, activeRange.tMin, activeRange.tMax]);
+  }, [tg.tiers, effectivePointTierIndex, activeRange.tMin, activeRange.tMax]);
 
-  const buildInput = useCallback(
-    (previewMode: boolean): PosterRenderInput => {
-      const config: PosterConfig = {
-        ...prefs,
-        intervalTierIndices: activeIntervalTierIndices,
-        pointTierIndex,
-        copy: copyOverrides
-      };
-      return {
-        bridge: getPlatformBridge(),
-        tg,
-        filename,
-        config,
-        previewMode,
-        viewDomain,
-        playRange,
-        selection,
-        hasAudio,
-        audioBuffer,
-        audioOffset,
-        audioSampleRate: audioSampleRate || analysis?.sampleRate || 0,
-        analysis,
-        maxFreq,
-        f0RangeOverride: resolveF0RangeOverride(f0RangeMode, f0RangeCustom)
-      };
-    },
+  const f0RangeOverride = useMemo(
+    () => resolveF0RangeOverride(f0RangeMode, f0RangeCustom),
+    [f0RangeMode, f0RangeCustom]
+  );
+
+  const {
+    template: prefTemplate,
+    framing: prefFraming,
+    bgMode: prefBgMode,
+    includeBleed: prefIncludeBleed,
+    rangeMode: prefRangeMode,
+    showSpectrogram: prefShowSpectrogram,
+    showWaveform: prefShowWaveform,
+    showPitch: prefShowPitch,
+    pngScale: prefPngScale,
+    bgSeed: prefBgSeed
+  } = prefs;
+
+  const effectiveCopy = useMemo<PosterCopyOverrides>(
+    () => ({
+      title: copyOverrides.title,
+      subtitle: copyOverrides.subtitle,
+      footer: activeTemplateMeta.supportsFooter ? copyOverrides.footer : '',
+      pointNotes: activeTemplateMeta.supportsPointTier ? copyOverrides.pointNotes : {}
+    }),
     [
-      prefs,
-      activeIntervalTierIndices,
-      pointTierIndex,
-      copyOverrides,
+      copyOverrides.title,
+      copyOverrides.subtitle,
+      copyOverrides.footer,
+      copyOverrides.pointNotes,
+      activeTemplateMeta.supportsFooter,
+      activeTemplateMeta.supportsPointTier
+    ]
+  );
+
+  // Exclude pngScale from previewInput so toggling 2×/3×/4× never re-renders the SVG preview
+  const previewInput = useMemo<PosterRenderInput>(() => {
+    const config: PosterConfig = {
+      template: prefTemplate,
+      framing: prefFraming,
+      bgMode: prefBgMode,
+      includeBleed: prefIncludeBleed,
+      rangeMode: prefRangeMode,
+      showSpectrogram: prefShowSpectrogram,
+      showWaveform: prefShowWaveform,
+      showPitch: prefShowPitch,
+      pngScale: 3,
+      pureVisual: effectivePureVisual,
+      bgSeed: activeTemplateMeta.supportsBgSeed ? prefBgSeed : undefined,
+      intervalTierIndices: activeIntervalTierIndices,
+      pointTierIndex: effectivePointTierIndex,
+      copy: effectiveCopy
+    };
+    return {
+      bridge: getPlatformBridge(),
       tg,
       filename,
+      config,
+      previewMode: true,
       viewDomain,
       playRange,
       selection,
       hasAudio,
       audioBuffer,
       audioOffset,
-      audioSampleRate,
+      audioSampleRate: audioSampleRate || analysis?.sampleRate || 0,
       analysis,
       maxFreq,
-      f0RangeMode,
-      f0RangeCustom
-    ]
+      f0RangeOverride
+    };
+  }, [
+    prefTemplate,
+    prefFraming,
+    prefBgMode,
+    prefIncludeBleed,
+    prefRangeMode,
+    prefShowSpectrogram,
+    prefShowWaveform,
+    prefShowPitch,
+    effectivePureVisual,
+    activeTemplateMeta.supportsBgSeed,
+    prefBgSeed,
+    activeIntervalTierIndices,
+    effectivePointTierIndex,
+    effectiveCopy,
+    tg,
+    filename,
+    viewDomain,
+    playRange,
+    selection,
+    hasAudio,
+    audioBuffer,
+    audioOffset,
+    audioSampleRate,
+    analysis,
+    maxFreq,
+    f0RangeOverride
+  ]);
+
+  const buildExportInput = useCallback(
+    (): PosterRenderInput => ({
+      ...previewInput,
+      previewMode: false,
+      config: {
+        ...previewInput.config,
+        pngScale: prefPngScale
+      }
+    }),
+    [previewInput, prefPngScale]
   );
 
   const recomputeBaseFit = useCallback((wPt: number, hPt: number) => {
@@ -401,14 +473,95 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     return () => ro.disconnect();
   }, [open, previewRes?.widthPt, previewRes?.heightPt, recomputeBaseFit]);
 
-  // Debounced live SVG proofing render
+  const acousticRenderKey = useMemo(
+    () =>
+      [
+        activeTabId,
+        collectionActiveIdx,
+        corpusActiveEntryId ?? '',
+        filename,
+        tg.tiers.length,
+        tg.xmin,
+        tg.xmax,
+        hasAudio ? 1 : 0,
+        audioName,
+        analysis?.sessionId ?? '',
+        audioBuffer ? 1 : 0,
+        audioOffset,
+        audioSampleRate,
+        maxFreq,
+        f0RangeOverride ? `${f0RangeOverride.floor}:${f0RangeOverride.ceil}` : 'auto',
+        prefTemplate,
+        prefFraming,
+        prefBgMode,
+        prefRangeMode,
+        activeRange.tMin.toFixed(6),
+        activeRange.tMax.toFixed(6),
+        prefShowSpectrogram ? 1 : 0,
+        prefShowWaveform ? 1 : 0,
+        prefShowPitch ? 1 : 0,
+        activeIntervalTierIndices.join(','),
+        effectivePointTierIndex ?? 'none'
+      ].join('|'),
+    [
+      activeTabId,
+      collectionActiveIdx,
+      corpusActiveEntryId,
+      filename,
+      tg.tiers.length,
+      tg.xmin,
+      tg.xmax,
+      hasAudio,
+      audioName,
+      analysis?.sessionId,
+      audioBuffer,
+      audioOffset,
+      audioSampleRate,
+      maxFreq,
+      f0RangeOverride,
+      prefTemplate,
+      prefFraming,
+      prefBgMode,
+      prefRangeMode,
+      activeRange.tMin,
+      activeRange.tMax,
+      prefShowSpectrogram,
+      prefShowWaveform,
+      prefShowPitch,
+      activeIntervalTierIndices,
+      effectivePointTierIndex
+    ]
+  );
+
+  const lastAcousticKeyRef = useRef<string>('');
+  const lastTgRef = useRef<typeof tg | null>(null);
+
+  // Debounced live SVG proofing render:
+  // ~90ms for copy/pureVisual/bgSeed edits (decoupled acoustic cache hit), ~180ms for acoustic/range edits
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      lastAcousticKeyRef.current = '';
+      lastTgRef.current = null;
+      return;
+    }
+    const isInitial = lastAcousticKeyRef.current === '';
+    const acousticChanged =
+      isInitial || lastAcousticKeyRef.current !== acousticRenderKey || lastTgRef.current !== tg;
+    const delayMs = isInitial ? 20 : acousticChanged ? 180 : 90;
+
     let cancelled = false;
-    setRendering(true);
+    if (acousticChanged) {
+      setRendering(true);
+    }
     const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      lastAcousticKeyRef.current = acousticRenderKey;
+      lastTgRef.current = tg;
+      if (!acousticChanged) {
+        setRendering(true);
+      }
       try {
-        const res = await renderPosterPreview(buildInput(true));
+        const res = await renderPosterPreview(previewInput);
         if (cancelled) return;
         setPreviewRes(res);
         recomputeBaseFit(res.widthPt, res.heightPt);
@@ -419,13 +572,13 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
       } finally {
         if (!cancelled) setRendering(false);
       }
-    }, 95);
+    }, delayMs);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, buildInput, recomputeBaseFit, showToast]);
+  }, [open, acousticRenderKey, tg, previewInput, recomputeBaseFit, showToast]);
 
   const zoomAt = useCallback((targetZoom: number, clientX?: number, clientY?: number) => {
     setZoom((prevZoom) => {
@@ -527,7 +680,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     if (busyAction) return;
     setBusyAction('svg');
     try {
-      const res = await exportPosterSvg(buildInput(false));
+      const res = await exportPosterSvg(buildExportInput());
       if (isTauriRuntime()) {
         if (res.savedPath) {
           const msg = `已导出矢量海报 (${res.filename})`;
@@ -552,7 +705,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     if (busyAction) return;
     setBusyAction('png');
     try {
-      const res = await exportPosterPng(buildInput(false));
+      const res = await exportPosterPng(buildExportInput());
       const suffix = res.scaleCapped ? ` · 自动降倍 ${res.effectiveScale}×` : '';
       const msg = `已导出声纹海报 (${res.width}×${res.height}${suffix})`;
       if (isTauriRuntime()) {
@@ -573,28 +726,32 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     }
   };
 
-  const handleCopyPng = async () => {
+  // Call copyPosterPngToClipboard synchronously from the click handler before any await
+  // so Safari / macOS WKWebView user-gesture activation tokens are preserved.
+  const handleCopyPng = () => {
     if (busyAction) return;
     setBusyAction('copy');
-    try {
-      const res = await copyPosterPngToClipboard(buildInput(false));
-      const msg = `已复制海报 PNG (${res.width}×${res.height}) 到剪贴板`;
-      flashReceipt(msg);
-      showToast(msg);
-    } catch (err) {
-      const msg = `复制 PNG 失败：${String(err)}`;
-      flashReceipt(msg, true);
-      showToast(msg, true);
-    } finally {
-      setBusyAction(null);
-    }
+    void copyPosterPngToClipboard(buildExportInput())
+      .then((res) => {
+        const msg = `已复制海报 PNG (${res.width}×${res.height}) 到剪贴板`;
+        flashReceipt(msg);
+        showToast(msg);
+      })
+      .catch((err) => {
+        const msg = `复制 PNG 失败：${String(err)}`;
+        flashReceipt(msg, true);
+        showToast(msg, true);
+      })
+      .finally(() => {
+        setBusyAction(null);
+      });
   };
 
   const handleExportPdf = async () => {
     if (busyAction) return;
     setBusyAction('pdf');
     try {
-      const res = await exportPosterPdf(buildInput(false));
+      const res = await exportPosterPdf(buildExportInput());
       const sizeStr = formatByteSize(res.bytes);
       const msg = isTauriRuntime()
         ? `已保存海报 PDF (${res.filename} · ${sizeStr})`
@@ -618,21 +775,23 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
   };
 
   const toggleIntervalTier = (tierIdx: number) => {
-    setEnabledIntervalTiers((prev) => {
-      if (prev.includes(tierIdx)) {
-        return prev.filter((i) => i !== tierIdx);
-      }
-      if (prev.length >= 6) {
-        showToast('海报版式最多同时映射 6 个区间层');
-        return prev;
-      }
-      return [...prev, tierIdx];
-    });
+    if (activeIntervalTierIndices.includes(tierIdx)) {
+      setEnabledIntervalTiers(activeIntervalTierIndices.filter((i) => i !== tierIdx));
+      return;
+    }
+    if (activeIntervalTierIndices.length >= maxIntervalTiers) {
+      showToast(`当前模板最多展示 ${maxIntervalTiers} 个区间层`);
+      return;
+    }
+    setEnabledIntervalTiers([...activeIntervalTierIndices, tierIdx]);
   };
 
   const moveOrderedTier = (pos: number, delta: -1 | 1) => {
     const nextPos = pos + delta;
     if (nextPos < 0 || nextPos >= orderedIntervalTiers.length) return;
+    if (enabledIntervalTiers.length > activeIntervalTierIndices.length) {
+      setEnabledIntervalTiers(activeIntervalTierIndices);
+    }
     setOrderedIntervalTiers((prev) => {
       const arr = [...prev];
       const tmp = arr[pos];
@@ -644,25 +803,27 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
 
   if (!open) return null;
 
-  const outW = previewRes ? Math.round(previewRes.widthPt * prefs.pngScale) : 0;
-  const outH = previewRes ? Math.round(previewRes.heightPt * prefs.pngScale) : 0;
-  const wMm = outW > 0 ? Math.round((outW / 300) * 25.4) : 0;
-  const hMm = outH > 0 ? Math.round((outH / 300) * 25.4) : 0;
+  const pxW = previewRes ? Math.round(previewRes.widthPt * prefs.pngScale) : 0;
+  const pxH = previewRes ? Math.round(previewRes.heightPt * prefs.pngScale) : 0;
+  const cmW = previewRes ? (previewRes.widthPt * 2.54) / 72 : 0;
+  const cmH = previewRes ? (previewRes.heightPt * 2.54) / 72 : 0;
+  const pngDpi = Math.round(prefs.pngScale * 72);
   const ratioLabel = prefs.framing === 'emblem_1_1' ? '1:1' : '3:4';
   const specSummary = previewRes
-    ? `${outW} × ${outH} px · 300 DPI · ${wMm} × ${hMm} mm · ${ratioLabel}${prefs.includeBleed ? ' (+3mm)' : ''}`
+    ? `${pxW} × ${pxH} px · ${cmW.toFixed(1)} × ${cmH.toFixed(1)} cm · ${pngDpi} DPI · ${ratioLabel}${prefs.includeBleed ? ' (+3mm)' : ''}`
     : '正在生成声纹海报预览…';
 
   const isLongDuration = activeRange.duration > 10.0;
   const isEmblem = prefs.framing === 'emblem_1_1';
-  const activeTemplateMeta = POSTER_TEMPLATE_REGISTRY[prefs.template];
   const isLinearTemplate = activeTemplateMeta.layoutKind === 'linear';
   const autoTitleDisplay = copyOverrides.title.trim() || previewRes?.autoCopy.title || '自动提取标题';
-  const customNoteCount = Object.values(copyOverrides.pointNotes).filter((v) => v.trim() !== '').length;
+  const customNoteCount = activeTemplateMeta.supportsPointTier
+    ? Object.values(copyOverrides.pointNotes).filter((v) => v.trim() !== '').length
+    : 0;
   const customCopyCount =
     (copyOverrides.title.trim() ? 1 : 0) +
     (copyOverrides.subtitle.trim() ? 1 : 0) +
-    (copyOverrides.footer.trim() ? 1 : 0) +
+    (activeTemplateMeta.supportsFooter && copyOverrides.footer.trim() ? 1 : 0) +
     customNoteCount;
 
   return (
@@ -848,6 +1009,41 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                   </button>
                 </div>
               </div>
+              {activeTemplateMeta.supportsBgSeed && (
+                <div className="export-sub-row">
+                  <span className="setting-label">构图随机种子</span>
+                  <div className="poster-seed-ctrl">
+                    <input
+                      type="number"
+                      min={0}
+                      max={9999999}
+                      step={1}
+                      className="poster-seed-input"
+                      aria-label="构图随机种子"
+                      value={prefs.bgSeed ?? 202612}
+                      onChange={(e) => {
+                        const raw = Number(e.target.value);
+                        if (Number.isFinite(raw)) {
+                          updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="compact"
+                      title="随机更换水墨山水构图种子"
+                      onClick={() => {
+                        const current = prefs.bgSeed ?? 202612;
+                        let nextSeed = Math.floor(Math.random() * 900000) + 100000;
+                        if (nextSeed === current) nextSeed += 1;
+                        updatePrefs({ bgSeed: nextSeed });
+                      }}
+                    >
+                      换一幅山水
+                    </button>
+                  </div>
+                </div>
+              )}
               <label className="export-check">
                 <input
                   type="checkbox"
@@ -924,26 +1120,43 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
               <div className="poster-acoustic-row">
                 <span className="setting-label">声学底图</span>
                 <div className="poster-acoustic-checks">
-                  <label className={`export-check${!hasAudio ? ' is-disabled' : ''}`}>
+                  <label
+                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                    title={!hasAudio ? '需加载音频后才能渲染频谱' : undefined}
+                  >
                     <input
                       type="checkbox"
                       disabled={!hasAudio}
                       checked={hasAudio && prefs.showSpectrogram}
                       onChange={(e) => updatePrefs({ showSpectrogram: e.target.checked })}
                     />
-                    <span>频谱</span>
+                    <span>
+                      频谱{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                    </span>
                   </label>
-                  <label className={`export-check${!hasAudio ? ' is-disabled' : ''}`}>
+                  <label
+                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                    title={!hasAudio ? '需加载音频后才能渲染波形' : undefined}
+                  >
                     <input
                       type="checkbox"
                       disabled={!hasAudio}
                       checked={hasAudio && prefs.showWaveform}
                       onChange={(e) => updatePrefs({ showWaveform: e.target.checked })}
                     />
-                    <span>波形</span>
+                    <span>
+                      波形{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                    </span>
                   </label>
                   <label
                     className={`export-check${!hasAudio || !analysis?.pitchTrack?.length ? ' is-disabled' : ''}`}
+                    title={
+                      !hasAudio
+                        ? '需加载音频后才能渲染基频'
+                        : !analysis?.pitchTrack?.length
+                          ? '当前音频未检出基频轨迹'
+                          : undefined
+                    }
                   >
                     <input
                       type="checkbox"
@@ -951,19 +1164,32 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       checked={Boolean(hasAudio && analysis?.pitchTrack?.length && prefs.showPitch)}
                       onChange={(e) => updatePrefs({ showPitch: e.target.checked })}
                     />
-                    <span>基频</span>
+                    <span>
+                      基频
+                      {!hasAudio ? (
+                        <span className="poster-audio-req">(需加载音频)</span>
+                      ) : !analysis?.pitchTrack?.length ? (
+                        <span className="poster-audio-req">(无基频)</span>
+                      ) : null}
+                    </span>
                   </label>
                 </div>
-                {!hasAudio && <span className="poster-muted-note">无录音 · 纯几何底图</span>}
               </div>
 
               {orderedIntervalTiers.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                   <div className="export-group-head">
                     <span className="setting-label">
-                      区间标注层（{isLinearTemplate ? '自上而下' : '由内向外'}，最多 6 层）
+                      区间标注层（{isLinearTemplate ? '自上而下' : '由内向外'}）
                     </span>
-                    <span className="poster-muted-note">已选 {activeIntervalTierIndices.length} 层</span>
+                    <span className="poster-tier-head-meta">
+                      <span className="poster-tier-limit-badge">
+                        当前模板最多展示 {maxIntervalTiers} 层
+                      </span>
+                      <span className="poster-muted-note">
+                        已选 {activeIntervalTierIndices.length}/{maxIntervalTiers}
+                      </span>
+                    </span>
                   </div>
                   <div className="poster-tier-list">
                     {orderedIntervalTiers.map((tierIdx, pos) => {
@@ -971,16 +1197,27 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       if (!tier) return null;
                       const activeOrder = activeIntervalTierIndices.indexOf(tierIdx);
                       const isChecked = activeOrder >= 0;
+                      const rowDisabled =
+                        !isChecked && activeIntervalTierIndices.length >= maxIntervalTiers;
                       return (
                         <div
                           key={`iv-tier-${tierIdx}`}
                           className={`poster-tier-row ${isChecked ? '' : 'inactive'}`}
                         >
                           <div className="poster-tier-left">
-                            <label className="export-check" style={{ minWidth: 0, flex: '1 1 auto' }}>
+                            <label
+                              className={`export-check${rowDisabled ? ' is-disabled' : ''}`}
+                              style={{ minWidth: 0, flex: '1 1 auto' }}
+                              title={
+                                rowDisabled
+                                  ? `当前模板最多展示 ${maxIntervalTiers} 层，请先取消已选层`
+                                  : undefined
+                              }
+                            >
                               <input
                                 type="checkbox"
                                 checked={isChecked}
+                                disabled={rowDisabled}
                                 onChange={() => toggleIntervalTier(tierIdx)}
                               />
                               <span className="poster-ring-idx">
@@ -991,26 +1228,28 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                               </span>
                             </label>
                           </div>
-                          <div className="poster-tier-actions">
-                            <button
-                              type="button"
-                              className="compact"
-                              title={isLinearTemplate ? '上移一层' : '向内环移动'}
-                              disabled={pos === 0}
-                              onClick={() => moveOrderedTier(pos, -1)}
-                            >
-                              ↑
-                            </button>
-                            <button
-                              type="button"
-                              className="compact"
-                              title={isLinearTemplate ? '下移一层' : '向外环移动'}
-                              disabled={pos === orderedIntervalTiers.length - 1}
-                              onClick={() => moveOrderedTier(pos, 1)}
-                            >
-                              ↓
-                            </button>
-                          </div>
+                          {activeTemplateMeta.supportsTierReorder && (
+                            <div className="poster-tier-actions">
+                              <button
+                                type="button"
+                                className="compact"
+                                title={isLinearTemplate ? '上移一层' : '向内环移动'}
+                                disabled={pos === 0}
+                                onClick={() => moveOrderedTier(pos, -1)}
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                className="compact"
+                                title={isLinearTemplate ? '下移一层' : '向外环移动'}
+                                disabled={pos === orderedIntervalTiers.length - 1}
+                                onClick={() => moveOrderedTier(pos, 1)}
+                              >
+                                ↓
+                              </button>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -1018,7 +1257,8 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                 </div>
               )}
 
-              <div className="export-sub-row">
+              {activeTemplateMeta.supportsPointTier && (
+                <div className="export-sub-row">
                 <span className="setting-label">标点标注层</span>
                 <div
                   ref={pointMenuRef}
@@ -1082,17 +1322,18 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                   </div>
                 </div>
               </div>
+              )}
             </div>
 
             {/* 4. 文案与题注 */}
             <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
               <div className="export-group-head">
                 <span className="export-group-title">文案与题注</span>
-                {!isEmblem && (
+                {!isEmblem && activeTemplateMeta.supportsPureVisual && (
                   <ToggleSwitch
                     compact
                     label="纯视觉模式"
-                    checked={prefs.pureVisual}
+                    checked={effectivePureVisual}
                     onChange={(checked) => updatePrefs({ pureVisual: checked })}
                   />
                 )}
@@ -1116,7 +1357,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       </span>
                       <span className="poster-copy-trigger-label">标题、副题与标点释义</span>
                       <span className={`poster-copy-status ${customCopyCount > 0 ? 'modified' : ''}`}>
-                        {prefs.pureVisual
+                        {effectivePureVisual
                           ? '已隐藏'
                           : customCopyCount > 0
                             ? `已自定义 ${customCopyCount} 项`
@@ -1140,17 +1381,17 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                   {!copyOpen && (
                     <div className="poster-copy-summary">
                       <span className="poster-copy-summary-key">
-                        {prefs.pureVisual ? '模式' : '当前标题'}
+                        {effectivePureVisual ? '模式' : '当前标题'}
                       </span>
                       <span className="poster-copy-summary-text">
-                        {prefs.pureVisual ? '纯视觉（隐藏所有页眉、目录与图例文字）' : autoTitleDisplay}
+                        {effectivePureVisual ? '纯视觉（隐藏所有页眉、目录与图例文字）' : autoTitleDisplay}
                       </span>
                     </div>
                   )}
 
                   {copyOpen && (
-                    <div className={`poster-copy-body ${prefs.pureVisual ? 'is-muted' : ''}`}>
-                      {prefs.pureVisual && (
+                    <div className={`poster-copy-body ${effectivePureVisual ? 'is-muted' : ''}`}>
+                      {effectivePureVisual && (
                         <div className="poster-copy-pure-banner">
                           <span>纯视觉模式已开启，以下文字仅在关闭后显示</span>
                           <button
@@ -1177,12 +1418,12 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                               type="text"
                               value={copyOverrides.title}
                               placeholder={previewRes?.autoCopy.title || ''}
-                              disabled={prefs.pureVisual}
+                              disabled={effectivePureVisual}
                               onChange={(e) =>
                                 setCopyOverrides((prev) => ({ ...prev, title: e.target.value }))
                               }
                             />
-                            {copyOverrides.title && !prefs.pureVisual && (
+                            {copyOverrides.title && !effectivePureVisual && (
                               <button
                                 type="button"
                                 className="poster-input-clear"
@@ -1208,12 +1449,12 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                               type="text"
                               value={copyOverrides.subtitle}
                               placeholder={previewRes?.autoCopy.subtitle || ''}
-                              disabled={prefs.pureVisual}
+                              disabled={effectivePureVisual}
                               onChange={(e) =>
                                 setCopyOverrides((prev) => ({ ...prev, subtitle: e.target.value }))
                               }
                             />
-                            {copyOverrides.subtitle && !prefs.pureVisual && (
+                            {copyOverrides.subtitle && !effectivePureVisual && (
                               <button
                                 type="button"
                                 className="poster-input-clear"
@@ -1226,36 +1467,38 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                           </div>
                         </div>
 
-                        <div className="poster-field">
-                          <div className="poster-field-head">
-                            <label htmlFor="poster-foot-input">页脚铭文</label>
-                            <span className="poster-field-hint">
-                              {copyOverrides.footer ? '自定义' : '留空显示默认图例'}
-                            </span>
+                        {activeTemplateMeta.supportsFooter && (
+                          <div className="poster-field">
+                            <div className="poster-field-head">
+                              <label htmlFor="poster-foot-input">页脚铭文</label>
+                              <span className="poster-field-hint">
+                                {copyOverrides.footer ? '自定义' : '留空显示默认图例'}
+                              </span>
+                            </div>
+                            <div className="poster-input-wrap">
+                              <input
+                                id="poster-foot-input"
+                                type="text"
+                                value={copyOverrides.footer}
+                                placeholder={previewRes?.autoCopy.footer || ''}
+                                disabled={effectivePureVisual}
+                                onChange={(e) =>
+                                  setCopyOverrides((prev) => ({ ...prev, footer: e.target.value }))
+                                }
+                              />
+                              {copyOverrides.footer && !effectivePureVisual && (
+                                <button
+                                  type="button"
+                                  className="poster-input-clear"
+                                  title="清空"
+                                  onClick={() => setCopyOverrides((prev) => ({ ...prev, footer: '' }))}
+                                >
+                                  ×
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <div className="poster-input-wrap">
-                            <input
-                              id="poster-foot-input"
-                              type="text"
-                              value={copyOverrides.footer}
-                              placeholder={previewRes?.autoCopy.footer || ''}
-                              disabled={prefs.pureVisual}
-                              onChange={(e) =>
-                                setCopyOverrides((prev) => ({ ...prev, footer: e.target.value }))
-                              }
-                            />
-                            {copyOverrides.footer && !prefs.pureVisual && (
-                              <button
-                                type="button"
-                                className="poster-input-clear"
-                                title="清空"
-                                onClick={() => setCopyOverrides((prev) => ({ ...prev, footer: '' }))}
-                              >
-                                ×
-                              </button>
-                            )}
-                          </div>
-                        </div>
+                        )}
                       </div>
 
                       {activePointsForNotes.length > 0 && (
@@ -1278,7 +1521,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                   </span>
                                   <input
                                     type="text"
-                                    disabled={prefs.pureVisual}
+                                    disabled={effectivePureVisual}
                                     placeholder="输入简短释义…"
                                     value={copyOverrides.pointNotes[String(idx)] || ''}
                                     onChange={(e) => {
@@ -1341,7 +1584,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             </div>
             <div className="sep" aria-hidden="true" />
             <div className="export-foot-actions">
-              <button type="button" disabled={Boolean(busyAction)} onClick={() => void handleCopyPng()}>
+              <button type="button" disabled={Boolean(busyAction)} onClick={handleCopyPng}>
                 <UiIcon name="copy" size={13} />
                 <span>复制 PNG</span>
               </button>

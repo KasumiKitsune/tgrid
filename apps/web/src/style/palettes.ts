@@ -100,7 +100,7 @@ export const PALETTES: readonly PaletteSpec[] = [
         fill: '#E7E4DC',
         stroke: '#69665E',
         text: '#2B2A26',
-        bwGray: '#E2E2E2',
+        bwGray: '#EAEAEA',
         bwPattern: 'none',
         bwStroke: '#333333'
       },
@@ -110,8 +110,8 @@ export const PALETTES: readonly PaletteSpec[] = [
         fill: '#D3E1E5',
         stroke: '#2D5A68',
         text: '#132A32',
-        bwGray: '#CECECE',
-        bwPattern: 'hatch-diag',
+        bwGray: '#C4C4C4',
+        bwPattern: 'none',
         bwStroke: '#111111'
       }
     ]
@@ -619,4 +619,78 @@ export function createRuleFromPreset(
     ...(preset.rule.pointStyle ? { pointStyle: { ...preset.rule.pointStyle } } : {}),
     ...overrides
   };
+}
+
+const RULE_NAME_EN_MAP: Readonly<Record<string, string>> = {
+  '静音/空白': 'Silence / Empty',
+  '静音': 'Silence',
+  '空白': 'Empty',
+  '停顿': 'Pause',
+  '元音': 'Vowels',
+  '清塞音': 'Voiceless stops',
+  '浊塞音': 'Voiced stops',
+  '擦音': 'Fricatives',
+  '清擦音': 'Voiceless fricatives',
+  '浊擦音': 'Voiced fricatives',
+  '塞擦音': 'Affricates',
+  '鼻音': 'Nasals',
+  '边音': 'Laterals',
+  '近音': 'Approximants',
+  '辅音': 'Consonants',
+  '声调': 'Tones',
+  '声母': 'Onsets',
+  '韵母': 'Rhymes',
+  '送气音': 'Aspirated',
+  '圆唇元音': 'Rounded vowels',
+  '未命名规则': 'Untitled rule'
+};
+
+const SWATCH_NAME_EN_MAP: Readonly<Record<string, string>> = {
+  // warm-academic
+  '暖杏': 'Warm Apricot',
+  '浅蓝': 'Sky Blue',
+  '竹青': 'Bamboo Green',
+  '赭红': 'Ochre Red',
+  '淡紫': 'Lavender',
+  '鹅黄': 'Soft Yellow',
+  '烟灰': 'Smoke Gray',
+  '墨青': 'Ink Teal',
+  // colorblind-safe
+  '橘黄': 'Orange',
+  '天蓝': 'Sky Blue',
+  '蓝绿': 'Bluish Green',
+  '明黄': 'Yellow',
+  '靛蓝': 'Blue',
+  '朱红': 'Vermilion',
+  '紫红': 'Reddish Purple',
+  '中性灰': 'Neutral Gray',
+  // presentation
+  '琥珀橙': 'Amber Orange',
+  '钴蓝': 'Cobalt Blue',
+  '松绿': 'Pine Green',
+  '珊瑚红': 'Coral Red',
+  '堇紫': 'Violet',
+  '明杏黄': 'Bright Apricot',
+  '石板灰': 'Slate Gray',
+  '海青': 'Sea Teal',
+  // journal-bw
+  '右斜细纹': 'Forward Hatch',
+  '左斜细纹': 'Back Hatch',
+  '均匀圆点': 'Dotted Fill',
+  '交叉网纹': 'Crosshatch',
+  '竖向条纹': 'Vertical Stripes',
+  '横向条纹': 'Horizontal Stripes',
+  '浅灰纯底': 'Light Gray',
+  '中灰纯底': 'Medium Gray'
+};
+
+export function getLocalizedRuleName(name: string, lang: 'zh' | 'en'): string {
+  if (lang === 'zh') return name;
+  const trimmed = name.trim();
+  return RULE_NAME_EN_MAP[trimmed] ?? name;
+}
+
+export function getLocalizedSwatchName(swatch: SwatchSpec, lang: 'zh' | 'en'): string {
+  if (lang === 'zh') return swatch.name;
+  return SWATCH_NAME_EN_MAP[swatch.name] ?? swatch.id.toUpperCase();
 }

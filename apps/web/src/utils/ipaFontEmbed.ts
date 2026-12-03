@@ -146,9 +146,32 @@ export async function buildEmbeddedFontCss(variants: IpaFontVariant[]): Promise<
     const dataUri = await resolveFontDataUri(variant);
     if (!dataUri) continue;
     blocks.push(
-      `@font-face{font-family:"${FONT_FAMILY_NAME[variant]}";src:url("${dataUri}") format("woff2");font-weight:400;font-style:normal;}`
+      `@font-face{font-family:"${FONT_FAMILY_NAME[variant]}";src:url("${dataUri}") format("woff2");font-weight:100 900;font-style:normal;}`
     );
   }
+  if (blocks.length === 0) return '';
+
+  // Local fallbacks for UI/CJK and monospace stacks inside isolated <img src="blob:"> SVG sandboxes,
+  // plus explicit faux bold/italic synthesis so bold/italic IPA glyphs stay in the embedded IPA face.
+  blocks.push(
+    `@font-face{font-family:"Inter";src:local("Inter"),local("PingFang SC"),local("Hiragino Sans GB"),local("Microsoft YaHei"),local("Noto Sans CJK SC"),local("Source Han Sans SC"),local("Segoe UI"),local("Helvetica Neue"),local("Arial");font-weight:100 500;font-style:normal;}`
+  );
+  blocks.push(
+    `@font-face{font-family:"Inter";src:local("Inter Bold"),local("Inter SemiBold"),local("PingFang SC Semibold"),local("Microsoft YaHei Bold"),local("Noto Sans CJK SC Bold"),local("Source Han Sans SC Bold"),local("Segoe UI Bold"),local("Helvetica Neue Bold"),local("Arial Bold"),local("Inter"),local("PingFang SC"),local("Microsoft YaHei");font-weight:600 900;font-style:normal;}`
+  );
+  blocks.push(
+    `@font-face{font-family:"JetBrains Mono";src:local("JetBrains Mono"),local("SF Mono"),local("Cascadia Code"),local("Cascadia Mono"),local("Menlo"),local("Consolas"),local("DejaVu Sans Mono"),local("Liberation Mono");font-weight:100 500;font-style:normal;}`
+  );
+  blocks.push(
+    `@font-face{font-family:"JetBrains Mono";src:local("JetBrains Mono Bold"),local("Cascadia Code Bold"),local("Cascadia Mono Bold"),local("Consolas Bold"),local("Menlo Bold"),local("DejaVu Sans Mono Bold"),local("JetBrains Mono"),local("Consolas"),local("Menlo");font-weight:600 900;font-style:normal;}`
+  );
+  const rootFamily = uniq.includes('sans') ? FONT_FAMILY_NAME.sans : FONT_FAMILY_NAME.serif;
+  blocks.push(
+    `svg{font-family:"${rootFamily}","Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;}`
+  );
+  blocks.push(
+    `svg,text,tspan{font-synthesis:weight style;font-synthesis-weight:auto;font-synthesis-style:auto;}`
+  );
   return blocks.join('\n');
 }
 

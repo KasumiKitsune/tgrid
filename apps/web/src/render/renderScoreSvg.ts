@@ -1,25 +1,31 @@
-import type { AudioAnalysisSummary, ContourPath, TextGrid } from '../bridge/types';
+import type { AudioAnalysisSummary, ContourPath, FormantPoint, PitchPoint, TextGrid } from '../bridge/types';
 import {
   IPA_FONT_STACK,
   MONO_FONT_STACK,
   SANS_FONT_STACK,
   SYMBOL_FONT_STACK,
+  buildDisplayTickStrings,
   decodeTrigraphGlossSync,
+  formatDisplayTick,
   formatPraatDouble,
   measurePx,
   splitGraphemes,
   type RichTextLayout
 } from '../layout/richText';
 import {
+  BW_PALETTE,
   SVG_NS,
   WARM_PALETTE,
   renderBand0AxisLabels,
   renderEmbeddedLegendSVG,
   svgEl,
+  type F0ScaleMode,
   type ScorePalette
 } from '../layout/legendCore';
 import {
+  TIME_EPS,
   elasticXInBand,
+  findNearestSpineIndex,
   xForTierTime,
   type BandLayout,
   type ScoreLayout,
@@ -30,12 +36,14 @@ import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes
 import {
   buildStyleLegendItems,
   buildSvgPatternDefs,
-  collectUsedPatternSpecs,
+  injectStylePatternDefs,
   makeSvgPatternId,
   resolveBoundaryStyle,
   resolveIntervalStyle,
   resolvePointStyle,
-  resolveTierStyle
+  resolveTierStyle,
+  type ResolveStyleOptions,
+  type StyleColorMode
 } from '../style/resolveStyle';
 import { buildSvgProjectMetadataXml } from '../style/styleCodec';
 import type {
@@ -140,6 +148,8 @@ export type BandSpecRenderResult =
   | { kind: 'external-zip'; relHref: string }
   | { kind: 'raster-png'; dataUrl: string };
 
+export type ExportColorMode = StyleColorMode;
+
 export interface RenderScoreExportContext {
   palette: ScorePalette;
   transparentBg: boolean;
@@ -167,8 +177,13 @@ export interface RenderScoreExportContext {
   specOpacity: number;
   pitchOpacity: number;
   formantOpacity: number;
+  waveformOpacity?: number;
   bandSpecResults: Map<number, BandSpecRenderResult>;
+  colorMode?: ExportColorMode;
   bwPrintMode?: boolean;
+  f0ScaleMode?: F0ScaleMode;
+  zeroTimeOffset?: number;
+  formantMaxBandwidthHz?: number;
   showStyleLegend?: boolean;
   embedProjectMetadata?: boolean;
   metadataFilename?: string;
@@ -183,6 +198,7 @@ export interface RenderScoreInput {
   analysis: AudioAnalysisSummary | null;
   maxFreq: number;
   f0RangeOverride?: F0RangeBounds | null;
+  f0ScaleMode?: F0ScaleMode;
   mode: 'read' | 'edit';
   selection: EditorSelection;
   multiSelection?: Array<{ tierIndex: number; itemIndex: number }>;
@@ -196,6 +212,71 @@ export interface RenderScoreInput {
   styleDoc?: StyleDocument | null;
   showStyleLegendPreview?: boolean;
   vadOverlay?: VadOverlayState | null;
+}
+
+function isWhiteBgColor(color: string): boolean {
+  const c = color.trim().toLowerCase();
+  return c === '#ffffff' || c === '#fff' || c === 'white' || c === 'rgb(255,255,255)' || c === 'rgb(255, 255, 255)';
+}
+
+function computeMedianPitchStep(pitchTrack: readonly PitchPoint[]): number {
+  const diffs: number[] = [];
+  const limit = Math.min(pitchTrack.length, 400);
+  for (let i = 1; i < limit; i++) {
+    const dt = pitchTrack[i].t - pitchTrack[i - 1].t;
+    if (dt > 1e-6 && dt < 0.2) diffs.push(dt);
+  }
+  if (diffs.length === 0) return 0.01;
+  diffs.sort((a, b) => a - b);
+  return diffs[diffs.length >> 1];
+}
+
+function mapF0ToNormalized(
+  f0: number,
+  f0Floor: number,
+  f0Ceil: number,
+  scaleMode: F0ScaleMode
+): number {
+  const safeFloor = Math.max(1, f0Floor);
+  const safeCeil = Math.max(safeFloor + 1, f0Ceil);
+  if (scaleMode === 'log') {
+    const lo = Math.log2(safeFloor);
+    const hi = Math.log2(safeCeil);
+    return (Math.log2(f0) - lo) / Math.max(1e-9, hi - lo);
+  }
+  if (scaleMode === 'semitone') {
+    const st = 12 * Math.log2(f0 / 100);
+    const stLo = 12 * Math.log2(safeFloor / 100);
+    const stHi = 12 * Math.log2(safeCeil / 100);
+    return (st - stLo) / Math.max(1e-9, stHi - stLo);
+  }
+  if (scaleMode === 't-value') {
+    const logLo = Math.log10(safeFloor);
+    const logHi = Math.log10(safeCeil);
+    const tVal = 5 * ((Math.log10(f0) - logLo) / Math.max(1e-9, logHi - logLo));
+    return tVal / 5;
+  }
+  return (f0 - safeFloor) / (safeCeil - safeFloor);
+}
+
+function formatSemitoneTick(st: number): string {
+  if (Math.abs(st) < 0.05) return '0';
+  return st.toFixed(1).replace(/\.0$/, '');
+}
+
+function computeBandLinearPxPerSec(band: BandLayout): number | null {
+  let totalDt = 0;
+  let totalDx = 0;
+  for (const seg of band.linearSegs) {
+    if (seg.collapsed) continue;
+    const dt = seg.t1 - seg.t0;
+    const dx = seg.x1 - seg.x0;
+    if (dt > 0 && dx > 0) {
+      totalDt += dt;
+      totalDx += dx;
+    }
+  }
+  return totalDt > 0 && totalDx > 0 ? totalDx / totalDt : null;
 }
 
 function dashArrayFor(dash: LineDash | undefined, sScale = 1): string | undefined {
@@ -1992,7 +2073,34 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
   const isExp = Boolean(exportCtx);
   const sem = Boolean(exportCtx?.semanticGroups);
-  const pal = exportCtx?.palette || WARM_PALETTE;
+  const rawStyleDoc = input.styleDoc ?? null;
+
+  // Unify colorMode across palette, bwPrintMode, and explicit exportCtx.colorMode
+  const resolvedColorMode: ExportColorMode = !isExp
+    ? rawStyleDoc?.bwPrintMode
+      ? 'bw-pattern'
+      : 'color'
+    : exportCtx?.colorMode
+      ? exportCtx.colorMode
+      : exportCtx?.bwPrintMode === true
+        ? 'bw-pattern'
+        : exportCtx?.bwPrintMode === false
+          ? exportCtx.palette?.isBw
+            ? 'bw-gray'
+            : 'color'
+          : exportCtx?.palette?.isBw
+            ? rawStyleDoc?.bwPrintMode
+              ? 'bw-pattern'
+              : 'bw-gray'
+            : rawStyleDoc?.bwPrintMode
+              ? 'bw-pattern'
+              : 'color';
+
+  const pal: ScorePalette = isExp
+    ? resolvedColorMode === 'bw-gray' || resolvedColorMode === 'bw-pattern'
+      ? BW_PALETTE
+      : exportCtx?.palette || WARM_PALETTE
+    : WARM_PALETTE;
   const pfx = isExp ? exportCtx?.idPrefix || '' : '';
   const patPrefix = `${pfx}tg-pat`;
   const transparentBg = Boolean(exportCtx?.transparentBg);
@@ -2004,34 +2112,65 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
   const sansFont = exportCtx?.sansFontFamily || SANS_FONT_STACK;
   const monoFont = exportCtx?.monoFontFamily || MONO_FONT_STACK;
   const symbolFont = exportCtx?.symbolFontFamily || SYMBOL_FONT_STACK;
+  const f0ScaleMode: F0ScaleMode = exportCtx?.f0ScaleMode ?? input.f0ScaleMode ?? 'hz';
+  const formantMaxBandwidthHz =
+    exportCtx?.formantMaxBandwidthHz !== undefined &&
+    Number.isFinite(exportCtx.formantMaxBandwidthHz) &&
+    exportCtx.formantMaxBandwidthHz > 0
+      ? exportCtx.formantMaxBandwidthHz
+      : undefined;
 
-  const rawStyleDoc = input.styleDoc ?? null;
+  const suppressPatternsForBwGray = isExp && resolvedColorMode === 'bw-gray';
+  const styleResolveOpts: ResolveStyleOptions = {
+    colorMode: resolvedColorMode,
+    bwNoPattern: suppressPatternsForBwGray,
+    transparentBg
+  };
   const effectiveStyleDoc: StyleDocument | null = rawStyleDoc
-    ? exportCtx?.bwPrintMode !== undefined && exportCtx.bwPrintMode !== rawStyleDoc.bwPrintMode
-      ? { ...rawStyleDoc, bwPrintMode: exportCtx.bwPrintMode }
+    ? isExp && (resolvedColorMode === 'bw-pattern') !== rawStyleDoc.bwPrintMode
+      ? { ...rawStyleDoc, bwPrintMode: resolvedColorMode === 'bw-pattern' }
       : rawStyleDoc
     : null;
   const hasStyle = Boolean(effectiveStyleDoc && hasAnyCustomStyle(effectiveStyleDoc));
 
+  const styleLegendLang: 'zh' | 'en' = exportCtx?.legendLang ?? 'zh';
   const shouldShowStyleLegend = isExp
     ? (exportCtx?.showStyleLegend ?? effectiveStyleDoc?.showLegendInExport ?? false)
     : Boolean(input.showStyleLegendPreview);
   const styleLegendItems: StyleLegendItem[] =
     shouldShowStyleLegend && effectiveStyleDoc
-      ? buildStyleLegendItems(effectiveStyleDoc, tg)
+      ? buildStyleLegendItems(effectiveStyleDoc, tg, styleLegendLang, styleResolveOpts)
       : [];
   const styleLegendLayout =
     styleLegendItems.length > 0
       ? computeStyleLegendLayout(styleLegendItems, layout, fScale)
       : null;
 
-  const finalHeight = styleLegendLayout
-    ? Math.ceil(layout.height + styleLegendLayout.extraHeight)
-    : layout.height;
+  const baseH = layout.height;
+  const styleLegendH = styleLegendLayout ? styleLegendLayout.extraHeight : 0;
+  const finalHeight = Math.ceil(baseH + styleLegendH);
 
   svg.setAttribute('width', String(layout.width));
   svg.setAttribute('height', String(finalHeight));
   svg.setAttribute('viewBox', `0 0 ${layout.width} ${finalHeight}`);
+  svg.dataset.renderedHeight = String(finalHeight);
+
+  // Optional zero-based time-axis tick reformatting when exportCtx.zeroTimeOffset differs from layout
+  const reqZeroOffset =
+    isExp && exportCtx?.zeroTimeOffset !== undefined && Number.isFinite(exportCtx.zeroTimeOffset)
+      ? exportCtx.zeroTimeOffset
+      : (layout.zeroTimeOffset ?? 0);
+  const layoutZeroOffset = layout.zeroTimeOffset ?? 0;
+  const needsTickReformat = !layout.hideTicks && Math.abs(reqZeroOffset - layoutZeroOffset) > 1e-12;
+  const overrideTickStrings: string[] | null = needsTickReformat
+    ? buildDisplayTickStrings(
+        layout.spineT.map((t) => t - reqZeroOffset),
+        layout.tickPrecision ?? '3',
+        layout.tickFixedDecimals ?? false
+      )
+    : null;
+  const medianPitchStep = analysis ? computeMedianPitchStep(analysis.pitchTrack) : 0.01;
+  const maxPitchGapSec = Math.max(0.035, medianPitchStep * 2.6);
 
   // W3C <metadata> project embedding (inserted before <defs>)
   if (isExp && exportCtx?.embedProjectMetadata) {
@@ -2090,9 +2229,18 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
   svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: pal.ovlStroke, 'stroke-width': 1.2, opacity: pal.isBw ? 0.42 : 0.28 }, pOvl);
 
   // Inject used vector style <pattern> definitions into <defs>
-  if (effectiveStyleDoc && (hasStyle || styleLegendItems.length > 0)) {
-    const patternSpecs: SvgPatternSpec[] = collectUsedPatternSpecs(effectiveStyleDoc, tg, patPrefix);
-    const seenPatIds = new Set(patternSpecs.map((s) => s.id));
+  if (effectiveStyleDoc && (hasStyle || styleLegendItems.length > 0) && !suppressPatternsForBwGray) {
+    injectStylePatternDefs(defs, effectiveStyleDoc, patPrefix, {
+      transparentBg,
+      tg,
+      colorMode: resolvedColorMode
+    });
+    const existingPatIds = new Set<string>();
+    for (const child of Array.from(defs.children)) {
+      const id = child.getAttribute('id');
+      if (id) existingPatIds.add(id);
+    }
+    const extraLegendSpecs: SvgPatternSpec[] = [];
     for (const item of styleLegendItems) {
       if (item.pattern === 'none') continue;
       const pid = makeSvgPatternId(
@@ -2102,9 +2250,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         item.fillOpacity,
         patPrefix
       );
-      if (!seenPatIds.has(pid)) {
-        seenPatIds.add(pid);
-        patternSpecs.push({
+      if (!existingPatIds.has(pid)) {
+        existingPatIds.add(pid);
+        extraLegendSpecs.push({
           id: pid,
           kind: item.pattern,
           bgColor: item.fill,
@@ -2113,21 +2261,23 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         });
       }
     }
-    const patMarkup = buildSvgPatternDefs(patternSpecs, patPrefix);
-    if (patMarkup) {
-      try {
-        const parsedPat = new DOMParser().parseFromString(
-          `<svg xmlns="${SVG_NS}"><defs>${patMarkup}</defs></svg>`,
-          'image/svg+xml'
-        );
-        const parsedDefs = parsedPat.documentElement.firstElementChild;
-        if (parsedDefs && !parsedPat.querySelector('parsererror')) {
-          for (const child of Array.from(parsedDefs.children)) {
-            defs.appendChild(svg.ownerDocument.importNode(child, true));
+    if (extraLegendSpecs.length > 0) {
+      const extraMarkup = buildSvgPatternDefs(extraLegendSpecs, patPrefix, { transparentBg });
+      if (extraMarkup) {
+        try {
+          const parsedPat = new DOMParser().parseFromString(
+            `<svg xmlns="${SVG_NS}"><defs>${extraMarkup}</defs></svg>`,
+            'image/svg+xml'
+          );
+          const parsedDefs = parsedPat.documentElement.firstElementChild;
+          if (parsedDefs && !parsedPat.querySelector('parsererror')) {
+            for (const child of Array.from(parsedDefs.children)) {
+              defs.appendChild(svg.ownerDocument.importNode(child, true));
+            }
           }
+        } catch {
+          // Ignore XML parsing errors in non-DOM environments
         }
-      } catch {
-        // Ignore XML parsing errors in non-DOM environments
       }
     }
   }
@@ -2170,17 +2320,29 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       );
 
     // A. Linear Physical Time Track
+    const waveformOpacity = isExp ? (exportCtx!.waveformOpacity ?? 1) : 1;
+    const showBandWave = hasAudio && waveformOpacity > 0.001 && (band.specH > 0 ? band.waveH > 0 : true);
+
     if (hasAudio && band.specH > 0) {
       const specOpacity = isExp ? (exportCtx!.specOpacity ?? 1) : 1;
       const pitchOpacity = isExp ? (exportCtx!.pitchOpacity ?? 0.65) : 1;
       const formantOpacity = isExp ? (exportCtx!.formantOpacity ?? 0) : 1;
       const isCurvesOnly = isExp && exportCtx!.specStrategy === 'curves-only';
 
-      const wavG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}-waveform` } : {}) : { 'data-role': 'linear-bar', 'data-band': band.bandIndex }, bG);
-      svgEl('rect', { x: band.originX, y: band.waveY, width: band.bandContentW, height: band.waveH, fill: transparentBg ? 'none' : pal.waveBg, stroke: pal.rule, 'stroke-width': sw(1) }, wavG);
-      const wfD = buildWaveformPolygonPath(audioBuffer, audioOffset, band.linearSegs, band.waveY, band.waveH);
-      if (wfD) svgEl('path', { d: wfD, fill: pal.waveFill, opacity: pal.isBw ? 0.92 : 0.82 }, wavG);
-      svgEl('line', { x1: band.originX, y1: band.waveY + band.waveH / 2, x2: band.originX + band.bandContentW, y2: band.waveY + band.waveH / 2, stroke: pal.waveMid, 'stroke-width': sw(0.6) }, wavG);
+      if (showBandWave && band.waveH > 0) {
+        const wavG = svgEl(
+          'g',
+          {
+            ...(isExp ? (sem ? { id: `band-${bNum}-waveform` } : {}) : { 'data-role': 'linear-bar', 'data-band': band.bandIndex }),
+            ...(isExp && waveformOpacity < 0.999 ? { opacity: String(waveformOpacity) } : {})
+          },
+          bG
+        );
+        svgEl('rect', { x: band.originX, y: band.waveY, width: band.bandContentW, height: band.waveH, fill: transparentBg ? 'none' : pal.waveBg, stroke: pal.rule, 'stroke-width': sw(1) }, wavG);
+        const wfD = buildWaveformPolygonPath(audioBuffer, audioOffset, band.linearSegs, band.waveY, band.waveH);
+        if (wfD) svgEl('path', { d: wfD, fill: pal.waveFill, opacity: pal.isBw ? 0.92 : 0.82 }, wavG);
+        svgEl('line', { x1: band.originX, y1: band.waveY + band.waveH / 2, x2: band.originX + band.bandContentW, y2: band.waveY + band.waveH / 2, stroke: pal.waveMid, 'stroke-width': sw(0.6) }, wavG);
+      }
 
       const clipId = `${pfx}spec-clip-${band.bandIndex}`;
       const cp = svgEl('clipPath', { id: clipId }, defs);
@@ -2244,7 +2406,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           svgEl('line', { x1: band.originX + band.bandContentW - 4, y1: fy, x2: band.originX + band.bandContentW, y2: fy, stroke: pal.faint, 'stroke-width': sw(0.8) }, specContent);
         }
 
-        // LPC Formants
+        // LPC Formants (with optional bandwidth confidence filtering)
         if (!isExp || formantOpacity > 0.001) {
           const formG = svgEl(
             'g',
@@ -2259,8 +2421,21 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             const seg = band.linearSegs.find((s) => frame.t >= s.t0 && frame.t <= s.t1);
             if (!seg || seg.collapsed) continue;
             const fx = band.linearXForTime(frame.t);
-            for (const freq of frame.freqs) {
-              if (freq > maxFreq) continue;
+            const bandwidths = (frame as FormantPoint & { bandwidths?: number[] }).bandwidths;
+            for (let fi = 0; fi < frame.freqs.length; fi++) {
+              const freq = frame.freqs[fi];
+              if (!Number.isFinite(freq) || freq <= 0 || freq > maxFreq) continue;
+              if (formantMaxBandwidthHz !== undefined) {
+                if (
+                  bandwidths &&
+                  fi < bandwidths.length &&
+                  Number.isFinite(bandwidths[fi]) &&
+                  bandwidths[fi] > formantMaxBandwidthHz
+                ) {
+                  continue;
+                }
+                if (!bandwidths && freq < 90) continue;
+              }
               const fy = band.specY + band.specH * (1 - freq / maxFreq);
               if (pal.isBw) {
                 svgEl(
@@ -2294,7 +2469,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           }
         }
 
-        // F0 Pitch contour
+        // F0 Pitch contour (gap-aware, isolated-frame dots, non-clamping out-of-range, 4 scale modes)
         if (!isExp || pitchOpacity > 0.001) {
           // Keep pitchHalo at 100% solid paper opacity so dark spectrogram energy never bleeds
           // through the halo; only soften the foreground F0 stroke itself (P1-1).
@@ -2307,32 +2482,82 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               : { class: 'pitch-layer', 'data-legend-keys': 'pitch-f0' },
             specContent
           );
-          let pathD = '';
-          let penDown = false;
-          const f0Floor = input.f0RangeOverride ? input.f0RangeOverride.floor : (analysis.f0Floor ?? 65);
+          const f0Floor = Math.max(
+            20,
+            input.f0RangeOverride ? input.f0RangeOverride.floor : (analysis.f0Floor ?? 65)
+          );
           const f0Ceil = input.f0RangeOverride
             ? Math.max(f0Floor + 25, input.f0RangeOverride.ceil)
             : Math.max(f0Floor + 50, analysis.f0Ceil || 500);
+          const f0PadY = 8;
+          const f0PlotH = Math.max(8, band.specH - f0PadY * 2);
+
+          const runs: Array<Array<{ x: number; y: number }>> = [];
+          let curRun: Array<{ x: number; y: number }> = [];
+          let prevT = -Infinity;
+          let prevSegIdx = -1;
+          const flushRun = () => {
+            if (curRun.length > 0) {
+              runs.push(curRun);
+              curRun = [];
+            }
+          };
+
           for (const p of analysis.pitchTrack) {
-            if (p.t < band.startT || p.t > band.endT || p.f0 === null || !Number.isFinite(p.f0)) {
-              penDown = false;
+            if (
+              p.t < band.startT ||
+              p.t > band.endT ||
+              p.f0 === null ||
+              !Number.isFinite(p.f0) ||
+              p.f0 < f0Floor ||
+              p.f0 > f0Ceil
+            ) {
+              flushRun();
+              prevT = -Infinity;
+              prevSegIdx = -1;
               continue;
             }
-            const seg = band.linearSegs.find((s) => p.t >= s.t0 && p.t <= s.t1);
-            if (!seg || seg.collapsed) {
-              penDown = false;
+            const segIdx = band.linearSegs.findIndex((s) => p.t >= s.t0 && p.t <= s.t1);
+            if (segIdx < 0 || band.linearSegs[segIdx].collapsed) {
+              flushRun();
+              prevT = -Infinity;
+              prevSegIdx = -1;
               continue;
+            }
+            let crossedCollapsed = false;
+            if (prevSegIdx >= 0 && segIdx > prevSegIdx + 1) {
+              for (let si = prevSegIdx + 1; si < segIdx; si++) {
+                if (band.linearSegs[si].collapsed) {
+                  crossedCollapsed = true;
+                  break;
+                }
+              }
+            }
+            if (curRun.length > 0 && (crossedCollapsed || p.t - prevT > maxPitchGapSec)) {
+              flushRun();
             }
             const px = band.linearXForTime(p.t);
-            const py =
-              band.specY +
-              band.specH -
-              8 -
-              ((Math.max(f0Floor, Math.min(f0Ceil, p.f0)) - f0Floor) / (f0Ceil - f0Floor)) *
-                (band.specH - 16);
-            pathD += penDown ? ` L${px.toFixed(1)},${py.toFixed(1)}` : ` M${px.toFixed(1)},${py.toFixed(1)}`;
-            penDown = true;
+            const norm = mapF0ToNormalized(p.f0, f0Floor, f0Ceil, f0ScaleMode);
+            const py = band.specY + band.specH - f0PadY - norm * f0PlotH;
+            curRun.push({ x: px, y: py });
+            prevT = p.t;
+            prevSegIdx = segIdx;
           }
+          flushRun();
+
+          let pathD = '';
+          const singleDots: Array<{ x: number; y: number }> = [];
+          for (const run of runs) {
+            if (run.length === 1) {
+              singleDots.push(run[0]);
+            } else {
+              pathD += ` M${run[0].x.toFixed(1)},${run[0].y.toFixed(1)}`;
+              for (let k = 1; k < run.length; k++) {
+                pathD += ` L${run[k].x.toFixed(1)},${run[k].y.toFixed(1)}`;
+              }
+            }
+          }
+
           if (pathD) {
             svgEl(
               'path',
@@ -2342,7 +2567,8 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                 fill: 'none',
                 stroke: pal.pitchHalo,
                 'stroke-width': sw(3.2),
-                'stroke-linejoin': 'miter'
+                'stroke-linecap': 'round',
+                'stroke-linejoin': 'round'
               },
               pitchG
             );
@@ -2354,11 +2580,42 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                 fill: 'none',
                 stroke: pal.pitch,
                 'stroke-width': sw(1.5),
-                'stroke-linejoin': 'miter',
+                'stroke-linecap': 'round',
+                'stroke-linejoin': 'round',
                 ...(isExp && pitchOpacity < 0.999 ? { 'stroke-opacity': String(pitchOpacity) } : {})
               },
               pitchG
             );
+          }
+
+          if (singleDots.length > 0) {
+            const haloR = sw(2.15);
+            const dotR = sw(1.2);
+            for (const pt of singleDots) {
+              svgEl(
+                'circle',
+                {
+                  ...(isExp ? {} : { class: 'pitch-halo' }),
+                  cx: pt.x.toFixed(1),
+                  cy: pt.y.toFixed(1),
+                  r: haloR,
+                  fill: pal.pitchHalo
+                },
+                pitchG
+              );
+              svgEl(
+                'circle',
+                {
+                  ...(isExp ? {} : { class: 'pitch-stroke' }),
+                  cx: pt.x.toFixed(1),
+                  cy: pt.y.toFixed(1),
+                  r: dotR,
+                  fill: pal.pitch,
+                  ...(isExp && pitchOpacity < 0.999 ? { 'fill-opacity': String(pitchOpacity) } : {})
+                },
+                pitchG
+              );
+            }
           }
         }
       }
@@ -2366,7 +2623,10 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       for (let i = 0; i < band.spineCols.length; i++) {
         const col = band.spineCols[i];
         const lx = lxs[i];
-        const isMajor = col.usage >= 2 || col.t === tg.xmin || col.t === tg.xmax;
+        const isMajor =
+          col.usage >= 2 ||
+          Math.abs(col.t - tg.xmin) <= TIME_EPS ||
+          Math.abs(col.t - tg.xmax) <= TIME_EPS;
         const notchAttrs: Record<string, string | number> = {
           stroke: isMajor ? pal.ink : pal.tickMinor,
           'stroke-width': sw(isMajor ? 1.1 : 0.8)
@@ -2380,7 +2640,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         if (!tl || tl.meta.kind !== 'textTier') continue;
         for (const vp of tl.visiblePts || []) {
           const lx = band.linearXForTime(vp.pt.number);
-          const ptStyle = hasStyle ? resolvePointStyle(effectiveStyleDoc!, tg, tl.tierIndex, vp.pt.origIdx) : null;
+          const ptStyle = hasStyle
+            ? resolvePointStyle(effectiveStyleDoc!, tg, tl.tierIndex, vp.pt.origIdx, styleResolveOpts)
+            : null;
           if (ptStyle?.hasCustom) {
             const topR = Math.min(4, Math.max(2.4, ptStyle.size * 0.72));
             renderPointMarkerSVG(specG, lx, band.specY, ptStyle.shape, topR, {
@@ -2403,7 +2665,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
       svgEl('rect', { x: band.originX, y: band.specY, width: band.bandContentW, height: band.specH, fill: 'none', stroke: pal.ink, 'stroke-width': sw(1) }, specG);
 
-      // Frequency Axis Labels
+      // Left Frequency Axis Labels
       const compactAxis = band.gutterW < 64;
       const axisG = svgEl('g', isExp && sem ? { id: `band-${bNum}-axis` } : {}, bG);
       svgEl('line', { x1: band.originX - 3, y1: band.specY + 0.5, x2: band.originX, y2: band.specY + 0.5, stroke: pal.muted, 'stroke-width': sw(0.9) }, axisG);
@@ -2411,27 +2673,117 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       svgEl('text', { x: band.originX - 5.5, y: band.specY + 7, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(8.5), fill: pal.muted }, axisG).textContent = compactAxis ? `${maxFreq / 1000}k` : `${maxFreq / 1000} kHz`;
       svgEl('text', { x: band.originX - 5.5, y: band.specY + band.specH - 1, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(8.5), fill: pal.muted }, axisG).textContent = compactAxis ? '0' : '0 Hz';
 
-      // F0 Range Readout
+      // Right-Side F0 Vertical Axis (strictly outside plot box so utterance-final tones are never occluded)
       if (analysis && band.bandContentW >= 90 && (!isExp || pitchOpacity > 0.001)) {
-        const f0Floor = input.f0RangeOverride ? input.f0RangeOverride.floor : (analysis.f0Floor ?? 65);
+        const f0Floor = Math.max(
+          20,
+          input.f0RangeOverride ? input.f0RangeOverride.floor : (analysis.f0Floor ?? 65)
+        );
         const f0Ceil = input.f0RangeOverride
           ? Math.max(f0Floor + 25, input.f0RangeOverride.ceil)
           : Math.max(f0Floor + 50, analysis.f0Ceil || 500);
-        const f0Lbl = `F0 ${Math.round(f0Floor)}–${Math.round(f0Ceil)} Hz`;
-        const f0LblW = Math.ceil(measurePx(f0Lbl, `${(8.5 * fScale).toFixed(1)}px ${monoFont}`)) + 8;
-        const f0BoxX = band.originX + band.bandContentW - f0LblW - 4;
-        const f0BoxY = band.specY + 4;
-        const f0AxisG = svgEl(
-          'g',
-          isExp
-            ? pitchOpacity < 0.999
-              ? { opacity: String(Math.max(0.55, pitchOpacity)) }
-              : {}
-            : { class: 'pitch-layer pitch-badge', 'data-legend-keys': 'pitch-f0' },
-          specG
-        );
-        svgEl('rect', { x: f0BoxX, y: f0BoxY, width: f0LblW, height: Math.round(13 * fScale), fill: pal.paper, 'fill-opacity': '0.88', stroke: pal.pitch, 'stroke-opacity': '0.28', 'stroke-width': '0.6' }, f0AxisG);
-        svgEl('text', { x: f0BoxX + f0LblW - 4, y: f0BoxY + Math.round(9.5 * fScale), 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(8.5), fill: pal.pitch }, f0AxisG).textContent = f0Lbl;
+        const axisX = band.originX + band.bandContentW;
+        const availRight = Math.max(0, layout.width - axisX - 2);
+        if (availRight >= 16) {
+          const f0PadY = 8;
+          const f0PlotH = Math.max(8, band.specH - f0PadY * 2);
+          const yBot = band.specY + band.specH - f0PadY;
+          const f0AxisG = svgEl(
+            'g',
+            isExp
+              ? {
+                  ...(sem ? { id: `band-${bNum}-f0-axis` } : {}),
+                  ...(pitchOpacity < 0.999 ? { opacity: String(Math.max(0.65, pitchOpacity)) } : {})
+                }
+              : { class: 'pitch-layer pitch-axis', 'data-legend-keys': 'pitch-f0' },
+            bG
+          );
+
+          const ticks: Array<{ norm: number; label: string }> = [];
+          let unitFull = 'F0 Hz';
+          let unitShort = 'Hz';
+          if (f0ScaleMode === 't-value') {
+            unitFull = 'F0 T';
+            unitShort = 'T';
+            const tNums = band.specH >= 88 ? [1, 2, 3, 4, 5] : [1, 3, 5];
+            for (const tn of tNums) {
+              ticks.push({ norm: tn / 5, label: String(tn) });
+            }
+          } else if (f0ScaleMode === 'semitone') {
+            unitFull = 'F0 st';
+            unitShort = 'st';
+            const stLo = 12 * Math.log2(f0Floor / 100);
+            const stHi = 12 * Math.log2(f0Ceil / 100);
+            ticks.push({ norm: 0, label: formatSemitoneTick(stLo) });
+            if (band.specH >= 78) {
+              ticks.push({ norm: 0.5, label: formatSemitoneTick((stLo + stHi) / 2) });
+            }
+            ticks.push({ norm: 1, label: formatSemitoneTick(stHi) });
+          } else if (f0ScaleMode === 'log') {
+            unitFull = 'F0 log';
+            unitShort = 'log';
+            ticks.push({ norm: 0, label: String(Math.round(f0Floor)) });
+            if (band.specH >= 78) {
+              ticks.push({ norm: 0.5, label: String(Math.round(Math.sqrt(f0Floor * f0Ceil))) });
+            }
+            ticks.push({ norm: 1, label: String(Math.round(f0Ceil)) });
+          } else {
+            unitFull = 'F0 Hz';
+            unitShort = 'Hz';
+            ticks.push({ norm: 0, label: String(Math.round(f0Floor)) });
+            if (band.specH >= 78) {
+              ticks.push({ norm: 0.5, label: String(Math.round((f0Floor + f0Ceil) / 2)) });
+            }
+            ticks.push({ norm: 1, label: String(Math.round(f0Ceil)) });
+          }
+
+          const tickFontSize = fs(7.8);
+          for (const tk of ticks) {
+            const ty = yBot - tk.norm * f0PlotH;
+            svgEl(
+              'line',
+              {
+                x1: axisX,
+                y1: ty,
+                x2: axisX + 3,
+                y2: ty,
+                stroke: pal.pitch,
+                'stroke-width': sw(0.9)
+              },
+              f0AxisG
+            );
+            svgEl(
+              'text',
+              {
+                x: axisX + 5,
+                y: ty + 2.6 * fScale,
+                'text-anchor': 'start',
+                'font-family': monoFont,
+                'font-size': tickFontSize,
+                fill: pal.pitch
+              },
+              f0AxisG
+            ).textContent = tk.label;
+          }
+
+          const unitText = availRight >= 30 ? unitFull : unitShort;
+          const unitY = band.specY - 3;
+          if (unitY >= 7) {
+            svgEl(
+              'text',
+              {
+                x: axisX + 5,
+                y: unitY,
+                'text-anchor': 'start',
+                'font-family': monoFont,
+                'font-size': fs(7.5),
+                'font-weight': '600',
+                fill: pal.pitch
+              },
+              f0AxisG
+            ).textContent = unitText;
+          }
+        }
       }
 
       // 1:1 Anchor Strip
@@ -2455,8 +2807,12 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         const swSeg = seg.x1 - seg.x0;
         const mx = (seg.x0 + seg.x1) / 2;
         const cpG = svgEl('g', isExp ? {} : { 'data-legend-keys': 'collapsed-pause' }, bG);
-        if (!transparentBg) svgEl('rect', { x: seg.x0, y: band.waveY, width: swSeg, height: band.linearH, fill: pal.paper }, cpG);
-        svgEl('line', { x1: seg.x0, y1: band.waveY, x2: seg.x1, y2: band.waveY, stroke: pal.rule, 'stroke-width': sw(1), 'stroke-dasharray': '2 2' }, cpG);
+        const cpTopY = showBandWave && band.waveH > 0 ? band.waveY : band.specY;
+        const cpH = band.anchorY + band.anchorH - cpTopY;
+        if (!transparentBg) svgEl('rect', { x: seg.x0, y: cpTopY, width: swSeg, height: cpH, fill: pal.paper }, cpG);
+        if (showBandWave && band.waveH > 0) {
+          svgEl('line', { x1: seg.x0, y1: band.waveY, x2: seg.x1, y2: band.waveY, stroke: pal.rule, 'stroke-width': sw(1), 'stroke-dasharray': '2 2' }, cpG);
+        }
         svgEl('line', { x1: seg.x0, y1: band.specY, x2: seg.x1, y2: band.specY, stroke: pal.rule, 'stroke-width': sw(1), 'stroke-dasharray': '2 2' }, cpG);
         svgEl('line', { x1: seg.x0, y1: band.anchorY + band.anchorH, x2: seg.x1, y2: band.anchorY + band.anchorH, stroke: pal.rule, 'stroke-width': sw(1), 'stroke-dasharray': '2 2' }, cpG);
         const my = band.specY + band.specH / 2;
@@ -2466,9 +2822,10 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
     } else {
       const linG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}-waveform` } : {}) : { 'data-role': 'linear-bar', 'data-band': band.bandIndex }, bG);
       svgEl('rect', { x: band.originX, y: band.linearY, width: band.bandContentW, height: band.linearH, fill: transparentBg ? 'none' : pal.linBg, stroke: pal.rule, 'stroke-width': sw(1) }, linG);
-      if (hasAudio && audioBuffer) {
+      if (hasAudio && audioBuffer && showBandWave) {
         const wfD = buildWaveformPolygonPath(audioBuffer, audioOffset, band.linearSegs, band.linearY, band.linearH);
-        if (wfD) svgEl('path', { d: wfD, fill: pal.linWaveFill, opacity: pal.isBw ? 0.92 : 0.78 }, linG);
+        const wfBaseOp = pal.isBw ? 0.92 : 0.78;
+        if (wfD) svgEl('path', { d: wfD, fill: pal.linWaveFill, opacity: Number((wfBaseOp * waveformOpacity).toFixed(3)) }, linG);
         svgEl('line', { x1: band.originX, y1: band.linearY + band.linearH / 2, x2: band.originX + band.bandContentW, y2: band.linearY + band.linearH / 2, stroke: pal.waveMid, 'stroke-width': sw(0.6) }, linG);
       } else {
         for (const seg of band.linearSegs) {
@@ -2478,7 +2835,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             if (!tl) continue;
             if (tl.meta.kind === 'intervalTier') {
               for (const vi of tl.visibleIvs || []) {
-                if (vi.iv.text !== '' && vi.iv.xmin <= seg.t0 && vi.iv.xmax >= seg.t1) {
+                if (vi.iv.text !== '' && vi.iv.xmin <= seg.t0 + TIME_EPS && vi.iv.xmax >= seg.t1 - TIME_EPS) {
                   activeCount++;
                   break;
                 }
@@ -2509,6 +2866,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         lang: exportCtx?.legendLang || 'zh',
         hasAudio,
         showSpec: Boolean(hasAudio && band.specH > 0),
+        showWaveform: showBandWave,
         hideTicks: layout.hideTicks,
         padX: layout.padX,
         isTinyView: layout.isTinyView,
@@ -2775,8 +3133,8 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       const col = band.spineCols[i];
       const lx = lxs[i];
       const prevCol = i > 0 ? band.spineCols[i - 1] : null;
-      const isGlobalStart = col.t === tg.xmin;
-      const isGlobalEnd = col.t === tg.xmax;
+      const isGlobalStart = Math.abs(col.t - tg.xmin) <= TIME_EPS;
+      const isGlobalEnd = Math.abs(col.t - tg.xmax) <= TIME_EPS;
       const isBandEdge = i === 0 || i === band.spineCols.length - 1;
       const isCrossShared = band.hasMixedScales && col.linearUsage > 0 && col.elasticUsage > 0;
       const isMajor = col.usage >= 2 || isCrossShared || isGlobalStart || isGlobalEnd;
@@ -2801,7 +3159,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
       if (!layout.hideTicks) {
         if (col.labelVisible) {
-          const str = col.label;
+          const str = overrideTickStrings ? (overrideTickStrings[col.globalIdx] ?? col.label) : col.label;
           let commonLen = 0;
           if (lastVisibleTickStr) {
             const lim = Math.min(str.length, lastVisibleTickStr.length);
@@ -2918,7 +3276,10 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           }
           const tEl = svgEl('text', tAttrs, spineG);
           if (!isExp) svgEl('title', {}, tEl).textContent = exactTooltip;
-          svgEl('tspan', {}, tEl).textContent = ptTick.label;
+          const ptLabel = overrideTickStrings
+            ? formatDisplayTick(ptTick.t - reqZeroOffset, layout.tickPrecision ?? '3', layout.tickFixedDecimals ?? false)
+            : ptTick.label;
+          svgEl('tspan', {}, tEl).textContent = ptLabel;
         } else if (isExp) {
           svgEl(
             'rect',
@@ -3015,7 +3376,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       const accent = pal.tierAccents[(displayNum - 1) % pal.tierAccents.length];
       const tierSlug = safeId(tier.name || `tier-${displayNum}`);
       const tG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}-tier-${displayNum}-${tierSlug}` } : {}) : { 'data-tier': ti }, bG);
-      const tierStyle = hasStyle ? resolveTierStyle(effectiveStyleDoc!, tg, ti) : null;
+      const tierStyle = hasStyle ? resolveTierStyle(effectiveStyleDoc!, tg, ti, styleResolveOpts) : null;
 
       // Left Tier Header
       const hb = tl.headerBox;
@@ -3172,7 +3533,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
       const safeColX = (t: number) => {
         if (tl.scaleMode === 'linear') return band.linearXForTime(t);
-        const gi = layout.tToIdx.get(t);
+        const gi = layout.tToIdx.get(t) ?? findNearestSpineIndex(layout.spineT, t, TIME_EPS);
         if (gi !== undefined && gi >= band.startIdx && gi <= band.endIdx) return band.spineCols[gi - band.startIdx].x;
         return elasticXInBand(band, t);
       };
@@ -3207,7 +3568,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             const ly = tl.y + (tl.laneOffsets?.[iv.lane] || 0);
             const lh = tl.laneHeights?.[iv.lane] || tl.h;
             const isEmpty = iv.text === '';
-            const ivStyle = hasStyle ? resolveIntervalStyle(effectiveStyleDoc!, tg, ti, iv.origIdx) : null;
+            const ivStyle = hasStyle
+              ? resolveIntervalStyle(effectiveStyleDoc!, tg, ti, iv.origIdx, styleResolveOpts)
+              : null;
             const ivTextStyle =
               ivStyle?.hasCustom && ivStyle.hasCustomText
                 ? {
@@ -3234,18 +3597,20 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               if (cellBg !== 'none') svgEl('rect', { x: vi.x0, y: ly, width: vi.w, height: lh, fill: cellBg }, ivG);
             }
             if (customFillActive && ivStyle) {
-              if (ivStyle.pattern === 'none') {
-                const fillRectAttrs: Record<string, string | number> = {
-                  x: vi.x0,
-                  y: ly,
-                  width: vi.w,
-                  height: lh,
-                  fill: ivStyle.fill
-                };
-                if (ivStyle.fillOpacity < 0.999) fillRectAttrs['fill-opacity'] = ivStyle.fillOpacity;
-                svgEl('rect', fillRectAttrs, ivG);
+              if (ivStyle.pattern === 'none' || suppressPatternsForBwGray) {
+                if (!(transparentBg && isWhiteBgColor(ivStyle.fill))) {
+                  const fillRectAttrs: Record<string, string | number> = {
+                    x: vi.x0,
+                    y: ly,
+                    width: vi.w,
+                    height: lh,
+                    fill: ivStyle.fill
+                  };
+                  if (ivStyle.fillOpacity < 0.999) fillRectAttrs['fill-opacity'] = ivStyle.fillOpacity;
+                  svgEl('rect', fillRectAttrs, ivG);
+                }
               } else {
-                if (ivStyle.fillOpacity >= 0.999) {
+                if (ivStyle.fillOpacity >= 0.999 && !(transparentBg && isWhiteBgColor(ivStyle.fill))) {
                   svgEl('rect', { x: vi.x0, y: ly, width: vi.w, height: lh, fill: ivStyle.fill }, ivG);
                 }
                 const patId = makeSvgPatternId(
@@ -3367,7 +3732,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             }
 
             if (!vi.clippedLeft) {
-              const leftBStyle = hasStyle ? resolveBoundaryStyle(effectiveStyleDoc!, tg, ti, iv.xmin) : null;
+              const leftBStyle = hasStyle
+                ? resolveBoundaryStyle(effectiveStyleDoc!, tg, ti, iv.xmin, styleResolveOpts)
+                : null;
               if (leftBStyle?.hasCustom) {
                 const bKey = `${iv.lane}:${Math.round(iv.xmin * 1e6)}`;
                 tierCustomBoundaries.set(bKey, { x: vi.x0, y0: ly, y1: ly + lh, style: leftBStyle });
@@ -3426,7 +3793,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             }
 
             if (!vi.clippedRight) {
-              const rightBStyle = hasStyle ? resolveBoundaryStyle(effectiveStyleDoc!, tg, ti, iv.xmax) : null;
+              const rightBStyle = hasStyle
+                ? resolveBoundaryStyle(effectiveStyleDoc!, tg, ti, iv.xmax, styleResolveOpts)
+                : null;
               if (rightBStyle?.hasCustom) {
                 const bKey = `${iv.lane}:${Math.round(iv.xmax * 1e6)}`;
                 tierCustomBoundaries.set(bKey, { x: vi.x1, y0: ly, y1: ly + lh, style: rightBStyle });
@@ -3516,7 +3885,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           }
 
           for (const vz of tl.visibleZeros || []) {
-            const zStyle = hasStyle ? resolveIntervalStyle(effectiveStyleDoc!, tg, ti, vz.iv.origIdx) : null;
+            const zStyle = hasStyle
+              ? resolveIntervalStyle(effectiveStyleDoc!, tg, ti, vz.iv.origIdx, styleResolveOpts)
+              : null;
             const zG = svgEl('g', isExp ? {} : { 'data-role': 'interval', 'data-tier': ti, 'data-idx': vz.iv.origIdx, 'data-band': band.bandIndex, 'data-legend-keys': 'zero-dur' }, tG);
             const cx = vz.x;
             const cy = tl.y + tl.h / 2;
@@ -3610,7 +3981,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           const pt = vp.pt;
           const px = vp.x;
           const isOutOfBounds = (Number.isFinite(tier.xmin) && pt.number < tier.xmin) || (Number.isFinite(tier.xmax) && pt.number > tier.xmax);
-          const ptStyle = hasStyle ? resolvePointStyle(effectiveStyleDoc!, tg, ti, pt.origIdx) : null;
+          const ptStyle = hasStyle
+            ? resolvePointStyle(effectiveStyleDoc!, tg, ti, pt.origIdx, styleResolveOpts)
+            : null;
           const strokeCol = isOutOfBounds ? pal.amber : ptStyle?.hasCustom ? ptStyle.color : pal.ink;
 
           const pG = svgEl('g', isExp ? {} : {
@@ -3710,14 +4083,14 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         Math.abs(tier.xmax - tier.xmin) <= 1e-12;
       const showTierStartBracket =
         Number.isFinite(tier.xmin) &&
-        tier.xmin !== tg.xmin &&
+        Math.abs(tier.xmin - tg.xmin) > TIME_EPS &&
         ((tierHasValidSpanInBand && tier.xmin >= band.startT && tier.xmin < band.endT) ||
           (isZeroSpanTier &&
             (band.bandIndex === 0 ? tier.xmin >= band.startT : tier.xmin > band.startT) &&
             tier.xmin <= band.endT));
       const showTierEndBracket =
         Number.isFinite(tier.xmax) &&
-        tier.xmax !== tg.xmax &&
+        Math.abs(tier.xmax - tg.xmax) > TIME_EPS &&
         ((tierHasValidSpanInBand && tier.xmax > band.startT && tier.xmax <= band.endT) ||
           (isZeroSpanTier &&
             (band.bandIndex === 0 ? tier.xmax >= band.startT : tier.xmax > band.startT) &&
@@ -3737,10 +4110,10 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
     if (hasStyle && effectiveStyleDoc) {
       for (const ov of effectiveStyleDoc.boundaryOverrides) {
         if (ov.tierIndex !== null || !ov.style.extendToAcoustic) continue;
-        if (ov.time < band.startT - 1e-6 || ov.time > band.endT + 1e-6) continue;
-        const resolved = resolveBoundaryStyle(effectiveStyleDoc, tg, -1, ov.time);
+        if (ov.time < band.startT - TIME_EPS || ov.time > band.endT + TIME_EPS) continue;
+        const resolved = resolveBoundaryStyle(effectiveStyleDoc, tg, -1, ov.time, styleResolveOpts);
         if (!resolved.extendToAcoustic) continue;
-        const gi = layout.tToIdx.get(ov.time);
+        const gi = layout.tToIdx.get(ov.time) ?? findNearestSpineIndex(layout.spineT, ov.time, TIME_EPS);
         const elX =
           gi !== undefined && gi >= band.startIdx && gi <= band.endIdx
             ? band.spineCols[gi - band.startIdx].x
@@ -3751,10 +4124,11 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
     // Draw upward boundary reference lines through waveform / spectrogram acoustic area & any transition necks
     const hasAcousticArea = Boolean(
-      hasAudio && (band.specH > 0 || band.waveH > 0 || (audioBuffer && band.linearH > 0))
+      hasAudio && (band.specH > 0 || (showBandWave && band.waveH > 0) || (audioBuffer && band.linearH > 0))
     );
     if (hasAcousticArea && acousticExtMap.size > 0) {
-      const acousticTopY = band.specH > 0 ? band.waveY : band.linearY;
+      const acousticTopY =
+        band.specH > 0 ? (showBandWave && band.waveH > 0 ? band.waveY : band.specY) : band.linearY;
       const extG = svgEl(
         'g',
         isExp ? (sem ? { id: `band-${bNum}-boundary-guides` } : {}) : { 'pointer-events': 'none' },
@@ -3780,24 +4154,77 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
     }
   }
 
-  // Linear Scale Bar
+  // Linear Scale Bar (single global bar when all bands share uniform px/s; per-band bar when px/s varies >5% across bands)
   if (
     isExp &&
     exportCtx?.showLinearScaleBar &&
     (layout.effectiveScaleMode === 'linear' || layout.effectiveScaleMode === 'mixed') &&
     layout.bands.length > 0
   ) {
-    const lastBand = layout.bands[layout.bands.length - 1];
-    const spec = exportCtx.computeScaleBar(lastBand);
-    if (spec && spec.pxLen >= 16) {
-      const sbG = svgEl('g', sem ? { id: 'export-scalebar' } : {}, svg);
-      const yMid = lastBand.tiersBottomY + 13;
-      const xRight = lastBand.originX + lastBand.bandContentW;
-      const xLeft = Math.max(lastBand.originX, xRight - spec.pxLen);
-      svgEl('line', { x1: xLeft, y1: yMid, x2: xRight, y2: yMid, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
-      svgEl('line', { x1: xLeft, y1: yMid - 3.5, x2: xLeft, y2: yMid + 3.5, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
-      svgEl('line', { x1: xRight, y1: yMid - 3.5, x2: xRight, y2: yMid + 3.5, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
-      svgEl('text', { x: xLeft - 6, y: yMid + 3.5, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(9.5), fill: pal.muted }, sbG).textContent = spec.label;
+    const bandRates = layout.bands
+      .map((b) => computeBandLinearPxPerSec(b))
+      .filter((r): r is number => r !== null && Number.isFinite(r) && r > 0);
+    const minRate = bandRates.length > 0 ? Math.min(...bandRates) : 0;
+    const maxRate = bandRates.length > 0 ? Math.max(...bandRates) : 0;
+    const hasVaryingBandScale =
+      layout.bands.length > 1 && minRate > 0 && (maxRate - minRate) / minRate > 0.05;
+
+    const sbG = svgEl('g', sem ? { id: 'export-scalebar' } : {}, svg);
+    let renderedAnyBar = false;
+
+    if (hasVaryingBandScale) {
+      for (let bi = 0; bi < layout.bands.length; bi++) {
+        const band = layout.bands[bi];
+        const spec = exportCtx.computeScaleBar(band);
+        if (!spec || spec.pxLen < 14) continue;
+        const isLast = bi === layout.bands.length - 1;
+        const nextBand = isLast ? null : layout.bands[bi + 1];
+        const gapToNext = nextBand ? nextBand.linearY - band.tiersBottomY : 22;
+        const yMid = isLast
+          ? band.tiersBottomY + 12
+          : band.tiersBottomY + Math.min(11, Math.max(8, gapToNext * 0.42));
+        const xRight = band.originX + band.bandContentW;
+        const xLeft = Math.max(band.originX, xRight - spec.pxLen);
+        const tickHalf = 3;
+        const barG = sem ? svgEl('g', { id: `export-scalebar-band-${bi + 1}` }, sbG) : sbG;
+        svgEl('line', { x1: xLeft, y1: yMid, x2: xRight, y2: yMid, stroke: pal.ink, 'stroke-width': sw(1.0) }, barG);
+        svgEl('line', { x1: xLeft, y1: yMid - tickHalf, x2: xLeft, y2: yMid + tickHalf, stroke: pal.ink, 'stroke-width': sw(1.0) }, barG);
+        svgEl('line', { x1: xRight, y1: yMid - tickHalf, x2: xRight, y2: yMid + tickHalf, stroke: pal.ink, 'stroke-width': sw(1.0) }, barG);
+        const lblText =
+          layout.effectiveScaleMode === 'mixed' && xLeft - band.originX >= 74
+            ? `1:1 · ${spec.label}`
+            : spec.label;
+        svgEl(
+          'text',
+          {
+            x: xLeft - 5,
+            y: yMid + 3 * fScale,
+            'text-anchor': 'end',
+            'font-family': monoFont,
+            'font-size': fs(8.5),
+            fill: pal.muted
+          },
+          barG
+        ).textContent = lblText;
+        renderedAnyBar = true;
+      }
+    } else {
+      const lastBand = layout.bands[layout.bands.length - 1];
+      const spec = exportCtx.computeScaleBar(lastBand);
+      if (spec && spec.pxLen >= 16) {
+        const yMid = lastBand.tiersBottomY + 13;
+        const xRight = lastBand.originX + lastBand.bandContentW;
+        const xLeft = Math.max(lastBand.originX, xRight - spec.pxLen);
+        svgEl('line', { x1: xLeft, y1: yMid, x2: xRight, y2: yMid, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
+        svgEl('line', { x1: xLeft, y1: yMid - 3.5, x2: xLeft, y2: yMid + 3.5, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
+        svgEl('line', { x1: xRight, y1: yMid - 3.5, x2: xRight, y2: yMid + 3.5, stroke: pal.ink, 'stroke-width': sw(1.1) }, sbG);
+        svgEl('text', { x: xLeft - 6, y: yMid + 3.5, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(9.5), fill: pal.muted }, sbG).textContent = spec.label;
+        renderedAnyBar = true;
+      }
+    }
+
+    if (!renderedAnyBar) {
+      sbG.remove();
     }
   }
 
@@ -3864,7 +4291,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         });
       } else {
         const dash = dashArrayFor(item.borderDash, sScale);
-        if (item.pattern !== 'none') {
+        if (item.pattern !== 'none' && !suppressPatternsForBwGray) {
           const patId = makeSvgPatternId(
             item.pattern,
             item.fill,
@@ -3894,7 +4321,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               y: swatchY,
               width: w,
               height: h,
-              fill: item.fill,
+              fill: transparentBg && isWhiteBgColor(item.fill) ? 'none' : item.fill,
               ...(item.fillOpacity < 0.999 ? { 'fill-opacity': item.fillOpacity } : {}),
               stroke: item.borderColor,
               'stroke-width': sw(0.9),

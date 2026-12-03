@@ -1,12 +1,14 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BUILTIN_STYLE_RULE_PRESETS,
   PALETTES,
   getPalette,
+  getSwatch,
   hasAnyCustomStyle
 } from '../../style/palettes';
 import {
   TIME_MATCH_EPS,
+  countAllRuleMatches,
   resolveBoundaryStyle,
   resolveIntervalStyle,
   resolvePointStyle,
@@ -222,7 +224,6 @@ export const StylePanel: React.FC = () => {
 
   const setStylePalette = useEditorStore((s) => s.setStylePalette);
   const setStyleBwPrintMode = useEditorStore((s) => s.setStyleBwPrintMode);
-  const setStyleShowLegend = useEditorStore((s) => s.setStyleShowLegend);
   const setStyleSwatchLabel = useEditorStore((s) => s.setStyleSwatchLabel);
   const setIntervalStyle = useEditorStore((s) => s.setIntervalStyle);
   const setMultiIntervalStyle = useEditorStore((s) => s.setMultiIntervalStyle);
@@ -260,6 +261,7 @@ export const StylePanel: React.FC = () => {
 
   const [swatchLabelsOpen, setSwatchLabelsOpen] = useState(false);
   const [expandedRuleIds, setExpandedRuleIds] = useState<Record<string, boolean>>({});
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
   const ruleSeqRef = useRef(0);
 
   const toggleAcc = (key: string) => {
@@ -272,6 +274,19 @@ export const StylePanel: React.FC = () => {
 
   const palette = useMemo(() => getPalette(styleDoc.paletteId), [styleDoc.paletteId]);
   const hasAnyStyle = useMemo(() => hasAnyCustomStyle(styleDoc), [styleDoc]);
+  const ruleMatchCounts = useMemo(() => countAllRuleMatches(styleDoc, tg), [styleDoc, tg]);
+
+  useEffect(() => {
+    if (!confirmClearAll) return;
+    const timer = window.setTimeout(() => setConfirmClearAll(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmClearAll]);
+
+  useEffect(() => {
+    if (!hasAnyStyle && confirmClearAll) {
+      setConfirmClearAll(false);
+    }
+  }, [hasAnyStyle, confirmClearAll]);
 
   const orphanedCount = useMemo(() => {
     const o = styleDoc.orphaned;
@@ -567,7 +582,7 @@ export const StylePanel: React.FC = () => {
                     colorRole="fill"
                     activeSwatchId={existingOverride?.style.fillColor ? null : resolved.swatchId}
                     ariaLabel="选择区间填充颜色"
-                    onSelectHex={(hex) => applyPatch({ fillColor: hex })}
+                    onSelectHex={(hex) => applyPatch({ swatchId: null, fillColor: hex })}
                     onReset={() =>
                       applyPatch({
                         swatchId: null,
@@ -653,7 +668,17 @@ export const StylePanel: React.FC = () => {
                     colorRole="stroke"
                     activeSwatchId={existingOverride?.style.borderColor ? null : resolved.swatchId}
                     ariaLabel="选择区间边框颜色"
-                    onSelectHex={(hex) => applyPatch({ borderColor: hex })}
+                    onSelectHex={(hex) => {
+                      const sw =
+                        !isMulti && resolved.swatchId && !existingOverride?.style.fillColor
+                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
+                          : null;
+                      applyPatch({
+                        swatchId: null,
+                        ...(sw ? { fillColor: sw.fill } : {}),
+                        borderColor: hex
+                      });
+                    }}
                     onReset={() => applyPatch({ borderColor: undefined })}
                   />
                 </div>
@@ -725,7 +750,17 @@ export const StylePanel: React.FC = () => {
                     colorRole="text"
                     activeSwatchId={existingOverride?.style.textColor ? null : resolved.swatchId}
                     ariaLabel="选择区间文字颜色"
-                    onSelectHex={(hex) => applyPatch({ textColor: hex })}
+                    onSelectHex={(hex) => {
+                      const sw =
+                        !isMulti && resolved.swatchId && !existingOverride?.style.fillColor
+                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
+                          : null;
+                      applyPatch({
+                        swatchId: null,
+                        ...(sw ? { fillColor: sw.fill } : {}),
+                        textColor: hex
+                      });
+                    }}
                     onReset={() => applyPatch({ textColor: undefined })}
                   />
                 </div>
@@ -877,7 +912,7 @@ export const StylePanel: React.FC = () => {
                     onSelectSwatch={(sw) =>
                       applyPatch({ swatchId: sw.id, strokeColor: undefined })
                     }
-                    onSelectHex={(hex) => applyPatch({ strokeColor: hex })}
+                    onSelectHex={(hex) => applyPatch({ swatchId: null, strokeColor: hex })}
                     onReset={() => applyPatch({ swatchId: null, strokeColor: undefined })}
                   />
                 </div>
@@ -1037,7 +1072,7 @@ export const StylePanel: React.FC = () => {
                         textColor: undefined
                       })
                     }
-                    onSelectHex={(hex) => applyPatch({ color: hex, stemColor: hex })}
+                    onSelectHex={(hex) => applyPatch({ swatchId: null, color: hex, stemColor: hex })}
                     onReset={() =>
                       applyPatch({
                         swatchId: null,
@@ -1105,7 +1140,17 @@ export const StylePanel: React.FC = () => {
                     colorRole="text"
                     activeSwatchId={existingOverride?.style.textColor ? null : resolved.swatchId}
                     ariaLabel="选择标点文字颜色"
-                    onSelectHex={(hex) => applyPatch({ textColor: hex })}
+                    onSelectHex={(hex) => {
+                      const sw =
+                        resolved.swatchId && !existingOverride?.style.color
+                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
+                          : null;
+                      applyPatch({
+                        swatchId: null,
+                        ...(sw ? { color: sw.stroke, stemColor: sw.stroke } : {}),
+                        textColor: hex
+                      });
+                    }}
                     onReset={() => applyPatch({ textColor: undefined })}
                   />
                 </div>
@@ -1445,26 +1490,12 @@ export const StylePanel: React.FC = () => {
           </div>
         </AccordionSection>
 
-        {/* 2. Export & Legend */}
+        {/* 2. Legend Naming & Style Reset */}
         <AccordionSection
-          title="出图与图例"
-          meta={styleDoc.bwPrintMode ? '黑白印刷' : undefined}
+          title="图例命名与重置"
           open={Boolean(accOpen['theme-export'])}
           onToggle={() => toggleAcc('theme-export')}
         >
-          <ToggleSwitch
-            label="黑白印刷预览（自动套用矢量底纹）"
-            title="实时将彩色填充转换为灰度与矢量底纹，便于确认黑白期刊印刷区分度"
-            checked={styleDoc.bwPrintMode}
-            onChange={(next) => setStyleBwPrintMode(next)}
-          />
-          <ToggleSwitch
-            label="画布与导出显示底部图例"
-            title="在谱面底部及导出图像中显示已命名的色槽与规则图例"
-            checked={styleDoc.showLegendInExport}
-            onChange={(next) => setStyleShowLegend(next)}
-          />
-
           {/* Collapsible Swatch Legend Naming Drawer */}
           <div className={`sp-sub-drawer${swatchLabelsOpen ? ' is-open' : ''}`}>
             <button
@@ -1525,23 +1556,84 @@ export const StylePanel: React.FC = () => {
             </div>
           )}
 
-          <button
-            type="button"
-            className="sp-action-btn is-subtle is-danger-subtle"
-            disabled={!hasAnyStyle}
-            title={
-              hasAnyStyle
-                ? '重置全文档配色、规则与各对象自定义样式（支持撤销）'
-                : '当前文档尚无自定义样式'
-            }
-            onClick={() => {
-              clearAllDocumentStyles();
-              showToast('已清空全文档自定义样式');
-            }}
-          >
-            <UiIcon name="clear" size={12} />
-            <span>清空全文档样式</span>
-          </button>
+          {confirmClearAll ? (
+            <div
+              role="group"
+              aria-label="确认清空全文档样式"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 6,
+                padding: '4px 8px',
+                minHeight: 28,
+                border: '1px solid #FCA5A5',
+                background: 'var(--accent-red-soft)'
+              }}
+            >
+              <span
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: 'var(--accent-red)',
+                  whiteSpace: 'nowrap'
+                }}
+              >
+                确认清空？
+              </span>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="sp-action-btn"
+                  style={{
+                    width: 'auto',
+                    minHeight: 22,
+                    padding: '2px 8px',
+                    fontSize: 11,
+                    background: 'var(--accent-red)',
+                    borderColor: 'var(--accent-red)',
+                    color: '#FFFFFF'
+                  }}
+                  onClick={() => {
+                    setConfirmClearAll(false);
+                    clearAllDocumentStyles();
+                    showToast('已清空全文档自定义样式');
+                  }}
+                >
+                  确认
+                </button>
+                <button
+                  type="button"
+                  className="sp-action-btn is-subtle"
+                  style={{
+                    width: 'auto',
+                    minHeight: 22,
+                    padding: '2px 8px',
+                    fontSize: 11,
+                    background: 'var(--bg-sheet)'
+                  }}
+                  onClick={() => setConfirmClearAll(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="sp-action-btn is-subtle is-danger-subtle"
+              disabled={!hasAnyStyle}
+              title={
+                hasAnyStyle
+                  ? '重置全文档配色、规则与各对象自定义样式（支持撤销）'
+                  : '当前文档尚无自定义样式'
+              }
+              onClick={() => setConfirmClearAll(true)}
+            >
+              <UiIcon name="clear" size={12} />
+              <span>清空全文档样式</span>
+            </button>
+          )}
         </AccordionSection>
 
         {/* 3. Conditional Auto-Coloring Rules */}
@@ -1615,6 +1707,7 @@ export const StylePanel: React.FC = () => {
                 const summaryText = needsPatternInput
                   ? rule.pattern || '未填内容'
                   : matchKindLabel;
+                const hitCount = ruleMatchCounts.get(rule.id) ?? 0;
 
                 const updateRule = (patch: Partial<StyleRule>) => {
                   upsertStyleRule({
@@ -1662,6 +1755,28 @@ export const StylePanel: React.FC = () => {
                       >
                         <TGridIcon name="section-chevron" size={11} className="sp-rule-chev" />
                         <span className="sp-rule-title">{rule.name || '未命名规则'}</span>
+                        <span
+                          title={rule.enabled ? `当前命中 ${hitCount} 处` : '规则已暂停'}
+                          style={{
+                            fontSize: 10,
+                            fontFamily: 'var(--font-mono)',
+                            fontVariantNumeric: 'tabular-nums',
+                            padding: '0 4px',
+                            lineHeight: '15px',
+                            flexShrink: 0,
+                            border: `1px solid ${hitCount > 0 && rule.enabled ? '#93C5FD' : 'var(--rule)'}`,
+                            background:
+                              hitCount > 0 && rule.enabled
+                                ? 'var(--accent-blue-soft)'
+                                : 'var(--bg-sheet)',
+                            color:
+                              hitCount > 0 && rule.enabled
+                                ? 'var(--accent-blue)'
+                                : 'var(--ink-faint)'
+                          }}
+                        >
+                          命中 {hitCount} 处
+                        </span>
                         <span className="sp-rule-summary" title={summaryText}>
                           {summaryText}
                         </span>
@@ -1863,28 +1978,70 @@ export const StylePanel: React.FC = () => {
 
   return (
     <div className="style-panel">
-      {/* Top Primary Text Tabs (PowerPoint "对象样式 | 主题与规则" style) */}
-      <div className="sp-tabs" role="tablist" aria-label="样式面板分区">
+      {/* Top Primary Text Tabs + Lightweight Canvas BW Proofing Toggle */}
+      <div
+        className="sp-tabs"
+        style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
+      >
+        <div
+          style={{ display: 'flex', alignItems: 'stretch', gap: 14, minWidth: 0 }}
+          role="tablist"
+          aria-label="样式面板分区"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'object'}
+            className={`sp-tab-btn${activeTab === 'object' ? ' is-active' : ''}`}
+            onClick={() => setActiveTab('object')}
+          >
+            <span>对象样式</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'theme'}
+            className={`sp-tab-btn${activeTab === 'theme' ? ' is-active' : ''}`}
+            onClick={() => setActiveTab('theme')}
+          >
+            <span>主题与规则</span>
+            {styleDoc.rules.length > 0 && (
+              <span className="sp-tab-count">{styleDoc.rules.length}</span>
+            )}
+          </button>
+        </div>
+
         <button
           type="button"
-          role="tab"
-          aria-selected={activeTab === 'object'}
-          className={`sp-tab-btn${activeTab === 'object' ? ' is-active' : ''}`}
-          onClick={() => setActiveTab('object')}
+          className="sp-link-action"
+          aria-pressed={styleDoc.bwPrintMode}
+          title="切换画布黑白校样预览（自动套用灰度与矢量底纹，仅用于画布预览）"
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            padding: '2px 7px',
+            fontSize: 10.5,
+            fontWeight: styleDoc.bwPrintMode ? 600 : 500,
+            border: `1px solid ${styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--rule)'}`,
+            background: styleDoc.bwPrintMode ? 'var(--accent-blue-soft)' : 'var(--bg-subtle)',
+            color: styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--ink-muted)',
+            flexShrink: 0
+          }}
+          onClick={() => setStyleBwPrintMode(!styleDoc.bwPrintMode)}
         >
-          <span>对象样式</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === 'theme'}
-          className={`sp-tab-btn${activeTab === 'theme' ? ' is-active' : ''}`}
-          onClick={() => setActiveTab('theme')}
-        >
-          <span>主题与规则</span>
-          {styleDoc.rules.length > 0 && (
-            <span className="sp-tab-count">{styleDoc.rules.length}</span>
-          )}
+          <span
+            aria-hidden="true"
+            style={{
+              width: 7,
+              height: 7,
+              border: '1px solid currentColor',
+              background: styleDoc.bwPrintMode
+                ? 'linear-gradient(135deg, #141413 50%, #FFFFFF 50%)'
+                : 'linear-gradient(135deg, #D97706 50%, #2563EB 50%)'
+            }}
+          />
+          <span>黑白校样</span>
         </button>
       </div>
 

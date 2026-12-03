@@ -186,6 +186,14 @@ export interface RichLayoutOptions {
   fontScale?: number;
 }
 
+// eslint-disable-next-line no-control-regex
+const INVALID_XML_CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFE\uFFFF]/g;
+
+/** Strips XML 1.0 illegal control/noncharacter code units before emitting SVG text content. */
+export function stripInvalidXmlChars(str: string): string {
+  return str ? str.replace(INVALID_XML_CONTROL_RE, '') : '';
+}
+
 export function tokenizeLine(
   rawLine: string,
   hasTrailingNewline: boolean,
@@ -196,7 +204,9 @@ export function tokenizeLine(
   let i = 0;
   while (i < n) {
     const code = rawLine.charCodeAt(i);
-    if (rawLine[i] === '\t') {
+    if (code === 0xfffe || code === 0xffff) {
+      i++;
+    } else if (rawLine[i] === '\t') {
       tokens.push(hideMetaSymbols ? { kind: 'text', str: '  ' } : { kind: 'tab', str: '⇥' });
       i++;
     } else if (rawLine[i] === ' ') {
@@ -231,13 +241,16 @@ export function tokenizeLine(
           (c >= 0x7f && c <= 0x9f) ||
           c === 0x00a0 ||
           (c >= 0x200b && c <= 0x200f) ||
-          c === 0xfeff
+          c === 0xfeff ||
+          c === 0xfffe ||
+          c === 0xffff
         ) {
           break;
         }
         j++;
       }
-      tokens.push({ kind: 'text', str: rawLine.slice(i, j) });
+      const cleanSlice = stripInvalidXmlChars(rawLine.slice(i, j));
+      if (cleanSlice) tokens.push({ kind: 'text', str: cleanSlice });
       i = j;
     }
   }
@@ -436,6 +449,8 @@ export function layoutRichText(
   const trigraphMode = richOpts?.trigraphMode ?? null;
   const fontScale = richOpts?.fontScale || 1;
   const decoded = decodeTrigraphGlossSync(str);
+  const cleanDecoded = decoded ? stripInvalidXmlChars(decoded) : null;
+  const cleanRawForGloss = stripInvalidXmlChars(str);
 
   let primaryStr = str;
   let gloss: string | null = null;
@@ -450,19 +465,19 @@ export function layoutRichText(
     gloss = null;
     glossIsRaw = false;
   } else if (trigraphMode === 'dual') {
-    glossIsRaw = Boolean(decoded);
+    glossIsRaw = Boolean(cleanDecoded);
     primaryStr = decoded || str;
     const rawFlat = hideMeta
-      ? str.replace(/\n/g, ' ').replace(/\t/g, ' ')
-      : str.replace(/\n/g, '↵').replace(/\t/g, '⇥');
-    gloss = decoded ? rawFlat : null;
+      ? cleanRawForGloss.replace(/\n/g, ' ').replace(/\t/g, ' ')
+      : cleanRawForGloss.replace(/\n/g, '↵').replace(/\t/g, '⇥');
+    gloss = cleanDecoded ? rawFlat : null;
   } else {
-    glossIsRaw = Boolean(decoded && mode === 'read');
+    glossIsRaw = Boolean(cleanDecoded && mode === 'read');
     primaryStr = glossIsRaw ? decoded! : str;
-    gloss = decoded
+    gloss = cleanDecoded
       ? glossIsRaw
-        ? str.replace(/\n/g, '↵').replace(/\t/g, '⇥')
-        : decoded
+        ? cleanRawForGloss.replace(/\n/g, '↵').replace(/\t/g, '⇥')
+        : cleanDecoded
       : null;
   }
 

@@ -308,7 +308,11 @@ function isBreathRawLabel(raw: string): boolean {
   return /^\[?(?:breath|inhale|exhale|sigh)\]?$/.test(s) || s === '(换气)';
 }
 
-function extractAcousticModel(tg: TextGrid, layout: PolarLayout): {
+function extractAcousticModel(
+  tg: TextGrid,
+  layout: PolarLayout,
+  config: PosterConfig
+): {
   vadTier: Tier | null;
   primaryTier: Tier | null;
   secondaryTier: Tier | null;
@@ -322,18 +326,16 @@ function extractAcousticModel(tg: TextGrid, layout: PolarLayout): {
   const tMax = layout.tMax;
   const duration = Math.max(0.01, tMax - tMin);
 
-  // 1. Locate optional VAD tier anywhere in TextGrid
-  const vadTier = tg.tiers.find((t) => isAuxiliaryVadTier(t)) ?? null;
+  const hasIntervalRings = config.intervalTierIndices.length > 0 && layout.rings.length > 0;
 
-  // 2. Locate primary text tier & secondary (IPA/phoneme/syllable) tier from layout.rings
-  const nonVadRings = layout.rings.filter((r) => !isAuxiliaryVadTier(tg.tiers[r.tierIdx]));
-  const primaryRing = nonVadRings[0] ?? layout.rings[0] ?? null;
-  const primaryTier = primaryRing
-    ? tg.tiers[primaryRing.tierIdx]
-    : (tg.tiers.find((t) => t.kind === 'intervalTier' && !isAuxiliaryVadTier(t)) ?? null);
+  // 1. Locate optional VAD tier anywhere in TextGrid (only when interval tiers are active)
+  const vadTier = hasIntervalRings ? (tg.tiers.find((t) => isAuxiliaryVadTier(t)) ?? null) : null;
 
-  const ipaRing = nonVadRings.find((r) => r !== primaryRing && r.isIpaLike) ?? null;
-  const secondaryRing = ipaRing ?? nonVadRings[1] ?? null;
+  // 2. Respect user's chosen tier order from layout.rings (up to 2 tiers), with zero fallback to tier 0
+  const primaryRing = hasIntervalRings ? layout.rings[0] : null;
+  const primaryTier = primaryRing ? tg.tiers[primaryRing.tierIdx] : null;
+
+  const secondaryRing = hasIntervalRings ? (layout.rings[1] ?? null) : null;
   const secondaryTier = secondaryRing ? tg.tiers[secondaryRing.tierIdx] : null;
   const secondaryIsIpa = Boolean(secondaryRing?.isIpaLike);
 
@@ -587,7 +589,10 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
   const tMax = layout.tMax;
   const duration = Math.max(0.01, tMax - tMin);
 
-  const model = extractAcousticModel(tg, layout);
+  const model = extractAcousticModel(tg, layout, config);
+  const hasSpecActive = hasAudio && config.showSpectrogram;
+  const hasWaveActive = hasAudio && config.showWaveform && Boolean(waveformBins && waveformBins.length >= 4);
+  const hasPitchActive = hasAudio && config.showPitch && f0Runs.length > 0;
 
   // --------------------------------------------------------------------------
   // <defs>: Radial paper, soft contact shadow, rotated C2 halftone patterns, clips
@@ -656,7 +661,7 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     );
 
     // 3. Real horizontal linear ghost waveform horizon running behind the vinyl disc at y = cy
-    if (waveformBins && waveformBins.length >= 4) {
+    if (hasWaveActive && waveformBins) {
       const nB = waveformBins.length;
       const spanW = xR - xL;
       const ampPt = 74.0;
@@ -736,20 +741,28 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     );
 
     // 5. Corner & vertical acoustic side annotations
-    const leftEdgeTxt = `FREQ 60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LOG-MEL RADIAL`;
-    const rightEdgeTxt =
-      f0Runs.length > 0
-        ? 'F0 CONTOUR · PRAAT AUTOCORRELATION'
+    if (!config.pureVisual) {
+      const leftEdgeTxt = hasSpecActive
+        ? `FREQ 0–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LINEAR RADIAL`
+        : hasAudio
+          ? 'SPECTROGRAM OFF · PRESSED DISC'
+          : 'TEXTGRID ONLY · NO AUDIO';
+      const rightEdgeTxt = hasPitchActive
+        ? 'F0 CONTOUR · AUTOCORRELATION'
         : 'RADIAL ASTROLABE · 324° TIME ARC';
+      const bottomEdgeTxt = hasWaveActive
+        ? `LINEAR TIME-DOMAIN GHOST · ${tMin.toFixed(2)}–${tMax.toFixed(2)}s`
+        : `TIME ARC · ${tMin.toFixed(2)}–${tMax.toFixed(2)}s`;
 
-    lithoParts.push(
-      `<g font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.5" fill="${COL.slate}" fill-opacity="0.58">`,
-      `<text x="${fmtNum(xR - 24)}" y="${fmtNum(yStageTop + 15)}" text-anchor="end">ANECHOIC WAVEFRONT · 324°</text>`,
-      `<text x="${fmtNum(xL + 24)}" y="${fmtNum(yStageBot - 12)}" text-anchor="start">LINEAR TIME-DOMAIN GHOST · ${tMin.toFixed(2)}–${tMax.toFixed(2)}s</text>`,
-      `<text x="0" y="0" transform="translate(${fmtNum(xL + 11)} ${fmtNum(cy - 120)}) rotate(-90)" text-anchor="middle">${escapeXml(leftEdgeTxt)}</text>`,
-      `<text x="0" y="0" transform="translate(${fmtNum(xR - 11)} ${fmtNum(cy + 120)}) rotate(90)" text-anchor="middle">${escapeXml(rightEdgeTxt)}</text>`,
-      `</g>`
-    );
+      lithoParts.push(
+        `<g font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.5" fill="${COL.slate}" fill-opacity="0.58">`,
+        `<text x="${fmtNum(xR - 24)}" y="${fmtNum(yStageTop + 15)}" text-anchor="end">ANECHOIC WAVEFRONT · 324°</text>`,
+        `<text x="${fmtNum(xL + 24)}" y="${fmtNum(yStageBot - 12)}" text-anchor="start">${escapeXml(bottomEdgeTxt)}</text>`,
+        `<text x="0" y="0" transform="translate(${fmtNum(xL + 11)} ${fmtNum(cy - 120)}) rotate(-90)" text-anchor="middle">${escapeXml(leftEdgeTxt)}</text>`,
+        `<text x="0" y="0" transform="translate(${fmtNum(xR - 11)} ${fmtNum(cy + 120)}) rotate(90)" text-anchor="middle">${escapeXml(rightEdgeTxt)}</text>`,
+        `</g>`
+      );
+    }
 
     swissLithoStage = `<g id="swiss-litho-stage" clip-path="url(#${idPfx}stage-clip)">${lithoParts.join('')}</g>`;
   }
@@ -774,8 +787,9 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     `<circle cx="${fmtNum(cx + 4)}" cy="${fmtNum(cy + 6)}" r="${fmtNum(rDisc + 12)}" fill="url(#${idPfx}disc-shadow)"/>`
   );
 
-  // Vinyl Disc surface
-  if (discRaster?.dataUrl) {
+  // Vinyl Disc surface (only render spectrogram raster when showSpectrogram is enabled and audio is loaded)
+  const useSpecRaster = hasSpecActive && Boolean(discRaster?.dataUrl);
+  if (useSpecRaster && discRaster) {
     // Scale discRaster (whose inner disc radius is VINYL_R_VINYL_EDGE = 144) to fill rDisc = 264 cleanly
     const scaleFactor = rDisc / VINYL_R_VINYL_EDGE;
     const imgW = discRaster.widthPt * scaleFactor;
@@ -807,10 +821,10 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
   }
 
   // Engraved polar needle waveform ring
-  if (config.showWaveform && waveformBins && waveformBins.length >= 4) {
+  if (hasWaveActive && waveformBins) {
     const nBins = waveformBins.length;
-    const rWaveMid = discRaster?.dataUrl ? 73.75 * scaleToDisc : rDisc - 16.0;
-    const rWaveAmp = discRaster?.dataUrl ? 5.2 * scaleToDisc : 9.0;
+    const rWaveMid = useSpecRaster ? 73.75 * scaleToDisc : rDisc - 16.0;
+    const rWaveAmp = useSpecRaster ? 5.2 * scaleToDisc : 9.0;
     const outerPts: string[] = [];
     const innerPts: string[] = [];
     for (let k = 0; k < nBins; k++) {
@@ -829,9 +843,9 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
   }
 
   // Engraved F0 pitch filament
-  if (config.showPitch && f0Runs.length > 0) {
-    const rF0In = discRaster?.dataUrl ? 84.0 * scaleToDisc : rLabel + 24.0;
-    const rF0Out = discRaster?.dataUrl ? 133.5 * scaleToDisc : rDisc - 32.0;
+  if (hasPitchActive) {
+    const rF0In = useSpecRaster ? 84.0 * scaleToDisc : rLabel + 24.0;
+    const rF0Out = useSpecRaster ? 133.5 * scaleToDisc : rDisc - 32.0;
     for (const run of f0Runs) {
       if (run.length < 2) continue;
       const pts: string[] = [];
@@ -861,8 +875,10 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
 
   const srKhzShort =
     hasAudio && audioSampleRate > 0
-      ? `${(audioSampleRate / 1000).toFixed(audioSampleRate % 1000 === 0 ? 0 : 1)} KHZ`
-      : 'TEXTGRID';
+      ? `${(audioSampleRate / 1000).toFixed(1)} KHZ`
+      : hasAudio
+        ? 'AUDIO'
+        : 'TEXTGRID ONLY';
   const rawTitle = config.copy.title.trim() || autoCopy.title || '声纹唱片';
   const labelZhTitle = truncateByGraphemes(rawTitle, 96, `700 12px ${POSTER_CJK_SERIF_STACK}`);
   const labelCatRaw = autoCopy.centerQuote ? `01 / ${autoCopy.centerQuote}` : '01 / VOICEPRINT';
@@ -871,52 +887,62 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     112,
     `700 8.5px ${POSTER_DISPLAY_SANS_STACK}`
   );
-  const labelDurStr = `${duration.toFixed(2).padStart(5, '0')}s · ${srKhzShort} · MONO`;
+  const labelDurStr = hasAudio
+    ? `${duration.toFixed(2).padStart(5, '0')}s · ${srKhzShort} · MONO`
+    : `${duration.toFixed(2).padStart(5, '0')}s · TEXTGRID ONLY`;
 
   dialBaseParts.push(
     `<path d="${labelAnnulusPath}" fill="${COL.vermilion}" fill-rule="evenodd"/>`,
     // Outer ring (rLabel - 4.5) and inner ring hugging spindle hole (r = 15)
     `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rLabel - 4.5)}" fill="none" stroke="${COL.ink}" stroke-opacity="0.34" stroke-width="0.7"/>`,
     `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="15" fill="none" stroke="${COL.ink}" stroke-opacity="0.34" stroke-width="0.6"/>`,
-    // Curved ivory knockout perimeter typography
-    renderCurvedArcTextSvg({
-      cx,
-      cy,
-      r: rLabel - 11.0,
-      centerDeg: -90,
-      text: 'TGRID ACOUSTIC ARCHIVE · PRESSING 01',
-      fontSize: 6.5,
-      fontWeight: 500,
-      fontFamily: POSTER_MONO_STACK,
-      fill: COL.ivory,
-      fillOpacity: 0.92,
-      letterSpacing: 0.75,
-      maxArcDeg: 148,
-      flipBottom: true
-    }),
-    renderCurvedArcTextSvg({
-      cx,
-      cy,
-      r: rLabel - 11.0,
-      centerDeg: 90,
-      text: 'VOICED SPEECH · BREATH · SIBILANT · WHISPER',
-      fontSize: 6.0,
-      fontWeight: 500,
-      fontFamily: POSTER_MONO_STACK,
-      fill: COL.ivory,
-      fillOpacity: 0.92,
-      letterSpacing: 0.55,
-      maxArcDeg: 150,
-      flipBottom: true
-    }),
     // Horizontal center hairline rules flanking the spindle
     `<line x1="${fmtNum(cx - 56)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx - 19)}" y2="${fmtNum(cy)}" stroke="${COL.ivory}" stroke-opacity="0.72" stroke-width="0.6"/>`,
-    `<line x1="${fmtNum(cx + 19)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx + 56)}" y2="${fmtNum(cy)}" stroke="${COL.ivory}" stroke-opacity="0.72" stroke-width="0.6"/>`,
-    // Center stacked ivory knockout typography
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 39)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" letter-spacing="0.7" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">SIDE A · 33 ⅓ RPM</text>`,
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 24)}" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="12" font-weight="700" letter-spacing="1.5" fill="${COL.ivory}" fill-opacity="0.95" text-anchor="middle" dominant-baseline="central">${escapeXml(labelZhTitle)}</text>`,
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 24)}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">${escapeXml(labelCat)}</text>`,
-    `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 37)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.0" letter-spacing="0.25" fill="${COL.ivory}" fill-opacity="0.88" text-anchor="middle" dominant-baseline="central">${escapeXml(labelDurStr)}</text>`,
+    `<line x1="${fmtNum(cx + 19)}" y1="${fmtNum(cy)}" x2="${fmtNum(cx + 56)}" y2="${fmtNum(cy)}" stroke="${COL.ivory}" stroke-opacity="0.72" stroke-width="0.6"/>`
+  );
+
+  if (!config.pureVisual) {
+    dialBaseParts.push(
+      // Curved ivory knockout perimeter typography
+      renderCurvedArcTextSvg({
+        cx,
+        cy,
+        r: rLabel - 11.0,
+        centerDeg: -90,
+        text: 'TGRID ACOUSTIC ARCHIVE · PRESSING 01',
+        fontSize: 6.5,
+        fontWeight: 500,
+        fontFamily: POSTER_MONO_STACK,
+        fill: COL.ivory,
+        fillOpacity: 0.92,
+        letterSpacing: 0.75,
+        maxArcDeg: 148,
+        flipBottom: true
+      }),
+      renderCurvedArcTextSvg({
+        cx,
+        cy,
+        r: rLabel - 11.0,
+        centerDeg: 90,
+        text: 'VOICED SPEECH · BREATH · SIBILANT · WHISPER',
+        fontSize: 6.0,
+        fontWeight: 500,
+        fontFamily: POSTER_MONO_STACK,
+        fill: COL.ivory,
+        fillOpacity: 0.92,
+        letterSpacing: 0.55,
+        maxArcDeg: 150,
+        flipBottom: true
+      }),
+      // Center stacked ivory knockout typography
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 39)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" letter-spacing="0.7" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">SIDE A · 33 ⅓ RPM</text>`,
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy - 24)}" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="12" font-weight="700" letter-spacing="1.5" fill="${COL.ivory}" fill-opacity="0.95" text-anchor="middle" dominant-baseline="central">${escapeXml(labelZhTitle)}</text>`,
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 24)}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="8.5" font-weight="700" letter-spacing="0.6" fill="${COL.ivory}" fill-opacity="0.94" text-anchor="middle" dominant-baseline="central">${escapeXml(labelCat)}</text>`,
+      `<text x="${fmtNum(cx)}" y="${fmtNum(cy + 37)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.0" letter-spacing="0.25" fill="${COL.ivory}" fill-opacity="0.88" text-anchor="middle" dominant-baseline="central">${escapeXml(labelDurStr)}</text>`
+    );
+  }
+
+  dialBaseParts.push(
     // Reverse-knockout spindle hole + charcoal rim
     `<circle cx="${fmtNum(cx)}" cy="${fmtNum(cy)}" r="${fmtNum(rHole)}" fill="${config.bgMode === 'transparent' ? 'none' : COL.paper}" stroke="${COL.ink}" stroke-opacity="0.75" stroke-width="1.3"/>`
   );
@@ -958,7 +984,7 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     astroParts.push(
       `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${COL.ink}" stroke-opacity="0.8" stroke-width="${isMajor ? '0.9' : '0.5'}"/>`
     );
-    if (isMajor) {
+    if (isMajor && !config.pureVisual) {
       const lblAng = i === 0 ? ang - 3.6 : ang;
       const lblTxt = `${(tMin + dt).toFixed(majorStep >= 1 ? 1 : 2)}s`;
       astroParts.push(
@@ -1042,70 +1068,74 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     );
 
     if (u.isBreath) {
-      astroParts.push(
-        renderCurvedArcTextSvg({
-          cx,
-          cy,
-          r: rUtt + 2.0,
-          centerDeg: angMid + 2.0,
-          text: 'BREATH',
-          fontSize: 8.5,
-          fontWeight: 500,
-          fontFamily: POSTER_MONO_STACK,
-          fill: COL.slate,
-          fillOpacity: 0.92,
-          letterSpacing: 0.7,
-          maxArcDeg: Math.max(14, spanDeg * 1.4),
-          flipBottom: true
-        })
-      );
+      if (!config.pureVisual) {
+        astroParts.push(
+          renderCurvedArcTextSvg({
+            cx,
+            cy,
+            r: rUtt + 2.0,
+            centerDeg: angMid + 2.0,
+            text: 'BREATH',
+            fontSize: 8.5,
+            fontWeight: 500,
+            fontFamily: POSTER_MONO_STACK,
+            fill: COL.slate,
+            fillOpacity: 0.92,
+            letterSpacing: 0.7,
+            maxArcDeg: Math.max(14, spanDeg * 1.4),
+            flipBottom: true
+          })
+        );
+      }
       continue;
     }
 
-    const uttFill = u.regime === 'speech' ? COL.ink : COL.prussian;
-    const nudgeDeg = idx === 0 && spanDeg < 22 ? -1.2 : 0;
-    astroParts.push(
-      renderCurvedArcTextSvg({
-        cx,
-        cy,
-        r: rUtt,
-        centerDeg: angMid + nudgeDeg,
-        text: u.label,
-        fontSize: baseUttFs,
-        fontWeight: 700,
-        fontFamily: POSTER_CJK_SERIF_STACK,
-        fill: uttFill,
-        letterSpacing: 1.0,
-        maxArcDeg: Math.max(16, spanDeg * 1.15),
-        flipBottom: true
-      })
-    );
-
-    if (u.secondaryText) {
-      const ipaFill =
-        idx === 0 && u.regime === 'speech'
-          ? COL.vermilion
-          : u.regime === 'speech'
-            ? COL.slate
-            : COL.prussian;
-      const ipaOp = u.regime === 'speech' ? 0.92 : 0.84;
+    if (!config.pureVisual) {
+      const uttFill = u.regime === 'speech' ? COL.ink : COL.prussian;
+      const nudgeDeg = idx === 0 && spanDeg < 22 ? -1.2 : 0;
       astroParts.push(
         renderCurvedArcTextSvg({
           cx,
           cy,
-          r: rIpa,
+          r: rUtt,
           centerDeg: angMid + nudgeDeg,
-          text: u.secondaryText,
-          fontSize: baseIpaFs,
-          fontWeight: 400,
-          fontFamily: model.secondaryIsIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK,
-          fill: ipaFill,
-          fillOpacity: ipaOp,
-          letterSpacing: 0.25,
-          maxArcDeg: Math.max(18, spanDeg * 1.18),
+          text: u.label,
+          fontSize: baseUttFs,
+          fontWeight: 700,
+          fontFamily: POSTER_CJK_SERIF_STACK,
+          fill: uttFill,
+          letterSpacing: 1.0,
+          maxArcDeg: Math.max(16, spanDeg * 1.15),
           flipBottom: true
         })
       );
+
+      if (u.secondaryText) {
+        const ipaFill =
+          idx === 0 && u.regime === 'speech'
+            ? COL.vermilion
+            : u.regime === 'speech'
+              ? COL.slate
+              : COL.prussian;
+        const ipaOp = u.regime === 'speech' ? 0.92 : 0.84;
+        astroParts.push(
+          renderCurvedArcTextSvg({
+            cx,
+            cy,
+            r: rIpa,
+            centerDeg: angMid + nudgeDeg,
+            text: u.secondaryText,
+            fontSize: baseIpaFs,
+            fontWeight: 400,
+            fontFamily: model.secondaryIsIpa ? POSTER_IPA_STACK : POSTER_SANS_STACK,
+            fill: ipaFill,
+            fillOpacity: ipaOp,
+            letterSpacing: 0.25,
+            maxArcDeg: Math.max(18, spanDeg * 1.18),
+            flipBottom: true
+          })
+        );
+      }
     }
   }
 
@@ -1120,16 +1150,22 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
       astroParts.push(
         `<line x1="${fmtNum(px0)}" y1="${fmtNum(py0)}" x2="${fmtNum(px1)}" y2="${fmtNum(py1)}" stroke="${COL.vermilion}" stroke-width="0.7"/>`,
         `<circle cx="${fmtNum(px0)}" cy="${fmtNum(py0)}" r="1.6" fill="${COL.vermilion}"/>`,
-        `<text x="${fmtNum(lx)}" y="${fmtNum(ly)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.8" font-weight="700" fill="${COL.vermilion}" text-anchor="middle" dominant-baseline="central">${numStr}</text>`
+        ...(!config.pureVisual
+          ? [
+              `<text x="${fmtNum(lx)}" y="${fmtNum(ly)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.8" font-weight="700" fill="${COL.vermilion}" text-anchor="middle" dominant-baseline="central">${numStr}</text>`
+            ]
+          : [])
       );
     }
   }
 
   // 12 o'clock wedge lead-in labels (zero overlap with Braun tonearm)
-  astroParts.push(
-    `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 43)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" letter-spacing="0.4" fill="${COL.vermilion}" fill-opacity="0.92">0.00s LEAD-IN</text>`,
-    `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 32)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.3" fill="${COL.slate}" fill-opacity="0.88">324° GROOVE →</text>`
-  );
+  if (!config.pureVisual) {
+    astroParts.push(
+      `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 43)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" letter-spacing="0.4" fill="${COL.vermilion}" fill-opacity="0.92">0.00s LEAD-IN</text>`,
+      `<text x="${fmtNum(cx - 61)}" y="${fmtNum(cy - rDisc - 32)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" letter-spacing="0.3" fill="${COL.slate}" fill-opacity="0.88">324° GROOVE →</text>`
+    );
+  }
 
   // Dieter Rams / Braun SK4 straight-wand tonearm
   const tonearmSvg = renderBraunTonearmSvg(cx, cy, rDisc);
@@ -1142,10 +1178,9 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     const edParts: string[] = [];
 
     // --- A. TOP SWISS ARCHIVAL MASTHEAD (y = 44 .. 238) ---
-    const srMetaStr =
-      hasAudio && audioSampleRate > 0
-        ? `${Math.round(audioSampleRate).toLocaleString('en-US')} HZ · 16-BIT MONO`
-        : 'TEXTGRID ARCHIVE · VECTOR';
+    const srMetaStr = hasAudio
+      ? `${srKhzShort} · MONO`
+      : 'TEXTGRID ONLY';
     const durMetaStr = `DURATION ${duration.toFixed(2).padStart(5, '0')} SEC`;
     const sideMetaStr = autoCopy.sideLabel || 'SIDE A · 33 ⅓ RPM';
 
@@ -1177,7 +1212,9 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
 
     const subTagline = model.vadTier
       ? 'DYNAMIC STUDY · VOICED SPEECH TO WHISPER'
-      : `ACOUSTIC STUDY · ${Math.max(1, layout.rings.length)} TIERS · 324° GROOVE`;
+      : layout.rings.length > 0
+        ? `ACOUSTIC STUDY · ${layout.rings.length} ${layout.rings.length === 1 ? 'TIER' : 'TIERS'} · 324° GROOVE`
+        : 'ACOUSTIC STUDY · 324° GROOVE';
 
     const pivY = cy - rDisc - 77.0;
 
@@ -1222,13 +1259,38 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
       `<line x1="648" y1="1014" x2="648" y2="1146" stroke="${COL.ink}" stroke-width="0.5"/>`
     );
 
-    // Column 1 (x = 48..380): 01 TRANSCRIPT & TIMECODE (up to 6 rows)
+    // Column 1 (x = 48..380): 01 TRANSCRIPT & TIMECODE / POINT NOTES (up to 6 rows)
+    const hasUtts = model.utterances.length > 0;
+    const hasPts = layout.points.length > 0;
+    const col1Heading =
+      hasUtts && hasPts
+        ? '01  TRANSCRIPT &amp; POINT NOTES'
+        : hasPts
+          ? '01  POINT NOTES &amp; TIMECODE'
+          : '01  TRANSCRIPT &amp; TIMECODE';
     edParts.push(
-      `<text x="${fmtNum(xL)}" y="1021" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.90">01  TRANSCRIPT &amp; TIMECODE</text>`
+      `<text x="${fmtNum(xL)}" y="1021" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" letter-spacing="0.6" fill="${COL.ink}" fill-opacity="0.90">${col1Heading}</text>`
     );
 
-    if (model.utterances.length > 0) {
-      const shownUtts = model.utterances.slice(0, 6);
+    if (hasUtts || hasPts) {
+      const ptQuota = hasPts
+        ? Math.min(layout.points.length, hasUtts ? (model.utterances.length <= 3 ? 6 - model.utterances.length : 3) : 6)
+        : 0;
+      const uttQuota = hasUtts ? Math.min(model.utterances.length, 6 - ptQuota) : 0;
+      const shownUtts = model.utterances.slice(0, uttQuota);
+
+      let shownPts: typeof layout.points = [];
+      if (ptQuota > 0) {
+        if (layout.points.length <= ptQuota) {
+          shownPts = layout.points;
+        } else {
+          // Prioritize points carrying custom user notes so pointNotes are never hidden
+          const noted = layout.points.filter((p) => p.note.trim() !== '');
+          const unnoted = layout.points.filter((p) => p.note.trim() === '');
+          shownPts = [...noted.slice(0, ptQuota), ...unnoted].slice(0, ptQuota).sort((a, b) => a.idx - b.idx);
+        }
+      }
+
       let rowY = 1039.5;
       for (const u of shownUtts) {
         const tc = `${u.t0.toFixed(2).padStart(4, '0')}–${u.t1.toFixed(2).padStart(4, '0')}s`;
@@ -1269,17 +1331,16 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
         }
         rowY += 18.5;
       }
-    } else if (layout.points.length > 0) {
-      const shownPts = layout.points.slice(0, 6);
-      let rowY = 1039.5;
+
       for (const pt of shownPts) {
         const hm = humanizePosterPointMark(pt.rawMark, pt.note);
+        const numStr = String(pt.idx + 1).padStart(2, '0');
         const tc = `${pt.time.toFixed(2).padStart(5, '0')}s`;
-        const disp = truncateByGraphemes(hm.combinedFull, 235, `500 8.5px ${POSTER_SANS_STACK}`);
+        const disp = truncateByGraphemes(hm.combinedFull, 232, `600 8.5px ${POSTER_SANS_STACK}`);
         edParts.push(
-          `<circle cx="${fmtNum(xL + 2.5)}" cy="${fmtNum(rowY - 2.5)}" r="2.0" fill="${COL.vermilion}"/>`,
-          `<text x="${fmtNum(xL + 11)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" fill="${COL.slate}">${escapeXml(tc)}</text>`,
-          `<text x="${fmtNum(xL + 64)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" fill="${COL.ink}">${escapeXml(disp)}</text>`
+          `<text x="${fmtNum(xL)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" font-weight="700" fill="${COL.vermilion}">${numStr}</text>`,
+          `<text x="${fmtNum(xL + 14)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" fill="${COL.slate}">${escapeXml(tc)}</text>`,
+          `<text x="${fmtNum(xL + 66)}" y="${fmtNum(rowY)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.5" font-weight="600" fill="${COL.ink}">${escapeXml(disp)}</text>`
         );
         rowY += 18.5;
       }
@@ -1323,9 +1384,13 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
 
     const f0TrackCount = f0Runs.reduce((acc, r) => acc + r.length, 0);
     const f0Line =
-      f0TrackCount > 0
+      hasPitchActive && f0TrackCount > 0
         ? `F0  CONTOUR ACTIVE · ${f0Runs.length} VOICED ARCS`
-        : `BAND  60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LOG-MEL`;
+        : hasSpecActive
+          ? `BAND  0–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LINEAR`
+          : hasAudio
+            ? `AUDIO  ${config.showPitch ? 'UNVOICED' : 'PITCH & SPEC OFF'}`
+            : 'MODE  TEXTGRID ONLY';
     const statsLine = `${model.totalPrimaryCount} SEG · ${model.totalSecondaryCount} SUB · ${duration.toFixed(2)}s · ${srKhzShort}`;
     edParts.push(
       `<text x="${fmtNum(xZ2)}" y="1131" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" letter-spacing="0.2" fill="${COL.ink}" fill-opacity="0.88">${escapeXml(f0Line)}</text>`,
@@ -1339,10 +1404,30 @@ export function renderVinylPosterSvg(params: RenderVinylParams): {
     );
 
     const encodingKeys: Array<[string, string]> = [
-      ['SPECTROGRAM', `60–${Math.round(maxFreq).toLocaleString('en-US')} HZ · RADIAL`],
-      ['PITCH TRACK', 'F0 FILAMENT · VOICED'],
-      ['MICRO-GROOVE', '220 RINGS · RMS DEPTH'],
-      ['OUTER TRACK', 'NEEDLE WAVEFORM ±1.0']
+      [
+        'SPECTROGRAM',
+        hasSpecActive
+          ? `0–${Math.round(maxFreq).toLocaleString('en-US')} HZ · LINEAR`
+          : hasAudio
+            ? 'SPECTROGRAM OFF'
+            : 'TEXTGRID ONLY'
+      ],
+      [
+        'PITCH TRACK',
+        hasPitchActive && f0TrackCount > 0
+          ? 'F0 FILAMENT · VOICED'
+          : hasAudio && config.showPitch
+            ? 'NO VOICED FRAMES'
+            : 'OFF / NO AUDIO'
+      ],
+      [
+        'DISC GROOVES',
+        hasSpecActive ? 'CONCENTRIC · RADIAL SPEC' : 'CONCENTRIC · PRESSED DISC'
+      ],
+      [
+        'OUTER TRACK',
+        hasWaveActive ? 'NEEDLE WAVEFORM ±1.0' : 'OFF / NO AUDIO'
+      ]
     ];
     let ky = 1041.0;
     for (const [kTitle, kDesc] of encodingKeys) {

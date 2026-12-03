@@ -37,22 +37,50 @@ import {
   estimateEmbeddedFontBytes,
   injectIpaFontsIntoSvg
 } from '../utils/ipaFontEmbed';
+import { buildHybridVectorPdfFromSvg } from '../utils/pdfWriter';
 import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes';
 import { propagateStylesOnTierChange } from '../style/reconcileStyle';
 import type { StyleDocument } from '../style/types';
 
+export type ExportFormat = 'pdf' | 'svg' | 'png';
+export type ExportColorMode = 'color' | 'bw-gray' | 'bw-pattern';
+export type ExportF0ScaleMode = 'hz' | 'log' | 'semitone' | 't-value';
+export type ExportPresetId =
+  | 'journal-bw'
+  | 'paper-color'
+  | 'match-canvas'
+  | 'screen'
+  | 'journal'
+  | 'slides'
+  | 'lines';
+
 export interface ExportPrefs {
-  format: 'svg' | 'png';
+  format: ExportFormat;
   rangeMode: 'all' | 'view' | 'selection' | 'custom';
   customStart: number | null;
   customEnd: number | null;
   specMode: 'contour' | 'external-zip' | 'curves-only' | 'embed-defs';
+  dpi: 300 | 600;
+  /** Backwards-compatible multiplier kept in sync with `dpi` (300 -> 3, 600 -> 6). */
   pngScale: 2 | 3 | 6;
   pngShowBackdrop: boolean;
   widthPreset: 'window' | 'single-col' | 'full-col' | 'single-line';
+  colorMode: ExportColorMode;
+  /** Backwards-compatible palette key kept in sync with `colorMode`. */
   palette: 'warm' | 'bw';
   transparentBg: boolean;
   presentationBoost: boolean;
+  // Independent acoustic layer toggles
+  showWaveform: boolean;
+  showSpectrogram: boolean;
+  showPitch: boolean;
+  showFormants: boolean;
+  // Acoustic & time calibration
+  zeroRelativeTime: boolean;
+  f0ScaleMode: ExportF0ScaleMode;
+  /** Max formant bandwidth filter in Hz (default 450; 0 disables filtering). */
+  formantMaxBandwidthHz: number;
+  // Annotation & typography
   trigraphMode: 'ipa-only' | 'dual' | 'raw-only';
   hideMetaSymbols: boolean;
   hideStretchCues: boolean;
@@ -69,27 +97,53 @@ export interface ExportPrefs {
   roundCoords: boolean;
   fontStrategy: 'ipa' | 'serif';
   svgFontMode: 'embed' | 'compat';
+  // Unified legend controls
   legendMode: 'full' | 'compact' | 'off';
+  showAcousticLegend: boolean;
+  showStyleLegend: boolean;
   legendLang: 'zh' | 'en';
-  activePreset: 'screen' | 'journal' | 'slides' | 'lines' | null;
+  activePreset: ExportPresetId | null;
 }
 
 export const EXPORT_STORAGE_KEY = 'textgrid_export_prefs_v1';
 const MAX_CANVAS_DIM = 16384;
 const MAX_CANVAS_AREA = 16384 * 8192;
+const CM_PER_INCH = 2.54;
+const PT_PER_INCH = 72;
+const CSS_PX_PER_INCH = 96;
+const PT_PER_CM = PT_PER_INCH / CM_PER_INCH;
+
+const VALID_PRESETS = new Set<ExportPresetId>([
+  'journal-bw',
+  'paper-color',
+  'match-canvas',
+  'screen',
+  'journal',
+  'slides',
+  'lines'
+]);
 
 export const DEFAULT_EXPORT_PREFS: ExportPrefs = {
-  format: 'svg',
+  format: 'pdf',
   rangeMode: 'all',
   customStart: null,
   customEnd: null,
-  specMode: 'contour',
+  specMode: 'embed-defs',
+  dpi: 300,
   pngScale: 3,
   pngShowBackdrop: true,
-  widthPreset: 'window',
+  widthPreset: 'full-col',
+  colorMode: 'color',
   palette: 'warm',
   transparentBg: false,
   presentationBoost: false,
+  showWaveform: true,
+  showSpectrogram: true,
+  showPitch: true,
+  showFormants: true,
+  zeroRelativeTime: false,
+  f0ScaleMode: 'hz',
+  formantMaxBandwidthHz: 450,
   trigraphMode: 'ipa-only',
   hideMetaSymbols: true,
   hideStretchCues: false,
@@ -107,21 +161,96 @@ export const DEFAULT_EXPORT_PREFS: ExportPrefs = {
   fontStrategy: 'ipa',
   svgFontMode: 'embed',
   legendMode: 'compact',
+  showAcousticLegend: true,
+  showStyleLegend: true,
   legendLang: 'zh',
-  activePreset: null
+  activePreset: 'paper-color'
 };
 
 export function loadExportPrefs(): ExportPrefs {
   try {
     const raw = JSON.parse(localStorage.getItem(EXPORT_STORAGE_KEY) || 'null');
     if (raw && typeof raw === 'object') {
-      const merged = { ...DEFAULT_EXPORT_PREFS, ...raw } as ExportPrefs;
-      const dr = Number((raw as { specDynRange?: unknown }).specDynRange);
+      const r = raw as Record<string, unknown>;
+      const merged: ExportPrefs = { ...DEFAULT_EXPORT_PREFS, ...(r as Partial<ExportPrefs>) };
+
+      // Format migration
+      if (r.format !== 'pdf' && r.format !== 'svg' && r.format !== 'png') {
+        merged.format = DEFAULT_EXPORT_PREFS.format;
+      }
+
+      // DPI <-> pngScale migration & synchronization
+      if (r.dpi === 300 || r.dpi === 600) {
+        merged.dpi = r.dpi;
+        merged.pngScale = r.dpi === 600 ? 6 : 3;
+      } else {
+        const legacyScale = Number(r.pngScale);
+        if (legacyScale === 6) {
+          merged.dpi = 600;
+          merged.pngScale = 6;
+        } else {
+          merged.dpi = 300;
+          merged.pngScale = legacyScale === 2 ? 2 : 3;
+        }
+      }
+
+      // colorMode <-> palette migration & synchronization
+      if (r.colorMode === 'color' || r.colorMode === 'bw-gray' || r.colorMode === 'bw-pattern') {
+        merged.colorMode = r.colorMode;
+        merged.palette = r.colorMode === 'color' ? 'warm' : 'bw';
+      } else if (r.palette === 'bw') {
+        merged.colorMode = 'bw-gray';
+        merged.palette = 'bw';
+      } else {
+        merged.colorMode = 'color';
+        merged.palette = 'warm';
+      }
+
+      // Independent acoustic toggles migration
+      if (typeof r.showWaveform !== 'boolean') merged.showWaveform = true;
+      if (typeof r.showSpectrogram !== 'boolean') {
+        merged.showSpectrogram = r.pngShowBackdrop !== false && r.specMode !== 'curves-only';
+      }
+      if (typeof r.showPitch !== 'boolean') merged.showPitch = true;
+      if (typeof r.showFormants !== 'boolean') merged.showFormants = true;
+
+      // Time & acoustic calibration
+      merged.zeroRelativeTime = Boolean(r.zeroRelativeTime);
+      if (
+        r.f0ScaleMode !== 'hz' &&
+        r.f0ScaleMode !== 'log' &&
+        r.f0ScaleMode !== 'semitone' &&
+        r.f0ScaleMode !== 't-value'
+      ) {
+        merged.f0ScaleMode = 'hz';
+      }
+      const bwHz = Number(r.formantMaxBandwidthHz);
+      merged.formantMaxBandwidthHz =
+        Number.isFinite(bwHz) && bwHz >= 0 ? Math.min(2000, Math.round(bwHz)) : 450;
+
+      // Legend unification
+      if (typeof r.showAcousticLegend !== 'boolean') {
+        merged.showAcousticLegend = merged.legendMode !== 'off';
+      }
+      if (typeof r.showStyleLegend !== 'boolean') {
+        merged.showStyleLegend = true;
+      }
+
+      // Dynamic range & typography
+      const dr = Number(r.specDynRange);
       if (dr !== 45 && dr !== 52 && dr !== 58) {
         merged.specDynRange = dr === 40 ? 45 : 52;
       }
-      merged.fontStrategy = (raw as { fontStrategy?: unknown }).fontStrategy === 'serif' ? 'serif' : 'ipa';
-      merged.svgFontMode = (raw as { svgFontMode?: unknown }).svgFontMode === 'compat' ? 'compat' : 'embed';
+      merged.fontStrategy = r.fontStrategy === 'serif' ? 'serif' : 'ipa';
+      merged.svgFontMode = r.svgFontMode === 'compat' ? 'compat' : 'embed';
+
+      // Preset validation
+      if (typeof r.activePreset === 'string' && VALID_PRESETS.has(r.activePreset as ExportPresetId)) {
+        merged.activePreset = r.activePreset as ExportPresetId;
+      } else {
+        merged.activePreset = null;
+      }
+
       // Never carry single-file custom time bounds across sessions
       merged.customStart = null;
       merged.customEnd = null;
@@ -138,8 +267,12 @@ export function loadExportPrefs(): ExportPrefs {
 
 export function saveExportPrefs(prefs: ExportPrefs): void {
   try {
+    const syncedPalette: 'warm' | 'bw' = prefs.colorMode === 'color' ? 'warm' : 'bw';
+    const syncedPngScale: 2 | 3 | 6 = prefs.dpi === 600 ? 6 : 3;
     const toSave: ExportPrefs = {
       ...prefs,
+      palette: syncedPalette,
+      pngScale: syncedPngScale,
       rangeMode: prefs.rangeMode === 'custom' ? 'all' : prefs.rangeMode,
       customStart: null,
       customEnd: null
@@ -152,11 +285,68 @@ export function saveExportPrefs(prefs: ExportPrefs): void {
 
 export function applyPresetToPrefs(
   cur: ExportPrefs,
-  presetId: 'screen' | 'journal' | 'slides' | 'lines',
-  ctx: { tickPrecision: string; tickFixedDecimals?: boolean; legendOpen: boolean }
+  presetId: ExportPresetId,
+  ctx: {
+    tickPrecision: string;
+    tickFixedDecimals?: boolean;
+    legendOpen: boolean;
+    cueMode?: 'auto' | 'pitch' | 'formant' | 'plain';
+  }
 ): ExportPrefs {
   const next: ExportPrefs = { ...cur, activePreset: presetId };
-  if (presetId === 'screen') {
+
+  if (presetId === 'journal-bw') {
+    next.format = 'pdf';
+    next.dpi = 600;
+    next.pngScale = 6;
+    next.colorMode = 'bw-pattern';
+    next.palette = 'bw';
+    next.transparentBg = false;
+    next.presentationBoost = false;
+    next.widthPreset = 'single-col';
+    next.tickFixedDecimals = true;
+    next.marginPreset = 'standard';
+    next.trigraphMode = 'ipa-only';
+    next.hideMetaSymbols = true;
+    next.hideStretchCues = true;
+    next.showWaveform = true;
+    next.showSpectrogram = true;
+    next.showPitch = true;
+    next.showFormants = true;
+    next.specMode = 'embed-defs';
+    next.specDynRange = 52;
+    next.pngShowBackdrop = true;
+    next.showLinearScaleBar = true;
+    next.legendMode = 'compact';
+    next.showAcousticLegend = true;
+    next.showStyleLegend = true;
+  } else if (presetId === 'paper-color') {
+    next.format = 'pdf';
+    next.dpi = 300;
+    next.pngScale = 3;
+    next.colorMode = 'color';
+    next.palette = 'warm';
+    next.transparentBg = false;
+    next.presentationBoost = false;
+    next.widthPreset = 'full-col';
+    next.tickFixedDecimals = true;
+    next.marginPreset = 'standard';
+    next.trigraphMode = 'ipa-only';
+    next.hideMetaSymbols = true;
+    next.hideStretchCues = true;
+    next.showWaveform = true;
+    next.showSpectrogram = true;
+    next.showPitch = true;
+    next.showFormants = true;
+    next.specMode = 'embed-defs';
+    next.specDynRange = 52;
+    next.pngShowBackdrop = true;
+    next.showLinearScaleBar = true;
+    next.legendMode = 'compact';
+    next.showAcousticLegend = true;
+    next.showStyleLegend = true;
+  } else if (presetId === 'match-canvas' || presetId === 'screen') {
+    next.colorMode = 'color';
     next.palette = 'warm';
     next.transparentBg = false;
     next.presentationBoost = false;
@@ -175,9 +365,23 @@ export function applyPresetToPrefs(
     next.specDynRange = 52;
     next.specMode = 'embed-defs';
     next.pngShowBackdrop = true;
+    next.dpi = 300;
     next.pngScale = 3;
+    next.showWaveform = true;
+    next.showSpectrogram = true;
+    if (ctx.cueMode) {
+      const sc = resolveScreenCueOpacities(ctx.cueMode, null);
+      next.showPitch = sc.pitch > 0.01;
+      next.showFormants = sc.formant > 0.01;
+    } else {
+      next.showPitch = true;
+      next.showFormants = true;
+    }
     next.legendMode = ctx.legendOpen ? 'full' : 'off';
+    next.showAcousticLegend = ctx.legendOpen;
+    next.showStyleLegend = true;
   } else if (presetId === 'journal') {
+    next.colorMode = 'bw-gray';
     next.palette = 'bw';
     next.transparentBg = false;
     next.presentationBoost = false;
@@ -187,14 +391,22 @@ export function applyPresetToPrefs(
     next.trigraphMode = 'ipa-only';
     next.hideMetaSymbols = true;
     next.hideStretchCues = true;
+    next.showWaveform = true;
+    next.showSpectrogram = true;
+    next.showPitch = true;
+    next.showFormants = true;
     next.specMode = 'contour';
     next.contourLevels = 6;
     next.specDynRange = 52;
+    next.dpi = 600;
     next.pngScale = 6;
     next.pngShowBackdrop = true;
     next.showLinearScaleBar = true;
     next.legendMode = 'compact';
+    next.showAcousticLegend = true;
+    next.showStyleLegend = true;
   } else if (presetId === 'slides') {
+    next.colorMode = 'color';
     next.palette = 'warm';
     next.transparentBg = false;
     next.presentationBoost = true;
@@ -204,20 +416,32 @@ export function applyPresetToPrefs(
     next.trigraphMode = 'ipa-only';
     next.hideMetaSymbols = true;
     next.hideStretchCues = true;
-    next.specMode = 'contour';
+    next.showWaveform = true;
+    next.showSpectrogram = true;
+    next.showPitch = true;
+    next.showFormants = true;
+    next.specMode = 'embed-defs';
     next.contourLevels = 6;
     next.specDynRange = 52;
+    next.dpi = 300;
     next.pngScale = 3;
     next.pngShowBackdrop = true;
     next.legendMode = 'full';
+    next.showAcousticLegend = true;
+    next.showStyleLegend = true;
   } else if (presetId === 'lines') {
     next.specMode = 'curves-only';
     next.pngShowBackdrop = false;
+    next.showSpectrogram = false;
+    next.showWaveform = true;
+    next.showPitch = true;
+    next.showFormants = true;
     next.presentationBoost = false;
     next.trigraphMode = 'ipa-only';
     next.hideMetaSymbols = true;
     next.hideStretchCues = true;
     next.legendMode = 'compact';
+    next.showAcousticLegend = true;
   }
   return next;
 }
@@ -229,6 +453,16 @@ export function sanitizeSvgId(name: string): string {
     .replace(/[^A-Za-z0-9_\u4e00-\u9fff-]/g, '')
     .slice(0, 28);
   return cleaned || 'tier';
+}
+
+function makeShortExportIdPrefix(seed: string): string {
+  // Deterministic 32-bit FNV-1a hash -> 6-char hex prefix so multiple exported SVGs never collide on IDs
+  let h = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `tg-${h.toString(16).padStart(8, '0').slice(0, 6)}-`;
 }
 
 const COMPACT_GEO_ATTRS = new Set([
@@ -321,17 +555,229 @@ export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   return arr;
 }
 
+// ---------------------------------------------------------------------------
+// PNG pHYs DPI Chunk Injector (IEEE 802.3 CRC32)
+// ---------------------------------------------------------------------------
+
+const CRC32_TABLE = (() => {
+  const tbl = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    tbl[n] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function crc32Bytes(buf: Uint8Array, start = 0, end = buf.length): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = CRC32_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function readUint32BE(buf: Uint8Array, off: number): number {
+  return ((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0;
+}
+
+function writeUint32BE(buf: Uint8Array, off: number, val: number): void {
+  buf[off] = (val >>> 24) & 0xff;
+  buf[off + 1] = (val >>> 16) & 0xff;
+  buf[off + 2] = (val >>> 8) & 0xff;
+  buf[off + 3] = val & 0xff;
+}
+
+/**
+ * Inject (or replace) a standard PNG `pHYs` chunk immediately after `IHDR` so Word, LaTeX,
+ * Adobe Illustrator, and macOS Preview read exact physical print DPI (e.g. 300 or 600 DPI).
+ */
+export function injectPngPhysDpi(pngBytes: Uint8Array, dpi: number): Uint8Array<ArrayBuffer> {
+  const safeDpi = Math.max(72, Math.min(2400, Number.isFinite(dpi) ? dpi : 300));
+  if (
+    pngBytes.length < 33 ||
+    pngBytes[0] !== 0x89 ||
+    pngBytes[1] !== 0x50 ||
+    pngBytes[2] !== 0x4e ||
+    pngBytes[3] !== 0x47
+  ) {
+    const copy = new Uint8Array(pngBytes.byteLength);
+    copy.set(pngBytes);
+    return copy;
+  }
+
+  const ppm = Math.max(1, Math.round(safeDpi / 0.0254));
+  const physChunk = new Uint8Array(21);
+  writeUint32BE(physChunk, 0, 9);
+  physChunk[4] = 0x70; // 'p'
+  physChunk[5] = 0x48; // 'H'
+  physChunk[6] = 0x59; // 'Y'
+  physChunk[7] = 0x73; // 's'
+  writeUint32BE(physChunk, 8, ppm);
+  writeUint32BE(physChunk, 12, ppm);
+  physChunk[16] = 1; // unit specifier: meter
+  writeUint32BE(physChunk, 17, crc32Bytes(physChunk, 4, 17));
+
+  const ihdrLen = readUint32BE(pngBytes, 8);
+  const ihdrEnd = 8 + 4 + 4 + ihdrLen + 4;
+  if (ihdrEnd > pngBytes.length) {
+    const copy = new Uint8Array(pngBytes.byteLength);
+    copy.set(pngBytes);
+    return copy;
+  }
+
+  // Collect remaining chunks while stripping any pre-existing pHYs chunk
+  const tailParts: Uint8Array[] = [];
+  let tailTotal = 0;
+  let cursor = ihdrEnd;
+  while (cursor + 12 <= pngBytes.length) {
+    const chunkLen = readUint32BE(pngBytes, cursor);
+    const chunkEnd = cursor + 12 + chunkLen;
+    if (chunkEnd > pngBytes.length) break;
+    const isPhys =
+      pngBytes[cursor + 4] === 0x70 &&
+      pngBytes[cursor + 5] === 0x48 &&
+      pngBytes[cursor + 6] === 0x59 &&
+      pngBytes[cursor + 7] === 0x73;
+    if (!isPhys) {
+      const slice = pngBytes.subarray(cursor, chunkEnd);
+      tailParts.push(slice);
+      tailTotal += slice.byteLength;
+    }
+    cursor = chunkEnd;
+  }
+  if (cursor < pngBytes.length) {
+    const rem = pngBytes.subarray(cursor);
+    tailParts.push(rem);
+    tailTotal += rem.byteLength;
+  }
+
+  const out = new Uint8Array(ihdrEnd + physChunk.byteLength + tailTotal);
+  out.set(pngBytes.subarray(0, ihdrEnd), 0);
+  out.set(physChunk, ihdrEnd);
+  let pos = ihdrEnd + physChunk.byteLength;
+  for (const part of tailParts) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Rewrite the root `<svg>` tag with explicit target pixel `width` and `height` while preserving
+ * `viewBox="0 0 logicalW logicalH"` so WebKit / Safari / macOS WKWebView rasterizes vectors
+ * natively at 300/600 DPI instead of 1× upscaling.
+ */
+export function resizeSvgMarkupForRaster(
+  svgMarkup: string,
+  logicalW: number,
+  logicalH: number,
+  pixelW: number,
+  pixelH: number
+): string {
+  return svgMarkup.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
+    let next = attrs;
+    if (/\bviewBox\s*=\s*"[^"]*"/i.test(next)) {
+      // preserve existing viewBox
+    } else {
+      next += ` viewBox="0 0 ${logicalW} ${logicalH}"`;
+    }
+    if (/\bwidth\s*=\s*"[^"]*"/i.test(next)) {
+      next = next.replace(/\bwidth\s*=\s*"[^"]*"/i, `width="${pixelW}"`);
+    } else {
+      next += ` width="${pixelW}"`;
+    }
+    if (/\bheight\s*=\s*"[^"]*"/i.test(next)) {
+      next = next.replace(/\bheight\s*=\s*"[^"]*"/i, `height="${pixelH}"`);
+    } else {
+      next += ` height="${pixelH}"`;
+    }
+    return `<svg${next}>`;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Dimension, Scale & DPI Computations
+// ---------------------------------------------------------------------------
+
+export function computePhysicalDimensions(
+  widthPreset: ExportPrefs['widthPreset'],
+  logicalWidth: number,
+  logicalHeight: number
+): { widthCm: number; heightCm: number; pageWidthPt: number; pageHeightPt: number } {
+  const safeW = Math.max(1, logicalWidth);
+  const safeH = Math.max(1, logicalHeight);
+  let widthCm: number;
+  if (widthPreset === 'single-col') {
+    widthCm = 8.5;
+  } else if (widthPreset === 'full-col') {
+    widthCm = 17.0;
+  } else {
+    widthCm = (safeW / CSS_PX_PER_INCH) * CM_PER_INCH;
+  }
+  const heightCm = widthCm * (safeH / safeW);
+  const pageWidthPt = widthCm * PT_PER_CM;
+  const pageHeightPt = heightCm * PT_PER_CM;
+  return {
+    widthCm: Number(widthCm.toFixed(2)),
+    heightCm: Number(heightCm.toFixed(2)),
+    pageWidthPt: Number(pageWidthPt.toFixed(2)),
+    pageHeightPt: Number(pageHeightPt.toFixed(2))
+  };
+}
+
 export function computeEffectivePngScale(
   w: number,
   h: number,
   requestedScale: number
 ): { effectiveScale: number; scaleCapped: boolean } {
-  const maxByW = MAX_CANVAS_DIM / Math.max(1, w);
-  const maxByH = MAX_CANVAS_DIM / Math.max(1, h);
-  const maxByArea = Math.sqrt(MAX_CANVAS_AREA / Math.max(1, w * h));
+  const safeW = Math.max(1, w);
+  const safeH = Math.max(1, h);
+  const maxByW = MAX_CANVAS_DIM / safeW;
+  const maxByH = MAX_CANVAS_DIM / safeH;
+  const maxByArea = Math.sqrt(MAX_CANVAS_AREA / (safeW * safeH));
   const limit = Math.min(maxByW, maxByH, maxByArea);
-  if (requestedScale <= limit) return { effectiveScale: requestedScale, scaleCapped: false };
-  return { effectiveScale: Math.max(1, Math.floor(limit * 10) / 10), scaleCapped: true };
+  if (requestedScale <= limit) {
+    return { effectiveScale: Number(requestedScale.toFixed(4)), scaleCapped: false };
+  }
+  // Allow downscaling below 1.0 when logical dimensions exceed MAX_CANVAS_DIM so canvas never crashes
+  const capped = Math.max(0.1, Math.min(limit, Math.floor(limit * 100) / 100));
+  return { effectiveScale: Number(capped.toFixed(4)), scaleCapped: true };
+}
+
+function computeRequestedRasterScale(
+  widthPreset: ExportPrefs['widthPreset'],
+  logicalWidth: number,
+  dpi: number,
+  legacyPngScale?: number
+): { requestedDpi: number; requestedScale: number } {
+  const safeW = Math.max(1, logicalWidth);
+  const targetDpi = Number.isFinite(dpi) && dpi >= 72 ? dpi : legacyPngScale === 6 ? 600 : 300;
+  if (widthPreset === 'single-col' || widthPreset === 'full-col') {
+    const widthCm = widthPreset === 'single-col' ? 8.5 : 17.0;
+    const targetPxW = (widthCm / CM_PER_INCH) * targetDpi;
+    return { requestedDpi: targetDpi, requestedScale: targetPxW / safeW };
+  }
+  return { requestedDpi: targetDpi, requestedScale: targetDpi / CSS_PX_PER_INCH };
+}
+
+export interface ExportMetrics {
+  logicalWidth: number;
+  logicalHeight: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  widthCm: number;
+  heightCm: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  requestedDpi: number;
+  effectiveDpi: number;
+  effectiveScale: number;
+  scaleCapped: boolean;
+  aspectRatio: number;
+  isUltraWide: boolean;
 }
 
 export interface ExportSceneInput {
@@ -374,7 +820,26 @@ export interface ExportRenderOutput {
   scaleCapped: boolean;
   externalAssets: Array<{ name: string; data?: Uint8Array; estimatedBytes?: number }>;
   estimatedBytes: number;
+  // Truthful publication & pixel metrics
+  metrics: ExportMetrics;
+  logicalWidth: number;
+  logicalHeight: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  widthCm: number;
+  heightCm: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  requestedDpi: number;
+  effectiveDpi: number;
+  aspectRatio: number;
+  isUltraWide: boolean;
+  /** Resolved time bounds of the exported slice (in seconds). */
+  rangeStart: number;
+  rangeEnd: number;
 }
+
+export type ExportPreviewResult = ExportRenderOutput;
 
 export function getBaseStem(filename: string): string {
   return (filename || 'TextGrid').replace(/\.[^.]+$/, '') || 'TextGrid';
@@ -389,44 +854,65 @@ export interface ExportWidthSpec {
 
 export function resolveExportWidthSpec(
   widthPreset: ExportPrefs['widthPreset'],
-  _dur: number,
+  dur: number,
   ui?: {
     uiWrapMode: 'auto' | 'single';
     uiWidthAutoFit?: boolean;
     uiTargetWidth: number;
     stageWidth: number;
-  }
+  },
+  rangeMode?: ExportPrefs['rangeMode']
 ): ExportWidthSpec {
-  if (widthPreset === 'window' && ui) {
-    const wrapMode = ui.uiWrapMode;
-    const targetWidth =
-      ui.uiWrapMode === 'auto'
-        ? ui.uiWidthAutoFit
-          ? ui.stageWidth
-          : Math.min(ui.uiTargetWidth, ui.stageWidth)
-        : ui.uiWidthAutoFit
-          ? ui.stageWidth
-          : ui.uiTargetWidth;
+  if (widthPreset === 'window') {
+    const rawW = ui
+      ? ui.uiWidthAutoFit
+        ? ui.stageWidth
+        : Math.min(ui.uiTargetWidth, ui.stageWidth)
+      : 900;
+    const saneWindowW = Math.max(480, Math.min(1200, Math.round(rawW || 900)));
+    // Never blindly inherit unbounded single-line strip for full-file or long (>6 s) exports.
+    // Reserve unbounded single-line strip exclusively for explicit `widthPreset === 'single-line'`.
+    const allowCompactSingle =
+      Boolean(ui) &&
+      ui!.uiWrapMode === 'single' &&
+      rangeMode !== 'all' &&
+      Number.isFinite(dur) &&
+      dur <= 6;
+    if (allowCompactSingle) {
+      return {
+        wrapMode: 'single',
+        targetWidth: saneWindowW,
+        singleLineAutoWidth: false,
+        allowSingleCompress: true
+      };
+    }
     return {
-      wrapMode,
-      targetWidth,
+      wrapMode: 'auto',
+      targetWidth: saneWindowW,
       singleLineAutoWidth: false,
-      allowSingleCompress: wrapMode === 'single' && !ui.uiWidthAutoFit
+      allowSingleCompress: false
     };
   }
   if (widthPreset === 'single-col') {
-    // ~8.5 cm journal single-column figure at publication-comfortable logical width
+    // 8.5 cm journal single-column figure at publication-comfortable logical width
     return { wrapMode: 'auto', targetWidth: 460, singleLineAutoWidth: false, allowSingleCompress: false };
   }
   if (widthPreset === 'single-line') {
-    // Continuous strip: derive actual width from content/annotation density inside computeLayout
+    // Explicit continuous strip: derive actual width from content/annotation density inside computeLayout
     return { wrapMode: 'single', targetWidth: 900, singleLineAutoWidth: true, allowSingleCompress: false };
   }
-  // 'full-col' (~17 cm journal two-column full-width figure)
+  // 'full-col' (17.0 cm journal two-column full-width figure)
   return { wrapMode: 'auto', targetWidth: 900, singleLineAutoWidth: false, allowSingleCompress: false };
 }
 
-export async function renderOffscreenExport(input: ExportSceneInput): Promise<ExportRenderOutput> {
+interface InternalExportCoreResult extends ExportRenderOutput {
+  svgEl: SVGSVGElement;
+}
+
+async function renderOffscreenExportCore(
+  input: ExportSceneInput,
+  skipSvgFontEmbed = false
+): Promise<InternalExportCoreResult> {
   const { bridge, tg, prefs, previewMode } = input;
   const gMin = Number.isFinite(tg.xmin) ? tg.xmin : 0;
   const gMax = Number.isFinite(tg.xmax) ? tg.xmax : gMin + 1;
@@ -462,6 +948,9 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
     tMin,
     tMax
   });
+  const rangeStart = Number.isFinite(vtg.xmin) ? vtg.xmin : 0;
+  const rangeEnd = Number.isFinite(vtg.xmax) ? vtg.xmax : rangeStart + 1;
+
   const isSliced =
     tMin !== undefined ||
     tMax !== undefined ||
@@ -475,14 +964,19 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
   const ipaVariant = prefs.fontStrategy === 'serif' ? 'serif' : 'sans';
   await Promise.all([prefetchTrigraphCache(vtg, bridge), ensureIpaFontsLoaded([ipaVariant])]);
 
-  const dur = Math.max(0.05, (Number.isFinite(vtg.xmax) ? vtg.xmax : 1) - (Number.isFinite(vtg.xmin) ? vtg.xmin : 0));
+  const dur = Math.max(0.05, rangeEnd - rangeStart);
 
-  const widthSpec = resolveExportWidthSpec(prefs.widthPreset, dur, {
-    uiWrapMode: input.uiWrapMode,
-    uiWidthAutoFit: input.uiWidthAutoFit,
-    uiTargetWidth: input.uiTargetWidth,
-    stageWidth: input.stageWidth
-  });
+  const widthSpec = resolveExportWidthSpec(
+    prefs.widthPreset,
+    dur,
+    {
+      uiWrapMode: input.uiWrapMode,
+      uiWidthAutoFit: input.uiWidthAutoFit,
+      uiTargetWidth: input.uiTargetWidth,
+      stageWidth: input.stageWidth
+    },
+    prefs.rangeMode
+  );
   const wrapMode = widthSpec.wrapMode;
   const targetWidth = widthSpec.targetWidth;
 
@@ -511,15 +1005,44 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
         })()
       : null;
 
-  const specAvailable = Boolean(input.hasAudio && input.showSpectrogram && input.analysis);
+  // Resolve unified colorMode / palette / bwPrintMode
+  const effectiveColorMode: ExportColorMode =
+    prefs.colorMode === 'bw-gray' || prefs.colorMode === 'bw-pattern'
+      ? prefs.colorMode
+      : prefs.palette === 'bw'
+        ? input.bwPrintMode
+          ? 'bw-pattern'
+          : 'bw-gray'
+        : input.bwPrintMode
+          ? 'bw-pattern'
+          : 'color';
+  const effectivePaletteKey: 'warm' | 'bw' = effectiveColorMode === 'color' ? 'warm' : 'bw';
+  const effectiveBwPrintMode = effectiveColorMode === 'bw-pattern';
+
+  // Independent acoustic layer toggles (default all enabled when audio is present)
+  const wantWaveform = Boolean(input.hasAudio && input.audioBuffer && prefs.showWaveform !== false);
+  const wantSpecBackdrop = Boolean(input.hasAudio && input.analysis && prefs.showSpectrogram !== false);
+  const wantPitch = Boolean(input.hasAudio && input.analysis && prefs.showPitch !== false);
+  const wantFormants = Boolean(input.hasAudio && input.analysis && prefs.showFormants !== false);
+  const specPanelAvailable = wantSpecBackdrop || wantPitch || wantFormants;
+  const effectiveHasAudio = wantWaveform || specPanelAvailable;
+
   let specStrategy = 'curves-only';
-  if (specAvailable) {
-    specStrategy =
-      prefs.format === 'png'
-        ? prefs.pngShowBackdrop
-          ? 'raster-png'
-          : 'curves-only'
-        : prefs.specMode;
+  if (specPanelAvailable) {
+    if (!wantSpecBackdrop) {
+      specStrategy = 'curves-only';
+    } else if (prefs.format === 'png') {
+      specStrategy = prefs.pngShowBackdrop ? 'raster-png' : 'curves-only';
+    } else if (prefs.format === 'pdf') {
+      specStrategy =
+        prefs.specMode === 'contour'
+          ? 'contour'
+          : prefs.specMode === 'curves-only'
+            ? 'curves-only'
+            : 'raster-png';
+    } else {
+      specStrategy = prefs.specMode;
+    }
   }
   if (input.forceSpecStrategy) {
     specStrategy = input.forceSpecStrategy;
@@ -540,21 +1063,25 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
       ? 22
       : 0;
 
-  // Decouple exported layer opacities from transient editor selection state (P0-2)
-  const sc = resolveScreenCueOpacities(input.cueMode, null);
+  const waveformOpacity = wantWaveform ? (effectivePaletteKey === 'bw' ? 0.92 : 0.85) : 0;
   const cueOps = {
-    spec: specStrategy === 'curves-only' ? 0 : sc.spec,
-    pitch: specStrategy === 'curves-only' && sc.pitch <= 0.01 && sc.formant <= 0.01 ? 0.95 : sc.pitch,
-    formant: sc.formant
+    spec: wantSpecBackdrop && specStrategy !== 'curves-only' ? 1 : 0,
+    pitch: wantPitch ? 1 : 0,
+    formant: wantFormants ? 0.9 : 0
   };
+
+  const effectiveLegendMode: 'full' | 'compact' | 'off' =
+    prefs.showAcousticLegend === false || prefs.legendMode === 'off' ? 'off' : prefs.legendMode;
+  const effectiveShowStyleLegend =
+    input.showStyleLegend !== undefined ? input.showStyleLegend : prefs.showStyleLegend !== false;
 
   const layout = computeLayout(vtg, {
     wrapMode,
     targetWidth,
-    hasAudio: input.hasAudio,
-    audioBuffer: input.audioBuffer,
+    hasAudio: effectiveHasAudio,
+    audioBuffer: wantWaveform ? input.audioBuffer : null,
     audioOffset: input.audioOffset,
-    showSpectrogram: specAvailable,
+    showSpectrogram: specPanelAvailable,
     tierOrder: input.tierOrder,
     scaleMode: effectiveScaleMode,
     tierScaleOverrides: effectiveTierScaleOverrides,
@@ -575,11 +1102,11 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
     },
     fontScale,
     legendConfig:
-      prefs.legendMode !== 'off'
+      effectiveLegendMode !== 'off'
         ? {
-            mode: prefs.legendMode,
+            mode: effectiveLegendMode,
             lang: prefs.legendLang,
-            hasAudio: input.hasAudio,
+            hasAudio: effectiveHasAudio,
             analysis: input.analysis,
             maxFreq: input.maxFreq,
             specStrategy,
@@ -593,18 +1120,32 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
         : null
   });
 
-  const scaleCheck =
-    prefs.format === 'png'
-      ? computeEffectivePngScale(layout.width, layout.height, prefs.pngScale)
-      : { effectiveScale: 1, scaleCapped: false };
+  const reqRaster = computeRequestedRasterScale(
+    prefs.widthPreset,
+    layout.width,
+    prefs.dpi,
+    prefs.pngScale
+  );
+  const scaleCheck = computeEffectivePngScale(layout.width, layout.height, reqRaster.requestedScale);
 
-  const rasterScale = previewMode ? 2 : prefs.format === 'png' ? scaleCheck.effectiveScale : 3;
-  const idPrefix = previewMode ? 'exp-prev-' : '';
+  // Target spectrogram raster scale: crisp at target DPI without excessive memory
+  const rasterScale = previewMode
+    ? 1.75
+    : prefs.format === 'png' || prefs.format === 'pdf'
+      ? Math.max(1.5, Math.min(6, scaleCheck.effectiveScale))
+      : Math.max(2, Math.min(4, reqRaster.requestedScale));
+
   const stem = getBaseStem(input.filename);
+  const idPrefix = previewMode
+    ? 'exp-prev-'
+    : makeShortExportIdPrefix(
+        `${stem}|${rangeStart.toFixed(4)}|${rangeEnd.toFixed(4)}|${vtg.tiers.map((t) => t.name).join(',')}|${prefs.widthPreset}|${effectiveColorMode}`
+      );
   const externalAssets: Array<{ name: string; data?: Uint8Array; estimatedBytes?: number }> = [];
   const bandSpecResults = new Map<number, BandSpecRenderResult>();
+  let embeddedSpecRasterBytes = 0;
 
-  if (specAvailable && input.analysis && specStrategy !== 'curves-only' && cueOps.spec > 0.001) {
+  if (specPanelAvailable && input.analysis && specStrategy !== 'curves-only' && cueOps.spec > 0.001) {
     const sessionId = input.analysis.sessionId;
     for (const band of layout.bands) {
       if (band.specH <= 0) continue;
@@ -633,11 +1174,11 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
           true,
           { x: band.originX, y: band.specY, width: band.bandContentW, height: band.specH },
           prefs.contourLevels,
-          prefs.palette
+          effectivePaletteKey
         );
         bandSpecResults.set(band.bandIndex, { kind: 'contour', paths });
       } else {
-        const scale = specStrategy === 'raster-png' ? rasterScale : previewMode ? 1.5 : 3;
+        const scale = specStrategy === 'raster-png' ? rasterScale : previewMode ? 1.5 : rasterScale;
         const rgbaRes = await bridge.renderSpectrogramRgba(
           sessionId,
           segs,
@@ -647,9 +1188,11 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
           input.maxFreq,
           scale,
           prefs.specDynRange,
-          prefs.palette
+          effectivePaletteKey
         );
         const dataUrl = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
+        const approxPngBytes = Math.round(dataUrl.length * 0.75);
+        embeddedSpecRasterBytes += approxPngBytes;
         if (specStrategy === 'embed-defs') {
           bandSpecResults.set(band.bandIndex, { kind: 'embed-defs', defId: `${idPrefix}spec-band-${bNum}`, dataUrl });
         } else if (specStrategy === 'external-zip') {
@@ -658,7 +1201,7 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
             externalAssets.push({ name: fname, data: dataUrlToUint8Array(dataUrl) });
             bandSpecResults.set(band.bandIndex, { kind: 'external-zip', relHref: `./${fname}` });
           } else {
-            externalAssets.push({ name: fname, estimatedBytes: Math.round(dataUrl.length * 0.75 * 2.6) });
+            externalAssets.push({ name: fname, estimatedBytes: Math.round(approxPngBytes * 2.2) });
             bandSpecResults.set(band.bandIndex, { kind: 'raster-png', dataUrl });
           }
         } else {
@@ -684,11 +1227,15 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
   const offSvg = document.createElementNS(SVG_NS, 'svg') as SVGSVGElement;
   offSvg.setAttribute('xmlns', SVG_NS);
 
+  const zeroOffset = prefs.zeroRelativeTime ? rangeStart : 0;
+  const captionStart = prefs.zeroRelativeTime ? 0 : rangeStart;
+  const captionEnd = prefs.zeroRelativeTime ? Math.max(0, rangeEnd - rangeStart) : rangeEnd;
+
   renderScoreSvg(offSvg, {
     tg: vtg,
     layout,
-    hasAudio: input.hasAudio,
-    audioBuffer: input.audioBuffer,
+    hasAudio: effectiveHasAudio,
+    audioBuffer: wantWaveform ? input.audioBuffer : null,
     audioOffset: input.audioOffset,
     analysis: input.analysis,
     maxFreq: input.maxFreq,
@@ -701,7 +1248,8 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
     dragPreview: null,
     styleDoc: exportStyleDoc,
     exportCtx: {
-      palette: getExportPalette(prefs.palette),
+      palette: getExportPalette(effectivePaletteKey),
+      colorMode: effectiveColorMode,
       transparentBg: prefs.transparentBg,
       fontFamily: exportFontFamily,
       sansFontFamily: isCompatSvg ? SANS_COMPAT_FONT_STACK : undefined,
@@ -713,11 +1261,11 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
       hideMetaSymbols: prefs.hideMetaSymbols,
       hideStretchCues: prefs.hideStretchCues,
       hideScaleBadges: prefs.hideScaleBadges,
-      legendMode: prefs.legendMode,
+      legendMode: effectiveLegendMode,
       legendLang: prefs.legendLang,
       showCaption: prefs.showCaption,
       captionTitle: stem,
-      captionTimeText: formatCaptionTimeText(vtg.xmin, vtg.xmax, prefs.legendLang, (v) => {
+      captionTimeText: formatCaptionTimeText(captionStart, captionEnd, prefs.legendLang, (v) => {
         const prec = String(prefs.tickPrecision);
         if (prefs.tickFixedDecimals && (prec === '2' || prec === '3' || prec === '4')) {
           return formatDisplayTick(v, prec, true);
@@ -730,12 +1278,16 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
       sanitizeId: sanitizeSvgId,
       computeScaleBar: computeLinearScaleBarSpec,
       specStrategy,
+      waveformOpacity,
       specOpacity: cueOps.spec,
       pitchOpacity: cueOps.pitch,
       formantOpacity: cueOps.formant,
+      f0ScaleMode: prefs.f0ScaleMode,
+      zeroTimeOffset: zeroOffset,
+      formantMaxBandwidthHz: prefs.formantMaxBandwidthHz,
       bandSpecResults,
-      bwPrintMode: input.bwPrintMode,
-      showStyleLegend: input.showStyleLegend,
+      bwPrintMode: effectiveBwPrintMode,
+      showStyleLegend: effectiveShowStyleLegend,
       embedProjectMetadata: prefs.format === 'svg' && Boolean(input.embedProjectMetadata),
       metadataFilename: input.filename
     }
@@ -746,75 +1298,191 @@ export async function renderOffscreenExport(input: ExportSceneInput): Promise<Ex
     Number.isFinite(renderedHeight) && renderedHeight > layout.height
       ? { ...layout, height: renderedHeight }
       : layout;
-  const finalScaleCheck =
-    prefs.format === 'png'
-      ? computeEffectivePngScale(finalLayout.width, finalLayout.height, prefs.pngScale)
-      : scaleCheck;
+
+  const finalReqRaster = computeRequestedRasterScale(
+    prefs.widthPreset,
+    finalLayout.width,
+    prefs.dpi,
+    prefs.pngScale
+  );
+  const finalScaleCheck = computeEffectivePngScale(
+    finalLayout.width,
+    finalLayout.height,
+    finalReqRaster.requestedScale
+  );
+  const phys = computePhysicalDimensions(prefs.widthPreset, finalLayout.width, finalLayout.height);
+  const pixelWidth = Math.min(
+    MAX_CANVAS_DIM,
+    Math.max(1, Math.round(finalLayout.width * finalScaleCheck.effectiveScale))
+  );
+  const pixelHeight = Math.min(
+    MAX_CANVAS_DIM,
+    Math.max(1, Math.round(finalLayout.height * finalScaleCheck.effectiveScale))
+  );
+  const effectiveDpi = Math.max(1, Math.round((pixelWidth / Math.max(0.01, phys.widthCm)) * CM_PER_INCH));
+  const aspectRatio = Number((finalLayout.width / Math.max(1, finalLayout.height)).toFixed(2));
+  const isUltraWide = aspectRatio > 5;
+
+  const metrics: ExportMetrics = {
+    logicalWidth: finalLayout.width,
+    logicalHeight: finalLayout.height,
+    pixelWidth,
+    pixelHeight,
+    widthCm: phys.widthCm,
+    heightCm: phys.heightCm,
+    pageWidthPt: phys.pageWidthPt,
+    pageHeightPt: phys.pageHeightPt,
+    requestedDpi: finalReqRaster.requestedDpi,
+    effectiveDpi,
+    effectiveScale: finalScaleCheck.effectiveScale,
+    scaleCapped: finalScaleCheck.scaleCapped,
+    aspectRatio,
+    isUltraWide
+  };
 
   let svgMarkup = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(offSvg);
   if (prefs.roundCoords) svgMarkup = compactSvgMarkup(svgMarkup);
 
-  const shouldEmbedFonts = prefs.format === 'png' || prefs.svgFontMode !== 'compat';
+  const shouldEmbedFonts =
+    !skipSvgFontEmbed && (prefs.format === 'png' || (prefs.format === 'svg' && prefs.svgFontMode !== 'compat'));
   if (!previewMode && shouldEmbedFonts) {
     svgMarkup = await injectIpaFontsIntoSvg(svgMarkup);
   }
 
   let svgBytes = new TextEncoder().encode(svgMarkup).length;
-  if (previewMode && prefs.format === 'svg' && shouldEmbedFonts) {
+  if (previewMode && prefs.format === 'svg' && prefs.svgFontMode !== 'compat') {
     svgBytes += estimateEmbeddedFontBytes(detectReferencedIpaFonts(svgMarkup));
   }
+
+  // Truthful format-aware byte size estimation
   let estimatedBytes = svgBytes;
   if (prefs.format === 'svg' && specStrategy === 'external-zip') {
     const assetSum = externalAssets.reduce((acc, a) => acc + (a.data ? a.data.length : a.estimatedBytes || 0), 0);
     estimatedBytes = svgBytes + assetSum + 512;
   } else if (prefs.format === 'png') {
-    const outW = Math.round(finalLayout.width * finalScaleCheck.effectiveScale);
-    const outH = Math.round(finalLayout.height * finalScaleCheck.effectiveScale);
-    const factor = specStrategy === 'curves-only' ? 0.06 : 0.16;
-    estimatedBytes = Math.max(8192, Math.round(outW * outH * factor));
+    // Separate noisy spectrogram area from flat vector annotation area (which PNG compresses ~40:1)
+    let specLogicalArea = 0;
+    if (cueOps.spec > 0.001) {
+      for (const b of finalLayout.bands) {
+        if (b.specH > 0) specLogicalArea += b.bandContentW * b.specH;
+      }
+    }
+    const totalLogicalArea = Math.max(1, finalLayout.width * finalLayout.height);
+    const specRatio = Math.min(1, specLogicalArea / totalLogicalArea);
+    const totalPixels = pixelWidth * pixelHeight;
+    const specPixels = totalPixels * specRatio;
+    const flatPixels = totalPixels - specPixels;
+    const specBpp = effectivePaletteKey === 'bw' ? 0.42 : 0.72;
+    const flatBpp = effectivePaletteKey === 'bw' ? 0.018 : 0.028;
+    estimatedBytes = Math.max(8192, Math.round(specPixels * specBpp + flatPixels * flatBpp + 4096));
+  } else if (prefs.format === 'pdf') {
+    // Hybrid vector PDF: FlateDecode-compressed vector stream + lossless spectrogram XObjects + glyph cache
+    const vectorMarkupBytes = Math.max(1024, svgBytes - Math.round(embeddedSpecRasterBytes * 1.34));
+    const compressedVectorBytes = Math.round(vectorMarkupBytes * 0.26);
+    const specPdfBytes =
+      previewMode && embeddedSpecRasterBytes > 0
+        ? Math.round(embeddedSpecRasterBytes * Math.pow(Math.max(1, scaleCheck.effectiveScale / 1.75), 1.4) * 0.85)
+        : Math.round(embeddedSpecRasterBytes * 0.85);
+    const glyphOverhead = Math.min(140_000, Math.max(8192, Math.round(finalLayout.bands.length * 14_000)));
+    estimatedBytes = Math.max(6144, compressedVectorBytes + specPdfBytes + glyphOverhead);
   }
 
   return {
+    svgEl: offSvg,
     svgMarkup,
     layout: finalLayout,
     specStrategy,
     effectiveScale: finalScaleCheck.effectiveScale,
     scaleCapped: finalScaleCheck.scaleCapped,
     externalAssets,
-    estimatedBytes
+    estimatedBytes,
+    metrics,
+    logicalWidth: metrics.logicalWidth,
+    logicalHeight: metrics.logicalHeight,
+    pixelWidth: metrics.pixelWidth,
+    pixelHeight: metrics.pixelHeight,
+    widthCm: metrics.widthCm,
+    heightCm: metrics.heightCm,
+    pageWidthPt: metrics.pageWidthPt,
+    pageHeightPt: metrics.pageHeightPt,
+    requestedDpi: metrics.requestedDpi,
+    effectiveDpi: metrics.effectiveDpi,
+    aspectRatio: metrics.aspectRatio,
+    isUltraWide: metrics.isUltraWide,
+    rangeStart,
+    rangeEnd
   };
 }
 
-export async function renderOffscreenPngBlob(
-  input: ExportSceneInput
-): Promise<{ blob: Blob; width: number; height: number; effectiveScale: number; scaleCapped: boolean }> {
-  const pre = await renderOffscreenExport({ ...input, prefs: { ...input.prefs, format: 'png', svgFontMode: 'embed' }, previewMode: false });
-  const scale = pre.effectiveScale;
-  const w = Math.max(1, Math.round(pre.layout.width * scale));
-  const h = Math.max(1, Math.round(pre.layout.height * scale));
-  const url = URL.createObjectURL(new Blob([pre.svgMarkup], { type: 'image/svg+xml;charset=utf-8' }));
+export async function renderOffscreenExport(input: ExportSceneInput): Promise<ExportRenderOutput> {
+  const { svgEl: _unused, ...out } = await renderOffscreenExportCore(input, false);
+  return out;
+}
 
-  return new Promise((resolve, reject) => {
+// ---------------------------------------------------------------------------
+// High-Resolution PNG Export (WebKit-Safe Rasterization + pHYs DPI Injection)
+// ---------------------------------------------------------------------------
+
+export interface ExportPngFromSvgOptions {
+  logicalWidth: number;
+  logicalHeight: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  dpi: number;
+  transparentBg?: boolean;
+}
+
+export interface ExportPngResult {
+  blob: Blob;
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+  dpi: number;
+}
+
+export async function exportPngFromSvg(
+  svgMarkup: string,
+  opts: ExportPngFromSvgOptions
+): Promise<ExportPngResult> {
+  const w = Math.min(MAX_CANVAS_DIM, Math.max(1, Math.round(opts.pixelWidth)));
+  const h = Math.min(MAX_CANVAS_DIM, Math.max(1, Math.round(opts.pixelHeight)));
+  const resizedSvg = resizeSvgMarkupForRaster(
+    svgMarkup,
+    opts.logicalWidth,
+    opts.logicalHeight,
+    w,
+    h
+  );
+  const url = URL.createObjectURL(new Blob([resizedSvg], { type: 'image/svg+xml;charset=utf-8' }));
+
+  const rawPngBytes = await new Promise<Uint8Array>((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
       try {
         const canvas = document.createElement('canvas');
         canvas.width = w;
         canvas.height = h;
-        const ctx = canvas.getContext('2d')!;
-        if (!input.prefs.transparentBg) {
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(url);
+          reject(new Error('无法创建 PNG 渲染画布'));
+          return;
+        }
+        if (!opts.transparentBg) {
           ctx.fillStyle = '#FFFFFF';
           ctx.fillRect(0, 0, w, h);
         }
-        ctx.scale(scale, scale);
-        ctx.drawImage(img, 0, 0);
+        ctx.drawImage(img, 0, 0, w, h);
         URL.revokeObjectURL(url);
         canvas.toBlob((blob) => {
           if (!blob) {
             reject(new Error('画布生成图像失败'));
             return;
           }
-          resolve({ blob, width: w, height: h, effectiveScale: scale, scaleCapped: pre.scaleCapped });
+          blob
+            .arrayBuffer()
+            .then((ab) => resolve(new Uint8Array(ab)))
+            .catch(reject);
         }, 'image/png');
       } catch (err) {
         URL.revokeObjectURL(url);
@@ -827,6 +1495,247 @@ export async function renderOffscreenPngBlob(
     };
     img.src = url;
   });
+
+  const dpi = Math.max(72, Math.round(opts.dpi || 300));
+  const bytes = injectPngPhysDpi(rawPngBytes, dpi);
+  const blob = new Blob([bytes], { type: 'image/png' });
+  return { blob, bytes, width: w, height: h, dpi };
+}
+
+export async function renderOffscreenPngBlob(
+  input: ExportSceneInput
+): Promise<{
+  blob: Blob;
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+  effectiveScale: number;
+  scaleCapped: boolean;
+  dpi: number;
+  widthCm: number;
+  heightCm: number;
+  metrics: ExportMetrics;
+}> {
+  const pre = await renderOffscreenExport({
+    ...input,
+    prefs: { ...input.prefs, format: 'png', svgFontMode: 'embed' },
+    previewMode: false
+  });
+  const res = await exportPngFromSvg(pre.svgMarkup, {
+    logicalWidth: pre.logicalWidth,
+    logicalHeight: pre.logicalHeight,
+    pixelWidth: pre.pixelWidth,
+    pixelHeight: pre.pixelHeight,
+    dpi: pre.effectiveDpi,
+    transparentBg: input.prefs.transparentBg
+  });
+  return {
+    blob: res.blob,
+    bytes: res.bytes,
+    width: res.width,
+    height: res.height,
+    effectiveScale: pre.effectiveScale,
+    scaleCapped: pre.scaleCapped,
+    dpi: res.dpi,
+    widthCm: pre.widthCm,
+    heightCm: pre.heightCm,
+    metrics: pre.metrics
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid Vector PDF Export
+// ---------------------------------------------------------------------------
+
+export interface ExportPdfFromSvgOptions {
+  pageWidthPt: number;
+  pageHeightPt: number;
+  title?: string;
+  subject?: string;
+  dpi?: number;
+}
+
+export interface ExportPdfResult {
+  blob: Blob;
+  bytes: Uint8Array<ArrayBuffer>;
+  pageWidthPt: number;
+  pageHeightPt: number;
+}
+
+export async function exportPdfFromSvg(
+  svgElOrMarkup: SVGSVGElement | string,
+  opts: ExportPdfFromSvgOptions
+): Promise<ExportPdfResult> {
+  let svgEl: SVGSVGElement;
+  if (typeof svgElOrMarkup === 'string') {
+    const doc = new DOMParser().parseFromString(svgElOrMarkup, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (!root || root.tagName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) {
+      throw new Error('SVG 解析失败，无法生成矢量 PDF');
+    }
+    svgEl = root as unknown as SVGSVGElement;
+  } else {
+    svgEl = svgElOrMarkup;
+  }
+
+  const bytes = await buildHybridVectorPdfFromSvg(svgEl, opts.pageWidthPt, opts.pageHeightPt, {
+    title: opts.title,
+    subject: opts.subject,
+    dpi: opts.dpi ?? 600
+  });
+  return {
+    blob: new Blob([bytes], { type: 'application/pdf' }),
+    bytes,
+    pageWidthPt: opts.pageWidthPt,
+    pageHeightPt: opts.pageHeightPt
+  };
+}
+
+export async function renderOffscreenPdfBlob(
+  input: ExportSceneInput
+): Promise<{
+  blob: Blob;
+  bytes: Uint8Array<ArrayBuffer>;
+  widthCm: number;
+  heightCm: number;
+  pageWidthPt: number;
+  pageHeightPt: number;
+  dpi: number;
+  metrics: ExportMetrics;
+}> {
+  const pre = await renderOffscreenExportCore(
+    {
+      ...input,
+      prefs: { ...input.prefs, format: 'pdf' },
+      previewMode: false
+    },
+    true
+  );
+  const stem = getBaseStem(input.filename);
+  const pdf = await exportPdfFromSvg(pre.svgEl, {
+    pageWidthPt: pre.pageWidthPt,
+    pageHeightPt: pre.pageHeightPt,
+    title: stem,
+    subject: `Acoustic & TextGrid Figure (${pre.widthCm}×${pre.heightCm} cm)`,
+    dpi: Math.max(300, input.prefs.dpi || 600)
+  });
+  return {
+    blob: pdf.blob,
+    bytes: pdf.bytes,
+    widthCm: pre.widthCm,
+    heightCm: pre.heightCm,
+    pageWidthPt: pdf.pageWidthPt,
+    pageHeightPt: pdf.pageHeightPt,
+    dpi: input.prefs.dpi || 600,
+    metrics: pre.metrics
+  };
+}
+
+// ---------------------------------------------------------------------------
+// LaTeX Figure Snippet Generator
+// ---------------------------------------------------------------------------
+
+export interface LatexSnippetOptions {
+  filename: string;
+  widthCm: number;
+  captionTitle: string;
+  rangeStart: number;
+  rangeEnd: number;
+  maxFreq: number;
+  f0Floor?: number;
+  f0Ceil?: number;
+  lang: 'zh' | 'en';
+  format: ExportFormat;
+  zeroRelativeTime?: boolean;
+  f0ScaleMode?: ExportF0ScaleMode;
+}
+
+function escapeLatexText(str: string): string {
+  return str
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/([#$%&_{}])/g, '\\$1')
+    .replace(/~/g, '\\textasciitilde{}')
+    .replace(/\^/g, '\\textasciicircum{}');
+}
+
+function sanitizeLatexLabel(str: string): string {
+  const cleaned = str
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return cleaned || 'acoustic-figure';
+}
+
+export function generateLatexSnippet(opts: LatexSnippetOptions): string {
+  const stem = getBaseStem(opts.filename);
+  const safeStem = stem.replace(/\s+/g, '_');
+  const ext = opts.format === 'svg' ? 'svg' : opts.format === 'png' ? 'png' : 'pdf';
+  const widthStr = Math.max(2, Number.isFinite(opts.widthCm) ? opts.widthCm : 17).toFixed(2);
+  const t0 = opts.zeroRelativeTime ? 0 : opts.rangeStart;
+  const t1 = opts.zeroRelativeTime ? Math.max(0, opts.rangeEnd - opts.rangeStart) : opts.rangeEnd;
+  const dur = Math.max(0, t1 - t0);
+  const maxKhz = Number((Math.max(1000, opts.maxFreq) / 1000).toFixed(1));
+  const titleEsc = escapeLatexText(opts.captionTitle || stem);
+  const labelKey = sanitizeLatexLabel(stem);
+
+  const hasF0 =
+    typeof opts.f0Floor === 'number' &&
+    typeof opts.f0Ceil === 'number' &&
+    Number.isFinite(opts.f0Floor) &&
+    Number.isFinite(opts.f0Ceil) &&
+    opts.f0Ceil > opts.f0Floor;
+
+  const f0ScaleLabelZh: Record<ExportF0ScaleMode, string> = {
+    hz: '线性 Hz',
+    log: '对数 Hz',
+    semitone: '半音 ST',
+    't-value': '五度值 T-value'
+  };
+  const f0ScaleLabelEn: Record<ExportF0ScaleMode, string> = {
+    hz: 'linear Hz',
+    log: 'log Hz',
+    semitone: 'semitones',
+    't-value': 'Chao T-value'
+  };
+
+  let caption: string;
+  if (opts.lang === 'en') {
+    const parts: string[] = [
+      `${titleEsc} (${t0.toFixed(3)}--${t1.toFixed(3)}\\,s, duration ${dur.toFixed(3)}\\,s)`,
+      `broadband spectrogram 0--${maxKhz}\\,kHz`
+    ];
+    if (hasF0) {
+      const modeTxt = opts.f0ScaleMode ? `, ${f0ScaleLabelEn[opts.f0ScaleMode]}` : '';
+      parts.push(`$F_0$ range ${Math.round(opts.f0Floor!)}--${Math.round(opts.f0Ceil!)}\\,Hz${modeTxt}`);
+    }
+    caption = parts.join('; ') + '.';
+  } else {
+    const parts: string[] = [
+      `${titleEsc}（${t0.toFixed(3)}--${t1.toFixed(3)}\\,s，时长 ${dur.toFixed(3)}\\,s）`,
+      `宽带语谱图 0--${maxKhz}\\,kHz`
+    ];
+    if (hasF0) {
+      const modeTxt = opts.f0ScaleMode ? `，${f0ScaleLabelZh[opts.f0ScaleMode]}` : '';
+      parts.push(`基频范围 ${Math.round(opts.f0Floor!)}--${Math.round(opts.f0Ceil!)}\\,Hz${modeTxt}`);
+    }
+    caption = parts.join('；') + '。';
+  }
+
+  const includeLine =
+    opts.format === 'svg'
+      ? `  \\includesvg[width=${widthStr}cm]{${safeStem}} % requires \\usepackage{svg} (or export PDF for \\includegraphics)`
+      : `  \\includegraphics[width=${widthStr}cm]{${safeStem}.${ext}}`;
+
+  return [
+    '\\begin{figure}[htbp]',
+    '  \\centering',
+    includeLine,
+    `  \\caption{${caption}}`,
+    `  \\label{fig:${labelKey}}`,
+    '\\end{figure}'
+  ].join('\n');
 }
 
 export async function buildExportZipBytes(

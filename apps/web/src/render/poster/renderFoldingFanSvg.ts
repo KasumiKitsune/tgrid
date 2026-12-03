@@ -295,8 +295,11 @@ function renderSongScrollBackdropSvg(opts: {
   bleed: number;
   isEmblem: boolean;
   dirBottomY: number;
+  seed: number;
 }): { defs: string; markup: string } {
-  const { idPfx, trimW, trimH, bleed, isEmblem, dirBottomY } = opts;
+  const { idPfx, trimW, trimH, bleed, isEmblem, dirBottomY, seed } = opts;
+  const rng = mulberry32(seed ^ 0x517cc1b7);
+  const jitter = (span: number) => (rng() - 0.5) * span;
   const xL = -bleed - 4;
   const xR = trimW + bleed + 4;
   const yB = trimH + bleed + 4;
@@ -330,27 +333,32 @@ function renderSongScrollBackdropSvg(opts: {
   const parts: string[] = [];
 
   if (isEmblem) {
+    const trY = 96 + jitter(24);
+    const trX = 842 + jitter(20);
+    const mlY = 642 + jitter(28);
+    const mlX = 122 + jitter(24);
+    const jMidX = 584 + jitter(48);
     parts.push(
-      `<circle cx="776" cy="96" r="196" fill="#EFE7D8" fill-opacity="0.70"/>`,
-      `<circle cx="10" cy="488" r="192" fill="#EFE7D8" fill-opacity="0.56"/>`,
+      `<circle cx="${fmtNum(776 + jitter(28))}" cy="${fmtNum(96 + jitter(22))}" r="${fmtNum(196 + jitter(24))}" fill="#EFE7D8" fill-opacity="0.70"/>`,
+      `<circle cx="${fmtNum(10 + jitter(24))}" cy="${fmtNum(488 + jitter(30))}" r="${fmtNum(192 + jitter(24))}" fill="#EFE7D8" fill-opacity="0.56"/>`,
       // Poised upper-right flat-base Song drifting cloud (mirrors mid-left bank harmoniously)
-      `<path d="M ${fmtNum(xR)} 96 ` +
-        `L 842 96 ` +
-        `C 792 96, 762 132, 762 184 ` +
-        `L 852 184 ` +
-        `A 9 9 0 0 0 852 166 ` +
-        `L 814 166 ` +
-        `A 8 8 0 0 1 814 150 ` +
-        `L ${fmtNum(xR)} 150 Z" fill="url(#${idPfx}bg-cloud-tr)"/>`,
+      `<path d="M ${fmtNum(xR)} ${fmtNum(trY)} ` +
+        `L ${fmtNum(trX)} ${fmtNum(trY)} ` +
+        `C ${fmtNum(trX - 50)} ${fmtNum(trY)}, ${fmtNum(trX - 80)} ${fmtNum(trY + 36)}, ${fmtNum(trX - 80)} ${fmtNum(trY + 88)} ` +
+        `L 852 ${fmtNum(trY + 88)} ` +
+        `A 9 9 0 0 0 852 ${fmtNum(trY + 70)} ` +
+        `L ${fmtNum(trX - 28)} ${fmtNum(trY + 70)} ` +
+        `A 8 8 0 0 1 ${fmtNum(trX - 28)} ${fmtNum(trY + 54)} ` +
+        `L ${fmtNum(xR)} ${fmtNum(trY + 54)} Z" fill="url(#${idPfx}bg-cloud-tr)"/>`,
       // Mid-left flat-top cloud bank with Ruyi hook
-      `<path d="M ${fmtNum(xL)} 642 L 122 642 ` +
-        `C 168 642, 198 674, 198 718 ` +
-        `L 74 718 A 9 9 0 0 1 74 700 ` +
-        `L 124 700 A 8 8 0 0 0 124 684 ` +
-        `L ${fmtNum(xL)} 684 Z" fill="url(#${idPfx}bg-cloud-ml)"/>`,
+      `<path d="M ${fmtNum(xL)} ${fmtNum(mlY)} L ${fmtNum(mlX)} ${fmtNum(mlY)} ` +
+        `C ${fmtNum(mlX + 46)} ${fmtNum(mlY)}, ${fmtNum(mlX + 76)} ${fmtNum(mlY + 32)}, ${fmtNum(mlX + 76)} ${fmtNum(mlY + 76)} ` +
+        `L 74 ${fmtNum(mlY + 76)} A 9 9 0 0 1 74 ${fmtNum(mlY + 58)} ` +
+        `L ${fmtNum(mlX + 2)} ${fmtNum(mlY + 58)} A 8 8 0 0 0 ${fmtNum(mlX + 2)} ${fmtNum(mlY + 42)} ` +
+        `L ${fmtNum(xL)} ${fmtNum(mlY + 42)} Z" fill="url(#${idPfx}bg-cloud-ml)"/>`,
       // Bottom misty-base mineral foothills
-      `<path d="M 656 ${fmtNum(yB)} C 728 824, 824 804, ${fmtNum(xR)} 810 L ${fmtNum(xR)} ${fmtNum(yB)} Z" fill="url(#${idPfx}bg-ochre)"/>`,
-      `<path d="M 456 ${fmtNum(yB)} C 530 822, 636 822, 718 ${fmtNum(yB)} Z" fill="url(#${idPfx}bg-jade)"/>`
+      `<path d="M ${fmtNum(656 + jitter(36))} ${fmtNum(yB)} C ${fmtNum(728 + jitter(24))} ${fmtNum(824 + jitter(16))}, ${fmtNum(824 + jitter(20))} ${fmtNum(804 + jitter(16))}, ${fmtNum(xR)} ${fmtNum(810 + jitter(16))} L ${fmtNum(xR)} ${fmtNum(yB)} Z" fill="url(#${idPfx}bg-ochre)"/>`,
+      `<path d="M ${fmtNum(456 + jitter(36))} ${fmtNum(yB)} C ${fmtNum(jMidX - 54)} ${fmtNum(822 + jitter(16))}, ${fmtNum(jMidX + 52)} ${fmtNum(822 + jitter(16))}, ${fmtNum(718 + jitter(36))} ${fmtNum(yB)} Z" fill="url(#${idPfx}bg-jade)"/>`
     );
     return { defs, markup: `<g>${parts.join('')}</g>` };
   }
@@ -358,44 +366,46 @@ function renderSongScrollBackdropSvg(opts: {
   // Standard 3:4 Song/Ming Scroll Painting Composition (900x1200)
   // 1. Expansive warm rice-paper silk halos
   parts.push(
-    `<circle cx="696" cy="96" r="258" fill="#EFE7D8" fill-opacity="0.70"/>`,
-    `<circle cx="-8" cy="528" r="244" fill="#EFE7D8" fill-opacity="0.54"/>`,
-    `<circle cx="48" cy="656" r="142" fill="#F0E5D3" fill-opacity="0.72"/>`
+    `<circle cx="${fmtNum(696 + jitter(34))}" cy="${fmtNum(96 + jitter(24))}" r="${fmtNum(258 + jitter(26))}" fill="#EFE7D8" fill-opacity="0.70"/>`,
+    `<circle cx="${fmtNum(-8 + jitter(26))}" cy="${fmtNum(528 + jitter(34))}" r="${fmtNum(244 + jitter(26))}" fill="#EFE7D8" fill-opacity="0.54"/>`,
+    `<circle cx="${fmtNum(48 + jitter(24))}" cy="${fmtNum(656 + jitter(32))}" r="${fmtNum(142 + jitter(22))}" fill="#F0E5D3" fill-opacity="0.72"/>`
   );
 
   // 2. Upper-right poised Song drifting cloud-scroll (`右上天青流云`)
-  // Clean geometric Song aesthetic echoing the mid-left cloud bank:
-  // sweeping quarter-arch crest + refined horizontal Ruyi return hook + whisper-light left mist tail.
+  const trY = 184 + jitter(34);
+  const trX = 808 + jitter(26);
   const trMistTailD =
-    `M 712 294 C 674 296, 638 308, 612 324 ` +
-    `C 644 316, 678 316, 712 318 Z`;
+    `M ${fmtNum(trX - 96)} ${fmtNum(trY + 110)} C ${fmtNum(trX - 134 - jitter(16))} ${fmtNum(trY + 112)}, ${fmtNum(trX - 170 - jitter(22))} ${fmtNum(trY + 124)}, ${fmtNum(trX - 196 - jitter(24))} ${fmtNum(trY + 140)} ` +
+    `C ${fmtNum(trX - 164)} ${fmtNum(trY + 132)}, ${fmtNum(trX - 130)} ${fmtNum(trY + 132)}, ${fmtNum(trX - 96)} ${fmtNum(trY + 134)} Z`;
   const trCloudD =
-    `M ${fmtNum(xR)} 184 ` +
-    `L 808 184 ` +
-    `C 748 184, 710 236, 710 318 ` +
-    `L 838 318 ` +
-    `A 13 13 0 0 0 838 292 ` +
-    `L 786 292 ` +
-    `A 12 12 0 0 1 786 268 ` +
-    `L ${fmtNum(xR)} 268 Z`;
+    `M ${fmtNum(xR)} ${fmtNum(trY)} ` +
+    `L ${fmtNum(trX)} ${fmtNum(trY)} ` +
+    `C ${fmtNum(trX - 60)} ${fmtNum(trY)}, ${fmtNum(trX - 98)} ${fmtNum(trY + 52)}, ${fmtNum(trX - 98)} ${fmtNum(trY + 134)} ` +
+    `L 838 ${fmtNum(trY + 134)} ` +
+    `A 13 13 0 0 0 838 ${fmtNum(trY + 108)} ` +
+    `L ${fmtNum(trX - 22)} ${fmtNum(trY + 108)} ` +
+    `A 12 12 0 0 1 ${fmtNum(trX - 22)} ${fmtNum(trY + 84)} ` +
+    `L ${fmtNum(xR)} ${fmtNum(trY + 84)} Z`;
   parts.push(
     `<path d="${trMistTailD}" fill="#E7E2D6" fill-opacity="0.82"/>`,
     `<path d="${trCloudD}" fill="url(#${idPfx}bg-cloud-tr)"/>`
   );
 
   // 3. Mid-left flat-top Song river-mist cloud bank with Ruyi return hook (`平远汀渚云头`)
+  const mlY = 682 + jitter(36);
+  const mlX = 142 + jitter(24);
   const mlTailD =
-    `M 242 786 C 288 788, 336 802, 370 822 ` +
-    `C 332 812, 286 812, 242 814 Z`;
+    `M ${fmtNum(mlX + 100)} ${fmtNum(mlY + 104)} C ${fmtNum(mlX + 146 + jitter(18))} ${fmtNum(mlY + 106)}, ${fmtNum(mlX + 194 + jitter(24))} ${fmtNum(mlY + 120)}, ${fmtNum(mlX + 228 + jitter(26))} ${fmtNum(mlY + 140)} ` +
+    `C ${fmtNum(mlX + 190)} ${fmtNum(mlY + 130)}, ${fmtNum(mlX + 144)} ${fmtNum(mlY + 130)}, ${fmtNum(mlX + 100)} ${fmtNum(mlY + 132)} Z`;
   const mlCloudD =
-    `M ${fmtNum(xL)} 682 ` +
-    `L 142 682 ` +
-    `C 202 682, 244 734, 244 814 ` +
-    `L 94 814 ` +
-    `A 13 13 0 0 1 94 788 ` +
-    `L 154 788 ` +
-    `A 12 12 0 0 0 154 764 ` +
-    `L ${fmtNum(xL)} 764 Z`;
+    `M ${fmtNum(xL)} ${fmtNum(mlY)} ` +
+    `L ${fmtNum(mlX)} ${fmtNum(mlY)} ` +
+    `C ${fmtNum(mlX + 60)} ${fmtNum(mlY)}, ${fmtNum(mlX + 102)} ${fmtNum(mlY + 52)}, ${fmtNum(mlX + 102)} ${fmtNum(mlY + 132)} ` +
+    `L 94 ${fmtNum(mlY + 132)} ` +
+    `A 13 13 0 0 1 94 ${fmtNum(mlY + 106)} ` +
+    `L ${fmtNum(mlX + 12)} ${fmtNum(mlY + 106)} ` +
+    `A 12 12 0 0 0 ${fmtNum(mlX + 12)} ${fmtNum(mlY + 82)} ` +
+    `L ${fmtNum(xL)} ${fmtNum(mlY + 82)} Z`;
   parts.push(
     `<path d="${mlTailD}" fill="#E7E2D6" fill-opacity="0.86"/>`,
     `<path d="${mlCloudD}" fill="url(#${idPfx}bg-cloud-ml)"/>`
@@ -404,35 +414,39 @@ function renderSongScrollBackdropSvg(opts: {
   // 4. Bottom Song Scroll Layered Foothills — flush with `y = 1134` colophon rule,
   // with misty-base fade (`烟岚淡隐山脚`) and zero artificial white pill cutout!
   const yColophon = 1134.0;
-  const safeJadeTopY = Math.min(1090, Math.max(dirBottomY + 18, 1068));
-  const safeOchreTopY = Math.min(1062, Math.max(dirBottomY + 12, 1004));
-  const farPeakY = Math.max(dirBottomY + 14, safeJadeTopY - 18);
+  const safeJadeTopY = Math.min(1096, Math.max(dirBottomY + 18, 1068 + jitter(22)));
+  const safeOchreTopY = Math.min(1068, Math.max(dirBottomY + 12, 1004 + jitter(26)));
+  const farPeakY = Math.max(dirBottomY + 14, safeJadeTopY - 18 + jitter(14));
+  const farShiftX = jitter(44);
+  const jadeShiftX = jitter(48);
+  const ochreShiftX = jitter(36);
 
   // 4a. Warm sand distant ridge
   parts.push(
-    `<path d="M 484 ${fmtNum(yColophon)} ` +
-      `C 548 ${fmtNum(farPeakY)}, 684 ${fmtNum(farPeakY)}, 752 ${fmtNum(yColophon)} Z" fill="url(#${idPfx}bg-far-sand)"/>`
+    `<path d="M ${fmtNum(484 + farShiftX)} ${fmtNum(yColophon)} ` +
+      `C ${fmtNum(548 + farShiftX)} ${fmtNum(farPeakY)}, ${fmtNum(684 + farShiftX)} ${fmtNum(farPeakY)}, ${fmtNum(752 + farShiftX)} ${fmtNum(yColophon)} Z" fill="url(#${idPfx}bg-far-sand)"/>`
   );
 
   // 4b. Right warm terracotta-ochre hill (`浅赭石远丘`)
   parts.push(
-    `<path d="M 686 ${fmtNum(yColophon)} ` +
-      `C 724 ${fmtNum(safeOchreTopY + 32)}, 804 ${fmtNum(safeOchreTopY - 6)}, ${fmtNum(xR)} ${fmtNum(safeOchreTopY)} ` +
+    `<path d="M ${fmtNum(686 + ochreShiftX)} ${fmtNum(yColophon)} ` +
+      `C ${fmtNum(724 + ochreShiftX)} ${fmtNum(safeOchreTopY + 32)}, ${fmtNum(804 + ochreShiftX * 0.5)} ${fmtNum(safeOchreTopY - 6)}, ${fmtNum(xR)} ${fmtNum(safeOchreTopY)} ` +
       `L ${fmtNum(xR)} ${fmtNum(yColophon)} Z" fill="url(#${idPfx}bg-ochre)"/>`
   );
 
   // 4c. Central pine-jade mountain (`松青主峰`, softly fading into mist at y=1134)
   parts.push(
-    `<path d="M 368 ${fmtNum(yColophon)} ` +
-      `C 422 ${fmtNum(safeJadeTopY - 4)}, 584 ${fmtNum(safeJadeTopY - 4)}, 646 ${fmtNum(yColophon)} Z" fill="url(#${idPfx}bg-jade)"/>`
+    `<path d="M ${fmtNum(368 + jadeShiftX)} ${fmtNum(yColophon)} ` +
+      `C ${fmtNum(422 + jadeShiftX)} ${fmtNum(safeJadeTopY - 4)}, ${fmtNum(584 + jadeShiftX)} ${fmtNum(safeJadeTopY - 4)}, ${fmtNum(646 + jadeShiftX)} ${fmtNum(yColophon)} Z" fill="url(#${idPfx}bg-jade)"/>`
   );
 
   // 4d. Gentle pale-celadon foreground slope sweeping smoothly across the lower-left footer
-  const lfTopY = Math.min(1108, Math.max(dirBottomY + 28, 1086));
+  const lfTopY = Math.min(1108, Math.max(dirBottomY + 28, 1086 + jitter(16)));
+  const lfReachX = 452 + jitter(40);
   parts.push(
     `<path d="M ${fmtNum(xL)} ${fmtNum(lfTopY + 28)} ` +
-      `C 64 ${fmtNum(lfTopY - 6)}, 196 ${fmtNum(lfTopY - 4)}, 292 ${fmtNum(lfTopY + 34)} ` +
-      `C 356 ${fmtNum(lfTopY + 60)}, 408 ${fmtNum(yB - 24)}, 452 ${fmtNum(yB)} ` +
+      `C 64 ${fmtNum(lfTopY - 6)}, 196 ${fmtNum(lfTopY - 4)}, ${fmtNum(292 + jitter(24))} ${fmtNum(lfTopY + 34)} ` +
+      `C ${fmtNum(356 + jitter(24))} ${fmtNum(lfTopY + 60)}, ${fmtNum(lfReachX - 44)} ${fmtNum(yB - 24)}, ${fmtNum(lfReachX)} ${fmtNum(yB)} ` +
       `L ${fmtNum(xL)} ${fmtNum(yB)} Z" fill="url(#${idPfx}bg-slope)"/>`
   );
 
@@ -1200,7 +1214,8 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
   }
   const dirBottomY = Math.max(leftZoneBotY, rightZoneBotY);
 
-  // Fixed Song/Ming scroll painting backdrop (deterministic, zero randomness)
+  // Constrained deterministic Song/Ming scroll painting backdrop driven by config.bgSeed
+  const bgSeed = config.bgSeed ?? 202612;
   const landscapeBg =
     config.bgMode === 'transparent'
       ? { defs: '', markup: '' }
@@ -1210,7 +1225,8 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
           trimH,
           bleed,
           isEmblem,
-          dirBottomY
+          dirBottomY,
+          seed: bgSeed
         });
 
   // --------------------------------------------------------------------------
@@ -1276,7 +1292,7 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}xuan-bg)"/>` +
         `<rect x="${fmtNum(-bleed)}" y="${fmtNum(-bleed)}" width="${fmtNum(widthPt)}" height="${fmtNum(heightPt)}" fill="url(#${idPfx}xuan-tooth)"/>` +
         `<g style="mix-blend-mode:multiply">${landscapeBg.markup}</g>` +
-        `<path d="${renderXuanPaperFibersPath(trimW, trimH, bleed, 202612)}" fill="none" stroke="rgba(160,144,118,0.072)" stroke-width="0.48"/>` +
+        `<path d="${renderXuanPaperFibersPath(trimW, trimH, bleed, bgSeed)}" fill="none" stroke="rgba(160,144,118,0.072)" stroke-width="0.48"/>` +
         `</g>`;
 
   // --------------------------------------------------------------------------
@@ -1369,43 +1385,45 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
   }
 
   // Inner true-time scale ticks along `rCadenceIn`
-  const stepSec =
-    scaleMap.totalDur <= 2.5
-      ? 0.5
-      : scaleMap.totalDur <= 6.0
-        ? 1.0
-        : scaleMap.totalDur <= 14.0
-          ? 2.0
-          : Math.ceil(scaleMap.totalDur / 6);
-  const firstTick = Math.ceil((tMin + stepSec * 0.25) / stepSec) * stepSec;
-  const tickFontCss = `500 7.8px ${POSTER_MONO_STACK}`;
-  const rTickText = rCadenceIn - 12.2;
-  const arcSpanPx = degToRad(degEnd - degStart) * rTickText;
-  let lastTickRightPx = 10.0;
-  for (let t = firstTick; t < tMax - stepSec * 0.2; t += stepSec) {
-    const deg = scaleMap.timeToInnerDeg(t);
-    const [x1, y1] = polarXY(cx, cy, rCadenceIn - 4.2, deg);
-    const [x2, y2] = polarXY(cx, cy, rCadenceIn, deg);
-    const [tx, ty] = polarXY(cx, cy, rTickText, deg);
-    const lbl = Math.abs(t - Math.round(t)) < 0.05 ? `${Math.round(t)}s` : `${t.toFixed(1)}s`;
-    const lblW = measurePx(lbl, tickFontCss);
-    const arcPosPx = degToRad(deg - degStart) * rTickText;
-    const boxLeftPx = arcPosPx - lblW * 0.5;
-    const boxRightPx = arcPosPx + lblW * 0.5;
-    const showTickLabel = boxLeftPx >= lastTickRightPx + 7.0 && boxRightPx <= arcSpanPx - 10.0;
-    fanBaseParts.push(
-      `<line x1="${fmtNum(x1)}" y1="${fmtNum(y1)}" x2="${fmtNum(x2)}" y2="${fmtNum(y2)}" stroke="#8F7858" stroke-width="0.72" opacity="0.74"/>`
-    );
-    if (showTickLabel) {
-      lastTickRightPx = boxRightPx;
+  if (!config.pureVisual) {
+    const stepSec =
+      scaleMap.totalDur <= 2.5
+        ? 0.5
+        : scaleMap.totalDur <= 6.0
+          ? 1.0
+          : scaleMap.totalDur <= 14.0
+            ? 2.0
+            : Math.ceil(scaleMap.totalDur / 6);
+    const firstTick = Math.ceil((tMin + stepSec * 0.25) / stepSec) * stepSec;
+    const tickFontCss = `500 7.8px ${POSTER_MONO_STACK}`;
+    const rTickText = rCadenceIn - 12.2;
+    const arcSpanPx = degToRad(degEnd - degStart) * rTickText;
+    let lastTickRightPx = 10.0;
+    for (let t = firstTick; t < tMax - stepSec * 0.2; t += stepSec) {
+      const deg = scaleMap.timeToInnerDeg(t);
+      const [x1, y1] = polarXY(cx, cy, rCadenceIn - 4.2, deg);
+      const [x2, y2] = polarXY(cx, cy, rCadenceIn, deg);
+      const [tx, ty] = polarXY(cx, cy, rTickText, deg);
+      const lbl = Math.abs(t - Math.round(t)) < 0.05 ? `${Math.round(t)}s` : `${t.toFixed(1)}s`;
+      const lblW = measurePx(lbl, tickFontCss);
+      const arcPosPx = degToRad(deg - degStart) * rTickText;
+      const boxLeftPx = arcPosPx - lblW * 0.5;
+      const boxRightPx = arcPosPx + lblW * 0.5;
+      const showTickLabel = boxLeftPx >= lastTickRightPx + 7.0 && boxRightPx <= arcSpanPx - 10.0;
       fanBaseParts.push(
-        `<text x="${fmtNum(tx)}" y="${fmtNum(ty)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" font-weight="500" fill="#73634D" opacity="0.90">${lbl}</text>`
+        `<line x1="${fmtNum(x1)}" y1="${fmtNum(y1)}" x2="${fmtNum(x2)}" y2="${fmtNum(y2)}" stroke="#8F7858" stroke-width="0.72" opacity="0.74"/>`
       );
+      if (showTickLabel) {
+        lastTickRightPx = boxRightPx;
+        fanBaseParts.push(
+          `<text x="${fmtNum(tx)}" y="${fmtNum(ty)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" font-weight="500" fill="#73634D" opacity="0.90">${lbl}</text>`
+        );
+      }
     }
   }
 
   // 4-Tick Calibrated Frequency Scale along right guard outer normal (`0k / 1k / mid / max`, matching reference!)
-  if (hasAudio && config.showSpectrogram) {
+  if (hasAudio && config.showSpectrogram && !config.pureVisual) {
     const rightNormRad = degToRad(degEnd + 90);
     const nx = Math.cos(rightNormRad);
     const ny = Math.sin(rightNormRad);
@@ -1746,6 +1764,8 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
         }
       }
 
+      if (config.pureVisual) continue;
+
       const dMid = 0.5 * (d1 + d2);
       const units = visualBaseUnits(txt);
 
@@ -1827,12 +1847,14 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
     if (mistSec) {
       annotationParts.push(`<path d="${mistSec}" fill="${PAL.paper}" fill-opacity="0.62"/>`);
     }
-    const [mix, miy] = polarXY(cx, cy, 0.5 * (rSpecIn + rSpecOut), dInMid);
-    const [mox, moy] = polarXY(cx, cy, 0.5 * (rBridgeOut + rLeafOut), dOutMid);
-    annotationParts.push(
-      `<text x="${fmtNum(mix)}" y="${fmtNum(miy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="9.4" fill="#5D8384" opacity="0.64">//</text>`,
-      `<text x="${fmtNum(mox)}" y="${fmtNum(moy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="9.8" fill="#A2937C" opacity="0.64">//</text>`
-    );
+    if (!config.pureVisual) {
+      const [mix, miy] = polarXY(cx, cy, 0.5 * (rSpecIn + rSpecOut), dInMid);
+      const [mox, moy] = polarXY(cx, cy, 0.5 * (rBridgeOut + rLeafOut), dOutMid);
+      annotationParts.push(
+        `<text x="${fmtNum(mix)}" y="${fmtNum(miy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="9.4" fill="#5D8384" opacity="0.64">//</text>`,
+        `<text x="${fmtNum(mox)}" y="${fmtNum(moy)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="9.8" fill="#A2937C" opacity="0.64">//</text>`
+      );
+    }
   }
 
   // Concentric Fan Arcs & Double-Trimmed Azurite Brocade Outer Rim (`石青锦边`)
@@ -1899,27 +1921,29 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
       `<text x="${fmtNum(gx)}" y="${fmtNum(gy)}" text-anchor="end" dominant-baseline="central" font-family="${escapeXml(POSTER_CJK_SERIF_STACK)}" font-size="9.8" font-weight="600" letter-spacing="0.3" fill="${color}">${escapeXml(shortLbl)}</text>`
     );
   };
-  pushRingGuide(
-    0.5 * (rSpecIn + rSpecOut),
-    null,
-    hasAudio && config.showSpectrogram ? '青绿声谱' : '时序弧度',
-    PAL.jadeRim
-  );
-  ringMeta.forEach(({ tier, style }, ti) => {
+  if (!config.pureVisual) {
     pushRingGuide(
-      ringBounds[ti].rMid,
-      String(ti + 1).padStart(2, '0'),
-      cleanPosterTierName(tier.name, `第 ${ti + 1} 层`),
-      style.guideColor
+      0.5 * (rSpecIn + rSpecOut),
+      null,
+      hasAudio && config.showSpectrogram ? '青绿声谱' : '时序弧度',
+      PAL.jadeRim
     );
-  });
-  if (pointTier) {
-    pushRingGuide(
-      rRimOut + 2,
-      String(nTiers + 1).padStart(2, '0'),
-      cleanPosterTierName(pointTier.name, '声学事件'),
-      PAL.sealRed
-    );
+    ringMeta.forEach(({ tier, style }, ti) => {
+      pushRingGuide(
+        ringBounds[ti].rMid,
+        String(ti + 1).padStart(2, '0'),
+        cleanPosterTierName(tier.name, `第 ${ti + 1} 层`),
+        style.guideColor
+      );
+    });
+    if (pointTier) {
+      pushRingGuide(
+        rRimOut + 2,
+        String(nTiers + 1).padStart(2, '0'),
+        cleanPosterTierName(pointTier.name, '声学事件'),
+        PAL.sealRed
+      );
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -1947,7 +1971,11 @@ export function renderFoldingFanPosterSvg(params: RenderFoldingFanParams): {
           : []),
         `<circle cx="${fmtNum(bx)}" cy="${fmtNum(by)}" r="${fmtNum(badgeR)}" fill="${pigment}"/>`,
         `<circle cx="${fmtNum(bx)}" cy="${fmtNum(by)}" r="${fmtNum(badgeR - 1.5)}" fill="none" stroke="${PAL.paperHi}" stroke-opacity="0.36" stroke-width="0.45"/>`,
-        `<text x="${fmtNum(bx)}" y="${fmtNum(by)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(numFs)}" font-weight="800" fill="${PAL.paperHi}">${pt.idx + 1}</text>`
+        ...(!config.pureVisual
+          ? [
+              `<text x="${fmtNum(bx)}" y="${fmtNum(by)}" text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="${fmtNum(numFs)}" font-weight="800" fill="${PAL.paperHi}">${pt.idx + 1}</text>`
+            ]
+          : [])
       );
     }
   }

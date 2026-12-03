@@ -15,6 +15,7 @@ export interface PosterSpecMatrix {
 export interface PosterAcousticMetrics {
   peakDb: number | null;
   meanF0: number | null;
+  medianF0: number | null;
 }
 
 const MAX_SPEC_CACHE = 16;
@@ -156,7 +157,7 @@ export function computePosterAcousticMetrics(params: {
   tMax: number;
 }): PosterAcousticMetrics {
   const { hasAudio, audioBuffer, audioOffset, analysis, tMin, tMax } = params;
-  if (!hasAudio) return { peakDb: null, meanF0: null };
+  if (!hasAudio) return { peakDb: null, meanF0: null, medianF0: null };
 
   // 1. Peak dB inside active [tMin, tMax] slice
   let peakAmp = 0;
@@ -179,24 +180,32 @@ export function computePosterAcousticMetrics(params: {
       ? Math.max(-30, Math.min(0, Math.round(20 * Math.log10(peakAmp) * 10) / 10))
       : null;
 
-  // 2. Mean voiced F0 inside [tMin, tMax]
+  // 2. Mean and median voiced F0 inside [tMin, tMax]
   let meanF0: number | null = null;
+  let medianF0: number | null = null;
   if (analysis?.pitchTrack?.length) {
     let sum = 0;
-    let cnt = 0;
+    const f0Values: number[] = [];
     for (const pt of analysis.pitchTrack) {
       if (pt.t < tMin - 1e-6 || pt.t > tMax + 1e-6) continue;
       if (pt.f0 !== null && Number.isFinite(pt.f0) && pt.f0 >= 45 && pt.f0 <= 800) {
         sum += pt.f0;
-        cnt++;
+        f0Values.push(pt.f0);
       }
     }
-    if (cnt > 0) {
-      meanF0 = Math.round((sum / cnt) * 10) / 10;
+    if (f0Values.length > 0) {
+      meanF0 = Math.round((sum / f0Values.length) * 10) / 10;
+      f0Values.sort((a, b) => a - b);
+      const mid = Math.floor(f0Values.length / 2);
+      const rawMed =
+        f0Values.length % 2 === 1
+          ? f0Values[mid]
+          : (f0Values[mid - 1] + f0Values[mid]) * 0.5;
+      medianF0 = Math.round(rawMed * 10) / 10;
     }
   }
 
-  return { peakDb, meanF0 };
+  return { peakDb, meanF0, medianF0 };
 }
 
 /**
@@ -215,6 +224,7 @@ export function renderBraunSpectrogramDataUrl(params: {
 }): string {
   const { spec, tMin, tMax, xLeft, trackWidth, specHeight, xToTime, silenceBreakRangesPx, previewMode } =
     params;
+  if (!spec || spec.cols < 2 || spec.rows < 2) return '';
   const scale = previewMode ? 1.5 : 3.0;
   const W = Math.max(40, Math.round(trackWidth * scale));
   const H = Math.max(20, Math.round(specHeight * scale));
@@ -347,6 +357,7 @@ export function renderFanSpectrogramRaster(params: {
 }): PolarDiscRasterResult | null {
   const { spec, waveformBins, cx, cy, degStart, degEnd, rSpecIn, rSpecOut, mistZones, previewMode } =
     params;
+  if (!spec || spec.cols < 2 || spec.rows < 2) return null;
 
   // Tight bounding box covering the open folding-fan arc sector (safe for degEnd up to +12°)
   const pad = 4.0;
@@ -390,7 +401,7 @@ export function renderFanSpectrogramRaster(params: {
       smoothEnv[i] = sum / wSum;
     }
   } else {
-    smoothEnv.fill(0.65);
+    smoothEnv.fill(1.0);
   }
 
   const img = ctx.createImageData(W, H);
@@ -565,6 +576,17 @@ export function renderRisoAcousticBandDataUrl(params: {
     previewMode
   } = params;
 
+  const hasAnyAcousticTrace =
+    hasAudio &&
+    Boolean(
+      (showSpectrogram && spec) ||
+        (showWaveform && waveformBins && waveformBins.length > 0) ||
+        (showPitch && f0Runs.length > 0)
+    );
+  if (!hasAnyAcousticTrace) {
+    return null;
+  }
+
   const pad = 8;
   const x0Pt = contentLeft - pad;
   const y0Pt = waveTop - pad;
@@ -687,26 +709,6 @@ export function renderRisoAcousticBandDataUrl(params: {
       }
       pYellow.restore();
       pPink.restore();
-    } else if (!hasAudio) {
-      // No-Audio geometric Risograph pulse rhythm dots
-      pPink.save();
-      pYellow.save();
-      pPink.fillStyle = RISO_PINK;
-      pYellow.fillStyle = RISO_YELLOW;
-      pPink.globalAlpha = 0.56;
-      pYellow.globalAlpha = 0.68;
-      for (let x = seg.x0 + 5; x <= seg.x1 - 5; x += 8.5) {
-        const wave = 0.42 + 0.58 * Math.abs(Math.sin(x * 0.068));
-        const r = 1.25 + wave * 1.75;
-        pYellow.beginPath();
-        pYellow.arc(x + 1.15, waveMidY + 0.85, r, 0, Math.PI * 2);
-        pYellow.fill();
-        pPink.beginPath();
-        pPink.arc(x, waveMidY, r * 0.85, 0, Math.PI * 2);
-        pPink.fill();
-      }
-      pPink.restore();
-      pYellow.restore();
     }
 
     // Authentic 3-Plate Staggered Risograph Halftone Dot Spectrogram
@@ -760,35 +762,6 @@ export function renderRisoAcousticBandDataUrl(params: {
       pYellow.restore();
       pCyan.restore();
       pPink.restore();
-    } else {
-      // Refined geometric Risograph halftone matrix when no audio or spectrogram disabled
-      pCyan.save();
-      pPink.save();
-      pCyan.fillStyle = RISO_CYAN;
-      pPink.fillStyle = RISO_PINK;
-      pCyan.globalAlpha = 0.26;
-      pPink.globalAlpha = 0.14;
-      const dotStep = 7.4;
-      let rc = 0;
-      for (let y = specTop + 6; y <= specBot - 6; y += dotStep) {
-        const st = rc % 2 === 1 ? dotStep * 0.5 : 0;
-        rc++;
-        const vNorm = 1 - (y - specTop) / specH;
-        const bandEnv = Math.exp(-Math.pow((vNorm - 0.34) / 0.28, 2));
-        for (let x = seg.x0 + 5 + st; x <= seg.x1 - 5; x += dotStep) {
-          const r = 0.78 + bandEnv * 1.28 * (0.62 + 0.38 * Math.sin(x * 0.042 + rc));
-          pCyan.beginPath();
-          pCyan.arc(x, y, r, 0, Math.PI * 2);
-          pCyan.fill();
-          if (bandEnv > 0.68) {
-            pPink.beginPath();
-            pPink.arc(x + 0.8, y - 0.6, r * 0.62, 0, Math.PI * 2);
-            pPink.fill();
-          }
-        }
-      }
-      pPink.restore();
-      pCyan.restore();
     }
   }
 

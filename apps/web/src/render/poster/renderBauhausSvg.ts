@@ -1,7 +1,10 @@
 import type { Interval, TextGrid, Tier } from '../../bridge/types';
 import { measurePx, splitGraphemes } from '../../layout/richText';
 import {
+  BAUHAUS_R_SPEC0,
   BAUHAUS_R_SPEC1,
+  BAUHAUS_START_DEG,
+  BAUHAUS_TOTAL_DEG,
   IPA_CHAR_RE,
   POSTER_DISPLAY_SANS_STACK,
   POSTER_IPA_STACK,
@@ -12,7 +15,6 @@ import {
   fmtNum,
   formatPosterCellText,
   humanizePosterPointMark,
-  isAuxiliaryVadTier,
   isSilentOrPauseToken,
   renderPrintMarksSvg,
   resolvePosterText,
@@ -39,7 +41,7 @@ const PAL = {
   sandLine: '#CFC7B4'
 };
 
-// Asymmetric 210 deg Bauhaus Sundial geometry (exact 0.5x scale of 1800x2400 Python master -> 900x1200 pt)
+// Asymmetric 224 deg Bauhaus Sundial geometry (aligned to POSTER_TEMPLATE_REGISTRY.bauhaus.sweepDeg = 224)
 const FRAME_XL = 48.0;
 const FRAME_XR = 852.0;
 const FRAME_YTOP = 48.0;
@@ -47,13 +49,13 @@ const FRAME_YBOT = 1152.0;
 
 const DIAL_CX = 280.0;
 const DIAL_CY = 740.0;
-const DIAL_START_DEG = -105.0;
-const DIAL_SWEEP_DEG = 210.0;
-const DIAL_END_DEG = DIAL_START_DEG + DIAL_SWEEP_DEG; // +105.0 deg
+const DIAL_SWEEP_DEG = BAUHAUS_TOTAL_DEG; // 224.0 deg
+const DIAL_START_DEG = -DIAL_SWEEP_DEG * 0.5; // -112.0 deg
+const DIAL_END_DEG = DIAL_START_DEG + DIAL_SWEEP_DEG; // +112.0 deg
 
-// Concentric acoustic ring radii (0.5x of Python 192..688)
-const R_SPEC0 = 96.0;
+// Concentric acoustic ring radii; R_SPEC0 matches BAUHAUS_R_SPEC0/BAUHAUS_R_SPEC1 proportion so discRaster fills 100%
 const R_SPEC1 = 189.0;
+const R_SPEC0 = (BAUHAUS_R_SPEC0 / BAUHAUS_R_SPEC1) * R_SPEC1;
 const R_F0_0 = 199.0;
 const R_F0_1 = 230.0;
 const R_WAVE_MID = 214.0;
@@ -249,19 +251,15 @@ function renderSundialArcText(opts: {
   return out.join('');
 }
 
-/** Pick the best primary phrase/utterance interval tier for the Bauhaus Primary-Triad Sector Ring. */
-function selectPrimaryPhraseTier(tg: TextGrid, layout: PolarLayout): Tier | null {
-  if (layout.rings.length > 0) {
-    const idx = layout.ring0IsUmbrella && layout.rings.length >= 2 ? layout.rings[1].tierIdx : layout.rings[0].tierIdx;
-    const t = tg.tiers[idx];
-    if (t && t.kind === 'intervalTier') return t;
-  }
-  for (const tier of tg.tiers) {
-    if (tier.kind === 'intervalTier' && !isAuxiliaryVadTier(tier) && countActiveIntervals(tier, layout.tMin, layout.tMax) > 0) {
-      return tier;
+/** Pick the user's primary selected interval tier (Bauhaus supports 1 primary tier). */
+function selectPrimaryPhraseTier(tg: TextGrid, intervalTierIndices: number[]): Tier | null {
+  for (const idx of intervalTierIndices) {
+    if (idx >= 0 && idx < tg.tiers.length) {
+      const t = tg.tiers[idx];
+      if (t && t.kind === 'intervalTier') return t;
     }
   }
-  return tg.tiers.find((t) => t.kind === 'intervalTier') ?? null;
+  return null;
 }
 
 /** Find covering interval text from a syllable/word tier at time tMid. */
@@ -276,17 +274,45 @@ function findCoveringLabel(tier: Tier | null, tMid: number): string {
   return '';
 }
 
-/** Dynamically extract outer-dial Kandinsky markers: points -> unreleased stops -> primary intervals. */
+/** Dynamically extract outer-dial Kandinsky markers: user point tier first -> selected checked stops -> primary intervals. */
 function extractSundialMarkers(
   tg: TextGrid,
   layout: PolarLayout,
+  intervalTierIndices: number[],
   primaryTier: Tier | null
 ): { markers: SundialMarker[]; mode: 'checked_stops' | 'points' | 'segments'; heading: string } {
-  // 1. Check for Cantonese / linguistic unreleased stops (-p̚, -t̚, -k̚) in any phoneme/IPA interval tier
+  // 1. Active Point Tier ALWAYS takes precedence when user selected a point tier
+  if (layout.pointTierIdx !== null) {
+    const pts: SundialMarker[] = layout.points.slice(0, 12).map((pt, idx) => {
+      const hm = humanizePosterPointMark(pt.rawMark, pt.note);
+      const primary = hm.shortTag || hm.primaryTag || `#${idx + 1}`;
+      const secondary = hm.detailNote && hm.detailNote !== primary ? hm.detailNote : '';
+      return {
+        t0: pt.time,
+        t1: pt.time,
+        tMid: pt.time,
+        kind: classifyKandinskyKind(`${pt.rawMark} ${pt.note}`, idx),
+        primary,
+        secondary,
+        phoneme: hm.primaryTag || '',
+        isRange: false
+      };
+    });
+    return {
+      markers: pts,
+      mode: 'points',
+      heading: `${(layout.pointTierName || 'LANDMARKS').toUpperCase()}  ·  标点标本表`
+    };
+  }
+
+  // 2. When no point tier is selected, check selected interval tiers for unreleased stops (-p̚, -t̚, -k̚)
+  const selectedTiers = intervalTierIndices
+    .filter((idx) => idx >= 0 && idx < tg.tiers.length && tg.tiers[idx].kind === 'intervalTier')
+    .map((idx) => tg.tiers[idx]);
+
   let phoneTier: Tier | null = null;
   let sylTier: Tier | null = null;
-  for (const t of tg.tiers) {
-    if (t.kind !== 'intervalTier') continue;
+  for (const t of selectedTiers) {
     const nm = (t.name || '').toLowerCase();
     if (!phoneTier && (/phone|ipa|音素|音标/.test(nm) || t.intervals.some((iv) => /[ptk]\u031a|p̚|t̚|k̚/.test(iv.text)))) {
       phoneTier = t;
@@ -327,28 +353,6 @@ function extractSundialMarkers(
         heading: 'UNRELEASED STOPS  ·  入声韵尾表'
       };
     }
-  }
-
-  // 2. Active Point Tier
-  if (layout.points.length > 0) {
-    const pts: SundialMarker[] = layout.points.slice(0, 12).map((pt, idx) => {
-      const hm = humanizePosterPointMark(pt.rawMark, pt.note);
-      return {
-        t0: pt.time,
-        t1: pt.time,
-        tMid: pt.time,
-        kind: classifyKandinskyKind(`${pt.rawMark} ${pt.note}`, idx),
-        primary: hm.shortTag || hm.primaryTag || `#${idx + 1}`,
-        secondary: hm.detailNote || '',
-        phoneme: hm.primaryTag || '',
-        isRange: false
-      };
-    });
-    return {
-      markers: pts,
-      mode: 'points',
-      heading: `${(layout.pointTierName || 'LANDMARKS').toUpperCase()}  ·  标点标本表`
-    };
   }
 
   // 3. Fallback: key active intervals from primary phrase/word tier
@@ -515,9 +519,9 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       `<line x1="${FRAME_XL}" y1="740" x2="${FRAME_XR}" y2="740"/>` +
       `<line x1="${FRAME_XL}" y1="920" x2="${FRAME_XR}" y2="920"/>` +
       `<g stroke-dasharray="1.5 4.0">` +
-      `<path d="${arcPathSundial(cx, cy, 390, -108, 108)}"/>` +
-      `<path d="${arcPathSundial(cx, cy, 445, -108, 108)}"/>` +
-      `<path d="${arcPathSundial(cx, cy, 505, -108, 108)}"/>` +
+      `<path d="${arcPathSundial(cx, cy, 390, DIAL_START_DEG - 3, DIAL_END_DEG + 3)}"/>` +
+      `<path d="${arcPathSundial(cx, cy, 445, DIAL_START_DEG - 3, DIAL_END_DEG + 3)}"/>` +
+      `<path d="${arcPathSundial(cx, cy, 505, DIAL_START_DEG - 3, DIAL_END_DEG + 3)}"/>` +
       `</g>` +
       `</g>` +
       `</g>`;
@@ -537,88 +541,29 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   const dialBaseParts: string[] = [];
   const acousticParts: string[] = [];
 
-  // 3a. Polar Spectrogram Ring (r = 96..189, -105..+105 deg)
-  if (config.showSpectrogram && discRaster?.dataUrl) {
+  // 3a. Polar Spectrogram Ring (full 224-deg sweep [-112..+112 deg], full inner-to-outer radial match)
+  if (hasAudio && config.showSpectrogram && discRaster?.dataUrl) {
     // discRaster was rasterized centered at (layout.cx, layout.cy), r = BAUHAUS_R_SPEC0..BAUHAUS_R_SPEC1,
-    // spanning 12-o'clock [-106..+118] (= standard math [-196..+28], midpoint -84 deg).
-    // Rotate +84 deg to align midpoint dead-on at 0 deg (3 o'clock) and scale to R_SPEC1.
+    // spanning 12-o'clock [BAUHAUS_START_DEG..BAUHAUS_END_DEG].
+    // Rotate midpoint to 0 deg (3 o'clock) and scale uniformly to R_SPEC0..R_SPEC1.
     const specScale = R_SPEC1 / BAUHAUS_R_SPEC1;
+    const specRotDeg =
+      DIAL_START_DEG + DIAL_SWEEP_DEG * 0.5 - (BAUHAUS_START_DEG + BAUHAUS_TOTAL_DEG * 0.5 - 90.0);
     dialBaseParts.push(
       `<g clip-path="url(#${idPfx}spec-clip)">`,
       `<path d="${specClipPath}" fill="${PAL.blue}" fill-opacity="0.06"/>`,
-      `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) rotate(84) scale(${fmtNum(specScale, 4)}) translate(${fmtNum(-layout.cx)} ${fmtNum(-layout.cy)})" style="mix-blend-mode:multiply">` +
+      `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) rotate(${fmtNum(specRotDeg)}) scale(${fmtNum(specScale, 4)}) translate(${fmtNum(-layout.cx)} ${fmtNum(-layout.cy)})" style="mix-blend-mode:multiply">` +
         `<image x="${fmtNum(discRaster.xPt)}" y="${fmtNum(discRaster.yPt)}" width="${fmtNum(discRaster.widthPt)}" height="${fmtNum(discRaster.heightPt)}" href="${discRaster.dataUrl}" preserveAspectRatio="none"/>` +
         `</g>`
     );
-    // Subtle lithographic concentric striations + inner band fill where scaled discRaster inner edge sits (~139pt)
-    if (waveformBins && waveformBins.length >= 4) {
-      const nBins = waveformBins.length;
-      const step = Math.max(1, Math.floor(nBins / 210));
-      for (let k = 0; k < nBins; k += step) {
-        const [vmin, vmax] = waveformBins[k];
-        const amp = Math.min(1, Math.max(Math.abs(vmin), Math.abs(vmax)));
-        if (amp < 0.04) continue;
-        const degK = DIAL_START_DEG + ((k + 0.5) / nBins) * DIAL_SWEEP_DEG;
-        const rInner = R_SPEC0 + 2.0;
-        const rOuter = R_SPEC0 + Math.min(46.0, amp * 52.0);
-        const [x0, y0] = polarSundial(cx, cy, rInner, degK);
-        const [x1, y1] = polarSundial(cx, cy, rOuter, degK);
-        dialBaseParts.push(
-          `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.blue}" stroke-opacity="${fmtNum(0.18 + amp * 0.42, 2)}" stroke-width="1.05"/>`
-        );
-      }
-    }
     for (let rS = R_SPEC0 + 12; rS < R_SPEC1; rS += 14) {
       dialBaseParts.push(
         `<path d="${arcPathSundial(cx, cy, rS, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.paper}" stroke-opacity="0.16" stroke-width="0.45"/>`
       );
     }
     dialBaseParts.push(`</g>`);
-  } else if (waveformBins && waveformBins.length >= 4) {
-    // Pure-vector radial lithographic spectrogram texture derived from waveformBins (Cobalt + Carbon + Vermilion peaks)
-    dialBaseParts.push(`<g clip-path="url(#${idPfx}spec-clip)">`);
-    dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.32"/>`);
-    const nBins = waveformBins.length;
-    const step = Math.max(1, Math.floor(nBins / 240));
-    const spanR = R_SPEC1 - R_SPEC0;
-    for (let k = 0; k < nBins; k += step) {
-      const [vmin, vmax] = waveformBins[k];
-      const amp = Math.min(1, Math.max(Math.abs(vmin), Math.abs(vmax)));
-      if (amp < 0.03) continue;
-      const degK = DIAL_START_DEG + ((k + 0.5) / nBins) * DIAL_SWEEP_DEG;
-      const rBlue1 = R_SPEC0 + (0.15 + 0.85 * amp) * spanR;
-      const [bx0, by0] = polarSundial(cx, cy, R_SPEC0, degK);
-      const [bx1, by1] = polarSundial(cx, cy, rBlue1, degK);
-      dialBaseParts.push(
-        `<line x1="${fmtNum(bx0)}" y1="${fmtNum(by0)}" x2="${fmtNum(bx1)}" y2="${fmtNum(by1)}" stroke="${PAL.blue}" stroke-opacity="${fmtNum(0.22 + amp * 0.56, 2)}" stroke-width="1.25"/>`
-      );
-      if (amp > 0.35) {
-        const rBlk0 = R_SPEC0 + 0.08 * spanR;
-        const rBlk1 = R_SPEC0 + (0.18 + 0.58 * amp) * spanR;
-        const [kx0, ky0] = polarSundial(cx, cy, rBlk0, degK);
-        const [kx1, ky1] = polarSundial(cx, cy, rBlk1, degK);
-        dialBaseParts.push(
-          `<line x1="${fmtNum(kx0)}" y1="${fmtNum(ky0)}" x2="${fmtNum(kx1)}" y2="${fmtNum(ky1)}" stroke="${PAL.ink}" stroke-opacity="${fmtNum(0.28 + (amp - 0.35) * 0.72, 2)}" stroke-width="1.05"/>`
-        );
-      }
-      if (amp > 0.68) {
-        const rRed0 = R_SPEC0 + 0.45 * spanR;
-        const rRed1 = R_SPEC0 + Math.min(0.98, 0.52 + 0.48 * amp) * spanR;
-        const [rx0, ry0] = polarSundial(cx, cy, rRed0, degK);
-        const [rx1, ry1] = polarSundial(cx, cy, rRed1, degK);
-        dialBaseParts.push(
-          `<line x1="${fmtNum(rx0)}" y1="${fmtNum(ry0)}" x2="${fmtNum(rx1)}" y2="${fmtNum(ry1)}" stroke="${PAL.red}" stroke-opacity="0.78" stroke-width="1.15"/>`
-        );
-      }
-    }
-    for (let rS = R_SPEC0 + 14; rS < R_SPEC1; rS += 14) {
-      dialBaseParts.push(
-        `<path d="${arcPathSundial(cx, cy, rS, DIAL_START_DEG, DIAL_END_DEG)}" fill="none" stroke="${PAL.paper}" stroke-opacity="0.22" stroke-width="0.5"/>`
-      );
-    }
-    dialBaseParts.push(`</g>`);
   } else {
-    // No-audio pure Bauhaus architectural concentric guide arcs
+    // Spectrogram disabled or no audio: clean Bauhaus architectural concentric guide arcs (zero fake waveforms)
     dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.45"/>`);
     for (const frac of [0.25, 0.5, 0.75]) {
       const rGuide = R_SPEC0 + frac * (R_SPEC1 - R_SPEC0);
@@ -639,7 +584,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   );
 
   // 3b. Needle-etched Carbon Black Radial Waveform (r = 214 +/- 17)
-  if (config.showWaveform && waveformBins && waveformBins.length >= 4) {
+  if (hasAudio && config.showWaveform && waveformBins && waveformBins.length >= 4) {
     const nBins = waveformBins.length;
     const step = nBins > 450 ? 2 : 1;
     const wavePaths: string[] = [];
@@ -661,7 +606,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   }
 
   // 3c. Bold Vermilion F0 Pitch Contour Ribbon (r = 199..230)
-  if (config.showPitch && f0Runs.length > 0) {
+  if (hasAudio && config.showPitch && f0Runs.length > 0) {
     for (const run of f0Runs) {
       if (run.length < 2) continue;
       const pts: string[] = [];
@@ -682,7 +627,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   // LAYER 4: BAUHAUS PRIMARY-TRIAD PHRASE SECTORS (r = 241..293)
   // --------------------------------------------------------------------------
   const ringsParts: string[] = [];
-  const primaryTier = selectPrimaryPhraseTier(tg, layout);
+  const primaryTier = selectPrimaryPhraseTier(tg, config.intervalTierIndices);
 
   let speechDur = 0;
   let breathDur = 0;
@@ -814,7 +759,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     }
   }
 
-  // Radial end-cap lines framing the 210 deg sundial
+  // Radial end-cap lines framing the 224 deg sundial
   for (const edgeDeg of [DIAL_START_DEG, DIAL_END_DEG]) {
     const [x0, y0] = polarSundial(cx, cy, R_SPEC0, edgeDeg);
     const [x1, y1] = polarSundial(cx, cy, R_DIAL + 12.0, edgeDeg);
@@ -824,7 +769,12 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   }
 
   // 5b. Kandinsky 3-Primitive Markers + Horizontal Callout Labels with anti-collision stagger
-  const { markers, mode: markerMode, heading: specimenHeading } = extractSundialMarkers(tg, layout, primaryTier);
+  const { markers, mode: markerMode, heading: specimenHeading } = extractSundialMarkers(
+    tg,
+    layout,
+    config.intervalTierIndices,
+    primaryTier
+  );
   const placedRightYs: number[] = [];
   const placedLeftYs: number[] = [];
 
@@ -1024,10 +974,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     const breathPct = (breathDur / totalTracked) * 100;
     const silPct = (silDur / totalTracked) * 100;
 
-    let totalIntervals = 0;
-    for (const r of layout.rings) {
-      totalIntervals += countActiveIntervals(tg.tiers[r.tierIdx], tMin, tMax);
-    }
+    const totalIntervals = primaryTier ? countActiveIntervals(primaryTier, tMin, tMax) : 0;
 
     const statLines = [
       `SPEECH  ${speechPct.toFixed(1).padStart(4, ' ')}% · ${speechDur.toFixed(2)}s`,
@@ -1082,14 +1029,15 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     });
 
     // Archival Bauhaus colophon
+    const footerStr = config.copy.footer?.trim() || 'BAUHAUS ARCHIVE · WEIMAR RAG 300G';
     edParts.push(
-      `<text x="${xT}" y="1136" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" letter-spacing="0.25" fill="${PAL.red}">BAUHAUS ARCHIVE · WEIMAR RAG 300G</text>`
+      `<text x="${xT}" y="1136" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="6.5" font-weight="700" letter-spacing="0.25" fill="${PAL.red}">${escapeXml(truncateByGraphemes(footerStr, FRAME_XR - xT, `700 6.5px ${POSTER_MONO_STACK}`))}</text>`
     );
 
     editorialGroup = `<g id="editorial-copy">${edParts.join('')}</g>`;
   }
 
-  // 1:1 Emblem Mode: optically center & scale the asymmetric [-105..+105 deg] sundial + -38 deg gnomon inside 900x900
+  // 1:1 Emblem Mode: optically center & scale the asymmetric [-112..+112 deg] sundial + -38 deg gnomon inside 900x900
   const dialTransformOpen = isEmblem
     ? `<g transform="translate(450 450) scale(1.04) translate(${fmtNum(-(cx + 96.0))} ${fmtNum(-cy)})">`
     : '';
