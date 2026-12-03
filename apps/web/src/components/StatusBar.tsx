@@ -1,4 +1,5 @@
 import React, { useMemo } from 'react';
+import { isTauriRuntime } from '../bridge/PlatformBridge';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore, type IpaInputMode } from '../store/useEditorStore';
 import { scanTextGridQa } from '../utils/qaDiagnostics';
@@ -183,6 +184,27 @@ export const StatusBar: React.FC = () => {
             +
           </button>
         </div>
+
+        {!isTauriRuntime() && (
+          <>
+            <a
+              href="./guide.html"
+              className="status-help-btn"
+              style={{ width: 'auto', padding: '0 6px', textDecoration: 'none' }}
+              title="查看 T·Grid 使用指南与功能介绍"
+            >
+              使用指南
+            </a>
+            <a
+              href="./models.html"
+              className="status-help-btn"
+              style={{ width: 'auto', padding: '0 6px', textDecoration: 'none' }}
+              title="查看 T·Grid 内置声学模型说明与评测"
+            >
+              声学模型
+            </a>
+          </>
+        )}
 
         <button
           type="button"
