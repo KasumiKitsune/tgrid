@@ -734,7 +734,21 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   async openExternalUrl(url: string): Promise<void> {
-    window.open(url, '_blank', 'noopener,noreferrer');
+    if (typeof url !== 'string' || !url.trim()) {
+      throw new Error('openExternalUrl: URL 不能为空');
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(url.trim());
+    } catch {
+      throw new Error(`openExternalUrl: 无效的 URL：${url}`);
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(
+        `openExternalUrl: 仅允许打开 http:// 或 https:// 链接（拒绝协议 ${parsed.protocol}）`
+      );
+    }
+    window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
   }
 
   /**

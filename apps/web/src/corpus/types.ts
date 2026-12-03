@@ -5,7 +5,7 @@ import type {
   CorpusScannedFileEntry,
   TextGridFormat,
   TierKind
-} from '../bridge/types';
+} from '../bridge/types.ts';
 import type { StyleDocument } from '../style/types.ts';
 
 export type CorpusSharedStyle = Pick<
@@ -184,6 +184,8 @@ export interface CorpusProjectState {
   sharedStyle?: CorpusSharedStyle;
   /** 按词条 ID 索引的对象级样式覆盖 */
   itemStyles?: Record<string, CorpusItemStyleOverrides>;
+  /** 目录扫描与对账阶段发现的大小写重名等告警信息 */
+  scanWarnings?: string[];
 }
 
 export interface CorpusAudioCacheEntry {
@@ -200,6 +202,19 @@ export interface VadSegment {
 }
 
 export const CORPUS_PROJECT_FILENAME = '.tgrid-project.json';
+
+/** 同干名多格式共存时的统一音频优先级顺序：wav > flac > mp3 > m4a > ogg > aac > opus */
+export const CORPUS_AUDIO_EXTENSIONS = [
+  'wav',
+  'flac',
+  'mp3',
+  'm4a',
+  'ogg',
+  'aac',
+  'opus'
+] as const;
+
+export const CORPUS_WORDLIST_EXTENSIONS = ['csv', 'tsv', 'xlsx'] as const;
 
 export const DEFAULT_CORPUS_TIER_TEMPLATE: CorpusTierTemplateItem[] = [
   { name: '字词', kind: 'intervalTier' },

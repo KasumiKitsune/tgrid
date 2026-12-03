@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { CorpusAudioCache } from '../src/corpus/audioCache.ts';
 import {
   CorpusDraftManager,
   getCorpusUnsavedSummary,
@@ -7,12 +8,36 @@ import {
   mergeItemWithDraft
 } from '../src/corpus/draftManager.ts';
 import {
+  CORPUS_AUDIO_EXTENSIONS,
+  normalizeCorpusId,
+  parseProjectFile,
+  reconcileProjectWithScan,
+  sanitizeFlatCorpusRelPath,
+  serializeProjectFile
+} from '../src/corpus/projectCodec.ts';
+import {
   buildWebCorpusRootKey,
+  closeRecoveryDatabase,
   computeCorpusDirFingerprint,
+  deleteItemDraftRecovery,
+  deleteProjectRecovery,
+  enqueueProjectRecoveryOp,
   getRecoveryStorageStats,
+  listRecoveryProjects,
+  loadProjectRecovery,
   probeRecoveryStorage,
+  saveItemDraftRecovery,
+  saveProjectRecoveryMeta,
   shouldSkipRecovery
 } from '../src/corpus/recoveryStore.ts';
+import {
+  buildCorpusZipFromEntries,
+  buildTauriCorpusRootKey,
+  createWebFallbackCorpusAdapter,
+  createWebFsaCorpusAdapterFromHandle,
+  disposeCorpusAdapter,
+  openTauriCorpusAdapter
+} from '../src/corpus/workspaceAdapter.ts';
 import {
   commitToTimeline,
   createHistoryTimeline,
@@ -36,6 +61,310 @@ function makeSampleTg(text = 'a') {
         points: []
       }
     ]
+  };
+}
+
+function makeFakeFile(name, contentBytes, webkitRelativePath = '', lastModified = 1700000000000) {
+  const u8 =
+    contentBytes instanceof Uint8Array
+      ? contentBytes
+      : new TextEncoder().encode(String(contentBytes));
+  const f = new File([u8], name, { lastModified });
+  if (webkitRelativePath) {
+    Object.defineProperty(f, 'webkitRelativePath', {
+      value: webkitRelativePath,
+      configurable: true
+    });
+  }
+  return f;
+}
+
+function createCaseSensitiveMockFsaDir(dirName, initialFiles, writable = true) {
+  const files = new Map();
+  for (const [name, content] of Object.entries(initialFiles)) {
+    const u8 =
+      content instanceof Uint8Array ? content.slice() : new TextEncoder().encode(String(content));
+    files.set(name, { bytes: u8, lastModified: 1700000000000 });
+  }
+
+  function makeHandle(name) {
+    return {
+      kind: 'file',
+      name,
+      async getFile() {
+        const entry = files.get(name);
+        if (!entry) {
+          throw new Error(`NotFoundError: ${name}`);
+        }
+        return new File([entry.bytes], name, { lastModified: entry.lastModified });
+      },
+      async createWritable() {
+        let pending = new Uint8Array(0);
+        return {
+          async write(data) {
+            if (data instanceof Uint8Array) {
+              pending = data.slice();
+            } else if (ArrayBuffer.isView(data)) {
+              pending = new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+            } else if (data instanceof ArrayBuffer) {
+              pending = new Uint8Array(data).slice();
+            } else {
+              pending = new TextEncoder().encode(String(data));
+            }
+          },
+          async close() {
+            files.set(name, { bytes: pending, lastModified: Date.now() });
+          },
+          async abort() {}
+        };
+      }
+    };
+  }
+
+  const dirHandle = {
+    kind: 'directory',
+    name: dirName,
+    async queryPermission() {
+      return writable ? 'granted' : 'denied';
+    },
+    async requestPermission() {
+      return writable ? 'granted' : 'denied';
+    },
+    async *entries() {
+      for (const name of files.keys()) {
+        yield [name, makeHandle(name)];
+      }
+    },
+    async getFileHandle(name, options) {
+      if (name.includes('/') || name.includes('\\') || name === '.' || name === '..') {
+        throw new TypeError(`Invalid file name: ${name}`);
+      }
+      if (files.has(name)) {
+        return makeHandle(name);
+      }
+      if (options?.create) {
+        files.set(name, { bytes: new Uint8Array(0), lastModified: Date.now() });
+        return makeHandle(name);
+      }
+      throw new Error(`NotFoundError: ${name}`);
+    }
+  };
+
+  return { dirHandle, files };
+}
+
+function createInMemoryIdbEnv() {
+  const databases = new Map();
+  let openCount = 0;
+  let closeCount = 0;
+
+  class MockIDBKeyRange {
+    constructor(onlyValue) {
+      this._only = onlyValue;
+    }
+    static only(val) {
+      return new MockIDBKeyRange(val);
+    }
+    matches(val) {
+      return val === this._only;
+    }
+  }
+
+  function makeAsyncReq(computeFn, tx) {
+    const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+    tx._pending += 1;
+    queueMicrotask(() => {
+      if (tx._aborted) return;
+      try {
+        req.result = computeFn();
+        if (typeof req.onsuccess === 'function') {
+          req.onsuccess({ target: req });
+        }
+      } catch (err) {
+        req.error = err;
+        if (typeof req.onerror === 'function') {
+          req.onerror({ target: req });
+        }
+      } finally {
+        tx._pending -= 1;
+        tx._maybeComplete();
+      }
+    });
+    return req;
+  }
+
+  function createObjectStoreFacade(storeMeta, tx) {
+    return {
+      put(val) {
+        return makeAsyncReq(() => {
+          const k = val[storeMeta.keyPath];
+          storeMeta.records.set(k, structuredClone(val));
+          return k;
+        }, tx);
+      },
+      get(key) {
+        return makeAsyncReq(() => {
+          const v = storeMeta.records.get(key);
+          return v === undefined ? undefined : structuredClone(v);
+        }, tx);
+      },
+      delete(key) {
+        return makeAsyncReq(() => {
+          storeMeta.records.delete(key);
+          return undefined;
+        }, tx);
+      },
+      getAll() {
+        return makeAsyncReq(() => {
+          return Array.from(storeMeta.records.values()).map((v) => structuredClone(v));
+        }, tx);
+      },
+      index(indexName) {
+        const keyPath = storeMeta.indexes.get(indexName);
+        if (!keyPath) throw new Error(`Index not found: ${indexName}`);
+        return {
+          getAll(range) {
+            return makeAsyncReq(() => {
+              const out = [];
+              for (const v of storeMeta.records.values()) {
+                if (!range || range.matches(v[keyPath])) {
+                  out.push(structuredClone(v));
+                }
+              }
+              return out;
+            }, tx);
+          },
+          getAllKeys(range) {
+            return makeAsyncReq(() => {
+              const out = [];
+              for (const [k, v] of storeMeta.records.entries()) {
+                if (!range || range.matches(v[keyPath])) {
+                  out.push(k);
+                }
+              }
+              return out;
+            }, tx);
+          }
+        };
+      }
+    };
+  }
+
+  const indexedDB = {
+    open(name, version = 1) {
+      openCount += 1;
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null
+      };
+
+      queueMicrotask(() => {
+        let dbMeta = databases.get(name);
+        const isUpgrade = !dbMeta || dbMeta.version < version;
+        if (!dbMeta) {
+          dbMeta = { version, stores: new Map() };
+          databases.set(name, dbMeta);
+        } else {
+          dbMeta.version = version;
+        }
+
+        let closed = false;
+        const db = {
+          onversionchange: null,
+          onclose: null,
+          objectStoreNames: {
+            contains(storeName) {
+              return dbMeta.stores.has(storeName);
+            }
+          },
+          createObjectStore(storeName, opts) {
+            const storeMeta = {
+              keyPath: opts?.keyPath ?? 'key',
+              records: new Map(),
+              indexes: new Map()
+            };
+            dbMeta.stores.set(storeName, storeMeta);
+            return {
+              createIndex(idxName, idxKeyPath) {
+                storeMeta.indexes.set(idxName, idxKeyPath);
+              }
+            };
+          },
+          transaction(storeNames) {
+            if (closed) {
+              const err = new Error('InvalidStateError: Connection is closing');
+              err.name = 'InvalidStateError';
+              throw err;
+            }
+            const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+            for (const s of names) {
+              if (!dbMeta.stores.has(s)) {
+                throw new Error(`NotFoundError: store ${s}`);
+              }
+            }
+            const tx = {
+              _pending: 0,
+              _aborted: false,
+              _completed: false,
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore(s) {
+                if (!names.includes(s)) {
+                  throw new Error(`Store ${s} not in transaction scope`);
+                }
+                return createObjectStoreFacade(dbMeta.stores.get(s), tx);
+              },
+              abort() {
+                if (tx._completed || tx._aborted) return;
+                tx._aborted = true;
+                queueMicrotask(() => {
+                  if (typeof tx.onabort === 'function') tx.onabort({});
+                });
+              },
+              _maybeComplete() {
+                if (tx._aborted || tx._completed || tx._pending > 0) return;
+                setTimeout(() => {
+                  if (tx._aborted || tx._completed || tx._pending > 0) return;
+                  tx._completed = true;
+                  if (typeof tx.oncomplete === 'function') tx.oncomplete({});
+                }, 0);
+              }
+            };
+            queueMicrotask(() => tx._maybeComplete());
+            return tx;
+          },
+          close() {
+            if (!closed) {
+              closed = true;
+              closeCount += 1;
+            }
+          }
+        };
+
+        req.result = db;
+        if (isUpgrade && typeof req.onupgradeneeded === 'function') {
+          req.onupgradeneeded({ target: req });
+        }
+        if (typeof req.onsuccess === 'function') {
+          req.onsuccess({ target: req });
+        }
+      });
+
+      return req;
+    }
+  };
+
+  return {
+    indexedDB,
+    IDBKeyRange: MockIDBKeyRange,
+    getStats() {
+      return { openCount, closeCount };
+    }
   };
 }
 
@@ -204,7 +533,7 @@ test('draftManager: undo back to history baseline clears staged draft automatica
   assert.equal(manager.getDirtyCount('proj_undo'), 1);
 });
 
-test('recoveryStore: FNV-1a directory fingerprint prevents same-name folder collisions', () => {
+test('recoveryStore: FNV-1a directory fingerprint prevents same-name folder and multi-speaker collisions', () => {
   const hashA = computeCorpusDirFingerprint('词表', ['001_ba.wav', '002_pa.wav', '001_ba.TextGrid']);
   const hashAReordered = computeCorpusDirFingerprint('词表', [
     '001_BA.TEXTGRID',
@@ -224,6 +553,17 @@ test('recoveryStore: FNV-1a directory fingerprint prevents same-name folder coll
   assert.notEqual(hashA, hashB);
   assert.notEqual(hashA, hashOtherDir);
 
+  // Multi-speaker same-template folders (SpeakerA/词表 vs SpeakerB/词表) with different audio byte sizes must NOT collide
+  const speakerAHash = computeCorpusDirFingerprint('词表', [
+    { name: '001_ba.wav', sizeBytes: 84120 },
+    { name: '002_pa.wav', sizeBytes: 91200 }
+  ]);
+  const speakerBHash = computeCorpusDirFingerprint('词表', [
+    { name: '001_ba.wav', sizeBytes: 76400 },
+    { name: '002_pa.wav', sizeBytes: 88320 }
+  ]);
+  assert.notEqual(speakerAHash, speakerBHash);
+
   const fsaKeyA = buildWebCorpusRootKey('web-fsa', '词表', ['001_ba.wav', '002_pa.wav']);
   const fsaKeyB = buildWebCorpusRootKey('web-fsa', '词表', ['101_ma.wav', '102_na.wav']);
   const fallbackKeyA = buildWebCorpusRootKey('web-fallback', '词表', ['001_ba.wav', '002_pa.wav']);
@@ -237,42 +577,34 @@ test('recoveryStore: FNV-1a directory fingerprint prevents same-name folder coll
 test('hasExternalFileConflict: detects external edits, creation, and deletion accurately', () => {
   const base = { size: 512, modifiedMs: 1700000000000 };
 
-  // Unchanged file
   assert.equal(
     hasExternalFileConflict(base, { exists: true, size: 512, modifiedMs: 1700000000000 }),
     false
   );
-  // Size changed externally
   assert.equal(
     hasExternalFileConflict(base, { exists: true, size: 640, modifiedMs: 1700000000000 }),
     true
   );
-  // Modified timestamp changed externally
   assert.equal(
     hasExternalFileConflict(base, { exists: true, size: 512, modifiedMs: 1700000005000 }),
     true
   );
-  // Existed at load, deleted externally
   assert.equal(
     hasExternalFileConflict(base, { exists: false, size: 0, modifiedMs: 0 }),
     true
   );
-  // Did not exist at load, still absent
   assert.equal(
     hasExternalFileConflict(null, { exists: false, size: 0, modifiedMs: 0 }, false),
     false
   );
-  // Did not exist at load, externally created by another tool
   assert.equal(
     hasExternalFileConflict(null, { exists: true, size: 256, modifiedMs: 1700000001000 }, false),
     true
   );
-  // Null base without explicit flag still flags externally created file
   assert.equal(
     hasExternalFileConflict(null, { exists: true, size: 256, modifiedMs: 1700000001000 }),
     true
   );
-  // Stat unavailable
   assert.equal(hasExternalFileConflict(base, null), false);
 });
 
@@ -292,7 +624,6 @@ test('recoveryStore: degrades silently when IndexedDB is unavailable and skips s
 });
 
 test('getCorpusUnsavedSummary: unifies unsaved count across staged items, active dirty item, index dirty, and readonly mode', () => {
-  // Active dirty item not yet in unsavedItemIds merges as a set union (1 + 1 = 2, not Math.max = 1)
   const twoDirty = getCorpusUnsavedSummary(
     {
       activeItemId: '003_听',
@@ -309,7 +640,6 @@ test('getCorpusUnsavedSummary: unifies unsaved count across staged items, active
   assert.equal(twoDirty.isCurrentUnsaved, true);
   assert.equal(twoDirty.otherUnsavedCount, 1);
 
-  // Active item already present in unsavedItemIds deduplicates cleanly to 1
   const deduped = getCorpusUnsavedSummary(
     {
       activeItemId: '003_听',
@@ -323,7 +653,6 @@ test('getCorpusUnsavedSummary: unifies unsaved count across staged items, active
   assert.equal(deduped.unsavedCount, 1);
   assert.equal(deduped.otherUnsavedCount, 0);
 
-  // Project index dirty alone still enables save-all without inflating item count
   const indexOnly = getCorpusUnsavedSummary(
     {
       activeItemId: '003_听',
@@ -339,7 +668,6 @@ test('getCorpusUnsavedSummary: unifies unsaved count across staged items, active
   assert.equal(indexOnly.hasPendingSave, true);
   assert.equal(indexOnly.hasAnyUnsaved, true);
 
-  // Read-only fallback pending export count reflects in readonlyPendingCount and hasAnyUnsaved
   const readonlyPending = getCorpusUnsavedSummary(
     {
       activeItemId: '003_听',
@@ -354,4 +682,530 @@ test('getCorpusUnsavedSummary: unifies unsaved count across staged items, active
   assert.equal(readonlyPending.hasPendingSave, false);
   assert.equal(readonlyPending.readonlyPendingCount, 3);
   assert.equal(readonlyPending.hasAnyUnsaved, true);
+});
+
+test('P0-1: sanitizeFlatCorpusRelPath, NFC normalizeCorpusId, parseProjectFile & adapter path security', async () => {
+  // Valid flat filenames
+  assert.equal(sanitizeFlatCorpusRelPath('001_ba.TextGrid', ['textgrid']), '001_ba.TextGrid');
+  assert.equal(sanitizeFlatCorpusRelPath('001_ba.textgrid', ['.TextGrid']), '001_ba.textgrid');
+  assert.equal(sanitizeFlatCorpusRelPath('001_ba.flac', CORPUS_AUDIO_EXTENSIONS), '001_ba.flac');
+  assert.equal(
+    sanitizeFlatCorpusRelPath('.tgrid-project.json', null, { allowProjectFile: true }),
+    '.tgrid-project.json'
+  );
+
+  // Rejections: traversal, slashes, drive letters, leading dot, control chars, wrong extension
+  assert.equal(sanitizeFlatCorpusRelPath('../001_ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('sub/001_ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('sub\\001_ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('C:001_ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('C:\\corpus\\001_ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('.hidden.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('.tgrid-project.json', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('.tgrid-project.json'), null);
+  assert.equal(sanitizeFlatCorpusRelPath('001_ba.TextGrid\n', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('001\x00ba.TextGrid', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('important.docx', ['textgrid']), null);
+  assert.equal(sanitizeFlatCorpusRelPath('payload.sh', CORPUS_AUDIO_EXTENSIONS), null);
+
+  // macOS NFD vs NFC stem normalization
+  const nfdStem = '001_cafe\u0301.wav';
+  const nfcStem = '001_caf\u00e9.TextGrid';
+  assert.equal(normalizeCorpusId(nfdStem), normalizeCorpusId(nfcStem));
+  assert.equal(normalizeCorpusId('\u1100\u1161.wav'), normalizeCorpusId('가.TextGrid'));
+
+  // Malicious .tgrid-project.json sanitization
+  const maliciousJson = new TextEncoder().encode(
+    JSON.stringify({
+      schemaVersion: 1,
+      projectName: 'test',
+      updatedAt: '2026-01-01T00:00:00Z',
+      tierTemplate: [{ name: '字词', kind: 'intervalTier' }],
+      activeItemId: '../../etc/passwd',
+      items: {
+        '001_ba': {
+          audioRelPath: '../../secret.wav',
+          tgRelPath: '../overwrite_me.txt',
+          status: 'done',
+          duration: 1.2
+        },
+        '../../evil_key': {
+          audioRelPath: 'evil.wav',
+          tgRelPath: 'evil.TextGrid',
+          status: 'done',
+          duration: 1.0
+        }
+      }
+    })
+  );
+  const parsedProj = parseProjectFile(maliciousJson);
+  assert.ok(parsedProj);
+  assert.equal(parsedProj.activeItemId, null);
+  assert.equal(parsedProj.items['../../evil_key'], undefined);
+  assert.equal(parsedProj.items['001_ba'].audioRelPath, '');
+  assert.equal(parsedProj.items['001_ba'].tgRelPath, '');
+
+  const reconciled = reconcileProjectWithScan(
+    {
+      dirPath: '/corpus',
+      dirName: 'corpus',
+      audioFiles: [{ relPath: '001_ba.wav', stem: '001_ba', duration: 1.2, sizeBytes: 1000, modifiedMs: 1 }],
+      textGridFiles: [],
+      hasProjectFile: true,
+      projectFileRelPath: '.tgrid-project.json',
+      wordListFiles: []
+    },
+    parsedProj
+  );
+  assert.equal(reconciled.items.length, 1);
+  assert.equal(reconciled.items[0].tgRelPath, '001_ba.TextGrid');
+
+  // Tauri adapter double interception + ZIP export poison filtering
+  const writtenPaths = [];
+  const mockBridge = {
+    async writeNativeFileAtomic(path) {
+      writtenPaths.push(path);
+      return true;
+    },
+    async readNativeFileIfExists() {
+      return null;
+    },
+    async buildZipStore(entries) {
+      for (const e of entries) {
+        if (e.name.includes('..') || e.name.includes('/') || e.name.includes('\\')) {
+          throw new Error(`Unsafe ZIP entry: ${e.name}`);
+        }
+      }
+      return new Uint8Array([80, 75, 5, 6]);
+    }
+  };
+  const tauriAdapter = await openTauriCorpusAdapter(mockBridge, '/home/user/corpus', {
+    platform: 'linux'
+  });
+  try {
+    assert.equal(tauriAdapter.resolveNativePath('../outside.TextGrid'), null);
+    assert.equal(tauriAdapter.resolveNativePath('sub/nested.TextGrid'), null);
+    assert.equal(tauriAdapter.resolveNativePath('important.docx'), null);
+    assert.equal(
+      tauriAdapter.resolveNativePath('001_ba.TextGrid'),
+      '/home/user/corpus/001_ba.TextGrid'
+    );
+    await assert.rejects(() =>
+      tauriAdapter.writeFile('../outside.TextGrid', new Uint8Array([1]))
+    );
+    await assert.rejects(() =>
+      tauriAdapter.writeFile('important.docx', new Uint8Array([1]))
+    );
+    assert.equal(writtenPaths.length, 0);
+
+    const zipRes = await buildCorpusZipFromEntries(mockBridge, [
+      { relPath: '../poison.TextGrid', bytes: new Uint8Array([1]) },
+      { relPath: '001_ba.TextGrid', bytes: new Uint8Array([2, 3]) },
+      { relPath: '.tgrid-project.json', bytes: serializeProjectFile({
+        projectId: 'p1',
+        rootKey: 'k1',
+        projectName: 'corpus',
+        writable: false,
+        defaultSaveFormat: 'longText',
+        tierTemplate: [{ name: '字词', kind: 'intervalTier' }],
+        items: reconciled.items,
+        itemMap: reconciled.itemMap,
+        activeItemId: '001_ba',
+        filter: { query: '', status: 'all' },
+        options: reconciled.options,
+        sidebarOpen: true,
+        sidebarWidth: 272,
+        dirtyCount: 1,
+        unsavedItemIds: ['001_ba'],
+        projectIndexDirty: false,
+        recoveryDegraded: false,
+        pendingRecoveryCount: 0,
+        loadSeq: 0,
+        saveStatus: 'idle'
+      }) }
+    ]);
+    assert.equal(zipRes.fileCount, 2);
+  } finally {
+    disposeCorpusAdapter(tauriAdapter.projectId);
+  }
+});
+
+test('P0-2: createWebFallbackCorpusAdapter drills down only for single corpus subdirectory and never clobbers multi-speaker folders', async () => {
+  // Single corpus subdirectory under wrapper folder -> safe 1-level drill-down
+  const singleSubFiles = [
+    makeFakeFile('README.txt', 'notes', 'ExportWrapper/README.txt'),
+    makeFakeFile('001.wav', 'WAV_SPEAKER_A', 'ExportWrapper/SpeakerA/001.wav'),
+    makeFakeFile('001.TextGrid', 'TG_SPEAKER_A', 'ExportWrapper/SpeakerA/001.TextGrid')
+  ];
+  const singleAdapter = createWebFallbackCorpusAdapter(singleSubFiles);
+  assert.ok(singleAdapter);
+  try {
+    assert.equal(singleAdapter.projectName, 'SpeakerA');
+    const scan = await singleAdapter.scan();
+    assert.equal(scan.audioFiles.length, 1);
+    assert.equal(scan.audioFiles[0].relPath, '001.wav');
+    const readBytes = await singleAdapter.readFile('001.wav');
+    assert.equal(new TextDecoder().decode(readBytes), 'WAV_SPEAKER_A');
+  } finally {
+    disposeCorpusAdapter(singleAdapter.projectId);
+  }
+
+  // Multi-subdirectory with colliding filenames -> must NEVER flatten by file.name and overwrite SpeakerA with SpeakerB
+  const multiSubFiles = [
+    makeFakeFile('001.wav', 'SPEAKER_A_AUDIO', 'MultiCorpus/SpeakerA/001.wav'),
+    makeFakeFile('001.wav', 'SPEAKER_B_AUDIO', 'MultiCorpus/SpeakerB/001.wav')
+  ];
+  const multiAdapter = createWebFallbackCorpusAdapter(multiSubFiles);
+  assert.ok(multiAdapter);
+  try {
+    const scan = await multiAdapter.scan();
+    assert.equal(scan.audioFiles.length, 0);
+    assert.equal(scan.textGridFiles.length, 0);
+  } finally {
+    disposeCorpusAdapter(multiAdapter.projectId);
+  }
+});
+
+test('P0-3: Linux case-sensitive WebFsa handles, Tauri rootKey case handling, and unified audio priority', async () => {
+  // 1. WebFsaCorpusAdapter exact handle priority on Linux case-sensitive FS
+  const { dirHandle, files } = createCaseSensitiveMockFsaDir('linux_corpus', {
+    '001.TextGrid': 'UPPER_CONTENT',
+    '001.textgrid': 'lower_content',
+    '001.wav': new Uint8Array(64)
+  });
+  const fsaAdapter = await createWebFsaCorpusAdapterFromHandle(dirHandle);
+  assert.ok(fsaAdapter);
+  try {
+    await fsaAdapter.scan();
+    const lowerRead = new TextDecoder().decode(await fsaAdapter.readFile('001.textgrid'));
+    const upperRead = new TextDecoder().decode(await fsaAdapter.readFile('001.TextGrid'));
+    assert.equal(lowerRead, 'lower_content');
+    assert.equal(upperRead, 'UPPER_CONTENT');
+
+    // Writing 001.textgrid must update ONLY 001.textgrid and leave 001.TextGrid untouched
+    await fsaAdapter.writeFile('001.textgrid', new TextEncoder().encode('updated_lower'));
+    assert.equal(new TextDecoder().decode(files.get('001.textgrid').bytes), 'updated_lower');
+    assert.equal(new TextDecoder().decode(files.get('001.TextGrid').bytes), 'UPPER_CONTENT');
+
+    // Path traversal / arbitrary file overwrite blocked at FSA handle layer too
+    await assert.rejects(() =>
+      fsaAdapter.writeFile('../escape.TextGrid', new Uint8Array([1]))
+    );
+    await assert.rejects(() =>
+      fsaAdapter.writeFile('notes.txt', new Uint8Array([1]))
+    );
+  } finally {
+    disposeCorpusAdapter(fsaAdapter.projectId);
+  }
+
+  // 2. Tauri rootKey: lowercase on Windows/macOS, case-sensitive on Linux
+  assert.equal(
+    buildTauriCorpusRootKey('/home/alice/Corpus', 'linux'),
+    'tauri:/home/alice/Corpus'
+  );
+  assert.notEqual(
+    buildTauriCorpusRootKey('/home/alice/Corpus', 'linux'),
+    buildTauriCorpusRootKey('/home/alice/corpus', 'linux')
+  );
+  assert.equal(
+    buildTauriCorpusRootKey('/Users/Alice/Corpus', 'darwin'),
+    buildTauriCorpusRootKey('/users/alice/corpus', 'darwin')
+  );
+  assert.equal(
+    buildTauriCorpusRootKey('C:\\Users\\Alice\\Corpus', 'linux'),
+    'tauri:c:/users/alice/corpus'
+  );
+
+  // 3. Unified audio priority wav > flac > mp3 > m4a > ogg > aac > opus + case-collision warnings
+  const priorityPairs = [
+    ['wav', 'flac'],
+    ['flac', 'mp3'],
+    ['mp3', 'm4a'],
+    ['m4a', 'ogg'],
+    ['ogg', 'aac'],
+    ['aac', 'opus']
+  ];
+  for (const [higher, lower] of priorityPairs) {
+    const rec = reconcileProjectWithScan(
+      {
+        dirPath: '/p',
+        dirName: 'p',
+        audioFiles: [
+          { relPath: `001.${lower}`, stem: '001', duration: null, sizeBytes: 100, modifiedMs: 1 },
+          { relPath: `001.${higher}`, stem: '001', duration: null, sizeBytes: 100, modifiedMs: 1 }
+        ],
+        textGridFiles: [],
+        hasProjectFile: false,
+        projectFileRelPath: '.tgrid-project.json',
+        wordListFiles: []
+      },
+      null
+    );
+    assert.equal(rec.items.length, 1);
+    assert.equal(rec.items[0].audioRelPath, `001.${higher}`);
+  }
+
+  const caseCollisionScan = reconcileProjectWithScan(
+    {
+      dirPath: '/linux',
+      dirName: 'linux',
+      audioFiles: [
+        { relPath: '001_ba.wav', stem: '001_ba', duration: null, sizeBytes: 100, modifiedMs: 1 },
+        { relPath: '001_BA.wav', stem: '001_BA', duration: null, sizeBytes: 100, modifiedMs: 1 }
+      ],
+      textGridFiles: [
+        { relPath: '001_ba.textgrid', stem: '001_ba', sizeBytes: 50, modifiedMs: 1 },
+        { relPath: '001_ba.TextGrid', stem: '001_ba', sizeBytes: 50, modifiedMs: 1 }
+      ],
+      hasProjectFile: false,
+      projectFileRelPath: '.tgrid-project.json',
+      wordListFiles: []
+    },
+    null
+  );
+  assert.ok(caseCollisionScan.warnings.length >= 2);
+});
+
+test('P0-5: WebFSA & WebFallback rootKey ignores newly saved .TextGrid files and distinguishes audio sizes', async () => {
+  // WebFsa: saving 001.TextGrid and reopening produces identical rootKey
+  const { dirHandle: fsaDirBefore } = createCaseSensitiveMockFsaDir('词表', {
+    '001_ba.wav': new Uint8Array(1024),
+    '002_pa.wav': new Uint8Array(2048)
+  });
+  const adapterBefore = await createWebFsaCorpusAdapterFromHandle(fsaDirBefore);
+  await adapterBefore.scan();
+  const keyBeforeSave = adapterBefore.rootKey;
+  disposeCorpusAdapter(adapterBefore.projectId);
+
+  const { dirHandle: fsaDirAfter } = createCaseSensitiveMockFsaDir('词表', {
+    '001_ba.wav': new Uint8Array(1024),
+    '002_pa.wav': new Uint8Array(2048),
+    '001_ba.TextGrid': 'File type = "ooTextFile"\n',
+    '.tgrid-project.json': '{}'
+  });
+  const adapterAfter = await createWebFsaCorpusAdapterFromHandle(fsaDirAfter);
+  await adapterAfter.scan();
+  assert.equal(adapterAfter.rootKey, keyBeforeSave);
+  disposeCorpusAdapter(adapterAfter.projectId);
+
+  // SpeakerB with same filenames & folder name '词表' but different WAV byte sizes gets distinct rootKey
+  const { dirHandle: fsaSpeakerB } = createCaseSensitiveMockFsaDir('词表', {
+    '001_ba.wav': new Uint8Array(1536),
+    '002_pa.wav': new Uint8Array(2048)
+  });
+  const adapterSpeakerB = await createWebFsaCorpusAdapterFromHandle(fsaSpeakerB);
+  await adapterSpeakerB.scan();
+  assert.notEqual(adapterSpeakerB.rootKey, keyBeforeSave);
+  disposeCorpusAdapter(adapterSpeakerB.projectId);
+
+  // WebFallback: same guarantee (no drift when .TextGrid appears, distinct across speakers)
+  const fbBefore = createWebFallbackCorpusAdapter([
+    makeFakeFile('001_ba.wav', new Uint8Array(1024), '词表/001_ba.wav'),
+    makeFakeFile('002_pa.wav', new Uint8Array(2048), '词表/002_pa.wav')
+  ]);
+  const fbAfter = createWebFallbackCorpusAdapter([
+    makeFakeFile('001_ba.wav', new Uint8Array(1024), '词表/001_ba.wav'),
+    makeFakeFile('002_pa.wav', new Uint8Array(2048), '词表/002_pa.wav'),
+    makeFakeFile('001_ba.TextGrid', 'tg', '词表/001_ba.TextGrid')
+  ]);
+  const fbSpeakerB = createWebFallbackCorpusAdapter([
+    makeFakeFile('001_ba.wav', new Uint8Array(4096), '词表/001_ba.wav'),
+    makeFakeFile('002_pa.wav', new Uint8Array(2048), '词表/002_pa.wav')
+  ]);
+  try {
+    assert.equal(fbBefore.rootKey, fbAfter.rootKey);
+    assert.notEqual(fbBefore.rootKey, fbSpeakerB.rootKey);
+  } finally {
+    disposeCorpusAdapter(fbBefore.projectId);
+    disposeCorpusAdapter(fbAfter.projectId);
+    disposeCorpusAdapter(fbSpeakerB.projectId);
+  }
+});
+
+test('P1-1 & P1-2: recoveryStore singleton IDB connection, per-project serial queue, and single-item Ctrl+S metaDelta cleanup', async (t) => {
+  const env = createInMemoryIdbEnv();
+  const prevIdb = globalThis.indexedDB;
+  const prevKeyRange = globalThis.IDBKeyRange;
+  globalThis.indexedDB = env.indexedDB;
+  globalThis.IDBKeyRange = env.IDBKeyRange;
+
+  t.after(() => {
+    closeRecoveryDatabase();
+    if (prevIdb === undefined) {
+      delete globalThis.indexedDB;
+    } else {
+      globalThis.indexedDB = prevIdb;
+    }
+    if (prevKeyRange === undefined) {
+      delete globalThis.IDBKeyRange;
+    } else {
+      globalThis.IDBKeyRange = prevKeyRange;
+    }
+  });
+
+  const probe = await probeRecoveryStorage(true);
+  assert.equal(probe.available, true);
+  assert.equal(probe.degraded, false);
+
+  const projectKey = 'tauri:/corpus/speaker_01';
+
+  // 1. Race protection: fire-and-forget saveItemDraftRecovery + saveProjectRecoveryMeta
+  // immediately followed by deleteProjectRecovery must NOT resurrect recovery records
+  const unawaitedSave1 = saveItemDraftRecovery(
+    {
+      projectKey,
+      itemId: '001_ba',
+      tgRelPath: '001_ba.TextGrid',
+      tg: makeSampleTg('pa'),
+      format: 'longText',
+      baseFingerprint: null,
+      hadDiskTextGrid: false,
+      ipaPreview: 'pa',
+      statusOverride: 'done',
+      updatedAt: 1000
+    },
+    {
+      projectName: 'speaker_01',
+      mode: 'tauri',
+      nativeDirPath: '/corpus/speaker_01',
+      metaDelta: {
+        activeItemId: '001_ba',
+        itemMeta: { '001_ba': { status: 'done', ipaPreview: 'pa' } }
+      }
+    }
+  );
+  const unawaitedMeta = saveProjectRecoveryMeta({
+    projectKey,
+    projectName: 'speaker_01',
+    mode: 'tauri',
+    draftCount: 1,
+    metaDelta: {
+      activeItemId: '001_ba',
+      itemMeta: { '001_ba': { status: 'done', ipaPreview: 'pa' } }
+    }
+  });
+  await deleteProjectRecovery(projectKey);
+  await Promise.all([unawaitedSave1, unawaitedMeta]);
+
+  const afterDiscard = await loadProjectRecovery(projectKey);
+  assert.equal(afterDiscard, null);
+
+  // 2. P1-2: Ctrl+S single-item save deletes itemId from proj.metaDelta.itemMeta
+  // and drops projStore completely when no drafts or effective metaDelta remain
+  void saveItemDraftRecovery(
+    {
+      projectKey,
+      itemId: '001_ba',
+      tgRelPath: '001_ba.TextGrid',
+      tg: makeSampleTg('pa'),
+      format: 'longText',
+      baseFingerprint: null,
+      hadDiskTextGrid: false,
+      ipaPreview: 'pa',
+      statusOverride: 'done',
+      updatedAt: 2000
+    },
+    {
+      projectName: 'speaker_01',
+      mode: 'tauri',
+      nativeDirPath: '/corpus/speaker_01',
+      metaDelta: {
+        activeItemId: '001_ba',
+        itemMeta: {
+          '001_ba': { status: 'done', ipaPreview: 'pa', updatedAt: 2000 }
+        }
+      }
+    }
+  );
+  await deleteItemDraftRecovery(projectKey, '001_ba');
+
+  const afterSingleSave = await loadProjectRecovery(projectKey);
+  assert.equal(afterSingleSave, null);
+  assert.equal((await listRecoveryProjects()).length, 0);
+
+  // 3. When 2 items have itemMeta changes and only 1 is saved, the other item's metaDelta remains intact
+  await saveItemDraftRecovery(
+    {
+      projectKey,
+      itemId: '001_ba',
+      tgRelPath: '001_ba.TextGrid',
+      tg: makeSampleTg('pa'),
+      format: 'longText',
+      baseFingerprint: null,
+      hadDiskTextGrid: false,
+      ipaPreview: 'pa',
+      updatedAt: 3000
+    },
+    {
+      projectName: 'speaker_01',
+      mode: 'tauri',
+      metaDelta: {
+        activeItemId: '001_ba',
+        itemMeta: {
+          '001_ba': { status: 'done', ipaPreview: 'pa' },
+          '002_da': { status: 'doubt', note: '待复核' }
+        }
+      }
+    }
+  );
+  await deleteItemDraftRecovery(projectKey, '001_ba');
+  const partialBundle = await loadProjectRecovery(projectKey);
+  assert.ok(partialBundle?.project);
+  assert.equal(partialBundle.drafts.length, 0);
+  assert.equal(partialBundle.project.metaDelta?.itemMeta?.['001_ba'], undefined);
+  assert.equal(partialBundle.project.metaDelta?.itemMeta?.['002_da']?.status, 'doubt');
+
+  await deleteProjectRecovery(projectKey);
+
+  // 4. Healthy singleton IDB connection was reused across all operations (opened only once, never closed prematurely)
+  const idbStats = env.getStats();
+  assert.equal(idbStats.openCount, 1);
+  assert.equal(idbStats.closeCount, 0);
+
+  // Custom op ordering check via enqueueProjectRecoveryOp
+  const order = [];
+  const p1 = enqueueProjectRecoveryOp(projectKey, async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    order.push('first');
+  });
+  const p2 = enqueueProjectRecoveryOp(projectKey, async () => {
+    order.push('second');
+  });
+  await Promise.all([p1, p2]);
+  assert.deepEqual(order, ['first', 'second']);
+});
+
+test('audioCache: protects active itemId from LRU eviction during preload or batch scans', () => {
+  const evicted = [];
+  const cache = new CorpusAudioCache(2, (sessionId, entry) => {
+    evicted.push({ sessionId, itemId: entry.itemId });
+  });
+
+  const makeInput = (sessionId) => ({
+    buffer: /** @type {any} */ ({ duration: 1.0, sampleRate: 16000 }),
+    mono: new Float32Array(16),
+    analysis: /** @type {any} */ ({ sessionId })
+  });
+
+  cache.set('proj_1', '001_active', makeInput(101));
+  cache.setActiveItem('proj_1', '001_active');
+  assert.equal(cache.getActiveItem('proj_1'), '001_active');
+
+  cache.set('proj_1', '002_next', makeInput(102));
+  // Touch 002_next so 001_active is at the head (oldest) of the Map
+  cache.get('proj_1', '002_next');
+
+  // Inserting 003_preload exceeds capacity=2 -> must evict 002_next and protect 001_active
+  cache.set('proj_1', '003_preload', makeInput(103));
+  assert.equal(cache.has('proj_1', '001_active'), true);
+  assert.equal(cache.has('proj_1', '002_next'), false);
+  assert.equal(cache.has('proj_1', '003_preload'), true);
+  assert.deepEqual(evicted, [{ sessionId: 102, itemId: '002_next' }]);
+
+  // Unpinning allows normal LRU eviction again
+  cache.setActiveItem('proj_1', null);
+  cache.get('proj_1', '003_preload');
+  cache.set('proj_1', '004_other', makeInput(104));
+  assert.equal(cache.has('proj_1', '001_active'), false);
+  assert.equal(cache.has('proj_1', '004_other'), true);
 });

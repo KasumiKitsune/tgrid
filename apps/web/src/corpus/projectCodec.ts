@@ -1,4 +1,4 @@
-import type { Interval, TextGrid, TextGridFormat, Tier } from '../bridge/types';
+import type { Interval, TextGrid, TextGridFormat, Tier } from '../bridge/types.ts';
 import {
   DEFAULT_PALETTE_ID,
   cloneStyleDocument,
@@ -7,6 +7,8 @@ import {
 import { parseStyleSidecar } from '../style/styleCodec.ts';
 import type { StyleDocument } from '../style/types.ts';
 import {
+  CORPUS_AUDIO_EXTENSIONS,
+  CORPUS_PROJECT_FILENAME,
   DEFAULT_CORPUS_OPTIONS,
   DEFAULT_CORPUS_TIER_TEMPLATE,
   type CorpusDirScanResult,
@@ -21,7 +23,117 @@ import {
   type CorpusTierTemplateItem,
   type CorpusWordListMeta,
   type VadSegment
-} from './types';
+} from './types.ts';
+
+export { CORPUS_AUDIO_EXTENSIONS };
+
+const AUDIO_EXT_PRIORITY = new Map<string, number>(
+  CORPUS_AUDIO_EXTENSIONS.map((ext, idx) => [ext, idx])
+);
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+export interface SanitizeFlatPathOptions {
+  /** 是否允许专用的项目索引文件名 `.tgrid-project.json` 通过前导点检查 */
+  allowProjectFile?: boolean;
+}
+
+/**
+ * 校验并净化语料库单层平面相对文件名：
+ * - 拒绝非字符串、空串、含 `/`、`\`、`..`、盘符/`:`、前导或尾随 `.`、控制字符的路径；
+ * - 仅在 `opts?.allowProjectFile === true` 专用通道下放行 `.tgrid-project.json`；
+ * - 传入 `allowedExts` 时强制校验扩展名（大小写不敏感，允许传入带或不带前导 `.` 的后缀列表）。
+ */
+export function sanitizeFlatCorpusRelPath(
+  raw: unknown,
+  allowedExts?: Iterable<string> | null,
+  opts?: SanitizeFlatPathOptions
+): string | null {
+  if (typeof raw !== 'string') return null;
+  if (CONTROL_CHAR_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    trimmed.includes('..') ||
+    trimmed.includes(':')
+  ) {
+    return null;
+  }
+
+  if (opts?.allowProjectFile && trimmed.toLowerCase() === CORPUS_PROJECT_FILENAME) {
+    return trimmed;
+  }
+
+  if (trimmed.startsWith('.') || trimmed.endsWith('.')) {
+    return null;
+  }
+
+  if (allowedExts != null) {
+    const singleExts = new Set<string>();
+    const compoundExts: string[] = [];
+    for (const rawExt of allowedExts) {
+      if (typeof rawExt !== 'string') continue;
+      const cleanedExt = rawExt.trim().replace(/^\.+/, '').toLowerCase();
+      if (!cleanedExt) continue;
+      if (cleanedExt.includes('.')) {
+        compoundExts.push(cleanedExt);
+      } else {
+        singleExts.add(cleanedExt);
+      }
+    }
+
+    const lowerTrimmed = trimmed.toLowerCase();
+    for (const comp of compoundExts) {
+      const suffix = `.${comp}`;
+      if (lowerTrimmed.endsWith(suffix) && trimmed.length > suffix.length) {
+        const stemPart = trimmed.slice(0, trimmed.length - suffix.length);
+        if (stemPart && !stemPart.startsWith('.') && !stemPart.endsWith('.')) {
+          return trimmed;
+        }
+      }
+    }
+
+    const dot = trimmed.lastIndexOf('.');
+    if (dot <= 0 || dot >= trimmed.length - 1) {
+      return null;
+    }
+    const ext = trimmed.slice(dot + 1).toLowerCase();
+    if (!singleExts.has(ext)) {
+      return null;
+    }
+  }
+
+  return trimmed;
+}
+
+function isSafeCorpusItemId(id: string): boolean {
+  if (!id || CONTROL_CHAR_RE.test(id)) return false;
+  if (
+    id.startsWith('.') ||
+    id.endsWith('.') ||
+    id.includes('/') ||
+    id.includes('\\') ||
+    id.includes('..') ||
+    id.includes(':')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * 返回音频文件扩展名在同干名冲突时的优先级序号（越小优先级越高）：
+ * wav (0) > flac (1) > mp3 (2) > m4a (3) > ogg (4) > aac (5) > opus (6)。
+ */
+export function getCorpusAudioExtPriority(relPath: string): number {
+  const dot = relPath.lastIndexOf('.');
+  if (dot <= 0 || dot >= relPath.length - 1) return 999;
+  const ext = relPath.slice(dot + 1).toLowerCase();
+  return AUDIO_EXT_PRIORITY.get(ext) ?? 999;
+}
 
 function hasNonEmptyRecord(obj: object | undefined): boolean {
   if (!obj) return false;
@@ -116,12 +228,19 @@ export function extractItemStyleOverrides(
     pointOverrides: cloned.pointOverrides,
     ...(cloned.orphaned &&
     (cloned.orphaned.intervals.length > 0 ||
-      cloned.orphaned.boundaries.length > 0 ||
-      cloned.orphaned.points.length > 0)
+      itemHasOrphanElements(cloned.orphaned))
       ? { orphaned: cloned.orphaned }
       : {})
   };
   return hasAnyCustomItemStyle(ov) ? ov : undefined;
+}
+
+function itemHasOrphanElements(orphaned: NonNullable<StyleDocument['orphaned']>): boolean {
+  return (
+    orphaned.intervals.length > 0 ||
+    orphaned.boundaries.length > 0 ||
+    orphaned.points.length > 0
+  );
 }
 
 export function composeCorpusStyleDocument(
@@ -175,11 +294,11 @@ const VALID_SAVE_FORMATS = new Set<TextGridFormat>([
 const MIN_INTERVAL_SEC = 0.01;
 
 export function normalizeCorpusId(stemOrRelPath: string): string {
-  const trimmed = stemOrRelPath.trim();
-  const base = trimmed.split(/[\\/]/).pop() ?? trimmed;
+  const normalized = (stemOrRelPath ?? '').normalize('NFC').trim();
+  const base = normalized.split(/[\\/]/).pop() ?? normalized;
   const dot = base.lastIndexOf('.');
   const stem = dot > 0 ? base.slice(0, dot) : base;
-  return stem.trim().toLowerCase();
+  return stem.normalize('NFC').trim().toLowerCase();
 }
 
 export function extractLabelFromStem(
@@ -194,14 +313,14 @@ export function extractLabelFromStem(
         : ['字', '词', '词条', 'word', 'label'];
     const parts: string[] = [];
     for (const key of keys) {
-      const val = meta[key]?.trim();
+      const val = meta[key]?.normalize('NFC').trim();
       if (val) parts.push(val);
     }
     if (parts.length > 0) {
       return parts.join(' ');
     }
   }
-  return stem.trim() || '未命名词条';
+  return stem.normalize('NFC').trim() || '未命名词条';
 }
 
 function sanitizeStatus(raw: unknown): CorpusItemStatus {
@@ -247,6 +366,7 @@ function resolveDefaultTargetTierIndex(
 
 /**
  * 解析 .tgrid-project.json 字节；若文件损坏或版本不兼容则返回 null。
+ * 对所有持久化相对路径执行平面文件名与合法扩展名白名单校验。
  */
 export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
   try {
@@ -265,11 +385,13 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
       for (const [rawKey, val] of Object.entries(rawItems as Record<string, unknown>)) {
         if (!val || typeof val !== 'object') continue;
         const rec = val as Record<string, unknown>;
-        const id = rawKey.trim().toLowerCase();
-        if (!id) continue;
+        const id = rawKey.normalize('NFC').trim().toLowerCase();
+        if (!isSafeCorpusItemId(id)) continue;
+
         const audioRelPath =
-          typeof rec.audioRelPath === 'string' ? rec.audioRelPath : '';
-        const tgRelPath = typeof rec.tgRelPath === 'string' ? rec.tgRelPath : '';
+          sanitizeFlatCorpusRelPath(rec.audioRelPath, CORPUS_AUDIO_EXTENSIONS) ?? '';
+        const tgRelPath = sanitizeFlatCorpusRelPath(rec.tgRelPath, ['textgrid']) ?? '';
+
         const duration =
           typeof rec.duration === 'number' && Number.isFinite(rec.duration) && rec.duration > 0
             ? rec.duration
@@ -327,10 +449,14 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
       parsed.wordListMeta && typeof parsed.wordListMeta === 'object'
         ? (parsed.wordListMeta as Record<string, unknown>)
         : undefined;
+    const safeWlSource =
+      rawWl && typeof rawWl.sourceFile === 'string'
+        ? sanitizeFlatCorpusRelPath(rawWl.sourceFile)
+        : null;
     const wordListMeta: CorpusWordListMeta | undefined =
-      rawWl && typeof rawWl.sourceFile === 'string' && typeof rawWl.idColumn === 'string'
+      rawWl && safeWlSource && typeof rawWl.idColumn === 'string'
         ? {
-            sourceFile: rawWl.sourceFile,
+            sourceFile: safeWlSource,
             idColumn: rawWl.idColumn,
             displayColumns: Array.isArray(rawWl.displayColumns)
               ? rawWl.displayColumns.filter((c): c is string => typeof c === 'string')
@@ -350,8 +476,10 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
     if (parsed.itemStyles && typeof parsed.itemStyles === 'object' && !Array.isArray(parsed.itemStyles)) {
       const collected: Record<string, CorpusItemStyleOverrides> = {};
       for (const [rawKey, rawVal] of Object.entries(parsed.itemStyles as Record<string, unknown>)) {
-        const id = rawKey.trim().toLowerCase();
-        if (!id || !rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
+        const id = rawKey.normalize('NFC').trim().toLowerCase();
+        if (!isSafeCorpusItemId(id) || !rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) {
+          continue;
+        }
         const sanitized = parseStyleSidecar(rawVal);
         if (!sanitized) continue;
         const extracted = extractItemStyleOverrides(sanitized);
@@ -364,6 +492,11 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
       }
     }
 
+    const rawActiveId =
+      typeof parsed.activeItemId === 'string' && parsed.activeItemId.trim()
+        ? parsed.activeItemId.normalize('NFC').trim().toLowerCase()
+        : null;
+
     return {
       schemaVersion: 1,
       projectName: typeof parsed.projectName === 'string' ? parsed.projectName : '',
@@ -371,7 +504,7 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       defaultSaveFormat,
       tierTemplate: sanitizeTierTemplate(parsed.tierTemplate),
-      activeItemId: typeof parsed.activeItemId === 'string' ? parsed.activeItemId : null,
+      activeItemId: rawActiveId && isSafeCorpusItemId(rawActiveId) ? rawActiveId : null,
       options,
       wordListMeta,
       ...(sharedStyle ? { sharedStyle } : {}),
@@ -384,14 +517,22 @@ export function parseProjectFile(bytes: Uint8Array): CorpusProjectFile | null {
 }
 
 /**
- * 将运行时 CorpusProjectState 序列化为仅含相对路径的 .tgrid-project.json 字节。
+ * 将运行时 CorpusProjectState 序列化为仅含平面安全相对路径的 .tgrid-project.json 字节。
  */
 export function serializeProjectFile(state: CorpusProjectState): Uint8Array {
   const items: Record<string, CorpusProjectItemPersisted> = {};
   for (const item of state.items) {
+    const id = item.id.normalize('NFC').trim().toLowerCase();
+    if (!isSafeCorpusItemId(id)) continue;
+    const safeAudio = item.audioRelPath
+      ? sanitizeFlatCorpusRelPath(item.audioRelPath, CORPUS_AUDIO_EXTENSIONS) ?? ''
+      : '';
+    const safeTg =
+      sanitizeFlatCorpusRelPath(item.tgRelPath, ['textgrid']) ?? `${id}.TextGrid`;
+
     const persisted: CorpusProjectItemPersisted = {
-      audioRelPath: item.audioRelPath,
-      tgRelPath: item.tgRelPath,
+      audioRelPath: safeAudio,
+      tgRelPath: safeTg,
       status: item.status,
       duration: item.duration
     };
@@ -401,7 +542,7 @@ export function serializeProjectFile(state: CorpusProjectState): Uint8Array {
     if (item.updatedAt > 0) persisted.updatedAt = item.updatedAt;
     if (item.missing) persisted.missing = true;
     if (item.meta && Object.keys(item.meta).length > 0) persisted.meta = item.meta;
-    items[item.id] = persisted;
+    items[id] = persisted;
   }
 
   const cleanedSharedStyle = state.sharedStyle
@@ -412,8 +553,8 @@ export function serializeProjectFile(state: CorpusProjectState): Uint8Array {
   if (state.itemStyles) {
     const out: Record<string, CorpusItemStyleOverrides> = {};
     for (const [rawId, ov] of Object.entries(state.itemStyles)) {
-      const id = rawId.trim().toLowerCase();
-      if (!id || !hasAnyCustomItemStyle(ov)) continue;
+      const id = rawId.normalize('NFC').trim().toLowerCase();
+      if (!isSafeCorpusItemId(id) || !hasAnyCustomItemStyle(ov)) continue;
       const extracted = extractItemStyleOverrides(composeCorpusStyleDocument(null, ov));
       if (extracted) out[id] = extracted;
     }
@@ -467,12 +608,15 @@ export interface ReconciledCorpusProject {
   wordListMeta?: CorpusWordListMeta;
   sharedStyle?: CorpusSharedStyle;
   itemStyles?: Record<string, CorpusItemStyleOverrides>;
+  /** 扫描与对账时捕获的大小写重名或同干名冲突告警 */
+  warnings: string[];
 }
 
 /**
  * 将磁盘扫描结果与既有 .tgrid-project.json 进行增量对账：
  * - 以磁盘音频与 TextGrid 文件为真值
- * - 保留已有词条的状态、音标摘要、备注、时长缓存与元数据
+ * - 统一音频后缀优先级 wav > flac > mp3 > m4a > ogg > aac > opus，并记录大小写重名告警
+ * - 保留已有词条的状态、音标摘要、备注、时长缓存与元数据（所有路径经平面安全校验）
  * - 磁盘已删除但含有用户标注/备注的历史条目以 missing: true 保留
  */
 export function reconcileProjectWithScan(
@@ -480,32 +624,103 @@ export function reconcileProjectWithScan(
   existing: CorpusProjectFile | null,
   sniffedTemplate?: CorpusTierTemplateItem[] | null
 ): ReconciledCorpusProject {
-  const tgById = new Map<string, string>();
-  for (const tg of scan.textGridFiles) {
-    const id = normalizeCorpusId(tg.stem);
-    if (id && !tgById.has(id)) {
-      tgById.set(id, tg.relPath);
+  const warnings: string[] = [];
+
+  // 归一化既有项目索引中的条目键（支持 NFC 折算与安全路径兜底）
+  const existingItemsById: Record<string, CorpusProjectItemPersisted> = {};
+  if (existing?.items) {
+    for (const [rawId, prev] of Object.entries(existing.items)) {
+      const id = normalizeCorpusId(rawId);
+      if (!isSafeCorpusItemId(id)) continue;
+      if (!existingItemsById[id]) {
+        existingItemsById[id] = prev;
+      }
     }
   }
 
-  // 同 stem 出现多种音频格式时优先保留 .wav
-  const audioById = new Map<string, (typeof scan.audioFiles)[number]>();
+  // 1. 按归一化词条 ID 聚合全部合法音频候选，按 wav > flac > mp3 > m4a > ogg > aac > opus 选举
+  const audioCandidatesById = new Map<string, Array<(typeof scan.audioFiles)[number]>>();
   for (const audio of scan.audioFiles) {
-    const id = normalizeCorpusId(audio.stem);
-    if (!id) continue;
-    const prev = audioById.get(id);
-    if (!prev) {
-      audioById.set(id, audio);
-    } else if (
-      !prev.relPath.toLowerCase().endsWith('.wav') &&
-      audio.relPath.toLowerCase().endsWith('.wav')
-    ) {
-      audioById.set(id, audio);
+    const safeRel = sanitizeFlatCorpusRelPath(audio.relPath, CORPUS_AUDIO_EXTENSIONS);
+    if (!safeRel) continue;
+    const id = normalizeCorpusId(audio.stem || safeRel);
+    if (!isSafeCorpusItemId(id)) continue;
+    const entry = safeRel === audio.relPath ? audio : { ...audio, relPath: safeRel };
+    let bucket = audioCandidatesById.get(id);
+    if (!bucket) {
+      bucket = [];
+      audioCandidatesById.set(id, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const audioById = new Map<string, (typeof scan.audioFiles)[number]>();
+  for (const [id, candidates] of audioCandidatesById.entries()) {
+    candidates.sort((a, b) => {
+      const prioDiff = getCorpusAudioExtPriority(a.relPath) - getCorpusAudioExtPriority(b.relPath);
+      if (prioDiff !== 0) return prioDiff;
+      return a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0;
+    });
+    const winner = candidates[0];
+    audioById.set(id, winner);
+
+    for (let i = 1; i < candidates.length; i++) {
+      const dup = candidates[i];
+      if (dup.relPath === winner.relPath) continue;
+      const samePriority =
+        getCorpusAudioExtPriority(dup.relPath) === getCorpusAudioExtPriority(winner.relPath);
+      const stemDiffers =
+        dup.stem.normalize('NFC') !== winner.stem.normalize('NFC');
+      if (samePriority || stemDiffers) {
+        warnings.push(
+          `检测到大小写重名音频文件「${winner.relPath}」与「${dup.relPath}」（词条 ${id}），已按优先级保留「${winner.relPath}」`
+        );
+      }
+    }
+  }
+
+  // 2. 按归一化词条 ID 聚合全部合法 TextGrid 候选；存在大小写重名时优先精确匹配音频干名并记录告警
+  const tgCandidatesById = new Map<string, Array<(typeof scan.textGridFiles)[number]>>();
+  for (const tg of scan.textGridFiles) {
+    const safeRel = sanitizeFlatCorpusRelPath(tg.relPath, ['textgrid']);
+    if (!safeRel) continue;
+    const id = normalizeCorpusId(tg.stem || safeRel);
+    if (!isSafeCorpusItemId(id)) continue;
+    const entry = safeRel === tg.relPath ? tg : { ...tg, relPath: safeRel };
+    let bucket = tgCandidatesById.get(id);
+    if (!bucket) {
+      bucket = [];
+      tgCandidatesById.set(id, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const tgEntryById = new Map<string, (typeof scan.textGridFiles)[number]>();
+  for (const [id, candidates] of tgCandidatesById.entries()) {
+    const matchedAudioStem = audioById.get(id)?.stem.normalize('NFC');
+    candidates.sort((a, b) => {
+      if (matchedAudioStem) {
+        const aExact = a.stem.normalize('NFC') === matchedAudioStem ? 0 : 1;
+        const bExact = b.stem.normalize('NFC') === matchedAudioStem ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+      }
+      return a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0;
+    });
+    const winner = candidates[0];
+    tgEntryById.set(id, winner);
+
+    for (let i = 1; i < candidates.length; i++) {
+      const dup = candidates[i];
+      if (dup.relPath === winner.relPath) continue;
+      warnings.push(
+        `检测到大小写重名标注文件「${winner.relPath}」与「${dup.relPath}」（词条 ${id}），已保留「${winner.relPath}」`
+      );
     }
   }
 
   const sortedAudios = Array.from(audioById.entries()).sort((a, b) =>
-    a[1].relPath.localeCompare(b[1].relPath, undefined, { numeric: true, sensitivity: 'base' })
+    a[1].relPath.localeCompare(b[1].relPath, undefined, { numeric: true, sensitivity: 'base' }) ||
+    (a[1].relPath < b[1].relPath ? -1 : a[1].relPath > b[1].relPath ? 1 : 0)
   );
 
   const items: CorpusItemRecord[] = [];
@@ -515,10 +730,13 @@ export function reconcileProjectWithScan(
 
   for (const [id, audio] of sortedAudios) {
     seenIds.add(id);
-    const prev = existing?.items[id];
-    const diskTgRelPath = tgById.get(id);
+    const prev = existingItemsById[id];
+    const diskTgRelPath = tgEntryById.get(id)?.relPath;
     const hasTextGrid = Boolean(diskTgRelPath);
-    const tgRelPath = diskTgRelPath ?? prev?.tgRelPath ?? `${audio.stem}.TextGrid`;
+    const safePrevTg = sanitizeFlatCorpusRelPath(prev?.tgRelPath, ['textgrid']);
+    const defaultTg =
+      sanitizeFlatCorpusRelPath(`${audio.stem}.TextGrid`, ['textgrid']) ?? `${id}.TextGrid`;
+    const tgRelPath = diskTgRelPath ?? safePrevTg ?? defaultTg;
     const duration =
       audio.duration != null && audio.duration > 0
         ? audio.duration
@@ -542,17 +760,20 @@ export function reconcileProjectWithScan(
   }
 
   // 支持纯 TextGrid（无配套音频）的词条目录或内置示例
-  const sortedExtraTgs = scan.textGridFiles
-    .map((tg) => ({ id: normalizeCorpusId(tg.stem), tg }))
-    .filter((entry) => Boolean(entry.id) && !seenIds.has(entry.id))
-    .sort((a, b) =>
-      a.tg.relPath.localeCompare(b.tg.relPath, undefined, { numeric: true, sensitivity: 'base' })
+  const sortedExtraTgs = Array.from(tgEntryById.entries())
+    .filter(([id]) => Boolean(id) && !seenIds.has(id))
+    .sort(
+      (a, b) =>
+        a[1].relPath.localeCompare(b[1].relPath, undefined, {
+          numeric: true,
+          sensitivity: 'base'
+        }) || (a[1].relPath < b[1].relPath ? -1 : a[1].relPath > b[1].relPath ? 1 : 0)
     );
 
-  for (const { id, tg } of sortedExtraTgs) {
+  for (const [id, tg] of sortedExtraTgs) {
     if (seenIds.has(id)) continue;
     seenIds.add(id);
-    const prev = existing?.items[id];
+    const prev = existingItemsById[id];
     const record: CorpusItemRecord = {
       id,
       audioRelPath: '',
@@ -572,7 +793,7 @@ export function reconcileProjectWithScan(
 
   // 保留磁盘已缺失但有历史进度、备注或元数据的条目
   if (existing) {
-    const missingEntries = Object.entries(existing.items)
+    const missingEntries = Object.entries(existingItemsById)
       .filter(([id, prev]) => {
         if (seenIds.has(id)) return false;
         return Boolean(
@@ -587,11 +808,17 @@ export function reconcileProjectWithScan(
       );
 
     for (const [id, prev] of missingEntries) {
-      const diskTgRelPath = tgById.get(id);
+      if (!isSafeCorpusItemId(id)) continue;
+      const diskTgRelPath = tgEntryById.get(id)?.relPath;
+      const safePrevAudio = sanitizeFlatCorpusRelPath(
+        prev.audioRelPath,
+        CORPUS_AUDIO_EXTENSIONS
+      );
+      const safePrevTg = sanitizeFlatCorpusRelPath(prev.tgRelPath, ['textgrid']);
       const record: CorpusItemRecord = {
         id,
-        audioRelPath: prev.audioRelPath || `${id}.wav`,
-        tgRelPath: diskTgRelPath ?? prev.tgRelPath ?? `${id}.TextGrid`,
+        audioRelPath: safePrevAudio ?? `${id}.wav`,
+        tgRelPath: diskTgRelPath ?? safePrevTg ?? `${id}.TextGrid`,
         hasTextGrid: Boolean(diskTgRelPath),
         status: prev.status,
         duration: prev.duration,
@@ -625,7 +852,8 @@ export function reconcileProjectWithScan(
 
   let activeItemId: string | null = null;
   if (existing?.activeItemId) {
-    const prevActive = itemMap[existing.activeItemId];
+    const normActiveId = normalizeCorpusId(existing.activeItemId);
+    const prevActive = itemMap[existing.activeItemId] ?? itemMap[normActiveId];
     if (prevActive && !prevActive.missing) {
       activeItemId = prevActive.id;
     }
@@ -639,7 +867,8 @@ export function reconcileProjectWithScan(
   let preservedItemStyles: Record<string, CorpusItemStyleOverrides> | undefined;
   if (existing?.itemStyles) {
     const out: Record<string, CorpusItemStyleOverrides> = {};
-    for (const [id, ov] of Object.entries(existing.itemStyles)) {
+    for (const [rawId, ov] of Object.entries(existing.itemStyles)) {
+      const id = normalizeCorpusId(rawId);
       if (itemMap[id] && hasAnyCustomItemStyle(ov)) {
         out[id] = ov;
       }
@@ -661,7 +890,8 @@ export function reconcileProjectWithScan(
     ...(existing?.sharedStyle && hasAnyCustomSharedStyle(existing.sharedStyle)
       ? { sharedStyle: existing.sharedStyle }
       : {}),
-    ...(preservedItemStyles ? { itemStyles: preservedItemStyles } : {})
+    ...(preservedItemStyles ? { itemStyles: preservedItemStyles } : {}),
+    warnings
   };
 }
 

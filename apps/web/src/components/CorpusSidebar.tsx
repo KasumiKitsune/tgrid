@@ -111,12 +111,14 @@ export function filterCorpusItems(
       const hayIpa = item.ipaPreview.toLowerCase();
       const hayNote = item.note ? item.note.toLowerCase() : '';
       const hayAudio = item.audioRelPath.toLowerCase();
+      const hayTg = item.tgRelPath ? item.tgRelPath.toLowerCase() : '';
       if (
         !hayLabel.includes(q) &&
         !hayId.includes(q) &&
         !hayIpa.includes(q) &&
         !hayNote.includes(q) &&
-        !hayAudio.includes(q)
+        !hayAudio.includes(q) &&
+        !hayTg.includes(q)
       ) {
         continue;
       }
@@ -149,6 +151,29 @@ function formatBackupTime(ts: number): string {
 function getFileBaseName(relPath: string): string {
   const parts = relPath.split(/[/\\]/);
   return parts[parts.length - 1] || relPath;
+}
+
+/**
+ * 解析右键「复制文件名」目标文件名：有配套音频时优先返回音频文件名，纯 TextGrid 词条回退返回 `tgRelPath`。
+ */
+export function resolveCorpusItemCopyFileName(
+  item: Pick<CorpusItemRecord, 'id' | 'audioRelPath' | 'tgRelPath'>
+): string {
+  const rel = item.audioRelPath || item.tgRelPath || item.id;
+  return getFileBaseName(rel);
+}
+
+/**
+ * 判断词条是否允许在侧边栏直接切换为目标状态：存在 `parseError` 损坏保护时禁止直接标为已完成 (`done`)。
+ */
+export function canMarkCorpusItemStatus(
+  item: Pick<CorpusItemRecord, 'parseError'>,
+  status: CorpusItemStatus
+): boolean {
+  if (item.parseError && status === 'done') {
+    return false;
+  }
+  return true;
 }
 
 export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
@@ -241,12 +266,14 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
         const hayIpa = item.ipaPreview.toLowerCase();
         const hayNote = item.note ? item.note.toLowerCase() : '';
         const hayAudio = item.audioRelPath.toLowerCase();
+        const hayTg = item.tgRelPath ? item.tgRelPath.toLowerCase() : '';
         if (
           !hayLabel.includes(q) &&
           !hayId.includes(q) &&
           !hayIpa.includes(q) &&
           !hayNote.includes(q) &&
-          !hayAudio.includes(q)
+          !hayAudio.includes(q) &&
+          !hayTg.includes(q)
         ) {
           continue;
         }
@@ -466,10 +493,13 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
   const ctxItem = ctxMenu ? corpus.itemMap[ctxMenu.itemId] ?? null : null;
   const ctxItemUnsaved = Boolean(ctxItem && unsavedSet.has(ctxItem.id));
   const ctxItemBackupTs = ctxItem ? backupTimestamps?.[ctxItem.id] ?? null : null;
+  const ctxCanSaveItem = Boolean(
+    ctxItem && ctxItemUnsaved && !ctxItem.parseError && corpus.writable && onSaveItem
+  );
   const showOpenAction = Boolean(ctxItem && ctxItem.id !== activeItemId);
   const showDraftActions = Boolean(
     ctxItem &&
-      ((ctxItemUnsaved && ((corpus.writable && onSaveItem) || onRevertItem)) ||
+      ((ctxItemUnsaved && (ctxCanSaveItem || onRevertItem)) ||
         (ctxItemBackupTs && onRestoreItemBackup))
   );
   const showStatusSection = Boolean(ctxItem && showStatusMarks && onSetItemStatus);
@@ -652,7 +682,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
               {filteredIndexed.length === 0 ? (
                 <div className="corpus-list-empty">
                   <p className="corpus-list-empty-text">
-                    {items.length === 0 ? '该文件夹中未找到音频文件' : '没有符合条件的词条'}
+                    {items.length === 0 ? '该文件夹中未找到音频或标注文件' : '没有符合条件的词条'}
                   </p>
                   {hasActiveFilter && (
                     <button
@@ -675,9 +705,10 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       const isActive = item.id === activeItemId;
                       const isCtxTarget = ctxMenu?.itemId === item.id;
                       const isItemUnsaved = unsavedSet.has(item.id);
-                      const parseError = (item as CorpusItemRecord & { parseError?: string }).parseError;
+                      const parseError = item.parseError;
                       const durText = formatDurationShort(item.duration);
                       const displayTitle = item.label || item.id;
+                      const primaryRelPath = item.audioRelPath || item.tgRelPath;
                       const showSubId = !item.ipaPreview && item.label && item.label !== item.id;
                       return (
                         <div
@@ -687,7 +718,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                           tabIndex={sidebarOpen ? 0 : -1}
                           className={`corpus-row is-${item.status} ${isActive ? 'is-active' : ''} ${isCtxTarget ? 'is-ctx-target' : ''} ${isItemUnsaved ? 'is-unsaved' : ''} ${!showStatusMarks ? 'no-status-mark' : ''} ${item.missing ? 'is-missing' : ''}`}
                           style={{ height: ROW_HEIGHT }}
-                          title={`${order}. ${displayTitle} (${item.audioRelPath})${isItemUnsaved ? ' [未保存]' : ''}${parseError ? ` [原文件损坏：${parseError}]` : ''}${item.ipaPreview ? ` — ${item.ipaPreview}` : ''}`}
+                          title={`${order}. ${displayTitle}${primaryRelPath ? ` (${primaryRelPath})` : ''}${isItemUnsaved ? ' [未保存]' : ''}${parseError ? ` [原文件损坏：${parseError}]` : ''}${item.ipaPreview ? ` — ${item.ipaPreview}` : ''}`}
                           onClick={() => onSelectItem(item.id)}
                           onContextMenu={(e) => handleRowContextMenu(e, item.id)}
                           onKeyDown={(e) => {
@@ -929,7 +960,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
             {showDraftActions && (
               <>
                 {showOpenAction && <div className="menu-divider" />}
-                {ctxItemUnsaved && corpus.writable && onSaveItem && (
+                {ctxCanSaveItem && onSaveItem && (
                   <button
                     type="button"
                     role="menuitem"
@@ -992,14 +1023,22 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                 {CORPUS_STATUS_ORDER.map((status) => {
                   const meta = CORPUS_STATUS_META[status];
                   const isCurrent = ctxItem.status === status;
+                  const allowed = canMarkCorpusItemStatus(ctxItem, status);
                   return (
                     <button
                       key={status}
                       type="button"
                       role="menuitemradio"
                       aria-checked={isCurrent}
+                      disabled={!allowed}
+                      title={
+                        !allowed
+                          ? '原标注文件解析损坏，请先重建或修复后再标记为已完成'
+                          : undefined
+                      }
                       className={isCurrent ? 'corpus-ctx-selected' : ''}
                       onClick={() => {
+                        if (!allowed) return;
                         const targetId = ctxItem.id;
                         setCtxMenu(null);
                         onSetItemStatus?.(targetId, status);
@@ -1025,8 +1064,9 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
             <button
               type="button"
               role="menuitem"
+              disabled={!resolveCorpusItemCopyFileName(ctxItem)}
               onClick={() => {
-                const fileName = getFileBaseName(ctxItem.audioRelPath);
+                const fileName = resolveCorpusItemCopyFileName(ctxItem);
                 setCtxMenu(null);
                 handleCopyText(fileName, '文件名');
               }}
@@ -1065,7 +1105,11 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                   type="button"
                   role="menuitem"
                   disabled={Boolean(ctxItem.missing)}
-                  title={ctxItem.missing ? '对应音频文件已缺失' : ctxItem.audioRelPath}
+                  title={
+                    ctxItem.missing
+                      ? '对应音频文件已缺失'
+                      : ctxItem.audioRelPath || ctxItem.tgRelPath
+                  }
                   onClick={() => {
                     const targetId = ctxItem.id;
                     setCtxMenu(null);

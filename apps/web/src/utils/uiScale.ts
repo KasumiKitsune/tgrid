@@ -35,6 +35,7 @@ export function clampUiScale(raw: number): UiScaleValue {
 
 export function loadSavedUiScale(): UiScaleValue {
   try {
+    if (typeof localStorage === 'undefined') return 1.0;
     const raw = localStorage.getItem(UI_SCALE_STORAGE_KEY);
     if (raw !== null) {
       const parsed = parseFloat(raw);
@@ -48,6 +49,7 @@ export function loadSavedUiScale(): UiScaleValue {
 
 export function saveUiScale(scale: number): void {
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(UI_SCALE_STORAGE_KEY, String(clampUiScale(scale)));
   } catch {
     // ignore storage errors
@@ -76,6 +78,7 @@ export function stepCanvasScale(current: number, dir: -1 | 1): number {
 
 export function loadSavedCanvasScale(): number {
   try {
+    if (typeof localStorage === 'undefined') return 1;
     const raw = localStorage.getItem(CANVAS_SCALE_STORAGE_KEY);
     if (raw !== null) {
       const parsed = parseFloat(raw);
@@ -89,6 +92,7 @@ export function loadSavedCanvasScale(): number {
 
 export function saveCanvasScale(scale: number): void {
   try {
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(CANVAS_SCALE_STORAGE_KEY, String(clampCanvasScale(scale)));
   } catch {
     // ignore storage errors
@@ -118,15 +122,20 @@ export function getElementRectScale(el?: HTMLElement | null): number {
 export function getLogicalViewportSize(): { width: number; height: number } {
   if (typeof window === 'undefined') return { width: 1280, height: 820 };
   const z = getViewportZoom();
+  const rawW = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 1280;
+  const rawH = Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 820;
   return {
-    width: window.innerWidth / z,
-    height: window.innerHeight / z
+    width: rawW / z,
+    height: rawH / z
   };
 }
 
 export function syncUiScaleViewportAttrs(scaleOverride?: number): void {
   if (typeof document === 'undefined' || typeof window === 'undefined') return;
-  const z = scaleOverride ?? getViewportZoom();
+  const z =
+    scaleOverride !== undefined && Number.isFinite(scaleOverride) && scaleOverride > 0
+      ? scaleOverride
+      : getViewportZoom();
   const vw = window.innerWidth / z;
   const vh = window.innerHeight / z;
   const html = document.documentElement;

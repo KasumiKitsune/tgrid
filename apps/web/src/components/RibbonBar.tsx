@@ -100,6 +100,7 @@ export interface RibbonContextActions {
   onStartPlayback: (startT: number, endT: number) => void;
   onStopPlayback?: () => void;
   onOpenSplitModal: (tierIndex: number, itemIndex: number) => void;
+  onFlushActiveEdits?: () => void;
   vadOpen?: boolean;
   onOpenVad?: (opts?: VadOpenOptions) => void;
 }
@@ -5639,6 +5640,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               type="button"
               className={idx === collectionActiveIdx ? 'selected' : ''}
               onClick={() => {
+                if (document.activeElement instanceof HTMLElement) {
+                  document.activeElement.blur();
+                }
+                ctxActions?.onFlushActiveEdits?.();
                 switchCollectionItem(idx);
                 setOpenMenu(null);
               }}

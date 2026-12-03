@@ -1,4 +1,4 @@
-import type { CorpusAudioCacheEntry } from './types';
+import type { CorpusAudioCacheEntry } from './types.ts';
 
 export type CorpusAudioEvictHandler = (
   sessionId: number,
@@ -8,15 +8,18 @@ export type CorpusAudioEvictHandler = (
 
 export type CorpusAudioCacheInput = Omit<CorpusAudioCacheEntry, 'itemId' | 'lastUsed'> & {
   lastUsed?: number;
+  /** 可选指定受保护不被本次 LRU 逐出的当前激活词条 ID */
+  protectedItemId?: string | null;
 };
 
 /**
  * 按 projectId 隔离的轻量音频解码与分析会话 LRU 缓存（默认容量 4）。
- * 覆盖上一条、当前条、下一条及 1 条余量；淘汰或清理时通过回调释放后端会话与频谱缓存。
+ * 覆盖上一条、当前条、下一条及 1 条余量；支持固定保护当前激活词条不被预加载或插件遍历误逐出。
  */
 export class CorpusAudioCache {
   private readonly capacity: number;
   private readonly buckets = new Map<string, Map<string, CorpusAudioCacheEntry>>();
+  private readonly activeItems = new Map<string, string>();
   private defaultOnEvict: CorpusAudioEvictHandler | null;
 
   constructor(capacity = 4, onEvict?: CorpusAudioEvictHandler) {
@@ -26,6 +29,30 @@ export class CorpusAudioCache {
 
   setOnEvict(handler: CorpusAudioEvictHandler | null): void {
     this.defaultOnEvict = handler;
+  }
+
+  /**
+   * 标记某项目当前激活的词条 ID，在缓存达到容量上限执行 LRU 淘汰时跳过该词条。
+   * 传 null 或空字符串解除该项目的激活词条保护。
+   */
+  setActiveItem(projectId: string, itemId: string | null | undefined): void {
+    if (!projectId) return;
+    if (!itemId) {
+      this.activeItems.delete(projectId);
+      return;
+    }
+    this.activeItems.set(projectId, itemId);
+    const bucket = this.buckets.get(projectId);
+    const hit = bucket?.get(itemId);
+    if (bucket && hit) {
+      hit.lastUsed = Date.now();
+      bucket.delete(itemId);
+      bucket.set(itemId, hit);
+    }
+  }
+
+  getActiveItem(projectId: string): string | null {
+    return this.activeItems.get(projectId) ?? null;
   }
 
   private notifyEvict(
@@ -62,7 +89,8 @@ export class CorpusAudioCache {
     projectId: string,
     itemId: string,
     input: CorpusAudioCacheInput,
-    onEvict?: CorpusAudioEvictHandler
+    onEvict?: CorpusAudioEvictHandler,
+    opts?: { protectedItemId?: string | null }
   ): CorpusAudioCacheEntry {
     let bucket = this.buckets.get(projectId);
     if (!bucket) {
@@ -87,13 +115,29 @@ export class CorpusAudioCache {
     };
     bucket.set(itemId, entry);
 
+    const protectedId =
+      opts?.protectedItemId !== undefined
+        ? opts.protectedItemId
+        : input.protectedItemId !== undefined
+          ? input.protectedItemId
+          : (this.activeItems.get(projectId) ?? null);
+
     while (bucket.size > this.capacity) {
-      const oldestKey = bucket.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = bucket.get(oldestKey);
-      bucket.delete(oldestKey);
-      if (oldest) {
-        this.notifyEvict(projectId, oldest, onEvict);
+      let victimKey: string | undefined;
+      for (const candidateKey of bucket.keys()) {
+        if (candidateKey === itemId) continue;
+        if (protectedId && candidateKey === protectedId) continue;
+        victimKey = candidateKey;
+        break;
+      }
+      if (victimKey === undefined) {
+        // 仅当容量为 1 且受保护激活项与新写入项并存时无其他可淘汰项：保留激活项不误逐出
+        break;
+      }
+      const victim = bucket.get(victimKey);
+      bucket.delete(victimKey);
+      if (victim) {
+        this.notifyEvict(projectId, victim, onEvict);
       }
     }
 
@@ -102,6 +146,9 @@ export class CorpusAudioCache {
 
   delete(projectId: string, itemId: string, onEvict?: CorpusAudioEvictHandler): boolean {
     const bucket = this.buckets.get(projectId);
+    if (this.activeItems.get(projectId) === itemId) {
+      this.activeItems.delete(projectId);
+    }
     if (!bucket) return false;
     const existing = bucket.get(itemId);
     if (!existing) return false;
@@ -114,6 +161,7 @@ export class CorpusAudioCache {
   }
 
   clearProject(projectId: string, onEvict?: CorpusAudioEvictHandler): void {
+    this.activeItems.delete(projectId);
     const bucket = this.buckets.get(projectId);
     if (!bucket) return;
     this.buckets.delete(projectId);
@@ -123,6 +171,7 @@ export class CorpusAudioCache {
   }
 
   clearAll(onEvict?: CorpusAudioEvictHandler): void {
+    this.activeItems.clear();
     const entries = Array.from(this.buckets.entries());
     this.buckets.clear();
     for (const [projectId, bucket] of entries) {

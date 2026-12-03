@@ -57,6 +57,19 @@ interface WorkletTimelineAnchor {
 // Small schedule lookahead so the WebAudio render thread never misses or clips frame 0
 const SCHEDULE_LOOKAHEAD_SEC = 0.02;
 
+// Maximum source audio duration (seconds) stretched offline in one fallback chunk to prevent OOM
+export const MAX_FALLBACK_CHUNK_SEC = 12;
+
+const MIN_SAFE_SAMPLE_RATE = 8000;
+const MAX_SAFE_SAMPLE_RATE = 192000;
+const MAX_SAFE_CHANNELS = 32;
+
+type ExtendedAudioContextState = AudioContextState | 'interrupted';
+
+function getCtxState(ctx: AudioContext): ExtendedAudioContextState {
+  return ctx.state as ExtendedAudioContextState;
+}
+
 /**
  * 将任意声道数的 AudioBuffer 均权下混为单声道 Float32Array。
  */
@@ -101,6 +114,7 @@ export async function decodeAudioPure(
 
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
+  private ctxStateListener: (() => void) | null = null;
   private buffer: AudioBuffer | null = null;
   private source: AudioBufferSourceNode | null = null;
   private workletNode: AudioWorkletNode | null = null;
@@ -112,19 +126,21 @@ export class AudioPlayer {
   private volume = 0.9;
 
   private playToken = 0;
-  private clockMode: 'audio' | 'worklet' | 'wall' = 'wall';
+  private clockMode: 'pending' | 'audio' | 'worklet' | 'wall' = 'pending';
   private playStartWall = 0;
   private playStartTime = 0;
   private playEndTime = 0;
   private playLoopStartTime = 0;
   private audioAnchorCtxTime = 0;
   private audioScheduledAtCtxTime = 0;
+  private workletSliceOriginSec = 0;
   private workletAnchors: WorkletTimelineAnchor[] = [];
   private workletGroupDelaySec = 0;
   private workletEndedAtCtxTime: number | null = null;
   private workletActiveAnchorRef: WorkletTimelineAnchor | null = null;
   private lastReportedTime = 0;
   private rafId: number | null = null;
+  private activeTickFn: (() => void) | null = null;
   private callbacks: AudioPlaybackCallbacks;
 
   constructor(callbacks: AudioPlaybackCallbacks, initialVolume = 0.9) {
@@ -132,11 +148,80 @@ export class AudioPlayer {
     this.volume = Math.max(0, Math.min(1, initialVolume));
   }
 
+  private detachContextListener(ctx: AudioContext): void {
+    const listener = this.ctxStateListener;
+    if (!listener) return;
+    this.ctxStateListener = null;
+    try {
+      if (typeof ctx.removeEventListener === 'function') {
+        ctx.removeEventListener('statechange', listener);
+      } else if (ctx.onstatechange === listener) {
+        ctx.onstatechange = null;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private attachContextListener(ctx: AudioContext): void {
+    const listener = () => {
+      if (this.ctx !== ctx || !this.playing) return;
+      const st = getCtxState(ctx);
+      if (st === 'closed') {
+        this.stop(false);
+        return;
+      }
+      if (st === 'running') {
+        if (this.rafId === null && this.activeTickFn) {
+          this.rafId = requestAnimationFrame(this.activeTickFn);
+        }
+      } else if (st === 'suspended' || st === 'interrupted') {
+        if (this.rafId !== null) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = null;
+        }
+      }
+    };
+    this.ctxStateListener = listener;
+    try {
+      if (typeof ctx.addEventListener === 'function') {
+        ctx.addEventListener('statechange', listener);
+      } else {
+        ctx.onstatechange = listener;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   ensureContext(autoResume = false): AudioContext {
+    if (this.ctx && getCtxState(this.ctx) === 'closed') {
+      this.detachContextListener(this.ctx);
+      if (this.gainNode) {
+        try {
+          this.gainNode.disconnect();
+        } catch {
+          // ignore
+        }
+        this.gainNode = null;
+      }
+      this.ctx = null;
+    }
+
     if (!this.ctx) {
+      const g = globalThis as unknown as {
+        AudioContext?: typeof AudioContext;
+        webkitAudioContext?: typeof AudioContext;
+        window?: { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext };
+      };
       const AC =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        g.AudioContext ||
+        g.webkitAudioContext ||
+        g.window?.AudioContext ||
+        g.window?.webkitAudioContext;
+      if (!AC) {
+        throw new Error('Web Audio API AudioContext is unavailable in this environment');
+      }
       try {
         this.ctx = new AC({ latencyHint: 'interactive' });
       } catch {
@@ -145,11 +230,16 @@ export class AudioPlayer {
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.volume;
       this.gainNode.connect(this.ctx.destination);
+      this.attachContextListener(this.ctx);
       // Warm up the inline WSOLA AudioWorkletProcessor once per AudioContext
       void ensureWsolaWorkletRegistered(this.ctx);
     }
-    if (autoResume && this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+
+    if (autoResume) {
+      const st = getCtxState(this.ctx);
+      if (st === 'suspended' || st === 'interrupted') {
+        void this.ctx.resume().catch(() => {});
+      }
     }
     return this.ctx;
   }
@@ -171,7 +261,31 @@ export class AudioPlayer {
   }
 
   setLoop(next: boolean): void {
-    this.loop = Boolean(next);
+    const nextLoop = Boolean(next);
+    const prevLoop = this.loop;
+    this.loop = nextLoop;
+
+    // If loop was dynamically enabled during non-loop Worklet playback whose sliced buffer
+    // started after playLoopStartTime, smoothly reschedule so [playLoopStartTime, endT] is present.
+    if (
+      nextLoop &&
+      !prevLoop &&
+      this.playing &&
+      this.clockMode === 'worklet' &&
+      this.workletNode &&
+      this.playLoopStartTime < this.workletSliceOriginSec - 1e-4
+    ) {
+      const cur = this.getCurrentPlaybackTime();
+      if (this.playEndTime > cur + 0.002) {
+        this.startInternal(cur, this.playEndTime, this.playLoopStartTime, true);
+        return;
+      }
+      if (this.playEndTime > this.playLoopStartTime + 0.002) {
+        this.startInternal(this.playLoopStartTime, this.playEndTime, this.playLoopStartTime, true);
+        return;
+      }
+    }
+
     if (this.workletNode) {
       try {
         this.workletNode.port.postMessage({ type: 'setLoop', loop: this.loop });
@@ -287,18 +401,21 @@ export class AudioPlayer {
   }
 
   getCurrentPlaybackTime(): number {
-    if (!this.playing) return this.lastReportedTime;
+    if (!this.playing || this.clockMode === 'pending') return this.lastReportedTime;
     if (this.clockMode === 'worklet' && this.ctx) {
-      if (this.ctx.state !== 'running') return this.lastReportedTime;
+      if (getCtxState(this.ctx) !== 'running') return this.lastReportedTime;
       const audibleCtx = this.getAudibleCtxTime(this.ctx);
       const { time, allowReset } = this.evaluateWorkletPlaybackTime(audibleCtx);
       return allowReset ? time : Math.max(this.lastReportedTime, time);
     }
     if (this.clockMode === 'audio' && this.ctx) {
-      if (this.ctx.state !== 'running') return this.lastReportedTime;
+      if (getCtxState(this.ctx) !== 'running') return this.lastReportedTime;
       const audibleCtx = this.getAudibleCtxTime(this.ctx);
       const elapsed = Math.max(0, audibleCtx - this.audioAnchorCtxTime) * this.rate;
-      return Math.min(this.playEndTime, Math.max(this.lastReportedTime, this.playStartTime + elapsed));
+      return Math.min(
+        this.playEndTime,
+        Math.max(this.lastReportedTime, this.playStartTime + elapsed)
+      );
     }
     const elapsed = Math.max(0, performance.now() / 1000 - this.playStartWall) * this.rate;
     return Math.min(this.playEndTime, Math.max(this.lastReportedTime, this.playStartTime + elapsed));
@@ -312,6 +429,7 @@ export class AudioPlayer {
       return;
     }
 
+    const wasPending = this.clockMode === 'pending';
     const cur = this.getCurrentPlaybackTime();
     const endT = this.playEndTime;
     const loopStartT = this.playLoopStartTime;
@@ -321,6 +439,14 @@ export class AudioPlayer {
     // Live rate change inside active WSOLA Worklet (stay in Worklet while rate !== 1.0)
     if (this.clockMode === 'worklet' && this.workletNode && !isTargetUnity) {
       try {
+        // Also update the initial anchor if still in SCHEDULE_LOOKAHEAD_SEC pre-start window
+        if (this.workletAnchors.length === 1 && this.ctx) {
+          const effectiveAudible =
+            this.getAudibleCtxTime(this.ctx) - this.workletGroupDelaySec;
+          if (effectiveAudible <= this.workletAnchors[0].ctxTime + 1e-6) {
+            this.workletAnchors[0].rate = safeRate;
+          }
+        }
         this.workletNode.port.postMessage({ type: 'setRate', rate: safeRate });
         return;
       } catch {
@@ -336,10 +462,11 @@ export class AudioPlayer {
       return;
     }
 
-    // Switching between 1.0× passthrough and WSOLA (or fallback stretched buffer): preserve loopStartT
-    if (endT > cur + 0.002) {
+    // Pending async startup or switching between 1.0× passthrough and WSOLA: preserve loopStartT
+    const minRem = wasPending ? 0 : 0.002;
+    if (endT > cur + minRem) {
       this.startInternal(cur, endT, loopStartT, true);
-    } else if (this.loop && endT > loopStartT + 0.002) {
+    } else if (this.loop && endT > loopStartT + minRem) {
       this.startInternal(loopStartT, endT, loopStartT, true);
     }
   }
@@ -362,19 +489,85 @@ export class AudioPlayer {
     soundOrChannels: Pick<SoundObject, 'channels' | 'dx'> | number[][],
     sampleRateArg?: number
   ): { buffer: AudioBuffer; mono: Float32Array } {
-    const channels = Array.isArray(soundOrChannels)
+    const rawChannels = Array.isArray(soundOrChannels)
       ? soundOrChannels
       : soundOrChannels.channels;
-    const sampleRate = Array.isArray(soundOrChannels)
+    const rawSrCandidate = Array.isArray(soundOrChannels)
       ? (sampleRateArg ?? 16000)
-      : Math.round(1 / Math.max(1e-9, soundOrChannels.dx));
+      : typeof soundOrChannels.dx === 'number' &&
+          Number.isFinite(soundOrChannels.dx) &&
+          soundOrChannels.dx > 0
+        ? 1 / soundOrChannels.dx
+        : 16000;
+    const validRawSr =
+      typeof rawSrCandidate === 'number' &&
+      Number.isFinite(rawSrCandidate) &&
+      rawSrCandidate > 0
+        ? rawSrCandidate
+        : 16000;
+    const targetSr = Math.max(
+      MIN_SAFE_SAMPLE_RATE,
+      Math.min(MAX_SAFE_SAMPLE_RATE, Math.round(validRawSr))
+    );
+
     const ctx = this.ensureContext(false);
-    const ny = Math.max(1, channels.length);
-    const nx = channels[0]?.length || 0;
-    const buffer = ctx.createBuffer(ny, Math.max(1, nx), Math.max(1000, Math.round(sampleRate)));
+    const srcChCount = Array.isArray(rawChannels)
+      ? Math.min(MAX_SAFE_CHANNELS, rawChannels.length)
+      : 0;
+    const ny = Math.max(1, srcChCount);
+
+    let rawNx = 0;
+    for (let ch = 0; ch < srcChCount; ch++) {
+      const len = rawChannels[ch]?.length ?? 0;
+      if (len > rawNx) rawNx = len;
+    }
+
+    const needsResample =
+      rawNx > 0 && (validRawSr < MIN_SAFE_SAMPLE_RATE || validRawSr > MAX_SAFE_SAMPLE_RATE);
+
+    if (needsResample) {
+      const safeSrcSr = Math.max(100, validRawSr);
+      const resampledChannels: Float32Array[] = [];
+      for (let ch = 0; ch < ny; ch++) {
+        const src = rawChannels[ch] || [];
+        const tmp = new Float32Array(rawNx);
+        for (let i = 0; i < rawNx; i++) tmp[i] = src[i] ?? 0;
+        resampledChannels.push(resampleFloat32(tmp, safeSrcSr, targetSr));
+      }
+      const nx = resampledChannels[0]?.length ?? 0;
+      const buffer = ctx.createBuffer(ny, Math.max(1, nx), targetSr);
+      for (let ch = 0; ch < ny; ch++) {
+        buffer.getChannelData(ch).set(resampledChannels[ch]);
+      }
+      if (nx === 0) {
+        try {
+          Object.defineProperty(buffer, 'duration', { value: 0, configurable: true });
+        } catch {
+          // ignore if non-configurable
+        }
+        return { buffer, mono: new Float32Array(0) };
+      }
+      const mono = downmixAudioBufferToMono(buffer, nx);
+      return { buffer, mono };
+    }
+
+    const nx = rawNx;
+    const buffer = ctx.createBuffer(ny, Math.max(1, nx), targetSr);
+    if (nx === 0) {
+      for (let ch = 0; ch < ny; ch++) {
+        buffer.getChannelData(ch).fill(0);
+      }
+      try {
+        Object.defineProperty(buffer, 'duration', { value: 0, configurable: true });
+      } catch {
+        // ignore if non-configurable
+      }
+      return { buffer, mono: new Float32Array(0) };
+    }
+
     for (let ch = 0; ch < ny; ch++) {
       const dst = buffer.getChannelData(ch);
-      const src = channels[ch] || [];
+      const src = rawChannels[ch] || [];
       for (let i = 0; i < nx; i++) dst[i] = src[i] ?? 0;
     }
     const mono = downmixAudioBufferToMono(buffer, nx);
@@ -389,7 +582,7 @@ export class AudioPlayer {
     const decoded = await this.decodeAudioDataOnly(bytes);
     if (opts?.activate !== false) {
       this.stop(false);
-      this.buffer = decoded.buffer;
+      this.buffer = decoded.buffer.length > 0 && decoded.buffer.duration > 0 ? decoded.buffer : null;
       this.offset = offset;
     }
     return decoded;
@@ -404,7 +597,7 @@ export class AudioPlayer {
     const decoded = this.soundObjectToBuffer(channels, sampleRate);
     if (opts?.activate !== false) {
       this.stop(false);
-      this.buffer = decoded.buffer;
+      this.buffer = decoded.mono.length > 0 && decoded.buffer.duration > 0 ? decoded.buffer : null;
       this.offset = offset;
     }
     return decoded;
@@ -412,7 +605,7 @@ export class AudioPlayer {
 
   setBuffer(buffer: AudioBuffer | null, offset = 0): void {
     this.stop(false);
-    this.buffer = buffer;
+    this.buffer = buffer && buffer.length > 0 && buffer.duration > 0 ? buffer : null;
     this.offset = offset;
   }
 
@@ -434,6 +627,7 @@ export class AudioPlayer {
     }
     if (this.ctx) {
       const ctxToClose = this.ctx;
+      this.detachContextListener(ctxToClose);
       this.ctx = null;
       if (typeof ctxToClose.close === 'function') {
         void ctxToClose.close().catch(() => {});
@@ -441,8 +635,7 @@ export class AudioPlayer {
     }
   }
 
-  private teardownActiveNodes(): void {
-    this.playToken++;
+  private cleanupSourceOnly(): void {
     if (this.source) {
       try {
         this.source.stop();
@@ -456,6 +649,17 @@ export class AudioPlayer {
       }
       this.source = null;
     }
+    this.activeTickFn = null;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private teardownActiveNodes(): void {
+    this.playToken++;
+    this.clockMode = 'pending';
+    this.cleanupSourceOnly();
     if (this.workletNode) {
       const node = this.workletNode;
       this.workletNode = null;
@@ -471,12 +675,21 @@ export class AudioPlayer {
         // ignore
       }
     }
+    this.workletSliceOriginSec = 0;
     this.workletAnchors = [];
     this.workletEndedAtCtxTime = null;
     this.workletActiveAnchorRef = null;
-    if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+  }
+
+  private startContextDrivenTick(ctx: AudioContext, tick: () => void): void {
+    this.activeTickFn = tick;
+    const st = getCtxState(ctx);
+    if (st === 'closed') {
+      this.stop(false);
+      return;
+    }
+    if (st === 'running') {
+      this.rafId = requestAnimationFrame(tick);
     }
   }
 
@@ -494,6 +707,10 @@ export class AudioPlayer {
     delay: number
   ): void {
     if (token !== this.playToken || !this.playing || !this.buffer) return;
+    if (getCtxState(ctx) === 'closed') {
+      this.stop(false);
+      return;
+    }
 
     const nowCtx = ctx.currentTime;
     const anchorCtx = nowCtx + SCHEDULE_LOOKAHEAD_SEC;
@@ -509,16 +726,23 @@ export class AudioPlayer {
     this.source = src;
 
     this.clockMode = 'audio';
+    this.playStartTime = startT;
     this.audioAnchorCtxTime = anchorCtx;
     this.audioScheduledAtCtxTime = nowCtx;
 
     const expectedEndCtx = anchorCtx + (endT - startT);
 
     const tick = () => {
+      this.rafId = null;
       if (!this.playing || token !== this.playToken) return;
 
-      if (ctx.state !== 'running') {
-        this.rafId = requestAnimationFrame(tick);
+      const st = getCtxState(ctx);
+      if (st === 'closed') {
+        this.stop(false);
+        return;
+      }
+      if (st !== 'running') {
+        this.activeTickFn = tick;
         return;
       }
 
@@ -546,39 +770,49 @@ export class AudioPlayer {
       this.rafId = requestAnimationFrame(tick);
     };
 
-    this.rafId = requestAnimationFrame(tick);
+    this.startContextDrivenTick(ctx, tick);
   }
 
   /**
-   * Pure-JS WSOLA fallback when AudioWorklet is unavailable: synthesizes a pitch-preserving
-   * time-stretched AudioBuffer for [startT, endT] and plays it at 1.0× via AudioBufferSourceNode.
+   * Pure-JS WSOLA fallback when AudioWorklet is unavailable: synthesizes pitch-preserving
+   * time-stretched chunks capped at MAX_FALLBACK_CHUNK_SEC (12s) and chains them seamlessly
+   * to prevent OOM on long recordings.
    */
   private scheduleWsolaFallbackPlayback(
     ctx: AudioContext,
     token: number,
     startT: number,
     endT: number,
-    loopStartT: number
+    loopStartT: number,
+    isContinuation = false
   ): void {
     if (token !== this.playToken || !this.playing || !this.buffer) return;
+    if (getCtxState(ctx) === 'closed') {
+      this.stop(false);
+      return;
+    }
+
     const buf = this.buffer;
     const rate = this.rate;
+    const audioStartT = Math.max(startT, this.offset);
     const bufStart = Math.max(0, startT - this.offset);
-    const bufDur = Math.max(
-      0,
-      Math.min(buf.duration - bufStart, endT - Math.max(startT, this.offset))
-    );
+    const fullBufDur = Math.max(0, Math.min(buf.duration - bufStart, endT - audioStartT));
     const delay = Math.max(0, (this.offset - startT) / rate);
 
-    if (bufDur <= 0.001) {
+    if (fullBufDur <= 0.001) {
+      this.playStartTime = startT;
       this.startWallClockLoop(token);
       return;
     }
 
+    const isPartialChunk = fullBufDur > MAX_FALLBACK_CHUNK_SEC + 1e-6;
+    const chunkBufDur = isPartialChunk ? MAX_FALLBACK_CHUNK_SEC : fullBufDur;
+    const chunkEndT = isPartialChunk ? Math.min(endT, audioStartT + chunkBufDur) : endT;
+
     const sr = buf.sampleRate;
-    const nCh = Math.max(1, buf.numberOfChannels);
-    const startIdx = Math.max(0, Math.min(buf.length, Math.floor(bufStart * sr)));
-    const endIdx = Math.max(startIdx, Math.min(buf.length, Math.ceil((bufStart + bufDur) * sr)));
+    const nCh = Math.max(1, Math.min(MAX_SAFE_CHANNELS, buf.numberOfChannels));
+    const startIdx = Math.max(0, Math.min(buf.length, Math.round(bufStart * sr)));
+    const endIdx = Math.max(startIdx, Math.min(buf.length, Math.round((bufStart + chunkBufDur) * sr)));
     const srcChannels: Float32Array[] = [];
     for (let c = 0; c < nCh; c++) {
       srcChannels.push(buf.getChannelData(c).subarray(startIdx, endIdx));
@@ -587,6 +821,7 @@ export class AudioPlayer {
     const stretched = wsolaTimeStretch(srcChannels, sr, rate);
     const outLen = stretched[0]?.length ?? 0;
     if (outLen <= 0) {
+      this.playStartTime = startT;
       this.startWallClockLoop(token);
       return;
     }
@@ -597,7 +832,7 @@ export class AudioPlayer {
     }
 
     const nowCtx = ctx.currentTime;
-    const anchorCtx = nowCtx + SCHEDULE_LOOKAHEAD_SEC;
+    const anchorCtx = nowCtx + (isContinuation ? 0 : SCHEDULE_LOOKAHEAD_SEC);
     const srcStartCtx = anchorCtx + delay;
     const srcStopCtx = srcStartCtx + stretchedBuf.duration;
 
@@ -610,16 +845,25 @@ export class AudioPlayer {
     this.source = src;
 
     this.clockMode = 'audio';
+    this.playStartTime = startT;
+    this.playEndTime = endT;
+    this.playLoopStartTime = loopStartT;
     this.audioAnchorCtxTime = anchorCtx;
     this.audioScheduledAtCtxTime = nowCtx;
 
-    const expectedEndCtx = anchorCtx + (endT - startT) / rate;
+    const expectedChunkEndCtx = anchorCtx + (chunkEndT - startT) / rate;
 
     const tick = () => {
+      this.rafId = null;
       if (!this.playing || token !== this.playToken) return;
 
-      if (ctx.state !== 'running') {
-        this.rafId = requestAnimationFrame(tick);
+      const st = getCtxState(ctx);
+      if (st === 'closed') {
+        this.stop(false);
+        return;
+      }
+      if (st !== 'running') {
+        this.activeTickFn = tick;
         return;
       }
 
@@ -627,9 +871,17 @@ export class AudioPlayer {
       const audibleCtx = this.getAudibleCtxTime(ctx);
       const elapsed = Math.max(0, audibleCtx - anchorCtx) * rate;
       const cur = Math.max(this.lastReportedTime, startT + elapsed);
-      const safetyEndCtx = expectedEndCtx + Math.min(2.5, this.getReportedLatency(ctx) + 0.35);
+      const safetyChunkEndCtx =
+        expectedChunkEndCtx + Math.min(2.5, this.getReportedLatency(ctx) + 0.35);
 
-      if (cur >= endT || rawCtx >= safetyEndCtx) {
+      if (cur >= chunkEndT || rawCtx >= safetyChunkEndCtx) {
+        if (isPartialChunk && chunkEndT < endT - 1e-6) {
+          this.cleanupSourceOnly();
+          this.lastReportedTime = chunkEndT;
+          this.callbacks.onTimeUpdate(chunkEndT, true);
+          this.scheduleWsolaFallbackPlayback(ctx, token, chunkEndT, endT, loopStartT, true);
+          return;
+        }
         if (this.loop) {
           this.startInternal(loopStartT, endT, loopStartT, true);
           return;
@@ -647,7 +899,7 @@ export class AudioPlayer {
       this.rafId = requestAnimationFrame(tick);
     };
 
-    this.rafId = requestAnimationFrame(tick);
+    this.startContextDrivenTick(ctx, tick);
   }
 
   /**
@@ -662,10 +914,15 @@ export class AudioPlayer {
     loopStartT: number
   ): void {
     if (token !== this.playToken || !this.playing || !this.buffer) return;
+    if (getCtxState(ctx) === 'closed') {
+      this.stop(false);
+      return;
+    }
+
     const buf = this.buffer;
     const targetSr = ctx.sampleRate;
     const bufSr = buf.sampleRate;
-    const nCh = Math.max(1, buf.numberOfChannels);
+    const nCh = Math.max(1, Math.min(MAX_SAFE_CHANNELS, buf.numberOfChannels));
     const params = computeWsolaParams(targetSr);
 
     let node: AudioWorkletNode;
@@ -681,7 +938,7 @@ export class AudioPlayer {
     }
 
     const marginBuf = Math.ceil(((params.winSize + params.searchRadius) / targetSr) * bufSr) + 16;
-    const minNeededT = Math.min(startT, loopStartT);
+    const minNeededT = this.loop ? Math.min(startT, loopStartT) : startT;
     const rawMinBuf = Math.floor((minNeededT - this.offset) * bufSr);
     const rawMaxBuf = Math.ceil((endT - this.offset) * bufSr);
     const sliceStartBuf = Math.max(0, Math.min(buf.length, rawMinBuf - marginBuf));
@@ -714,6 +971,7 @@ export class AudioPlayer {
     node.connect(this.gainNode!);
     this.workletNode = node;
     this.clockMode = 'worklet';
+    this.workletSliceOriginSec = sliceOriginSec;
     this.audioAnchorCtxTime = anchorCtx;
     this.audioScheduledAtCtxTime = nowCtx;
     this.workletGroupDelaySec = 128 / targetSr;
@@ -730,7 +988,7 @@ export class AudioPlayer {
     node.port.onmessage = (ev: MessageEvent) => {
       if (token !== this.playToken || !this.playing) return;
       const msg = ev.data as
-        | { type: 'started'; ctxTime: number }
+        | { type: 'started'; ctxTime: number; rate?: number }
         | { type: 'rateChanged'; ctxTime: number; mediaTime: number; rate: number }
         | { type: 'looped'; ctxTime: number; mediaTime: number; rate: number }
         | { type: 'ended'; ctxTime: number }
@@ -738,9 +996,14 @@ export class AudioPlayer {
       if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'started' && Number.isFinite(msg.ctxTime)) {
-        if (this.workletAnchors.length > 0 && Math.abs(msg.ctxTime - this.workletAnchors[0].ctxTime) > 0.002) {
-          this.workletAnchors[0].ctxTime = msg.ctxTime;
-          this.audioAnchorCtxTime = msg.ctxTime;
+        if (this.workletAnchors.length > 0) {
+          if (Math.abs(msg.ctxTime - this.workletAnchors[0].ctxTime) > 0.002) {
+            this.workletAnchors[0].ctxTime = msg.ctxTime;
+            this.audioAnchorCtxTime = msg.ctxTime;
+          }
+          if (typeof msg.rate === 'number' && Number.isFinite(msg.rate)) {
+            this.workletAnchors[0].rate = clampPlaybackRate(msg.rate);
+          }
         }
       } else if (
         msg.type === 'rateChanged' &&
@@ -787,10 +1050,16 @@ export class AudioPlayer {
     );
 
     const tick = () => {
+      this.rafId = null;
       if (!this.playing || token !== this.playToken) return;
 
-      if (ctx.state !== 'running') {
-        this.rafId = requestAnimationFrame(tick);
+      const st = getCtxState(ctx);
+      if (st === 'closed') {
+        this.stop(false);
+        return;
+      }
+      if (st !== 'running') {
+        this.activeTickFn = tick;
         return;
       }
 
@@ -816,7 +1085,8 @@ export class AudioPlayer {
       if (!this.loop && this.workletAnchors.length > 0) {
         const lastAnchor = this.workletAnchors[this.workletAnchors.length - 1];
         const expectedEndCtx =
-          lastAnchor.ctxTime + Math.max(0, endT - lastAnchor.mediaTime) / Math.max(0.25, lastAnchor.rate);
+          lastAnchor.ctxTime +
+          Math.max(0, endT - lastAnchor.mediaTime) / Math.max(0.25, lastAnchor.rate);
         const safetyEndCtx = expectedEndCtx + Math.min(2.5, this.getReportedLatency(ctx) + 0.45);
         if (rawCtx >= safetyEndCtx) {
           this.lastReportedTime = endT;
@@ -833,7 +1103,7 @@ export class AudioPlayer {
       this.rafId = requestAnimationFrame(tick);
     };
 
-    this.rafId = requestAnimationFrame(tick);
+    this.startContextDrivenTick(ctx, tick);
   }
 
   private startWallClockLoop(token: number): void {
@@ -841,6 +1111,7 @@ export class AudioPlayer {
     this.playStartWall = performance.now() / 1000;
 
     const tick = () => {
+      this.rafId = null;
       if (!this.playing || token !== this.playToken) return;
       const elapsed = Math.max(0, performance.now() / 1000 - this.playStartWall) * this.rate;
       const cur = Math.max(this.lastReportedTime, this.playStartTime + elapsed);
@@ -861,6 +1132,7 @@ export class AudioPlayer {
       this.rafId = requestAnimationFrame(tick);
     };
 
+    this.activeTickFn = tick;
     this.rafId = requestAnimationFrame(tick);
   }
 
@@ -879,6 +1151,7 @@ export class AudioPlayer {
 
     const token = ++this.playToken;
     this.playing = true;
+    this.clockMode = 'pending';
     this.playStartTime = startT;
     this.playEndTime = endT;
     this.playLoopStartTime = effectiveLoopStart;
@@ -904,7 +1177,7 @@ export class AudioPlayer {
 
         if (bufDur > 0.001) {
           const ctx = this.ensureContext(false);
-          if (ctx.state !== 'running') {
+          if (getCtxState(ctx) !== 'running') {
             const resumePromise = ctx.resume();
             void resumePromise.then(
               () => {
@@ -942,13 +1215,13 @@ export class AudioPlayer {
         }
       } else {
         // Non-1.0× pitch-preserving WSOLA path
-        const spanMin = Math.min(startT, effectiveLoopStart);
+        const spanMin = this.loop ? Math.min(startT, effectiveLoopStart) : startT;
         const overlapStart = Math.max(spanMin, this.offset);
         const overlapEnd = Math.min(endT, this.offset + this.buffer.duration);
 
         if (overlapEnd - overlapStart > 0.001) {
           const ctx = this.ensureContext(false);
-          const needsResume = ctx.state !== 'running';
+          const needsResume = getCtxState(ctx) !== 'running';
           const workletReadyNow = isWsolaWorkletReady(ctx);
 
           if (!needsResume && workletReadyNow) {

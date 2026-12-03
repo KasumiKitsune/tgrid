@@ -25,6 +25,12 @@ export interface ScrubNumberInputProps {
 const STRICT_EPS = 1e-4;
 const DRAG_THRESHOLD_PX = 3;
 
+function normalizeSafeStep(rawStep: number | undefined, fallback: number): number {
+  return typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep > 0
+    ? rawStep
+    : fallback;
+}
+
 export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
   label,
   value,
@@ -49,10 +55,17 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
   const focusedRef = useRef(false);
   const scrubbingRef = useRef(false);
   const suppressBlurCommitRef = useRef(false);
-  const activeCleanupRef = useRef<(() => void) | null>(null);
+  const unmountedRef = useRef(false);
+  const activeCleanupRef = useRef<((notifyAbort?: boolean) => void) | null>(null);
+
+  const safeDecimals =
+    typeof decimals === 'number' && Number.isFinite(decimals)
+      ? Math.max(0, Math.min(12, Math.trunc(decimals)))
+      : 6;
 
   const clampAndRound = useCallback(
     (raw: number): number => {
+      const safeRaw = Number.isFinite(raw) ? raw : Number.isFinite(value) ? value : 0;
       let lo =
         min !== undefined && Number.isFinite(min) ? (strictMin ? min + STRICT_EPS : min) : -Infinity;
       let hi =
@@ -68,28 +81,35 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
           const mid = (min + max) / 2;
           lo = mid;
           hi = mid;
+        } else {
+          lo = -Infinity;
+          hi = Infinity;
         }
       }
 
-      const clamped = Math.min(hi, Math.max(lo, raw));
-      const factor = Math.pow(10, decimals);
+      const clamped = Math.min(hi, Math.max(lo, safeRaw));
+      if (!Number.isFinite(clamped)) return 0;
+
+      const factor = Math.pow(10, safeDecimals);
       let rounded = Math.round(clamped * factor) / factor;
       if (rounded < lo) rounded = Math.min(hi, lo);
       if (rounded > hi) rounded = Math.max(lo, hi);
-      rounded = Number(rounded.toFixed(decimals));
+      rounded = Number(rounded.toFixed(safeDecimals));
+      if (!Number.isFinite(rounded)) return 0;
       return Object.is(rounded, -0) ? 0 : rounded;
     },
-    [min, max, strictMin, strictMax, decimals]
+    [min, max, strictMin, strictMax, safeDecimals, value]
   );
 
   const formatDisplay = useCallback(
     (v: number): string => {
       if (!Number.isFinite(v)) return '';
       if (formatValue) return formatValue(v);
-      const clean = Number(v.toFixed(decimals));
+      const clean = Number(v.toFixed(safeDecimals));
+      if (!Number.isFinite(clean)) return '';
       return String(Object.is(clean, -0) ? 0 : clean);
     },
-    [formatValue, decimals]
+    [formatValue, safeDecimals]
   );
 
   const [draft, setDraft] = useState<string>(() => formatDisplay(value));
@@ -103,10 +123,20 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
     }
   }, [value, formatDisplay]);
 
-  // Ensure global listeners & cursor locks are always cleaned up on unmount
+  // Abort active scrub cleanly if disabled becomes true mid-drag
   useEffect(() => {
+    if (disabled && activeCleanupRef.current) {
+      activeCleanupRef.current(true);
+      activeCleanupRef.current = null;
+    }
+  }, [disabled]);
+
+  // Ensure global listeners, pointer capture, cursor locks & preview state are cleaned up on unmount
+  useEffect(() => {
+    unmountedRef.current = false;
     return () => {
-      activeCleanupRef.current?.();
+      unmountedRef.current = true;
+      activeCleanupRef.current?.(true);
       activeCleanupRef.current = null;
     };
   }, []);
@@ -119,7 +149,11 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
         return;
       }
       const next = clampAndRound(parsed);
-      if (Math.abs(next - value) <= 1e-12) {
+      if (!Number.isFinite(next)) {
+        setDraft(formatDisplay(value));
+        return;
+      }
+      if (Number.isFinite(value) && Math.abs(next - value) <= 1e-12) {
         setDraft(formatDisplay(value));
         return;
       }
@@ -146,49 +180,74 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
       }
 
       e.preventDefault();
-      activeCleanupRef.current?.();
+      activeCleanupRef.current?.(true);
 
+      const hostEl = e.currentTarget;
+      const pointerId = e.pointerId;
       const startY = e.clientY;
       const startVal = Number.isFinite(value) ? value : 0;
       let latestVal = startVal;
       let enteredScrub = false;
-      let cancelled = false;
+      let settled = false;
       let prevBodyCursor = '';
       let prevBodyUserSelect = '';
 
       const restoreBodyStyles = () => {
-        if (enteredScrub) {
+        if (enteredScrub && typeof document !== 'undefined') {
           document.body.style.cursor = prevBodyCursor;
           document.body.style.userSelect = prevBodyUserSelect;
         }
       };
 
-      const cleanup = () => {
+      const releaseCapture = () => {
+        try {
+          if (hostEl.hasPointerCapture?.(pointerId)) {
+            hostEl.releasePointerCapture(pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      const cleanup = (notifyAbort = false) => {
+        if (settled) return;
+        settled = true;
+        const wasScrubbing = enteredScrub;
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('blur', onWindowBlur);
         window.removeEventListener('keydown', onKeyDown, true);
+        hostEl.removeEventListener('lostpointercapture', onLostPointerCapture);
+        releaseCapture();
         restoreBodyStyles();
         if (scrubbingRef.current) {
           scrubbingRef.current = false;
-          setIsScrubbing(false);
+          if (!unmountedRef.current) {
+            setIsScrubbing(false);
+          }
         }
         activeCleanupRef.current = null;
+        if (notifyAbort && wasScrubbing) {
+          if (!unmountedRef.current) {
+            setDraft(formatDisplay(startVal));
+          }
+          onScrubEnd?.();
+        }
       };
 
       const onKeyDown = (ke: KeyboardEvent) => {
         if (ke.key !== 'Escape') return;
-        if (!enteredScrub) return;
+        if (!enteredScrub || settled) return;
         ke.preventDefault();
         ke.stopPropagation();
-        cancelled = true;
-        cleanup();
-        setDraft(formatDisplay(startVal));
-        onScrubEnd?.();
+        ke.stopImmediatePropagation();
+        cleanup(true);
       };
 
       const onPointerMove = (ev: PointerEvent) => {
-        if (cancelled) return;
+        if (settled || ev.pointerId !== pointerId) return;
+        if (!Number.isFinite(ev.clientY)) return;
         const deltaY = ev.clientY - startY;
         if (!enteredScrub) {
           if (Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
@@ -203,17 +262,23 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
           prevBodyUserSelect = document.body.style.userSelect;
           document.body.style.cursor = 'ns-resize';
           document.body.style.userSelect = 'none';
+          try {
+            hostEl.setPointerCapture(pointerId);
+          } catch {
+            // ignore synthetic events without capture support
+          }
         }
 
         const deltaPx = startY - ev.clientY; // drag up increases, drag down decreases
         const step = ev.shiftKey
-          ? fineStepSec
+          ? normalizeSafeStep(fineStepSec, 0.0001)
           : ev.ctrlKey || ev.metaKey
-            ? coarseStepSec
-            : stepSec;
+            ? normalizeSafeStep(coarseStepSec, 0.01)
+            : normalizeSafeStep(stepSec, 0.001);
         const rawNext = startVal + Math.round(deltaPx / 2) * step;
+        if (!Number.isFinite(rawNext)) return;
         const nextVal = clampAndRound(rawNext);
-        if (Math.abs(nextVal - latestVal) > 1e-12) {
+        if (Number.isFinite(nextVal) && Math.abs(nextVal - latestVal) > 1e-12) {
           latestVal = nextVal;
           setDraft(formatDisplay(nextVal));
           onScrubPreview?.(nextVal);
@@ -221,12 +286,12 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
       };
 
       const finishPointer = (isCancel: boolean) => {
-        if (cancelled) return;
+        if (settled) return;
         const wasScrubbing = enteredScrub;
-        cleanup();
+        cleanup(false);
 
         if (!wasScrubbing) {
-          if (!isCancel && inputRef.current) {
+          if (!isCancel && !unmountedRef.current && inputRef.current) {
             inputRef.current.focus();
             inputRef.current.select();
           }
@@ -234,31 +299,53 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
         }
 
         onScrubEnd?.();
-        if (isCancel) {
-          setDraft(formatDisplay(startVal));
+        if (isCancel || !Number.isFinite(latestVal)) {
+          if (!unmountedRef.current) {
+            setDraft(formatDisplay(startVal));
+          }
           return;
         }
 
         if (Math.abs(latestVal - startVal) > 1e-9) {
           const res = onCommit(latestVal);
-          if (res === false) {
-            setDraft(formatDisplay(startVal));
-          } else {
-            setDraft(formatDisplay(latestVal));
+          if (!unmountedRef.current) {
+            if (res === false) {
+              setDraft(formatDisplay(startVal));
+            } else {
+              setDraft(formatDisplay(latestVal));
+            }
           }
-        } else {
+        } else if (!unmountedRef.current) {
           setDraft(formatDisplay(startVal));
         }
       };
 
-      const onPointerUp = () => finishPointer(false);
-      const onPointerCancel = () => finishPointer(true);
+      const onPointerUp = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        finishPointer(false);
+      };
+      const onPointerCancel = (ev: PointerEvent) => {
+        if (ev.pointerId !== pointerId) return;
+        finishPointer(true);
+      };
+      const onLostPointerCapture = () => {
+        if (enteredScrub && !settled) {
+          finishPointer(true);
+        }
+      };
+      const onWindowBlur = () => {
+        if (!settled) {
+          finishPointer(true);
+        }
+      };
 
       activeCleanupRef.current = cleanup;
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('blur', onWindowBlur);
       window.addEventListener('keydown', onKeyDown, true);
+      hostEl.addEventListener('lostpointercapture', onLostPointerCapture);
     },
     [
       disabled,
@@ -294,7 +381,7 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (isComposingEvent(e)) return;
 
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || e.code === 'NumpadEnter') {
         e.preventDefault();
         e.stopPropagation();
         commitDraftValue(draft);
@@ -316,14 +403,19 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
         e.preventDefault();
         e.stopPropagation();
         const parsed = parseFloat(draft.trim());
-        const base = Number.isFinite(parsed) ? parsed : value;
+        const base = Number.isFinite(parsed)
+          ? parsed
+          : Number.isFinite(value)
+            ? value
+            : 0;
         const step = e.shiftKey
-          ? fineStepSec
+          ? normalizeSafeStep(fineStepSec, 0.0001)
           : e.ctrlKey || e.metaKey
-            ? coarseStepSec
-            : stepSec;
+            ? normalizeSafeStep(coarseStepSec, 0.01)
+            : normalizeSafeStep(stepSec, 0.001);
         const dir = e.key === 'ArrowUp' ? 1 : -1;
         const next = clampAndRound(base + dir * step);
+        if (!Number.isFinite(next)) return;
         const res = onCommit(next);
         if (res === false) {
           setDraft(formatDisplay(value));

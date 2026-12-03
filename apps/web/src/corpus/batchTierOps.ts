@@ -1,5 +1,5 @@
-import type { TextGrid, Tier, TierKind } from '../bridge/types';
-import type { CorpusTierTemplateItem } from './types';
+import type { TextGrid, Tier, TierKind } from '../bridge/types.ts';
+import type { CorpusTierTemplateItem } from './types.ts';
 
 export interface BatchDeleteTierSpec {
   /** 源层级名称 */
@@ -62,7 +62,7 @@ export interface BatchInsertTierSummary {
 }
 
 function normalizeTierName(name: string | undefined | null): string {
-  return (name ?? '').trim().toLowerCase();
+  return (name ?? '').normalize('NFC').trim().toLowerCase();
 }
 
 function pickClosestIndex(indices: number[], preferredIndex: number): number {
@@ -245,7 +245,7 @@ export function applyBatchInsertTierToTg(
   const insertedIndex = resolveBatchInsertIndex(tg.tiers, spec);
   const tierName =
     spec.name && spec.name.trim()
-      ? spec.name.trim()
+      ? spec.name.normalize('NFC').trim()
       : resolveDefaultBatchTierName(spec.kind, tg.tiers.length);
   const xmin = Number.isFinite(tg.xmin) ? tg.xmin : 0;
   const xmax = Number.isFinite(tg.xmax) && tg.xmax > xmin ? tg.xmax : xmin + 1;
@@ -292,7 +292,7 @@ export function applyBatchInsertTierToTemplate(
 ): CorpusTierTemplateItem[] {
   const insertedIndex = resolveBatchInsertIndex(template, spec);
   const next = template.map((t) => ({ ...t }));
-  next.splice(insertedIndex, 0, { name: resolvedName, kind: spec.kind });
+  next.splice(insertedIndex, 0, { name: resolvedName.normalize('NFC').trim() || resolvedName, kind: spec.kind });
   return next;
 }
 

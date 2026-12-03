@@ -53,6 +53,11 @@ export interface VadWriteResult {
   historyDetail: string;
 }
 
+export interface SnapVadZeroCrossingOptions {
+  signal?: AbortSignal;
+  minIntervalSec?: number;
+}
+
 export const DEFAULT_VAD_LABEL_CONFIG: VadLabelConfig = {
   mode: 'blank',
   speechLabel: 'sounding',
@@ -64,7 +69,16 @@ const EPS = 1e-9;
 const DEFAULT_MIN_INTERVAL_SEC = 0.005;
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function throwIfSnapAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('VAD zero-crossing snap aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
 }
 
 function cloneTierShallow(tier: Tier): Tier {
@@ -153,7 +167,7 @@ export function getDefaultVadTarget(
 }
 
 /**
- * 统计「覆盖指定层」或「切分所选区间」时会替换多少个已有非空文本区间（驱动琥珀色提醒条）。
+ * 统计「覆盖指定层」或「切分所选区间」时会替换/切开多少个已有非空文本区间（空文本判定 `iv.text.length === 0`，保留单空格 `" "` 感知）。
  */
 export function countOverwrittenTextIntervals(
   tg: TextGrid,
@@ -169,68 +183,121 @@ export function countOverwrittenTextIntervals(
     return { nonEmptyCount: 0, tierName: '' };
   }
   const tierName = tier.name.trim() || `第 ${target.targetTierIndex + 1} 层`;
+  if (
+    !Number.isFinite(scopeStart) ||
+    !Number.isFinite(scopeEnd) ||
+    !Number.isFinite(tg.xmin) ||
+    !Number.isFinite(tg.xmax)
+  ) {
+    return { nonEmptyCount: 0, tierName };
+  }
+
+  const clampedStart = clamp(scopeStart, tg.xmin, tg.xmax);
+  const clampedEnd = clamp(scopeEnd, clampedStart, tg.xmax);
+  if (clampedEnd - clampedStart < DEFAULT_MIN_INTERVAL_SEC - EPS) {
+    return { nonEmptyCount: 0, tierName };
+  }
 
   if (target.mode === 'split-interval') {
     const iv =
       target.intervalIndex !== undefined ? tier.intervals[target.intervalIndex] : undefined;
-    const hasText = Boolean(iv && iv.text.trim().length > 0);
-    return { nonEmptyCount: hasText ? 1 : 0, tierName };
+    if (!iv || !Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax) || iv.xmax <= iv.xmin + EPS) {
+      return { nonEmptyCount: 0, tierName };
+    }
+    const effStart = clamp(scopeStart, iv.xmin, iv.xmax);
+    const effEnd = clamp(scopeEnd, effStart, iv.xmax);
+    if (effEnd - effStart < DEFAULT_MIN_INTERVAL_SEC - EPS) {
+      return { nonEmptyCount: 0, tierName };
+    }
+    return { nonEmptyCount: iv.text.length > 0 ? 1 : 0, tierName };
+  }
+
+  const s0 = clamp(clampedStart, tier.xmin, tier.xmax);
+  const s1 = clamp(clampedEnd, s0, tier.xmax);
+  if (s1 - s0 < DEFAULT_MIN_INTERVAL_SEC - EPS) {
+    return { nonEmptyCount: 0, tierName };
   }
 
   let nonEmptyCount = 0;
   for (const iv of tier.intervals) {
-    if (iv.xmax <= scopeStart + EPS || iv.xmin >= scopeEnd - EPS) continue;
-    if (iv.text.trim().length > 0) nonEmptyCount++;
+    if (iv.xmax <= s0 + EPS || iv.xmin >= s1 - EPS) continue;
+    if (iv.text.length > 0) nonEmptyCount++;
   }
   return { nonEmptyCount, tierName };
 }
 
 /**
- * 写入前一次性批量过零点吸附：严格保序、防相邻碰撞、保 >= minIntervalSec。
+ * 写入前一次性批量过零点吸附：严格保序、防相邻碰撞、保 >= minIntervalSec，支持 AbortSignal 提前中止。
  */
 export async function snapVadSegmentsZeroCrossing(
   segments: ReadonlyArray<VadSegment>,
   scopeStart: number,
   scopeEnd: number,
   snapFn: (t: number) => number | Promise<number>,
-  minIntervalSec = DEFAULT_MIN_INTERVAL_SEC
+  options?: SnapVadZeroCrossingOptions | number,
+  extraOptions?: { signal?: AbortSignal }
 ): Promise<VadSegment[]> {
-  if (segments.length === 0) return [];
+  const signal = typeof options === 'number' ? extraOptions?.signal : options?.signal;
+  const rawMinInterval =
+    typeof options === 'number'
+      ? options
+      : options?.minIntervalSec ?? DEFAULT_MIN_INTERVAL_SEC;
+  const minIntervalSec =
+    Number.isFinite(rawMinInterval) && rawMinInterval > 0
+      ? rawMinInterval
+      : DEFAULT_MIN_INTERVAL_SEC;
+
+  throwIfSnapAborted(signal);
+  if (
+    segments.length === 0 ||
+    !Number.isFinite(scopeStart) ||
+    !Number.isFinite(scopeEnd) ||
+    scopeEnd - scopeStart < minIntervalSec - EPS
+  ) {
+    return [];
+  }
+
   const sorted = [...segments]
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end))
     .map((s) => ({
       start: clamp(s.start, scopeStart, scopeEnd),
       end: clamp(s.end, scopeStart, scopeEnd)
     }))
-    .filter((s) => s.end - s.start >= minIntervalSec)
+    .filter((s) => s.end - s.start >= minIntervalSec - EPS)
     .sort((a, b) => a.start - b.start || a.end - b.end);
 
   const out: VadSegment[] = [];
   for (let i = 0; i < sorted.length; i++) {
+    throwIfSnapAborted(signal);
     const seg = sorted[i];
     const lo = out.length > 0 ? out[out.length - 1].end : scopeStart;
     const hi = i + 1 < sorted.length ? sorted[i + 1].start : scopeEnd;
 
-    let s = seg.start;
-    let e = seg.end;
+    let s = clamp(seg.start, lo, hi);
+    let e = clamp(seg.end, s, hi);
 
     // Keep exact scope boundary if segment already touches scope edge
     if (s > scopeStart + EPS) {
       try {
         const snapped = await snapFn(s);
+        throwIfSnapAborted(signal);
         if (Number.isFinite(snapped)) {
           s = clamp(snapped, lo, seg.end);
         }
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
         // Fallback to original start
       }
     }
     if (e < scopeEnd - EPS) {
       try {
         const snapped = await snapFn(e);
+        throwIfSnapAborted(signal);
         if (Number.isFinite(snapped)) {
           e = clamp(snapped, s, hi);
         }
-      } catch {
+      } catch (err) {
+        if ((err as Error)?.name === 'AbortError') throw err;
         // Fallback to original end
       }
     }
@@ -245,12 +312,27 @@ export async function snapVadSegmentsZeroCrossing(
       const prev = out[out.length - 1];
       if (s - prev.end > 0 && s - prev.end < minIntervalSec) {
         const mid = 0.5 * (prev.end + s);
-        prev.end = mid;
-        s = mid;
+        if (mid - prev.start >= minIntervalSec - EPS && e - mid >= minIntervalSec - EPS) {
+          prev.end = mid;
+          s = mid;
+        } else {
+          prev.end = Math.max(prev.end, e);
+          if (scopeEnd - prev.end < minIntervalSec) {
+            prev.end = scopeEnd;
+          }
+          continue;
+        }
       }
     }
-    if (e - s >= minIntervalSec) {
+    if (e - s >= minIntervalSec - EPS) {
       out.push({ start: s, end: e });
+    }
+  }
+
+  if (out.length > 0) {
+    const last = out[out.length - 1];
+    if (scopeEnd - last.end > 0 && scopeEnd - last.end < minIntervalSec) {
+      last.end = scopeEnd;
     }
   }
 
@@ -284,7 +366,15 @@ export function buildSeamlessScopeIntervals(
   labelConfig: VadLabelConfig,
   minIntervalSec = DEFAULT_MIN_INTERVAL_SEC
 ): { intervals: Interval[]; speechCount: number } {
-  if (!Number.isFinite(scopeStart) || !Number.isFinite(scopeEnd) || scopeEnd <= scopeStart + EPS) {
+  const safeMinSec =
+    Number.isFinite(minIntervalSec) && minIntervalSec > 0
+      ? minIntervalSec
+      : DEFAULT_MIN_INTERVAL_SEC;
+  if (
+    !Number.isFinite(scopeStart) ||
+    !Number.isFinite(scopeEnd) ||
+    scopeEnd - scopeStart < safeMinSec - EPS
+  ) {
     return { intervals: [], speechCount: 0 };
   }
 
@@ -298,36 +388,37 @@ export function buildSeamlessScopeIntervals(
       start: clamp(s.start, scopeStart, scopeEnd),
       end: clamp(s.end, scopeStart, scopeEnd)
     }))
-    .filter((s) => s.end - s.start >= minIntervalSec - EPS)
+    .filter((s) => s.end - s.start >= safeMinSec - EPS)
     .sort((a, b) => a.start - b.start || a.end - b.end);
 
   for (const seg of sorted) {
     let start = seg.start;
     let end = seg.end;
-    if (start - scopeStart < minIntervalSec) {
+    if (start - scopeStart < safeMinSec) {
       start = scopeStart;
     }
-    if (scopeEnd - end < minIntervalSec) {
+    if (scopeEnd - end < safeMinSec) {
       end = scopeEnd;
     }
-    if (end - start < minIntervalSec - EPS) continue;
+    if (end - start < safeMinSec - EPS) continue;
 
     const prev = cleaned[cleaned.length - 1];
     if (prev) {
       if (start < prev.end - EPS) {
         // Overlapping inputs: merge cleanly
         prev.end = Math.max(prev.end, end);
-        if (scopeEnd - prev.end < minIntervalSec) prev.end = scopeEnd;
+        if (scopeEnd - prev.end < safeMinSec) prev.end = scopeEnd;
         continue;
       }
-      if (start - prev.end < minIntervalSec) {
+      if (start - prev.end < safeMinSec) {
         // Sub-5ms silence sliver between two speech segments: meet cleanly at midpoint
         const mid = 0.5 * (prev.end + start);
-        if (mid - prev.start >= minIntervalSec - EPS && end - mid >= minIntervalSec - EPS) {
+        if (mid - prev.start >= safeMinSec - EPS && end - mid >= safeMinSec - EPS) {
           prev.end = mid;
           start = mid;
         } else {
           prev.end = Math.max(prev.end, end);
+          if (scopeEnd - prev.end < safeMinSec) prev.end = scopeEnd;
           continue;
         }
       }
@@ -379,9 +470,17 @@ export function buildSeamlessScopeIntervals(
   return { intervals, speechCount: speechIdx };
 }
 
+interface TaggedSpliceInterval {
+  xmin: number;
+  xmax: number;
+  text: string;
+  wasClipped: boolean;
+}
+
 /**
- * 将局部作用窗 `[scopeStart, scopeEnd]` 内的新区间无缝拼接回已有区间层，
- * 窗外已有区间与文本 100% 保持原样，且保证拼接处绝不产生空隙、重叠或 <5ms 碎片。
+ * 将局部作用窗 `[scopeStart, scopeEnd]` 内的新区间无缝拼接回已有区间层：
+ * - 仅对被 `s0 / s1` 新截断出的 `wasClipped` 残片做 `< minIntervalSec` 吸收，窗外已有区间与单空格 `" "` 100% 原样保留；
+ * - 当单个原有非空区间同时跨越 `[s0, s1]` 双边界时，仅在左侧残片保留 `iv.text`，右侧残片置 `""` 防克隆。
  */
 export function spliceScopeIntervalsIntoTier(
   tier: Tier,
@@ -390,80 +489,189 @@ export function spliceScopeIntervalsIntoTier(
   scopeIntervals: ReadonlyArray<Interval>,
   minIntervalSec = DEFAULT_MIN_INTERVAL_SEC
 ): Interval[] {
-  const s0 = clamp(scopeStart, tier.xmin, tier.xmax);
-  const s1 = clamp(scopeEnd, s0, tier.xmax);
-  if (s1 <= s0 + EPS || scopeIntervals.length === 0) {
+  const safeMinSec =
+    Number.isFinite(minIntervalSec) && minIntervalSec > 0
+      ? minIntervalSec
+      : DEFAULT_MIN_INTERVAL_SEC;
+  if (!Number.isFinite(scopeStart) || !Number.isFinite(scopeEnd)) {
     return tier.intervals.map((iv) => ({ ...iv }));
   }
 
-  const leftKept: Interval[] = [];
-  const rightKept: Interval[] = [];
+  const s0 = clamp(scopeStart, tier.xmin, tier.xmax);
+  const s1 = clamp(scopeEnd, s0, tier.xmax);
+  if (s1 - s0 < safeMinSec - EPS || scopeIntervals.length === 0) {
+    return tier.intervals.map((iv) => ({ ...iv }));
+  }
+
+  const leftKept: TaggedSpliceInterval[] = [];
+  const rightKept: TaggedSpliceInterval[] = [];
 
   for (const iv of tier.intervals) {
     if (iv.xmax <= s0 + EPS) {
-      leftKept.push({ ...iv });
+      leftKept.push({ xmin: iv.xmin, xmax: iv.xmax, text: iv.text, wasClipped: false });
     } else if (iv.xmin >= s1 - EPS) {
-      rightKept.push({ ...iv });
+      rightKept.push({ xmin: iv.xmin, xmax: iv.xmax, text: iv.text, wasClipped: false });
     } else {
-      // Interval straddles s0 and/or s1
-      if (iv.xmin < s0 - EPS) {
-        leftKept.push({ xmin: iv.xmin, xmax: s0, text: iv.text });
+      const hasLeftRemnant = iv.xmin < s0 - EPS;
+      const hasRightRemnant = iv.xmax > s1 + EPS;
+      if (hasLeftRemnant) {
+        leftKept.push({
+          xmin: iv.xmin,
+          xmax: s0,
+          text: iv.text,
+          wasClipped: true
+        });
       }
-      if (iv.xmax > s1 + EPS) {
-        rightKept.push({ xmin: s1, xmax: iv.xmax, text: iv.text });
+      if (hasRightRemnant) {
+        // If this single interval simultaneously crosses both s0 and s1 (hollowed out in the middle),
+        // preserve iv.text ONLY on the left remnant and clear the right remnant to "" to prevent cloning.
+        rightKept.push({
+          xmin: s1,
+          xmax: iv.xmax,
+          text: hasLeftRemnant ? '' : iv.text,
+          wasClipped: true
+        });
       }
     }
   }
 
-  const mid = scopeIntervals.map((iv) => ({ ...iv }));
+  const mid: Interval[] = scopeIntervals.map((iv) => ({ ...iv }));
 
-  // Absorb tiny < minIntervalSec clipped remnant at left splice boundary if empty
-  if (leftKept.length > 0) {
+  // Absorb or widen ONLY newly clipped (< minIntervalSec) left boundary remnants
+  while (leftKept.length > 0 && mid.length > 0) {
     const lastLeft = leftKept[leftKept.length - 1];
-    if (lastLeft.xmax - lastLeft.xmin < minIntervalSec - EPS) {
-      if (lastLeft.text.trim().length === 0) {
+    if (!lastLeft.wasClipped) break;
+    const remDur = lastLeft.xmax - lastLeft.xmin;
+    if (remDur >= safeMinSec - EPS) break;
+
+    if (lastLeft.text.length === 0) {
+      mid[0].xmin = lastLeft.xmin;
+      leftKept.pop();
+    } else {
+      const needed = safeMinSec - remDur;
+      const mid0Dur = mid[0].xmax - mid[0].xmin;
+      if (mid0Dur >= safeMinSec + needed - EPS) {
+        lastLeft.xmax = lastLeft.xmin + safeMinSec;
+        mid[0].xmin = lastLeft.xmax;
+        break;
+      } else if (mid.length >= 2) {
+        // remDur + mid0Dur > safeMinSec is guaranteed because mid0Dur >= safeMinSec and remDur > 0
+        lastLeft.xmax = lastLeft.xmin + safeMinSec;
+        mid.shift();
+        mid[0].xmin = lastLeft.xmax;
+        break;
+      } else {
+        // Total span (lastLeft + mid[0]) < 2 * safeMinSec cannot hold two >= 5ms intervals
         mid[0].xmin = lastLeft.xmin;
         leftKept.pop();
-      } else if (mid[0].xmax - mid[0].xmin > minIntervalSec * 2) {
-        const needed = minIntervalSec - (lastLeft.xmax - lastLeft.xmin);
-        lastLeft.xmax += needed;
-        mid[0].xmin = lastLeft.xmax;
+        break;
       }
     }
   }
 
-  // Absorb tiny < minIntervalSec clipped remnant at right splice boundary if empty
-  if (rightKept.length > 0) {
+  // Absorb or widen ONLY newly clipped (< minIntervalSec) right boundary remnants
+  while (rightKept.length > 0 && mid.length > 0) {
     const firstRight = rightKept[0];
-    if (firstRight.xmax - firstRight.xmin < minIntervalSec - EPS) {
-      if (firstRight.text.trim().length === 0) {
-        mid[mid.length - 1].xmax = firstRight.xmax;
-        rightKept.shift();
-      } else if (mid[mid.length - 1].xmax - mid[mid.length - 1].xmin > minIntervalSec * 2) {
-        const needed = minIntervalSec - (firstRight.xmax - firstRight.xmin);
-        firstRight.xmin -= needed;
+    if (!firstRight.wasClipped) break;
+    const remDur = firstRight.xmax - firstRight.xmin;
+    if (remDur >= safeMinSec - EPS) break;
+
+    if (firstRight.text.length === 0) {
+      mid[mid.length - 1].xmax = firstRight.xmax;
+      rightKept.shift();
+    } else {
+      const needed = safeMinSec - remDur;
+      const lastMidIdx = mid.length - 1;
+      const midLastDur = mid[lastMidIdx].xmax - mid[lastMidIdx].xmin;
+      if (midLastDur >= safeMinSec + needed - EPS) {
+        firstRight.xmin = firstRight.xmax - safeMinSec;
+        mid[lastMidIdx].xmax = firstRight.xmin;
+        break;
+      } else if (mid.length >= 2) {
+        firstRight.xmin = firstRight.xmax - safeMinSec;
+        mid.pop();
         mid[mid.length - 1].xmax = firstRight.xmin;
+        break;
+      } else {
+        mid[0].xmax = firstRight.xmax;
+        rightKept.shift();
+        break;
       }
     }
   }
 
-  const combined = [...leftKept, ...mid, ...rightKept];
+  // If source tier originally had no intervals covering [tier.xmin, s0] or [s1, tier.xmax], fill cleanly without <5ms slivers
+  if (leftKept.length === 0 && mid.length > 0 && mid[0].xmin > tier.xmin + EPS) {
+    if (mid[0].xmin - tier.xmin < safeMinSec) {
+      mid[0].xmin = tier.xmin;
+    } else {
+      leftKept.push({ xmin: tier.xmin, xmax: mid[0].xmin, text: '', wasClipped: false });
+    }
+  }
+  if (rightKept.length === 0 && mid.length > 0 && tier.xmax > mid[mid.length - 1].xmax + EPS) {
+    if (tier.xmax - mid[mid.length - 1].xmax < safeMinSec) {
+      mid[mid.length - 1].xmax = tier.xmax;
+    } else {
+      rightKept.push({
+        xmin: mid[mid.length - 1].xmax,
+        xmax: tier.xmax,
+        text: '',
+        wasClipped: false
+      });
+    }
+  }
+
+  // Lock exact continuity across the splice boundaries without disturbing pre-existing out-of-scope durations
+  for (let i = 1; i < mid.length; i++) {
+    mid[i].xmin = mid[i - 1].xmax;
+  }
+  if (leftKept.length > 0 && mid.length > 0) {
+    const lastLeft = leftKept[leftKept.length - 1];
+    if (lastLeft.wasClipped) {
+      mid[0].xmin = lastLeft.xmax;
+    } else if (Math.abs(mid[0].xmin - lastLeft.xmax) <= 1e-6) {
+      mid[0].xmin = lastLeft.xmax;
+    }
+  } else if (leftKept.length === 0 && mid.length > 0) {
+    mid[0].xmin = tier.xmin;
+  }
+
+  if (rightKept.length > 0 && mid.length > 0) {
+    const firstRight = rightKept[0];
+    if (firstRight.wasClipped) {
+      firstRight.xmin = mid[mid.length - 1].xmax;
+    } else if (Math.abs(firstRight.xmin - mid[mid.length - 1].xmax) <= 1e-6) {
+      mid[mid.length - 1].xmax = firstRight.xmin;
+    }
+  } else if (rightKept.length === 0 && mid.length > 0) {
+    mid[mid.length - 1].xmax = tier.xmax;
+  }
+
+  const combined: Interval[] = [
+    ...leftKept.map(({ xmin, xmax, text }) => ({ xmin, xmax, text })),
+    ...mid,
+    ...rightKept.map(({ xmin, xmax, text }) => ({ xmin, xmax, text }))
+  ];
+
   if (combined.length > 0) {
-    combined[0].xmin = tier.xmin;
-    combined[combined.length - 1].xmax = tier.xmax;
-    for (let i = 1; i < combined.length; i++) {
-      combined[i].xmin = combined[i - 1].xmax;
+    if (Math.abs(combined[0].xmin - tier.xmin) <= 1e-6) {
+      combined[0].xmin = tier.xmin;
+    }
+    if (Math.abs(combined[combined.length - 1].xmax - tier.xmax) <= 1e-6) {
+      combined[combined.length - 1].xmax = tier.xmax;
     }
   }
   return combined;
 }
 
 /**
- * 执行 VAD 写入计划，返回不可变新 TextGrid（绝不篡改全局 xmin / xmax）。
+ * 执行 VAD 写入计划，返回不可变新 TextGrid（绝不篡改全局 xmin / xmax，全路径通过 scanTextGridQa）。
  */
 export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
   const { tg, segments, target, labelConfig } = opts;
-  const minIntervalSec = opts.minIntervalSec ?? DEFAULT_MIN_INTERVAL_SEC;
+  const rawMinSec = opts.minIntervalSec ?? DEFAULT_MIN_INTERVAL_SEC;
+  const minIntervalSec =
+    Number.isFinite(rawMinSec) && rawMinSec > 0 ? rawMinSec : DEFAULT_MIN_INTERVAL_SEC;
 
   const docStart = tg.xmin;
   const docEnd = tg.xmax;
@@ -471,6 +679,20 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
     return {
       ok: false,
       reason: '文档时间域无效',
+      nextTg: tg,
+      writtenTierIndex: -1,
+      writtenTierName: '',
+      speechCount: 0,
+      totalIntervalsInScope: 0,
+      focusTime: Number.isFinite(docStart) ? docStart : 0,
+      historyDetail: ''
+    };
+  }
+
+  if (!Number.isFinite(opts.scopeStart) || !Number.isFinite(opts.scopeEnd)) {
+    return {
+      ok: false,
+      reason: '作用范围无效或与文档时间域无交集',
       nextTg: tg,
       writtenTierIndex: -1,
       writtenTierName: '',
@@ -496,11 +718,24 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
       historyDetail: ''
     };
   }
+  if (clampedEnd - clampedStart < minIntervalSec - EPS) {
+    return {
+      ok: false,
+      reason: '作用范围过短（需至少 5 ms）',
+      nextTg: tg,
+      writtenTierIndex: -1,
+      writtenTierName: '',
+      speechCount: 0,
+      totalIntervalsInScope: 0,
+      focusTime: clampedStart,
+      historyDetail: ''
+    };
+  }
 
   const isFullScope =
     Math.abs(clampedStart - docStart) <= 1e-6 && Math.abs(clampedEnd - docEnd) <= 1e-6;
 
-  // Mode 1: Split inside selected interval
+  // Mode 1: Split inside selected interval (strictly intersected with [scopeStart, scopeEnd])
   if (target.mode === 'split-interval') {
     const srcTier = tg.tiers[target.targetTierIndex];
     if (!srcTier || srcTier.kind !== 'intervalTier') {
@@ -518,7 +753,12 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
     }
     const ivIdx = target.intervalIndex ?? -1;
     const srcIv = srcTier.intervals[ivIdx];
-    if (!srcIv || srcIv.xmax <= srcIv.xmin + EPS) {
+    if (
+      !srcIv ||
+      !Number.isFinite(srcIv.xmin) ||
+      !Number.isFinite(srcIv.xmax) ||
+      srcIv.xmax <= srcIv.xmin + EPS
+    ) {
       return {
         ok: false,
         reason: '未找到待切分的目标区间',
@@ -532,11 +772,38 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
       };
     }
 
-    const ivStart = srcIv.xmin;
-    const ivEnd = srcIv.xmax;
+    const effStart = clamp(opts.scopeStart, srcIv.xmin, srcIv.xmax);
+    const effEnd = clamp(opts.scopeEnd, effStart, srcIv.xmax);
+    if (effEnd <= effStart + EPS) {
+      return {
+        ok: false,
+        reason: '作用范围无效或与所选区间无交集',
+        nextTg: tg,
+        writtenTierIndex: target.targetTierIndex,
+        writtenTierName: srcTier.name,
+        speechCount: 0,
+        totalIntervalsInScope: 0,
+        focusTime: srcIv.xmin,
+        historyDetail: ''
+      };
+    }
+    if (effEnd - effStart < minIntervalSec - EPS) {
+      return {
+        ok: false,
+        reason: '作用范围过短（需至少 5 ms）',
+        nextTg: tg,
+        writtenTierIndex: target.targetTierIndex,
+        writtenTierName: srcTier.name,
+        speechCount: 0,
+        totalIntervalsInScope: 0,
+        focusTime: effStart,
+        historyDetail: ''
+      };
+    }
+
     const { intervals: built, speechCount } = buildSeamlessScopeIntervals(
-      ivStart,
-      ivEnd,
+      effStart,
+      effEnd,
       segments,
       labelConfig,
       minIntervalSec
@@ -550,13 +817,29 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
         writtenTierName: srcTier.name,
         speechCount: 0,
         totalIntervalsInScope: 0,
-        focusTime: ivStart,
+        focusTime: effStart,
         historyDetail: ''
       };
     }
 
+    const singleIvTier: Tier = {
+      kind: 'intervalTier',
+      name: srcTier.name,
+      xmin: srcIv.xmin,
+      xmax: srcIv.xmax,
+      intervals: [{ ...srcIv }],
+      points: []
+    };
+    const replacementIntervals = spliceScopeIntervalsIntoTier(
+      singleIvTier,
+      effStart,
+      effEnd,
+      built,
+      minIntervalSec
+    );
+
     const nextTier = cloneTierShallow(srcTier);
-    nextTier.intervals.splice(ivIdx, 1, ...built);
+    nextTier.intervals.splice(ivIdx, 1, ...replacementIntervals);
     const nextTiers = tg.tiers.slice();
     nextTiers[target.targetTierIndex] = nextTier;
     const tierName = nextTier.name.trim() || `层 ${target.targetTierIndex + 1}`;
@@ -568,8 +851,8 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
       writtenTierName: tierName,
       speechCount,
       totalIntervalsInScope: built.length,
-      focusTime: ivStart,
-      historyDetail: `${tierName} · 区间内检出 ${speechCount} 个有声段 (${ivStart.toFixed(3)}–${ivEnd.toFixed(3)}s)`
+      focusTime: effStart,
+      historyDetail: `${tierName} · 区间内检出 ${speechCount} 个有声段 (${effStart.toFixed(3)}–${effEnd.toFixed(3)}s)`
     };
   }
 
@@ -592,18 +875,48 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
 
     const scopeStartInTier = clamp(clampedStart, srcTier.xmin, srcTier.xmax);
     const scopeEndInTier = clamp(clampedEnd, scopeStartInTier, srcTier.xmax);
+    if (scopeEndInTier <= scopeStartInTier + EPS) {
+      return {
+        ok: false,
+        reason: '作用范围无效或与目标层时间域无交集',
+        nextTg: tg,
+        writtenTierIndex: target.targetTierIndex,
+        writtenTierName: srcTier.name,
+        speechCount: 0,
+        totalIntervalsInScope: 0,
+        focusTime: clampedStart,
+        historyDetail: ''
+      };
+    }
+    if (scopeEndInTier - scopeStartInTier < minIntervalSec - EPS) {
+      return {
+        ok: false,
+        reason: '作用范围过短（需至少 5 ms）',
+        nextTg: tg,
+        writtenTierIndex: target.targetTierIndex,
+        writtenTierName: srcTier.name,
+        speechCount: 0,
+        totalIntervalsInScope: 0,
+        focusTime: scopeStartInTier,
+        historyDetail: ''
+      };
+    }
+
+    const isExactFullTier =
+      Math.abs(scopeStartInTier - srcTier.xmin) <= EPS &&
+      Math.abs(scopeEndInTier - srcTier.xmax) <= EPS;
+    const buildStart = isExactFullTier ? srcTier.xmin : scopeStartInTier;
+    const buildEnd = isExactFullTier ? srcTier.xmax : scopeEndInTier;
+
     const { intervals: built, speechCount } = buildSeamlessScopeIntervals(
-      scopeStartInTier,
-      scopeEndInTier,
+      buildStart,
+      buildEnd,
       segments,
       labelConfig,
       minIntervalSec
     );
     const nextTier = cloneTierShallow(srcTier);
-    const isFullTier =
-      Math.abs(scopeStartInTier - srcTier.xmin) <= 1e-6 &&
-      Math.abs(scopeEndInTier - srcTier.xmax) <= 1e-6;
-    nextTier.intervals = isFullTier
+    nextTier.intervals = isExactFullTier
       ? built
       : spliceScopeIntervalsIntoTier(
           srcTier,
@@ -623,10 +936,10 @@ export function applyVadWritePlan(opts: VadWritePlanOptions): VadWriteResult {
       writtenTierName: tierName,
       speechCount,
       totalIntervalsInScope: built.length,
-      focusTime: scopeStartInTier,
+      focusTime: buildStart,
       historyDetail: isFullScope
         ? `${tierName} · 全录音检出 ${speechCount} 个有声段`
-        : `${tierName} · 检出 ${speechCount} 个有声段 (${scopeStartInTier.toFixed(3)}–${scopeEndInTier.toFixed(3)}s)`
+        : `${tierName} · 检出 ${speechCount} 个有声段 (${buildStart.toFixed(3)}–${buildEnd.toFixed(3)}s)`
     };
   }
 

@@ -9,6 +9,18 @@ import {
   type IpaImeState
 } from './useIpaIme';
 
+function hasWritableInputFocus(): boolean {
+  if (typeof document === 'undefined') return false;
+  const el = document.activeElement;
+  if (el instanceof HTMLInputElement) {
+    return !el.disabled && !el.readOnly;
+  }
+  if (el instanceof HTMLTextAreaElement) {
+    return !el.disabled && !el.readOnly && el.id !== 'inline-editor';
+  }
+  return false;
+}
+
 interface IpaModePillProps {
   ime: IpaImeState;
   style?: React.CSSProperties;
@@ -16,8 +28,10 @@ interface IpaModePillProps {
 }
 
 export const IpaModePill: React.FC<IpaModePillProps> = ({ ime, style, className = '' }) => {
+  const editorMode = useEditorStore((s) => s.mode);
   const customShortcuts = useEditorStore((s) => s.customShortcuts);
   if (ime.ipaMode === 'off') return null;
+  if (editorMode === 'read' && !hasWritableInputFocus()) return null;
 
   const ipaTempEnHint = getEffectiveShortcutHint('ipa-temp-en', customShortcuts);
   const ipaCycleHint = getEffectiveShortcutHint('ipa-cycle', customShortcuts);
@@ -56,11 +70,13 @@ interface IpaImePopoverProps {
 }
 
 export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
+  const editorMode = useEditorStore((s) => s.mode);
   const popRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
+  const blockedInReadMode = editorMode === 'read' && !hasWritableInputFocus();
 
   useLayoutEffect(() => {
-    if (!ime.showPopover || !ime.anchorRect) {
+    if (!ime.showPopover || !ime.anchorRect || blockedInReadMode) {
       setCoords(null);
       return;
     }
@@ -86,6 +102,7 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
 
     setCoords({ left: Math.round(left), top: Math.round(top) });
   }, [
+    blockedInReadMode,
     ime.showPopover,
     ime.anchorRect,
     ime.ylBuf,
@@ -95,7 +112,7 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
     ime.popPage
   ]);
 
-  if (!ime.showPopover || !ime.anchorRect) return null;
+  if (!ime.showPopover || !ime.anchorRect || blockedInReadMode) return null;
 
   const isYunlong = Boolean(ime.ylBuf);
   const totalCount = isYunlong ? ime.ylCands.length : ime.prMatches.length;

@@ -22,7 +22,7 @@ import { PluginTaskQueueBar } from './PluginTaskQueueBar';
 import { PluginsPanel } from './PluginsPanel';
 import { SettingsPanel } from './SettingsPanel';
 import { StylePanel } from './StylePanel';
-import { TiersPanel } from './TiersPanel';
+import { TiersPanel, type TiersPanelHandle } from './TiersPanel';
 import '../../styles/pluginsPanel.css';
 
 export interface RightSidebarHandle {
@@ -133,7 +133,8 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
       return audioBuffer ?? getTabAudioBuffer(activeTabId);
     }, [audioBuffer, activeTabId, audioName, audioDuration]);
 
-    const hasQaIssues = useMemo(() => scanTextGridQa(tg).counts.total > 0, [tg]);
+    const qaReport = useMemo(() => scanTextGridQa(tg), [tg]);
+    const hasQaIssues = qaReport.counts.total > 0;
 
     const [resizing, setResizing] = useState(false);
     const [openedFromHub, setOpenedFromHub] = useState(false);
@@ -141,6 +142,7 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
     const [railCtxMenu, setRailCtxMenu] = useState<RailContextMenuState | null>(null);
 
     const inspectorRef = useRef<InspectorPanelHandle>(null);
+    const tiersRef = useRef<TiersPanelHandle>(null);
     const paneRef = useRef<HTMLDivElement>(null);
     const railRef = useRef<HTMLElement>(null);
     const ctxMenuRef = useRef<HTMLDivElement>(null);
@@ -198,6 +200,7 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
         },
         flushDraft: () => {
           inspectorRef.current?.flushDraft();
+          tiersRef.current?.flushDraft();
           const activeEl = document.activeElement as HTMLElement | null;
           if (
             activeEl &&
@@ -646,10 +649,11 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
                       onStartPlayback={onStartPlayback}
                       audioBuffer={effectiveAudioBuffer}
                       onOpenSplitModal={onOpenSplitModal}
+                      precomputedQa={qaReport}
                     />
                   )}
                   {sidebarTab === 'style' && <StylePanel />}
-                  {sidebarTab === 'tiers' && <TiersPanel />}
+                  {sidebarTab === 'tiers' && <TiersPanel ref={tiersRef} />}
                   {sidebarTab === 'history' && <HistoryPanel />}
                   {sidebarTab === 'settings' && (
                     <SettingsPanel

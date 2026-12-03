@@ -5,9 +5,16 @@ export const BULK_DROP_STANDALONE_AUDIO_THRESHOLD = 2;
 export const BULK_DROP_DIRECTORY_THRESHOLD = 2;
 export const BULK_DROP_TOTAL_ENTRIES_THRESHOLD = 8;
 export const BULK_DROP_MAX_INDIVIDUAL_TABS = 20;
+export const WEBKIT_DIR_SCAN_MAX_ENTRIES = 2500;
 
-const AUDIO_EXTENSIONS = new Set(['wav', 'mp3', 'ogg', 'flac', 'm4a', 'aac', 'webm', 'opus']);
+const AUDIO_PRIORITY_LIST = ['wav', 'flac', 'mp3', 'm4a', 'ogg', 'aac', 'opus', 'webm'] as const;
+const AUDIO_PRIORITY_MAP = new Map<string, number>(
+  AUDIO_PRIORITY_LIST.map((ext, idx) => [ext, idx])
+);
+const AUDIO_EXTENSIONS = new Set<string>(AUDIO_PRIORITY_LIST);
 const DOC_EXTENSIONS = new Set(['textgrid', 'collection', 'intervaltier', 'texttier', 'txt']);
+const WORDLIST_EXTENSIONS = new Set(['csv', 'tsv', 'xlsx']);
+const CORPUS_PROJECT_META_FILENAME = '.tgrid-project.json';
 const STYLE_SIDECAR_SUFFIX = '.tgstyle.json';
 const IGNORED_SYSTEM_NAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
 
@@ -83,6 +90,8 @@ export type DropCorpusRecommendation =
       mode: 'web-files';
       folderName: string;
       files: File[];
+      filePaths?: string[];
+      preferredItemStem?: string;
       itemCount: number;
     };
 
@@ -97,6 +106,7 @@ export interface DropIntakePlan {
   totalRawCount: number;
   directories: DropDirectoryCandidate[];
   openUnits: DropOpenUnit[];
+  corpusEligibleEntries: DropInputEntry[];
   standaloneStyleFiles: DropInputEntry[];
   alreadyOpen: DropAlreadyOpenItem[];
   unsupported: DropUnsupportedItem[];
@@ -114,18 +124,19 @@ export interface DropIntakePlan {
 }
 
 export function splitFileStemAndExt(filename: string): { stem: string; ext: string } {
-  const base = filename.split(/[\\/]/).pop() || filename;
+  const normalized = filename.normalize('NFC');
+  const base = normalized.split(/[\\/]/).pop() || normalized;
   const lower = base.toLowerCase();
   if (lower.endsWith(STYLE_SIDECAR_SUFFIX) && base.length > STYLE_SIDECAR_SUFFIX.length) {
     return {
-      stem: base.slice(0, base.length - STYLE_SIDECAR_SUFFIX.length),
+      stem: base.slice(0, base.length - STYLE_SIDECAR_SUFFIX.length).normalize('NFC'),
       ext: 'tgstyle.json'
     };
   }
   const dot = base.lastIndexOf('.');
-  if (dot <= 0) return { stem: base, ext: '' };
+  if (dot <= 0) return { stem: base.normalize('NFC'), ext: '' };
   return {
-    stem: base.slice(0, dot),
+    stem: base.slice(0, dot).normalize('NFC'),
     ext: base.slice(dot + 1).toLowerCase()
   };
 }
@@ -133,7 +144,8 @@ export function splitFileStemAndExt(filename: string): { stem: string; ext: stri
 export function classifyExtension(
   filename: string
 ): 'doc' | 'audio' | 'style' | 'svg' | 'unsupported' {
-  const base = (filename.split(/[\\/]/).pop() || filename).trim();
+  const normalized = filename.normalize('NFC');
+  const base = (normalized.split(/[\\/]/).pop() || normalized).trim();
   if (!base) return 'unsupported';
   const lower = base.toLowerCase();
   if (IGNORED_SYSTEM_NAMES.has(lower) || base.startsWith('.')) {
@@ -148,12 +160,42 @@ export function classifyExtension(
   return 'unsupported';
 }
 
+export function isCorpusCompanionFileName(filename: string): boolean {
+  const normalized = filename.normalize('NFC');
+  const base = (normalized.split(/[\\/]/).pop() || normalized).trim();
+  if (!base) return false;
+  const lower = base.toLowerCase();
+  if (lower === CORPUS_PROJECT_META_FILENAME) return true;
+  if (IGNORED_SYSTEM_NAMES.has(lower) || base.startsWith('.')) return false;
+  const { stem, ext } = splitFileStemAndExt(base);
+  return Boolean(stem) && WORDLIST_EXTENSIONS.has(ext);
+}
+
+export function isCorpusEligibleFileName(filename: string): boolean {
+  if (isCorpusCompanionFileName(filename)) return true;
+  const normalized = filename.normalize('NFC');
+  const base = (normalized.split(/[\\/]/).pop() || normalized).trim();
+  if (!base || base.startsWith('.')) return false;
+  const { stem, ext } = splitFileStemAndExt(base);
+  if (!stem || !ext) return false;
+  return ext === 'textgrid' || AUDIO_EXTENSIONS.has(ext);
+}
+
+function isWebKitTopLevelRelevantFileName(filename: string): boolean {
+  return isCorpusEligibleFileName(filename) || classifyExtension(filename) !== 'unsupported';
+}
+
 export function normalizeDropPathKey(rawPath: string): string {
-  return rawPath.trim().replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  return rawPath
+    .normalize('NFC')
+    .trim()
+    .replace(/[\\/]+$/, '')
+    .replace(/\\/g, '/')
+    .toLowerCase();
 }
 
 export function getDirDisplayName(dirPath: string): string {
-  const cleaned = dirPath.trim().replace(/[\\/]+$/, '');
+  const cleaned = dirPath.normalize('NFC').trim().replace(/[\\/]+$/, '');
   const parts = cleaned.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] || cleaned || '语料文件夹';
 }
@@ -175,9 +217,10 @@ export function entriesFromDroppedPaths(infos: DroppedPathInfo[]): DropInputEntr
     const key = normalizeDropPathKey(info.path);
     if (seen.has(key)) continue;
     seen.add(key);
+    const displayName = (info.name || getDirDisplayName(info.path)).normalize('NFC');
     result.push({
       id: `path_${i}_${key}`,
-      name: info.name || getDirDisplayName(info.path),
+      name: displayName,
       isDir: Boolean(info.isDir),
       size: info.isDir ? 0 : Math.max(0, info.size || 0),
       path: info.path,
@@ -189,18 +232,21 @@ export function entriesFromDroppedPaths(infos: DroppedPathInfo[]): DropInputEntr
 
 export function entriesFromFiles(files: FileList | File[]): DropInputEntry[] {
   const list = Array.from(files);
-  return list.map((file, i) => ({
-    id: `file_${i}_${file.name}_${file.size}_${file.lastModified}`,
-    name: file.name,
-    isDir: false,
-    size: file.size,
-    path: null,
-    parentDir: null,
-    file
-  }));
+  return list.map((file, i) => {
+    const normName = file.name.normalize('NFC');
+    return {
+      id: `file_${i}_${normName}_${file.size}_${file.lastModified}`,
+      name: normName,
+      isDir: false,
+      size: file.size,
+      path: null,
+      parentDir: null,
+      file
+    };
+  });
 }
 
-interface WebKitEntryLike {
+export interface WebKitEntryLike {
   isFile: boolean;
   isDirectory: boolean;
   name: string;
@@ -230,12 +276,18 @@ function readWebKitFileEntry(entry: WebKitEntryLike): Promise<File | null> {
   });
 }
 
-async function readWebKitDirTopLevelFiles(dirEntry: WebKitEntryLike): Promise<File[]> {
+export async function readWebKitDirTopLevelFiles(
+  dirEntry: WebKitEntryLike,
+  maxScanEntries = WEBKIT_DIR_SCAN_MAX_ENTRIES
+): Promise<File[]> {
   if (!dirEntry.createReader) return [];
   const reader = dirEntry.createReader();
-  const childEntries: WebKitEntryLike[] = [];
+  const candidateEntries: WebKitEntryLike[] = [];
+  const cap = Number.isFinite(maxScanEntries) && maxScanEntries > 0 ? Math.trunc(maxScanEntries) : WEBKIT_DIR_SCAN_MAX_ENTRIES;
+  let scannedTotal = 0;
+  let hitCap = false;
 
-  for (let guard = 0; guard < 128; guard++) {
+  for (let guard = 0; guard < 512 && !hitCap; guard++) {
     const batch = await new Promise<WebKitEntryLike[]>((resolve) => {
       try {
         reader.readEntries(
@@ -247,12 +299,20 @@ async function readWebKitDirTopLevelFiles(dirEntry: WebKitEntryLike): Promise<Fi
       }
     });
     if (batch.length === 0) break;
-    childEntries.push(...batch);
+    for (const child of batch) {
+      scannedTotal += 1;
+      if (scannedTotal > cap) {
+        hitCap = true;
+        break;
+      }
+      if (!child.isFile) continue;
+      if (!isWebKitTopLevelRelevantFileName(child.name)) continue;
+      candidateEntries.push(child);
+    }
   }
 
   const files: File[] = [];
-  for (const child of childEntries) {
-    if (!child.isFile) continue;
+  for (const child of candidateEntries) {
     const f = await readWebKitFileEntry(child);
     if (f) files.push(f);
   }
@@ -333,9 +393,10 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
     if (cap.handlePromise) {
       const handle = await cap.handlePromise;
       if (isFsaDirectoryHandle(handle)) {
+        const normDirName = (handle.name || '语料文件夹').normalize('NFC');
         entries.push({
-          id: `web_dir_fsa_${cap.index}_${handle.name}`,
-          name: handle.name || '语料文件夹',
+          id: `web_dir_fsa_${cap.index}_${normDirName}`,
+          name: normDirName,
           isDir: true,
           size: 0,
           path: null,
@@ -347,9 +408,10 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
       if (isFsaFileHandle(handle)) {
         try {
           const f = await handle.getFile();
+          const normName = f.name.normalize('NFC');
           entries.push({
-            id: `web_file_fsa_${cap.index}_${f.name}_${f.size}`,
-            name: f.name,
+            id: `web_file_fsa_${cap.index}_${normName}_${f.size}`,
+            name: normName,
             isDir: false,
             size: f.size,
             path: null,
@@ -365,9 +427,10 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
 
     if (cap.webkitEntry?.isDirectory) {
       const dirFiles = await readWebKitDirTopLevelFiles(cap.webkitEntry);
+      const normDirName = (cap.webkitEntry.name || '语料文件夹').normalize('NFC');
       entries.push({
-        id: `web_dir_wk_${cap.index}_${cap.webkitEntry.name}`,
-        name: cap.webkitEntry.name || '语料文件夹',
+        id: `web_dir_wk_${cap.index}_${normDirName}`,
+        name: normDirName,
         isDir: true,
         size: 0,
         path: null,
@@ -379,9 +442,10 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
 
     if (cap.fallbackFile) {
       const f = cap.fallbackFile;
+      const normName = f.name.normalize('NFC');
       entries.push({
-        id: `web_file_${cap.index}_${f.name}_${f.size}_${f.lastModified}`,
-        name: f.name,
+        id: `web_file_${cap.index}_${normName}_${f.size}_${f.lastModified}`,
+        name: normName,
         isDir: false,
         size: f.size,
         path: null,
@@ -391,9 +455,10 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
     } else if (cap.webkitEntry?.isFile) {
       const f = await readWebKitFileEntry(cap.webkitEntry);
       if (f) {
+        const normName = f.name.normalize('NFC');
         entries.push({
-          id: `web_file_wk_${cap.index}_${f.name}_${f.size}`,
-          name: f.name,
+          id: `web_file_wk_${cap.index}_${normName}_${f.size}`,
+          name: normName,
           isDir: false,
           size: f.size,
           path: null,
@@ -407,13 +472,9 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
   return entries;
 }
 
-function pairPriorityForAudio(filename: string): number {
+export function pairPriorityForAudio(filename: string): number {
   const { ext } = splitFileStemAndExt(filename);
-  if (ext === 'wav') return 0;
-  if (ext === 'flac') return 1;
-  if (ext === 'mp3') return 2;
-  if (ext === 'm4a') return 3;
-  return 4;
+  return AUDIO_PRIORITY_MAP.get(ext) ?? 99;
 }
 
 function pairPriorityForDoc(filename: string): number {
@@ -424,15 +485,69 @@ function pairPriorityForDoc(filename: string): number {
   return 3;
 }
 
-function isCorpusCompatibleFile(entry: DropInputEntry): boolean {
-  const { ext } = splitFileStemAndExt(entry.name);
+function isCorpusCoreItemEntry(entry: DropInputEntry): boolean {
+  const { stem, ext } = splitFileStemAndExt(entry.name);
+  if (!stem || entry.name.normalize('NFC').trim().startsWith('.')) return false;
   return ext === 'textgrid' || AUDIO_EXTENSIONS.has(ext);
 }
 
 function makeGroupKey(entry: DropInputEntry): string {
   const { stem } = splitFileStemAndExt(entry.name);
   const parentKey = entry.parentDir ? normalizeDropPathKey(entry.parentDir) : '';
-  return `${parentKey}::${stem.toLowerCase()}`;
+  return `${parentKey}::${stem.normalize('NFC').toLowerCase()}`;
+}
+
+/**
+ * 为桌面端选中的散落本地文件构造按需读取单个文件的 File 兼容代理对象：
+ * 仅读取用户拖入的具体文件路径，绝不扫描父目录。
+ */
+function createSelectedNativeFileShim(entry: DropInputEntry): File | null {
+  if (entry.file) return entry.file;
+  const nativePath = entry.path?.trim();
+  if (!nativePath) return null;
+  const normName = entry.name.normalize('NFC');
+  const size = Math.max(0, entry.size || 0);
+  const lastModified = Date.now();
+
+  const shim = {
+    name: normName,
+    size,
+    type: '',
+    lastModified,
+    webkitRelativePath: '',
+    async arrayBuffer(): Promise<ArrayBuffer> {
+      const { getPlatformBridge } = await import('../bridge/PlatformBridge');
+      const opened = await getPlatformBridge().readNativeFile(nativePath);
+      if (!opened) {
+        throw new Error(`无法读取本地文件: ${nativePath}`);
+      }
+      const copy = new ArrayBuffer(opened.bytes.byteLength);
+      new Uint8Array(copy).set(opened.bytes);
+      return copy;
+    },
+    async text(): Promise<string> {
+      const buf = await shim.arrayBuffer();
+      return new TextDecoder('utf-8').decode(buf);
+    },
+    slice(_start?: number, _end?: number, contentType?: string): Blob {
+      return new Blob([], { type: contentType || '' });
+    },
+    stream(): ReadableStream<Uint8Array> {
+      return new ReadableStream({
+        async start(controller) {
+          try {
+            const buf = await shim.arrayBuffer();
+            controller.enqueue(new Uint8Array(buf));
+            controller.close();
+          } catch (err) {
+            controller.error(err);
+          }
+        }
+      });
+    }
+  };
+
+  return shim as unknown as File;
 }
 
 export function analyzeDropIntake(
@@ -445,6 +560,7 @@ export function analyzeDropIntake(
   const audioEntries: DropInputEntry[] = [];
   const styleEntries: DropInputEntry[] = [];
   const svgEntries: DropInputEntry[] = [];
+  const corpusCompanionEntries: DropInputEntry[] = [];
   const unsupported: DropUnsupportedItem[] = [];
   const alreadyOpen: DropAlreadyOpenItem[] = [];
   const seenOpenTabs = new Set<string>();
@@ -455,11 +571,12 @@ export function analyzeDropIntake(
         entry.path && matcher?.findOpenCorpusTabId
           ? matcher.findOpenCorpusTabId(entry.path)
           : null;
+      const normDirName = entry.name.normalize('NFC');
       if (openTabId && !seenOpenTabs.has(`dir:${openTabId}`)) {
         seenOpenTabs.add(`dir:${openTabId}`);
         alreadyOpen.push({
           id: entry.id,
-          name: entry.name,
+          name: normDirName,
           tabId: openTabId,
           isDir: true,
           path: entry.path
@@ -467,12 +584,17 @@ export function analyzeDropIntake(
       }
       directories.push({
         id: entry.id,
-        name: entry.name,
+        name: normDirName,
         path: entry.path,
         dirHandle: entry.dirHandle,
         dirFiles: entry.dirFiles,
         alreadyOpenTabId: openTabId
       });
+      continue;
+    }
+
+    if (isCorpusCompanionFileName(entry.name)) {
+      corpusCompanionEntries.push(entry);
       continue;
     }
 
@@ -488,13 +610,13 @@ export function analyzeDropIntake(
     } else {
       unsupported.push({
         id: entry.id,
-        name: entry.name,
+        name: entry.name.normalize('NFC'),
         size: entry.size
       });
     }
   }
 
-  // 按 (parentDir, stem) 分组进行标注与音频、伴生样式的精准配对
+  // 按 NFC 归一化后的 (parentDir, stem) 分组进行标注与音频、伴生样式的精准配对
   const audioByGroup = new Map<string, DropInputEntry[]>();
   for (const a of audioEntries) {
     const key = makeGroupKey(a);
@@ -517,7 +639,10 @@ export function analyzeDropIntake(
   const sortedDocs = [...docEntries].sort((a, b) => {
     const prio = pairPriorityForDoc(a.name) - pairPriorityForDoc(b.name);
     if (prio !== 0) return prio;
-    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    return a.name
+      .normalize('NFC')
+      .toLowerCase()
+      .localeCompare(b.name.normalize('NFC').toLowerCase());
   });
 
   const openUnits: DropOpenUnit[] = [];
@@ -531,11 +656,12 @@ export function analyzeDropIntake(
   for (const doc of sortedDocs) {
     const openTabId =
       doc.path && matcher?.findOpenFileTabId ? matcher.findOpenFileTabId(doc.path) : null;
+    const normDocName = doc.name.normalize('NFC');
     if (openTabId && !seenOpenTabs.has(`file:${openTabId}`)) {
       seenOpenTabs.add(`file:${openTabId}`);
       alreadyOpen.push({
         id: doc.id,
-        name: doc.name,
+        name: normDocName,
         tabId: openTabId,
         isDir: false,
         path: doc.path
@@ -550,16 +676,17 @@ export function analyzeDropIntake(
     if (matchedStyle) {
       consumedStyleIds.add(matchedStyle.id);
     }
-    const { stem } = splitFileStemAndExt(doc.name);
+    const { stem } = splitFileStemAndExt(normDocName);
 
     if (matchedAudio) {
       consumedAudioIds.add(matchedAudio.id);
       pairedCount += 1;
+      const normAudioName = matchedAudio.name.normalize('NFC');
       openUnits.push({
         id: `pair_${doc.id}_${matchedAudio.id}`,
         kind: 'paired',
         stem,
-        label: `${doc.name} + ${matchedAudio.name}`,
+        label: `${normDocName} + ${normAudioName}`,
         size: doc.size + matchedAudio.size + (matchedStyle ? matchedStyle.size : 0),
         doc,
         audio: matchedAudio,
@@ -572,7 +699,7 @@ export function analyzeDropIntake(
         id: `doc_${doc.id}`,
         kind: 'doc',
         stem,
-        label: doc.name,
+        label: normDocName,
         size: doc.size + (matchedStyle ? matchedStyle.size : 0),
         doc,
         ...(matchedStyle ? { styleSidecar: matchedStyle } : {}),
@@ -582,13 +709,14 @@ export function analyzeDropIntake(
   }
 
   for (const svg of svgEntries) {
-    const { stem } = splitFileStemAndExt(svg.name);
+    const normSvgName = svg.name.normalize('NFC');
+    const { stem } = splitFileStemAndExt(normSvgName);
     svgCount += 1;
     openUnits.push({
       id: `svg_${svg.id}`,
       kind: 'svg',
       stem,
-      label: svg.name,
+      label: normSvgName,
       size: svg.size,
       doc: svg,
       alreadyOpenTabId: null
@@ -597,13 +725,14 @@ export function analyzeDropIntake(
 
   for (const audio of audioEntries) {
     if (consumedAudioIds.has(audio.id)) continue;
-    const { stem } = splitFileStemAndExt(audio.name);
+    const normAudioName = audio.name.normalize('NFC');
+    const { stem } = splitFileStemAndExt(normAudioName);
     standaloneAudioCount += 1;
     openUnits.push({
       id: `audio_${audio.id}`,
       kind: 'audio',
       stem,
-      label: audio.name,
+      label: normAudioName,
       size: audio.size,
       audio,
       alreadyOpenTabId: null
@@ -628,9 +757,6 @@ export function analyzeDropIntake(
   );
   const newStandaloneAudios = newUnits.filter((u) => u.kind === 'audio');
 
-  // 计算预计新增独立标签页数量：
-  // 单个独立音频在无其他批量项时会直接挂载到当前标签页（不新增标签）；
-  // 若有 >= 2 个独立音频，则按独立标签页分别打开时每个算 1 个。
   const audioTabContribution =
     newStandaloneAudios.length >= BULK_DROP_STANDALONE_AUDIO_THRESHOLD
       ? newStandaloneAudios.length
@@ -638,63 +764,107 @@ export function analyzeDropIntake(
   const estimatedNewTabs =
     newDirectories.length + newDocOrPairedUnits.length + audioTabContribution;
 
-  // 可在批量弹窗中勾选的新项总数（已打开的项默认不计入硬上限）
   const selectableNewCount = newDirectories.length + newUnits.length;
   const exceedsIndividualCap = selectableNewCount > BULK_DROP_MAX_INDIVIDUAL_TABS;
 
-  // 计算是否推荐「作为词表文件夹打开（仅占 1 个标签页）」
-  const corpusEligibleEntries = [...docEntries, ...audioEntries].filter(isCorpusCompatibleFile);
+  // 纳入 .TextGrid、音频、.csv/.tsv/.xlsx 与 .tgrid-project.json 到 corpusEligibleEntries
+  const corpusCoreItems = [...docEntries, ...audioEntries].filter(isCorpusCoreItemEntry);
+  const corpusEligibleEntries: DropInputEntry[] = [
+    ...corpusCoreItems,
+    ...corpusCompanionEntries
+  ];
+
+  // 严格边界：仅当用户直接拖入单个目录本身（hasDirectory && directoryPaths.length === 1）时才允许生成 tauri-dir；
+  // 拖入散落文件时绝不扫描父目录（如 ~/Downloads），仅基于所选文件构建词表方案。
+  const input = {
+    hasDirectory: directories.length > 0,
+    directoryPaths: directories
+      .map((d) => d.path?.trim() || '')
+      .filter((p) => p.length > 0)
+  };
+
   let corpusRecommendation: DropCorpusRecommendation | null = null;
-  if (directories.length === 0 && corpusEligibleEntries.length >= 2) {
+  if (input.hasDirectory) {
+    if (
+      directories.length === 1 &&
+      input.directoryPaths.length === 1 &&
+      !directories[0].alreadyOpenTabId &&
+      openUnits.length === 0
+    ) {
+      const dirPath = input.directoryPaths[0];
+      corpusRecommendation = {
+        mode: 'tauri-dir',
+        dirPath,
+        folderName: directories[0].name || getDirDisplayName(dirPath),
+        itemCount: 0
+      };
+    }
+    for (const comp of corpusCompanionEntries) {
+      unsupported.push({
+        id: comp.id,
+        name: comp.name.normalize('NFC'),
+        size: comp.size
+      });
+    }
+  } else if (corpusEligibleEntries.length >= 2) {
     const uniqueStems = new Set(
-      corpusEligibleEntries.map((e) => splitFileStemAndExt(e.name).stem.toLowerCase())
+      corpusCoreItems.map((e) => splitFileStemAndExt(e.name).stem.toLowerCase())
     );
-    const hasAudioOrMultiStems =
+    const hasCorpusItems =
+      uniqueStems.size >= 2 ||
       audioEntries.length >= 2 ||
-      (audioEntries.length >= 1 && uniqueStems.size >= 2) ||
-      uniqueStems.size >= 2;
+      (uniqueStems.size >= 1 && corpusCompanionEntries.length >= 1);
 
-    if (hasAudioOrMultiStems) {
-      const desktopDirs = corpusEligibleEntries
-        .map((e) => e.parentDir?.trim() || '')
-        .filter((d) => d.length > 0);
-      const allDesktopWithDir = desktopDirs.length === corpusEligibleEntries.length;
+    if (hasCorpusItems) {
+      const selectedFiles = corpusEligibleEntries
+        .map((e) => createSelectedNativeFileShim(e))
+        .filter((f): f is File => Boolean(f));
 
-      if (allDesktopWithDir) {
-        const firstNorm = normalizeDropPathKey(desktopDirs[0]);
-        const sameParent = desktopDirs.every((d) => normalizeDropPathKey(d) === firstNorm);
-        if (sameParent) {
-          const commonDir = desktopDirs[0];
-          const firstPreferred = openUnits[0]?.stem;
-          corpusRecommendation = {
-            mode: 'tauri-dir',
-            dirPath: commonDir,
-            folderName: getDirDisplayName(commonDir),
-            preferredItemStem: firstPreferred,
-            itemCount: uniqueStems.size
-          };
-        }
-      } else {
-        const webFiles = corpusEligibleEntries
-          .map((e) => e.file)
-          .filter((f): f is File => Boolean(f));
-        if (webFiles.length === corpusEligibleEntries.length && webFiles.length >= 2) {
-          corpusRecommendation = {
-            mode: 'web-files',
-            folderName: `拖入的词表（${uniqueStems.size} 条）`,
-            files: webFiles,
-            itemCount: uniqueStems.size
-          };
-        }
+      if (selectedFiles.length === corpusEligibleEntries.length && selectedFiles.length >= 2) {
+        const selectedPaths = corpusEligibleEntries
+          .map((e) => e.path?.trim() || '')
+          .filter((p) => p.length > 0);
+        const firstPreferred = openUnits[0]?.stem;
+        corpusRecommendation = {
+          mode: 'web-files',
+          folderName: `拖入的词表（${uniqueStems.size} 条）`,
+          files: selectedFiles,
+          ...(selectedPaths.length > 0 ? { filePaths: selectedPaths } : {}),
+          ...(firstPreferred ? { preferredItemStem: firstPreferred } : {}),
+          itemCount: uniqueStems.size
+        };
       }
+    }
+    if (!corpusRecommendation) {
+      for (const comp of corpusCompanionEntries) {
+        unsupported.push({
+          id: comp.id,
+          name: comp.name.normalize('NFC'),
+          size: comp.size
+        });
+      }
+    }
+  } else if (corpusCompanionEntries.length > 0) {
+    for (const comp of corpusCompanionEntries) {
+      unsupported.push({
+        id: comp.id,
+        name: comp.name.normalize('NFC'),
+        size: comp.size
+      });
     }
   }
 
   // 判定决策：empty / switch-existing / direct / confirm
   const hasAnyValid =
-    directories.length > 0 || openUnits.length > 0 || standaloneStyleFiles.length > 0;
+    directories.length > 0 ||
+    openUnits.length > 0 ||
+    standaloneStyleFiles.length > 0 ||
+    corpusRecommendation !== null;
   const hasAnyNew =
-    newDirectories.length > 0 || newUnits.length > 0 || standaloneStyleFiles.length > 0;
+    newDirectories.length > 0 ||
+    newUnits.length > 0 ||
+    standaloneStyleFiles.length > 0 ||
+    (!input.hasDirectory && corpusRecommendation !== null && corpusCompanionEntries.length > 0);
   const triggerReasons: string[] = [];
 
   if (!hasAnyValid) {
@@ -702,6 +872,7 @@ export function analyzeDropIntake(
       totalRawCount,
       directories,
       openUnits,
+      corpusEligibleEntries,
       standaloneStyleFiles,
       alreadyOpen,
       unsupported,
@@ -719,7 +890,6 @@ export function analyzeDropIntake(
     };
   }
 
-  // 全部有效项都已经在标签栏中打开（且没有需要额外加载的新音频或待挂载样式）
   const hasNewAudioForAlreadyOpen = openUnits.some(
     (u) => u.alreadyOpenTabId && u.kind === 'paired' && Boolean(u.audio)
   );
@@ -736,6 +906,7 @@ export function analyzeDropIntake(
       totalRawCount,
       directories,
       openUnits,
+      corpusEligibleEntries,
       standaloneStyleFiles,
       alreadyOpen,
       unsupported,
@@ -765,6 +936,9 @@ export function analyzeDropIntake(
   if (totalRawCount > BULK_DROP_TOTAL_ENTRIES_THRESHOLD) {
     triggerReasons.push(`单次拖入共 ${totalRawCount} 个条目`);
   }
+  if (!input.hasDirectory && corpusRecommendation && corpusCompanionEntries.length > 0) {
+    triggerReasons.push(`包含词表或项目配置文件`);
+  }
 
   const decision: DropIntakeDecision = triggerReasons.length > 0 ? 'confirm' : 'direct';
 
@@ -772,6 +946,7 @@ export function analyzeDropIntake(
     totalRawCount,
     directories,
     openUnits,
+    corpusEligibleEntries,
     standaloneStyleFiles,
     alreadyOpen,
     unsupported,

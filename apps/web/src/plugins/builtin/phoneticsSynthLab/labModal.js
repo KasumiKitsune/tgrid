@@ -1080,6 +1080,8 @@ function drawVowelCanvas(canvas, state) {
   const cssH = 220;
   const pxW = Math.round(cssW * dpr);
   const pxH = Math.round(cssH * dpr);
+  canvas.style.width = '100%';
+  canvas.style.height = `${cssH}px`;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
@@ -1087,8 +1089,11 @@ function drawVowelCanvas(canvas, state) {
 
   const g = canvas.getContext('2d');
   if (!g) return null;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, pxW, pxH);
   g.save();
-  g.scale(dpr, dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  try {
 
   // Generous left gutter separates outer F1 caption column (x=12) from numeric ticks (x=28..45)
   const pad = { left: 50, right: 14, top: 20, bottom: 22 };
@@ -1394,8 +1399,10 @@ function drawVowelCanvas(canvas, state) {
   g.stroke();
 
   g.restore(); // end plot clip
-  g.restore();
   return { pad, plotW, plotH, cxBase, cyBase, bounds: { f1Min, f1Max, f2Left, f2Right }, points: plottedPoints };
+  } finally {
+    g.restore();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,6 +1415,8 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
   const cssH = 330;
   const pxW = Math.round(cssW * dpr);
   const pxH = Math.round(cssH * dpr);
+  canvas.style.width = '100%';
+  canvas.style.height = `${cssH}px`;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
@@ -1415,21 +1424,22 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
 
   const g = canvas.getContext('2d');
   if (!g) return;
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, pxW, pxH);
   g.save();
-  g.scale(dpr, dpr);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  try {
+    g.fillStyle = '#FCFBF8';
+    g.fillRect(0, 0, cssW, cssH);
 
-  g.fillStyle = '#FCFBF8';
-  g.fillRect(0, 0, cssW, cssH);
-
-  if (!synth || !synth.pcm || synth.pcm.length === 0) {
-    g.fillStyle = '#767269';
-    g.font = '12px "Noto Sans SC", system-ui, sans-serif';
-    g.textAlign = 'center';
-    g.textBaseline = 'middle';
-    g.fillText('正在合成声学轨迹…', cssW / 2, cssH / 2);
-    g.restore();
-    return;
-  }
+    if (!synth || !synth.pcm || synth.pcm.length === 0) {
+      g.fillStyle = '#767269';
+      g.font = '12px "Noto Sans SC", system-ui, sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText('正在合成声学轨迹…', cssW / 2, cssH / 2);
+      return;
+    }
 
   const pad = { left: 42, right: 38, top: 20, bottom: 22 };
   const plotW = cssW - pad.left - pad.right;
@@ -1585,7 +1595,7 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
       }
     }
   }
-  if (showHost && hostAnalysis && Array.isArray(hostAnalysis.pitchTrack)) {
+  if (showHostAnalysis && hostAnalysis && Array.isArray(hostAnalysis.pitchTrack)) {
     for (let i = 0; i < hostAnalysis.pitchTrack.length; i++) {
       const pt = hostAnalysis.pitchTrack[i];
       const v = pt?.f0 ?? pt?.hz ?? 0;
@@ -1743,8 +1753,9 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
     g.textAlign = i === 0 ? 'left' : i === tickCount ? 'right' : 'center';
     g.fillText(`${t.toFixed(2)}s`, x, trackTop + trackH + 5);
   }
-
-  g.restore();
+  } finally {
+    g.restore();
+  }
 }
 
 // ---------------------------------------------------------------------------

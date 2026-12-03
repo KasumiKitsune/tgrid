@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks } from 'node:module';
+import * as nodeModule from 'node:module';
 import { existsSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
@@ -12,11 +12,16 @@ import {
   isBackupableAppSettingKey,
   isZipSignature,
   mergeMandarinPluginConfigJson,
+  sanitizeBackupLocalPluginEntry,
+  sanitizePluginPrefs,
   validateBackupManifestShape
 } from '../src/utils/backupCore.ts';
+import {
+  loadPersistedSession,
+  normalizePathKey,
+  savePersistedSession
+} from '../src/utils/sessionPersistence.ts';
 
-// Install minimal browser globals + ESM hooks so backupManager.ts / modelStore.ts /
-// host.ts / localLoader.ts can be imported and tested directly under `node --test`.
 const localStorageBacking = new Map();
 globalThis.localStorage = {
   get length() {
@@ -50,6 +55,7 @@ const STUB_MODULES = {
     }
   `,
   'virtual:stub-editor-store': `
+    let rehydrateCalls = 0;
     const state = {
       tabs: [],
       activeTabId: 'tab-1',
@@ -72,6 +78,9 @@ const STUB_MODULES = {
       audioOffset: 0,
       audioFilePath: null,
       analysis: null,
+      get __rehydrateCalls() { return rehydrateCalls; },
+      __resetRehydrateCalls() { rehydrateCalls = 0; },
+      rehydrateFromStorage() { rehydrateCalls += 1; },
       setRibbonTab(t) { state.ribbonTab = t; },
       setSidebarTab() {},
       setSidebarOpen() {},
@@ -101,63 +110,79 @@ const STUB_MODULES = {
   `
 };
 
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier.endsWith('/PlatformBridge')) {
-      return { url: 'virtual:stub-platform-bridge', shortCircuit: true };
-    }
-    if (specifier.endsWith('/useEditorStore')) {
-      return { url: 'virtual:stub-editor-store', shortCircuit: true };
-    }
-    if (specifier.endsWith('/tabAudioStore')) {
-      return { url: 'virtual:stub-tab-audio', shortCircuit: true };
-    }
-    if (specifier.endsWith('/vadCache')) {
-      return { url: 'virtual:stub-vad-cache', shortCircuit: true };
-    }
-    if (specifier.endsWith('/acousticSnapClient')) {
-      return { url: 'virtual:stub-acoustic-snap', shortCircuit: true };
-    }
-    if (specifier.endsWith('/workspaceAdapter')) {
-      return { url: 'virtual:stub-corpus-adapter', shortCircuit: true };
-    }
-    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
-      const parentDir = path.dirname(fileURLToPath(context.parentURL));
-      const base = path.resolve(parentDir, specifier);
-      if (!path.extname(base)) {
-        for (const ext of ['.ts', '.tsx', '.js', '.mjs']) {
-          if (existsSync(base + ext)) {
-            return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+if (typeof nodeModule.registerHooks === 'function') {
+  nodeModule.registerHooks({
+    resolve(specifier, context, nextResolve) {
+      const clean = specifier.replace(/\.tsx?$/, '');
+      if (clean.endsWith('/PlatformBridge')) {
+        return { url: 'virtual:stub-platform-bridge', shortCircuit: true };
+      }
+      if (clean.endsWith('/useEditorStore')) {
+        return { url: 'virtual:stub-editor-store', shortCircuit: true };
+      }
+      if (clean.endsWith('/tabAudioStore')) {
+        return { url: 'virtual:stub-tab-audio', shortCircuit: true };
+      }
+      if (clean.endsWith('/vadCache')) {
+        return { url: 'virtual:stub-vad-cache', shortCircuit: true };
+      }
+      if (clean.endsWith('/acousticSnapClient')) {
+        return { url: 'virtual:stub-acoustic-snap', shortCircuit: true };
+      }
+      if (clean.endsWith('/workspaceAdapter')) {
+        return { url: 'virtual:stub-corpus-adapter', shortCircuit: true };
+      }
+      if (
+        (specifier.startsWith('./') || specifier.startsWith('../')) &&
+        context.parentURL?.startsWith('file:')
+      ) {
+        const parentDir = path.dirname(fileURLToPath(context.parentURL));
+        const base = path.resolve(parentDir, specifier);
+        if (!path.extname(base)) {
+          for (const ext of ['.ts', '.tsx', '.js', '.mjs']) {
+            if (existsSync(base + ext)) {
+              return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+            }
           }
         }
       }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url in STUB_MODULES) {
+        return {
+          format: 'module',
+          source: STUB_MODULES[url],
+          shortCircuit: true
+        };
+      }
+      return nextLoad(url, context);
     }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url in STUB_MODULES) {
-      return {
-        format: 'module',
-        source: STUB_MODULES[url],
-        shortCircuit: true
-      };
-    }
-    return nextLoad(url, context);
-  }
-});
+  });
+}
 
-const { applyBackupRestore, mergePluginHostPrefs } = await import('../src/utils/backupManager.ts');
+const {
+  applyBackupRestore,
+  collectBackupInventory,
+  inspectBackupBytes,
+  mergePluginHostPrefs,
+  requestPersistentStorage,
+  requestPersistentStorageOnce
+} = await import('../src/utils/backupManager.ts');
 const { setModelBridgeHooks, useModelProfileStore } = await import('../src/plugins/modelStore.ts');
 const { usePluginStore, pluginHost } = await import('../src/plugins/host.ts');
 const {
   PLUGIN_PREFS_STORAGE_KEY,
   createPluginBlobStorage,
+  loadAllLocalPluginRecords,
   loadPluginHostPrefs,
   saveLocalPluginRecord
 } = await import('../src/plugins/storage.ts');
-const { parseLocalPluginSingleJs, stripSingleRootDirectory } = await import('../src/plugins/localLoader.ts');
+const { parseLocalPluginSingleJs, stripSingleRootDirectory } = await import(
+  '../src/plugins/localLoader.ts'
+);
+const { useEditorStore } = await import('../src/store/useEditorStore.ts');
 
-// Helper: build a valid `.tgnn v2` binary buffer with valid IEEE CRC32
 function makeValidTgnnBytes(kind = 'seg', modelTag = 'test-dialect') {
   const headerSize = 64;
   const numLayers = 1;
@@ -167,28 +192,25 @@ function makeValidTgnnBytes(kind = 'seg', modelTag = 'test-dialect') {
   const buf = new Uint8Array(headerSize + payloadSize);
   const view = new DataView(buf.buffer);
 
-  // Magic 'TGNN'
   buf[0] = 0x54;
   buf[1] = 0x47;
   buf[2] = 0x4e;
   buf[3] = 0x4e;
-  view.setUint16(4, 2, true); // version v2
-  view.setUint16(6, kind === 'vad' ? 2 : 3, true); // arch_id
-  view.setUint32(8, 16000, true); // sampleRate
-  view.setUint16(12, 160, true); // hopSamples
-  view.setUint16(14, 13, true); // inDim
-  view.setUint16(16, 2, true); // outDim
-  view.setUint16(18, 16, true); // hiddenDim
+  view.setUint16(4, 2, true);
+  view.setUint16(6, kind === 'vad' ? 2 : 3, true);
+  view.setUint32(8, 16000, true);
+  view.setUint16(12, 160, true);
+  view.setUint16(14, 13, true);
+  view.setUint16(16, 2, true);
+  view.setUint16(18, 16, true);
   view.setUint16(20, numLayers, true);
   view.setUint32(24, weightBytes, true);
   view.setUint32(28, channelCount, true);
 
-  // Write payload bytes
   for (let i = headerSize; i < buf.length; i++) {
     buf[i] = (i * 17) & 0xff;
   }
 
-  // Compute IEEE CRC32 over payload
   let crc = 0xffffffff;
   for (let i = headerSize; i < buf.length; i++) {
     crc ^= buf[i];
@@ -209,7 +231,6 @@ test('isBackupableAppSettingKey includes TGrid preferences and excludes session/
   assert.equal(isBackupableAppSettingKey('textgrid_export_prefs_v1'), true);
   assert.equal(isBackupableAppSettingKey('tg_ipa_recent'), true);
 
-  // Excluded volatile / separate categories (corpus drafts live in separate IDB)
   assert.equal(isBackupableAppSettingKey('tg_last_session_v1'), false);
   assert.equal(isBackupableAppSettingKey('tgrid_last_dir_v1'), false);
   assert.equal(isBackupableAppSettingKey('tg_has_opened_v1'), false);
@@ -264,6 +285,7 @@ test('validateBackupManifestShape validates schema and rejects non-TGrid JSON', 
   assert.equal(valid.schemaVersion, 1);
   assert.equal(valid.includesSettings, true);
 
+  assert.throws(() => validateBackupManifestShape([]), /备份文件内容无效/);
   assert.throws(
     () => validateBackupManifestShape({ app: 'other', schemaVersion: 1 }),
     /不是 TGrid 备份文件/
@@ -275,6 +297,43 @@ test('validateBackupManifestShape validates schema and rejects non-TGrid JSON', 
 
   assert.equal(isZipSignature(new Uint8Array([0x50, 0x4b, 0x03, 0x04])), true);
   assert.equal(isZipSignature(new Uint8Array([0x7b, 0x22, 0x61, 0x22])), false);
+});
+
+test('sanitizePluginPrefs deeply sanitizes non-plain objects, corrupted arrays, and boolean dictionaries', () => {
+  assert.deepEqual(sanitizePluginPrefs([1, 2, 3]), {
+    enabledIds: [],
+    pinnedIds: [],
+    lastActivePluginId: null
+  });
+  assert.deepEqual(sanitizePluginPrefs('corrupted'), {
+    enabledIds: [],
+    pinnedIds: [],
+    lastActivePluginId: null
+  });
+
+  const fromCorruptArrays = sanitizePluginPrefs({
+    enabledIds: ['builtin.a', '', 123, null, 'builtin.a', '  builtin.b  '],
+    pinnedIds: ['p1', 'p2', 'p3', 'p4'],
+    lastActivePluginId: 999,
+    ribbonTabIds: 'not-an-array'
+  });
+  assert.deepEqual(fromCorruptArrays, {
+    enabledIds: ['builtin.a', 'builtin.b'],
+    pinnedIds: ['p1', 'p2', 'p3'],
+    lastActivePluginId: null
+  });
+
+  const fromBoolDict = sanitizePluginPrefs({
+    enabled: { 'plugin.alpha': true, 'plugin.beta': false, 'plugin.bad': 'yes' },
+    pinned: { 'plugin.alpha': true },
+    ribbonTabs: { 'plugin.alpha': true, 'plugin.beta': false }
+  });
+  assert.deepEqual(fromBoolDict, {
+    enabledIds: ['plugin.alpha'],
+    pinnedIds: ['plugin.alpha'],
+    lastActivePluginId: null,
+    ribbonTabIds: ['plugin.alpha']
+  });
 });
 
 test('mergePluginHostPrefs preserves and merges ribbonTabIds and knownRibbonPluginIds', () => {
@@ -308,7 +367,6 @@ test('mergePluginHostPrefs preserves and merges ribbonTabIds and knownRibbonPlug
 test('applyBackupRestore preserves model IDs, keeps repeated merge idempotent, restores ribbonTabIds & activeModels, and cleans blobs on overwrite', async () => {
   localStorage.clear();
 
-  // Register a dummy builtin plugin with a ribbonTab so rehydrateLocalPluginsFromStorage keeps its ribbonTabId
   pluginHost.registerBuiltinPlugin(
     {
       manifest: {
@@ -412,22 +470,27 @@ test('applyBackupRestore preserves model IDs, keeps repeated merge idempotent, r
     resetBuiltinModel: () => {}
   });
 
+  useEditorStore.getState().__resetRehydrateCalls?.();
+
   // First merge restore
   const res1 = await applyBackupRestore(bundle, 'merge');
   assert.equal(res1.restoredModels, 2);
   assert.equal(res1.restoredPluginSettings, 1);
   assert.equal(res1.needsReloadHint, true);
+  assert.equal(useEditorStore.getState().__rehydrateCalls, 1);
 
   const modelState1 = useModelProfileStore.getState();
   assert.equal(modelState1.profiles.length, 2);
-  assert.ok(modelState1.profiles.some((p) => p.id === 'mdl_seg_orig_001' && p.name === '温州话边界模型'));
-  assert.ok(modelState1.profiles.some((p) => p.id === 'mdl_vad_orig_002' && p.name === '温州话语音检测模型'));
-  // activeModels.segId activated because prior active was builtin (null); vadId remained builtin (null)
+  assert.ok(
+    modelState1.profiles.some((p) => p.id === 'mdl_seg_orig_001' && p.name === '温州话边界模型')
+  );
+  assert.ok(
+    modelState1.profiles.some((p) => p.id === 'mdl_vad_orig_002' && p.name === '温州话语音检测模型')
+  );
   assert.equal(modelState1.activeSegId, 'mdl_seg_orig_001');
   assert.equal(modelState1.activeVadId, null);
   assert.deepEqual(pushedBridgeCalls, [{ kind: 'seg', profileId: 'mdl_seg_orig_001' }]);
 
-  // Restored pluginPrefs (including ribbonTabIds) survived rehydrateLocalPluginsFromStorage!
   const storedPrefs = loadPluginHostPrefs();
   assert.ok(storedPrefs.ribbonTabIds?.includes('test.builtin-ribbon'));
   assert.ok(usePluginStore.getState().ribbonTabIds.includes('test.builtin-ribbon'));
@@ -479,6 +542,165 @@ test('applyBackupRestore preserves model IDs, keeps repeated merge idempotent, r
   assert.equal(useModelProfileStore.getState().activeSegId, null);
   assert.equal(useModelProfileStore.getState().activeVadId, 'mdl_vad_orig_002');
   assert.ok(localStorage.getItem(PLUGIN_PREFS_STORAGE_KEY));
+});
+
+test('applyBackupRestore overwrite explicitly removes PLUGIN_PREFS_STORAGE_KEY when !manifest.pluginPrefs, skips corrupted localPlugins, and guards collectBackupInventory', async () => {
+  localStorage.clear();
+  localStorage.setItem(
+    PLUGIN_PREFS_STORAGE_KEY,
+    JSON.stringify({ enabledIds: ['test.builtin-ribbon'], pinnedIds: ['test.builtin-ribbon'], lastActivePluginId: 'test.builtin-ribbon', ribbonTabIds: ['test.builtin-ribbon'] })
+  );
+
+  // Save a broken record missing manifest in memory store to verify collectBackupInventory optional chaining
+  await saveLocalPluginRecord({
+    id: 'local.broken-in-db',
+    manifest: undefined,
+    sourceCode: 'export const broken = 1;',
+    trustState: 'pending-trust',
+    trustedPermissions: [],
+    installedAt: Date.now()
+  });
+  const invBefore = await collectBackupInventory();
+  assert.ok(invBefore.localPluginBytes >= 10);
+
+  const rawBackupJson = new TextEncoder().encode(
+    JSON.stringify({
+      app: 'tgrid',
+      schemaVersion: BACKUP_SCHEMA_VERSION,
+      appVersion: '0.2.1',
+      createdAt: 1732920000000,
+      includesSettings: true,
+      includesAssets: true,
+      appSettings: { tg_ui_scale_v1: '1.2' },
+      localPlugins: [
+        { id: 'local.no-manifest', sourceCode: 'export default {}' },
+        { id: 'local.no-name', manifest: { id: 'local.no-name', name: '   ' }, sourceCode: 'x' },
+        { id: 'local.mismatch', manifest: { id: 'local.other', name: 'Mismatch' }, sourceCode: 'x' },
+        { id: '../evil', manifest: { id: '../evil', name: 'Traversal' }, sourceCode: 'x' },
+        {
+          id: 'local.good-restored',
+          manifest: {
+            id: 'local.good-restored',
+            version: '1.0.0',
+            name: 'Good Restored Plugin',
+            iconSvg: '<svg viewBox="0 0 16 16"></svg>'
+          },
+          sourceCode: 'export const plugin = {};',
+          installedAt: 1732920000000
+        }
+      ]
+    })
+  );
+
+  assert.equal(sanitizeBackupLocalPluginEntry({ id: 'a', sourceCode: 'x' }), null);
+
+  const inspected = await inspectBackupBytes(rawBackupJson, 'clean-overwrite.json');
+  assert.equal(inspected.localPluginCount, 1);
+  assert.equal(inspected.manifest.pluginPrefs, undefined);
+
+  const res = await applyBackupRestore(inspected, 'overwrite');
+  assert.equal(res.restoredAppSettings, 1);
+  assert.equal(res.restoredLocalPlugins, 1);
+
+  assert.equal(localStorage.getItem(PLUGIN_PREFS_STORAGE_KEY), null);
+  assert.deepEqual(usePluginStore.getState().pinnedIds, []);
+  assert.deepEqual(usePluginStore.getState().ribbonTabIds, []);
+
+  const recordsAfter = await loadAllLocalPluginRecords();
+  assert.equal(recordsAfter.length, 1);
+  assert.equal(recordsAfter[0].id, 'local.good-restored');
+  assert.equal(recordsAfter[0].trustState, 'pending-trust');
+});
+
+test('requestPersistentStorage allows manual retry even after requestPersistentStorageOnce failed', async () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let persistCalls = 0;
+  let grantedState = false;
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    writable: true,
+    value: {
+      storage: {
+        async persisted() {
+          return grantedState;
+        },
+        async persist() {
+          persistCalls += 1;
+          if (persistCalls >= 2) {
+            grantedState = true;
+          }
+          return grantedState;
+        }
+      }
+    }
+  });
+
+  try {
+    const first = await requestPersistentStorageOnce();
+    assert.equal(first, false);
+    const callsAfterFirst = persistCalls;
+    assert.ok(callsAfterFirst >= 1);
+
+    const silentRetry = await requestPersistentStorageOnce();
+    assert.equal(silentRetry, false);
+    assert.equal(persistCalls, callsAfterFirst);
+
+    const manualRetry = await requestPersistentStorage();
+    assert.equal(manualRetry, true);
+    assert.equal(persistCalls, callsAfterFirst + 1);
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', prevDescriptor);
+    } else {
+      delete globalThis.navigator;
+    }
+  }
+});
+
+test('sessionPersistence normalizes NFD/NFC paths and preserves Collection active sub-object index', () => {
+  localStorage.clear();
+  const nfcPath = '/Users/linguist/Corpus/01_m\u01CE.Collection';
+  const nfdPath = '/Users/linguist/Corpus/01_ma\u030C.Collection';
+  assert.equal(normalizePathKey(nfcPath), normalizePathKey(nfdPath));
+
+  savePersistedSession({
+    version: 1,
+    activeIndex: 1,
+    tabs: [
+      {
+        kind: 'single',
+        filePath: nfcPath,
+        collectionActiveIdx: 4,
+        audioFilePath: '/Users/linguist/Corpus/01_m\u01CE.wav',
+        viewDomain: { min: 0.5, max: 2.5 }
+      },
+      {
+        kind: 'single',
+        filePath: nfdPath,
+        collectionActiveIdx: 1
+      },
+      {
+        kind: 'corpus',
+        dirPath: '/Users/linguist/SessionA',
+        activeItemId: '02_\u1100\u1161'
+      }
+    ]
+  });
+
+  const loaded = loadPersistedSession();
+  assert.ok(loaded);
+  assert.equal(loaded.tabs.length, 2);
+  assert.equal(loaded.activeIndex, 0);
+  assert.equal(loaded.tabs[0].kind, 'single');
+  if (loaded.tabs[0].kind === 'single') {
+    assert.equal(loaded.tabs[0].collectionActiveIdx, 4);
+    assert.equal(loaded.tabs[0].audioFilePath, '/Users/linguist/Corpus/01_m\u01CE.wav');
+    assert.deepEqual(loaded.tabs[0].viewDomain, { min: 0.5, max: 2.5 });
+  }
+  if (loaded.tabs[1].kind === 'corpus') {
+    assert.equal(loaded.tabs[1].activeItemId, '02_\uAC00');
+  }
 });
 
 test('parseLocalPluginSingleJs statically parses manifest without executing top-level JS', async () => {

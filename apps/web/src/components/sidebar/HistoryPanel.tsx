@@ -4,6 +4,7 @@ import { useEditorStore } from '../../store/useEditorStore';
 import { UiIcon } from '../Icons';
 
 function formatClockTime(ts: number): string {
+  if (!Number.isFinite(ts)) return '';
   try {
     const d = new Date(ts);
     const hh = String(d.getHours()).padStart(2, '0');
@@ -17,6 +18,9 @@ function formatClockTime(ts: number): string {
 
 export const HistoryPanel: React.FC = () => {
   const history = useEditorStore((s) => s.history);
+  const activeTabId = useEditorStore((s) => s.activeTabId);
+  const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
+  const collectionActiveIdx = useEditorStore((s) => s.collectionActiveIdx);
   const mode = useEditorStore((s) => s.mode);
   const setMode = useEditorStore((s) => s.setMode);
   const undo = useEditorStore((s) => s.undo);
@@ -32,7 +36,13 @@ export const HistoryPanel: React.FC = () => {
   const canUndo = cursor >= 0;
   const canRedo = cursor < entries.length - 1;
   const futureCount = Math.max(0, entries.length - 1 - cursor);
-  const canJumpSaved = savedEntryId !== null && currentEntryId !== savedEntryId;
+  const hasSavedOnTimeline = useMemo(
+    () =>
+      savedEntryId !== null &&
+      (savedEntryId === baseline.id || entries.some((e) => e.id === savedEntryId)),
+    [savedEntryId, baseline.id, entries]
+  );
+  const canJumpSaved = hasSavedOnTimeline && currentEntryId !== savedEntryId;
   const isBaselineCurrent = cursor === -1;
   const isBaselineSaved = savedEntryId === baseline.id;
 
@@ -40,17 +50,27 @@ export const HistoryPanel: React.FC = () => {
   const [kbdCursor, setKbdCursor] = useState<number>(() => cursor);
   const [confirmClear, setConfirmClear] = useState(false);
 
+  const safeKbdCursor = Math.max(-1, Math.min(entries.length - 1, kbdCursor));
+
   const timelineRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setKbdCursor(cursor);
+    setHoverCursor(null);
     setConfirmClear(false);
     const raf = requestAnimationFrame(() => {
       const el = timelineRef.current?.querySelector<HTMLElement>('[data-hist-current="true"]');
       el?.scrollIntoView({ block: 'nearest' });
     });
     return () => cancelAnimationFrame(raf);
-  }, [cursor, entries.length]);
+  }, [
+    cursor,
+    entries.length,
+    baseline.id,
+    activeTabId,
+    corpusActiveEntryId,
+    collectionActiveIdx
+  ]);
 
   useEffect(() => {
     if (isReadOnly) {
@@ -84,11 +104,11 @@ export const HistoryPanel: React.FC = () => {
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
       e.stopPropagation();
-      let next = kbdCursor;
+      let next = safeKbdCursor;
       if (e.key === 'ArrowDown') {
-        next = Math.min(entries.length - 1, kbdCursor + 1);
+        next = Math.min(entries.length - 1, safeKbdCursor + 1);
       } else if (e.key === 'ArrowUp') {
-        next = Math.max(-1, kbdCursor - 1);
+        next = Math.max(-1, safeKbdCursor - 1);
       } else if (e.key === 'Home') {
         next = -1;
       } else if (e.key === 'End') {
@@ -103,13 +123,14 @@ export const HistoryPanel: React.FC = () => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       e.stopPropagation();
-      handleSelectCursor(kbdCursor);
+      handleSelectCursor(safeKbdCursor);
     }
   };
 
   const getOptionTooltip = useCallback(
     (targetCursor: number, entry?: HistoryEntry): string => {
-      const timeSuffix = entry ? ` · ${formatClockTime(entry.timestamp)}` : ` · ${formatClockTime(baseline.timestamp)}`;
+      const rawTime = entry ? formatClockTime(entry.timestamp) : formatClockTime(baseline.timestamp);
+      const timeSuffix = rawTime ? ` · ${rawTime}` : '';
       if (isReadOnly) {
         return targetCursor === cursor
           ? `当前状态${timeSuffix}（只读模式）`
@@ -131,8 +152,8 @@ export const HistoryPanel: React.FC = () => {
   );
 
   const activeDescendantId = useMemo(
-    () => (kbdCursor === -1 ? 'hist-opt-baseline' : `hist-opt-${kbdCursor}`),
-    [kbdCursor]
+    () => (safeKbdCursor === -1 ? 'hist-opt-baseline' : `hist-opt-${safeKbdCursor}`),
+    [safeKbdCursor]
   );
 
   return (
@@ -180,7 +201,7 @@ export const HistoryPanel: React.FC = () => {
               'hist-item',
               'is-baseline',
               isBaselineCurrent ? 'is-current' : 'is-past',
-              kbdCursor === -1 ? 'is-kbd-focus' : '',
+              safeKbdCursor === -1 ? 'is-kbd-focus' : '',
               hoverCursor === -1 && cursor >= 0 ? 'is-preview-target' : ''
             ]
               .filter(Boolean)
@@ -232,7 +253,6 @@ export const HistoryPanel: React.FC = () => {
             entries.map((entry, idx) => {
               const isCurrent = idx === cursor;
               const isPast = idx < cursor;
-              const isFuture = idx > cursor;
               const isSaved = savedEntryId === entry.id;
               const isPreviewUndo =
                 hoverCursor !== null && hoverCursor < cursor && idx > hoverCursor && idx <= cursor;
@@ -243,7 +263,7 @@ export const HistoryPanel: React.FC = () => {
               const rowClasses = [
                 'hist-item',
                 isCurrent ? 'is-current' : isPast ? 'is-past' : 'is-future',
-                kbdCursor === idx ? 'is-kbd-focus' : '',
+                safeKbdCursor === idx ? 'is-kbd-focus' : '',
                 isPreviewUndo ? 'is-preview-undo' : '',
                 isPreviewRedo ? 'is-preview-redo' : '',
                 isPreviewTarget ? 'is-preview-target' : ''
@@ -382,7 +402,7 @@ export const HistoryPanel: React.FC = () => {
                 className="compact hist-foot-btn"
                 disabled={!canJumpSaved}
                 title={
-                  savedEntryId === null
+                  !hasSavedOnTimeline
                     ? '保存锚点已不在当前历史时间线上'
                     : !canJumpSaved
                       ? '当前已处于最近一次保存状态'

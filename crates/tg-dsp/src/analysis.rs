@@ -179,6 +179,7 @@ impl AudioAnalysis {
     /// Find nearest waveform zero-crossing within `max_window_sec` around `t`.
     pub fn find_nearest_zero_crossing(&self, t: f64, max_window_sec: f64) -> f64 {
         if self.sample_rate == 0
+            || !self.offset.is_finite()
             || !t.is_finite()
             || !max_window_sec.is_finite()
             || max_window_sec < 0.0
@@ -190,36 +191,67 @@ impl AudioAnalysis {
         if len < 2 {
             return t;
         }
-        let center_f = ((t - self.offset) * sr).round();
-        if !center_f.is_finite() {
+        let rel_center = (t - self.offset) * sr;
+        let rel_lo = (t - max_window_sec - self.offset) * sr;
+        let rel_hi = (t + max_window_sec - self.offset) * sr;
+        if !rel_center.is_finite() || !rel_lo.is_finite() || !rel_hi.is_finite() {
             return t;
         }
-        let center_idx = center_f as isize;
-        let max_rad = ((max_window_sec * sr).ceil() as isize).max(2);
+        let lo_bound = (rel_lo.floor() as isize).saturating_sub(1).max(0);
+        let hi_bound = (rel_hi.ceil() as isize).min(len - 2);
+        if lo_bound > hi_bound {
+            return t;
+        }
+        let center_idx = (rel_center.floor() as isize).clamp(lo_bound, hi_bound);
+        let max_rad = (center_idx - lo_bound).max(hi_bound - center_idx);
+
+        let mut best_time: Option<f64> = None;
+        let mut best_dist = f64::INFINITY;
+        let mut stop_after: Option<isize> = None;
 
         for d in 0..=max_rad {
+            if let Some(limit_d) = stop_after {
+                if d > limit_d {
+                    break;
+                }
+            }
             let pair = [-d, d];
             let offsets: &[isize] = if d == 0 { &[0] } else { &pair };
             for &off in offsets {
                 let i = center_idx + off;
-                if i >= 0 && i + 1 < len {
+                if i >= lo_bound && i <= hi_bound {
                     let r0 = self.raw[i as usize];
                     let r1 = self.raw[(i + 1) as usize];
-                    let s0 = if r0.is_finite() { r0 as f64 } else { 0.0 };
-                    let s1 = if r1.is_finite() { r1 as f64 } else { 0.0 };
+                    if !r0.is_finite() || !r1.is_finite() {
+                        continue;
+                    }
+                    let s0 = r0 as f64;
+                    let s1 = r1 as f64;
+                    if s0 == 0.0 && s1 == 0.0 {
+                        continue;
+                    }
                     if (s0 <= 0.0 && s1 >= 0.0) || (s0 >= 0.0 && s1 <= 0.0) {
-                        let denom = (s1 - s0).abs();
-                        let frac = if denom > 1e-12 {
-                            (s0.abs() / denom).clamp(0.0, 1.0)
+                        let denom = s0.abs() + s1.abs();
+                        let raw_frac = if denom > 0.0 { s0.abs() / denom } else { 0.0 };
+                        let frac = if raw_frac.is_finite() {
+                            raw_frac.clamp(0.0, 1.0)
                         } else {
                             0.0
                         };
-                        return self.offset + (i as f64 + frac) / sr;
+                        let zc_time = self.offset + (i as f64 + frac) / sr;
+                        let dist = (zc_time - t).abs();
+                        if dist <= max_window_sec + 1e-12 && dist < best_dist {
+                            best_dist = dist;
+                            best_time = Some(zc_time);
+                            if stop_after.is_none() {
+                                stop_after = Some(d.saturating_add(1));
+                            }
+                        }
                     }
                 }
             }
         }
-        t
+        best_time.unwrap_or(t)
     }
 
     /// Compute SVG `<path d="...">` waveform envelope polygon across piecewise-linear band segments.

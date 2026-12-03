@@ -178,8 +178,19 @@ export const PreferencesModal: React.FC = () => {
   const [recoveryStats, setRecoveryStats] = useState<RecoveryStorageStats | null>(null);
   const [recoveryLoading, setRecoveryLoading] = useState(false);
   const [cleaningBackup, setCleaningBackup] = useState(false);
+
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const modalCardRef = useRef<HTMLDivElement>(null);
   const backdropPointerDownRef = useRef(false);
+  const suppressHistoryBlurRef = useRef(false);
+  const backupEscapeGuardRef = useRef<(() => boolean) | null>(null);
+
+  const preferencesOpenRef = useRef(preferencesOpen);
+  preferencesOpenRef.current = preferencesOpen;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const historyLimitRef = useRef(historyLimit);
+  historyLimitRef.current = historyLimit;
 
   const refreshRecoveryStats = useCallback(async () => {
     setRecoveryLoading(true);
@@ -203,6 +214,94 @@ export const PreferencesModal: React.FC = () => {
     void refreshRecoveryStats();
   }, [preferencesOpen, refreshRecoveryStats]);
 
+  // Register on initial mount (before parent App.tsx's window capture listener) so sub-view
+  // secondary confirmations, tooltips, and input drafts dismiss cleanly before closing PreferencesModal.
+  useEffect(() => {
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (!preferencesOpenRef.current) return;
+      if (e.key !== 'Escape') return;
+      if (isComposingEvent(e)) return;
+
+      // 1. Let shortcut key recorder handle Escape first
+      if (document.querySelector('.cust-key-btn.is-recording')) {
+        return;
+      }
+
+      // 2. Dismiss open select dropdown or tooltip inside preferences without closing modal
+      if (document.querySelector('.tg-select-menu')) {
+        return;
+      }
+
+      // 3. Focused sub-inputs inside PreferencesModal
+      const activeEl = document.activeElement;
+      if (activeEl instanceof HTMLInputElement && modalCardRef.current?.contains(activeEl)) {
+        if (activeEl.classList.contains('pref-hist-input')) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          suppressHistoryBlurRef.current = true;
+          setHistoryLimitText(String(historyLimitRef.current));
+          activeEl.blur();
+          return;
+        }
+        if (activeEl.classList.contains('cust-key-search') && activeEl.value.length > 0) {
+          return;
+        }
+        if (activeEl.classList.contains('prefs-search-input') && searchQueryRef.current.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          setSearchQuery('');
+          return;
+        }
+      }
+
+      // 4. BackupSettingsView secondary restore confirmation preview (or in-flight restore)
+      if (backupEscapeGuardRef.current?.()) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
+
+      // 5. CustomizePanel secondary shortcut-conflict confirmation banner
+      const conflictBanner = modalCardRef.current?.querySelector<HTMLElement>(
+        '.cust-conflict-banner'
+      );
+      if (conflictBanner) {
+        const buttons = conflictBanner.querySelectorAll<HTMLButtonElement>('button');
+        const cancelBtn = buttons[buttons.length - 1];
+        if (cancelBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          cancelBtn.click();
+          return;
+        }
+      }
+
+      // 6. Active cross-section search filter (even when focus moved off search input)
+      if (searchQueryRef.current.trim().length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setSearchQuery('');
+        return;
+      }
+
+      // 7. Finally close PreferencesModal
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      useEditorStore.getState().setPreferencesOpen(false);
+    };
+
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onCaptureKeyDown, true);
+    };
+  }, []);
+
   const handleClearExpiredBackups = async () => {
     if (cleaningBackup) return;
     setCleaningBackup(true);
@@ -225,6 +324,10 @@ export const PreferencesModal: React.FC = () => {
   };
 
   const commitHistoryLimit = () => {
+    if (suppressHistoryBlurRef.current) {
+      suppressHistoryBlurRef.current = false;
+      return;
+    }
     const parsed = Number(historyLimitText);
     if (!Number.isFinite(parsed)) {
       setHistoryLimitText(String(historyLimit));
@@ -452,16 +555,21 @@ export const PreferencesModal: React.FC = () => {
             aria-label="自定义操作历史上限步数"
             value={historyLimitText}
             onChange={(e) => setHistoryLimitText(e.target.value)}
+            onFocus={() => {
+              suppressHistoryBlurRef.current = false;
+            }}
             onBlur={commitHistoryLimit}
             onKeyDown={(e) => {
               if (isComposingEvent(e)) return;
               if (e.key === 'Enter' || e.code === 'NumpadEnter') {
                 e.preventDefault();
                 e.stopPropagation();
+                suppressHistoryBlurRef.current = false;
                 (e.target as HTMLInputElement).blur();
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
+                suppressHistoryBlurRef.current = true;
                 setHistoryLimitText(String(historyLimit));
                 (e.target as HTMLInputElement).blur();
               }
@@ -681,12 +789,14 @@ export const PreferencesModal: React.FC = () => {
       }}
       onClick={(e) => {
         if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          setPreferencesOpen(false);
+          if (!backupEscapeGuardRef.current?.()) {
+            setPreferencesOpen(false);
+          }
         }
         backdropPointerDownRef.current = false;
       }}
     >
-      <div className="modal-card prefs-modal-card">
+      <div ref={modalCardRef} className="modal-card prefs-modal-card">
         <div className="prefs-head">
           <span id="prefs-modal-title" className="prefs-title">
             <UiIcon name="gear" size={14} />
@@ -818,7 +928,9 @@ export const PreferencesModal: React.FC = () => {
                 {preferencesSection === 'shortcuts' && (
                   <CustomizePanel sectionOnly="shortcuts" embedded />
                 )}
-                {preferencesSection === 'backup' && <BackupSettingsView />}
+                {preferencesSection === 'backup' && (
+                  <BackupSettingsView escapeGuardRef={backupEscapeGuardRef} />
+                )}
               </>
             )}
           </div>

@@ -22,8 +22,9 @@ import {
   extractVadTrack,
   getCachedVadTracks,
   getDefaultVadTarget,
+  invalidateVadCache,
   postprocessVadTracks,
-  snapVadSegmentsZeroCrossing,
+  snapVadSegmentsZeroCrossing as rawSnapVadSegmentsZeroCrossing,
   type RuleFeatureTrack,
   type VadExtractProgress,
   type VadLabelConfig,
@@ -159,10 +160,11 @@ import {
 } from './components/ScoreStage';
 import { RightSidebar, type RightSidebarHandle } from './components/sidebar/RightSidebar';
 import {
-  VadPanel,
+  VadPanel as RawVadPanel,
   type VadOpenOptions,
   type VadScopeMode
 } from './components/sidebar/VadPanel';
+import { findSmartTieBarSplit } from './components/useIpaIme';
 import { IpaDock } from './components/IpaDock';
 import { ExportModal } from './components/ExportModal';
 import { PosterModal } from './components/PosterModal';
@@ -201,7 +203,12 @@ import {
   type DropIntakePlan,
   type DropOpenUnit
 } from './utils/dropIntake';
-import { hasAnyCustomStyle, hasCustomLayoutPrefs } from './style/palettes';
+import {
+  cloneStyleDocument,
+  createDefaultStyleDocument,
+  hasAnyCustomStyle,
+  hasCustomLayoutPrefs
+} from './style/palettes';
 import { propagateStylesOnTierChange, reconcileStyleDocument } from './style/reconcileStyle';
 import {
   extractProjectFromSvgText,
@@ -214,8 +221,24 @@ import { PluginModalHost } from './components/PluginModalHost';
 import {
   clearPluginHostBridgeHooks,
   initializePluginHost,
-  setPluginHostBridgeHooks
+  setPluginHostBridgeHooks,
+  useModelProfileStore
 } from './plugins';
+
+const VadPanel = RawVadPanel as React.ComponentType<
+  React.ComponentProps<typeof RawVadPanel> & {
+    writeLockedReason?: string | null;
+    extractIncomplete?: boolean;
+  }
+>;
+
+const snapVadSegmentsZeroCrossing = rawSnapVadSegmentsZeroCrossing as unknown as (
+  segments: ReadonlyArray<{ start: number; end: number }>,
+  scopeStart: number,
+  scopeEnd: number,
+  snapFn: (t: number) => number | Promise<number>,
+  minIntervalSecOrOpts?: number | { minIntervalSec?: number; signal?: AbortSignal }
+) => Promise<Array<{ start: number; end: number }>>;
 
 interface CorpusDiskProjectBaseline {
   tierTemplate: CorpusTierTemplateItem[];
@@ -488,7 +511,7 @@ function decodeUtf8(bytes: Uint8Array): string {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
-function formatStyleReconcileNote(report: ReconcileReport): string {
+function formatStyleReconcileNote(report: Pick<ReconcileReport, 'fuzzyMatches' | 'orphanedCount'>): string {
   const parts: string[] = [];
   if (report.fuzzyMatches > 0) {
     parts.push(`自动对账找回 ${report.fuzzyMatches} 处微调标注`);
@@ -497,6 +520,239 @@ function formatStyleReconcileNote(report: ReconcileReport): string {
     parts.push(`${report.orphanedCount} 处失配样式已暂存`);
   }
   return parts.join('，');
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function buildMergedCollectionStylesForTab(
+  tab: TabRecord,
+  st: ReturnType<typeof useEditorStore.getState>
+): Record<number, StyleDocument> {
+  const isActive = tab.id === st.activeTabId;
+  const colTgs = isActive ? st.collectionTgs : tab.collectionTgs;
+  const activeIdx = isActive ? st.collectionActiveIdx : tab.collectionActiveIdx;
+  const activeStyle = isActive ? st.styleDoc : tab.styleDoc;
+  const storedMap = isActive ? st.collectionItemStyles : tab.collectionItemStyles;
+  const colHistories = isActive ? st.collectionHistories : tab.collectionHistories;
+  const merged: Record<number, StyleDocument> = {};
+
+  for (let i = 0; i < colTgs.length; i++) {
+    if (storedMap && storedMap[i]) {
+      merged[i] = cloneStyleDocument(storedMap[i]);
+      continue;
+    }
+    const tl = colHistories?.[i];
+    if (tl) {
+      const snap = tl.cursor < 0 ? tl.baseline.snapshot : tl.entries[tl.cursor]?.snapshot;
+      if (snap?.styleDoc) {
+        merged[i] = cloneStyleDocument(snap.styleDoc);
+        continue;
+      }
+    }
+    merged[i] = createDefaultStyleDocument();
+  }
+  if (colTgs.length > 0 && activeIdx >= 0 && activeIdx < colTgs.length) {
+    merged[activeIdx] = cloneStyleDocument(activeStyle);
+  }
+  return merged;
+}
+
+function serializeCollectionStyleSidecar(
+  colTgs: readonly TextGrid[],
+  itemStyles: Record<number, StyleDocument>,
+  activeIdx: number,
+  activeStyle: StyleDocument
+): string {
+  const primary = itemStyles[0] ?? itemStyles[activeIdx] ?? activeStyle;
+  const baseObj = JSON.parse(serializeStyleSidecar(primary)) as Record<string, unknown>;
+  baseObj.collectionStyles = colTgs.map((tgItem, idx) => ({
+    index: idx,
+    name: tgItem?.name ?? '',
+    styleDoc: JSON.parse(
+      serializeStyleSidecar(itemStyles[idx] ?? createDefaultStyleDocument())
+    ) as Record<string, unknown>
+  }));
+  return JSON.stringify(baseObj, null, 2);
+}
+
+function parseStyleSidecarForTabPayload(
+  rawText: string,
+  activeTg: TextGrid,
+  collectionTgs?: readonly TextGrid[],
+  activeIdx = 0
+): {
+  ok: boolean;
+  activeStyle: StyleDocument;
+  collectionItemStyles?: Record<number, StyleDocument>;
+  note: string;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, activeStyle: createDefaultStyleDocument(), note: '' };
+  }
+  let rawObj: unknown;
+  try {
+    rawObj = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, activeStyle: createDefaultStyleDocument(), note: '' };
+  }
+  if (!isPlainRecord(rawObj)) {
+    return { ok: false, activeStyle: createDefaultStyleDocument(), note: '' };
+  }
+
+  const colTgs = collectionTgs ?? [];
+  if (colTgs.length > 0 && (Array.isArray(rawObj.collectionStyles) || isPlainRecord(rawObj.collectionItemStyles))) {
+    const reconciledMap: Record<number, StyleDocument> = {};
+    const aggReport = { exactMatches: 0, fuzzyMatches: 0, orphanedCount: 0 };
+    const usedIndices = new Set<number>();
+
+    if (Array.isArray(rawObj.collectionStyles)) {
+      rawObj.collectionStyles.forEach((entry, arrIdx) => {
+        if (!isPlainRecord(entry)) return;
+        const candidateDoc = isPlainRecord(entry.styleDoc)
+          ? parseStyleSidecar(entry.styleDoc)
+          : parseStyleSidecar(entry);
+        if (!candidateDoc) return;
+        let targetIdx =
+          typeof entry.index === 'number' &&
+          Number.isInteger(entry.index) &&
+          entry.index >= 0 &&
+          entry.index < colTgs.length
+            ? entry.index
+            : -1;
+        const entryName = typeof entry.name === 'string' ? entry.name.trim() : '';
+        if (targetIdx < 0 && entryName) {
+          targetIdx = colTgs.findIndex(
+            (t, idx) => !usedIndices.has(idx) && t.name.trim() === entryName
+          );
+        }
+        if (targetIdx < 0 && arrIdx < colTgs.length && !usedIndices.has(arrIdx)) {
+          targetIdx = arrIdx;
+        }
+        if (targetIdx < 0 || targetIdx >= colTgs.length) return;
+        usedIndices.add(targetIdx);
+        const { doc: rec, report } = reconcileStyleDocument(candidateDoc, colTgs[targetIdx]);
+        reconciledMap[targetIdx] = rec;
+        aggReport.exactMatches += report.exactMatches;
+        aggReport.fuzzyMatches += report.fuzzyMatches;
+        aggReport.orphanedCount += report.orphanedCount;
+      });
+    } else if (isPlainRecord(rawObj.collectionItemStyles)) {
+      for (const [k, val] of Object.entries(rawObj.collectionItemStyles)) {
+        const idx = Number(k);
+        if (!Number.isInteger(idx) || idx < 0 || idx >= colTgs.length) continue;
+        const candidateDoc = parseStyleSidecar(val);
+        if (!candidateDoc) continue;
+        usedIndices.add(idx);
+        const { doc: rec, report } = reconcileStyleDocument(candidateDoc, colTgs[idx]);
+        reconciledMap[idx] = rec;
+        aggReport.exactMatches += report.exactMatches;
+        aggReport.fuzzyMatches += report.fuzzyMatches;
+        aggReport.orphanedCount += report.orphanedCount;
+      }
+    }
+
+    if (usedIndices.size === 0) {
+      const fallbackSingle = parseStyleSidecar(rawObj);
+      if (!fallbackSingle) {
+        return { ok: false, activeStyle: createDefaultStyleDocument(), note: '' };
+      }
+      const safeIdx = Math.max(0, Math.min(colTgs.length - 1, activeIdx));
+      const { doc: rec, report } = reconcileStyleDocument(fallbackSingle, colTgs[safeIdx] ?? activeTg);
+      return {
+        ok: true,
+        activeStyle: rec,
+        collectionItemStyles: { [safeIdx]: rec },
+        note: formatStyleReconcileNote(report)
+      };
+    }
+
+    for (let i = 0; i < colTgs.length; i++) {
+      if (!reconciledMap[i]) {
+        reconciledMap[i] = createDefaultStyleDocument();
+      }
+    }
+    const safeIdx = Math.max(0, Math.min(colTgs.length - 1, activeIdx));
+    return {
+      ok: true,
+      activeStyle: reconciledMap[safeIdx] ?? createDefaultStyleDocument(),
+      collectionItemStyles: reconciledMap,
+      note: formatStyleReconcileNote(aggReport)
+    };
+  }
+
+  const parsedSingle = parseStyleSidecar(rawObj);
+  if (!parsedSingle) {
+    return { ok: false, activeStyle: createDefaultStyleDocument(), note: '' };
+  }
+  const targetTg = colTgs.length > 0 ? (colTgs[activeIdx] ?? activeTg) : activeTg;
+  const { doc: reconciled, report } = reconcileStyleDocument(parsedSingle, targetTg);
+  return {
+    ok: true,
+    activeStyle: reconciled,
+    ...(colTgs.length > 0 ? { collectionItemStyles: { [activeIdx]: reconciled } } : {}),
+    note: formatStyleReconcileNote(report)
+  };
+}
+
+const TEXT_LIKE_INPUT_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password']);
+
+function tryInsertIpaIntoPlainEditableElement(
+  el: Element | null,
+  sym: string,
+  isTieBar = false
+): 'inserted' | 'blocked-readonly' | 'not-applicable' {
+  if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) {
+    return 'not-applicable';
+  }
+  if (el.classList.contains('inline-editor') || el.closest('.inline-editor')) {
+    return 'not-applicable';
+  }
+  if (el instanceof HTMLInputElement) {
+    const inputType = (el.type || 'text').toLowerCase();
+    if (!TEXT_LIKE_INPUT_TYPES.has(inputType)) {
+      return 'not-applicable';
+    }
+  }
+  if (el.disabled || el.readOnly) {
+    return 'blocked-readonly';
+  }
+
+  const curVal = el.value ?? '';
+  const start = el.selectionStart ?? curVal.length;
+  const end = el.selectionEnd ?? curVal.length;
+  let nextVal = '';
+  let nextCaret = start + sym.length;
+  if (isTieBar && start === end) {
+    const split = findSmartTieBarSplit(curVal.slice(0, start));
+    if (split) {
+      nextVal = curVal.slice(0, split.splitAt) + sym + curVal.slice(split.splitAt);
+      nextCaret = start + sym.length;
+    } else {
+      nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+    }
+  } else {
+    nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+  }
+
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const nativeValueSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeValueSetter) {
+    nativeValueSetter.call(el, nextVal);
+  } else {
+    el.value = nextVal;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  el.focus();
+  try {
+    el.setSelectionRange(nextCaret, nextCaret);
+  } catch {
+    // ignore selection range errors on specialized input types
+  }
+  return 'inserted';
 }
 
 function getPathBaseName(filePath: string): string {
@@ -552,6 +808,11 @@ export function App() {
   const bulkDropPreloadedBytesRef = useRef<Map<string, Uint8Array>>(new Map());
   const [exportingCorpusZip, setExportingCorpusZip] = useState(false);
   const [splitModalState, setSplitModalState] = useState<SplitEqualDialogState | null>(null);
+  const splitModalOwnerRef = useRef<{
+    tabId: string;
+    corpusEntryId: string | null;
+    collectionActiveIdx: number;
+  } | null>(null);
   const splitModalRunSeqRef = useRef(0);
 
   const [corpusSaveProgress, setCorpusSaveProgress] = useState<{ done: number; total: number } | null>(null);
@@ -706,6 +967,7 @@ export function App() {
   const releaseAudioSessionResources = useCallback((sessionId: number) => {
     stageRef.current?.pruneSpecCacheForSession(sessionId);
     prunePolarSpecCacheForSession(sessionId);
+    invalidateVadCache(sessionId);
     void getPlatformBridge()
       .removeAudioSession(sessionId)
       .catch(() => {});
@@ -1584,33 +1846,75 @@ export function App() {
     async (
       projectId: string,
       adapter: CorpusWorkspaceAdapter,
-      item: CorpusItemRecord
+      item: CorpusItemRecord,
+      targetTg?: TextGrid | null
     ): Promise<CorpusAudioCacheEntry | null> => {
-      const hit = corpusAudioCache.get(projectId, item.id);
-      if (hit) return hit;
-
-      const inflightKey = `${projectId}::${item.id}`;
-      const existingPromise = corpusAudioInflightRef.current.get(inflightKey);
-      if (existingPromise) return existingPromise;
-
-      const task = (async (): Promise<CorpusAudioCacheEntry | null> => {
-        const bytes = await adapter.readFile(item.audioRelPath);
-        const ctx = playerRef.current!.ensureContext(false);
-        const { buffer, mono } = await decodeAudioPure(ctx, bytes);
+      const buildAnalysisForOffset = async (
+        buffer: AudioBuffer,
+        mono: Float32Array,
+        offset: number
+      ): Promise<AudioAnalysisSummary> => {
         const bridge = getPlatformBridge();
         const nativePath = adapter.resolveNativePath(item.audioRelPath);
-
         let analysis: AudioAnalysisSummary | null = null;
         if (nativePath && item.audioRelPath.toLowerCase().endsWith('.wav')) {
           try {
-            analysis = await bridge.loadWavFileSession(nativePath, 0);
+            analysis = await bridge.loadWavFileSession(nativePath, offset);
           } catch {
             analysis = null;
           }
         }
         if (!analysis) {
-          analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, 0);
+          analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, offset);
         }
+        return analysis;
+      };
+
+      const ensureEntryAligned = async (
+        entry: CorpusAudioCacheEntry
+      ): Promise<CorpusAudioCacheEntry | null> => {
+        if (targetTg === undefined) return entry;
+        const desiredOffset = resolveAlignedAudioOffset(targetTg, entry.buffer.duration, 0);
+        if (Math.abs((entry.analysis?.offset ?? 0) - desiredOffset) <= 1e-6) {
+          return entry;
+        }
+        const nextAnalysis = await buildAnalysisForOffset(entry.buffer, entry.mono, desiredOffset);
+        if (!getCorpusAdapter(projectId)) {
+          releaseAudioSessionResources(nextAnalysis.sessionId);
+          return null;
+        }
+        if (entry.analysis && entry.analysis.sessionId !== nextAnalysis.sessionId) {
+          releaseAudioSessionResources(entry.analysis.sessionId);
+        }
+        return corpusAudioCache.set(projectId, item.id, {
+          buffer: entry.buffer,
+          mono: entry.mono,
+          analysis: nextAnalysis
+        });
+      };
+
+      const hit = corpusAudioCache.get(projectId, item.id);
+      if (hit) {
+        return ensureEntryAligned(hit);
+      }
+
+      const inflightKey = `${projectId}::${item.id}`;
+      const existingPromise = corpusAudioInflightRef.current.get(inflightKey);
+      if (existingPromise) {
+        const awaited = await existingPromise;
+        return awaited ? ensureEntryAligned(awaited) : null;
+      }
+
+      const task = (async (): Promise<CorpusAudioCacheEntry | null> => {
+        const bytes = await adapter.readFile(item.audioRelPath);
+        const ctx = playerRef.current!.ensureContext(false);
+        const { buffer, mono } = await decodeAudioPure(ctx, bytes);
+        const effectiveTg =
+          targetTg !== undefined
+            ? targetTg
+            : (corpusDraftManager.getDraft(projectId, item.id)?.tg ?? null);
+        const alignedOffset = resolveAlignedAudioOffset(effectiveTg, buffer.duration, 0);
+        const analysis = await buildAnalysisForOffset(buffer, mono, alignedOffset);
 
         if (!getCorpusAdapter(projectId)) {
           releaseAudioSessionResources(analysis.sessionId);
@@ -1622,7 +1926,8 @@ export function App() {
 
       corpusAudioInflightRef.current.set(inflightKey, task);
       try {
-        return await task;
+        const created = await task;
+        return created ? ensureEntryAligned(created) : null;
       } finally {
         corpusAudioInflightRef.current.delete(inflightKey);
       }
@@ -1746,30 +2051,6 @@ export function App() {
       if (!adapter) return;
       const projectId = corpus.projectId;
 
-      const hasAudio = Boolean(item.audioRelPath);
-      let audioEntry: CorpusAudioCacheEntry | null = hasAudio
-        ? corpusAudioCache.get(projectId, itemId) ?? null
-        : null;
-      if (hasAudio && !audioEntry) {
-        useEditorStore.getState().setAudioLoadingForTab(tabId, true);
-        try {
-          audioEntry = await loadCorpusAudioEntry(projectId, adapter, item);
-        } catch (err) {
-          if (corpusLoadSeqRef.current.get(tabId) === seq) {
-            useEditorStore.getState().setAudioLoadingForTab(tabId, false);
-            showToast(`加载音频失败 (${item.audioRelPath})：${String(err)}`, true);
-          }
-          return;
-        }
-      }
-
-      if (corpusLoadSeqRef.current.get(tabId) !== seq) {
-        return;
-      }
-      if (hasAudio && !audioEntry) {
-        return;
-      }
-
       const bridge = getPlatformBridge();
       let tg: TextGrid | null = null;
       let fileFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
@@ -1841,6 +2122,37 @@ export function App() {
         }
       }
 
+      const hasAudio = Boolean(item.audioRelPath);
+      let audioEntry: CorpusAudioCacheEntry | null = null;
+      if (hasAudio) {
+        const cachedHit = corpusAudioCache.get(projectId, itemId);
+        const needsAsyncLoad =
+          !cachedHit ||
+          Math.abs(
+            (cachedHit.analysis?.offset ?? 0) -
+              resolveAlignedAudioOffset(tg, cachedHit.buffer.duration, 0)
+          ) > 1e-6;
+        if (needsAsyncLoad) {
+          useEditorStore.getState().setAudioLoadingForTab(tabId, true);
+        }
+        try {
+          audioEntry = await loadCorpusAudioEntry(projectId, adapter, item, tg);
+        } catch (err) {
+          if (corpusLoadSeqRef.current.get(tabId) === seq) {
+            useEditorStore.getState().setAudioLoadingForTab(tabId, false);
+            showToast(`加载音频失败 (${item.audioRelPath})：${String(err)}`, true);
+          }
+          return;
+        }
+      }
+
+      if (corpusLoadSeqRef.current.get(tabId) !== seq) {
+        return;
+      }
+      if (hasAudio && !audioEntry) {
+        return;
+      }
+
       if (!tg) {
         const latestCorpus = useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus ?? corpus;
         let vadBounds = null;
@@ -1893,6 +2205,10 @@ export function App() {
         ? audioEntry.buffer.duration
         : Math.max(0, tg.xmax - tg.xmin);
 
+      const alignedAudioOffset = audioEntry
+        ? resolveAlignedAudioOffset(tg, audioEntry.buffer.duration, 0)
+        : 0;
+
       if (audioEntry) {
         setTabAudioBuffer(tabId, audioEntry.buffer);
       } else {
@@ -1914,7 +2230,7 @@ export function App() {
         selection,
         playRange,
         audioName: audioEntry ? item.audioRelPath : '',
-        audioOffset: 0,
+        audioOffset: alignedAudioOffset,
         audioDuration: audioEntry ? audioEntry.buffer.duration : 0,
         audioSampleRate: audioEntry ? audioEntry.buffer.sampleRate : 0,
         analysis: audioEntry ? audioEntry.analysis : null,
@@ -1948,7 +2264,7 @@ export function App() {
 
       if (useEditorStore.getState().activeTabId === tabId) {
         if (audioEntry) {
-          playerRef.current?.setBuffer(audioEntry.buffer, 0);
+          playerRef.current?.setBuffer(audioEntry.buffer, alignedAudioOffset);
           setAudioBuffer(audioEntry.buffer);
           const shouldAutoPlay = opts?.autoPlayOverride ?? latestCorpus.options.autoPlay;
           if (shouldAutoPlay) {
@@ -3198,59 +3514,99 @@ export function App() {
           corpusDraftManager.setProjectIndexDirty(projectId, true);
         }
 
+        const resolveMetaOverrides = (
+          itemId: string,
+          existingDraft: CorpusItemDraft | null | undefined,
+          fallbackItem: CorpusItemRecord
+        ): { statusOverride?: CorpusItemStatus; noteOverride?: string } => {
+          const curTabForMeta = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          const liveItem = curTabForMeta?.corpus?.itemMap[itemId] ?? fallbackItem;
+          const diskBaseItem = corpusDiskItemsRef.current.get(projectId)?.[itemId];
+          const candidateStatus = existingDraft?.statusOverride ?? liveItem.status;
+          const statusOverride =
+            existingDraft?.statusOverride !== undefined
+              ? existingDraft.statusOverride
+              : diskBaseItem && candidateStatus !== diskBaseItem.status
+                ? candidateStatus
+                : undefined;
+          const candidateNote = existingDraft?.noteOverride ?? liveItem.note;
+          const noteOverride =
+            existingDraft?.noteOverride !== undefined
+              ? existingDraft.noteOverride
+              : diskBaseItem && candidateNote !== diskBaseItem.note
+                ? candidateNote
+                : undefined;
+          return { statusOverride, noteOverride };
+        };
+
+        // 在第 1 个 await 之前先同步处理当前激活词条，严防异步中途切走标签页后误调 commitTgMutation
+        const activeRecord = activeItemId ? corpus.itemMap[activeItemId] : undefined;
+        if (activeRecord) {
+          if (activeRecord.missing || activeRecord.parseError) {
+            skippedErrorCount += 1;
+          } else {
+            const curSt = useEditorStore.getState();
+            if (curSt.activeTabId === tabId) {
+              const res = applyBatchDeleteTierToTg(curSt.tg, spec);
+              if (res.status === 'skipped-last-tier') {
+                skippedLastTierCount += 1;
+              } else if (res.status === 'skipped-not-found') {
+                skippedNotFoundCount += 1;
+              } else {
+                const activeMap = buildDeleteMap(curSt.tg.tiers.length, res.deletedIndex);
+                const nextCount = curSt.tg.tiers.length - 1;
+                const nextHidden = curSt.hiddenTierIndices
+                  .filter((i) => i !== res.deletedIndex)
+                  .map((i) => (i > res.deletedIndex ? i - 1 : i))
+                  .filter((i) => i >= 0 && i < nextCount);
+                const ok = curSt.commitTgMutation(
+                  (draft, ctx) => {
+                    if (draft.tiers.length <= 1 || !draft.tiers[res.deletedIndex]) return false;
+                    draft.tiers.splice(res.deletedIndex, 1);
+                    ctx.setNextHiddenTiers(nextHidden);
+                    ctx.setNextSelection(null);
+                  },
+                  null,
+                  {
+                    type: 'delete-tier',
+                    title: '批量删除层级',
+                    detail: `${formatQuote(tierLabel)} · 词库批量操作`,
+                    icon: 'trash',
+                    tierName: tierLabel
+                  },
+                  (prevStyle, prevTg, nextTg) =>
+                    propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
+                );
+                if (ok) {
+                  stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
+                  deletedCount += 1;
+                }
+              }
+            }
+          }
+        }
+
         const remappedInactiveStyles: Record<string, CorpusItemStyleOverrides | undefined> = {};
         let inactiveStyleTouched = false;
 
         for (const item of corpus.items) {
+          if (item.id === activeItemId) continue;
+
+          const liveTabBefore = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabBefore ||
+            liveTabBefore.kind !== 'corpus' ||
+            liveTabBefore.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
+
           if (item.missing || item.parseError) {
             skippedErrorCount += 1;
             continue;
           }
 
-          if (item.id === activeItemId) {
-            const curSt = useEditorStore.getState();
-            const res = applyBatchDeleteTierToTg(curSt.tg, spec);
-            if (res.status === 'skipped-last-tier') {
-              skippedLastTierCount += 1;
-              continue;
-            }
-            if (res.status === 'skipped-not-found') {
-              skippedNotFoundCount += 1;
-              continue;
-            }
-            const activeMap = buildDeleteMap(curSt.tg.tiers.length, res.deletedIndex);
-            const nextCount = curSt.tg.tiers.length - 1;
-            const nextHidden = curSt.hiddenTierIndices
-              .filter((i) => i !== res.deletedIndex)
-              .map((i) => (i > res.deletedIndex ? i - 1 : i))
-              .filter((i) => i >= 0 && i < nextCount);
-            const ok = curSt.commitTgMutation(
-              (draft, ctx) => {
-                if (draft.tiers.length <= 1 || !draft.tiers[res.deletedIndex]) return false;
-                draft.tiers.splice(res.deletedIndex, 1);
-                ctx.setNextHiddenTiers(nextHidden);
-                ctx.setNextSelection(null);
-              },
-              null,
-              {
-                type: 'delete-tier',
-                title: '批量删除层级',
-                detail: `${formatQuote(tierLabel)} · 词库批量操作`,
-                icon: 'trash',
-                tierName: tierLabel
-              },
-              (prevStyle, prevTg, nextTg) =>
-                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
-            );
-            if (ok) {
-              stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
-              deletedCount += 1;
-            }
-            continue;
-          }
-
-          const curCorpusForStyle =
-            useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus ?? corpus;
+          const curCorpusForStyle = liveTabBefore.corpus;
           const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
 
           const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
@@ -3278,10 +3634,13 @@ export function App() {
             }
             const now = Date.now();
             const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
+            const metaOv = resolveMetaOverrides(item.id, existingDraft, item);
             const nextDraft: CorpusItemDraft = {
               ...existingDraft,
               tg: res.tg,
               ipaPreview: nextPreview,
+              statusOverride: metaOv.statusOverride,
+              noteOverride: metaOv.noteOverride,
               updatedAt: now
             };
             corpusDraftManager.setDraft(projectId, nextDraft);
@@ -3322,15 +3681,20 @@ export function App() {
             skippedErrorCount += 1;
             continue;
           }
+          const liveTabMid = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabMid ||
+            liveTabMid.kind !== 'corpus' ||
+            liveTabMid.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
           if (!tgBytes || tgBytes.length === 0) {
             if (prevItemOverride) {
-              const tplLen = (
-                useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus?.tierTemplate ??
-                corpus.tierTemplate
-              ).length;
+              const tplLen = (liveTabMid.corpus.tierTemplate ?? corpus.tierTemplate).length;
               if (tplLen > 1 && tierIndex < tplLen) {
                 remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                  curCorpusForStyle.sharedStyle,
+                  liveTabMid.corpus.sharedStyle,
                   prevItemOverride,
                   null,
                   null,
@@ -3360,6 +3724,15 @@ export function App() {
             continue;
           }
 
+          const liveTabAfterParse = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabAfterParse ||
+            liveTabAfterParse.kind !== 'corpus' ||
+            liveTabAfterParse.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
+
           const baseFp: CorpusFileFingerprint | null = diskStat.exists
             ? { size: diskStat.size, modifiedMs: diskStat.modifiedMs }
             : { size: tgBytes.byteLength, modifiedMs: 0 };
@@ -3378,7 +3751,7 @@ export function App() {
           if (prevItemOverride) {
             const itemMap = buildDeleteMap(parsedTg.tiers.length, res.deletedIndex);
             remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-              curCorpusForStyle.sharedStyle,
+              liveTabAfterParse.corpus.sharedStyle,
               prevItemOverride,
               parsedTg,
               res.tg,
@@ -3389,6 +3762,7 @@ export function App() {
 
           const now = Date.now();
           const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
+          const metaOv = resolveMetaOverrides(item.id, null, item);
           const nextDraft: CorpusItemDraft = {
             itemId: item.id,
             tgRelPath: item.tgRelPath,
@@ -3397,6 +3771,8 @@ export function App() {
             baseFingerprint: baseFp,
             hadDiskTextGrid: true,
             ipaPreview: nextPreview,
+            ...(metaOv.statusOverride !== undefined ? { statusOverride: metaOv.statusOverride } : {}),
+            ...(metaOv.noteOverride !== undefined ? { noteOverride: metaOv.noteOverride } : {}),
             updatedAt: now
           };
           corpusDraftManager.setDraft(projectId, nextDraft);
@@ -3415,6 +3791,8 @@ export function App() {
                 baseFingerprint: nextDraft.baseFingerprint,
                 hadDiskTextGrid: nextDraft.hadDiskTextGrid,
                 ipaPreview: nextDraft.ipaPreview,
+                statusOverride: nextDraft.statusOverride,
+                noteOverride: nextDraft.noteOverride,
                 updatedAt: nextDraft.updatedAt
               },
               recoveryMetaCtx
@@ -3423,8 +3801,17 @@ export function App() {
           deletedCount += 1;
         }
 
+        const finalTabCheck = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+        if (
+          !finalTabCheck ||
+          finalTabCheck.kind !== 'corpus' ||
+          finalTabCheck.corpus?.projectId !== projectId
+        ) {
+          return;
+        }
+
         if (inactiveStyleTouched) {
-          const curTabAfter = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          const curTabAfter = finalTabCheck;
           if (curTabAfter?.corpus) {
             const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
               ...(curTabAfter.corpus.itemStyles ?? {})
@@ -3539,71 +3926,114 @@ export function App() {
           corpusDraftManager.setProjectIndexDirty(projectId, true);
         }
 
+        const resolveMetaOverrides = (
+          itemId: string,
+          existingDraft: CorpusItemDraft | null | undefined,
+          fallbackItem: CorpusItemRecord
+        ): { statusOverride?: CorpusItemStatus; noteOverride?: string } => {
+          const curTabForMeta = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          const liveItem = curTabForMeta?.corpus?.itemMap[itemId] ?? fallbackItem;
+          const diskBaseItem = corpusDiskItemsRef.current.get(projectId)?.[itemId];
+          const candidateStatus = existingDraft?.statusOverride ?? liveItem.status;
+          const statusOverride =
+            existingDraft?.statusOverride !== undefined
+              ? existingDraft.statusOverride
+              : diskBaseItem && candidateStatus !== diskBaseItem.status
+                ? candidateStatus
+                : undefined;
+          const candidateNote = existingDraft?.noteOverride ?? liveItem.note;
+          const noteOverride =
+            existingDraft?.noteOverride !== undefined
+              ? existingDraft.noteOverride
+              : diskBaseItem && candidateNote !== diskBaseItem.note
+                ? candidateNote
+                : undefined;
+          return { statusOverride, noteOverride };
+        };
+
+        // 在第 1 个 await 之前先同步处理当前激活词条，严防异步中途切走标签页后误调 commitTgMutation
+        const activeRecord = activeItemId ? corpus.itemMap[activeItemId] : undefined;
+        if (activeRecord) {
+          if (activeRecord.missing || activeRecord.parseError) {
+            skippedErrorCount += 1;
+          } else {
+            const curSt = useEditorStore.getState();
+            if (curSt.activeTabId === tabId) {
+              const res = applyBatchInsertTierToTg(curSt.tg, spec);
+              const activeMap = buildInsertMap(curSt.tg.tiers.length, res.insertedIndex);
+              const nextCount = curSt.tg.tiers.length + 1;
+              const nextHidden = curSt.hiddenTierIndices
+                .map((i) => (i >= res.insertedIndex ? i + 1 : i))
+                .filter((i) => i >= 0 && i < nextCount);
+              const ok = curSt.commitTgMutation(
+                (draft, ctx) => {
+                  const xmin = Number.isFinite(draft.xmin) ? draft.xmin : 0;
+                  const xmax =
+                    Number.isFinite(draft.xmax) && draft.xmax > xmin ? draft.xmax : xmin + 1;
+                  draft.tiers.splice(
+                    res.insertedIndex,
+                    0,
+                    spec.kind === 'intervalTier'
+                      ? {
+                          kind: 'intervalTier',
+                          name: res.tierName,
+                          xmin,
+                          xmax,
+                          intervals: [{ xmin, xmax, text: '' }],
+                          points: []
+                        }
+                      : {
+                          kind: 'textTier',
+                          name: res.tierName,
+                          xmin,
+                          xmax,
+                          intervals: [],
+                          points: []
+                        }
+                  );
+                  ctx.setNextHiddenTiers(nextHidden);
+                  ctx.setNextSelection({ kind: 'tier', tierIndex: res.insertedIndex });
+                },
+                { kind: 'tier', tierIndex: res.insertedIndex },
+                {
+                  type: 'insert-tier',
+                  title: spec.kind === 'intervalTier' ? '批量新增区间层' : '批量新增点层',
+                  detail: `${formatQuote(res.tierName)} · 词库批量操作`,
+                  icon: spec.kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
+                  tierName: res.tierName
+                },
+                (prevStyle, prevTg, nextTg) =>
+                  propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
+              );
+              if (ok) {
+                stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
+                insertedCount += 1;
+              }
+            }
+          }
+        }
+
         const remappedInactiveStyles: Record<string, CorpusItemStyleOverrides | undefined> = {};
         let inactiveStyleTouched = false;
 
         for (const item of corpus.items) {
+          if (item.id === activeItemId) continue;
+
+          const liveTabBefore = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabBefore ||
+            liveTabBefore.kind !== 'corpus' ||
+            liveTabBefore.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
+
           if (item.missing || item.parseError) {
             skippedErrorCount += 1;
             continue;
           }
 
-          if (item.id === activeItemId) {
-            const curSt = useEditorStore.getState();
-            const res = applyBatchInsertTierToTg(curSt.tg, spec);
-            const activeMap = buildInsertMap(curSt.tg.tiers.length, res.insertedIndex);
-            const nextCount = curSt.tg.tiers.length + 1;
-            const nextHidden = curSt.hiddenTierIndices
-              .map((i) => (i >= res.insertedIndex ? i + 1 : i))
-              .filter((i) => i >= 0 && i < nextCount);
-            const ok = curSt.commitTgMutation(
-              (draft, ctx) => {
-                const xmin = Number.isFinite(draft.xmin) ? draft.xmin : 0;
-                const xmax = Number.isFinite(draft.xmax) && draft.xmax > xmin ? draft.xmax : xmin + 1;
-                draft.tiers.splice(
-                  res.insertedIndex,
-                  0,
-                  spec.kind === 'intervalTier'
-                    ? {
-                        kind: 'intervalTier',
-                        name: res.tierName,
-                        xmin,
-                        xmax,
-                        intervals: [{ xmin, xmax, text: '' }],
-                        points: []
-                      }
-                    : {
-                        kind: 'textTier',
-                        name: res.tierName,
-                        xmin,
-                        xmax,
-                        intervals: [],
-                        points: []
-                      }
-                );
-                ctx.setNextHiddenTiers(nextHidden);
-                ctx.setNextSelection({ kind: 'tier', tierIndex: res.insertedIndex });
-              },
-              { kind: 'tier', tierIndex: res.insertedIndex },
-              {
-                type: 'insert-tier',
-                title: spec.kind === 'intervalTier' ? '批量新增区间层' : '批量新增点层',
-                detail: `${formatQuote(res.tierName)} · 词库批量操作`,
-                icon: spec.kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
-                tierName: res.tierName
-              },
-              (prevStyle, prevTg, nextTg) =>
-                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
-            );
-            if (ok) {
-              stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
-              insertedCount += 1;
-            }
-            continue;
-          }
-
-          const curCorpusForStyle =
-            useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus ?? corpus;
+          const curCorpusForStyle = liveTabBefore.corpus;
           const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
 
           const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
@@ -3625,10 +4055,13 @@ export function App() {
               res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
             const now = Date.now();
             const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
+            const metaOv = resolveMetaOverrides(item.id, existingDraft, item);
             const nextDraft: CorpusItemDraft = {
               ...existingDraft,
               tg: res.tg,
               ipaPreview: nextPreview,
+              statusOverride: metaOv.statusOverride,
+              noteOverride: metaOv.noteOverride,
               updatedAt: now
             };
             corpusDraftManager.setDraft(projectId, nextDraft);
@@ -3669,14 +4102,19 @@ export function App() {
             skippedErrorCount += 1;
             continue;
           }
+          const liveTabMid = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabMid ||
+            liveTabMid.kind !== 'corpus' ||
+            liveTabMid.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
           if (!tgBytes || tgBytes.length === 0) {
             if (prevItemOverride) {
-              const tplLen = (
-                useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus?.tierTemplate ??
-                corpus.tierTemplate
-              ).length;
+              const tplLen = (liveTabMid.corpus.tierTemplate ?? corpus.tierTemplate).length;
               remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                curCorpusForStyle.sharedStyle,
+                liveTabMid.corpus.sharedStyle,
                 prevItemOverride,
                 null,
                 null,
@@ -3705,6 +4143,15 @@ export function App() {
             continue;
           }
 
+          const liveTabAfterParse = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          if (
+            !liveTabAfterParse ||
+            liveTabAfterParse.kind !== 'corpus' ||
+            liveTabAfterParse.corpus?.projectId !== projectId
+          ) {
+            return;
+          }
+
           const baseFp: CorpusFileFingerprint | null = diskStat.exists
             ? { size: diskStat.size, modifiedMs: diskStat.modifiedMs }
             : { size: tgBytes.byteLength, modifiedMs: 0 };
@@ -3714,7 +4161,7 @@ export function App() {
           if (prevItemOverride) {
             const itemMap = buildInsertMap(parsedTg.tiers.length, res.insertedIndex);
             remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-              curCorpusForStyle.sharedStyle,
+              liveTabAfterParse.corpus.sharedStyle,
               prevItemOverride,
               parsedTg,
               res.tg,
@@ -3726,6 +4173,7 @@ export function App() {
             res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
           const now = Date.now();
           const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
+          const metaOv = resolveMetaOverrides(item.id, null, item);
           const nextDraft: CorpusItemDraft = {
             itemId: item.id,
             tgRelPath: item.tgRelPath,
@@ -3734,6 +4182,8 @@ export function App() {
             baseFingerprint: baseFp,
             hadDiskTextGrid: true,
             ipaPreview: nextPreview,
+            ...(metaOv.statusOverride !== undefined ? { statusOverride: metaOv.statusOverride } : {}),
+            ...(metaOv.noteOverride !== undefined ? { noteOverride: metaOv.noteOverride } : {}),
             updatedAt: now
           };
           corpusDraftManager.setDraft(projectId, nextDraft);
@@ -3752,6 +4202,8 @@ export function App() {
                 baseFingerprint: nextDraft.baseFingerprint,
                 hadDiskTextGrid: nextDraft.hadDiskTextGrid,
                 ipaPreview: nextDraft.ipaPreview,
+                statusOverride: nextDraft.statusOverride,
+                noteOverride: nextDraft.noteOverride,
                 updatedAt: nextDraft.updatedAt
               },
               recoveryMetaCtx
@@ -3760,8 +4212,17 @@ export function App() {
           insertedCount += 1;
         }
 
+        const finalTabCheck = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+        if (
+          !finalTabCheck ||
+          finalTabCheck.kind !== 'corpus' ||
+          finalTabCheck.corpus?.projectId !== projectId
+        ) {
+          return;
+        }
+
         if (inactiveStyleTouched) {
-          const curTabAfter = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+          const curTabAfter = finalTabCheck;
           if (curTabAfter?.corpus) {
             const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
               ...(curTabAfter.corpus.itemStyles ?? {})
@@ -3978,6 +4439,7 @@ export function App() {
       if (prevSessionId !== null) {
         stageRef.current?.pruneSpecCacheForSession(prevSessionId);
         prunePolarSpecCacheForSession(prevSessionId);
+        invalidateVadCache(prevSessionId);
         try {
           await getPlatformBridge().removeAudioSession(prevSessionId);
         } catch {
@@ -4153,7 +4615,8 @@ export function App() {
           const targetItemId = itemId;
           useEditorStore.getState().setAudioLoadingForTab(targetTabId, true);
           try {
-            const audioEntry = await loadCorpusAudioEntry(projectId, adapter, item);
+            const initialTg = tabId === st.activeTabId ? st.tg : tab?.tg;
+            const audioEntry = await loadCorpusAudioEntry(projectId, adapter, item, initialTg);
             if (audioEntry) {
               loadedDuration = audioEntry.buffer.duration;
               useEditorStore.getState().updateCorpusItemMeta(
@@ -4173,18 +4636,24 @@ export function App() {
                 postTab?.kind === 'corpus' &&
                 postTab.corpus?.projectId === projectId &&
                 postTab.corpus?.activeItemId === targetItemId;
-              if (stillSameItem) {
+              if (stillSameItem && postTab) {
+                const postTg = postState.activeTabId === targetTabId ? postState.tg : postTab.tg;
+                const alignedOffset = resolveAlignedAudioOffset(
+                  postTg,
+                  audioEntry.buffer.duration,
+                  0
+                );
                 setTabAudioBuffer(targetTabId, audioEntry.buffer);
                 setAudioMetaForTab(targetTabId, {
                   name: audioRelPath,
                   filePath: adapter.resolveNativePath(audioRelPath),
-                  offset: 0,
+                  offset: alignedOffset,
                   duration: audioEntry.buffer.duration,
                   sampleRate: audioEntry.buffer.sampleRate,
                   analysis: audioEntry.analysis
                 });
                 if (postState.activeTabId === targetTabId) {
-                  playerRef.current?.setBuffer(audioEntry.buffer, 0);
+                  playerRef.current?.setBuffer(audioEntry.buffer, alignedOffset);
                   setAudioBuffer(audioEntry.buffer);
                 }
               }
@@ -4598,15 +5067,59 @@ export function App() {
   );
 
   const persistStyleSidecarForDesktop = useCallback(
-    async (savedPath: string, styleDoc: StyleDocument) => {
+    async (
+      savedPath: string,
+      styleDoc: StyleDocument,
+      collectionCtx?: {
+        tab: TabRecord;
+        st: ReturnType<typeof useEditorStore.getState>;
+      }
+    ) => {
       if (!isDesktop || !savedPath) return;
-      if (!hasAnyCustomStyle(styleDoc) && !hasCustomLayoutPrefs(styleDoc)) return;
+      const bridge = getPlatformBridge();
+      const sidecarPath = getStyleSidecarPath(savedPath);
       try {
-        const sidecarPath = getStyleSidecarPath(savedPath);
-        await getPlatformBridge().writeNativeFile(
-          sidecarPath,
-          encodeUtf8(serializeStyleSidecar(styleDoc))
-        );
+        if (collectionCtx && isMultiObjectCollectionTab(collectionCtx.tab)) {
+          const isActive = collectionCtx.tab.id === collectionCtx.st.activeTabId;
+          const colTgs = isActive
+            ? collectionCtx.st.collectionTgs
+            : collectionCtx.tab.collectionTgs;
+          const activeIdx = isActive
+            ? collectionCtx.st.collectionActiveIdx
+            : collectionCtx.tab.collectionActiveIdx;
+          if (colTgs.length > 0) {
+            const mergedStyles = buildMergedCollectionStylesForTab(
+              collectionCtx.tab,
+              collectionCtx.st
+            );
+            const anyCustom = Object.values(mergedStyles).some(
+              (doc) => hasAnyCustomStyle(doc) || hasCustomLayoutPrefs(doc)
+            );
+            if (!anyCustom) {
+              const existing =
+                typeof bridge.readNativeFileIfExists === 'function'
+                  ? await bridge.readNativeFileIfExists(sidecarPath)
+                  : null;
+              if (!existing) return;
+            }
+            await bridge.writeNativeFile(
+              sidecarPath,
+              encodeUtf8(
+                serializeCollectionStyleSidecar(colTgs, mergedStyles, activeIdx, styleDoc)
+              )
+            );
+            return;
+          }
+        }
+
+        if (!hasAnyCustomStyle(styleDoc) && !hasCustomLayoutPrefs(styleDoc)) {
+          const existing =
+            typeof bridge.readNativeFileIfExists === 'function'
+              ? await bridge.readNativeFileIfExists(sidecarPath)
+              : null;
+          if (!existing) return;
+        }
+        await bridge.writeNativeFile(sidecarPath, encodeUtf8(serializeStyleSidecar(styleDoc)));
       } catch (err) {
         // 伴生样式写入失败不阻塞主 TextGrid 保存
         console.warn('[T-Grid] 写入伴生样式文件 (.tgstyle.json) 失败:', err);
@@ -4646,7 +5159,7 @@ export function App() {
           if (isDesktop) {
             if (tab.currentFilePath) {
               await bridge.writeNativeFile(tab.currentFilePath, bytes);
-              await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc);
+              await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc, { tab, st });
               markTabSaved(tabId, {
                 sourceFormat: nextSourceFmt,
                 markAllCollectionItems: true
@@ -4666,7 +5179,7 @@ export function App() {
               { title: `保存 ${tab.filename}` }
             );
             if (!savedPath) return false;
-            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
+            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc, { tab, st });
             const savedName = getPathBaseName(savedPath);
             markTabSaved(tabId, {
               filePath: savedPath,
@@ -4779,7 +5292,7 @@ export function App() {
               { title: `另存为 ${tab.filename}` }
             );
             if (!savedPath) return false;
-            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
+            await persistStyleSidecarForDesktop(savedPath, activeStyleDoc, { tab, st });
             const savedName = getPathBaseName(savedPath);
             markTabSaved(tabId, {
               filePath: savedPath,
@@ -5200,6 +5713,16 @@ export function App() {
           !SVG_EXT_RE.test(f.name)
       );
 
+      const normalizeStemKey = (name: string) =>
+        splitFileStemAndExt(name).stem.normalize('NFC').toLowerCase();
+      const docPriority = (name: string) => {
+        const { ext } = splitFileStemAndExt(name);
+        if (ext === 'textgrid') return 0;
+        if (ext === 'collection') return 1;
+        if (ext === 'intervaltier' || ext === 'texttier') return 2;
+        if (ext === 'txt') return 3;
+        return 4;
+      };
       const audioPriority = (name: string) => {
         const { ext } = splitFileStemAndExt(name);
         if (ext === 'wav') return 0;
@@ -5213,12 +5736,16 @@ export function App() {
         return idx > 0 ? normalizeDropPathKey(p.slice(0, idx)) : '';
       };
 
-      // 建立按主干（及父目录）索引的显式音频表，确保多对标注+音频精准绑定而非全覆盖到最后一个标签页
+      const sortedDocFiles = [...docFiles].sort(
+        (a, b) => docPriority(a.name) - docPriority(b.name)
+      );
+
+      // 建立按 NFC 归一化主干（及父目录）索引的显式音频表，严禁将异名标注与音频强行绑成一对
       const sortedAudios = audioFiles
         .map((f, idx) => ({
           idx,
           file: f,
-          stemKey: splitFileStemAndExt(f.name).stem.toLowerCase(),
+          stemKey: normalizeStemKey(f.name),
           parentKey: parentOfPath(f.path)
         }))
         .sort((a, b) => audioPriority(a.file.name) - audioPriority(b.file.name));
@@ -5227,13 +5754,13 @@ export function App() {
       const indexedStyles = styleFiles.map((f, idx) => ({
         idx,
         file: f,
-        stemKey: splitFileStemAndExt(f.name).stem.toLowerCase(),
+        stemKey: normalizeStemKey(f.name),
         parentKey: parentOfPath(f.path)
       }));
       const consumedStyleIndices = new Set<number>();
 
       const takeMatchingAudio = (docFile: IncomingFilePayload): IncomingFilePayload | null => {
-        const docStem = splitFileStemAndExt(docFile.name).stem.toLowerCase();
+        const docStem = normalizeStemKey(docFile.name);
         const docParent = parentOfPath(docFile.path);
         const exactMatch = sortedAudios.find(
           (a) =>
@@ -5245,19 +5772,11 @@ export function App() {
           consumedAudioIndices.add(exactMatch.idx);
           return exactMatch.file;
         }
-        // 单标注 + 单音频配对场景（允许文件名不完全一致时自动合入同一标签页）
-        if (docFiles.length === 1 && audioFiles.length === 1) {
-          const single = sortedAudios.find((a) => !consumedAudioIndices.has(a.idx));
-          if (single) {
-            consumedAudioIndices.add(single.idx);
-            return single.file;
-          }
-        }
         return null;
       };
 
       const takeMatchingStyle = (docFile: IncomingFilePayload): IncomingFilePayload | null => {
-        const docStem = splitFileStemAndExt(docFile.name).stem.toLowerCase();
+        const docStem = normalizeStemKey(docFile.name);
         const docParent = parentOfPath(docFile.path);
         const exactMatch = indexedStyles.find(
           (s) =>
@@ -5276,20 +5795,31 @@ export function App() {
         tabId: string,
         bytes: Uint8Array,
         tg: TextGrid,
-        markDirty: boolean
+        markDirty: boolean,
+        collectionTgs?: readonly TextGrid[],
+        activeIdx = 0
       ): { ok: boolean; note: string } => {
-        const parsed = parseStyleSidecar(decodeUtf8(bytes));
-        if (!parsed) return { ok: false, note: '' };
-        const { doc: reconciled, report } = reconcileStyleDocument(parsed, tg);
-        useEditorStore.getState().loadStyleDocForTab(tabId, reconciled, { markDirty });
-        return { ok: true, note: formatStyleReconcileNote(report) };
+        const parsed = parseStyleSidecarForTabPayload(
+          decodeUtf8(bytes),
+          tg,
+          collectionTgs,
+          activeIdx
+        );
+        if (!parsed.ok) return { ok: false, note: '' };
+        useEditorStore.getState().loadStyleDocForTab(tabId, parsed.activeStyle, {
+          markDirty,
+          ...(parsed.collectionItemStyles
+            ? { collectionItemStyles: parsed.collectionItemStyles }
+            : {})
+        });
+        return { ok: true, note: parsed.note };
       };
 
       let replaceFirst = Boolean(opts?.replaceActiveTab);
       const silent = Boolean(opts?.silent);
       const openedTabIds: string[] = [];
 
-      for (const file of docFiles) {
+      for (const file of sortedDocFiles) {
         const lower = file.name.toLowerCase();
         const matchedExplicitAudio = takeMatchingAudio(file);
         const matchedExplicitStyle = takeMatchingStyle(file);
@@ -5301,11 +5831,15 @@ export function App() {
             handleSwitchTab(existing.id);
             let styleAppliedNote = '';
             if (matchedExplicitStyle) {
+              const stCur = useEditorStore.getState();
+              const isExistingActive = existing.id === stCur.activeTabId;
               const res = tryApplyStyleBytesToTab(
                 existing.id,
                 matchedExplicitStyle.bytes,
-                existing.tg,
-                true
+                isExistingActive ? stCur.tg : existing.tg,
+                true,
+                isExistingActive ? stCur.collectionTgs : existing.collectionTgs,
+                isExistingActive ? stCur.collectionActiveIdx : existing.collectionActiveIdx
               );
               if (res.ok) {
                 styleAppliedNote = res.note;
@@ -5397,7 +5931,9 @@ export function App() {
             if (!silent) showToast('文件中未包含 TextGrid 对象', true);
             continue;
           }
-          await prefetchTrigraphCache(tgs[0], bridge);
+          for (const tgItem of tgs) {
+            await prefetchTrigraphCache(tgItem, bridge);
+          }
           const fileFormat = inferTextGridFormat(doc.sourceFormat);
           const isCollection =
             doc.items.length > 1 ||
@@ -5463,7 +5999,9 @@ export function App() {
               targetTabId,
               matchedExplicitStyle.bytes,
               tgs[0],
-              false
+              false,
+              isCollection ? tgs : undefined,
+              0
             );
             if (applied.ok) {
               sidecarLoaded = true;
@@ -5480,7 +6018,14 @@ export function App() {
                 sidecarBytes = openedSidecar?.bytes ?? null;
               }
               if (sidecarBytes && sidecarBytes.byteLength > 0) {
-                const applied = tryApplyStyleBytesToTab(targetTabId, sidecarBytes, tgs[0], false);
+                const applied = tryApplyStyleBytesToTab(
+                  targetTabId,
+                  sidecarBytes,
+                  tgs[0],
+                  false,
+                  isCollection ? tgs : undefined,
+                  0
+                );
                 if (applied.ok) {
                   sidecarLoaded = true;
                   sidecarReconcileNote = applied.note;
@@ -5668,7 +6213,9 @@ export function App() {
           curSt.activeTabId,
           entry.file.bytes,
           curSt.tg,
-          true
+          true,
+          curSt.collectionTgs,
+          curSt.collectionActiveIdx
         );
         if (!applied.ok) {
           if (!silent) showToast(`样式文件解析失败：${entry.file.name}`, true);
@@ -5683,10 +6230,13 @@ export function App() {
         }
       }
 
-      // 处理剩余未配对的独立音频文件
+      // 处理剩余未配对的独立音频文件（若同批含异名标注/SVG 或多段音频，必须各自独立建标签页，绝不串绑）
       const remainingAudios = audioFiles.filter((_, idx) => !consumedAudioIndices.has(idx));
       const openAudioInNewTabs =
-        Boolean(opts?.standaloneAudioInNewTab) || remainingAudios.length > 1;
+        Boolean(opts?.standaloneAudioInNewTab) ||
+        remainingAudios.length > 1 ||
+        sortedDocFiles.length > 0 ||
+        svgFiles.length > 0;
       for (const audioFile of remainingAudios) {
         try {
           let targetTabId = useEditorStore.getState().activeTabId;
@@ -5805,18 +6355,20 @@ export function App() {
       units: DropOpenUnit[],
       opts?: { silent?: boolean; standaloneStyleFiles?: DropInputEntry[] }
     ): Promise<number> => {
-      const payloads: IncomingFilePayload[] = [];
-      let directAudioAttachCount = 0;
+      const standaloneAudioInNewTab = units.length > 1;
+      let openedCount = 0;
+
       for (const unit of units) {
         if (unit.alreadyOpenTabId && !unit.audio && !unit.styleSidecar) {
           handleSwitchTab(unit.alreadyOpenTabId);
           continue;
         }
+        const unitPayloads: IncomingFilePayload[] = [];
         if (unit.doc) {
           try {
             const bytes = await readDropEntryBytes(unit.doc);
             if (bytes) {
-              payloads.push({
+              unitPayloads.push({
                 name: unit.doc.name,
                 bytes,
                 path: unit.doc.path ?? null
@@ -5830,7 +6382,7 @@ export function App() {
           try {
             const bytes = await readDropEntryBytes(unit.styleSidecar);
             if (bytes) {
-              payloads.push({
+              unitPayloads.push({
                 name: unit.styleSidecar.name,
                 bytes,
                 path: unit.styleSidecar.path ?? null
@@ -5844,24 +6396,31 @@ export function App() {
           try {
             const bytes = await readDropEntryBytes(unit.audio);
             if (bytes) {
-              payloads.push({
+              unitPayloads.push({
                 name: unit.audio.name,
                 bytes,
                 path: unit.audio.path ?? null
               });
-              if (!unit.doc) directAudioAttachCount += 1;
             }
           } catch (err) {
             showToast(`读取音频「${unit.audio.name}」失败：${String(err)}`, true);
           }
         }
+        if (unitPayloads.length === 0) continue;
+        const ids = await openFilePayloads(unitPayloads, {
+          silent: opts?.silent,
+          standaloneAudioInNewTab
+        });
+        openedCount += ids.length > 0 ? ids.length : unit.audio && !unit.doc ? 1 : 0;
       }
+
       if (opts?.standaloneStyleFiles && opts.standaloneStyleFiles.length > 0) {
+        const stylePayloads: IncomingFilePayload[] = [];
         for (const styleEntry of opts.standaloneStyleFiles) {
           try {
             const bytes = await readDropEntryBytes(styleEntry);
             if (bytes) {
-              payloads.push({
+              stylePayloads.push({
                 name: styleEntry.name,
                 bytes,
                 path: styleEntry.path ?? null
@@ -5871,14 +6430,12 @@ export function App() {
             showToast(`读取样式文件「${styleEntry.name}」失败：${String(err)}`, true);
           }
         }
+        if (stylePayloads.length > 0) {
+          await openFilePayloads(stylePayloads, { silent: opts?.silent });
+        }
       }
-      if (payloads.length === 0) return 0;
-      const standaloneAudioInNewTab = units.length > 1 && directAudioAttachCount > 0;
-      const ids = await openFilePayloads(payloads, {
-        silent: opts?.silent,
-        standaloneAudioInNewTab
-      });
-      return ids.length;
+
+      return openedCount;
     },
     [handleSwitchTab, openFilePayloads, readDropEntryBytes, showToast]
   );
@@ -6030,7 +6587,11 @@ export function App() {
         budget -= 1;
       }
 
-      if (chosenDirs.length === 0 && chosenUnits.length === 0) {
+      if (
+        chosenDirs.length === 0 &&
+        chosenUnits.length === 0 &&
+        plan.standaloneStyleFiles.length === 0
+      ) {
         setBulkDropPlan(null);
         bulkDropPreloadedBytesRef.current.clear();
         return;
@@ -6039,10 +6600,18 @@ export function App() {
       setBulkDropBusy(true);
       try {
         const dirCount = await openDroppedDirectories(chosenDirs, { silent: true });
-        const unitCount = await openDroppedUnits(chosenUnits, { silent: true });
+        const unitCount = await openDroppedUnits(chosenUnits, {
+          silent: true,
+          standaloneStyleFiles: plan.standaloneStyleFiles
+        });
         const total = dirCount + unitCount;
-        if (total > 0) {
-          showToast(`已打开 ${total} 个标签页`);
+        const parts: string[] = [];
+        if (total > 0) parts.push(`已打开 ${total} 个标签页`);
+        if (plan.standaloneStyleFiles.length > 0) {
+          parts.push(`应用 ${plan.standaloneStyleFiles.length} 个样式文件`);
+        }
+        if (parts.length > 0) {
+          showToast(parts.join('，'));
         }
         setBulkDropPlan(null);
         bulkDropPreloadedBytesRef.current.clear();
@@ -6147,21 +6716,14 @@ export function App() {
       if (!active) return;
 
       if (isDesktop) {
+        let launchPath: string | null = null;
         try {
-          const launchPath = await bridge.getLaunchFileArg();
-          if (launchPath && active) {
-            const opened = await bridge.readNativeFile(launchPath);
-            if (opened && active) {
-              await openFilePayloads([opened], { replaceActiveTab: true });
-              if (active) {
-                sessionRestoredRef.current = true;
-              }
-              return;
-            }
-          }
+          launchPath = await bridge.getLaunchFileArg();
         } catch {
-          // Fall back to session restore or initial sample if launch arg failed
+          launchPath = null;
         }
+
+        let restoredCount = 0;
 
         if (active && useEditorStore.getState().restoreSessionOnStartup) {
           const savedSession = loadPersistedSession();
@@ -6178,7 +6740,6 @@ export function App() {
                 : null;
 
             const restoredTabIds: Array<string | null> = [];
-            let restoredCount = 0;
 
             for (const entry of savedSession.tabs) {
               if (!active) return;
@@ -6251,21 +6812,49 @@ export function App() {
               if (targetTabId && useEditorStore.getState().tabs.some((t) => t.id === targetTabId)) {
                 handleSwitchTab(targetTabId);
               }
-
-              sessionRestoredRef.current = true;
-              persistDesktopSessionNow();
-              showToast(`已恢复上次未关闭的 ${restoredCount} 个标签页`);
-              return;
             }
           }
         }
 
-        if (active) {
-          sessionRestoredRef.current = true;
+        let launchOpened = false;
+        if (launchPath && active) {
+          try {
+            const opened = await bridge.readNativeFile(launchPath);
+            if (opened && active) {
+              const ids = await openFilePayloads([opened], {
+                replaceActiveTab: restoredCount === 0
+              });
+              if (ids.length > 0) {
+                launchOpened = true;
+                if (useEditorStore.getState().tabs.some((t) => t.id === ids[0])) {
+                  handleSwitchTab(ids[0]);
+                }
+              }
+            }
+          } catch {
+            // Keep restored session intact even if launch file could not be read
+          }
+        }
+
+        if (!active) return;
+        sessionRestoredRef.current = true;
+        if (restoredCount > 0 || launchOpened) {
+          persistDesktopSessionNow();
+          if (restoredCount > 0 && !launchOpened) {
+            showToast(`已恢复上次未关闭的 ${restoredCount} 个标签页`);
+          }
+          return;
         }
       }
 
-      await prefetchTrigraphCache(useEditorStore.getState().tg, bridge);
+      const curInitSt = useEditorStore.getState();
+      if (curInitSt.collectionTgs.length > 0) {
+        for (const tgItem of curInitSt.collectionTgs) {
+          await prefetchTrigraphCache(tgItem, bridge);
+        }
+      } else {
+        await prefetchTrigraphCache(curInitSt.tg, bridge);
+      }
       if (active) useEditorStore.getState().bumpDocVersion();
     });
     return () => {
@@ -6757,6 +7346,11 @@ export function App() {
       const t = tier.intervals[idx]?.text.trim();
       if (t) peerTexts.push(t);
     }
+    splitModalOwnerRef.current = {
+      tabId: st.activeTabId,
+      corpusEntryId: st.corpusActiveEntryId,
+      collectionActiveIdx: st.collectionActiveIdx
+    };
     setSplitModalState({
       tierIndex,
       itemIndex,
@@ -6771,18 +7365,52 @@ export function App() {
   const handleSplitModalConfirm = useCallback(
     async (payload: SplitEqualConfirmPayload) => {
       const dlg = splitModalState;
+      const owner = splitModalOwnerRef.current;
       setSplitModalState(null);
+      splitModalOwnerRef.current = null;
       if (!dlg) return;
 
+      const startTabId = owner?.tabId ?? useEditorStore.getState().activeTabId;
+      const startCorpusEntryId = owner
+        ? owner.corpusEntryId
+        : useEditorStore.getState().corpusActiveEntryId;
+      const startCollectionIdx =
+        owner?.collectionActiveIdx ?? useEditorStore.getState().collectionActiveIdx;
+
+      const isSplitTargetStillValid = (
+        state: ReturnType<typeof useEditorStore.getState>
+      ): boolean => {
+        if (state.mode !== 'edit') return false;
+        if (
+          state.activeTabId !== startTabId ||
+          state.corpusActiveEntryId !== startCorpusEntryId ||
+          state.collectionActiveIdx !== startCollectionIdx
+        ) {
+          return false;
+        }
+        const curTier = state.tg.tiers[dlg.tierIndex];
+        if (!curTier || curTier.kind !== 'intervalTier') return false;
+        const curIv = curTier.intervals[dlg.itemIndex];
+        if (
+          !curIv ||
+          curIv.xmin !== dlg.xmin ||
+          curIv.xmax !== dlg.xmax ||
+          curIv.text !== dlg.text
+        ) {
+          return false;
+        }
+        return true;
+      };
+
       const st0 = useEditorStore.getState();
+      if (!isSplitTargetStillValid(st0)) return;
+
       if (payload.mode === 'count') {
         st0.splitIntervalEqualN(dlg.tierIndex, dlg.itemIndex, payload.count);
         return;
       }
 
       const seq = ++splitModalRunSeqRef.current;
-      const startTabId = st0.activeTabId;
-      const startCorpusEntryId = st0.corpusActiveEntryId;
 
       let texts: string[];
       let granularity: SmartSplitGranularity;
@@ -6840,29 +7468,14 @@ export function App() {
           usedAcoustic = false;
         }
 
-        if (seq !== splitModalRunSeqRef.current) return;
-        const latest = useEditorStore.getState();
-        if (
-          latest.activeTabId !== startTabId ||
-          latest.corpusActiveEntryId !== startCorpusEntryId
-        ) {
-          return;
-        }
-        const curTier = latest.tg.tiers[dlg.tierIndex];
-        if (!curTier || curTier.kind !== 'intervalTier') return;
-        const curIv = curTier.intervals[dlg.itemIndex];
-        if (
-          !curIv ||
-          curIv.xmin !== dlg.xmin ||
-          curIv.xmax !== dlg.xmax ||
-          curIv.text !== dlg.text
-        ) {
-          return;
-        }
       }
 
+      if (seq !== splitModalRunSeqRef.current) return;
+      const latest = useEditorStore.getState();
+      if (!isSplitTargetStillValid(latest)) return;
+
       const modeWord = usedAcoustic ? '声学拆分为' : '拆分为';
-      useEditorStore.getState().splitIntervalWithCuts(dlg.tierIndex, dlg.itemIndex, texts, cuts, {
+      latest.splitIntervalWithCuts(dlg.tierIndex, dlg.itemIndex, texts, cuts, {
         title: usedAcoustic && payload.mode !== 'smart' ? `${metaTitle}（声学）` : metaTitle,
         detailPrefix: `${strategyLabel}${modeWord}`,
         toastLabel: `已${strategyLabel}${modeWord}`
@@ -6920,6 +7533,7 @@ export function App() {
   const vadAudioDuration = useEditorStore((s) => s.audioDuration);
   const vadAudioName = useEditorStore((s) => s.audioName);
   const vadCorpusEntryId = useEditorStore((s) => s.corpusActiveEntryId);
+  const activeVadId = useModelProfileStore((s) => s.activeVadId);
 
   const [vadOpen, setVadOpen] = useState(false);
   const [vadScopeMode, setVadScopeMode] = useState<VadScopeMode>('all');
@@ -6943,6 +7557,8 @@ export function App() {
   const [vadActiveSegIdx, setVadActiveSegIdx] = useState<number | null>(null);
   const [vadHoveredSegIdx, setVadHoveredSegIdx] = useState<number | null>(null);
   const [vadExtracting, setVadExtracting] = useState(false);
+  const [vadExtractIncomplete, setVadExtractIncomplete] = useState(false);
+  const [vadExtractRetrySeq, setVadExtractRetrySeq] = useState(0);
   const [vadExtractProgress, setVadExtractProgress] = useState<VadExtractProgress | null>(null);
   const [vadExtractError, setVadExtractError] = useState<string | null>(null);
   const [vadApplying, setVadApplying] = useState(false);
@@ -6950,10 +7566,21 @@ export function App() {
   const [vadRuleTrack, setVadRuleTrack] = useState<RuleFeatureTrack | null>(null);
 
   const vadAbortRef = useRef<AbortController | null>(null);
+  const vadApplyAbortRef = useRef<AbortController | null>(null);
   const vadOpenRef = useRef(false);
   vadOpenRef.current = vadOpen;
   const vadActiveSegRef = useRef<number | null>(null);
   vadActiveSegRef.current = vadActiveSegIdx;
+
+  const vadWriteLockedReason = useMemo<string | null>(() => {
+    if (activeCorpus && activeCorpus.activeItemId) {
+      const curItem = activeCorpus.itemMap[activeCorpus.activeItemId];
+      if (curItem?.parseError) {
+        return `原标注文件「${curItem.tgRelPath}」解析损坏，已开启只读保护，禁止写入`;
+      }
+    }
+    return null;
+  }, [activeCorpus]);
 
   const vadSegKey = (start: number, end: number) =>
     `${Math.round(start * 200)}:${Math.round(end * 200)}`;
@@ -6961,8 +7588,11 @@ export function App() {
   const closeVadPanel = useCallback(() => {
     vadAbortRef.current?.abort();
     vadAbortRef.current = null;
+    vadApplyAbortRef.current?.abort();
+    vadApplyAbortRef.current = null;
     setVadOpen(false);
     setVadExtracting(false);
+    setVadExtractIncomplete(false);
     setVadExtractProgress(null);
     setVadExtractError(null);
     setVadActiveSegIdx(null);
@@ -7038,17 +7668,23 @@ export function App() {
       setVadActiveSegIdx(null);
       setVadHoveredSegIdx(null);
       setVadExtractError(null);
+      setVadExtractIncomplete(false);
       setVadOpen(true);
     },
     [closeVadPanel]
   );
 
-  // Cancel in-flight VAD extraction and reset preview cleanly on tab or corpus entry switch
+  // Cancel in-flight VAD extraction / apply and reset preview cleanly on tab, corpus entry, or collection item switch
   useEffect(() => {
     vadAbortRef.current?.abort();
     vadAbortRef.current = null;
+    vadApplyAbortRef.current?.abort();
+    vadApplyAbortRef.current = null;
+    setSplitModalState(null);
+    splitModalOwnerRef.current = null;
     setVadOpen(false);
     setVadExtracting(false);
+    setVadExtractIncomplete(false);
     setVadExtractProgress(null);
     setVadExtractError(null);
     setVadNeuralTrack(null);
@@ -7056,7 +7692,14 @@ export function App() {
     setVadExcludedKeys(new Set());
     setVadActiveSegIdx(null);
     setVadHoveredSegIdx(null);
-  }, [activeTabId, vadCorpusEntryId]);
+  }, [activeTabId, vadCorpusEntryId, collectionActiveIdx]);
+
+  useEffect(() => {
+    return () => {
+      vadAbortRef.current?.abort();
+      vadApplyAbortRef.current?.abort();
+    };
+  }, []);
 
   const vadHasAudio = Boolean(vadAudioName && (audioBuffer || vadAnalysis?.sessionId));
   const vadEffectiveAudioDur = useMemo(() => {
@@ -7148,6 +7791,7 @@ export function App() {
       vadAbortRef.current?.abort();
       vadAbortRef.current = null;
       setVadExtracting(false);
+      setVadExtractIncomplete(false);
       setVadExtractProgress(null);
       return;
     }
@@ -7161,6 +7805,7 @@ export function App() {
     const rangeAudioEnd = Math.min(vadEffectiveAudioDur, vadScopeSpan.end - vadAudioOffset);
     if (rangeAudioEnd <= rangeAudioStart + 1e-4) {
       setVadExtracting(false);
+      setVadExtractIncomplete(false);
       return;
     }
 
@@ -7169,6 +7814,7 @@ export function App() {
     vadAbortRef.current = controller;
 
     setVadExtracting(true);
+    setVadExtractIncomplete(false);
     setVadExtractError(null);
     setVadExtractProgress({
       doneChunks: 0,
@@ -7203,6 +7849,7 @@ export function App() {
         setVadNeuralTrack(res.neuralTrack ? { ...res.neuralTrack } : null);
         setVadRuleTrack(res.ruleTrack);
         setVadExtracting(false);
+        setVadExtractIncomplete(false);
       } catch (err) {
         if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
         setVadExtracting(false);
@@ -7222,7 +7869,9 @@ export function App() {
     vadParams.engineMode,
     vadScopeSpan.start,
     vadScopeSpan.end,
-    vadAudioOffset
+    vadAudioOffset,
+    activeVadId,
+    vadExtractRetrySeq
   ]);
 
   // Fast <2ms 60fps pure postprocessing on cached 10ms frames
@@ -7355,16 +8004,25 @@ export function App() {
       speechDurSec: vadStats.speechDurSec,
       ratioPct: vadStats.ratioPct,
       extracting: vadExtracting,
+      extractIncomplete: vadExtractIncomplete,
+      writeLockedReason: vadWriteLockedReason,
       isReadOnly: vadMode === 'read'
     };
-  }, [vadOpen, vadHasAudio, vadStats, vadExtracting, vadMode]);
+  }, [
+    vadOpen,
+    vadHasAudio,
+    vadStats,
+    vadExtracting,
+    vadExtractIncomplete,
+    vadWriteLockedReason,
+    vadMode
+  ]);
 
   const handleAuditionVadSegment = useCallback(
     (index: number) => {
       const seg = vadPreviewSegments[index];
       if (!seg) return;
       setVadActiveSegIdx(index);
-      useEditorStore.getState().setPlayRange({ start: seg.start, end: seg.end });
       handleStartPlayback(seg.start, seg.end);
     },
     [vadPreviewSegments, handleStartPlayback]
@@ -7400,10 +8058,35 @@ export function App() {
     setVadParams(createDefaultVadParams('standard', useEditorStore.getState().acousticEngineMode));
     setVadExcludedKeys(new Set());
     setVadActiveSegIdx(null);
-  }, []);
+    if (vadExtractIncomplete || vadExtractError) {
+      setVadExtractIncomplete(false);
+      setVadExtractError(null);
+      setVadExtractRetrySeq((n) => n + 1);
+    }
+  }, [vadExtractIncomplete, vadExtractError]);
 
   const handleApplyVad = useCallback(async () => {
+    const stEntry = useEditorStore.getState();
+    const entryTab = stEntry.tabs.find((t) => t.id === stEntry.activeTabId);
+    const entryCorpusItem =
+      entryTab?.kind === 'corpus' && entryTab.corpus?.activeItemId
+        ? entryTab.corpus.itemMap[entryTab.corpus.activeItemId]
+        : null;
+    if (entryCorpusItem?.parseError || vadWriteLockedReason) {
+      showToast(
+        vadWriteLockedReason ||
+          `原标注文件「${entryCorpusItem?.tgRelPath ?? ''}」解析损坏，已开启只读保护，禁止写入`,
+        true
+      );
+      return;
+    }
+
     if (vadApplying || vadExtracting) return;
+    if (vadExtractIncomplete) {
+      showToast('声学特征分块提取已取消且尚未完成，请重新提取完整特征后再应用写入', true);
+      return;
+    }
+
     const kept = vadPreviewSegments
       .filter((s) => !s.excluded)
       .map((s) => ({ start: s.start, end: s.end }));
@@ -7412,13 +8095,21 @@ export function App() {
       return;
     }
 
+    flushActiveEdits();
+    const stBefore = useEditorStore.getState();
+    const snapTarget = {
+      activeTabId: stBefore.activeTabId,
+      corpusActiveEntryId: stBefore.corpusActiveEntryId,
+      collectionActiveIdx: stBefore.collectionActiveIdx,
+      docVersion: stBefore.docVersion
+    };
+
+    const applyController = new AbortController();
+    vadApplyAbortRef.current?.abort();
+    vadApplyAbortRef.current = applyController;
+
     setVadApplying(true);
     try {
-      const stBefore = useEditorStore.getState();
-      if (stBefore.mode === 'read') {
-        stBefore.setMode('edit');
-      }
-
       let finalSegments = kept;
       if (vadSnapZeroCrossing && stBefore.analysis?.sessionId) {
         const bridge = getPlatformBridge();
@@ -7427,11 +8118,46 @@ export function App() {
           kept,
           vadScopeSpan.start,
           vadScopeSpan.end,
-          (t) => bridge.findZeroCrossing(sid, t, 0.008)
+          (t) => {
+            if (applyController.signal.aborted) {
+              const abortErr = new Error('VAD apply aborted');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            }
+            return bridge.findZeroCrossing(sid, t, 0.008);
+          },
+          { signal: applyController.signal }
         );
       }
 
+      if (applyController.signal.aborted || !vadOpenRef.current) return;
       const st = useEditorStore.getState();
+      if (
+        st.activeTabId !== snapTarget.activeTabId ||
+        st.corpusActiveEntryId !== snapTarget.corpusActiveEntryId ||
+        st.collectionActiveIdx !== snapTarget.collectionActiveIdx ||
+        st.docVersion !== snapTarget.docVersion
+      ) {
+        return;
+      }
+
+      const curTabAfter = st.tabs.find((t) => t.id === st.activeTabId);
+      const curItemAfter =
+        curTabAfter?.kind === 'corpus' && curTabAfter.corpus?.activeItemId
+          ? curTabAfter.corpus.itemMap[curTabAfter.corpus.activeItemId]
+          : null;
+      if (curItemAfter?.parseError) {
+        showToast(
+          `原标注文件「${curItemAfter.tgRelPath}」解析损坏，已开启只读保护，禁止写入`,
+          true
+        );
+        return;
+      }
+
+      if (st.mode === 'read') {
+        st.setMode('edit');
+      }
+
       const targetToWrite: VadWriteTarget =
         vadWriteTarget.mode === 'split-interval' && vadResolvedInterval
           ? {
@@ -7479,7 +8205,7 @@ export function App() {
             }
           : undefined;
 
-      const committed = st.commitTgMutation(
+      const committed = useEditorStore.getState().commitTgMutation(
         (draft, ctx) => {
           draft.tiers = plan.nextTg.tiers;
           if (firstSpeechIv) {
@@ -7506,13 +8232,19 @@ export function App() {
         showToast(`已写入「${plan.writtenTierName}」：${plan.speechCount} 个有声段`);
       }
     } catch (err) {
+      if (applyController.signal.aborted || (err as Error)?.name === 'AbortError') return;
       showToast(`语音切分写入失败：${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
+      if (vadApplyAbortRef.current === applyController) {
+        vadApplyAbortRef.current = null;
+      }
       setVadApplying(false);
     }
   }, [
     vadApplying,
     vadExtracting,
+    vadExtractIncomplete,
+    vadWriteLockedReason,
     vadPreviewSegments,
     vadSnapZeroCrossing,
     vadScopeSpan.start,
@@ -7520,6 +8252,7 @@ export function App() {
     vadWriteTarget,
     vadResolvedInterval,
     vadLabelConfig,
+    flushActiveEdits,
     closeVadPanel,
     showToast
   ]);
@@ -7539,10 +8272,39 @@ export function App() {
       onStartPlayback: handleStartPlayback,
       onStopPlayback: handlePausePlayback,
       onOpenSplitModal: handleOpenSplitModal,
+      onFlushActiveEdits: flushActiveEdits,
       vadOpen,
       onOpenVad: openVadPanel
     }),
-    [audioBuffer, handleStartPlayback, handlePausePlayback, handleOpenSplitModal, vadOpen, openVadPanel]
+    [
+      audioBuffer,
+      handleStartPlayback,
+      handlePausePlayback,
+      handleOpenSplitModal,
+      flushActiveEdits,
+      vadOpen,
+      openVadPanel
+    ]
+  );
+
+  const handleInsertIpaSymbol = useCallback(
+    (sym: string, isTieBar?: boolean) => {
+      if (sidebarRef.current?.insertIpaSymbol(sym, isTieBar)) return;
+      const plainOutcome = tryInsertIpaIntoPlainEditableElement(
+        typeof document !== 'undefined' ? document.activeElement : null,
+        sym,
+        isTieBar
+      );
+      if (plainOutcome === 'inserted' || plainOutcome === 'blocked-readonly') {
+        return;
+      }
+      if (useEditorStore.getState().mode === 'read') {
+        showToast('请先切换至编辑模式');
+        return;
+      }
+      stageRef.current?.insertIpaSymbol(sym, isTieBar);
+    },
+    [showToast]
   );
 
   const handleRateChange = useCallback(
@@ -7879,6 +8641,11 @@ export function App() {
             { title: '保存 Collection 集合' }
           );
           if (savedPath) {
+            await persistStyleSidecarForDesktop(
+              savedPath,
+              st.styleDoc,
+              curTab ? { tab: curTab, st } : undefined
+            );
             const savedName = getPathBaseName(savedPath);
             if (!isCorpus) {
               markSaved({
@@ -8360,11 +9127,24 @@ export function App() {
         return;
       }
 
-      // VAD preview mode quick keys: Enter to apply, Space to audition active preview segment
+      // VAD preview mode quick keys: Enter to apply (edit mode only), Space to audition active preview segment
       if (vadOpenRef.current && !anyModalOpen && !isEditingInput && !ctrl && !e.altKey && !e.shiftKey) {
         if (e.key === 'Enter') {
           e.preventDefault();
           e.stopPropagation();
+          if (stNow.mode === 'read') {
+            const curTabForVad = stNow.tabs.find((t) => t.id === stNow.activeTabId);
+            const curParseErr =
+              curTabForVad?.kind === 'corpus' && curTabForVad.corpus?.activeItemId
+                ? curTabForVad.corpus.itemMap[curTabForVad.corpus.activeItemId]?.parseError
+                : undefined;
+            if (curParseErr) {
+              showToast('原标注文件解析损坏，已开启只读保护，禁止写入', true);
+            } else {
+              showToast('当前为只读模式，请先按 E 切至编辑模式或点击面板「进入编辑并写入」');
+            }
+            return;
+          }
           void vadApplyRef.current();
           return;
         }
@@ -8762,16 +9542,7 @@ export function App() {
             onOpenAudio={() => void handleOpenAudioPicker()}
           />
 
-          <IpaDock
-            onInsertSymbol={(sym, isTieBar) => {
-              if (useEditorStore.getState().mode === 'read') {
-                showToast('请先切换至编辑模式');
-                return;
-              }
-              if (sidebarRef.current?.insertIpaSymbol(sym, isTieBar)) return;
-              stageRef.current?.insertIpaSymbol(sym, isTieBar);
-            }}
-          />
+          <IpaDock onInsertSymbol={handleInsertIpaSymbol} />
 
           <LegendDock />
         </div>
@@ -8820,9 +9591,13 @@ export function App() {
                 extracting={vadExtracting}
                 extractProgress={vadExtractProgress}
                 extractError={vadExtractError}
+                extractIncomplete={vadExtractIncomplete}
+                writeLockedReason={vadWriteLockedReason}
                 onCancelExtract={() => {
                   vadAbortRef.current?.abort();
+                  vadAbortRef.current = null;
                   setVadExtracting(false);
+                  setVadExtractIncomplete(true);
                 }}
                 onOpenAudioPicker={() => void handleOpenAudioPicker()}
                 onReset={handleResetVad}
@@ -8852,7 +9627,10 @@ export function App() {
         hasAudio={Boolean(audioBuffer)}
         useAcoustic={smartSplitUseAcoustic}
         onToggleAcoustic={setSmartSplitUseAcoustic}
-        onCancel={() => setSplitModalState(null)}
+        onCancel={() => {
+          setSplitModalState(null);
+          splitModalOwnerRef.current = null;
+        }}
         onConfirm={(payload) => void handleSplitModalConfirm(payload)}
       />
 

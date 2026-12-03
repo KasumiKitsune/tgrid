@@ -37,6 +37,21 @@ const RECOMMENDED_TOOLS: RecommendedTool[] = [
   }
 ];
 
+export function sanitizeExternalHttpUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return fallback;
+}
+
 interface ParsedSemver {
   major: number;
   minor: number;
@@ -157,8 +172,13 @@ export const AboutModal: React.FC = () => {
 
   const openExternal = useCallback(
     (url: string) => {
+      const safeUrl = sanitizeExternalHttpUrl(url, '');
+      if (!safeUrl) {
+        showToast('链接协议不安全，已阻止打开', true);
+        return;
+      }
       void getPlatformBridge()
-        .openExternalUrl(url)
+        .openExternalUrl(safeUrl)
         .catch(() => {
           showToast('无法打开外部浏览器，请稍后重试', true);
         });
@@ -209,7 +229,7 @@ export const AboutModal: React.FC = () => {
       }
 
       const data = (await resp.json()) as GitHubLatestReleasePayload;
-      const rawTag = (data.tag_name || data.name || '').trim();
+      const rawTag = (typeof data?.tag_name === 'string' ? data.tag_name : typeof data?.name === 'string' ? data.name : '').trim();
       if (!rawTag) {
         setUpdateState({ status: 'no-release' });
         return;
@@ -217,13 +237,17 @@ export const AboutModal: React.FC = () => {
 
       const latestVersion = normalizeVersion(rawTag);
       if (compareSemver(latestVersion, appVersion) > 0) {
+        const safeReleaseUrl = sanitizeExternalHttpUrl(
+          data.html_url,
+          `${GITHUB_RELEASES_URL}/latest`
+        );
         setUpdateState({
           status: 'available',
           latestVersion,
-          releaseName: (data.name || `v${latestVersion}`).trim(),
-          releaseUrl: data.html_url || `${GITHUB_RELEASES_URL}/latest`,
-          publishedAt: formatReleaseDate(data.published_at),
-          summary: extractReleaseSummary(data.body)
+          releaseName: (typeof data.name === 'string' && data.name.trim() ? data.name : `v${latestVersion}`).trim(),
+          releaseUrl: safeReleaseUrl,
+          publishedAt: formatReleaseDate(typeof data.published_at === 'string' ? data.published_at : undefined),
+          summary: extractReleaseSummary(typeof data.body === 'string' ? data.body : undefined)
         });
       } else {
         setUpdateState({ status: 'latest', latestVersion });

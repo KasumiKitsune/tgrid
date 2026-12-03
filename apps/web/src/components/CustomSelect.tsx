@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { isComposingEvent } from '../shortcuts/registry';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import { ChevronIcon } from './Icons';
 
@@ -53,6 +54,8 @@ export function CustomSelect<T extends string = string>({
   maxMenuHeight = 240
 }: CustomSelectProps<T>): React.ReactElement {
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [pos, setPos] = useState<MenuPos>({
     left: 0,
@@ -66,6 +69,7 @@ export function CustomSelect<T extends string = string>({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  optionRefs.current.length = options.length;
 
   const selectedIndex = useMemo(
     () => options.findIndex((opt) => opt.value === value),
@@ -108,7 +112,8 @@ export function CustomSelect<T extends string = string>({
     const btn = triggerRef.current;
     if (!btn) return;
 
-    const z = getViewportZoom();
+    const rawZoom = getViewportZoom();
+    const z = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
     const rect = btn.getBoundingClientRect();
     const { width: vw, height: vh } = getLogicalViewportSize();
 
@@ -117,6 +122,11 @@ export function CustomSelect<T extends string = string>({
     const triggerTop = rect.top / z;
     const triggerBottom = rect.bottom / z;
     const triggerWidth = Math.max(0, triggerRight - triggerLeft);
+
+    const safeMaxMenuH =
+      typeof maxMenuHeight === 'number' && Number.isFinite(maxMenuHeight) && maxMenuHeight >= 72
+        ? maxMenuHeight
+        : 240;
 
     const maxAllowedWidth = Math.max(120, vw - VIEWPORT_MARGIN * 2);
     const minWidth = Math.min(Math.max(Math.round(triggerWidth), 120), maxAllowedWidth);
@@ -127,9 +137,9 @@ export function CustomSelect<T extends string = string>({
       : minWidth;
 
     const rowH = size === 'compact' ? 27 : 30;
-    const estHeight = Math.min(maxMenuHeight, options.length * rowH + 8);
+    const estHeight = Math.min(safeMaxMenuH, options.length * rowH + 8);
     const measuredHeight = menuRef.current
-      ? Math.min(maxMenuHeight, Math.max(36, menuRef.current.scrollHeight + 2))
+      ? Math.min(safeMaxMenuH, Math.max(36, menuRef.current.scrollHeight + 2))
       : estHeight;
 
     const spaceBelow = Math.max(0, vh - triggerBottom - MENU_GAP - VIEWPORT_MARGIN);
@@ -142,7 +152,7 @@ export function CustomSelect<T extends string = string>({
       availHeight = spaceAbove;
     }
 
-    const finalMaxHeight = Math.max(72, Math.min(maxMenuHeight, Math.floor(availHeight)));
+    const finalMaxHeight = Math.max(72, Math.min(safeMaxMenuH, Math.floor(availHeight)));
     const actualHeight = Math.min(measuredHeight, finalMaxHeight);
 
     let top =
@@ -187,6 +197,27 @@ export function CustomSelect<T extends string = string>({
     }
   }, [disabled, open]);
 
+  // Register Escape capture listener on mount so open dropdown menus inside modals
+  // cleanly dismiss without closing the enclosing modal.
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!openRef.current) return;
+      if (isComposingEvent(e)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, []);
+
   useEffect(() => {
     if (!open) return;
 
@@ -198,15 +229,6 @@ export function CustomSelect<T extends string = string>({
       setOpen(false);
     };
 
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-
     const handleResize = () => updatePosition();
     const handleScroll = (e: Event) => {
       const target = e.target as Node | null;
@@ -215,12 +237,10 @@ export function CustomSelect<T extends string = string>({
     };
 
     window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleResize);
     window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('scroll', handleScroll, true);
     };
@@ -255,7 +275,7 @@ export function CustomSelect<T extends string = string>({
   );
 
   const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (disabled) return;
+    if (disabled || isComposingEvent(e)) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();

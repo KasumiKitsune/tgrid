@@ -1,11 +1,11 @@
-import type { TextGrid, TextGridFormat } from '../bridge/types';
+import type { TextGrid, TextGridFormat } from '../bridge/types.ts';
 import type {
   CorpusFileFingerprint,
   CorpusFileStat,
   CorpusItemRecord,
   CorpusItemStatus,
   CorpusProjectState
-} from './types';
+} from './types.ts';
 
 export interface CorpusUnsavedSummary {
   unsavedSet: Set<string>;

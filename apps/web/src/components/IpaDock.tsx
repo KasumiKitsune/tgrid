@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getPlatformBridge, type IpaSymbolInfo } from '../bridge/PlatformBridge';
 import { useEditorStore } from '../store/useEditorStore';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import { CloseIcon, UiIcon } from './Icons';
+import { findSmartTieBarSplit } from './useIpaIme';
 
 interface KeySpecObj {
   sym: string;
@@ -19,6 +20,7 @@ interface KeyGroup {
 
 const STORAGE_RECENT = 'tg_ipa_recent';
 const DEFAULT_RECENT = ['ə', 'ɛ', 'ɔ', 'ɑ', 'ʃ', 'ʂ', 'ɕ', 'ŋ', 'ʰ', 'ː', 'ʔ', 'ɿ', 'ʅ', '˥'];
+const AUX_TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'tel']);
 
 const TAB_LAYOUTS: Record<string, KeyGroup[]> = {
   consonants: [
@@ -126,13 +128,80 @@ function displayGlyph(sym: string): string {
   return sym;
 }
 
+/**
+ * Checks whether focus currently resides inside a standalone auxiliary text input
+ * (such as FindReplaceBar's search/replace inputs, corpus filter box, or plugin fields)
+ * rather than the canvas inline editor or right-sidebar annotation textarea.
+ */
+function getFocusedAuxiliaryInput(): HTMLInputElement | HTMLTextAreaElement | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.activeElement;
+  if (!el) return null;
+  if (el instanceof HTMLInputElement) {
+    if (el.disabled || el.readOnly) return null;
+    const inputType = (el.type || 'text').toLowerCase();
+    if (!AUX_TEXT_INPUT_TYPES.has(inputType)) return null;
+    if (el.closest('.scrub-field')) return null;
+    return el;
+  }
+  if (el instanceof HTMLTextAreaElement) {
+    if (el.disabled || el.readOnly) return null;
+    if (el.id === 'inline-editor' || el.closest('#stage') || el.closest('.inspector-panel')) {
+      return null;
+    }
+    return el;
+  }
+  return null;
+}
+
+function insertSymbolIntoAuxInput(
+  el: HTMLInputElement | HTMLTextAreaElement,
+  sym: string,
+  isTieBar: boolean
+): boolean {
+  const curVal = el.value ?? '';
+  const start = el.selectionStart ?? curVal.length;
+  const end = el.selectionEnd ?? curVal.length;
+  let nextVal = '';
+  let nextCaret = start + sym.length;
+  if (isTieBar && start === end) {
+    const split = findSmartTieBarSplit(curVal.slice(0, start));
+    if (split) {
+      nextVal = curVal.slice(0, split.splitAt) + sym + curVal.slice(split.splitAt);
+      nextCaret = start + sym.length;
+    } else {
+      nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+    }
+  } else {
+    nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+  }
+
+  const proto =
+    el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeSetter) {
+    nativeSetter.call(el, nextVal);
+  } else {
+    el.value = nextVal;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  try {
+    el.focus();
+    el.setSelectionRange(nextCaret, nextCaret);
+  } catch {
+    // ignore selection range errors on unsupported input types
+  }
+  return true;
+}
+
 interface IpaDockProps {
   onInsertSymbol: (sym: string, isTieBar?: boolean) => void;
 }
 
 export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
   const mode = useEditorStore((s) => s.mode);
-  const showToast = useEditorStore((s) => s.showToast);
   const ipaDockOpen = useEditorStore((s) => s.ipaDockOpen);
   const setIpaDockOpen = useEditorStore((s) => s.setIpaDockOpen);
   const ipaFloating = useEditorStore((s) => s.ipaFloating);
@@ -153,6 +222,9 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     return [...DEFAULT_RECENT];
   });
   const [inspected, setInspected] = useState<IpaSymbolInfo | null>(null);
+  const [hasAuxEditableFocus, setHasAuxEditableFocus] = useState<boolean>(() =>
+    Boolean(getFocusedAuxiliaryInput())
+  );
   const [floatPos, setFloatPos] = useState<{ left: number; top: number }>(() => {
     const { width: vw, height: vh } = getLogicalViewportSize();
     const w = Math.min(840, vw - 64);
@@ -164,21 +236,44 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
   const [floatSize, setFloatSize] = useState<{ width: number; height: number } | null>(null);
   const [dockWidth, setDockWidth] = useState(840);
   const userPositionedRef = useRef(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const dockRef = useRef<HTMLElement>(null);
 
-  const inspectSymbol = (sym: string) => {
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Track focus transitions so read-only mode accurately reflects whether a normal input (e.g. Find bar) has focus
+  useEffect(() => {
+    if (!ipaDockOpen || typeof document === 'undefined') return;
+    const syncFocusState = () => {
+      setHasAuxEditableFocus(Boolean(getFocusedAuxiliaryInput()));
+    };
+    syncFocusState();
+    document.addEventListener('focusin', syncFocusState, true);
+    document.addEventListener('focusout', syncFocusState, true);
+    return () => {
+      document.removeEventListener('focusin', syncFocusState, true);
+      document.removeEventListener('focusout', syncFocusState, true);
+    };
+  }, [ipaDockOpen, mode]);
+
+  const inspectSymbol = useCallback((sym: string) => {
     void getPlatformBridge()
       .lookupIpaSymbol(sym)
       .then((info) => setInspected(info))
       .catch(() => {});
-  };
+  }, []);
 
   useEffect(() => {
     if (ipaDockOpen && !inspected) {
       inspectSymbol('ə');
     }
-  }, [ipaDockOpen]);
+  }, [ipaDockOpen, inspected, inspectSymbol]);
 
   // Measure dock width to gracefully wrap inspector bar on narrow widths (docked or resized floating)
   useEffect(() => {
@@ -250,14 +345,26 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     });
   };
 
+  const isCanvasWriteBlocked = mode === 'read' && !hasAuxEditableFocus;
+
   const handleKeyPress = (e: React.MouseEvent, sym: string, tiebar?: boolean) => {
     e.preventDefault();
     inspectSymbol(sym);
-    if (mode === 'read') {
-      showToast('请先切换至编辑模式');
+    const isTieBar = Boolean(tiebar || sym === '\u0361' || sym === '\u035C');
+
+    // Allow inserting IPA symbols into focused normal text inputs (e.g. FindReplaceBar) even in read-only mode
+    const auxInput = getFocusedAuxiliaryInput();
+    if (auxInput) {
+      insertSymbolIntoAuxInput(auxInput, sym, isTieBar);
+      recordRecent(sym);
       return;
     }
-    const isTieBar = Boolean(tiebar || sym === '\u0361' || sym === '\u035C');
+
+    // In read-only mode without a focused normal input, suppress canvas rewrite action & rewrite toast
+    if (mode === 'read') {
+      return;
+    }
+
     recordRecent(sym);
     onInsertSymbol(sym, isTieBar);
   };
@@ -265,6 +372,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
   const handleHeadDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!ipaFloating || (e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
+    dragCleanupRef.current?.();
     userPositionedRef.current = true;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -280,18 +388,23 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
         top: Math.round(Math.max(48, Math.min(Math.max(48, vh - h - 28), origTop + (ev.clientY - startY) / z)))
       });
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   const handleResizeCorner = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!ipaFloating) return;
     e.preventDefault();
     e.stopPropagation();
+    dragCleanupRef.current?.();
     userPositionedRef.current = true;
     const startX = e.clientX;
     const startY = e.clientY;
@@ -307,16 +420,23 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
         height: Math.round(Math.max(220, Math.min(maxH, origH + (ev.clientY - startY) / z)))
       });
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      dragCleanupRef.current = null;
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   const groups = TAB_LAYOUTS[activeTab] || TAB_LAYOUTS.consonants;
   const isNarrowHead = dockWidth < 780;
+  const readOnlyKeyTitle = isCanvasWriteBlocked
+    ? '当前为只读模式，点击仅查看音标编码（聚焦查找框或切至编辑模式后可输入）'
+    : undefined;
 
   return (
     <section
@@ -324,7 +444,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       id="ipa-dock"
       className={`ipa-dock ${ipaDockOpen ? 'open' : ''} ${ipaFloating ? 'floating' : ''} ${
         isNarrowHead ? 'is-narrow' : ''
-      }`}
+      } ${isCanvasWriteBlocked ? 'is-readonly' : ''}`}
       style={
         ipaFloating
           ? {
@@ -342,7 +462,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       }
       aria-label="国际音标虚拟键盘"
       onMouseDown={(e) => {
-        // Keep focus inside active inline / inspector editor when interacting with any part of IPA dock
+        // Keep focus inside active inline / inspector / find editor when interacting with IPA dock
         e.preventDefault();
       }}
     >
@@ -365,9 +485,18 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
         <div className="ipa-inspector" aria-live="polite">
           <span className="ipa-insp-glyph">{inspected ? inspected.display : 'ə'}</span>
           <span className="ipa-insp-name" title={inspected?.name || undefined}>
-            {inspected ? inspected.name || '国际音标符号' : '悬停或点击音标查看云龙编码与 Praat 写法'}
+            {inspected
+              ? inspected.name || '国际音标符号'
+              : isCanvasWriteBlocked
+                ? '只读模式：悬停或点击音标查看编码（聚焦查找框可输入）'
+                : '悬停或点击音标查看云龙编码与 Praat 写法'}
           </span>
           <span className="ipa-insp-badges">
+            {isCanvasWriteBlocked && (
+              <span className="ipa-insp-badge uc" title="切至编辑模式或聚焦查找框后可输入音标">
+                仅查编码
+              </span>
+            )}
             {inspected && inspected.yunlong.length > 0 && (
               <span className="ipa-insp-badge yl">云龙 {inspected.yunlong.join(' / ')}</span>
             )}
@@ -402,16 +531,21 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       </div>
 
       <div className="ipa-recent-bar">
-        <span className="ipa-recent-label">常用/最近</span>
+        <span className="ipa-recent-label">
+          {isCanvasWriteBlocked ? '常用（只读查码）' : '常用/最近'}
+        </span>
         <div className="ipa-recent-keys">
           {recentList.map((sym) => (
             <button
               key={sym}
               type="button"
               tabIndex={-1}
+              aria-disabled={isCanvasWriteBlocked || undefined}
+              title={readOnlyKeyTitle}
               className={`ipa-key recent-key ${isCombining(sym) ? 'diacritic' : ''} ${
                 isMicroGlyph(sym) ? 'micro-glyph' : ''
               }`}
+              style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
               onMouseEnter={() => inspectSymbol(sym)}
               onMouseDown={(e) => handleKeyPress(e, sym)}
             >
@@ -436,9 +570,12 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
                     key={`${cfg.sym}-${idx}`}
                     type="button"
                     tabIndex={-1}
+                    aria-disabled={isCanvasWriteBlocked || undefined}
+                    title={readOnlyKeyTitle}
                     className={`ipa-key ${cfg.wide ? 'wide' : ''} ${isCombining(cfg.sym) ? 'diacritic' : ''} ${
                       isMicroGlyph(cfg.sym) ? 'micro-glyph' : ''
                     } ${cfg.tiebar ? 'tiebar' : ''}`}
+                    style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
                     onMouseEnter={() => inspectSymbol(cfg.sym)}
                     onMouseDown={(e) => handleKeyPress(e, cfg.sym, cfg.tiebar)}
                   >

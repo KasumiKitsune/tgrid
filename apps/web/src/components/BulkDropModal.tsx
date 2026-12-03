@@ -65,6 +65,8 @@ function buildRows(plan: DropIntakePlan): SelectableRow[] {
       badgeTone = 'paired';
     } else if (unit.kind === 'audio') {
       badge = '录音';
+    } else if (unit.kind === 'svg') {
+      badge = '矢量图';
     }
     rows.push({
       key: `unit:${unit.id}`,
@@ -94,6 +96,9 @@ function buildSummaryParts(plan: DropIntakePlan): string[] {
   }
   if (plan.standaloneAudioCount > 0) {
     parts.push(`${plan.standaloneAudioCount} 个独立音频`);
+  }
+  if (plan.svgCount > 0) {
+    parts.push(`${plan.svgCount} 个 SVG 文件`);
   }
   return parts;
 }
@@ -142,6 +147,7 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
       if (e.key === 'Escape' && !busy) {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onCancel();
       }
     };
@@ -258,18 +264,22 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
               <div className="bulk-drop-recommend-text">
                 <span className="bulk-drop-recommend-title">
                   <CorpusFolderIcon size={14} />
-                  <span>推荐：作为词表文件夹打开（仅占 1 个标签页）</span>
+                  <span>
+                    {rec.mode === 'tauri-dir'
+                      ? '推荐：作为词表文件夹打开（仅占 1 个标签页）'
+                      : '推荐：将所选文件作为词表打开（仅占 1 个标签页）'}
+                  </span>
                 </span>
                 <p className="bulk-drop-recommend-desc">
                   {rec.mode === 'tauri-dir' ? (
                     <>
-                      打开所在文件夹「
+                      打开文件夹「
                       <span className="bulk-drop-recommend-folder">{rec.folderName}</span>
                       」为词表项目，可在左侧列表逐条切换并按需加载音频，不占用大量标签页。
                     </>
                   ) : (
                     <>
-                      将这批 {rec.itemCount} 条文件整理为一个词表标签页，按需切换加载音频，避免浏览器卡顿。
+                      仅将本次所选的 {rec.itemCount} 条词条整理为一个词表标签页（不会扫描所在文件夹的其他无关文件），按需切换加载音频，避免卡顿。
                     </>
                   )}
                 </p>
@@ -281,7 +291,7 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
             <p className="bulk-drop-cap-notice">
               为防止一次性打开过多标签页导致界面卡顿，逐个作为独立标签页打开时单次最多支持勾选{' '}
               <strong>{BULK_DROP_MAX_INDIVIDUAL_TABS}</strong> 项
-              {rec ? '；改用词表文件夹模式则不受此限制。' : '，可分批打开。'}
+              {rec ? '；改用词表模式则不受此限制。' : '，可分批打开。'}
             </p>
           )}
 
@@ -408,7 +418,13 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
                   onClick={onOpenAsCorpus}
                 >
                   <CorpusFolderIcon size={13} />
-                  <span>{busy ? '正在打开…' : '作为词表文件夹打开（1 个标签页）'}</span>
+                  <span>
+                    {busy
+                      ? '正在打开…'
+                      : rec.mode === 'tauri-dir'
+                        ? '作为词表文件夹打开（1 个标签页）'
+                        : '作为词表打开（1 个标签页）'}
+                  </span>
                 </button>
               </>
             ) : (

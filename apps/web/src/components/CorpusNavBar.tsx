@@ -12,6 +12,7 @@ import {
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
 import type { CorpusItemStatus, CorpusProjectState } from '../corpus/types';
 import { formatKeyCombo } from '../shortcuts/registry';
+import { filterCorpusItems } from './CorpusSidebar';
 import { UiIcon } from './Icons';
 
 export interface CorpusNavBarProps {
@@ -32,9 +33,9 @@ export interface CorpusNavBarProps {
   activeItemParseError?: string | null;
   /** 是否显示词条四态切换按钮组（默认 true） */
   showStatusMarks?: boolean;
-  /** 当前词条在当前筛选列表中的位置（0-based），未提供时按全量列表计算 */
+  /** 当前词条在当前筛选列表中的位置（0-based），未提供时按筛选/全量列表计算 */
   currentIndex?: number;
-  /** 当前导航序列总条数，未提供时按全量列表计算 */
+  /** 当前导航序列总条数，未提供时按筛选/全量列表计算 */
   totalCount?: number;
   /** 当前筛选条件命中的词条数 */
   filteredCount?: number;
@@ -93,7 +94,7 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
   currentIndex,
   totalCount,
   filteredCount,
-  hasActiveFilter = false,
+  hasActiveFilter,
   isOutsideFilter = false,
   canPrev,
   canNext,
@@ -110,24 +111,65 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
 }) => {
   const activeItem = corpus.activeItemId ? corpus.itemMap[corpus.activeItemId] ?? null : null;
 
-  const fallbackIndex = useMemo(() => {
-    if (!corpus.activeItemId) return -1;
-    return corpus.items.findIndex((it) => it.id === corpus.activeItemId);
-  }, [corpus.items, corpus.activeItemId]);
+  const fallbackNav = useMemo(() => {
+    const effectiveStatus = showStatusMarks ? corpus.filter.status : 'all';
+    const activeFilter = Boolean(corpus.filter.query.trim()) || effectiveStatus !== 'all';
+    const filtered = filterCorpusItems(corpus.items, corpus.filter, !showStatusMarks);
+    const navList = activeFilter ? filtered : corpus.items;
+    const idx = corpus.activeItemId
+      ? navList.findIndex((it) => it.id === corpus.activeItemId)
+      : -1;
+    return {
+      hasActiveFilter: activeFilter,
+      filteredCount: filtered.length,
+      totalCount: navList.length,
+      currentIndex: idx
+    };
+  }, [corpus.items, corpus.filter, corpus.activeItemId, showStatusMarks]);
 
-  const resolvedIndex = currentIndex !== undefined ? currentIndex : fallbackIndex;
-  const resolvedTotal = totalCount !== undefined ? totalCount : corpus.items.length;
-  const resolvedFilteredCount = filteredCount !== undefined ? filteredCount : resolvedTotal;
-  const isFilterEmpty = hasActiveFilter && resolvedFilteredCount === 0;
+  const resolvedHasActiveFilter =
+    hasActiveFilter !== undefined ? hasActiveFilter : fallbackNav.hasActiveFilter;
+  const rawTotal = totalCount !== undefined ? totalCount : fallbackNav.totalCount;
+  const resolvedFilteredCount =
+    filteredCount !== undefined
+      ? Math.max(0, filteredCount)
+      : resolvedHasActiveFilter
+        ? fallbackNav.filteredCount
+        : Math.max(0, rawTotal);
+
+  const isFilterEmpty = resolvedHasActiveFilter && resolvedFilteredCount === 0;
+  const resolvedTotal = isFilterEmpty ? 0 : Math.max(0, rawTotal);
+
+  const rawIndex = currentIndex !== undefined ? currentIndex : fallbackNav.currentIndex;
+  const resolvedIndex =
+    !isFilterEmpty &&
+    resolvedTotal > 0 &&
+    Number.isInteger(rawIndex) &&
+    rawIndex >= 0 &&
+    rawIndex < resolvedTotal
+      ? rawIndex
+      : -1;
+
   const resolvedOutsideFilter = Boolean(
-    isOutsideFilter || (hasActiveFilter && resolvedFilteredCount > 0 && resolvedIndex === -1)
+    !isFilterEmpty &&
+      resolvedTotal > 0 &&
+      (isOutsideFilter ||
+        (resolvedHasActiveFilter && resolvedFilteredCount > 0 && resolvedIndex === -1))
   );
+
   const resolvedCanPrev =
-    canPrev !== undefined ? canPrev : resolvedIndex > 0 && resolvedTotal > 0;
+    !isFilterEmpty && resolvedTotal > 0
+      ? canPrev !== undefined
+        ? Boolean(canPrev && resolvedIndex !== 0)
+        : resolvedIndex > 0
+      : false;
+
   const resolvedCanNext =
-    canNext !== undefined
-      ? canNext
-      : resolvedTotal > 0 && (resolvedIndex === -1 || resolvedIndex < resolvedTotal - 1);
+    !isFilterEmpty && resolvedTotal > 0
+      ? canNext !== undefined
+        ? Boolean(canNext && (resolvedIndex === -1 || resolvedIndex < resolvedTotal - 1))
+        : resolvedIndex === -1 || resolvedIndex < resolvedTotal - 1
+      : false;
 
   const displayName = activeItem ? activeItem.label || activeItem.id : '未选择词条';
   const positionText = isFilterEmpty
@@ -137,12 +179,13 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
       : resolvedIndex >= 0 && resolvedTotal > 0
         ? `${resolvedIndex + 1} / ${resolvedTotal}`
         : `0 / ${resolvedTotal}`;
+  const activeRelPath = activeItem ? activeItem.audioRelPath || activeItem.tgRelPath : '';
   const positionTitle = isFilterEmpty
     ? '当前筛选条件没有匹配的词条'
     : resolvedOutsideFilter
       ? `当前打开的词条不在当前筛选结果中（筛选共 ${resolvedFilteredCount} 条），点击「跳至首条」或「下一条」可进入筛选第 1 条`
       : activeItem
-        ? `${positionText}  ${displayName} (${activeItem.audioRelPath})`
+        ? `${positionText}  ${displayName}${activeRelPath ? ` (${activeRelPath})` : ''}`
         : positionText;
 
   const unsavedSummary = useMemo(
@@ -160,10 +203,7 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
 
   const isSaving = corpus.saveStatus === 'saving';
   const isError = corpus.saveStatus === 'error';
-  const parseErr =
-    activeItemParseError ??
-    (activeItem as (typeof activeItem & { parseError?: string }) | null)?.parseError ??
-    null;
+  const parseErr = activeItemParseError ?? activeItem?.parseError ?? null;
 
   return (
     <div className="corpus-navbar" role="region" aria-label="词条快速导航栏">
@@ -190,7 +230,10 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
             className="compact corpus-nav-step-btn"
             disabled={!resolvedCanPrev}
             title="上一条词条 (Alt+[)"
-            onClick={onPrev}
+            onClick={() => {
+              if (!resolvedCanPrev || isFilterEmpty || resolvedTotal <= 0) return;
+              onPrev();
+            }}
           >
             <CorpusPrevIcon size={13} />
             <span>上一条</span>
@@ -200,7 +243,10 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
             className="compact corpus-nav-step-btn"
             disabled={!resolvedCanNext}
             title="下一条词条 (Alt+])"
-            onClick={onNext}
+            onClick={() => {
+              if (!resolvedCanNext || isFilterEmpty || resolvedTotal <= 0) return;
+              onNext();
+            }}
           >
             <span>下一条</span>
             <CorpusNextIcon size={13} />
@@ -222,12 +268,15 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
           >
             {positionText}
           </span>
-          {resolvedOutsideFilter && resolvedCanNext && (
+          {!isFilterEmpty && resolvedOutsideFilter && resolvedCanNext && resolvedFilteredCount > 0 && (
             <button
               type="button"
               className="compact corpus-nav-jump-btn"
               title={`跳转到当前筛选结果的第 1 条（共 ${resolvedFilteredCount} 条）`}
-              onClick={onNext}
+              onClick={() => {
+                if (!resolvedCanNext || isFilterEmpty || resolvedFilteredCount <= 0) return;
+                onNext();
+              }}
             >
               <span>跳至首条</span>
             </button>
@@ -261,7 +310,10 @@ export const CorpusNavBar: React.FC<CorpusNavBarProps> = ({
                     disabled={!activeItem || Boolean(parseErr)}
                     aria-pressed={isSelected}
                     title={parseErr ? '原文件解析损坏，已开启只读保护' : tooltip}
-                    onClick={() => onSetStatus(status)}
+                    onClick={() => {
+                      if (!activeItem || parseErr) return;
+                      onSetStatus(status);
+                    }}
                   >
                     <CorpusStatusIcon status={status} size={12} />
                     <span>{meta.label}</span>

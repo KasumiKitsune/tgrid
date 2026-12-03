@@ -2,7 +2,13 @@ import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { VadPosteriorTrack } from '../bridge/types';
 import type { VadSegment } from '../corpus/types';
 import { useEditorStore } from '../store/useEditorStore';
-import { createDefaultVadParams, extractRuleFeatureTrack, postprocessNeuralTrack, postprocessRuleTrack } from './vadPostprocess';
+import {
+  applyPosteriorFrameAndHop,
+  createDefaultVadParams,
+  extractRuleFeatureTrack,
+  postprocessNeuralTrack,
+  postprocessRuleTrack
+} from './vadPostprocess';
 
 export interface VadOptions {
   /** 分析帧长（毫秒），默认 20ms */
@@ -39,7 +45,20 @@ export interface AsyncVadOptions extends Omit<VadOptions, 'snapZeroCrossing'> {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function finiteOr(v: number | undefined, fallback: number): number {
+  return v !== undefined && Number.isFinite(v) ? v : fallback;
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    const err = new Error('VAD aborted');
+    err.name = 'AbortError';
+    throw err;
+  }
 }
 
 function detectRawSegments(
@@ -50,16 +69,18 @@ function detectRawSegments(
   const sr = Math.round(sampleRate);
   if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
   const duration = mono.length / sr;
-  const frameMs = options?.frameMs ?? 20;
-  const hopMs = options?.hopMs ?? 10;
+  const frameMs = finiteOr(options?.frameMs, 20);
+  const hopMs = finiteOr(options?.hopMs, 10);
   const track = extractRuleFeatureTrack(mono, sr, 0, frameMs, hopMs);
   if (track.numFrames <= 0) return [];
 
   const params = createDefaultVadParams('standard', 'classic');
-  params.minSpeechMs = options?.minSpeechMs ?? 60;
-  const splitGapMs = options?.splitGapMs ?? 250;
-  params.mergeGapMs = Math.min(options?.mergeGapMs ?? 180, splitGapMs);
-  params.padMs = options?.padMs ?? 25;
+  params.minSpeechMs = Math.max(0, finiteOr(options?.minSpeechMs, 60));
+  const splitGapMs = finiteOr(options?.splitGapMs, 250);
+  const rawMergeGapMs = Math.max(0, finiteOr(options?.mergeGapMs, 180));
+  params.mergeGapMs = splitGapMs > 0 ? Math.min(rawMergeGapMs, splitGapMs) : rawMergeGapMs;
+  params.splitGapMs = splitGapMs > 0 ? splitGapMs : undefined;
+  params.padMs = Math.max(0, finiteOr(options?.padMs, 25));
 
   return postprocessRuleTrack(track, params, {
     audioDuration: duration,
@@ -69,6 +90,7 @@ function detectRawSegments(
 
 /**
  * 同步双门限（短时对数能量 + 过零率）静音切分。
+ * 过零吸附采用顺序累积循环，严格以已更新的前一段终点作为当前段下界防止重叠。
  */
 export function detectSpeechSegments(
   mono: Float32Array,
@@ -81,15 +103,35 @@ export function detectSpeechSegments(
   const snap = options?.snapZeroCrossing;
   if (!snap || segs.length === 0) return segs;
   const duration = mono.length / sr;
-  return segs
-    .map((seg, i) => {
-      const lo = i > 0 ? segs[i - 1].end : 0;
-      const hi = i + 1 < segs.length ? segs[i + 1].start : duration;
-      const s = clamp(snap(seg.start), lo, seg.end);
-      const e = clamp(snap(seg.end), s, hi);
-      return { start: s, end: e };
-    })
-    .filter((seg) => seg.end - seg.start > 0.005);
+
+  const out: VadSegment[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const lo = out.length > 0 ? out[out.length - 1].end : 0;
+    const hi = i + 1 < segs.length ? segs[i + 1].start : duration;
+    let s = clamp(seg.start, lo, hi);
+    let e = clamp(seg.end, s, hi);
+    try {
+      const snappedStart = snap(seg.start);
+      if (Number.isFinite(snappedStart)) {
+        s = clamp(snappedStart, lo, seg.end);
+      }
+    } catch {
+      // 过零点对齐失败时回退原边界
+    }
+    try {
+      const snappedEnd = snap(seg.end);
+      if (Number.isFinite(snappedEnd)) {
+        e = clamp(snappedEnd, s, hi);
+      }
+    } catch {
+      // 过零点对齐失败时回退原边界
+    }
+    if (e - s >= 0.005) {
+      out.push({ start: s, end: e });
+    }
+  }
+  return out;
 }
 
 async function detectNeuralSegmentsChunked(
@@ -102,28 +144,34 @@ async function detectNeuralSegmentsChunked(
   const duration = mono.length / sr;
   const bridge = getPlatformBridge();
 
+  const frameMs = finiteOr(options?.frameMs, 20);
+  const hopMs = finiteOr(options?.hopMs, 10);
+  const minSpeechMs = Math.max(0, finiteOr(options?.minSpeechMs, 60));
+  const splitGapMs = finiteOr(options?.splitGapMs, 250);
+  const rawMergeGapMs = Math.max(0, finiteOr(options?.mergeGapMs, 180));
+  const mergeGapMs = splitGapMs > 0 ? Math.min(rawMergeGapMs, splitGapMs) : rawMergeGapMs;
+  const padMs = Math.max(0, finiteOr(options?.padMs, 25));
+
   // Short recordings (<= 34 s): single-pass Rust TGrid-VAD 1.0 inference (zero double-chunking)
   if (duration <= 34.0) {
-    if (options?.signal?.aborted) {
-      const err = new Error('VAD aborted');
-      err.name = 'AbortError';
-      throw err;
-    }
+    throwIfAborted(options?.signal);
     const segs = await bridge.detectSpeechSegmentsNn(mono, sr, {
-      frameMs: options?.frameMs ?? 20,
-      hopMs: options?.hopMs ?? 10,
-      minSpeechMs: options?.minSpeechMs ?? 60,
-      mergeGapMs: options?.mergeGapMs ?? 180,
-      splitGapMs: options?.splitGapMs ?? 250,
-      padMs: options?.padMs ?? 25,
+      frameMs,
+      hopMs,
+      minSpeechMs,
+      mergeGapMs,
+      splitGapMs,
+      padMs,
       snapZeroCrossing: false
     });
+    throwIfAborted(options?.signal);
     options?.onProgress?.(1, 1);
     return segs;
   }
 
   // Long recordings (> 34 s): extract unified 100 Hz posteriors in 30 s chunks with 2.0 s overlap,
-  // then run a single global hysteresis/stop-closure postprocess pass (eliminates double-chunking & seams).
+  // then run a single global hysteresis + stop-closure + internal pause-valley split pass
+  // identical to the <= 34 s Rust path.
   const chunkSec = 30.0;
   const overlapSec = 2.0;
   const totalFrames = Math.max(1, Math.round(duration * 100));
@@ -134,18 +182,10 @@ async function detectNeuralSegmentsChunked(
   let chunkIdx = 0;
   const totalChunks = Math.max(1, Math.ceil(duration / chunkSec));
   for (let tStart = 0; tStart < duration - 1e-6; tStart += chunkSec) {
-    if (options?.signal?.aborted) {
-      const err = new Error('VAD aborted');
-      err.name = 'AbortError';
-      throw err;
-    }
+    throwIfAborted(options?.signal);
     if (chunkIdx > 0) {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    }
-    if (options?.signal?.aborted) {
-      const err = new Error('VAD aborted');
-      err.name = 'AbortError';
-      throw err;
+      throwIfAborted(options?.signal);
     }
     chunkIdx++;
 
@@ -162,6 +202,7 @@ async function detectNeuralSegmentsChunked(
       sr,
       sliceOrigin
     );
+    throwIfAborted(options?.signal);
 
     const fLo = clamp(Math.floor(tStart * 100 + 1e-6), 0, totalFrames);
     const fHi = clamp(Math.ceil(tEnd * 100 - 1e-6), fLo, totalFrames);
@@ -178,18 +219,25 @@ async function detectNeuralSegmentsChunked(
     options?.onProgress?.(chunkIdx, totalChunks);
   }
 
-  const unifiedTrack: VadPosteriorTrack = {
-    hopMs: 10,
-    originSec: 0,
-    numFrames: totalFrames,
-    pVad,
-    pObstruent,
-    pStopCl
-  };
+  const unifiedTrack = applyPosteriorFrameAndHop(
+    {
+      hopMs: 10,
+      originSec: 0,
+      numFrames: totalFrames,
+      pVad,
+      pObstruent,
+      pStopCl
+    },
+    frameMs,
+    hopMs
+  );
+
   const params = createDefaultVadParams('standard', 'neural');
-  params.minSpeechMs = options?.minSpeechMs ?? 60;
-  params.mergeGapMs = Math.min(options?.mergeGapMs ?? 180, options?.splitGapMs ?? 250);
-  params.padMs = options?.padMs ?? 25;
+  params.minSpeechMs = minSpeechMs;
+  params.mergeGapMs = mergeGapMs;
+  params.splitGapMs = splitGapMs > 0 ? splitGapMs : undefined;
+  params.maxStopGapMs = splitGapMs > 0 ? Math.min(160, splitGapMs * 0.99) : 160;
+  params.padMs = padMs;
   return postprocessNeuralTrack(unifiedTrack, params, {
     audioDuration: duration,
     audioOffset: 0
@@ -205,6 +253,7 @@ export async function detectSpeechSegmentsAsync(
   sampleRate: number,
   options?: AsyncVadOptions
 ): Promise<VadSegment[]> {
+  throwIfAborted(options?.signal);
   const sr = Math.round(sampleRate);
   if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
   const audioDuration = mono.length / sr;
@@ -239,9 +288,11 @@ export async function detectSpeechSegmentsAsync(
     }
   }
   if (segs === null) {
+    throwIfAborted(options?.signal);
     segs = detectRawSegments(workingMono, sr, options);
   }
   const docSegs: VadSegment[] = segs
+    .filter((seg) => Number.isFinite(seg.start) && Number.isFinite(seg.end))
     .map((seg) => ({
       start: clamp(seg.start + sliceOriginDoc, effDocStart, effDocEnd),
       end: clamp(seg.end + sliceOriginDoc, effDocStart, effDocEnd)
@@ -252,24 +303,29 @@ export async function detectSpeechSegmentsAsync(
   if (!snap || docSegs.length === 0) return docSegs;
   const out: VadSegment[] = [];
   for (let i = 0; i < docSegs.length; i++) {
+    throwIfAborted(options?.signal);
     const seg = docSegs[i];
     const lo = out.length > 0 ? out[out.length - 1].end : effDocStart;
     const hi = i + 1 < docSegs.length ? docSegs[i + 1].start : effDocEnd;
-    let s = seg.start;
-    let e = seg.end;
+    let s = clamp(seg.start, lo, hi);
+    let e = clamp(seg.end, s, hi);
     try {
       const snappedStart = await snap(seg.start);
+      throwIfAborted(options?.signal);
       if (Number.isFinite(snappedStart)) s = clamp(snappedStart, lo, seg.end);
-    } catch {
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
       // 过零点对齐失败时回退原边界
     }
     try {
       const snappedEnd = await snap(seg.end);
+      throwIfAborted(options?.signal);
       if (Number.isFinite(snappedEnd)) e = clamp(snappedEnd, s, hi);
-    } catch {
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') throw err;
       // 过零点对齐失败时回退原边界
     }
-    if (e - s > 0.005) {
+    if (e - s >= 0.005) {
       out.push({ start: s, end: e });
     }
   }

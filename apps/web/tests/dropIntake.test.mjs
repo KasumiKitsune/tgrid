@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BULK_DROP_MAX_INDIVIDUAL_TABS,
+  WEBKIT_DIR_SCAN_MAX_ENTRIES,
   analyzeDropIntake,
   classifyExtension,
   entriesFromDroppedPaths,
-  formatFileSizeShort
+  formatFileSizeShort,
+  isCorpusEligibleFileName,
+  pairPriorityForAudio,
+  readWebKitDirTopLevelFiles
 } from '../src/utils/dropIntake.ts';
 
 function makeFileEntry(name, opts = {}) {
@@ -38,6 +42,7 @@ test('dropIntake: extension classification ignores dotfiles and unsupported exte
   assert.equal(classifyExtension('demo.Collection'), 'doc');
   assert.equal(classifyExtension('sample.WAV'), 'audio');
   assert.equal(classifyExtension('clip.m4a'), 'audio');
+  assert.equal(classifyExtension('clip.opus'), 'audio');
   assert.equal(classifyExtension('report.pdf'), 'unsupported');
   assert.equal(classifyExtension('script.praat'), 'unsupported');
   assert.equal(classifyExtension('.DS_Store'), 'unsupported');
@@ -45,11 +50,14 @@ test('dropIntake: extension classification ignores dotfiles and unsupported exte
 });
 
 test('dropIntake: single folder, single audio, and single paired TextGrid+wav pass directly', () => {
-  // 1. 单个文件夹直通
+  // 1. 单个文件夹直通，且仅直接拖入目录本身时生成 tauri-dir 词表推荐
   const singleDir = analyzeDropIntake([makeDirEntry('WordListA')]);
   assert.equal(singleDir.decision, 'direct');
   assert.equal(singleDir.directories.length, 1);
   assert.equal(singleDir.estimatedNewTabs, 1);
+  assert.ok(singleDir.corpusRecommendation);
+  assert.equal(singleDir.corpusRecommendation.mode, 'tauri-dir');
+  assert.equal(singleDir.corpusRecommendation.dirPath, 'C:\\Corpus\\WordListA');
 
   // 2. 单个音频直通（挂载当前页，不新增标签）
   const singleAudio = analyzeDropIntake([makeFileEntry('001.wav', { size: 48000 })]);
@@ -70,7 +78,7 @@ test('dropIntake: single folder, single audio, and single paired TextGrid+wav pa
   assert.equal(singlePair.openUnits[0].kind, 'paired');
 });
 
-test('dropIntake: 4 new docs pass directly, 5 new docs trigger confirmation', () => {
+test('dropIntake: 4 new docs pass directly; 5+ loose docs trigger confirmation WITHOUT scanning parent directory', () => {
   const fourDocs = analyzeDropIntake([
     makeFileEntry('a.TextGrid'),
     makeFileEntry('b.TextGrid'),
@@ -80,21 +88,35 @@ test('dropIntake: 4 new docs pass directly, 5 new docs trigger confirmation', ()
   assert.equal(fourDocs.decision, 'direct');
   assert.equal(fourDocs.estimatedNewTabs, 4);
 
-  const fiveDocs = analyzeDropIntake([
-    makeFileEntry('a.TextGrid'),
-    makeFileEntry('b.TextGrid'),
-    makeFileEntry('c.TextGrid'),
-    makeFileEntry('d.TextGrid'),
-    makeFileEntry('e.TextGrid')
-  ]);
-  assert.equal(fiveDocs.decision, 'confirm');
-  assert.equal(fiveDocs.estimatedNewTabs, 5);
-  assert.ok(fiveDocs.corpusRecommendation);
-  assert.equal(fiveDocs.corpusRecommendation.mode, 'tauri-dir');
-  assert.equal(fiveDocs.corpusRecommendation.folderName, 'Session1');
+  // 散落文件严禁越权生成 tauri-dir 扫父目录（如 ~/Downloads）
+  const downloadsDir = '/Users/linguist/Downloads';
+  const loosePairsFromDownloads = [];
+  for (let i = 1; i <= 5; i++) {
+    loosePairsFromDownloads.push(
+      makeFileEntry(`0${i}.TextGrid`, {
+        parentDir: downloadsDir,
+        path: `${downloadsDir}/0${i}.TextGrid`
+      })
+    );
+    loosePairsFromDownloads.push(
+      makeFileEntry(`0${i}.wav`, {
+        parentDir: downloadsDir,
+        path: `${downloadsDir}/0${i}.wav`
+      })
+    );
+  }
+  const fivePairs = analyzeDropIntake(loosePairsFromDownloads);
+  assert.equal(fivePairs.decision, 'confirm');
+  assert.equal(fivePairs.estimatedNewTabs, 5);
+  assert.ok(fivePairs.corpusRecommendation);
+  assert.notEqual(fivePairs.corpusRecommendation.mode, 'tauri-dir');
+  assert.equal(fivePairs.corpusRecommendation.mode, 'web-files');
+  assert.equal(fivePairs.corpusRecommendation.files.length, 10);
+  assert.equal(fivePairs.corpusRecommendation.itemCount, 5);
+  assert.deepEqual(fivePairs.corpusRecommendation.filePaths?.length, 10);
 });
 
-test('dropIntake: multiple standalone audios trigger confirmation and recommend corpus mode', () => {
+test('dropIntake: multiple standalone audios trigger confirmation and build selected-files corpus without parent dir scan', () => {
   const multiAudio = analyzeDropIntake([
     makeFileEntry('001.wav'),
     makeFileEntry('002.wav'),
@@ -104,7 +126,8 @@ test('dropIntake: multiple standalone audios trigger confirmation and recommend 
   assert.equal(multiAudio.standaloneAudioCount, 3);
   assert.equal(multiAudio.estimatedNewTabs, 3);
   assert.ok(multiAudio.corpusRecommendation);
-  assert.equal(multiAudio.corpusRecommendation.mode, 'tauri-dir');
+  assert.equal(multiAudio.corpusRecommendation.mode, 'web-files');
+  assert.equal(multiAudio.corpusRecommendation.files.length, 3);
   assert.equal(multiAudio.corpusRecommendation.itemCount, 3);
 });
 
@@ -125,6 +148,149 @@ test('dropIntake: web paired batch recommends web-files corpus mode', () => {
   assert.equal(plan.corpusRecommendation.mode, 'web-files');
   assert.equal(plan.corpusRecommendation.files.length, 12);
   assert.equal(plan.corpusRecommendation.itemCount, 6);
+});
+
+test('dropIntake: pairs macOS Finder NFD Hangul and tone-marked Pinyin stems with NFC counterparts', () => {
+  // Hangul '가': NFD U+1100 U+1161 vs NFC U+AC00
+  const hangulPlan = analyzeDropIntake([
+    makeFileEntry('01_\u1100\u1161.TextGrid', { parentDir: '/Users/mac/Field\u0301' }),
+    makeFileEntry('01_\uAC00.wav', { parentDir: '/Users/mac/Fie\u0301ld'.replace('e\u0301', 'e') ? '/Users/mac/Field\u0301'.normalize('NFC') : '/Users/mac/Field\u0301' })
+  ]);
+  assert.equal(hangulPlan.pairedCount, 1);
+  assert.equal(hangulPlan.standaloneDocCount, 0);
+  assert.equal(hangulPlan.standaloneAudioCount, 0);
+
+  // Pinyin 'mǎ': NFC U+01CE vs NFD 'a' + U+030C
+  const pinyinPlan = analyzeDropIntake([
+    makeFileEntry('02_m\u01CE.TextGrid', { parentDir: '/Users/mac/Session' }),
+    makeFileEntry('02_ma\u030C.flac', { parentDir: '/Users/mac/Session' })
+  ]);
+  assert.equal(pinyinPlan.pairedCount, 1);
+  assert.equal(pinyinPlan.openUnits[0].kind, 'paired');
+  assert.equal(pinyinPlan.openUnits[0].stem, '02_m\u01CE');
+});
+
+test('dropIntake: enforces unified audio priority wav > flac > mp3 > m4a > ogg > aac > opus', () => {
+  const ordered = ['a.wav', 'a.flac', 'a.mp3', 'a.m4a', 'a.ogg', 'a.aac', 'a.opus'];
+  for (let i = 0; i < ordered.length - 1; i++) {
+    assert.ok(
+      pairPriorityForAudio(ordered[i]) < pairPriorityForAudio(ordered[i + 1]),
+      `expected ${ordered[i]} priority < ${ordered[i + 1]}`
+    );
+  }
+
+  // Tie-break among ogg / aac / opus when wav/flac/mp3/m4a are absent
+  const plan = analyzeDropIntake([
+    makeFileEntry('utt01.TextGrid'),
+    makeFileEntry('utt01.opus'),
+    makeFileEntry('utt01.aac'),
+    makeFileEntry('utt01.ogg')
+  ]);
+  assert.equal(plan.pairedCount, 1);
+  assert.equal(plan.openUnits[0].audio?.name, 'utt01.ogg');
+  assert.equal(plan.standaloneAudioCount, 2);
+});
+
+test('dropIntake: includes .csv/.tsv/.xlsx and .tgrid-project.json in corpusEligibleEntries', () => {
+  assert.equal(isCorpusEligibleFileName('wordlist.csv'), true);
+  assert.equal(isCorpusEligibleFileName('wordlist.tsv'), true);
+  assert.equal(isCorpusEligibleFileName('wordlist.xlsx'), true);
+  assert.equal(isCorpusEligibleFileName('.tgrid-project.json'), true);
+  assert.equal(isCorpusEligibleFileName('.DS_Store'), false);
+
+  const plan = analyzeDropIntake([
+    makeFileEntry('001.wav'),
+    makeFileEntry('002.wav'),
+    makeFileEntry('prompts.xlsx'),
+    makeFileEntry('gloss.tsv'),
+    makeFileEntry('speakers.csv'),
+    makeFileEntry('.tgrid-project.json')
+  ]);
+  assert.equal(plan.unsupported.length, 0);
+  assert.equal(plan.corpusEligibleEntries.length, 6);
+  assert.ok(plan.corpusRecommendation);
+  assert.equal(plan.corpusRecommendation.mode, 'web-files');
+  assert.equal(plan.corpusRecommendation.files.length, 6);
+  assert.equal(plan.corpusRecommendation.itemCount, 2);
+});
+
+test('dropIntake: readWebKitDirTopLevelFiles pre-filters extensions before entry.file() and caps at 2500 entries', async () => {
+  let irrelevantFileCalls = 0;
+  const makeEntry = (name, isRelevant) => ({
+    isFile: true,
+    isDirectory: false,
+    name,
+    file(cb) {
+      if (!isRelevant) irrelevantFileCalls += 1;
+      cb({ name, size: 128, lastModified: 1 });
+    }
+  });
+
+  const mixedEntries = [
+    makeEntry('.DS_Store', false),
+    makeEntry('photo.jpg', false),
+    makeEntry('archive.zip', false),
+    makeEntry('001.wav', true),
+    makeEntry('001.TextGrid', true),
+    makeEntry('list.xlsx', true),
+    makeEntry('.tgrid-project.json', true)
+  ];
+  let yielded = false;
+  const mixedDir = {
+    isFile: false,
+    isDirectory: true,
+    name: 'CorpusDir',
+    createReader() {
+      return {
+        readEntries(cb) {
+          if (!yielded) {
+            yielded = true;
+            cb(mixedEntries);
+          } else {
+            cb([]);
+          }
+        }
+      };
+    }
+  };
+
+  const extracted = await readWebKitDirTopLevelFiles(mixedDir);
+  assert.equal(irrelevantFileCalls, 0);
+  assert.deepEqual(
+    extracted.map((f) => f.name),
+    ['001.wav', '001.TextGrid', 'list.xlsx', '.tgrid-project.json']
+  );
+
+  // Verify 2500-entry circuit breaker on massive directory
+  assert.equal(WEBKIT_DIR_SCAN_MAX_ENTRIES, 2500);
+  let remaining = 3200;
+  let seq = 0;
+  const hugeDir = {
+    isFile: false,
+    isDirectory: true,
+    name: 'HugeDir',
+    createReader() {
+      return {
+        readEntries(cb) {
+          if (remaining <= 0) {
+            cb([]);
+            return;
+          }
+          const take = Math.min(100, remaining);
+          remaining -= take;
+          const batch = [];
+          for (let i = 0; i < take; i++) {
+            seq += 1;
+            const n = `item_${seq}.wav`;
+            batch.push(makeEntry(n, true));
+          }
+          cb(batch);
+        }
+      };
+    }
+  };
+  const cappedFiles = await readWebKitDirTopLevelFiles(hugeDir);
+  assert.equal(cappedFiles.length, WEBKIT_DIR_SCAN_MAX_ENTRIES);
 });
 
 test('dropIntake: deduplicates already-open files and switches directly when all are open', () => {

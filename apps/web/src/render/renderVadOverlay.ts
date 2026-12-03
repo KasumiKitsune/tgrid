@@ -32,6 +32,10 @@ export interface VadOverlayState {
   probCurve?: Uint8Array | null;
   /** Frame hop in ms (default 10) */
   probHopMs?: number;
+  /** Optional analysis window duration in ms (e.g. 20 for classic rule track; defaults to probHopMs for neural) */
+  probFrameMs?: number;
+  /** Optional engine mode hint ('neural' | 'classic') for frame-center phase alignment */
+  engineMode?: 'neural' | 'classic';
   /** Audio-relative start sec of probCurve[0] (default 0) */
   probOriginSec?: number;
   /** Document audioOffset (docTime = audioTime + audioOffset) */
@@ -46,8 +50,10 @@ const VAD_TEAL = '#0D9488';
 const VAD_TEAL_DARK = '#0F766E';
 const VAD_THRESH_AMBER = '#D97706';
 const VAD_EXCLUDED_GRAY = '#6B7280';
+const VAD_PROB_FRAME_MS_SYMBOL = Symbol.for('tgrid.vad.frameMs');
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -211,6 +217,14 @@ export function renderVadPreviewOverlay(
       ? visibleTierLayouts.find((tl) => tl.tierIndex === state.targetTierIndex) ?? null
       : null;
 
+  const clampedActiveIdx =
+    state.activeSegmentIndex !== null &&
+    state.activeSegmentIndex !== undefined &&
+    Number.isFinite(state.activeSegmentIndex) &&
+    state.segments.length > 0
+      ? clamp(Math.trunc(state.activeSegmentIndex), 0, state.segments.length - 1)
+      : null;
+
   // 2. Speech preview segments (acoustic band + mixed-scale-accurate tier dashed projection)
   for (const seg of state.segments) {
     if (seg.end <= band.startT || seg.start >= band.endT) continue;
@@ -222,7 +236,7 @@ export function renderVadPreviewOverlay(
     const lx1 = band.linearXForTime(visEnd);
     const w = Math.max(1.5, lx1 - lx0);
 
-    const isSelected = state.activeSegmentIndex === seg.index;
+    const isSelected = clampedActiveIdx === seg.index;
     const isHovered = state.hoveredSegmentIndex === seg.index;
 
     if (seg.excluded) {
@@ -434,7 +448,23 @@ export function renderVadPreviewOverlay(
     band.waveH >= 18
   ) {
     const probCurve = state.probCurve;
-    const hopSec = (state.probHopMs && state.probHopMs > 0 ? state.probHopMs : 10) / 1000;
+    const hopMs =
+      state.probHopMs !== undefined && Number.isFinite(state.probHopMs) && state.probHopMs > 0
+        ? state.probHopMs
+        : 10;
+    const hopSec = hopMs / 1000;
+    const taggedFrameMs = (probCurve as unknown as Record<symbol, unknown>)[
+      VAD_PROB_FRAME_MS_SYMBOL
+    ];
+    const effectiveFrameMs =
+      state.probFrameMs !== undefined && Number.isFinite(state.probFrameMs) && state.probFrameMs > 0
+        ? state.probFrameMs
+        : typeof taggedFrameMs === 'number' && Number.isFinite(taggedFrameMs) && taggedFrameMs > 0
+          ? taggedFrameMs
+          : state.engineMode === 'classic'
+            ? Math.max(hopMs, 20)
+            : hopMs;
+    const centerOffsetSec = 0.5 * (effectiveFrameMs / 1000);
     const originSec = Number.isFinite(state.probOriginSec ?? 0) ? (state.probOriginSec ?? 0) : 0;
     const audioOffset = Number.isFinite(state.audioOffset ?? 0) ? (state.audioOffset ?? 0) : 0;
 
@@ -442,8 +472,16 @@ export function renderVadPreviewOverlay(
     const baseY = band.waveY + band.waveH - 1;
     const bandAudioStart = band.startT - audioOffset;
     const bandAudioEnd = band.endT - audioOffset;
-    const f0 = clamp(Math.floor((bandAudioStart - originSec) / hopSec), 0, probCurve.length - 1);
-    const f1 = clamp(Math.ceil((bandAudioEnd - originSec) / hopSec), f0, probCurve.length - 1);
+    const f0 = clamp(
+      Math.floor((bandAudioStart - originSec - centerOffsetSec) / hopSec),
+      0,
+      probCurve.length - 1
+    );
+    const f1 = clamp(
+      Math.ceil((bandAudioEnd - originSec) / hopSec),
+      f0,
+      probCurve.length - 1
+    );
 
     if (f1 > f0) {
       // Subtle baseline
@@ -479,7 +517,11 @@ export function renderVadPreviewOverlay(
             peakFrame = k;
           }
         }
-        const tDoc = clamp(originSec + (peakFrame + 0.5) * hopSec + audioOffset, band.startT, band.endT);
+        const tDoc = clamp(
+          originSec + peakFrame * hopSec + centerOffsetSec + audioOffset,
+          band.startT,
+          band.endT
+        );
         const x = band.linearXForTime(tDoc);
         const y = baseY - (maxQ / 255) * curveH;
         pts.push([x, y]);

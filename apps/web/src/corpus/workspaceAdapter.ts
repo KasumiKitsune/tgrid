@@ -4,13 +4,19 @@ import type {
   CorpusScannedFileEntry,
   PlatformBridge,
   ZipEntryInput
-} from '../bridge/types';
+} from '../bridge/types.ts';
+import { sanitizeFlatCorpusRelPath } from './projectCodec.ts';
 import {
+  buildWebCorpusRootKey,
+  type CorpusDirFingerprintEntry
+} from './recoveryStore.ts';
+import {
+  CORPUS_AUDIO_EXTENSIONS,
   CORPUS_PROJECT_FILENAME,
+  CORPUS_WORDLIST_EXTENSIONS,
   type CorpusFileStat,
   type CorpusWorkspaceMode
-} from './types';
-import { buildWebCorpusRootKey } from './recoveryStore.ts';
+} from './types.ts';
 
 export interface CorpusZipOverrideEntry {
   relPath: string;
@@ -35,7 +41,7 @@ export interface CorpusWorkspaceAdapter {
   writeFile(relPath: string, bytes: Uint8Array): Promise<void>;
   /** Web FSA 写盘前复检或重新请求写入权限，其他适配器默认返回当前可写态 */
   ensureWritePermission?(): Promise<boolean>;
-  /** 仅 Tauri 桌面端返回本地绝对路径，Web 端返回 null */
+  /** 仅 Tauri 桌面端返回本地绝对路径，Web 端或非法相对路径返回 null */
   resolveNativePath(relPath: string): string | null;
   /** 打包导出修改过的文件及传入的未保存草稿覆盖项为 .zip */
   exportModifiedZip(
@@ -50,8 +56,35 @@ export interface CorpusWorkspaceAdapter {
   dispose(): void;
 }
 
-const AUDIO_EXTENSIONS = new Set(['wav', 'mp3', 'flac', 'ogg', 'm4a', 'aac', 'opus']);
-const WORDLIST_EXTENSIONS = new Set(['csv', 'tsv', 'xlsx']);
+const AUDIO_EXTENSIONS = new Set<string>(CORPUS_AUDIO_EXTENSIONS);
+const WORDLIST_EXTENSIONS = new Set<string>(CORPUS_WORDLIST_EXTENSIONS);
+
+const ADAPTER_READABLE_EXTENSIONS = new Set<string>([
+  ...CORPUS_AUDIO_EXTENSIONS,
+  'textgrid',
+  'textgrid.bak',
+  'bak',
+  ...CORPUS_WORDLIST_EXTENSIONS
+]);
+
+const ADAPTER_WRITABLE_EXTENSIONS = new Set<string>([
+  ...CORPUS_AUDIO_EXTENSIONS,
+  'textgrid',
+  'textgrid.bak',
+  'bak'
+]);
+
+function sanitizeAdapterReadPath(relPath: string): string | null {
+  return sanitizeFlatCorpusRelPath(relPath, ADAPTER_READABLE_EXTENSIONS, {
+    allowProjectFile: true
+  });
+}
+
+function sanitizeAdapterWritePath(relPath: string): string | null {
+  return sanitizeFlatCorpusRelPath(relPath, ADAPTER_WRITABLE_EXTENSIONS, {
+    allowProjectFile: true
+  });
+}
 
 const adapterRegistry = new Map<string, CorpusWorkspaceAdapter>();
 let nextProjectSeq = 1;
@@ -84,11 +117,33 @@ function splitFileName(name: string): { stem: string; ext: string } {
   };
 }
 
-function isFingerprintRelevantFile(name: string): boolean {
-  if (!name || name.startsWith('.')) return false;
-  const { stem, ext } = splitFileName(name);
+function isCorpusEntryFileName(name: string): boolean {
+  const safe = sanitizeFlatCorpusRelPath(name);
+  if (!safe) return false;
+  const { stem, ext } = splitFileName(safe);
   if (!stem) return false;
   return AUDIO_EXTENSIONS.has(ext) || ext === 'textgrid';
+}
+
+function compareRelPathDeterministic(a: string, b: string): number {
+  const cmp = a.toLowerCase().localeCompare(b.toLowerCase());
+  if (cmp !== 0) return cmp;
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * 选择用于计算 Web 语料目录指纹的条目：
+ * - 只要存在音频文件，仅使用「音频文件名 + 字节大小 sizeBytes」，排除动态增删改的 `.TextGrid`；
+ * - 仅纯无音频的 TextGrid 目录才回退使用 TextGrid 文件名列表。
+ */
+function selectWebFingerprintEntries(
+  audioEntries: ReadonlyArray<{ name: string; sizeBytes: number }>,
+  textGridNames: ReadonlyArray<string>
+): ReadonlyArray<string | CorpusDirFingerprintEntry> {
+  if (audioEntries.length > 0) {
+    return audioEntries;
+  }
+  return textGridNames;
 }
 
 function mergeZipEntries(
@@ -97,13 +152,19 @@ function mergeZipEntries(
 ): ZipEntryInput[] {
   const byLower = new Map<string, ZipEntryInput>();
   for (const item of baseEntries) {
-    byLower.set(item.name.toLowerCase(), item);
+    const safeName = sanitizeAdapterWritePath(item.name);
+    if (!safeName) continue;
+    byLower.set(safeName.toLowerCase(), {
+      name: safeName,
+      data: item.data
+    });
   }
   if (overrides) {
     for (const ov of overrides) {
-      if (!ov.relPath) continue;
-      byLower.set(ov.relPath.toLowerCase(), {
-        name: ov.relPath,
+      const safeName = sanitizeAdapterWritePath(ov.relPath);
+      if (!safeName) continue;
+      byLower.set(safeName.toLowerCase(), {
+        name: safeName,
         data: ov.bytes
       });
     }
@@ -112,7 +173,7 @@ function mergeZipEntries(
 }
 
 /**
- * 直接将传入的未保存草稿或恢复记录条目打包为 .zip 字节流。
+ * 直接将传入的未保存草稿或恢复记录条目打包为 .zip 字节流（自动剔除非单层安全文件名）。
  */
 export async function buildCorpusZipFromEntries(
   bridge: PlatformBridge,
@@ -128,6 +189,47 @@ function joinNativePath(dir: string, relPath: string): string {
   const cleanDir = dir.replace(/[\\/]+$/, '');
   const cleanRel = relPath.replace(/^[\\/]+/, '').replace(/[\\/]/g, sep);
   return `${cleanDir}${sep}${cleanRel}`;
+}
+
+function detectHostPlatform(platformOverride?: string): string {
+  if (platformOverride && platformOverride.trim()) {
+    return platformOverride.trim().toLowerCase();
+  }
+  const proc = (globalThis as { process?: { platform?: string } }).process;
+  if (proc && typeof proc.platform === 'string' && proc.platform) {
+    return proc.platform.toLowerCase();
+  }
+  if (typeof navigator !== 'undefined') {
+    const nav = `${navigator.platform || ''} ${navigator.userAgent || ''}`.trim();
+    if (nav) return nav.toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * 生成 Tauri 本地目录唯一键：
+ * - Windows / macOS（大小写不敏感文件系统）下统一转小写（macOS 同时归一化 NFC）；
+ * - Linux 等大小写敏感系统保留路径原始大小写，避免 `/data/Corpus` 与 `/data/corpus` 误合并。
+ */
+export function buildTauriCorpusRootKey(dirPath: string, platformOverride?: string): string {
+  const normalizedSlashes = dirPath.replace(/\\/g, '/');
+  const trimmed =
+    normalizedSlashes.length > 1 ? normalizedSlashes.replace(/\/+$/, '') : normalizedSlashes;
+  const isWindowsStylePath = /^[a-zA-Z]:(\/|$)/.test(trimmed) || dirPath.startsWith('\\\\');
+  const plat = detectHostPlatform(platformOverride);
+  const isWindows = isWindowsStylePath || plat.includes('win');
+  const isMac =
+    !isWindows &&
+    !plat.includes('linux') &&
+    (plat.includes('mac') || plat.includes('darwin') || plat.includes('iphone') || plat.includes('ipad'));
+
+  if (isWindows) {
+    return `tauri:${trimmed.toLowerCase()}`;
+  }
+  if (isMac) {
+    return `tauri:${trimmed.normalize('NFC').toLowerCase()}`;
+  }
+  return `tauri:${trimmed}`;
 }
 
 /**
@@ -319,11 +421,11 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
   private writeQueue: Promise<void> = Promise.resolve();
   private modifiedPaths = new Set<string>();
 
-  constructor(bridge: PlatformBridge, dirPath: string) {
+  constructor(bridge: PlatformBridge, dirPath: string, platformOverride?: string) {
     this.bridge = bridge;
     this.dirPath = dirPath;
     const normalized = dirPath.replace(/[\\/]+$/, '');
-    this.rootKey = `tauri:${normalized.replace(/\\/g, '/').toLowerCase()}`;
+    this.rootKey = buildTauriCorpusRootKey(dirPath, platformOverride);
     const parts = normalized.split(/[\\/]/).filter(Boolean);
     this.projectName = parts[parts.length - 1] || dirPath;
   }
@@ -332,8 +434,10 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
     return this.dirPath;
   }
 
-  resolveNativePath(relPath: string): string {
-    return joinNativePath(this.dirPath, relPath);
+  resolveNativePath(relPath: string): string | null {
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) return null;
+    return joinNativePath(this.dirPath, safeRel);
   }
 
   async scan(): Promise<CorpusDirScanResult> {
@@ -346,6 +450,9 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
 
   async readFile(relPath: string): Promise<Uint8Array> {
     const fullPath = this.resolveNativePath(relPath);
+    if (!fullPath) {
+      throw new Error(`非法文件路径: ${relPath}`);
+    }
     const bytes = await this.bridge.readNativeFileIfExists(fullPath);
     if (!bytes) {
       throw new Error(`找不到文件: ${relPath}`);
@@ -354,12 +461,18 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFileIfExists(relPath: string): Promise<Uint8Array | null> {
-    return this.bridge.readNativeFileIfExists(this.resolveNativePath(relPath));
+    const fullPath = this.resolveNativePath(relPath);
+    if (!fullPath) return null;
+    return this.bridge.readNativeFileIfExists(fullPath);
   }
 
   async statFile(relPath: string): Promise<CorpusFileStat> {
+    const fullPath = this.resolveNativePath(relPath);
+    if (!fullPath) {
+      return { exists: false, size: 0, modifiedMs: 0 };
+    }
     if (typeof this.bridge.statNativeFile === 'function') {
-      const stat = await this.bridge.statNativeFile(this.resolveNativePath(relPath));
+      const stat = await this.bridge.statNativeFile(fullPath);
       if (stat) {
         return {
           exists: stat.exists,
@@ -372,13 +485,19 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   writeFile(relPath: string, bytes: Uint8Array): Promise<void> {
+    const safeRel = sanitizeAdapterWritePath(relPath);
+    const fullPath = safeRel ? this.resolveNativePath(safeRel) : null;
+    if (!safeRel || !fullPath) {
+      return Promise.reject(new Error(`非法写入文件路径: ${relPath}`));
+    }
+
     const copy = bytes.slice();
     const task = this.writeQueue.then(async () => {
-      const ok = await this.bridge.writeNativeFileAtomic(this.resolveNativePath(relPath), copy);
+      const ok = await this.bridge.writeNativeFileAtomic(fullPath, copy);
       if (!ok) {
-        throw new Error(`无法保存文件: ${relPath}`);
+        throw new Error(`无法保存文件: ${safeRel}`);
       }
-      this.modifiedPaths.add(relPath);
+      this.modifiedPaths.add(safeRel);
     });
     this.writeQueue = task.catch(() => undefined);
     return task;
@@ -390,9 +509,11 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
   ): Promise<{ bytes: Uint8Array; fileCount: number }> {
     const baseEntries: ZipEntryInput[] = [];
     for (const relPath of this.modifiedPaths) {
-      const data = await this.readFileIfExists(relPath);
+      const safeRel = sanitizeAdapterWritePath(relPath);
+      if (!safeRel) continue;
+      const data = await this.readFileIfExists(safeRel);
       if (data) {
-        baseEntries.push({ name: relPath, data });
+        baseEntries.push({ name: safeRel, data });
       }
     }
     const entries = mergeZipEntries(baseEntries, overrides);
@@ -440,19 +561,25 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
 
   private _rootKey: string;
   private readonly dirHandle: FsaDirectoryHandle;
+  private fileHandleByExact = new Map<string, FsaFileHandle>();
   private fileHandleByLower = new Map<string, FsaFileHandle>();
-  private modifiedFallback = new Map<string, { relPath: string; bytes: Uint8Array }>();
+  private modifiedFallbackExact = new Map<string, { relPath: string; bytes: Uint8Array }>();
+  private modifiedFallbackByLower = new Map<string, { relPath: string; bytes: Uint8Array }>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
     dirHandle: FsaDirectoryHandle,
     writable: boolean,
     readOnlyReason?: string,
-    initialFileNames?: string[]
+    initialFingerprintEntries?: ReadonlyArray<string | CorpusDirFingerprintEntry>
   ) {
     this.dirHandle = dirHandle;
     this.projectName = dirHandle.name || '语料文件夹';
-    this._rootKey = buildWebCorpusRootKey('web-fsa', this.projectName, initialFileNames ?? []);
+    this._rootKey = buildWebCorpusRootKey(
+      'web-fsa',
+      this.projectName,
+      initialFingerprintEntries ?? []
+    );
     this.writable = writable;
     this.readOnlyReason = readOnlyReason;
   }
@@ -465,77 +592,113 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
     return null;
   }
 
+  private cacheFileHandle(name: string, handle: FsaFileHandle): void {
+    this.fileHandleByExact.set(name, handle);
+    const lower = name.toLowerCase();
+    const prev = this.fileHandleByLower.get(lower);
+    if (!prev || name < prev.name) {
+      this.fileHandleByLower.set(lower, handle);
+    }
+  }
+
+  private evictStaleHandle(relPath: string, handle?: FsaFileHandle | null): void {
+    this.fileHandleByExact.delete(relPath);
+    if (handle?.name) {
+      this.fileHandleByExact.delete(handle.name);
+    }
+    const lower = relPath.toLowerCase();
+    const curLower = this.fileHandleByLower.get(lower);
+    if (!handle || curLower === handle) {
+      this.fileHandleByLower.delete(lower);
+    }
+  }
+
   async scan(): Promise<CorpusDirScanResult> {
+    this.fileHandleByExact.clear();
     this.fileHandleByLower.clear();
+
     const audioFiles: CorpusScannedAudioFile[] = [];
     const textGridFiles: CorpusScannedFileEntry[] = [];
     const wordListFiles: string[] = [];
     let hasProjectFile = false;
     let projectFileRelPath = CORPUS_PROJECT_FILENAME;
 
-    const wavHandles: Array<{ item: CorpusScannedAudioFile; handle: FsaFileHandle }> = [];
+    const audioHandles: Array<{
+      item: CorpusScannedAudioFile;
+      handle: FsaFileHandle;
+      isWav: boolean;
+    }> = [];
 
-    for await (const [name, handle] of this.dirHandle.entries()) {
+    for await (const [rawName, handle] of this.dirHandle.entries()) {
       if (handle.kind !== 'file') continue;
-      this.fileHandleByLower.set(name.toLowerCase(), handle);
+      const safeName = sanitizeAdapterReadPath(rawName);
+      if (!safeName) continue;
 
-      if (name.toLowerCase() === CORPUS_PROJECT_FILENAME) {
-        hasProjectFile = true;
-        projectFileRelPath = name;
+      this.cacheFileHandle(safeName, handle);
+
+      if (safeName.toLowerCase() === CORPUS_PROJECT_FILENAME) {
+        if (!hasProjectFile || safeName === CORPUS_PROJECT_FILENAME) {
+          hasProjectFile = true;
+          projectFileRelPath = safeName;
+        }
         continue;
       }
-      if (name.startsWith('.')) continue;
+      if (safeName.startsWith('.')) continue;
 
-      const { stem, ext } = splitFileName(name);
+      const { stem, ext } = splitFileName(safeName);
       if (!stem) continue;
 
       if (AUDIO_EXTENSIONS.has(ext)) {
         const rec: CorpusScannedAudioFile = {
-          relPath: name,
+          relPath: safeName,
           stem,
           duration: null,
           sizeBytes: 0,
           modifiedMs: 0
         };
         audioFiles.push(rec);
-        if (ext === 'wav') {
-          wavHandles.push({ item: rec, handle });
-        }
+        audioHandles.push({ item: rec, handle, isWav: ext === 'wav' });
       } else if (ext === 'textgrid') {
         textGridFiles.push({
-          relPath: name,
+          relPath: safeName,
           stem,
           sizeBytes: 0,
           modifiedMs: 0
         });
       } else if (WORDLIST_EXTENSIONS.has(ext)) {
-        wordListFiles.push(name);
+        wordListFiles.push(safeName);
       }
     }
 
-    // 少量 WAV 文件时直接读前 4KB 头补充时长，大目录保持秒开延迟到切入时补齐
-    if (wavHandles.length <= 200) {
-      for (const { item, handle } of wavHandles) {
-        try {
-          const f = await handle.getFile();
-          item.sizeBytes = f.size;
-          item.modifiedMs = f.lastModified;
+    const wavCount = audioHandles.reduce((acc, h) => acc + (h.isWav ? 1 : 0), 0);
+    const shouldProbeWavHeader = wavCount <= 200;
+
+    for (const { item, handle, isWav } of audioHandles) {
+      try {
+        const f = await handle.getFile();
+        item.sizeBytes = f.size;
+        item.modifiedMs = f.lastModified;
+        if (isWav && shouldProbeWavHeader) {
           const head = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
           item.duration = probeWavDurationFromHeaderBytes(head, f.size);
-        } catch {
-          // 忽略单个文件读头失败
         }
+      } catch {
+        // 忽略单个文件读元数据或读头失败
       }
     }
 
-    audioFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    textGridFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    wordListFiles.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    audioFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    textGridFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    wordListFiles.sort(compareRelPathDeterministic);
 
-    this._rootKey = buildWebCorpusRootKey('web-fsa', this.projectName, [
-      ...audioFiles.map((f) => f.relPath),
-      ...textGridFiles.map((f) => f.relPath)
-    ]);
+    this._rootKey = buildWebCorpusRootKey(
+      'web-fsa',
+      this.projectName,
+      selectWebFingerprintEntries(
+        audioFiles.map((f) => ({ name: f.relPath, sizeBytes: f.sizeBytes })),
+        textGridFiles.map((f) => f.relPath)
+      )
+    );
 
     return {
       dirPath: this.projectName,
@@ -549,18 +712,33 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   private async getHandleIfExists(relPath: string): Promise<FsaFileHandle | null> {
-    const cached = this.fileHandleByLower.get(relPath.toLowerCase());
-    if (cached) return cached;
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) return null;
+
+    // 1. 优先精确匹配文件名（保障 Linux 大小写敏感目录不发生句柄串位）
+    const exact = this.fileHandleByExact.get(safeRel);
+    if (exact) return exact;
+
+    // 2. 向底层目录句柄按精确名称探测
     try {
-      const handle = await this.dirHandle.getFileHandle(relPath, { create: false });
-      this.fileHandleByLower.set(relPath.toLowerCase(), handle);
-      return handle;
+      const direct = await this.dirHandle.getFileHandle(safeRel, { create: false });
+      this.cacheFileHandle(direct.name || safeRel, direct);
+      if (direct.name !== safeRel) {
+        this.fileHandleByExact.set(safeRel, direct);
+      }
+      return direct;
     } catch {
-      return null;
+      // ignore miss
     }
+
+    // 3. 精确名称不存在时回退大小写不敏感索引
+    return this.fileHandleByLower.get(safeRel.toLowerCase()) ?? null;
   }
 
   async readFile(relPath: string): Promise<Uint8Array> {
+    if (!sanitizeAdapterReadPath(relPath)) {
+      throw new Error(`非法文件路径: ${relPath}`);
+    }
     const bytes = await this.readFileIfExists(relPath);
     if (!bytes) {
       throw new Error(`找不到文件: ${relPath}`);
@@ -569,20 +747,33 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFileIfExists(relPath: string): Promise<Uint8Array | null> {
-    const mem = this.modifiedFallback.get(relPath.toLowerCase());
-    if (mem) return mem.bytes.slice();
-    const handle = await this.getHandleIfExists(relPath);
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) return null;
+
+    const memExact = this.modifiedFallbackExact.get(safeRel);
+    if (memExact) return memExact.bytes.slice();
+    const memLower = this.modifiedFallbackByLower.get(safeRel.toLowerCase());
+    if (memLower && !this.fileHandleByExact.has(safeRel)) {
+      return memLower.bytes.slice();
+    }
+
+    const handle = await this.getHandleIfExists(safeRel);
     if (!handle) return null;
     try {
       const file = await handle.getFile();
       return new Uint8Array(await file.arrayBuffer());
     } catch {
+      this.evictStaleHandle(safeRel, handle);
       return null;
     }
   }
 
   async statFile(relPath: string): Promise<CorpusFileStat> {
-    const handle = await this.getHandleIfExists(relPath);
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) {
+      return { exists: false, size: 0, modifiedMs: 0 };
+    }
+    const handle = await this.getHandleIfExists(safeRel);
     if (!handle) {
       return { exists: false, size: 0, modifiedMs: 0 };
     }
@@ -594,7 +785,7 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
         modifiedMs: file.lastModified
       };
     } catch {
-      this.fileHandleByLower.delete(relPath.toLowerCase());
+      this.evictStaleHandle(safeRel, handle);
       return { exists: false, size: 0, modifiedMs: 0 };
     }
   }
@@ -618,14 +809,21 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   writeFile(relPath: string, bytes: Uint8Array): Promise<void> {
+    const safeRel = sanitizeAdapterWritePath(relPath);
+    if (!safeRel) {
+      return Promise.reject(new Error(`非法写入文件路径: ${relPath}`));
+    }
+
     const copy = bytes.slice();
     const task = this.writeQueue.then(async () => {
       if (!this.writable) {
-        this.modifiedFallback.set(relPath.toLowerCase(), { relPath, bytes: copy });
+        const entry = { relPath: safeRel, bytes: copy };
+        this.modifiedFallbackExact.set(safeRel, entry);
+        this.modifiedFallbackByLower.set(safeRel.toLowerCase(), entry);
         await idbPutEntry({
-          key: `${this.rootKey}::${relPath.toLowerCase()}`,
+          key: `${this.rootKey}::${safeRel}`,
           rootKey: this.rootKey,
-          relPath,
+          relPath: safeRel,
           bytes: copy,
           updatedAt: Date.now()
         });
@@ -637,8 +835,43 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
         throw new Error('目录写入权限已失效，请重新授权或使用「导出修改 (.zip)」保存。');
       }
 
-      const handle = await this.dirHandle.getFileHandle(relPath, { create: true });
-      this.fileHandleByLower.set(relPath.toLowerCase(), handle);
+      // 优先精确匹配已有句柄，杜绝读 001.textgrid 却覆写到 001.TextGrid
+      let targetName = safeRel;
+      let handle: FsaFileHandle | null = this.fileHandleByExact.get(safeRel) ?? null;
+
+      if (!handle) {
+        try {
+          handle = await this.dirHandle.getFileHandle(safeRel, { create: false });
+          targetName = handle.name || safeRel;
+        } catch {
+          handle = null;
+        }
+      }
+
+      if (!handle) {
+        const lowerExisting = this.fileHandleByLower.get(safeRel.toLowerCase());
+        if (lowerExisting) {
+          try {
+            await lowerExisting.getFile();
+            handle = lowerExisting;
+            targetName = lowerExisting.name || safeRel;
+          } catch {
+            this.evictStaleHandle(safeRel, lowerExisting);
+            handle = null;
+          }
+        }
+      }
+
+      if (!handle) {
+        handle = await this.dirHandle.getFileHandle(safeRel, { create: true });
+        targetName = handle.name || safeRel;
+      }
+
+      this.fileHandleByExact.set(targetName, handle);
+      if (!this.fileHandleByLower.has(targetName.toLowerCase())) {
+        this.fileHandleByLower.set(targetName.toLowerCase(), handle);
+      }
+
       const writable = await handle.createWritable();
       try {
         await writable.write(copy as unknown as BufferSource);
@@ -660,27 +893,32 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
     bridge: PlatformBridge,
     overrides?: CorpusZipOverrideEntry[]
   ): Promise<{ bytes: Uint8Array; fileCount: number }> {
-    const baseEntries: ZipEntryInput[] = Array.from(this.modifiedFallback.values()).map((item) => ({
-      name: item.relPath,
-      data: item.bytes
-    }));
+    const baseEntries: ZipEntryInput[] = Array.from(this.modifiedFallbackExact.values()).map(
+      (item) => ({
+        name: item.relPath,
+        data: item.bytes
+      })
+    );
     const entries = mergeZipEntries(baseEntries, overrides);
     const bytes = await bridge.buildZipStore(entries);
     return { bytes, fileCount: entries.length };
   }
 
   async clearPendingExports(): Promise<void> {
-    this.modifiedFallback.clear();
+    this.modifiedFallbackExact.clear();
+    this.modifiedFallbackByLower.clear();
     await idbDeleteRootEntries(this.rootKey);
   }
 
   getPendingExportCount(): number {
-    return this.modifiedFallback.size;
+    return this.modifiedFallbackExact.size;
   }
 
   dispose(): void {
+    this.fileHandleByExact.clear();
     this.fileHandleByLower.clear();
-    this.modifiedFallback.clear();
+    this.modifiedFallbackExact.clear();
+    this.modifiedFallbackByLower.clear();
   }
 }
 
@@ -695,20 +933,50 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   readonly readOnlyReason =
     '当前浏览器环境不支持直接写入本地文件夹，修改已暂存到本地缓存，请完成后导出压缩包。';
 
+  private readonly filesByExact = new Map<string, { relPath: string; file: File }>();
   private readonly filesByLower = new Map<string, { relPath: string; file: File }>();
+  private readonly modifiedByExact = new Map<string, { relPath: string; bytes: Uint8Array }>();
   private readonly modifiedByLower = new Map<string, { relPath: string; bytes: Uint8Array }>();
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(projectName: string, fileEntries: Array<{ relPath: string; file: File }>) {
     this.projectName = projectName || '语料文件夹';
-    const fingerprintNames: string[] = [];
+    const audioFingerprintEntries: Array<{ name: string; sizeBytes: number }> = [];
+    const tgFingerprintNames: string[] = [];
+
     for (const entry of fileEntries) {
-      this.filesByLower.set(entry.relPath.toLowerCase(), entry);
-      if (isFingerprintRelevantFile(entry.relPath)) {
-        fingerprintNames.push(entry.relPath);
+      const safeRel = sanitizeAdapterReadPath(entry.relPath);
+      if (!safeRel) continue;
+      if (this.filesByExact.has(safeRel)) continue;
+
+      const normalizedEntry = { relPath: safeRel, file: entry.file };
+      this.filesByExact.set(safeRel, normalizedEntry);
+      const lower = safeRel.toLowerCase();
+      const prevLower = this.filesByLower.get(lower);
+      if (!prevLower || safeRel < prevLower.relPath) {
+        this.filesByLower.set(lower, normalizedEntry);
+      }
+
+      if (!safeRel.startsWith('.')) {
+        const { stem, ext } = splitFileName(safeRel);
+        if (stem) {
+          if (AUDIO_EXTENSIONS.has(ext)) {
+            audioFingerprintEntries.push({
+              name: safeRel,
+              sizeBytes: entry.file.size
+            });
+          } else if (ext === 'textgrid') {
+            tgFingerprintNames.push(safeRel);
+          }
+        }
       }
     }
-    this.rootKey = buildWebCorpusRootKey('web-fallback', this.projectName, fingerprintNames);
+
+    this.rootKey = buildWebCorpusRootKey(
+      'web-fallback',
+      this.projectName,
+      selectWebFingerprintEntries(audioFingerprintEntries, tgFingerprintNames)
+    );
   }
 
   resolveNativePath(): null {
@@ -716,25 +984,28 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async scan(): Promise<CorpusDirScanResult> {
-    // 恢复同一目录之前暂存在 IndexedDB 中的修改
+    // 恢复同一目录之前暂存在 IndexedDB 中的修改（过滤非法文件名）
     const cachedRows = await idbLoadRootEntries(this.rootKey);
     for (const row of cachedRows) {
-      this.modifiedByLower.set(row.relPath.toLowerCase(), {
-        relPath: row.relPath,
-        bytes: row.bytes
-      });
+      const safeRel = sanitizeAdapterWritePath(row.relPath);
+      if (!safeRel) continue;
+      const item = { relPath: safeRel, bytes: row.bytes };
+      this.modifiedByExact.set(safeRel, item);
+      this.modifiedByLower.set(safeRel.toLowerCase(), item);
     }
 
     const audioFiles: CorpusScannedAudioFile[] = [];
-    const textGridByLower = new Map<string, CorpusScannedFileEntry>();
+    const textGridByExact = new Map<string, CorpusScannedFileEntry>();
     const wordListFiles: string[] = [];
     let hasProjectFile = false;
     let projectFileRelPath = CORPUS_PROJECT_FILENAME;
 
-    for (const { relPath, file } of this.filesByLower.values()) {
+    for (const { relPath, file } of this.filesByExact.values()) {
       if (relPath.toLowerCase() === CORPUS_PROJECT_FILENAME) {
-        hasProjectFile = true;
-        projectFileRelPath = relPath;
+        if (!hasProjectFile || relPath === CORPUS_PROJECT_FILENAME) {
+          hasProjectFile = true;
+          projectFileRelPath = relPath;
+        }
         continue;
       }
       if (relPath.startsWith('.')) continue;
@@ -751,7 +1022,7 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
           modifiedMs: file.lastModified
         });
       } else if (ext === 'textgrid') {
-        textGridByLower.set(relPath.toLowerCase(), {
+        textGridByExact.set(relPath, {
           relPath,
           stem,
           sizeBytes: file.size,
@@ -762,7 +1033,7 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
       }
     }
 
-    for (const { relPath, bytes } of this.modifiedByLower.values()) {
+    for (const { relPath, bytes } of this.modifiedByExact.values()) {
       const lower = relPath.toLowerCase();
       if (lower === CORPUS_PROJECT_FILENAME) {
         hasProjectFile = true;
@@ -771,7 +1042,7 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
       }
       const { stem, ext } = splitFileName(relPath);
       if (ext === 'textgrid' && stem) {
-        textGridByLower.set(lower, {
+        textGridByExact.set(relPath, {
           relPath,
           stem,
           sizeBytes: bytes.length,
@@ -780,10 +1051,10 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
       }
     }
 
-    const textGridFiles = Array.from(textGridByLower.values());
-    audioFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    textGridFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    wordListFiles.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    const textGridFiles = Array.from(textGridByExact.values());
+    audioFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    textGridFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    wordListFiles.sort(compareRelPathDeterministic);
 
     return {
       dirPath: this.projectName,
@@ -797,6 +1068,9 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFile(relPath: string): Promise<Uint8Array> {
+    if (!sanitizeAdapterReadPath(relPath)) {
+      throw new Error(`非法文件路径: ${relPath}`);
+    }
     const bytes = await this.readFileIfExists(relPath);
     if (!bytes) {
       throw new Error(`找不到文件: ${relPath}`);
@@ -805,16 +1079,29 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFileIfExists(relPath: string): Promise<Uint8Array | null> {
-    const lower = relPath.toLowerCase();
-    const modified = this.modifiedByLower.get(lower);
-    if (modified) return modified.bytes.slice();
-    const entry = this.filesByLower.get(lower);
-    if (!entry) return null;
-    return new Uint8Array(await entry.file.arrayBuffer());
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) return null;
+
+    const exactMod = this.modifiedByExact.get(safeRel);
+    if (exactMod) return exactMod.bytes.slice();
+    const exactFile = this.filesByExact.get(safeRel);
+    if (exactFile) return new Uint8Array(await exactFile.file.arrayBuffer());
+
+    const lower = safeRel.toLowerCase();
+    const lowerMod = this.modifiedByLower.get(lower);
+    if (lowerMod) return lowerMod.bytes.slice();
+    const lowerFile = this.filesByLower.get(lower);
+    if (!lowerFile) return null;
+    return new Uint8Array(await lowerFile.file.arrayBuffer());
   }
 
   async statFile(relPath: string): Promise<CorpusFileStat> {
-    const entry = this.filesByLower.get(relPath.toLowerCase());
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) {
+      return { exists: false, size: 0, modifiedMs: 0 };
+    }
+    const entry =
+      this.filesByExact.get(safeRel) ?? this.filesByLower.get(safeRel.toLowerCase());
     if (!entry) {
       return { exists: false, size: 0, modifiedMs: 0 };
     }
@@ -826,15 +1113,25 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   writeFile(relPath: string, bytes: Uint8Array): Promise<void> {
+    const safeRel = sanitizeAdapterWritePath(relPath);
+    if (!safeRel) {
+      return Promise.reject(new Error(`非法写入文件路径: ${relPath}`));
+    }
+
     const copy = bytes.slice();
-    const lower = relPath.toLowerCase();
-    this.modifiedByLower.set(lower, { relPath, bytes: copy });
+    const existingDisk =
+      this.filesByExact.get(safeRel) ?? this.filesByLower.get(safeRel.toLowerCase());
+    const targetRel =
+      this.filesByExact.has(safeRel) || !existingDisk ? safeRel : existingDisk.relPath;
+    const item = { relPath: targetRel, bytes: copy };
+    this.modifiedByExact.set(targetRel, item);
+    this.modifiedByLower.set(targetRel.toLowerCase(), item);
 
     const task = this.writeQueue.then(async () => {
       await idbPutEntry({
-        key: `${this.rootKey}::${lower}`,
+        key: `${this.rootKey}::${targetRel}`,
         rootKey: this.rootKey,
-        relPath,
+        relPath: targetRel,
         bytes: copy,
         updatedAt: Date.now()
       });
@@ -847,26 +1144,31 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
     bridge: PlatformBridge,
     overrides?: CorpusZipOverrideEntry[]
   ): Promise<{ bytes: Uint8Array; fileCount: number }> {
-    const baseEntries: ZipEntryInput[] = Array.from(this.modifiedByLower.values()).map((item) => ({
-      name: item.relPath,
-      data: item.bytes
-    }));
+    const baseEntries: ZipEntryInput[] = Array.from(this.modifiedByExact.values()).map(
+      (item) => ({
+        name: item.relPath,
+        data: item.bytes
+      })
+    );
     const entries = mergeZipEntries(baseEntries, overrides);
     const bytes = await bridge.buildZipStore(entries);
     return { bytes, fileCount: entries.length };
   }
 
   async clearPendingExports(): Promise<void> {
+    this.modifiedByExact.clear();
     this.modifiedByLower.clear();
     await idbDeleteRootEntries(this.rootKey);
   }
 
   getPendingExportCount(): number {
-    return this.modifiedByLower.size;
+    return this.modifiedByExact.size;
   }
 
   dispose(): void {
+    this.filesByExact.clear();
     this.filesByLower.clear();
+    this.modifiedByExact.clear();
     this.modifiedByLower.clear();
   }
 }
@@ -880,6 +1182,10 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
   readonly mode = 'web-fallback' as const;
   readonly writable = true;
 
+  private readonly filesByExact = new Map<
+    string,
+    { relPath: string; bytes: Uint8Array; modifiedMs: number }
+  >();
   private readonly filesByLower = new Map<
     string,
     { relPath: string; bytes: Uint8Array; modifiedMs: number }
@@ -894,11 +1200,19 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
     this.projectName = projectName;
     const now = Date.now();
     for (const f of initialFiles) {
-      this.filesByLower.set(f.relPath.toLowerCase(), {
-        relPath: f.relPath,
+      const safeRel = sanitizeAdapterReadPath(f.relPath);
+      if (!safeRel) continue;
+      const entry = {
+        relPath: safeRel,
         bytes: f.bytes.slice(),
         modifiedMs: now
-      });
+      };
+      this.filesByExact.set(safeRel, entry);
+      const lower = safeRel.toLowerCase();
+      const prev = this.filesByLower.get(lower);
+      if (!prev || safeRel < prev.relPath) {
+        this.filesByLower.set(lower, entry);
+      }
     }
   }
 
@@ -913,10 +1227,12 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
     let hasProjectFile = false;
     let projectFileRelPath = CORPUS_PROJECT_FILENAME;
 
-    for (const { relPath, bytes } of this.filesByLower.values()) {
+    for (const { relPath, bytes, modifiedMs } of this.filesByExact.values()) {
       if (relPath.toLowerCase() === CORPUS_PROJECT_FILENAME) {
-        hasProjectFile = true;
-        projectFileRelPath = relPath;
+        if (!hasProjectFile || relPath === CORPUS_PROJECT_FILENAME) {
+          hasProjectFile = true;
+          projectFileRelPath = relPath;
+        }
         continue;
       }
       if (relPath.startsWith('.')) continue;
@@ -930,23 +1246,23 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
           stem,
           duration: null,
           sizeBytes: bytes.length,
-          modifiedMs: Date.now()
+          modifiedMs
         });
       } else if (ext === 'textgrid') {
         textGridFiles.push({
           relPath,
           stem,
           sizeBytes: bytes.length,
-          modifiedMs: Date.now()
+          modifiedMs
         });
       } else if (WORDLIST_EXTENSIONS.has(ext)) {
         wordListFiles.push(relPath);
       }
     }
 
-    audioFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    textGridFiles.sort((a, b) => a.relPath.toLowerCase().localeCompare(b.relPath.toLowerCase()));
-    wordListFiles.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    audioFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    textGridFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
+    wordListFiles.sort(compareRelPathDeterministic);
 
     return {
       dirPath: this.projectName,
@@ -960,6 +1276,9 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFile(relPath: string): Promise<Uint8Array> {
+    if (!sanitizeAdapterReadPath(relPath)) {
+      throw new Error(`非法文件路径: ${relPath}`);
+    }
     const bytes = await this.readFileIfExists(relPath);
     if (!bytes) {
       throw new Error(`找不到文件: ${relPath}`);
@@ -968,12 +1287,20 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async readFileIfExists(relPath: string): Promise<Uint8Array | null> {
-    const entry = this.filesByLower.get(relPath.toLowerCase());
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) return null;
+    const entry =
+      this.filesByExact.get(safeRel) ?? this.filesByLower.get(safeRel.toLowerCase());
     return entry ? entry.bytes.slice() : null;
   }
 
   async statFile(relPath: string): Promise<CorpusFileStat> {
-    const entry = this.filesByLower.get(relPath.toLowerCase());
+    const safeRel = sanitizeAdapterReadPath(relPath);
+    if (!safeRel) {
+      return { exists: false, size: 0, modifiedMs: 0 };
+    }
+    const entry =
+      this.filesByExact.get(safeRel) ?? this.filesByLower.get(safeRel.toLowerCase());
     if (!entry) {
       return { exists: false, size: 0, modifiedMs: 0 };
     }
@@ -985,18 +1312,28 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   async writeFile(relPath: string, bytes: Uint8Array): Promise<void> {
-    this.filesByLower.set(relPath.toLowerCase(), {
-      relPath,
+    const safeRel = sanitizeAdapterWritePath(relPath);
+    if (!safeRel) {
+      throw new Error(`非法写入文件路径: ${relPath}`);
+    }
+    const existing =
+      this.filesByExact.get(safeRel) ?? this.filesByLower.get(safeRel.toLowerCase());
+    const targetRel =
+      this.filesByExact.has(safeRel) || !existing ? safeRel : existing.relPath;
+    const entry = {
+      relPath: targetRel,
       bytes: bytes.slice(),
       modifiedMs: Date.now()
-    });
+    };
+    this.filesByExact.set(targetRel, entry);
+    this.filesByLower.set(targetRel.toLowerCase(), entry);
   }
 
   async exportModifiedZip(
     bridge: PlatformBridge,
     overrides?: CorpusZipOverrideEntry[]
   ): Promise<{ bytes: Uint8Array; fileCount: number }> {
-    const baseEntries: ZipEntryInput[] = Array.from(this.filesByLower.values()).map((item) => ({
+    const baseEntries: ZipEntryInput[] = Array.from(this.filesByExact.values()).map((item) => ({
       name: item.relPath,
       data: item.bytes
     }));
@@ -1010,6 +1347,7 @@ class MemoryCorpusAdapter implements CorpusWorkspaceAdapter {
   }
 
   dispose(): void {
+    this.filesByExact.clear();
     this.filesByLower.clear();
   }
 }
@@ -1040,11 +1378,12 @@ export function isWebDirectoryPickerSupported(): boolean {
  */
 export async function openTauriCorpusAdapter(
   bridge: PlatformBridge,
-  dirPath?: string
+  dirPath?: string,
+  opts?: { platform?: string }
 ): Promise<CorpusWorkspaceAdapter | null> {
   const chosenDir = dirPath || (await bridge.openNativeDirectoryDialog({ title: '选择文件夹' }));
   if (!chosenDir) return null;
-  const adapter = new TauriCorpusAdapter(bridge, chosenDir);
+  const adapter = new TauriCorpusAdapter(bridge, chosenDir, opts?.platform);
   registerCorpusAdapter(adapter);
   return adapter;
 }
@@ -1076,18 +1415,38 @@ export async function createWebFsaCorpusAdapterFromHandle(
     readOnlyReason = '浏览器限制了目录写入权限，修改将暂存到本地缓存，请完成后导出压缩包。';
   }
 
-  const initialFileNames: string[] = [];
+  const initialAudioEntries: Array<{ name: string; sizeBytes: number }> = [];
+  const initialTgNames: string[] = [];
   try {
-    for await (const [name, handle] of dirHandle.entries()) {
-      if (handle.kind === 'file' && isFingerprintRelevantFile(name)) {
-        initialFileNames.push(name);
+    for await (const [rawName, handle] of dirHandle.entries()) {
+      if (handle.kind !== 'file') continue;
+      const safeName = sanitizeAdapterReadPath(rawName);
+      if (!safeName || safeName.startsWith('.')) continue;
+      const { stem, ext } = splitFileName(safeName);
+      if (!stem) continue;
+      if (AUDIO_EXTENSIONS.has(ext)) {
+        let sizeBytes = 0;
+        try {
+          const f = await handle.getFile();
+          sizeBytes = f.size;
+        } catch {
+          sizeBytes = 0;
+        }
+        initialAudioEntries.push({ name: safeName, sizeBytes });
+      } else if (ext === 'textgrid') {
+        initialTgNames.push(safeName);
       }
     }
   } catch {
     // 扫描阶段会再次刷新目录指纹
   }
 
-  const adapter = new WebFsaCorpusAdapter(dirHandle, writable, readOnlyReason, initialFileNames);
+  const adapter = new WebFsaCorpusAdapter(
+    dirHandle,
+    writable,
+    readOnlyReason,
+    selectWebFingerprintEntries(initialAudioEntries, initialTgNames)
+  );
   registerCorpusAdapter(adapter);
   return adapter;
 }
@@ -1118,8 +1477,10 @@ export async function openWebFsaCorpusAdapter(): Promise<CorpusWorkspaceAdapter 
 }
 
 /**
- * 从 <input type="file" webkitdirectory> 或拖拽文件列表构造 Web 降级模式适配器。
- * 仅提取一级目录内的文件，避免预读全部字节。
+ * 从 <input type="file" webkitdirectory> 或拖拽文件列表构造 Web 降级模式适配器：
+ * - 优先提取一级目录内的文件；
+ * - 若一级目录不含任何词表文件（音频或 TextGrid），仅当存在「唯一单个」包含词表文件的直接子目录时下钻一层；
+ * - 多子目录或更深层级绝不以 `file.name` 压平互覆。
  */
 export function createWebFallbackCorpusAdapter(
   fileList: FileList | File[],
@@ -1128,33 +1489,54 @@ export function createWebFallbackCorpusAdapter(
   const files = Array.from(fileList);
   if (files.length === 0) return null;
 
-  let rootName = projectNameOverride?.trim() || '语料文件夹';
+  const explicitName = projectNameOverride?.trim() || '';
+  let rootName = explicitName || '语料文件夹';
   const topLevel: Array<{ relPath: string; file: File }> = [];
+  const subDirEntries = new Map<string, Array<{ relPath: string; file: File }>>();
+  const subDirsWithCorpus = new Set<string>();
 
   for (const file of files) {
     const rawRel = (file as File & { webkitRelativePath?: string }).webkitRelativePath || '';
     if (rawRel) {
-      const parts = rawRel.split('/').filter(Boolean);
-      if (parts.length >= 2 && !projectNameOverride?.trim() && rootName === '语料文件夹') {
+      const parts = rawRel.split(/[\\/]/).filter(Boolean);
+      if (parts.length >= 2 && !explicitName && rootName === '语料文件夹') {
         rootName = parts[0];
       }
-      // 仅扫描一级目录
-      if (parts.length === 2) {
+      if (parts.length === 1) {
+        topLevel.push({ relPath: parts[0], file });
+      } else if (parts.length === 2) {
         topLevel.push({ relPath: parts[1], file });
+      } else if (parts.length === 3) {
+        const subDir = parts[1];
+        const childName = parts[2];
+        let list = subDirEntries.get(subDir);
+        if (!list) {
+          list = [];
+          subDirEntries.set(subDir, list);
+        }
+        list.push({ relPath: childName, file });
+        if (isCorpusEntryFileName(childName)) {
+          subDirsWithCorpus.add(subDir);
+        }
       }
+      // parts.length >= 4 的深层嵌套目录一律忽略，绝不以 file.name 扁平化互覆
     } else {
       topLevel.push({ relPath: file.name, file });
     }
   }
 
-  if (topLevel.length === 0) {
-    // 兜底：若用户选中的文件全部在更深一层，使用文件名本身
-    for (const file of files) {
-      topLevel.push({ relPath: file.name, file });
+  const topHasCorpusFiles = topLevel.some((entry) => isCorpusEntryFileName(entry.relPath));
+  let selectedEntries = topLevel;
+
+  if (!topHasCorpusFiles && subDirsWithCorpus.size === 1) {
+    const onlySubDir = Array.from(subDirsWithCorpus)[0];
+    selectedEntries = subDirEntries.get(onlySubDir) ?? [];
+    if (!explicitName) {
+      rootName = onlySubDir;
     }
   }
 
-  const adapter = new WebFallbackCorpusAdapter(rootName, topLevel);
+  const adapter = new WebFallbackCorpusAdapter(rootName, selectedEntries);
   registerCorpusAdapter(adapter);
   return adapter;
 }

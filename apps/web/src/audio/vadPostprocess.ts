@@ -25,6 +25,10 @@ export interface VadPostprocessParams {
   minSpeechMs: number;
   /** 最短停顿 / 合并间隙（ms），短于此时长的内部静默合并为同一语音段 */
   mergeGapMs: number;
+  /** 可选内部停顿低谷切分阈值（ms），激活段内连续 >= splitGapMs 的低概率非闭塞低谷将被切开 */
+  splitGapMs?: number;
+  /** 内部停顿低谷语音概率门限，默认 0.32 */
+  valleyProbTh?: number;
   /** 语音段首尾留白（ms） */
   padMs: number;
   /** 经典规则最低能量动态范围（dB），低于此值视为纯平稳底噪 */
@@ -62,7 +66,12 @@ export interface VadPostprocessContext {
   scopeEnd?: number;
 }
 
-export type VadPresetConfig = Omit<VadPostprocessParams, 'engineMode' | 'stopClosureProbTh' | 'ruleMinDynDb'>;
+export type VadPresetConfig = Omit<
+  VadPostprocessParams,
+  'engineMode' | 'stopClosureProbTh' | 'ruleMinDynDb' | 'splitGapMs' | 'valleyProbTh'
+>;
+
+export const VAD_PROB_FRAME_MS_SYMBOL = Symbol.for('tgrid.vad.frameMs');
 
 export const VAD_PRESETS: Record<Exclude<VadSensitivityPreset, 'custom'>, VadPresetConfig> = {
   tight: {
@@ -95,7 +104,12 @@ export const VAD_PRESETS: Record<Exclude<VadSensitivityPreset, 'custom'>, VadPre
 };
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function finiteOr(v: number | undefined, fallback: number): number {
+  return v !== undefined && Number.isFinite(v) ? v : fallback;
 }
 
 export function createDefaultVadParams(
@@ -196,6 +210,18 @@ function quantileSorted(sorted: Float32Array, q: number): number {
   return sorted[idx];
 }
 
+function tagProbCurveFrameMs(curve: Uint8Array, frameMs: number): void {
+  try {
+    Object.defineProperty(curve, VAD_PROB_FRAME_MS_SYMBOL, {
+      value: frameMs,
+      enumerable: false,
+      configurable: true
+    });
+  } catch {
+    // Ignore if frozen or non-extensible
+  }
+}
+
 export function extractRuleFeatureTrack(
   mono: Float32Array,
   sampleRate: number,
@@ -204,10 +230,14 @@ export function extractRuleFeatureTrack(
   hopMs = 10
 ): RuleFeatureTrack {
   const safeOrigin = Number.isFinite(originSec) ? originSec : 0;
+  const safeFrameMs = Number.isFinite(frameMs) && frameMs > 0 ? frameMs : 20;
+  const safeHopMs = Number.isFinite(hopMs) && hopMs > 0 ? hopMs : 10;
   if (mono.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) {
+    const emptyNorm = new Uint8Array(0);
+    tagProbCurveFrameMs(emptyNorm, safeFrameMs);
     return {
-      hopMs,
-      frameMs,
+      hopMs: safeHopMs,
+      frameMs: safeFrameMs,
       originSec: safeOrigin,
       durationSec: 0,
       numFrames: 0,
@@ -215,17 +245,19 @@ export function extractRuleFeatureTrack(
       zcr: new Float32Array(0),
       noiseFloorDb: -100,
       peakEnergyDb: -100,
-      pNorm: new Uint8Array(0)
+      pNorm: emptyNorm
     };
   }
 
   const durationSec = mono.length / sampleRate;
-  const winLen = Math.max(16, Math.round((frameMs / 1000) * sampleRate));
-  const hopLen = Math.max(8, Math.round((hopMs / 1000) * sampleRate));
+  const winLen = Math.max(16, Math.round((safeFrameMs / 1000) * sampleRate));
+  const hopLen = Math.max(8, Math.round((safeHopMs / 1000) * sampleRate));
   if (mono.length < winLen) {
+    const emptyNorm = new Uint8Array(0);
+    tagProbCurveFrameMs(emptyNorm, safeFrameMs);
     return {
-      hopMs,
-      frameMs,
+      hopMs: safeHopMs,
+      frameMs: safeFrameMs,
       originSec: safeOrigin,
       durationSec,
       numFrames: 0,
@@ -233,7 +265,7 @@ export function extractRuleFeatureTrack(
       zcr: new Float32Array(0),
       noiseFloorDb: -100,
       peakEnergyDb: -100,
-      pNorm: new Uint8Array(0)
+      pNorm: emptyNorm
     };
   }
 
@@ -442,7 +474,7 @@ export function extractRuleFeatureTrack(
   const peakEnergyDb = quantileSorted(sortedRawE, 0.95);
 
   const localSnrDb = new Float32Array(numFrames);
-  const halfWinF = Math.min(280, Math.max(40, Math.round(2800 / hopMs)));
+  const halfWinF = Math.min(280, Math.max(40, Math.round(2800 / safeHopMs)));
   const strideF = 10;
   const anchorFrames: number[] = [];
   const anchorFloors: number[] = [];
@@ -526,6 +558,7 @@ export function extractRuleFeatureTrack(
   // 5. Dedicated anterior sibilant score ('嘘': zcr >= 0.41 & sibTilt >= 11.5 dB -> rejects oral breaths & sniffs!)
   const sibilantScore = new Float32Array(numFrames);
   const pNorm = new Uint8Array(numFrames);
+  tagProbCurveFrameMs(pNorm, safeFrameMs);
 
   for (let f = 0; f < numFrames; f++) {
     const fBack = Math.max(0, f - 3);
@@ -550,8 +583,8 @@ export function extractRuleFeatureTrack(
   }
 
   return {
-    hopMs,
-    frameMs,
+    hopMs: safeHopMs,
+    frameMs: safeFrameMs,
     originSec: safeOrigin,
     durationSec,
     numFrames,
@@ -570,6 +603,124 @@ export function extractRuleFeatureTrack(
     onsetJumpDb,
     specFlux
   };
+}
+
+/**
+ * 与 Rust `apply_vad_frame_and_hop` 完全一致的帧长平滑与帧移池化：
+ * 默认 `frameMs = 20, hopMs = 10` 时为零开销恒等变换。
+ */
+export function applyPosteriorFrameAndHop(
+  track: VadPosteriorTrack,
+  frameMs = 20,
+  hopMs = 10
+): VadPosteriorTrack {
+  const n = track.numFrames;
+  if (n <= 0) return track;
+  const baseHopMs = Number.isFinite(track.hopMs) && track.hopMs > 0 ? track.hopMs : 10;
+  const safeFrameMs = Number.isFinite(frameMs) && frameMs > 0 ? clamp(frameMs, 10, 200) : 20;
+  const safeHopMs = Number.isFinite(hopMs) && hopMs > 0 ? clamp(hopMs, baseHopMs, 100) : baseHopMs;
+  const smoothRad = safeFrameMs > 25 ? Math.round((safeFrameMs - 20) / 20) : 0;
+  const stride = Math.max(1, Math.round(safeHopMs / baseHopMs));
+
+  if (smoothRad === 0 && stride === 1) {
+    return track;
+  }
+
+  const smoothAndPool = (src: Uint8Array): Uint8Array => {
+    let smoothed = src;
+    if (smoothRad > 0) {
+      smoothed = new Uint8Array(n);
+      for (let i = 0; i < n; i++) {
+        const lo = Math.max(0, i - smoothRad);
+        const hi = Math.min(n - 1, i + smoothRad);
+        let sum = 0;
+        for (let k = lo; k <= hi; k++) sum += src[k];
+        smoothed[i] = Math.round(sum / (hi - lo + 1));
+      }
+    }
+    if (stride === 1) return smoothed;
+    const outLen = Math.ceil(n / stride);
+    const pooled = new Uint8Array(outLen);
+    for (let blk = 0; blk < outLen; blk++) {
+      const lo = blk * stride;
+      const hi = Math.min(n, lo + stride);
+      let sum = 0;
+      for (let k = lo; k < hi; k++) sum += smoothed[k];
+      pooled[blk] = Math.round(sum / Math.max(1, hi - lo));
+    }
+    return pooled;
+  };
+
+  const pVad = smoothAndPool(track.pVad);
+  const pObstruent = smoothAndPool(track.pObstruent);
+  const pStopCl = smoothAndPool(track.pStopCl);
+  return {
+    hopMs: stride * baseHopMs,
+    originSec: track.originSec,
+    numFrames: pVad.length,
+    pVad,
+    pObstruent,
+    pStopCl
+  };
+}
+
+/**
+ * 与 Rust `split_internal_vad_valleys` 完全对齐的激活段内部停顿低谷切分：
+ * 将持续时长 `>= splitGapSec` 的低概率且非塞音闭塞静默低谷断开。
+ */
+function splitInternalVadValleys(
+  active: Uint8Array,
+  isValley: (localIdx: number) => boolean,
+  stepSec: number,
+  splitGapSec: number
+): void {
+  const n = active.length;
+  if (
+    n < 2 ||
+    !Number.isFinite(stepSec) ||
+    stepSec <= 0 ||
+    !Number.isFinite(splitGapSec) ||
+    splitGapSec <= 0
+  ) {
+    return;
+  }
+  const minValleyFrames = Math.max(1, Math.ceil(splitGapSec / stepSec - 1e-9));
+  let i = 0;
+  while (i < n) {
+    if (active[i] === 0) {
+      i++;
+      continue;
+    }
+    const runStart = i;
+    while (i < n && active[i] === 1) i++;
+    const runEnd = i;
+    if (runEnd - runStart <= minValleyFrames) continue;
+
+    let hasNonValley = false;
+    for (let k = runStart; k < runEnd; k++) {
+      if (!isValley(k)) {
+        hasNonValley = true;
+        break;
+      }
+    }
+    if (!hasNonValley) continue;
+
+    let f = runStart;
+    while (f < runEnd) {
+      if (isValley(f)) {
+        const vStart = f;
+        while (f < runEnd && isValley(f)) f++;
+        const vEnd = f;
+        if (vEnd - vStart >= minValleyFrames) {
+          for (let k = vStart; k < vEnd; k++) {
+            active[k] = 0;
+          }
+        }
+      } else {
+        f++;
+      }
+    }
+  }
 }
 
 function resolveEffectiveDocScope(ctx: VadPostprocessContext): {
@@ -608,35 +759,46 @@ function finalizeRunsInDocScope(
   params: VadPostprocessParams
 ): VadSegment[] {
   if (rawDocSegments.length === 0) return [];
-  const mergeGapSec = Math.max(0, params.mergeGapMs) / 1000;
-  const minSpeechSec = Math.max(0, params.minSpeechMs) / 1000;
-  const padSec = Math.max(0, params.padMs) / 1000;
+  const rawMergeGapMs = Math.max(0, finiteOr(params.mergeGapMs, 180));
+  const splitGapMs =
+    params.splitGapMs !== undefined && Number.isFinite(params.splitGapMs) && params.splitGapMs > 0
+      ? params.splitGapMs
+      : 0;
+  const effMergeGapMs = splitGapMs > 0 ? Math.min(rawMergeGapMs, splitGapMs) : rawMergeGapMs;
+  const mergeGapSec = effMergeGapMs / 1000;
+  const minSpeechSec = Math.max(0, finiteOr(params.minSpeechMs, 60)) / 1000;
+  const padSec = Math.max(0, finiteOr(params.padMs, 25)) / 1000;
 
   const merged: VadSegment[] = [];
   for (const seg of rawDocSegments) {
-    if (seg.end <= seg.start) continue;
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end) || seg.end <= seg.start) continue;
     const prev = merged[merged.length - 1];
-    if (prev && seg.start - prev.end < mergeGapSec) {
+    if (prev && seg.start - prev.end < mergeGapSec - 1e-9) {
       prev.end = Math.max(prev.end, seg.end);
     } else {
       merged.push({ start: seg.start, end: seg.end });
     }
   }
 
+  const filtered = merged.filter((seg) => seg.end - seg.start >= minSpeechSec - 1e-9);
+  if (filtered.length === 0) return [];
+
   const padded: VadSegment[] = [];
-  for (const seg of merged) {
-    if (seg.end - seg.start < minSpeechSec) continue;
-    const start = clamp(seg.start - padSec, effDocStart, effDocEnd);
+  for (let i = 0; i < filtered.length; i++) {
+    const seg = filtered[i];
+    let start = clamp(seg.start - padSec, effDocStart, effDocEnd);
     const end = clamp(seg.end + padSec, effDocStart, effDocEnd);
     if (end <= start + 1e-6) continue;
     const prev = padded[padded.length - 1];
     if (prev && start <= prev.end) {
-      const mid = 0.5 * (prev.end + start);
-      prev.end = mid;
-      if (end > mid + 1e-6) {
-        padded.push({ start: mid, end });
-      }
-    } else {
+      const gapMid =
+        i > 0
+          ? clamp(0.5 * (filtered[i - 1].end + seg.start), prev.start, end)
+          : clamp(0.5 * (prev.end + start), prev.start, end);
+      prev.end = clamp(Math.min(prev.end, gapMid), prev.start, end);
+      start = clamp(Math.max(start, prev.end), prev.end, end);
+    }
+    if (end > start + 1e-6) {
       padded.push({ start, end });
     }
   }
@@ -653,7 +815,7 @@ export function postprocessNeuralTrack(
   const scope = resolveEffectiveDocScope(ctx);
   if (!scope) return [];
 
-  const hopSec = (track.hopMs > 0 ? track.hopMs : 10) / 1000;
+  const hopSec = (Number.isFinite(track.hopMs) && track.hopMs > 0 ? track.hopMs : 10) / 1000;
   const fStart = clamp(
     Math.floor((scope.winAudioStart - track.originSec) / hopSec + 1e-6),
     0,
@@ -667,9 +829,9 @@ export function postprocessNeuralTrack(
   const len = fEnd - fStart;
   if (len <= 0) return [];
 
-  const highProb = clamp(params.highProbTh, 0.01, 0.99);
-  const lowProb = clamp(Math.min(params.lowProbTh, highProb), 0.01, highProb);
-  const obsProb = clamp(params.obsProtectTh, 0.01, 1.0);
+  const highProb = clamp(finiteOr(params.highProbTh, 0.44), 0.01, 0.99);
+  const lowProb = clamp(Math.min(finiteOr(params.lowProbTh, 0.16), highProb), 0.01, highProb);
+  const obsProb = clamp(finiteOr(params.obsProtectTh, 0.12), 0.01, 1.0);
 
   const hiQ = Math.round(highProb * 255);
   const loQ = Math.round(lowProb * 255);
@@ -705,8 +867,18 @@ export function postprocessNeuralTrack(
     }
   }
 
-  const maxStopGapFrames = Math.max(0, Math.round(params.maxStopGapMs / (hopSec * 1000)));
-  const stopClThQ = clamp(params.stopClosureProbTh ?? 0.35, 0.05, 0.99) * 255;
+  const splitGapSec =
+    params.splitGapMs !== undefined && Number.isFinite(params.splitGapMs) && params.splitGapMs > 0
+      ? params.splitGapMs / 1000
+      : 0;
+  const rawMaxStopMs = Math.max(0, finiteOr(params.maxStopGapMs, 160));
+  const effMaxStopMs =
+    splitGapSec > 0 ? Math.min(rawMaxStopMs, splitGapSec * 1000 * 0.99) : rawMaxStopMs;
+  const maxStopGapFrames =
+    splitGapSec > 0
+      ? Math.max(0, Math.floor(effMaxStopMs / (hopSec * 1000) + 1e-6))
+      : Math.max(0, Math.round(effMaxStopMs / (hopSec * 1000)));
+  const stopClThQ = clamp(finiteOr(params.stopClosureProbTh, 0.35), 0.05, 0.99) * 255;
 
   if (maxStopGapFrames > 0) {
     let i = 0;
@@ -731,6 +903,19 @@ export function postprocessNeuralTrack(
         i++;
       }
     }
+  }
+
+  if (splitGapSec > 0) {
+    const valleyThQ = clamp(finiteOr(params.valleyProbTh, 0.32), 0.01, 0.99) * 255;
+    splitInternalVadValleys(
+      active,
+      (localIdx) => {
+        const gf = fStart + localIdx;
+        return pVad[gf] < valleyThQ && pStop[gf] < stopClThQ;
+      },
+      hopSec,
+      splitGapSec
+    );
   }
 
   const rawDoc: VadSegment[] = [];
@@ -769,8 +954,9 @@ export function postprocessRuleTrack(
   const scope = resolveEffectiveDocScope(ctx);
   if (!scope) return [];
 
-  const hopSec = (track.hopMs > 0 ? track.hopMs : 10) / 1000;
-  const winSec = (track.frameMs > 0 ? track.frameMs : 20) / 1000;
+  const hopSec = (Number.isFinite(track.hopMs) && track.hopMs > 0 ? track.hopMs : 10) / 1000;
+  const winSec = (Number.isFinite(track.frameMs) && track.frameMs > 0 ? track.frameMs : 20) / 1000;
+  const halfOverhangSec = 0.5 * Math.max(0, winSec - hopSec);
   const fStart = clamp(
     Math.floor((scope.winAudioStart - track.originSec) / hopSec + 1e-6),
     0,
@@ -783,6 +969,8 @@ export function postprocessRuleTrack(
   );
   const len = fEnd - fStart;
   if (len <= 0) return [];
+
+  const minDyn = Math.max(0, finiteOr(params.ruleMinDynDb, 4.5));
 
   const hasRichDsp =
     Boolean(track.localSnrDb) &&
@@ -802,16 +990,16 @@ export function postprocessRuleTrack(
       const localSorted = Float32Array.from(logE.subarray(fStart, fEnd)).sort();
       const localFloor = localSorted[Math.floor((len - 1) * 0.15)];
       const localPeak = localSorted[Math.floor((len - 1) * 0.95)];
-      if (localPeak - localFloor >= (params.ruleMinDynDb ?? 4.5)) {
+      if (localPeak - localFloor >= minDyn) {
         noiseFloor = localFloor;
         peakEnergy = localPeak;
       }
     }
     const dyn = peakEnergy - noiseFloor;
-    if (dyn < (params.ruleMinDynDb ?? 4.5)) return [];
+    if (!Number.isFinite(dyn) || dyn < minDyn) return [];
 
-    const highRatio = clamp(params.highProbTh, 0.08, 0.92);
-    const lowRatio = clamp(Math.min(params.lowProbTh, highRatio), 0.04, highRatio);
+    const highRatio = clamp(finiteOr(params.highProbTh, 0.44), 0.08, 0.92);
+    const lowRatio = clamp(Math.min(finiteOr(params.lowProbTh, 0.16), highRatio), 0.04, highRatio);
     const highTh = noiseFloor + clamp(dyn * highRatio, 4.5, 22.0);
     const lowTh = Math.min(highTh, noiseFloor + clamp(dyn * lowRatio, 2.0, 12.0));
 
@@ -855,8 +1043,14 @@ export function postprocessRuleTrack(
         runStart = i;
       } else if (!on && inRun) {
         inRun = false;
-        const t0 = Math.max(scope.effDocStart, track.originSec + (fStart + runStart) * hopSec + scope.audioOffset);
-        const t1 = Math.min(scope.effDocEnd, track.originSec + (fStart + i - 1) * hopSec + winSec + scope.audioOffset);
+        const t0 = Math.max(
+          scope.effDocStart,
+          track.originSec + (fStart + runStart) * hopSec + halfOverhangSec + scope.audioOffset
+        );
+        const t1 = Math.min(
+          scope.effDocEnd,
+          track.originSec + (fStart + i) * hopSec + halfOverhangSec + scope.audioOffset
+        );
         if (t1 > t0 + 1e-6) rawDoc.push({ start: t0, end: t1 });
       }
     }
@@ -876,8 +1070,9 @@ export function postprocessRuleTrack(
 
   const sortedSnr = Float32Array.from(snr.subarray(fStart, fEnd)).sort();
   const p96Snr = quantileSorted(sortedSnr, 0.96);
-  const minDyn = params.ruleMinDynDb ?? 4.5;
-  if (p96Snr < minDyn) return [];
+  const top5Snr = sortedSnr.length > 0 ? sortedSnr[Math.max(0, sortedSnr.length - 5)] : -100;
+  const dynSnr = Math.max(p96Snr, top5Snr);
+  if (!Number.isFinite(dynSnr) || dynSnr < minDyn) return [];
 
   const sortedSp = Float32Array.from(spDb.subarray(fStart, fEnd)).sort();
   const p10Sp = quantileSorted(sortedSp, 0.10);
@@ -893,12 +1088,10 @@ export function postprocessRuleTrack(
   // Pure stationary instrumental music guard: continuous harmonic bed without foreground speech contrast or sibilants
   if (hasContinuousBed && p92Sp - p30Sp < 11.2 && p90Sp - p50Sp < 7.2) {
     let sibCount = 0;
-    let hiZcrCount = 0;
     let voxCount = 0;
     for (let i = 0; i < len; i++) {
       const gf = fStart + i;
       if (sib[gf] >= 0.42) sibCount++;
-      if (zcr[gf] >= 0.38) hiZcrCount++;
       if (vox[gf] >= 0.30) voxCount++;
     }
     if (sibCount < 3 && voxCount / len >= 0.32) {
@@ -906,8 +1099,8 @@ export function postprocessRuleTrack(
     }
   }
 
-  const highRatio = clamp(params.highProbTh, 0.10, 0.90);
-  const lowRatio = clamp(Math.min(params.lowProbTh, highRatio), 0.04, highRatio);
+  const highRatio = clamp(finiteOr(params.highProbTh, 0.44), 0.10, 0.90);
+  const lowRatio = clamp(Math.min(finiteOr(params.lowProbTh, 0.16), highRatio), 0.04, highRatio);
   const snrSeed = clamp(3.5 + highRatio * 9.5, 4.8, 9.8);
   const snrHold = Math.min(snrSeed - 1.2, clamp(1.8 + lowRatio * 10.5, 2.5, 5.8));
 
@@ -1033,7 +1226,12 @@ export function postprocessRuleTrack(
 
   // STEP B: Prosody-preserving intra-clause gap bridging (up to mergeGapMs) BEFORE segment-level vetting
   // Keeps whispered & modal multi-word clauses 100% intact with zero internal holes!
-  const clauseBridgeF = Math.max(2, Math.round(params.mergeGapMs / (hopSec * 1000)));
+  const rawMergeMs = Math.max(0, finiteOr(params.mergeGapMs, 180));
+  const effClauseMergeMs =
+    params.splitGapMs !== undefined && Number.isFinite(params.splitGapMs) && params.splitGapMs > 0
+      ? Math.min(rawMergeMs, params.splitGapMs)
+      : rawMergeMs;
+  const clauseBridgeF = Math.max(2, Math.round(effClauseMergeMs / (hopSec * 1000)));
   let g = 0;
   while (g < len) {
     if (active[g] === 0) {
@@ -1175,13 +1373,16 @@ export function postprocessRuleTrack(
         }
       }
 
+      // Map active run [r0, r1) to exact rLen * hopSec span centered on analysis window centers:
+      // frame f window [f*hop, f*hop+win] has center f*hop + 0.5*win, so its hop cell is
+      // [f*hop + 0.5*(win-hop), (f+1)*hop + 0.5*(win-hop)].
       const t0 = Math.max(
         scope.effDocStart,
-        track.originSec + (fStart + r0 + 0.5) * hopSec + scope.audioOffset
+        track.originSec + (fStart + r0) * hopSec + halfOverhangSec + scope.audioOffset
       );
       const t1 = Math.min(
         scope.effDocEnd,
-        track.originSec + (fStart + r1 - 0.5) * hopSec + scope.audioOffset
+        track.originSec + (fStart + r1) * hopSec + halfOverhangSec + scope.audioOffset
       );
       if (t1 > t0 + 1e-6) {
         rawDoc.push({ start: t0, end: t1 });

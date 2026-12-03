@@ -1,6 +1,6 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { ZipEntryInput } from '../bridge/types';
-import { extractZipEntries } from '../plugins/localLoader';
+import { extractZipEntries, validatePluginManifest } from '../plugins/localLoader';
 import {
   ACTIVE_MODELS_STORAGE_KEY,
   useModelProfileStore,
@@ -14,10 +14,18 @@ import {
   deleteLocalPluginRecord,
   isPluginIndexedDbAvailable,
   loadAllLocalPluginRecords,
-  saveLocalPluginRecord
+  loadPluginHostPrefs,
+  saveLocalPluginRecord,
+  savePluginHostPrefs
 } from '../plugins/storage';
 import { usePluginStore } from '../plugins/host';
-import type { LocalPluginRecord, PluginHostPrefs } from '../plugins/types';
+import {
+  ALL_PLUGIN_PERMISSIONS,
+  type LocalPluginRecord,
+  type PluginHostPrefs,
+  type PluginPermission
+} from '../plugins/types';
+import { useEditorStore } from '../store/useEditorStore';
 import {
   BACKUP_APP_ID,
   BACKUP_APP_VERSION,
@@ -26,8 +34,11 @@ import {
   MANDARIN_PLUGIN_ID,
   countCustomDictEntriesFromPluginSettings,
   isBackupableAppSettingKey,
+  isPlainObject,
   isZipSignature,
   mergeMandarinPluginConfigJson,
+  sanitizeBackupLocalPluginEntry,
+  sanitizePluginPrefs,
   validateBackupManifestShape
 } from './backupCore';
 
@@ -36,22 +47,59 @@ export {
   EXCLUDED_BACKUP_LOCAL_KEYS,
   countCustomDictEntriesFromPluginSettings,
   isBackupableAppSettingKey,
-  mergeMandarinPluginConfigJson
+  mergeMandarinPluginConfigJson,
+  sanitizeBackupLocalPluginEntry,
+  sanitizePluginPrefs
 };
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
+const VALID_PLUGIN_PERMISSIONS = new Set<string>(ALL_PLUGIN_PERMISSIONS);
 
-let persistRequested = false;
+let autoPersistAttempted = false;
 
 /**
- * Silently asks the browser for persistent storage exemption so IndexedDB
- * (dialect models & local plugins) is less likely to be evicted under disk pressure.
+ * Explicitly requests browser persistent storage exemption (safe for repeated manual clicks).
+ * Refreshes and returns the actual post-request authorization status when supported.
  */
-export async function requestPersistentStorageOnce(): Promise<boolean | null> {
-  if (persistRequested) {
+export async function requestPersistentStorage(): Promise<boolean | null> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage) return null;
+    if (typeof navigator.storage.persisted === 'function') {
+      const already = await navigator.storage.persisted();
+      if (already) {
+        autoPersistAttempted = true;
+        return true;
+      }
+    }
+    if (typeof navigator.storage.persist === 'function') {
+      autoPersistAttempted = true;
+      const granted = await navigator.storage.persist();
+      if (typeof navigator.storage.persisted === 'function') {
+        try {
+          const verified = await navigator.storage.persisted();
+          return verified || Boolean(granted);
+        } catch {
+          return Boolean(granted);
+        }
+      }
+      return Boolean(granted);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Silently asks the browser once per session for persistent storage exemption so IndexedDB
+ * (dialect models & local plugins) is less likely to be evicted under disk pressure.
+ * Pass `force = true` (or call `requestPersistentStorage()`) for user-initiated manual retries.
+ */
+export async function requestPersistentStorageOnce(force = false): Promise<boolean | null> {
+  if (!force && autoPersistAttempted) {
     try {
-      if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
+      if (typeof navigator !== 'undefined' && typeof navigator.storage?.persisted === 'function') {
         return await navigator.storage.persisted();
       }
     } catch {
@@ -59,20 +107,7 @@ export async function requestPersistentStorageOnce(): Promise<boolean | null> {
     }
     return null;
   }
-  persistRequested = true;
-  try {
-    if (typeof navigator === 'undefined' || !navigator.storage) return null;
-    if (typeof navigator.storage.persisted === 'function') {
-      const already = await navigator.storage.persisted();
-      if (already) return true;
-    }
-    if (typeof navigator.storage.persist === 'function') {
-      return await navigator.storage.persist();
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return requestPersistentStorage();
 }
 
 export interface StorageProtectionStatus {
@@ -87,7 +122,7 @@ export async function getStorageProtectionStatus(): Promise<StorageProtectionSta
   const indexedDbAvailable = isPluginIndexedDbAvailable();
   let persisted: boolean | null = null;
   try {
-    if (typeof navigator !== 'undefined' && navigator.storage?.persisted) {
+    if (typeof navigator !== 'undefined' && typeof navigator.storage?.persisted === 'function') {
       persisted = await navigator.storage.persisted();
     }
   } catch {
@@ -186,6 +221,43 @@ function formatBackupDateStamp(ts: number): string {
   return `${y}${m}${day}`;
 }
 
+function normalizeLocalPluginForRestore(raw: unknown): BackupLocalPluginEntry | null {
+  const base = sanitizeBackupLocalPluginEntry(raw);
+  if (!base) return null;
+  try {
+    const rawManifest = base.manifest;
+    const rawVersion =
+      typeof rawManifest.version === 'string' && rawManifest.version.trim().length > 0
+        ? rawManifest.version.trim()
+        : '0.1.0';
+    const rawPerms = Array.isArray(rawManifest.permissions)
+      ? rawManifest.permissions.filter(
+          (p): p is PluginPermission =>
+            typeof p === 'string' && VALID_PLUGIN_PERMISSIONS.has(p)
+        )
+      : [];
+    const validatedManifest = validatePluginManifest(
+      {
+        ...rawManifest,
+        id: base.id,
+        name: rawManifest.name,
+        version: rawVersion,
+        permissions: rawPerms
+      },
+      'local'
+    );
+    return {
+      id: base.id,
+      manifest: validatedManifest,
+      sourceCode: base.sourceCode,
+      ...(base.cssText ? { cssText: base.cssText } : {}),
+      installedAt: base.installedAt
+    };
+  } catch {
+    return null;
+  }
+}
+
 function readLocalStorageSnapshot(): {
   appSettings: Record<string, string>;
   pluginSettings: Record<string, string>;
@@ -209,17 +281,26 @@ function readLocalStorageSnapshot(): {
       if (val === null) continue;
       if (key === PLUGIN_PREFS_STORAGE_KEY) {
         try {
-          pluginPrefs = JSON.parse(val) as PluginHostPrefs;
+          const parsed: unknown = JSON.parse(val);
+          pluginPrefs = sanitizePluginPrefs(parsed);
         } catch {
           // ignore
         }
       } else if (key === ACTIVE_MODELS_STORAGE_KEY) {
         try {
-          const parsed = JSON.parse(val) as { segId?: unknown; vadId?: unknown };
-          activeModels = {
-            segId: typeof parsed.segId === 'string' ? parsed.segId : null,
-            vadId: typeof parsed.vadId === 'string' ? parsed.vadId : null
-          };
+          const parsed: unknown = JSON.parse(val);
+          if (isPlainObject(parsed)) {
+            activeModels = {
+              segId:
+                typeof parsed.segId === 'string' && parsed.segId.trim().length > 0
+                  ? parsed.segId.trim()
+                  : null,
+              vadId:
+                typeof parsed.vadId === 'string' && parsed.vadId.trim().length > 0
+                  ? parsed.vadId.trim()
+                  : null
+            };
+          }
         } catch {
           // ignore
         }
@@ -245,14 +326,26 @@ export async function collectBackupInventory(): Promise<BackupInventory> {
     await modelStore.hydrate();
   }
   const profiles = useModelProfileStore.getState().profiles;
-  const modelBytes = profiles.reduce((acc, p) => acc + (Number.isFinite(p.sizeBytes) ? p.sizeBytes : 0), 0);
+  const modelBytes = profiles.reduce(
+    (acc, p) => acc + (Number.isFinite(p.sizeBytes) ? p.sizeBytes : 0),
+    0
+  );
 
   const localPlugins = await loadAllLocalPluginRecords();
   let localPluginBytes = 0;
+  let validLocalPluginCount = 0;
   for (const rec of localPlugins) {
-    localPluginBytes += textEncoder.encode(rec.sourceCode || '').byteLength;
-    if (rec.cssText) localPluginBytes += textEncoder.encode(rec.cssText).byteLength;
-    if (rec.manifest.iconSvg) localPluginBytes += textEncoder.encode(rec.manifest.iconSvg).byteLength;
+    if (!rec || typeof rec !== 'object') continue;
+    validLocalPluginCount++;
+    const srcCode = typeof rec.sourceCode === 'string' ? rec.sourceCode : '';
+    localPluginBytes += textEncoder.encode(srcCode).byteLength;
+    if (typeof rec.cssText === 'string' && rec.cssText) {
+      localPluginBytes += textEncoder.encode(rec.cssText).byteLength;
+    }
+    const iconSvg = rec?.manifest?.iconSvg;
+    if (typeof iconSvg === 'string' && iconSvg) {
+      localPluginBytes += textEncoder.encode(iconSvg).byteLength;
+    }
   }
 
   return {
@@ -261,7 +354,7 @@ export async function collectBackupInventory(): Promise<BackupInventory> {
     customDictCount,
     modelCount: profiles.length,
     modelBytes,
-    localPluginCount: localPlugins.length,
+    localPluginCount: validLocalPluginCount,
     localPluginBytes
   };
 }
@@ -314,13 +407,12 @@ export async function createBackupFile(options: CreateBackupOptions): Promise<Cr
     manifest.models = modelEntries;
 
     const localRecords = await loadAllLocalPluginRecords();
-    const localEntries: BackupLocalPluginEntry[] = localRecords.map((rec) => ({
-      id: rec.id,
-      manifest: rec.manifest,
-      sourceCode: rec.sourceCode,
-      ...(rec.cssText ? { cssText: rec.cssText } : {}),
-      installedAt: rec.installedAt
-    }));
+    const localEntries: BackupLocalPluginEntry[] = [];
+    for (const rec of localRecords) {
+      const normalized = normalizeLocalPluginForRestore(rec);
+      if (!normalized) continue;
+      localEntries.push(normalized);
+    }
     manifest.localPlugins = localEntries;
     if (localEntries.length > 0) {
       hasBinaryAssets = true;
@@ -354,11 +446,17 @@ export async function createBackupFile(options: CreateBackupOptions): Promise<Cr
 
 function validateBackupManifest(raw: unknown): TGridBackupManifest {
   const shaped = validateBackupManifestShape(raw);
+  const cleanPlugins = shaped.localPlugins
+    ? shaped.localPlugins
+        .map((item) => normalizeLocalPluginForRestore(item))
+        .filter((item): item is BackupLocalPluginEntry => item !== null)
+    : undefined;
+
   return {
     ...shaped,
-    pluginPrefs: shaped.pluginPrefs as PluginHostPrefs | undefined,
+    pluginPrefs: shaped.pluginPrefs,
     models: shaped.models as BackupModelIndexEntry[] | undefined,
-    localPlugins: shaped.localPlugins as BackupLocalPluginEntry[] | undefined
+    localPlugins: cleanPlugins
   };
 }
 
@@ -421,9 +519,7 @@ export async function inspectBackupBytes(
     ? Object.keys(manifest.pluginSettings).filter((k) => k.startsWith(PLUGIN_SETTING_PREFIX)).length
     : 0;
   const customDictCount = countCustomDictEntriesFromPluginSettings(manifest.pluginSettings);
-  const localPluginCount = (manifest.localPlugins ?? []).filter(
-    (p) => p && typeof p.id === 'string' && typeof p.sourceCode === 'string'
-  ).length;
+  const localPluginCount = (manifest.localPlugins ?? []).length;
 
   return {
     format,
@@ -447,27 +543,33 @@ export function mergePluginHostPrefs(
   prev: PluginHostPrefs | null,
   incoming: PluginHostPrefs
 ): PluginHostPrefs {
+  const safePrev = prev !== null && prev !== undefined ? sanitizePluginPrefs(prev) : null;
+  const safeIncoming = sanitizePluginPrefs(incoming);
+
   const mergedEnabled = Array.from(
-    new Set([...(prev?.enabledIds ?? []), ...(incoming.enabledIds ?? [])])
+    new Set([...(safePrev?.enabledIds ?? []), ...safeIncoming.enabledIds])
   );
   const mergedPinned = Array.from(
-    new Set([...(prev?.pinnedIds ?? []), ...(incoming.pinnedIds ?? [])])
+    new Set([...(safePrev?.pinnedIds ?? []), ...safeIncoming.pinnedIds])
   ).slice(0, MAX_PINNED_PLUGINS);
   const mergedKnown = Array.from(
-    new Set([...(prev?.knownBuiltinIds ?? []), ...(incoming.knownBuiltinIds ?? [])])
+    new Set([...(safePrev?.knownBuiltinIds ?? []), ...(safeIncoming.knownBuiltinIds ?? [])])
   );
   const hasRibbonTabs =
-    prev?.ribbonTabIds !== undefined || incoming.ribbonTabIds !== undefined;
+    safePrev?.ribbonTabIds !== undefined || safeIncoming.ribbonTabIds !== undefined;
   const mergedRibbonTabIds = hasRibbonTabs
-    ? Array.from(new Set([...(prev?.ribbonTabIds ?? []), ...(incoming.ribbonTabIds ?? [])]))
+    ? Array.from(
+        new Set([...(safePrev?.ribbonTabIds ?? []), ...(safeIncoming.ribbonTabIds ?? [])])
+      )
     : undefined;
   const hasKnownRibbon =
-    prev?.knownRibbonPluginIds !== undefined || incoming.knownRibbonPluginIds !== undefined;
+    safePrev?.knownRibbonPluginIds !== undefined ||
+    safeIncoming.knownRibbonPluginIds !== undefined;
   const mergedKnownRibbonPluginIds = hasKnownRibbon
     ? Array.from(
         new Set([
-          ...(prev?.knownRibbonPluginIds ?? []),
-          ...(incoming.knownRibbonPluginIds ?? [])
+          ...(safePrev?.knownRibbonPluginIds ?? []),
+          ...(safeIncoming.knownRibbonPluginIds ?? [])
         ])
       )
     : undefined;
@@ -475,7 +577,7 @@ export function mergePluginHostPrefs(
   return {
     enabledIds: mergedEnabled,
     pinnedIds: mergedPinned,
-    lastActivePluginId: prev?.lastActivePluginId ?? incoming.lastActivePluginId ?? null,
+    lastActivePluginId: safePrev?.lastActivePluginId ?? safeIncoming.lastActivePluginId ?? null,
     knownBuiltinIds: mergedKnown,
     ...(mergedRibbonTabIds !== undefined ? { ribbonTabIds: mergedRibbonTabIds } : {}),
     ...(mergedKnownRibbonPluginIds !== undefined
@@ -493,6 +595,7 @@ export async function applyBackupRestore(
   let restoredPluginSettings = 0;
   let restoredModels = 0;
   let restoredLocalPlugins = 0;
+  let shouldClearPluginPrefsKey = false;
 
   // 1. Settings & Plugin Configs
   if (bundle.includesSettings && typeof localStorage !== 'undefined') {
@@ -514,7 +617,7 @@ export async function applyBackupRestore(
       }
     }
 
-    if (manifest.appSettings) {
+    if (isPlainObject(manifest.appSettings)) {
       for (const [k, v] of Object.entries(manifest.appSettings)) {
         if (!isBackupableAppSettingKey(k) || typeof v !== 'string') continue;
         try {
@@ -526,7 +629,7 @@ export async function applyBackupRestore(
       }
     }
 
-    if (manifest.pluginSettings) {
+    if (isPlainObject(manifest.pluginSettings)) {
       const mandarinConfigKey = `${PLUGIN_SETTING_PREFIX}${MANDARIN_PLUGIN_ID}:config`;
       for (const [k, v] of Object.entries(manifest.pluginSettings)) {
         if (!k.startsWith(PLUGIN_SETTING_PREFIX) || typeof v !== 'string') continue;
@@ -544,16 +647,31 @@ export async function applyBackupRestore(
       }
     }
 
-    if (manifest.pluginPrefs) {
+    if (manifest.pluginPrefs !== undefined && manifest.pluginPrefs !== null) {
       try {
+        const sanitizedIncoming = sanitizePluginPrefs(manifest.pluginPrefs);
         if (mode === 'overwrite') {
-          localStorage.setItem(PLUGIN_PREFS_STORAGE_KEY, JSON.stringify(manifest.pluginPrefs));
+          savePluginHostPrefs(sanitizedIncoming);
         } else {
-          const prevRaw = localStorage.getItem(PLUGIN_PREFS_STORAGE_KEY);
-          const prev = prevRaw ? (JSON.parse(prevRaw) as PluginHostPrefs) : null;
-          const nextPrefs = mergePluginHostPrefs(prev, manifest.pluginPrefs);
-          localStorage.setItem(PLUGIN_PREFS_STORAGE_KEY, JSON.stringify(nextPrefs));
+          const hasPrev = localStorage.getItem(PLUGIN_PREFS_STORAGE_KEY) !== null;
+          const prev = hasPrev ? loadPluginHostPrefs() : null;
+          const nextPrefs = mergePluginHostPrefs(prev, sanitizedIncoming);
+          savePluginHostPrefs(nextPrefs);
         }
+      } catch {
+        // ignore
+      }
+    } else if (mode === 'overwrite') {
+      shouldClearPluginPrefsKey = true;
+      try {
+        // Temporarily write empty prefs so rehydrateLocalPluginsFromStorage deactivates/unpins stale runtime state,
+        // then explicitly remove PLUGIN_PREFS_STORAGE_KEY right after rehydration completes.
+        savePluginHostPrefs({
+          enabledIds: [],
+          pinnedIds: [],
+          lastActivePluginId: null,
+          ribbonTabIds: []
+        });
       } catch {
         // ignore
       }
@@ -574,6 +692,7 @@ export async function applyBackupRestore(
       }
       const existingLocal = await loadAllLocalPluginRecords();
       for (const rec of existingLocal) {
+        if (!rec?.id) continue;
         await deleteLocalPluginRecord(rec.id);
         await deleteAllPluginBlobs(rec.id);
       }
@@ -582,7 +701,7 @@ export async function applyBackupRestore(
     const existingNames = new Set(useModelProfileStore.getState().profiles.map((p) => p.name));
     const existingIds = new Set(useModelProfileStore.getState().profiles.map((p) => p.id));
 
-    for (const entry of manifest.models ?? []) {
+    for (const entry of Array.isArray(manifest.models) ? manifest.models : []) {
       if (!entry?.profile?.id || !entry.fileName) continue;
       const bytes = modelFiles.get(entry.fileName);
       if (!bytes || bytes.byteLength === 0) continue;
@@ -592,10 +711,14 @@ export async function applyBackupRestore(
         continue;
       }
 
+      const rawModelName =
+        typeof entry.profile.name === 'string' && entry.profile.name.trim()
+          ? entry.profile.name.trim()
+          : entry.profile.id;
       const targetName =
-        mode === 'merge' && existingNames.has(entry.profile.name)
-          ? `${entry.profile.name}（恢复）`
-          : entry.profile.name;
+        mode === 'merge' && existingNames.has(rawModelName)
+          ? `${rawModelName}（恢复）`
+          : rawModelName;
 
       try {
         await useModelProfileStore
@@ -610,30 +733,36 @@ export async function applyBackupRestore(
     }
 
     const existingLocalRecords = await loadAllLocalPluginRecords();
-    const existingLocalMap = new Map(existingLocalRecords.map((r) => [r.id, r]));
+    const existingLocalMap = new Map(
+      existingLocalRecords
+        .filter((r): r is LocalPluginRecord => Boolean(r && typeof r.id === 'string'))
+        .map((r) => [r.id, r])
+    );
 
-    for (const entry of manifest.localPlugins ?? []) {
-      if (!entry || typeof entry.id !== 'string' || typeof entry.sourceCode !== 'string') continue;
-      if (mode === 'merge' && existingLocalMap.has(entry.id)) {
+    for (const rawEntry of Array.isArray(manifest.localPlugins) ? manifest.localPlugins : []) {
+      const cleanEntry = normalizeLocalPluginForRestore(rawEntry);
+      if (!cleanEntry) continue;
+      if (mode === 'merge' && existingLocalMap.has(cleanEntry.id)) {
         continue;
       }
       // Security: always require user confirmation before executing restored third-party code
       const record: LocalPluginRecord = {
-        id: entry.id,
-        manifest: { ...entry.manifest, source: 'local' },
-        sourceCode: entry.sourceCode,
-        ...(entry.cssText ? { cssText: entry.cssText } : {}),
+        id: cleanEntry.id,
+        manifest: { ...cleanEntry.manifest, source: 'local' },
+        sourceCode: cleanEntry.sourceCode,
+        ...(cleanEntry.cssText ? { cssText: cleanEntry.cssText } : {}),
         trustState: 'pending-trust',
         trustedPermissions: [],
-        installedAt: typeof entry.installedAt === 'number' ? entry.installedAt : Date.now()
+        installedAt: cleanEntry.installedAt
       };
       await saveLocalPluginRecord(record);
+      existingLocalMap.set(cleanEntry.id, record);
       restoredLocalPlugins++;
     }
   }
 
   // 3. Restore active model selection cleanly (respecting merge vs overwrite semantics)
-  if (manifest.activeModels && (bundle.includesAssets || bundle.includesSettings)) {
+  if (isPlainObject(manifest.activeModels) && (bundle.includesAssets || bundle.includesSettings)) {
     const modelStore = useModelProfileStore.getState();
     if (!modelStore.hydrated) {
       await modelStore.hydrate();
@@ -641,7 +770,14 @@ export async function applyBackupRestore(
     const profileById = new Map(
       useModelProfileStore.getState().profiles.map((p) => [p.id, p])
     );
-    const { segId, vadId } = manifest.activeModels;
+    const segId =
+      typeof manifest.activeModels.segId === 'string' && manifest.activeModels.segId.trim()
+        ? manifest.activeModels.segId.trim()
+        : null;
+    const vadId =
+      typeof manifest.activeModels.vadId === 'string' && manifest.activeModels.vadId.trim()
+        ? manifest.activeModels.vadId.trim()
+        : null;
 
     if (mode === 'overwrite') {
       if (segId && profileById.get(segId)?.kind === 'seg') {
@@ -702,9 +838,21 @@ export async function applyBackupRestore(
     window.dispatchEvent(new CustomEvent('tgrid-plugin-setting-changed', { detail: {} }));
   }
 
-  // Re-hydrate model & plugin stores so changes take effect immediately
+  // Re-hydrate model, plugin, and editor stores so changes take effect immediately in memory
   await useModelProfileStore.getState().hydrate();
   await usePluginStore.getState().rehydrateLocalPluginsFromStorage();
+  if (shouldClearPluginPrefsKey && typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(PLUGIN_PREFS_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  try {
+    (useEditorStore.getState() as { rehydrateFromStorage?: () => void }).rehydrateFromStorage?.();
+  } catch {
+    // ignore if editor store rehydration hook is unavailable
+  }
   void requestPersistentStorageOnce();
 
   return {

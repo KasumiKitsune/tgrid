@@ -162,6 +162,8 @@ export interface VadStageBannerInfo {
   speechDurSec: number;
   ratioPct: number;
   extracting: boolean;
+  extractIncomplete?: boolean;
+  writeLockedReason?: string | null;
   isReadOnly: boolean;
 }
 
@@ -1071,6 +1073,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       return cur?.kind === 'corpus' && cur.corpus ? cur.corpus.items.length : 0;
     }, [tabs, activeTabId]);
     const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
+    const collectionActiveIdx = useEditorStore((s) => s.collectionActiveIdx);
     const corpusSwitching = useEditorStore((s) => s.corpusSwitching);
     const audioLoading = useEditorStore((s) => s.audioLoading);
     const pendingAutoEditTarget = useEditorStore((s) => s.pendingAutoEditTarget);
@@ -1384,10 +1387,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const inlineOwnerRef = useRef<{
       tabId: string;
       corpusEntryId: string | null;
+      collectionActiveIdx: number;
       origXmin?: number;
       origXmax?: number;
       origTime?: number;
     } | null>(null);
+    const pendingIpaQueueRef = useRef<
+      Array<{ sym: string; isTieBar: boolean; owner: object | null }>
+    >([]);
+    const inlineCaretReadyRef = useRef(false);
+    const ipaDrainActiveRef = useRef(false);
+    const ipaDrainRafRef = useRef<number | null>(null);
+    const pumpIpaQueueRef = useRef<() => void>(() => {});
 
     // Refs to break circular callbacks with useIpaIme & stationary modifier hover refresh
     const closeInlineRef = useRef<(commit: boolean) => void>(() => {});
@@ -1556,6 +1567,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     useEffect(() => {
       activeDragCancelRef.current?.();
       ipaImeRef.current?.reset();
+      pendingIpaQueueRef.current = [];
+      inlineCaretReadyRef.current = false;
+      ipaDrainActiveRef.current = false;
+      if (ipaDrainRafRef.current !== null) {
+        cancelAnimationFrame(ipaDrainRafRef.current);
+        ipaDrainRafRef.current = null;
+      }
       inlineTargetRef.current = null;
       inlineOwnerRef.current = null;
       pendingDragAnchorRef.current = null;
@@ -1572,7 +1590,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       smartSplitBarRef.current = null;
       setSmartSplitBar(null);
       setHoveredReviewIntervalIdx(null);
-    }, [activeTabId, corpusActiveEntryId]);
+    }, [activeTabId, corpusActiveEntryId, collectionActiveIdx]);
+
+    useEffect(() => {
+      return () => {
+        pendingIpaQueueRef.current = [];
+        ipaDrainActiveRef.current = false;
+        if (ipaDrainRafRef.current !== null) {
+          cancelAnimationFrame(ipaDrainRafRef.current);
+          ipaDrainRafRef.current = null;
+        }
+      };
+    }, []);
 
     // Auto-dismiss non-acoustic post-split bar after 6s; acoustic review stays until "完成" or range breaks
     useEffect(() => {
@@ -3711,6 +3740,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (!tgt) return;
         const owner = inlineOwnerRef.current;
         const finalVal = commit ? ipaIme.resolvePendingValue() : inlineValRef.current;
+        pendingIpaQueueRef.current = [];
+        inlineCaretReadyRef.current = false;
+        ipaDrainActiveRef.current = false;
+        if (ipaDrainRafRef.current !== null) {
+          cancelAnimationFrame(ipaDrainRafRef.current);
+          ipaDrainRafRef.current = null;
+        }
         ipaIme.reset();
         inlineTargetRef.current = null;
         inlineOwnerRef.current = null;
@@ -3719,11 +3755,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         if (!commit) return;
         const st = useEditorStore.getState();
-        // Never write back an unfocused edit from a previous tab or corpus entry into the newly active document!
+        // Never write back an unfocused edit from a previous tab, corpus entry, or collection item!
         if (
           !owner ||
           st.activeTabId !== owner.tabId ||
-          st.corpusActiveEntryId !== owner.corpusEntryId
+          st.corpusActiveEntryId !== owner.corpusEntryId ||
+          st.collectionActiveIdx !== owner.collectionActiveIdx
         ) {
           return;
         }
@@ -3917,10 +3954,18 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const sessionOwner = {
           tabId: st.activeTabId,
           corpusEntryId: st.corpusActiveEntryId,
+          collectionActiveIdx: st.collectionActiveIdx,
           origXmin,
           origXmax,
           origTime
         };
+        pendingIpaQueueRef.current = [];
+        inlineCaretReadyRef.current = false;
+        ipaDrainActiveRef.current = false;
+        if (ipaDrainRafRef.current !== null) {
+          cancelAnimationFrame(ipaDrainRafRef.current);
+          ipaDrainRafRef.current = null;
+        }
         inlineOwnerRef.current = sessionOwner;
         inlineTargetRef.current = tgt;
         inlineValRef.current = val;
@@ -3933,6 +3978,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           el.focus();
           if (caretAtEnd) el.setSelectionRange(val.length, val.length);
           else el.select();
+          inlineCaretReadyRef.current = true;
+          pumpIpaQueueRef.current();
         });
       },
       [layout, ipaIme, clearHoverGuide]
@@ -3959,26 +4006,49 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
     }, [tg, layout, openInline, pendingAutoEditTarget, clearPendingAutoEditTarget, mode]);
 
+    const pumpIpaQueue = useCallback(() => {
+      if (ipaDrainActiveRef.current) return;
+      if (pendingIpaQueueRef.current.length === 0) return;
+      if (!inlineTargetRef.current || !inlineRef.current || !inlineCaretReadyRef.current) {
+        return;
+      }
+      ipaDrainActiveRef.current = true;
+      const nextItem = pendingIpaQueueRef.current.shift()!;
+      if (nextItem.owner === inlineOwnerRef.current && inlineRef.current) {
+        ipaIme.clearComposing();
+        ipaIme.insertAtCaret(nextItem.sym, nextItem.isTieBar);
+      }
+      if (pendingIpaQueueRef.current.length === 0) {
+        ipaDrainActiveRef.current = false;
+      } else {
+        ipaDrainRafRef.current = requestAnimationFrame(() => {
+          ipaDrainRafRef.current = null;
+          ipaDrainActiveRef.current = false;
+          pumpIpaQueueRef.current();
+        });
+      }
+    }, [ipaIme]);
+    pumpIpaQueueRef.current = pumpIpaQueue;
+
     const insertTextIntoInline = useCallback(
       (sym: string, isTieBar = false) => {
-        if (!inlineTarget || !inlineRef.current) {
-          if (mode === 'edit' && selection) {
-            if (selection.kind === 'interval' || selection.kind === 'point') {
-              openInline(selection, true);
-              setTimeout(() => {
-                ipaIme.clearComposing();
-                ipaIme.insertAtCaret(sym, isTieBar);
-              }, 24);
-            }
+        if (!inlineTargetRef.current) {
+          if (mode === 'edit' && selection && (selection.kind === 'interval' || selection.kind === 'point')) {
+            openInline(selection, true);
+            if (!inlineTargetRef.current) return;
           } else {
             showToast('请先进入编辑模式并双击区间或标点');
+            return;
           }
-          return;
         }
-        ipaIme.clearComposing();
-        ipaIme.insertAtCaret(sym, isTieBar);
+        pendingIpaQueueRef.current.push({
+          sym,
+          isTieBar,
+          owner: inlineOwnerRef.current
+        });
+        pumpIpaQueue();
       },
-      [inlineTarget, ipaIme, mode, selection, openInline, showToast]
+      [mode, selection, openInline, pumpIpaQueue, showToast]
     );
 
     const pruneSpecCacheForSession = useCallback((sessionId: number) => {
@@ -5370,6 +5440,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const isSeekForward = !isSeekBack && matchesShortcut('seek-forward', e, customShortcuts);
         if (isSeekBack || isSeekForward) {
           e.preventDefault();
+          if (e.repeat) return;
           const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
           const liveCurT = currentTimeRef.current;
           const base = Number.isFinite(liveCurT) ? liveCurT : fullBounds.min;
@@ -5877,6 +5948,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             !isFineBack && matchesAltVariantOfShortcut('seek-forward', e, customShortcuts);
           if (isFineBack || isFineFwd) {
             e.preventDefault();
+            if (e.repeat) return;
             const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
             const liveCurT = currentTimeRef.current;
             const base = Number.isFinite(liveCurT) ? liveCurT : fullBounds.min;
@@ -11479,34 +11551,56 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               <span className="vad-stage-banner-text">
                 {vadBanner.extracting
                   ? `VAD 预览 · 正在分析声学特征（已检出 ${vadBanner.keptCount} 段）`
-                  : `VAD 预览 · 检出 ${vadBanner.keptCount} 个有声段（总 ${vadBanner.speechDurSec.toFixed(1)}s / 占比 ${vadBanner.ratioPct}%）`}
+                  : vadBanner.extractIncomplete
+                    ? `VAD 预览 · 分析已中断，特征未完成（局部检出 ${vadBanner.keptCount} 段）`
+                    : `VAD 预览 · 检出 ${vadBanner.keptCount} 个有声段（总 ${vadBanner.speechDurSec.toFixed(1)}s / 占比 ${vadBanner.ratioPct}%）`}
               </span>
-              <span className="vad-stage-banner-hint">单击预览段试听 · Alt+单击剔除</span>
+              <span className="vad-stage-banner-hint">
+                {vadBanner.writeLockedReason
+                  ? '原文件解析损坏 · 只读保护中'
+                  : '单击预览段试听 · Alt+单击剔除'}
+              </span>
             </div>
             <div className="vad-stage-banner-actions">
-              {onApplyVad && (
-                <button
-                  type="button"
-                  className="vad-stage-banner-btn"
-                  style={{
-                    background: '#2563EB',
-                    borderColor: '#1D4ED8',
-                    color: '#FFFFFF',
-                    fontWeight: 600
-                  }}
-                  disabled={vadBanner.extracting || vadBanner.keptCount <= 0}
-                  title={
-                    vadBanner.isReadOnly
-                      ? '自动切换至编辑模式并将预览边界写入 TextGrid (Enter)'
-                      : '将预览边界写入 TextGrid (Enter)'
-                  }
-                  onClick={() => onApplyVad()}
-                >
-                  {vadBanner.isReadOnly
-                    ? `进入编辑并写入 (${vadBanner.keptCount}) Enter`
-                    : `应用写入 (${vadBanner.keptCount}) Enter`}
-                </button>
-              )}
+              {onApplyVad && (() => {
+                const applyDisabled =
+                  vadBanner.extracting ||
+                  Boolean(vadBanner.extractIncomplete) ||
+                  Boolean(vadBanner.writeLockedReason) ||
+                  vadBanner.keptCount <= 0;
+                return (
+                  <button
+                    type="button"
+                    className="vad-stage-banner-btn"
+                    style={{
+                      background: '#2563EB',
+                      borderColor: '#1D4ED8',
+                      color: '#FFFFFF',
+                      fontWeight: 600,
+                      opacity: applyDisabled ? 0.5 : 1
+                    }}
+                    disabled={applyDisabled}
+                    title={
+                      vadBanner.writeLockedReason
+                        ? vadBanner.writeLockedReason
+                        : vadBanner.extractIncomplete
+                          ? '长录音分块提取已取消且尚未完成，请重新提取完整特征后再写入'
+                          : vadBanner.isReadOnly
+                            ? '自动切换至编辑模式并将预览边界写入 TextGrid'
+                            : '将预览边界写入 TextGrid (Enter)'
+                    }
+                    onClick={() => onApplyVad()}
+                  >
+                    {vadBanner.writeLockedReason
+                      ? '只读保护中'
+                      : vadBanner.extractIncomplete
+                        ? '特征未完成'
+                        : vadBanner.isReadOnly
+                          ? `进入编辑并写入 (${vadBanner.keptCount})`
+                          : `应用写入 (${vadBanner.keptCount}) Enter`}
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 className="vad-stage-banner-btn"

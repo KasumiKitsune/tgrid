@@ -2550,7 +2550,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 .psl-vowel-stage canvas {
   display: block;
   width: 100%;
-  height: auto;
+  height: 220px;
 }
 
 .psl-vowel-readout {
@@ -2636,7 +2636,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 .psl-canvas-stage canvas {
   display: block;
   width: 100%;
-  height: auto;
+  height: 330px;
 }
 
 /* Acoustic Parameter Readout Grid */

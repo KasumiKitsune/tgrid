@@ -28,18 +28,23 @@ export function formatPlaybackRate(rate: number): string {
 
 /**
  * Step down (-1) or up (+1) through the canonical PLAYBACK_RATES table.
+ * For non-standard rates between two presets, aligns monotonically to the
+ * immediate next higher (+1) or lower (-1) preset without skipping a step.
  */
 export function stepPlaybackRate(currentRate: number, delta: -1 | 1): PlaybackRate {
   const safe = clampPlaybackRate(currentRate);
-  let bestIdx = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < PLAYBACK_RATES.length; i++) {
-    const d = Math.abs(PLAYBACK_RATES[i] - safe);
-    if (d < bestDist) {
-      bestDist = d;
-      bestIdx = i;
+  if (delta > 0) {
+    for (let i = 0; i < PLAYBACK_RATES.length; i++) {
+      if (PLAYBACK_RATES[i] > safe + 1e-6) {
+        return PLAYBACK_RATES[i];
+      }
+    }
+    return MAX_PLAYBACK_RATE;
+  }
+  for (let i = PLAYBACK_RATES.length - 1; i >= 0; i--) {
+    if (PLAYBACK_RATES[i] < safe - 1e-6) {
+      return PLAYBACK_RATES[i];
     }
   }
-  const nextIdx = Math.max(0, Math.min(PLAYBACK_RATES.length - 1, bestIdx + delta));
-  return PLAYBACK_RATES[nextIdx];
+  return MIN_PLAYBACK_RATE;
 }

@@ -1,7 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import { decodeTrigraphGlossSync, primeTrigraphString } from '../layout/richText';
+import { isComposingEvent } from '../shortcuts/registry';
+import { useEditorStore } from '../store/useEditorStore';
 import {
   resolveSplitSourceText,
   splitTextByDelimiter,
@@ -92,6 +94,9 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
   onCancel,
   onConfirm
 }) => {
+  const editorMode = useEditorStore((s) => s.mode);
+  const isReadOnly = editorMode !== 'edit';
+
   const [mode, setMode] = useState<SplitEqualMode>('smart');
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('');
   const [count, setCount] = useState<number>(4);
@@ -222,6 +227,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
     mode === 'delimiter' && delimiterPreset === 'custom' && customDelimiter.length === 0;
   const tooShort = !insufficientTokens && (totalDur <= 0 || effectiveCount < 2 || segDur <= 1e-7);
   const canConfirm =
+    !isReadOnly &&
     !insufficientTokens &&
     !missingCustomDelimiter &&
     !tooShort &&
@@ -239,7 +245,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
     setMode(nextMode);
   };
 
-  const submitCurrent = () => {
+  const submitCurrent = useCallback(() => {
     if (!canConfirm) return;
     const effectiveAcoustic = hasAudio && useAcoustic;
     if (mode === 'smart' && selectedCandidate) {
@@ -265,20 +271,41 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
         useAcoustic: effectiveAcoustic
       });
     }
-  };
+  }, [
+    canConfirm,
+    hasAudio,
+    useAcoustic,
+    mode,
+    selectedCandidate,
+    onConfirm,
+    count,
+    charTokens,
+    punctuationMode,
+    delimiterTokens,
+    delimiterLabel
+  ]);
 
   useEffect(() => {
     if (!open) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (isComposingEvent(e)) return;
+
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onCancel();
         return;
       }
 
-      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (
+        (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter') &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
+        if (isComposingEvent(e)) return;
         const activeEl = document.activeElement as HTMLElement | null;
         if (activeEl?.dataset.splitAction === 'cancel') return;
         e.preventDefault();
@@ -317,7 +344,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  });
+  }, [open, mode, onCancel, submitCurrent]);
 
   if (!view) return null;
 
@@ -782,7 +809,11 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
             </div>
           )}
 
-          {missingCustomDelimiter ? (
+          {isReadOnly ? (
+            <div className="split-equal-warning" role="alert">
+              当前处于只读模式，请切换至编辑模式后再执行区间切分。
+            </div>
+          ) : missingCustomDelimiter ? (
             <div className="split-equal-warning" role="alert">
               请输入用于切分的自定义分词符。
             </div>
@@ -801,7 +832,11 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
 
         <div className="unsaved-modal-foot split-equal-foot">
           <span className="split-equal-foot-hint">
-            {mode === 'count' ? '← → 微调 · Enter 确认' : 'Enter 确认 · Esc 取消'}
+            {isReadOnly
+              ? '只读模式下不可切分 · Esc 关闭'
+              : mode === 'count'
+                ? '← → 微调 · Enter 确认'
+                : 'Enter 确认 · Esc 取消'}
           </span>
           <div className="unsaved-foot-right">
             <button type="button" data-split-action="cancel" onClick={onCancel}>
@@ -811,6 +846,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
               type="button"
               className="primary"
               disabled={!canConfirm}
+              title={isReadOnly ? '请先切换至编辑模式' : undefined}
               onClick={submitCurrent}
             >
               <UiIcon name="splitEqual" size={13} />

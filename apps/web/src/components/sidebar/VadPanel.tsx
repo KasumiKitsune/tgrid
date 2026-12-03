@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import type { Tier } from '../../bridge/types';
 import type { VadExtractProgress } from '../../audio/vadCache';
 import {
@@ -85,7 +85,14 @@ export interface VadPanelProps {
   onApply: () => void;
   applying?: boolean;
   isReadOnly?: boolean;
+  /** 外部锁写原因（非空时禁用底部「应用写入」按钮并展示提示） */
+  writeLockedReason?: string | null;
+  /** 当前作用范围的特征尚未完整提取（为真时禁用底部「应用写入」按钮并展示提示） */
+  extractIncomplete?: boolean;
 }
+
+const MIN_VALID_SCOPE_SEC = 0.005;
+const EPS = 1e-9;
 
 function formatSecShort(sec: number): string {
   if (!Number.isFinite(sec)) return '0.00';
@@ -96,6 +103,64 @@ function formatDurCompact(sec: number): string {
   const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
   if (safe < 1) return `${Math.round(safe * 1000)}ms`;
   return `${safe.toFixed(2)}s`;
+}
+
+function resolveFallbackWriteTarget(
+  tiers: ReadonlyArray<Tier>,
+  current: VadWriteTarget
+): VadWriteTarget {
+  const firstIntervalTierIdx = tiers.findIndex((t) => t.kind === 'intervalTier');
+  const isSingleBlankTier =
+    tiers.length === 1 &&
+    tiers[0]?.kind === 'intervalTier' &&
+    tiers[0].intervals.every((iv) => iv.text.trim().length === 0);
+
+  if (isSingleBlankTier) {
+    return {
+      ...current,
+      mode: 'overwrite-tier',
+      targetTierIndex: 0
+    };
+  }
+  return {
+    ...current,
+    mode: 'new-tier',
+    targetTierIndex: firstIntervalTierIdx >= 0 ? firstIntervalTierIdx : 0,
+    newTierName: current.newTierName || 'VAD'
+  };
+}
+
+function findMatchingIntervalForScope(
+  tiers: ReadonlyArray<Tier>,
+  scopeSpan: { start: number; end: number },
+  preferredTierIndex: number
+): { tierIndex: number; intervalIndex: number } | null {
+  if (!Number.isFinite(scopeSpan.start) || !Number.isFinite(scopeSpan.end)) return null;
+  if (scopeSpan.end - scopeSpan.start < MIN_VALID_SCOPE_SEC - EPS) return null;
+
+  const order: number[] = [];
+  if (preferredTierIndex >= 0 && preferredTierIndex < tiers.length) {
+    order.push(preferredTierIndex);
+  }
+  for (let i = 0; i < tiers.length; i++) {
+    if (i !== preferredTierIndex) order.push(i);
+  }
+
+  for (const ti of order) {
+    const tier = tiers[ti];
+    if (!tier || tier.kind !== 'intervalTier') continue;
+    for (let ii = 0; ii < tier.intervals.length; ii++) {
+      const iv = tier.intervals[ii];
+      if (
+        Math.abs(iv.xmin - scopeSpan.start) <= 1e-4 &&
+        Math.abs(iv.xmax - scopeSpan.end) <= 1e-4 &&
+        iv.xmax - iv.xmin >= MIN_VALID_SCOPE_SEC - EPS
+      ) {
+        return { tierIndex: ti, intervalIndex: ii };
+      }
+    }
+  }
+  return null;
 }
 
 export const VadPanel: React.FC<VadPanelProps> = ({
@@ -131,8 +196,10 @@ export const VadPanel: React.FC<VadPanelProps> = ({
   onReset,
   onApply,
   applying = false,
-  isReadOnly = false
-}) => {
+  isReadOnly = false,
+  writeLockedReason = null,
+  extractIncomplete = false
+}: VadPanelProps) => {
   const activeVadId = useModelProfileStore((s) => s.activeVadId);
   const modelProfiles = useModelProfileStore((s) => s.profiles);
   const activeVadProfile = useMemo(
@@ -156,6 +223,116 @@ export const VadPanel: React.FC<VadPanelProps> = ({
   }, [tiers]);
 
   const hasIntervalTier = intervalTierOptions.length > 0;
+  const firstIntervalTierIndex = useMemo(
+    () => tiers.findIndex((t) => t.kind === 'intervalTier'),
+    [tiers]
+  );
+
+  // Verify whether writeTarget.mode === 'split-interval' points to a valid interval overlapping scopeSpan
+  const splitTargetValid = useMemo(() => {
+    if (!hasSelectedInterval) return false;
+    if (writeTarget.mode !== 'split-interval') return true;
+    const tier = tiers[writeTarget.targetTierIndex];
+    if (!tier || tier.kind !== 'intervalTier') return false;
+    const iv =
+      writeTarget.intervalIndex !== undefined
+        ? tier.intervals[writeTarget.intervalIndex]
+        : undefined;
+    if (!iv || !Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax)) return false;
+    if (iv.xmax - iv.xmin < MIN_VALID_SCOPE_SEC - EPS) return false;
+    const effStart = Math.max(scopeSpan.start, iv.xmin);
+    const effEnd = Math.min(scopeSpan.end, iv.xmax);
+    return (
+      Number.isFinite(effStart) &&
+      Number.isFinite(effEnd) &&
+      effEnd - effStart >= MIN_VALID_SCOPE_SEC - EPS
+    );
+  }, [
+    hasSelectedInterval,
+    writeTarget.mode,
+    writeTarget.targetTierIndex,
+    writeTarget.intervalIndex,
+    tiers,
+    scopeSpan.start,
+    scopeSpan.end
+  ]);
+
+  // Self-heal stale scopeMode & writeTarget when selection/tiers/scope change externally
+  useEffect(() => {
+    if (scopeMode === 'interval' && !hasSelectedInterval) {
+      onScopeModeChange(hasPlayRange ? 'range' : 'all');
+    } else if (scopeMode === 'range' && !hasPlayRange) {
+      onScopeModeChange('all');
+    }
+  }, [scopeMode, hasSelectedInterval, hasPlayRange, onScopeModeChange]);
+
+  useEffect(() => {
+    if (writeTarget.mode === 'split-interval' && !splitTargetValid) {
+      if (hasSelectedInterval && scopeMode === 'interval') {
+        const matched = findMatchingIntervalForScope(
+          tiers,
+          scopeSpan,
+          writeTarget.targetTierIndex
+        );
+        if (
+          matched &&
+          (matched.tierIndex !== writeTarget.targetTierIndex ||
+            matched.intervalIndex !== writeTarget.intervalIndex)
+        ) {
+          onWriteTargetChange({
+            ...writeTarget,
+            targetTierIndex: matched.tierIndex,
+            intervalIndex: matched.intervalIndex
+          });
+          return;
+        }
+      }
+      onWriteTargetChange(resolveFallbackWriteTarget(tiers, writeTarget));
+      return;
+    }
+    if (writeTarget.mode === 'overwrite-tier') {
+      if (!hasIntervalTier) {
+        onWriteTargetChange({
+          ...writeTarget,
+          mode: 'new-tier',
+          newTierName: writeTarget.newTierName || 'VAD'
+        });
+      } else if (
+        tiers[writeTarget.targetTierIndex]?.kind !== 'intervalTier' &&
+        firstIntervalTierIndex >= 0
+      ) {
+        onWriteTargetChange({
+          ...writeTarget,
+          targetTierIndex: firstIntervalTierIndex
+        });
+      }
+    }
+  }, [
+    writeTarget,
+    splitTargetValid,
+    hasSelectedInterval,
+    scopeMode,
+    scopeSpan,
+    hasIntervalTier,
+    firstIntervalTierIndex,
+    tiers,
+    onWriteTargetChange
+  ]);
+
+  // Clamp active highlight index whenever detected segment count changes
+  const clampedActiveSegmentIndex = useMemo(() => {
+    if (activeSegmentIndex === null || activeSegmentIndex === undefined) return null;
+    if (segments.length === 0) return null;
+    const rawIdx = Math.trunc(activeSegmentIndex);
+    if (!Number.isFinite(rawIdx)) return null;
+    return Math.max(0, Math.min(segments.length - 1, rawIdx));
+  }, [activeSegmentIndex, segments.length]);
+
+  useEffect(() => {
+    if (segments.length === 0) {
+      onHoverSegment?.(null);
+    }
+  }, [segments.length, onHoverSegment]);
 
   const writeModeOptions = useMemo<CustomSelectOption<VadWriteMode>[]>(
     () => [
@@ -197,6 +374,12 @@ export const VadPanel: React.FC<VadPanelProps> = ({
     return { keptCount, excludedCount, speechDur, ratioPct };
   }, [segments, scopeSpan.start, scopeSpan.end]);
 
+  const lockedReasonText =
+    typeof writeLockedReason === 'string' && writeLockedReason.trim().length > 0
+      ? writeLockedReason.trim()
+      : null;
+  const isExtractIncomplete = Boolean(extractIncomplete);
+
   const handlePresetClick = (preset: Exclude<VadSensitivityPreset, 'custom'>) => {
     onParamsChange(applyVadPreset(params, preset));
   };
@@ -204,6 +387,43 @@ export const VadPanel: React.FC<VadPanelProps> = ({
   const handleEngineChange = (mode: VadEngineMode) => {
     if (mode === params.engineMode) return;
     onParamsChange({ ...params, engineMode: mode });
+  };
+
+  const handleWriteModeSelect = (mode: VadWriteMode) => {
+    if (mode === 'split-interval') {
+      if (!hasSelectedInterval) return;
+      const matched = findMatchingIntervalForScope(
+        tiers,
+        scopeSpan,
+        writeTarget.targetTierIndex
+      );
+      onWriteTargetChange({
+        ...writeTarget,
+        mode: 'split-interval',
+        ...(matched
+          ? { targetTierIndex: matched.tierIndex, intervalIndex: matched.intervalIndex }
+          : {})
+      });
+      onScopeModeChange('interval');
+      return;
+    }
+    if (mode === 'overwrite-tier') {
+      if (!hasIntervalTier) return;
+      const validTierIdx =
+        tiers[writeTarget.targetTierIndex]?.kind === 'intervalTier'
+          ? writeTarget.targetTierIndex
+          : Math.max(0, firstIntervalTierIndex);
+      onWriteTargetChange({
+        ...writeTarget,
+        mode: 'overwrite-tier',
+        targetTierIndex: validTierIdx
+      });
+      return;
+    }
+    onWriteTargetChange({
+      ...writeTarget,
+      mode
+    });
   };
 
   const updateParam = <K extends keyof VadPostprocessParams>(
@@ -247,6 +467,25 @@ export const VadPanel: React.FC<VadPanelProps> = ({
     ? Math.min(100, Math.max(0, Math.round(extractProgress.ratio * 100)))
     : 0;
 
+  const isApplyDisabled =
+    extracting ||
+    applying ||
+    isExtractIncomplete ||
+    Boolean(lockedReasonText) ||
+    stats.keptCount === 0 ||
+    (writeTarget.mode === 'split-interval' && !splitTargetValid) ||
+    (writeTarget.mode === 'overwrite-tier' && !hasIntervalTier);
+
+  const applyButtonTitle = lockedReasonText
+    ? lockedReasonText
+    : extracting
+      ? '正在分析声学特征，请等待分析完成后再写入'
+      : isExtractIncomplete
+        ? '当前作用范围的特征尚未完整提取，请先完成特征分析后再写入'
+        : isReadOnly
+          ? '自动切换至编辑模式并将预览边界写入 TextGrid（单步可 Ctrl+Z 撤销）'
+          : '将预览边界写入 TextGrid（单步可 Ctrl+Z 撤销）';
+
   return (
     <div className="vad-panel">
       <div className="vad-scroll">
@@ -277,6 +516,20 @@ export const VadPanel: React.FC<VadPanelProps> = ({
           <div className="vad-error-box" role="alert">
             <UiIcon name="warning" size={14} className="vad-warn-icon" />
             <span>{extractError}</span>
+          </div>
+        )}
+
+        {!extracting && isExtractIncomplete && (
+          <div className="vad-warn-box" role="status" data-testid="vad-extract-incomplete-hint">
+            <UiIcon name="warning" size={14} className="vad-warn-icon" />
+            <span>当前作用范围的特征提取尚未完成，请重新切换范围或引擎完成分析后再写入</span>
+          </div>
+        )}
+
+        {lockedReasonText && (
+          <div className="vad-warn-box" role="status" data-testid="vad-write-locked-hint">
+            <UiIcon name="warning" size={14} className="vad-warn-icon" />
+            <span>{lockedReasonText}</span>
           </div>
         )}
 
@@ -440,12 +693,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               ariaLabel="写入目标方式"
               value={writeTarget.mode}
               options={writeModeOptions}
-              onChange={(mode) =>
-                onWriteTargetChange({
-                  ...writeTarget,
-                  mode
-                })
-              }
+              onChange={handleWriteModeSelect}
             />
           </div>
 
@@ -715,7 +963,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
           ) : (
             <div className="vad-seg-list" role="list" aria-label="检出语音段列表">
               {segments.map((seg) => {
-                const isActive = activeSegmentIndex === seg.index;
+                const isActive = clampedActiveSegmentIndex === seg.index;
                 return (
                   <div
                     key={seg.index}
@@ -785,12 +1033,8 @@ export const VadPanel: React.FC<VadPanelProps> = ({
         <button
           type="button"
           className="vad-btn vad-btn-primary"
-          disabled={extracting || applying || stats.keptCount === 0}
-          title={
-            isReadOnly
-              ? '自动切换至编辑模式并将预览边界写入 TextGrid（单步可 Ctrl+Z 撤销）'
-              : '将预览边界写入 TextGrid（单步可 Ctrl+Z 撤销）'
-          }
+          disabled={isApplyDisabled}
+          title={applyButtonTitle}
           onClick={onApply}
         >
           <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">
@@ -799,9 +1043,13 @@ export const VadPanel: React.FC<VadPanelProps> = ({
           <span>
             {applying
               ? '正在写入…'
-              : isReadOnly
-                ? `进入编辑并写入 (${stats.keptCount})`
-                : `应用写入 (${stats.keptCount})`}
+              : lockedReasonText
+                ? '暂不可写入'
+                : isExtractIncomplete && !extracting
+                  ? '待完成提取'
+                  : isReadOnly
+                    ? `进入编辑并写入 (${stats.keptCount})`
+                    : `应用写入 (${stats.keptCount})`}
           </span>
         </button>
       </div>

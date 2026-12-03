@@ -685,6 +685,7 @@ export interface TabRecord {
   baselineKind: BaselineKind;
   history: HistoryTimeline;
   collectionHistories: Record<number, HistoryTimeline>;
+  collectionItemStyles: Record<number, StyleDocument>;
   viewDomain: { min: number; max: number } | null;
   selection: EditorSelection;
   multiSelection: IntervalRef[];
@@ -713,6 +714,7 @@ export interface CreateTabOptions {
   corpus?: CorpusProjectState;
   tg?: TextGrid;
   styleDoc?: StyleDocument;
+  collectionItemStyles?: Record<number, StyleDocument>;
   scaleMode?: GlobalScaleMode;
   filename?: string;
   collectionTgs?: TextGrid[];
@@ -762,6 +764,7 @@ export interface EditorState {
   baselineKind: BaselineKind;
   history: HistoryTimeline;
   collectionHistories: Record<number, HistoryTimeline>;
+  collectionItemStyles: Record<number, StyleDocument>;
   historyLimit: number;
   lastHistoryNav: HistoryNavSignal | null;
   mode: 'read' | 'edit';
@@ -950,6 +953,7 @@ export interface EditorState {
       isBlankPlaceholder?: boolean;
       baselineKind?: BaselineKind;
       styleDoc?: StyleDocument;
+      collectionItemStyles?: Record<number, StyleDocument>;
     }
   ) => void;
   markSaved: (meta?: {
@@ -1073,6 +1077,7 @@ export interface EditorState {
   showToast: (message: string, isError?: boolean, action?: ToastAction | null) => void;
   hideToast: () => void;
   bumpDocVersion: () => void;
+  rehydrateFromStorage: () => void;
 
   // Domain edit helpers
   splitInterval: (
@@ -1259,7 +1264,7 @@ export interface EditorState {
   loadStyleDocForTab: (
     tabId: string,
     styleDoc: StyleDocument,
-    opts?: { markDirty?: boolean }
+    opts?: { markDirty?: boolean; collectionItemStyles?: Record<number, StyleDocument> }
   ) => void;
 }
 
@@ -1897,16 +1902,27 @@ function pruneSelectionForHiddenTiers(
 function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistoryLimit()): TabRecord {
   const isDefaultBlank = !opts?.tg;
   const tg = opts?.tg ?? createSample('blank').tg;
-  const styleDoc = opts?.styleDoc
-    ? cloneStyleDocument(opts.styleDoc)
-    : createDefaultStyleDocument();
+  const collectionTgs = opts?.collectionTgs ?? [];
+  const activeIdx = opts?.activeIdx ?? 0;
+  const collectionItemStyles: Record<number, StyleDocument> = {};
+  if (opts?.collectionItemStyles) {
+    for (const [k, v] of Object.entries(opts.collectionItemStyles)) {
+      if (v) collectionItemStyles[Number(k)] = cloneStyleDocument(v);
+    }
+  }
+  const styleDoc = collectionItemStyles[activeIdx]
+    ? cloneStyleDocument(collectionItemStyles[activeIdx])
+    : opts?.styleDoc
+      ? cloneStyleDocument(opts.styleDoc)
+      : createDefaultStyleDocument();
+  if (collectionTgs.length > 0) {
+    collectionItemStyles[activeIdx] = cloneStyleDocument(styleDoc);
+  }
   const scaleMode: GlobalScaleMode = styleDoc.layoutPrefs?.scaleMode ?? opts?.scaleMode ?? 'elastic';
   const tierScaleOverrides: Record<string, TierScaleMode> = styleDoc.layoutPrefs?.tierScaleOverrides
     ? { ...styleDoc.layoutPrefs.tierScaleOverrides }
     : {};
   const filename = opts?.filename ?? tg.name ?? '未命名.TextGrid';
-  const collectionTgs = opts?.collectionTgs ?? [];
-  const activeIdx = opts?.activeIdx ?? 0;
   const isBlank = opts?.isBlankPlaceholder ?? isDefaultBlank;
   const baselineKind: BaselineKind = opts?.baselineKind ?? (isBlank ? 'blank' : 'open');
   const history = createHistoryTimeline(
@@ -1939,6 +1955,7 @@ function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistor
     baselineKind,
     history,
     collectionHistories,
+    collectionItemStyles,
     viewDomain: null,
     selection: null,
     multiSelection: [],
@@ -1978,6 +1995,7 @@ function fieldsFromTab(tab: TabRecord) {
     baselineKind: tab.baselineKind,
     history: tab.history,
     collectionHistories: tab.collectionHistories,
+    collectionItemStyles: tab.collectionItemStyles,
     viewDomain: tab.viewDomain,
     selection: tab.selection,
     multiSelection: tab.multiSelection,
@@ -1997,9 +2015,21 @@ function fieldsFromTab(tab: TabRecord) {
 }
 
 function syncActivePatch(s: EditorState, patch: Partial<TabRecord>) {
+  const effCollectionTgs = patch.collectionTgs ?? s.collectionTgs;
+  const effActiveIdx = patch.collectionActiveIdx ?? s.collectionActiveIdx;
+  let mergedPatch = patch;
+  if (patch.styleDoc && !patch.collectionItemStyles && effCollectionTgs.length > 0) {
+    mergedPatch = {
+      ...patch,
+      collectionItemStyles: {
+        ...s.collectionItemStyles,
+        [effActiveIdx]: cloneStyleDocument(patch.styleDoc)
+      }
+    };
+  }
   return {
-    ...patch,
-    tabs: s.tabs.map((t) => (t.id === s.activeTabId ? { ...t, ...patch } : t))
+    ...mergedPatch,
+    tabs: s.tabs.map((t) => (t.id === s.activeTabId ? { ...t, ...mergedPatch } : t))
   };
 }
 
@@ -3142,6 +3172,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         activeCollectionTgs.length > 0
           ? activeCollectionTgs.map((item, idx) => (idx === activeCollectionIdx ? activeTg : item))
           : activeCollectionTgs;
+      const activeStyleDoc = isActive ? s.styleDoc : target.styleDoc;
+      const activeColStyles = isActive ? s.collectionItemStyles : target.collectionItemStyles;
+      const nextColStyles =
+        syncedCollectionTgs.length > 0
+          ? { ...activeColStyles, [activeCollectionIdx]: cloneStyleDocument(activeStyleDoc) }
+          : activeColStyles;
       const activeHistory = isActive ? s.history : target.history;
       const activeColHistories = isActive ? s.collectionHistories : target.collectionHistories;
       const nextHistory = markTimelineSaved(activeHistory);
@@ -3161,6 +3197,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         history: nextHistory,
         collectionTgs: syncedCollectionTgs,
         collectionHistories: nextColHistories,
+        collectionItemStyles: nextColStyles,
         isBlankPlaceholder: false,
         ...(meta?.filePath !== undefined ? { currentFilePath: meta.filePath } : {}),
         ...(meta?.filename !== undefined ? { filename: meta.filename } : {}),
@@ -3175,6 +3212,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           history: nextHistory,
           collectionTgs: syncedCollectionTgs,
           collectionHistories: nextColHistories,
+          collectionItemStyles: nextColStyles,
           ...(meta?.filePath !== undefined ? { currentFilePath: meta.filePath } : {}),
           ...(meta?.filename !== undefined ? { filename: meta.filename } : {}),
           ...(meta?.fileFormat !== undefined ? { currentFileFormat: meta.fileFormat } : {})
@@ -3248,9 +3286,20 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     set((s) => {
       const isBlank = meta?.isBlankPlaceholder ?? false;
       const baselineKind: BaselineKind = meta?.baselineKind ?? (isBlank ? 'blank' : 'open');
-      const styleDoc = meta?.styleDoc
-        ? cloneStyleDocument(meta.styleDoc)
-        : createDefaultStyleDocument();
+      const collectionItemStyles: Record<number, StyleDocument> = {};
+      if (meta?.collectionItemStyles) {
+        for (const [k, v] of Object.entries(meta.collectionItemStyles)) {
+          if (v) collectionItemStyles[Number(k)] = cloneStyleDocument(v);
+        }
+      }
+      const styleDoc = collectionItemStyles[activeIdx]
+        ? cloneStyleDocument(collectionItemStyles[activeIdx])
+        : meta?.styleDoc
+          ? cloneStyleDocument(meta.styleDoc)
+          : createDefaultStyleDocument();
+      if (collectionTgs.length > 0) {
+        collectionItemStyles[activeIdx] = cloneStyleDocument(styleDoc);
+      }
       const history = createHistoryTimeline(
         baselineKind,
         filename,
@@ -3285,6 +3334,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         baselineKind,
         history,
         collectionHistories,
+        collectionItemStyles,
         collectionTgs,
         collectionActiveIdx: activeIdx,
         viewDomain: null,
@@ -3310,19 +3360,27 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     get().markTabSaved(activeId, meta);
   },
 
-  switchCollectionItem: (idx) =>
+  switchCollectionItem: (idx) => {
+    const cur = get();
+    if (idx === cur.collectionActiveIdx || idx < 0 || idx >= cur.collectionTgs.length) return;
+    flushBeforeHistoryNavigate();
     set((s) => {
       if (idx === s.collectionActiveIdx || idx < 0 || idx >= s.collectionTgs.length) return s;
       const nextCollection = [...s.collectionTgs];
       const nextHistories: Record<number, HistoryTimeline> = { ...s.collectionHistories };
+      const nextItemStyles: Record<number, StyleDocument> = { ...s.collectionItemStyles };
       if (s.collectionActiveIdx >= 0 && s.collectionActiveIdx < nextCollection.length) {
         nextCollection[s.collectionActiveIdx] = s.tg;
         nextHistories[s.collectionActiveIdx] = sealTimelineCoalesce(s.history);
+        nextItemStyles[s.collectionActiveIdx] = cloneStyleDocument(s.styleDoc);
       }
 
       const rawTargetTg = nextCollection[idx];
       let targetHistory = nextHistories[idx];
       if (!targetHistory) {
+        const seededStyle = nextItemStyles[idx]
+          ? cloneStyleDocument(nextItemStyles[idx])
+          : createDefaultStyleDocument();
         targetHistory = createHistoryTimeline(
           s.baselineKind,
           rawTargetTg.name || s.filename,
@@ -3331,7 +3389,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
             selection: null,
             hiddenTierIndices: [],
             playRange: null,
-            styleDoc: createDefaultStyleDocument()
+            styleDoc: seededStyle
           },
           s.historyLimit
         );
@@ -3344,14 +3402,17 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       const nextTg = targetSnap.tg;
       const nextStyleDoc = targetSnap.styleDoc
         ? cloneStyleDocument(targetSnap.styleDoc)
-        : createDefaultStyleDocument();
+        : nextItemStyles[idx]
+          ? cloneStyleDocument(nextItemStyles[idx])
+          : createDefaultStyleDocument();
+      nextItemStyles[idx] = cloneStyleDocument(nextStyleDoc);
       nextCollection[idx] = nextTg;
       const nextSelection = validateSelectionForTg(nextTg, targetSnap.selection);
       const nextHidden = sanitizeHiddenTiers(targetSnap.hiddenTierIndices, nextTg.tiers.length);
-      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? s.scaleMode;
+      const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? 'elastic';
       const nextTierScaleOverrides = nextStyleDoc.layoutPrefs?.tierScaleOverrides
         ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
-        : remapTierScaleOverrides(s.tierScaleOverrides, s.tg, nextTg);
+        : {};
       const temporal = clampTabTemporalToTg(nextTg, s.currentTime, targetSnap.playRange, null);
       const selTierIdx = extractTierIndex(nextSelection);
       const nextLastActive =
@@ -3362,6 +3423,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         collectionTgs: nextCollection,
         collectionActiveIdx: idx,
         collectionHistories: nextHistories,
+        collectionItemStyles: nextItemStyles,
         history: targetHistory,
         isDirty: nextDirty,
         tg: nextTg,
@@ -3381,7 +3443,8 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         showPlayhead: false,
         docVersion: s.docVersion + 1
       };
-    }),
+    });
+  },
 
   commitTgMutation: (mutator, nextSelection, meta, styleUpdater) => {
     let committed = false;
@@ -4634,6 +4697,104 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     saveCanvasScale(canvasScale);
     set({ canvasScale });
   },
+  rehydrateFromStorage: () =>
+    set((s) => {
+      const nextLimit = loadSavedHistoryLimit();
+      const sidebarPrefs = loadSidebarPrefs();
+      const f0Prefs = loadF0RangePrefs();
+      let tickFixedDecimals = false;
+      try {
+        tickFixedDecimals = localStorage.getItem('tg_tick_fixed_decimals') === '1';
+      } catch {
+        tickFixedDecimals = false;
+      }
+      let ipaMode: IpaInputMode = 'off';
+      try {
+        const m = localStorage.getItem('tg_ipa_mode');
+        if (m === 'off' || m === 'yunlong' || m === 'praat') ipaMode = m;
+      } catch {
+        ipaMode = 'off';
+      }
+      let ipaFloating = false;
+      try {
+        ipaFloating = localStorage.getItem('tg_ipa_dock_mode') === 'floating';
+      } catch {
+        ipaFloating = false;
+      }
+
+      if (nextLimit !== s.historyLimit) {
+        for (const [cacheKey, tl] of corpusHistoryCache.entries()) {
+          corpusHistoryCache.set(cacheKey, setTimelineMaxEntries(tl, nextLimit));
+        }
+      }
+
+      const nextTabs =
+        nextLimit !== s.historyLimit
+          ? s.tabs.map((tab) => {
+              const curHistory = tab.id === s.activeTabId ? s.history : tab.history;
+              const curColHistories =
+                tab.id === s.activeTabId ? s.collectionHistories : tab.collectionHistories;
+              const nextHistory = setTimelineMaxEntries(curHistory, nextLimit);
+              const nextColHistories: Record<number, HistoryTimeline> = {};
+              if (tab.collectionTgs.length > 0) {
+                for (const [k, tl] of Object.entries(curColHistories)) {
+                  nextColHistories[Number(k)] = setTimelineMaxEntries(tl, nextLimit);
+                }
+                nextColHistories[tab.collectionActiveIdx] = nextHistory;
+              }
+              const nextDirty =
+                tab.collectionTgs.length > 0
+                  ? computeCollectionDirty(nextHistory, nextColHistories, tab.collectionActiveIdx)
+                  : isTimelineDirty(nextHistory);
+              return {
+                ...tab,
+                history: nextHistory,
+                collectionHistories: nextColHistories,
+                isDirty: nextDirty
+              };
+            })
+          : s.tabs;
+      const activeTab = nextTabs.find((t) => t.id === s.activeTabId);
+
+      return {
+        historyLimit: nextLimit,
+        tabs: nextTabs,
+        ...(activeTab && nextLimit !== s.historyLimit
+          ? {
+              history: activeTab.history,
+              collectionHistories: activeTab.collectionHistories,
+              isDirty: activeTab.isDirty
+            }
+          : {}),
+        tickFixedDecimals,
+        followPlayhead: loadFollowPlayhead(),
+        volume: loadSavedVolume(),
+        f0RangeMode: f0Prefs.mode,
+        f0RangeCustom: f0Prefs.custom,
+        ipaMode,
+        ipaFloating,
+        ribbonCollapsed: loadRibbonCollapsed(),
+        autoSwitchContextualRibbon: loadAutoSwitchContextualRibbon(),
+        restoreSessionOnStartup: loadRestoreSessionOnStartup(),
+        smartSplitUseAcoustic: loadSmartSplitUseAcoustic(),
+        acousticEngineMode: loadAcousticEngineMode(),
+        smartAcousticSnap: loadSmartAcousticSnap(),
+        corpusAutoSave: loadCorpusAutoSave(),
+        sidebarOpen: sidebarPrefs.sidebarOpen,
+        sidebarTab: sidebarPrefs.sidebarTab,
+        sidebarWidth: sidebarPrefs.sidebarWidth,
+        editInspectorMode: sidebarPrefs.editInspectorMode,
+        autoOpenInspectorOnSelect: sidebarPrefs.autoOpenInspectorOnSelect,
+        showMicroLoupe: sidebarPrefs.showMicroLoupe,
+        showCorpusStatusMarks: loadShowCorpusStatusMarks(),
+        uiScale: loadSavedUiScale(),
+        canvasScale: loadSavedCanvasScale(),
+        floatingBarConfig: loadFloatingBarConfig(),
+        floatingBarDensity: loadFloatingBarDensity(),
+        customShortcuts: loadCustomShortcuts(),
+        docVersion: s.docVersion + 1
+      };
+    }),
   toggleFloatingBarItem: (target, itemId) =>
     set((s) => {
       const sec = s.floatingBarConfig[target];
@@ -6686,6 +6847,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   splitIntervalEqualN: (tierIndex, itemIndex, n) => {
     const st = get();
+    if (st.mode !== 'edit') return false;
     const count = Math.floor(n);
     if (!Number.isFinite(count) || count < 2 || count > 20) {
       st.showToast('等分段数须在 2 至 20 之间', true);
@@ -6728,6 +6890,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   splitIntervalWithCuts: (tierIndex, itemIndex, texts, cuts, meta) => {
     const st = get();
+    if (st.mode !== 'edit') return false;
     if (texts.length < 2) return false;
     const tier = st.tg.tiers[tierIndex];
     if (!tier || tier.kind !== 'intervalTier') return false;
@@ -6779,6 +6942,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     meta
   ) => {
     const st = get();
+    if (st.mode !== 'edit') return false;
     if (
       prevCount < 1 ||
       nextTexts.length < 2 ||
@@ -6868,6 +7032,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   splitIntervalByChars: (tierIndex, itemIndex, options) => {
     const st = get();
+    if (st.mode !== 'edit') return false;
     const tier = st.tg.tiers[tierIndex];
     if (!tier || tier.kind !== 'intervalTier') return false;
     const iv = tier.intervals[itemIndex];
@@ -6905,6 +7070,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         const expectedXmin = iv.xmin;
         const expectedXmax = iv.xmax;
         void primeTrigraphString(expectedText, getPlatformBridge()).then(() => {
+          if (get().mode !== 'edit') return;
           const curTier = get().tg.tiers[tierIndex];
           if (!curTier || curTier.kind !== 'intervalTier') return;
           const curIv = curTier.intervals[itemIndex];
@@ -6927,6 +7093,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   splitIntervalByDelimiter: (tierIndex, itemIndex, options) => {
     const st = get();
+    if (st.mode !== 'edit') return false;
     const tier = st.tg.tiers[tierIndex];
     if (!tier || tier.kind !== 'intervalTier') return false;
     const iv = tier.intervals[itemIndex];
@@ -6967,6 +7134,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         const expectedXmin = iv.xmin;
         const expectedXmax = iv.xmax;
         void primeTrigraphString(expectedText, getPlatformBridge()).then(() => {
+          if (get().mode !== 'edit') return;
           const curTier = get().tg.tiers[tierIndex];
           if (!curTier || curTier.kind !== 'intervalTier') return;
           const curIv = curTier.intervals[itemIndex];
@@ -6989,6 +7157,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
   alignMicroBoundaries: (targetTierIndex, thresholdSec = 0.005) => {
     const st = get();
+    if (st.mode !== 'edit') {
+      return { aligned: 0, skippedPointCollision: 0, skippedBoundConstraint: 0 };
+    }
+    const hiddenSet = new Set(st.hiddenTierIndices);
     const thresh = Math.max(1e-6, thresholdSec - 1e-9);
     const eps = 1e-12;
     const workingTiers = st.tg.tiers.map((t) => cloneTier(t));
@@ -7097,12 +7269,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
 
     if (targetTierIndex !== undefined) {
       const targetTier = workingTiers[targetTierIndex];
-      if (!targetTier) {
+      if (!targetTier || hiddenSet.has(targetTierIndex)) {
         return { aligned: 0, skippedPointCollision: 0, skippedBoundConstraint: 0 };
       }
       const refs: RefEntry[] = [];
       for (let ti = 0; ti < workingTiers.length; ti++) {
-        if (ti === targetTierIndex) continue;
+        if (ti === targetTierIndex || hiddenSet.has(ti)) continue;
         collectTierRefs(ti, refs);
       }
       if (targetTier.kind === 'intervalTier') {
@@ -7113,12 +7285,12 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     } else {
       const refs: RefEntry[] = [];
       for (let ti = 0; ti < workingTiers.length; ti++) {
-        if (workingTiers[ti].kind !== 'intervalTier') continue;
+        if (hiddenSet.has(ti) || workingTiers[ti].kind !== 'intervalTier') continue;
         alignIntervalTier(ti, refs);
         collectTierRefs(ti, refs);
       }
       for (let ti = 0; ti < workingTiers.length; ti++) {
-        if (workingTiers[ti].kind !== 'textTier') continue;
+        if (hiddenSet.has(ti) || workingTiers[ti].kind !== 'textTier') continue;
         alignTextTier(ti, refs);
       }
     }
@@ -8802,13 +8974,75 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         }
       }
 
-      const nextColHistories =
-        target.collectionTgs.length > 0
-          ? { ...baseColHistories, [target.collectionActiveIdx]: nextHistory }
-          : baseColHistories;
+      const targetColTgs = isActive ? s.collectionTgs : target.collectionTgs;
+      const targetActiveIdx = isActive ? s.collectionActiveIdx : target.collectionActiveIdx;
+      const baseColStyles = isActive ? s.collectionItemStyles : target.collectionItemStyles;
+      const nextColStyles: Record<number, StyleDocument> = { ...baseColStyles };
+      if (opts?.collectionItemStyles) {
+        for (const [k, v] of Object.entries(opts.collectionItemStyles)) {
+          if (v) nextColStyles[Number(k)] = cloneStyleDocument(v);
+        }
+      }
+      if (targetColTgs.length > 0) {
+        nextColStyles[targetActiveIdx] = cloneStyleDocument(nextStyleDoc);
+      }
+
+      const nextColHistories: Record<number, HistoryTimeline> = { ...baseColHistories };
+      if (targetColTgs.length > 0) {
+        if (opts?.collectionItemStyles) {
+          for (const [k, v] of Object.entries(opts.collectionItemStyles)) {
+            const itemIdx = Number(k);
+            if (!v || itemIdx === targetActiveIdx) continue;
+            const existingTl = nextColHistories[itemIdx];
+            if (!existingTl) continue;
+            if (opts.markDirty) {
+              const snap = getCurrentSnapshot(existingTl);
+              nextColHistories[itemIdx] = commitToTimeline(
+                existingTl,
+                {
+                  type: 'style-theme',
+                  title: '载入样式文件',
+                  icon: 'customize'
+                },
+                {
+                  tg: snap.tg,
+                  selection: snap.selection,
+                  hiddenTierIndices: snap.hiddenTierIndices,
+                  playRange: snap.playRange,
+                  styleDoc: cloneStyleDocument(v)
+                }
+              );
+            } else if (existingTl.cursor < 0) {
+              nextColHistories[itemIdx] = {
+                ...existingTl,
+                baseline: {
+                  ...existingTl.baseline,
+                  snapshot: {
+                    ...existingTl.baseline.snapshot,
+                    styleDoc: cloneStyleDocument(v)
+                  }
+                }
+              };
+            } else {
+              const entriesCopy = existingTl.entries.slice();
+              const curEntry = entriesCopy[existingTl.cursor];
+              entriesCopy[existingTl.cursor] = {
+                ...curEntry,
+                snapshot: {
+                  ...curEntry.snapshot,
+                  styleDoc: cloneStyleDocument(v)
+                }
+              };
+              nextColHistories[itemIdx] = { ...existingTl, entries: entriesCopy };
+            }
+          }
+        }
+        nextColHistories[targetActiveIdx] = nextHistory;
+      }
+
       const nextDirty =
-        target.collectionTgs.length > 0
-          ? computeCollectionDirty(nextHistory, nextColHistories, target.collectionActiveIdx)
+        targetColTgs.length > 0
+          ? computeCollectionDirty(nextHistory, nextColHistories, targetActiveIdx)
           : isTimelineDirty(nextHistory);
 
       const nextScaleMode: GlobalScaleMode = nextStyleDoc.layoutPrefs?.scaleMode ?? 'elastic';
@@ -8822,6 +9056,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         tierScaleOverrides: nextTierScaleOverrides,
         history: nextHistory,
         collectionHistories: nextColHistories,
+        collectionItemStyles: nextColStyles,
         isDirty: nextDirty
       };
       const nextTabs = s.tabs.map((t) => (t.id === tabId ? { ...t, ...patch } : t));
@@ -8833,6 +9068,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
           tierScaleOverrides: nextTierScaleOverrides,
           history: nextHistory,
           collectionHistories: nextColHistories,
+          collectionItemStyles: nextColStyles,
           isDirty: nextDirty,
           docVersion: s.docVersion + 1
         };

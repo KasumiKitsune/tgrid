@@ -61,12 +61,39 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [f0MinText, setF0MinText] = useState(() => String(f0RangeCustom[0]));
   const [f0MaxText, setF0MaxText] = useState(() => String(f0RangeCustom[1]));
   const [widthScrubbing, setWidthScrubbing] = useState(false);
+  const [confirmClearAudio, setConfirmClearAudio] = useState(false);
   const widthScrubCleanupRef = useRef<(() => void) | null>(null);
   const widthSuppressClickRef = useRef(false);
+  const suppressF0BlurCommitRef = useRef<'min' | 'max' | null>(null);
+  const confirmClearAudioRef = useRef(false);
+  confirmClearAudioRef.current = confirmClearAudio;
 
   useEffect(() => {
     return () => {
       widthScrubCleanupRef.current?.();
+      widthScrubCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!audioName) {
+      setConfirmClearAudio(false);
+    }
+  }, [audioName]);
+
+  // Dismiss secondary audio-removal confirmation on Escape before bubbling to global panels
+  useEffect(() => {
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (!confirmClearAudioRef.current) return;
+      if (e.key !== 'Escape' || isComposingEvent(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      setConfirmClearAudio(false);
+    };
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onCaptureKeyDown, true);
     };
   }, []);
 
@@ -81,6 +108,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const effF0 = resolveEffectiveF0Range(analysis, f0RangeMode, f0RangeCustom);
 
   const commitCustomF0 = (which: 'min' | 'max') => {
+    if (suppressF0BlurCommitRef.current === which) {
+      suppressF0BlurCommitRef.current = null;
+      return;
+    }
     const minVal = which === 'min' ? parseFloat(f0MinText) : f0RangeCustom[0];
     const maxVal = which === 'max' ? parseFloat(f0MaxText) : f0RangeCustom[1];
     if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
@@ -91,9 +122,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setF0RangeCustom(minVal, maxVal);
   };
 
-  // Width stepper calculation (preserved faithfully)
-  const availW = Math.max(260, stageAvailableWidth);
-  const renderedW = layout?.width ? Math.round(layout.width) : availW;
+  // Width stepper calculation
+  const availW = Math.max(260, Number.isFinite(stageAvailableWidth) ? stageAvailableWidth : 800);
+  const renderedW = layout?.width && Number.isFinite(layout.width) ? Math.round(layout.width) : availW;
   const isAutoMode = wrapMode === 'auto';
   const isEffectiveAuto = isAutoMode
     ? widthAutoFit || targetWidth >= availW
@@ -160,14 +191,61 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     e.preventDefault();
     widthScrubCleanupRef.current?.();
 
+    const hostBtn = e.currentTarget;
+    const pointerId = e.pointerId;
     const startY = e.clientY;
     const startW = curEffectiveW;
+    const startAutoFit = widthAutoFit;
+    const startTargetW = targetWidth;
     const autoWrap = isAutoMode;
     const maxAutoW = availW;
     const singlePxPerDrag = Math.max(6, Math.round(renderedW * 0.008));
     let dragged = false;
+    let settled = false;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKeyDown, true);
+      hostBtn.removeEventListener('lostpointercapture', onCancel);
+      try {
+        if (hostBtn.hasPointerCapture?.(pointerId)) {
+          hostBtn.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      widthScrubCleanupRef.current = null;
+      setWidthScrubbing(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+
+    const restoreInitialWidth = () => {
+      if (startAutoFit) {
+        setWidthAutoFit(true);
+      } else {
+        setTargetWidth(startTargetW);
+      }
+    };
+
+    const onKeyDown = (ke: KeyboardEvent) => {
+      if (ke.key !== 'Escape' || !dragged) return;
+      ke.preventDefault();
+      ke.stopPropagation();
+      ke.stopImmediatePropagation();
+      cleanup();
+      restoreInitialWidth();
+      window.setTimeout(() => {
+        widthSuppressClickRef.current = false;
+      }, 0);
+    };
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId || settled) return;
       const z = getViewportZoom();
       const dy = (startY - ev.clientY) / z; // 向上拖增大，向下拖减小
       if (!dragged) {
@@ -177,6 +255,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         setWidthScrubbing(true);
         document.body.style.cursor = 'ns-resize';
         document.body.style.userSelect = 'none';
+        try {
+          hostBtn.setPointerCapture(pointerId);
+        } catch {
+          // ignore
+        }
       }
 
       const stepPerPx = autoWrap
@@ -187,6 +270,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           ? 2
           : singlePxPerDrag;
       const rawNext = Math.round(startW + dy * stepPerPx);
+      if (!Number.isFinite(rawNext)) return;
 
       if (autoWrap) {
         if (rawNext >= maxAutoW - 4) {
@@ -199,25 +283,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       }
     };
 
-    const finish = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', finish);
-      window.removeEventListener('pointercancel', finish);
-      widthScrubCleanupRef.current = null;
-      setWidthScrubbing(false);
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      if (dragged) {
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
+      const wasDragged = dragged;
+      cleanup();
+      if (wasDragged) {
         window.setTimeout(() => {
           widthSuppressClickRef.current = false;
         }, 0);
       }
     };
 
-    widthScrubCleanupRef.current = finish;
+    const onCancel = () => {
+      const wasDragged = dragged;
+      cleanup();
+      if (wasDragged) {
+        restoreInitialWidth();
+        window.setTimeout(() => {
+          widthSuppressClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    widthScrubCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', finish);
-    window.addEventListener('pointercancel', finish);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKeyDown, true);
+    hostBtn.addEventListener('lostpointercapture', onCancel);
   };
 
   return (
@@ -354,22 +447,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </span>
                 </div>
                 <div className="cs-audio-actions">
-                  <button
-                    type="button"
-                    className="compact"
-                    title="更换配套录音"
-                    onClick={onOpenAudioPicker}
-                  >
-                    更换
-                  </button>
-                  <button
-                    type="button"
-                    className="compact danger"
-                    title="移除当前录音"
-                    onClick={onClearAudio}
-                  >
-                    移除
-                  </button>
+                  {confirmClearAudio ? (
+                    <>
+                      <button
+                        type="button"
+                        className="compact danger"
+                        title="确认移除当前录音"
+                        onClick={() => {
+                          setConfirmClearAudio(false);
+                          onClearAudio();
+                        }}
+                      >
+                        确认移除
+                      </button>
+                      <button
+                        type="button"
+                        className="compact"
+                        title="取消 (Esc)"
+                        onClick={() => setConfirmClearAudio(false)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="compact"
+                        title="更换配套录音"
+                        onClick={onOpenAudioPicker}
+                      >
+                        更换
+                      </button>
+                      <button
+                        type="button"
+                        className="compact danger"
+                        title="移除当前录音"
+                        onClick={() => setConfirmClearAudio(true)}
+                      >
+                        移除
+                      </button>
+                    </>
+                  )}
                 </div>
               </>
             ) : (
@@ -472,16 +591,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   aria-label="基频下限 Hz"
                   value={f0MinText}
                   onChange={(e) => setF0MinText(e.target.value)}
+                  onFocus={() => {
+                    if (suppressF0BlurCommitRef.current === 'min') {
+                      suppressF0BlurCommitRef.current = null;
+                    }
+                  }}
                   onBlur={() => commitCustomF0('min')}
                   onKeyDown={(e) => {
                     if (isComposingEvent(e)) return;
                     if (e.key === 'Enter' || e.code === 'NumpadEnter') {
                       e.preventDefault();
                       e.stopPropagation();
+                      suppressF0BlurCommitRef.current = null;
                       (e.target as HTMLInputElement).blur();
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
                       e.stopPropagation();
+                      suppressF0BlurCommitRef.current = 'min';
                       setF0MinText(String(f0RangeCustom[0]));
                       (e.target as HTMLInputElement).blur();
                     }
@@ -496,16 +622,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   aria-label="基频上限 Hz"
                   value={f0MaxText}
                   onChange={(e) => setF0MaxText(e.target.value)}
+                  onFocus={() => {
+                    if (suppressF0BlurCommitRef.current === 'max') {
+                      suppressF0BlurCommitRef.current = null;
+                    }
+                  }}
                   onBlur={() => commitCustomF0('max')}
                   onKeyDown={(e) => {
                     if (isComposingEvent(e)) return;
                     if (e.key === 'Enter' || e.code === 'NumpadEnter') {
                       e.preventDefault();
                       e.stopPropagation();
+                      suppressF0BlurCommitRef.current = null;
                       (e.target as HTMLInputElement).blur();
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
                       e.stopPropagation();
+                      suppressF0BlurCommitRef.current = 'max';
                       setF0MaxText(String(f0RangeCustom[1]));
                       (e.target as HTMLInputElement).blur();
                     }

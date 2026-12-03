@@ -72,7 +72,7 @@ test('batchDeleteTier: matches by name+kind across reordered items and preserves
   );
 });
 
-test('batchDeleteTier: picks closest index on duplicate names and guards against deleting wrong named tier', () => {
+test('batchDeleteTier: picks closest index on duplicate names, normalizes NFC tier names, and guards against deleting wrong named tier', () => {
   const tgDup = makeTg('dup.TextGrid', 0, 1.0, [
     { kind: 'intervalTier', name: '注释' },
     { kind: 'intervalTier', name: '字词' },
@@ -84,6 +84,19 @@ test('batchDeleteTier: picks closest index on duplicate names and guards against
     tierIndex: 2
   });
   assert.equal(idx, 2);
+
+  // NFC vs NFD decomposed tier names match cleanly across platforms
+  const tgNfd = makeTg('nfd.TextGrid', 0, 1.0, [
+    { kind: 'intervalTier', name: '字词' },
+    { kind: 'intervalTier', name: 'cafe\u0301' }
+  ]);
+  const resNfd = applyBatchDeleteTierToTg(tgNfd, {
+    tierName: 'caf\u00e9',
+    tierKind: 'intervalTier',
+    tierIndex: 1
+  });
+  assert.equal(resNfd.status, 'deleted');
+  assert.equal(resNfd.deletedIndex, 1);
 
   // Word C does NOT have 临时层; its tier at index 1 is named 音标 -> must NOT delete 音标
   const tgDifferent = makeTg('diff.TextGrid', 0, 1.0, [

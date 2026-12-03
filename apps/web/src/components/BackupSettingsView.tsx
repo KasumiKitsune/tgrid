@@ -7,7 +7,7 @@ import {
   createBackupFile,
   getStorageProtectionStatus,
   inspectBackupBytes,
-  requestPersistentStorageOnce,
+  requestPersistentStorage,
   type BackupInventory,
   type BackupRestoreMode,
   type BackupRestoreResult,
@@ -38,7 +38,12 @@ function formatBackupTime(ts: number): string {
   }
 }
 
-export const BackupSettingsView: React.FC = () => {
+export interface BackupSettingsViewProps {
+  /** Optional Escape-interception hook for parent PreferencesModal so secondary restore confirmation dismisses before closing modal */
+  escapeGuardRef?: React.MutableRefObject<(() => boolean) | null>;
+}
+
+export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({ escapeGuardRef }) => {
   const showToast = useEditorStore((s) => s.showToast);
   const isDesktop = isTauriRuntime();
 
@@ -60,6 +65,26 @@ export const BackupSettingsView: React.FC = () => {
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoreSuccess, setRestoreSuccess] = useState<BackupRestoreResult | null>(null);
 
+  const pendingBundleRef = useRef<ParsedBackupBundle | null>(null);
+  pendingBundleRef.current = pendingBundle;
+  const restoringRef = useRef(false);
+  restoringRef.current = restoring;
+
+  useEffect(() => {
+    if (!escapeGuardRef) return;
+    escapeGuardRef.current = () => {
+      if (restoringRef.current) return true;
+      if (pendingBundleRef.current) {
+        setPendingBundle(null);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      escapeGuardRef.current = null;
+    };
+  }, [escapeGuardRef]);
+
   const refreshInventory = useCallback(async () => {
     setLoadingInv(true);
     try {
@@ -79,12 +104,17 @@ export const BackupSettingsView: React.FC = () => {
   }, [refreshInventory]);
 
   const handleRequestPersist = useCallback(async () => {
+    if (requestingPersist) return;
     setRequestingPersist(true);
     try {
-      const granted = await requestPersistentStorageOnce();
+      const granted = await requestPersistentStorage();
       const nextStatus = await getStorageProtectionStatus();
-      setStorageStatus(nextStatus);
-      if (granted) {
+      const effectivePersisted =
+        nextStatus.persisted === true || (nextStatus.persisted === null && granted === true)
+          ? true
+          : nextStatus.persisted;
+      setStorageStatus({ ...nextStatus, persisted: effectivePersisted });
+      if (effectivePersisted === true || granted === true) {
         showToast('已向浏览器开启防清理保护');
       } else {
         showToast('当前浏览器未授予防清理豁免，建议定期导出备份文件');
@@ -92,7 +122,7 @@ export const BackupSettingsView: React.FC = () => {
     } finally {
       setRequestingPersist(false);
     }
-  }, [showToast]);
+  }, [requestingPersist, showToast]);
 
   const handleExportBackup = useCallback(async () => {
     if (!includeSettings && !includeAssets) {
@@ -189,6 +219,7 @@ export const BackupSettingsView: React.FC = () => {
     setRestoreError(null);
     try {
       const res = await applyBackupRestore(pendingBundle, restoreMode);
+      (useEditorStore.getState() as { rehydrateFromStorage?: () => void }).rehydrateFromStorage?.();
       setPendingBundle(null);
       setRestoreSuccess(res);
       await refreshInventory();

@@ -8,6 +8,91 @@ import { ToggleSwitch } from '../ToggleSwitch';
 import '../../styles/inspector.css';
 
 /* ============================================================================
+   0. Shared Multi-Channel Mono Downmix Cache & Sorted Track Binary Search
+   ============================================================================ */
+
+const monoMixCache = new WeakMap<AudioBuffer, Float32Array>();
+
+/**
+ * Downmixes an `AudioBuffer` equally across all channels (`1 / numberOfChannels`)
+ * with `NaN`/`Infinity` sanitization, matching `tg-dsp` mono decoding 1:1 and
+ * caching per `AudioBuffer` via `WeakMap`.
+ */
+export function getMonoMixSamples(audioBuffer: AudioBuffer): Float32Array {
+  const cached = monoMixCache.get(audioBuffer);
+  if (cached) return cached;
+
+  const numChannels = audioBuffer.numberOfChannels;
+  const len = audioBuffer.length;
+  if (numChannels <= 0 || len <= 0) {
+    const empty = new Float32Array(0);
+    monoMixCache.set(audioBuffer, empty);
+    return empty;
+  }
+
+  if (numChannels === 1) {
+    const ch0 = audioBuffer.getChannelData(0);
+    let hasNonFinite = false;
+    for (let i = 0; i < len; i++) {
+      if (!Number.isFinite(ch0[i])) {
+        hasNonFinite = true;
+        break;
+      }
+    }
+    if (!hasNonFinite) {
+      monoMixCache.set(audioBuffer, ch0);
+      return ch0;
+    }
+    const clean = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const v = ch0[i];
+      clean[i] = Number.isFinite(v) ? v : 0;
+    }
+    monoMixCache.set(audioBuffer, clean);
+    return clean;
+  }
+
+  const mono = new Float32Array(len);
+  const invCh = 1 / numChannels;
+  for (let c = 0; c < numChannels; c++) {
+    const ch = audioBuffer.getChannelData(c);
+    for (let i = 0; i < len; i++) {
+      const v = ch[i];
+      if (Number.isFinite(v)) {
+        mono[i] += v * invCh;
+      }
+    }
+  }
+  for (let i = 0; i < len; i++) {
+    if (!Number.isFinite(mono[i])) {
+      mono[i] = 0;
+    }
+  }
+  monoMixCache.set(audioBuffer, mono);
+  return mono;
+}
+
+/**
+ * Binary search returning the first index `i` in ascending-time `track` where `track[i].t >= targetT`.
+ */
+export function lowerBoundByTime<T extends { t: number }>(
+  track: ReadonlyArray<T>,
+  targetT: number
+): number {
+  let lo = 0;
+  let hi = track.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (track[mid].t < targetT) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+/* ============================================================================
    1. BoundaryMicroWave: ±30ms Local Waveform Preview + Zero-Crossing Indicator
    ============================================================================ */
 
@@ -67,6 +152,8 @@ export const BoundaryMicroWave: React.FC<BoundaryMicroWaveProps> = ({
     if (!canvas || !audioBuffer || audioBuffer.length === 0 || !Number.isFinite(timeSec)) {
       return;
     }
+    const raw = getMonoMixSamples(audioBuffer);
+    if (raw.length === 0) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -107,7 +194,6 @@ export const BoundaryMicroWave: React.FC<BoundaryMicroWaveProps> = ({
     const t0 = timeSec - WAVE_HALF_WIN_SEC;
     const t1 = timeSec + WAVE_HALF_WIN_SEC;
     const sr = audioBuffer.sampleRate;
-    const raw = audioBuffer.getChannelData(0);
     const len = raw.length;
     const sStart = Math.floor(t0 * sr);
     const sEnd = Math.ceil(t1 * sr);
@@ -333,6 +419,9 @@ export interface IntervalF0SparklineProps {
   pitchTrack?: ReadonlyArray<{ t: number; f0: number | null }> | null;
   xmin: number;
   xmax: number;
+  f0Floor?: number;
+  f0Ceil?: number;
+  trackShift?: number;
   meanF0?: number | null;
   minF0?: number | null;
   maxF0?: number | null;
@@ -361,6 +450,9 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
   pitchTrack,
   xmin,
   xmax,
+  f0Floor,
+  f0Ceil,
+  trackShift = 0,
   meanF0,
   minF0,
   maxF0,
@@ -372,12 +464,26 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
   const span = Math.max(1e-6, xmax - xmin);
 
   const chartData = useMemo(() => {
+    const shift = Number.isFinite(trackShift) ? trackShift : 0;
+    const floor = f0Floor !== undefined && Number.isFinite(f0Floor) && f0Floor > 0 ? f0Floor : 1e-6;
+    const ceil =
+      f0Ceil !== undefined && Number.isFinite(f0Ceil) && f0Ceil >= floor ? f0Ceil : Infinity;
+
     const rawInSpan: Array<{ t: number; f0: number | null }> = [];
-    if (pitchTrack && pitchTrack.length > 0 && Number.isFinite(xmin) && Number.isFinite(xmax) && xmax > xmin) {
-      for (let i = 0; i < pitchTrack.length; i++) {
+    if (
+      pitchTrack &&
+      pitchTrack.length > 0 &&
+      Number.isFinite(xmin) &&
+      Number.isFinite(xmax) &&
+      xmax > xmin
+    ) {
+      const startIdx = lowerBoundByTime(pitchTrack, xmin - shift - 1e-12);
+      for (let i = startIdx; i < pitchTrack.length; i++) {
         const pt = pitchTrack[i];
-        if (pt.t < xmin || pt.t > xmax) continue;
-        rawInSpan.push(pt);
+        const alignedT = pt.t + shift;
+        if (alignedT > xmax) break;
+        if (alignedT < xmin) continue;
+        rawInSpan.push({ t: alignedT, f0: pt.f0 });
       }
     }
 
@@ -388,7 +494,7 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
 
     for (let i = 0; i < rawInSpan.length; i++) {
       const f = rawInSpan[i].f0;
-      if (f !== null && Number.isFinite(f) && f > 0) {
+      if (f !== null && Number.isFinite(f) && f >= floor && f <= ceil) {
         validPts.push({ t: rawInSpan[i].t, f0: f });
         if (f < trackMin) trackMin = f;
         if (f > trackMax) trackMax = f;
@@ -397,42 +503,50 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
     }
 
     const effMean =
-      meanF0 !== undefined && meanF0 !== null && Number.isFinite(meanF0) && meanF0 > 0
-        ? meanF0
+      meanF0 !== undefined
+        ? meanF0 !== null && Number.isFinite(meanF0) && meanF0 > 0
+          ? meanF0
+          : null
         : validPts.length > 0
           ? trackSum / validPts.length
           : null;
     const effMin =
-      minF0 !== undefined && minF0 !== null && Number.isFinite(minF0) && minF0 > 0
-        ? minF0
+      minF0 !== undefined
+        ? minF0 !== null && Number.isFinite(minF0) && minF0 > 0
+          ? minF0
+          : null
         : validPts.length > 0
           ? trackMin
           : null;
     const effMax =
-      maxF0 !== undefined && maxF0 !== null && Number.isFinite(maxF0) && maxF0 > 0
-        ? maxF0
+      maxF0 !== undefined
+        ? maxF0 !== null && Number.isFinite(maxF0) && maxF0 > 0
+          ? maxF0
+          : null
         : validPts.length > 0
           ? trackMax
           : null;
 
     const effVoicedRatio =
-      voicedRatio !== undefined && voicedRatio !== null && Number.isFinite(voicedRatio)
-        ? clamp01(voicedRatio)
+      voicedRatio !== undefined
+        ? voicedRatio !== null && Number.isFinite(voicedRatio)
+          ? clamp01(voicedRatio)
+          : null
         : rawInSpan.length > 0
           ? clamp01(validPts.length / rawInSpan.length)
           : null;
 
-    // Build contiguous voiced runs
+    // Build contiguous voiced runs strictly inside [floor, ceil]
     const runs: Array<Array<{ x: number; y: number }>> = [];
-    let yLo = effMin ?? 75;
-    let yHi = effMax ?? 300;
+    let yLo = effMin ?? Math.max(40, Number.isFinite(floor) && floor >= 20 ? floor : 75);
+    let yHi = effMax ?? (Number.isFinite(ceil) && ceil <= 2000 ? ceil : 300);
     if (yHi - yLo < 24) {
       const mid = (yHi + yLo) * 0.5;
-      yLo = Math.max(40, mid - 12);
+      yLo = Math.max(20, mid - 12);
       yHi = mid + 12;
     } else {
       const pad = (yHi - yLo) * 0.14;
-      yLo = Math.max(30, yLo - pad);
+      yLo = Math.max(20, yLo - pad);
       yHi = yHi + pad;
     }
     const yRange = Math.max(1, yHi - yLo);
@@ -447,7 +561,7 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
 
     for (let i = 0; i < rawInSpan.length; i++) {
       const pt = rawInSpan[i];
-      if (pt.f0 === null || !Number.isFinite(pt.f0) || pt.f0 <= 0) {
+      if (pt.f0 === null || !Number.isFinite(pt.f0) || pt.f0 < floor || pt.f0 > ceil) {
         if (currentRun.length > 0) {
           runs.push(currentRun);
           currentRun = [];
@@ -477,7 +591,7 @@ export const IntervalF0Sparkline: React.FC<IntervalF0SparklineProps> = ({
       effVoicedRatio,
       hasCurve: validPts.length > 0
     };
-  }, [pitchTrack, xmin, xmax, span, meanF0, minF0, maxF0, voicedRatio]);
+  }, [pitchTrack, xmin, xmax, span, f0Floor, f0Ceil, trackShift, meanF0, minF0, maxF0, voicedRatio]);
 
   const semitoneRange =
     chartData.effMin !== null &&
@@ -835,6 +949,12 @@ export const SmartSplitInlineCard: React.FC<SmartSplitInlineCardProps> = ({
   const [expanded, setExpanded] = useState(false);
   const [selectedId, setSelectedId] = useState('');
 
+  useEffect(() => {
+    if (disabled) {
+      setExpanded(false);
+    }
+  }, [disabled]);
+
   const plan = useMemo(
     () =>
       inferSmartSplit(rawText, decodedPraatText, {
@@ -946,25 +1066,34 @@ export const SmartSplitInlineCard: React.FC<SmartSplitInlineCardProps> = ({
   const segCount = activeCandidate.texts.length;
   const avgDurStr = segCount > 0 ? formatCompactDur(totalDur / segCount) : '0ms';
   const canApply = !disabled && totalDur > 1e-6 && segCount >= 2;
+  const isOpen = expanded && !disabled;
 
   const summaryText = `建议${primary.strategyLabel}（${primary.texts.length} 段）`;
 
   return (
-    <div className={`insp-split-card${expanded ? ' is-expanded' : ''}`}>
+    <div className={`insp-split-card${isOpen ? ' is-expanded' : ''}`}>
       <div className="insp-split-head">
         <div
-          className="insp-split-summary"
-          role="button"
-          tabIndex={0}
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+          className={`insp-split-summary${disabled ? ' is-static' : ''}`}
+          role={disabled ? undefined : 'button'}
+          tabIndex={disabled ? -1 : 0}
+          aria-disabled={disabled || undefined}
+          aria-expanded={disabled ? undefined : isOpen}
+          onClick={() => {
+            if (!disabled) setExpanded((v) => !v);
+          }}
           onKeyDown={(e) => {
+            if (disabled) return;
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               setExpanded((v) => !v);
             }
           }}
-          title={`${summaryText} — 点击${expanded ? '收起' : '展开'}拆分预览`}
+          title={
+            disabled
+              ? `${summaryText}（只读模式不可拆分）`
+              : `${summaryText} — 点击${isOpen ? '收起' : '展开'}拆分预览`
+          }
         >
           <span className="insp-split-tag">智能拆分</span>
           <span className="insp-split-suggest">· {summaryText}</span>
@@ -972,14 +1101,17 @@ export const SmartSplitInlineCard: React.FC<SmartSplitInlineCardProps> = ({
         <button
           type="button"
           className="insp-split-toggle-btn"
-          aria-expanded={expanded}
-          onClick={() => setExpanded((v) => !v)}
+          disabled={disabled}
+          aria-expanded={isOpen}
+          onClick={() => {
+            if (!disabled) setExpanded((v) => !v);
+          }}
         >
-          {expanded ? '收起' : '展开'}
+          {isOpen ? '收起' : '展开'}
         </button>
       </div>
 
-      {expanded && (
+      {isOpen && (
         <div className="insp-split-body">
           {/* Strategy capsules */}
           <div className="insp-split-pills" role="radiogroup" aria-label="拆分方案">
@@ -990,9 +1122,12 @@ export const SmartSplitInlineCard: React.FC<SmartSplitInlineCardProps> = ({
                   key={cand.id}
                   type="button"
                   role="radio"
+                  disabled={disabled}
                   aria-checked={isActive}
                   className={`insp-split-pill${isActive ? ' is-active' : ''}`}
-                  onClick={() => setSelectedId(cand.id)}
+                  onClick={() => {
+                    if (!disabled) setSelectedId(cand.id);
+                  }}
                   title={`${cand.strategyLabel}：${cand.reason}`}
                 >
                   {idx === 0 && <span className="insp-split-pill-rec">推荐</span>}

@@ -11,8 +11,10 @@ import { getTabAudioBuffer } from '../../audio/tabAudioStore';
 import { getPlatformBridge } from '../../bridge/PlatformBridge';
 import type {
   AudioAnalysisSummary,
+  Interval,
   TextGrid,
-  TextGridFormat
+  TextGridFormat,
+  TierKind
 } from '../../bridge/types';
 import { resolveTierScaleMode } from '../../layout/computeLayout';
 import {
@@ -33,7 +35,15 @@ import {
   formatTimeSec
 } from '../../store/historyModel';
 import { useEditorStore } from '../../store/useEditorStore';
+import { cloneStyleDocument } from '../../style/palettes';
+import { TIME_MATCH_EPS } from '../../style/resolveStyle';
+import type { IntervalStyleOverride } from '../../style/types';
 import { alignSplitBoundariesAcoustically } from '../../utils/acousticSplitClient';
+import {
+  isValidVoicedF0,
+  resolveEffectiveF0Range,
+  type F0RangeBounds
+} from '../../utils/f0Range';
 import {
   formatAcousticSnapToast,
   snapBoundaryAcoustically
@@ -54,7 +64,8 @@ import {
   scanTextGridQa,
   type QaFixApplyResult,
   type QaIssue,
-  type QaIssueKind
+  type QaIssueKind,
+  type QaScanResult
 } from '../../utils/qaDiagnostics';
 import type { SmartSplitCandidate } from '../../utils/smartSplit';
 import { UiIcon } from '../Icons';
@@ -66,7 +77,9 @@ import {
   BoundaryBalanceBar,
   BoundaryMicroWave,
   IntervalF0Sparkline,
-  SmartSplitInlineCard
+  SmartSplitInlineCard,
+  getMonoMixSamples,
+  lowerBoundByTime
 } from './InspectorVisuals';
 import '../../styles/inspector.css';
 
@@ -75,10 +88,37 @@ export interface InspectorPanelHandle {
   flushDraft: () => void;
 }
 
+export type TextGridQaReport = QaScanResult;
+
 interface InspectorPanelProps {
   onStartPlayback: (startT: number, endT: number) => void;
   audioBuffer?: AudioBuffer | null;
   onOpenSplitModal?: (tierIndex: number, itemIndex: number) => void;
+  precomputedQa?: TextGridQaReport;
+}
+
+interface DraftTarget {
+  activeTabId: string;
+  corpusActiveEntryId: string | null;
+  collectionActiveIdx: number;
+  kind: 'interval' | 'point';
+  tierIndex: number;
+  itemIndex: number;
+  origXmin: number;
+  origXmax: number;
+}
+
+interface TierRenameTarget {
+  activeTabId: string;
+  corpusActiveEntryId: string | null;
+  collectionActiveIdx: number;
+  tierIndex: number;
+  tierKind: TierKind;
+  originalName: string;
+  origXmin: number;
+  origXmax: number;
+  value: string;
+  dirty: boolean;
 }
 
 type AnchorMode = 'start' | 'duration' | 'end';
@@ -176,32 +216,122 @@ function formatMultiKindLabel(kind: string): string {
   }
 }
 
+const MAX_MID_FORMANT_DIST = 0.020; // ±20 ms physiological neighborhood cap
+const DEFAULT_FORMANT_HOP_SEC = 0.010;
+
+let splitStyleDerivedSeq = 0;
+function nextSplitStyleId(baseId: string, idx: number): string {
+  splitStyleDerivedSeq += 1;
+  return `${baseId}-sr${idx}-${splitStyleDerivedSeq}`;
+}
+
+function resolveAnalysisTrackShift(
+  analysis: Pick<AudioAnalysisSummary, 'offset'> | null | undefined,
+  audioOffset: number
+): number {
+  if (!analysis || !Number.isFinite(audioOffset)) return 0;
+  const analysisOffset =
+    typeof analysis.offset === 'number' && Number.isFinite(analysis.offset)
+      ? analysis.offset
+      : audioOffset;
+  const shift = audioOffset - analysisOffset;
+  return Number.isFinite(shift) ? shift : 0;
+}
+
+function estimateFormantHopSec(
+  track: ReadonlyArray<{ t: number }>,
+  fallback = DEFAULT_FORMANT_HOP_SEC
+): number {
+  if (track.length < 2) return fallback;
+  let minStep = Infinity;
+  const limit = Math.min(track.length - 1, 128);
+  for (let i = 0; i < limit; i++) {
+    const dt = track[i + 1].t - track[i].t;
+    if (Number.isFinite(dt) && dt >= 0.001 && dt <= 0.04 && dt < minStep) {
+      minStep = dt;
+    }
+  }
+  return Number.isFinite(minStep) ? minStep : fallback;
+}
+
+function hasValidFormantFreq(frame: { freqs: number[] }): boolean {
+  for (let i = 0; i < frame.freqs.length; i++) {
+    const v = frame.freqs[i];
+    if (Number.isFinite(v) && v > 0) return true;
+  }
+  return false;
+}
+
+function sanitizeTsvCellText(raw: string): string {
+  const cleaned = raw.replace(/[\t\r\n]+/g, ' ');
+  if (/^\s*[=+\-@]/.test(cleaned)) {
+    return `'${cleaned}`;
+  }
+  return cleaned;
+}
+
 function computeRmsDb(
   audioBuffer: AudioBuffer | null,
   audioOffset: number,
   tMin: number,
   tMax: number
 ): number | null {
-  if (!audioBuffer || audioBuffer.length === 0 || !Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
+  if (
+    !audioBuffer ||
+    audioBuffer.length === 0 ||
+    !Number.isFinite(audioOffset) ||
+    !Number.isFinite(tMin) ||
+    !Number.isFinite(tMax) ||
+    tMax <= tMin
+  ) {
     return null;
   }
   const sr = audioBuffer.sampleRate;
-  const raw = audioBuffer.getChannelData(0);
+  if (!Number.isFinite(sr) || sr <= 0) return null;
+  const raw = getMonoMixSamples(audioBuffer);
+  if (raw.length === 0) return null;
+
   const s0 = Math.max(0, Math.floor((tMin - audioOffset) * sr));
   const s1 = Math.min(raw.length, Math.ceil((tMax - audioOffset) * sr));
   if (s1 <= s0) return null;
-  const step = Math.max(1, Math.floor((s1 - s0) / 4096));
-  let sumSq = 0;
+
+  const BLOCK = 65536;
+  let totalSum = 0;
   let count = 0;
-  for (let i = s0; i < s1; i += step) {
-    const v = raw[i];
-    sumSq += v * v;
-    count++;
+  for (let b = s0; b < s1; b += BLOCK) {
+    const bEnd = Math.min(s1, b + BLOCK);
+    let blockSum = 0;
+    for (let i = b; i < bEnd; i++) {
+      const v = raw[i];
+      if (Number.isFinite(v)) {
+        blockSum += v;
+        count++;
+      }
+    }
+    totalSum += blockSum;
   }
   if (count === 0) return null;
-  const rms = Math.sqrt(sumSq / count);
-  if (rms <= 1e-7) return null;
-  return 20 * Math.log10(rms);
+  const dcMean = totalSum / count;
+  if (!Number.isFinite(dcMean)) return null;
+
+  let totalSumSq = 0;
+  for (let b = s0; b < s1; b += BLOCK) {
+    const bEnd = Math.min(s1, b + BLOCK);
+    let blockSq = 0;
+    for (let i = b; i < bEnd; i++) {
+      const v = raw[i];
+      if (Number.isFinite(v)) {
+        const d = v - dcMean;
+        blockSq += d * d;
+      }
+    }
+    totalSumSq += blockSq;
+  }
+
+  const rms = Math.sqrt(totalSumSq / count);
+  if (!Number.isFinite(rms) || rms <= 1e-7) return null;
+  const db = 20 * Math.log10(rms);
+  return Number.isFinite(db) ? db : null;
 }
 
 function computeAcousticStats(
@@ -209,11 +339,15 @@ function computeAcousticStats(
   audioBuffer: AudioBuffer | null,
   audioOffset: number,
   tMin: number,
-  tMax: number
+  tMax: number,
+  f0Range: F0RangeBounds
 ): AcousticStats | null {
   if (!analysis || !Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) {
     return null;
   }
+
+  const trackShift = resolveAnalysisTrackShift(analysis, audioOffset);
+  const { floor, ceil } = f0Range;
 
   let f0Sum = 0;
   let f0Min = Infinity;
@@ -221,26 +355,65 @@ function computeAcousticStats(
   let voicedCount = 0;
   let totalFrames = 0;
 
-  for (const p of analysis.pitchTrack) {
-    if (p.t < tMin || p.t > tMax) continue;
-    totalFrames++;
-    if (p.f0 !== null && Number.isFinite(p.f0) && p.f0 > 0) {
-      f0Sum += p.f0;
-      if (p.f0 < f0Min) f0Min = p.f0;
-      if (p.f0 > f0Max) f0Max = p.f0;
-      voicedCount++;
+  const pitchTrack = analysis.pitchTrack;
+  if (pitchTrack.length > 0) {
+    const pStart = lowerBoundByTime(pitchTrack, tMin - trackShift - 1e-12);
+    for (let i = pStart; i < pitchTrack.length; i++) {
+      const p = pitchTrack[i];
+      const alignedT = p.t + trackShift;
+      if (alignedT > tMax) break;
+      if (alignedT < tMin) continue;
+      totalFrames++;
+      if (p.f0 !== null && Number.isFinite(p.f0) && p.f0 >= floor && p.f0 <= ceil) {
+        f0Sum += p.f0;
+        if (p.f0 < f0Min) f0Min = p.f0;
+        if (p.f0 > f0Max) f0Max = p.f0;
+        voicedCount++;
+      }
     }
   }
 
   const midT = (tMin + tMax) * 0.5;
+  const durSec = tMax - tMin;
   let bestFrame: { t: number; freqs: number[] } | null = null;
   let bestDist = Infinity;
-  for (const frame of analysis.formantTrack) {
-    if (frame.t < tMin || frame.t > tMax || !frame.freqs.length) continue;
-    const d = Math.abs(frame.t - midT);
-    if (d < bestDist) {
-      bestDist = d;
-      bestFrame = frame;
+  let insideValidCount = 0;
+
+  const formantTrack = analysis.formantTrack;
+  if (formantTrack.length > 0) {
+    const fStart = lowerBoundByTime(formantTrack, tMin - trackShift - 1e-12);
+    for (let i = fStart; i < formantTrack.length; i++) {
+      const frame = formantTrack[i];
+      const alignedT = frame.t + trackShift;
+      if (alignedT > tMax) break;
+      if (alignedT < tMin || !hasValidFormantFreq(frame)) continue;
+      insideValidCount++;
+      const d = Math.abs(alignedT - midT);
+      if (d <= MAX_MID_FORMANT_DIST + 1e-9 && d < bestDist) {
+        bestDist = d;
+        bestFrame = frame;
+      }
+    }
+
+    // Ultra-short voiced segment fallback: when interval duration < hopSec and no frame center fell inside [tMin, tMax]
+    const hopSec = estimateFormantHopSec(formantTrack);
+    if (bestFrame === null && insideValidCount === 0 && durSec < hopSec) {
+      const maxCoverDist = Math.min(MAX_MID_FORMANT_DIST, 0.5 * hopSec);
+      const fbStart = lowerBoundByTime(
+        formantTrack,
+        midT - maxCoverDist - trackShift - 1e-12
+      );
+      for (let i = fbStart; i < formantTrack.length; i++) {
+        const frame = formantTrack[i];
+        const alignedT = frame.t + trackShift;
+        if (alignedT > midT + maxCoverDist + 1e-9) break;
+        if (!hasValidFormantFreq(frame)) continue;
+        const d = Math.abs(alignedT - midT);
+        if (d <= maxCoverDist + 1e-9 && d < bestDist) {
+          bestDist = d;
+          bestFrame = frame;
+        }
+      }
     }
   }
 
@@ -265,29 +438,46 @@ function computeAcousticStats(
 
 function computeInstantAcoustic(
   analysis: AudioAnalysisSummary | null,
-  timeSec: number
+  audioOffset: number,
+  timeSec: number,
+  f0Range: F0RangeBounds
 ): InstantAcousticStats | null {
   if (!analysis || !Number.isFinite(timeSec)) return null;
   const maxWin = 0.03;
+  const trackShift = resolveAnalysisTrackShift(analysis, audioOffset);
 
   let bestF0: number | null = null;
   let bestF0Dist = maxWin;
-  for (const p of analysis.pitchTrack) {
-    const d = Math.abs(p.t - timeSec);
-    if (d < bestF0Dist && p.f0 !== null && Number.isFinite(p.f0) && p.f0 > 0) {
-      bestF0Dist = d;
-      bestF0 = p.f0;
+  const pitchTrack = analysis.pitchTrack;
+  if (pitchTrack.length > 0) {
+    const pStart = lowerBoundByTime(pitchTrack, timeSec - maxWin - trackShift - 1e-12);
+    for (let i = pStart; i < pitchTrack.length; i++) {
+      const p = pitchTrack[i];
+      const alignedT = p.t + trackShift;
+      if (alignedT > timeSec + maxWin) break;
+      const d = Math.abs(alignedT - timeSec);
+      if (d < bestF0Dist && isValidVoicedF0(p.f0, f0Range)) {
+        bestF0Dist = d;
+        bestF0 = p.f0;
+      }
     }
   }
 
   let bestFrame: { t: number; freqs: number[] } | null = null;
   let bestFormantDist = maxWin;
-  for (const frame of analysis.formantTrack) {
-    if (!frame.freqs.length) continue;
-    const d = Math.abs(frame.t - timeSec);
-    if (d < bestFormantDist) {
-      bestFormantDist = d;
-      bestFrame = frame;
+  const formantTrack = analysis.formantTrack;
+  if (formantTrack.length > 0) {
+    const fStart = lowerBoundByTime(formantTrack, timeSec - maxWin - trackShift - 1e-12);
+    for (let i = fStart; i < formantTrack.length; i++) {
+      const frame = formantTrack[i];
+      const alignedT = frame.t + trackShift;
+      if (alignedT > timeSec + maxWin) break;
+      if (!hasValidFormantFreq(frame)) continue;
+      const d = Math.abs(alignedT - timeSec);
+      if (d < bestFormantDist) {
+        bestFormantDist = d;
+        bestFrame = frame;
+      }
     }
   }
 
@@ -310,36 +500,63 @@ function findNearestZeroCrossingLocal(
   timeSec: number,
   halfWindowSec = 0.015
 ): number | null {
-  if (!audioBuffer || audioBuffer.length < 2 || !Number.isFinite(timeSec)) return null;
+  if (
+    !audioBuffer ||
+    audioBuffer.length < 2 ||
+    !Number.isFinite(audioOffset) ||
+    !Number.isFinite(timeSec) ||
+    !Number.isFinite(halfWindowSec) ||
+    halfWindowSec < 0
+  ) {
+    return null;
+  }
   const sr = audioBuffer.sampleRate;
   if (!Number.isFinite(sr) || sr <= 0) return null;
-  const raw = audioBuffer.getChannelData(0);
-  const centerIdx = (timeSec - audioOffset) * sr;
-  const halfSamples = Math.ceil(halfWindowSec * sr);
-  const lo = Math.max(0, Math.floor(centerIdx) - halfSamples);
-  const hi = Math.min(raw.length - 2, Math.ceil(centerIdx) + halfSamples);
-  if (lo > hi) return null;
+  const raw = getMonoMixSamples(audioBuffer);
+  const len = raw.length;
+  if (len < 2) return null;
+
+  const relCenter = (timeSec - audioOffset) * sr;
+  const relLo = (timeSec - halfWindowSec - audioOffset) * sr;
+  const relHi = (timeSec + halfWindowSec - audioOffset) * sr;
+  if (!Number.isFinite(relCenter) || !Number.isFinite(relLo) || !Number.isFinite(relHi)) {
+    return null;
+  }
+
+  const loBound = Math.max(0, Math.floor(relLo) - 1);
+  const hiBound = Math.min(len - 2, Math.ceil(relHi));
+  if (loBound > hiBound) return null;
+
+  const centerIdx = Math.max(loBound, Math.min(hiBound, Math.floor(relCenter)));
+  const maxRad = Math.max(centerIdx - loBound, hiBound - centerIdx);
 
   let bestT: number | null = null;
   let bestDist = Infinity;
+  let stopAfter: number | null = null;
 
-  for (let i = lo; i <= hi; i++) {
-    const a = raw[i];
-    const b = raw[i + 1];
-    if (a === 0) {
-      const t = audioOffset + i / sr;
-      const d = Math.abs(t - timeSec);
-      if (d < bestDist) {
-        bestDist = d;
-        bestT = t;
-      }
-    } else if ((a < 0 && b > 0) || (a > 0 && b < 0)) {
-      const frac = Math.abs(a) / (Math.abs(a) + Math.abs(b));
-      const t = audioOffset + (i + frac) / sr;
-      const d = Math.abs(t - timeSec);
-      if (d < bestDist) {
-        bestDist = d;
-        bestT = t;
+  for (let d = 0; d <= maxRad; d++) {
+    if (stopAfter !== null && d > stopAfter) break;
+    const offsets = d === 0 ? [0] : [-d, d];
+    for (let k = 0; k < offsets.length; k++) {
+      const i = centerIdx + offsets[k];
+      if (i < loBound || i > hiBound) continue;
+      const s0 = raw[i];
+      const s1 = raw[i + 1];
+      if (!Number.isFinite(s0) || !Number.isFinite(s1)) continue;
+      if (s0 === 0 && s1 === 0) continue;
+      if ((s0 <= 0 && s1 >= 0) || (s0 >= 0 && s1 <= 0)) {
+        const denom = Math.abs(s0) + Math.abs(s1);
+        const rawFrac = denom > 0 ? Math.abs(s0) / denom : 0;
+        const frac = Number.isFinite(rawFrac) ? Math.max(0, Math.min(1, rawFrac)) : 0;
+        const zcTime = audioOffset + (i + frac) / sr;
+        const dist = Math.abs(zcTime - timeSec);
+        if (dist <= halfWindowSec + 1e-12 && dist < bestDist) {
+          bestDist = dist;
+          bestT = zcTime;
+          if (stopAfter === null) {
+            stopAfter = d + 1;
+          }
+        }
       }
     }
   }
@@ -374,10 +591,15 @@ function collectTierInteriorBoundaries(tg: TextGrid, tierIndex: number): number[
   return deduped;
 }
 
-function collectAllInteriorBoundaries(tg: TextGrid): number[] {
+function collectAllInteriorBoundaries(
+  tg: TextGrid,
+  hiddenSet?: ReadonlySet<number>
+): number[] {
   const eps = 1e-7;
   const times: number[] = [];
-  for (const tier of tg.tiers) {
+  for (let ti = 0; ti < tg.tiers.length; ti++) {
+    if (hiddenSet?.has(ti)) continue;
+    const tier = tg.tiers[ti];
     if (tier.kind !== 'intervalTier') continue;
     for (const iv of tier.intervals) {
       if (iv.xmin > tier.xmin + eps && iv.xmin < tier.xmax - eps) times.push(iv.xmin);
@@ -415,7 +637,7 @@ function isSameQaTarget(a: EditorSelection, b: EditorSelection): boolean {
 }
 
 export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelProps>(
-  ({ onStartPlayback, audioBuffer, onOpenSplitModal }, ref) => {
+  ({ onStartPlayback, audioBuffer, onOpenSplitModal, precomputedQa }, ref) => {
     const tg = useEditorStore((s) => s.tg);
     const mode = useEditorStore((s) => s.mode);
     const setMode = useEditorStore((s) => s.setMode);
@@ -442,7 +664,11 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     const audioDuration = useEditorStore((s) => s.audioDuration);
     const audioSampleRate = useEditorStore((s) => s.audioSampleRate);
     const analysis = useEditorStore((s) => s.analysis);
+    const f0RangeMode = useEditorStore((s) => s.f0RangeMode);
+    const f0RangeCustom = useEditorStore((s) => s.f0RangeCustom);
     const activeTabId = useEditorStore((s) => s.activeTabId);
+    const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
+    const collectionActiveIdx = useEditorStore((s) => s.collectionActiveIdx);
     const commitTgMutation = useEditorStore((s) => s.commitTgMutation);
     const updateIntervalBoundsWithAnchor = useEditorStore((s) => s.updateIntervalBoundsWithAnchor);
     const convertSelectionIpa = useEditorStore((s) => s.convertSelectionIpa);
@@ -454,6 +680,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     const projectBoundaryToTier = useEditorStore((s) => s.projectBoundaryToTier);
     const alignMicroBoundaries = useEditorStore((s) => s.alignMicroBoundaries);
     const hiddenTierIndices = useEditorStore((s) => s.hiddenTierIndices);
+    const hiddenTierSet = useMemo(() => new Set(hiddenTierIndices), [hiddenTierIndices]);
     const scaleMode = useEditorStore((s) => s.scaleMode);
     const tierScaleOverrides = useEditorStore((s) => s.tierScaleOverrides);
     const setTierScaleMode = useEditorStore((s) => s.setTierScaleMode);
@@ -482,9 +709,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     // Local editing drafts + race-free target tracking
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const [textDraft, setTextDraft] = useState('');
-    const draftTargetRef = useRef<
-      { kind: 'interval' | 'point'; tierIndex: number; itemIndex: number } | null
-    >(null);
+    const draftTargetRef = useRef<DraftTarget | null>(null);
     const draftValueRef = useRef('');
     const draftDirtyRef = useRef(false);
     const [trigraphPreview, setTrigraphPreview] = useState<string | null>(null);
@@ -504,13 +729,9 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     const [multiTargetEnd, setMultiTargetEnd] = useState<number>(0);
     const [deltaResetTick, setDeltaResetTick] = useState<number>(0);
 
-    // Tier name input draft
+    // Tier name input draft + race-free originating target fingerprint
     const [tierNameInput, setTierNameInput] = useState('');
-    const tierNameDraftRef = useRef<{ tierIndex: number; origName: string; val: string }>({
-      tierIndex: -1,
-      origName: '',
-      val: ''
-    });
+    const tierRenameTargetRef = useRef<TierRenameTarget | null>(null);
 
     const isMultiMode = multiSelection.length >= 2;
 
@@ -550,20 +771,34 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         ? tg.tiers[selection.tierIndex] ?? null
         : null;
 
-    // Commit interval or point text draft to its exact owning target
+    // Commit interval or point text draft strictly to its originating document & geometric target
     const commitDraftTarget = useCallback(
-      (
-        tgt: { kind: 'interval' | 'point'; tierIndex: number; itemIndex: number } | null,
-        valueToCommit: string
-      ) => {
+      (tgt: DraftTarget | null, valueToCommit: string) => {
         if (!tgt) return;
         const st = useEditorStore.getState();
         if (st.mode === 'read') return;
+        // Strict document fingerprint check to forbid cross-document overwrite on delayed blur/flush
+        if (
+          st.activeTabId !== tgt.activeTabId ||
+          st.corpusActiveEntryId !== tgt.corpusActiveEntryId ||
+          st.collectionActiveIdx !== tgt.collectionActiveIdx
+        ) {
+          return;
+        }
+        const geomEps = 1e-6;
         const bridge = getPlatformBridge();
         if (tgt.kind === 'interval') {
           const tier = st.tg.tiers[tgt.tierIndex];
-          const cur = tier?.intervals[tgt.itemIndex];
-          if (tier && cur && cur.text !== valueToCommit) {
+          const cur = tier?.kind === 'intervalTier' ? tier.intervals[tgt.itemIndex] : undefined;
+          if (
+            !tier ||
+            !cur ||
+            Math.abs(cur.xmin - tgt.origXmin) > geomEps ||
+            Math.abs(cur.xmax - tgt.origXmax) > geomEps
+          ) {
+            return;
+          }
+          if (cur.text !== valueToCommit) {
             const tierName = formatTierLabel(tier.name, tgt.tierIndex);
             const oldText = cur.text;
             const focusT = cur.xmin;
@@ -588,8 +823,11 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
           }
         } else if (tgt.kind === 'point') {
           const tier = st.tg.tiers[tgt.tierIndex];
-          const cur = tier?.points[tgt.itemIndex];
-          if (tier && cur && cur.mark !== valueToCommit) {
+          const cur = tier?.kind === 'textTier' ? tier.points[tgt.itemIndex] : undefined;
+          if (!tier || !cur || Math.abs(cur.number - tgt.origXmin) > geomEps) {
+            return;
+          }
+          if (cur.mark !== valueToCommit) {
             const tierName = formatTierLabel(tier.name, tgt.tierIndex);
             const oldMark = cur.mark;
             const ptTime = cur.number;
@@ -616,6 +854,50 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       },
       []
     );
+
+    // Commit tier rename draft strictly to its originating tier index & document fingerprint
+    const commitTierRenameTarget = useCallback((target: TierRenameTarget | null) => {
+      if (!target || !target.dirty) return;
+      target.dirty = false;
+      const st = useEditorStore.getState();
+      if (st.mode === 'read') return;
+      if (
+        st.activeTabId !== target.activeTabId ||
+        st.corpusActiveEntryId !== target.corpusActiveEntryId ||
+        st.collectionActiveIdx !== target.collectionActiveIdx
+      ) {
+        return;
+      }
+      const tier = st.tg.tiers[target.tierIndex];
+      if (
+        !tier ||
+        tier.kind !== target.tierKind ||
+        tier.name !== target.originalName ||
+        Math.abs(tier.xmin - target.origXmin) > 1e-6 ||
+        Math.abs(tier.xmax - target.origXmax) > 1e-6
+      ) {
+        return;
+      }
+      const nextName = target.value;
+      if (nextName === tier.name) return;
+      const prevName = tier.name;
+      target.originalName = nextName;
+      st.commitTgMutation(
+        (_d, ctx) => {
+          const dTier = ctx.editTier(target.tierIndex);
+          if (!dTier || dTier.name === nextName) return false;
+          dTier.name = nextName;
+        },
+        undefined,
+        {
+          type: 'rename-tier',
+          title: '重命名层级',
+          detail: `${formatQuote(prevName)}→${formatQuote(nextName)}`,
+          icon: 'edit',
+          tierName: formatTierLabel(nextName, target.tierIndex)
+        }
+      );
+    }, []);
 
     const handleDraftValueChange = useCallback((v: string) => {
       if (useEditorStore.getState().mode === 'read') return;
@@ -773,9 +1055,15 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       setTextDraft(orig);
     };
 
+    const flushTierRenameRef = useRef<() => void>(() => {});
+    flushTierRenameRef.current = () => {
+      commitTierRenameTarget(tierRenameTargetRef.current);
+    };
+
     useEffect(() => {
       if (!sidebarOpen || sidebarTab !== 'inspector') {
         flushPendingRef.current();
+        flushTierRenameRef.current();
       }
     }, [sidebarOpen, sidebarTab]);
 
@@ -783,6 +1071,10 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       if (isReadOnly) {
         ipaIme.clearComposing();
         draftDirtyRef.current = false;
+        if (tierRenameTargetRef.current) {
+          tierRenameTargetRef.current.dirty = false;
+          tierRenameTargetRef.current.value = tierRenameTargetRef.current.originalName;
+        }
         if (selection?.kind === 'interval' && activeInterval) {
           setTextDraft(activeInterval.text);
           draftValueRef.current = activeInterval.text;
@@ -798,23 +1090,49 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
     useEffect(() => {
       return () => {
         flushPendingRef.current();
+        flushTierRenameRef.current();
       };
     }, []);
 
     // Sync local drafts when selection or document data changes
     useEffect(() => {
-      const nextTarget =
-        !isMultiMode && selection?.kind === 'interval'
-          ? { kind: 'interval' as const, tierIndex: selection.tierIndex, itemIndex: selection.itemIndex }
-          : !isMultiMode && selection?.kind === 'point'
-            ? { kind: 'point' as const, tierIndex: selection.tierIndex, itemIndex: selection.itemIndex }
+      const nextTarget: DraftTarget | null =
+        !isMultiMode && selection?.kind === 'interval' && activeInterval
+          ? {
+              activeTabId,
+              corpusActiveEntryId,
+              collectionActiveIdx,
+              kind: 'interval',
+              tierIndex: selection.tierIndex,
+              itemIndex: selection.itemIndex,
+              origXmin: activeInterval.xmin,
+              origXmax: activeInterval.xmax
+            }
+          : !isMultiMode && selection?.kind === 'point' && activePoint
+            ? {
+                activeTabId,
+                corpusActiveEntryId,
+                collectionActiveIdx,
+                kind: 'point',
+                tierIndex: selection.tierIndex,
+                itemIndex: selection.itemIndex,
+                origXmin: activePoint.number,
+                origXmax: activePoint.number
+              }
             : null;
 
       const prevTarget = draftTargetRef.current;
       const targetChanged =
+        prevTarget?.activeTabId !== nextTarget?.activeTabId ||
+        prevTarget?.corpusActiveEntryId !== nextTarget?.corpusActiveEntryId ||
+        prevTarget?.collectionActiveIdx !== nextTarget?.collectionActiveIdx ||
         prevTarget?.kind !== nextTarget?.kind ||
         prevTarget?.tierIndex !== nextTarget?.tierIndex ||
-        prevTarget?.itemIndex !== nextTarget?.itemIndex;
+        prevTarget?.itemIndex !== nextTarget?.itemIndex ||
+        (prevTarget !== null &&
+          nextTarget !== null &&
+          (Math.abs(prevTarget.origXmin - nextTarget.origXmin) > 1e-6 ||
+            Math.abs(prevTarget.origXmax - nextTarget.origXmax) > 1e-6));
 
       if (targetChanged && draftDirtyRef.current && prevTarget) {
         const valToCommit = draftValueRef.current;
@@ -827,31 +1145,67 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
       draftTargetRef.current = nextTarget;
 
+      // Flush originating tier rename target if selection or document moved away
+      const prevTierRename = tierRenameTargetRef.current;
+      const nextTierIdx =
+        !isMultiMode && selection?.kind === 'tier' && activeTier ? selection.tierIndex : -1;
+      const tierTargetChanged =
+        prevTierRename !== null &&
+        (prevTierRename.activeTabId !== activeTabId ||
+          prevTierRename.corpusActiveEntryId !== corpusActiveEntryId ||
+          prevTierRename.collectionActiveIdx !== collectionActiveIdx ||
+          prevTierRename.tierIndex !== nextTierIdx);
+
+      if (tierTargetChanged && prevTierRename?.dirty) {
+        commitTierRenameTarget(prevTierRename);
+      }
+
       if (!isMultiMode && selection?.kind === 'interval' && activeInterval) {
         setTextDraft(activeInterval.text);
         draftValueRef.current = activeInterval.text;
         draftDirtyRef.current = false;
+        tierRenameTargetRef.current = null;
       } else if (!isMultiMode && selection?.kind === 'point' && activePoint) {
         setTextDraft(activePoint.mark);
         draftValueRef.current = activePoint.mark;
         draftDirtyRef.current = false;
+        tierRenameTargetRef.current = null;
       } else if (!isMultiMode && selection?.kind === 'tier' && activeTier) {
-        setTierNameInput(activeTier.name);
-        tierNameDraftRef.current = {
+        const liveTier = useEditorStore.getState().tg.tiers[selection.tierIndex] ?? activeTier;
+        setTierNameInput(liveTier.name);
+        tierRenameTargetRef.current = {
+          activeTabId,
+          corpusActiveEntryId,
+          collectionActiveIdx,
           tierIndex: selection.tierIndex,
-          origName: activeTier.name,
-          val: activeTier.name
+          tierKind: liveTier.kind,
+          originalName: liveTier.name,
+          origXmin: liveTier.xmin,
+          origXmax: liveTier.xmax,
+          value: liveTier.name,
+          dirty: false
         };
       } else {
-        tierNameDraftRef.current = { tierIndex: -1, origName: '', val: '' };
+        tierRenameTargetRef.current = null;
       }
     }, [
+      activeTabId,
+      corpusActiveEntryId,
+      collectionActiveIdx,
       isMultiMode,
       selection,
+      activeInterval?.xmin,
+      activeInterval?.xmax,
       activeInterval?.text,
+      activePoint?.number,
       activePoint?.mark,
+      activeTier?.kind,
+      activeTier?.xmin,
+      activeTier?.xmax,
       activeTier?.name,
-      commitDraftTarget
+      commitDraftTarget,
+      commitTierRenameTarget,
+      ipaIme
     ]);
 
     // Live Praat \xx trigraph preview for interval / point text drafts
@@ -880,8 +1234,8 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       };
     }, [isMultiMode, selection?.kind, textDraft]);
 
-    // Unified synchronous QA diagnostics
-    const qaScan = useMemo(() => scanTextGridQa(tg), [tg]);
+    // Unified synchronous QA diagnostics (reuse precomputed report from RightSidebar when passed)
+    const qaScan = useMemo(() => precomputedQa ?? scanTextGridQa(tg), [precomputedQa, tg]);
 
     // Imperative handle for IpaDock & draft flushing
     useImperativeHandle(
@@ -897,34 +1251,20 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         flushDraft: () => {
           if (useEditorStore.getState().mode === 'read') return;
           flushPendingRef.current();
-          const td = tierNameDraftRef.current;
-          if (td.tierIndex >= 0 && td.val !== td.origName) {
-            const st = useEditorStore.getState();
-            const tier = st.tg.tiers[td.tierIndex];
-            if (tier && tier.name !== td.val) {
-              const nextName = td.val;
-              const prevName = tier.name;
-              td.origName = nextName;
-              st.commitTgMutation(
-                (_d, ctx) => {
-                  const dTier = ctx.editTier(td.tierIndex);
-                  if (!dTier || dTier.name === nextName) return false;
-                  dTier.name = nextName;
-                },
-                undefined,
-                {
-                  type: 'rename-tier',
-                  title: '重命名层级',
-                  detail: `${formatQuote(prevName)}→${formatQuote(nextName)}`,
-                  icon: 'edit',
-                  tierName: formatTierLabel(nextName, td.tierIndex)
-                }
-              );
-            }
-          }
+          flushTierRenameRef.current();
         }
       }),
       [ipaIme]
+    );
+
+    const effectiveF0Range = useMemo(
+      () => resolveEffectiveF0Range(analysis, f0RangeMode, f0RangeCustom),
+      [analysis, f0RangeMode, f0RangeCustom]
+    );
+
+    const analysisTrackShift = useMemo(
+      () => resolveAnalysisTrackShift(analysis, audioOffset),
+      [analysis, audioOffset]
     );
 
     // Acoustic stats
@@ -935,7 +1275,8 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         effectiveAudioBuffer,
         audioOffset,
         activeInterval.xmin,
-        activeInterval.xmax
+        activeInterval.xmax,
+        effectiveF0Range
       );
     }, [
       isMultiMode,
@@ -944,7 +1285,8 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       activeInterval?.xmax,
       analysis,
       effectiveAudioBuffer,
-      audioOffset
+      audioOffset,
+      effectiveF0Range
     ]);
 
     const rangeAcoustic = useMemo(() => {
@@ -956,7 +1298,8 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         effectiveAudioBuffer,
         audioOffset,
         playRange.start,
-        playRange.end
+        playRange.end,
+        effectiveF0Range
       );
     }, [
       isMultiMode,
@@ -965,13 +1308,14 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       playRange?.end,
       analysis,
       effectiveAudioBuffer,
-      audioOffset
+      audioOffset,
+      effectiveF0Range
     ]);
 
     const pointInstantAcoustic = useMemo(() => {
       if (isMultiMode || selection?.kind !== 'point' || !activePoint) return null;
-      return computeInstantAcoustic(analysis, activePoint.number);
-    }, [isMultiMode, selection?.kind, activePoint?.number, analysis]);
+      return computeInstantAcoustic(analysis, audioOffset, activePoint.number, effectiveF0Range);
+    }, [isMultiMode, selection?.kind, activePoint?.number, analysis, audioOffset, effectiveF0Range]);
 
     // Nearest zero crossing for boundary / spine / point wave view
     const waveFocusTime =
@@ -1038,13 +1382,13 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       stats: AcousticStats,
       tMin: number,
       tMax: number,
-      label?: string
+      label = ''
     ) => {
       const durSec = Math.max(0, tMax - tMin);
       const showMidFormants = durSec <= 0.3;
       const durMs = (durSec * 1000).toFixed(1);
       const cols = [
-        ...(label !== undefined ? [label.replace(/[\t\r\n]+/g, ' ')] : []),
+        sanitizeTsvCellText(label),
         formatPraatDouble(tMin),
         formatPraatDouble(tMax),
         durMs,
@@ -1064,7 +1408,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       mark: string
     ) => {
       const cols = [
-        mark.replace(/[\t\r\n]+/g, ' '),
+        sanitizeTsvCellText(mark),
         formatPraatDouble(timeSec),
         stats.f0 !== null ? stats.f0.toFixed(1) : '',
         stats.f1 !== null ? stats.f1.toFixed(0) : '',
@@ -1074,19 +1418,28 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       copyTextValue(cols.join('\t'), '标点声学数据（制表符分隔）');
     };
 
-    // Resolve zero crossing via bridge or local fallback
+    // Resolve zero crossing via bridge (with offset alignment) or local mono-mix fallback
     const resolveNearestZero = async (targetTime: number): Promise<number | null> => {
+      if (effectiveAudioBuffer) {
+        return findNearestZeroCrossingLocal(effectiveAudioBuffer, audioOffset, targetTime, 0.015);
+      }
       if (analysis) {
         try {
-          const snapped = round6(
-            await getPlatformBridge().findZeroCrossing(analysis.sessionId, targetTime, 0.015)
+          const shift = resolveAnalysisTrackShift(analysis, audioOffset);
+          const queryT = targetTime - shift;
+          const rawSnapped = await getPlatformBridge().findZeroCrossing(
+            analysis.sessionId,
+            queryT,
+            0.015
           );
-          if (Number.isFinite(snapped)) return snapped;
+          if (Number.isFinite(rawSnapped)) {
+            return round6(rawSnapped + shift);
+          }
         } catch {
-          // fallback to local PCM search
+          // fallback
         }
       }
-      return findNearestZeroCrossingLocal(effectiveAudioBuffer, audioOffset, targetTime, 0.015);
+      return null;
     };
 
     // Boundary or spine timestamp mutation
@@ -1312,9 +1665,9 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
     const handleSnapPointNearestBoundary = () => {
       if (isReadOnly || selection?.kind !== 'point' || !activePoint) return;
-      const allBnds = collectAllInteriorBoundaries(tg);
+      const allBnds = collectAllInteriorBoundaries(tg, hiddenTierSet);
       if (allBnds.length === 0) {
-        showToast('文档中暂无可吸附的区间边界', true);
+        showToast('可见层级中暂无可吸附的区间边界', true);
         return;
       }
       let bestT: number | null = null;
@@ -1342,9 +1695,12 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       let bestMid: number | null = null;
       let bestLabel = '';
       for (let ti = 0; ti < tg.tiers.length; ti++) {
+        if (hiddenTierSet.has(ti)) continue;
         const tier = tg.tiers[ti];
         if (tier.kind !== 'intervalTier') continue;
-        const iv = tier.intervals.find((x) => t >= x.xmin - 1e-9 && t <= x.xmax + 1e-9 && x.xmax > x.xmin);
+        const iv = tier.intervals.find(
+          (x) => t >= x.xmin - 1e-9 && t <= x.xmax + 1e-9 && x.xmax > x.xmin
+        );
         if (!iv) continue;
         const mid = round6((iv.xmin + iv.xmax) * 0.5);
         if (iv.text.trim() !== '') {
@@ -1358,7 +1714,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         }
       }
       if (bestMid === null) {
-        showToast('未找到包含此标点的区间', true);
+        showToast('可见层级中未找到包含此标点的区间', true);
         return;
       }
       if (Math.abs(bestMid - t) < 1e-7) {
@@ -1389,6 +1745,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         const snapshot = { xmin: iv.xmin, xmax: iv.xmax, text: iv.text };
         const startTabId = st.activeTabId;
         const startCorpusId = st.corpusActiveEntryId;
+        const startCollectionIdx = st.collectionActiveIdx;
         const seq = ++splitRunSeqRef.current;
 
         let cuts: number[] | null = null;
@@ -1415,7 +1772,11 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
           if (seq !== splitRunSeqRef.current) return;
           const latest = useEditorStore.getState();
-          if (latest.activeTabId !== startTabId || latest.corpusActiveEntryId !== startCorpusId) {
+          if (
+            latest.activeTabId !== startTabId ||
+            latest.corpusActiveEntryId !== startCorpusId ||
+            latest.collectionActiveIdx !== startCollectionIdx
+          ) {
             return;
           }
           const curIv = latest.tg.tiers[ti]?.intervals[ii];
@@ -1439,7 +1800,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       [isReadOnly, effectiveAudioBuffer, splitIntervalWithCuts]
     );
 
-    // Create interval from playRange on a target interval tier
+    // Create interval from playRange on a target interval tier (preserving contiguity & custom styles)
     const handleCreateIntervalFromPlayRange = (tierIndex: number) => {
       if (isReadOnly || !playRange || playRange.end <= playRange.start) return;
       const tier = tg.tiers[tierIndex];
@@ -1451,62 +1812,125 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         showToast('选区超出该层范围或时长过短', true);
         return;
       }
+
+      for (let i = 1; i < tier.intervals.length; i++) {
+        if (tier.intervals[i].xmin < tier.intervals[i - 1].xmax - eps) {
+          showToast('该层存在重叠区间，请先点击「整理边界」修复后再新建区间', true);
+          return;
+        }
+      }
+
+      type PlannedSeg =
+        | { iv: Interval; kind: 'keep'; origIdx: number }
+        | { iv: Interval; kind: 'split-left'; origIdx: number }
+        | { iv: Interval; kind: 'split-right'; origIdx: number }
+        | { iv: Interval; kind: 'target'; mergedIndices: number[] }
+        | { iv: Interval; kind: 'pad' };
+
+      const origIntervals = tier.intervals;
+      const leftSegs: PlannedSeg[] = [];
+      const rightSegs: PlannedSeg[] = [];
+      const mergedIndices: number[] = [];
+      const mergedTexts: string[] = [];
+
+      for (let i = 0; i < origIntervals.length; i++) {
+        const iv = origIntervals[i];
+        if (iv.xmax <= a + eps) {
+          const snappedXmax = Math.abs(iv.xmax - a) <= eps && iv.xmin < a - eps ? a : iv.xmax;
+          leftSegs.push({
+            iv: { xmin: iv.xmin, xmax: snappedXmax, text: iv.text },
+            kind: 'keep',
+            origIdx: i
+          });
+        } else if (iv.xmin >= b - eps) {
+          const snappedXmin = Math.abs(iv.xmin - b) <= eps && iv.xmax > b + eps ? b : iv.xmin;
+          rightSegs.push({
+            iv: { xmin: snappedXmin, xmax: iv.xmax, text: iv.text },
+            kind: 'keep',
+            origIdx: i
+          });
+        } else if (iv.xmin < a - eps && iv.xmax > b + eps) {
+          // Single interval strictly spans both a and b: split into left, [a, b], and right
+          leftSegs.push({
+            iv: { xmin: iv.xmin, xmax: a, text: iv.text },
+            kind: 'split-left',
+            origIdx: i
+          });
+          rightSegs.push({
+            iv: { xmin: b, xmax: iv.xmax, text: '' },
+            kind: 'split-right',
+            origIdx: i
+          });
+        } else if (iv.xmin < a - eps) {
+          // Crosses a on the left, ends inside [a, b]
+          leftSegs.push({
+            iv: { xmin: iv.xmin, xmax: a, text: iv.text },
+            kind: 'split-left',
+            origIdx: i
+          });
+        } else if (iv.xmax > b + eps) {
+          // Starts inside [a, b], extends past b on the right — keep right-hand text & style on [b, iv.xmax]
+          rightSegs.push({
+            iv: { xmin: b, xmax: iv.xmax, text: iv.text },
+            kind: 'split-right',
+            origIdx: i
+          });
+        } else {
+          // Wholly inside [a, b]
+          mergedIndices.push(i);
+          if (iv.text !== '') {
+            mergedTexts.push(iv.text);
+          }
+        }
+      }
+
+      const rawPlanned: PlannedSeg[] = [
+        ...leftSegs,
+        {
+          iv: { xmin: a, xmax: b, text: mergedTexts.join(' ') },
+          kind: 'target',
+          mergedIndices
+        },
+        ...rightSegs
+      ];
+
+      // Fill any outer or interior gaps with empty intervals to uphold tight contiguity invariant
+      const finalPlanned: PlannedSeg[] = [];
+      let cursor = tier.xmin;
+      for (const seg of rawPlanned) {
+        if (seg.iv.xmin > cursor + eps) {
+          finalPlanned.push({
+            iv: { xmin: cursor, xmax: seg.iv.xmin, text: '' },
+            kind: 'pad'
+          });
+        } else if (Math.abs(seg.iv.xmin - cursor) <= eps && seg.iv.xmax > cursor + eps) {
+          seg.iv.xmin = cursor;
+        }
+        finalPlanned.push(seg);
+        cursor = seg.iv.xmax;
+      }
+      if (tier.xmax > cursor + eps) {
+        finalPlanned.push({
+          iv: { xmin: cursor, xmax: tier.xmax, text: '' },
+          kind: 'pad'
+        });
+      } else if (
+        finalPlanned.length > 0 &&
+        Math.abs(tier.xmax - cursor) <= eps &&
+        tier.xmax > finalPlanned[finalPlanned.length - 1].iv.xmin + eps
+      ) {
+        finalPlanned[finalPlanned.length - 1].iv.xmax = tier.xmax;
+      }
+
+      const targetIdx = finalPlanned.findIndex((s) => s.kind === 'target');
+      if (targetIdx < 0) return;
+
       const tierName = formatTierLabel(tier.name, tierIndex);
       const ok = commitTgMutation(
         (_draft, ctx) => {
           const dTier = ctx.editTier(tierIndex);
           if (!dTier || dTier.kind !== 'intervalTier') return false;
-          const ivs = dTier.intervals;
-
-          // Split any interval strictly containing a
-          for (let i = 0; i < ivs.length; i++) {
-            const iv = ivs[i];
-            if (iv.xmin < a - eps && iv.xmax > a + eps) {
-              ivs.splice(i + 1, 0, { xmin: a, xmax: iv.xmax, text: '' });
-              iv.xmax = a;
-              break;
-            }
-          }
-          // Split any interval strictly containing b
-          for (let i = 0; i < ivs.length; i++) {
-            const iv = ivs[i];
-            if (iv.xmin < b - eps && iv.xmax > b + eps) {
-              ivs.splice(i + 1, 0, { xmin: b, xmax: iv.xmax, text: '' });
-              iv.xmax = b;
-              break;
-            }
-          }
-
-          // Collect intervals inside [a, b]
-          let firstInside = -1;
-          let lastInside = -1;
-          for (let i = 0; i < ivs.length; i++) {
-            if (ivs[i].xmin >= a - eps && ivs[i].xmax <= b + eps) {
-              if (firstInside === -1) firstInside = i;
-              lastInside = i;
-            }
-          }
-
-          let targetIdx = 0;
-          if (firstInside !== -1 && lastInside >= firstInside) {
-            const mergedText = ivs
-              .slice(firstInside, lastInside + 1)
-              .map((x) => x.text)
-              .filter((t) => t !== '')
-              .join(' ');
-            ivs.splice(firstInside, lastInside - firstInside + 1, {
-              xmin: a,
-              xmax: b,
-              text: mergedText
-            });
-            targetIdx = firstInside;
-          } else {
-            let insertAt = ivs.findIndex((x) => x.xmin >= a - eps);
-            if (insertAt === -1) insertAt = ivs.length;
-            ivs.splice(insertAt, 0, { xmin: a, xmax: b, text: '' });
-            targetIdx = insertAt;
-          }
-
+          dTier.intervals = finalPlanned.map((s) => ({ ...s.iv }));
           ctx.setNextSelection({ kind: 'interval', tierIndex, itemIndex: targetIdx });
         },
         undefined,
@@ -1517,6 +1941,103 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
           icon: 'createFromRange',
           tierName,
           focusTime: a
+        },
+        (prevStyle, _prevTg, nextTg) => {
+          const nextTier = nextTg.tiers[tierIndex];
+          if (!nextTier || nextTier.kind !== 'intervalTier') return prevStyle;
+          const next = cloneStyleDocument(prevStyle);
+
+          const origOverrideByIdx = new Map<number, IntervalStyleOverride>();
+          const keptOverrides: IntervalStyleOverride[] = [];
+
+          for (const ov of next.intervalOverrides) {
+            if (ov.tierIndex !== tierIndex) {
+              keptOverrides.push(ov);
+              continue;
+            }
+            let matchedIdx = -1;
+            if (
+              ov.itemIndex >= 0 &&
+              ov.itemIndex < origIntervals.length &&
+              Math.abs(origIntervals[ov.itemIndex].xmin - ov.xmin) <= TIME_MATCH_EPS &&
+              Math.abs(origIntervals[ov.itemIndex].xmax - ov.xmax) <= TIME_MATCH_EPS
+            ) {
+              matchedIdx = ov.itemIndex;
+            } else {
+              matchedIdx = origIntervals.findIndex(
+                (oIv) =>
+                  Math.abs(oIv.xmin - ov.xmin) <= TIME_MATCH_EPS &&
+                  Math.abs(oIv.xmax - ov.xmax) <= TIME_MATCH_EPS
+              );
+              if (matchedIdx < 0 && ov.itemIndex >= 0 && ov.itemIndex < origIntervals.length) {
+                matchedIdx = ov.itemIndex;
+              }
+            }
+            if (matchedIdx >= 0 && !origOverrideByIdx.has(matchedIdx)) {
+              origOverrideByIdx.set(matchedIdx, ov);
+            }
+          }
+
+          const usedOrigIds = new Set<string>();
+          for (let newIdx = 0; newIdx < finalPlanned.length; newIdx++) {
+            const entry = finalPlanned[newIdx];
+            const niv = nextTier.intervals[newIdx];
+            if (!niv) continue;
+
+            if (
+              entry.kind === 'keep' ||
+              entry.kind === 'split-left' ||
+              entry.kind === 'split-right'
+            ) {
+              const srcOv = origOverrideByIdx.get(entry.origIdx);
+              if (!srcOv) continue;
+              const id = usedOrigIds.has(srcOv.id)
+                ? nextSplitStyleId(srcOv.id, newIdx)
+                : srcOv.id;
+              usedOrigIds.add(srcOv.id);
+              keptOverrides.push({
+                ...srcOv,
+                id,
+                tierIndex,
+                tierName: nextTier.name,
+                itemIndex: newIdx,
+                xmin: niv.xmin,
+                xmax: niv.xmax,
+                textSnapshot: niv.text,
+                style: { ...srcOv.style }
+              });
+            } else if (entry.kind === 'target' && entry.mergedIndices.length > 0) {
+              const cands = entry.mergedIndices
+                .map((oi) => origOverrideByIdx.get(oi))
+                .filter((x): x is IntervalStyleOverride => x !== undefined);
+              if (cands.length > 0) {
+                const chosen =
+                  cands.find((o) => o.textSnapshot.trim().length > 0) ?? cands[0];
+                const id = usedOrigIds.has(chosen.id)
+                  ? nextSplitStyleId(chosen.id, newIdx)
+                  : chosen.id;
+                usedOrigIds.add(chosen.id);
+                keptOverrides.push({
+                  ...chosen,
+                  id,
+                  tierIndex,
+                  tierName: nextTier.name,
+                  itemIndex: newIdx,
+                  xmin: niv.xmin,
+                  xmax: niv.xmax,
+                  textSnapshot: niv.text,
+                  style: { ...chosen.style }
+                });
+              }
+            }
+          }
+
+          next.intervalOverrides = keptOverrides;
+          next.boundaryOverrides = next.boundaryOverrides.filter((bOv) => {
+            if (bOv.tierIndex !== tierIndex) return true;
+            return !(bOv.time > a + eps && bOv.time < b - eps);
+          });
+          return next;
         }
       );
       if (ok) {
@@ -2428,6 +2949,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <div className={`sb-ipa-field-wrap ${!isReadOnly && ipaIme.ipaMode !== 'off' ? 'has-pill' : ''}`}>
               {!isReadOnly && <IpaModePill ime={ipaIme} className="is-sidebar-docked" />}
               <textarea
+                key={`insp-iv-text-${activeTabId}-${corpusActiveEntryId ?? ''}-${collectionActiveIdx}-${ti}-${ii}`}
                 ref={textareaRef}
                 className={`insp-textarea ${isReadOnly ? 'is-readonly' : ''}`}
                 data-ipa-input={isReadOnly ? undefined : '1'}
@@ -2828,6 +3350,9 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                 pitchTrack={analysis.pitchTrack}
                 xmin={activeInterval.xmin}
                 xmax={activeInterval.xmax}
+                f0Floor={effectiveF0Range.floor}
+                f0Ceil={effectiveF0Range.ceil}
+                trackShift={analysisTrackShift}
                 meanF0={intervalAcoustic.f0Mean}
                 minF0={intervalAcoustic.f0Min}
                 maxF0={intervalAcoustic.f0Max}
@@ -2868,10 +3393,22 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
       let bndMin = tg.xmin;
       let bndMax = tg.xmax;
-      const tiersToInspect = affectAll ? tg.tiers : tier ? [tier] : [];
-      for (const t of tiersToInspect) {
-        if (t.kind !== 'intervalTier') continue;
-        for (const iv of t.intervals) {
+      if (affectAll) {
+        for (let ti = 0; ti < tg.tiers.length; ti++) {
+          if (hiddenTierSet.has(ti) && !(isBoundary && ti === selection.tierIndex)) continue;
+          const t = tg.tiers[ti];
+          if (t.kind !== 'intervalTier') continue;
+          for (const iv of t.intervals) {
+            if (Math.abs(iv.xmax - bTime) < 1e-6 && iv.xmin > bndMin) {
+              bndMin = iv.xmin;
+            }
+            if (Math.abs(iv.xmin - bTime) < 1e-6 && iv.xmax < bndMax) {
+              bndMax = iv.xmax;
+            }
+          }
+        }
+      } else if (tier && tier.kind === 'intervalTier') {
+        for (const iv of tier.intervals) {
           if (Math.abs(iv.xmax - bTime) < 1e-6 && iv.xmin > bndMin) {
             bndMin = iv.xmin;
           }
@@ -2884,7 +3421,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
       // Stepper list for boundaries
       const boundaryList = isBoundary
         ? collectTierInteriorBoundaries(tg, selection.tierIndex)
-        : collectAllInteriorBoundaries(tg);
+        : collectAllInteriorBoundaries(tg, hiddenTierSet);
       const curBndIdx = boundaryList.findIndex((t) => Math.abs(t - bTime) < 1e-5);
 
       const stepBoundary = (delta: -1 | 1) => {
@@ -2909,11 +3446,12 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         setPlaybackTime(nextT, true);
       };
 
-      // Left / right neighbor intervals for BoundaryBalanceBar
+      // Left / right neighbor intervals for BoundaryBalanceBar (filter hidden tiers when spine)
       let balanceTierIdx = isBoundary ? selection.tierIndex : -1;
       if (!isBoundary) {
         balanceTierIdx = tg.tiers.findIndex(
-          (t) =>
+          (t, idx) =>
+            !hiddenTierSet.has(idx) &&
             t.kind === 'intervalTier' &&
             t.intervals.some(
               (iv) => Math.abs(iv.xmax - bTime) < 1e-6 || Math.abs(iv.xmin - bTime) < 1e-6
@@ -2952,6 +3490,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
       const microThreshold = 0.005;
       for (let ti = 0; ti < tg.tiers.length; ti++) {
+        if (hiddenTierSet.has(ti) && !(isBoundary && ti === selection.tierIndex)) continue;
         const t = tg.tiers[ti];
         const tName = t.name || `第 ${ti + 1} 层`;
         if (t.kind === 'intervalTier') {
@@ -3359,6 +3898,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         pct: number;
       }> = [];
       for (let k = 0; k < tg.tiers.length; k++) {
+        if (hiddenTierSet.has(k)) continue;
         const t = tg.tiers[k];
         if (t.kind !== 'intervalTier') continue;
         const foundIdx = t.intervals.findIndex(
@@ -3460,6 +4000,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <div className={`sb-ipa-field-wrap ${!isReadOnly && ipaIme.ipaMode !== 'off' ? 'has-pill' : ''}`}>
               {!isReadOnly && <IpaModePill ime={ipaIme} className="is-sidebar-docked" />}
               <textarea
+                key={`insp-pt-text-${activeTabId}-${corpusActiveEntryId ?? ''}-${collectionActiveIdx}-${ti}-${pi}`}
                 ref={textareaRef}
                 className={`insp-textarea ${isReadOnly ? 'is-readonly' : ''}`}
                 data-ipa-input={isReadOnly ? undefined : '1'}
@@ -3713,30 +4254,20 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
           return;
         }
         if (isReadOnly) return;
-        if (tierNameInput !== activeTier.name) {
-          const nextName = tierNameInput;
-          const prevName = activeTier.name;
-          tierNameDraftRef.current.origName = nextName;
-          commitTgMutation(
-            (_d, ctx) => {
-              const dTier = ctx.editTier(ti);
-              if (!dTier || dTier.name === nextName) return false;
-              dTier.name = nextName;
-            },
-            undefined,
-            {
-              type: 'rename-tier',
-              title: '重命名层级',
-              detail: `${formatQuote(prevName)}→${formatQuote(nextName)}`,
-              icon: 'edit',
-              tierName: formatTierLabel(nextName, ti)
-            }
-          );
-        }
+        commitTierRenameTarget(tierRenameTargetRef.current);
       };
 
+      let prevVisibleTierIdx = ti - 1;
+      while (prevVisibleTierIdx >= 0 && hiddenTierSet.has(prevVisibleTierIdx)) {
+        prevVisibleTierIdx--;
+      }
+      let nextVisibleTierIdx = ti + 1;
+      while (nextVisibleTierIdx < tg.tiers.length && hiddenTierSet.has(nextVisibleTierIdx)) {
+        nextVisibleTierIdx++;
+      }
+
       const stepTier = (delta: -1 | 1) => {
-        const nextIdx = ti + delta;
+        const nextIdx = delta < 0 ? prevVisibleTierIdx : nextVisibleTierIdx;
         if (nextIdx < 0 || nextIdx >= tg.tiers.length) return;
         commitTierName();
         setSelection({ kind: 'tier', tierIndex: nextIdx });
@@ -3755,8 +4286,10 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
               total: tg.tiers.length,
               onPrev: () => stepTier(-1),
               onNext: () => stepTier(1),
-              prevTitle: '上一层',
-              nextTitle: '下一层'
+              prevDisabled: prevVisibleTierIdx < 0,
+              nextDisabled: nextVisibleTierIdx >= tg.tiers.length,
+              prevTitle: '上一可见层',
+              nextTitle: '下一可见层'
             }
           })}
           {readOnlyBanner}
@@ -3773,6 +4306,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <label className="sb-field">
               <span className="insp-field-label">层级名称</span>
               <input
+                key={`insp-tier-name-${activeTabId}-${corpusActiveEntryId ?? ''}-${collectionActiveIdx}-${ti}`}
                 type="text"
                 readOnly={isReadOnly}
                 disabled={isReadOnly}
@@ -3781,8 +4315,32 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                   isReadOnly
                     ? undefined
                     : (e) => {
-                        setTierNameInput(e.target.value);
-                        tierNameDraftRef.current.val = e.target.value;
+                        const v = e.target.value;
+                        setTierNameInput(v);
+                        const curRef = tierRenameTargetRef.current;
+                        if (
+                          curRef &&
+                          curRef.activeTabId === activeTabId &&
+                          curRef.corpusActiveEntryId === corpusActiveEntryId &&
+                          curRef.collectionActiveIdx === collectionActiveIdx &&
+                          curRef.tierIndex === ti
+                        ) {
+                          curRef.value = v;
+                          curRef.dirty = v !== curRef.originalName;
+                        } else {
+                          tierRenameTargetRef.current = {
+                            activeTabId,
+                            corpusActiveEntryId,
+                            collectionActiveIdx,
+                            tierIndex: ti,
+                            tierKind: activeTier.kind,
+                            originalName: activeTier.name,
+                            origXmin: activeTier.xmin,
+                            origXmax: activeTier.xmax,
+                            value: v,
+                            dirty: v !== activeTier.name
+                          };
+                        }
                       }
                 }
                 onBlur={isReadOnly ? undefined : commitTierName}
@@ -3798,6 +4356,11 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                           e.preventDefault();
                           e.stopPropagation();
                           skipNextBlurRef.current = true;
+                          if (tierRenameTargetRef.current) {
+                            tierRenameTargetRef.current.dirty = false;
+                            tierRenameTargetRef.current.value =
+                              tierRenameTargetRef.current.originalName;
+                          }
                           setTierNameInput(activeTier.name);
                           (e.target as HTMLInputElement).blur();
                         }
@@ -3857,18 +4420,32 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                     <button
                       type="button"
                       className={`compact ${curTierScale === 'linear' ? 'active' : ''}`}
+                      disabled={isReadOnly}
                       aria-pressed={curTierScale === 'linear'}
-                      title="按 1:1 真实物理时长与语谱图垂直对齐"
-                      onClick={() => setTierScaleMode(ti, 'linear')}
+                      title={
+                        isReadOnly
+                          ? '请先切换至编辑模式'
+                          : '按 1:1 真实物理时长与语谱图垂直对齐'
+                      }
+                      onClick={() => {
+                        if (!isReadOnly) setTierScaleMode(ti, 'linear');
+                      }}
                     >
                       线性 (1:1)
                     </button>
                     <button
                       type="button"
                       className={`compact ${curTierScale === 'elastic' ? 'active' : ''}`}
+                      disabled={isReadOnly}
                       aria-pressed={curTierScale === 'elastic'}
-                      title="按文字宽度自适应展开，便于阅读密集标注"
-                      onClick={() => setTierScaleMode(ti, 'elastic')}
+                      title={
+                        isReadOnly
+                          ? '请先切换至编辑模式'
+                          : '按文字宽度自适应展开，便于阅读密集标注'
+                      }
+                      onClick={() => {
+                        if (!isReadOnly) setTierScaleMode(ti, 'elastic');
+                      }}
                     >
                       自适应双尺
                     </button>
@@ -3949,7 +4526,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
       const intervalTiers = tg.tiers
         .map((t, idx) => ({ tier: t, idx }))
-        .filter((x) => x.tier.kind === 'intervalTier');
+        .filter((x) => x.tier.kind === 'intervalTier' && !hiddenTierSet.has(x.idx));
 
       return (
         <div className="insp-root">
@@ -4047,6 +4624,9 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                 pitchTrack={analysis.pitchTrack}
                 xmin={playRange.start}
                 xmax={playRange.end}
+                f0Floor={effectiveF0Range.floor}
+                f0Ceil={effectiveF0Range.ceil}
+                trackShift={analysisTrackShift}
                 meanF0={rangeAcoustic.f0Mean}
                 minF0={rangeAcoustic.f0Min}
                 maxF0={rangeAcoustic.f0Max}
@@ -4172,11 +4752,21 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
           </div>
         </InspectorCard>
 
-        {/* 各层填写进度 */}
-        {tg.tiers.length > 0 && (
-          <InspectorCard title="各层填写进度">
+        {/* 各层填写进度（过滤隐藏层级，避免空选态点击跳入已隐藏层） */}
+        {tg.tiers.some((_, idx) => !hiddenTierSet.has(idx)) && (
+          <InspectorCard
+            title="各层填写进度"
+            badge={
+              hiddenTierSet.size > 0 ? (
+                <span className="insp-badge">
+                  {tg.tiers.length - hiddenTierSet.size}/{tg.tiers.length} 可见
+                </span>
+              ) : undefined
+            }
+          >
             <div className="insp-tier-list">
               {tg.tiers.map((tier, idx) => {
+                if (hiddenTierSet.has(idx)) return null;
                 const total =
                   tier.kind === 'intervalTier' ? tier.intervals.length : tier.points.length;
                 const filled =
@@ -4184,7 +4774,6 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                     ? tier.intervals.filter((iv) => iv.text.trim() !== '').length
                     : tier.points.filter((pt) => pt.mark.trim() !== '').length;
                 const pct = total > 0 ? Math.round((filled / total) * 100) : 0;
-                const isHidden = hiddenTierIndices.includes(idx);
                 return (
                   <div
                     key={`doc-tier-${idx}`}
@@ -4195,7 +4784,6 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                     <div className="insp-progress-head">
                       <span className="insp-progress-label">
                         {tier.name || `第 ${idx + 1} 层`}
-                        {isHidden ? '（已隐藏）' : ''}
                       </span>
                       <span className="insp-progress-val">
                         {filled}/{total} · {pct}%

@@ -60,6 +60,7 @@ const SwatchSvg: React.FC<{ item: LegendCatalogItem }> = ({ item }) => {
 };
 
 function applySvgHighlight(key: string | null) {
+  if (typeof document === 'undefined') return;
   const svgEl = document.getElementById('score-svg');
   if (!svgEl) return;
   svgEl.classList.remove('legend-hl-active');
@@ -109,6 +110,12 @@ export const LegendDock: React.FC = () => {
   const selection = useEditorStore((s) => s.selection);
 
   const [hoverKey, setHoverKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!legendOpen) {
+      setHoverKey(null);
+    }
+  }, [legendOpen]);
 
   useEffect(() => {
     applySvgHighlight(legendOpen ? hoverKey : null);
@@ -183,11 +190,19 @@ export const LegendDock: React.FC = () => {
               key={item.key}
               className={`legend-pill ${hoverKey === item.key ? 'is-hover' : ''}`}
               role="listitem"
-              tabIndex={0}
+              tabIndex={legendOpen ? 0 : -1}
               title={`悬停高亮画布中的「${item.label}」`}
               onMouseEnter={() => setHoverKey(item.key)}
               onFocus={() => setHoverKey(item.key)}
               onBlur={() => setHoverKey(null)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setHoverKey(null);
+                  (e.currentTarget as HTMLElement).blur();
+                }
+              }}
             >
               <SwatchSvg item={item} />
               <span>{renderLegendLabelNodes(item.label)}</span>

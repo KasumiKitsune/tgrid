@@ -1,4 +1,4 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GlobalScaleMode } from '../layout/computeLayout';
 import type { EditInspectorMode } from '../store/useEditorStore';
@@ -17,11 +17,33 @@ export const QTip: React.FC<{
   const triggerRef = useRef<HTMLSpanElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const openRef = useRef(false);
+  openRef.current = open;
   const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
     left: 0,
     top: 0,
     ready: false
   });
+
+  const handleClose = () => {
+    setOpen(false);
+    setPos((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+  };
+
+  useEffect(() => {
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (!openRef.current || e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      handleClose();
+      triggerRef.current?.blur();
+    };
+    window.addEventListener('keydown', onCaptureKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onCaptureKeyDown, true);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -66,11 +88,6 @@ export const QTip: React.FC<{
       window.removeEventListener('scroll', updatePos, true);
     };
   }, [open, align, down, tip]);
-
-  const handleClose = () => {
-    setOpen(false);
-    setPos((prev) => (prev.ready ? { ...prev, ready: false } : prev));
-  };
 
   return (
     <span
@@ -740,7 +757,8 @@ export const GeneralToggleDiagramCards: React.FC<{
 const HISTORY_MILESTONES = [20, 50, 100, 200] as const;
 
 export const HistoryLimitTimelineBar: React.FC<{ value: number }> = ({ value }) => {
-  const clamped = Math.max(10, Math.min(200, Math.round(value)));
+  const safeValue = Number.isFinite(value) ? value : 50;
+  const clamped = Math.max(10, Math.min(200, Math.round(safeValue)));
   const x0 = 10;
   const x1 = 470;
   const span = x1 - x0;

@@ -30,11 +30,20 @@ export function resolveEffectiveF0Range(
   if (mode === 'male') return { floor: 75, ceil: 300 };
   if (mode === 'female') return { floor: 100, ceil: 500 };
   if (mode === 'custom') {
-    const [lo, hi] = clampCustomF0Range(custom[0], custom[1]);
+    const [lo, hi] = Array.isArray(custom)
+      ? clampCustomF0Range(custom[0], custom[1])
+      : F0_DEFAULT_CUSTOM;
     return { floor: lo, ceil: hi };
   }
-  const floor = analysis?.f0Floor ?? 65;
-  const ceil = Math.max(floor + 50, analysis?.f0Ceil || 500);
+  const rawFloor = analysis?.f0Floor;
+  const floor =
+    typeof rawFloor === 'number' && Number.isFinite(rawFloor) && rawFloor > 0
+      ? Math.max(20, rawFloor)
+      : 65;
+  const rawCeil = analysis?.f0Ceil;
+  const baseCeil =
+    typeof rawCeil === 'number' && Number.isFinite(rawCeil) && rawCeil > 0 ? rawCeil : 500;
+  const ceil = Math.max(floor + 50, baseCeil);
   return { floor, ceil };
 }
 
@@ -44,6 +53,17 @@ export function resolveF0RangeOverride(
 ): F0RangeBounds | null {
   if (mode === 'auto') return null;
   return resolveEffectiveF0Range(null, mode, custom);
+}
+
+export function isValidVoicedF0(
+  f0: number | null | undefined,
+  bounds?: F0RangeBounds | null
+): f0 is number {
+  if (f0 === null || f0 === undefined || !Number.isFinite(f0) || f0 <= 0) {
+    return false;
+  }
+  if (!bounds) return true;
+  return f0 >= bounds.floor && f0 <= bounds.ceil;
 }
 
 export function loadF0RangePrefs(): { mode: F0RangeMode; custom: [number, number] } {

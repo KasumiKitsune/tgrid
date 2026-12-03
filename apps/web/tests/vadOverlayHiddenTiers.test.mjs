@@ -8,6 +8,7 @@ import {
   timeFromTierX,
   xForTierTime
 } from '../src/layout/computeLayout.ts';
+import { extractRuleFeatureTrack } from '../src/audio/vadPostprocess.ts';
 import {
   renderVadPreviewOverlay,
   renderVadPreviewOverlayAllBands
@@ -141,7 +142,6 @@ test('partial-scope VAD overlay does not crash when a non-target tier is hidden'
     hiddenTierIndices: [0]
   });
 
-  // Verify band.tiersLayout is genuinely sparse at hidden index 0
   assert.equal(layout.bands[0].tiersLayout[0], undefined);
   assert.ok(layout.bands[0].tiersLayout[1]);
   assert.ok(layout.bands[0].tiersLayout[2]);
@@ -158,7 +158,6 @@ test('partial-scope VAD overlay does not crash when a non-target tier is hidden'
     );
     assert.equal(segRects.length, 2);
 
-    // Target tier 1 should receive teal highlight fill rect inside its y-bounds
     const tl1 = layout.bands[0].tiersLayout[1];
     assert.ok(tl1);
     const targetFillRects = collectNodes(
@@ -191,7 +190,6 @@ test('partial-scope VAD overlay remains safe when the target tier itself is hidd
       renderVadPreviewOverlayAllBands(layer, layout, makeSampleVadState({ targetTierIndex: 1 }));
     });
 
-    // Falls back to subtle dashed projections on visible tiers (tier 0 and tier 2)
     const dashedLines = collectNodes(
       layer,
       (n) =>
@@ -199,7 +197,6 @@ test('partial-scope VAD overlay remains safe when the target tier itself is hidd
         n.getAttribute('stroke') === '#0D9488' &&
         n.getAttribute('stroke-dasharray') === '3 2.5'
     );
-    // 1 kept segment * 2 edges * 2 visible tiers = 4 dashed tier edge lines
     assert.equal(dashedLines.length, 4);
   });
 });
@@ -242,7 +239,6 @@ test('new-tier VAD overlay with hidden tier 0 uses first visible tier for neck b
 test('all tiers hidden and zero-tier documents stay safe across layout, coord helpers, and VAD overlay', () => {
   const tg = makeThreeTierTextGrid();
 
-  // Passing all tier indices as hidden falls back to keeping tiers visible in computeLayout
   const allHiddenLayout = computeLayout(tg, {
     wrapMode: 'single',
     targetWidth: 960,
@@ -256,7 +252,6 @@ test('all tiers hidden and zero-tier documents stay safe across layout, coord he
   const smartAllHidden = computeSmartMixedTierScales(tg, { hiddenTierIndices: [0, 1, 2] });
   assert.equal(Object.keys(smartAllHidden).length, 3);
 
-  // Zero-tier document (displayOrder.length === 0, empty tiersLayout)
   const emptyTg = { xmin: 0, xmax: 2.0, tiers: [] };
   const emptyLayout = computeLayout(emptyTg, {
     wrapMode: 'single',
@@ -277,7 +272,6 @@ test('all tiers hidden and zero-tier documents stay safe across layout, coord he
       renderVadPreviewOverlayAllBands(layer, emptyLayout, makeSampleVadState({ targetTierIndex: 0 }));
     });
 
-    // Synthetic completely sparse tiersLayout with displayOrder = []
     const syntheticBand = {
       ...emptyLayout.bands[0],
       tiersLayout: new Array(3),
@@ -333,4 +327,119 @@ test('mixed-scale layout with hidden tiers keeps xForTierTime/timeFromTierX and 
       });
     });
   }
+});
+
+test('classic rule pNorm probability curve aligns peak x-coordinate to 20ms window center (+5ms over 10ms neural hop)', () => {
+  const tg = makeThreeTierTextGrid();
+  const layout = computeLayout(tg, {
+    wrapMode: 'single',
+    targetWidth: 2200, // wide enough that step === 1 (zero bin downsampling)
+    hasAudio: true,
+    showSpectrogram: false,
+    scaleMode: 'linear'
+  });
+  const band = layout.bands[0];
+
+  const parsePeakXFromStrokePath = (layer) => {
+    const strokePaths = collectNodes(
+      layer,
+      (n) => n.tagName === 'path' && n.getAttribute('fill') === 'none'
+    );
+    assert.equal(strokePaths.length, 1);
+    const d = strokePaths[0].getAttribute('d') || '';
+    const coords = d
+      .split(' ')
+      .map((tok) => tok.replace(/^[ML]/, '').split(',').map(Number));
+    let minY = Infinity;
+    let peakX = 0;
+    for (const [x, y] of coords) {
+      if (y < minY) {
+        minY = y;
+        peakX = x;
+      }
+    }
+    return peakX;
+  };
+
+  // Neural curve: peak at frame 50 -> (50 + 0.5) * 0.01 = 0.505s
+  const neuralCurve = new Uint8Array(200);
+  neuralCurve[50] = 250;
+
+  // Classic rule pNorm from extractRuleFeatureTrack (tagged with 20ms frameMs): peak set at frame 50 -> 50 * 0.01 + 0.010 = 0.510s
+  const ruleTrack = extractRuleFeatureTrack(new Float32Array(16000 * 2), 16000, 0, 20, 10);
+  ruleTrack.pNorm.fill(0);
+  ruleTrack.pNorm[50] = 250;
+
+  withFakeSvgDocument(() => {
+    const neuralLayer = new FakeSvgElement('g');
+    renderVadPreviewOverlayAllBands(
+      neuralLayer,
+      layout,
+      makeSampleVadState({
+        segments: [],
+        probCurve: neuralCurve,
+        probHopMs: 10
+      })
+    );
+    const neuralPeakX = parsePeakXFromStrokePath(neuralLayer);
+    const expectedNeuralX = band.linearXForTime(0.505);
+    assert.ok(
+      Math.abs(neuralPeakX - expectedNeuralX) <= 0.15,
+      `neural peakX=${neuralPeakX}, expected=${expectedNeuralX}`
+    );
+
+    const classicLayer = new FakeSvgElement('g');
+    renderVadPreviewOverlayAllBands(
+      classicLayer,
+      layout,
+      makeSampleVadState({
+        segments: [],
+        probCurve: ruleTrack.pNorm,
+        probHopMs: 10
+      })
+    );
+    const classicPeakX = parsePeakXFromStrokePath(classicLayer);
+    const expectedClassicX = band.linearXForTime(0.510);
+    assert.ok(
+      Math.abs(classicPeakX - expectedClassicX) <= 0.15,
+      `classic peakX=${classicPeakX}, expected=${expectedClassicX}`
+    );
+    assert.ok(
+      classicPeakX > neuralPeakX + 2.0,
+      'classic 20ms window center must sit +5ms right of 10ms neural cell center'
+    );
+  });
+});
+
+test('renderVadPreviewOverlay clamps out-of-bounds activeSegmentIndex onto last segment', () => {
+  const tg = makeThreeTierTextGrid();
+  const layout = computeLayout(tg, {
+    wrapMode: 'single',
+    targetWidth: 960,
+    hasAudio: true,
+    scaleMode: 'linear'
+  });
+
+  withFakeSvgDocument(() => {
+    const layer = new FakeSvgElement('g');
+    renderVadPreviewOverlayAllBands(
+      layer,
+      layout,
+      makeSampleVadState({
+        segments: [
+          { index: 0, start: 0.2, end: 0.5, excluded: false },
+          { index: 1, start: 0.8, end: 1.2, excluded: false }
+        ],
+        activeSegmentIndex: 99
+      })
+    );
+    const selectedRects = collectNodes(
+      layer,
+      (n) =>
+        n.tagName === 'rect' &&
+        (n.getAttribute('class') || '').includes('vad-preview-seg is-selected')
+    );
+    assert.equal(selectedRects.length, 1);
+    assert.equal(selectedRects[0].getAttribute('data-vad-seg-index'), '1');
+  });
 });

@@ -1,10 +1,35 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState
+} from 'react';
+import type { Tier, TierKind } from '../../bridge/types';
 import { resolveTierScaleMode } from '../../layout/computeLayout';
 import { isComposingEvent } from '../../shortcuts/registry';
 import { formatQuote, formatTierLabel } from '../../store/historyModel';
 import { useEditorStore } from '../../store/useEditorStore';
 import { CloseIcon, UiIcon } from '../Icons';
 import { CollapsibleSection } from './CollapsibleSection';
+
+export interface TiersPanelHandle {
+  flushDraft: () => void;
+}
+
+interface TierInlineRenameTarget {
+  activeTabId: string;
+  corpusActiveEntryId: string | null;
+  collectionActiveIdx: number;
+  tierIndex: number;
+  tierKind: TierKind;
+  originalName: string;
+  origXmin: number;
+  origXmax: number;
+  value: string;
+  dirty: boolean;
+}
 
 const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
   <svg width={size} height={size} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
@@ -17,8 +42,11 @@ const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
   </svg>
 );
 
-export const TiersPanel: React.FC = () => {
+export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_props, ref) {
   const tg = useEditorStore((s) => s.tg);
+  const activeTabId = useEditorStore((s) => s.activeTabId);
+  const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
+  const collectionActiveIdx = useEditorStore((s) => s.collectionActiveIdx);
   const mode = useEditorStore((s) => s.mode);
   const setMode = useEditorStore((s) => s.setMode);
   const isReadOnly = mode === 'read';
@@ -34,7 +62,6 @@ export const TiersPanel: React.FC = () => {
   const moveTier = useEditorStore((s) => s.moveTier);
   const reorderTier = useEditorStore((s) => s.reorderTier);
   const removeTierWithUndoToast = useEditorStore((s) => s.removeTierWithUndoToast);
-  const commitTgMutation = useEditorStore((s) => s.commitTgMutation);
   const scaleMode = useEditorStore((s) => s.scaleMode);
   const tierScaleOverrides = useEditorStore((s) => s.tierScaleOverrides);
   const setTierScaleMode = useEditorStore((s) => s.setTierScaleMode);
@@ -44,6 +71,7 @@ export const TiersPanel: React.FC = () => {
   const [nameDraft, setNameDraft] = useState('');
   const editInputRef = useRef<HTMLInputElement>(null);
   const cancelRenameRef = useRef(false);
+  const renameTargetRef = useRef<TierInlineRenameTarget | null>(null);
 
   const [dragFromIdx, setDragFromIdx] = useState<number | null>(null);
   const [dropIndicator, setDropIndicator] = useState<{ idx: number; pos: 'top' | 'bottom' } | null>(
@@ -53,14 +81,95 @@ export const TiersPanel: React.FC = () => {
   const suppressClickRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
 
+  const commitPendingRename = useCallback(() => {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      renameTargetRef.current = null;
+      return;
+    }
+    const target = renameTargetRef.current;
+    renameTargetRef.current = null;
+    if (!target || !target.dirty) return;
+    target.dirty = false;
+
+    const st = useEditorStore.getState();
+    if (st.mode === 'read') return;
+    // Strict document & geometric fingerprint guard to forbid cross-document bleed
+    if (
+      st.activeTabId !== target.activeTabId ||
+      st.corpusActiveEntryId !== target.corpusActiveEntryId ||
+      st.collectionActiveIdx !== target.collectionActiveIdx
+    ) {
+      return;
+    }
+    const liveTier = st.tg.tiers[target.tierIndex];
+    if (
+      !liveTier ||
+      liveTier.kind !== target.tierKind ||
+      liveTier.name !== target.originalName ||
+      Math.abs(liveTier.xmin - target.origXmin) > 1e-6 ||
+      Math.abs(liveTier.xmax - target.origXmax) > 1e-6
+    ) {
+      return;
+    }
+
+    const nextName = target.value;
+    if (nextName === liveTier.name) return;
+    const prevName = liveTier.name;
+    st.commitTgMutation(
+      (_draft, ctx) => {
+        const dTier = ctx.editTier(target.tierIndex);
+        if (!dTier || dTier.name === nextName) return false;
+        dTier.name = nextName;
+      },
+      undefined,
+      {
+        type: 'rename-tier',
+        title: '重命名层级',
+        detail: `${formatQuote(prevName)}→${formatQuote(nextName)}`,
+        icon: 'edit',
+        tierName: formatTierLabel(nextName, target.tierIndex)
+      }
+    );
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flushDraft: () => {
+        commitPendingRename();
+        setEditingIdx(null);
+      }
+    }),
+    [commitPendingRename]
+  );
+
   useEffect(() => {
     return () => {
       dragCleanupRef.current?.();
+      commitPendingRename();
     };
-  }, []);
+  }, [commitPendingRename]);
+
+  // Clear stale inline rename state if the active document switched underneath
+  useEffect(() => {
+    const tgt = renameTargetRef.current;
+    if (
+      tgt &&
+      (tgt.activeTabId !== activeTabId ||
+        tgt.corpusActiveEntryId !== corpusActiveEntryId ||
+        tgt.collectionActiveIdx !== collectionActiveIdx)
+    ) {
+      renameTargetRef.current = null;
+      cancelRenameRef.current = false;
+      setEditingIdx(null);
+    }
+  }, [activeTabId, corpusActiveEntryId, collectionActiveIdx]);
 
   useEffect(() => {
     if (isReadOnly && editingIdx !== null) {
+      renameTargetRef.current = null;
+      cancelRenameRef.current = false;
       setEditingIdx(null);
     }
   }, [isReadOnly, editingIdx]);
@@ -74,38 +183,29 @@ export const TiersPanel: React.FC = () => {
     }
   }, [editingIdx]);
 
-  const startRename = (idx: number, currentName: string) => {
+  const startRename = (idx: number, tier: Tier) => {
     if (isReadOnly) return;
+    commitPendingRename();
     cancelRenameRef.current = false;
+    renameTargetRef.current = {
+      activeTabId,
+      corpusActiveEntryId,
+      collectionActiveIdx,
+      tierIndex: idx,
+      tierKind: tier.kind,
+      originalName: tier.name,
+      origXmin: tier.xmin,
+      origXmax: tier.xmax,
+      value: tier.name,
+      dirty: false
+    };
     setEditingIdx(idx);
-    setNameDraft(currentName);
+    setNameDraft(tier.name);
   };
 
-  const commitRename = (idx: number) => {
-    if (cancelRenameRef.current) {
-      cancelRenameRef.current = false;
-      setEditingIdx(null);
-      return;
-    }
-    const tier = tg.tiers[idx];
+  const commitRename = () => {
+    commitPendingRename();
     setEditingIdx(null);
-    if (isReadOnly || !tier || nameDraft === tier.name) return;
-    const nextName = nameDraft;
-    commitTgMutation(
-      (_draft, ctx) => {
-        const dTier = ctx.editTier(idx);
-        if (!dTier) return false;
-        dTier.name = nextName;
-      },
-      undefined,
-      {
-        type: 'rename-tier',
-        title: '重命名层级',
-        detail: `${formatQuote(tier.name)}→${formatQuote(nextName)}`,
-        icon: 'edit',
-        tierName: formatTierLabel(nextName, idx)
-      }
-    );
   };
 
   const selectedTierIndex =
@@ -281,8 +381,15 @@ export const TiersPanel: React.FC = () => {
               <button
                 type="button"
                 className="compact sb-full-btn"
-                onClick={() => applySmartMixedScale()}
-                title="根据各层文本密度智能分配线性 (1:1) 与自适应双尺"
+                disabled={isReadOnly}
+                onClick={() => {
+                  if (!isReadOnly) applySmartMixedScale();
+                }}
+                title={
+                  isReadOnly
+                    ? '请先切换至编辑模式'
+                    : '根据各层文本密度智能分配线性 (1:1) 与自适应双尺'
+                }
               >
                 <UiIcon name="toggleScale" size={13} />
                 <span>智能分配比例</span>
@@ -376,22 +483,32 @@ export const TiersPanel: React.FC = () => {
 
                     {isEditing ? (
                       <input
+                        key={`tier-rename-${activeTabId}-${corpusActiveEntryId ?? ''}-${collectionActiveIdx}-${idx}`}
                         ref={editInputRef}
                         type="text"
                         className="sb-tier-inline-input"
                         value={nameDraft}
-                        onChange={(e) => setNameDraft(e.target.value)}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setNameDraft(v);
+                          if (renameTargetRef.current && renameTargetRef.current.tierIndex === idx) {
+                            renameTargetRef.current.value = v;
+                            renameTargetRef.current.dirty =
+                              v !== renameTargetRef.current.originalName;
+                          }
+                        }}
                         onClick={(e) => e.stopPropagation()}
-                        onBlur={() => commitRename(idx)}
+                        onBlur={commitRename}
                         onKeyDown={(e) => {
                           if (isComposingEvent(e)) return;
                           if (e.key === 'Enter') {
                             e.preventDefault();
-                            commitRename(idx);
+                            commitRename();
                           } else if (e.key === 'Escape') {
                             e.preventDefault();
                             e.stopPropagation();
                             cancelRenameRef.current = true;
+                            renameTargetRef.current = null;
                             setNameDraft(tier.name);
                             setEditingIdx(null);
                             (e.target as HTMLInputElement).blur();
@@ -409,7 +526,7 @@ export const TiersPanel: React.FC = () => {
                         onDoubleClick={(e) => {
                           if (isReadOnly) return;
                           e.stopPropagation();
-                          startRename(idx, tier.name);
+                          startRename(idx, tier);
                         }}
                       >
                         {tier.name || '未命名层'}
@@ -423,15 +540,19 @@ export const TiersPanel: React.FC = () => {
                         <button
                           type="button"
                           className={`sb-tier-scale-btn ${isLinearTier ? 'is-linear' : 'is-elastic'}`}
+                          disabled={isReadOnly}
                           title={
-                            isLinearTier
-                              ? '当前：线性等比 (1:1)，点击切换为自适应双尺'
-                              : '当前：自适应双尺，点击切换为线性等比 (1:1)'
+                            isReadOnly
+                              ? `当前：${isLinearTier ? '线性等比 (1:1)' : '自适应双尺'}（只读模式）`
+                              : isLinearTier
+                                ? '当前：线性等比 (1:1)，点击切换为自适应双尺'
+                                : '当前：自适应双尺，点击切换为线性等比 (1:1)'
                           }
                           aria-label={`切换第 ${idx + 1} 层时间比例`}
                           aria-pressed={isLinearTier}
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (isReadOnly) return;
                             setTierScaleMode(idx, isLinearTier ? 'elastic' : 'linear');
                           }}
                         >
@@ -571,4 +692,4 @@ export const TiersPanel: React.FC = () => {
       </CollapsibleSection>
     </div>
   );
-};
+});

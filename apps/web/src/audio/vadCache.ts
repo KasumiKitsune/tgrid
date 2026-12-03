@@ -42,16 +42,81 @@ export interface CachedVadSession {
   neuralTrack: VadPosteriorTrack | null;
   /** 按 10 ms 帧记录是否已完成推理（1 = 已提取） */
   neuralFrameMask: Uint8Array | null;
+  /** 当前 neuralTrack 对应的激活模型指纹与缓存代次（用于模型热切换精准隔离） */
+  neuralModelKey?: string | null;
   ruleTrack: RuleFeatureTrack | null;
 }
 
+export class VadCacheStaleError extends Error {
+  readonly code = 'VAD_CACHE_STALE';
+
+  constructor(message = 'VAD 模型已切换，声学特征正在按新模型重新提取') {
+    super(message);
+    this.name = 'VadCacheStaleError';
+  }
+}
+
+const ACTIVE_MODELS_STORAGE_KEY = 'tg_active_models_v1';
 const sessionCache = new Map<number, CachedVadSession>();
-let bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
+const bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
+const generationListeners = new Set<() => void>();
 const MAX_SESSION_CACHE = 8;
+const MAX_GENERATION_RETRIES = 2;
+
 let vadCacheGeneration = 0;
+let explicitNeuralModelFingerprint: string | null = null;
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function readActiveVadIdFromStorage(): string {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return 'builtin';
+    const raw = localStorage.getItem(ACTIVE_MODELS_STORAGE_KEY);
+    if (!raw) return 'builtin';
+    const parsed = JSON.parse(raw) as { vadId?: unknown } | null;
+    if (parsed && typeof parsed.vadId === 'string' && parsed.vadId.trim().length > 0) {
+      return parsed.vadId.trim();
+    }
+  } catch {
+    // Ignore storage read errors in restricted/headless environments
+  }
+  return 'builtin';
+}
+
+/**
+ * 可选显式注入当前 VAD 神经模型指纹（例如 profileId + CRC32）；传 null 回退自动读取激活模型 ID。
+ */
+export function setVadNeuralModelFingerprint(fingerprint: string | null): void {
+  const clean = fingerprint && fingerprint.trim().length > 0 ? fingerprint.trim() : null;
+  explicitNeuralModelFingerprint = clean;
+}
+
+/**
+ * 返回当前激活神经 VAD 模型的复合缓存键（模型 ID/指纹 + 代次）。
+ */
+export function getCurrentVadModelKey(): string {
+  const modelId = explicitNeuralModelFingerprint ?? readActiveVadIdFromStorage();
+  return `${modelId}@gen:${vadCacheGeneration}`;
+}
+
+function hasAnyCoveredFrame(mask: Uint8Array | null): boolean {
+  if (!mask || mask.length === 0) return false;
+  for (let i = 0; i < mask.length; i++) {
+    if (mask[i] !== 0) return true;
+  }
+  return false;
+}
+
+function syncEntryModelKey(entry: CachedVadSession): void {
+  const currentKey = getCurrentVadModelKey();
+  if (entry.neuralModelKey !== currentKey) {
+    entry.neuralTrack = null;
+    entry.neuralFrameMask = null;
+    entry.neuralModelKey = null;
+  }
 }
 
 function getOrCreateCacheEntry(
@@ -71,6 +136,7 @@ function getOrCreateCacheEntry(
       durationSec,
       neuralTrack: null,
       neuralFrameMask: null,
+      neuralModelKey: null,
       ruleTrack: null
     };
     if (sessionCache.size >= MAX_SESSION_CACHE) {
@@ -83,11 +149,14 @@ function getOrCreateCacheEntry(
 
   if (audioBuffer) {
     const existing = bufferCache.get(audioBuffer);
-    if (existing) return existing;
+    if (existing && Math.abs(existing.durationSec - durationSec) < 0.05) {
+      return existing;
+    }
     const created: CachedVadSession = {
       durationSec,
       neuralTrack: null,
       neuralFrameMask: null,
+      neuralModelKey: null,
       ruleTrack: null
     };
     bufferCache.set(audioBuffer, created);
@@ -98,6 +167,7 @@ function getOrCreateCacheEntry(
     durationSec,
     neuralTrack: null,
     neuralFrameMask: null,
+    neuralModelKey: null,
     ruleTrack: null
   };
 }
@@ -123,7 +193,7 @@ export function mixAudioBufferToMono(audioBuffer: AudioBuffer): Float32Array {
 }
 
 /**
- * 读取已缓存的神经/规则轨道（不会触发新计算）。
+ * 读取已缓存的神经/规则轨道（不会触发新计算；若模型已切换则自动过滤过期的 neuralTrack 并保留 ruleTrack）。
  */
 export function getCachedVadTracks(
   sessionId?: number | null,
@@ -132,13 +202,17 @@ export function getCachedVadTracks(
   if (sessionId !== null && sessionId !== undefined && sessionId > 0) {
     const entry = sessionCache.get(sessionId);
     if (entry) {
-      return { neuralTrack: entry.neuralTrack, ruleTrack: entry.ruleTrack };
+      syncEntryModelKey(entry);
+      const readyNeural = hasAnyCoveredFrame(entry.neuralFrameMask) ? entry.neuralTrack : null;
+      return { neuralTrack: readyNeural, ruleTrack: entry.ruleTrack };
     }
   }
   if (audioBuffer) {
     const entry = bufferCache.get(audioBuffer);
     if (entry) {
-      return { neuralTrack: entry.neuralTrack, ruleTrack: entry.ruleTrack };
+      syncEntryModelKey(entry);
+      const readyNeural = hasAnyCoveredFrame(entry.neuralFrameMask) ? entry.neuralTrack : null;
+      return { neuralTrack: readyNeural, ruleTrack: entry.ruleTrack };
     }
   }
   return { neuralTrack: null, ruleTrack: null };
@@ -152,17 +226,37 @@ export function getVadCacheGeneration(): number {
 }
 
 /**
- * 清除全部 VAD 后验缓存（包括 session 与 AudioBuffer 缓存）并递增缓存代次，
- * 以便切换 VAD 模型后立即重新推理。
+ * 订阅 VAD 缓存代次变更（供 App.tsx 在模型热切换时重新触发特征提取）。
  */
-export function invalidateAllVadCaches(): void {
-  vadCacheGeneration += 1;
-  sessionCache.clear();
-  bufferCache = new WeakMap<AudioBuffer, CachedVadSession>();
+export function subscribeVadCacheGeneration(listener: () => void): () => void {
+  generationListeners.add(listener);
+  return () => {
+    generationListeners.delete(listener);
+  };
 }
 
 /**
- * 清除指定会话或全部 VAD 缓存。
+ * 模型热切换时仅失效与神经网络相关的 `neuralTrack / neuralFrameMask` 并递增缓存代次，
+ * 完整保留与神经网络无关的 `ruleTrack` 经典声学特征缓存，并通知全部订阅者。
+ */
+export function invalidateAllVadCaches(): void {
+  vadCacheGeneration += 1;
+  for (const entry of sessionCache.values()) {
+    entry.neuralTrack = null;
+    entry.neuralFrameMask = null;
+    entry.neuralModelKey = null;
+  }
+  for (const listener of Array.from(generationListeners)) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors so cache invalidation always completes
+    }
+  }
+}
+
+/**
+ * 清除指定会话全部 VAD 缓存，或（未传 sessionId 时）执行模型热切换级神经缓存失效。
  */
 export function invalidateVadCache(sessionId?: number): void {
   if (sessionId !== undefined) {
@@ -222,10 +316,12 @@ function throwIfAborted(signal?: AbortSignal): void {
 
 /**
  * 增量提取并缓存神经 10 ms 后验轨道（30 s 分块 + 进度/增量回调 + AbortSignal 取消）。
+ * 若分块中途检测到模型切换代次变更，绝不返回未填完的零填充半成品轨道，而是自动按新代次重跑（最多重试 2 次）。
  */
 export async function ensureNeuralVadTrack(
   options: Omit<ExtractVadTrackOptions, 'engineMode'>
 ): Promise<VadPosteriorTrack> {
+  throwIfAborted(options.signal);
   const durationSec = options.audioDuration;
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     return {
@@ -238,51 +334,6 @@ export async function ensureNeuralVadTrack(
     };
   }
 
-  const startGeneration = vadCacheGeneration;
-  const entry = getOrCreateCacheEntry(options.sessionId, options.audioBuffer, durationSec);
-  if (!entry.neuralTrack || !entry.neuralFrameMask) {
-    const init = createEmptyNeuralTrack(durationSec);
-    entry.neuralTrack = init.track;
-    entry.neuralFrameMask = init.mask;
-  }
-
-  const track = entry.neuralTrack;
-  const mask = entry.neuralFrameMask;
-
-  const rStart = clamp(options.rangeAudioStart ?? 0, 0, durationSec);
-  const rEnd = clamp(options.rangeAudioEnd ?? durationSec, rStart, durationSec);
-  if (rEnd <= rStart + 1e-6) {
-    return cloneTrackSnapshot(track);
-  }
-
-  const chunkSec = Math.max(5, options.chunkSec ?? 30);
-  const chunks: Array<{ start: number; end: number; fLo: number; fHi: number }> = [];
-  for (let t = rStart; t < rEnd - 1e-6; t += chunkSec) {
-    const cEnd = Math.min(rEnd, t + chunkSec);
-    const fLo = clamp(Math.floor(t * 100 + 1e-6), 0, track.numFrames);
-    const fHi = clamp(Math.ceil(cEnd * 100 - 1e-6), fLo, track.numFrames);
-    if (fHi > fLo) {
-      chunks.push({ start: t, end: cEnd, fLo, fHi });
-    }
-  }
-
-  const pending = chunks.filter((c) => !isRangeCovered(mask, c.fLo, c.fHi));
-  const totalChunks = chunks.length;
-  let doneChunks = totalChunks - pending.length;
-  const totalSpan = Math.max(1e-6, rEnd - rStart);
-
-  if (pending.length === 0) {
-    options.onProgress?.({
-      doneChunks: totalChunks,
-      totalChunks,
-      ratio: 1,
-      coveredSec: totalSpan,
-      totalSec: totalSpan
-    });
-    return cloneTrackSnapshot(track);
-  }
-
-  const bridge = getPlatformBridge();
   const hasSession =
     options.sessionId !== null && options.sessionId !== undefined && options.sessionId > 0;
   let monoFallback: Float32Array | null = null;
@@ -296,109 +347,183 @@ export async function ensureNeuralVadTrack(
     sampleRateFallback = Math.round(options.audioBuffer.sampleRate);
   }
 
-  options.onProgress?.({
-    doneChunks,
-    totalChunks,
-    ratio: totalChunks > 0 ? doneChunks / totalChunks : 0,
-    coveredSec: Math.min(totalSpan, doneChunks * chunkSec),
-    totalSec: totalSpan
-  });
-
-  for (let idx = 0; idx < pending.length; idx++) {
+  for (let attempt = 0; attempt <= MAX_GENERATION_RETRIES; attempt++) {
     throwIfAborted(options.signal);
-    if (idx > 0) {
-      await yieldMainThread();
-      throwIfAborted(options.signal);
+    const startGeneration = vadCacheGeneration;
+    const targetModelKey = getCurrentVadModelKey();
+    const entry = getOrCreateCacheEntry(options.sessionId, options.audioBuffer, durationSec);
+
+    if (
+      !entry.neuralTrack ||
+      !entry.neuralFrameMask ||
+      entry.neuralModelKey !== targetModelKey
+    ) {
+      const init = createEmptyNeuralTrack(durationSec);
+      entry.neuralTrack = init.track;
+      entry.neuralFrameMask = init.mask;
+      entry.neuralModelKey = targetModelKey;
     }
 
-    const ch = pending[idx];
-    let chunkTrack: VadPosteriorTrack;
+    const track = entry.neuralTrack;
+    const mask = entry.neuralFrameMask;
 
-    if (hasSession) {
-      chunkTrack = await bridge.extractVadPosteriorsChunk(
-        options.sessionId!,
-        ch.start,
-        ch.end
-      );
-    } else {
-      const sr = Math.round(sampleRateFallback);
-      const mono = monoFallback!;
-      const overlapSec = 2.0;
-      const padL = Math.max(0, ch.start - overlapSec);
-      const padR = Math.min(durationSec, ch.end + overlapSec);
-      const sLo = Math.max(0, Math.floor(padL * sr));
-      const sHi = Math.min(mono.length, Math.ceil(padR * sr));
-      const padOrigin = sLo / sr;
-      const fullChunk = await bridge.extractVadPosteriorsPcm(
-        mono.subarray(sLo, sHi),
-        sr,
-        padOrigin
-      );
-      // Crop fullChunk to [ch.fLo, ch.fHi)
-      const count = ch.fHi - ch.fLo;
-      const croppedVad = new Uint8Array(count);
-      const croppedObs = new Uint8Array(count);
-      const croppedStop = new Uint8Array(count);
-      const maxLocal = Math.max(0, fullChunk.numFrames - 1);
-      for (let k = 0; k < count; k++) {
-        const targetT = (ch.fLo + k) * 0.01;
-        const localF = clamp(Math.round((targetT - fullChunk.originSec) * 100), 0, maxLocal);
-        if (fullChunk.numFrames > 0) {
-          croppedVad[k] = fullChunk.pVad[localF];
-          croppedObs[k] = fullChunk.pObstruent[localF];
-          croppedStop[k] = fullChunk.pStopCl[localF];
-        }
-      }
-      chunkTrack = {
-        hopMs: 10,
-        originSec: ch.fLo * 0.01,
-        numFrames: count,
-        pVad: croppedVad,
-        pObstruent: croppedObs,
-        pStopCl: croppedStop
-      };
-    }
-
-    throwIfAborted(options.signal);
-    if (vadCacheGeneration !== startGeneration) {
+    const rStart = clamp(options.rangeAudioStart ?? 0, 0, durationSec);
+    const rEnd = clamp(options.rangeAudioEnd ?? durationSec, rStart, durationSec);
+    if (rEnd <= rStart + 1e-6) {
       return cloneTrackSnapshot(track);
     }
 
-    // Copy chunk frames into full cached track
-    const baseFrame = Math.round(chunkTrack.originSec * 100);
-    for (let k = 0; k < chunkTrack.numFrames; k++) {
-      const dst = baseFrame + k;
-      if (dst >= 0 && dst < track.numFrames) {
-        track.pVad[dst] = chunkTrack.pVad[k];
-        track.pObstruent[dst] = chunkTrack.pObstruent[k];
-        track.pStopCl[dst] = chunkTrack.pStopCl[k];
-        mask[dst] = 1;
+    const chunkSec = Math.max(5, Number.isFinite(options.chunkSec ?? 30) ? (options.chunkSec ?? 30) : 30);
+    const chunks: Array<{ start: number; end: number; fLo: number; fHi: number }> = [];
+    for (let t = rStart; t < rEnd - 1e-6; t += chunkSec) {
+      const cEnd = Math.min(rEnd, t + chunkSec);
+      const fLo = clamp(Math.floor(t * 100 + 1e-6), 0, track.numFrames);
+      const fHi = clamp(Math.ceil(cEnd * 100 - 1e-6), fLo, track.numFrames);
+      if (fHi > fLo) {
+        chunks.push({ start: t, end: cEnd, fLo, fHi });
       }
     }
 
-    doneChunks++;
-    const coveredSec = Math.min(totalSpan, doneChunks * chunkSec);
+    const pending = chunks.filter((c) => !isRangeCovered(mask, c.fLo, c.fHi));
+    const totalChunks = chunks.length;
+    let doneChunks = totalChunks - pending.length;
+    const totalSpan = Math.max(1e-6, rEnd - rStart);
+
+    if (pending.length === 0) {
+      options.onProgress?.({
+        doneChunks: totalChunks,
+        totalChunks,
+        ratio: 1,
+        coveredSec: totalSpan,
+        totalSec: totalSpan
+      });
+      return cloneTrackSnapshot(track);
+    }
+
+    const bridge = getPlatformBridge();
     options.onProgress?.({
       doneChunks,
       totalChunks,
-      ratio: totalChunks > 0 ? doneChunks / totalChunks : 1,
-      coveredSec,
+      ratio: totalChunks > 0 ? doneChunks / totalChunks : 0,
+      coveredSec: Math.min(totalSpan, doneChunks * chunkSec),
       totalSec: totalSpan
     });
-    options.onPartialTrack?.(cloneTrackSnapshot(track));
+
+    let generationChanged = false;
+    for (let idx = 0; idx < pending.length; idx++) {
+      throwIfAborted(options.signal);
+      if (idx > 0) {
+        await yieldMainThread();
+        throwIfAborted(options.signal);
+      }
+
+      if (
+        vadCacheGeneration !== startGeneration ||
+        getCurrentVadModelKey() !== targetModelKey ||
+        entry.neuralTrack !== track
+      ) {
+        generationChanged = true;
+        break;
+      }
+
+      const ch = pending[idx];
+      let chunkTrack: VadPosteriorTrack;
+
+      if (hasSession) {
+        chunkTrack = await bridge.extractVadPosteriorsChunk(
+          options.sessionId!,
+          ch.start,
+          ch.end
+        );
+      } else {
+        const sr = Math.round(sampleRateFallback);
+        const mono = monoFallback!;
+        const overlapSec = 2.0;
+        const padL = Math.max(0, ch.start - overlapSec);
+        const padR = Math.min(durationSec, ch.end + overlapSec);
+        const sLo = Math.max(0, Math.floor(padL * sr));
+        const sHi = Math.min(mono.length, Math.ceil(padR * sr));
+        const padOrigin = sLo / sr;
+        const fullChunk = await bridge.extractVadPosteriorsPcm(
+          mono.subarray(sLo, sHi),
+          sr,
+          padOrigin
+        );
+        // Crop fullChunk to [ch.fLo, ch.fHi)
+        const count = ch.fHi - ch.fLo;
+        const croppedVad = new Uint8Array(count);
+        const croppedObs = new Uint8Array(count);
+        const croppedStop = new Uint8Array(count);
+        const maxLocal = Math.max(0, fullChunk.numFrames - 1);
+        for (let k = 0; k < count; k++) {
+          const targetT = (ch.fLo + k) * 0.01;
+          const localF = clamp(Math.round((targetT - fullChunk.originSec) * 100), 0, maxLocal);
+          if (fullChunk.numFrames > 0) {
+            croppedVad[k] = fullChunk.pVad[localF];
+            croppedObs[k] = fullChunk.pObstruent[localF];
+            croppedStop[k] = fullChunk.pStopCl[localF];
+          }
+        }
+        chunkTrack = {
+          hopMs: 10,
+          originSec: ch.fLo * 0.01,
+          numFrames: count,
+          pVad: croppedVad,
+          pObstruent: croppedObs,
+          pStopCl: croppedStop
+        };
+      }
+
+      throwIfAborted(options.signal);
+      if (
+        vadCacheGeneration !== startGeneration ||
+        getCurrentVadModelKey() !== targetModelKey ||
+        entry.neuralTrack !== track
+      ) {
+        generationChanged = true;
+        break;
+      }
+
+      // Copy chunk frames into full cached track
+      const baseFrame = Math.round(chunkTrack.originSec * 100);
+      for (let k = 0; k < chunkTrack.numFrames; k++) {
+        const dst = baseFrame + k;
+        if (dst >= 0 && dst < track.numFrames) {
+          track.pVad[dst] = chunkTrack.pVad[k];
+          track.pObstruent[dst] = chunkTrack.pObstruent[k];
+          track.pStopCl[dst] = chunkTrack.pStopCl[k];
+          mask[dst] = 1;
+        }
+      }
+
+      doneChunks++;
+      const coveredSec = Math.min(totalSpan, doneChunks * chunkSec);
+      options.onProgress?.({
+        doneChunks,
+        totalChunks,
+        ratio: totalChunks > 0 ? doneChunks / totalChunks : 1,
+        coveredSec,
+        totalSec: totalSpan
+      });
+      options.onPartialTrack?.(cloneTrackSnapshot(track));
+    }
+
+    if (!generationChanged) {
+      return cloneTrackSnapshot(track);
+    }
   }
 
-  return cloneTrackSnapshot(track);
+  throw new VadCacheStaleError();
 }
 
 /**
- * 提取并缓存传统规则 10 ms 特征轨道（基于 AudioBuffer）。
+ * 提取并缓存传统规则 10 ms 特征轨道（基于 AudioBuffer，与神经模型代次完全解耦）。
  */
 export async function ensureRuleVadTrack(
   options: Omit<ExtractVadTrackOptions, 'engineMode'>
 ): Promise<RuleFeatureTrack> {
+  throwIfAborted(options.signal);
   const durationSec = options.audioDuration;
-  const startGeneration = vadCacheGeneration;
   const entry = getOrCreateCacheEntry(options.sessionId, options.audioBuffer, durationSec);
   if (entry.ruleTrack && entry.ruleTrack.numFrames > 0) {
     options.onProgress?.({
@@ -418,9 +543,7 @@ export async function ensureRuleVadTrack(
 
   const mono = mixAudioBufferToMono(options.audioBuffer);
   const track = extractRuleFeatureTrack(mono, Math.round(options.audioBuffer.sampleRate), 0, 20, 10);
-  if (vadCacheGeneration === startGeneration) {
-    entry.ruleTrack = track;
-  }
+  entry.ruleTrack = track;
   options.onProgress?.({
     doneChunks: 1,
     totalChunks: 1,

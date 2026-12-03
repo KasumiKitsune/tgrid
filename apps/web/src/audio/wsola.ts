@@ -102,7 +102,13 @@ export function resampleFloat32(
   srcRate: number,
   dstRate: number
 ): Float32Array {
-  if (src.length === 0 || !Number.isFinite(srcRate) || !Number.isFinite(dstRate) || srcRate <= 0 || dstRate <= 0) {
+  if (
+    src.length === 0 ||
+    !Number.isFinite(srcRate) ||
+    !Number.isFinite(dstRate) ||
+    srcRate <= 0 ||
+    dstRate <= 0
+  ) {
     return new Float32Array(0);
   }
   if (Math.abs(srcRate - dstRate) < 1) {
@@ -132,14 +138,42 @@ export function resampleFloat32(
   return dst;
 }
 
-function readSampleSafe(arr: Float32Array, idx: number): number {
-  return idx >= 0 && idx < arr.length ? arr[idx] : 0;
+function readSampleBounded(
+  arr: Float32Array,
+  idx: number,
+  boundMin: number,
+  boundEnd: number
+): number {
+  if (idx < boundMin || idx >= boundEnd || idx < 0 || idx >= arr.length) return 0;
+  return arr[idx];
+}
+
+function readLoopedTileSample(
+  arr: Float32Array,
+  loopStart: number,
+  loopEnd: number,
+  rawIdx: number,
+  maxFadeFrames: number
+): number {
+  const loopLen = loopEnd - loopStart;
+  if (loopLen <= 0 || arr.length === 0) return 0;
+  const u = (((rawIdx - loopStart) % loopLen) + loopLen) % loopLen;
+  const idx = loopStart + u;
+  if (idx < 0 || idx >= arr.length || idx < loopStart || idx >= loopEnd) return 0;
+  const s = arr[idx];
+  if (loopLen < 4) return s;
+  const fadeN = Math.min(maxFadeFrames, Math.max(1, Math.floor(loopLen * 0.15)));
+  const dist = Math.min(u, loopLen - 1 - u);
+  if (dist < fadeN) {
+    const w = 0.5 * (1 - Math.cos((Math.PI * (dist + 0.5)) / fadeN));
+    return s * w;
+  }
+  return s;
 }
 
 /**
  * Coarse-to-fine normalized cross-correlation (NCC) search for the best WSOLA alignment offset.
- * Applies a small proximity penalty toward nominalStart so periodic signals smoothly
- * step across pitch periods without sticking to zero-lag autocorrelation at low rates.
+ * Strictly respects `[boundMin, boundEnd)` so samples outside the active selection never leak.
  */
 export function findBestWsolaOffset(
   mono: Float32Array,
@@ -149,21 +183,26 @@ export function findBestWsolaOffset(
   searchRadius: number,
   minStart: number,
   maxStart: number,
-  coarseStep: number
+  coarseStep: number,
+  boundMin = 0,
+  boundEnd = mono.length
 ): number {
   const clampedNominal = Math.max(minStart, Math.min(maxStart, Math.round(nominalStart)));
   const lo = Math.max(minStart, clampedNominal - searchRadius);
   const hi = Math.min(maxStart, clampedNominal + searchRadius);
   if (hi <= lo || templateLen <= 0) return clampedNominal;
 
-  const bufLen = mono.length;
+  const effMin = Math.max(0, boundMin);
+  const effEnd = Math.min(mono.length, boundEnd);
+  if (effEnd <= effMin) return clampedNominal;
+
   const invRadius = 1 / Math.max(1, searchRadius);
   const PROXIMITY_WEIGHT = 0.025;
 
   // Coarse reference energy check
   let refEnergyCoarse = 0;
   for (let j = 0; j < templateLen; j += coarseStep) {
-    const r = readSampleSafe(mono, refStart + j);
+    const r = readSampleBounded(mono, refStart + j, effMin, effEnd);
     refEnergyCoarse += r * r;
   }
   if (refEnergyCoarse < 1e-10) {
@@ -173,10 +212,11 @@ export function findBestWsolaOffset(
   // Stage 1: coarse search
   let bestCoarsePos = clampedNominal;
   let bestCoarseScore = -Infinity;
+  const refInBounds = refStart >= effMin && refStart + templateLen <= effEnd;
   for (let pos = lo; pos <= hi; pos += coarseStep) {
     let dot = 0;
     let candEnergy = 0;
-    if (refStart >= 0 && refStart + templateLen <= bufLen && pos >= 0 && pos + templateLen <= bufLen) {
+    if (refInBounds && pos >= effMin && pos + templateLen <= effEnd) {
       for (let j = 0; j < templateLen; j += coarseStep) {
         const r = mono[refStart + j];
         const c = mono[pos + j];
@@ -185,8 +225,8 @@ export function findBestWsolaOffset(
       }
     } else {
       for (let j = 0; j < templateLen; j += coarseStep) {
-        const r = readSampleSafe(mono, refStart + j);
-        const c = readSampleSafe(mono, pos + j);
+        const r = readSampleBounded(mono, refStart + j, effMin, effEnd);
+        const c = readSampleBounded(mono, pos + j, effMin, effEnd);
         dot += r * c;
         candEnergy += c * c;
       }
@@ -207,7 +247,7 @@ export function findBestWsolaOffset(
 
   let refEnergyFine = 0;
   for (let j = 0; j < templateLen; j += fineStride) {
-    const r = readSampleSafe(mono, refStart + j);
+    const r = readSampleBounded(mono, refStart + j, effMin, effEnd);
     refEnergyFine += r * r;
   }
   if (refEnergyFine < 1e-10) {
@@ -219,7 +259,7 @@ export function findBestWsolaOffset(
   for (let pos = fineLo; pos <= fineHi; pos++) {
     let dot = 0;
     let candEnergy = 0;
-    if (refStart >= 0 && refStart + templateLen <= bufLen && pos >= 0 && pos + templateLen <= bufLen) {
+    if (refInBounds && pos >= effMin && pos + templateLen <= effEnd) {
       for (let j = 0; j < templateLen; j += fineStride) {
         const r = mono[refStart + j];
         const c = mono[pos + j];
@@ -228,8 +268,8 @@ export function findBestWsolaOffset(
       }
     } else {
       for (let j = 0; j < templateLen; j += fineStride) {
-        const r = readSampleSafe(mono, refStart + j);
-        const c = readSampleSafe(mono, pos + j);
+        const r = readSampleBounded(mono, refStart + j, effMin, effEnd);
+        const c = readSampleBounded(mono, pos + j, effMin, effEnd);
         dot += r * c;
         candEnergy += c * c;
       }
@@ -249,7 +289,8 @@ export function findBestWsolaOffset(
 /**
  * Real-time streaming multi-channel WSOLA time-stretcher.
  * Uses a single mono correlation alignment across all channels (preserving stereo phase),
- * exact 50% Hann COLA overlap-add, seamless looping back to loopStartFrame, and live rate switching.
+ * exact 50% Hann COLA overlap-add, adaptive window sizing for ultra-short plosives,
+ * strict selection boundary isolation, seamless looping, and live rate switching.
  */
 export class WsolaStream {
   private channels: Float32Array[];
@@ -268,6 +309,7 @@ export class WsolaStream {
 
   private analysisPos: number;
   private prevCenter: number;
+  private hasLooped = false;
   private outChunk: Float32Array[];
   private outReadPos = 0;
   private outValidLen = 0;
@@ -281,12 +323,7 @@ export class WsolaStream {
     this.mono = opts.mono ?? downmixChannelsToMono(opts.channels);
     const params = computeWsolaParams(opts.sampleRate);
     this.sampleRate = params.sampleRate;
-    this.winSize = params.winSize;
-    this.hop = params.synthesisHop;
-    this.searchRadius = params.searchRadius;
     this.coarseStep = params.coarseStep;
-    this.win = createHannWindow(this.winSize);
-    this.edgeFadeFrames = Math.max(8, Math.min(this.hop, Math.round(this.sampleRate * 0.004)));
 
     this.startFrame = Math.round(opts.startFrame);
     this.endFrame = Math.round(opts.endFrame);
@@ -297,6 +334,35 @@ export class WsolaStream {
     this.loopStartFrame = rawLoopStart < this.endFrame ? rawLoopStart : this.startFrame;
     this.loop = Boolean(opts.loop);
     this.rate = clampPlaybackRate(opts.rate);
+
+    const activeSpan = Math.max(
+      0,
+      this.loop
+        ? Math.max(this.endFrame - this.startFrame, this.endFrame - this.loopStartFrame)
+        : this.endFrame - this.startFrame
+    );
+    const effectiveWinSize =
+      activeSpan > 0
+        ? Math.max(
+            32,
+            Math.min(params.winSize, Math.floor(activeSpan / Math.max(1, this.rate)) & ~1)
+          )
+        : params.winSize;
+
+    this.winSize = effectiveWinSize;
+    this.hop = effectiveWinSize >>> 1;
+    this.searchRadius =
+      effectiveWinSize < params.winSize
+        ? Math.max(
+            8,
+            Math.min(
+              params.searchRadius,
+              Math.round((params.searchRadius * effectiveWinSize) / params.winSize)
+            )
+          )
+        : params.searchRadius;
+    this.win = createHannWindow(this.winSize);
+    this.edgeFadeFrames = Math.max(4, Math.min(this.hop, Math.round(this.sampleRate * 0.004)));
 
     this.analysisPos = this.startFrame;
     this.prevCenter = this.startFrame;
@@ -330,8 +396,13 @@ export class WsolaStream {
     return this.ended;
   }
 
-  private readBoundedEndSample(ch: Float32Array, idx: number, boundEnd: number): number {
-    if (idx < 0 || idx >= ch.length || idx >= boundEnd) return 0;
+  private readBoundedEndSample(
+    ch: Float32Array,
+    idx: number,
+    boundMin: number,
+    boundEnd: number
+  ): number {
+    if (idx < boundMin || idx >= boundEnd || idx < 0 || idx >= ch.length) return 0;
     const distToEnd = boundEnd - idx;
     if (distToEnd <= this.edgeFadeFrames) {
       const fade = 0.5 * (1 - Math.cos((Math.PI * distToEnd) / this.edgeFadeFrames));
@@ -356,11 +427,18 @@ export class WsolaStream {
     const win = this.win;
     const stepFrames = hop * this.rate;
     const nextNominal = this.analysisPos + stepFrames;
+    const boundMin = this.hasLooped
+      ? Math.min(this.startFrame, this.loopStartFrame)
+      : this.startFrame;
+    const boundEnd = this.endFrame;
 
     // Case 1: Normal interior hop strictly before endFrame
-    if (nextNominal < this.endFrame) {
-      const minCand = Math.min(this.startFrame, this.loopStartFrame);
-      const maxCand = Math.max(minCand, this.endFrame - hop);
+    if (nextNominal < boundEnd) {
+      const minCand = boundMin;
+      const maxCand =
+        boundEnd - boundMin >= 2 * hop
+          ? boundEnd - 2 * hop
+          : Math.max(minCand, boundEnd - hop);
       const nomFirstHalf = Math.round(nextNominal) - hop;
       const bestFirstHalf = findBestWsolaOffset(
         this.mono,
@@ -370,23 +448,34 @@ export class WsolaStream {
         this.searchRadius,
         minCand,
         maxCand,
-        this.coarseStep
+        this.coarseStep,
+        boundMin,
+        boundEnd
       );
 
       for (let c = 0; c < nCh; c++) {
         const ch = this.channels[c];
         const dst = this.outChunk[c];
-        const len = ch.length;
+        const effMin = Math.max(0, boundMin);
+        const effEnd = Math.min(ch.length, boundEnd);
         const pStart = this.prevCenter;
-        if (pStart >= 0 && pStart + hop <= len && bestFirstHalf >= 0 && bestFirstHalf + hop <= len) {
+        if (
+          pStart >= effMin &&
+          pStart + hop <= effEnd &&
+          bestFirstHalf >= effMin &&
+          bestFirstHalf + hop <= effEnd
+        ) {
           for (let j = 0; j < hop; j++) {
             dst[j] = win[hop + j] * ch[pStart + j] + win[j] * ch[bestFirstHalf + j];
           }
         } else {
           for (let j = 0; j < hop; j++) {
-            dst[j] =
-              win[hop + j] * readSampleSafe(ch, pStart + j) +
-              win[j] * readSampleSafe(ch, bestFirstHalf + j);
+            const sPrev =
+              pStart + hop > boundEnd
+                ? this.readBoundedEndSample(ch, pStart + j, boundMin, boundEnd)
+                : readSampleBounded(ch, pStart + j, effMin, effEnd);
+            const sNext = readSampleBounded(ch, bestFirstHalf + j, effMin, effEnd);
+            dst[j] = win[hop + j] * sPrev + win[j] * sNext;
           }
         }
       }
@@ -398,62 +487,133 @@ export class WsolaStream {
     }
 
     // Case 2: Reached endFrame with looping enabled -> seamless Hann crossfade wrap to loopStartFrame
-    const loopLen = this.endFrame - this.loopStartFrame;
+    const loopLen = boundEnd - this.loopStartFrame;
     if (this.loop && loopLen > 0) {
-      const fracToEnd = Math.max(0, Math.min(1, (this.endFrame - this.analysisPos) / Math.max(1e-6, stepFrames)));
+      const preWrapMin = boundMin;
+      this.hasLooped = true;
+
+      const fracToEnd = Math.max(
+        0,
+        Math.min(1, (boundEnd - this.analysisPos) / Math.max(1e-6, stepFrames))
+      );
       this.pendingLoopWrapOffset = Math.round(fracToEnd * hop);
 
-      const overshoot = nextNominal - this.endFrame;
+      const overshoot = nextNominal - boundEnd;
       const wrappedNominal = this.loopStartFrame + (overshoot % loopLen);
-      const wrapFirstHalf = this.loopStartFrame;
 
-      for (let c = 0; c < nCh; c++) {
-        const ch = this.channels[c];
-        const dst = this.outChunk[c];
-        for (let j = 0; j < hop; j++) {
-          const tailSample = this.readBoundedEndSample(ch, this.prevCenter + j, this.endFrame);
-          const headIdx =
-            loopLen >= hop
-              ? wrapFirstHalf + j
-              : this.loopStartFrame + (j % loopLen);
-          const headSample = readSampleSafe(ch, headIdx);
-          dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+      if (loopLen >= 2 * hop) {
+        const wrapRadius = Math.min(this.searchRadius, Math.floor(loopLen / 4));
+        const wrapMax = Math.max(this.loopStartFrame, boundEnd - 2 * hop);
+        const wrapFirstHalf = findBestWsolaOffset(
+          this.mono,
+          this.prevCenter,
+          this.loopStartFrame,
+          hop,
+          wrapRadius,
+          this.loopStartFrame,
+          wrapMax,
+          this.coarseStep,
+          this.loopStartFrame,
+          boundEnd
+        );
+
+        const tailFitsClean = this.prevCenter >= preWrapMin && this.prevCenter + hop <= boundEnd;
+        for (let c = 0; c < nCh; c++) {
+          const ch = this.channels[c];
+          const dst = this.outChunk[c];
+          for (let j = 0; j < hop; j++) {
+            const tailSample = tailFitsClean
+              ? readSampleBounded(ch, this.prevCenter + j, preWrapMin, boundEnd)
+              : this.readBoundedEndSample(ch, this.prevCenter + j, preWrapMin, boundEnd);
+            const headSample = readSampleBounded(ch, wrapFirstHalf + j, this.loopStartFrame, boundEnd);
+            dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+          }
         }
+        this.prevCenter = wrapFirstHalf + hop;
+      } else {
+        for (let c = 0; c < nCh; c++) {
+          const ch = this.channels[c];
+          const dst = this.outChunk[c];
+          for (let j = 0; j < hop; j++) {
+            const tailSample =
+              this.prevCenter + j < boundEnd
+                ? this.readBoundedEndSample(ch, this.prevCenter + j, preWrapMin, boundEnd)
+                : readLoopedTileSample(
+                    ch,
+                    this.loopStartFrame,
+                    boundEnd,
+                    this.prevCenter + j,
+                    this.edgeFadeFrames
+                  );
+            const headSample = readLoopedTileSample(
+              ch,
+              this.loopStartFrame,
+              boundEnd,
+              this.loopStartFrame + j,
+              this.edgeFadeFrames
+            );
+            dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+          }
+        }
+        this.prevCenter = this.loopStartFrame + (hop % loopLen);
       }
 
-      this.prevCenter =
-        loopLen >= hop
-          ? wrapFirstHalf + hop
-          : this.loopStartFrame + (hop % loopLen);
       this.analysisPos = wrappedNominal;
       this.outValidLen = hop;
       return;
     }
 
-    // Case 3: Non-looping end -> emit remaining exact duration with smooth cosine fade-out
-    const remainingInput = Math.max(0, this.endFrame - this.analysisPos);
+    // Case 3: Non-looping end -> preserve final burst transient at fast rates + smooth micro fade-out
+    const remainingInput = Math.max(0, boundEnd - this.analysisPos);
     const remainingOut = Math.max(0, Math.min(hop, Math.round(remainingInput / this.rate)));
     if (remainingOut <= 0) {
       this.ended = true;
       return;
     }
 
-    const fadeLen = Math.min(remainingOut, this.edgeFadeFrames);
-    const fadeStart = remainingOut - fadeLen;
-    for (let c = 0; c < nCh; c++) {
-      const ch = this.channels[c];
-      const dst = this.outChunk[c];
-      for (let j = 0; j < remainingOut; j++) {
-        let s = readSampleSafe(ch, this.prevCenter + j);
-        if (j >= fadeStart && fadeLen > 0) {
-          const t = (j - fadeStart) / fadeLen;
-          s *= 0.5 * (1 + Math.cos(Math.PI * t));
+    const useTailBlend = this.rate > 1.0 && this.prevCenter + remainingOut < boundEnd;
+    if (useTailBlend) {
+      const tailStart = Math.max(boundMin, boundEnd - remainingOut);
+      const fadeLen = Math.min(this.edgeFadeFrames, Math.max(2, Math.floor(remainingOut * 0.25)));
+      const fadeStart = remainingOut - fadeLen;
+      for (let c = 0; c < nCh; c++) {
+        const ch = this.channels[c];
+        const dst = this.outChunk[c];
+        for (let j = 0; j < remainingOut; j++) {
+          const alpha = remainingOut > 1 ? j / (remainingOut - 1) : 1;
+          const wHead = 0.5 * (1 + Math.cos(Math.PI * alpha));
+          const wTail = 1 - wHead;
+          const sHead = readSampleBounded(ch, this.prevCenter + j, boundMin, boundEnd);
+          const sTail = readSampleBounded(ch, tailStart + j, boundMin, boundEnd);
+          let s = wHead * sHead + wTail * sTail;
+          if (j >= fadeStart && fadeLen > 0) {
+            const t = (j - fadeStart + 1) / (fadeLen + 1);
+            s *= 0.5 * (1 + Math.cos(Math.PI * t));
+          }
+          dst[j] = s;
         }
-        dst[j] = s;
+      }
+    } else {
+      const fadeLen = Math.min(remainingOut, this.edgeFadeFrames);
+      const fadeStart = remainingOut - fadeLen;
+      const tailHitsBound = this.prevCenter + remainingOut > boundEnd;
+      for (let c = 0; c < nCh; c++) {
+        const ch = this.channels[c];
+        const dst = this.outChunk[c];
+        for (let j = 0; j < remainingOut; j++) {
+          let s = tailHitsBound
+            ? this.readBoundedEndSample(ch, this.prevCenter + j, boundMin, boundEnd)
+            : readSampleBounded(ch, this.prevCenter + j, boundMin, boundEnd);
+          if (j >= fadeStart && fadeLen > 0) {
+            const t = (j - fadeStart + 1) / (fadeLen + 1);
+            s *= 0.5 * (1 + Math.cos(Math.PI * t));
+          }
+          dst[j] = s;
+        }
       }
     }
 
-    this.analysisPos = this.endFrame;
+    this.analysisPos = boundEnd;
     this.outValidLen = remainingOut;
     this.finishAfterChunk = true;
   }
@@ -531,7 +691,10 @@ export function wsolaTimeStretch(
   const safeRate = clampPlaybackRate(rate);
   const totalLen = channels[0].length;
   const startFrame = Math.max(0, Math.min(totalLen, Math.round(options?.startFrame ?? 0)));
-  const endFrame = Math.max(startFrame, Math.min(totalLen, Math.round(options?.endFrame ?? totalLen)));
+  const endFrame = Math.max(
+    startFrame,
+    Math.min(totalLen, Math.round(options?.endFrame ?? totalLen))
+  );
   const inputSpan = endFrame - startFrame;
   if (inputSpan <= 0) {
     return channels.map(() => new Float32Array(0));
@@ -595,8 +758,25 @@ function clampRate(v) {
   return Math.max(MIN_RATE, Math.min(MAX_RATE, v));
 }
 
-function readSafe(arr, idx) {
-  return idx >= 0 && idx < arr.length ? arr[idx] : 0;
+function readBounded(arr, idx, boundMin, boundEnd) {
+  if (idx < boundMin || idx >= boundEnd || idx < 0 || idx >= arr.length) return 0;
+  return arr[idx];
+}
+
+function readLoopedTile(arr, loopStart, loopEnd, rawIdx, maxFadeFrames) {
+  const loopLen = loopEnd - loopStart;
+  if (loopLen <= 0 || arr.length === 0) return 0;
+  const u = (((rawIdx - loopStart) % loopLen) + loopLen) % loopLen;
+  const idx = loopStart + u;
+  if (idx < 0 || idx >= arr.length || idx < loopStart || idx >= loopEnd) return 0;
+  const s = arr[idx];
+  if (loopLen < 4) return s;
+  const fadeN = Math.min(maxFadeFrames, Math.max(1, Math.floor(loopLen * 0.15)));
+  const dist = Math.min(u, loopLen - 1 - u);
+  if (dist < fadeN) {
+    return s * 0.5 * (1 - Math.cos((Math.PI * (dist + 0.5)) / fadeN));
+  }
+  return s;
 }
 
 function createHann(winSize) {
@@ -608,18 +788,22 @@ function createHann(winSize) {
   return win;
 }
 
-function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius, minStart, maxStart, coarseStep) {
+function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius, minStart, maxStart, coarseStep, boundMin, boundEnd) {
   const clampedNom = Math.max(minStart, Math.min(maxStart, Math.round(nominalStart)));
   const lo = Math.max(minStart, clampedNom - searchRadius);
   const hi = Math.min(maxStart, clampedNom + searchRadius);
   if (hi <= lo || templateLen <= 0) return clampedNom;
 
-  const bufLen = mono.length;
+  const effMin = Math.max(0, boundMin);
+  const effEnd = Math.min(mono.length, boundEnd);
+  if (effEnd <= effMin) return clampedNom;
+
   const invRadius = 1 / Math.max(1, searchRadius);
+  const refInBounds = refStart >= effMin && refStart + templateLen <= effEnd;
 
   let refEnergyCoarse = 0;
   for (let j = 0; j < templateLen; j += coarseStep) {
-    const r = readSafe(mono, refStart + j);
+    const r = readBounded(mono, refStart + j, effMin, effEnd);
     refEnergyCoarse += r * r;
   }
   if (refEnergyCoarse < 1e-10) return clampedNom;
@@ -629,7 +813,7 @@ function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius,
   for (let pos = lo; pos <= hi; pos += coarseStep) {
     let dot = 0;
     let candEnergy = 0;
-    if (refStart >= 0 && refStart + templateLen <= bufLen && pos >= 0 && pos + templateLen <= bufLen) {
+    if (refInBounds && pos >= effMin && pos + templateLen <= effEnd) {
       for (let j = 0; j < templateLen; j += coarseStep) {
         const r = mono[refStart + j];
         const c = mono[pos + j];
@@ -638,8 +822,8 @@ function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius,
       }
     } else {
       for (let j = 0; j < templateLen; j += coarseStep) {
-        const r = readSafe(mono, refStart + j);
-        const c = readSafe(mono, pos + j);
+        const r = readBounded(mono, refStart + j, effMin, effEnd);
+        const c = readBounded(mono, pos + j, effMin, effEnd);
         dot += r * c;
         candEnergy += c * c;
       }
@@ -658,7 +842,7 @@ function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius,
 
   let refEnergyFine = 0;
   for (let j = 0; j < templateLen; j += fineStride) {
-    const r = readSafe(mono, refStart + j);
+    const r = readBounded(mono, refStart + j, effMin, effEnd);
     refEnergyFine += r * r;
   }
   if (refEnergyFine < 1e-10) return bestCoarsePos;
@@ -668,7 +852,7 @@ function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius,
   for (let pos = fineLo; pos <= fineHi; pos++) {
     let dot = 0;
     let candEnergy = 0;
-    if (refStart >= 0 && refStart + templateLen <= bufLen && pos >= 0 && pos + templateLen <= bufLen) {
+    if (refInBounds && pos >= effMin && pos + templateLen <= effEnd) {
       for (let j = 0; j < templateLen; j += fineStride) {
         const r = mono[refStart + j];
         const c = mono[pos + j];
@@ -677,8 +861,8 @@ function findBestOffset(mono, refStart, nominalStart, templateLen, searchRadius,
       }
     } else {
       for (let j = 0; j < templateLen; j += fineStride) {
-        const r = readSafe(mono, refStart + j);
-        const c = readSafe(mono, pos + j);
+        const r = readBounded(mono, refStart + j, effMin, effEnd);
+        const c = readBounded(mono, pos + j, effMin, effEnd);
         dot += r * c;
         candEnergy += c * c;
       }
@@ -704,12 +888,14 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
     this.mono = null;
     this.sr = sampleRate;
     const rawWin = Math.max(64, Math.round(this.sr * 0.026));
-    this.winSize = (rawWin & 1) === 0 ? rawWin : rawWin + 1;
-    this.hop = this.winSize >>> 1;
-    this.searchRadius = Math.max(32, Math.round(this.sr * 0.0125));
+    this.baseWinSize = (rawWin & 1) === 0 ? rawWin : rawWin + 1;
+    this.baseSearchRadius = Math.max(32, Math.round(this.sr * 0.0125));
     this.coarseStep = Math.max(1, Math.round(this.sr / 8000));
+    this.winSize = this.baseWinSize;
+    this.hop = this.winSize >>> 1;
+    this.searchRadius = this.baseSearchRadius;
     this.win = createHann(this.winSize);
-    this.edgeFadeFrames = Math.max(8, Math.min(this.hop, Math.round(this.sr * 0.004)));
+    this.edgeFadeFrames = Math.max(4, Math.min(this.hop, Math.round(this.sr * 0.004)));
 
     this.startFrame = 0;
     this.endFrame = 0;
@@ -721,6 +907,7 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
 
     this.analysisPos = 0;
     this.prevCenter = 0;
+    this.hasLooped = false;
     this.outChunk = null;
     this.outReadPos = 0;
     this.outValidLen = 0;
@@ -743,8 +930,30 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
         this.rate = clampRate(msg.rate);
         this.targetStartCtxTime = typeof msg.targetStartCtxTime === 'number' ? msg.targetStartCtxTime : currentTime;
 
+        const activeSpan = Math.max(
+          0,
+          this.loop
+            ? Math.max(this.endFrame - this.startFrame, this.endFrame - this.loopStartFrame)
+            : this.endFrame - this.startFrame
+        );
+        const effWin =
+          activeSpan > 0
+            ? Math.max(32, Math.min(this.baseWinSize, Math.floor(activeSpan / Math.max(1, this.rate)) & ~1))
+            : this.baseWinSize;
+        if (effWin !== this.winSize) {
+          this.winSize = effWin;
+          this.hop = effWin >>> 1;
+          this.searchRadius =
+            effWin < this.baseWinSize
+              ? Math.max(8, Math.min(this.baseSearchRadius, Math.round((this.baseSearchRadius * effWin) / this.baseWinSize)))
+              : this.baseSearchRadius;
+          this.win = createHann(this.winSize);
+          this.edgeFadeFrames = Math.max(4, Math.min(this.hop, Math.round(this.sr * 0.004)));
+        }
+
         this.analysisPos = this.startFrame;
         this.prevCenter = this.startFrame;
+        this.hasLooped = false;
         const nCh = this.channels ? this.channels.length : 1;
         this.outChunk = [];
         for (let c = 0; c < nCh; c++) {
@@ -761,16 +970,16 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
         const nextRate = clampRate(msg.rate);
         if (Math.abs(nextRate - this.rate) >= 1e-6) {
           const unreadFrames = Math.max(0, this.outValidLen - this.outReadPos);
-          const curFrame = Math.max(
-            Math.min(this.startFrame, this.loopStartFrame),
-            this.analysisPos - unreadFrames * this.rate
-          );
+          const boundMin = this.hasLooped
+            ? Math.min(this.startFrame, this.loopStartFrame)
+            : this.startFrame;
+          const anchorFrame = Math.max(boundMin, Math.min(this.endFrame, this.analysisPos));
           this.rate = nextRate;
           if (this.active && this.startedNotified && !this.ended) {
             this.port.postMessage({
               type: 'rateChanged',
-              ctxTime: currentTime,
-              mediaTime: this.sliceOriginSec + curFrame / this.sr,
+              ctxTime: currentTime + unreadFrames / this.sr,
+              mediaTime: this.sliceOriginSec + anchorFrame / this.sr,
               rate: this.rate
             });
           }
@@ -790,8 +999,8 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
     };
   }
 
-  readBoundedEnd(ch, idx, boundEnd) {
-    if (idx < 0 || idx >= ch.length || idx >= boundEnd) return 0;
+  readBoundedEnd(ch, idx, boundMin, boundEnd) {
+    if (idx < boundMin || idx >= boundEnd || idx < 0 || idx >= ch.length) return 0;
     const dist = boundEnd - idx;
     if (dist <= this.edgeFadeFrames) {
       const fade = 0.5 * (1 - Math.cos((Math.PI * dist) / this.edgeFadeFrames));
@@ -815,10 +1024,17 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
     const win = this.win;
     const stepFrames = hop * this.rate;
     const nextNominal = this.analysisPos + stepFrames;
+    const boundMin = this.hasLooped
+      ? Math.min(this.startFrame, this.loopStartFrame)
+      : this.startFrame;
+    const boundEnd = this.endFrame;
 
-    if (nextNominal < this.endFrame) {
-      const minCand = Math.min(this.startFrame, this.loopStartFrame);
-      const maxCand = Math.max(minCand, this.endFrame - hop);
+    if (nextNominal < boundEnd) {
+      const minCand = boundMin;
+      const maxCand =
+        boundEnd - boundMin >= 2 * hop
+          ? boundEnd - 2 * hop
+          : Math.max(minCand, boundEnd - hop);
       const nomFirstHalf = Math.round(nextNominal) - hop;
       const bestFirstHalf = findBestOffset(
         this.mono,
@@ -828,21 +1044,34 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
         this.searchRadius,
         minCand,
         maxCand,
-        this.coarseStep
+        this.coarseStep,
+        boundMin,
+        boundEnd
       );
 
       for (let c = 0; c < nCh; c++) {
         const ch = this.channels[c];
         const dst = this.outChunk[c];
-        const len = ch.length;
+        const effMin = Math.max(0, boundMin);
+        const effEnd = Math.min(ch.length, boundEnd);
         const pStart = this.prevCenter;
-        if (pStart >= 0 && pStart + hop <= len && bestFirstHalf >= 0 && bestFirstHalf + hop <= len) {
+        if (
+          pStart >= effMin &&
+          pStart + hop <= effEnd &&
+          bestFirstHalf >= effMin &&
+          bestFirstHalf + hop <= effEnd
+        ) {
           for (let j = 0; j < hop; j++) {
             dst[j] = win[hop + j] * ch[pStart + j] + win[j] * ch[bestFirstHalf + j];
           }
         } else {
           for (let j = 0; j < hop; j++) {
-            dst[j] = win[hop + j] * readSafe(ch, pStart + j) + win[j] * readSafe(ch, bestFirstHalf + j);
+            const sPrev =
+              pStart + hop > boundEnd
+                ? this.readBoundedEnd(ch, pStart + j, boundMin, boundEnd)
+                : readBounded(ch, pStart + j, effMin, effEnd);
+            const sNext = readBounded(ch, bestFirstHalf + j, effMin, effEnd);
+            dst[j] = win[hop + j] * sPrev + win[j] * sNext;
           }
         }
       }
@@ -853,54 +1082,122 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
       return;
     }
 
-    const loopLen = this.endFrame - this.loopStartFrame;
+    const loopLen = boundEnd - this.loopStartFrame;
     if (this.loop && loopLen > 0) {
-      const frac = Math.max(0, Math.min(1, (this.endFrame - this.analysisPos) / Math.max(1e-6, stepFrames)));
-      this.pendingLoopWrapOffset = Math.round(frac * hop);
-      const overshoot = nextNominal - this.endFrame;
-      const wrappedNominal = this.loopStartFrame + (overshoot % loopLen);
-      const wrapFirstHalf = this.loopStartFrame;
+      const preWrapMin = boundMin;
+      this.hasLooped = true;
 
-      for (let c = 0; c < nCh; c++) {
-        const ch = this.channels[c];
-        const dst = this.outChunk[c];
-        for (let j = 0; j < hop; j++) {
-          const tailSample = this.readBoundedEnd(ch, this.prevCenter + j, this.endFrame);
-          const headIdx = loopLen >= hop ? wrapFirstHalf + j : this.loopStartFrame + (j % loopLen);
-          const headSample = readSafe(ch, headIdx);
-          dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+      const frac = Math.max(0, Math.min(1, (boundEnd - this.analysisPos) / Math.max(1e-6, stepFrames)));
+      this.pendingLoopWrapOffset = Math.round(frac * hop);
+      const overshoot = nextNominal - boundEnd;
+      const wrappedNominal = this.loopStartFrame + (overshoot % loopLen);
+
+      if (loopLen >= 2 * hop) {
+        const wrapRadius = Math.min(this.searchRadius, Math.floor(loopLen / 4));
+        const wrapMax = Math.max(this.loopStartFrame, boundEnd - 2 * hop);
+        const wrapFirstHalf = findBestOffset(
+          this.mono,
+          this.prevCenter,
+          this.loopStartFrame,
+          hop,
+          wrapRadius,
+          this.loopStartFrame,
+          wrapMax,
+          this.coarseStep,
+          this.loopStartFrame,
+          boundEnd
+        );
+
+        const tailFitsClean = this.prevCenter >= preWrapMin && this.prevCenter + hop <= boundEnd;
+        for (let c = 0; c < nCh; c++) {
+          const ch = this.channels[c];
+          const dst = this.outChunk[c];
+          for (let j = 0; j < hop; j++) {
+            const tailSample = tailFitsClean
+              ? readBounded(ch, this.prevCenter + j, preWrapMin, boundEnd)
+              : this.readBoundedEnd(ch, this.prevCenter + j, preWrapMin, boundEnd);
+            const headSample = readBounded(ch, wrapFirstHalf + j, this.loopStartFrame, boundEnd);
+            dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+          }
         }
+        this.prevCenter = wrapFirstHalf + hop;
+      } else {
+        for (let c = 0; c < nCh; c++) {
+          const ch = this.channels[c];
+          const dst = this.outChunk[c];
+          for (let j = 0; j < hop; j++) {
+            const tailSample =
+              this.prevCenter + j < boundEnd
+                ? this.readBoundedEnd(ch, this.prevCenter + j, preWrapMin, boundEnd)
+                : readLoopedTile(ch, this.loopStartFrame, boundEnd, this.prevCenter + j, this.edgeFadeFrames);
+            const headSample = readLoopedTile(
+              ch,
+              this.loopStartFrame,
+              boundEnd,
+              this.loopStartFrame + j,
+              this.edgeFadeFrames
+            );
+            dst[j] = win[hop + j] * tailSample + win[j] * headSample;
+          }
+        }
+        this.prevCenter = this.loopStartFrame + (hop % loopLen);
       }
 
-      this.prevCenter = loopLen >= hop ? wrapFirstHalf + hop : this.loopStartFrame + (hop % loopLen);
       this.analysisPos = wrappedNominal;
       this.outValidLen = hop;
       return;
     }
 
-    const remainingInput = Math.max(0, this.endFrame - this.analysisPos);
+    const remainingInput = Math.max(0, boundEnd - this.analysisPos);
     const remainingOut = Math.max(0, Math.min(hop, Math.round(remainingInput / this.rate)));
     if (remainingOut <= 0) {
       this.ended = true;
       return;
     }
 
-    const fadeLen = Math.min(remainingOut, this.edgeFadeFrames);
-    const fadeStart = remainingOut - fadeLen;
-    for (let c = 0; c < nCh; c++) {
-      const ch = this.channels[c];
-      const dst = this.outChunk[c];
-      for (let j = 0; j < remainingOut; j++) {
-        let s = readSafe(ch, this.prevCenter + j);
-        if (j >= fadeStart && fadeLen > 0) {
-          const t = (j - fadeStart) / fadeLen;
-          s *= 0.5 * (1 + Math.cos(Math.PI * t));
+    const useTailBlend = this.rate > 1.0 && this.prevCenter + remainingOut < boundEnd;
+    if (useTailBlend) {
+      const tailStart = Math.max(boundMin, boundEnd - remainingOut);
+      const fadeLen = Math.min(this.edgeFadeFrames, Math.max(2, Math.floor(remainingOut * 0.25)));
+      const fadeStart = remainingOut - fadeLen;
+      for (let c = 0; c < nCh; c++) {
+        const ch = this.channels[c];
+        const dst = this.outChunk[c];
+        for (let j = 0; j < remainingOut; j++) {
+          const alpha = remainingOut > 1 ? j / (remainingOut - 1) : 1;
+          const wHead = 0.5 * (1 + Math.cos(Math.PI * alpha));
+          const wTail = 1 - wHead;
+          const sHead = readBounded(ch, this.prevCenter + j, boundMin, boundEnd);
+          const sTail = readBounded(ch, tailStart + j, boundMin, boundEnd);
+          let s = wHead * sHead + wTail * sTail;
+          if (j >= fadeStart && fadeLen > 0) {
+            const t = (j - fadeStart + 1) / (fadeLen + 1);
+            s *= 0.5 * (1 + Math.cos(Math.PI * t));
+          }
+          dst[j] = s;
         }
-        dst[j] = s;
+      }
+    } else {
+      const fadeLen = Math.min(remainingOut, this.edgeFadeFrames);
+      const fadeStart = remainingOut - fadeLen;
+      const tailHitsBound = this.prevCenter + remainingOut > boundEnd;
+      for (let c = 0; c < nCh; c++) {
+        const ch = this.channels[c];
+        const dst = this.outChunk[c];
+        for (let j = 0; j < remainingOut; j++) {
+          let s = tailHitsBound
+            ? this.readBoundedEnd(ch, this.prevCenter + j, boundMin, boundEnd)
+            : readBounded(ch, this.prevCenter + j, boundMin, boundEnd);
+          if (j >= fadeStart && fadeLen > 0) {
+            const t = (j - fadeStart + 1) / (fadeLen + 1);
+            s *= 0.5 * (1 + Math.cos(Math.PI * t));
+          }
+          dst[j] = s;
+        }
       }
     }
 
-    this.analysisPos = this.endFrame;
+    this.analysisPos = boundEnd;
     this.outValidLen = remainingOut;
     this.finishAfterChunk = true;
   }
@@ -930,7 +1227,8 @@ class TGridWsolaProcessor extends AudioWorkletProcessor {
       this.startedNotified = true;
       this.port.postMessage({
         type: 'started',
-        ctxTime: currentTime + startOffset / this.sr
+        ctxTime: currentTime + startOffset / this.sr,
+        rate: this.rate
       });
     }
 
