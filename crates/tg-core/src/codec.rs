@@ -4,6 +4,10 @@ use crate::model::{
 };
 use crate::CoreError;
 
+const MAX_INITIAL_CAPACITY: usize = 4096;
+const MAX_COLLECTION_DEPTH: usize = 32;
+const MAX_SOUND_CHANNELS: usize = 4096;
+
 const WIN1252_HIGH: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
@@ -56,11 +60,16 @@ pub fn escape_praat_str(s: &str) -> String {
     out
 }
 
-fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> String {
+fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Result<String, CoreError> {
+    if bytes.len() % 2 != 0 {
+        return Err(CoreError::Parse(
+            "Invalid UTF-16 input: odd byte length".into(),
+        ));
+    }
     let count = bytes.len() / 2;
     let mut units = Vec::with_capacity(count);
-    for i in 0..count {
-        let pair = [bytes[i * 2], bytes[i * 2 + 1]];
+    for chunk in bytes.chunks_exact(2) {
+        let pair = [chunk[0], chunk[1]];
         let u = if big_endian {
             u16::from_be_bytes(pair)
         } else {
@@ -68,7 +77,8 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> String {
         };
         units.push(u);
     }
-    let decoded = String::from_utf16_lossy(&units);
+    let decoded = String::from_utf16(&units)
+        .map_err(|_| CoreError::Parse("Invalid UTF-16 surrogate sequence".into()))?;
     // Normalize \r\u0085, \r\n, \r, \u0085, \u000C, \u2028, \u2029 -> \n
     let mut out = String::with_capacity(decoded.len());
     let mut chars = decoded.chars().peekable();
@@ -84,7 +94,36 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> String {
             _ => out.push(c),
         }
     }
-    out
+    Ok(out)
+}
+
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 2 || !bytes.contains(&0) {
+        return None;
+    }
+    let scan_window = |limit: usize| -> (usize, usize) {
+        let mut be_ascii = 0usize;
+        let mut le_ascii = 0usize;
+        for pair in bytes[..bytes.len().min(limit)].chunks_exact(2) {
+            if pair[0] == 0 && pair[1] != 0 && pair[1] < 0x80 {
+                be_ascii += 1;
+            } else if pair[1] == 0 && pair[0] != 0 && pair[0] < 0x80 {
+                le_ascii += 1;
+            }
+        }
+        (be_ascii, le_ascii)
+    };
+    let (mut be_ascii, mut le_ascii) = scan_window(64);
+    if be_ascii == 0 && le_ascii == 0 {
+        (be_ascii, le_ascii) = scan_window(256);
+    }
+    if be_ascii > le_ascii {
+        Some(true)
+    } else if le_ascii > be_ascii {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn decode_win1252(bytes: &[u8]) -> String {
@@ -115,32 +154,26 @@ fn normalize_crlf(s: &str) -> String {
     out
 }
 
-pub fn decode_praat_text_bytes(bytes: &[u8]) -> String {
+pub fn decode_praat_text_bytes(bytes: &[u8]) -> Result<String, CoreError> {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         return decode_utf16_bytes(&bytes[2..], true);
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         return decode_utf16_bytes(&bytes[2..], false);
     }
-    let start = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        3
-    } else {
-        0
-    };
-    let slice = &bytes[start..];
-    let has_nul = slice.contains(&0);
-    let cleaned_vec;
-    let clean = if has_nul {
-        cleaned_vec = slice.iter().copied().filter(|&b| b != 0).collect::<Vec<u8>>();
-        cleaned_vec.as_slice()
-    } else {
-        slice
-    };
-    let text = match std::str::from_utf8(clean) {
+    let has_utf8_bom =
+        bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+    let slice = if has_utf8_bom { &bytes[3..] } else { bytes };
+    if !has_utf8_bom {
+        if let Some(big_endian) = detect_bomless_utf16(slice) {
+            return decode_utf16_bytes(slice, big_endian);
+        }
+    }
+    let text = match std::str::from_utf8(slice) {
         Ok(s) => s.to_string(),
-        Err(_) => decode_win1252(clean),
+        Err(_) => decode_win1252(slice),
     };
-    normalize_crlf(&text)
+    Ok(normalize_crlf(&text))
 }
 
 /* ============================================================================
@@ -183,7 +216,41 @@ impl AbcioTextScanner {
         false
     }
 
+    fn remaining_chars(&self) -> usize {
+        self.chars.len().saturating_sub(self.pos)
+    }
+
+    fn check_count(
+        &self,
+        count: i32,
+        min_chars_per_item: usize,
+        label: &str,
+    ) -> Result<usize, CoreError> {
+        if count < 0 {
+            return Err(CoreError::Parse(format!("Negative {label}")));
+        }
+        let n = count as usize;
+        if min_chars_per_item > 0 {
+            let max_possible = self.remaining_chars() / min_chars_per_item;
+            if n > max_possible {
+                return Err(CoreError::Parse(format!(
+                    "{label} ({n}) exceeds remaining text input"
+                )));
+            }
+        }
+        Ok(n)
+    }
+
     fn scan_to_start(&mut self, valid: &str, err_starts: &str) -> Result<char, CoreError> {
+        self.scan_to_start_inner(valid, err_starts, false)
+    }
+
+    fn scan_to_start_inner(
+        &mut self,
+        valid: &str,
+        err_starts: &str,
+        reject_nonfinite_labels: bool,
+    ) -> Result<char, CoreError> {
         let n = self.chars.len();
         loop {
             if self.pos >= n {
@@ -213,8 +280,20 @@ impl AbcioTextScanner {
                 )));
             }
             // Skip label word until whitespace
+            let word_start = self.pos - 1;
             loop {
                 if self.pos >= n {
+                    if reject_nonfinite_labels {
+                        let len = n - word_start;
+                        if len == 3 || len == 8 {
+                            let label: String = self.chars[word_start..n].iter().collect();
+                            if is_nonfinite_keyword(&label) {
+                                return Err(CoreError::Parse(format!(
+                                    "Non-finite floating-point token: {label}"
+                                )));
+                            }
+                        }
+                    }
                     return Err(CoreError::Parse(
                         "Early end of text after label word".into(),
                     ));
@@ -222,6 +301,18 @@ impl AbcioTextScanner {
                 let nc = self.chars[self.pos];
                 self.pos += 1;
                 if is_praat_space(nc) {
+                    if reject_nonfinite_labels {
+                        let word_end = self.pos - 1;
+                        let len = word_end - word_start;
+                        if len == 3 || len == 8 {
+                            let label: String = self.chars[word_start..word_end].iter().collect();
+                            if is_nonfinite_keyword(&label) {
+                                return Err(CoreError::Parse(format!(
+                                    "Non-finite floating-point token: {label}"
+                                )));
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -334,23 +425,41 @@ impl AbcioTextScanner {
 
     fn read_r64(&mut self) -> Result<f64, CoreError> {
         let word = loop {
-            let first = self.scan_to_start("0123456789+-", "\"<")?;
+            let first = self.scan_to_start_inner("0123456789+-.", "\"<", true)?;
             let w = self.read_numeric_word(first)?;
             if w != "+" {
                 break w;
             }
         };
         if let Some(slash) = word.find('/') {
-            let num = melder_atof(&word[..slash]);
-            let den = melder_atof(&word[slash + 1..]);
-            if !num.is_finite() || !den.is_finite() || den == 0.0 {
-                return Ok(f64::NAN);
+            if word[slash + 1..].contains('/') {
+                return Err(CoreError::Parse(format!(
+                    "Invalid rational floating-point token: {word}"
+                )));
+            }
+            let num = melder_atof(&word[..slash])?;
+            let den = melder_atof(&word[slash + 1..])?;
+            if den == 0.0 {
+                return Err(CoreError::Parse(format!(
+                    "Division by zero in floating-point token: {word}"
+                )));
             }
             let r = num / den;
-            return Ok(if r.is_finite() { r } else { f64::NAN });
+            if !r.is_finite() {
+                return Err(CoreError::Parse(format!(
+                    "Non-finite rational floating-point value: {word}"
+                )));
+            }
+            return Ok(r);
         }
-        Ok(melder_atof(&word))
+        melder_atof(&word)
     }
+}
+
+fn is_nonfinite_keyword(word: &str) -> bool {
+    word.eq_ignore_ascii_case("nan")
+        || word.eq_ignore_ascii_case("inf")
+        || word.eq_ignore_ascii_case("infinity")
 }
 
 fn is_valid_int_word(w: &str) -> bool {
@@ -441,14 +550,18 @@ fn is_valid_dec_float(token: &str) -> bool {
     while i < n && bytes[i].is_ascii_digit() {
         i += 1;
     }
-    if i == int_start {
-        return false;
-    }
+    let has_int_digits = i > int_start;
+    let mut has_frac_digits = false;
     if i < n && bytes[i] == b'.' {
         i += 1;
+        let frac_start = i;
         while i < n && bytes[i].is_ascii_digit() {
             i += 1;
         }
+        has_frac_digits = i > frac_start;
+    }
+    if !has_int_digits && !has_frac_digits {
+        return false;
     }
     if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
         i += 1;
@@ -469,9 +582,9 @@ fn is_valid_dec_float(token: &str) -> bool {
     i == n
 }
 
-fn melder_atof(token: &str) -> f64 {
+fn melder_atof(token: &str) -> Result<f64, CoreError> {
     if token.is_empty() {
-        return f64::NAN;
+        return Err(CoreError::Parse("Empty floating-point token".into()));
     }
     let bytes = token.as_bytes();
     let idx = if bytes[0] == b'+' || bytes[0] == b'-' {
@@ -479,32 +592,37 @@ fn melder_atof(token: &str) -> f64 {
     } else {
         0
     };
-    if idx >= bytes.len() || !bytes[idx].is_ascii_digit() {
-        return f64::NAN;
+    if idx >= bytes.len() || (!bytes[idx].is_ascii_digit() && bytes[idx] != b'.') {
+        return Err(CoreError::Parse(format!(
+            "Invalid floating-point token: {token}"
+        )));
     }
     if token[idx..].starts_with("0x") || token[idx..].starts_with("0X") {
-        return parse_hex_float(token).unwrap_or(f64::NAN);
+        return parse_hex_float(token).ok_or_else(|| {
+            CoreError::Parse(format!("Invalid hex floating-point token: {token}"))
+        });
     }
     if !is_valid_dec_float(token) {
-        return f64::NAN;
+        return Err(CoreError::Parse(format!(
+            "Invalid floating-point token: {token}"
+        )));
     }
     let (core, pct) = match token.strip_suffix('%') {
         Some(c) => (c, true),
         None => (token, false),
     };
-    match core.parse::<f64>() {
-        Ok(mut v) => {
-            if pct {
-                v *= 0.01;
-            }
-            if v.is_finite() {
-                v
-            } else {
-                f64::NAN
-            }
-        }
-        Err(_) => f64::NAN,
+    let mut v = core
+        .parse::<f64>()
+        .map_err(|_| CoreError::Parse(format!("Invalid floating-point token: {token}")))?;
+    if pct {
+        v *= 0.01;
     }
+    if !v.is_finite() {
+        return Err(CoreError::Parse(format!(
+            "Non-finite floating-point value: {token}"
+        )));
+    }
+    Ok(v)
 }
 
 /* ============================================================================
@@ -519,6 +637,33 @@ struct BinaryReader<'a> {
 impl<'a> BinaryReader<'a> {
     fn new(bytes: &'a [u8], pos: usize) -> Self {
         Self { bytes, pos }
+    }
+
+    fn remaining_bytes(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn check_count(
+        &self,
+        count: i32,
+        min_bytes_per_item: usize,
+        label: &str,
+    ) -> Result<usize, CoreError> {
+        if count < 0 {
+            return Err(CoreError::Parse(format!("Negative {label}")));
+        }
+        let n = count as usize;
+        if min_bytes_per_item > 0 {
+            let required = n.checked_mul(min_bytes_per_item).ok_or_else(|| {
+                CoreError::Parse(format!("{label} ({n}) overflows remaining binary input"))
+            })?;
+            if required > self.remaining_bytes() {
+                return Err(CoreError::Parse(format!(
+                    "{label} ({n}) exceeds remaining binary input"
+                )));
+            }
+        }
+        Ok(n)
     }
 
     fn ensure(&self, n: usize) -> Result<(), CoreError> {
@@ -567,7 +712,12 @@ impl<'a> BinaryReader<'a> {
             self.bytes[self.pos + 3],
         ]);
         self.pos += 4;
-        Ok(if v.is_finite() { v } else { f32::NAN })
+        if !v.is_finite() {
+            return Err(CoreError::Parse(
+                "Non-finite f32 value in binary stream".into(),
+            ));
+        }
+        Ok(v)
     }
 
     fn read_r64(&mut self) -> Result<f64, CoreError> {
@@ -576,7 +726,12 @@ impl<'a> BinaryReader<'a> {
         arr.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
         self.pos += 8;
         let v = f64::from_be_bytes(arr);
-        Ok(if v.is_finite() { v } else { f64::NAN })
+        if !v.is_finite() {
+            return Err(CoreError::Parse(
+                "Non-finite f64 value in binary stream".into(),
+            ));
+        }
+        Ok(v)
     }
 
     fn read_w8(&mut self) -> Result<String, CoreError> {
@@ -600,7 +755,7 @@ impl<'a> BinaryReader<'a> {
         if prefix != 0xFFFF {
             let n = prefix as usize;
             self.ensure(n)?;
-            let mut s = String::with_capacity(n);
+            let mut s = String::with_capacity(n.min(MAX_INITIAL_CAPACITY));
             for i in 0..n {
                 s.push(self.bytes[self.pos + i] as char);
             }
@@ -613,7 +768,8 @@ impl<'a> BinaryReader<'a> {
     }
 
     fn read_utf16be_codepoints(&mut self, cp_count: usize) -> Result<String, CoreError> {
-        let mut out = String::with_capacity(cp_count);
+        self.ensure(cp_count.saturating_mul(2))?;
+        let mut out = String::with_capacity(cp_count.min(MAX_INITIAL_CAPACITY));
         for _ in 0..cp_count {
             let u1 = self.read_u16()?;
             if (0xD800..=0xDBFF).contains(&u1) {
@@ -665,42 +821,66 @@ impl BinaryWriter {
         self.buf.extend_from_slice(&val.to_be_bytes());
     }
 
-    fn write_w8(&mut self, s: &str) {
-        let chars: Vec<char> = s.chars().take(254).collect();
-        if chars.iter().all(|&c| (c as u32) <= 0x7F) {
-            self.buf.push(chars.len() as u8);
-            for c in chars {
-                self.buf.push(c as u8);
+    fn write_w8(&mut self, s: &str) -> Result<(), CoreError> {
+        let mut count = 0usize;
+        let mut all_ascii = true;
+        for c in s.chars() {
+            count += 1;
+            if count > u8::MAX as usize {
+                return Err(CoreError::Serialize(format!(
+                    "Binary w8 string exceeds maximum length ({} chars)",
+                    u8::MAX
+                )));
             }
+            if (c as u32) > 0x7F {
+                all_ascii = false;
+            }
+        }
+        if all_ascii && count < 0xFF {
+            self.buf.push(count as u8);
+            self.buf.extend_from_slice(s.as_bytes());
         } else {
             self.buf.push(0xFF);
-            self.buf.push(chars.len() as u8);
+            self.buf.push(count as u8);
             let mut u16_buf = [0u16; 2];
-            for c in chars {
+            for c in s.chars() {
                 for u in c.encode_utf16(&mut u16_buf) {
                     self.buf.extend_from_slice(&u.to_be_bytes());
                 }
             }
         }
+        Ok(())
     }
 
-    fn write_w16(&mut self, s: &str) {
-        let chars: Vec<char> = s.chars().take(65534).collect();
-        if chars.iter().all(|&c| (c as u32) <= 0x7F) {
-            self.buf.extend_from_slice(&(chars.len() as u16).to_be_bytes());
-            for c in chars {
-                self.buf.push(c as u8);
+    fn write_w16(&mut self, s: &str) -> Result<(), CoreError> {
+        let mut count = 0usize;
+        let mut all_ascii = true;
+        for c in s.chars() {
+            count += 1;
+            if count > u16::MAX as usize {
+                return Err(CoreError::Serialize(format!(
+                    "Binary w16 string exceeds maximum length ({} chars)",
+                    u16::MAX
+                )));
             }
+            if (c as u32) > 0x7F {
+                all_ascii = false;
+            }
+        }
+        if all_ascii && count < 0xFFFF {
+            self.buf.extend_from_slice(&(count as u16).to_be_bytes());
+            self.buf.extend_from_slice(s.as_bytes());
         } else {
             self.buf.extend_from_slice(&0xFFFFu16.to_be_bytes());
-            self.buf.extend_from_slice(&(chars.len() as u16).to_be_bytes());
+            self.buf.extend_from_slice(&(count as u16).to_be_bytes());
             let mut u16_buf = [0u16; 2];
-            for c in chars {
+            for c in s.chars() {
                 for u in c.encode_utf16(&mut u16_buf) {
                     self.buf.extend_from_slice(&u.to_be_bytes());
                 }
             }
         }
+        Ok(())
     }
 
     fn into_bytes(self) -> Vec<u8> {
@@ -778,11 +958,9 @@ fn read_interval_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Ti
     if xmin > xmax {
         return Err(CoreError::Parse("IntervalTier xmin > xmax".into()));
     }
-    let size = sc.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative IntervalTier size".into()));
-    }
-    let mut intervals = Vec::with_capacity(size as usize);
+    let raw_size = sc.read_i32()?;
+    let size = sc.check_count(raw_size, 5, "IntervalTier size")?;
+    let mut intervals = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let a = sc.read_r64()?;
         let b = sc.read_r64()?;
@@ -816,11 +994,9 @@ fn read_text_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Tier, 
     if xmin > xmax {
         return Err(CoreError::Parse("TextTier xmin > xmax".into()));
     }
-    let size = sc.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative TextTier size".into()));
-    }
-    let mut points = Vec::with_capacity(size as usize);
+    let raw_size = sc.read_i32()?;
+    let size = sc.check_count(raw_size, 4, "TextTier size")?;
+    let mut points = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let number = sc.read_r64()?;
         let mark = sc.read_string()?;
@@ -846,11 +1022,9 @@ fn read_textgrid_text(sc: &mut AbcioTextScanner, name: String) -> Result<TextGri
     if !sc.read_exists()? {
         return Err(CoreError::Parse("TextGrid tiers marked <absent>".into()));
     }
-    let size = sc.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative tier count".into()));
-    }
-    let mut tiers = Vec::with_capacity(size as usize);
+    let raw_size = sc.read_i32()?;
+    let size = sc.check_count(raw_size, 10, "tier count")?;
+    let mut tiers = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let cls_tok = sc.read_string()?;
         let (class_name, version) = split_class_token(&cls_tok);
@@ -895,11 +1069,33 @@ fn read_sound_text(sc: &mut AbcioTextScanner, name: String) -> Result<SoundObjec
     }
     let _dy = sc.read_r64()?;
     let _y1 = sc.read_r64()?;
-    let mut channels = Vec::with_capacity(ny as usize);
-    for _ in 0..ny {
-        let mut ch = Vec::with_capacity(nx as usize);
-        for _ in 0..nx {
-            ch.push(sc.read_r64()? as f32);
+    let nx_usize = nx as usize;
+    let ny_usize = ny as usize;
+    if ny_usize > MAX_SOUND_CHANNELS {
+        return Err(CoreError::Parse(format!(
+            "Sound channel count ny ({ny_usize}) exceeds maximum ({MAX_SOUND_CHANNELS})"
+        )));
+    }
+    let total_samples = ny_usize
+        .checked_mul(nx_usize)
+        .ok_or_else(|| CoreError::Parse("Sound sample count overflows".into()))?;
+    let max_samples = sc.remaining_chars().saturating_add(1) / 2;
+    if total_samples > max_samples {
+        return Err(CoreError::Parse(format!(
+            "Sound sample count ({total_samples}) exceeds remaining text input"
+        )));
+    }
+    let mut channels = Vec::with_capacity(ny_usize.min(MAX_INITIAL_CAPACITY));
+    for _ in 0..ny_usize {
+        let mut ch = Vec::with_capacity(nx_usize.min(MAX_INITIAL_CAPACITY));
+        for _ in 0..nx_usize {
+            let sample = sc.read_r64()? as f32;
+            if !sample.is_finite() {
+                return Err(CoreError::Parse(
+                    "Sound sample overflows finite f32 range".into(),
+                ));
+            }
+            ch.push(sample);
         }
         channels.push(ch);
     }
@@ -907,10 +1103,10 @@ fn read_sound_text(sc: &mut AbcioTextScanner, name: String) -> Result<SoundObjec
         name,
         xmin,
         xmax,
-        nx: nx as usize,
+        nx: nx_usize,
         dx,
         x1,
-        ny: ny as usize,
+        ny: ny_usize,
         channels,
     })
 }
@@ -919,6 +1115,7 @@ fn read_object_text(
     sc: &mut AbcioTextScanner,
     class_tok: &str,
     name: String,
+    depth: usize,
 ) -> Result<Vec<CollectionItem>, CoreError> {
     let (class_name, version) = split_class_token(class_tok);
     match class_name {
@@ -952,15 +1149,18 @@ fn read_object_text(
         }
         "Sound" => Ok(vec![CollectionItem::Sound(read_sound_text(sc, name)?)]),
         "Collection" => {
-            let size = sc.read_i32()?;
-            if size < 0 {
-                return Err(CoreError::Parse("Negative Collection size".into()));
+            if depth >= MAX_COLLECTION_DEPTH {
+                return Err(CoreError::Parse(format!(
+                    "Collection nesting depth exceeds maximum ({MAX_COLLECTION_DEPTH})"
+                )));
             }
-            let mut items = Vec::new();
+            let raw_size = sc.read_i32()?;
+            let size = sc.check_count(raw_size, 6, "Collection size")?;
+            let mut items = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
             for _ in 0..size {
                 let sub_cls = sc.read_string()?;
                 let sub_name = sc.read_string()?;
-                items.extend(read_object_text(sc, &sub_cls, sub_name)?);
+                items.extend(read_object_text(sc, &sub_cls, sub_name, depth + 1)?);
             }
             Ok(items)
         }
@@ -983,11 +1183,9 @@ fn read_chronological_textgrid(
     if xmin > xmax {
         return Err(CoreError::Parse("TextGrid xmin > xmax".into()));
     }
-    let num_tiers = sc.read_i32()?;
-    if num_tiers < 0 {
-        return Err(CoreError::Parse("Negative tier count".into()));
-    }
-    let mut tiers = Vec::with_capacity(num_tiers as usize);
+    let raw_num_tiers = sc.read_i32()?;
+    let num_tiers = sc.check_count(raw_num_tiers, 10, "tier count")?;
+    let mut tiers = Vec::with_capacity(num_tiers.min(MAX_INITIAL_CAPACITY));
     for _ in 0..num_tiers {
         let cls = sc.read_string()?;
         let t_name = sc.read_string()?;
@@ -1068,11 +1266,9 @@ fn read_interval_tier_binary(br: &mut BinaryReader<'_>, name: String) -> Result<
     if xmin > xmax {
         return Err(CoreError::Parse("IntervalTier xmin > xmax".into()));
     }
-    let size = br.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative IntervalTier size".into()));
-    }
-    let mut intervals = Vec::with_capacity(size as usize);
+    let raw_size = br.read_i32()?;
+    let size = br.check_count(raw_size, 18, "IntervalTier size")?;
+    let mut intervals = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let a = br.read_r64()?;
         let b = br.read_r64()?;
@@ -1106,11 +1302,9 @@ fn read_text_tier_binary(br: &mut BinaryReader<'_>, name: String) -> Result<Tier
     if xmin > xmax {
         return Err(CoreError::Parse("TextTier xmin > xmax".into()));
     }
-    let size = br.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative TextTier size".into()));
-    }
-    let mut points = Vec::with_capacity(size as usize);
+    let raw_size = br.read_i32()?;
+    let size = br.check_count(raw_size, 10, "TextTier size")?;
+    let mut points = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let number = br.read_r64()?;
         let mark = br.read_w16()?;
@@ -1138,11 +1332,9 @@ fn read_textgrid_binary(br: &mut BinaryReader<'_>, name: String) -> Result<TextG
             "Binary TextGrid tiers marked absent".into(),
         ));
     }
-    let size = br.read_i32()?;
-    if size < 0 {
-        return Err(CoreError::Parse("Negative tier count".into()));
-    }
-    let mut tiers = Vec::with_capacity(size as usize);
+    let raw_size = br.read_i32()?;
+    let size = br.check_count(raw_size, 23, "tier count")?;
+    let mut tiers = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
     for _ in 0..size {
         let cls_tok = br.read_w8()?;
         let (class_name, version) = split_class_token(&cls_tok);
@@ -1191,15 +1383,38 @@ fn read_sound_binary(
     }
     let _dy = br.read_r64()?;
     let _y1 = br.read_r64()?;
-    let mut channels = Vec::with_capacity(ny as usize);
-    for _ in 0..ny {
-        let mut ch = Vec::with_capacity(nx as usize);
+    let nx_usize = nx as usize;
+    let ny_usize = ny as usize;
+    if ny_usize > MAX_SOUND_CHANNELS {
+        return Err(CoreError::Parse(format!(
+            "Sound channel count ny ({ny_usize}) exceeds maximum ({MAX_SOUND_CHANNELS})"
+        )));
+    }
+    let bytes_per_sample = if version >= 2 { 8usize } else { 4usize };
+    let required_bytes = ny_usize
+        .checked_mul(nx_usize)
+        .and_then(|total| total.checked_mul(bytes_per_sample))
+        .ok_or_else(|| CoreError::Parse("Sound byte size overflows".into()))?;
+    if required_bytes > br.remaining_bytes() {
+        return Err(CoreError::Parse(format!(
+            "Sound sample payload ({required_bytes} bytes) exceeds remaining binary input"
+        )));
+    }
+    let mut channels = Vec::with_capacity(ny_usize.min(MAX_INITIAL_CAPACITY));
+    for _ in 0..ny_usize {
+        let mut ch = Vec::with_capacity(nx_usize.min(MAX_INITIAL_CAPACITY));
         if version >= 2 {
-            for _ in 0..nx {
-                ch.push(br.read_r64()? as f32);
+            for _ in 0..nx_usize {
+                let sample = br.read_r64()? as f32;
+                if !sample.is_finite() {
+                    return Err(CoreError::Parse(
+                        "Sound sample overflows finite f32 range".into(),
+                    ));
+                }
+                ch.push(sample);
             }
         } else {
-            for _ in 0..nx {
+            for _ in 0..nx_usize {
                 ch.push(br.read_r32()?);
             }
         }
@@ -1209,10 +1424,10 @@ fn read_sound_binary(
         name,
         xmin,
         xmax,
-        nx: nx as usize,
+        nx: nx_usize,
         dx,
         x1,
-        ny: ny as usize,
+        ny: ny_usize,
         channels,
     })
 }
@@ -1221,6 +1436,7 @@ fn read_object_binary(
     br: &mut BinaryReader<'_>,
     class_tok: &str,
     name: String,
+    depth: usize,
 ) -> Result<Vec<CollectionItem>, CoreError> {
     let (class_name, version) = split_class_token(class_tok);
     match class_name {
@@ -1258,15 +1474,18 @@ fn read_object_binary(
             br, name, version,
         )?)]),
         "Collection" => {
-            let size = br.read_i32()?;
-            if size < 0 {
-                return Err(CoreError::Parse("Negative Collection size".into()));
+            if depth >= MAX_COLLECTION_DEPTH {
+                return Err(CoreError::Parse(format!(
+                    "Collection nesting depth exceeds maximum ({MAX_COLLECTION_DEPTH})"
+                )));
             }
-            let mut items = Vec::new();
+            let raw_size = br.read_i32()?;
+            let size = br.check_count(raw_size, 7, "Collection size")?;
+            let mut items = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
             for _ in 0..size {
                 let sub_cls = br.read_w8()?;
                 let sub_name = br.read_w16()?;
-                items.extend(read_object_binary(br, &sub_cls, sub_name)?);
+                items.extend(read_object_binary(br, &sub_cls, sub_name, depth + 1)?);
             }
             Ok(items)
         }
@@ -1288,14 +1507,14 @@ pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument,
     if bytes.len() > 13 && &bytes[..12] == b"ooBinaryFile" {
         let mut br = BinaryReader::new(bytes, 12);
         let top_cls = br.read_w8()?;
-        let items = read_object_binary(&mut br, &top_cls, filename.to_string())?;
+        let items = read_object_binary(&mut br, &top_cls, filename.to_string(), 0)?;
         return Ok(ParsedDocument {
             source_format: "binary".to_string(),
             items,
         });
     }
 
-    let text = decode_praat_text_bytes(bytes);
+    let text = decode_praat_text_bytes(bytes)?;
     if text
         .trim_start()
         .starts_with("\"Praat chronological TextGrid text file\"")
@@ -1319,7 +1538,7 @@ pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument,
     if line1.contains("ooTextFile") {
         let mut sc = AbcioTextScanner::new(rest);
         let top_cls = sc.read_string()?;
-        let items = read_object_text(&mut sc, &top_cls, filename.to_string())?;
+        let items = read_object_text(&mut sc, &top_cls, filename.to_string(), 0)?;
         let fmt = if rest.contains("xmin =") || rest.contains("item [") {
             "longText"
         } else {
@@ -1352,7 +1571,7 @@ pub fn serialize_textgrid(tg: &TextGrid, format: TextGridFormat) -> Result<Vec<u
     match format {
         TextGridFormat::LongText => Ok(serialize_long_text(tg).into_bytes()),
         TextGridFormat::ShortText => Ok(serialize_short_text(tg).into_bytes()),
-        TextGridFormat::Binary => Ok(serialize_binary(tg)),
+        TextGridFormat::Binary => serialize_binary(tg),
         TextGridFormat::Chronological => Ok(serialize_chronological(tg).into_bytes()),
     }
 }
@@ -1470,42 +1689,50 @@ pub fn serialize_short_text(tg: &TextGrid) -> String {
     out
 }
 
-fn write_textgrid_body_binary(bw: &mut BinaryWriter, tg: &TextGrid) {
+fn write_textgrid_body_binary(bw: &mut BinaryWriter, tg: &TextGrid) -> Result<(), CoreError> {
     bw.write_r64(tg.xmin);
     bw.write_r64(tg.xmax);
     bw.write_u8(1);
-    bw.write_i32(tg.tiers.len() as i32);
+    let tier_count = i32::try_from(tg.tiers.len())
+        .map_err(|_| CoreError::Serialize("TextGrid tier count exceeds i32::MAX".into()))?;
+    bw.write_i32(tier_count);
     for tier in &tg.tiers {
-        bw.write_w8(tier.kind.praat_class_name());
-        bw.write_w16(&tier.name);
+        bw.write_w8(tier.kind.praat_class_name())?;
+        bw.write_w16(&tier.name)?;
         bw.write_r64(tier.xmin);
         bw.write_r64(tier.xmax);
         match tier.kind {
             TierKind::IntervalTier => {
-                bw.write_i32(tier.intervals.len() as i32);
+                let iv_count = i32::try_from(tier.intervals.len()).map_err(|_| {
+                    CoreError::Serialize("IntervalTier size exceeds i32::MAX".into())
+                })?;
+                bw.write_i32(iv_count);
                 for iv in &tier.intervals {
                     bw.write_r64(iv.xmin);
                     bw.write_r64(iv.xmax);
-                    bw.write_w16(&iv.text);
+                    bw.write_w16(&iv.text)?;
                 }
             }
             TierKind::TextTier => {
-                bw.write_i32(tier.points.len() as i32);
+                let pt_count = i32::try_from(tier.points.len())
+                    .map_err(|_| CoreError::Serialize("TextTier size exceeds i32::MAX".into()))?;
+                bw.write_i32(pt_count);
                 for pt in &tier.points {
                     bw.write_r64(pt.number);
-                    bw.write_w16(&pt.mark);
+                    bw.write_w16(&pt.mark)?;
                 }
             }
         }
     }
+    Ok(())
 }
 
-pub fn serialize_binary(tg: &TextGrid) -> Vec<u8> {
+pub fn serialize_binary(tg: &TextGrid) -> Result<Vec<u8>, CoreError> {
     let mut bw = BinaryWriter::new();
     bw.write_ascii_raw("ooBinaryFile");
-    bw.write_w8("TextGrid");
-    write_textgrid_body_binary(&mut bw, tg);
-    bw.into_bytes()
+    bw.write_w8("TextGrid")?;
+    write_textgrid_body_binary(&mut bw, tg)?;
+    Ok(bw.into_bytes())
 }
 
 pub fn serialize_chronological(tg: &TextGrid) -> String {
@@ -1602,11 +1829,15 @@ pub fn serialize_chronological(tg: &TextGrid) -> String {
     lines.join("\n")
 }
 
-fn write_sound_body_binary(bw: &mut BinaryWriter, sound: &SoundObject) {
+fn write_sound_body_binary(bw: &mut BinaryWriter, sound: &SoundObject) -> Result<(), CoreError> {
     let ny = sound.ny.max(sound.channels.len()).max(1);
     let nx = sound
         .nx
         .max(sound.channels.first().map(|c| c.len()).unwrap_or(0));
+    let nx_i32 = i32::try_from(nx)
+        .map_err(|_| CoreError::Serialize("Sound nx exceeds i32::MAX".into()))?;
+    let ny_i32 = i32::try_from(ny)
+        .map_err(|_| CoreError::Serialize("Sound ny exceeds i32::MAX".into()))?;
     let dx = if sound.dx > 0.0 {
         sound.dx
     } else {
@@ -1630,12 +1861,12 @@ fn write_sound_body_binary(bw: &mut BinaryWriter, sound: &SoundObject) {
 
     bw.write_r64(xmin);
     bw.write_r64(xmax);
-    bw.write_i32(nx as i32);
+    bw.write_i32(nx_i32);
     bw.write_r64(dx);
     bw.write_r64(x1);
     bw.write_r64(1.0);
     bw.write_r64(ny as f64);
-    bw.write_i32(ny as i32);
+    bw.write_i32(ny_i32);
     bw.write_r64(1.0);
     bw.write_r64(1.0);
 
@@ -1646,6 +1877,7 @@ fn write_sound_body_binary(bw: &mut BinaryWriter, sound: &SoundObject) {
             bw.write_r64(if v.is_finite() { v } else { 0.0 });
         }
     }
+    Ok(())
 }
 
 pub fn serialize_collection(
@@ -1656,19 +1888,22 @@ pub fn serialize_collection(
         CollectionFormat::Binary => {
             let mut bw = BinaryWriter::new();
             bw.write_ascii_raw("ooBinaryFile");
-            bw.write_w8("Collection");
-            bw.write_i32(items.len() as i32);
+            bw.write_w8("Collection")?;
+            let item_count = i32::try_from(items.len()).map_err(|_| {
+                CoreError::Serialize("Collection size exceeds i32::MAX".into())
+            })?;
+            bw.write_i32(item_count);
             for item in items {
                 match item {
                     CollectionItem::TextGrid(tg) => {
-                        bw.write_w8("TextGrid");
-                        bw.write_w16(&tg.name);
-                        write_textgrid_body_binary(&mut bw, tg);
+                        bw.write_w8("TextGrid")?;
+                        bw.write_w16(&tg.name)?;
+                        write_textgrid_body_binary(&mut bw, tg)?;
                     }
                     CollectionItem::Sound(snd) => {
-                        bw.write_w8("Sound 2");
-                        bw.write_w16(&snd.name);
-                        write_sound_body_binary(&mut bw, snd);
+                        bw.write_w8("Sound 2")?;
+                        bw.write_w16(&snd.name)?;
+                        write_sound_body_binary(&mut bw, snd)?;
                     }
                 }
             }
@@ -1815,5 +2050,470 @@ pub fn serialize_collection(
             out.push('\n');
             Ok(out.into_bytes())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_utf16(text: &str, big_endian: bool, with_bom: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len() * 2 + 2);
+        if with_bom {
+            if big_endian {
+                out.extend_from_slice(&[0xFE, 0xFF]);
+            } else {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+        }
+        for u in text.encode_utf16() {
+            let bytes = if big_endian {
+                u.to_be_bytes()
+            } else {
+                u.to_le_bytes()
+            };
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn test_giant_counts_rejected_text() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "IntervalTier giant size",
+                "File type = \"ooTextFile\"\nObject class = \"IntervalTier\"\n0 1 2147483647\n",
+            ),
+            (
+                "TextTier giant size",
+                "File type = \"ooTextFile\"\nObject class = \"TextTier\"\n0 1 2147483647\n",
+            ),
+            (
+                "TextGrid giant tier count",
+                "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n0 1 <exists> 2147483647\n",
+            ),
+            (
+                "Collection giant size",
+                "File type = \"ooTextFile\"\nObject class = \"Collection\"\n2147483647\n",
+            ),
+            (
+                "Chronological giant tier count",
+                "\"Praat chronological TextGrid text file\"\n0 1\n2147483647\n",
+            ),
+            (
+                "Sound giant nx",
+                "File type = \"ooTextFile\"\nObject class = \"Sound\"\n0 1 2147483647 0.001 0.0005 1 1 1 1 1\n",
+            ),
+            (
+                "Sound giant ny with zero nx",
+                "File type = \"ooTextFile\"\nObject class = \"Sound\"\n0 1 0 0.001 0.0005 1 1 2147483647 1 1\n",
+            ),
+        ];
+
+        for (label, input) in cases {
+            assert!(
+                parse_praat_bytes(input.as_bytes(), "malformed").is_err(),
+                "expected Err for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_giant_counts_rejected_binary() {
+        // 1. Binary TextGrid with huge tier count
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("TextGrid").unwrap();
+        bw.write_r64(0.0);
+        bw.write_r64(1.0);
+        bw.write_u8(1);
+        bw.write_i32(i32::MAX);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "tg.bin").is_err());
+
+        // 2. Binary IntervalTier with huge interval count
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("IntervalTier").unwrap();
+        bw.write_r64(0.0);
+        bw.write_r64(1.0);
+        bw.write_i32(i32::MAX);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "iv.bin").is_err());
+
+        // 3. Binary TextTier with huge point count
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("TextTier").unwrap();
+        bw.write_r64(0.0);
+        bw.write_r64(1.0);
+        bw.write_i32(i32::MAX);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "pt.bin").is_err());
+
+        // 4. Binary Collection with huge size
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("Collection").unwrap();
+        bw.write_i32(i32::MAX);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "col.bin").is_err());
+
+        // 5. Binary Sound 2 with huge nx
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("Sound 2").unwrap();
+        bw.write_r64(0.0);
+        bw.write_r64(1.0);
+        bw.write_i32(i32::MAX);
+        bw.write_r64(0.001);
+        bw.write_r64(0.0005);
+        bw.write_r64(1.0);
+        bw.write_r64(1.0);
+        bw.write_i32(1);
+        bw.write_r64(1.0);
+        bw.write_r64(1.0);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "snd_nx.bin").is_err());
+
+        // 6. Binary Sound v1 with huge ny and nx = 0
+        let mut bw = BinaryWriter::new();
+        bw.write_ascii_raw("ooBinaryFile");
+        bw.write_w8("Sound").unwrap();
+        bw.write_r64(0.0);
+        bw.write_r64(1.0);
+        bw.write_i32(0);
+        bw.write_r64(0.001);
+        bw.write_r64(0.0005);
+        bw.write_r64(1.0);
+        bw.write_r64(1.0);
+        bw.write_i32(i32::MAX);
+        bw.write_r64(1.0);
+        bw.write_r64(1.0);
+        assert!(parse_praat_bytes(&bw.into_bytes(), "snd_ny.bin").is_err());
+
+        // 7. Truncated UTF-16BE w16 string declaring 65535 codepoints
+        let truncated_w16 = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x00, 0x41];
+        let mut br = BinaryReader::new(&truncated_w16, 0);
+        assert!(br.read_w16().is_err());
+    }
+
+    #[test]
+    fn test_collection_recursion_depth_limit_text_and_binary() {
+        let make_nested_text = |levels: usize| -> String {
+            let mut s = String::from("File type = \"ooTextFile\"\nObject class = \"Collection\"\n");
+            for _ in 0..levels.saturating_sub(1) {
+                s.push_str("1 \"Collection\" \"nested\"\n");
+            }
+            s.push_str("1 \"TextGrid\" \"leaf\"\n0 1 <exists> 0\n");
+            s
+        };
+
+        let ok_text = make_nested_text(MAX_COLLECTION_DEPTH);
+        let parsed = parse_praat_bytes(ok_text.as_bytes(), "ok.Collection")
+            .expect("depth == MAX_COLLECTION_DEPTH should succeed");
+        assert_eq!(parsed.items.len(), 1);
+
+        let too_deep_text = make_nested_text(MAX_COLLECTION_DEPTH + 1);
+        assert!(
+            parse_praat_bytes(too_deep_text.as_bytes(), "deep.Collection").is_err(),
+            "depth > MAX_COLLECTION_DEPTH must fail in text Collection"
+        );
+
+        let make_nested_binary = |levels: usize| -> Vec<u8> {
+            let mut bw = BinaryWriter::new();
+            bw.write_ascii_raw("ooBinaryFile");
+            bw.write_w8("Collection").unwrap();
+            for _ in 0..levels.saturating_sub(1) {
+                bw.write_i32(1);
+                bw.write_w8("Collection").unwrap();
+                bw.write_w16("nested").unwrap();
+            }
+            bw.write_i32(1);
+            bw.write_w8("TextGrid").unwrap();
+            bw.write_w16("leaf").unwrap();
+            bw.write_r64(0.0);
+            bw.write_r64(1.0);
+            bw.write_u8(1);
+            bw.write_i32(0);
+            bw.into_bytes()
+        };
+
+        let ok_bin = make_nested_binary(MAX_COLLECTION_DEPTH);
+        let parsed_bin = parse_praat_bytes(&ok_bin, "ok.Collection")
+            .expect("binary depth == MAX_COLLECTION_DEPTH should succeed");
+        assert_eq!(parsed_bin.items.len(), 1);
+
+        let too_deep_bin = make_nested_binary(MAX_COLLECTION_DEPTH + 1);
+        assert!(
+            parse_praat_bytes(&too_deep_bin, "deep.Collection").is_err(),
+            "depth > MAX_COLLECTION_DEPTH must fail in binary Collection"
+        );
+    }
+
+    #[test]
+    fn test_dirty_and_nonfinite_floats_rejected() {
+        let bad_tokens = [
+            "NaN",
+            "nan",
+            "Inf",
+            "inf",
+            "-inf",
+            "+inf",
+            "Infinity",
+            "--undefined--",
+            "1e999",
+            "-1e999",
+            "1/0",
+            "0/0",
+            "1/2/3",
+            "1.2.3",
+            "12abc",
+            ".",
+            "-.",
+            "+.",
+            ".e5",
+            ".%",
+        ];
+
+        for tok in bad_tokens {
+            let doc = format!(
+                "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\nxmin = {tok}\nxmax = 1.0\ntiers? <exists>\nsize = 0\n"
+            );
+            assert!(
+                parse_praat_bytes(doc.as_bytes(), "bad_float.TextGrid").is_err(),
+                "dirty float token '{tok}' must be rejected"
+            );
+        }
+
+        // Binary NaN and Infinity in TextGrid xmin/xmax must be rejected
+        for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bw = BinaryWriter::new();
+            bw.write_ascii_raw("ooBinaryFile");
+            bw.write_w8("TextGrid").unwrap();
+            bw.buf.extend_from_slice(&bad_val.to_be_bytes());
+            bw.write_r64(1.0);
+            bw.write_u8(1);
+            bw.write_i32(0);
+            assert!(
+                parse_praat_bytes(&bw.into_bytes(), "bad_bin.TextGrid").is_err(),
+                "non-finite binary f64 {bad_val:?} must be rejected"
+            );
+        }
+
+        // Binary NaN in Sound v1 f32 sample must be rejected
+        for bad_f32 in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bw = BinaryWriter::new();
+            bw.write_ascii_raw("ooBinaryFile");
+            bw.write_w8("Sound").unwrap();
+            bw.write_r64(0.0);
+            bw.write_r64(1.0);
+            bw.write_i32(1);
+            bw.write_r64(1.0);
+            bw.write_r64(0.5);
+            bw.write_r64(1.0);
+            bw.write_r64(1.0);
+            bw.write_i32(1);
+            bw.write_r64(1.0);
+            bw.write_r64(1.0);
+            bw.buf.extend_from_slice(&bad_f32.to_be_bytes());
+            assert!(
+                parse_praat_bytes(&bw.into_bytes(), "bad_snd.Sound").is_err(),
+                "non-finite binary f32 {bad_f32:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_leading_decimal_floats_parse_accurately() {
+        let raw = r#"File type = "ooTextFile"
+Object class = "TextGrid"
+
+xmin = -.5
+xmax = +.5
+tiers? <exists>
+size = 2
+item []:
+    item [1]:
+        class = "IntervalTier"
+        name = "leading_dots"
+        xmin = -.5
+        xmax = +.5
+        intervals: size = 3
+        intervals [1]:
+            xmin = -.5
+            xmax = .0
+            text = "neg_half"
+        intervals [2]:
+            xmin = .0
+            xmax = .25
+            text = "quarter"
+        intervals [3]:
+            xmin = .25
+            xmax = .5
+            text = "half"
+    item [2]:
+        class = "TextTier"
+        name = "pts"
+        xmin = -.5
+        xmax = +.5
+        points: size = 3
+        points [1]:
+            number = -.25
+            mark = "p1"
+        points [2]:
+            number = +.5%
+            mark = "p2"
+        points [3]:
+            number = .5e-1
+            mark = "p3"
+"#;
+
+        let tg = parse_textgrid_bytes(raw.as_bytes()).expect("parse leading-dot floats");
+        assert!((tg.xmin - (-0.5)).abs() < 1e-12);
+        assert!((tg.xmax - 0.5).abs() < 1e-12);
+        assert_eq!(tg.tiers.len(), 2);
+
+        let ivs = &tg.tiers[0].intervals;
+        assert_eq!(ivs.len(), 3);
+        assert!((ivs[0].xmin - (-0.5)).abs() < 1e-12);
+        assert!((ivs[0].xmax - 0.0).abs() < 1e-12);
+        assert!((ivs[1].xmin - 0.0).abs() < 1e-12);
+        assert!((ivs[1].xmax - 0.25).abs() < 1e-12);
+        assert!((ivs[2].xmin - 0.25).abs() < 1e-12);
+        assert!((ivs[2].xmax - 0.5).abs() < 1e-12);
+
+        let pts = &tg.tiers[1].points;
+        assert_eq!(pts.len(), 3);
+        assert!((pts[0].number - (-0.25)).abs() < 1e-12);
+        assert!((pts[1].number - 0.005).abs() < 1e-12);
+        assert!((pts[2].number - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_bomless_and_bom_utf16_chinese_and_ipa_lossless() {
+        let tier_name = "汉语与国际音标_一二三";
+        let interval_text = "你好世界 [ʃæŋʰ˥] [ʂʅ˥] 一二三 🎙️";
+        let source = format!(
+            "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\nxmin = 0\nxmax = 1\ntiers? <exists>\nsize = 1\nitem []:\n    item [1]:\n        class = \"IntervalTier\"\n        name = \"{tier_name}\"\n        xmin = 0\n        xmax = 1\n        intervals: size = 1\n        intervals [1]:\n            xmin = 0\n            xmax = 1\n            text = \"{interval_text}\"\n"
+        );
+
+        let encodings: Vec<(&str, Vec<u8>)> = vec![
+            ("BOM-less UTF-16LE", encode_utf16(&source, false, false)),
+            ("BOM-less UTF-16BE", encode_utf16(&source, true, false)),
+            ("BOM UTF-16LE", encode_utf16(&source, false, true)),
+            ("BOM UTF-16BE", encode_utf16(&source, true, true)),
+            ("UTF-8 BOM", {
+                let mut v = vec![0xEF, 0xBB, 0xBF];
+                v.extend_from_slice(source.as_bytes());
+                v
+            }),
+            ("UTF-8", source.as_bytes().to_vec()),
+        ];
+
+        for (label, bytes) in encodings {
+            let tg = parse_textgrid_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            assert_eq!(tg.tiers.len(), 1, "{label} tier count");
+            assert_eq!(tg.tiers[0].name, tier_name, "{label} tier name mismatch");
+            assert_eq!(
+                tg.tiers[0].intervals[0].text, interval_text,
+                "{label} interval text mismatch"
+            );
+        }
+
+        // Odd-length BOM-less UTF-16LE must error rather than corrupting text
+        let mut odd_le = encode_utf16(&source, false, false);
+        odd_le.pop();
+        assert!(decode_praat_text_bytes(&odd_le).is_err());
+
+        // Odd-length BOM-less UTF-16BE must error
+        let mut odd_be = encode_utf16(&source, true, false);
+        odd_be.pop();
+        assert!(decode_praat_text_bytes(&odd_be).is_err());
+
+        // Lone surrogate in BOM-less UTF-16LE must error
+        let mut bad_surrogate_le = encode_utf16("File type = \"ooTextFile\"\n", false, false);
+        bad_surrogate_le.extend_from_slice(&0xD800u16.to_le_bytes());
+        assert!(decode_praat_text_bytes(&bad_surrogate_le).is_err());
+
+        // Lone surrogate in BOM-present UTF-16BE must error
+        let mut bad_surrogate_be = encode_utf16("File type = \"ooTextFile\"\n", true, true);
+        bad_surrogate_be.extend_from_slice(&0xDC00u16.to_be_bytes());
+        assert!(decode_praat_text_bytes(&bad_surrogate_be).is_err());
+    }
+
+    #[test]
+    fn test_binary_string_length_limits_no_silent_truncation() {
+        // w8 boundary tests: 254 ASCII, 255 ASCII, 255 CJK round-trip; 256 fails
+        for sample in [
+            "a".repeat(254),
+            "b".repeat(255),
+            "中".repeat(255),
+        ] {
+            let mut bw = BinaryWriter::new();
+            bw.write_w8(&sample).expect("w8 within u8::MAX must succeed");
+            let bytes = bw.into_bytes();
+            let mut br = BinaryReader::new(&bytes, 0);
+            assert_eq!(br.read_w8().expect("read_w8"), sample);
+        }
+        for overlong in ["a".repeat(256), "中".repeat(256)] {
+            let mut bw = BinaryWriter::new();
+            assert!(
+                matches!(bw.write_w8(&overlong), Err(CoreError::Serialize(_))),
+                "w8 > u8::MAX must return CoreError::Serialize"
+            );
+        }
+
+        // w16 boundary tests: 65534 ASCII, 65535 ASCII, 65535 CJK round-trip; 65536 fails
+        for sample in [
+            "a".repeat(65534),
+            "b".repeat(65535),
+            "音".repeat(65535),
+        ] {
+            let mut bw = BinaryWriter::new();
+            bw.write_w16(&sample)
+                .expect("w16 within u16::MAX must succeed");
+            let bytes = bw.into_bytes();
+            let mut br = BinaryReader::new(&bytes, 0);
+            assert_eq!(br.read_w16().expect("read_w16"), sample);
+        }
+        for overlong in ["a".repeat(65536), "音".repeat(65536)] {
+            let mut bw = BinaryWriter::new();
+            assert!(
+                matches!(bw.write_w16(&overlong), Err(CoreError::Serialize(_))),
+                "w16 > u16::MAX must return CoreError::Serialize"
+            );
+        }
+
+        // End-to-end binary TextGrid & Collection serialization reject overlong w16 strings
+        let overlong_tg = TextGrid {
+            name: "x".repeat(65536),
+            xmin: 0.0,
+            xmax: 1.0,
+            tiers: vec![Tier {
+                kind: TierKind::IntervalTier,
+                name: "words".to_string(),
+                xmin: 0.0,
+                xmax: 1.0,
+                intervals: vec![Interval {
+                    xmin: 0.0,
+                    xmax: 1.0,
+                    text: "a".repeat(65536),
+                }],
+                points: Vec::new(),
+                display_num: None,
+            }],
+        };
+        assert!(matches!(
+            serialize_binary(&overlong_tg),
+            Err(CoreError::Serialize(_))
+        ));
+        assert!(matches!(
+            serialize_textgrid(&overlong_tg, TextGridFormat::Binary),
+            Err(CoreError::Serialize(_))
+        ));
+        assert!(matches!(
+            serialize_collection(
+                &[CollectionItem::TextGrid(overlong_tg)],
+                CollectionFormat::Binary
+            ),
+            Err(CoreError::Serialize(_))
+        ));
     }
 }

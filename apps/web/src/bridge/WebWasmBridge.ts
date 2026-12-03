@@ -128,6 +128,17 @@ function unpackFinetuneFinish(packed: Uint8Array): FinetuneOutputResult {
   };
 }
 
+const warnedDesktopOnlyMethods = new Set<string>();
+
+function warnDesktopOnly(method: string, detail?: string): void {
+  if (!import.meta.env?.DEV || warnedDesktopOnlyMethods.has(method)) return;
+  warnedDesktopOnlyMethods.add(method);
+  const suffix = detail ? ` ${detail}` : '';
+  console.warn(
+    `[WebWasmBridge] ${method}() is desktop-only and unsupported in Web/WASM mode.${suffix}`
+  );
+}
+
 export class WebWasmBridge implements PlatformBridge {
   readonly kind = 'wasm' as const;
   private initialized = false;
@@ -136,43 +147,57 @@ export class WebWasmBridge implements PlatformBridge {
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    if (this.initPromise) return this.initPromise;
-    this.initPromise = (async () => {
-      if (wasmUrl.startsWith('data:')) {
-        // Single-file offline HTML mode (works cleanly under file:// with zero CORS issues)
-        const bytes = decodeDataUrlToBytes(wasmUrl);
-        initSync({ module: bytes });
-      } else {
-        const mod =
-          typeof WebAssembly.compileStreaming === 'function'
-            ? await WebAssembly.compileStreaming(fetch(wasmUrl)).catch(async () => {
-                const resp = await fetch(wasmUrl);
-                return new Uint8Array(await resp.arrayBuffer());
-              })
-            : new Uint8Array(await (await fetch(wasmUrl)).arrayBuffer());
-        initSync({ module: mod });
-      }
-      this.initialized = true;
-      if (!this.hooksRegistered) {
-        this.hooksRegistered = true;
-        setModelBridgeHooks({
-          setActiveSegModelBytes: (bytes: Uint8Array, profileId?: string) =>
-            this.setActiveSegModelBytes(profileId?.trim() || 'custom-seg', bytes),
-          setActiveVadModelBytes: (bytes: Uint8Array, profileId?: string) =>
-            this.setActiveVadModelBytes(profileId?.trim() || 'custom-vad', bytes),
-          resetBuiltinModel: (kind) => this.resetBuiltinModel(kind),
-          inspectTgnnBytes: async (bytes) => {
-            const meta = await this.inspectTgnnBytes(bytes);
-            return {
-              kind: meta.kind,
-              modelTag: meta.modelTag,
-              sizeBytes: meta.byteLen
-            };
-          }
-        });
-      }
-    })();
+    if (!this.initPromise) {
+      this.initPromise = this.doInit().catch((err) => {
+        // Clear cached promise on failure so subsequent init() calls can retry cleanly.
+        this.initPromise = null;
+        throw err;
+      });
+    }
     return this.initPromise;
+  }
+
+  private async doInit(): Promise<void> {
+    if (wasmUrl.startsWith('data:')) {
+      // Single-file offline HTML mode (works cleanly under file:// with zero CORS issues)
+      const bytes = decodeDataUrlToBytes(wasmUrl);
+      initSync({ module: bytes });
+    } else {
+      const fetchWasmBytes = async (): Promise<Uint8Array> => {
+        const resp = await fetch(wasmUrl);
+        if (!resp.ok) {
+          throw new Error(
+            `Failed to fetch WASM module: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`
+          );
+        }
+        return new Uint8Array(await resp.arrayBuffer());
+      };
+
+      const mod =
+        typeof WebAssembly.compileStreaming === 'function'
+          ? await WebAssembly.compileStreaming(fetch(wasmUrl)).catch(() => fetchWasmBytes())
+          : await fetchWasmBytes();
+      initSync({ module: mod });
+    }
+    this.initialized = true;
+    if (!this.hooksRegistered) {
+      this.hooksRegistered = true;
+      setModelBridgeHooks({
+        setActiveSegModelBytes: (bytes: Uint8Array, profileId?: string) =>
+          this.setActiveSegModelBytes(profileId?.trim() || 'custom-seg', bytes),
+        setActiveVadModelBytes: (bytes: Uint8Array, profileId?: string) =>
+          this.setActiveVadModelBytes(profileId?.trim() || 'custom-vad', bytes),
+        resetBuiltinModel: (kind) => this.resetBuiltinModel(kind),
+        inspectTgnnBytes: async (bytes) => {
+          const meta = await this.inspectTgnnBytes(bytes);
+          return {
+            kind: meta.kind,
+            modelTag: meta.modelTag,
+            sizeBytes: meta.byteLen
+          };
+        }
+      });
+    }
   }
 
   async getEngineInfo(): Promise<EngineInfo> {
@@ -282,7 +307,12 @@ export class WebWasmBridge implements PlatformBridge {
     return JSON.parse(load_wav_session_json(bytes, offset)) as AudioAnalysisSummary;
   }
 
+  /**
+   * Desktop-only: reads a WAV file directly from a native filesystem path.
+   * Web/WASM returns `null` so callers fall back to `loadPcmSession()` or `loadWavSession()`.
+   */
   async loadWavFileSession(_path: string, _offset: number): Promise<AudioAnalysisSummary | null> {
+    warnDesktopOnly('loadWavFileSession', 'Use loadPcmSession() or loadWavSession() instead.');
     return null;
   }
 
@@ -523,6 +553,10 @@ export class WebWasmBridge implements PlatformBridge {
     ) as FinetuneSampleStats;
   }
 
+  /**
+   * Desktop-only: adds a finetuning sample directly from a native WAV path.
+   * Web/WASM returns `null` so callers fall back to `finetuneAddSamplePcm()`.
+   */
   async finetuneAddSampleWavFile(
     _sessionId: number,
     _wavPath: string,
@@ -530,6 +564,7 @@ export class WebWasmBridge implements PlatformBridge {
     _sylBoundsSec: number[],
     _speechSpansSec: Array<[number, number]>
   ): Promise<FinetuneSampleStats | null> {
+    warnDesktopOnly('finetuneAddSampleWavFile', 'Use finetuneAddSamplePcm() instead.');
     return null;
   }
 
@@ -557,59 +592,119 @@ export class WebWasmBridge implements PlatformBridge {
     finetune_drop_session(sessionId);
   }
 
+  /**
+   * Desktop-only: opens a native OS file picker.
+   * Web/WASM returns `null` so callers fall back to browser `<input type="file">`.
+   */
   async openNativeFileDialog(
     _filters: NativeFileFilter[],
     _options?: { title?: string; multiple?: boolean }
   ): Promise<NativeOpenedFile[] | null> {
+    warnDesktopOnly('openNativeFileDialog');
     return null;
   }
 
+  /**
+   * Desktop-only: opens a native OS save-file dialog and writes bytes to disk.
+   * Web/WASM returns `null` so callers fall back to browser Blob download.
+   */
   async saveNativeFileDialog(
     _defaultName: string,
     _filters: NativeFileFilter[],
     _bytes: Uint8Array,
     _options?: { title?: string }
   ): Promise<string | null> {
+    warnDesktopOnly('saveNativeFileDialog');
     return null;
   }
 
+  /**
+   * Desktop-only: reads a file from an absolute native filesystem path.
+   * Web/WASM returns `null` (no direct OS filesystem access).
+   */
   async readNativeFile(_path: string): Promise<NativeOpenedFile | null> {
+    warnDesktopOnly('readNativeFile');
     return null;
   }
 
+  /**
+   * Desktop-only: reads file bytes if the native path exists.
+   * Web/WASM returns `null` (no direct OS filesystem access).
+   */
   async readNativeFileIfExists(_path: string): Promise<Uint8Array | null> {
+    warnDesktopOnly('readNativeFileIfExists');
     return null;
   }
 
+  /**
+   * Desktop-only: stats a file on the native filesystem.
+   * Web/WASM returns `null` (no direct OS filesystem access).
+   */
   async statNativeFile(_path: string): Promise<NativeFileStat | null> {
+    warnDesktopOnly('statNativeFile');
     return null;
   }
 
+  /**
+   * Desktop-only: inspects dropped OS filesystem paths (files vs directories).
+   * Web/WASM returns `null` (browser drop events use `File` / `FileSystemEntry`).
+   */
   async inspectDroppedPaths(_paths: string[]): Promise<DroppedPathInfo[] | null> {
+    warnDesktopOnly('inspectDroppedPaths');
     return null;
   }
 
+  /**
+   * Desktop-only: writes bytes to a native filesystem path.
+   * Web/WASM returns `false` (no direct OS filesystem access).
+   */
   async writeNativeFile(_path: string, _bytes: Uint8Array): Promise<boolean> {
+    warnDesktopOnly('writeNativeFile');
     return false;
   }
 
+  /**
+   * Desktop-only: atomically writes bytes to a native filesystem path.
+   * Web/WASM returns `false` (no direct OS filesystem access).
+   */
   async writeNativeFileAtomic(_path: string, _bytes: Uint8Array): Promise<boolean> {
+    warnDesktopOnly('writeNativeFileAtomic');
     return false;
   }
 
+  /**
+   * Desktop-only: opens a native OS directory picker.
+   * Web/WASM returns `null` (browser directory access uses File System Access API / webkitdirectory).
+   */
   async openNativeDirectoryDialog(_options?: { title?: string }): Promise<string | null> {
+    warnDesktopOnly('openNativeDirectoryDialog');
     return null;
   }
 
+  /**
+   * Desktop-only: scans a native corpus directory on disk.
+   * Web/WASM returns `null` (use Web workspace adapter instead).
+   */
   async scanCorpusDir(_dir: string): Promise<CorpusDirScanResult | null> {
+    warnDesktopOnly('scanCorpusDir');
     return null;
   }
 
+  /**
+   * Desktop-only: searches the native filesystem for companion audio next to a TextGrid path.
+   * Web/WASM returns `null` (no direct OS filesystem access).
+   */
   async findCompanionAudio(_tgPath: string): Promise<string | null> {
+    warnDesktopOnly('findCompanionAudio');
     return null;
   }
 
+  /**
+   * Desktop-only: reveals a native path in the OS file manager (Explorer/Finder).
+   * Web/WASM returns `false`.
+   */
   async revealInExplorer(_path: string): Promise<boolean> {
+    warnDesktopOnly('revealInExplorer');
     return false;
   }
 
@@ -617,7 +712,12 @@ export class WebWasmBridge implements PlatformBridge {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
+  /**
+   * Desktop-only: reads a CLI file path argument passed at app launch.
+   * Web/WASM returns `null`.
+   */
   async getLaunchFileArg(): Promise<string | null> {
+    warnDesktopOnly('getLaunchFileArg');
     return null;
   }
 
@@ -646,5 +746,9 @@ export class WebWasmBridge implements PlatformBridge {
     } finally {
       document.body.removeChild(ta);
     }
+  }
+
+  async revealMainWindow(): Promise<void> {
+    // Web mode renders directly in the browser tab; no desktop splash reveal needed.
   }
 }

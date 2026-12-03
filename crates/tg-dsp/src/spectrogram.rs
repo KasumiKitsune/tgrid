@@ -12,19 +12,29 @@ const MAX_FINE_HOP_SEC: f64 = 0.0014;
 const SUBFRAME_TARGET_SEC: f64 = 0.00185;
 const MAX_SUBFRAMES_PER_COL: usize = 10;
 const LN_TO_DB: f32 = 4.342_944_8_f32; // 10.0 / ln(10)
+/// Upper bound on spectrogram pixel/cell count (`4096 * 4096 = 16,777,216` pixels,
+/// ~64 MiB normalized `f32` matrix / ~64 MiB RGBA output) to prevent OOM on malformed dimensions.
+pub const MAX_SPECTROGRAM_PIXELS: usize = 16_777_216;
 
 /// Precomputed single-precision radix-2 FFT plan with bit-reversal swap pairs and stage twiddle tables,
 /// plus exact 2-real-frames-in-1-complex-FFT packing for 2x throughput on real STFT windows.
 struct RealPairFftPlan {
     n: usize,
-    swaps: Vec<(u16, u16)>,
+    swaps: Vec<(u32, u32)>,
     twiddles_re: Vec<f32>,
     twiddles_im: Vec<f32>,
 }
 
 impl RealPairFftPlan {
     fn new(n: usize) -> Self {
-        debug_assert!(n.is_power_of_two());
+        if n < 2 || !n.is_power_of_two() || n > (u32::MAX as usize) {
+            return Self {
+                n: 0,
+                swaps: Vec::new(),
+                twiddles_re: Vec::new(),
+                twiddles_im: Vec::new(),
+            };
+        }
         let mut swaps = Vec::with_capacity(n / 2);
         let mut j = 0usize;
         for i in 1..n {
@@ -35,7 +45,7 @@ impl RealPairFftPlan {
             }
             j ^= bit;
             if i < j {
-                swaps.push((i as u16, j as u16));
+                swaps.push((i as u32, j as u32));
             }
         }
 
@@ -64,6 +74,9 @@ impl RealPairFftPlan {
     #[inline]
     fn exec_in_place(&self, re: &mut [f32], im: &mut [f32]) {
         let n = self.n;
+        if n < 2 || re.len() < n || im.len() < n {
+            return;
+        }
         for &(a, b) in &self.swaps {
             let ia = a as usize;
             let ib = b as usize;
@@ -275,17 +288,33 @@ fn compute_spectrogram_core(
     px_h: usize,
     dyn_range: f64,
 ) -> (Vec<f32>, Vec<bool>, Vec<bool>) {
-    let mut matrix = vec![0.0_f32; px_w * px_h];
-    let mut col_active = vec![false; px_w];
     if px_w < 2
         || px_h < 2
+        || !band_origin_x.is_finite()
+        || !band_content_w.is_finite()
+        || !max_freq.is_finite()
+        || !dyn_range.is_finite()
         || band_content_w <= 0.0
         || max_freq <= 0.0
         || dyn_range <= 0.0
+        || analysis.sample_rate == 0
+        || !analysis.offset.is_finite()
+        || !analysis.spec_max_db.is_finite()
+        || analysis.fft_size < 4
+        || !analysis.fft_size.is_power_of_two()
         || analysis.pre.is_empty()
     {
-        return (matrix, col_active, vec![false; px_h]);
+        return (Vec::new(), Vec::new(), Vec::new());
     }
+    let Some(total_px) = px_w.checked_mul(px_h) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if total_px > MAX_SPECTROGRAM_PIXELS {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let mut matrix = vec![0.0_f32; total_px];
+    let mut col_active = vec![false; px_w];
 
     let sr = analysis.sample_rate as f64;
     let len = analysis.pre.len() as isize;
@@ -332,7 +361,12 @@ fn compute_spectrogram_core(
     let mut sum_p = vec![0.0_f32; max_raw_bin + 1];
 
     for seg in segs {
-        if seg.collapsed {
+        if seg.collapsed
+            || !seg.x0.is_finite()
+            || !seg.x1.is_finite()
+            || !seg.t0.is_finite()
+            || !seg.t1.is_finite()
+        {
             continue;
         }
         let dt = seg.t1 - seg.t0;
@@ -396,7 +430,13 @@ fn compute_spectrogram_core(
                 frame_centers.push(((t_f - analysis.offset) * sr).round() as isize);
             }
 
-            let mut bin_frames = vec![0.0_f32; (max_active_bin + 1) * n_frames];
+            let Some(bin_frame_len) = (max_active_bin + 1).checked_mul(n_frames) else {
+                continue;
+            };
+            if bin_frame_len > MAX_SPECTROGRAM_PIXELS * 2 {
+                continue;
+            }
+            let mut bin_frames = vec![0.0_f32; bin_frame_len];
             let mut valid_idx: Vec<usize> = (0..n_frames)
                 .filter(|&f| frame_centers[f] >= 0 && frame_centers[f] < len)
                 .collect();
@@ -530,7 +570,13 @@ fn compute_spectrogram_core(
                 ((col_dt / SUBFRAME_TARGET_SEC).ceil() as usize).clamp(2, MAX_SUBFRAMES_PER_COL)
             };
 
-            let mut bin_cols = vec![0.0_f32; (max_active_bin + 1) * col_count];
+            let Some(bin_col_len) = (max_active_bin + 1).checked_mul(col_count) else {
+                continue;
+            };
+            if bin_col_len > MAX_SPECTROGRAM_PIXELS * 2 {
+                continue;
+            }
+            let mut bin_cols = vec![0.0_f32; bin_col_len];
             let mut col_valid = vec![false; col_count];
 
             if sub_n == 1 {
@@ -742,8 +788,24 @@ pub fn compute_spectrogram_grid(
     dyn_range: f64,
     smooth: bool,
 ) -> Vec<f32> {
-    if cols < 2 || rows < 2 || band_content_w <= 0.0 || analysis.pre.is_empty() {
-        return vec![0.0_f32; cols * rows];
+    if cols < 2
+        || rows < 2
+        || !band_origin_x.is_finite()
+        || !band_content_w.is_finite()
+        || !max_freq.is_finite()
+        || !dyn_range.is_finite()
+        || band_content_w <= 0.0
+        || max_freq <= 0.0
+        || dyn_range <= 0.0
+        || analysis.pre.is_empty()
+    {
+        return Vec::new();
+    }
+    let Some(total) = cols.checked_mul(rows) else {
+        return Vec::new();
+    };
+    if total > MAX_SPECTROGRAM_PIXELS {
+        return Vec::new();
     }
 
     let (mut values, col_active, row_valid) = compute_spectrogram_core(
@@ -756,9 +818,12 @@ pub fn compute_spectrogram_grid(
         rows,
         dyn_range,
     );
+    if values.len() != total {
+        return Vec::new();
+    }
 
     if smooth {
-        let mut tmp = vec![0.0_f32; cols * rows];
+        let mut tmp = vec![0.0_f32; total];
         for r in 0..rows {
             if !row_valid[r] {
                 continue;
@@ -808,27 +873,136 @@ pub fn compute_spectrogram_grid(
     values
 }
 
-/// Build a 256-entry RGBA lookup table for decoupled palette mapping (`warm` / `bw`).
+fn interpolate_rgb_stops(stops: &[[u8; 3]], t: f64) -> [u8; 4] {
+    if stops.is_empty() {
+        return [255, 255, 255, 255];
+    }
+    if stops.len() == 1 {
+        let c = stops[0];
+        return [c[0], c[1], c[2], 255];
+    }
+    let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let scaled = clamped * ((stops.len() - 1) as f64);
+    let idx = (scaled.floor() as usize).min(stops.len() - 2);
+    let frac = (scaled - idx as f64).clamp(0.0, 1.0);
+    let c0 = stops[idx];
+    let c1 = stops[idx + 1];
+    let lerp = |a: u8, b: u8| -> u8 {
+        ((a as f64) + ((b as f64) - (a as f64)) * frac)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        lerp(c0[0], c1[0]),
+        lerp(c0[1], c1[1]),
+        lerp(c0[2], c1[2]),
+        255,
+    ]
+}
+
+/// Build a 256-entry RGBA lookup table for decoupled palette mapping.
+///
+/// Supported palette keys (case-insensitive):
+/// - `"bw"`: pure high-contrast achromatic print grayscale (`#FFFFFF` -> `#000000`)
+/// - `"grayscale"` / `"gray"`: soft achromatic grayscale (`#FFFFFF` -> `#101010`)
+/// - `"warm"` (default fallback): warm archival charcoal grayscale (`#FFFFFF` -> `#141413`)
+/// - `"cool"` / `"ice"`: paper-backed ice-blue to deep navy
+/// - `"viridis"`: perceptually uniform Viridis colormap
+/// - `"inferno"`: perceptually uniform Inferno colormap
+/// - `"magma"`: perceptually uniform Magma colormap
 pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
-    let is_bw = palette_key.eq_ignore_ascii_case("bw");
+    const COOL_STOPS: &[[u8; 3]] = &[
+        [235, 245, 252],
+        [115, 178, 220],
+        [38, 108, 178],
+        [10, 32, 72],
+    ];
+    const VIRIDIS_STOPS: &[[u8; 3]] = &[
+        [68, 1, 84],
+        [59, 82, 139],
+        [33, 145, 140],
+        [94, 201, 98],
+        [253, 231, 37],
+    ];
+    const INFERNO_STOPS: &[[u8; 3]] = &[
+        [0, 0, 4],
+        [87, 16, 110],
+        [188, 55, 84],
+        [249, 142, 9],
+        [252, 255, 164],
+    ];
+    const MAGMA_STOPS: &[[u8; 3]] = &[
+        [0, 0, 4],
+        [81, 18, 124],
+        [183, 55, 121],
+        [251, 136, 97],
+        [252, 253, 191],
+    ];
+
+    let key = palette_key.trim().to_ascii_lowercase();
     let mut lut = [[255u8; 4]; 256];
-    for (i, slot) in lut.iter_mut().enumerate() {
-        if i == 0 {
-            *slot = [255, 255, 255, 255];
-            continue;
+    match key.as_str() {
+        "bw" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                if i == 0 {
+                    *slot = [255, 255, 255, 255];
+                } else {
+                    let n = i as f64 / 255.0;
+                    let g = (255.0 - n * 255.0).round() as u8;
+                    *slot = [g, g, g, 255];
+                }
+            }
         }
-        let n = i as f64 / 255.0;
-        if is_bw {
-            let g = (255.0 - n * 255.0).round() as u8;
-            *slot = [g, g, g, 255];
-        } else {
-            // Warm charcoal grayscale (#FFFFFF -> #141413)
-            *slot = [
-                (255.0 - n * 235.0).round() as u8,
-                (255.0 - n * 235.0).round() as u8,
-                (255.0 - n * 236.0).round() as u8,
-                255,
-            ];
+        "grayscale" | "gray" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                if i == 0 {
+                    *slot = [255, 255, 255, 255];
+                } else {
+                    let n = i as f64 / 255.0;
+                    let g = (248.0 - n * 232.0).round() as u8;
+                    *slot = [g, g, g, 255];
+                }
+            }
+        }
+        "cool" | "ice" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                if i == 0 {
+                    *slot = [255, 255, 255, 255];
+                } else {
+                    *slot = interpolate_rgb_stops(COOL_STOPS, i as f64 / 255.0);
+                }
+            }
+        }
+        "viridis" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = interpolate_rgb_stops(VIRIDIS_STOPS, i as f64 / 255.0);
+            }
+        }
+        "inferno" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = interpolate_rgb_stops(INFERNO_STOPS, i as f64 / 255.0);
+            }
+        }
+        "magma" => {
+            for (i, slot) in lut.iter_mut().enumerate() {
+                *slot = interpolate_rgb_stops(MAGMA_STOPS, i as f64 / 255.0);
+            }
+        }
+        _ => {
+            // Default "warm": archival charcoal grayscale (#FFFFFF -> #141413)
+            for (i, slot) in lut.iter_mut().enumerate() {
+                if i == 0 {
+                    *slot = [255, 255, 255, 255];
+                } else {
+                    let n = i as f64 / 255.0;
+                    *slot = [
+                        (255.0 - n * 235.0).round() as u8,
+                        (255.0 - n * 235.0).round() as u8,
+                        (255.0 - n * 236.0).round() as u8,
+                        255,
+                    ];
+                }
+            }
         }
     }
     lut
@@ -847,12 +1021,39 @@ pub fn compute_spectrogram_raster_matrix(
     scale: f64,
     dyn_range: f64,
 ) -> (u32, u32, Vec<f32>) {
-    if band_content_w < 2.0 || spec_h < 4.0 || analysis.pre.is_empty() {
+    if !band_origin_x.is_finite()
+        || !band_content_w.is_finite()
+        || !spec_h.is_finite()
+        || !max_freq.is_finite()
+        || !scale.is_finite()
+        || !dyn_range.is_finite()
+        || band_content_w < 2.0
+        || spec_h < 4.0
+        || max_freq <= 0.0
+        || scale <= 0.0
+        || dyn_range <= 0.0
+        || analysis.pre.is_empty()
+    {
         return (0, 0, Vec::new());
     }
     let eff_scale = scale.clamp(0.5, 6.0);
-    let px_w = (band_content_w * eff_scale).round().max(2.0) as usize;
-    let px_h = (spec_h * eff_scale).round().max(4.0) as usize;
+    let px_w_f = (band_content_w * eff_scale).round().max(2.0);
+    let px_h_f = (spec_h * eff_scale).round().max(4.0);
+    if !px_w_f.is_finite()
+        || !px_h_f.is_finite()
+        || px_w_f > (u32::MAX as f64)
+        || px_h_f > (u32::MAX as f64)
+    {
+        return (0, 0, Vec::new());
+    }
+    let px_w = px_w_f as usize;
+    let px_h = px_h_f as usize;
+    let Some(total_px) = px_w.checked_mul(px_h) else {
+        return (0, 0, Vec::new());
+    };
+    if total_px > MAX_SPECTROGRAM_PIXELS {
+        return (0, 0, Vec::new());
+    }
 
     let (matrix, _, _) = compute_spectrogram_core(
         analysis,
@@ -864,6 +1065,9 @@ pub fn compute_spectrogram_raster_matrix(
         px_h,
         dyn_range,
     );
+    if matrix.len() != total_px {
+        return (0, 0, Vec::new());
+    }
 
     (px_w as u32, px_h as u32, matrix)
 }
@@ -875,17 +1079,24 @@ pub fn colorize_spectrogram_rgba(
     matrix: &[f32],
     palette_key: &str,
 ) -> Vec<u8> {
-    let total = (width as usize).saturating_mul(height as usize);
-    if total == 0 || matrix.len() < total {
+    let Some(total) = (width as usize).checked_mul(height as usize) else {
+        return Vec::new();
+    };
+    if total == 0 || total > MAX_SPECTROGRAM_PIXELS || matrix.len() < total {
         return Vec::new();
     }
+    let Some(byte_len) = total.checked_mul(4) else {
+        return Vec::new();
+    };
     let lut = build_palette_lut(palette_key);
-    let mut rgba = vec![255u8; total * 4];
+    let mut rgba = vec![0u8; byte_len];
     for (px_dst, &val) in rgba.chunks_exact_mut(4).zip(matrix[..total].iter()) {
-        if val > 0.0 && val.is_finite() {
-            let lut_idx = ((val * 255.0 + 0.5) as usize).min(255);
-            px_dst.copy_from_slice(&lut[lut_idx]);
-        }
+        let lut_idx = if val > 0.0 && val.is_finite() {
+            ((val * 255.0 + 0.5) as usize).min(255)
+        } else {
+            0
+        };
+        px_dst.copy_from_slice(&lut[lut_idx]);
     }
     rgba
 }

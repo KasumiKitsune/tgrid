@@ -520,4 +520,7 @@ export interface PlatformBridge {
   // System Clipboard (Desktop uses native OS API without WebView permission prompts)
   readClipboardText(): Promise<string>;
   writeClipboardText(text: string): Promise<void>;
+
+  // Desktop window lifecycle (no-op on Web)
+  revealMainWindow(): Promise<void>;
 }

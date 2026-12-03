@@ -75,6 +75,10 @@ pub fn build_zip_store(entries: &[ZipEntryInput]) -> Vec<u8> {
     zip::build_zip_store(entries)
 }
 
+pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreError> {
+    zip::try_build_zip_store(entries)
+}
+
 pub fn decode_praat_trigraphs(input: &str) -> IpaConvertResult {
     ipa::ipa_engine().decode_praat_trigraphs(input)
 }

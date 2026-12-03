@@ -197,7 +197,7 @@ impl IpaEngine {
                 is_combining: is_combining_code_point(cp),
             });
             self.praat_by_code.insert(code.clone(), idx);
-            if cp > 128 {
+            if cp > 128 || ch == '\\' {
                 self.char_to_praat.insert(ch, code);
             }
             i += 3;
@@ -490,7 +490,7 @@ impl IpaEngine {
         let mut out = String::with_capacity(input.len());
         let mut changed = false;
         for ch in input.chars() {
-            if (ch as u32) > 128 {
+            if (ch as u32) > 128 || ch == '\\' {
                 if let Some(code) = self.char_to_praat.get(&ch) {
                     out.push('\\');
                     out.push_str(code);
@@ -561,4 +561,52 @@ impl IpaEngine {
 pub fn ipa_engine() -> &'static IpaEngine {
     static ENGINE: OnceLock<IpaEngine> = OnceLock::new();
     ENGINE.get_or_init(IpaEngine::build)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn praat_backslash_trigraph_round_trip() {
+        let eng = ipa_engine();
+
+        // Single backslash encodes to \bs and decodes back to \
+        let enc = eng.encode_praat_trigraphs("\\");
+        assert!(enc.changed);
+        assert_eq!(enc.text, r"\bs");
+        let dec = eng.decode_praat_trigraphs(&enc.text);
+        assert!(dec.changed);
+        assert_eq!(dec.text, "\\");
+
+        // Literal trigraph-like substrings (\a^, \sw) must not be corrupted on round-trip
+        let raw = r"path\a^ and \sw with IPA ʃ ə";
+        let encoded = eng.encode_praat_trigraphs(raw);
+        assert!(encoded.changed);
+        assert_eq!(encoded.text, r"path\bsa^ and \bssw with IPA \sh \sw");
+        let decoded = eng.decode_praat_trigraphs(&encoded.text);
+        assert!(decoded.changed);
+        assert_eq!(decoded.text, raw);
+
+        // Adjacent escaped backslash + decoded trigraph: \bs\sw <-> \ə
+        let adj_dec = eng.decode_praat_trigraphs(r"\bs\sw");
+        assert!(adj_dec.changed);
+        assert_eq!(adj_dec.text, "\\ə");
+        let adj_enc = eng.encode_praat_trigraphs(&adj_dec.text);
+        assert!(adj_enc.changed);
+        assert_eq!(adj_enc.text, r"\bs\sw");
+        assert_eq!(eng.decode_praat_trigraphs(&adj_enc.text).text, "\\ə");
+    }
+
+    #[test]
+    fn praat_other_ascii_symbols_remain_unescaped_when_encoding() {
+        let eng = ipa_engine();
+        let plain = "a'b_c[d]e|f";
+        let res = eng.encode_praat_trigraphs(plain);
+        assert!(!res.changed);
+        assert_eq!(res.text, plain);
+
+        let info = eng.lookup_symbol("\\");
+        assert_eq!(info.praat, r"\bs");
+    }
 }

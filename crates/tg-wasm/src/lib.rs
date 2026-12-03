@@ -36,10 +36,11 @@ pub fn parse_textgrid_to_json(bytes: &[u8]) -> Result<String, JsValue> {
 pub fn serialize_textgrid_from_json(tg_json: &str, format: &str) -> Result<Vec<u8>, JsValue> {
     let tg: TextGrid = serde_json::from_str(tg_json).map_err(to_js_err)?;
     let fmt = match format {
+        "longText" => TextGridFormat::LongText,
         "shortText" => TextGridFormat::ShortText,
         "binary" => TextGridFormat::Binary,
         "chronological" => TextGridFormat::Chronological,
-        _ => TextGridFormat::LongText,
+        other => return Err(to_js_err(format!("Unknown TextGrid format: {other}"))),
     };
     tg_core::serialize_textgrid(&tg, fmt).map_err(to_js_err)
 }
@@ -48,8 +49,9 @@ pub fn serialize_textgrid_from_json(tg_json: &str, format: &str) -> Result<Vec<u
 pub fn serialize_collection_from_json(items_json: &str, format: &str) -> Result<Vec<u8>, JsValue> {
     let items: Vec<CollectionItem> = serde_json::from_str(items_json).map_err(to_js_err)?;
     let fmt = match format {
+        "longText" => CollectionFormat::LongText,
         "binary" => CollectionFormat::Binary,
-        _ => CollectionFormat::LongText,
+        other => return Err(to_js_err(format!("Unknown Collection format: {other}"))),
     };
     tg_core::serialize_collection(&items, fmt).map_err(to_js_err)
 }
@@ -95,7 +97,7 @@ pub fn build_zip_store_packed(
         });
         offset = end;
     }
-    Ok(tg_core::build_zip_store(&entries))
+    tg_core::try_build_zip_store(&entries).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -446,20 +448,10 @@ fn to_bridge_sample_stats(
 }
 
 fn to_bridge_prepare_summary(s: tg_core::nn::PrepareSummary) -> BridgePrepareSummary {
-    let (train_samples, val_samples) = if s.total_samples >= 3 {
-        let val = (((s.total_samples as f64) * 0.20).round() as usize)
-            .clamp(1, s.total_samples - 1);
-        (s.total_samples - val, val)
-    } else {
-        (
-            s.total_samples,
-            if s.val_frames > 0 { s.total_samples } else { 0 },
-        )
-    };
     BridgePrepareSummary {
         total_samples: s.total_samples,
-        train_samples,
-        val_samples,
+        train_samples: s.train_samples,
+        val_samples: s.val_samples,
         total_frames: s.train_frames + s.val_frames,
         speech_sec: s.speech_sec,
         boundary_count: s.boundary_count,

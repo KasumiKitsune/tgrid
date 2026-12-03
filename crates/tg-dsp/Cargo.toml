@@ -7,6 +7,8 @@ description = "Acoustic DSP engine for TextGrid Editor: WAV decoding, STFT spect
 
 [features]
 default = []
+# Enables native std::thread::scope parallelism for multi-stage acoustic analysis
+# (referenced by apps/desktop/src-tauri; automatically a no-op on wasm32).
 parallel = []
 
 [dependencies]

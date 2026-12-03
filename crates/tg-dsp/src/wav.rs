@@ -24,18 +24,34 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
     let mut bits_per_sample: u16 = 0;
     let mut data_slice: Option<&[u8]> = None;
 
-    while pos + 8 <= bytes.len() {
+    while pos < bytes.len() {
+        let header_end = pos
+            .checked_add(8)
+            .ok_or_else(|| DspError::InvalidAudio("WAV chunk header offset overflow".into()))?;
+        if header_end > bytes.len() {
+            return Err(DspError::InvalidAudio("Truncated WAV chunk header".into()));
+        }
         let chunk_id = &bytes[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes([
+        let chunk_size_u32 = u32::from_le_bytes([
             bytes[pos + 4],
             bytes[pos + 5],
             bytes[pos + 6],
             bytes[pos + 7],
-        ]) as usize;
-        pos += 8;
-        let avail = bytes.len().saturating_sub(pos);
-        let actual_size = chunk_size.min(avail);
-        let chunk_data = &bytes[pos..pos + actual_size];
+        ]);
+        let chunk_size = usize::try_from(chunk_size_u32).map_err(|_| {
+            DspError::InvalidAudio("WAV chunk size exceeds platform addressable range".into())
+        })?;
+
+        let data_start = header_end;
+        let data_end = data_start
+            .checked_add(chunk_size)
+            .ok_or_else(|| DspError::InvalidAudio("WAV chunk size overflow".into()))?;
+        if data_end > bytes.len() {
+            return Err(DspError::InvalidAudio(
+                "Truncated or out-of-bounds WAV chunk".into(),
+            ));
+        }
+        let chunk_data = &bytes[data_start..data_end];
 
         if chunk_id == b"fmt " {
             if chunk_data.len() < 16 {
@@ -59,12 +75,19 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
             data_slice = Some(chunk_data);
         }
 
-        // Chunks are word-aligned (padded to even byte boundary)
-        let advance = chunk_size + (chunk_size & 1);
-        pos = pos.saturating_add(advance);
         if data_slice.is_some() && audio_format.is_some() {
             break;
         }
+
+        // RIFF chunks are word-aligned (padded to an even byte boundary).
+        let pad = chunk_size & 1;
+        let next_pos = data_end
+            .checked_add(pad)
+            .ok_or_else(|| DspError::InvalidAudio("WAV chunk padding offset overflow".into()))?;
+        if next_pos > bytes.len() {
+            return Err(DspError::InvalidAudio("Truncated WAV chunk padding".into()));
+        }
+        pos = next_pos;
     }
 
     let fmt = audio_format.ok_or_else(|| DspError::InvalidAudio("Missing fmt chunk".into()))?;
@@ -76,11 +99,16 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
     }
 
     let bytes_per_sample = (bits_per_sample / 8) as usize;
-    if bytes_per_sample == 0 {
+    if bytes_per_sample == 0 || (bits_per_sample % 8) != 0 {
         return Err(DspError::InvalidAudio("Invalid bits_per_sample".into()));
     }
     let ch = num_channels as usize;
-    let frame_stride = bytes_per_sample * ch;
+    let frame_stride = bytes_per_sample
+        .checked_mul(ch)
+        .ok_or_else(|| DspError::InvalidAudio("WAV frame stride overflow".into()))?;
+    if frame_stride == 0 {
+        return Err(DspError::InvalidAudio("Invalid WAV frame stride".into()));
+    }
     let frame_count = data.len() / frame_stride;
     let mut mono = Vec::with_capacity(frame_count);
     let inv_ch = 1.0_f32 / (ch as f32);

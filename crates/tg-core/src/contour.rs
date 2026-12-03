@@ -65,6 +65,9 @@ fn ring_abs_area(pts: &[[f64; 2]]) -> f64 {
 }
 
 fn fmt_coord(n: f64) -> String {
+    if !n.is_finite() {
+        return "0".to_string();
+    }
     let s = format!("{:.2}", n);
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" || trimmed.is_empty() {
@@ -81,12 +84,103 @@ fn v_key(p: [f64; 2]) -> (i64, i64) {
 
 #[inline]
 fn interp(v0: f32, v1: f32, thr: f32) -> f64 {
-    let diff = (v1 - v0) as f64;
-    if diff.abs() < 1e-9 {
+    if !v0.is_finite() || !v1.is_finite() || !thr.is_finite() {
+        return 0.5;
+    }
+    let diff = (v1 as f64) - (v0 as f64);
+    if !diff.is_finite() || diff.abs() < 1e-9 {
         0.5
     } else {
-        (((thr - v0) as f64) / diff).clamp(0.0, 1.0)
+        (((thr as f64) - (v0 as f64)) / diff).clamp(0.0, 1.0)
     }
+}
+
+fn build_thresholds(levels: usize) -> Vec<f32> {
+    match levels {
+        0 => Vec::new(),
+        1 => vec![0.50],
+        4 => vec![0.11, 0.32, 0.55, 0.77],
+        6 => vec![0.08, 0.22, 0.38, 0.54, 0.70, 0.84],
+        8 => vec![0.07, 0.17, 0.28, 0.40, 0.53, 0.66, 0.78, 0.89],
+        n => {
+            let count = n.min(256);
+            let denom = (count - 1) as f32;
+            (0..count)
+                .map(|i| 0.07 + 0.83 * (i as f32 / denom))
+                .collect()
+        }
+    }
+}
+
+fn interpolate_palette(stops: &[[u8; 3]], t: f64) -> String {
+    if stops.is_empty() {
+        return "rgb(0,0,0)".to_string();
+    }
+    if stops.len() == 1 {
+        let c = stops[0];
+        return format!("rgb({},{},{})", c[0], c[1], c[2]);
+    }
+    let clamped = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let scaled = clamped * ((stops.len() - 1) as f64);
+    let idx = (scaled.floor() as usize).min(stops.len() - 2);
+    let frac = (scaled - idx as f64).clamp(0.0, 1.0);
+    let c0 = stops[idx];
+    let c1 = stops[idx + 1];
+    let lerp = |a: u8, b: u8| -> u8 {
+        ((a as f64) + ((b as f64) - (a as f64)) * frac)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    format!(
+        "rgb({},{},{})",
+        lerp(c0[0], c1[0]),
+        lerp(c0[1], c1[1]),
+        lerp(c0[2], c1[2])
+    )
+}
+
+fn contour_fill(palette_key: &str, t_frac: f64) -> String {
+    const BW: &[[u8; 3]] = &[[230, 230, 230], [0, 0, 0]];
+    const GRAYSCALE: &[[u8; 3]] = &[[240, 240, 240], [16, 16, 16]];
+    const WARM: &[[u8; 3]] = &[[233, 231, 225], [20, 20, 19]];
+    const COOL: &[[u8; 3]] = &[
+        [230, 242, 250],
+        [115, 178, 220],
+        [38, 108, 178],
+        [10, 32, 72],
+    ];
+    const VIRIDIS: &[[u8; 3]] = &[
+        [68, 1, 84],
+        [59, 82, 139],
+        [33, 145, 140],
+        [94, 201, 98],
+        [253, 231, 37],
+    ];
+    const INFERNO: &[[u8; 3]] = &[
+        [0, 0, 4],
+        [87, 16, 110],
+        [188, 55, 84],
+        [249, 142, 9],
+        [252, 255, 164],
+    ];
+    const MAGMA: &[[u8; 3]] = &[
+        [0, 0, 4],
+        [81, 18, 124],
+        [183, 55, 121],
+        [251, 136, 97],
+        [252, 253, 191],
+    ];
+
+    let stops = match palette_key.trim().to_ascii_lowercase().as_str() {
+        "bw" => BW,
+        "grayscale" | "gray" => GRAYSCALE,
+        "cool" | "ice" => COOL,
+        "viridis" => VIRIDIS,
+        "inferno" => INFERNO,
+        "magma" => MAGMA,
+        "warm" | _ => WARM,
+    };
+    interpolate_palette(stops, t_frac)
 }
 
 /// Marching Squares pure-vector contour generator with 1-cell border padding and saddle disambiguation.
@@ -98,24 +192,42 @@ pub fn generate_spectrogram_contours(
     levels: usize,
     palette_key: &str,
 ) -> Vec<ContourPath> {
-    if grid.len() < cols * rows
+    if levels == 0
         || cols < 2
         || rows < 2
+        || !box_rect.x.is_finite()
+        || !box_rect.y.is_finite()
+        || !box_rect.width.is_finite()
+        || !box_rect.height.is_finite()
         || box_rect.width <= 0.0
         || box_rect.height <= 0.0
     {
         return Vec::new();
     }
 
-    let thresholds: &[f32] = match levels {
-        4 => &[0.11, 0.32, 0.55, 0.77],
-        8 => &[0.07, 0.17, 0.28, 0.40, 0.53, 0.66, 0.78, 0.89],
-        _ => &[0.08, 0.22, 0.38, 0.54, 0.70, 0.84],
+    let Some(cell_count) = cols.checked_mul(rows) else {
+        return Vec::new();
+    };
+    if grid.len() < cell_count {
+        return Vec::new();
+    }
+
+    let Some(p_cols) = cols.checked_add(2) else {
+        return Vec::new();
+    };
+    let Some(p_rows) = rows.checked_add(2) else {
+        return Vec::new();
+    };
+    let Some(p_count) = p_cols.checked_mul(p_rows) else {
+        return Vec::new();
     };
 
-    let p_cols = cols + 2;
-    let p_rows = rows + 2;
-    let mut padded = vec![-1.0_f32; p_cols * p_rows];
+    let thresholds = build_thresholds(levels);
+    if thresholds.is_empty() {
+        return Vec::new();
+    }
+
+    let mut padded = vec![-1.0_f32; p_count];
     for r in 0..rows {
         let src_off = r * cols;
         let dst_off = (r + 1) * p_cols + 1;
@@ -136,7 +248,6 @@ pub fn generate_spectrogram_contours(
         box_rect.y + v * box_rect.height
     };
 
-    let is_bw = palette_key.eq_ignore_ascii_case("bw");
     let mut result = Vec::with_capacity(thresholds.len());
 
     for (li, &thr) in thresholds.iter().enumerate() {
@@ -145,15 +256,7 @@ pub fn generate_spectrogram_contours(
         } else {
             1.0
         };
-        let fill = if is_bw {
-            let g = (230.0 - t_frac * 230.0).round() as i32;
-            format!("rgb({g},{g},{g})")
-        } else {
-            let r_c = (233.0 - t_frac * 213.0).round() as i32;
-            let g_c = (231.0 - t_frac * 211.0).round() as i32;
-            let b_c = (225.0 - t_frac * 206.0).round() as i32;
-            format!("rgb({r_c},{g_c},{b_c})")
-        };
+        let fill = contour_fill(palette_key, t_frac);
 
         let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
         for cy in 0..(p_rows - 1) {
@@ -186,8 +289,8 @@ pub fn generate_spectrogram_contours(
                     3 => segments.push((right_pt(), left_pt())),
                     4 => segments.push((top_pt(), right_pt())),
                     5 => {
-                        let avg = 0.25 * (tl + tr + br + bl);
-                        if avg >= thr {
+                        let avg = 0.25_f64 * (tl as f64 + tr as f64 + br as f64 + bl as f64);
+                        if avg >= thr as f64 {
                             segments.push((top_pt(), left_pt()));
                             segments.push((bottom_pt(), right_pt()));
                         } else {
@@ -200,8 +303,8 @@ pub fn generate_spectrogram_contours(
                     8 => segments.push((left_pt(), top_pt())),
                     9 => segments.push((bottom_pt(), top_pt())),
                     10 => {
-                        let avg = 0.25 * (tl + tr + br + bl);
-                        if avg >= thr {
+                        let avg = 0.25_f64 * (tl as f64 + tr as f64 + br as f64 + bl as f64);
+                        if avg >= thr as f64 {
                             segments.push((left_pt(), bottom_pt()));
                             segments.push((right_pt(), top_pt()));
                         } else {
@@ -271,7 +374,13 @@ pub fn generate_spectrogram_contours(
                 continue;
             }
             let simp = simplify_closed_ring(&ring, 0.35);
-            if simp.len() < 3 || ring_abs_area(&simp) < 0.45 {
+            if simp.len() < 3
+                || !simp.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+            {
+                continue;
+            }
+            let area = ring_abs_area(&simp);
+            if !area.is_finite() || area < 0.45 {
                 continue;
             }
             path_str.push('M');
@@ -298,4 +407,142 @@ pub fn generate_spectrogram_contours(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_peak_grid(cols: usize, rows: usize) -> Vec<f32> {
+        let mut grid = vec![0.0_f32; cols * rows];
+        let cx = (cols as f32) * 0.5;
+        let cy = (rows as f32) * 0.5;
+        for r in 0..rows {
+            for c in 0..cols {
+                let dx = (c as f32 - cx) / 5.0;
+                let dy = (r as f32 - cy) / 4.0;
+                grid[r * cols + c] = (-0.5 * (dx * dx + dy * dy)).exp();
+            }
+        }
+        grid
+    }
+
+    fn default_box() -> ContourBox {
+        ContourBox {
+            x: 10.0,
+            y: 20.0,
+            width: 200.0,
+            height: 100.0,
+        }
+    }
+
+    #[test]
+    fn checked_mul_overflow_and_invalid_inputs_return_empty() {
+        let grid = vec![0.5_f32; 16];
+        let b = default_box();
+
+        // cols * rows overflow must not panic
+        assert!(generate_spectrogram_contours(&grid, usize::MAX, 2, b, 4, "bw").is_empty());
+        assert!(generate_spectrogram_contours(&grid, (usize::MAX / 2) + 1, 2, b, 4, "bw").is_empty());
+        // cols + 2 overflow must not panic
+        assert!(generate_spectrogram_contours(&grid, usize::MAX - 1, 2, b, 4, "bw").is_empty());
+        // grid shorter than cols * rows
+        assert!(generate_spectrogram_contours(&grid, 5, 5, b, 4, "bw").is_empty());
+        // levels == 0 returns empty
+        assert!(generate_spectrogram_contours(&grid, 4, 4, b, 0, "bw").is_empty());
+
+        // Non-finite or non-positive ContourBox fields return empty
+        for bad_box in [
+            ContourBox { x: f64::NAN, ..b },
+            ContourBox { y: f64::INFINITY, ..b },
+            ContourBox { width: f64::NAN, ..b },
+            ContourBox { height: f64::INFINITY, ..b },
+            ContourBox { width: 0.0, ..b },
+            ContourBox { height: -5.0, ..b },
+        ] {
+            assert!(generate_spectrogram_contours(&grid, 4, 4, bad_box, 4, "bw").is_empty());
+        }
+    }
+
+    #[test]
+    fn nan_and_inf_values_never_leak_into_svg_paths() {
+        let cols = 24;
+        let rows = 20;
+        let mut grid = sample_peak_grid(cols, rows);
+        grid[0] = f32::NAN;
+        grid[cols + 1] = f32::INFINITY;
+        grid[2 * cols + 2] = f32::NEG_INFINITY;
+
+        let paths = generate_spectrogram_contours(&grid, cols, rows, default_box(), 5, "viridis");
+        assert!(!paths.is_empty());
+        for p in &paths {
+            assert!(!p.d.contains("NaN"));
+            assert!(!p.d.contains("inf"));
+            assert!(!p.d.contains("Inf"));
+            assert!(p.threshold.is_finite());
+        }
+
+        let all_nan = vec![f32::NAN; cols * rows];
+        assert!(
+            generate_spectrogram_contours(&all_nan, cols, rows, default_box(), 4, "bw").is_empty()
+        );
+    }
+
+    #[test]
+    fn arbitrary_positive_levels_are_supported() {
+        let cols = 32;
+        let rows = 24;
+        let grid = sample_peak_grid(cols, rows);
+        let b = default_box();
+
+        for levels in [1usize, 2, 3, 5, 7, 10] {
+            let paths = generate_spectrogram_contours(&grid, cols, rows, b, levels, "warm");
+            assert_eq!(
+                paths.len(),
+                levels,
+                "expected {levels} contour levels for full [0,1] peak grid"
+            );
+            for w in paths.windows(2) {
+                assert!(w[0].threshold < w[1].threshold);
+            }
+        }
+    }
+
+    #[test]
+    fn palettes_are_distinct_and_interpolated() {
+        let cols = 32;
+        let rows = 24;
+        let grid = sample_peak_grid(cols, rows);
+        let b = default_box();
+
+        let bw = generate_spectrogram_contours(&grid, cols, rows, b, 5, "bw");
+        let gray = generate_spectrogram_contours(&grid, cols, rows, b, 5, "Gray");
+        let warm = generate_spectrogram_contours(&grid, cols, rows, b, 5, "warm");
+        let cool = generate_spectrogram_contours(&grid, cols, rows, b, 5, "cool");
+        let ice = generate_spectrogram_contours(&grid, cols, rows, b, 5, "ICE");
+        let viridis = generate_spectrogram_contours(&grid, cols, rows, b, 5, "Viridis");
+        let inferno = generate_spectrogram_contours(&grid, cols, rows, b, 5, "inferno");
+        let magma = generate_spectrogram_contours(&grid, cols, rows, b, 5, "magma");
+
+        assert_eq!(cool, ice);
+
+        let fills = |v: &[ContourPath]| -> Vec<String> { v.iter().map(|p| p.fill.clone()).collect() };
+        assert_ne!(fills(&bw), fills(&warm));
+        assert_ne!(fills(&warm), fills(&cool));
+        assert_ne!(fills(&cool), fills(&viridis));
+        assert_ne!(fills(&viridis), fills(&inferno));
+        assert_ne!(fills(&inferno), fills(&magma));
+
+        for p in bw.iter().chain(gray.iter()) {
+            let inner = p
+                .fill
+                .strip_prefix("rgb(")
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap();
+            let rgb: Vec<u8> = inner.split(',').map(|c| c.parse::<u8>().unwrap()).collect();
+            assert_eq!(rgb.len(), 3);
+            assert_eq!(rgb[0], rgb[1]);
+            assert_eq!(rgb[1], rgb[2]);
+        }
+    }
 }

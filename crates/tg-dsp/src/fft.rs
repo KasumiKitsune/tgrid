@@ -1,10 +1,29 @@
+use crate::DspError;
 use std::f64::consts::PI;
 
-/// In-place radix-2 Cooley-Tukey FFT. `re.len()` and `im.len()` must be equal powers of two.
-pub fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
+/// Maximum spectrogram STFT FFT size (supports up to ~768 kHz with full Gaussian window taper
+/// while bounding per-frame FFT scratch memory to a few hundred kilobytes).
+pub const MAX_SPEC_FFT_SIZE: usize = 16_384;
+
+/// Checked in-place radix-2 Cooley-Tukey forward FFT.
+///
+/// Validates at runtime that `re.len() == im.len()`, `re.len() > 0`, and `re.len().is_power_of_two()`.
+pub fn try_fft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError> {
     let n = re.len();
-    debug_assert_eq!(n, im.len());
-    debug_assert!(n.is_power_of_two());
+    if n != im.len() {
+        return Err(DspError::InvalidAudio(format!(
+            "FFT buffer length mismatch: re.len()={n}, im.len()={}",
+            im.len()
+        )));
+    }
+    if n == 0 || !n.is_power_of_two() {
+        return Err(DspError::InvalidAudio(format!(
+            "FFT length must be a non-zero power of two, got {n}"
+        )));
+    }
+    if n == 1 {
+        return Ok(());
+    }
 
     let mut j = 0usize;
     for i in 1..n {
@@ -49,6 +68,49 @@ pub fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
         }
         len <<= 1;
     }
+    Ok(())
+}
+
+/// Checked in-place radix-2 inverse FFT (`1/N` normalized).
+///
+/// Validates at runtime that `re.len() == im.len()`, `re.len() > 0`, and `re.len().is_power_of_two()`.
+pub fn try_ifft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError> {
+    let n = re.len();
+    if n != im.len() {
+        return Err(DspError::InvalidAudio(format!(
+            "IFFT buffer length mismatch: re.len()={n}, im.len()={}",
+            im.len()
+        )));
+    }
+    if n == 0 || !n.is_power_of_two() {
+        return Err(DspError::InvalidAudio(format!(
+            "IFFT length must be a non-zero power of two, got {n}"
+        )));
+    }
+    if n == 1 {
+        return Ok(());
+    }
+
+    for v in im.iter_mut() {
+        *v = -*v;
+    }
+    try_fft_in_place(re, im)?;
+    let inv_n = 1.0 / (n as f64);
+    for r in re.iter_mut() {
+        *r *= inv_n;
+    }
+    for v in im.iter_mut() {
+        *v = -(*v) * inv_n;
+    }
+    Ok(())
+}
+
+/// In-place radix-2 Cooley-Tukey FFT. `re.len()` and `im.len()` must be equal powers of two.
+///
+/// Invalid lengths (mismatched, empty, or non-power-of-two) are safely ignored without panicking
+/// or out-of-bounds indexing; prefer [`try_fft_in_place`] when explicit error reporting is desired.
+pub fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
+    let _ = try_fft_in_place(re, im);
 }
 
 /// Praat-style +6 dB/octave pre-emphasis above 50 Hz.
@@ -56,6 +118,9 @@ pub fn pre_emphasis(raw: &[f32], sample_rate: u32) -> Vec<f32> {
     let len = raw.len();
     if len == 0 {
         return Vec::new();
+    }
+    if sample_rate == 0 {
+        return raw.to_vec();
     }
     let alpha = ((-2.0 * PI * 50.0) / (sample_rate as f64)).exp() as f32;
     let mut pre = vec![0.0_f32; len];
@@ -70,14 +135,20 @@ pub fn pre_emphasis(raw: &[f32], sample_rate: u32) -> Vec<f32> {
 /// (`T_eff ≈ 5.5 ms`, `sigma = T_eff / sqrt(6*pi) ≈ 1.27 ms`, `-3 dB` bandwidth `~236 Hz`):
 /// resolves individual glottal pulses cleanly in time while fusing harmonics into smooth formant bands
 /// without narrowband/broadband checkerboard interference.
+///
+/// Dynamically scales `fft_size` as a power of two from `512` up to [`MAX_SPEC_FFT_SIZE`] (`16384`)
+/// so high sample rates (96 kHz, 192 kHz, 384 kHz) retain full ~3.6 sigma (~-56 dB) Gaussian
+/// window tails without hard truncation.
 pub fn build_gaussian_window(sample_rate: u32) -> (usize, usize, Vec<f64>) {
-    let fft_size = if sample_rate <= 24_000 { 512 } else { 1024 };
-    let half_win = ((sample_rate as f64) * 0.0046)
-        .round()
-        .max(12.0)
-        .min(((fft_size >> 1) - 1) as f64) as usize;
+    let sr = (sample_rate as f64).max(1.0);
+    let max_half_win = (MAX_SPEC_FFT_SIZE >> 1) - 1;
+    let half_win = ((sr * 0.0046).round().max(12.0) as usize).min(max_half_win);
     let win_len = half_win * 2 + 1;
-    let sigma = ((sample_rate as f64) * 0.00128).max(3.5);
+    let fft_size = win_len
+        .saturating_mul(2)
+        .next_power_of_two()
+        .clamp(512, MAX_SPEC_FFT_SIZE);
+    let sigma = (sr * 0.00128).max(3.5);
     let mut g_win = Vec::with_capacity(win_len);
     for k in 0..win_len {
         let d = (k as f64 - half_win as f64) / sigma;

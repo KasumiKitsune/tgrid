@@ -95,6 +95,8 @@ pub struct SampleStats {
 #[serde(rename_all = "camelCase")]
 pub struct PrepareSummary {
     pub total_samples: usize,
+    pub train_samples: usize,
+    pub val_samples: usize,
     pub train_frames: usize,
     pub val_frames: usize,
     pub total_epochs: usize,
@@ -325,7 +327,7 @@ fn axpy_f32_unrolled(dst: &mut [f32], src: &[f32], alpha: f32) {
 }
 
 // =========================================================================
-// Optimizer: AdamW + L2 Anchor + Global Gradient Norm Clipping
+// Optimizer: Decoupled AdamW (Pretrained Anchor) + Global Gradient Norm Clipping
 // =========================================================================
 
 #[derive(Debug, Clone)]
@@ -347,17 +349,8 @@ impl LayerGrads {
         self.db.fill(0.0);
     }
 
-    fn add_l2_anchor(&mut self, cur: &LayerWeightsF32, anchor: &LayerWeightsF32, lambda: f32) {
-        if lambda <= 0.0 {
-            return;
-        }
-        for i in 0..cur.weights.len() {
-            self.dw[i] += lambda * (cur.weights[i] - anchor.weights[i]);
-        }
-        let b_lambda = lambda * 0.1;
-        for i in 0..cur.biases.len() {
-            self.db[i] += b_lambda * (cur.biases[i] - anchor.biases[i]);
-        }
+    fn all_finite(&self) -> bool {
+        self.dw.iter().all(|v| v.is_finite()) && self.db.iter().all(|v| v.is_finite())
     }
 
     fn sq_norm(&self) -> f64 {
@@ -401,10 +394,31 @@ impl AdamState {
         }
     }
 
-    fn apply_step(&mut self, layer: &mut LayerWeightsF32, grads: &LayerGrads, lr: f32) {
+    /// True decoupled AdamW step: weight decay (`w -= lr * wd * (w - anchor)`) is applied
+    /// directly to parameters, strictly decoupled from Adam's first/second moment estimates.
+    /// Rejects non-finite gradients or learning rates without corrupting weights or moments.
+    fn apply_step(
+        &mut self,
+        layer: &mut LayerWeightsF32,
+        anchor: Option<&LayerWeightsF32>,
+        grads: &LayerGrads,
+        lr: f32,
+        weight_decay: f32,
+    ) {
         const BETA1: f32 = 0.9;
         const BETA2: f32 = 0.999;
         const EPS: f32 = 1e-8;
+
+        if !lr.is_finite() || lr <= 0.0 || !grads.all_finite() {
+            return;
+        }
+        let wd = if weight_decay.is_finite() && weight_decay > 0.0 {
+            weight_decay
+        } else {
+            0.0
+        };
+        let wd_w_step = (lr * wd).clamp(0.0, 0.5);
+        let wd_b_step = (lr * wd * 0.1).clamp(0.0, 0.5);
 
         self.step += 1;
         let t = self.step as f64;
@@ -417,30 +431,70 @@ impl AdamState {
             let g = grads.dw[i];
             let m = BETA1 * self.m_w[i] + (1.0 - BETA1) * g;
             let v = BETA2 * self.v_w[i] + (1.0 - BETA2) * g * g;
-            self.m_w[i] = m;
-            self.v_w[i] = v;
             let denom = v.sqrt() * inv_sqrt_bc2 + EPS;
-            layer.weights[i] -= step_size * m / denom;
+            let w_cur = layer.weights[i];
+            let decay = if wd_w_step > 0.0 {
+                let a = anchor.map_or(0.0, |anc| anc.weights[i]);
+                wd_w_step * (w_cur - a)
+            } else {
+                0.0
+            };
+            let next_w = w_cur - decay - step_size * m / denom;
+            if m.is_finite() && v.is_finite() && next_w.is_finite() {
+                self.m_w[i] = m;
+                self.v_w[i] = v;
+                layer.weights[i] = next_w;
+            }
         }
         for i in 0..layer.biases.len() {
             let g = grads.db[i];
             let m = BETA1 * self.m_b[i] + (1.0 - BETA1) * g;
             let v = BETA2 * self.v_b[i] + (1.0 - BETA2) * g * g;
-            self.m_b[i] = m;
-            self.v_b[i] = v;
             let denom = v.sqrt() * inv_sqrt_bc2 + EPS;
-            layer.biases[i] -= step_size * m / denom;
+            let b_cur = layer.biases[i];
+            let decay = if wd_b_step > 0.0 {
+                let a = anchor.map_or(0.0, |anc| anc.biases[i]);
+                wd_b_step * (b_cur - a)
+            } else {
+                0.0
+            };
+            let next_b = b_cur - decay - step_size * m / denom;
+            if m.is_finite() && v.is_finite() && next_b.is_finite() {
+                self.m_b[i] = m;
+                self.v_b[i] = v;
+                layer.biases[i] = next_b;
+            }
         }
     }
 }
 
-fn clip_two_layer_grads(g0: &mut LayerGrads, g1: &mut LayerGrads, max_norm: f32) {
-    let norm = (g0.sq_norm() + g1.sq_norm()).sqrt() as f32;
-    if norm > max_norm && norm.is_finite() {
+/// Clips the combined L2 norm of `(g0, g1)` to `max_norm`.
+/// Returns `true` when all gradients and their combined norm are finite; otherwise zeros out
+/// both gradient buffers and returns `false` so the caller skips the poisoned optimizer step.
+fn clip_two_layer_grads(g0: &mut LayerGrads, g1: &mut LayerGrads, max_norm: f32) -> bool {
+    if !max_norm.is_finite() || max_norm <= 0.0 || !g0.all_finite() || !g1.all_finite() {
+        g0.zero_out();
+        g1.zero_out();
+        return false;
+    }
+    let sq_norm = g0.sq_norm() + g1.sq_norm();
+    if !sq_norm.is_finite() {
+        g0.zero_out();
+        g1.zero_out();
+        return false;
+    }
+    let norm = sq_norm.sqrt() as f32;
+    if !norm.is_finite() {
+        g0.zero_out();
+        g1.zero_out();
+        return false;
+    }
+    if norm > max_norm {
         let scale = max_norm / norm;
         g0.scale(scale);
         g1.scale(scale);
     }
+    true
 }
 
 #[inline]
@@ -1394,6 +1448,8 @@ impl SegFinetuneSession {
         let n_samples = self.samples.len();
         let mut train_frames_set_count = 0usize;
         let mut val_frames_count = 0usize;
+        let mut train_sample_flags = vec![false; n_samples];
+        let mut val_sample_flags = vec![false; n_samples];
 
         let sample_ann_count = |s: &SegCachedSample| -> usize {
             let p = if self.train_phone_active {
@@ -1415,10 +1471,12 @@ impl SegFinetuneSession {
             })
             .collect();
 
+        let mut used_sample_level_split = false;
         if n_samples >= 3 && annotated_candidates.len() >= 2 {
             // Stratified sample-level holdout (~20%, at least 1 annotated sample).
-            // Never hold out an empty/unannotated tail file, and preserve at least 1 annotated
-            // sample per active head in the training split.
+            // Never hold out an empty/unannotated tail file, and strictly preserve at least 1
+            // annotated sample per active head in the training split (even when a head only has
+            // 1 annotated file total!).
             let n_val = (((n_samples as f64) * 0.20).round() as usize)
                 .clamp(1, annotated_candidates.len() - 1);
             let total_phone_samples = self
@@ -1453,11 +1511,11 @@ impl SegFinetuneSession {
                     return;
                 }
                 let s = &self.samples[cand];
-                if self.train_phone_active && s.has_phone && total_phone_samples >= 2 && *rem_phone <= 1
+                if self.train_phone_active && s.has_phone && total_phone_samples >= 1 && *rem_phone <= 1
                 {
                     return;
                 }
-                if self.train_syl_active && s.has_syl && total_syl_samples >= 2 && *rem_syl <= 1 {
+                if self.train_syl_active && s.has_syl && total_syl_samples >= 1 && *rem_syl <= 1 {
                     return;
                 }
                 is_val[cand] = true;
@@ -1485,31 +1543,47 @@ impl SegFinetuneSession {
                 }
             }
 
-            for (idx, s) in self.samples.iter().enumerate() {
-                if !is_val[idx] {
-                    for t in 0..s.num_frames {
-                        if s.valid_mask[t] {
-                            train_frames_set_count += 1;
-                            if self.train_phone_active && s.has_phone {
-                                self.train_phone_indices.push((idx, t));
-                            }
-                            if self.train_syl_active && s.has_syl {
-                                self.train_syl_indices.push((idx, t));
+            if picked_val > 0 {
+                used_sample_level_split = true;
+                for (idx, s) in self.samples.iter().enumerate() {
+                    if !is_val[idx] {
+                        let mut sample_added_train = false;
+                        for t in 0..s.num_frames {
+                            if s.valid_mask[t] {
+                                train_frames_set_count += 1;
+                                if self.train_phone_active && s.has_phone {
+                                    self.train_phone_indices.push((idx, t));
+                                    sample_added_train = true;
+                                }
+                                if self.train_syl_active && s.has_syl {
+                                    self.train_syl_indices.push((idx, t));
+                                    sample_added_train = true;
+                                }
                             }
                         }
+                        if sample_added_train {
+                            train_sample_flags[idx] = true;
+                        }
+                    } else {
+                        let sample_val_frames = s.valid_mask.iter().filter(|&&v| v).count();
+                        self.val_slices.push(SegValSlice {
+                            sample_idx: idx,
+                            frame_lo: 0,
+                            frame_hi: s.num_frames,
+                        });
+                        val_frames_count += sample_val_frames;
+                        if sample_val_frames > 0 {
+                            val_sample_flags[idx] = true;
+                        }
                     }
-                } else {
-                    self.val_slices.push(SegValSlice {
-                        sample_idx: idx,
-                        frame_lo: 0,
-                        frame_hi: s.num_frames,
-                    });
-                    val_frames_count += s.valid_mask.iter().filter(|&&v| v).count();
                 }
             }
-        } else {
-            // 1-2 samples (or < 2 annotated samples): hold out last 20% contiguous valid frames
-            // with an adaptive guard gap `(span / 8).min(200)` so 3-5s clips retain ~70% train frames.
+        }
+
+        if !used_sample_level_split {
+            // 1-2 samples (or < 2 annotated samples, or every annotated sample is the sole
+            // carrier for an active head): hold out last 20% contiguous valid frames with an
+            // adaptive guard gap `(span / 8).min(200)` so 3-5s clips retain ~70% train frames.
             for (idx, s) in self.samples.iter().enumerate() {
                 let Some(first_v) = s.valid_mask.iter().position(|&v| v) else {
                     continue;
@@ -1522,16 +1596,22 @@ impl SegFinetuneSession {
                 let span = last_v.saturating_sub(first_v) + 1;
                 if span < 12 {
                     // Ultra-short sample: keep all valid frames in train
+                    let mut sample_added_train = false;
                     for t in 0..s.num_frames {
                         if s.valid_mask[t] {
                             train_frames_set_count += 1;
                             if self.train_phone_active && s.has_phone {
                                 self.train_phone_indices.push((idx, t));
+                                sample_added_train = true;
                             }
                             if self.train_syl_active && s.has_syl {
                                 self.train_syl_indices.push((idx, t));
+                                sample_added_train = true;
                             }
                         }
+                    }
+                    if sample_added_train {
+                        train_sample_flags[idx] = true;
                     }
                     continue;
                 }
@@ -1543,23 +1623,33 @@ impl SegFinetuneSession {
                 let val_hi = (last_v + 1).min(s.num_frames);
                 let train_hi = val_lo.saturating_sub(guard);
 
+                let mut sample_added_train = false;
                 for t in 0..train_hi {
                     if s.valid_mask[t] {
                         train_frames_set_count += 1;
                         if self.train_phone_active && s.has_phone {
                             self.train_phone_indices.push((idx, t));
+                            sample_added_train = true;
                         }
                         if self.train_syl_active && s.has_syl {
                             self.train_syl_indices.push((idx, t));
+                            sample_added_train = true;
                         }
                     }
+                }
+                if sample_added_train {
+                    train_sample_flags[idx] = true;
                 }
                 self.val_slices.push(SegValSlice {
                     sample_idx: idx,
                     frame_lo: val_lo,
                     frame_hi: val_hi,
                 });
-                val_frames_count += s.valid_mask[val_lo..val_hi].iter().filter(|&&v| v).count();
+                let sample_val_frames = s.valid_mask[val_lo..val_hi].iter().filter(|&&v| v).count();
+                val_frames_count += sample_val_frames;
+                if sample_val_frames > 0 {
+                    val_sample_flags[idx] = true;
+                }
             }
         }
 
@@ -1575,6 +1665,8 @@ impl SegFinetuneSession {
             self.train_syl_active = false;
         }
 
+        let train_samples = train_sample_flags.iter().filter(|&&v| v).count();
+        let val_samples = val_sample_flags.iter().filter(|&&v| v).count();
         self.train_frames_count = train_frames_set_count;
         self.val_frames_count = val_frames_count;
 
@@ -1615,6 +1707,8 @@ impl SegFinetuneSession {
 
         Ok(PrepareSummary {
             total_samples: n_samples,
+            train_samples,
+            val_samples,
             train_frames: self.train_frames_count,
             val_frames: self.val_frames_count,
             total_epochs: self.total_epochs,
@@ -1882,8 +1976,11 @@ impl SegFinetuneSession {
                         let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + sub]);
                         let (l_sup, g_sup) = focal_bce_loss_and_grad(y[sub], target, FOCAL_GAMMA, 4.0);
                         let (l_kd, g_kd) = bce_with_logits_and_grad(y[sub], teacher_p);
-                        loss_sum += (l_sup + KD_LAMBDA * l_kd) as f64;
-                        loss_cnt += 1;
+                        let term = (l_sup + KD_LAMBDA * l_kd) as f64;
+                        if term.is_finite() {
+                            loss_sum += term;
+                            loss_cnt += 1;
+                        }
                         dy[sub] = (g_sup + KD_LAMBDA * g_kd) * inv_b;
                     }
 
@@ -1899,21 +1996,22 @@ impl SegFinetuneSession {
                     );
                 }
 
-                g0.add_l2_anchor(
-                    &self.cur_heads.head_phone_0,
-                    &self.init_heads.head_phone_0,
-                    self.l2_anchor,
-                );
-                g1.add_l2_anchor(
-                    &self.cur_heads.head_phone_1,
-                    &self.init_heads.head_phone_1,
-                    self.l2_anchor,
-                );
-                clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP);
-                self.adam_p0
-                    .apply_step(&mut self.cur_heads.head_phone_0, &g0, lr);
-                self.adam_p1
-                    .apply_step(&mut self.cur_heads.head_phone_1, &g1, lr);
+                if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
+                    self.adam_p0.apply_step(
+                        &mut self.cur_heads.head_phone_0,
+                        Some(&self.init_heads.head_phone_0),
+                        &g0,
+                        lr,
+                        self.l2_anchor,
+                    );
+                    self.adam_p1.apply_step(
+                        &mut self.cur_heads.head_phone_1,
+                        Some(&self.init_heads.head_phone_1),
+                        &g1,
+                        lr,
+                        self.l2_anchor,
+                    );
+                }
             }
         }
 
@@ -1963,8 +2061,11 @@ impl SegFinetuneSession {
                     let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + 2]);
                     let (l_sup, g_sup) = focal_bce_loss_and_grad(y[0], target, FOCAL_GAMMA, 6.0);
                     let (l_kd, g_kd) = bce_with_logits_and_grad(y[0], teacher_p);
-                    loss_sum += (l_sup + KD_LAMBDA * l_kd) as f64;
-                    loss_cnt += 1;
+                    let term = (l_sup + KD_LAMBDA * l_kd) as f64;
+                    if term.is_finite() {
+                        loss_sum += term;
+                        loss_cnt += 1;
+                    }
                     dy[0] = (g_sup + KD_LAMBDA * g_kd) * inv_b;
 
                     conv_k3_head_backward_frame(
@@ -1979,21 +2080,22 @@ impl SegFinetuneSession {
                     );
                 }
 
-                g0.add_l2_anchor(
-                    &self.cur_heads.head_syl_0,
-                    &self.init_heads.head_syl_0,
-                    self.l2_anchor,
-                );
-                g1.add_l2_anchor(
-                    &self.cur_heads.head_syl_1,
-                    &self.init_heads.head_syl_1,
-                    self.l2_anchor,
-                );
-                clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP);
-                self.adam_s0
-                    .apply_step(&mut self.cur_heads.head_syl_0, &g0, lr);
-                self.adam_s1
-                    .apply_step(&mut self.cur_heads.head_syl_1, &g1, lr);
+                if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
+                    self.adam_s0.apply_step(
+                        &mut self.cur_heads.head_syl_0,
+                        Some(&self.init_heads.head_syl_0),
+                        &g0,
+                        lr,
+                        self.l2_anchor,
+                    );
+                    self.adam_s1.apply_step(
+                        &mut self.cur_heads.head_syl_1,
+                        Some(&self.init_heads.head_syl_1),
+                        &g1,
+                        lr,
+                        self.l2_anchor,
+                    );
+                }
             }
         }
 
@@ -2010,12 +2112,16 @@ impl SegFinetuneSession {
         } else {
             self.evaluate_heads(&self.cur_heads)
         };
-        let is_best = if no_val {
-            val_loss.is_finite() && val_loss < self.best_val_loss
-        } else {
-            val_score > self.best_val_score + 1e-6
-                || ((val_score - self.best_val_score).abs() <= 1e-6 && val_loss < self.best_val_loss)
-        };
+        let heads_ok = self.cur_heads.all_finite() && val_score.is_finite();
+        let is_best = heads_ok
+            && if no_val {
+                val_loss.is_finite() && val_loss < self.best_val_loss
+            } else {
+                val_score > self.best_val_score + 1e-6
+                    || ((val_score - self.best_val_score).abs() <= 1e-6
+                        && val_loss.is_finite()
+                        && val_loss < self.best_val_loss)
+            };
         if is_best {
             self.best_val_score = val_score;
             self.best_val_loss = val_loss;
@@ -2039,10 +2145,14 @@ impl SegFinetuneSession {
         if !self.prepared {
             return Err("prepare() must be called before finish()".to_string());
         }
+        if !self.best_heads.all_finite() {
+            return Err("cannot export SegNetV2: finetuned head weights/biases contain non-finite values".to_string());
+        }
 
         let tgnn_bytes = self
             .base_net
-            .clone_with_updated_heads_to_bytes(&self.best_heads, model_tag);
+            .try_clone_with_updated_heads_to_bytes(&self.best_heads, model_tag)
+            .map_err(|e| e.to_string())?;
         let quantized_net = SegNetV2::from_bytes(&tgnn_bytes).map_err(|e| e.to_string())?;
         let quantized_heads = quantized_net
             .extract_head_weights_f32()
@@ -2497,6 +2607,8 @@ impl VadFinetuneSession {
         let n_samples = self.samples.len();
         let mut train_frames_100 = 0usize;
         let mut val_frames_100 = 0usize;
+        let mut train_sample_flags = vec![false; n_samples];
+        let mut val_sample_flags = vec![false; n_samples];
 
         let sample_pos_neg = |s: &VadCachedSample| -> (usize, usize) {
             let mut pos = 0usize;
@@ -2554,14 +2666,21 @@ impl VadFinetuneSession {
                     for m in 0..s.t_half {
                         self.train_indices.push((idx, m));
                     }
+                    if s.t_half > 0 {
+                        train_sample_flags[idx] = true;
+                    }
                     train_frames_100 += s.valid_mask.iter().filter(|&&v| v).count();
                 } else {
+                    let sample_val_frames = s.valid_mask.iter().filter(|&&v| v).count();
                     self.val_slices.push(VadValSlice {
                         sample_idx: idx,
                         m_lo: 0,
                         m_hi: s.t_half,
                     });
-                    val_frames_100 += s.valid_mask.iter().filter(|&&v| v).count();
+                    val_frames_100 += sample_val_frames;
+                    if sample_val_frames > 0 {
+                        val_sample_flags[idx] = true;
+                    }
                 }
             }
         } else {
@@ -2572,6 +2691,9 @@ impl VadFinetuneSession {
                 if th < 8 {
                     for m in 0..th {
                         self.train_indices.push((idx, m));
+                    }
+                    if th > 0 {
+                        train_sample_flags[idx] = true;
                     }
                     train_frames_100 += s.valid_mask.iter().filter(|&&v| v).count();
                     continue;
@@ -2585,6 +2707,9 @@ impl VadFinetuneSession {
                 for m in 0..train_hi {
                     self.train_indices.push((idx, m));
                 }
+                if train_hi > 0 {
+                    train_sample_flags[idx] = true;
+                }
                 let f_train_hi = (train_hi * 2).min(s.num_frames);
                 train_frames_100 += s.valid_mask[..f_train_hi].iter().filter(|&&v| v).count();
 
@@ -2594,7 +2719,11 @@ impl VadFinetuneSession {
                     m_hi: th,
                 });
                 let f_val_lo = (val_lo * 2).min(s.num_frames);
-                val_frames_100 += s.valid_mask[f_val_lo..].iter().filter(|&&v| v).count();
+                let sample_val_frames = s.valid_mask[f_val_lo..].iter().filter(|&&v| v).count();
+                val_frames_100 += sample_val_frames;
+                if sample_val_frames > 0 {
+                    val_sample_flags[idx] = true;
+                }
             }
         }
 
@@ -2602,6 +2731,8 @@ impl VadFinetuneSession {
             return Err("no training frames available after train/validation split".to_string());
         }
 
+        let train_samples = train_sample_flags.iter().filter(|&&v| v).count();
+        let val_samples = val_sample_flags.iter().filter(|&&v| v).count();
         self.train_frames_count = train_frames_100;
         self.val_frames_count = val_frames_100;
 
@@ -2624,6 +2755,8 @@ impl VadFinetuneSession {
 
         Ok(PrepareSummary {
             total_samples: n_samples,
+            train_samples,
+            val_samples,
             train_frames: self.train_frames_count,
             val_frames: self.val_frames_count,
             total_epochs: self.total_epochs,
@@ -2859,7 +2992,10 @@ impl VadFinetuneSession {
             );
             // Weight batch Dice loss by `active_100hz` so `loss_sum / loss_cnt` matches the exact
             // objective `mean_frame_loss + DICE_WEIGHT * L_dice` whose gradient is applied below.
-            loss_sum += (dice_loss as f64) * (active_100hz as f64);
+            let dice_term = (dice_loss as f64) * (active_100hz as f64);
+            if dice_term.is_finite() {
+                loss_sum += dice_term;
+            }
 
             // Assemble per-channel gradients and run analytical backward
             for (bi, &(s_idx, m)) in batch.iter().enumerate() {
@@ -2880,15 +3016,20 @@ impl VadFinetuneSession {
                     if s.valid_mask[f] {
                         let (l_f, g_f) =
                             focal_bce_loss_and_grad(y_row[base_c], s.target_vad[f], FOCAL_GAMMA, 1.0);
-                        loss_sum += l_f as f64;
-                        loss_cnt += 1;
+                        if l_f.is_finite() {
+                            loss_sum += l_f as f64;
+                            loss_cnt += 1;
+                        }
                         dy_row[base_c] = g_f * inv_f + vad_dice_grads[bi * 2 + sub];
                     } else {
                         // Anchor unlabeled/edge frames to teacher p_vad to avoid drift
                         let tp = sigmoid_f32(t_row[0]);
                         let (l_kd, g_kd) = bce_with_logits_and_grad(y_row[base_c], tp);
-                        loss_sum += (KD_UNLABELED_VAD_WEIGHT * l_kd) as f64;
-                        loss_cnt += 1;
+                        let kd_term = (KD_UNLABELED_VAD_WEIGHT * l_kd) as f64;
+                        if kd_term.is_finite() {
+                            loss_sum += kd_term;
+                            loss_cnt += 1;
+                        }
                         dy_row[base_c] = KD_UNLABELED_VAD_WEIGHT * g_kd * inv_f;
                     }
 
@@ -2901,7 +3042,10 @@ impl VadFinetuneSession {
                         let diff = z_cur - z_tea;
                         let l_mse = 0.15 * 0.5 * diff * diff;
                         let g_mse = 0.15 * diff;
-                        loss_sum += (KD_AUX_WEIGHT * (l_bce + l_mse)) as f64;
+                        let aux_term = (KD_AUX_WEIGHT * (l_bce + l_mse)) as f64;
+                        if aux_term.is_finite() {
+                            loss_sum += aux_term;
+                        }
                         dy_row[base_c + aux] = KD_AUX_WEIGHT * (g_bce + g_mse) * inv_f;
                     }
                 }
@@ -2918,21 +3062,22 @@ impl VadFinetuneSession {
                 );
             }
 
-            g_hid.add_l2_anchor(
-                &self.cur_heads.head_hid,
-                &self.init_heads.head_hid,
-                self.l2_anchor,
-            );
-            g_out.add_l2_anchor(
-                &self.cur_heads.head_out,
-                &self.init_heads.head_out,
-                self.l2_anchor,
-            );
-            clip_two_layer_grads(&mut g_hid, &mut g_out, GRAD_CLIP);
-            self.adam_hid
-                .apply_step(&mut self.cur_heads.head_hid, &g_hid, lr);
-            self.adam_out
-                .apply_step(&mut self.cur_heads.head_out, &g_out, lr);
+            if clip_two_layer_grads(&mut g_hid, &mut g_out, GRAD_CLIP) {
+                self.adam_hid.apply_step(
+                    &mut self.cur_heads.head_hid,
+                    Some(&self.init_heads.head_hid),
+                    &g_hid,
+                    lr,
+                    self.l2_anchor,
+                );
+                self.adam_out.apply_step(
+                    &mut self.cur_heads.head_out,
+                    Some(&self.init_heads.head_out),
+                    &g_out,
+                    lr,
+                    self.l2_anchor,
+                );
+            }
         }
 
         self.current_epoch += 1;
@@ -2948,12 +3093,16 @@ impl VadFinetuneSession {
         } else {
             self.evaluate_heads(&self.cur_heads)
         };
-        let is_best = if no_val {
-            val_loss.is_finite() && val_loss < self.best_val_loss
-        } else {
-            val_score > self.best_val_score + 1e-6
-                || ((val_score - self.best_val_score).abs() <= 1e-6 && val_loss < self.best_val_loss)
-        };
+        let heads_ok = self.cur_heads.all_finite() && val_score.is_finite();
+        let is_best = heads_ok
+            && if no_val {
+                val_loss.is_finite() && val_loss < self.best_val_loss
+            } else {
+                val_score > self.best_val_score + 1e-6
+                    || ((val_score - self.best_val_score).abs() <= 1e-6
+                        && val_loss.is_finite()
+                        && val_loss < self.best_val_loss)
+            };
         if is_best {
             self.best_val_score = val_score;
             self.best_val_loss = val_loss;
@@ -2977,10 +3126,14 @@ impl VadFinetuneSession {
         if !self.prepared {
             return Err("prepare() must be called before finish()".to_string());
         }
+        if !self.best_heads.all_finite() {
+            return Err("cannot export VadNetV2: finetuned head weights/biases contain non-finite values".to_string());
+        }
 
         let tgnn_bytes = self
             .base_net
-            .clone_with_updated_heads_to_bytes(&self.best_heads, model_tag);
+            .try_clone_with_updated_heads_to_bytes(&self.best_heads, model_tag)
+            .map_err(|e| e.to_string())?;
         let quantized_net = VadNetV2::from_bytes(&tgnn_bytes).map_err(|e| e.to_string())?;
         let quantized_heads = quantized_net
             .extract_head_weights_f32()
@@ -4000,6 +4153,113 @@ mod tests {
         assert_ne!(
             seg_multi.val_slices[0].sample_idx, 2,
             "stratified holdout must not hold out the unannotated empty tail file"
+        );
+    }
+
+    #[test]
+    fn test_clip_two_layer_grads_catches_nan_inf_and_decoupled_adamw() {
+        let mut l0 = LayerWeightsF32 {
+            c_in: 2,
+            c_out: 2,
+            kernel: 1,
+            weights: vec![1.0, -2.0, 0.5, 0.25],
+            biases: vec![0.1, -0.2],
+        };
+        let l1 = LayerWeightsF32 {
+            c_in: 2,
+            c_out: 1,
+            kernel: 1,
+            weights: vec![0.3, -0.4],
+            biases: vec![0.05],
+        };
+        let anchor0 = LayerWeightsF32 {
+            c_in: 2,
+            c_out: 2,
+            kernel: 1,
+            weights: vec![0.0, 0.0, 0.0, 0.0],
+            biases: vec![0.0, 0.0],
+        };
+
+        // 1. NaN gradient must be caught, zeroed, and return false
+        let mut g0 = LayerGrads::zeros_like(&l0);
+        let mut g1 = LayerGrads::zeros_like(&l1);
+        g0.dw[1] = f32::NAN;
+        g1.db[0] = 0.5;
+        assert!(!clip_two_layer_grads(&mut g0, &mut g1, 5.0));
+        assert!(g0.dw.iter().all(|&v| v == 0.0) && g1.db.iter().all(|&v| v == 0.0));
+
+        // 2. Inf gradient must be caught, zeroed, and return false
+        g0.dw[0] = f32::INFINITY;
+        assert!(!clip_two_layer_grads(&mut g0, &mut g1, 5.0));
+        assert!(g0.all_finite() && g1.all_finite());
+
+        // 3. AdamState::apply_step ignores poisoned grads without touching weights or step
+        let mut adam = AdamState::new(&l0);
+        let orig_w = l0.weights.clone();
+        g0.dw[0] = f32::NAN;
+        adam.apply_step(&mut l0, Some(&anchor0), &g0, 1e-3, 1e-2);
+        assert_eq!(l0.weights, orig_w);
+        assert_eq!(adam.step, 0);
+
+        // 4. True decoupled AdamW: with zero task gradient, moments stay 0 while weights decay toward anchor
+        g0.zero_out();
+        let lr = 0.1f32;
+        let wd = 0.2f32;
+        adam.apply_step(&mut l0, Some(&anchor0), &g0, lr, wd);
+        assert_eq!(adam.step, 1);
+        assert!(adam.m_w.iter().all(|&v| v == 0.0));
+        assert!(adam.v_w.iter().all(|&v| v == 0.0));
+        assert!(
+            (l0.weights[0] - (1.0 - lr * wd * 1.0)).abs() < 1e-6,
+            "expected decoupled weight decay to 0.98, got {}",
+            l0.weights[0]
+        );
+    }
+
+    #[test]
+    fn test_single_phone_annotated_sample_preserved_and_accurate_sample_counts() {
+        // 3 samples total: 2 have ONLY syllable annotations, 1 has BOTH phone & syllable annotations.
+        // Previously `total_phone_samples >= 2` failed to protect the lone phone sample, silently
+        // moving it to validation and setting `train_phone_active = false`!
+        let mut sess = SegFinetuneSession::from_builtin(SegFinetuneConfig {
+            intensity: FinetuneIntensity::Conservative,
+            blank_is_silence: false,
+            train_phone: true,
+            train_syl: true,
+        })
+        .expect("init SegFinetuneSession");
+
+        let (pcm0, spans0, _, sb0) = synth_alternating_speech(16_000, 1.8, 0x5100);
+        let (pcm1, spans1, _, sb1) = synth_alternating_speech(16_000, 1.8, 0x5101);
+        let (pcm2, spans2, pb2, sb2) = synth_alternating_speech(16_000, 1.8, 0x5102);
+
+        sess.add_sample(&pcm0, 16_000, &[], &sb0, &spans0)
+            .expect("add syl-only sample 0");
+        sess.add_sample(&pcm1, 16_000, &[], &sb1, &spans1)
+            .expect("add syl-only sample 1");
+        sess.add_sample(&pcm2, 16_000, &pb2, &sb2, &spans2)
+            .expect("add lone phone+syl sample 2");
+
+        let prep = sess.prepare().expect("prepare SegFinetuneSession");
+        assert!(
+            prep.train_phone_active,
+            "lone phone-annotated sample must stay in training split so phone head remains active"
+        );
+        assert!(prep.train_syl_active);
+        assert_eq!(prep.total_samples, 3);
+        assert_eq!(prep.train_samples, 2);
+        assert_eq!(prep.val_samples, 1);
+        assert!(prep.train_frames > 0 && prep.val_frames > 0);
+        assert!(
+            sess.val_slices.iter().all(|v| v.sample_idx != 2),
+            "lone phone sample #2 must not be moved to validation"
+        );
+
+        // Also verify finish() cleanly refuses non-finite head weights instead of exporting NaN
+        sess.best_heads.head_phone_1.biases[0] = f32::NAN;
+        assert!(
+            sess.finish("should-fail").is_err(),
+            "finish() must reject non-finite weights/biases"
         );
     }
 }

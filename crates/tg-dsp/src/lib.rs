@@ -4,12 +4,15 @@ pub mod spectrogram;
 pub mod wav;
 
 pub use analysis::{
-    analyze_pcm_f32, summarize_pcm_f32, AudioAnalysis, AudioAnalysisSummary, AudioSummary,
-    FormantPoint, PitchPoint,
+    analyze_acoustics_with_config, analyze_pcm_f32, compute_intensity_track,
+    extract_formant_poles_from_lpc, lowpass_zero_phase_butterworth_2nd, summarize_pcm_f32,
+    AcousticConfig, AudioAnalysis, AudioAnalysisSummary, AudioSummary, FormantPoint,
+    IntensityPoint, PitchPoint,
 };
+pub use fft::{try_fft_in_place, try_ifft_in_place, MAX_SPEC_FFT_SIZE};
 pub use spectrogram::{
     build_palette_lut, colorize_spectrogram_rgba, compute_spectrogram_grid,
-    compute_spectrogram_raster_matrix, render_spectrogram_rgba,
+    compute_spectrogram_raster_matrix, render_spectrogram_rgba, MAX_SPECTROGRAM_PIXELS,
 };
 pub use wav::{decode_wav_bytes, DecodedWav};
 
@@ -152,13 +155,25 @@ fn session_store() -> &'static Mutex<SessionSlot> {
     })
 }
 
-/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry.
+/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
+/// using default [`AcousticConfig`] parameters.
 pub fn load_pcm_session(
     samples: Vec<f32>,
     sample_rate: u32,
     offset: f64,
 ) -> Result<AudioAnalysisSummary, DspError> {
-    let analysis = analyze_pcm_f32(samples, sample_rate, offset)?;
+    load_pcm_session_with_config(samples, sample_rate, offset, &AcousticConfig::default())
+}
+
+/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
+/// using caller-specified [`AcousticConfig`] parameters.
+pub fn load_pcm_session_with_config(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+    config: &AcousticConfig,
+) -> Result<AudioAnalysisSummary, DspError> {
+    let analysis = analyze_acoustics_with_config(samples, sample_rate, offset, config)?;
     let mut guard = session_store()
         .lock()
         .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
@@ -172,10 +187,22 @@ pub fn load_pcm_session(
     Ok(summary)
 }
 
-/// Decode WAV bytes and analyze into a new multi-session audio entry.
+/// Decode WAV bytes and analyze into a new multi-session audio entry
+/// using default [`AcousticConfig`] parameters.
 pub fn load_wav_session(bytes: &[u8], offset: f64) -> Result<AudioAnalysisSummary, DspError> {
     let wav = decode_wav_bytes(bytes)?;
     load_pcm_session(wav.mono, wav.sample_rate, offset)
+}
+
+/// Decode WAV bytes and analyze into a new multi-session audio entry
+/// using caller-specified [`AcousticConfig`] parameters.
+pub fn load_wav_session_with_config(
+    bytes: &[u8],
+    offset: f64,
+    config: &AcousticConfig,
+) -> Result<AudioAnalysisSummary, DspError> {
+    let wav = decode_wav_bytes(bytes)?;
+    load_pcm_session_with_config(wav.mono, wav.sample_rate, offset, config)
 }
 
 /// Remove a single audio session by ID. Returns true if it existed.
@@ -230,6 +257,20 @@ pub fn session_render_spectrogram_rgba(
     dyn_range: f64,
     palette_key: &str,
 ) -> Result<SpectrogramRgbaOutput, DspError> {
+    if !band_origin_x.is_finite()
+        || !band_content_w.is_finite()
+        || !spec_h.is_finite()
+        || !max_freq.is_finite()
+        || !scale.is_finite()
+        || !dyn_range.is_finite()
+        || max_freq <= 0.0
+        || scale <= 0.0
+        || dyn_range <= 0.0
+    {
+        return Err(DspError::InvalidAudio(
+            "Spectrogram parameters must be finite and positive".into(),
+        ));
+    }
     if band_content_w < 2.0 || spec_h < 4.0 {
         return Ok(SpectrogramRgbaOutput {
             width: 0,
@@ -238,8 +279,28 @@ pub fn session_render_spectrogram_rgba(
         });
     }
     let eff_scale = scale.clamp(0.5, 6.0);
-    let px_w = (band_content_w * eff_scale).round().max(2.0) as usize;
-    let px_h = (spec_h * eff_scale).round().max(4.0) as usize;
+    let px_w_f = (band_content_w * eff_scale).round().max(2.0);
+    let px_h_f = (spec_h * eff_scale).round().max(4.0);
+    if !px_w_f.is_finite()
+        || !px_h_f.is_finite()
+        || px_w_f > (u32::MAX as f64)
+        || px_h_f > (u32::MAX as f64)
+    {
+        return Err(DspError::InvalidAudio(
+            "Spectrogram dimensions overflow u32".into(),
+        ));
+    }
+    let px_w = px_w_f as usize;
+    let px_h = px_h_f as usize;
+    let total_px = px_w
+        .checked_mul(px_h)
+        .ok_or_else(|| DspError::InvalidAudio("Spectrogram pixel count overflow".into()))?;
+    if total_px > MAX_SPECTROGRAM_PIXELS {
+        return Err(DspError::InvalidAudio(format!(
+            "Spectrogram dimensions {px_w}x{px_h} exceed maximum pixel cap ({MAX_SPECTROGRAM_PIXELS})"
+        )));
+    }
+
     let key = SpecCacheKey::new(
         0,
         px_w,
@@ -307,6 +368,27 @@ pub fn session_compute_contours(
     levels: usize,
     palette_key: &str,
 ) -> Result<Vec<ContourPath>, DspError> {
+    if !band_origin_x.is_finite()
+        || !band_content_w.is_finite()
+        || !max_freq.is_finite()
+        || !dyn_range.is_finite()
+        || band_content_w <= 0.0
+        || max_freq <= 0.0
+        || dyn_range <= 0.0
+    {
+        return Err(DspError::InvalidAudio(
+            "Spectrogram contour parameters must be finite and positive".into(),
+        ));
+    }
+    let total_cells = cols
+        .checked_mul(rows)
+        .ok_or_else(|| DspError::InvalidAudio("Spectrogram grid dimensions overflow".into()))?;
+    if total_cells > MAX_SPECTROGRAM_PIXELS {
+        return Err(DspError::InvalidAudio(format!(
+            "Spectrogram grid {cols}x{rows} exceeds maximum pixel cap ({MAX_SPECTROGRAM_PIXELS})"
+        )));
+    }
+
     let key = SpecCacheKey::new(
         1,
         cols,

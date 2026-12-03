@@ -29,6 +29,7 @@ pub enum TgnnError {
     InvalidDimensions,
     ChecksumMismatch { expected: u32, actual: u32 },
     InvalidLayerDesc(usize),
+    NonFiniteParam(usize),
 }
 
 impl std::fmt::Display for TgnnError {
@@ -48,6 +49,9 @@ impl std::fmt::Display for TgnnError {
                 )
             }
             TgnnError::InvalidLayerDesc(i) => write!(f, "invalid .tgnn layer descriptor at #{i}"),
+            TgnnError::NonFiniteParam(i) => {
+                write!(f, "non-finite .tgnn scale/bias parameter at channel #{i}")
+            }
         }
     }
 }
@@ -182,12 +186,26 @@ impl MicroSegNet {
         }
 
         let n_layers = num_layers as usize;
-        let n_channels = channel_count as usize;
-        let n_weights = weight_bytes as usize;
-        let scales_off = TGNN_HEADER_BYTES + n_layers * TGNN_LAYER_DESC_BYTES;
-        let biases_off = scales_off + n_channels * 4;
-        let weights_off = biases_off + n_channels * 4;
-        let expected_total = weights_off + n_weights;
+        let n_channels = usize::try_from(channel_count).map_err(|_| TgnnError::InvalidDimensions)?;
+        let n_weights = usize::try_from(weight_bytes).map_err(|_| TgnnError::InvalidDimensions)?;
+        let layer_desc_bytes = n_layers
+            .checked_mul(TGNN_LAYER_DESC_BYTES)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        let scales_off = TGNN_HEADER_BYTES
+            .checked_add(layer_desc_bytes)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        let chan_f32_bytes = n_channels
+            .checked_mul(4)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        let biases_off = scales_off
+            .checked_add(chan_f32_bytes)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        let weights_off = biases_off
+            .checked_add(chan_f32_bytes)
+            .ok_or(TgnnError::InvalidDimensions)?;
+        let expected_total = weights_off
+            .checked_add(n_weights)
+            .ok_or(TgnnError::InvalidDimensions)?;
 
         if bytes.len() != expected_total {
             return Err(TgnnError::InvalidLength {
@@ -223,10 +241,19 @@ impl MicroSegNet {
             model_tag,
         };
 
+        let h_dim = hidden_dim as usize;
         let mut layers = Vec::with_capacity(n_layers);
-        let mut max_channels = FEATURE_DIM.max(hidden_dim as usize);
+        let mut max_channels = FEATURE_DIM.max(h_dim);
+        let mut expected_c_in = FEATURE_DIM;
+        let mut saved_res_channels: Option<usize> = None;
+
         for i in 0..n_layers {
-            let off = TGNN_HEADER_BYTES + i * TGNN_LAYER_DESC_BYTES;
+            let off = TGNN_HEADER_BYTES
+                .checked_add(
+                    i.checked_mul(TGNN_LAYER_DESC_BYTES)
+                        .ok_or(TgnnError::InvalidLayerDesc(i))?,
+                )
+                .ok_or(TgnnError::InvalidLayerDesc(i))?;
             let desc = LayerDesc {
                 op_kind: bytes[off],
                 act_kind: bytes[off + 1],
@@ -238,27 +265,71 @@ impl MicroSegNet {
                 param_idx: read_u16_le(bytes, off + 10),
                 weight_off: read_u32_le(bytes, off + 12),
             };
+            let ci = desc.c_in as usize;
+            let co = desc.c_out as usize;
+            if ci == 0 || co == 0 || desc.act_kind > 1 || desc.res_mode > 2 {
+                return Err(TgnnError::InvalidLayerDesc(i));
+            }
+            if ci != expected_c_in {
+                return Err(TgnnError::InvalidLayerDesc(i));
+            }
             let w_needed = match desc.op_kind {
-                0 => (desc.c_in as usize) * (desc.c_out as usize),
+                0 => ci.checked_mul(co).ok_or(TgnnError::InvalidLayerDesc(i))?,
                 1 => {
-                    if desc.c_in != desc.c_out || desc.kernel == 0 || desc.kernel % 2 == 0 {
+                    if ci != co
+                        || desc.kernel == 0
+                        || desc.kernel % 2 == 0
+                        || desc.dilation == 0
+                    {
                         return Err(TgnnError::InvalidLayerDesc(i));
                     }
-                    (desc.kernel as usize) * (desc.c_out as usize)
+                    let half_span = ((desc.kernel as usize) / 2)
+                        .checked_mul(desc.dilation as usize)
+                        .ok_or(TgnnError::InvalidLayerDesc(i))?;
+                    if half_span > (isize::MAX as usize) / 2 {
+                        return Err(TgnnError::InvalidLayerDesc(i));
+                    }
+                    (desc.kernel as usize)
+                        .checked_mul(co)
+                        .ok_or(TgnnError::InvalidLayerDesc(i))?
                 }
                 _ => return Err(TgnnError::InvalidLayerDesc(i)),
             };
-            if (desc.param_idx as usize) + (desc.c_out as usize) > n_channels
-                || (desc.weight_off as usize) + w_needed > n_weights
-            {
+            let param_end = (desc.param_idx as usize)
+                .checked_add(co)
+                .ok_or(TgnnError::InvalidLayerDesc(i))?;
+            let w_off =
+                usize::try_from(desc.weight_off).map_err(|_| TgnnError::InvalidLayerDesc(i))?;
+            let weight_end = w_off
+                .checked_add(w_needed)
+                .ok_or(TgnnError::InvalidLayerDesc(i))?;
+            if param_end > n_channels || weight_end > n_weights {
                 return Err(TgnnError::InvalidLayerDesc(i));
             }
-            max_channels = max_channels.max(desc.c_in as usize).max(desc.c_out as usize);
+
+            match desc.res_mode {
+                0 => {}
+                1 => {
+                    if ci > h_dim {
+                        return Err(TgnnError::InvalidLayerDesc(i));
+                    }
+                    saved_res_channels = Some(ci);
+                }
+                2 => {
+                    if saved_res_channels != Some(co) || co > h_dim {
+                        return Err(TgnnError::InvalidLayerDesc(i));
+                    }
+                }
+                _ => return Err(TgnnError::InvalidLayerDesc(i)),
+            }
+
+            expected_c_in = co;
+            max_channels = max_channels.max(ci).max(co);
             layers.push(desc);
         }
 
         if layers.first().map(|l| l.c_in as usize) != Some(FEATURE_DIM)
-            || layers.last().map(|l| l.c_out as usize) != Some(MICROSEG_OUT_DIM)
+            || expected_c_in != MICROSEG_OUT_DIM
         {
             return Err(TgnnError::InvalidDimensions);
         }
@@ -266,8 +337,13 @@ impl MicroSegNet {
         let mut scales = Vec::with_capacity(n_channels);
         let mut biases = Vec::with_capacity(n_channels);
         for i in 0..n_channels {
-            scales.push(read_f32_le(bytes, scales_off + i * 4));
-            biases.push(read_f32_le(bytes, biases_off + i * 4));
+            let sc = read_f32_le(bytes, scales_off + i * 4);
+            let bi = read_f32_le(bytes, biases_off + i * 4);
+            if !sc.is_finite() || !bi.is_finite() {
+                return Err(TgnnError::NonFiniteParam(i));
+            }
+            scales.push(sc);
+            biases.push(bi);
         }
 
         let weights: Vec<i8> = bytes[weights_off..weights_off + n_weights]
@@ -290,12 +366,22 @@ impl MicroSegNet {
         if t_len == 0 {
             return Vec::new();
         }
-        debug_assert_eq!(feat.len(), t_len * FEATURE_DIM);
+        let Some(expected_feat_len) = t_len.checked_mul(FEATURE_DIM) else {
+            return Vec::new();
+        };
+        if feat.len() != expected_feat_len {
+            return Vec::new();
+        }
+        let Some(arena_len) = t_len.checked_mul(self.max_channels) else {
+            return Vec::new();
+        };
+        let Some(res_arena_len) = t_len.checked_mul(self.header.hidden_dim as usize) else {
+            return Vec::new();
+        };
 
-        let arena_len = t_len * self.max_channels;
         let mut buf_a = vec![0.0f32; arena_len];
         let mut buf_b = vec![0.0f32; arena_len];
-        let mut res_buf = vec![0.0f32; t_len * (self.header.hidden_dim as usize)];
+        let mut res_buf = vec![0.0f32; res_arena_len];
 
         buf_a[..feat.len()].copy_from_slice(feat);
         let mut a_is_input = true;
@@ -471,5 +557,123 @@ pub fn run_depthwise_1d(
             let val = (acc_row[ch] * (scales[ch] as f64) + (biases[ch] as f64)) as f32;
             y[ch] = apply_act(val, act_kind);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_tgnn_v1_bytes(
+        hidden_dim: u16,
+        layers: &[LayerDesc],
+        scales: &[f32],
+        biases: &[f32],
+        weights: &[i8],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; TGNN_HEADER_BYTES];
+        for l in layers {
+            out.push(l.op_kind);
+            out.push(l.act_kind);
+            out.push(l.res_mode);
+            out.push(l.kernel);
+            out.extend_from_slice(&l.dilation.to_le_bytes());
+            out.extend_from_slice(&l.c_in.to_le_bytes());
+            out.extend_from_slice(&l.c_out.to_le_bytes());
+            out.extend_from_slice(&l.param_idx.to_le_bytes());
+            out.extend_from_slice(&l.weight_off.to_le_bytes());
+        }
+        for &s in scales {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        for &b in biases {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
+        out.extend(weights.iter().map(|&w| w as u8));
+
+        let crc = crc32_ieee(&out[TGNN_HEADER_BYTES..]);
+        out[0..4].copy_from_slice(TGNN_MAGIC);
+        out[4..6].copy_from_slice(&TGNN_VERSION.to_le_bytes());
+        out[6..8].copy_from_slice(&TGNN_ARCH_MICROSEG_V1.to_le_bytes());
+        out[8..12].copy_from_slice(&16_000u32.to_le_bytes());
+        out[12..14].copy_from_slice(&160u16.to_le_bytes());
+        out[14..16].copy_from_slice(&(FEATURE_DIM as u16).to_le_bytes());
+        out[16..18].copy_from_slice(&(MICROSEG_OUT_DIM as u16).to_le_bytes());
+        out[18..20].copy_from_slice(&hidden_dim.to_le_bytes());
+        out[20..22].copy_from_slice(&(layers.len() as u16).to_le_bytes());
+        out[24..28].copy_from_slice(&(weights.len() as u32).to_le_bytes());
+        out[28..32].copy_from_slice(&(scales.len() as u32).to_le_bytes());
+        out[32..36].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn rejects_malformed_tgnn_v1_overflow_mismatch_and_nan() {
+        // 1. Valid minimal 2-layer model (32 -> 16 -> 12) parses and runs cleanly
+        let l0 = LayerDesc {
+            op_kind: 0,
+            act_kind: 1,
+            res_mode: 0,
+            kernel: 1,
+            dilation: 1,
+            c_in: FEATURE_DIM as u16,
+            c_out: 16,
+            param_idx: 0,
+            weight_off: 0,
+        };
+        let l1 = LayerDesc {
+            op_kind: 0,
+            act_kind: 0,
+            res_mode: 0,
+            kernel: 1,
+            dilation: 1,
+            c_in: 16,
+            c_out: MICROSEG_OUT_DIM as u16,
+            param_idx: 16,
+            weight_off: (FEATURE_DIM * 16) as u32,
+        };
+        let n_ch = 16 + MICROSEG_OUT_DIM;
+        let n_w = FEATURE_DIM * 16 + 16 * MICROSEG_OUT_DIM;
+        let scales = vec![0.01f32; n_ch];
+        let biases = vec![0.0f32; n_ch];
+        let weights = vec![1i8; n_w];
+        let valid_bytes = build_tgnn_v1_bytes(16, &[l0, l1], &scales, &biases, &weights);
+        let net = MicroSegNet::from_bytes(&valid_bytes).expect("valid minimal v1 model");
+        let logits = net.forward_features(&vec![0.5f32; 4 * FEATURE_DIM], 4);
+        assert_eq!(logits.len(), 4 * MICROSEG_OUT_DIM);
+        assert!(logits.iter().all(|v| v.is_finite()));
+
+        // 2. Mismatched inter-layer channels (c_out=16 != next.c_in=15) must return Err
+        let mut bad_l1 = l1;
+        bad_l1.c_in = 15;
+        let bad_ch_bytes = build_tgnn_v1_bytes(16, &[l0, bad_l1], &scales, &biases, &weights);
+        assert_eq!(
+            MicroSegNet::from_bytes(&bad_ch_bytes).unwrap_err(),
+            TgnnError::InvalidLayerDesc(1)
+        );
+
+        // 3. NaN bias (with valid CRC32) must be rejected cleanly
+        let mut nan_biases = biases.clone();
+        nan_biases[3] = f32::NAN;
+        let nan_bytes = build_tgnn_v1_bytes(16, &[l0, l1], &scales, &nan_biases, &weights);
+        assert_eq!(
+            MicroSegNet::from_bytes(&nan_bytes).unwrap_err(),
+            TgnnError::NonFiniteParam(3)
+        );
+
+        // 4. Pop residual without prior push must be rejected cleanly
+        let mut bad_res = l1;
+        bad_res.res_mode = 2;
+        let bad_res_bytes = build_tgnn_v1_bytes(16, &[l0, bad_res], &scales, &biases, &weights);
+        assert_eq!(
+            MicroSegNet::from_bytes(&bad_res_bytes).unwrap_err(),
+            TgnnError::InvalidLayerDesc(1)
+        );
+
+        // 5. Overflowing header offsets (e.g. channel_count = 0x4000_0000 on 32-bit or huge length)
+        let mut ovf_bytes = valid_bytes.clone();
+        ovf_bytes[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        ovf_bytes[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert!(MicroSegNet::from_bytes(&ovf_bytes).is_err());
     }
 }

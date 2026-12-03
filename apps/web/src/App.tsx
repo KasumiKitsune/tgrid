@@ -5533,8 +5533,7 @@ export function App() {
       if (shown) return;
       shown = true;
       try {
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('reveal_main_window');
+        await getPlatformBridge().revealMainWindow();
       } catch {
         try {
           const { getCurrentWindow } = await import('@tauri-apps/api/window');
