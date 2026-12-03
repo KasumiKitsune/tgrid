@@ -282,8 +282,8 @@ export function formatVadHistoryDetail(
 export function cloneTier(tier: Tier): Tier {
   return {
     ...tier,
-    intervals: tier.intervals.map((iv) => ({ ...iv })),
-    points: tier.points.map((pt) => ({ ...pt }))
+    intervals: (tier.intervals ?? []).map((iv) => ({ ...iv })),
+    points: (tier.points ?? []).map((pt) => ({ ...pt }))
   };
 }
 

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { PLAYBACK_RATES, formatPlaybackRate } from '../audio/playbackRates';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
 import { ChevronIcon, TGridIcon, UiIcon } from './Icons';
@@ -11,8 +12,6 @@ interface TransportBarProps {
   onClearAudio: () => void;
   onOpenAudio: () => void;
 }
-
-const RATES = [0.5, 0.75, 1, 1.25, 1.5];
 
 export const TransportBar: React.FC<TransportBarProps> = ({
   onTogglePlay,
@@ -123,8 +122,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           type="button"
           className={loop ? 'active' : ''}
           aria-pressed={loop}
-          aria-label="循环播放当前范围"
-          title="循环播放当前范围 (L)"
+          aria-label={playRange ? '循环播放当前选区' : '循环播放全篇音频'}
+          title={playRange ? '循环播放当前选区 (L)' : '循环播放全篇音频 (L)'}
           onClick={() => setLoop(!loop)}
         >
           <UiIcon name="loop" size={13} />
@@ -147,24 +146,24 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <button
             type="button"
             className="select-trigger transport-rate-trigger"
-            title="播放倍速"
+            title="播放倍速（变速不变调 0.25× – 3.0×）"
             onClick={() => setRateOpen(!rateOpen)}
           >
-            <span>{rate.toFixed(rate % 1 === 0 ? 1 : 2)}×</span>
+            <span>{formatPlaybackRate(rate)}</span>
             <ChevronIcon />
           </button>
           <div className="dropdown left narrow">
-            {RATES.map((r) => (
+            {PLAYBACK_RATES.map((r) => (
               <button
                 key={r}
                 type="button"
-                className={rate === r ? 'selected' : ''}
+                className={Math.abs(rate - r) < 1e-6 ? 'selected' : ''}
                 onClick={() => {
                   onRateChange(r);
                   setRateOpen(false);
                 }}
               >
-                {r.toFixed(r % 1 === 0 ? 1 : 2)}×
+                {formatPlaybackRate(r)}
               </button>
             ))}
           </div>
@@ -179,17 +178,17 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         {playRange && (
           <span
             className="audio-tag transport-range-tag"
-            title={`选区范围 ${playRange.start.toFixed(3)} – ${playRange.end.toFixed(3)} s`}
+            title={`选区播放范围 ${playRange.start.toFixed(3)} – ${playRange.end.toFixed(3)} s`}
           >
-            {playRange.start.toFixed(3)} – {playRange.end.toFixed(3)} s
+            选区 {playRange.start.toFixed(3)} – {playRange.end.toFixed(3)} s
           </span>
         )}
         {!playRange && viewDomain && (
           <span
             className="audio-tag zoom-badge transport-range-tag"
-            title={`当前视窗 ${viewDomain.min.toFixed(3)} – ${viewDomain.max.toFixed(3)} s`}
+            title={`当前仅局部放大视图 ${viewDomain.min.toFixed(3)} – ${viewDomain.max.toFixed(3)} s（播放与循环仍覆盖全篇）`}
           >
-            视窗 {viewDomain.min.toFixed(3)} – {viewDomain.max.toFixed(3)} s
+            视图放大 {viewDomain.min.toFixed(3)} – {viewDomain.max.toFixed(3)} s
           </span>
         )}
 

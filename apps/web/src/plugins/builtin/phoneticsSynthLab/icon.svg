@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <style>
+    svg {
+      cursor: pointer;
+      overflow: visible;
+      user-select: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .psl-logo-root {
+      transform-box: view-box;
+      transform-origin: 16px 16px;
+      transition: transform 0.28s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+    .psl-logo-bg {
+      transition: fill 0.26s ease;
+    }
+    .psl-logo-bar {
+      transform-box: fill-box;
+      transform-origin: center;
+      transition: transform 0.34s cubic-bezier(0.34, 1.56, 0.64, 1), fill 0.24s ease;
+    }
+    .psl-logo-dot {
+      transform-box: view-box;
+      transform-origin: 16px 8.2px;
+      transition: transform 0.36s cubic-bezier(0.34, 1.56, 0.64, 1), fill 0.24s ease;
+    }
+
+    /* 悬停动画：鹅卵石轻弹 + 声波音柱错峰律动 + 金色谐振核上浮 */
+    svg:hover .psl-logo-root { transform: scale(1.05); }
+    svg:hover .psl-logo-bg { fill: #F3644D; }
+    svg:hover .psl-logo-b1 { transform: scaleY(1.32); fill: #FFE4D9; transition-delay: 0ms; }
+    svg:hover .psl-logo-b2 { transform: scaleY(1.12); transition-delay: 35ms; }
+    svg:hover .psl-logo-b3 { transform: translateY(0.6px) scaleY(1.08); transition-delay: 70ms; }
+    svg:hover .psl-logo-b4 { transform: scaleY(1.22); transition-delay: 105ms; }
+    svg:hover .psl-logo-b5 { transform: scaleY(1.36); fill: #FFE4D9; transition-delay: 140ms; }
+    svg:hover .psl-logo-dot {
+      transform: translateY(-1.6px) scale(1.14);
+      fill: #FDE68A;
+      transition-delay: 55ms;
+    }
+
+    /* 按下动画：与内置插件一致的干脆按压回弹 */
+    svg:active .psl-logo-root {
+      transform: scale(0.92);
+      transition-duration: 0.1s;
+    }
+    svg:active .psl-logo-bg {
+      fill: #CC412C;
+      transition-duration: 0.1s;
+    }
+    svg:active .psl-logo-bar {
+      transform: scaleY(0.92);
+      transition-duration: 0.1s;
+      transition-delay: 0ms;
+    }
+    svg:active .psl-logo-dot {
+      transform: translateY(0.5px) scale(0.96);
+      fill: #FBBF24;
+      transition-duration: 0.1s;
+      transition-delay: 0ms;
+    }
+  </style>
+
+  <g class="psl-logo-root">
+    <!-- 三星 One UI 鹅卵石底座（92% 视觉占比，纯色扁平无渐变无描边） -->
+    <path class="psl-logo-bg" fill="#E8553E" d="M16 1.28 C27.85 1.28 30.72 4.15 30.72 16 C30.72 27.85 27.85 30.72 16 30.72 C4.15 30.72 1.28 27.85 1.28 16 C1.28 4.15 4.15 1.28 16 1.28 Z" />
+
+    <!-- 五柱饱满圆头声波（对称居中，留白舒展） -->
+    <rect class="psl-logo-bar psl-logo-b1" x="6.6" y="13.2" width="2.8" height="5.6" rx="1.4" fill="#FFD4C6" />
+    <rect class="psl-logo-bar psl-logo-b2" x="10.6" y="8.6" width="2.8" height="14.8" rx="1.4" fill="#FFFFFF" />
+    <rect class="psl-logo-bar psl-logo-b3" x="14.6" y="11.6" width="2.8" height="13.2" rx="1.4" fill="#FFFFFF" />
+    <rect class="psl-logo-bar psl-logo-b4" x="18.6" y="10.2" width="2.8" height="11.6" rx="1.4" fill="#FFFFFF" />
+    <rect class="psl-logo-bar psl-logo-b5" x="22.6" y="13.2" width="2.8" height="5.6" rx="1.4" fill="#FFD4C6" />
+
+    <!-- 暖金谐振核（声学发声与精准标注焦点） -->
+    <circle class="psl-logo-dot" cx="16" cy="8.2" r="1.75" fill="#FCD34D" />
+  </g>
+</svg>

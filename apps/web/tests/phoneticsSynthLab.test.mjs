@@ -1,0 +1,513 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const localStorageBacking = new Map();
+globalThis.localStorage = {
+  get length() {
+    return localStorageBacking.size;
+  },
+  key(index) {
+    return Array.from(localStorageBacking.keys())[index] ?? null;
+  },
+  getItem(key) {
+    return localStorageBacking.has(key) ? localStorageBacking.get(key) : null;
+  },
+  setItem(key, value) {
+    localStorageBacking.set(String(key), String(value));
+  },
+  removeItem(key) {
+    localStorageBacking.delete(String(key));
+  },
+  clear() {
+    localStorageBacking.clear();
+  }
+};
+
+// Minimal DOM shim for testing CSS style injection/cleanup + window event listeners
+const headChildren = [];
+const windowListeners = new Map();
+
+function makeStyleNode() {
+  const attrs = new Map();
+  const el = {
+    tagName: 'STYLE',
+    textContent: '',
+    setAttribute(k, v) {
+      attrs.set(k, String(v));
+    },
+    getAttribute(k) {
+      return attrs.get(k) ?? null;
+    },
+    remove() {
+      const idx = headChildren.indexOf(el);
+      if (idx >= 0) headChildren.splice(idx, 1);
+    }
+  };
+  return el;
+}
+
+globalThis.document = {
+  head: {
+    appendChild(el) {
+      headChildren.push(el);
+      return el;
+    }
+  },
+  createElement(tag) {
+    if (String(tag).toLowerCase() === 'style') return makeStyleNode();
+    return { setAttribute() {}, getAttribute() { return null; }, remove() {} };
+  },
+  querySelectorAll(sel) {
+    const m = sel.match(/^style\[data-tgrid-plugin-id="([^"]+)"\]$/);
+    if (!m) return [];
+    const targetId = m[1];
+    return headChildren.filter((el) => el.getAttribute('data-tgrid-plugin-id') === targetId);
+  }
+};
+
+globalThis.window = {
+  location: { protocol: 'https:' },
+  isSecureContext: true,
+  addEventListener(type, fn) {
+    if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+    windowListeners.get(type).add(fn);
+  },
+  removeEventListener(type, fn) {
+    windowListeners.get(type)?.delete(fn);
+  },
+  dispatchEvent(ev) {
+    const fns = windowListeners.get(ev.type);
+    if (!fns) return true;
+    for (const fn of Array.from(fns)) fn(ev);
+    return true;
+  }
+};
+
+const STUB_MODULES = {
+  'virtual:psl-stub-platform-bridge': `
+    export function isTauriRuntime() { return false; }
+    export function getPlatformBridge() {
+      return {
+        async buildZipStore() { return new Uint8Array(); },
+        async openExternalUrl() {},
+        async loadPcmSession(samples, sampleRate, offset) {
+          return {
+            sessionId: 1,
+            sampleRate,
+            sampleCount: samples.length,
+            duration: samples.length / sampleRate,
+            offset,
+            peakAmplitude: 0.5,
+            specMaxDb: -10,
+            f0Floor: 75,
+            f0Ceil: 360,
+            pitchTrack: [],
+            formantTrack: []
+          };
+        },
+        async removeAudioSession() {}
+      };
+    }
+  `,
+  'virtual:psl-stub-editor-store': `
+    let tabSeq = 1;
+    let docVersion = 1;
+    const listeners = new Set();
+    const state = {
+      tabs: [],
+      activeTabId: 'tab-1',
+      tg: { name: 'test.TextGrid', xmin: 0, xmax: 1, tiers: [] },
+      filename: 'test.TextGrid',
+      currentFilePath: null,
+      selection: null,
+      multiSelection: [],
+      lastActiveTierIndex: 0,
+      hiddenTierIndices: [],
+      viewDomain: null,
+      playRange: null,
+      currentTime: 0,
+      mode: 'edit',
+      docVersion,
+      ribbonTab: 'annotate',
+      audioName: 'sample.wav',
+      audioSampleRate: 44100,
+      audioDuration: 1.0,
+      audioOffset: 0,
+      audioFilePath: null,
+      analysis: null,
+      f0RangeMode: 'auto',
+      f0RangeCustom: [75, 450],
+      toasts: [],
+      setRibbonTab(t) { state.ribbonTab = t; },
+      setSidebarTab() {},
+      setSidebarOpen() {},
+      showToast(msg, isError = false) { state.toasts.push({ msg, isError }); },
+      setPlaybackTime() {},
+      setViewDomain() {},
+      setSelection(sel) { state.selection = sel; },
+      commitTgMutation(mutator, nextSel) {
+        const draft = structuredClone(state.tg);
+        const changed = mutator(draft, {});
+        if (changed === false) return false;
+        state.tg = draft;
+        if (nextSel !== undefined) state.selection = nextSel;
+        docVersion += 1;
+        state.docVersion = docVersion;
+        for (const fn of Array.from(listeners)) fn(state);
+        return true;
+      },
+      _newTab(name, duration) {
+        tabSeq += 1;
+        state.activeTabId = 'tab-' + tabSeq;
+        state.tg = {
+          name: name + '.TextGrid',
+          xmin: 0,
+          xmax: duration,
+          tiers: [{ kind: 'intervalTier', name: 'Tier 1', xmin: 0, xmax: duration, intervals: [{ xmin: 0, xmax: duration, text: '' }], points: [] }]
+        };
+        docVersion += 1;
+        state.docVersion = docVersion;
+        for (const fn of Array.from(listeners)) fn(state);
+        return state.activeTabId;
+      }
+    };
+    export const useEditorStore = {
+      getState: () => state,
+      setState(patch) {
+        const next = typeof patch === 'function' ? patch(state) : patch;
+        Object.assign(state, next);
+        for (const fn of Array.from(listeners)) fn(state);
+      },
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      }
+    };
+  `,
+  'virtual:psl-stub-tab-audio': `
+    export function getTabAudioBuffer() { return null; }
+  `,
+  'virtual:psl-stub-vad-cache': `
+    export function invalidateAllVadCaches() {}
+    export function mixAudioBufferToMono() { return new Float32Array(0); }
+  `,
+  'virtual:psl-stub-acoustic-snap': `
+    export function invalidateAcousticSnapCache() {}
+  `,
+  'virtual:psl-stub-corpus-adapter': `
+    export function getCorpusAdapter() { return null; }
+  `,
+  'virtual:psl-stub-tsx': `
+    export const MandarinPinyinIpaPanel = () => null;
+    export const MandarinPinyinIpaRibbon = () => null;
+    export const DialectFinetunePanel = () => null;
+    export const PhoneticsSynthLabPanel = () => null;
+    export const PhoneticsSynthLabRibbon = () => null;
+    export default () => null;
+  `
+};
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('/PlatformBridge') || specifier.endsWith('/PlatformBridge.ts')) {
+      return { url: 'virtual:psl-stub-platform-bridge', shortCircuit: true };
+    }
+    if (specifier.endsWith('/useEditorStore') || specifier.endsWith('/useEditorStore.ts')) {
+      return { url: 'virtual:psl-stub-editor-store', shortCircuit: true };
+    }
+    if (specifier.endsWith('/tabAudioStore')) {
+      return { url: 'virtual:psl-stub-tab-audio', shortCircuit: true };
+    }
+    if (specifier.endsWith('/vadCache')) {
+      return { url: 'virtual:psl-stub-vad-cache', shortCircuit: true };
+    }
+    if (specifier.endsWith('/acousticSnapClient')) {
+      return { url: 'virtual:psl-stub-acoustic-snap', shortCircuit: true };
+    }
+    if (specifier.endsWith('/workspaceAdapter')) {
+      return { url: 'virtual:psl-stub-corpus-adapter', shortCircuit: true };
+    }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      if (specifier.endsWith('?raw')) {
+        const rawPath = path.resolve(parentDir, specifier.slice(0, -4));
+        return { url: `${pathToFileURL(rawPath).href}?raw`, shortCircuit: true };
+      }
+      const base = path.resolve(parentDir, specifier);
+      if (existsSync(base + '.tsx')) {
+        return { url: 'virtual:psl-stub-tsx', shortCircuit: true };
+      }
+      if (!path.extname(base)) {
+        for (const ext of ['.ts', '.js', '.mjs']) {
+          if (existsSync(base + ext)) {
+            return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+          }
+        }
+        if (existsSync(path.join(base, 'index.ts'))) {
+          return { url: pathToFileURL(path.join(base, 'index.ts')).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url in STUB_MODULES) {
+      return {
+        format: 'module',
+        source: STUB_MODULES[url],
+        shortCircuit: true
+      };
+    }
+    if (url.endsWith('?raw') && url.startsWith('file:')) {
+      const filePath = fileURLToPath(url.slice(0, -4));
+      const text = readFileSync(filePath, 'utf8');
+      return {
+        format: 'module',
+        source: `export default ${JSON.stringify(text)};`,
+        shortCircuit: true
+      };
+    }
+    return nextLoad(url, context);
+  }
+});
+
+const {
+  PHONETICS_SYNTH_LAB_ID,
+  compileMandarinUtterance,
+  getPhoneticsSynthLabController,
+  gradeAnnotation,
+  buildGradingOverlayStyle,
+  phoneticsSynthLabPlugin,
+  synthesizeFromPlan
+} = await import('../src/plugins/builtin/phoneticsSynthLab/index.ts');
+const { buildPracticeDiagItems } = await import('../src/plugins/builtin/phoneticsSynthLab/uiPanel.js');
+const {
+  clearPluginHostBridgeHooks,
+  initializePluginHost,
+  pluginHost,
+  saveLocalPluginRecord,
+  setPluginHostBridgeHooks,
+  usePluginStore
+} = await import('../src/plugins/index.ts');
+const { useEditorStore } = await import('../src/store/useEditorStore.ts');
+
+test('built-in phonetics.synth-lab registers, activates, injects scoped CSS, exposes Ribbon groups, and cleans up on disable', async () => {
+  localStorage.clear();
+  headChildren.length = 0;
+
+  await initializePluginHost();
+
+  const storeState = usePluginStore.getState();
+  const entry = storeState.plugins[PHONETICS_SYNTH_LAB_ID];
+  assert.ok(entry, 'phonetics.synth-lab must be registered');
+  assert.equal(entry.id, 'phonetics.synth-lab');
+  assert.equal(entry.source, 'builtin');
+  assert.equal(entry.enabled, true);
+  assert.equal(entry.pinned, true);
+  assert.equal(entry.activated, true);
+  assert.equal(entry.hasRibbonTab, true);
+  assert.equal(entry.ribbonVisible, false);
+
+  // Manifest metadata & schema
+  assert.equal(entry.manifest.name, '声学发音与标注室');
+  assert.equal(entry.manifest.shortTitle, '发音室');
+  assert.ok(entry.manifest.iconSvg?.includes('<svg'));
+  assert.ok(entry.manifest.iconSvg?.includes('viewBox="0 0 32 32"'));
+  assert.deepEqual(entry.manifest.contributes?.ribbonTab, {
+    id: 'phonetics-synth-lab',
+    label: '发音室',
+    defaultVisible: false,
+    order: 70
+  });
+  assert.deepEqual(
+    entry.manifest.settingsSchema?.map((s) => s.key),
+    ['defaultVoice', 'exactToleranceMs', 'passToleranceMs', 'autoToneSandhi']
+  );
+
+  // PanelComponent & RibbonComponent registered
+  assert.ok(pluginHost.getPanelComponent(PHONETICS_SYNTH_LAB_ID));
+  assert.ok(pluginHost.getRibbonComponent(PHONETICS_SYNTH_LAB_ID));
+
+  // Scoped CSS injected into document.head
+  const styleNodes = document.querySelectorAll(`style[data-tgrid-plugin-id="${PHONETICS_SYNTH_LAB_ID}"]`);
+  assert.equal(styleNodes.length, 1);
+  assert.ok(styleNodes[0].textContent.includes('.psl-root'));
+  assert.ok(styleNodes[0].textContent.includes('.psl-lab-shell'));
+
+  // Declarative Ribbon groups render cleanly with <style>-free icons
+  const ctx = pluginHost.getPluginContext(PHONETICS_SYNTH_LAB_ID);
+  assert.ok(ctx);
+  const groups = phoneticsSynthLabPlugin.getRibbonGroups?.(ctx) ?? [];
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].label, '发音示范');
+  assert.equal(groups[1].label, '标注练习');
+  for (const grp of groups) {
+    assert.ok(grp.controls.length >= 2);
+    for (const ctrl of grp.controls) {
+      assert.ok(ctrl.iconSvg && ctrl.iconSvg.includes('<svg'));
+      assert.ok(!/<style\b/i.test(ctrl.iconSvg));
+    }
+  }
+
+  // Toggling Ribbon tab visibility works cleanly
+  usePluginStore.getState().setPluginRibbonTabVisible(PHONETICS_SYNTH_LAB_ID, true);
+  assert.equal(usePluginStore.getState().plugins[PHONETICS_SYNTH_LAB_ID].ribbonVisible, true);
+
+  // Disable removes scoped CSS and deactivates cleanly, re-enable restores CSS
+  await usePluginStore.getState().disablePlugin(PHONETICS_SYNTH_LAB_ID);
+  assert.equal(
+    document.querySelectorAll(`style[data-tgrid-plugin-id="${PHONETICS_SYNTH_LAB_ID}"]`).length,
+    0
+  );
+  assert.equal(usePluginStore.getState().plugins[PHONETICS_SYNTH_LAB_ID].activated, false);
+
+  const reEnableRes = await usePluginStore.getState().enablePlugin(PHONETICS_SYNTH_LAB_ID);
+  assert.equal(reEnableRes.ok, true);
+  assert.equal(
+    document.querySelectorAll(`style[data-tgrid-plugin-id="${PHONETICS_SYNTH_LAB_ID}"]`).length,
+    1
+  );
+});
+
+test('deduplicates legacy local plugin record with same ID and blocks local override', async () => {
+  // Seed a colliding local plugin record with the same ID and user settings
+  await saveLocalPluginRecord({
+    id: PHONETICS_SYNTH_LAB_ID,
+    manifest: {
+      id: PHONETICS_SYNTH_LAB_ID,
+      version: '0.9.0',
+      name: 'Legacy Local PSL',
+      shortTitle: 'Legacy',
+      description: 'Old local bundle',
+      platforms: ['web', 'singlefile', 'desktop'],
+      permissions: ['document:read'],
+      source: 'local'
+    },
+    sourceCode: 'export default {};',
+    trustState: 'trusted',
+    trustedPermissions: ['document:read'],
+    installedAt: 1700000000000
+  });
+  localStorage.setItem(`tg_plugin:${PHONETICS_SYNTH_LAB_ID}:defaultVoice`, JSON.stringify('male'));
+
+  await usePluginStore.getState().rehydrateLocalPluginsFromStorage();
+
+  const entry = usePluginStore.getState().plugins[PHONETICS_SYNTH_LAB_ID];
+  assert.ok(entry);
+  assert.equal(entry.source, 'builtin');
+  assert.equal(pluginHost.getLocalPluginRecord(PHONETICS_SYNTH_LAB_ID), null);
+
+  // Saved user setting survived migration to built-in
+  const ctx = pluginHost.getPluginContext(PHONETICS_SYNTH_LAB_ID);
+  assert.equal(ctx?.storage.getSetting('defaultVoice', 'female'), 'male');
+
+  // Attempting to install a local JS bundle with the colliding built-in ID is cleanly rejected
+  const conflictRes = await usePluginStore.getState().importLocalPluginFromFiles([
+    new File(
+      ['export const manifest = { id: "phonetics.synth-lab", version: "1.0.0", name: "Dup" }; export default {};'],
+      'dup.js',
+      { type: 'text/javascript' }
+    )
+  ]);
+  assert.equal(conflictRes.ok, false);
+  assert.match(conflictRes.error ?? '', /冲突/);
+});
+
+test('built-in phonetics.synth-lab synthesis, quiz creation, grading & style overlay smoke check', async () => {
+  // Pure synthesis + grading smoke check
+  const compiled = compileMandarinUtterance('ba1 pa1', { voice: 'female' });
+  const synth = synthesizeFromPlan(compiled.plan, { sampleRate: 24000 });
+  assert.ok(synth.pcm instanceof Float32Array && synth.pcm.length > 2000);
+  assert.ok(Number.isFinite(synth.duration) && synth.duration > 0.2);
+
+  const refBounds = [];
+  for (let i = 0; i < compiled.groundTruth.phones.length - 1; i++) {
+    const t = compiled.groundTruth.phones[i].xmax;
+    if (t > 0.002 && t < compiled.groundTruth.duration - 0.002) refBounds.push(t);
+  }
+  const pts = [0, ...refBounds, compiled.groundTruth.duration];
+  const studentIntervals = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    studentIntervals.push({ xmin: pts[i], xmax: pts[i + 1], text: '' });
+  }
+  const grade = gradeAnnotation({ studentIntervals, groundTruth: compiled.groundTruth });
+  assert.equal(grade.stars, 5);
+  assert.equal(grade.strictRate, 1);
+
+  const overlayStyle = buildGradingOverlayStyle(null, 0, 1, 2, grade);
+  assert.equal(overlayStyle.schemaVersion, 1);
+  assert.ok(overlayStyle.intervalOverrides.length > 0);
+
+  // End-to-end Ribbon quiz -> grade smoke check through pluginHost context
+  const ctx = pluginHost.getPluginContext(PHONETICS_SYNTH_LAB_ID);
+  assert.ok(ctx);
+  setPluginHostBridgeHooks({
+    async importAudio(params) {
+      const dur = compiled.groundTruth.duration;
+      const tabId = useEditorStore.getState()._newTab(params.name, dur);
+      return { ok: true, tabId, name: params.name, duration: dur, sampleRate: 44100 };
+    }
+  });
+  try {
+    const groupsBefore = phoneticsSynthLabPlugin.getRibbonGroups?.(ctx) ?? [];
+    const newQuizBtn = groupsBefore[1].controls.find((c) => c.id === 'psl-ribbon-new-quiz');
+    assert.ok(newQuizBtn);
+    await newQuizBtn.onClick();
+
+    const tgAfterQuiz = useEditorStore.getState().tg;
+    assert.deepEqual(
+      tgAfterQuiz.tiers.map((t) => t.name),
+      ['题干提示', '我的切分']
+    );
+
+    const groupsAfter = phoneticsSynthLabPlugin.getRibbonGroups?.(ctx) ?? [];
+    const gradeBtn = groupsAfter[1].controls.find((c) => c.id === 'psl-ribbon-grade');
+    assert.ok(gradeBtn && !gradeBtn.disabled);
+    await gradeBtn.onClick();
+
+    const tgAfterGrade = useEditorStore.getState().tg;
+    assert.deepEqual(
+      tgAfterGrade.tiers.map((t) => t.name),
+      ['题干提示', '我的切分', '参考答案', '误差提示']
+    );
+
+    // Verify controller forwards session level/speed into L3 grading calibration
+    const ctrl = getPhoneticsSynthLabController();
+    assert.ok(ctrl);
+    const l1TabId = useEditorStore.getState().activeTabId;
+    const l1Grade = ctrl.state.gradeResultsByTab.get(l1TabId)?.gradeResult;
+    assert.equal(l1Grade?.level, 'L1');
+    assert.equal(l1Grade?.effectiveStrictMs, 10);
+    assert.equal(l1Grade?.effectivePassMs, 20);
+
+    ctrl.state.level = 'L3';
+    await newQuizBtn.onClick();
+    await gradeBtn.onClick();
+    const l3TabId = useEditorStore.getState().activeTabId;
+    const l3Grade = ctrl.state.gradeResultsByTab.get(l3TabId)?.gradeResult;
+    assert.equal(l3Grade?.level, 'L3');
+    assert.ok((l3Grade?.effectiveStrictMs ?? 0) >= 16);
+    assert.ok((l3Grade?.effectivePassMs ?? 0) >= 32);
+
+    // Verify pedagogical Tier 4 diff label, cached quiz PCM, issues filter & auto-expanded first mistake
+    const l3DiffTier = useEditorStore.getState().tg.tiers.find((t) => t.name === '误差提示');
+    assert.ok(l3DiffTier && l3DiffTier.intervals.some((iv) => /漏切/.test(iv.text)));
+    assert.ok(ctrl.state.quizAudioCacheByTab.get(l3TabId)?.pcm instanceof Float32Array);
+    assert.equal(ctrl.state.diagFilterByTab.get(l3TabId), 'issues');
+    assert.ok(ctrl.state.activeDiagKeyByTab.get(l3TabId));
+
+    const diagItems = buildPracticeDiagItems(l3Grade, 1);
+    assert.ok(diagItems.length > 5);
+    assert.equal(ctrl.state.activeDiagKeyByTab.get(l3TabId), diagItems[0].diagKey);
+    assert.ok(diagItems.every((d) => d.diagnosis && d.visualCue && d.fixAction));
+    for (let i = 1; i < diagItems.length; i++) {
+      assert.ok(diagItems[i].jumpTime >= diagItems[i - 1].jumpTime, 'diagItems must stay chronological');
+    }
+  } finally {
+    clearPluginHostBridgeHooks();
+  }
+});

@@ -67,6 +67,12 @@ import type {
 } from '../style/types';
 import { getElementRectScale, getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import {
+  SINGLE_LINE_SLIDER_STEPS,
+  resolveSingleLineWidthState,
+  sliderPosToRatio,
+  stepSingleLineRatio
+} from '../utils/singleLineWidth';
+import {
   pluginHost,
   useModelProfileStore,
   usePluginStore,
@@ -640,6 +646,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const applySmartMixedScale = useEditorStore((s) => s.applySmartMixedScale);
   const wrapMode = useEditorStore((s) => s.wrapMode);
   const setWrapMode = useEditorStore((s) => s.setWrapMode);
+  const targetWidth = useEditorStore((s) => s.targetWidth);
+  const widthAutoFit = useEditorStore((s) => s.widthAutoFit);
+  const stageAvailableWidth = useEditorStore((s) => s.stageAvailableWidth);
+  const layout = useEditorStore((s) => s.layout);
+  const setSingleLineWidth = useEditorStore((s) => s.setSingleLineWidth);
+  const resetSingleLineWidth = useEditorStore((s) => s.resetSingleLineWidth);
   const audioName = useEditorStore((s) => s.audioName);
   const showSpectrogram = useEditorStore((s) => s.showSpectrogram);
   const setShowSpectrogram = useEditorStore((s) => s.setShowSpectrogram);
@@ -2166,6 +2178,69 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     const scalePct = Math.round(canvasScale * 100);
     const isDefaultScale = Math.abs(canvasScale - 1) < 0.005;
     const hasAudio = Boolean(audioName);
+    const widthState = resolveSingleLineWidthState({
+      wrapMode,
+      targetWidth,
+      widthAutoFit,
+      stageAvailableWidth,
+      layoutWidth: layout?.width
+    });
+    const band0 = wrapMode === 'single' ? layout?.bands?.[0] : undefined;
+    const pxPerSecText =
+      band0 && band0.endT > band0.startT
+        ? ` · ${Math.round(band0.bandContentW / (band0.endT - band0.startT))} px/s`
+        : '';
+
+    const handleStepSingleWidth = (dir: -1 | 1) => {
+      if (dir < 0 && widthState.minusDisabled) return;
+      if (dir > 0 && widthState.plusDisabled) return;
+      const nextRatio = stepSingleLineRatio(
+        widthState.ratio,
+        dir,
+        widthState.minRatio,
+        widthState.maxRatio
+      );
+      setSingleLineWidth(Math.round(widthState.availW * nextRatio));
+    };
+
+    const handleSingleWidthSlider = (pos: number) => {
+      const nextRatio = sliderPosToRatio(pos, widthState.minRatio, widthState.maxRatio);
+      const nextWidth = Math.round(widthState.availW * nextRatio);
+      if (widthState.hitElasticFloor && nextWidth < widthState.renderedW - 2) {
+        return;
+      }
+      setSingleLineWidth(nextWidth);
+    };
+
+    const handleWidthReadoutClick = () => {
+      if (!widthState.isSingleMode || widthState.isCustom) {
+        resetSingleLineWidth();
+      }
+    };
+
+    const widthReadoutTitle = !widthState.isSingleMode
+      ? '当前为自动折行；点击切至单行展开（100% 视口宽度），或直接拖动下方滑块调宽'
+      : widthState.isCustom
+        ? `单行宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}）\n点击恢复默认自动适配`
+        : `当前为自动适配宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}）\n拖动滑块或按 Alt+滚轮可自由拉伸/压缩`;
+
+    const widthSliderTitle = !widthState.isSingleMode
+      ? '单行展开宽度（拖动滑块即自动切至单行展开；线性模式下可宽幅横向拉伸）'
+      : `单行展开宽度 ${widthState.pct}%（${widthState.renderedW} px${pxPerSecText}；双击或点击数值复位，Alt+滚轮亦可调节）`;
+
+    const minusTitle = widthState.hitElasticFloor
+      ? '已达文字可读性最小宽度（切至线性模式可继续压缩）'
+      : widthState.minusDisabled
+        ? '已达最小单行宽度'
+        : !widthState.isSingleMode
+          ? '收窄并切至单行展开'
+          : '收窄单行宽度';
+
+    const plusTitle = widthState.plusDisabled
+      ? '已达最大单行宽度'
+      : !widthState.isSingleMode
+        ? '展开并切至单行模式'
+        : '加宽单行宽度';
 
     return (
       <>
@@ -2238,6 +2313,72 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 >
                   <UiIcon name="legend" size={13} />
                   <span>读图图例</span>
+                </button>
+              </div>
+            </div>
+
+            <div
+              className={`ribbon-width-ctrl ${
+                widthState.isSingleMode ? 'is-single-active' : 'is-auto-wrap'
+              }`}
+              onDoubleClick={() => resetSingleLineWidth()}
+            >
+              <div className="ribbon-width-head">
+                <span className="ribbon-width-lbl">单行宽度</span>
+                <button
+                  type="button"
+                  className={`ribbon-width-val ${widthState.isCustom ? 'is-custom' : ''}`}
+                  disabled={widthState.isSingleMode && !widthState.isCustom}
+                  title={widthReadoutTitle}
+                  aria-label={`单行宽度 ${widthState.pct}%`}
+                  onMouseDown={preventBlur}
+                  onClick={handleWidthReadoutClick}
+                >
+                  {widthState.pct}%
+                </button>
+              </div>
+              <div className="ribbon-width-track-row">
+                <button
+                  type="button"
+                  className="ribbon-width-step"
+                  disabled={widthState.minusDisabled}
+                  title={minusTitle}
+                  aria-label="收窄单行宽度"
+                  onMouseDown={preventBlur}
+                  onClick={() => handleStepSingleWidth(-1)}
+                >
+                  <UiIcon name="stepper-minus" size={11} />
+                </button>
+                <div className="ribbon-width-slider-wrap">
+                  <span
+                    className="ribbon-width-base-tick"
+                    style={{ left: `${widthState.baseTickPct.toFixed(2)}%` }}
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="range"
+                    className="ribbon-width-range"
+                    min={0}
+                    max={SINGLE_LINE_SLIDER_STEPS}
+                    step={1}
+                    value={widthState.sliderPos}
+                    aria-label="单行展开宽度"
+                    aria-valuetext={`${widthState.pct}% (${widthState.renderedW} 像素)`}
+                    title={widthSliderTitle}
+                    style={{ '--rw-pct': `${widthState.sliderProgressPct.toFixed(2)}%` } as React.CSSProperties}
+                    onChange={(e) => handleSingleWidthSlider(Number(e.target.value))}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="ribbon-width-step"
+                  disabled={widthState.plusDisabled}
+                  title={plusTitle}
+                  aria-label="加宽单行宽度"
+                  onMouseDown={preventBlur}
+                  onClick={() => handleStepSingleWidth(1)}
+                >
+                  <UiIcon name="stepper-plus" size={11} />
                 </button>
               </div>
             </div>

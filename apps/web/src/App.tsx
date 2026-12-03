@@ -7,7 +7,12 @@ import {
   type TextGrid,
   type TextGridFormat
 } from './bridge/PlatformBridge';
-import { AudioPlayer, decodeAudioPure } from './audio/AudioPlayer';
+import {
+  AudioPlayer,
+  decodeAudioPure,
+  resolveFullPlaybackBounds,
+  resolvePlaybackSpan
+} from './audio/AudioPlayer';
 import {
   DEFAULT_VAD_LABEL_CONFIG,
   applyVadWritePlan,
@@ -523,6 +528,7 @@ export function App() {
         window.clearTimeout(sessionSaveTimerRef.current);
         sessionSaveTimerRef.current = null;
       }
+      playerRef.current?.dispose();
     };
   }, []);
 
@@ -3321,8 +3327,14 @@ export function App() {
         return;
       }
     }
-    if (st.tg.xmax > st.tg.xmin) {
-      player.start(st.tg.xmin, st.tg.xmax);
+    const fullBounds = resolveFullPlaybackBounds(
+      st.tg.xmin,
+      st.tg.xmax,
+      st.audioOffset,
+      st.audioDuration
+    );
+    if (fullBounds.max > fullBounds.min) {
+      player.start(fullBounds.min, fullBounds.max, fullBounds.min);
     }
   }, []);
 
@@ -5932,8 +5944,8 @@ export function App() {
     ]
   );
 
-  const handleStartPlayback = useCallback((startT: number, endT: number) => {
-    playerRef.current?.start(startT, endT);
+  const handleStartPlayback = useCallback((startT: number, endT: number, loopStartT?: number) => {
+    playerRef.current?.start(startT, endT, loopStartT);
   }, []);
 
   const handleOpenSplitModal = useCallback((tierIndex: number, itemIndex: number) => {
@@ -6080,25 +6092,30 @@ export function App() {
       player.stop(false);
       return;
     }
-    const domMin = st.viewDomain && st.viewDomain.max > st.viewDomain.min ? st.viewDomain.min : st.tg.xmin;
-    const domMax = st.viewDomain && st.viewDomain.max > st.viewDomain.min ? st.viewDomain.max : st.tg.xmax;
-    if (st.playRange && st.playRange.end > st.playRange.start) {
-      const start =
-        st.currentTime >= st.playRange.start && st.currentTime < st.playRange.end - 0.002
-          ? st.currentTime
-          : st.playRange.start;
-      player.start(start, st.playRange.end);
-    } else {
-      const start =
-        st.currentTime >= domMin && st.currentTime < domMax - 0.002 ? st.currentTime : domMin;
-      player.start(start, domMax);
+    const span = resolvePlaybackSpan({
+      tgXmin: st.tg.xmin,
+      tgXmax: st.tg.xmax,
+      audioOffset: st.audioOffset,
+      audioDuration: st.audioDuration,
+      playRange: st.playRange,
+      viewDomain: st.viewDomain,
+      currentTime: st.currentTime
+    });
+    if (span) {
+      player.start(span.startT, span.endT, span.loopStartT);
     }
   }, []);
 
   const handleStopPlayback = useCallback(() => {
     const st = useEditorStore.getState();
     st.setPlayRange(null);
-    playerRef.current?.stop(true, st.viewDomain ? st.viewDomain.min : st.tg.xmin);
+    const fullBounds = resolveFullPlaybackBounds(
+      st.tg.xmin,
+      st.tg.xmax,
+      st.audioOffset,
+      st.audioDuration
+    );
+    playerRef.current?.stop(true, fullBounds.min);
   }, []);
 
   const handlePausePlayback = useCallback(() => {

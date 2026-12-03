@@ -135,6 +135,8 @@ import {
   type MultiSyncAction
 } from '../utils/multiSelection';
 import type { TextGrid } from '../bridge/types';
+import { formatPlaybackRate, stepPlaybackRate } from '../audio/playbackRates';
+import { resolveFullPlaybackBounds, resolveSeekPlaybackSpan } from '../audio/playbackRange';
 import { SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
 import { FloatingActionBar } from './FloatingActionBar';
 import { IpaImePopover, IpaModePill } from './IpaImePopover';
@@ -159,7 +161,7 @@ export interface VadStageBannerInfo {
 
 interface ScoreStageProps {
   audioBuffer: AudioBuffer | null;
-  onStartPlayback: (startT: number, endT: number) => void;
+  onStartPlayback: (startT: number, endT: number, loopStartT?: number) => void;
   onTogglePlay: () => void;
   onStopPlayback: () => void;
   onQuickExportSvg: () => void;
@@ -328,8 +330,6 @@ const CtxSubmenuPanel: React.FC<{
     </div>
   );
 };
-
-const PLAYBACK_RATES = [0.5, 0.75, 1.0, 1.25, 1.5] as const;
 
 function snapToEdgeVisual(snap: SnapResult | null): EdgeSnapVisual | null {
   return snap ? { x: snap.x, linX: snap.linX, t: snap.t, label: snap.label } : null;
@@ -759,6 +759,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const setRate = useEditorStore((s) => s.setRate);
     const audioName = useEditorStore((s) => s.audioName);
     const audioOffset = useEditorStore((s) => s.audioOffset);
+    const audioDuration = useEditorStore((s) => s.audioDuration);
     const analysis = useEditorStore((s) => s.analysis);
     const showSpectrogram = useEditorStore((s) => s.showSpectrogram);
     const cueMode = useEditorStore((s) => s.cueMode);
@@ -2726,15 +2727,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
       let cancelled = false;
       const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
-      const dprKey = dpr.toFixed(2);
       const bridge = getPlatformBridge();
 
       (async () => {
         const nextMap = new Map<number, string>();
         for (const band of layout.bands) {
           if (band.specH <= 0) continue;
+          const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
+          const bandDpr = Math.min(dpr, maxBandDpr);
+          const bandDprKey = bandDpr.toFixed(2);
           const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
-          const key = `${analysis.sessionId}|${maxFreq}|${dprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
+          const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
           let url = specCacheRef.current.get(key);
           if (!url) {
             const segs = band.linearSegs.map((s) => ({
@@ -2751,7 +2754,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               band.bandContentW,
               band.specH,
               maxFreq,
-              dpr,
+              bandDpr,
               52,
               'warm'
             );
@@ -3581,9 +3584,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (e > s) onStartPlayback(s, e);
           return;
         }
-        const domMin = st.viewDomain?.min ?? curTg.xmin;
-        const domMax = st.viewDomain?.max ?? curTg.xmax;
-        if (domMax > domMin) onStartPlayback(domMin, domMax);
+        const fullBounds = resolveFullPlaybackBounds(
+          curTg.xmin,
+          curTg.xmax,
+          st.audioOffset,
+          st.audioDuration
+        );
+        if (fullBounds.max > fullBounds.min) {
+          onStartPlayback(fullBounds.min, fullBounds.max, fullBounds.min);
+        }
       },
       [onStartPlayback]
     );
@@ -4642,19 +4651,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const isRateUp = !isRateDown && matchesShortcut('rate-up', e, customShortcuts);
         if (isRateDown || isRateUp) {
           e.preventDefault();
-          let bestIdx = 0;
-          let bestDist = Infinity;
-          PLAYBACK_RATES.forEach((r, i) => {
-            const d = Math.abs(r - rate);
-            if (d < bestDist) {
-              bestDist = d;
-              bestIdx = i;
-            }
-          });
-          const nextIdx = Math.max(0, Math.min(PLAYBACK_RATES.length - 1, bestIdx + (isRateDown ? -1 : 1)));
-          const nextRate = PLAYBACK_RATES[nextIdx];
+          const nextRate = stepPlaybackRate(rate, isRateDown ? -1 : 1);
           setRate(nextRate);
-          showToast(`播放倍速：${nextRate}×`);
+          showToast(`播放倍速：${formatPlaybackRate(nextRate)}`);
           return;
         }
 
@@ -4663,20 +4662,23 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const isSeekForward = !isSeekBack && matchesShortcut('seek-forward', e, customShortcuts);
         if (isSeekBack || isSeekForward) {
           e.preventDefault();
-          const base = Number.isFinite(currentTime) ? currentTime : tg.xmin;
+          const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+          const base = Number.isFinite(currentTime) ? currentTime : fullBounds.min;
           const nextT = Math.max(
-            tg.xmin,
-            Math.min(tg.xmax, Number((base + (isSeekBack ? -0.1 : 0.1)).toFixed(6)))
+            fullBounds.min,
+            Math.min(fullBounds.max, Number((base + (isSeekBack ? -0.1 : 0.1)).toFixed(6)))
           );
           if (playing) {
-            const endT =
-              playRange && playRange.end > nextT
-                ? playRange.end
-                : viewDomain && viewDomain.max > nextT
-                  ? viewDomain.max
-                  : tg.xmax;
-            if (endT > nextT + 0.002) {
-              onStartPlayback(nextT, endT);
+            const seekSpan = resolveSeekPlaybackSpan({
+              nextT,
+              tgXmin: tg.xmin,
+              tgXmax: tg.xmax,
+              audioOffset,
+              audioDuration,
+              playRange
+            });
+            if (seekSpan) {
+              onStartPlayback(seekSpan.startT, seekSpan.endT, seekSpan.loopStartT);
             } else {
               onStopPlayback();
               setPlaybackTime(nextT, true);
@@ -4891,7 +4893,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               if (pt) {
                 e.preventDefault();
                 setPlayRange(null);
-                onStartPlayback(pt.number, tg.xmax);
+                const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+                if (fullBounds.max > pt.number) {
+                  onStartPlayback(pt.number, fullBounds.max, fullBounds.min);
+                }
               }
             }
             return;
@@ -5152,20 +5157,23 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const isFineFwd = !isFineBack && matchesShortcut('seek-forward', noAltEv, customShortcuts);
           if (isFineBack || isFineFwd) {
             e.preventDefault();
-            const base = Number.isFinite(currentTime) ? currentTime : tg.xmin;
+            const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+            const base = Number.isFinite(currentTime) ? currentTime : fullBounds.min;
             const nextT = Math.max(
-              tg.xmin,
-              Math.min(tg.xmax, Number((base + (isFineBack ? -0.01 : 0.01)).toFixed(6)))
+              fullBounds.min,
+              Math.min(fullBounds.max, Number((base + (isFineBack ? -0.01 : 0.01)).toFixed(6)))
             );
             if (playing) {
-              const endT =
-                playRange && playRange.end > nextT
-                  ? playRange.end
-                  : viewDomain && viewDomain.max > nextT
-                    ? viewDomain.max
-                    : tg.xmax;
-              if (endT > nextT + 0.002) {
-                onStartPlayback(nextT, endT);
+              const seekSpan = resolveSeekPlaybackSpan({
+                nextT,
+                tgXmin: tg.xmin,
+                tgXmax: tg.xmax,
+                audioOffset,
+                audioDuration,
+                playRange
+              });
+              if (seekSpan) {
+                onStartPlayback(seekSpan.startT, seekSpan.endT, seekSpan.loopStartT);
               } else {
                 onStopPlayback();
                 setPlaybackTime(nextT, true);
@@ -5423,7 +5431,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             if (pt) {
               e.preventDefault();
               setPlayRange(null);
-              onStartPlayback(pt.number, tg.xmax);
+              const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+              if (fullBounds.max > pt.number) {
+                onStartPlayback(pt.number, fullBounds.max, fullBounds.min);
+              }
             }
           }
           return;
@@ -5754,6 +5765,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       playing,
       loop,
       rate,
+      audioOffset,
+      audioDuration,
       scaleMode,
       tierScaleOverrides,
       wrapMode,
@@ -9254,12 +9267,15 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const band = layout.bands[bandIdx];
         if (!band) return;
         const pt = svgPointFromEvent(e);
-        const t = Math.max(tg.xmin, Math.min(tg.xmax, timeFromLinearX(band, pt.x)));
+        const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+        const t = Math.max(fullBounds.min, Math.min(fullBounds.max, timeFromLinearX(band, pt.x)));
         if (playRange && t >= playRange.start && t <= playRange.end) {
-          onStartPlayback(playRange.start, playRange.end);
+          onStartPlayback(playRange.start, playRange.end, playRange.start);
         } else {
           setPlayRange(null);
-          onStartPlayback(t, tg.xmax);
+          if (fullBounds.max > t) {
+            onStartPlayback(t, fullBounds.max, fullBounds.min);
+          }
         }
         return;
       }
@@ -9275,7 +9291,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const pt = tg.tiers[ti]?.points[idx];
           if (pt) {
             setPlayRange(null);
-            onStartPlayback(pt.number, tg.xmax);
+            const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+            if (fullBounds.max > pt.number) {
+              onStartPlayback(pt.number, fullBounds.max, fullBounds.min);
+            }
           }
         }
         return;
@@ -9336,7 +9355,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               icon: 'play',
               action: () => {
                 setPlayRange(null);
-                onStartPlayback(clickT, tg.xmax);
+                const fullBounds = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+                if (fullBounds.max > clickT) {
+                  onStartPlayback(clickT, fullBounds.max, fullBounds.min);
+                }
               }
             });
           }
@@ -9787,7 +9809,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               items.push(
                 { label: '编辑标记', icon: 'edit', shortcut: '双击', action: () => openInline({ kind: 'point', tierIndex: ti, itemIndex: pi }) },
                 { label: '带语境播放 (±250 ms)', icon: 'playContext', shortcut: hint('replay-context'), action: playPointContext },
-                { label: '从此点播放', icon: 'play', action: () => { setPlayRange(null); onStartPlayback(p.number, tg.xmax); } },
+                { label: '从此点播放', icon: 'play', action: () => { setPlayRange(null); const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration); if (fb.max > p.number) onStartPlayback(p.number, fb.max, fb.min); } },
                 { label: '复制标记文本', icon: 'copy', shortcut: formatKeyCombo('Mod+C'), disabled: p.mark === '', action: () => copyText(p.mark, '标记文本') },
                 { label: '复制时间戳', icon: 'copyTime', action: () => copyText(formatPraatDouble(p.number), '时间戳') },
                 { divider: true },
@@ -9822,7 +9844,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             } else {
               items.push(
                 { label: '带语境播放 (±250 ms)', icon: 'playContext', shortcut: hint('replay-context'), action: playPointContext },
-                { label: '从此点播放', icon: 'play', action: () => { setPlayRange(null); onStartPlayback(p.number, tg.xmax); } },
+                { label: '从此点播放', icon: 'play', action: () => { setPlayRange(null); const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration); if (fb.max > p.number) onStartPlayback(p.number, fb.max, fb.min); } },
                 { label: '复制标记文本', icon: 'copy', disabled: p.mark === '', action: () => copyText(p.mark, '标记文本') },
                 { label: '复制时间戳', icon: 'copyTime', action: () => copyText(formatPraatDouble(p.number), '时间戳') },
                 { divider: true },
@@ -9846,7 +9868,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 .filter(({ t, idx }) => idx !== ti && t.kind === 'intervalTier');
               items.push(
                 { label: '试听跨越边界 (±200 ms)', icon: 'playContext', action: auditionBoundary },
-                { label: '从此处播放', icon: 'play', action: () => { setPlayRange(null); onStartPlayback(time, tg.xmax); } },
+                { label: '从此处播放', icon: 'play', action: () => { setPlayRange(null); const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration); if (fb.max > time) onStartPlayback(time, fb.max, fb.min); } },
                 { label: '复制边界时间', icon: 'copyTime', action: () => copyText(formatPraatDouble(time), '边界时间') },
                 { divider: true },
                 {
@@ -9902,7 +9924,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             } else {
               items.push(
                 { label: '试听跨越边界 (±200 ms)', icon: 'playContext', action: auditionBoundary },
-                { label: '从此处播放', icon: 'play', action: () => { setPlayRange(null); onStartPlayback(time, tg.xmax); } },
+                { label: '从此处播放', icon: 'play', action: () => { setPlayRange(null); const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration); if (fb.max > time) onStartPlayback(time, fb.max, fb.min); } },
                 { label: '复制边界时间', icon: 'copyTime', action: () => copyText(formatPraatDouble(time), '边界时间') },
                 { divider: true },
                 { label: '切换到编辑模式', icon: 'edit', shortcut: hint('mode-toggle'), action: () => setMode('edit') }
@@ -9956,7 +9978,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             icon: 'play',
             action: () => {
               setPlayRange(null);
-              onStartPlayback(clickT, tg.xmax);
+              const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+              if (fb.max > clickT) onStartPlayback(clickT, fb.max, fb.min);
             }
           });
           if (!isEdit) {
@@ -9975,7 +9998,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 icon: 'play',
                 action: () => {
                   setPlayRange(null);
-                  onStartPlayback(t, tg.xmax);
+                  const fb = resolveFullPlaybackBounds(tg.xmin, tg.xmax, audioOffset, audioDuration);
+                  if (fb.max > t) onStartPlayback(t, fb.max, fb.min);
                 }
               }
             );

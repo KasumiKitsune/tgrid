@@ -128,7 +128,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
         id: 'rate-down',
         keys: ['<'],
         label: '降低播放倍速',
-        description: '档位 0.5× / 0.75× / 1.0× / 1.25× / 1.5×',
+        description: '变速不变调，档位 0.25× – 3.0×',
         icon: 'rateDown',
         scope: 'all'
       },
@@ -136,7 +136,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
         id: 'rate-up',
         keys: ['>'],
         label: '提高播放倍速',
-        description: '档位 0.5× / 0.75× / 1.0× / 1.25× / 1.5×',
+        description: '变速不变调，档位 0.25× – 3.0×',
         icon: 'rateUp',
         scope: 'all'
       },

@@ -1,5 +1,6 @@
 import { DialectFinetunePanel, dialectFinetunePlugin } from './builtin/dialect-finetune';
 import { MandarinPinyinIpaPanel, mandarinPinyinIpaPlugin } from './builtin/mandarin-pinyin-ipa';
+import { PhoneticsSynthLabPanel, phoneticsSynthLabPlugin } from './builtin/phoneticsSynthLab';
 import { pluginHost, usePluginStore } from './host';
 
 export * from './types';
@@ -50,6 +51,10 @@ export async function initializePluginHost(): Promise<void> {
       defaultPinned: true
     });
     pluginHost.registerBuiltinPlugin(dialectFinetunePlugin, DialectFinetunePanel, {
+      defaultEnabled: true,
+      defaultPinned: true
+    });
+    pluginHost.registerBuiltinPlugin(phoneticsSynthLabPlugin, PhoneticsSynthLabPanel, {
       defaultEnabled: true,
       defaultPinned: true
     });

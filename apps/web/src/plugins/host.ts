@@ -1781,9 +1781,13 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
       const localRecords = await loadAllLocalPluginRecords();
       localRecordRegistry.clear();
       for (const rec of localRecords) {
-        if (rec && rec.id && !builtinRegistry.has(rec.id)) {
-          localRecordRegistry.set(rec.id, rec);
+        if (!rec || !rec.id) continue;
+        if (builtinRegistry.has(rec.id)) {
+          // Built-in plugin takes precedence over any previously installed local bundle of the same ID.
+          void deleteLocalPluginRecord(rec.id).catch(() => {});
+          continue;
         }
+        localRecordRegistry.set(rec.id, rec);
       }
 
       const initialEnabled = new Set<string>(savedPrefs.enabledIds);
@@ -1995,9 +1999,12 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     const storedLocals = await loadAllLocalPluginRecords();
     const storedMap = new Map<string, LocalPluginRecord>();
     for (const rec of storedLocals) {
-      if (rec && typeof rec.id === 'string' && !builtinRegistry.has(rec.id)) {
-        storedMap.set(rec.id, rec);
+      if (!rec || typeof rec.id !== 'string') continue;
+      if (builtinRegistry.has(rec.id)) {
+        void deleteLocalPluginRecord(rec.id).catch(() => {});
+        continue;
       }
+      storedMap.set(rec.id, rec);
     }
 
     if (hasSaved && savedPrefs.knownRibbonPluginIds) {
@@ -2677,7 +2684,14 @@ export class PluginHost {
 
     // If host is already initialized (late registration), sync into store immediately
     const store = usePluginStore.getState();
-    if (store.initialized && !store.plugins[id]) {
+    if (store.initialized && (!store.plugins[id] || store.plugins[id].source === 'local')) {
+      const wasLocalSuperseded = store.plugins[id]?.source === 'local' || localRecordRegistry.has(id);
+      if (wasLocalSuperseded) {
+        localRecordRegistry.delete(id);
+        disposePluginResources(id);
+        void deactivateLocalPluginRuntime(id);
+        void deleteLocalPluginRecord(id).catch(() => {});
+      }
       const caps = store.capabilities;
       const hasSaved = hasSavedHostPrefs();
       const savedPrefs = hasSaved ? loadPluginHostPrefs() : null;

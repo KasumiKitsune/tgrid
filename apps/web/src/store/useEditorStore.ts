@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { clampPlaybackRate } from '../audio/playbackRates';
 import type { AudioAnalysisSummary, TextGrid, TextGridFormat, TierKind } from '../bridge/types';
 import { createSample } from '../data/samples';
 import type { EditorSelection } from '../render/renderScoreSvg';
@@ -59,6 +60,7 @@ import {
   saveCanvasScale,
   saveUiScale
 } from '../utils/uiScale';
+import { clampSingleLineTargetWidth } from '../utils/singleLineWidth';
 import {
   buildCharSplitIntervals,
   buildDelimiterSplitIntervals,
@@ -954,6 +956,8 @@ export interface EditorState {
   setViewDomain: (domain: { min: number; max: number } | null) => void;
   setTargetWidth: (w: number) => void;
   setWidthAutoFit: (v: boolean) => void;
+  setSingleLineWidth: (w: number) => void;
+  resetSingleLineWidth: () => void;
   setStageAvailableWidth: (w: number) => void;
   setSelection: (sel: EditorSelection) => void;
   toggleMultiSelectInterval: (tierIndex: number, itemIndex: number, bandIndex?: number) => void;
@@ -3506,10 +3510,21 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   setViewDomain: (viewDomain) => set((s) => syncActivePatch(s, { viewDomain })),
   setTargetWidth: (w) =>
     set({
-      targetWidth: Math.max(280, Math.min(18000, Math.round(w))),
+      targetWidth: clampSingleLineTargetWidth(w),
       widthAutoFit: false
     }),
   setWidthAutoFit: (widthAutoFit) => set({ widthAutoFit }),
+  setSingleLineWidth: (w) =>
+    set({
+      wrapMode: 'single',
+      targetWidth: clampSingleLineTargetWidth(w),
+      widthAutoFit: false
+    }),
+  resetSingleLineWidth: () =>
+    set({
+      wrapMode: 'single',
+      widthAutoFit: true
+    }),
   setStageAvailableWidth: (w) =>
     set((s) => {
       const next = Math.max(260, Math.round(Number.isFinite(w) ? w : 1120));
@@ -3992,7 +4007,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     }
     set({ followPlayhead });
   },
-  setRate: (rate) => set({ rate }),
+  setRate: (rate) => set({ rate: clampPlaybackRate(rate) }),
   setVolume: (volume) => {
     const clamped = Math.max(0, Math.min(1, volume));
     try {

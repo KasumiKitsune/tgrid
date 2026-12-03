@@ -1,0 +1,70 @@
+export {
+  DEFAULT_PRINCIPLES,
+  synthesizeFromPlan,
+  type PhoneticsPrinciples,
+  type SynthesisCurves,
+  type SynthesisOutput,
+  type SynthesisPlan,
+  type SynthesizePlanOptions
+} from './dspKernel.js';
+export {
+  MANDARIN_PRESETS,
+  PRACTICE_BANK,
+  VOWEL_FORMANTS,
+  compileMandarinUtterance,
+  parsePinyinSequence,
+  type CompileMandarinResult,
+  type GroundTruthEvent,
+  type GroundTruthPhone,
+  type GroundTruthSyllable,
+  type MandarinCompileOverrides,
+  type MandarinGroundTruth,
+  type MandarinPresetGroup,
+  type MandarinPresetItem,
+  type ParsedPinyinToken,
+  type PhoneticsVoice,
+  type PracticeQuizItem,
+  type TargetGuide,
+  type TargetGuideSegment
+} from './mandarinFrontend.js';
+export {
+  buildDiffIntervals,
+  buildGradingOverlayStyle,
+  gradeAnnotation,
+  type BoundaryMatchRecord,
+  type CategoryFeedbackItem,
+  type ExtraBoundaryRecord,
+  type GradeAnnotationResult,
+  type GradeIntervalInput,
+  type PracticeDifficultyLevel
+} from './gradingEngine.js';
+export {
+  disposeAudioRuntime,
+  isPlaying,
+  playPcm,
+  stop,
+  synthesizeAsync,
+  type AsyncSynthesisResult
+} from './audioRuntime.js';
+export {
+  importDemoToCanvas,
+  openAcousticLabModal,
+  writeDemoReferenceTiers,
+  type PendingDemoWrite
+} from './labModal.js';
+export {
+  buildRibbonGroups,
+  createPluginController,
+  mountSidebarPanel,
+  type PhoneticsControllerState,
+  type PhoneticsPluginController,
+  type PhoneticsPracticeSession
+} from './uiPanel.js';
+export { RIBBON_ICONS, UI_ICONS, renderIcon } from './icons.js';
+export { PhoneticsSynthLabPanel } from './PhoneticsSynthLabPanel';
+export { PhoneticsSynthLabRibbon } from './PhoneticsSynthLabRibbon';
+export {
+  PHONETICS_SYNTH_LAB_ID,
+  getPhoneticsSynthLabController,
+  phoneticsSynthLabPlugin
+} from './plugin';
