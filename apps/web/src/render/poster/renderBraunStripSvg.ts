@@ -65,8 +65,11 @@ interface IndexedPointEntry {
   badge: string;
   time: number;
   rawMark: string;
+  primaryTag: string;
   shortLabel: string;
+  detailNote: string;
   fullLabel: string;
+  hasCustomNote: boolean;
 }
 
 interface TelemetryCard {
@@ -405,10 +408,33 @@ function buildTelemetryHighlights(opts: {
       const t1 = host ? Math.min(tMax, host.xmax) : Math.min(tMax, pt.time + 0.06);
       highlightSpans.push({ t0, t1 });
       const rawIpa = gatherIpaForSpan(ipaTier, t0, t1);
+      const cleanRaw = resolvePosterText(pt.rawMark);
+
+      let word: string;
+      let ipa: string;
+      if (rawIpa) {
+        word = pt.shortLabel || cleanRaw || `${pt.time.toFixed(2)}s`;
+        ipa = `/${rawIpa}/`;
+      } else if (pt.hasCustomNote) {
+        const header = cleanRaw ? pt.primaryTag || cleanRaw : `${pt.time.toFixed(2)}s`;
+        word = header;
+        ipa = pt.detailNote && pt.detailNote !== header ? pt.detailNote : '';
+      } else {
+        word = pt.shortLabel || cleanRaw || `${pt.time.toFixed(2)}s`;
+        if (pt.detailNote && pt.detailNote !== word) {
+          ipa =
+            pt.primaryTag && pt.primaryTag !== word && pt.primaryTag !== pt.detailNote
+              ? `${pt.primaryTag} · ${pt.detailNote}`
+              : pt.detailNote;
+        } else {
+          ipa = pt.fullLabel && pt.fullLabel !== word ? pt.fullLabel : '';
+        }
+      }
+
       return {
         tag: `PT-${pt.badge}`,
-        word: pt.shortLabel || pt.rawMark,
-        ipa: rawIpa ? `/${rawIpa}/` : pt.fullLabel !== pt.shortLabel ? pt.fullLabel : '',
+        word,
+        ipa,
         t0,
         t1,
         durMs: Math.max(1, Math.round((t1 - t0) * 1000))
@@ -550,15 +576,18 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
             Boolean((config.copy.pointNotes[String(origIdx)] || '').trim())
         )
         .map(({ pt, origIdx }) => {
-          const customNote = config.copy.pointNotes[String(origIdx)];
+          const customNote = (config.copy.pointNotes[String(origIdx)] || '').trim();
           const hm = humanizePosterPointMark(pt.mark, customNote);
           return {
             idx: origIdx,
             badge: String(origIdx + 1).padStart(2, '0'),
             time: pt.number,
             rawMark: pt.mark,
+            primaryTag: hm.primaryTag || resolvePosterText(pt.mark),
             shortLabel: hm.shortTag || resolvePosterText(pt.mark),
-            fullLabel: hm.combinedFull || resolvePosterText(pt.mark)
+            detailNote: hm.detailNote,
+            fullLabel: hm.combinedFull || resolvePosterText(pt.mark),
+            hasCustomNote: Boolean(customNote)
           };
         })
     : [];
@@ -773,8 +802,8 @@ export function renderBraunStripPosterSvg(params: RenderBraunStripParams): {
   const shPath2 = buildSerratedTapeOutline(tL + 1.0, tTop + 1.9, tapeW, tapeH, 11.0, 6.0);
 
   const paperStripParts: string[] = [
-    `<path d="${shPath1}" fill="rgba(29,29,27,0.065)"/>`,
-    `<path d="${shPath2}" fill="rgba(29,29,27,0.095)"/>`,
+    `<path d="${shPath1}" fill="${BRAUN.graphite}" fill-opacity="0.065"/>`,
+    `<path d="${shPath2}" fill="${BRAUN.graphite}" fill-opacity="0.095"/>`,
     `<path d="${tapeCutoutParts.join(' ')}" fill="${BRAUN.tapePaper}" fill-rule="evenodd" stroke="#C8C6BE" stroke-width="0.55"/>`,
     // Subtle millimeter coordinate grid inside paper tape interior
     `<rect x="${tL + 30}" y="${tTop + 6}" width="${tapeW - 60}" height="${tapeH - 12}" fill="url(#${idPfx}mm-grid)"/>`,

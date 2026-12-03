@@ -159,6 +159,158 @@ impl SegHeadWeightsF32 {
     }
 }
 
+fn layer_param_and_weight_span(
+    desc: &LayerDescV2,
+    layer_idx: usize,
+) -> Result<((usize, usize), (usize, usize)), TgnnError> {
+    let ci = desc.c_in as usize;
+    let co = desc.c_out as usize;
+    let (p_needed, w_needed) = match desc.op_kind {
+        OP_POINTWISE_1D | OP_CONCAT_SKIP_PW => {
+            if ci == 0 || co == 0 {
+                return Err(TgnnError::InvalidLayerDesc(layer_idx));
+            }
+            (
+                co,
+                ci.checked_mul(co)
+                    .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?,
+            )
+        }
+        OP_DEPTHWISE_1D => {
+            if ci == 0 || ci != co || desc.kernel == 0 || desc.kernel % 2 == 0 || desc.stride == 0 {
+                return Err(TgnnError::InvalidLayerDesc(layer_idx));
+            }
+            (
+                co,
+                (desc.kernel as usize)
+                    .checked_mul(co)
+                    .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?,
+            )
+        }
+        OP_CONV_1D => {
+            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 || desc.stride == 0 {
+                return Err(TgnnError::InvalidLayerDesc(layer_idx));
+            }
+            let w = co
+                .checked_mul(desc.kernel as usize)
+                .and_then(|v| v.checked_mul(ci))
+                .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+            (co, w)
+        }
+        OP_LOCAL_SE => {
+            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 {
+                return Err(TgnnError::InvalidLayerDesc(layer_idx));
+            }
+            let p = co
+                .checked_add(ci)
+                .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+            let w = ci
+                .checked_mul(co)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+            (p, w)
+        }
+        OP_BIGRU => {
+            if ci == 0 || co == 0 {
+                return Err(TgnnError::InvalidLayerDesc(layer_idx));
+            }
+            let p = co
+                .checked_mul(12)
+                .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+            let w = ci
+                .checked_add(co)
+                .and_then(|s| s.checked_mul(co))
+                .and_then(|v| v.checked_mul(6))
+                .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+            (p, w)
+        }
+        _ => return Err(TgnnError::InvalidLayerDesc(layer_idx)),
+    };
+    let p_idx =
+        usize::try_from(desc.param_idx).map_err(|_| TgnnError::InvalidLayerDesc(layer_idx))?;
+    let w_off =
+        usize::try_from(desc.weight_off).map_err(|_| TgnnError::InvalidLayerDesc(layer_idx))?;
+    let p_end = p_idx
+        .checked_add(p_needed)
+        .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+    let w_end = w_off
+        .checked_add(w_needed)
+        .ok_or(TgnnError::InvalidLayerDesc(layer_idx))?;
+    Ok(((p_idx, p_end), (w_off, w_end)))
+}
+
+fn verify_disjoint_layer_storage(
+    layers: &[LayerDescV2],
+    n_channels: usize,
+    n_weights: usize,
+) -> Result<(), TgnnError> {
+    let mut p_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(layers.len());
+    let mut w_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(layers.len());
+    for (idx, desc) in layers.iter().enumerate() {
+        let ((p0, p1), (w0, w1)) = layer_param_and_weight_span(desc, idx)?;
+        if p1 > n_channels || w1 > n_weights {
+            return Err(TgnnError::InvalidLayerDesc(idx));
+        }
+        p_ranges.push((p0, p1, idx));
+        w_ranges.push((w0, w1, idx));
+    }
+    p_ranges.sort_unstable_by_key(|r| (r.0, r.1));
+    for win in p_ranges.windows(2) {
+        if win[1].0 < win[0].1 {
+            return Err(TgnnError::InvalidLayerDesc(win[0].2.max(win[1].2)));
+        }
+    }
+    w_ranges.sort_unstable_by_key(|r| (r.0, r.1));
+    for win in w_ranges.windows(2) {
+        if win[1].0 < win[0].1 {
+            return Err(TgnnError::InvalidLayerDesc(win[0].2.max(win[1].2)));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_layer_weights_f32(src: &LayerWeightsF32, fallback: &LayerWeightsF32) -> LayerWeightsF32 {
+    if src.c_in != fallback.c_in
+        || src.c_out != fallback.c_out
+        || src.kernel != fallback.kernel
+        || src.weights.len() != fallback.weights.len()
+        || src.biases.len() != fallback.biases.len()
+    {
+        return fallback.clone();
+    }
+    let weights = src
+        .weights
+        .iter()
+        .zip(fallback.weights.iter())
+        .map(|(&w, &fb)| {
+            if w.is_finite() {
+                w.clamp(-1.0e6, 1.0e6)
+            } else {
+                fb
+            }
+        })
+        .collect();
+    let biases = src
+        .biases
+        .iter()
+        .zip(fallback.biases.iter())
+        .map(|(&b, &fb)| {
+            if b.is_finite() {
+                b.clamp(-1.0e6, 1.0e6)
+            } else {
+                fb
+            }
+        })
+        .collect();
+    LayerWeightsF32 {
+        c_in: fallback.c_in,
+        c_out: fallback.c_out,
+        kernel: fallback.kernel,
+        weights,
+        biases,
+    }
+}
+
 fn dequantize_layer_f32(
     weights: &[i8],
     scales: &[f32],
@@ -625,10 +777,53 @@ impl VadNetV2 {
             layers.push(desc);
         }
 
-        if layers.first().map(|l| l.c_in as usize) != Some(FEATURE_DIM_V2)
+        if layers.len() < 3
+            || layers.first().map(|l| l.c_in as usize) != Some(FEATURE_DIM_V2)
             || expected_c_in != VAD_V2_OUT_SUBFRAME_DIM
         {
             return Err(TgnnError::InvalidDimensions);
+        }
+
+        // Enforce non-overlapping parameter/weight storage across all layers and exact
+        // VadNetV2 fine-tuning invariants (cumulative trunk stride == 2, exact 2-layer PW head).
+        verify_disjoint_layer_storage(&layers, n_channels, n_weights)?;
+        let i_hid = layers.len() - 2;
+        let i_out = layers.len() - 1;
+        let mut cum_trunk_stride: usize = 1;
+        for (ti, td) in layers[..i_hid].iter().enumerate() {
+            let eff_s = if matches!(td.op_kind, OP_CONV_1D | OP_DEPTHWISE_1D) {
+                (td.stride as usize).max(1)
+            } else {
+                1
+            };
+            cum_trunk_stride = cum_trunk_stride
+                .checked_mul(eff_s)
+                .ok_or(TgnnError::InvalidLayerDesc(ti))?;
+        }
+        if cum_trunk_stride != 2 {
+            return Err(TgnnError::InvalidDimensions);
+        }
+        let d_hid = &layers[i_hid];
+        let d_out = &layers[i_out];
+        if d_hid.op_kind != OP_POINTWISE_1D
+            || d_hid.act_kind != ACT_RELU6
+            || d_hid.res_mode != RES_NONE
+            || d_hid.kernel > 1
+            || d_hid.stride > 1
+            || d_hid.dilation > 1
+        {
+            return Err(TgnnError::InvalidLayerDesc(i_hid));
+        }
+        if d_out.op_kind != OP_POINTWISE_1D
+            || d_out.act_kind != ACT_IDENTITY
+            || d_out.res_mode != RES_NONE
+            || d_out.kernel > 1
+            || d_out.stride > 1
+            || d_out.dilation > 1
+            || d_out.c_out as usize != VAD_V2_OUT_SUBFRAME_DIM
+            || d_hid.c_out != d_out.c_in
+        {
+            return Err(TgnnError::InvalidLayerDesc(i_out));
         }
 
         let mut scales = Vec::with_capacity(n_channels);
@@ -658,22 +853,51 @@ impl VadNetV2 {
         })
     }
 
-    /// Locate the indices of `[head_hid, head_out]` (the final 2 Pointwise1d layers after BiGRU).
+    /// Locate the indices of `[head_hid, head_out]` (the final 2 Pointwise1d layers after BiGRU),
+    /// verifying cumulative trunk stride == 2, exact head activations/res_mode, and disjoint storage.
     pub fn head_layer_indices(&self) -> Result<[usize; 2], TgnnError> {
         let n = self.layers.len();
         if n < 3 {
             return Err(TgnnError::InvalidDimensions);
         }
+        verify_disjoint_layer_storage(&self.layers, self.scales.len(), self.weights.len())?;
         let i_hid = n - 2;
         let i_out = n - 1;
+        let mut cum_trunk_stride: usize = 1;
+        for (ti, td) in self.layers[..i_hid].iter().enumerate() {
+            let eff_s = if matches!(td.op_kind, OP_CONV_1D | OP_DEPTHWISE_1D) {
+                (td.stride as usize).max(1)
+            } else {
+                1
+            };
+            cum_trunk_stride = cum_trunk_stride
+                .checked_mul(eff_s)
+                .ok_or(TgnnError::InvalidLayerDesc(ti))?;
+        }
+        if cum_trunk_stride != 2 {
+            return Err(TgnnError::InvalidDimensions);
+        }
         let d_hid = &self.layers[i_hid];
         let d_out = &self.layers[i_out];
         if d_hid.op_kind != OP_POINTWISE_1D
-            || d_out.op_kind != OP_POINTWISE_1D
+            || d_hid.act_kind != ACT_RELU6
+            || d_hid.res_mode != RES_NONE
+            || d_hid.kernel > 1
+            || d_hid.stride > 1
+            || d_hid.dilation > 1
+        {
+            return Err(TgnnError::InvalidLayerDesc(i_hid));
+        }
+        if d_out.op_kind != OP_POINTWISE_1D
+            || d_out.act_kind != ACT_IDENTITY
+            || d_out.res_mode != RES_NONE
+            || d_out.kernel > 1
+            || d_out.stride > 1
+            || d_out.dilation > 1
             || d_out.c_out as usize != VAD_V2_OUT_SUBFRAME_DIM
             || d_hid.c_out != d_out.c_in
         {
-            return Err(TgnnError::InvalidLayerDesc(i_hid));
+            return Err(TgnnError::InvalidLayerDesc(i_out));
         }
         Ok([i_hid, i_out])
     }
@@ -747,8 +971,26 @@ impl VadNetV2 {
         updated_heads: &VadHeadWeightsF32,
         model_tag: &str,
     ) -> Vec<u8> {
-        self.try_clone_with_updated_heads_to_bytes(updated_heads, model_tag)
-            .expect("VadNetV2 must have valid finite head_hid/head_out layers")
+        if let Ok(bytes) = self.try_clone_with_updated_heads_to_bytes(updated_heads, model_tag) {
+            return bytes;
+        }
+        if let Ok(base_heads) = self.extract_head_weights_f32() {
+            let safe_heads = VadHeadWeightsF32 {
+                head_hid: sanitize_layer_weights_f32(&updated_heads.head_hid, &base_heads.head_hid),
+                head_out: sanitize_layer_weights_f32(&updated_heads.head_out, &base_heads.head_out),
+            };
+            if let Ok(bytes) = self.try_clone_with_updated_heads_to_bytes(&safe_heads, model_tag) {
+                return bytes;
+            }
+        }
+        pack_tgnn_v2_bytes(
+            &self.header,
+            &self.layers,
+            &self.scales,
+            &self.biases,
+            &self.weights,
+            model_tag,
+        )
     }
 
     fn forward_features_internal(
@@ -996,20 +1238,36 @@ impl VadNetV2 {
 }
 
 pub fn decode_vad_v2_logits(logits: Vec<f32>, num_frames: usize) -> VadV2Posteriors {
-    let mut p_vad = vec![0.0f32; num_frames];
-    let mut p_obstruent = vec![0.0f32; num_frames];
-    let mut p_stop_cl = vec![0.0f32; num_frames];
+    let valid_frames = match num_frames.checked_mul(VAD_V2_OUT_FRAME_DIM) {
+        Some(req) if logits.len() >= req => num_frames,
+        _ => (logits.len() / VAD_V2_OUT_FRAME_DIM).min(num_frames),
+    };
+    if valid_frames == 0 {
+        return VadV2Posteriors {
+            num_frames: 0,
+            logits: Vec::new(),
+            p_vad: Vec::new(),
+            p_obstruent: Vec::new(),
+            p_stop_cl: Vec::new(),
+        };
+    }
 
-    for t in 0..num_frames {
+    let mut p_vad = vec![0.0f32; valid_frames];
+    let mut p_obstruent = vec![0.0f32; valid_frames];
+    let mut p_stop_cl = vec![0.0f32; valid_frames];
+
+    for t in 0..valid_frames {
         let row = &logits[t * 3..(t + 1) * 3];
         p_vad[t] = sigmoid_f32(row[0]);
         p_obstruent[t] = sigmoid_f32(row[1]);
         p_stop_cl[t] = sigmoid_f32(row[2]);
     }
 
+    let mut safe_logits = logits;
+    safe_logits.truncate(valid_frames * VAD_V2_OUT_FRAME_DIM);
     VadV2Posteriors {
-        num_frames,
-        logits,
+        num_frames: valid_frames,
+        logits: safe_logits,
         p_vad,
         p_obstruent,
         p_stop_cl,
@@ -1586,7 +1844,7 @@ impl SegNetV2 {
                     }
                 }
                 RES_SAVE_TRUNK => {
-                    if c_out_eff > h_dim {
+                    if c_out_eff != h_dim || trunk_c.is_some() {
                         return Err(TgnnError::InvalidLayerDesc(i));
                     }
                     trunk_c = Some(c_out_eff);
@@ -1607,11 +1865,16 @@ impl SegNetV2 {
             layers.push(desc);
         }
 
-        if layers.first().map(|l| l.c_in as usize) != Some(FEATURE_DIM_V2)
+        if layers.len() < 7
+            || layers.first().map(|l| l.c_in as usize) != Some(FEATURE_DIM_V2)
             || emitted_dim != SEG_V2_OUT_DIM
         {
             return Err(TgnnError::InvalidDimensions);
         }
+
+        // Enforce non-overlapping parameter/weight storage and SegNetV2 6-layer multi-head layout
+        verify_disjoint_layer_storage(&layers, n_channels, n_weights)?;
+        Self::validate_seg_head_layout(&layers, h_dim)?;
 
         let mut scales = Vec::with_capacity(n_channels);
         let mut biases = Vec::with_capacity(n_channels);
@@ -1641,17 +1904,31 @@ impl SegNetV2 {
         })
     }
 
-    /// Locate the 6 decoupled head layer indices after `RES_SAVE_TRUNK`:
-    /// `[head_phone.0, head_phone.1, head_syl.0, head_syl.1, head_manner.0, head_manner.1]`.
-    pub fn head_layer_indices(&self) -> Result<[usize; 6], TgnnError> {
-        let trunk_idx = self
-            .layers
+    fn validate_seg_head_layout(
+        layers: &[LayerDescV2],
+        h_dim: usize,
+    ) -> Result<[usize; 6], TgnnError> {
+        let save_positions: Vec<usize> = layers
             .iter()
-            .position(|l| l.res_mode == RES_SAVE_TRUNK)
-            .ok_or(TgnnError::InvalidDimensions)?;
-        if trunk_idx + 7 != self.layers.len() {
+            .enumerate()
+            .filter_map(|(i, l)| (l.res_mode == RES_SAVE_TRUNK).then_some(i))
+            .collect();
+        if save_positions.len() != 1 {
             return Err(TgnnError::InvalidDimensions);
         }
+        let trunk_idx = save_positions[0];
+        if trunk_idx + 7 != layers.len() {
+            return Err(TgnnError::InvalidDimensions);
+        }
+        if layers[trunk_idx].out_channels() != h_dim {
+            return Err(TgnnError::InvalidLayerDesc(trunk_idx));
+        }
+        for (ti, td) in layers[..trunk_idx].iter().enumerate() {
+            if matches!(td.res_mode, RES_HEAD_START | RES_HEAD_EMIT) {
+                return Err(TgnnError::InvalidLayerDesc(ti));
+            }
+        }
+
         let idxs = [
             trunk_idx + 1,
             trunk_idx + 2,
@@ -1660,23 +1937,69 @@ impl SegNetV2 {
             trunk_idx + 5,
             trunk_idx + 6,
         ];
-        let l = &self.layers;
-        if l[idxs[0]].op_kind != OP_CONV_1D
-            || l[idxs[0]].res_mode != RES_HEAD_START
-            || l[idxs[1]].op_kind != OP_POINTWISE_1D
-            || l[idxs[1]].res_mode != RES_HEAD_EMIT
-            || l[idxs[2]].op_kind != OP_CONV_1D
-            || l[idxs[2]].res_mode != RES_HEAD_START
-            || l[idxs[3]].op_kind != OP_POINTWISE_1D
-            || l[idxs[3]].res_mode != RES_HEAD_EMIT
-            || l[idxs[4]].op_kind != OP_POINTWISE_1D
-            || l[idxs[4]].res_mode != RES_HEAD_START
-            || l[idxs[5]].op_kind != OP_POINTWISE_1D
-            || l[idxs[5]].res_mode != RES_HEAD_EMIT
+        let check_conv_k3_start = |idx: usize| -> Result<(), TgnnError> {
+            let d = &layers[idx];
+            if d.op_kind != OP_CONV_1D
+                || d.act_kind != ACT_RELU6
+                || d.res_mode != RES_HEAD_START
+                || d.kernel != 3
+                || d.stride != 1
+                || d.dilation != 1
+                || d.c_in as usize != h_dim
+                || d.c_out == 0
+            {
+                return Err(TgnnError::InvalidLayerDesc(idx));
+            }
+            Ok(())
+        };
+        let check_pw_emit =
+            |idx: usize, expected_c_in: u16, expected_c_out: u16| -> Result<(), TgnnError> {
+                let d = &layers[idx];
+                if d.op_kind != OP_POINTWISE_1D
+                    || d.act_kind != ACT_IDENTITY
+                    || d.res_mode != RES_HEAD_EMIT
+                    || d.kernel > 1
+                    || d.stride > 1
+                    || d.dilation > 1
+                    || d.c_in != expected_c_in
+                    || d.c_out != expected_c_out
+                {
+                    return Err(TgnnError::InvalidLayerDesc(idx));
+                }
+                Ok(())
+            };
+
+        // Phone head: Conv1d(k=3, d=1, ReLU6) -> PW(Identity, c_out=2)
+        check_conv_k3_start(idxs[0])?;
+        check_pw_emit(idxs[1], layers[idxs[0]].c_out, 2)?;
+
+        // Syllable head: Conv1d(k=3, d=1, ReLU6) -> PW(Identity, c_out=1)
+        check_conv_k3_start(idxs[2])?;
+        check_pw_emit(idxs[3], layers[idxs[2]].c_out, 1)?;
+
+        // Manner + articulatory head: PW(k=1, ReLU6) -> PW(Identity, c_out=13)
+        let dm0 = &layers[idxs[4]];
+        if dm0.op_kind != OP_POINTWISE_1D
+            || dm0.act_kind != ACT_RELU6
+            || dm0.res_mode != RES_HEAD_START
+            || dm0.kernel > 1
+            || dm0.stride > 1
+            || dm0.dilation > 1
+            || dm0.c_in as usize != h_dim
+            || dm0.c_out == 0
         {
-            return Err(TgnnError::InvalidLayerDesc(idxs[0]));
+            return Err(TgnnError::InvalidLayerDesc(idxs[4]));
         }
+        check_pw_emit(idxs[5], dm0.c_out, 13)?;
+
         Ok(idxs)
+    }
+
+    /// Locate the 6 decoupled head layer indices after `RES_SAVE_TRUNK`:
+    /// `[head_phone.0, head_phone.1, head_syl.0, head_syl.1, head_manner.0, head_manner.1]`.
+    pub fn head_layer_indices(&self) -> Result<[usize; 6], TgnnError> {
+        verify_disjoint_layer_storage(&self.layers, self.scales.len(), self.weights.len())?;
+        Self::validate_seg_head_layout(&self.layers, self.header.hidden_dim as usize)
     }
 
     /// Dequantize all 6 head layers into FP32 weights (`w_f32 = q_i8 * scale[oc]`) and biases.
@@ -1735,8 +2058,48 @@ impl SegNetV2 {
         updated_heads: &SegHeadWeightsF32,
         model_tag: &str,
     ) -> Vec<u8> {
-        self.try_clone_with_updated_heads_to_bytes(updated_heads, model_tag)
-            .expect("SegNetV2 must have valid finite 6-layer multi-head layout")
+        if let Ok(bytes) = self.try_clone_with_updated_heads_to_bytes(updated_heads, model_tag) {
+            return bytes;
+        }
+        if let Ok(base_heads) = self.extract_head_weights_f32() {
+            let safe_heads = SegHeadWeightsF32 {
+                head_phone_0: sanitize_layer_weights_f32(
+                    &updated_heads.head_phone_0,
+                    &base_heads.head_phone_0,
+                ),
+                head_phone_1: sanitize_layer_weights_f32(
+                    &updated_heads.head_phone_1,
+                    &base_heads.head_phone_1,
+                ),
+                head_syl_0: sanitize_layer_weights_f32(
+                    &updated_heads.head_syl_0,
+                    &base_heads.head_syl_0,
+                ),
+                head_syl_1: sanitize_layer_weights_f32(
+                    &updated_heads.head_syl_1,
+                    &base_heads.head_syl_1,
+                ),
+                head_manner_0: sanitize_layer_weights_f32(
+                    &updated_heads.head_manner_0,
+                    &base_heads.head_manner_0,
+                ),
+                head_manner_1: sanitize_layer_weights_f32(
+                    &updated_heads.head_manner_1,
+                    &base_heads.head_manner_1,
+                ),
+            };
+            if let Ok(bytes) = self.try_clone_with_updated_heads_to_bytes(&safe_heads, model_tag) {
+                return bytes;
+            }
+        }
+        pack_tgnn_v2_bytes(
+            &self.header,
+            &self.layers,
+            &self.scales,
+            &self.biases,
+            &self.weights,
+            model_tag,
+        )
     }
 
     /// Run stem + 6 ConvNeXt-SE + `skip_fuse` (returning `trunk [n_frames * 144]`) AND the 3
@@ -1988,12 +2351,32 @@ impl SegNetV2 {
 }
 
 pub fn decode_seg_v2_logits(logits: Vec<f32>, num_frames: usize) -> SegV2Posteriors {
-    let mut phone_bnd_5ms = vec![0.0f32; num_frames * 2];
-    let mut syl_bnd_10ms = vec![0.0f32; num_frames];
-    let mut manner_probs = vec![0.0f32; num_frames * 8];
-    let mut articulatory_attrs = vec![0.0f32; num_frames * SEG_V2_ATTR_DIM];
+    let valid_frames = match (
+        num_frames.checked_mul(SEG_V2_OUT_DIM),
+        num_frames.checked_mul(8),
+        num_frames.checked_mul(SEG_V2_ATTR_DIM),
+        num_frames.checked_mul(2),
+    ) {
+        (Some(req), Some(_), Some(_), Some(_)) if logits.len() >= req => num_frames,
+        _ => (logits.len() / SEG_V2_OUT_DIM).min(num_frames),
+    };
+    if valid_frames == 0 {
+        return SegV2Posteriors {
+            num_frames: 0,
+            logits: Vec::new(),
+            phone_bnd_5ms: Vec::new(),
+            syl_bnd_10ms: Vec::new(),
+            manner_probs: Vec::new(),
+            articulatory_attrs: Vec::new(),
+        };
+    }
 
-    for t in 0..num_frames {
+    let mut phone_bnd_5ms = vec![0.0f32; valid_frames * 2];
+    let mut syl_bnd_10ms = vec![0.0f32; valid_frames];
+    let mut manner_probs = vec![0.0f32; valid_frames * 8];
+    let mut articulatory_attrs = vec![0.0f32; valid_frames * SEG_V2_ATTR_DIM];
+
+    for t in 0..valid_frames {
         let row = &logits[t * SEG_V2_OUT_DIM..(t + 1) * SEG_V2_OUT_DIM];
         phone_bnd_5ms[t * 2] = sigmoid_f32(row[0]);
         phone_bnd_5ms[t * 2 + 1] = sigmoid_f32(row[1]);
@@ -2024,9 +2407,11 @@ pub fn decode_seg_v2_logits(logits: Vec<f32>, num_frames: usize) -> SegV2Posteri
         }
     }
 
+    let mut safe_logits = logits;
+    safe_logits.truncate(valid_frames * SEG_V2_OUT_DIM);
     SegV2Posteriors {
-        num_frames,
-        logits,
+        num_frames: valid_frames,
+        logits: safe_logits,
         phone_bnd_5ms,
         syl_bnd_10ms,
         manner_probs,
@@ -2224,5 +2609,57 @@ mod tests {
             seg.try_clone_with_updated_heads_to_bytes(&bad_heads, "bad"),
             Err(TgnnError::NonFiniteParam(_))
         ));
+
+        // 6. clone_with_updated_heads_to_bytes never panics even on NaN or mismatched shapes
+        let safe_seg_bytes = seg.clone_with_updated_heads_to_bytes(&bad_heads, "safe-fallback");
+        assert!(SegNetV2::from_bytes(&safe_seg_bytes).is_ok());
+
+        let mut bad_vad_heads = vad.extract_head_weights_f32().expect("extract vad heads");
+        bad_vad_heads.head_out.biases[0] = f32::INFINITY;
+        assert!(vad.try_clone_with_updated_heads_to_bytes(&bad_vad_heads, "bad").is_err());
+        let safe_vad_bytes = vad.clone_with_updated_heads_to_bytes(&bad_vad_heads, "safe-vad");
+        assert!(VadNetV2::from_bytes(&safe_vad_bytes).is_ok());
+
+        // 7. SegNetV2 rejects tampered head kernel/dilation/c_out/act_kind or overlapping param_idx
+        //    (L26 = head_phone.0, L27 = head_phone.1)
+        let mut seg_bad_dil = BUILTIN_SEG2_BYTES.to_vec();
+        let l26_off = TGNN_HEADER_BYTES + 26 * TGNN_LAYER_DESC_V2_BYTES;
+        seg_bad_dil[l26_off + 6..l26_off + 8].copy_from_slice(&2u16.to_le_bytes()); // dilation = 2 != 1
+        resign_tgnn_v2_crc(&mut seg_bad_dil);
+        assert!(SegNetV2::from_bytes(&seg_bad_dil).is_err());
+
+        let mut seg_bad_cout = BUILTIN_SEG2_BYTES.to_vec();
+        let l27_off = TGNN_HEADER_BYTES + 27 * TGNN_LAYER_DESC_V2_BYTES;
+        let l31_off = TGNN_HEADER_BYTES + 31 * TGNN_LAYER_DESC_V2_BYTES;
+        // Swap 1 emitted channel from manner (13->12) to phone (2->3) keeping total emitted == 16
+        seg_bad_cout[l27_off + 10..l27_off + 12].copy_from_slice(&3u16.to_le_bytes());
+        seg_bad_cout[l31_off + 10..l31_off + 12].copy_from_slice(&12u16.to_le_bytes());
+        resign_tgnn_v2_crc(&mut seg_bad_cout);
+        assert!(SegNetV2::from_bytes(&seg_bad_cout).is_err());
+
+        // Overlapping head param_idx with trunk layer param_idx=0 must be rejected
+        let mut seg_ovlp_param = BUILTIN_SEG2_BYTES.to_vec();
+        seg_ovlp_param[l27_off + 12..l27_off + 16].copy_from_slice(&0u32.to_le_bytes());
+        resign_tgnn_v2_crc(&mut seg_ovlp_param);
+        assert!(SegNetV2::from_bytes(&seg_ovlp_param).is_err());
+
+        // 8. VadNetV2 rejects cumulative trunk stride != 2, tampered head act/res_mode, or overlapping weight_off
+        let mut vad_bad_stride = BUILTIN_VAD2_BYTES.to_vec();
+        let vl0_off = TGNN_HEADER_BYTES;
+        vad_bad_stride[vl0_off + 4..vl0_off + 6].copy_from_slice(&1u16.to_le_bytes()); // stride = 1 != 2
+        resign_tgnn_v2_crc(&mut vad_bad_stride);
+        assert!(VadNetV2::from_bytes(&vad_bad_stride).is_err());
+
+        let mut vad_ovlp_w = BUILTIN_VAD2_BYTES.to_vec();
+        let vl12_off = TGNN_HEADER_BYTES + 12 * TGNN_LAYER_DESC_V2_BYTES;
+        vad_ovlp_w[vl12_off + 16..vl12_off + 20].copy_from_slice(&0u32.to_le_bytes());
+        resign_tgnn_v2_crc(&mut vad_ovlp_w);
+        assert!(VadNetV2::from_bytes(&vad_ovlp_w).is_err());
+
+        // 9. decode_vad_v2_logits / decode_seg_v2_logits empty Vec and checked_mul overflow safety
+        assert_eq!(decode_vad_v2_logits(Vec::new(), 64).num_frames, 0);
+        assert_eq!(decode_vad_v2_logits(vec![0.0f32; 3], usize::MAX).num_frames, 1);
+        assert_eq!(decode_seg_v2_logits(Vec::new(), 64).num_frames, 0);
+        assert_eq!(decode_seg_v2_logits(vec![0.0f32; SEG_V2_OUT_DIM], usize::MAX).num_frames, 1);
     }
 }

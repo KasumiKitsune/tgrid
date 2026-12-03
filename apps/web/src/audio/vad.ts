@@ -47,11 +47,12 @@ function detectRawSegments(
   sampleRate: number,
   options?: Omit<VadOptions, 'snapZeroCrossing'>
 ): VadSegment[] {
-  if (mono.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) return [];
-  const duration = mono.length / sampleRate;
+  const sr = Math.round(sampleRate);
+  if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
+  const duration = mono.length / sr;
   const frameMs = options?.frameMs ?? 20;
   const hopMs = options?.hopMs ?? 10;
-  const track = extractRuleFeatureTrack(mono, sampleRate, 0, frameMs, hopMs);
+  const track = extractRuleFeatureTrack(mono, sr, 0, frameMs, hopMs);
   if (track.numFrames <= 0) return [];
 
   const params = createDefaultVadParams('standard', 'classic');
@@ -74,10 +75,12 @@ export function detectSpeechSegments(
   sampleRate: number,
   options?: VadOptions
 ): VadSegment[] {
-  const segs = detectRawSegments(mono, sampleRate, options);
+  const sr = Math.round(sampleRate);
+  if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
+  const segs = detectRawSegments(mono, sr, options);
   const snap = options?.snapZeroCrossing;
   if (!snap || segs.length === 0) return segs;
-  const duration = mono.length / sampleRate;
+  const duration = mono.length / sr;
   return segs
     .map((seg, i) => {
       const lo = i > 0 ? segs[i - 1].end : 0;
@@ -94,8 +97,9 @@ async function detectNeuralSegmentsChunked(
   sampleRate: number,
   options?: AsyncVadOptions
 ): Promise<VadSegment[]> {
-  if (mono.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) return [];
-  const duration = mono.length / sampleRate;
+  const sr = Math.round(sampleRate);
+  if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
+  const duration = mono.length / sr;
   const bridge = getPlatformBridge();
 
   // Short recordings (<= 34 s): single-pass Rust TGrid-VAD 1.0 inference (zero double-chunking)
@@ -105,7 +109,7 @@ async function detectNeuralSegmentsChunked(
       err.name = 'AbortError';
       throw err;
     }
-    const segs = await bridge.detectSpeechSegmentsNn(mono, Math.round(sampleRate), {
+    const segs = await bridge.detectSpeechSegmentsNn(mono, sr, {
       frameMs: options?.frameMs ?? 20,
       hopMs: options?.hopMs ?? 10,
       minSpeechMs: options?.minSpeechMs ?? 60,
@@ -148,14 +152,14 @@ async function detectNeuralSegmentsChunked(
     const tEnd = Math.min(duration, tStart + chunkSec);
     const padL = Math.max(0, tStart - overlapSec);
     const padR = Math.min(duration, tEnd + overlapSec);
-    const sLo = Math.max(0, Math.floor(padL * sampleRate));
-    const sHi = Math.min(mono.length, Math.ceil(padR * sampleRate));
+    const sLo = Math.max(0, Math.floor(padL * sr));
+    const sHi = Math.min(mono.length, Math.ceil(padR * sr));
     if (sHi <= sLo + 16) break;
 
-    const sliceOrigin = sLo / sampleRate;
+    const sliceOrigin = sLo / sr;
     const chunkTrack = await bridge.extractVadPosteriorsPcm(
       mono.subarray(sLo, sHi),
-      Math.round(sampleRate),
+      sr,
       sliceOrigin
     );
 
@@ -201,8 +205,9 @@ export async function detectSpeechSegmentsAsync(
   sampleRate: number,
   options?: AsyncVadOptions
 ): Promise<VadSegment[]> {
-  if (mono.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) return [];
-  const audioDuration = mono.length / sampleRate;
+  const sr = Math.round(sampleRate);
+  if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
+  const audioDuration = mono.length / sr;
   const audioOffset = Number.isFinite(options?.audioOffset ?? 0) ? (options?.audioOffset ?? 0) : 0;
   const docMin = audioOffset;
   const docMax = audioOffset + audioDuration;
@@ -217,24 +222,24 @@ export async function detectSpeechSegmentsAsync(
       : docMax;
   if (effDocEnd <= effDocStart + 1e-6) return [];
 
-  const sLo = hasScope ? Math.max(0, Math.floor((effDocStart - audioOffset) * sampleRate)) : 0;
+  const sLo = hasScope ? Math.max(0, Math.floor((effDocStart - audioOffset) * sr)) : 0;
   const sHi = hasScope
-    ? Math.min(mono.length, Math.ceil((effDocEnd - audioOffset) * sampleRate))
+    ? Math.min(mono.length, Math.ceil((effDocEnd - audioOffset) * sr))
     : mono.length;
   const workingMono = hasScope ? mono.subarray(sLo, sHi) : mono;
-  const sliceOriginDoc = audioOffset + sLo / sampleRate;
+  const sliceOriginDoc = audioOffset + sLo / sr;
   const mode = options?.engineMode ?? useEditorStore.getState().acousticEngineMode;
   let segs: VadSegment[] | null = null;
   if (mode === 'neural') {
     try {
-      segs = await detectNeuralSegmentsChunked(workingMono, sampleRate, options);
+      segs = await detectNeuralSegmentsChunked(workingMono, sr, options);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') throw err;
       segs = null;
     }
   }
   if (segs === null) {
-    segs = detectRawSegments(workingMono, sampleRate, options);
+    segs = detectRawSegments(workingMono, sr, options);
   }
   const docSegs: VadSegment[] = segs
     .map((seg) => ({

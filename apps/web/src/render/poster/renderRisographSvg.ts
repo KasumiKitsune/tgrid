@@ -772,7 +772,7 @@ function wrapCardText(text: string, maxW: number, fontSize: number): { lines: st
 }
 
 /** 3-drum misregistered Risograph corner bullseye target (Pink / Cyan / Yellow). */
-function renderRegBullseyeSvg(cx: number, cy: number, r = 5.0): string {
+function renderRegBullseyeSvg(cx: number, cy: number, r = 5.0, transparentBg = false): string {
   const arm = r * 1.65;
   const drawDrum = (col: string, dx: number, dy: number, op: number) =>
     `<g transform="translate(${fmtNum(dx)} ${fmtNum(dy)})" stroke="${col}" stroke-opacity="${op}" stroke-width="0.85" fill="none">` +
@@ -781,7 +781,7 @@ function renderRegBullseyeSvg(cx: number, cy: number, r = 5.0): string {
     `<line x1="${fmtNum(cx)}" y1="${fmtNum(cy - arm)}" x2="${fmtNum(cx)}" y2="${fmtNum(cy + arm)}"/>` +
     `</g>`;
   return (
-    `<g style="mix-blend-mode:multiply">` +
+    `<g ${transparentBg ? 'opacity="0.88"' : 'style="mix-blend-mode:multiply"'}>` +
     `<circle cx="${fmtNum(cx + PLATE_OFFSET.yellow.dx * 0.5)}" cy="${fmtNum(cy + PLATE_OFFSET.yellow.dy * 0.5)}" r="1.4" fill="${RISO.yellow}" fill-opacity="0.90"/>` +
     drawDrum(RISO.pink, PLATE_OFFSET.pink.dx * 0.65, PLATE_OFFSET.pink.dy * 0.65, 0.85) +
     drawDrum(RISO.cyan, PLATE_OFFSET.cyan.dx * 0.65, PLATE_OFFSET.cyan.dy * 0.65, 0.85) +
@@ -826,6 +826,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   } = params;
 
   const isEmblem = config.framing === 'emblem_1_1';
+  const isTransparent = config.bgMode === 'transparent';
   const showEditorial = !isEmblem && !config.pureVisual;
   const trimW = 900.0;
   const trimH = isEmblem ? 900.0 : 1200.0;
@@ -874,8 +875,15 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   // Vertical stage coordinates (1:1 0.5x match for 900x1200 poster; cleanly centered for pureVisual / emblem)
   const waveH = isEmblem ? 50.0 : 56.0;
   const specH = isEmblem ? 104.0 : 103.0;
+  const blockH = isEmblem ? 118.0 : 132.0;
+  const pureRibbonSpan = isEmblem ? 190.0 : 185.0;
+  const pureStaggerExtra = isEmblem ? 16.6 : 23.0;
+  const pureGraphicTotalH =
+    model.cards.length > 0
+      ? waveH + 4.0 + specH + pureRibbonSpan + blockH + pureStaggerExtra
+      : waveH + 4.0 + specH;
   const waveTop = config.pureVisual
-    ? Math.round((trimH - (waveH + 4.0 + specH)) * 0.5)
+    ? Math.round((trimH - pureGraphicTotalH) * 0.5)
     : isEmblem
       ? 82.0
       : 221.0;
@@ -883,8 +891,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   const specBot = specTop + specH;
 
   const ribTopY = specBot + 21.0;
-  const blockBaseY = isEmblem ? 430.0 : 569.0;
-  const blockH = isEmblem ? 118.0 : 132.0;
+  const blockBaseY = config.pureVisual ? specBot + pureRibbonSpan : isEmblem ? 430.0 : 569.0;
 
   const yRowIpa = isEmblem ? 658.0 : 782.5;
   const yRowStamp = isEmblem ? 726.0 : 857.5;
@@ -952,16 +959,15 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
         `</g>`;
 
   // --------------------------------------------------------------------------
-  // #registration-marks (4 corner 3-drum Risograph bullseyes; hidden in pureVisual)
+  // #registration-marks (4 corner 3-drum Risograph bullseyes; purely graphic, retained in pureVisual)
   // --------------------------------------------------------------------------
-  const regMarksGroup = config.pureVisual
-    ? ''
-    : `<g id="registration-marks">` +
-      renderRegBullseyeSvg(56, 51, 5.0) +
-      renderRegBullseyeSvg(trimW - 56, 51, 5.0) +
-      renderRegBullseyeSvg(56, trimH - 51, 5.0) +
-      renderRegBullseyeSvg(trimW - 56, trimH - 51, 5.0) +
-      `</g>`;
+  const regMarksGroup =
+    `<g id="registration-marks">` +
+    renderRegBullseyeSvg(56, 51, 5.0, isTransparent) +
+    renderRegBullseyeSvg(trimW - 56, 51, 5.0, isTransparent) +
+    renderRegBullseyeSvg(56, trimH - 51, 5.0, isTransparent) +
+    renderRegBullseyeSvg(trimW - 56, trimH - 51, 5.0, isTransparent) +
+    `</g>`;
 
   // --------------------------------------------------------------------------
   // #acoustic-traces (Borderless Kinetic 3-Drum Acoustic River + Clean Time Axis)
@@ -996,16 +1002,18 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     : null;
   if (bandRaster?.dataUrl) {
     acousticParts.push(
-      `<image x="${fmtNum(bandRaster.xPt)}" y="${fmtNum(bandRaster.yPt)}" width="${fmtNum(bandRaster.widthPt)}" height="${fmtNum(bandRaster.heightPt)}" href="${bandRaster.dataUrl}" preserveAspectRatio="none" style="mix-blend-mode:multiply"/>`
+      `<image x="${fmtNum(bandRaster.xPt)}" y="${fmtNum(bandRaster.yPt)}" width="${fmtNum(bandRaster.widthPt)}" height="${fmtNum(bandRaster.heightPt)}" href="${bandRaster.dataUrl}" preserveAspectRatio="none"${isTransparent ? ' opacity="0.96"' : ' style="mix-blend-mode:multiply"'}/>`
     );
   }
 
-  // Crisp bottom acoustic baseline & second ticks (hidden in pureVisual; no box frame!)
+  // Crisp bottom acoustic baseline (always anchors ribbons/band; ticks & time labels hidden in pureVisual)
   const axisY = specBot + 3.0;
-  if (!config.pureVisual) {
+  if (!config.pureVisual || model.cards.length > 0 || hasAnyAcousticLayer) {
     acousticParts.push(
       `<line x1="${fmtNum(xL)}" y1="${fmtNum(axisY)}" x2="${fmtNum(xR)}" y2="${fmtNum(axisY)}" stroke="${RISO.navy}" stroke-opacity="0.85" stroke-width="0.85"/>`
     );
+  }
+  if (!config.pureVisual) {
 
     if (timeAxis.breaks.length === 0) {
       const minorStep = duration <= 2.5 ? 0.25 : duration <= 5.5 ? 0.5 : duration <= 14 ? 1.0 : duration <= 30 ? 2.0 : 5.0;
@@ -1088,11 +1096,11 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   });
 
   // --------------------------------------------------------------------------
-  // #overprint-ribbons (Translucent S-Curve Bezier Ribbons; omitted in pureVisual or 0-card mode)
+  // #overprint-ribbons (Translucent S-Curve Bezier Ribbons; retained in pureVisual)
   // --------------------------------------------------------------------------
   const ribbonParts: string[] = [];
 
-  if (!config.pureVisual && cardLayouts.length > 0) {
+  if (cardLayouts.length > 0) {
     // Sweeping Translucent S-Curve Bezier Halftone Ink Ribbons
     const ribPatternMap: Record<InkKey, { pat: string; tint: string; tintOp: number }> = {
       pink: { pat: `url(#${idPfx}ht-p-rib)`, tint: RISO.pink, tintOp: 0.20 },
@@ -1139,7 +1147,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
   };
   const knockoutCream = config.bgMode === 'transparent' ? '#FFFFFF' : RISO.creamKo;
 
-  if (!config.pureVisual && cardLayouts.length > 0) {
+  if (cardLayouts.length > 0) {
     for (const cl of cardLayouts) {
       const up = underPatMap[cl.under];
       const mainColor = RISO[cl.ink];
@@ -1147,14 +1155,14 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
 
       // 1. Deliberate +4.5pt off-register contrasting halftone underprint shadow
       cardParts.push(
-        `<g style="mix-blend-mode:multiply">` +
+        `<g ${isTransparent ? 'opacity="0.86"' : 'style="mix-blend-mode:multiply"'}>` +
           `<rect x="${fmtNum(cl.x0 + 4.5)}" y="${fmtNum(cl.y0 + 4.5)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${up.tint}" fill-opacity="${up.tintOp}"/>` +
           `<rect x="${fmtNum(cl.x0 + 4.5)}" y="${fmtNum(cl.y0 + 4.5)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${up.pat}"/>` +
           `</g>`
       );
 
       // 2. Opaque paper knockout so saturated soy-ink card stays luminous over crossing ribbons
-      if (config.bgMode !== 'transparent') {
+      if (!isTransparent) {
         cardParts.push(
           `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="${RISO.paper}"/>`
         );
@@ -1166,37 +1174,56 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
         `<rect x="${fmtNum(cl.x0)}" y="${fmtNum(cl.y0)}" width="${fmtNum(cl.cw)}" height="${fmtNum(blockH)}" fill="url(#${idPfx}ink-grain)"/>`
       );
 
-      // 4. Corner index number (top-left) & speaker / tier tag (top-right)
-      cardParts.push(
-        `<text x="${fmtNum(cl.x0 + 9.0)}" y="${fmtNum(cl.y0 + 18.0)}" font-size="12.0" font-weight="900" fill="${fgColor}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${cl.num}</text>`
-      );
-      if (cl.topRightTag) {
-        const maxTagW = Math.max(24, cl.cw - 36);
-        const tagDisp = truncateByGraphemes(cl.topRightTag, maxTagW, `700 7.2px ${POSTER_SANS_STACK}`);
+      // 4-6. Card typography (hidden in pureVisual so cards remain pure duotone Riso ink blocks)
+      if (!config.pureVisual) {
+        // 4. Corner index number (top-left) & speaker / tier tag (top-right)
         cardParts.push(
-          `<text x="${fmtNum(cl.x1 - 9.0)}" y="${fmtNum(cl.y0 + 16.5)}" text-anchor="end" font-size="7.2" font-weight="700" letter-spacing="0.3" fill="${fgColor}" fill-opacity="0.88" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(tagDisp)}</text>`
+          `<text x="${fmtNum(cl.x0 + 9.0)}" y="${fmtNum(cl.y0 + 18.0)}" font-size="12.0" font-weight="900" fill="${fgColor}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">${cl.num}</text>`
+        );
+        if (cl.topRightTag) {
+          const maxTagW = Math.max(24, cl.cw - 36);
+          const tagDisp = truncateByGraphemes(cl.topRightTag, maxTagW, `700 7.2px ${POSTER_SANS_STACK}`);
+          cardParts.push(
+            `<text x="${fmtNum(cl.x1 - 9.0)}" y="${fmtNum(cl.y0 + 16.5)}" text-anchor="end" font-size="7.2" font-weight="700" letter-spacing="0.3" fill="${fgColor}" fill-opacity="0.88" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(tagDisp)}</text>`
+          );
+        }
+
+        // 5. Bold centered 1- or 2-line display phrase
+        const maxTextW = Math.max(28, cl.cw - 16);
+        const gLen = splitGraphemes(cl.mainText).length;
+        const baseFs = gLen <= 4 ? 21.0 : gLen <= 8 ? 18.0 : 15.5;
+        const { lines, effFontSize } = wrapCardText(cl.mainText, maxTextW, baseFs);
+        const lineStep = effFontSize * 1.28;
+        const centerY = cl.y0 + blockH * 0.54;
+        const firstLineY = centerY - ((lines.length - 1) * lineStep) * 0.5;
+        lines.forEach((ln, li) => {
+          cardParts.push(
+            `<text x="${fmtNum(cl.xc)}" y="${fmtNum(firstLineY + li * lineStep)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" letter-spacing="0.4" fill="${fgColor}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`
+          );
+        });
+
+        // 6. Subtle bottom duration inside card (`0.00–0.97s`)
+        cardParts.push(
+          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(cl.y1 - 9.5)}" text-anchor="middle" font-size="6.8" font-weight="600" fill="${fgColor}" fill-opacity="0.86" font-family="${escapeXml(POSTER_MONO_STACK)}">${cl.xmin.toFixed(2)}–${cl.xmax.toFixed(2)}s</text>`
         );
       }
-
-      // 5. Bold centered 1- or 2-line display phrase
-      const maxTextW = Math.max(28, cl.cw - 16);
-      const gLen = splitGraphemes(cl.mainText).length;
-      const baseFs = gLen <= 4 ? 21.0 : gLen <= 8 ? 18.0 : 15.5;
-      const { lines, effFontSize } = wrapCardText(cl.mainText, maxTextW, baseFs);
-      const lineStep = effFontSize * 1.28;
-      const centerY = cl.y0 + blockH * 0.54;
-      const firstLineY = centerY - ((lines.length - 1) * lineStep) * 0.5;
-      lines.forEach((ln, li) => {
-        cardParts.push(
-          `<text x="${fmtNum(cl.xc)}" y="${fmtNum(firstLineY + li * lineStep)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(effFontSize)}" font-weight="900" letter-spacing="0.4" fill="${fgColor}" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(ln)}</text>`
-        );
-      });
-
-      // 6. Subtle bottom duration inside card (`0.00–0.97s`)
-      cardParts.push(
-        `<text x="${fmtNum(cl.xc)}" y="${fmtNum(cl.y1 - 9.5)}" text-anchor="middle" font-size="6.8" font-weight="600" fill="${fgColor}" fill-opacity="0.86" font-family="${escapeXml(POSTER_MONO_STACK)}">${cl.xmin.toFixed(2)}–${cl.xmax.toFixed(2)}s</text>`
-      );
     }
+  } else if (config.pureVisual && !hasAnyAcousticLayer) {
+    // Pure-visual 0-tier + 0-audio fallback: iconic centered 3-drum Risograph Venn overprint emblem (never blank)
+    const vcx = trimW * 0.5;
+    const vcy = trimH * 0.5;
+    const vr = isEmblem ? 102.0 : 118.0;
+    cardParts.push(
+      `<g id="riso-pure-venn" ${isTransparent ? 'opacity="0.86"' : 'style="mix-blend-mode:multiply"'}>` +
+        `<circle cx="${fmtNum(vcx - vr * 0.54)}" cy="${fmtNum(vcy - vr * 0.32)}" r="${vr}" fill="${RISO.pink}" fill-opacity="0.22"/>` +
+        `<circle cx="${fmtNum(vcx - vr * 0.54)}" cy="${fmtNum(vcy - vr * 0.32)}" r="${vr}" fill="url(#${idPfx}ht-p-venn)"/>` +
+        `<circle cx="${fmtNum(vcx + vr * 0.54)}" cy="${fmtNum(vcy - vr * 0.32)}" r="${vr}" fill="${RISO.cyan}" fill-opacity="0.22"/>` +
+        `<circle cx="${fmtNum(vcx + vr * 0.54)}" cy="${fmtNum(vcy - vr * 0.32)}" r="${vr}" fill="url(#${idPfx}ht-c-venn)"/>` +
+        `<circle cx="${fmtNum(vcx)}" cy="${fmtNum(vcy + vr * 0.52)}" r="${vr}" fill="${RISO.yellow}" fill-opacity="0.26"/>` +
+        `<circle cx="${fmtNum(vcx)}" cy="${fmtNum(vcy + vr * 0.52)}" r="${vr}" fill="url(#${idPfx}ht-y-venn)"/>` +
+        `</g>` +
+        renderNavyBullseyeSvg(vcx, vcy, 16.0, 0.72)
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -1269,7 +1296,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
 
       if (cl.ink === 'yellow') {
         cascadeParts.push(
-          `<rect x="${fmtNum(cl.xc - pw * 0.5)}" y="${fmtNum(yRowStamp - ph * 0.5)}" width="${fmtNum(pw)}" height="${fmtNum(ph)}" fill="${RISO.yellow}" fill-opacity="0.92" style="mix-blend-mode:multiply"/>`,
+          `<rect x="${fmtNum(cl.xc - pw * 0.5)}" y="${fmtNum(yRowStamp - ph * 0.5)}" width="${fmtNum(pw)}" height="${fmtNum(ph)}" fill="${RISO.yellow}" ${isTransparent ? 'fill-opacity="0.88"' : 'fill-opacity="0.92" style="mix-blend-mode:multiply"'}/>`,
           `<text x="${fmtNum(cl.xc)}" y="${fmtNum(yRowStamp)}" text-anchor="middle" dominant-baseline="central" font-size="${fmtNum(stFs)}" font-weight="700" letter-spacing="0.5" fill="${RISO.navy}" font-family="${escapeXml(stFont)}">${escapeXml(dispStamp)}</text>`
         );
       } else {
@@ -1298,7 +1325,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     // --- A. TOP PLAYFUL KINETIC MASTHEAD (y = 41..210) ---
     // Right Sunflower Yellow + Fluorescent Pink dual halftone burst behind Chinese title
     edParts.push(
-      `<g id="riso-masthead-burst" style="mix-blend-mode:multiply">` +
+      `<g id="riso-masthead-burst" ${isTransparent ? 'opacity="0.86"' : 'style="mix-blend-mode:multiply"'}>` +
         `<circle cx="774" cy="116" r="63" fill="${RISO.yellow}" fill-opacity="0.22"/>` +
         `<circle cx="774" cy="116" r="63" fill="url(#${idPfx}ht-y-burst)"/>` +
         `<circle cx="706" cy="133" r="36" fill="${RISO.pink}" fill-opacity="0.16"/>` +
@@ -1306,13 +1333,14 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
         `</g>`
     );
 
-    // Left monumental two-line double-struck title: RISO / VOICE (Pink + Cyan multiply -> electric violet)
+    // Left monumental two-line double-struck title: RISO / VOICE (Pink + Cyan multiply -> electric violet on paper; clean opacity on transparent)
+    const mastheadTextOp = isTransparent ? ' fill-opacity="0.82"' : '';
     edParts.push(
-      `<g id="riso-masthead-title" style="mix-blend-mode:multiply">` +
-        `<text x="68" y="114" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
-        `<text x="73" y="118" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
-        `<text x="68" y="186" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
-        `<text x="73" y="190" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
+      `<g id="riso-masthead-title"${isTransparent ? '' : ' style="mix-blend-mode:multiply"'}>` +
+        `<text x="68" y="114" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}"${mastheadTextOp} font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
+        `<text x="73" y="118" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}"${mastheadTextOp} font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">RISO</text>` +
+        `<text x="68" y="186" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.pink}"${mastheadTextOp} font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
+        `<text x="73" y="190" font-size="72" font-weight="900" letter-spacing="-1.5" fill="${RISO.cyan}"${mastheadTextOp} font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}">VOICE</text>` +
         `</g>`
     );
 
@@ -1353,7 +1381,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
       const lx = legX - lw;
       edParts.push(
         `<text x="${fmtNum(lx)}" y="${fmtNum(legY)}" font-size="8.2" font-weight="700" fill="${RISO.navy}" fill-opacity="0.88" font-family="${escapeXml(POSTER_SANS_STACK)}">${escapeXml(item.label)}</text>`,
-        `<circle cx="${fmtNum(lx - 7.5)}" cy="${fmtNum(legY - 2.8)}" r="3.5" fill="${item.color}" style="mix-blend-mode:multiply"/>`
+        `<circle cx="${fmtNum(lx - 7.5)}" cy="${fmtNum(legY - 2.8)}" r="3.5" fill="${item.color}"${isTransparent ? ' fill-opacity="0.90"' : ' style="mix-blend-mode:multiply"'}/>`
       );
       legX = lx - 22.0;
     }
@@ -1382,7 +1410,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
         const bx = xL + 56.0 + sI * 38.0;
         const fillAttr = sI === 0 ? dr.solid : `url(#${idPfx}${dr.pats[sI - 1]})`;
         edParts.push(
-          `<rect x="${fmtNum(bx)}" y="${fmtNum(ry)}" width="34" height="14" fill="${fillAttr}" style="mix-blend-mode:multiply"/>`
+          `<rect x="${fmtNum(bx)}" y="${fmtNum(ry)}" width="34" height="14" fill="${fillAttr}"${isTransparent ? ' fill-opacity="0.90"' : ' style="mix-blend-mode:multiply"'}/>`
         );
       }
     });
@@ -1434,7 +1462,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     const vcy = 1047.0;
     const vr = 31.0;
     edParts.push(
-      `<g id="riso-venn-proof" style="mix-blend-mode:multiply">` +
+      `<g id="riso-venn-proof" ${isTransparent ? 'opacity="0.82"' : 'style="mix-blend-mode:multiply"'}>` +
         `<circle cx="${fmtNum(vcx - 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="${RISO.pink}" fill-opacity="0.22"/>` +
         `<circle cx="${fmtNum(vcx - 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="url(#${idPfx}ht-p-venn)"/>` +
         `<circle cx="${fmtNum(vcx + 17.0)}" cy="${fmtNum(vcy - 10.0)}" r="${vr}" fill="${RISO.cyan}" fill-opacity="0.22"/>` +
@@ -1463,7 +1491,7 @@ export function renderRisographPosterSvg(params: RenderRisographParams): {
     regMarksGroup +
     (isEmblem ? `<g transform="translate(0 ${fmtNum(emblemOffsetY)})">` : '') +
     `<g id="acoustic-traces">${acousticParts.join('')}</g>` +
-    `<g id="overprint-ribbons" style="mix-blend-mode:multiply">${ribbonParts.join('')}</g>` +
+    `<g id="overprint-ribbons" ${isTransparent ? 'opacity="0.84"' : 'style="mix-blend-mode:multiply"'}>${ribbonParts.join('')}</g>` +
     `<g id="annotation-layers">${cardParts.join('')}</g>` +
     `<g id="point-markers">${cascadeParts.join('')}</g>` +
     (isEmblem ? '</g>' : '') +

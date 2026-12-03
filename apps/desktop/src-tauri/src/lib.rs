@@ -1,10 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
-use tg_core::acoustic_split::{AcousticSplitInput, AcousticSplitOutput, AcousticSplitParams};
+use tg_core::acoustic_split::{
+    AcousticClass, AcousticSplitInput, AcousticSplitOutput, F0Frame, PinnedCut, SplitGranularity,
+};
 use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, ContourPath, EngineInfo, IpaCandidate,
     IpaConvertResult, IpaSymbolInfo, LinearSeg, ParsedDocument, PraatMatch, SliceOptions, TextGrid,
@@ -17,8 +19,57 @@ use tg_core::nn::{
 use tg_dsp::{AudioAnalysisSummary, AudioSummary};
 
 // =========================================================================
-// Raw Binary IPC Framing Helpers (Zero-JSON Binary Transfer)
+// Raw Binary IPC Framing Helpers & Tolerant SampleRate Deserializer
 // =========================================================================
+
+fn deserialize_sample_rate_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SampleRateVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SampleRateVisitor {
+        type Value = u32;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a positive integer or finite floating-point sample rate")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u32::try_from(v).map_err(|_| E::custom(format!("sampleRate out of u32 range: {v}")))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom(format!("negative sampleRate: {v}")));
+            }
+            u32::try_from(v as u64)
+                .map_err(|_| E::custom(format!("sampleRate out of u32 range: {v}")))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if !v.is_finite() || v < 0.0 {
+                return Err(E::custom(format!("invalid floating-point sampleRate: {v}")));
+            }
+            let rounded = v.round();
+            if rounded > (u32::MAX as f64) {
+                return Err(E::custom(format!("sampleRate out of u32 range: {v}")));
+            }
+            Ok(rounded as u32)
+        }
+    }
+
+    deserializer.deserialize_any(SampleRateVisitor)
+}
 
 fn extract_raw_body<'a>(request: &'a tauri::ipc::Request<'_>) -> Result<&'a [u8], String> {
     match request.body() {
@@ -50,6 +101,8 @@ fn unpack_binary_frame<'a, M: serde::de::DeserializeOwned>(
     unpack_binary_frame_raw(raw)
 }
 
+/// Packs a binary IPC frame: `[u32 meta_json_len LE][meta_json utf-8][payload...]`.
+/// Paired with `unpackBinaryFrame` (Little-Endian) in `TauriBridge.ts` and `tg-wasm`.
 fn pack_binary_frame<M: serde::Serialize>(meta: &M, payload: &[u8]) -> Result<Vec<u8>, String> {
     let meta_bytes =
         serde_json::to_vec(meta).map_err(|e| format!("failed to serialize IPC metadata: {e}"))?;
@@ -101,11 +154,21 @@ fn pack_vad_posterior_track(
 }
 
 // =========================================================================
-// Thread-Safe PathScope Guard (Least-Privilege Local File Access Control)
+// Thread-Safe PathScope Guard (Least-Privilege + Companion Stem Scope)
 // =========================================================================
 
-const MAX_SCOPED_ENTRIES: usize = 256;
+const MAX_ALLOWED_DIRS: usize = 1024;
+const MAX_ALLOWED_FILES: usize = 1024;
+const MAX_COMPANION_STEMS: usize = 1024;
 const SCOPE_PERSIST_FILENAME: &str = "authorized-scope.json";
+const STYLE_SIDECAR_SUFFIX: &str = ".tgstyle.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedCompanionStem {
+    dir: String,
+    stem: String,
+}
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,12 +177,22 @@ struct PersistedPathScope {
     allowed_dirs: Vec<String>,
     #[serde(default)]
     allowed_files: Vec<String>,
+    #[serde(default)]
+    companion_stems: Vec<PersistedCompanionStem>,
+}
+
+#[derive(Debug, Clone)]
+struct CompanionStemEntry {
+    dir: PathBuf,
+    stem_lower: String,
 }
 
 #[derive(Debug, Default)]
 struct PathScopeInner {
     allowed_dirs: Vec<PathBuf>,
     allowed_files: Vec<PathBuf>,
+    companion_stems: Vec<CompanionStemEntry>,
+    app_data_dir: Option<PathBuf>,
     scope_file: Option<PathBuf>,
     home_dir: Option<PathBuf>,
 }
@@ -129,6 +202,7 @@ struct PathScope {
 }
 
 static PATH_SCOPE: OnceLock<PathScope> = OnceLock::new();
+static OPENED_LAUNCH_FILES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 
 fn path_scope() -> &'static PathScope {
     PATH_SCOPE.get_or_init(|| PathScope {
@@ -136,14 +210,46 @@ fn path_scope() -> &'static PathScope {
     })
 }
 
+fn opened_launch_files() -> &'static Mutex<VecDeque<String>> {
+    OPENED_LAUNCH_FILES.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn is_ascii_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_windows_verbatim_disk_str(s: &str) -> bool {
+    s.strip_prefix(r"\\?\")
+        .map(is_ascii_drive_prefix)
+        .unwrap_or(false)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_str(s: &str) -> Option<String> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+        let tail = &rest[4..];
+        if !tail.is_empty() {
+            return Some(format!(r"\\{tail}"));
+        }
+        return None;
+    }
+    if is_ascii_drive_prefix(rest) {
+        return Some(rest.to_string());
+    }
+    None
+}
+
 fn strip_windows_verbatim(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(s) = path.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if !rest.to_ascii_uppercase().starts_with("UNC\\") {
-                    return PathBuf::from(rest);
-                }
+            if let Some(stripped) = strip_windows_verbatim_str(s) {
+                return PathBuf::from(stripped);
             }
         }
         path.to_path_buf()
@@ -166,6 +272,69 @@ fn normalize_scope_key(path: &Path) -> PathBuf {
     }
 }
 
+/// Extracts normalized `"//server/share"` from a raw UNC or VerbatimUNC string,
+/// returning `Ok(None)` for non-UNC local paths (`C:\...`, `\\?\C:\...`, `/unix/...`)
+/// and `Err(...)` for malformed UNC or device namespace strings.
+fn extract_raw_unc_share_key(trimmed: &str) -> Result<Option<String>, String> {
+    if is_windows_verbatim_disk_str(trimmed) {
+        return Ok(None);
+    }
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") || trimmed.starts_with("//?/") {
+        return Err("出于安全限制，不允许访问设备命名空间路径".to_string());
+    }
+
+    let unc_body = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            Some(&rest[4..])
+        } else {
+            return Err("出于安全限制，不允许访问非磁盘设备或卷路径".to_string());
+        }
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        Some(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("//") {
+        Some(rest)
+    } else {
+        None
+    };
+
+    let Some(body) = unc_body else {
+        return Ok(None);
+    };
+
+    let mut segs = body.split(['\\', '/']).filter(|s| !s.is_empty());
+    let Some(server) = segs.next() else {
+        return Err("无效的网络共享 (UNC) 路径".to_string());
+    };
+    let Some(share) = segs.next() else {
+        return Err("无效的网络共享 (UNC) 路径".to_string());
+    };
+    if matches!(server, "." | "?" | "..") || matches!(share, "." | "..") {
+        return Err("无效的网络共享 (UNC) 主机或共享名".to_string());
+    }
+    if server.contains(':') || share.contains(':') {
+        return Err("UNC 主机或共享名包含非法冒号字符".to_string());
+    }
+    for seg in segs {
+        if seg == ".." {
+            return Err("路径中不允许包含上级目录遍历 (..)".to_string());
+        }
+        #[cfg(windows)]
+        if seg.contains(':') {
+            return Err("文件名包含非法冒号字符".to_string());
+        }
+    }
+
+    Ok(Some(format!(
+        "//{}/{}",
+        server.to_ascii_lowercase(),
+        share.to_ascii_lowercase()
+    )))
+}
+
+/// Validates path hygiene (empty, control chars, `..` traversal, device namespaces,
+/// illegal Windows colons). Allows `VerbatimDisk` (`\\?\C:\...`) and syntactically
+/// well-formed UNC paths; callers handling untrusted IPC strings additionally enforce
+/// `PathScope::ensure_raw_unc_preauthorized` before touching the filesystem.
 fn validate_raw_path_hygiene(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -174,9 +343,25 @@ fn validate_raw_path_hygiene(raw: &str) -> Result<&str, String> {
     if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
         return Err("路径包含非法控制字符".to_string());
     }
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
-        return Err("出于安全限制，不允许访问网络共享 (UNC) 路径".to_string());
+
+    // Reject device namespaces while allowing VerbatimDisk (`\\?\C:\...`) and valid UNC syntax.
+    let _ = extract_raw_unc_share_key(trimmed)?;
+
+    // If this is a Windows `\\?\C:\...` verbatim disk path on a non-Windows host (e.g. unit tests)
+    // or Windows host, check traversal on the stripped view as well so `\\?\C:\a\..\b` is caught
+    // even though Win32 verbatim prefixes disable OS-level `.`/`..` normalization.
+    let check_slice = if is_windows_verbatim_disk_str(trimmed) {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
+    if check_slice
+        .split(['\\', '/'])
+        .any(|seg| seg == "..")
+    {
+        return Err("路径中不允许包含上级目录遍历 (..)".to_string());
     }
+
     let p = Path::new(trimmed);
     for comp in p.components() {
         match comp {
@@ -187,9 +372,12 @@ fn validate_raw_path_hygiene(raw: &str) -> Result<&str, String> {
             Component::Prefix(prefix) => {
                 use std::path::Prefix;
                 match prefix.kind() {
-                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                    Prefix::Disk(_)
+                    | Prefix::VerbatimDisk(_)
+                    | Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _) => {}
                     _ => {
-                        return Err("不支持的路径前缀（禁止 UNC 或设备路径）".to_string());
+                        return Err("不支持的路径前缀（禁止设备或卷命名空间路径）".to_string());
                     }
                 }
             }
@@ -206,35 +394,95 @@ fn validate_raw_path_hygiene(raw: &str) -> Result<&str, String> {
 }
 
 fn is_canonical_prefix_unsafe(canonical: &Path) -> bool {
+    let s = canonical.to_string_lossy();
+    if s.starts_with(r"\\.\") || s.starts_with("//./") {
+        return true;
+    }
     #[cfg(windows)]
     {
         use std::path::Prefix;
         if let Some(Component::Prefix(prefix)) = canonical.components().next() {
-            return !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+            return match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    let srv = server.to_string_lossy();
+                    let shr = share.to_string_lossy();
+                    srv.is_empty()
+                        || shr.is_empty()
+                        || srv == "."
+                        || srv == "?"
+                }
+                _ => true,
+            };
         }
         false
     }
     #[cfg(not(windows))]
     {
-        let _ = canonical;
         false
     }
 }
 
-fn is_sensitive_system_path(canonical: &Path, scope_file: Option<&Path>) -> bool {
-    let key = normalize_scope_key(canonical);
+fn extract_unc_share_key_from_path(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    extract_raw_unc_share_key(s.trim()).ok().flatten()
+}
 
-    if let Some(sf) = scope_file {
-        if key == normalize_scope_key(sf) {
+fn contains_component_subseq(haystack: &[String], needle: &[&str]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|win| win.iter().zip(needle.iter()).all(|(a, b)| a == b))
+}
+
+fn is_protected_app_file(
+    canonical: &Path,
+    app_data_dir: Option<&Path>,
+    scope_file: Option<&Path>,
+) -> bool {
+    let key = normalize_scope_key(canonical);
+    if let Some(app_dir) = app_data_dir {
+        let app_key = normalize_scope_key(app_dir);
+        if !app_key.as_os_str().is_empty() && (key == app_key || key.starts_with(&app_key)) {
             return true;
         }
     }
+    if let Some(sf) = scope_file {
+        let sf_key = normalize_scope_key(sf);
+        if key == sf_key {
+            return true;
+        }
+        if let Some(sf_parent) = sf.parent() {
+            let parent_key = normalize_scope_key(sf_parent);
+            if !parent_key.as_os_str().is_empty()
+                && (key == parent_key || key.starts_with(&parent_key))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
-    // Reject sensitive credential directories/files on every OS
-    for comp in key.components() {
+fn is_sensitive_system_path(
+    canonical: &Path,
+    app_data_dir: Option<&Path>,
+    scope_file: Option<&Path>,
+) -> bool {
+    if is_protected_app_file(canonical, app_data_dir, scope_file) {
+        return true;
+    }
+
+    let key = normalize_scope_key(canonical);
+    let stripped = strip_windows_verbatim(canonical);
+
+    // Collect lowercased normal path segments for cross-OS sensitive directory/profile checks.
+    let mut lower_comps: Vec<String> = Vec::new();
+    for comp in stripped.components() {
         if let Component::Normal(seg) = comp {
-            let s = seg.to_string_lossy();
-            let lower = s.to_ascii_lowercase();
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
             if matches!(
                 lower.as_str(),
                 ".ssh"
@@ -249,12 +497,54 @@ fn is_sensitive_system_path(canonical: &Path, scope_file: Option<&Path>) -> bool
             ) {
                 return true;
             }
+            lower_comps.push(lower);
         }
+    }
+
+    // Cross-platform user credential stores, browser profiles, and autostart persistence dirs:
+    // - macOS: Library/Keychains, Library/Cookies, Library/LaunchAgents, Library/LaunchDaemons,
+    //          Chrome/Firefox/Chromium/Edge/Brave profiles
+    // - Linux: .config/google-chrome, .mozilla/firefox, .local/share/keyrings, .config/autostart
+    // - Windows: Chrome/Edge/Firefox User Data & Profiles, Windows Credentials/Protect
+    const DENIED_SUBPATHS: &[&[&str]] = &[
+        // macOS
+        &["library", "keychains"],
+        &["library", "cookies"],
+        &["library", "launchagents"],
+        &["library", "launchdaemons"],
+        &["library", "application support", "google", "chrome"],
+        &["library", "application support", "chromium"],
+        &["library", "application support", "microsoft edge"],
+        &["library", "application support", "bravesoftware"],
+        &["library", "application support", "firefox"],
+        &["library", "application support", "mozilla"],
+        // Linux
+        &[".config", "google-chrome"],
+        &[".config", "chromium"],
+        &[".config", "microsoft-edge"],
+        &[".config", "bravesoftware"],
+        &[".mozilla", "firefox"],
+        &[".local", "share", "keyrings"],
+        &[".local", "share", "kwalletd"],
+        &[".config", "autostart"],
+        // Windows
+        &["appdata", "local", "google", "chrome", "user data"],
+        &["appdata", "local", "microsoft", "edge", "user data"],
+        &["appdata", "local", "bravesoftware", "brave-browser", "user data"],
+        &["appdata", "roaming", "mozilla", "firefox", "profiles"],
+        &["appdata", "roaming", "microsoft", "credentials"],
+        &["appdata", "local", "microsoft", "credentials"],
+        &["appdata", "roaming", "microsoft", "protect"],
+    ];
+    if DENIED_SUBPATHS
+        .iter()
+        .any(|seq| contains_component_subseq(&lower_comps, seq))
+    {
+        return true;
     }
 
     #[cfg(windows)]
     {
-        let key_str = key.to_string_lossy();
         let sys_root = std::env::var_os("SystemRoot")
             .or_else(|| std::env::var_os("WINDIR"))
             .map(PathBuf::from)
@@ -270,11 +560,10 @@ fn is_sensitive_system_path(canonical: &Path, scope_file: Option<&Path>) -> bool
         if denied_prefixes.iter().any(|d| key.starts_with(d)) {
             return true;
         }
-        if key_str.contains(r"\appdata\local\google\chrome\user data")
-            || key_str.contains(r"\appdata\local\microsoft\edge\user data")
-            || key_str.contains(r"\appdata\roaming\mozilla\firefox\profiles")
-        {
-            return true;
+        if let Some(first_norm) = lower_comps.first() {
+            if matches!(first_norm.as_str(), "system volume information" | "$recycle.bin") {
+                return true;
+            }
         }
     }
 
@@ -294,6 +583,8 @@ fn is_sensitive_system_path(canonical: &Path, scope_file: Option<&Path>) -> bool
             Path::new("/private/var/db"),
             Path::new("/System"),
             Path::new("/Library/Keychains"),
+            Path::new("/Library/LaunchAgents"),
+            Path::new("/Library/LaunchDaemons"),
         ];
         if denied_prefixes.iter().any(|d| key.starts_with(d)) {
             return true;
@@ -316,7 +607,14 @@ fn is_too_broad_dir(canonical: &Path, home_dir: Option<&Path>) -> bool {
     false
 }
 
-fn push_bounded_unique(list: &mut Vec<PathBuf>, item: PathBuf) -> bool {
+/// Inserts `item` at the MRU tail (or promotes an existing matching entry to the MRU tail)
+/// while bounding capacity to `max_entries`. Returns `true` whenever `list` was mutated
+/// (either a new item was appended OR an existing non-tail item was promoted to MRU).
+fn push_bounded_unique_with_cap(
+    list: &mut Vec<PathBuf>,
+    item: PathBuf,
+    max_entries: usize,
+) -> bool {
     let key = normalize_scope_key(&item);
     if let Some(idx) = list.iter().position(|p| normalize_scope_key(p) == key) {
         if idx + 1 == list.len() {
@@ -324,27 +622,161 @@ fn push_bounded_unique(list: &mut Vec<PathBuf>, item: PathBuf) -> bool {
         }
         let existing = list.remove(idx);
         list.push(existing);
-        return false;
+        return true;
     }
     list.push(item);
-    if list.len() > MAX_SCOPED_ENTRIES {
-        let excess = list.len() - MAX_SCOPED_ENTRIES;
+    if list.len() > max_entries {
+        let excess = list.len() - max_entries;
         list.drain(0..excess);
     }
     true
 }
 
+fn push_bounded_unique(list: &mut Vec<PathBuf>, item: PathBuf) -> bool {
+    push_bounded_unique_with_cap(list, item, MAX_ALLOWED_FILES)
+}
+
+fn push_bounded_companion_stem(
+    list: &mut Vec<CompanionStemEntry>,
+    dir: PathBuf,
+    stem_lower: String,
+) -> bool {
+    if stem_lower.is_empty() {
+        return false;
+    }
+    let dir_key = normalize_scope_key(&dir);
+    if let Some(idx) = list.iter().position(|e| {
+        e.stem_lower == stem_lower && normalize_scope_key(&e.dir) == dir_key
+    }) {
+        if idx + 1 == list.len() {
+            return false;
+        }
+        let existing = list.remove(idx);
+        list.push(existing);
+        return true;
+    }
+    list.push(CompanionStemEntry { dir, stem_lower });
+    if list.len() > MAX_COMPANION_STEMS {
+        let excess = list.len() - MAX_COMPANION_STEMS;
+        list.drain(0..excess);
+    }
+    true
+}
+
+/// Extracts the normalized lowercase stem for an explicitly authorized file so same-directory
+/// companion files (`.TextGrid`, `.Collection`, audio files, `.tgstyle.json`, atomic `.tmp`) work.
+fn extract_stem_for_authorized_file(file_path: &Path) -> Option<String> {
+    let fname = file_path.file_name()?.to_string_lossy();
+    if fname.is_empty() {
+        return None;
+    }
+    if fname.len() > STYLE_SIDECAR_SUFFIX.len()
+        && fname[fname.len() - STYLE_SIDECAR_SUFFIX.len()..]
+            .eq_ignore_ascii_case(STYLE_SIDECAR_SUFFIX)
+    {
+        let stem = &fname[..fname.len() - STYLE_SIDECAR_SUFFIX.len()];
+        if !stem.is_empty() {
+            return Some(stem.to_lowercase());
+        }
+    }
+    let stem = Path::new(fname.as_ref()).file_stem()?.to_string_lossy();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_lowercase())
+    }
+}
+
+/// Checks if `fname` has a legal companion extension (case-insensitive) and returns its lowercase stem.
+fn extract_valid_companion_stem(fname: &str) -> Option<String> {
+    if fname.is_empty() {
+        return None;
+    }
+    if fname.len() > STYLE_SIDECAR_SUFFIX.len()
+        && fname[fname.len() - STYLE_SIDECAR_SUFFIX.len()..]
+            .eq_ignore_ascii_case(STYLE_SIDECAR_SUFFIX)
+    {
+        let stem = &fname[..fname.len() - STYLE_SIDECAR_SUFFIX.len()];
+        return (!stem.is_empty()).then(|| stem.to_lowercase());
+    }
+
+    let p = Path::new(fname);
+    let ext = p.extension()?.to_string_lossy();
+    let is_allowed_ext = ext.eq_ignore_ascii_case("textgrid")
+        || ext.eq_ignore_ascii_case("collection")
+        || ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("aac")
+        || ext.eq_ignore_ascii_case("opus");
+    if !is_allowed_ext {
+        return None;
+    }
+    let stem = p.file_stem()?.to_string_lossy();
+    (!stem.is_empty()).then(|| stem.to_lowercase())
+}
+
+fn is_safe_tmp_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Extracts candidate base filenames from atomic write temporary names:
+/// - `.{filename}.tmp.{pid}.{seq}` or `.{filename}.tmp`
+/// - `.{filename}.{nonce}.tmp`
+fn extract_atomic_tmp_base_candidates(fname: &str) -> Vec<&str> {
+    let Some(rest) = fname.strip_prefix('.') else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+
+    if let Some(idx) = rest.rfind(".tmp.") {
+        let base = &rest[..idx];
+        let tail = &rest[idx + 5..];
+        if !base.is_empty() && is_safe_tmp_token(tail) {
+            out.push(base);
+        }
+    }
+
+    if let Some(without_tmp) = rest.strip_suffix(".tmp") {
+        if !without_tmp.is_empty() {
+            out.push(without_tmp);
+            // Support `.{filename}.*.tmp` where `*` may have 1..=3 dot-separated tokens.
+            let mut slice = without_tmp;
+            for _ in 0..3 {
+                let Some(dot_idx) = slice.rfind('.') else {
+                    break;
+                };
+                let base = &slice[..dot_idx];
+                let mid = &without_tmp[dot_idx + 1..];
+                if !base.is_empty() && is_safe_tmp_token(mid) {
+                    out.push(base);
+                }
+                slice = base;
+            }
+        }
+    }
+
+    out
+}
+
 impl PathScope {
     fn initialize(&self, app_data_dir: Option<PathBuf>, home_dir: Option<PathBuf>) {
         let canonical_home = home_dir.and_then(|h| std::fs::canonicalize(&h).ok().or(Some(h)));
-        let scope_file = app_data_dir.map(|dir| {
+        let canonical_app_data = app_data_dir.map(|dir| {
             let _ = std::fs::create_dir_all(&dir);
-            let canonical_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-            canonical_dir.join(SCOPE_PERSIST_FILENAME)
+            std::fs::canonicalize(&dir).unwrap_or(dir)
         });
+        let scope_file = canonical_app_data
+            .as_ref()
+            .map(|dir| dir.join(SCOPE_PERSIST_FILENAME));
 
         let mut loaded_dirs = Vec::new();
         let mut loaded_files = Vec::new();
+        let mut loaded_stems = Vec::new();
 
         if let Some(sf) = &scope_file {
             if let Ok(raw) = std::fs::read(sf) {
@@ -354,10 +786,18 @@ impl PathScope {
                             if let Ok(c) = std::fs::canonicalize(&d) {
                                 if c.is_dir()
                                     && !is_canonical_prefix_unsafe(&c)
-                                    && !is_sensitive_system_path(&c, Some(sf))
+                                    && !is_sensitive_system_path(
+                                        &c,
+                                        canonical_app_data.as_deref(),
+                                        Some(sf),
+                                    )
                                     && !is_too_broad_dir(&c, canonical_home.as_deref())
                                 {
-                                    push_bounded_unique(&mut loaded_dirs, c);
+                                    push_bounded_unique_with_cap(
+                                        &mut loaded_dirs,
+                                        c,
+                                        MAX_ALLOWED_DIRS,
+                                    );
                                 }
                             }
                         }
@@ -367,9 +807,48 @@ impl PathScope {
                             if let Ok(c) = std::fs::canonicalize(&f) {
                                 if c.is_file()
                                     && !is_canonical_prefix_unsafe(&c)
-                                    && !is_sensitive_system_path(&c, Some(sf))
+                                    && !is_sensitive_system_path(
+                                        &c,
+                                        canonical_app_data.as_deref(),
+                                        Some(sf),
+                                    )
                                 {
+                                    if let (Some(parent), Some(stem)) =
+                                        (c.parent(), extract_stem_for_authorized_file(&c))
+                                    {
+                                        if !is_sensitive_system_path(
+                                            parent,
+                                            canonical_app_data.as_deref(),
+                                            Some(sf),
+                                        ) {
+                                            push_bounded_companion_stem(
+                                                &mut loaded_stems,
+                                                parent.to_path_buf(),
+                                                stem,
+                                            );
+                                        }
+                                    }
                                     push_bounded_unique(&mut loaded_files, c);
+                                }
+                            }
+                        }
+                    }
+                    for cs in persisted.companion_stems {
+                        if !cs.stem.trim().is_empty() && validate_raw_path_hygiene(&cs.dir).is_ok() {
+                            if let Ok(c_dir) = std::fs::canonicalize(&cs.dir) {
+                                if c_dir.is_dir()
+                                    && !is_canonical_prefix_unsafe(&c_dir)
+                                    && !is_sensitive_system_path(
+                                        &c_dir,
+                                        canonical_app_data.as_deref(),
+                                        Some(sf),
+                                    )
+                                {
+                                    push_bounded_companion_stem(
+                                        &mut loaded_stems,
+                                        c_dir,
+                                        cs.stem.trim().to_lowercase(),
+                                    );
                                 }
                             }
                         }
@@ -380,12 +859,16 @@ impl PathScope {
 
         if let Ok(mut guard) = self.inner.write() {
             guard.home_dir = canonical_home;
+            guard.app_data_dir = canonical_app_data;
             guard.scope_file = scope_file;
             for d in loaded_dirs {
-                push_bounded_unique(&mut guard.allowed_dirs, d);
+                push_bounded_unique_with_cap(&mut guard.allowed_dirs, d, MAX_ALLOWED_DIRS);
             }
             for f in loaded_files {
                 push_bounded_unique(&mut guard.allowed_files, f);
+            }
+            for cs in loaded_stems {
+                push_bounded_companion_stem(&mut guard.companion_stems, cs.dir, cs.stem_lower);
             }
         }
     }
@@ -405,6 +888,14 @@ impl PathScope {
                 .iter()
                 .map(|p| strip_windows_verbatim(p).to_string_lossy().into_owned())
                 .collect(),
+            companion_stems: inner
+                .companion_stems
+                .iter()
+                .map(|e| PersistedCompanionStem {
+                    dir: strip_windows_verbatim(&e.dir).to_string_lossy().into_owned(),
+                    stem: e.stem_lower.clone(),
+                })
+                .collect(),
         };
         let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
             return;
@@ -420,9 +911,59 @@ impl PathScope {
         }
     }
 
+    fn is_unc_share_authorized_locked(inner: &PathScopeInner, share_key: &str) -> bool {
+        inner
+            .allowed_dirs
+            .iter()
+            .chain(inner.allowed_files.iter())
+            .chain(inner.companion_stems.iter().map(|e| &e.dir))
+            .any(|p| extract_unc_share_key_from_path(p).as_deref() == Some(share_key))
+    }
+
+    fn validate_untrusted_raw<'a>(&self, raw: &'a str) -> Result<&'a str, String> {
+        let clean = validate_raw_path_hygiene(raw)?;
+        if let Some(unc_share_key) = extract_raw_unc_share_key(clean)? {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| "path scope lock poisoned".to_string())?;
+            if !Self::is_unc_share_authorized_locked(&guard, &unc_share_key) {
+                return Err("出于安全限制，不允许访问未授权的网络共享 (UNC) 路径".to_string());
+            }
+        }
+        Ok(clean)
+    }
+
+    fn is_direct_or_companion_file_allowed_locked(
+        inner: &PathScopeInner,
+        canonical_parent_key: &Path,
+        candidate_key: &Path,
+        fname: &str,
+    ) -> bool {
+        if inner
+            .allowed_files
+            .iter()
+            .any(|f| normalize_scope_key(f) == candidate_key)
+        {
+            return true;
+        }
+        if let Some(cand_stem) = extract_valid_companion_stem(fname) {
+            if inner.companion_stems.iter().any(|e| {
+                e.stem_lower == cand_stem && normalize_scope_key(&e.dir) == canonical_parent_key
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_canonical_allowed_locked(inner: &PathScopeInner, canonical: &Path) -> bool {
         if is_canonical_prefix_unsafe(canonical)
-            || is_sensitive_system_path(canonical, inner.scope_file.as_deref())
+            || is_sensitive_system_path(
+                canonical,
+                inner.app_data_dir.as_deref(),
+                inner.scope_file.as_deref(),
+            )
         {
             return false;
         }
@@ -434,10 +975,49 @@ impl PathScope {
         {
             return true;
         }
-        inner
+        if inner
             .allowed_dirs
             .iter()
             .any(|d| key.starts_with(normalize_scope_key(d)))
+        {
+            return true;
+        }
+
+        // Companion Stem Scope: same directory + matching stem + allowed companion extension,
+        // or atomic write temp file `.{filename}.*.tmp` / `.{filename}.tmp.*` for an allowed target.
+        if let (Some(parent), Some(fname_os)) = (canonical.parent(), canonical.file_name()) {
+            let parent_key = normalize_scope_key(parent);
+            let fname = fname_os.to_string_lossy();
+            if Self::is_direct_or_companion_file_allowed_locked(
+                inner,
+                &parent_key,
+                &key,
+                &fname,
+            ) {
+                return true;
+            }
+            for base_fname in extract_atomic_tmp_base_candidates(&fname) {
+                let base_path = parent.join(base_fname);
+                if is_sensitive_system_path(
+                    &base_path,
+                    inner.app_data_dir.as_deref(),
+                    inner.scope_file.as_deref(),
+                ) {
+                    continue;
+                }
+                let base_key = normalize_scope_key(&base_path);
+                if Self::is_direct_or_companion_file_allowed_locked(
+                    inner,
+                    &parent_key,
+                    &base_key,
+                    base_fname,
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn allow_trusted_dir(&self, dir: &Path) -> Result<PathBuf, String> {
@@ -447,19 +1027,24 @@ impl PathScope {
             return Err(format!("目标不是有效目录: {}", dir.display()));
         }
         if is_canonical_prefix_unsafe(&canonical) {
-            return Err("出于安全限制，不允许授权网络共享或设备目录".to_string());
+            return Err("出于安全限制，不允许授权设备命名空间目录".to_string());
         }
         let mut guard = self
             .inner
             .write()
             .map_err(|_| "path scope lock poisoned".to_string())?;
-        if is_sensitive_system_path(&canonical, guard.scope_file.as_deref()) {
-            return Err("出于安全限制，不允许授权敏感系统目录".to_string());
+        if is_sensitive_system_path(
+            &canonical,
+            guard.app_data_dir.as_deref(),
+            guard.scope_file.as_deref(),
+        ) {
+            return Err("出于安全限制，不允许授权敏感系统目录或应用数据目录".to_string());
         }
         if is_too_broad_dir(&canonical, guard.home_dir.as_deref()) {
             return Err("出于安全限制，不允许授权根目录或用户主目录根路径".to_string());
         }
-        if push_bounded_unique(&mut guard.allowed_dirs, canonical.clone()) {
+        if push_bounded_unique_with_cap(&mut guard.allowed_dirs, canonical.clone(), MAX_ALLOWED_DIRS)
+        {
             Self::persist_snapshot(&guard);
         }
         Ok(canonical)
@@ -482,22 +1067,38 @@ impl PathScope {
         };
 
         if is_canonical_prefix_unsafe(&resolved) {
-            return Err("出于安全限制，不允许授权网络共享或设备路径".to_string());
+            return Err("出于安全限制，不允许授权设备命名空间路径".to_string());
         }
         let mut guard = self
             .inner
             .write()
             .map_err(|_| "path scope lock poisoned".to_string())?;
-        if is_sensitive_system_path(&resolved, guard.scope_file.as_deref()) {
-            return Err("出于安全限制，不允许授权敏感系统文件".to_string());
+        if is_sensitive_system_path(
+            &resolved,
+            guard.app_data_dir.as_deref(),
+            guard.scope_file.as_deref(),
+        ) {
+            return Err("出于安全限制，不允许授权敏感系统文件或应用内部文件".to_string());
         }
+
+        // Single-file authorization NEVER adds `parent` to `allowed_dirs` (preventing over-broad
+        // exposure of e.g. `~/Downloads`). Instead, register Companion Stem Scope in `parent` so
+        // `.tgstyle.json`, companion audio, and atomic `.tmp` files work even at `~` or `D:\`.
         let mut changed = push_bounded_unique(&mut guard.allowed_files, resolved.clone());
-        if let Some(parent) = resolved.parent() {
-            if parent.is_dir()
-                && !is_canonical_prefix_unsafe(parent)
-                && !is_sensitive_system_path(parent, guard.scope_file.as_deref())
-                && !is_too_broad_dir(parent, guard.home_dir.as_deref())
-                && push_bounded_unique(&mut guard.allowed_dirs, parent.to_path_buf())
+        if let (Some(parent), Some(stem)) =
+            (resolved.parent(), extract_stem_for_authorized_file(&resolved))
+        {
+            if !is_canonical_prefix_unsafe(parent)
+                && !is_sensitive_system_path(
+                    parent,
+                    guard.app_data_dir.as_deref(),
+                    guard.scope_file.as_deref(),
+                )
+                && push_bounded_companion_stem(
+                    &mut guard.companion_stems,
+                    parent.to_path_buf(),
+                    stem,
+                )
             {
                 changed = true;
             }
@@ -521,7 +1122,11 @@ impl PathScope {
             return;
         }
         if let Ok(mut guard) = self.inner.write() {
-            if is_sensitive_system_path(companion, guard.scope_file.as_deref()) {
+            if is_sensitive_system_path(
+                companion,
+                guard.app_data_dir.as_deref(),
+                guard.scope_file.as_deref(),
+            ) {
                 return;
             }
             if push_bounded_unique(&mut guard.allowed_files, companion.to_path_buf()) {
@@ -531,7 +1136,7 @@ impl PathScope {
     }
 
     fn resolve_existing_file(&self, raw: &str) -> Result<PathBuf, String> {
-        let clean = validate_raw_path_hygiene(raw)?;
+        let clean = self.validate_untrusted_raw(raw)?;
         let canonical = std::fs::canonicalize(clean)
             .map_err(|e| format!("无法访问文件 {clean}: {e}"))?;
         let guard = self
@@ -548,7 +1153,7 @@ impl PathScope {
     }
 
     fn resolve_existing_dir(&self, raw: &str) -> Result<PathBuf, String> {
-        let clean = validate_raw_path_hygiene(raw)?;
+        let clean = self.validate_untrusted_raw(raw)?;
         let canonical = std::fs::canonicalize(clean)
             .map_err(|e| format!("目录不存在或无法访问: {clean} ({e})"))?;
         let guard = self
@@ -565,7 +1170,7 @@ impl PathScope {
     }
 
     fn resolve_existing_entry(&self, raw: &str) -> Result<PathBuf, String> {
-        let clean = validate_raw_path_hygiene(raw)?;
+        let clean = self.validate_untrusted_raw(raw)?;
         let canonical = std::fs::canonicalize(clean)
             .map_err(|e| format!("目标路径不存在或无法访问: {clean} ({e})"))?;
         let guard = self
@@ -579,7 +1184,7 @@ impl PathScope {
     }
 
     fn resolve_for_write(&self, raw: &str) -> Result<PathBuf, String> {
-        let clean = validate_raw_path_hygiene(raw)?;
+        let clean = self.validate_untrusted_raw(raw)?;
         let p = Path::new(clean);
         let target = if std::fs::symlink_metadata(p).is_ok() {
             let canonical = std::fs::canonicalize(p)
@@ -620,7 +1225,7 @@ impl PathScope {
     }
 
     fn resolve_optional_for_read(&self, raw: &str) -> Result<Option<PathBuf>, String> {
-        let clean = validate_raw_path_hygiene(raw)?;
+        let clean = self.validate_untrusted_raw(raw)?;
         let p = Path::new(clean);
         let guard = self
             .inner
@@ -637,7 +1242,8 @@ impl PathScope {
         }
 
         // Walk up to the nearest existing ancestor so nonexistent targets inside an
-        // authorized directory return Ok(None) while unauthorized targets return Err.
+        // authorized directory or companion-stem scope return Ok(None) while unauthorized
+        // targets return Err.
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut cursor = p;
         let canonical_ancestor = loop {
@@ -695,12 +1301,14 @@ struct BuildZipMeta {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SummarizeAudioMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadPcmSessionMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     offset: f64,
 }
@@ -713,13 +1321,37 @@ struct LoadWavSessionMeta {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BridgeAcousticSplitParams {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
+    sample_rate: u32,
+    #[serde(default)]
+    samples_origin_sec: f64,
+    xmin: f64,
+    xmax: f64,
+    granularity: SplitGranularity,
+    duration_weights: Vec<f64>,
+    #[serde(default)]
+    acoustic_classes: Vec<AcousticClass>,
+    #[serde(default)]
+    f0_frames: Option<Vec<F0Frame>>,
+    #[serde(default)]
+    use_nn: Option<bool>,
+    #[serde(default)]
+    pause_after_indices: Vec<usize>,
+    #[serde(default)]
+    pinned_cuts: Vec<PinnedCut>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AlignSplitMeta {
-    params: AcousticSplitParams,
+    params: BridgeAcousticSplitParams,
 }
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DetectVadMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     #[serde(default)]
     params: Option<VadParams>,
@@ -728,6 +1360,7 @@ struct DetectVadMeta {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtractVadPcmMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     origin_sec: f64,
 }
@@ -735,6 +1368,7 @@ struct ExtractVadPcmMeta {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExtractSnapPeaksMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     samples_origin_sec: f64,
     xmin: f64,
@@ -744,6 +1378,7 @@ struct ExtractSnapPeaksMeta {
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapBoundaryMeta {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     samples_origin_sec: f64,
     target_time_sec: f64,
@@ -760,6 +1395,7 @@ struct ModelBytesMeta {
 #[serde(rename_all = "camelCase")]
 struct FinetuneAddSamplePcmMeta {
     session_id: u32,
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
     sample_rate: u32,
     phone_bounds_sec: Vec<f64>,
     syl_bounds_sec: Vec<f64>,
@@ -1198,9 +1834,14 @@ async fn snap_acoustic_boundary(
 // Runtime ModelRegistry Hot-Swap & On-Device Incremental Fine-Tuning
 // =========================================================================
 
-enum FinetuneSessionSlot {
+enum FinetuneSessionKind {
     Seg(SegFinetuneSession),
     Vad(VadFinetuneSession),
+}
+
+struct FinetuneSessionSlot {
+    inner: FinetuneSessionKind,
+    accumulated_valid_frames: usize,
 }
 
 static FINETUNE_SESSIONS: OnceLock<Mutex<HashMap<u32, FinetuneSessionSlot>>> = OnceLock::new();
@@ -1273,12 +1914,17 @@ fn to_bridge_sample_stats(
     }
 }
 
-fn to_bridge_prepare_summary(s: tg_core::nn::PrepareSummary) -> BridgePrepareSummary {
+fn to_bridge_prepare_summary(
+    s: tg_core::nn::PrepareSummary,
+    accumulated_valid_frames: usize,
+) -> BridgePrepareSummary {
+    let split_frames = s.train_frames.saturating_add(s.val_frames);
     BridgePrepareSummary {
         total_samples: s.total_samples,
         train_samples: s.train_samples,
         val_samples: s.val_samples,
-        total_frames: s.train_frames + s.val_frames,
+        // Include guard isolation frames carved out between train and validation windows.
+        total_frames: accumulated_valid_frames.max(split_frames),
         speech_sec: s.speech_sec,
         boundary_count: s.boundary_count,
         before_score: s.before_score,
@@ -1354,14 +2000,14 @@ fn get_active_models_info() -> ActiveModelsInfo {
 
 #[tauri::command]
 fn finetune_create_session(kind: String, config_json: String) -> Result<u32, String> {
-    let slot = match kind.as_str() {
+    let inner = match kind.as_str() {
         "seg" => {
             let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
                 SegFinetuneConfig::default()
             } else {
                 serde_json::from_str(&config_json).map_err(|e| e.to_string())?
             };
-            FinetuneSessionSlot::Seg(SegFinetuneSession::from_builtin(cfg)?)
+            FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg)?)
         }
         "vad" => {
             let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
@@ -1369,7 +2015,7 @@ fn finetune_create_session(kind: String, config_json: String) -> Result<u32, Str
             } else {
                 serde_json::from_str(&config_json).map_err(|e| e.to_string())?
             };
-            FinetuneSessionSlot::Vad(VadFinetuneSession::from_builtin(cfg)?)
+            FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg)?)
         }
         other => return Err(format!("Unknown finetune kind: {other}")),
     };
@@ -1381,7 +2027,13 @@ fn finetune_create_session(kind: String, config_json: String) -> Result<u32, Str
     while id == 0 || guard.contains_key(&id) {
         id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     }
-    guard.insert(id, slot);
+    guard.insert(
+        id,
+        FinetuneSessionSlot {
+            inner,
+            accumulated_valid_frames: 0,
+        },
+    );
     Ok(id)
 }
 
@@ -1406,12 +2058,15 @@ fn add_sample_pcm_sync(
         .get_mut(&session_id)
         .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
-    let stats = match slot {
-        FinetuneSessionSlot::Seg(sess) => {
+    let stats = match &mut slot.inner {
+        FinetuneSessionKind::Seg(sess) => {
             sess.add_sample(pcm, sample_rate, phone_bounds_sec, syl_bounds_sec, &speech_spans)?
         }
-        FinetuneSessionSlot::Vad(sess) => sess.add_sample(pcm, sample_rate, &speech_spans)?,
+        FinetuneSessionKind::Vad(sess) => sess.add_sample(pcm, sample_rate, &speech_spans)?,
     };
+    slot.accumulated_valid_frames = slot
+        .accumulated_valid_frames
+        .saturating_add(stats.valid_frames);
 
     Ok(to_bridge_sample_stats(stats, pcm.len(), sample_rate))
 }
@@ -1472,11 +2127,14 @@ async fn finetune_prepare_session(session_id: u32) -> Result<BridgePrepareSummar
             .get_mut(&session_id)
             .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
-        let summary = match slot {
-            FinetuneSessionSlot::Seg(sess) => sess.prepare()?,
-            FinetuneSessionSlot::Vad(sess) => sess.prepare()?,
+        let summary = match &mut slot.inner {
+            FinetuneSessionKind::Seg(sess) => sess.prepare()?,
+            FinetuneSessionKind::Vad(sess) => sess.prepare()?,
         };
-        Ok(to_bridge_prepare_summary(summary))
+        Ok(to_bridge_prepare_summary(
+            summary,
+            slot.accumulated_valid_frames,
+        ))
     })
     .await
     .map_err(|e| format!("finetune worker panicked: {e}"))?
@@ -1492,9 +2150,9 @@ async fn finetune_step_epoch(session_id: u32) -> Result<BridgeEpochMetrics, Stri
             .get_mut(&session_id)
             .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
-        let metrics = match slot {
-            FinetuneSessionSlot::Seg(sess) => sess.step_epoch()?,
-            FinetuneSessionSlot::Vad(sess) => sess.step_epoch()?,
+        let metrics = match &mut slot.inner {
+            FinetuneSessionKind::Seg(sess) => sess.step_epoch()?,
+            FinetuneSessionKind::Vad(sess) => sess.step_epoch()?,
         };
         Ok(to_bridge_epoch_metrics(metrics))
     })
@@ -1502,6 +2160,8 @@ async fn finetune_step_epoch(session_id: u32) -> Result<BridgeEpochMetrics, Stri
     .map_err(|e| format!("finetune worker panicked: {e}"))?
 }
 
+/// Returns packed bytes: `[u32 meta_json_len LE][meta_json utf-8][tgnn_bytes...]`.
+/// Unified Little-Endian header matching `tg-wasm::finetune_finish_session`.
 #[tauri::command]
 async fn finetune_finish_session(
     session_id: u32,
@@ -1515,9 +2175,9 @@ async fn finetune_finish_session(
             .get(&session_id)
             .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
-        let out = match slot {
-            FinetuneSessionSlot::Seg(sess) => sess.finish(&model_tag)?,
-            FinetuneSessionSlot::Vad(sess) => sess.finish(&model_tag)?,
+        let out = match &slot.inner {
+            FinetuneSessionKind::Seg(sess) => sess.finish(&model_tag)?,
+            FinetuneSessionKind::Vad(sess) => sess.finish(&model_tag)?,
         };
         let meta = BridgeFinetuneOutputMeta {
             before_score: out.before_score,
@@ -1562,10 +2222,10 @@ fn configure_dialog_default_path<R: tauri::Runtime>(
     let Some(raw) = default_path.filter(|s| !s.trim().is_empty()) else {
         return builder;
     };
-    if validate_raw_path_hygiene(&raw).is_err() {
+    let Ok(clean) = path_scope().validate_untrusted_raw(&raw) else {
         return builder;
-    }
-    let dp: PathBuf = PathBuf::from(&raw).components().collect();
+    };
+    let dp: PathBuf = PathBuf::from(clean).components().collect();
     if is_save {
         if dp.is_dir() {
             builder = builder.set_directory(dp);
@@ -1841,6 +2501,7 @@ fn probe_wav_duration_from_header(path: &Path, file_size: u64) -> Option<f64> {
 
 fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
     let root = path_scope().resolve_existing_dir(&dir)?;
+    let root_key = normalize_scope_key(&root);
     let display_root = strip_windows_verbatim(&root);
 
     let entries = std::fs::read_dir(&root)
@@ -1857,7 +2518,7 @@ fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
         let Ok(canonical_ep) = std::fs::canonicalize(&ep) else {
             continue;
         };
-        if !canonical_ep.starts_with(&root) {
+        if !normalize_scope_key(&canonical_ep).starts_with(&root_key) {
             continue;
         }
         let meta = match std::fs::metadata(&canonical_ep) {
@@ -1981,7 +2642,13 @@ fn inspect_dropped_paths_impl(paths: Vec<String>) -> Result<Vec<DroppedPathInfo>
     let mut out = Vec::with_capacity(paths.len());
     for raw_path in paths {
         let trimmed = raw_path.trim().to_string();
-        let resolved = path_scope().resolve_optional_for_read(&trimmed)?;
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Skip individual non-compliant or unauthorized entries instead of aborting the batch.
+        let Ok(resolved) = path_scope().resolve_optional_for_read(&trimmed) else {
+            continue;
+        };
         let display_p = resolved
             .as_deref()
             .map(strip_windows_verbatim)
@@ -2192,6 +2859,26 @@ async fn write_local_file_atomic(request: tauri::ipc::Request<'_>) -> Result<(),
         .map_err(|e| format!("atomic file write worker panicked: {e}"))?
 }
 
+fn companion_audio_ext_priority(ext: &str) -> Option<u8> {
+    if ext.eq_ignore_ascii_case("wav") {
+        Some(0)
+    } else if ext.eq_ignore_ascii_case("mp3") {
+        Some(1)
+    } else if ext.eq_ignore_ascii_case("flac") {
+        Some(2)
+    } else if ext.eq_ignore_ascii_case("ogg") {
+        Some(3)
+    } else if ext.eq_ignore_ascii_case("m4a") {
+        Some(4)
+    } else if ext.eq_ignore_ascii_case("aac") {
+        Some(5)
+    } else if ext.eq_ignore_ascii_case("opus") {
+        Some(6)
+    } else {
+        None
+    }
+}
+
 fn find_companion_audio_impl(tg_path: String) -> Option<String> {
     let resolved = path_scope().resolve_optional_for_read(&tg_path).ok()?;
     let target = match resolved {
@@ -2203,8 +2890,11 @@ fn find_companion_audio_impl(tg_path: String) -> Option<String> {
         }
     };
     let parent = target.parent()?;
-    let stem = target.file_stem()?.to_string_lossy().to_lowercase();
+    let parent_key = normalize_scope_key(parent);
+    let stem = extract_stem_for_authorized_file(&target)?;
     let entries = std::fs::read_dir(parent).ok()?;
+
+    let mut best: Option<(u8, String, PathBuf)> = None;
     for entry in entries.flatten() {
         let ep = entry.path();
         let Ok(canonical_ep) = std::fs::canonicalize(&ep) else {
@@ -2214,30 +2904,48 @@ fn find_companion_audio_impl(tg_path: String) -> Option<String> {
             continue;
         }
         // Reject symlinks escaping the TextGrid's directory
-        if canonical_ep.parent() != Some(parent) {
+        let Some(ep_parent) = canonical_ep.parent() else {
+            continue;
+        };
+        if normalize_scope_key(ep_parent) != parent_key {
             continue;
         }
-        let ext_matches = canonical_ep
-            .extension()
-            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("wav"))
-            .unwrap_or(false);
-        if !ext_matches {
+        let Some(ext) = canonical_ep.extension().and_then(|e| e.to_str()) else {
             continue;
-        }
+        };
+        let Some(rank) = companion_audio_ext_priority(ext) else {
+            continue;
+        };
         let stem_matches = canonical_ep
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase() == stem)
             .unwrap_or(false);
-        if stem_matches {
-            path_scope().allow_companion_in_same_dir(&canonical_ep);
-            return Some(
-                strip_windows_verbatim(&canonical_ep)
-                    .to_string_lossy()
-                    .into_owned(),
-            );
+        if !stem_matches {
+            continue;
+        }
+
+        let name_key = canonical_ep
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let is_better = match &best {
+            None => true,
+            Some((best_rank, best_name, _)) => {
+                rank < *best_rank || (rank == *best_rank && name_key < *best_name)
+            }
+        };
+        if is_better {
+            best = Some((rank, name_key, canonical_ep));
         }
     }
-    None
+
+    let (_, _, chosen) = best?;
+    path_scope().allow_companion_in_same_dir(&chosen);
+    Some(
+        strip_windows_verbatim(&chosen)
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[tauri::command]
@@ -2251,17 +2959,15 @@ fn validate_reveal_path(raw: &str) -> Result<(PathBuf, String), String> {
     let clean_str = clean_buf
         .to_str()
         .ok_or_else(|| "路径包含无法处理的非 UTF-8 字符".to_string())?;
-    if clean_str.is_empty() || clean_str.starts_with("\\\\") || clean_str.starts_with("//") {
-        return Err("不允许在文件管理器中打开 UNC 或空路径".to_string());
+    if clean_str.is_empty()
+        || clean_str.starts_with(r"\\.\")
+        || clean_str.starts_with("//./")
+        || clean_str.starts_with(r"\\?\")
+    {
+        return Err("不允许在文件管理器中打开空路径或设备命名空间路径".to_string());
     }
-    if clean_str.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '"' | '&' | '|' | '<' | '>' | '^' | ';' | '`' | '%' | '\n' | '\r'
-            )
-    }) {
-        return Err("路径包含不安全字符，已拒绝打开文件管理器".to_string());
+    if clean_str.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("路径包含非法控制字符，已拒绝打开文件管理器".to_string());
     }
     Ok((canonical, clean_str.to_string()))
 }
@@ -2271,15 +2977,17 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     let (canonical, clean_str) = validate_reveal_path(&path)?;
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let explorer_exe = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("explorer.exe"))
             .filter(|p| p.is_file())
             .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+        let sanitized = clean_str.replace('"', "");
         let mut cmd = std::process::Command::new(explorer_exe);
         if canonical.is_file() {
-            cmd.arg("/select,").arg(&clean_str);
+            cmd.raw_arg(format!("/select,\"{sanitized}\""));
         } else {
-            cmd.arg(&clean_str);
+            cmd.raw_arg(format!("\"{sanitized}\""));
         }
         cmd.spawn()
             .map_err(|e| format!("无法打开文件夹: {e}"))?;
@@ -2362,28 +3070,67 @@ fn open_external_url(url: String) -> Result<(), String> {
     Err("当前系统不支持打开外部链接".to_string())
 }
 
+fn authorize_cli_args_from_iter<'a, I>(args: I, cwd: Option<&Path>) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut authorized = Vec::new();
+    for raw_arg in args {
+        let trimmed = raw_arg.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.chars().any(|c| c == '\0' || c.is_control())
+        {
+            continue;
+        }
+        let candidate = if trimmed.starts_with("file://") {
+            match tauri::Url::parse(trimmed).ok().and_then(|u| u.to_file_path().ok()) {
+                Some(p) => p,
+                None => continue,
+            }
+        } else {
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(base) = cwd {
+                base.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canonical.is_file() {
+            continue;
+        }
+        if let Ok(resolved) = path_scope().allow_trusted_file(&canonical) {
+            authorized.push(
+                strip_windows_verbatim(&resolved)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    authorized
+}
+
 fn authorize_launch_file_arg() -> Option<String> {
-    let arg = std::env::args().nth(1)?;
-    if arg.starts_with('-') {
-        return None;
-    }
-    if validate_raw_path_hygiene(&arg).is_err() {
-        return None;
-    }
-    let p = Path::new(&arg);
-    if !p.is_file() {
-        return None;
-    }
-    let resolved = path_scope().allow_trusted_file(p).ok()?;
-    Some(
-        strip_windows_verbatim(&resolved)
-            .to_string_lossy()
-            .into_owned(),
-    )
+    let cwd = std::env::current_dir().ok();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let arg_refs: Vec<&str> = raw_args.iter().map(|s| s.as_str()).collect();
+    authorize_cli_args_from_iter(arg_refs, cwd.as_deref())
+        .into_iter()
+        .next()
 }
 
 #[tauri::command]
 fn get_launch_file_arg() -> Option<String> {
+    if let Ok(mut queue) = opened_launch_files().lock() {
+        if let Some(opened) = queue.pop_front() {
+            return Some(opened);
+        }
+    }
     authorize_launch_file_arg()
 }
 
@@ -2576,8 +3323,8 @@ mod native_clipboard {
     pub fn read_text() -> Result<String, String> {
         for (cmd, args) in [
             ("wl-paste", vec!["--no-newline"]),
-            ("xclip", vec!["-selection", "clipboard", "-o"]),
             ("xsel", vec!["--clipboard", "--output"]),
+            ("xclip", vec!["-selection", "clipboard", "-o"]),
         ] {
             if let Ok(out) = Command::new(cmd)
                 .args(&args)
@@ -2596,10 +3343,12 @@ mod native_clipboard {
     }
 
     pub fn write_text(text: &str) -> Result<(), String> {
+        // Prefer `xsel --clipboard --input` over `xclip -i` on X11 because `xsel` cleanly
+        // daemonizes without leaving foreground wait hangs.
         for (cmd, args) in [
             ("wl-copy", vec![]),
-            ("xclip", vec!["-selection", "clipboard", "-i"]),
             ("xsel", vec!["--clipboard", "--input"]),
+            ("xclip", vec!["-selection", "clipboard", "-i"]),
         ] {
             // Redirect stdout and stderr to /dev/null so daemonized clipboard holders
             // (notably `xclip -i` and `wl-copy`) do not inherit open pipes and hang.
@@ -2688,7 +3437,7 @@ fn reveal_main_window(window: tauri::WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().ok();
@@ -2773,8 +3522,37 @@ pub fn run() {
             write_clipboard_text,
             reveal_main_window
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running T·Grid - TextGrid Editor");
+        .build(tauri::generate_context!())
+        .expect("error while building T·Grid - TextGrid Editor");
+
+    app.run(|_app_handle, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            for url in urls {
+                if url.scheme() != "file" {
+                    continue;
+                }
+                if let Ok(path) = url.to_file_path() {
+                    if path.is_dir() {
+                        let _ = path_scope().allow_trusted_dir(&path);
+                    } else if let Ok(resolved) = path_scope().allow_trusted_file(&path) {
+                        let clean = strip_windows_verbatim(&resolved)
+                            .to_string_lossy()
+                            .into_owned();
+                        if let Ok(mut queue) = opened_launch_files().lock() {
+                            if !queue.iter().any(|existing| existing == &clean) {
+                                queue.push_back(clean);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(win) = _app_handle.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -2782,25 +3560,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_case_insensitive_companion_wav() {
+    fn finds_case_insensitive_companion_audio_and_prioritizes_wav() {
         let dir = std::env::temp_dir().join(format!(
             "tgrid_companion_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        path_scope().allow_trusted_dir(&dir).unwrap();
 
         let tg_file = dir.join("Sample_01.TextGrid");
-        let wav_file = dir.join("sample_01.WAV");
+        let mp3_file = dir.join("sample_01.mp3");
+        let flac_file = dir.join("sample_01.FLAC");
         std::fs::write(&tg_file, b"tg").unwrap();
-        std::fs::write(&wav_file, b"wav").unwrap();
+        std::fs::write(&mp3_file, b"mp3").unwrap();
+        std::fs::write(&flac_file, b"flac").unwrap();
 
-        let found = find_companion_audio(tg_file.to_string_lossy().into_owned());
-        assert!(found.is_some());
-        assert!(found.unwrap().to_lowercase().ends_with("sample_01.wav"));
+        // Authorize ONLY the single TextGrid file (never the parent directory)
+        path_scope().allow_trusted_file(&tg_file).unwrap();
+
+        // Finds non-WAV companion audio when no WAV exists
+        let found_non_wav = find_companion_audio(tg_file.to_string_lossy().into_owned());
+        assert!(found_non_wav.is_some());
+        assert!(found_non_wav.unwrap().to_lowercase().ends_with("sample_01.mp3"));
+
+        // Once a WAV companion is present, `.wav`/`.WAV` strictly takes priority
+        let wav_file = dir.join("sample_01.WAV");
+        std::fs::write(&wav_file, b"wav").unwrap();
+        let found_wav = find_companion_audio(tg_file.to_string_lossy().into_owned());
+        assert!(found_wav.is_some());
+        assert!(found_wav.unwrap().to_lowercase().ends_with("sample_01.wav"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_stem_scope_prevents_parent_dir_leak_while_allowing_sidecar_and_tmp() {
+        let downloads_dir = std::env::temp_dir().join(format!(
+            "tgrid_downloads_isolation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&downloads_dir);
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+
+        let opened_tg = downloads_dir.join("utt_alpha.TextGrid");
+        let sibling_secret = downloads_dir.join("bank_statement.pdf");
+        let sibling_other_tg = downloads_dir.join("utt_beta.TextGrid");
+        let companion_ogg = downloads_dir.join("UTT_ALPHA.ogg");
+        let companion_style = downloads_dir.join("utt_alpha.tgstyle.json");
+        let atomic_tmp_1 = downloads_dir.join(".utt_alpha.TextGrid.9912.tmp");
+        let atomic_tmp_2 = downloads_dir.join(".utt_alpha.tgstyle.json.tmp.9912.1");
+        let unauthorized_tmp = downloads_dir.join(".utt_beta.TextGrid.9912.tmp");
+
+        std::fs::write(&opened_tg, b"tg-a").unwrap();
+        std::fs::write(&sibling_secret, b"top-secret").unwrap();
+        std::fs::write(&sibling_other_tg, b"tg-b").unwrap();
+        std::fs::write(&companion_ogg, b"ogg-bytes").unwrap();
+
+        // Single-file authorization MUST NOT authorize `downloads_dir`
+        path_scope().allow_trusted_file(&opened_tg).unwrap();
+        assert!(scan_corpus_dir_impl(downloads_dir.to_string_lossy().into_owned()).is_err());
+
+        // Sibling unrelated files in the same folder MUST be rejected
+        assert!(read_local_file_impl(sibling_secret.to_string_lossy().into_owned()).is_err());
+        assert!(read_local_file_impl(sibling_other_tg.to_string_lossy().into_owned()).is_err());
+        assert!(write_local_file_impl(
+            unauthorized_tmp.to_string_lossy().into_owned(),
+            b"bad".to_vec()
+        )
+        .is_err());
+
+        // Same-stem `.tgstyle.json`, audio companions, and atomic `.tmp` files MUST work
+        assert_eq!(
+            read_local_file_if_exists_impl(companion_style.to_string_lossy().into_owned()).unwrap(),
+            None
+        );
+        write_local_file_atomic_impl(
+            companion_style.to_string_lossy().into_owned(),
+            b"{\"paletteId\":\"classic\"}".to_vec(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_local_file_impl(companion_style.to_string_lossy().into_owned()).unwrap(),
+            b"{\"paletteId\":\"classic\"}".to_vec()
+        );
+        assert_eq!(
+            read_local_file_impl(companion_ogg.to_string_lossy().into_owned()).unwrap(),
+            b"ogg-bytes".to_vec()
+        );
+        write_local_file_impl(atomic_tmp_1.to_string_lossy().into_owned(), b"t1".to_vec())
+            .unwrap();
+        write_local_file_impl(atomic_tmp_2.to_string_lossy().into_owned(), b"t2".to_vec())
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&downloads_dir);
     }
 
     #[test]
@@ -2887,9 +3739,12 @@ mod tests {
         assert_eq!(missing_stat.size, 0);
         assert_eq!(missing_stat.modified_ms, 0);
 
+        // Batch drop inspection skips invalid/unauthorized items instead of failing the batch
         let inspected = inspect_dropped_paths_impl(vec![
             dir.to_string_lossy().into_owned(),
             target.to_string_lossy().into_owned(),
+            r"\\untrusted-host\share\leak.wav".to_string(),
+            "bad\0item.TextGrid".to_string(),
             dir.join("missing.TextGrid").to_string_lossy().into_owned(),
         ])
         .unwrap();
@@ -2907,7 +3762,7 @@ mod tests {
     }
 
     #[test]
-    fn path_scope_blocks_traversal_unc_and_unauthorized_paths() {
+    fn path_scope_blocks_traversal_untrusted_unc_and_allows_special_reveal_chars() {
         let allowed_dir = std::env::temp_dir().join(format!(
             "tgrid_scope_allowed_{}",
             std::process::id()
@@ -2923,7 +3778,7 @@ mod tests {
 
         let outside_file = outside_dir.join("secret.txt");
         std::fs::write(&outside_file, b"secret").unwrap();
-        let allowed_file = allowed_dir.join("ok.TextGrid");
+        let allowed_file = allowed_dir.join("R&D_100%_a;b^c, (1).TextGrid");
         std::fs::write(&allowed_file, b"ok").unwrap();
 
         path_scope().allow_trusted_dir(&allowed_dir).unwrap();
@@ -2938,7 +3793,7 @@ mod tests {
         .is_err());
         assert!(validate_reveal_path(&outside_file.to_string_lossy()).is_err());
 
-        // Traversal, UNC, NUL, and shell metacharacters must be rejected
+        // Traversal, unauthorized UNC (NTLM guard), and NUL must be rejected
         let traversal = format!(
             "{}{}..{}tgrid_scope_outside_{}{}secret.txt",
             allowed_dir.display(),
@@ -2952,24 +3807,122 @@ mod tests {
         assert!(read_local_file_impl("bad\0path.txt".to_string()).is_err());
         assert!(validate_reveal_path(r"\\attacker-host\share\foo").is_err());
 
-        // Authorized file succeeds for read, write, and reveal validation
+        // VerbatimDisk (`\\?\C:\...`) passes hygiene while device namespaces are rejected
+        assert!(validate_raw_path_hygiene(r"\\?\C:\VeryLongCorpusPath\001.TextGrid").is_ok());
+        assert!(validate_raw_path_hygiene(r"\\?\C:\a\..\b.TextGrid").is_err());
+        assert!(validate_raw_path_hygiene(r"\\.\PhysicalDrive0").is_err());
+        assert!(validate_raw_path_hygiene(r"\\?\GLOBALROOT\Device\Harddisk0").is_err());
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Corpus\01.TextGrid").as_deref(),
+            Some(r"C:\Corpus\01.TextGrid")
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\lab-nas\phonetics\01.TextGrid").as_deref(),
+            Some(r"\\lab-nas\phonetics\01.TextGrid")
+        );
+
+        // Authorized file with `&`, `%`, `;`, `^`, `,` succeeds for read and reveal validation
         assert_eq!(
             read_local_file_impl(allowed_file.to_string_lossy().into_owned()).unwrap(),
             b"ok".to_vec()
         );
         let (_, reveal_str) = validate_reveal_path(&allowed_file.to_string_lossy()).unwrap();
         assert!(!reveal_str.starts_with(r"\\?\"));
+        assert!(reveal_str.contains("R&D_100%_a;b^c, (1).TextGrid"));
 
         let _ = std::fs::remove_dir_all(&allowed_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
     }
 
     #[test]
-    fn binary_ipc_frame_roundtrips_unicode_meta_and_f32_pcm() {
+    fn lru_mru_promotion_sensitive_paths_app_data_guard_and_cli_dotdot() {
+        assert_eq!(MAX_ALLOWED_DIRS, 1024);
+        assert_eq!(MAX_ALLOWED_FILES, 1024);
+
+        let mut lru = Vec::new();
+        assert!(push_bounded_unique(&mut lru, PathBuf::from("/tmp/a")));
+        assert!(push_bounded_unique(&mut lru, PathBuf::from("/tmp/b")));
+        // Already at MRU tail -> false
+        assert!(!push_bounded_unique(&mut lru, PathBuf::from("/tmp/b")));
+        // Promoting `/tmp/a` to MRU tail mutates order -> MUST return true to trigger persistence!
+        assert!(push_bounded_unique(&mut lru, PathBuf::from("/tmp/a")));
+        assert_eq!(lru, vec![PathBuf::from("/tmp/b"), PathBuf::from("/tmp/a")]);
+
+        // Protect entire `app_data_dir`
+        let app_data = Path::new("/Users/alice/Library/Application Support/io.textgrideditor.app");
+        let scope_f = app_data.join(SCOPE_PERSIST_FILENAME);
+        assert!(is_protected_app_file(app_data, Some(app_data), Some(&scope_f)));
+        assert!(is_sensitive_system_path(
+            &app_data.join("Local Storage/leveldb/000003.log"),
+            Some(app_data),
+            Some(&scope_f),
+        ));
+
+        // macOS & Linux sensitive paths
+        for blocked in [
+            "/Users/alice/Library/Keychains/login.keychain-db",
+            "/Users/alice/Library/Cookies/Cookies.binarycookies",
+            "/Users/alice/Library/LaunchAgents/com.evil.plist",
+            "/Users/alice/Library/Application Support/Google/Chrome/Default/Cookies",
+            "/Users/alice/Library/Application Support/Firefox/Profiles/abc.default/logins.json",
+            "/home/alice/.config/google-chrome/Default/Login Data",
+            "/home/alice/.mozilla/firefox/xyz.default-release/cookies.sqlite",
+            "/home/alice/.local/share/keyrings/login.keyring",
+            "/home/alice/.config/autostart/backdoor.desktop",
+        ] {
+            assert!(
+                is_sensitive_system_path(Path::new(blocked), Some(app_data), Some(&scope_f)),
+                "expected sensitive path to be blocked: {blocked}"
+            );
+        }
+        assert!(!is_sensitive_system_path(
+            Path::new("/Users/alice/Documents/PhoneticsCorpus/001.TextGrid"),
+            Some(app_data),
+            Some(&scope_f),
+        ));
+
+        // CLI relative `..` resolution and multi-argument scanning
+        let root = std::env::temp_dir().join(format!("tgrid_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cwd = root.join("work");
+        let data = root.join("data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let f1 = data.join("01.TextGrid");
+        let f2 = data.join("02.TextGrid");
+        let secret = data.join("other_secret.txt");
+        std::fs::write(&f1, b"tg1").unwrap();
+        std::fs::write(&f2, b"tg2").unwrap();
+        std::fs::write(&secret, b"nope").unwrap();
+
+        let authorized = authorize_cli_args_from_iter(
+            ["--flag", "../data/01.TextGrid", "../data/02.TextGrid"],
+            Some(&cwd),
+        );
+        assert_eq!(authorized.len(), 2);
+        assert!(authorized[0].ends_with("01.TextGrid"));
+        assert!(authorized[1].ends_with("02.TextGrid"));
+        assert_eq!(
+            read_local_file_impl(f1.to_string_lossy().into_owned()).unwrap(),
+            b"tg1".to_vec()
+        );
+        assert_eq!(
+            read_local_file_impl(f2.to_string_lossy().into_owned()).unwrap(),
+            b"tg2".to_vec()
+        );
+        // `data` directory itself was NOT authorized
+        assert!(read_local_file_impl(secret.to_string_lossy().into_owned()).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn binary_ipc_frame_roundtrips_unicode_meta_float_sample_rate_and_f32_pcm() {
         #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct DemoMeta {
             filename: String,
+            #[serde(deserialize_with = "deserialize_sample_rate_u32")]
             sample_rate: u32,
         }
 
@@ -2988,5 +3941,14 @@ mod tests {
         assert_eq!(decoded_meta, meta);
         let decoded_pcm = decode_le_f32_slice(payload).unwrap();
         assert_eq!(decoded_pcm, samples);
+
+        // Floating-point sampleRate JSON payloads round cleanly to u32 without panicking/failing
+        let float_meta_1: SummarizeAudioMeta =
+            serde_json::from_str(r#"{"sampleRate":44100.25}"#).unwrap();
+        assert_eq!(float_meta_1.sample_rate, 44100);
+        let float_meta_2: LoadPcmSessionMeta =
+            serde_json::from_str(r#"{"sampleRate":22049.8,"offset":0.5}"#).unwrap();
+        assert_eq!(float_meta_2.sample_rate, 22050);
+        assert!(serde_json::from_str::<SummarizeAudioMeta>(r#"{"sampleRate":-100}"#).is_err());
     }
 }

@@ -1,5 +1,12 @@
 use crate::DspError;
 
+const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
 #[derive(Debug, Clone)]
 pub struct DecodedWav {
     pub sample_rate: u32,
@@ -66,9 +73,28 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
                 chunk_data[7],
             ]);
             bits_per_sample = u16::from_le_bytes([chunk_data[14], chunk_data[15]]);
-            if fmt == 0xFFFE && chunk_data.len() >= 26 {
-                // WAVE_FORMAT_EXTENSIBLE: subformat GUID starts at offset 24
-                fmt = u16::from_le_bytes([chunk_data[24], chunk_data[25]]);
+            if fmt == 0xFFFE {
+                if chunk_data.len() < 40 {
+                    return Err(DspError::InvalidAudio(
+                        "Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk (expected >= 40 bytes)".into(),
+                    ));
+                }
+                let valid_bits = u16::from_le_bytes([chunk_data[18], chunk_data[19]]);
+                if valid_bits == 0 || valid_bits > bits_per_sample {
+                    return Err(DspError::InvalidAudio(format!(
+                        "Invalid WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample={valid_bits} for bits_per_sample={bits_per_sample}"
+                    )));
+                }
+                let subformat = &chunk_data[24..40];
+                if subformat == KSDATAFORMAT_SUBTYPE_PCM {
+                    fmt = 1;
+                } else if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+                    fmt = 3;
+                } else {
+                    return Err(DspError::InvalidAudio(
+                        "Unsupported WAVE_FORMAT_EXTENSIBLE SubFormat GUID".into(),
+                    ));
+                }
             }
             audio_format = Some(fmt);
         } else if chunk_id == b"data" {
@@ -112,6 +138,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
     let frame_count = data.len() / frame_stride;
     let mut mono = Vec::with_capacity(frame_count);
     let inv_ch = 1.0_f32 / (ch as f32);
+    let inv_ch_f64 = 1.0_f64 / (ch as f64);
 
     match (fmt, bits_per_sample) {
         (1, 8) => {
@@ -138,7 +165,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         }
         (1, 24) => {
             for f in 0..frame_count {
-                let mut sum = 0.0_f32;
+                let mut sum = 0.0_f64;
                 let base = f * frame_stride;
                 for c in 0..ch {
                     let o = base + c * 3;
@@ -151,47 +178,55 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
                     } else {
                         raw
                     };
-                    sum += signed as f32 / 8_388_608.0;
+                    sum += (signed as f64) / 8_388_608.0;
                 }
-                mono.push(sum * inv_ch);
+                mono.push((sum * inv_ch_f64) as f32);
             }
         }
         (1, 32) => {
             for f in 0..frame_count {
-                let mut sum = 0.0_f32;
+                let mut sum = 0.0_f64;
                 let base = f * frame_stride;
                 for c in 0..ch {
                     let o = base + c * 4;
                     let s = i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-                    sum += (s as f64 / 2_147_483_648.0) as f32;
+                    sum += (s as f64) / 2_147_483_648.0;
                 }
-                mono.push(sum * inv_ch);
+                mono.push((sum * inv_ch_f64) as f32);
             }
         }
         (3, 32) => {
             for f in 0..frame_count {
-                let mut sum = 0.0_f32;
+                let mut sum = 0.0_f64;
                 let base = f * frame_stride;
                 for c in 0..ch {
                     let o = base + c * 4;
                     let s = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-                    sum += if s.is_finite() { s } else { 0.0 };
+                    if s.is_finite() {
+                        sum += s as f64;
+                    }
                 }
-                mono.push(sum * inv_ch);
+                let avg = sum * inv_ch_f64;
+                let out = if avg.is_finite() { avg as f32 } else { 0.0 };
+                mono.push(if out.is_finite() { out } else { 0.0 });
             }
         }
         (3, 64) => {
             for f in 0..frame_count {
-                let mut sum = 0.0_f32;
+                let mut sum = 0.0_f64;
                 let base = f * frame_stride;
                 for c in 0..ch {
                     let o = base + c * 8;
                     let mut arr = [0u8; 8];
                     arr.copy_from_slice(&data[o..o + 8]);
-                    let s = f64::from_le_bytes(arr) as f32;
-                    sum += if s.is_finite() { s } else { 0.0 };
+                    let s = f64::from_le_bytes(arr);
+                    if s.is_finite() {
+                        sum += s;
+                    }
                 }
-                mono.push(sum * inv_ch);
+                let avg = sum * inv_ch_f64;
+                let out = if avg.is_finite() { avg as f32 } else { 0.0 };
+                mono.push(if out.is_finite() { out } else { 0.0 });
             }
         }
         _ => {

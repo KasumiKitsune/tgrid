@@ -108,6 +108,11 @@ export interface FormantPoint {
   freqs: number[];
 }
 
+export interface IntensityPoint {
+  t: number;
+  db: number;
+}
+
 export interface AudioSummary {
   sampleRate: number;
   sampleCount: number;
@@ -127,6 +132,7 @@ export interface AudioAnalysisSummary {
   f0Ceil: number;
   pitchTrack: PitchPoint[];
   formantTrack: FormantPoint[];
+  intensityTrack?: IntensityPoint[];
 }
 
 export interface SpectrogramRgbaResult {
@@ -510,7 +516,7 @@ export interface PlatformBridge {
   inspectDroppedPaths?(paths: string[]): Promise<DroppedPathInfo[] | null>;
   writeNativeFile(path: string, bytes: Uint8Array): Promise<boolean>;
   writeNativeFileAtomic(path: string, bytes: Uint8Array): Promise<boolean>;
-  openNativeDirectoryDialog(options?: { title?: string }): Promise<string | null>;
+  openNativeDirectoryDialog(options?: { title?: string; defaultPath?: string }): Promise<string | null>;
   scanCorpusDir(dir: string): Promise<CorpusDirScanResult | null>;
   findCompanionAudio(tgPath: string): Promise<string | null>;
   revealInExplorer(path: string): Promise<boolean>;

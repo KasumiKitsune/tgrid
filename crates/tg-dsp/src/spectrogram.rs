@@ -12,6 +12,11 @@ const MAX_FINE_HOP_SEC: f64 = 0.0014;
 const SUBFRAME_TARGET_SEC: f64 = 0.00185;
 const MAX_SUBFRAMES_PER_COL: usize = 10;
 const LN_TO_DB: f32 = 4.342_944_8_f32; // 10.0 / ln(10)
+/// Sentinel stored in raster matrices for above-Nyquist rows, collapsed-segment gaps, and
+/// out-of-range columns so scientific colormaps (`viridis`/`inferno`/`magma`) render inactive
+/// canvas regions as paper white `[255, 255, 255, 255]` while mapping active `0.0` noise floor
+/// to `lut[0]`.
+const INVALID_CELL_SENTINEL: f32 = -1.0;
 /// Upper bound on spectrogram pixel/cell count (`4096 * 4096 = 16,777,216` pixels,
 /// ~64 MiB normalized `f32` matrix / ~64 MiB RGBA output) to prevent OOM on malformed dimensions.
 pub const MAX_SPECTROGRAM_PIXELS: usize = 16_777_216;
@@ -133,6 +138,9 @@ fn build_gamma_lut() -> [f32; GAMMA_LUT_LEN] {
 
 #[inline]
 fn eval_gamma_lut(lut: &[f32; GAMMA_LUT_LEN], norm: f32) -> f32 {
+    if !norm.is_finite() {
+        return 0.0;
+    }
     let clamped = norm.clamp(0.0, 1.0);
     let scaled = clamped * ((GAMMA_LUT_LEN - 1) as f32);
     let idx = (scaled as usize).min(GAMMA_LUT_LEN - 2);
@@ -157,13 +165,15 @@ fn load_windowed_frame(
         let base = start_idx as usize;
         let src = &pre[base..base + win_len];
         for k in 0..win_len {
-            dst[k] = src[k] * g_win[k];
+            let s = src[k];
+            dst[k] = if s.is_finite() { s * g_win[k] } else { 0.0 };
         }
     } else {
         for k in 0..win_len {
             let idx = start_idx + (k as isize);
             if idx >= 0 && idx < len {
-                dst[k] = pre[idx as usize] * g_win[k];
+                let s = pre[idx as usize];
+                dst[k] = if s.is_finite() { s * g_win[k] } else { 0.0 };
             }
         }
     }
@@ -262,13 +272,13 @@ fn store_normalized_bins(
             raw_p[max_raw_bin]
         };
         let mag_sq = 0.18 * p_l + 0.64 * p_c + 0.18 * p_r;
-        if mag_sq <= 1e-18 {
+        if !mag_sq.is_finite() || mag_sq <= 1e-18 {
             bin_buf[b * stride + slot] = 0.0;
             continue;
         }
         let db = LN_TO_DB * mag_sq.ln();
         let norm = (db - min_db) * inv_dyn_range;
-        if norm <= 0.0 {
+        if !norm.is_finite() || norm <= 0.0 {
             bin_buf[b * stride + slot] = 0.0;
         } else {
             bin_buf[b * stride + slot] = eval_gamma_lut(gamma_lut, norm);
@@ -276,7 +286,20 @@ fn store_normalized_bins(
     }
 }
 
+#[inline]
+fn sample_index_in_bounds(t: f64, offset: f64, sr: f64, len: isize) -> Option<isize> {
+    let idx_f = ((t - offset) * sr).round();
+    if !idx_f.is_finite() || idx_f < 0.0 || idx_f >= (len as f64) {
+        None
+    } else {
+        Some(idx_f as isize)
+    }
+}
+
 /// Shared core engine for both `compute_spectrogram_raster_matrix` and `compute_spectrogram_grid`.
+///
+/// Inactive cells (`!row_valid[y] || !col_active[x]`) retain [`INVALID_CELL_SENTINEL`] (`-1.0_f32`),
+/// while active cells (`row_valid[y] && col_active[x]`) are populated in `[0.0, 1.0]`.
 #[allow(clippy::too_many_arguments)]
 fn compute_spectrogram_core(
     analysis: &AudioAnalysis,
@@ -313,7 +336,7 @@ fn compute_spectrogram_core(
         return (Vec::new(), Vec::new(), Vec::new());
     }
 
-    let mut matrix = vec![0.0_f32; total_px];
+    let mut matrix = vec![INVALID_CELL_SENTINEL; total_px];
     let mut col_active = vec![false; px_w];
 
     let sr = analysis.sample_rate as f64;
@@ -353,6 +376,10 @@ fn compute_spectrogram_core(
     }
 
     let px_per_unit = (px_w as f64) / band_content_w;
+    if !px_per_unit.is_finite() || px_per_unit <= 0.0 {
+        return (matrix, col_active, row_valid);
+    }
+
     let mut re = vec![0.0_f32; fft_size];
     let mut im = vec![0.0_f32; fft_size];
     let mut raw_p_a = vec![0.0_f32; max_raw_bin + 1];
@@ -371,13 +398,17 @@ fn compute_spectrogram_core(
         }
         let dt = seg.t1 - seg.t0;
         let seg_w = seg.x1 - seg.x0;
-        if dt <= 0.0 || seg_w <= 0.0 {
+        if !dt.is_finite() || !seg_w.is_finite() || dt <= 0.0 || seg_w <= 0.0 {
             continue;
         }
 
         let px_x0 = (seg.x0 - band_origin_x) * px_per_unit;
         let px_x1 = (seg.x1 - band_origin_x) * px_per_unit;
-        if px_x1 <= 0.0 || px_x0 >= (px_w as f64) {
+        if !px_x0.is_finite() || !px_x1.is_finite() || px_x1 <= 0.0 || px_x0 >= (px_w as f64) {
+            continue;
+        }
+        let raw_span_px = px_x1 - px_x0;
+        if !raw_span_px.is_finite() || raw_span_px <= 0.0 {
             continue;
         }
 
@@ -395,8 +426,11 @@ fn compute_spectrogram_core(
         let col_start = c_start as usize;
         let col_end = c_end as usize;
         let col_count = col_end - col_start + 1;
-        let span_px = (px_x1 - px_x0).max(1e-6);
+        let span_px = raw_span_px.max(1e-6);
         let col_dt = dt / span_px;
+        if !col_dt.is_finite() {
+            continue;
+        }
 
         if col_dt < MAX_FINE_HOP_SEC && col_count >= 3 {
             // =================================================================
@@ -405,9 +439,15 @@ fn compute_spectrogram_core(
             // =================================================================
             let f_first = (((col_start as f64 + 0.5) - px_x0) / span_px).clamp(0.0, 1.0);
             let f_last = (((col_end as f64 + 0.5) - px_x0) / span_px).clamp(0.0, 1.0);
+            if !f_first.is_finite() || !f_last.is_finite() {
+                continue;
+            }
             let t_first = seg.t0 + f_first * dt;
             let t_last = (seg.t0 + f_last * dt).max(t_first);
             let sub_dt = t_last - t_first;
+            if !sub_dt.is_finite() {
+                continue;
+            }
 
             let n_frames = if sub_dt <= 1e-9 {
                 2usize
@@ -420,14 +460,14 @@ fn compute_spectrogram_core(
                 sub_dt / ((n_frames - 1) as f64)
             };
 
-            let mut frame_centers = Vec::with_capacity(n_frames);
+            let mut frame_centers: Vec<Option<isize>> = Vec::with_capacity(n_frames);
             for f in 0..n_frames {
                 let t_f = if sub_dt <= 1e-9 {
                     t_first
                 } else {
                     t_first + (f as f64) * frame_dt
                 };
-                frame_centers.push(((t_f - analysis.offset) * sr).round() as isize);
+                frame_centers.push(sample_index_in_bounds(t_f, analysis.offset, sr, len));
             }
 
             let Some(bin_frame_len) = (max_active_bin + 1).checked_mul(n_frames) else {
@@ -437,21 +477,23 @@ fn compute_spectrogram_core(
                 continue;
             }
             let mut bin_frames = vec![0.0_f32; bin_frame_len];
-            let mut valid_idx: Vec<usize> = (0..n_frames)
-                .filter(|&f| frame_centers[f] >= 0 && frame_centers[f] < len)
+            let mut valid_idx: Vec<(usize, isize)> = frame_centers
+                .iter()
+                .enumerate()
+                .filter_map(|(f, &c_opt)| c_opt.map(|c| (f, c)))
                 .collect();
 
             let mut vi = 0usize;
             while vi + 1 < valid_idx.len() {
-                let fa = valid_idx[vi];
-                let fb = valid_idx[vi + 1];
+                let (fa, ca) = valid_idx[vi];
+                let (fb, cb) = valid_idx[vi + 1];
                 eval_paired_stft_power(
                     &fft_plan,
                     &analysis.pre,
                     &g_win_f32,
                     half_win,
-                    frame_centers[fa],
-                    frame_centers[fb],
+                    ca,
+                    cb,
                     &mut re,
                     &mut im,
                     max_raw_bin,
@@ -483,13 +525,13 @@ fn compute_spectrogram_core(
                 vi += 2;
             }
             if vi < valid_idx.len() {
-                let fa = valid_idx.pop().unwrap();
+                let (fa, ca) = valid_idx.pop().unwrap();
                 eval_single_stft_power(
                     &fft_plan,
                     &analysis.pre,
                     &g_win_f32,
                     half_win,
-                    frame_centers[fa],
+                    ca,
                     &mut re,
                     &mut im,
                     max_raw_bin,
@@ -515,24 +557,31 @@ fn compute_spectrogram_core(
 
             for ci in 0..col_count {
                 let x = col_start + ci;
-                let frac = (((x as f64 + 0.5) - px_x0) / span_px).clamp(0.0, 1.0);
-                let t_x = seg.t0 + frac * dt;
-                let center = ((t_x - analysis.offset) * sr).round() as isize;
-                if center < 0 || center >= len {
+                let frac_raw = ((x as f64 + 0.5) - px_x0) / span_px;
+                if !frac_raw.is_finite() {
                     continue;
                 }
-                col_valid[ci] = true;
-                col_active[x] = true;
+                let frac = frac_raw.clamp(0.0, 1.0);
+                let t_x = seg.t0 + frac * dt;
+                if sample_index_in_bounds(t_x, analysis.offset, sr, len).is_none() {
+                    continue;
+                }
                 let u = if sub_dt <= 1e-9 {
                     0.0
                 } else {
-                    ((t_x - t_first) / frame_dt).clamp(0.0, (n_frames - 1) as f64)
+                    let u_raw = (t_x - t_first) / frame_dt;
+                    if !u_raw.is_finite() {
+                        continue;
+                    }
+                    u_raw.clamp(0.0, (n_frames - 1) as f64)
                 };
+                col_valid[ci] = true;
+                col_active[x] = true;
                 let f0 = (u.floor() as usize).min(n_frames - 1);
                 let f1 = (f0 + 1).min(n_frames - 1);
                 col_f0[ci] = f0;
                 col_f1[ci] = f1;
-                col_alpha[ci] = (u - (f0 as f64)) as f32;
+                col_alpha[ci] = (u - (f0 as f64)).clamp(0.0, 1.0) as f32;
             }
 
             let mut row_t = vec![0.0_f32; n_frames];
@@ -554,7 +603,7 @@ fn compute_spectrogram_core(
                     if col_valid[ci] {
                         let v0 = row_t[col_f0[ci]];
                         let v1 = row_t[col_f1[ci]];
-                        out_row[ci] = v0 + col_alpha[ci] * (v1 - v0);
+                        out_row[ci] = (v0 + col_alpha[ci] * (v1 - v0)).clamp(0.0, 1.0);
                     }
                 }
             }
@@ -583,10 +632,13 @@ fn compute_spectrogram_core(
                 let mut valid_cols = Vec::with_capacity(col_count);
                 for ci in 0..col_count {
                     let x = col_start + ci;
-                    let frac = (((x as f64 + 0.5) - px_x0) / span_px).clamp(0.0, 1.0);
+                    let frac_raw = ((x as f64 + 0.5) - px_x0) / span_px;
+                    if !frac_raw.is_finite() {
+                        continue;
+                    }
+                    let frac = frac_raw.clamp(0.0, 1.0);
                     let t_x = seg.t0 + frac * dt;
-                    let center = ((t_x - analysis.offset) * sr).round() as isize;
-                    if center >= 0 && center < len {
+                    if let Some(center) = sample_index_in_bounds(t_x, analysis.offset, sr, len) {
                         col_valid[ci] = true;
                         col_active[x] = true;
                         valid_cols.push((ci, center));
@@ -664,8 +716,13 @@ fn compute_spectrogram_core(
                     let x = col_start + ci;
                     let c_px0 = (x as f64).max(px_x0);
                     let c_px1 = ((x + 1) as f64).min(px_x1).max(c_px0);
-                    let f0 = ((c_px0 - px_x0) / span_px).clamp(0.0, 1.0);
-                    let f1 = ((c_px1 - px_x0) / span_px).clamp(0.0, 1.0);
+                    let f0_raw = (c_px0 - px_x0) / span_px;
+                    let f1_raw = (c_px1 - px_x0) / span_px;
+                    if !f0_raw.is_finite() || !f1_raw.is_finite() {
+                        continue;
+                    }
+                    let f0 = f0_raw.clamp(0.0, 1.0);
+                    let f1 = f1_raw.clamp(0.0, 1.0);
                     let t_c0 = seg.t0 + f0 * dt;
                     let t_c1 = seg.t0 + f1 * dt;
                     let c_span_t = (t_c1 - t_c0).max(0.0);
@@ -673,8 +730,8 @@ fn compute_spectrogram_core(
                     centers_sub.clear();
                     for s in 0..sub_n {
                         let t_s = t_c0 + (((s as f64) + 0.5) / (sub_n as f64)) * c_span_t;
-                        let center = ((t_s - analysis.offset) * sr).round() as isize;
-                        if center >= 0 && center < len {
+                        if let Some(center) = sample_index_in_bounds(t_s, analysis.offset, sr, len)
+                        {
                             centers_sub.push(center);
                         }
                     }
@@ -765,7 +822,7 @@ fn compute_spectrogram_core(
                 let out_row = &mut matrix[y * px_w + col_start..y * px_w + col_start + col_count];
                 for ci in 0..col_count {
                     if col_valid[ci] {
-                        out_row[ci] = r0[ci] + fb * (r1[ci] - r0[ci]);
+                        out_row[ci] = (r0[ci] + fb * (r1[ci] - r0[ci])).clamp(0.0, 1.0);
                     }
                 }
             }
@@ -797,7 +854,6 @@ pub fn compute_spectrogram_grid(
         || band_content_w <= 0.0
         || max_freq <= 0.0
         || dyn_range <= 0.0
-        || analysis.pre.is_empty()
     {
         return Vec::new();
     }
@@ -806,6 +862,9 @@ pub fn compute_spectrogram_grid(
     };
     if total > MAX_SPECTROGRAM_PIXELS {
         return Vec::new();
+    }
+    if analysis.pre.is_empty() {
+        return vec![0.0_f32; total];
     }
 
     let (mut values, col_active, row_valid) = compute_spectrogram_core(
@@ -820,6 +879,20 @@ pub fn compute_spectrogram_grid(
     );
     if values.len() != total {
         return Vec::new();
+    }
+
+    for r in 0..rows {
+        let row_off = r * cols;
+        if !row_valid[r] {
+            values[row_off..row_off + cols].fill(0.0);
+            continue;
+        }
+        for c in 0..cols {
+            let v = values[row_off + c];
+            if !col_active[c] || !v.is_finite() || v < 0.0 {
+                values[row_off + c] = 0.0;
+            }
+        }
     }
 
     if smooth {
@@ -850,9 +923,7 @@ pub fn compute_spectrogram_grid(
         for r in 0..rows {
             let r_cur = r * cols;
             if !row_valid[r] {
-                for c in 0..cols {
-                    values[r_cur + c] = 0.0;
-                }
+                values[r_cur..r_cur + cols].fill(0.0);
                 continue;
             }
             let r_up_idx = if r > 0 && row_valid[r - 1] { r - 1 } else { r };
@@ -1008,7 +1079,10 @@ pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
     lut
 }
 
-/// Compute palette-independent normalized STFT raster matrix (`[0.0, 1.0]`, row-major `px_h * px_w`).
+/// Compute palette-independent normalized STFT raster matrix (row-major `px_h * px_w`).
+/// Active cells lie in `[0.0, 1.0]`, while inactive cells (above-Nyquist rows, collapsed gaps,
+/// or out-of-range columns) carry `-1.0_f32` so [`colorize_spectrogram_rgba`] renders them as
+/// paper white `[255, 255, 255, 255]` across all palettes.
 /// Returns `(px_w, px_h, normalized_values)`.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_spectrogram_raster_matrix(
@@ -1073,6 +1147,9 @@ pub fn compute_spectrogram_raster_matrix(
 }
 
 /// Map a normalized `[0.0, 1.0]` spectrogram matrix to RGBA bytes via a decoupled palette LUT.
+/// Negative sentinel cells (`< 0.0`, e.g. above-Nyquist rows and collapsed gaps) and non-finite
+/// values always render as paper white `[255, 255, 255, 255]`, while active `0.0` floor cells
+/// map cleanly to `lut[0]`.
 pub fn colorize_spectrogram_rgba(
     width: u32,
     height: u32,
@@ -1091,17 +1168,17 @@ pub fn colorize_spectrogram_rgba(
     let lut = build_palette_lut(palette_key);
     let mut rgba = vec![0u8; byte_len];
     for (px_dst, &val) in rgba.chunks_exact_mut(4).zip(matrix[..total].iter()) {
-        let lut_idx = if val > 0.0 && val.is_finite() {
-            ((val * 255.0 + 0.5) as usize).min(255)
+        if !val.is_finite() || val < 0.0 {
+            px_dst.copy_from_slice(&[255, 255, 255, 255]);
         } else {
-            0
-        };
-        px_dst.copy_from_slice(&lut[lut_idx]);
+            let lut_idx = ((val.min(1.0) * 255.0 + 0.5) as usize).min(255);
+            px_dst.copy_from_slice(&lut[lut_idx]);
+        }
     }
     rgba
 }
 
-/// High-resolution RGBA spectrogram rasterizer (`1x`–`6x`) for both `warm` and `bw` palettes.
+/// High-resolution RGBA spectrogram rasterizer (`1x`–`6x`) for all supported palettes.
 /// Returns `(px_w, px_h, rgba_bytes)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_spectrogram_rgba(

@@ -456,12 +456,31 @@ fn sigmoid_f32(x: f32) -> f32 {
 }
 
 pub fn decode_logits(logits: Vec<f32>, num_frames: usize) -> MicroSegPosteriors {
-    let mut manner_probs = vec![0.0f32; num_frames * 8];
-    let mut phone_bnd_5ms = vec![0.0f32; num_frames * 2];
-    let mut syl_bnd_10ms = vec![0.0f32; num_frames];
-    let mut vad_speech_10ms = vec![0.0f32; num_frames];
+    let valid_frames = match (
+        num_frames.checked_mul(MICROSEG_OUT_DIM),
+        num_frames.checked_mul(8),
+        num_frames.checked_mul(2),
+    ) {
+        (Some(req_logits), Some(_), Some(_)) if logits.len() >= req_logits => num_frames,
+        _ => (logits.len() / MICROSEG_OUT_DIM).min(num_frames),
+    };
+    if valid_frames == 0 {
+        return MicroSegPosteriors {
+            num_frames: 0,
+            logits: Vec::new(),
+            manner_probs: Vec::new(),
+            phone_bnd_5ms: Vec::new(),
+            syl_bnd_10ms: Vec::new(),
+            vad_speech_10ms: Vec::new(),
+        };
+    }
 
-    for t in 0..num_frames {
+    let mut manner_probs = vec![0.0f32; valid_frames * 8];
+    let mut phone_bnd_5ms = vec![0.0f32; valid_frames * 2];
+    let mut syl_bnd_10ms = vec![0.0f32; valid_frames];
+    let mut vad_speech_10ms = vec![0.0f32; valid_frames];
+
+    for t in 0..valid_frames {
         let row = &logits[t * MICROSEG_OUT_DIM..(t + 1) * MICROSEG_OUT_DIM];
         let mut max_v = f32::NEG_INFINITY;
         for &v in &row[0..8] {
@@ -487,9 +506,11 @@ pub fn decode_logits(logits: Vec<f32>, num_frames: usize) -> MicroSegPosteriors 
         vad_speech_10ms[t] = sigmoid_f32(row[11]);
     }
 
+    let mut safe_logits = logits;
+    safe_logits.truncate(valid_frames * MICROSEG_OUT_DIM);
     MicroSegPosteriors {
-        num_frames,
-        logits,
+        num_frames: valid_frames,
+        logits: safe_logits,
         manner_probs,
         phone_bnd_5ms,
         syl_bnd_10ms,
@@ -675,5 +696,12 @@ mod tests {
         ovf_bytes[28..32].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         ovf_bytes[24..28].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         assert!(MicroSegNet::from_bytes(&ovf_bytes).is_err());
+
+        // 6. decode_logits with empty Vec or overflowing num_frames never panics
+        let empty_post = decode_logits(Vec::new(), 128);
+        assert_eq!(empty_post.num_frames, 0);
+        assert!(empty_post.logits.is_empty());
+        let ovf_post = decode_logits(vec![0.0f32; MICROSEG_OUT_DIM], usize::MAX);
+        assert_eq!(ovf_post.num_frames, 1);
     }
 }

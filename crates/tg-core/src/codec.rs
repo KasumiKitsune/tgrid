@@ -98,32 +98,42 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Result<String, CoreErro
 }
 
 fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
-    if bytes.len() < 2 || !bytes.contains(&0) {
+    if bytes.len() < 4 || !bytes.contains(&0) {
         return None;
     }
-    let scan_window = |limit: usize| -> (usize, usize) {
+    let classify_window = |limit: usize| -> Option<bool> {
+        let win = &bytes[..bytes.len().min(limit)];
+        let total_pairs = win.len() / 2;
+        if total_pairs < 2 {
+            return None;
+        }
         let mut be_ascii = 0usize;
         let mut le_ascii = 0usize;
-        for pair in bytes[..bytes.len().min(limit)].chunks_exact(2) {
+        for pair in win.chunks_exact(2) {
             if pair[0] == 0 && pair[1] != 0 && pair[1] < 0x80 {
                 be_ascii += 1;
             } else if pair[1] == 0 && pair[0] != 0 && pair[0] < 0x80 {
                 le_ascii += 1;
             }
         }
-        (be_ascii, le_ascii)
+        let (dom, opp, is_be) = if be_ascii >= le_ascii {
+            (be_ascii, le_ascii, true)
+        } else {
+            (le_ascii, be_ascii, false)
+        };
+        // Require >= 2 ASCII+NUL pairs, dominant side >= 30% of sampled pairs, and opposite side
+        // == 0 or negligible (<= 5% of pairs and <= 1/6 of dominant side, accommodating CJK U+4E00).
+        if dom >= 2
+            && dom * 10 >= total_pairs * 3
+            && (opp == 0 || (opp * 20 <= total_pairs && opp * 6 <= dom))
+        {
+            Some(is_be)
+        } else {
+            None
+        }
     };
-    let (mut be_ascii, mut le_ascii) = scan_window(64);
-    if be_ascii == 0 && le_ascii == 0 {
-        (be_ascii, le_ascii) = scan_window(256);
-    }
-    if be_ascii > le_ascii {
-        Some(true)
-    } else if le_ascii > be_ascii {
-        Some(false)
-    } else {
-        None
-    }
+
+    classify_window(256).or_else(|| classify_window(1024))
 }
 
 fn decode_win1252(bytes: &[u8]) -> String {
@@ -1052,6 +1062,19 @@ fn read_textgrid_text(sc: &mut AbcioTextScanner, name: String) -> Result<TextGri
     })
 }
 
+fn validate_sound_header(xmin: f64, xmax: f64, dx: f64, x1: f64) -> Result<(), CoreError> {
+    if !xmin.is_finite() || !xmax.is_finite() || xmin > xmax {
+        return Err(CoreError::Parse("Sound xmin > xmax or non-finite".into()));
+    }
+    if !dx.is_finite() || dx <= 0.0 {
+        return Err(CoreError::Parse("Sound dx must be finite and > 0".into()));
+    }
+    if !x1.is_finite() {
+        return Err(CoreError::Parse("Sound x1 must be finite".into()));
+    }
+    Ok(())
+}
+
 fn read_sound_text(sc: &mut AbcioTextScanner, name: String) -> Result<SoundObject, CoreError> {
     let xmin = sc.read_r64()?;
     let xmax = sc.read_r64()?;
@@ -1061,6 +1084,7 @@ fn read_sound_text(sc: &mut AbcioTextScanner, name: String) -> Result<SoundObjec
     }
     let dx = sc.read_r64()?;
     let x1 = sc.read_r64()?;
+    validate_sound_header(xmin, xmax, dx, x1)?;
     let _ymin = sc.read_r64()?;
     let _ymax = sc.read_r64()?;
     let ny = sc.read_i32()?;
@@ -1375,6 +1399,7 @@ fn read_sound_binary(
     }
     let dx = br.read_r64()?;
     let x1 = br.read_r64()?;
+    validate_sound_header(xmin, xmax, dx, x1)?;
     let _ymin = br.read_r64()?;
     let _ymax = br.read_r64()?;
     let ny = br.read_i32()?;
@@ -2515,5 +2540,78 @@ item []:
             ),
             Err(CoreError::Serialize(_))
         ));
+    }
+
+    #[test]
+    fn test_utf8_with_trailing_nul_padding_not_misdetected_as_utf16() {
+        let base_utf8 = "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\nxmin = 0\nxmax = 1\ntiers? <exists>\nsize = 1\nitem []:\n    item [1]:\n        class = \"IntervalTier\"\n        name = \"中文层\"\n        xmin = 0\n        xmax = 1\n        intervals: size = 1\n        intervals [1]:\n            xmin = 0\n            xmax = 1\n            text = \"你好\"\n";
+
+        for nul_count in [1usize, 2] {
+            let mut padded = base_utf8.as_bytes().to_vec();
+            padded.resize(padded.len() + nul_count, 0u8);
+            assert_eq!(
+                detect_bomless_utf16(&padded),
+                None,
+                "UTF-8 with {nul_count} trailing NUL byte(s) must NOT be misclassified as UTF-16"
+            );
+            let decoded = decode_praat_text_bytes(&padded).expect("decode UTF-8 with trailing NUL");
+            assert!(decoded.starts_with("File type = \"ooTextFile\""));
+            assert!(decoded.contains("中文层"));
+        }
+
+        // Also short UTF-8 snippets with 1-2 trailing NULs
+        assert_eq!(detect_bomless_utf16(b"hello\0"), None);
+        assert_eq!(detect_bomless_utf16(b"hello!\0\0"), None);
+        assert_eq!(detect_bomless_utf16(b"a\0"), None);
+    }
+
+    #[test]
+    fn test_sound_text_and_binary_reject_invalid_domain_dx_and_x1() {
+        // 1. Text Sound: xmin > xmax, dx == 0, dx < 0, non-finite x1
+        for (label, hdr) in [
+            ("xmin > xmax", "2.0 1.0 1 0.001 0.5 1 1 1 1 1\n0.0\n"),
+            ("dx == 0", "0.0 1.0 1 0.0 0.5 1 1 1 1 1\n0.0\n"),
+            ("dx < 0", "0.0 1.0 1 -0.01 0.5 1 1 1 1 1\n0.0\n"),
+            ("x1 NaN", "0.0 1.0 1 0.001 NaN 1 1 1 1 1\n0.0\n"),
+            ("x1 Inf", "0.0 1.0 1 0.001 1e999 1 1 1 1 1\n0.0\n"),
+        ] {
+            let doc = format!("File type = \"ooTextFile\"\nObject class = \"Sound\"\n{hdr}");
+            assert!(
+                parse_praat_bytes(doc.as_bytes(), "bad.Sound").is_err(),
+                "Sound text ({label}) must be rejected"
+            );
+        }
+
+        // 2. Binary Sound: xmin > xmax, dx == 0, dx < 0, non-finite x1
+        let make_bin_sound = |xmin: f64, xmax: f64, dx: f64, x1: f64| -> Vec<u8> {
+            let mut bw = BinaryWriter::new();
+            bw.write_ascii_raw("ooBinaryFile");
+            bw.write_w8("Sound 2").unwrap();
+            bw.buf.extend_from_slice(&xmin.to_be_bytes());
+            bw.buf.extend_from_slice(&xmax.to_be_bytes());
+            bw.write_i32(1);
+            bw.buf.extend_from_slice(&dx.to_be_bytes());
+            bw.buf.extend_from_slice(&x1.to_be_bytes());
+            bw.write_r64(1.0);
+            bw.write_r64(1.0);
+            bw.write_i32(1);
+            bw.write_r64(1.0);
+            bw.write_r64(1.0);
+            bw.write_r64(0.0);
+            bw.into_bytes()
+        };
+
+        for (label, bytes) in [
+            ("bin xmin > xmax", make_bin_sound(2.0, 1.0, 0.001, 0.5)),
+            ("bin dx == 0", make_bin_sound(0.0, 1.0, 0.0, 0.5)),
+            ("bin dx < 0", make_bin_sound(0.0, 1.0, -0.001, 0.5)),
+            ("bin x1 NaN", make_bin_sound(0.0, 1.0, 0.001, f64::NAN)),
+            ("bin x1 Inf", make_bin_sound(0.0, 1.0, 0.001, f64::INFINITY)),
+        ] {
+            assert!(
+                parse_praat_bytes(&bytes, "bad_bin.Sound").is_err(),
+                "Sound binary ({label}) must be rejected"
+            );
+        }
     }
 }

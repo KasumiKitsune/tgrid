@@ -109,12 +109,16 @@ function unpackRgba(packed: Uint8Array): SpectrogramRgbaResult {
   return { width, height, rgba };
 }
 
+/**
+ * Unpacks `[u32 meta_json_len LE][meta_json utf-8][tgnn_bytes...]` emitted by
+ * `tg-wasm::finetune_finish_session` (unified Little-Endian header matching `src-tauri`).
+ */
 function unpackFinetuneFinish(packed: Uint8Array): FinetuneOutputResult {
   if (packed.byteLength < 4) {
     throw new Error('Invalid finetune finish payload');
   }
   const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
-  const metaLen = dv.getUint32(0, false);
+  const metaLen = dv.getUint32(0, true);
   const metaEnd = 4 + metaLen;
   if (metaEnd > packed.byteLength) {
     throw new Error('Truncated finetune finish metadata');
@@ -290,7 +294,7 @@ export class WebWasmBridge implements PlatformBridge {
 
   async summarizeAudio(samples: Float32Array, sampleRate: number): Promise<AudioSummary> {
     await this.init();
-    return JSON.parse(summarize_audio_json(samples, sampleRate)) as AudioSummary;
+    return JSON.parse(summarize_audio_json(samples, Math.round(sampleRate))) as AudioSummary;
   }
 
   async loadPcmSession(
@@ -299,7 +303,9 @@ export class WebWasmBridge implements PlatformBridge {
     offset: number
   ): Promise<AudioAnalysisSummary> {
     await this.init();
-    return JSON.parse(load_pcm_session_json(samples, sampleRate, offset)) as AudioAnalysisSummary;
+    return JSON.parse(
+      load_pcm_session_json(samples, Math.round(sampleRate), offset)
+    ) as AudioAnalysisSummary;
   }
 
   async loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
@@ -405,8 +411,12 @@ export class WebWasmBridge implements PlatformBridge {
     params: AcousticSplitParams
   ): Promise<AcousticSplitResult> {
     await this.init();
+    const normalizedParams: AcousticSplitParams = {
+      ...params,
+      sampleRate: Math.round(params.sampleRate)
+    };
     return JSON.parse(
-      align_split_boundaries_json(samples, JSON.stringify(params))
+      align_split_boundaries_json(samples, JSON.stringify(normalizedParams))
     ) as AcousticSplitResult;
   }
 
@@ -417,7 +427,7 @@ export class WebWasmBridge implements PlatformBridge {
   ): Promise<VadSegmentResult[]> {
     await this.init();
     return JSON.parse(
-      detect_speech_segments_nn_json(samples, sampleRate, JSON.stringify(params ?? {}))
+      detect_speech_segments_nn_json(samples, Math.round(sampleRate), JSON.stringify(params ?? {}))
     ) as VadSegmentResult[];
   }
 
@@ -454,7 +464,7 @@ export class WebWasmBridge implements PlatformBridge {
   ): Promise<VadPosteriorTrack> {
     await this.init();
     const raw = JSON.parse(
-      extract_vad_posteriors_pcm_json(samples, sampleRate, originSec)
+      extract_vad_posteriors_pcm_json(samples, Math.round(sampleRate), originSec)
     ) as {
       hopMs: number;
       originSec: number;
@@ -482,7 +492,13 @@ export class WebWasmBridge implements PlatformBridge {
   ): Promise<AcousticSnapPeak[]> {
     await this.init();
     return JSON.parse(
-      extract_acoustic_snap_peaks_json(samples, sampleRate, samplesOriginSec, xmin, xmax)
+      extract_acoustic_snap_peaks_json(
+        samples,
+        Math.round(sampleRate),
+        samplesOriginSec,
+        xmin,
+        xmax
+      )
     ) as AcousticSnapPeak[];
   }
 
@@ -495,7 +511,13 @@ export class WebWasmBridge implements PlatformBridge {
   ): Promise<AcousticSnapResult> {
     await this.init();
     return JSON.parse(
-      snap_acoustic_boundary_json(samples, sampleRate, samplesOriginSec, targetTimeSec, windowSec)
+      snap_acoustic_boundary_json(
+        samples,
+        Math.round(sampleRate),
+        samplesOriginSec,
+        targetTimeSec,
+        windowSec
+      )
     ) as AcousticSnapResult;
   }
 
@@ -545,7 +567,7 @@ export class WebWasmBridge implements PlatformBridge {
       finetune_add_sample_pcm(
         sessionId,
         pcm,
-        sampleRate,
+        Math.round(sampleRate),
         Float64Array.from(phoneBoundsSec),
         Float64Array.from(sylBoundsSec),
         JSON.stringify(speechSpansSec)
@@ -676,7 +698,10 @@ export class WebWasmBridge implements PlatformBridge {
    * Desktop-only: opens a native OS directory picker.
    * Web/WASM returns `null` (browser directory access uses File System Access API / webkitdirectory).
    */
-  async openNativeDirectoryDialog(_options?: { title?: string }): Promise<string | null> {
+  async openNativeDirectoryDialog(_options?: {
+    title?: string;
+    defaultPath?: string;
+  }): Promise<string | null> {
     warnDesktopOnly('openNativeDirectoryDialog');
     return null;
   }

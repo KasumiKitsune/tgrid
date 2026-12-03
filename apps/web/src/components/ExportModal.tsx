@@ -249,7 +249,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [open, previewOut?.metrics.isUltraWide, previewOut?.metrics.scaleCapped]);
+  }, [open, prefs.format, previewOut?.metrics.isUltraWide, previewOut?.metrics.scaleCapped]);
 
   // Sync tier selection & smart range guardrail ONLY when modal opens or active document changes
   useEffect(() => {
@@ -345,10 +345,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
 
   const styleLegendItems = useMemo(() => {
     if (!styleDoc) return [];
-    return buildStyleLegendItems(styleDoc, tg, prefs.legendLang, {
+    return buildStyleLegendItems(styleDoc, previewOut?.slicedTg ?? tg, prefs.legendLang, {
       colorMode: prefs.colorMode
     });
-  }, [styleDoc, tg, prefs.legendLang, prefs.colorMode]);
+  }, [styleDoc, previewOut?.slicedTg, tg, prefs.legendLang, prefs.colorMode]);
 
   const updatePrefs = useCallback((patch: Partial<ExportPrefs>, clearPreset = true) => {
     setPrefs((prev) => {
@@ -368,6 +368,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
         if (patch.showSpectrogram && next.specMode === 'curves-only') {
           next.specMode = 'embed-defs';
         }
+      }
+      if (patch.format === 'pdf' && (next.specMode === 'external-zip' || next.specMode === 'curves-only')) {
+        next.specMode = 'embed-defs';
       }
       saveExportPrefs(next);
       return next;
@@ -801,7 +804,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
   if (!open) return null;
 
   const metrics = previewOut?.metrics ?? null;
-  const showGuardBanner = Boolean(metrics && (metrics.isUltraWide || metrics.scaleCapped));
+  const effectiveScaleCapped = Boolean(metrics?.scaleCapped && prefs.format !== 'svg');
+  const showGuardBanner = Boolean(metrics && (metrics.isUltraWide || effectiveScaleCapped));
   const formatBadge =
     prefs.format === 'pdf'
       ? '矢量 PDF'
@@ -813,7 +817,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
 
   const metricsLine = metrics
     ? prefs.format === 'svg'
-      ? `${metrics.widthCm.toFixed(1)} × ${metrics.heightCm.toFixed(1)} cm · ${metrics.logicalWidth} × ${metrics.logicalHeight} pt`
+      ? `${metrics.widthCm.toFixed(1)} × ${metrics.heightCm.toFixed(1)} cm · ${Math.round(metrics.pageWidthPt)} × ${Math.round(metrics.pageHeightPt)} pt`
       : `${metrics.widthCm.toFixed(1)} × ${metrics.heightCm.toFixed(1)} cm · ${metrics.effectiveDpi} DPI (${metrics.pixelWidth} × ${metrics.pixelHeight} px)`
     : '正在生成预览…';
 
@@ -885,7 +889,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                 <div className="export-guard-text">
                   <UiIcon name="warning" size={13} />
                   <span>
-                    {metrics.isUltraWide && metrics.scaleCapped
+                    {metrics.isUltraWide && effectiveScaleCapped
                       ? `当前单行展开过宽（比例 ${metrics.aspectRatio}:1）且触及画布上限（已自动降倍至 ${metrics.effectiveDpi} DPI），放入论文后文字将难以辨认。`
                       : metrics.isUltraWide
                         ? `当前单行展开过宽（比例 ${metrics.aspectRatio}:1），放入论文后文字将难以辨认。`
@@ -900,7 +904,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                   >
                     改为通栏自动折行 (17 cm)
                   </button>
-                ) : metrics.scaleCapped && prefs.dpi === 600 ? (
+                ) : effectiveScaleCapped && prefs.dpi === 600 ? (
                   <button
                     type="button"
                     className="export-guard-action"
@@ -1079,26 +1083,69 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                 ))}
               </div>
 
-              {(prefs.format === 'png' || (prefs.format === 'pdf' && hasSpecBackdropActive)) && (
+              {(prefs.format === 'png' || prefs.format === 'pdf') && (
+                <>
+                  <div
+                    className="export-sub-row"
+                    title={
+                      prefs.format === 'pdf'
+                        ? '控制混合矢量 PDF 中语谱图与中文 / IPA 字形栅格缓存的分辨率'
+                        : undefined
+                    }
+                  >
+                    <span className="setting-label">
+                      {prefs.format === 'png' ? '图像精度' : '输出精度'}
+                    </span>
+                    <div className="segmented" role="group">
+                      <button
+                        type="button"
+                        className={`compact ${prefs.dpi === 300 ? 'active' : ''}`}
+                        onClick={() => updatePrefs({ dpi: 300 })}
+                      >
+                        300 DPI 标准
+                      </button>
+                      <button
+                        type="button"
+                        className={`compact ${prefs.dpi === 600 ? 'active' : ''}`}
+                        onClick={() => updatePrefs({ dpi: 600 })}
+                      >
+                        600 DPI 印刷
+                      </button>
+                    </div>
+                  </div>
+                  {prefs.format === 'pdf' && (
+                    <p className="export-font-hint">
+                      控制语谱图底图与中文 / IPA 字形栅格缓存分辨率
+                    </p>
+                  )}
+                </>
+              )}
+
+              {prefs.format === 'pdf' && hasSpecBackdropActive && (
                 <div className="export-sub-row">
-                  <span className="setting-label">
-                    {prefs.format === 'png' ? '图像精度' : '底图精度'}
-                  </span>
+                  <span className="setting-label">语谱图样式</span>
                   <div className="segmented" role="group">
-                    <button
-                      type="button"
-                      className={`compact ${prefs.dpi === 300 ? 'active' : ''}`}
-                      onClick={() => updatePrefs({ dpi: 300 })}
-                    >
-                      300 DPI 标准
-                    </button>
-                    <button
-                      type="button"
-                      className={`compact ${prefs.dpi === 600 ? 'active' : ''}`}
-                      onClick={() => updatePrefs({ dpi: 600 })}
-                    >
-                      600 DPI 印刷
-                    </button>
+                    {(
+                      [
+                        ['embed-defs', '常规语谱图'],
+                        ['contour', '等值轮廓']
+                      ] as const
+                    ).map(([mode, lbl]) => {
+                      const active =
+                        mode === 'contour'
+                          ? prefs.specMode === 'contour'
+                          : prefs.specMode !== 'contour';
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          className={`compact ${active ? 'active' : ''}`}
+                          onClick={() => updatePrefs({ specMode: mode })}
+                        >
+                          {lbl}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}

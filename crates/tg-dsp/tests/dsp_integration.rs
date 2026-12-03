@@ -2,15 +2,15 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::Path;
 use tg_core::model::{ContourBox, LinearSeg};
-use tg_dsp::fft::{build_gaussian_window, fft_in_place};
+use tg_dsp::fft::{build_gaussian_window, fft_in_place, pre_emphasis};
 use tg_dsp::{
     analyze_acoustics_with_config, analyze_pcm_f32, build_palette_lut, compute_intensity_track,
     compute_spectrogram_grid, compute_spectrogram_raster_matrix, decode_wav_bytes,
     extract_formant_poles_from_lpc, load_pcm_session, load_wav_session,
     lowpass_zero_phase_butterworth_2nd, remove_audio_session, render_spectrogram_rgba,
-    session_compute_contours, session_render_spectrogram_rgba, session_spec_cache_stats,
-    session_waveform_path, session_zero_crossing, try_fft_in_place, try_ifft_in_place,
-    AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
+    session_compute_contours, session_pcm_window, session_render_spectrogram_rgba,
+    session_spec_cache_stats, session_waveform_path, session_zero_crossing, try_fft_in_place,
+    try_ifft_in_place, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
 };
 
 #[test]
@@ -49,7 +49,7 @@ fn test_dialogue_wav_decode_analysis_and_spectrogram() {
             .intensity_track
             .iter()
             .all(|pt| pt.t.is_finite() && pt.db.is_finite() && pt.db >= 0.0),
-        "all intensity points must be finite and non-negative dB SPL"
+        "all intensity points must be finite and non-negative dB"
     );
 
     let segs = vec![LinearSeg {
@@ -159,6 +159,58 @@ fn synthesize_harmonic_tone(sr: u32, f0: f64, dur_sec: f64, harmonics: usize) ->
     out
 }
 
+fn synthesize_three_formant_vowel(
+    sr: u32,
+    f0_hz: f64,
+    dur_sec: f64,
+    formants: [(f64, f64); 3],
+) -> Vec<f32> {
+    let sr_f = sr as f64;
+    let period = ((sr_f / f0_hz).round() as usize).max(2);
+    let warmup = ((sr_f * 0.05).round() as usize).max(period * 2);
+    let keep = (sr_f * dur_sec).round() as usize;
+    let total = warmup + keep;
+
+    let coeffs: Vec<(f64, f64)> = formants
+        .iter()
+        .map(|&(f, bw)| {
+            let r = (-PI * bw / sr_f).exp();
+            let theta = 2.0 * PI * f / sr_f;
+            (-2.0 * r * theta.cos(), r * r)
+        })
+        .collect();
+
+    let pole_tilt = (-2.0 * PI * 80.0 / sr_f).exp();
+    let mut glottal_state = 0.0_f64;
+    let mut res_state = [(0.0_f64, 0.0_f64); 3];
+    let mut raw_f64 = Vec::with_capacity(keep);
+
+    for n in 0..total {
+        let imp = if n % period == 0 { 1.0 } else { 0.0 };
+        glottal_state = imp + pole_tilt * glottal_state;
+        let mut x = glottal_state;
+        for (stage, &(a1, a2)) in coeffs.iter().enumerate() {
+            let (y1, y2) = res_state[stage];
+            let y = x - a1 * y1 - a2 * y2;
+            res_state[stage] = (y, y1);
+            x = y;
+        }
+        if n >= warmup {
+            raw_f64.push(x);
+        }
+    }
+
+    let mean = raw_f64.iter().sum::<f64>() / (raw_f64.len() as f64);
+    let max_abs = raw_f64
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max((v - mean).abs()))
+        .max(1e-9);
+    raw_f64
+        .iter()
+        .map(|&v| (((v - mean) / max_abs) * 0.6) as f32)
+        .collect()
+}
+
 #[test]
 fn test_f0_accuracy_across_sample_rates_including_192khz_male_voice() {
     let cases = [
@@ -250,53 +302,13 @@ fn test_zero_phase_butterworth_lowpass_cutoff_across_sample_rates() {
 
 #[test]
 fn test_synthetic_vowel_formant_accuracy_and_unstable_pole_rejection() {
-    // Part A: Synthesize a deterministic 3-formant vowel (/e/-like: F1=500, F2=1600, F3=2600 Hz)
-    // using a 100 Hz glottal impulse train with natural -6 dB/oct glottal tilt + 3 cascaded resonators.
     let sr = 16_000u32;
-    let sr_f = sr as f64;
-    let period = 160usize; // 100.0 Hz exact period at 16 kHz
-    let warmup = 800usize;
-    let keep = 9_600usize; // 0.60 s
-    let total = warmup + keep;
-
-    let formants = [(500.0_f64, 60.0_f64), (1600.0_f64, 90.0_f64), (2600.0_f64, 120.0_f64)];
-    let coeffs: Vec<(f64, f64)> = formants
-        .iter()
-        .map(|&(f, bw)| {
-            let r = (-PI * bw / sr_f).exp();
-            let theta = 2.0 * PI * f / sr_f;
-            (-2.0 * r * theta.cos(), r * r)
-        })
-        .collect();
-
-    let mut glottal_state = 0.0_f64;
-    let mut res_state = [(0.0_f64, 0.0_f64); 3];
-    let mut raw_f64 = Vec::with_capacity(keep);
-
-    for n in 0..total {
-        let imp = if n % period == 0 { 1.0 } else { 0.0 };
-        glottal_state = imp + 0.97 * glottal_state;
-        let mut x = glottal_state;
-        for (stage, &(a1, a2)) in coeffs.iter().enumerate() {
-            let (y1, y2) = res_state[stage];
-            let y = x - a1 * y1 - a2 * y2;
-            res_state[stage] = (y, y1);
-            x = y;
-        }
-        if n >= warmup {
-            raw_f64.push(x);
-        }
-    }
-
-    let mean = raw_f64.iter().sum::<f64>() / (raw_f64.len() as f64);
-    let max_abs = raw_f64
-        .iter()
-        .fold(0.0_f64, |acc, &v| acc.max((v - mean).abs()))
-        .max(1e-9);
-    let samples: Vec<f32> = raw_f64
-        .iter()
-        .map(|&v| (((v - mean) / max_abs) * 0.6) as f32)
-        .collect();
+    let samples = synthesize_three_formant_vowel(
+        sr,
+        100.0,
+        0.60,
+        [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+    );
 
     let analysis = analyze_pcm_f32(samples, sr, 0.0).expect("analyze synthetic vowel");
 
@@ -335,33 +347,49 @@ fn test_synthetic_vowel_formant_accuracy_and_unstable_pole_rejection() {
         "expected F3 ≈ 2600 Hz, got {med_f3:.1} Hz"
     );
 
-    // Part B: Direct unstable LPC root rejection (|z| = 1.01 must NOT masquerade as a ~0.35 Hz pole)
+    // Part B: Conjugate-reciprocal reflection for slightly outside-unit-circle poles (1.0 <= |z| < 1.05)
+    // AND strict rejection for divergent poles (|z| >= 1.05)
     let eff_sr = 11_000.0_f64;
     let r_stable = 0.96_f64;
     let th_stable = 2.0 * PI * 700.0 / eff_sr;
     let p1 = -2.0 * r_stable * th_stable.cos();
     let p2 = r_stable * r_stable;
 
-    let r_unstable = 1.01_f64;
-    let th_unstable = 2.0 * PI * 1800.0 / eff_sr;
-    let q1 = -2.0 * r_unstable * th_unstable.cos();
-    let q2 = r_unstable * r_unstable;
+    let r_slight = 1.01_f64;
+    let th_slight = 2.0 * PI * 1800.0 / eff_sr;
+    let q1 = -2.0 * r_slight * th_slight.cos();
+    let q2 = r_slight * r_slight;
 
-    // Product (z^2 + p1*z + p2)(z^2 + q1*z + q2)
-    let lpc_a = [1.0, p1 + q1, p2 + q2 + p1 * q1, p1 * q2 + p2 * q1, p2 * q2];
-    let poles = extract_formant_poles_from_lpc(&lpc_a, eff_sr, 4700.0);
+    let lpc_reflected = [1.0, p1 + q1, p2 + q2 + p1 * q1, p1 * q2 + p2 * q1, p2 * q2];
+    let poles_reflected = extract_formant_poles_from_lpc(&lpc_reflected, eff_sr, 4700.0);
     assert_eq!(
-        poles.len(),
-        1,
-        "unstable pole outside unit circle must be strictly rejected; got {poles:?}"
+        poles_reflected.len(),
+        2,
+        "slightly non-minimum-phase pole |z|=1.01 must be reflected inside unit circle; got {poles_reflected:?}"
     );
-    let expected_bw = (-r_stable.ln() / PI) * eff_sr;
-    assert!((poles[0].0 - 700.0).abs() < 2.0, "got freq {}", poles[0].0);
+    let expected_bw_stable = (-r_stable.ln() / PI) * eff_sr;
+    let expected_bw_reflected = (-(1.0 / r_slight).ln() / PI) * eff_sr;
+    assert!((poles_reflected[0].0 - 700.0).abs() < 2.0);
+    assert!((poles_reflected[0].1 - expected_bw_stable).abs() < 2.0);
+    assert!((poles_reflected[1].0 - 1800.0).abs() < 2.0);
     assert!(
-        (poles[0].1 - expected_bw).abs() < 2.0,
-        "expected bw {expected_bw:.2}, got {:.2}",
-        poles[0].1
+        (poles_reflected[1].1 - expected_bw_reflected).abs() < 2.0,
+        "expected reflected bw {expected_bw_reflected:.2} Hz (not ~1.75 Hz clamp), got {:.2}",
+        poles_reflected[1].1
     );
+
+    // Divergent pole |z| = 1.08 (>= 1.05) must still be strictly rejected
+    let r_divergent = 1.08_f64;
+    let d1 = -2.0 * r_divergent * th_slight.cos();
+    let d2 = r_divergent * r_divergent;
+    let lpc_divergent = [1.0, p1 + d1, p2 + d2 + p1 * d1, p1 * d2 + p2 * d1, p2 * d2];
+    let poles_div = extract_formant_poles_from_lpc(&lpc_divergent, eff_sr, 4700.0);
+    assert_eq!(
+        poles_div.len(),
+        1,
+        "divergent pole |z|=1.08 (>= 1.05) must be strictly rejected; got {poles_div:?}"
+    );
+    assert!((poles_div[0].0 - 700.0).abs() < 2.0);
 }
 
 #[test]
@@ -967,4 +995,660 @@ fn test_spectrogram_normalized_matrix_cache_decoupled_from_palette() {
     assert_eq!(session_spec_cache_stats(summary.session_id).unwrap(), (2, 2));
 
     assert!(remove_audio_session(summary.session_id));
+}
+
+#[test]
+fn test_concurrent_session_spectrogram_contours_pcm_window_lock_free() {
+    let sr = 48_000u32;
+    let samples_a = synthesize_harmonic_tone(sr, 180.0, 1.2, 6);
+    let samples_b = synthesize_harmonic_tone(sr, 310.0, 1.2, 5);
+    let ephemeral_samples = synthesize_harmonic_tone(16_000, 200.0, 0.5, 4);
+
+    let ref_a = analyze_pcm_f32(samples_a.clone(), sr, 0.0).expect("ref a");
+    let ref_b = analyze_pcm_f32(samples_b.clone(), sr, 0.0).expect("ref b");
+
+    let s_a = load_pcm_session(samples_a, sr, 0.0).expect("load session A");
+    let s_b = load_pcm_session(samples_b, sr, 0.0).expect("load session B");
+    let s_eph = load_pcm_session(ephemeral_samples, 16_000, 0.0).expect("load ephemeral session");
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for tid in 0..8usize {
+            let ref_a_ref = &ref_a;
+            let ref_b_ref = &ref_b;
+            let sid_a = s_a.session_id;
+            let sid_b = s_b.session_id;
+            let sid_e = s_eph.session_id;
+            handles.push(scope.spawn(move || {
+                let (sid, ref_an, pal) = if tid % 2 == 0 {
+                    (sid_a, ref_a_ref, "viridis")
+                } else {
+                    (sid_b, ref_b_ref, "inferno")
+                };
+                // Distinct viewport per thread so STFT computes out-of-cache concurrently
+                let t0 = 0.05 + (tid as f64) * 0.03;
+                let t1 = t0 + 0.65;
+                let segs = vec![LinearSeg {
+                    x0: 10.0,
+                    x1: 250.0,
+                    t0,
+                    t1,
+                    collapsed: false,
+                }];
+
+                let out = session_render_spectrogram_rgba(
+                    sid, &segs, 10.0, 240.0, 64.0, 6000.0, 2.0, 55.0, pal,
+                )
+                .expect("concurrent spectrogram render");
+                let (ew, eh, ergba) = render_spectrogram_rgba(
+                    ref_an, &segs, 10.0, 240.0, 64.0, 6000.0, 2.0, 55.0, pal,
+                );
+                assert_eq!((out.width, out.height), (ew, eh));
+                assert_eq!(out.rgba, ergba);
+
+                let contours = session_compute_contours(
+                    sid,
+                    &segs,
+                    10.0,
+                    240.0,
+                    6000.0,
+                    72,
+                    36,
+                    55.0,
+                    true,
+                    ContourBox {
+                        x: 10.0,
+                        y: 0.0,
+                        width: 240.0,
+                        height: 64.0,
+                    },
+                    5,
+                    pal,
+                )
+                .expect("concurrent contours");
+                assert!(!contours.is_empty());
+
+                let win = session_pcm_window(sid, t0, t1, 0.1).expect("concurrent pcm window");
+                assert_eq!(win.sample_rate, sr);
+                assert!(!win.samples.is_empty());
+
+                // Exercise concurrent mid-flight session eviction without panic or deadlock
+                if tid == 3 {
+                    let _ = remove_audio_session(sid_e);
+                } else {
+                    let _ = session_render_spectrogram_rgba(
+                        sid_e, &segs, 10.0, 120.0, 40.0, 5000.0, 1.0, 50.0, "warm",
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("concurrent worker must not panic");
+        }
+    });
+
+    let _ = remove_audio_session(s_eph.session_id);
+    assert!(remove_audio_session(s_a.session_id));
+    assert!(remove_audio_session(s_b.session_id));
+}
+
+#[test]
+fn test_formant_accuracy_across_44k1_48k_96k_and_child_8khz() {
+    // 1. Adult vowel (F1=500, F2=1600, F3=2600 Hz) across 44.1 kHz, 48 kHz, and 96 kHz
+    for sr in [44_100u32, 48_000u32, 96_000u32] {
+        let vowel = synthesize_three_formant_vowel(
+            sr,
+            115.0,
+            0.55,
+            [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+        );
+        let analysis = analyze_pcm_f32(vowel, sr, 0.0)
+            .unwrap_or_else(|e| panic!("analyze vowel at {sr} Hz: {e}"));
+        let frames: Vec<&[f64]> = analysis
+            .formant_track
+            .iter()
+            .filter(|fp| fp.freqs.len() == 3)
+            .map(|fp| fp.freqs.as_slice())
+            .collect();
+        assert!(
+            frames.len() >= 15,
+            "sr={sr}: expected >= 15 3-formant frames, got {}",
+            frames.len()
+        );
+        let f1 = median_f64(frames.iter().map(|f| f[0]).collect());
+        let f2 = median_f64(frames.iter().map(|f| f[1]).collect());
+        let f3 = median_f64(frames.iter().map(|f| f[2]).collect());
+        assert!(
+            (f1 - 500.0).abs() < 65.0,
+            "sr={sr}: expected F1 ≈ 500 Hz, got {f1:.1} Hz"
+        );
+        assert!(
+            (f2 - 1600.0).abs() < 85.0,
+            "sr={sr}: expected F2 ≈ 1600 Hz, got {f2:.1} Hz"
+        );
+        assert!(
+            (f3 - 2600.0).abs() < 110.0,
+            "sr={sr}: expected F3 ≈ 2600 Hz, got {f3:.1} Hz"
+        );
+    }
+
+    // 2. Child high-formant vowel (F0=260 Hz, F1=780 Hz, F2=2350 Hz, F3=3950 Hz) with max_formant_hz=8000
+    let child_cfg = AcousticConfig {
+        pitch_floor_hz: 120.0,
+        pitch_ceiling_hz: 600.0,
+        max_formant_hz: 8000.0,
+        ..AcousticConfig::default()
+    };
+    for sr in [44_100u32, 48_000u32] {
+        let child_vowel = synthesize_three_formant_vowel(
+            sr,
+            260.0,
+            0.50,
+            [(780.0, 80.0), (2350.0, 120.0), (3950.0, 160.0)],
+        );
+        let analysis = analyze_acoustics_with_config(child_vowel, sr, 0.0, &child_cfg)
+            .expect("child 8 kHz formant analysis");
+        let frames: Vec<&[f64]> = analysis
+            .formant_track
+            .iter()
+            .filter(|fp| fp.freqs.len() == 3)
+            .map(|fp| fp.freqs.as_slice())
+            .collect();
+        assert!(
+            frames.len() >= 12,
+            "child sr={sr}: expected >= 12 3-formant frames, got {}",
+            frames.len()
+        );
+        let f1 = median_f64(frames.iter().map(|f| f[0]).collect());
+        let f2 = median_f64(frames.iter().map(|f| f[1]).collect());
+        let f3 = median_f64(frames.iter().map(|f| f[2]).collect());
+        assert!(
+            (f1 - 780.0).abs() < 90.0,
+            "child sr={sr}: expected F1 ≈ 780 Hz, got {f1:.1} Hz"
+        );
+        assert!(
+            (f2 - 2350.0).abs() < 130.0,
+            "child sr={sr}: expected F2 ≈ 2350 Hz, got {f2:.1} Hz"
+        );
+        assert!(
+            (f3 - 3950.0).abs() < 160.0,
+            "child sr={sr}: expected F3 ≈ 3950 Hz, got {f3:.1} Hz"
+        );
+    }
+}
+
+#[test]
+fn test_short_slice_28_to_40ms_f0_pitch_window_resolution_and_nsdf_mpm() {
+    // 1. Short Mandarin neutral/checked-tone slices (28 ms, 33 ms, 40 ms) must extract accurate F0
+    for &(sr, dur_sec, target_f0) in &[
+        (16_000u32, 0.028_f64, 165.0_f64),
+        (16_000u32, 0.033_f64, 210.0_f64),
+        (44_100u32, 0.028_f64, 190.0_f64),
+        (48_000u32, 0.040_f64, 135.0_f64),
+    ] {
+        // Use truncating `as usize` as well to catch 1-sample rounding boundary at 44.1 kHz
+        let n = (sr as f64 * dur_sec) as usize;
+        let mut samples = synthesize_harmonic_tone(sr, target_f0, dur_sec + 0.005, 5);
+        samples.truncate(n);
+        let analysis = analyze_pcm_f32(samples, sr, 0.0).expect("analyze short slice");
+        let voiced: Vec<f64> = analysis.pitch_track.iter().filter_map(|p| p.f0).collect();
+        assert!(
+            !voiced.is_empty(),
+            "short slice dur={dur_sec:.3}s at sr={sr} returned empty voiced pitch_track"
+        );
+        let med = median_f64(voiced);
+        assert!(
+            (med - target_f0).abs() < 4.0,
+            "short slice dur={dur_sec:.3}s sr={sr}: expected {target_f0} Hz, got {med:.2} Hz"
+        );
+    }
+
+    // 2. Explicit `pitch_window_sec` must genuinely change temporal resolution & frame count
+    let sr = 16_000u32;
+    let clip = synthesize_harmonic_tone(sr, 200.0, 0.30, 4);
+    let cfg_fast = AcousticConfig {
+        pitch_window_sec: 0.018,
+        pitch_hop_sec: 0.005,
+        ..AcousticConfig::default()
+    };
+    let cfg_slow = AcousticConfig {
+        pitch_window_sec: 0.048,
+        pitch_hop_sec: 0.005,
+        ..AcousticConfig::default()
+    };
+    let an_fast = analyze_acoustics_with_config(clip.clone(), sr, 0.0, &cfg_fast).unwrap();
+    let an_slow = analyze_acoustics_with_config(clip, sr, 0.0, &cfg_slow).unwrap();
+    assert!(
+        an_fast.pitch_track.len() > an_slow.pitch_track.len() + 4,
+        "smaller pitch_window_sec must yield more frames: fast={} vs slow={}",
+        an_fast.pitch_track.len(),
+        an_slow.pitch_track.len()
+    );
+    assert!(
+        an_fast.pitch_track[0].t < an_slow.pitch_track[0].t - 0.010,
+        "smaller pitch_window_sec must start earlier: fast_t0={} vs slow_t0={}",
+        an_fast.pitch_track[0].t,
+        an_slow.pitch_track[0].t
+    );
+
+    // 3. NSDF mainlobe zero-crossing & max_peak un-masking on low-F0 dull voice (82 Hz) with
+    //    shimmer/noise where nsdf[T0] (~0.64) is weaker than the broad zero-lag mainlobe at min_lag (~0.95)
+    let n_low = (sr as f64 * 0.45) as usize;
+    let mut rng_state = 0x1234_5678_u64;
+    let mut low_voice = Vec::with_capacity(n_low);
+    for i in 0..n_low {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let white = (((rng_state >> 33) as f64) / (u32::MAX as f64)) - 0.5;
+        let t = i as f64 / sr as f64;
+        // 82 Hz fundamental + fast 41 Hz sub-envelope shimmer + band noise so period peak ~0.65 < mainlobe skirt
+        let env = 1.0 + 0.32 * (2.0 * PI * 27.0 * t).sin();
+        let sig = env * (2.0 * PI * 82.0 * t).sin() + 0.42 * white;
+        low_voice.push((sig * 0.4) as f32);
+    }
+    let an_low = analyze_pcm_f32(low_voice, sr, 0.0).expect("analyze noisy 82 Hz voice");
+    let v_low: Vec<f64> = an_low.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(
+        v_low.len() >= 15,
+        "expected >= 15 voiced frames on noisy 82 Hz voice without mainlobe masking, got {}",
+        v_low.len()
+    );
+    let med_low = median_f64(v_low);
+    assert!(
+        (med_low - 82.0).abs() < 4.0,
+        "expected ~82 Hz (no mainlobe fake high-F0 jump), got {med_low:.2} Hz"
+    );
+
+    // 4. Low-F0 (72 Hz glottal vowel) intensity contour ripple suppression (< 0.35 dB peak-to-peak)
+    let low_glottal = synthesize_three_formant_vowel(
+        sr,
+        72.0,
+        0.50,
+        [(520.0, 65.0), (1500.0, 95.0), (2500.0, 125.0)],
+    );
+    let int_pts = compute_intensity_track(&low_glottal, sr, 0.0, 0.032, 0.005);
+    assert!(int_pts.len() >= 20);
+    let min_db = int_pts.iter().map(|p| p.db).fold(f64::INFINITY, f64::min);
+    let max_db = int_pts
+        .iter()
+        .map(|p| p.db)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (max_db - min_db) < 0.35,
+        "72 Hz glottal vowel intensity ripple should be < 0.35 dB with widened Praat Gaussian window, got {:.3} dB",
+        max_db - min_db
+    );
+}
+
+fn build_extensible_fmt_chunk(
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    valid_bits: u16,
+    subformat_guid: [u8; 16],
+) -> [u8; 40] {
+    let mut fmt = [0u8; 40];
+    let block_align = channels * (bits_per_sample / 8);
+    let byte_rate = sample_rate * (block_align as u32);
+    fmt[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    fmt[2..4].copy_from_slice(&channels.to_le_bytes());
+    fmt[4..8].copy_from_slice(&sample_rate.to_le_bytes());
+    fmt[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+    fmt[12..14].copy_from_slice(&block_align.to_le_bytes());
+    fmt[14..16].copy_from_slice(&bits_per_sample.to_le_bytes());
+    fmt[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize = 22
+    fmt[18..20].copy_from_slice(&valid_bits.to_le_bytes());
+    fmt[20..24].copy_from_slice(&0x3u32.to_le_bytes()); // dwChannelMask
+    fmt[24..40].copy_from_slice(&subformat_guid);
+    fmt
+}
+
+#[test]
+fn test_wav_extensible_guid_validation_and_multichannel_float_downmix_no_overflow() {
+    let guid_pcm: [u8; 16] = [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+    let guid_float: [u8; 16] = [
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B,
+        0x71,
+    ];
+
+    // 1. Spoofed SubFormat GUID matching first 2 bytes (01 00 / 03 00) but proprietary tail must fail
+    let mut spoofed_guid = guid_pcm;
+    spoofed_guid[15] ^= 0xFF;
+    let bad_fmt = build_extensible_fmt_chunk(1, 16_000, 16, 16, spoofed_guid);
+    let bad_wav = build_minimal_wav_with_chunks(&[(b"fmt ", 40, &bad_fmt), (b"data", 4, &[0u8; 4])]);
+    assert!(
+        matches!(decode_wav_bytes(&bad_wav), Err(DspError::InvalidAudio(_))),
+        "spoofed SubFormat GUID must be rejected"
+    );
+
+    // 2. Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk (< 40 bytes, e.g. 28 bytes) must fail
+    let trunc_wav =
+        build_minimal_wav_with_chunks(&[(b"fmt ", 28, &bad_fmt[..28]), (b"data", 4, &[0u8; 4])]);
+    assert!(
+        matches!(decode_wav_bytes(&trunc_wav), Err(DspError::InvalidAudio(_))),
+        "truncated <40-byte extensible fmt chunk must be rejected"
+    );
+
+    // 3. Invalid wValidBitsPerSample (0 or > bits_per_sample) must fail
+    let zero_valid_fmt = build_extensible_fmt_chunk(1, 16_000, 24, 0, guid_pcm);
+    let zero_valid_wav = build_minimal_wav_with_chunks(&[
+        (b"fmt ", 40, &zero_valid_fmt),
+        (b"data", 6, &[0u8; 6]),
+    ]);
+    assert!(matches!(
+        decode_wav_bytes(&zero_valid_wav),
+        Err(DspError::InvalidAudio(_))
+    ));
+
+    let over_valid_fmt = build_extensible_fmt_chunk(1, 16_000, 24, 32, guid_pcm);
+    let over_valid_wav = build_minimal_wav_with_chunks(&[
+        (b"fmt ", 40, &over_valid_fmt),
+        (b"data", 6, &[0u8; 6]),
+    ]);
+    assert!(matches!(
+        decode_wav_bytes(&over_valid_wav),
+        Err(DspError::InvalidAudio(_))
+    ));
+
+    // 4. Valid 24-bit in 32-bit container WAVE_FORMAT_EXTENSIBLE PCM (MSB-aligned)
+    let pcm24_in_32_fmt = build_extensible_fmt_chunk(1, 48_000, 32, 24, guid_pcm);
+    let half_pos_i32: i32 = 4_194_304 << 8; // +0.5 FS in 24-bit MSB-aligned 32-bit container
+    let half_neg_i32: i32 = -4_194_304 << 8; // -0.5 FS
+    let mut data_24_in_32 = Vec::new();
+    data_24_in_32.extend_from_slice(&half_pos_i32.to_le_bytes());
+    data_24_in_32.extend_from_slice(&half_neg_i32.to_le_bytes());
+    let ok_pcm_wav = build_minimal_wav_with_chunks(&[
+        (b"fmt ", 40, &pcm24_in_32_fmt),
+        (b"data", data_24_in_32.len() as u32, &data_24_in_32),
+    ]);
+    let dec_pcm = decode_wav_bytes(&ok_pcm_wav).expect("decode 24-in-32 extensible PCM");
+    assert_eq!(dec_pcm.mono.len(), 2);
+    assert!((dec_pcm.mono[0] - 0.5).abs() < 1e-6);
+    assert!((dec_pcm.mono[1] + 0.5).abs() < 1e-6);
+
+    // 5. 4-channel 32-bit IEEE Float with near-f32::MAX values (`3.0e38`) + NaN must NOT overflow to +-Inf
+    let flt32_fmt = build_extensible_fmt_chunk(4, 48_000, 32, 32, guid_float);
+    let mut flt32_data = Vec::new();
+    // Frame 0: four channels of 3.0e38_f32 (naive f32 sum = +Inf, f64 downmix = 3.0e38_f32)
+    for _ in 0..4 {
+        flt32_data.extend_from_slice(&3.0e38_f32.to_le_bytes());
+    }
+    // Frame 1: three channels of -3.0e38_f32 and one NaN (expected = -2.25e38_f32)
+    for _ in 0..3 {
+        flt32_data.extend_from_slice(&(-3.0e38_f32).to_le_bytes());
+    }
+    flt32_data.extend_from_slice(&f32::NAN.to_le_bytes());
+
+    let flt32_wav = build_minimal_wav_with_chunks(&[
+        (b"fmt ", 40, &flt32_fmt),
+        (b"data", flt32_data.len() as u32, &flt32_data),
+    ]);
+    let dec_f32 = decode_wav_bytes(&flt32_wav).expect("decode 4ch f32 extensible");
+    assert_eq!(dec_f32.mono.len(), 2);
+    assert!(
+        dec_f32.mono.iter().all(|v| v.is_finite()),
+        "multi-channel large f32 downmix must stay finite: {:?}",
+        dec_f32.mono
+    );
+    assert!((dec_f32.mono[0] - 3.0e38_f32).abs() < 1.0e32);
+    assert!((dec_f32.mono[1] + 2.25e38_f32).abs() < 1.0e32);
+
+    // 6. 4-channel 64-bit IEEE Float with 3.0e38_f64 and extreme 1e100_f64 must never emit Inf/NaN
+    let flt64_fmt = build_extensible_fmt_chunk(4, 48_000, 64, 64, guid_float);
+    let mut flt64_data = Vec::new();
+    for _ in 0..4 {
+        flt64_data.extend_from_slice(&3.0e38_f64.to_le_bytes());
+    }
+    for _ in 0..4 {
+        flt64_data.extend_from_slice(&1.0e100_f64.to_le_bytes());
+    }
+    let flt64_wav = build_minimal_wav_with_chunks(&[
+        (b"fmt ", 40, &flt64_fmt),
+        (b"data", flt64_data.len() as u32, &flt64_data),
+    ]);
+    let dec_f64 = decode_wav_bytes(&flt64_wav).expect("decode 4ch f64 extensible");
+    assert_eq!(dec_f64.mono.len(), 2);
+    assert!(dec_f64.mono.iter().all(|v| v.is_finite()));
+    assert!((dec_f64.mono[0] - 3.0e38_f32).abs() < 1.0e32);
+    assert_eq!(dec_f64.mono[1], 0.0);
+}
+
+#[test]
+fn test_nan_inf_sample_immunity_in_iir_preemphasis_and_full_pipeline() {
+    // 1. Direct pre_emphasis NaN/Inf check
+    let mut raw_pe = vec![0.2_f32; 32];
+    raw_pe[5] = f32::NAN;
+    raw_pe[12] = f32::INFINITY;
+    raw_pe[20] = f32::NEG_INFINITY;
+    let pre = pre_emphasis(&raw_pe, 16_000);
+    assert_eq!(pre.len(), 32);
+    assert!(
+        pre.iter().all(|v| v.is_finite()),
+        "pre_emphasis must never propagate NaN/Inf: {pre:?}"
+    );
+
+    // 2. Direct lowpass_zero_phase_butterworth_2nd NaN/Inf check
+    let mut lp_buf: Vec<f64> = (0..256)
+        .map(|i| (2.0 * PI * 250.0 * (i as f64) / 16_000.0).sin())
+        .collect();
+    lp_buf[64] = f64::NAN;
+    lp_buf[128] = f64::INFINITY;
+    lp_buf[192] = f64::NEG_INFINITY;
+    let mut lp_tmp = vec![0.0_f64; 256];
+    lowpass_zero_phase_butterworth_2nd(&mut lp_buf, &mut lp_tmp, 16_000.0, 1700.0);
+    assert!(
+        lp_buf.iter().all(|v| v.is_finite()),
+        "Butterworth IIR must clear NaN/Inf without poisoning frame state"
+    );
+    assert!(
+        lp_buf[30..50].iter().any(|&v| v.abs() > 0.5),
+        "clean passband signal around single NaN spike must be preserved"
+    );
+
+    // 3. Full acoustic + spectrogram pipeline with isolated NaN / +-Inf spikes
+    let sr = 16_000u32;
+    let mut vowel = synthesize_three_formant_vowel(
+        sr,
+        140.0,
+        0.55,
+        [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+    );
+    vowel[1000] = f32::NAN;
+    vowel[3000] = f32::INFINITY;
+    vowel[5000] = f32::NEG_INFINITY;
+
+    let analysis = analyze_pcm_f32(vowel, sr, 0.0).expect("analyze with NaN/Inf spikes");
+    assert!(analysis.spec_max_db.is_finite());
+    assert!(analysis.peak_amplitude.is_finite());
+    assert!(analysis
+        .pitch_track
+        .iter()
+        .all(|p| p.t.is_finite() && p.f0.map_or(true, f64::is_finite)));
+    assert!(analysis
+        .formant_track
+        .iter()
+        .all(|f| f.t.is_finite() && f.freqs.iter().all(|v| v.is_finite())));
+    assert!(analysis
+        .intensity_track
+        .iter()
+        .all(|p| p.t.is_finite() && p.db.is_finite()));
+
+    let voiced_f0: Vec<f64> = analysis.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(voiced_f0.len() >= 15);
+    assert!((median_f64(voiced_f0) - 140.0).abs() < 4.0);
+
+    let segs = vec![LinearSeg {
+        x0: 0.0,
+        x1: 120.0,
+        t0: 0.02,
+        t1: 0.50,
+        collapsed: false,
+    }];
+    let grid = compute_spectrogram_grid(&analysis, &segs, 0.0, 120.0, 5000.0, 60, 30, 55.0, true);
+    assert_eq!(grid.len(), 60 * 30);
+    assert!(grid.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+    let (w, h, rgba) =
+        render_spectrogram_rgba(&analysis, &segs, 0.0, 120.0, 60.0, 5000.0, 1.0, 55.0, "viridis");
+    assert_eq!(rgba.len(), (w * h * 4) as usize);
+}
+
+#[test]
+fn test_scientific_palettes_nyquist_and_collapsed_gap_white_blanking_and_empty_grid() {
+    // 1. 8 kHz audio (Nyquist = 4 kHz) rendered up to max_freq = 8 kHz with a collapsed gap [x=40..60]
+    let sr = 8000u32;
+    let n = (sr as f64 * 0.6) as usize;
+    // Digital silence so active in-band cells have 0.0 normalized energy!
+    let silent_samples = vec![0.0_f32; n];
+    let analysis = analyze_pcm_f32(silent_samples, sr, 0.0).expect("analyze silent 8k");
+
+    let segs = vec![
+        LinearSeg {
+            x0: 0.0,
+            x1: 40.0,
+            t0: 0.05,
+            t1: 0.25,
+            collapsed: false,
+        },
+        LinearSeg {
+            x0: 40.0,
+            x1: 60.0,
+            t0: 0.25,
+            t1: 0.35,
+            collapsed: true,
+        },
+        LinearSeg {
+            x0: 60.0,
+            x1: 100.0,
+            t0: 0.35,
+            t1: 0.55,
+            collapsed: false,
+        },
+    ];
+
+    for palette in ["viridis", "inferno", "magma"] {
+        let lut = build_palette_lut(palette);
+        let floor_rgba = lut[0];
+        assert_ne!(
+            floor_rgba,
+            [255, 255, 255, 255],
+            "{palette} lut[0] must be dark floor color, not paper white"
+        );
+
+        let (w, h, rgba) =
+            render_spectrogram_rgba(&analysis, &segs, 0.0, 100.0, 80.0, 8000.0, 1.0, 55.0, palette);
+        assert_eq!((w, h), (100, 80));
+
+        // Above-Nyquist rows (y = 0..39 => freq > 4000 Hz) must be paper white [255, 255, 255, 255] everywhere
+        for y in 0..39usize {
+            for x in 0..100usize {
+                let off = (y * 100 + x) * 4;
+                assert_eq!(
+                    &rgba[off..off + 4],
+                    &[255, 255, 255, 255],
+                    "{palette}: above-Nyquist pixel ({x}, {y}) must be paper white"
+                );
+            }
+        }
+
+        // Collapsed gap columns (x = 42..58) in below-Nyquist row (y = 60 => ~1924 Hz) must ALSO be paper white
+        for x in 42..58usize {
+            let off = (60 * 100 + x) * 4;
+            assert_eq!(
+                &rgba[off..off + 4],
+                &[255, 255, 255, 255],
+                "{palette}: collapsed gap pixel ({x}, 60) must be paper white"
+            );
+        }
+
+        // Active valid silent region (x = 20, y = 60 => below Nyquist, active segment, zero energy)
+        // must render the scientific palette's true dark floor `lut[0]`!
+        let active_off = (60 * 100 + 20) * 4;
+        assert_eq!(
+            &rgba[active_off..active_off + 4],
+            &floor_rgba,
+            "{palette}: active silent in-band pixel must render lut[0], got {:?}",
+            &rgba[active_off..active_off + 4]
+        );
+    }
+
+    // 2. Empty audio contract in compute_spectrogram_grid returns zero-filled grid of `cols * rows`
+    let empty_analysis = analyze_pcm_f32(Vec::new(), 16_000, 0.0).expect("analyze empty");
+    let empty_grid =
+        compute_spectrogram_grid(&empty_analysis, &segs, 0.0, 100.0, 5000.0, 32, 16, 55.0, true);
+    assert_eq!(empty_grid.len(), 32 * 16);
+    assert!(empty_grid.iter().all(|&v| v == 0.0));
+
+    // 3. Extreme coordinate difference overflow (`seg.x0 - band_origin_x` -> +-Inf) must not produce NaN
+    let extreme_segs = vec![LinearSeg {
+        x0: -1.0e308,
+        x1: 1.0e308,
+        t0: 0.05,
+        t1: 0.50,
+        collapsed: false,
+    }];
+    let ext_grid = compute_spectrogram_grid(
+        &analysis,
+        &extreme_segs,
+        1.0e308,
+        100.0,
+        8000.0,
+        32,
+        16,
+        55.0,
+        true,
+    );
+    assert_eq!(ext_grid.len(), 32 * 16);
+    assert!(ext_grid.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_adaptive_blip_pruning_by_hop_and_nsdf_positive_valley_fallback() {
+    let sr = 16_000u32;
+
+    // 1. A legitimate ~55 ms voiced syllable embedded in 0.45 s of silence at 15 ms hop (3-4 frames)
+    //    must survive adaptive physical-duration pruning (hardcoded `< 6` frames previously wiped it out!)
+    let total_n = (sr as f64 * 0.45) as usize;
+    let mut syllable_in_silence = vec![0.0_f32; total_n];
+    let syl = synthesize_harmonic_tone(sr, 210.0, 0.060, 4);
+    let offset_idx = (sr as f64 * 0.18) as usize;
+    syllable_in_silence[offset_idx..offset_idx + syl.len()].copy_from_slice(&syl);
+
+    let coarse_hop_cfg = AcousticConfig {
+        pitch_hop_sec: 0.015,
+        ..AcousticConfig::default()
+    };
+    let an_coarse =
+        analyze_acoustics_with_config(syllable_in_silence, sr, 0.0, &coarse_hop_cfg).unwrap();
+    let voiced_coarse: Vec<f64> = an_coarse.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(
+        voiced_coarse.len() >= 2,
+        "60 ms syllable at 15 ms hop (~3-4 frames) must survive adaptive pruning, got {} frames",
+        voiced_coarse.len()
+    );
+    assert!((median_f64(voiced_coarse) - 210.0).abs() < 5.0);
+
+    // 2. Strong sub-harmonic / slow baseline drift keeping NSDF strictly > 0 across lags must fall back
+    //    to the first significant local valley and still recover accurate F0
+    let n_sub = (sr as f64 * 0.40) as usize;
+    let mut sub_drift = Vec::with_capacity(n_sub);
+    for i in 0..n_sub {
+        let t = i as f64 / sr as f64;
+        // 24 Hz slow drift (< pitch_floor) keeps 28ms window NSDF > 0 while 240 Hz tone rides on top
+        let s = 0.55 * (2.0 * PI * 24.0 * t).sin() + 0.42 * (2.0 * PI * 240.0 * t).sin();
+        sub_drift.push(s as f32);
+    }
+    let an_sub = analyze_pcm_f32(sub_drift, sr, 0.0).expect("analyze subharmonic drift + 240 Hz");
+    let voiced_sub: Vec<f64> = an_sub.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(
+        voiced_sub.len() >= 15,
+        "expected >= 15 voiced frames via NSDF local-valley fallback, got {}",
+        voiced_sub.len()
+    );
+    let med_sub = median_f64(voiced_sub);
+    assert!(
+        (med_sub - 240.0).abs() < 6.0,
+        "expected ~240 Hz via local-valley fallback, got {med_sub:.2} Hz"
+    );
 }

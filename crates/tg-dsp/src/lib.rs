@@ -107,7 +107,7 @@ struct CachedSpecMatrix {
 }
 
 struct SessionEntry {
-    analysis: AudioAnalysis,
+    analysis: Arc<AudioAnalysis>,
     global_energy_profile: Option<tg_core::nn::GlobalEnergyProfile>,
     spec_cache: HashMap<SpecCacheKey, Arc<CachedSpecMatrix>>,
     spec_cache_order: VecDeque<SpecCacheKey>,
@@ -117,7 +117,7 @@ struct SessionEntry {
 impl SessionEntry {
     fn new(analysis: AudioAnalysis) -> Self {
         Self {
-            analysis,
+            analysis: Arc::new(analysis),
             global_energy_profile: None,
             spec_cache: HashMap::new(),
             spec_cache_order: VecDeque::new(),
@@ -236,13 +236,17 @@ pub fn with_session<R, F>(session_id: u32, f: F) -> Result<R, DspError>
 where
     F: FnOnce(&AudioAnalysis) -> R,
 {
-    let guard = session_store()
-        .lock()
-        .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
-    match guard.sessions.get(&session_id) {
-        Some(entry) => Ok(f(&entry.analysis)),
-        None => Err(DspError::SessionNotFound(session_id)),
-    }
+    let analysis = {
+        let guard = session_store()
+            .lock()
+            .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+        guard
+            .sessions
+            .get(&session_id)
+            .map(|entry| Arc::clone(&entry.analysis))
+            .ok_or(DspError::SessionNotFound(session_id))?
+    };
+    Ok(f(&analysis))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,7 +317,7 @@ pub fn session_render_spectrogram_rgba(
         segs,
     );
 
-    let matrix = {
+    let cached_or_analysis = {
         let mut guard = session_store()
             .lock()
             .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
@@ -323,10 +327,17 @@ pub fn session_render_spectrogram_rgba(
             .ok_or(DspError::SessionNotFound(session_id))?;
         if let Some(cached) = entry.spec_cache.get(&key) {
             entry.spec_cache_hits += 1;
-            Arc::clone(cached)
+            Ok(Arc::clone(cached))
         } else {
+            Err(Arc::clone(&entry.analysis))
+        }
+    };
+
+    let matrix = match cached_or_analysis {
+        Ok(cached) => cached,
+        Err(analysis) => {
             let (width, height, values) = compute_spectrogram_raster_matrix(
-                &entry.analysis,
+                &analysis,
                 segs,
                 band_origin_x,
                 band_content_w,
@@ -340,7 +351,11 @@ pub fn session_render_spectrogram_rgba(
                 height,
                 values,
             });
-            entry.insert_spec_cache(key, Arc::clone(&arc));
+            if let Ok(mut guard) = session_store().lock() {
+                if let Some(entry) = guard.sessions.get_mut(&session_id) {
+                    entry.insert_spec_cache(key, Arc::clone(&arc));
+                }
+            }
             arc
         }
     };
@@ -401,7 +416,7 @@ pub fn session_compute_contours(
         segs,
     );
 
-    let grid = {
+    let cached_or_analysis = {
         let mut guard = session_store()
             .lock()
             .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
@@ -411,10 +426,17 @@ pub fn session_compute_contours(
             .ok_or(DspError::SessionNotFound(session_id))?;
         if let Some(cached) = entry.spec_cache.get(&key) {
             entry.spec_cache_hits += 1;
-            Arc::clone(cached)
+            Ok(Arc::clone(cached))
         } else {
+            Err(Arc::clone(&entry.analysis))
+        }
+    };
+
+    let grid = match cached_or_analysis {
+        Ok(cached) => cached,
+        Err(analysis) => {
             let values = compute_spectrogram_grid(
-                &entry.analysis,
+                &analysis,
                 segs,
                 band_origin_x,
                 band_content_w,
@@ -429,7 +451,11 @@ pub fn session_compute_contours(
                 height: rows as u32,
                 values,
             });
-            entry.insert_spec_cache(key, Arc::clone(&arc));
+            if let Ok(mut guard) = session_store().lock() {
+                if let Some(entry) = guard.sessions.get_mut(&session_id) {
+                    entry.insert_spec_cache(key, Arc::clone(&arc));
+                }
+            }
             arc
         }
     };
@@ -477,27 +503,38 @@ pub struct SessionPcmWindow {
 }
 
 /// Extract a padded mono PCM slice for audio-relative `[start_sec, end_sec]` from an active session.
-/// Copies only the requested chunk window and immediately releases the session mutex so concurrent
-/// spectrogram/waveform requests are never blocked during neural inference.
+/// Clones `Arc<AudioAnalysis>` under a brief lock, computes any uncached `GlobalEnergyProfile` and
+/// window copy outside the mutex, and writes the profile back if the session still exists.
 pub fn session_pcm_window(
     session_id: u32,
     start_sec: f64,
     end_sec: f64,
     pad_sec: f64,
 ) -> Result<SessionPcmWindow, DspError> {
-    let mut guard = session_store()
-        .lock()
-        .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
-    let entry = guard
-        .sessions
-        .get_mut(&session_id)
-        .ok_or(DspError::SessionNotFound(session_id))?;
+    let (analysis, cached_profile) = {
+        let guard = session_store()
+            .lock()
+            .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+        let entry = guard
+            .sessions
+            .get(&session_id)
+            .ok_or(DspError::SessionNotFound(session_id))?;
+        (Arc::clone(&entry.analysis), entry.global_energy_profile)
+    };
 
-    let global_profile = *entry.global_energy_profile.get_or_insert_with(|| {
-        tg_core::nn::prescan_global_energy_profile(&entry.analysis.raw, entry.analysis.sample_rate)
-    });
+    let global_profile = match cached_profile {
+        Some(prof) => prof,
+        None => {
+            let prof = tg_core::nn::prescan_global_energy_profile(&analysis.raw, analysis.sample_rate);
+            if let Ok(mut guard) = session_store().lock() {
+                if let Some(entry) = guard.sessions.get_mut(&session_id) {
+                    entry.global_energy_profile = Some(prof);
+                }
+            }
+            prof
+        }
+    };
 
-    let analysis = &entry.analysis;
     let sr = analysis.sample_rate;
     let len = analysis.raw.len();
     if sr == 0 || len == 0 {

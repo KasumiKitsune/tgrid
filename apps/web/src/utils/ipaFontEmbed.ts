@@ -146,7 +146,7 @@ export async function buildEmbeddedFontCss(variants: IpaFontVariant[]): Promise<
     const dataUri = await resolveFontDataUri(variant);
     if (!dataUri) continue;
     blocks.push(
-      `@font-face{font-family:"${FONT_FAMILY_NAME[variant]}";src:url("${dataUri}") format("woff2");font-weight:100 900;font-style:normal;}`
+      `@font-face{font-family:"${FONT_FAMILY_NAME[variant]}";src:url("${dataUri}") format("woff2");font-weight:400;font-style:normal;}`
     );
   }
   if (blocks.length === 0) return '';

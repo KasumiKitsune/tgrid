@@ -35,12 +35,13 @@ impl Default for FinetuneIntensity {
 }
 
 impl FinetuneIntensity {
-    /// Returns `(total_epochs, base_lr, l2_anchor_lambda)`.
+    /// Returns `(total_epochs, base_lr, l2_anchor_lambda)` calibrated for decoupled AdamW
+    /// (`w -= lr * lambda * (w - w_pretrained)` per step) to prevent few-shot catastrophic forgetting.
     pub fn hyperparams(self) -> (usize, f32, f32) {
         match self {
-            FinetuneIntensity::Conservative => (12, 8e-4, 2e-2),
-            FinetuneIntensity::Balanced => (20, 1.2e-3, 1e-2),
-            FinetuneIntensity::Thorough => (30, 1.8e-3, 5e-3),
+            FinetuneIntensity::Conservative => (12, 8e-4, 2.5),
+            FinetuneIntensity::Balanced => (20, 1.2e-3, 1.0),
+            FinetuneIntensity::Thorough => (30, 1.8e-3, 0.4),
         }
     }
 }
@@ -1207,10 +1208,20 @@ impl SegFinetuneSession {
                 }
                 let duration = (t_len as f64) * 0.010;
                 let (trunk, full_logits) = self.base_net.forward_trunk_and_logits(&feats.data, t_len);
-                debug_assert_eq!(trunk.len(), t_len * trunk_dim);
-                debug_assert_eq!(full_logits.len(), t_len * SEG_V2_OUT_DIM);
+                let req_trunk = t_len
+                    .checked_mul(trunk_dim)
+                    .ok_or_else(|| "SegNetV2 trunk buffer length overflow".to_string())?;
+                let req_logits = t_len
+                    .checked_mul(SEG_V2_OUT_DIM)
+                    .ok_or_else(|| "SegNetV2 logits buffer length overflow".to_string())?;
+                if trunk.len() < req_trunk || full_logits.len() < req_logits {
+                    return Err("SegNetV2 forward_trunk_and_logits returned truncated/empty output".to_string());
+                }
 
-                let mut teacher_logits = Vec::with_capacity(t_len * 3);
+                let teach_cap = t_len
+                    .checked_mul(3)
+                    .ok_or_else(|| "teacher logits length overflow".to_string())?;
+                let mut teacher_logits = Vec::with_capacity(teach_cap);
                 for t in 0..t_len {
                     let row = &full_logits[t * SEG_V2_OUT_DIM..t * SEG_V2_OUT_DIM + 3];
                     teacher_logits.extend_from_slice(row);
@@ -1276,6 +1287,17 @@ impl SegFinetuneSession {
                     let chunk_t = feats.num_frames;
                     let (chunk_trunk, chunk_full_logits) =
                         self.base_net.forward_trunk_and_logits(&feats.data, chunk_t);
+                    let req_ct = chunk_t.checked_mul(trunk_dim);
+                    let req_cl = chunk_t.checked_mul(SEG_V2_OUT_DIM);
+                    if chunk_t == 0
+                        || req_ct.is_none_or(|r| chunk_trunk.len() < r)
+                        || req_cl.is_none_or(|r| chunk_full_logits.len() < r)
+                    {
+                        let need = f_hi - f_lo;
+                        trunk.resize(trunk.len() + need * trunk_dim, 0.0);
+                        teacher_logits.resize(teacher_logits.len() + need * 3, 0.0);
+                        continue;
+                    }
                     let offset = f_lo - pad_f_lo;
                     let max_f = chunk_t.saturating_sub(1);
                     for local_idx in 0..(f_hi - f_lo) {
@@ -1580,10 +1602,199 @@ impl SegFinetuneSession {
             }
         }
 
+        let count_valid_bounds = |s: &SegCachedSample, bounds: &[f64], lo: usize, hi: usize| -> usize {
+            let t_lo = (lo as f64) * 0.010;
+            let t_hi = (hi as f64) * 0.010;
+            bounds
+                .iter()
+                .filter(|&&b| {
+                    if b < t_lo || b > t_hi {
+                        return false;
+                    }
+                    let f = ((b * 100.0).floor() as usize).min(s.num_frames.saturating_sub(1));
+                    s.valid_mask.get(f).copied().unwrap_or(false)
+                })
+                .count()
+        };
+
+        // Pick an intra-sample `(train_lo..train_hi, val_lo..val_hi)` split with guard gap that
+        // strictly preserves >= 1 positive boundary in train for each active head present on `s`,
+        // while preferring splits where `val` also contains >= 1 ground-truth boundary.
+        let pick_seg_frame_split = |s: &SegCachedSample,
+                                    first_v: usize,
+                                    last_v: usize,
+                                    req_val_phone: bool,
+                                    req_val_syl: bool|
+         -> Option<((usize, usize), (usize, usize))> {
+            let span = last_v.saturating_sub(first_v) + 1;
+            if span < 12 {
+                return None;
+            }
+            let val_len = (((span as f64) * 0.20).round().max(10.0) as usize)
+                .min(span / 3)
+                .max(4);
+            let guard = (span / 8).min(200).min(span.saturating_sub(val_len + 4));
+            let small_val = (span / 5).clamp(4, val_len);
+            let small_guard = (guard / 2).max(2).min(span.saturating_sub(small_val + 4));
+
+            let tail_val_hi = (last_v + 1).min(s.num_frames);
+            let tail_val_lo = tail_val_hi.saturating_sub(val_len);
+            let tail_train_hi = tail_val_lo.saturating_sub(guard);
+
+            let head_val_lo = first_v;
+            let head_val_hi = (first_v + val_len).min(s.num_frames);
+            let head_train_lo = (head_val_hi + guard).min(s.num_frames);
+
+            let compact_val_lo = tail_val_hi.saturating_sub(small_val);
+            let compact_train_hi = compact_val_lo.saturating_sub(small_guard);
+
+            let candidates = [
+                ((0usize, tail_train_hi), (tail_val_lo, tail_val_hi)),
+                ((head_train_lo, s.num_frames), (head_val_lo, head_val_hi)),
+                ((0usize, compact_train_hi), (compact_val_lo, tail_val_hi)),
+            ];
+
+            let mut best: Option<(((usize, usize), (usize, usize)), usize)> = None;
+            for &(tr, vl) in &candidates {
+                if tr.1 <= tr.0 || vl.1 <= vl.0 {
+                    continue;
+                }
+                if !s.valid_mask[tr.0..tr.1].iter().any(|&v| v)
+                    || !s.valid_mask[vl.0..vl.1].iter().any(|&v| v)
+                {
+                    continue;
+                }
+                let tr_phone_ok = !self.train_phone_active
+                    || !s.has_phone
+                    || count_valid_bounds(s, &s.phone_bounds, tr.0, tr.1) > 0;
+                let tr_syl_ok = !self.train_syl_active
+                    || !s.has_syl
+                    || count_valid_bounds(s, &s.syl_bounds, tr.0, tr.1) > 0;
+                if !tr_phone_ok || !tr_syl_ok {
+                    continue;
+                }
+                let vp = if self.train_phone_active && s.has_phone {
+                    count_valid_bounds(s, &s.phone_bounds, vl.0, vl.1)
+                } else {
+                    0
+                };
+                let vs = if self.train_syl_active && s.has_syl {
+                    count_valid_bounds(s, &s.syl_bounds, vl.0, vl.1)
+                } else {
+                    0
+                };
+                if (req_val_phone && vp == 0) || (req_val_syl && vs == 0) {
+                    continue;
+                }
+                let val_quality = ((vp > 0) as usize) * 4 + ((vs > 0) as usize) * 4 + (vp + vs).min(3);
+                if best.map_or(true, |(_, bq)| val_quality > bq) {
+                    best = Some(((tr, vl), val_quality));
+                }
+            }
+            best.map(|(pair, _)| pair)
+        };
+
+        // Fix lone-head validation blindness: when >= 3 samples split at the sample level leaves
+        // an active head (`phone` or `syl`) with 0 validation boundaries (e.g. only 1 sample in the
+        // corpus had phone annotations, so it stayed in train), carve a guarded validation slice
+        // from that training sample so every active head is genuinely validated without data leakage.
+        if used_sample_level_split {
+            let mut val_phone_gt: usize = self
+                .val_slices
+                .iter()
+                .map(|sl| {
+                    let s = &self.samples[sl.sample_idx];
+                    if self.train_phone_active && s.has_phone {
+                        count_valid_bounds(s, &s.phone_bounds, sl.frame_lo, sl.frame_hi)
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            let mut val_syl_gt: usize = self
+                .val_slices
+                .iter()
+                .map(|sl| {
+                    let s = &self.samples[sl.sample_idx];
+                    if self.train_syl_active && s.has_syl {
+                        count_valid_bounds(s, &s.syl_bounds, sl.frame_lo, sl.frame_hi)
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+
+            let mut carved_sample = vec![false; n_samples];
+            for head_kind in [0u8, 1u8] {
+                let need_carve = if head_kind == 0 {
+                    self.train_phone_active && val_phone_gt == 0
+                } else {
+                    self.train_syl_active && val_syl_gt == 0
+                };
+                if !need_carve {
+                    continue;
+                }
+                for idx in 0..n_samples {
+                    if !train_sample_flags[idx] || val_sample_flags[idx] || carved_sample[idx] {
+                        continue;
+                    }
+                    let s = &self.samples[idx];
+                    if (head_kind == 0 && !s.has_phone) || (head_kind == 1 && !s.has_syl) {
+                        continue;
+                    }
+                    let Some(first_v) = s.valid_mask.iter().position(|&v| v) else {
+                        continue;
+                    };
+                    let last_v = s
+                        .valid_mask
+                        .iter()
+                        .rposition(|&v| v)
+                        .unwrap_or(s.num_frames - 1);
+                    let Some(((tr_lo, tr_hi), (vl_lo, vl_hi))) = pick_seg_frame_split(
+                        s,
+                        first_v,
+                        last_v,
+                        head_kind == 0,
+                        head_kind == 1,
+                    ) else {
+                        continue;
+                    };
+
+                    // Remove non-train frames (guard + carved val slice) from train indices & frame count
+                    let old_valid = s.valid_mask.iter().filter(|&&v| v).count();
+                    let new_train_valid = s.valid_mask[tr_lo..tr_hi].iter().filter(|&&v| v).count();
+                    train_frames_set_count = train_frames_set_count
+                        .saturating_sub(old_valid.saturating_sub(new_train_valid));
+                    self.train_phone_indices
+                        .retain(|&(si, t)| si != idx || (t >= tr_lo && t < tr_hi));
+                    self.train_syl_indices
+                        .retain(|&(si, t)| si != idx || (t >= tr_lo && t < tr_hi));
+
+                    let carved_val_valid = s.valid_mask[vl_lo..vl_hi].iter().filter(|&&v| v).count();
+                    if carved_val_valid > 0 {
+                        self.val_slices.push(SegValSlice {
+                            sample_idx: idx,
+                            frame_lo: vl_lo,
+                            frame_hi: vl_hi,
+                        });
+                        val_frames_count += carved_val_valid;
+                        val_sample_flags[idx] = true;
+                        carved_sample[idx] = true;
+                        if s.has_phone {
+                            val_phone_gt += count_valid_bounds(s, &s.phone_bounds, vl_lo, vl_hi);
+                        }
+                        if s.has_syl {
+                            val_syl_gt += count_valid_bounds(s, &s.syl_bounds, vl_lo, vl_hi);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         if !used_sample_level_split {
-            // 1-2 samples (or < 2 annotated samples, or every annotated sample is the sole
-            // carrier for an active head): hold out last 20% contiguous valid frames with an
-            // adaptive guard gap `(span / 8).min(200)` so 3-5s clips retain ~70% train frames.
+            // 1-2 samples (or < 2 annotated samples): frame-split each sample while guaranteeing
+            // positive ground-truth boundaries remain in the training sub-range.
             for (idx, s) in self.samples.iter().enumerate() {
                 let Some(first_v) = s.valid_mask.iter().position(|&v| v) else {
                     continue;
@@ -1593,9 +1804,11 @@ impl SegFinetuneSession {
                     .iter()
                     .rposition(|&v| v)
                     .unwrap_or(s.num_frames - 1);
-                let span = last_v.saturating_sub(first_v) + 1;
-                if span < 12 {
-                    // Ultra-short sample: keep all valid frames in train
+
+                let Some(((tr_lo, tr_hi), (val_lo, val_hi))) =
+                    pick_seg_frame_split(s, first_v, last_v, false, false)
+                else {
+                    // Ultra-short or indivisible single-boundary sample: keep all valid frames in train
                     let mut sample_added_train = false;
                     for t in 0..s.num_frames {
                         if s.valid_mask[t] {
@@ -1614,17 +1827,10 @@ impl SegFinetuneSession {
                         train_sample_flags[idx] = true;
                     }
                     continue;
-                }
-
-                let val_len = ((span as f64) * 0.20).round().max(10.0) as usize;
-                let val_len = val_len.min(span / 3).max(4);
-                let guard = (span / 8).min(200).min(span.saturating_sub(val_len + 4));
-                let val_lo = (last_v + 1).saturating_sub(val_len);
-                let val_hi = (last_v + 1).min(s.num_frames);
-                let train_hi = val_lo.saturating_sub(guard);
+                };
 
                 let mut sample_added_train = false;
-                for t in 0..train_hi {
+                for t in tr_lo..tr_hi {
                     if s.valid_mask[t] {
                         train_frames_set_count += 1;
                         if self.train_phone_active && s.has_phone {
@@ -1666,7 +1872,11 @@ impl SegFinetuneSession {
         }
 
         let train_samples = train_sample_flags.iter().filter(|&&v| v).count();
-        let val_samples = val_sample_flags.iter().filter(|&&v| v).count();
+        // Count only dedicated validation samples so intra-sample frame splits never inflate
+        // `train_samples + val_samples` above `total_samples`.
+        let val_samples = (0..n_samples)
+            .filter(|&i| val_sample_flags[i] && !train_sample_flags[i])
+            .count();
         self.train_frames_count = train_frames_set_count;
         self.val_frames_count = val_frames_count;
 
@@ -1737,8 +1947,8 @@ impl SegFinetuneSession {
 
         let mut val_loss_sum = 0.0f64;
         let mut val_loss_cnt = 0usize;
-        let mut abs_err_sum = 0.0f64;
-        let mut abs_err_cnt = 0usize;
+        let mut kd_loss_sum = 0.0f64;
+        let mut kd_loss_cnt = 0usize;
 
         let c_in = heads.head_phone_0.c_in;
         let mut patch = vec![0.0f32; 3 * c_in];
@@ -1787,8 +1997,15 @@ impl SegFinetuneSession {
                         let (l1, _) = focal_bce_loss_and_grad(y_p[1], t1, 1.5, 4.0);
                         val_loss_sum += (l0 + l1) as f64;
                         val_loss_cnt += 2;
-                        abs_err_sum += (p0 - t0).abs() as f64 + (p1 - t1).abs() as f64;
-                        abs_err_cnt += 2;
+
+                        for sub in 0..2 {
+                            let zt = s.teacher_logits[t * 3 + sub];
+                            let tp_prob = sigmoid_f32(zt);
+                            let l_bce = bce_with_logits(y_p[sub], tp_prob);
+                            let dz = y_p[sub] - zt;
+                            kd_loss_sum += (l_bce + 0.10 * dz * dz) as f64;
+                            kd_loss_cnt += 1;
+                        }
                     }
                 }
                 let preds = pick_boundary_peaks(
@@ -1839,8 +2056,13 @@ impl SegFinetuneSession {
                         let (ls, _) = focal_bce_loss_and_grad(y_s[0], ts, 1.5, 6.0);
                         val_loss_sum += ls as f64;
                         val_loss_cnt += 1;
-                        abs_err_sum += (ps - ts).abs() as f64;
-                        abs_err_cnt += 1;
+
+                        let zt = s.teacher_logits[t * 3 + 2];
+                        let tp_prob = sigmoid_f32(zt);
+                        let l_bce = bce_with_logits(y_s[0], tp_prob);
+                        let dz = y_s[0] - zt;
+                        kd_loss_sum += (l_bce + 0.10 * dz * dz) as f64;
+                        kd_loss_cnt += 1;
                     }
                 }
                 let preds = pick_boundary_peaks(
@@ -1870,7 +2092,7 @@ impl SegFinetuneSession {
             }
         }
 
-        let mean_loss = if val_loss_cnt > 0 {
+        let mut mean_loss = if val_loss_cnt > 0 {
             val_loss_sum / (val_loss_cnt as f64)
         } else {
             f64::INFINITY
@@ -1887,10 +2109,30 @@ impl SegFinetuneSession {
             score_heads += 1;
         }
 
+        // Guard against pure-silence / 0-GT-boundary validation slices awarding 100.0 to an
+        // all-zero or negative-bias collapsed model: anchor loss & score to frozen teacher KD +
+        // logit calibration, penalize false-positive peaks, and penalize dead zero-weight heads.
         let score = if score_heads > 0 {
             (score_sum / (score_heads as f64)).clamp(0.0, 100.0)
-        } else if abs_err_cnt > 0 {
-            ((1.0 - abs_err_sum / (abs_err_cnt as f64)) * 100.0).clamp(0.0, 100.0)
+        } else if val_loss_cnt > 0 {
+            if kd_loss_cnt > 0 {
+                let kd_mean = kd_loss_sum / (kd_loss_cnt as f64);
+                mean_loss = 0.5 * mean_loss + 0.5 * kd_mean;
+            }
+            let w_sq_sum = |lw: &LayerWeightsF32| -> f64 {
+                lw.weights.iter().map(|&w| (w as f64) * (w as f64)).sum()
+            };
+            let phone_collapsed = self.train_phone_active
+                && (w_sq_sum(&heads.head_phone_0) < 1e-10 || w_sq_sum(&heads.head_phone_1) < 1e-10);
+            let syl_collapsed = self.train_syl_active
+                && (w_sq_sum(&heads.head_syl_0) < 1e-10 || w_sq_sum(&heads.head_syl_1) < 1e-10);
+            let collapse_factor = if phone_collapsed || syl_collapsed {
+                0.45
+            } else {
+                1.0
+            };
+            let fp_penalty = ((phone_pred + syl_pred) as f64) * 12.0;
+            ((95.0 * (-mean_loss).exp() - fp_penalty).clamp(0.0, 95.0)) * collapse_factor
         } else {
             0.0
         };
@@ -2402,6 +2644,15 @@ impl VadFinetuneSession {
                 }
                 let (gru_out, teacher_logits) =
                     self.base_net.forward_gru_and_logits(&feats.data, t_len);
+                let req_gru = ((t_len + 1) / 2)
+                    .checked_mul(gru_dim)
+                    .ok_or_else(|| "VadNetV2 gru_out length overflow".to_string())?;
+                let req_log = t_len
+                    .checked_mul(3)
+                    .ok_or_else(|| "VadNetV2 teacher_logits length overflow".to_string())?;
+                if gru_out.len() < req_gru || teacher_logits.len() < req_log {
+                    return Err("VadNetV2 forward_gru_and_logits returned truncated/empty output".to_string());
+                }
                 (t_len, gru_out, teacher_logits, speech_spans_sec.to_vec(), Vec::new())
             } else {
                 // Chunked 30s extraction with 1.5s even-aligned context overlap (+ strided cap if > budget)
@@ -2448,6 +2699,16 @@ impl VadFinetuneSession {
                     let chunk_t_half = (chunk_t + 1) / 2;
                     let (chunk_gru, chunk_logits) =
                         self.base_net.forward_gru_and_logits(&feats.data, chunk_t);
+                    let req_cg = chunk_t_half.checked_mul(gru_dim);
+                    let req_cl = chunk_t.checked_mul(3);
+                    if chunk_t == 0
+                        || req_cg.is_none_or(|r| chunk_gru.len() < r)
+                        || req_cl.is_none_or(|r| chunk_logits.len() < r)
+                    {
+                        gru_out.resize(gru_out.len() + need_m * gru_dim, 0.0);
+                        teacher_logits.resize(teacher_logits.len() + need_f * 3, 0.0);
+                        continue;
+                    }
 
                     let offset_f = f_lo - pad_f_lo;
                     let offset_m = offset_f / 2; // exact because both f_lo and OVERLAP_FRAMES are even
@@ -2684,10 +2945,30 @@ impl VadFinetuneSession {
                 }
             }
         } else {
-            // 1-2 samples (or < 2 annotated samples): hold out last 20% contiguous 50 Hz frames
-            // with an adaptive guard gap `(th / 8).min(100)` so short 3-5s clips retain ~70% train frames.
+            // 1-2 samples (or < 2 annotated samples): frame-split 50 Hz frames with an adaptive
+            // guard gap, strictly ensuring the training sub-range retains positive speech frames
+            // (when the sample has speech) and preferring a validation window with both speech & silence.
+            let count_50hz_pos_neg =
+                |s: &VadCachedSample, m_lo: usize, m_hi: usize| -> (usize, usize) {
+                    let f0 = (m_lo * 2).min(s.num_frames);
+                    let f1 = (m_hi * 2).min(s.num_frames);
+                    let mut p = 0usize;
+                    let mut n = 0usize;
+                    for f in f0..f1 {
+                        if s.valid_mask[f] {
+                            if s.target_vad[f] > 0.5 {
+                                p += 1;
+                            } else {
+                                n += 1;
+                            }
+                        }
+                    }
+                    (p, n)
+                };
+
             for (idx, s) in self.samples.iter().enumerate() {
                 let th = s.t_half;
+                let (tot_pos, tot_neg) = sample_pos_neg(s);
                 if th < 8 {
                     for m in 0..th {
                         self.train_indices.push((idx, m));
@@ -2698,28 +2979,85 @@ impl VadFinetuneSession {
                     train_frames_100 += s.valid_mask.iter().filter(|&&v| v).count();
                     continue;
                 }
-                let val_m = ((th as f64) * 0.20).round().max(4.0) as usize;
-                let val_m = val_m.min(th / 3).max(2);
-                let guard_m = (th / 8).min(100).min(th.saturating_sub(val_m + 2));
-                let val_lo = th.saturating_sub(val_m);
-                let train_hi = val_lo.saturating_sub(guard_m);
 
-                for m in 0..train_hi {
+                let val_m = (((th as f64) * 0.20).round().max(4.0) as usize)
+                    .min(th / 3)
+                    .max(2);
+                let guard_m = (th / 8).min(100).min(th.saturating_sub(val_m + 2));
+                let small_val_m = (th / 5).clamp(2, val_m);
+                let small_guard_m = (guard_m / 2).max(1).min(th.saturating_sub(small_val_m + 2));
+
+                let tail_val_lo = th.saturating_sub(val_m);
+                let tail_train_hi = tail_val_lo.saturating_sub(guard_m);
+
+                let head_val_hi = val_m.min(th);
+                let head_train_lo = (head_val_hi + guard_m).min(th);
+
+                let compact_val_lo = th.saturating_sub(small_val_m);
+                let compact_train_hi = compact_val_lo.saturating_sub(small_guard_m);
+
+                let candidates = [
+                    ((0usize, tail_train_hi), (tail_val_lo, th)),
+                    ((head_train_lo, th), (0usize, head_val_hi)),
+                    ((0usize, compact_train_hi), (compact_val_lo, th)),
+                ];
+
+                let mut chosen_split: Option<((usize, usize), (usize, usize), usize)> = None;
+                for &(tr, vl) in &candidates {
+                    if tr.1 <= tr.0 || vl.1 <= vl.0 {
+                        continue;
+                    }
+                    let (tr_p, tr_n) = count_50hz_pos_neg(s, tr.0, tr.1);
+                    let (vl_p, vl_n) = count_50hz_pos_neg(s, vl.0, vl.1);
+                    if tr_p + tr_n == 0 || vl_p + vl_n == 0 {
+                        continue;
+                    }
+                    if tot_pos > 0 && tr_p == 0 {
+                        continue;
+                    }
+                    let quality = ((vl_p > 0 && vl_n > 0) as usize) * 8
+                        + ((vl_p > 0) as usize) * 4
+                        + ((tot_neg == 0 || tr_n > 0) as usize) * 2;
+                    if chosen_split.map_or(true, |(_, _, bq)| quality > bq) {
+                        chosen_split = Some((tr, vl, quality));
+                    }
+                }
+
+                let Some(((tr_lo, tr_hi), (val_lo, val_hi), _)) = chosen_split else {
+                    for m in 0..th {
+                        self.train_indices.push((idx, m));
+                    }
+                    if th > 0 {
+                        train_sample_flags[idx] = true;
+                    }
+                    train_frames_100 += s.valid_mask.iter().filter(|&&v| v).count();
+                    continue;
+                };
+
+                for m in tr_lo..tr_hi {
                     self.train_indices.push((idx, m));
                 }
-                if train_hi > 0 {
+                if tr_hi > tr_lo {
                     train_sample_flags[idx] = true;
                 }
-                let f_train_hi = (train_hi * 2).min(s.num_frames);
-                train_frames_100 += s.valid_mask[..f_train_hi].iter().filter(|&&v| v).count();
+                let f_tr_lo = (tr_lo * 2).min(s.num_frames);
+                let f_tr_hi = (tr_hi * 2).min(s.num_frames);
+                train_frames_100 += s.valid_mask[f_tr_lo..f_tr_hi]
+                    .iter()
+                    .filter(|&&v| v)
+                    .count();
 
                 self.val_slices.push(VadValSlice {
                     sample_idx: idx,
                     m_lo: val_lo,
-                    m_hi: th,
+                    m_hi: val_hi,
                 });
                 let f_val_lo = (val_lo * 2).min(s.num_frames);
-                let sample_val_frames = s.valid_mask[f_val_lo..].iter().filter(|&&v| v).count();
+                let f_val_hi = (val_hi * 2).min(s.num_frames);
+                let sample_val_frames = s.valid_mask[f_val_lo..f_val_hi]
+                    .iter()
+                    .filter(|&&v| v)
+                    .count();
                 val_frames_100 += sample_val_frames;
                 if sample_val_frames > 0 {
                     val_sample_flags[idx] = true;
@@ -2732,7 +3070,11 @@ impl VadFinetuneSession {
         }
 
         let train_samples = train_sample_flags.iter().filter(|&&v| v).count();
-        let val_samples = val_sample_flags.iter().filter(|&&v| v).count();
+        // Count only dedicated validation samples so intra-sample frame splits never inflate
+        // `train_samples + val_samples` above `total_samples`.
+        let val_samples = (0..n_samples)
+            .filter(|&i| val_sample_flags[i] && !train_sample_flags[i])
+            .count();
         self.train_frames_count = train_frames_100;
         self.val_frames_count = val_frames_100;
 
@@ -2785,12 +3127,17 @@ impl VadFinetuneSession {
         let mut val_loss_sum = 0.0f64;
         let mut val_loss_cnt = 0usize;
 
-        // Teacher-anchored fallback stats on unlabeled frames in case a validation slice
-        // has 0 explicit negative frames (prevents fake 100% precision/F1 degeneration).
+        // Teacher-anchored fallback stats on unlabeled & labeled frames in case a validation slice
+        // has 0 explicit negatives OR 0 explicit positives (pure silence), preventing fake 100% F1
+        // or 100% specificity scores on collapsed constant heads.
         let mut teacher_neg_tn = 0usize;
         let mut teacher_neg_total = 0usize;
+        let mut teacher_pos_tp = 0usize;
+        let mut teacher_pos_total = 0usize;
         let mut unlabeled_kd_loss_sum = 0.0f64;
         let mut unlabeled_kd_cnt = 0usize;
+        let mut all_kd_loss_sum = 0.0f64;
+        let mut all_kd_cnt = 0usize;
 
         for slice in &self.val_slices {
             let s = &self.samples[slice.sample_idx];
@@ -2804,15 +3151,25 @@ impl VadFinetuneSession {
                         continue;
                     }
                     let logit_vad = y[sub * 3];
+                    let teacher_z = s.teacher_logits[f * 3];
+                    let teacher_p = sigmoid_f32(teacher_z);
+                    let (l_kd, _) = bce_with_logits_and_grad(logit_vad, teacher_p);
+                    let dz = logit_vad - teacher_z;
+                    all_kd_loss_sum += (l_kd + 0.10 * dz * dz) as f64;
+                    all_kd_cnt += 1;
+
                     if !s.valid_mask[f] {
-                        let teacher_p = sigmoid_f32(s.teacher_logits[f * 3]);
-                        let (l_kd, _) = bce_with_logits_and_grad(logit_vad, teacher_p);
                         unlabeled_kd_loss_sum += l_kd as f64;
                         unlabeled_kd_cnt += 1;
                         if s.target_vad[f] <= 0.5 && teacher_p < 0.5 {
                             teacher_neg_total += 1;
                             if logit_vad < 0.0 {
                                 teacher_neg_tn += 1;
+                            }
+                        } else if teacher_p >= 0.5 {
+                            teacher_pos_total += 1;
+                            if logit_vad >= 0.0 {
+                                teacher_pos_tp += 1;
                             }
                         }
                         continue;
@@ -2856,12 +3213,42 @@ impl VadFinetuneSession {
             if teacher_neg_total > 0 {
                 let recall = (tp as f64) / (gt_pos_total as f64);
                 let teacher_spec = (teacher_neg_tn as f64) / (teacher_neg_total as f64);
-                0.5 * (recall + teacher_spec) * 100.0
+                0.5 * (recall + teacher_spec) * 95.0
             } else {
-                ((-mean_loss).exp() * 100.0).clamp(0.0, 99.9)
+                ((-mean_loss).exp() * 95.0).clamp(0.0, 95.0)
             }
         } else if gt_neg_total > 0 {
-            (tn as f64) / (gt_neg_total as f64) * 100.0
+            // Degenerate 0-positive (pure-silence) validation slice: NEVER award 100.0 to an
+            // all-silence / all-zero collapsed head! Anchor to teacher KD + logit calibration
+            // and penalize dead zero-weight VAD rows.
+            if all_kd_cnt > 0 {
+                let kd_mean = all_kd_loss_sum / (all_kd_cnt as f64);
+                mean_loss = 0.5 * mean_loss + 0.5 * kd_mean;
+            }
+            let c_mid = heads.head_out.c_in;
+            let vad_w_sq: f64 = heads.head_out.weights[0..c_mid]
+                .iter()
+                .chain(heads.head_out.weights[3 * c_mid..4 * c_mid].iter())
+                .map(|&w| (w as f64) * (w as f64))
+                .sum();
+            let hid_w_sq: f64 = heads
+                .head_hid
+                .weights
+                .iter()
+                .map(|&w| (w as f64) * (w as f64))
+                .sum();
+            let collapse_factor = if vad_w_sq < 1e-10 || hid_w_sq < 1e-10 {
+                0.45
+            } else {
+                1.0
+            };
+            let spec = (tn as f64) / (gt_neg_total as f64);
+            if teacher_pos_total > 0 {
+                let teacher_rec = (teacher_pos_tp as f64) / (teacher_pos_total as f64);
+                0.5 * (spec + teacher_rec) * 95.0 * collapse_factor
+            } else {
+                (spec * (-mean_loss).exp() * 95.0 * collapse_factor).clamp(0.0, 95.0)
+            }
         } else {
             0.0
         };
@@ -4251,8 +4638,26 @@ mod tests {
         assert_eq!(prep.val_samples, 1);
         assert!(prep.train_frames > 0 && prep.val_frames > 0);
         assert!(
-            sess.val_slices.iter().all(|v| v.sample_idx != 2),
-            "lone phone sample #2 must not be moved to validation"
+            sess.train_phone_indices.iter().any(|&(si, _)| si == 2),
+            "lone phone sample #2 must retain training frames"
+        );
+        let carved_phone_val: Vec<_> = sess
+            .val_slices
+            .iter()
+            .filter(|v| v.sample_idx == 2)
+            .collect();
+        assert_eq!(
+            carved_phone_val.len(),
+            1,
+            "lone phone sample #2 must contribute a guarded sub-slice to val_slices so phone head is NOT blind on validation"
+        );
+        let v_sl = carved_phone_val[0];
+        assert!(
+            sess.train_phone_indices
+                .iter()
+                .filter(|&&(si, _)| si == 2)
+                .all(|&(_, t)| t < v_sl.frame_lo || t >= v_sl.frame_hi),
+            "carved validation slice must remain strictly disjoint from training frames"
         );
 
         // Also verify finish() cleanly refuses non-finite head weights instead of exporting NaN
@@ -4260,6 +4665,108 @@ mod tests {
         assert!(
             sess.finish("should-fail").is_err(),
             "finish() must reject non-finite weights/biases"
+        );
+    }
+
+    #[test]
+    fn test_intra_sample_split_preserves_positives_sample_counts_and_blocks_all_zero_collapse() {
+        // 1. Single-sample tail-only speech: speech & boundaries exist ONLY in the final 0.5s [2.4..2.9s]
+        //    of a 3.0s clip (with silence in [0.0..2.4s] and blank_is_silence=true).
+        //    Intra-sample split MUST flip/adjust so train retains positive targets and
+        //    PrepareSummary satisfies `train_samples + val_samples <= total_samples`!
+        let sr = 16_000u32;
+        let n = sr as usize * 3;
+        let mut tail_pcm = vec![0.0005f32; n];
+        for i in (2.40 * sr as f64) as usize..(2.90 * sr as f64) as usize {
+            let t = i as f64 / sr as f64;
+            tail_pcm[i] = (0.45 * (TAU * 180.0 * t).sin() + 0.25 * (TAU * 540.0 * t).sin()) as f32;
+        }
+        let tail_spans = vec![(2.42, 2.88)];
+        let tail_pb = vec![2.55, 2.72];
+        let tail_sb = vec![2.65];
+
+        let mut seg_sess = SegFinetuneSession::from_builtin(SegFinetuneConfig {
+            intensity: FinetuneIntensity::Balanced,
+            blank_is_silence: true,
+            train_phone: true,
+            train_syl: true,
+        })
+        .expect("init tail-speech SegFinetuneSession");
+        seg_sess
+            .add_sample(&tail_pcm, sr, &tail_pb, &tail_sb, &tail_spans)
+            .expect("add tail-speech seg sample");
+        let seg_prep = seg_sess.prepare().expect("prepare tail-speech SegFinetuneSession");
+        assert_eq!(seg_prep.total_samples, 1);
+        assert_eq!(seg_prep.train_samples, 1);
+        assert_eq!(
+            seg_prep.val_samples, 0,
+            "intra-sample frame split must not double-count the same sample into val_samples"
+        );
+        assert!(seg_prep.train_samples + seg_prep.val_samples <= seg_prep.total_samples);
+        assert!(seg_prep.val_frames > 0);
+        // Verify training indices actually cover positive soft-Gaussian boundary targets (> 0.5)
+        let s0 = &seg_sess.samples[0];
+        let has_pos_phone_in_train = seg_sess
+            .train_phone_indices
+            .iter()
+            .any(|&(_, t)| s0.phone_targets[t * 2].max(s0.phone_targets[t * 2 + 1]) > 0.5);
+        let has_pos_syl_in_train = seg_sess
+            .train_syl_indices
+            .iter()
+            .any(|&(_, t)| s0.syl_targets[t] > 0.5);
+        assert!(has_pos_phone_in_train, "train split must retain positive phone boundary frames");
+        assert!(has_pos_syl_in_train, "train split must retain positive syl boundary frames");
+
+        // Note: here the held-out leading slice [0..val_hi) is pure silence (0 GT boundaries)!
+        // Verify an all-zero / negative-bias collapsed Seg head does NOT score 100.0 or beat init_heads!
+        let (seg_init_score, _) = seg_sess.evaluate_heads(&seg_sess.init_heads);
+        let mut collapsed_seg_heads = seg_sess.init_heads.clone();
+        collapsed_seg_heads.head_phone_0.weights.fill(0.0);
+        collapsed_seg_heads.head_phone_1.weights.fill(0.0);
+        collapsed_seg_heads.head_phone_1.biases.fill(-12.0);
+        collapsed_seg_heads.head_syl_0.weights.fill(0.0);
+        collapsed_seg_heads.head_syl_1.weights.fill(0.0);
+        collapsed_seg_heads.head_syl_1.biases.fill(-12.0);
+        let (collapsed_seg_score, _) = seg_sess.evaluate_heads(&collapsed_seg_heads);
+        assert!(
+            collapsed_seg_score < 50.0 && collapsed_seg_score < seg_init_score,
+            "pure-silence Seg val slice must NOT award 100.0 to all-zero collapsed head: collapsed={collapsed_seg_score:.2}, init={seg_init_score:.2}"
+        );
+
+        // 2. Same check for VadFinetuneSession on tail-only speech + pure-silence val slice
+        let mut vad_sess = VadFinetuneSession::from_builtin(VadFinetuneConfig {
+            intensity: FinetuneIntensity::Balanced,
+            blank_is_silence: true,
+        })
+        .expect("init tail-speech VadFinetuneSession");
+        vad_sess
+            .add_sample(&tail_pcm, sr, &tail_spans)
+            .expect("add tail-speech vad sample");
+        let vad_prep = vad_sess.prepare().expect("prepare tail-speech VadFinetuneSession");
+        assert_eq!(vad_prep.total_samples, 1);
+        assert_eq!(vad_prep.train_samples, 1);
+        assert_eq!(vad_prep.val_samples, 0);
+        assert!(vad_prep.train_samples + vad_prep.val_samples <= vad_prep.total_samples);
+
+        let vs0 = &vad_sess.samples[0];
+        let has_pos_vad_in_train = vad_sess.train_indices.iter().any(|&(_, m)| {
+            let f0 = m * 2;
+            let f1 = (f0 + 1).min(vs0.num_frames - 1);
+            (vs0.valid_mask[f0] && vs0.target_vad[f0] > 0.5)
+                || (vs0.valid_mask[f1] && vs0.target_vad[f1] > 0.5)
+        });
+        assert!(has_pos_vad_in_train, "VAD train split must retain positive speech frames");
+
+        // On pure-silence validation slice, all-silence collapsed VAD head must NOT get 100.0!
+        let (vad_init_score, _) = vad_sess.evaluate_heads(&vad_sess.init_heads);
+        let mut collapsed_vad_heads = vad_sess.init_heads.clone();
+        collapsed_vad_heads.head_hid.weights.fill(0.0);
+        collapsed_vad_heads.head_out.weights.fill(0.0);
+        collapsed_vad_heads.head_out.biases.fill(-12.0);
+        let (collapsed_vad_score, _) = vad_sess.evaluate_heads(&collapsed_vad_heads);
+        assert!(
+            collapsed_vad_score < 50.0 && collapsed_vad_score < vad_init_score,
+            "pure-silence VAD val slice must NOT award 100.0 to all-silence collapsed head: collapsed={collapsed_vad_score:.2}, init={vad_init_score:.2}"
         );
     }
 }

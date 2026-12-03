@@ -1782,7 +1782,7 @@ export function App() {
   const openCorpusWithAdapter = useCallback(
     async (
       adapter: CorpusWorkspaceAdapter,
-      opts?: { preferredItemId?: string | null; silent?: boolean }
+      opts?: { preferredItemId?: string | null; silent?: boolean; rethrowOnError?: boolean }
     ): Promise<string | null> => {
       try {
         const probe = await probeRecoveryStorage();
@@ -1954,6 +1954,9 @@ export function App() {
         disposeCorpusAdapter(adapter.projectId);
         corpusDiskItemsRef.current.delete(adapter.projectId);
         corpusBaseFpRef.current.delete(adapter.projectId);
+        if (opts?.rethrowOnError) {
+          throw err;
+        }
         if (!opts?.silent) {
           showToast(`打开文件夹失败：${String(err)}`, true);
         }
@@ -4004,8 +4007,9 @@ export function App() {
           sidecarPath,
           encodeUtf8(serializeStyleSidecar(styleDoc))
         );
-      } catch {
+      } catch (err) {
         // 伴生样式写入失败不阻塞主 TextGrid 保存
+        console.warn('[T-Grid] 写入伴生样式文件 (.tgstyle.json) 失败:', err);
       }
     },
     [isDesktop]
@@ -5199,11 +5203,27 @@ export function App() {
     try {
       let adapter: CorpusWorkspaceAdapter | null = null;
       if (rec.mode === 'tauri-dir') {
-        adapter = await openTauriCorpusAdapter(getPlatformBridge(), rec.dirPath);
-        if (adapter) {
-          await openCorpusWithAdapter(adapter, {
-            preferredItemId: rec.preferredItemStem ?? null
+        const bridge = getPlatformBridge();
+        try {
+          adapter = await openTauriCorpusAdapter(bridge, rec.dirPath);
+          if (adapter) {
+            await openCorpusWithAdapter(adapter, {
+              preferredItemId: rec.preferredItemStem ?? null,
+              rethrowOnError: true
+            });
+          }
+        } catch {
+          const confirmedDir = await bridge.openNativeDirectoryDialog({
+            title: `选择词表文件夹（${rec.folderName}）`,
+            defaultPath: rec.dirPath
           });
+          if (!confirmedDir) return;
+          adapter = await openTauriCorpusAdapter(bridge, confirmedDir);
+          if (adapter) {
+            await openCorpusWithAdapter(adapter, {
+              preferredItemId: rec.preferredItemStem ?? null
+            });
+          }
         }
       } else {
         adapter = createWebFallbackCorpusAdapter(rec.files, rec.folderName);
@@ -7890,13 +7910,26 @@ export function App() {
                           const dirPath = firstOrphanRecovery.nativeDirPath;
                           if (!dirPath) return;
                           void (async () => {
+                            const bridge = getPlatformBridge();
                             try {
-                              const adapter = await openTauriCorpusAdapter(
-                                getPlatformBridge(),
-                                dirPath
-                              );
-                              if (adapter) {
-                                await openCorpusWithAdapter(adapter);
+                              try {
+                                const adapter = await openTauriCorpusAdapter(bridge, dirPath);
+                                if (adapter) {
+                                  await openCorpusWithAdapter(adapter, { rethrowOnError: true });
+                                }
+                              } catch {
+                                const confirmedDir = await bridge.openNativeDirectoryDialog({
+                                  title: `确认原词表文件夹以恢复草稿（${firstOrphanRecovery.projectName}）`,
+                                  defaultPath: dirPath
+                                });
+                                if (!confirmedDir) return;
+                                const fallbackAdapter = await openTauriCorpusAdapter(
+                                  bridge,
+                                  confirmedDir
+                                );
+                                if (fallbackAdapter) {
+                                  await openCorpusWithAdapter(fallbackAdapter);
+                                }
                               }
                             } catch (err) {
                               showToast(`打开原目录失败：${String(err)}`, true);

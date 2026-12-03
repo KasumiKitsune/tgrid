@@ -19,10 +19,73 @@ export interface PosterAcousticMetrics {
 }
 
 const MAX_SPEC_CACHE = 16;
+const MAX_RASTER_CACHE = 8;
 const specMatrixCache = new Map<string, PosterSpecMatrix>();
+const braunDataUrlCache = new Map<string, string>();
+const fanRasterCache = new Map<string, PolarDiscRasterResult>();
+const risoBandCache = new Map<
+  string,
+  { dataUrl: string; xPt: number; yPt: number; widthPt: number; heightPt: number }
+>();
+
+const floatArrayIds = new WeakMap<Float32Array, number>();
+const rasterObjectIds = new WeakMap<object, number>();
+let nextRasterObjId = 1;
+
+function getFloat32Id(arr: Float32Array | null | undefined): number {
+  if (!arr) return 0;
+  let id = floatArrayIds.get(arr);
+  if (id === undefined) {
+    id = nextRasterObjId++;
+    floatArrayIds.set(arr, id);
+  }
+  return id;
+}
+
+function getRasterObjId(obj: object | null | undefined): number {
+  if (!obj) return 0;
+  let id = rasterObjectIds.get(obj);
+  if (id === undefined) {
+    id = nextRasterObjId++;
+    rasterObjectIds.set(obj, id);
+  }
+  return id;
+}
+
+function fingerprintF0Runs(f0Runs: Array<Array<{ t: number; normF0: number }>>): string {
+  if (!f0Runs.length) return '0';
+  let totalPts = 0;
+  for (let i = 0; i < f0Runs.length; i++) totalPts += f0Runs[i].length;
+  const firstRun = f0Runs[0];
+  const lastRun = f0Runs[f0Runs.length - 1];
+  const p0 = firstRun[0];
+  const pN = lastRun[lastRun.length - 1];
+  return `${getRasterObjId(f0Runs)}:${f0Runs.length}:${totalPts}:${p0 ? `${p0.t.toFixed(4)},${p0.normF0.toFixed(4)}` : ''}:${pN ? `${pN.t.toFixed(4)},${pN.normF0.toFixed(4)}` : ''}`;
+}
+
+function getLruValue<V>(cache: Map<string, V>, key: string): V | undefined {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function setLruValue<V>(cache: Map<string, V>, key: string, val: V, maxSize = MAX_RASTER_CACHE): void {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, val);
+  while (cache.size > maxSize) {
+    const first = cache.keys().next().value;
+    if (first !== undefined) cache.delete(first);
+    else break;
+  }
+}
 
 export function clearPosterAcousticsCache(): void {
   specMatrixCache.clear();
+  braunDataUrlCache.clear();
+  fanRasterCache.clear();
+  risoBandCache.clear();
 }
 
 export function prunePosterAcousticsCacheForSession(sessionId: number): void {
@@ -221,10 +284,37 @@ export function renderBraunSpectrogramDataUrl(params: {
   xToTime: (x: number) => number;
   silenceBreakRangesPx: Array<[number, number]>;
   previewMode: boolean;
+  bgMode?: string;
+  transparentBg?: boolean;
 }): string {
   const { spec, tMin, tMax, xLeft, trackWidth, specHeight, xToTime, silenceBreakRangesPx, previewMode } =
     params;
   if (!spec || spec.cols < 2 || spec.rows < 2) return '';
+
+  const xMapSig = [0, 0.25, 0.5, 0.75, 1]
+    .map((u) => xToTime(xLeft + trackWidth * u).toFixed(5))
+    .join(',');
+  const breaksSig = silenceBreakRangesPx
+    .map(([a, b]) => `${a.toFixed(2)}:${b.toFixed(2)}`)
+    .join(',');
+  const bgSig = params.bgMode ?? (params.transparentBg ? 'transparent' : 'paper');
+  const cacheKey = [
+    getFloat32Id(spec.data),
+    spec.cols,
+    spec.rows,
+    tMin.toFixed(5),
+    tMax.toFixed(5),
+    xLeft.toFixed(2),
+    trackWidth.toFixed(2),
+    specHeight.toFixed(2),
+    xMapSig,
+    breaksSig,
+    bgSig,
+    previewMode ? 1 : 0
+  ].join('|');
+  const cached = getLruValue(braunDataUrlCache, cacheKey);
+  if (cached) return cached;
+
   const scale = previewMode ? 1.5 : 3.0;
   const W = Math.max(40, Math.round(trackWidth * scale));
   const H = Math.max(20, Math.round(specHeight * scale));
@@ -293,7 +383,11 @@ export function renderBraunSpectrogramDataUrl(params: {
   }
 
   ctx.putImageData(img, 0, 0);
-  return cvs.toDataURL('image/png');
+  const dataUrl = cvs.toDataURL('image/png');
+  if (dataUrl) {
+    setLruValue(braunDataUrlCache, cacheKey, dataUrl);
+  }
+  return dataUrl;
 }
 
 function inkMountainColor(intensity: number, vFreq: number): [number, number, number, number] {
@@ -354,10 +448,33 @@ export function renderFanSpectrogramRaster(params: {
   rSpecOut: number;
   mistZones: Array<{ u0: number; u1: number }>;
   previewMode: boolean;
+  bgMode?: string;
+  transparentBg?: boolean;
 }): PolarDiscRasterResult | null {
   const { spec, waveformBins, cx, cy, degStart, degEnd, rSpecIn, rSpecOut, mistZones, previewMode } =
     params;
   if (!spec || spec.cols < 2 || spec.rows < 2) return null;
+
+  const mistSig = mistZones.map((z) => `${z.u0.toFixed(5)}:${z.u1.toFixed(5)}`).join(',');
+  const bgSig = params.bgMode ?? (params.transparentBg ? 'transparent' : 'paper');
+  const cacheKey = [
+    getFloat32Id(spec.data),
+    spec.cols,
+    spec.rows,
+    getRasterObjId(waveformBins),
+    waveformBins?.length ?? 0,
+    cx.toFixed(2),
+    cy.toFixed(2),
+    degStart.toFixed(3),
+    degEnd.toFixed(3),
+    rSpecIn.toFixed(2),
+    rSpecOut.toFixed(2),
+    mistSig,
+    bgSig,
+    previewMode ? 1 : 0
+  ].join('|');
+  const cached = getLruValue(fanRasterCache, cacheKey);
+  if (cached) return cached;
 
   // Tight bounding box covering the open folding-fan arc sector (safe for degEnd up to +12°)
   const pad = 4.0;
@@ -474,7 +591,9 @@ export function renderFanSpectrogramRaster(params: {
   const dataUrl = cvs.toDataURL('image/png');
   if (!dataUrl) return null;
 
-  return { dataUrl, xPt: x0Pt, yPt: y0Pt, widthPt, heightPt };
+  const res: PolarDiscRasterResult = { dataUrl, xPt: x0Pt, yPt: y0Pt, widthPt, heightPt };
+  setLruValue(fanRasterCache, cacheKey, res);
+  return res;
 }
 
 function makeSeededRng(seed: number): () => number {
@@ -552,6 +671,8 @@ export function renderRisoAcousticBandDataUrl(params: {
   timeToX: (t: number) => number;
   xToTime: (x: number) => number;
   previewMode: boolean;
+  bgMode?: string;
+  transparentBg?: boolean;
 }): { dataUrl: string; xPt: number; yPt: number; widthPt: number; heightPt: number } | null {
   const {
     spec,
@@ -586,6 +707,42 @@ export function renderRisoAcousticBandDataUrl(params: {
   if (!hasAnyAcousticTrace) {
     return null;
   }
+
+  const segSig = segments
+    .map((s) => `${s.t0.toFixed(4)}-${s.t1.toFixed(4)}@${s.x0.toFixed(2)}-${s.x1.toFixed(2)}`)
+    .join(',');
+  const brkSig = breaks
+    .map(
+      (b) =>
+        `${b.t0.toFixed(4)}-${b.t1.toFixed(4)}@${b.x0.toFixed(2)}-${b.x1.toFixed(2)}:${b.xc.toFixed(2)}`
+    )
+    .join(',');
+  const mapSig = `${timeToX(0.5 * (tMin + tMax)).toFixed(2)}:${xToTime(contentLeft + contentW * 0.5).toFixed(5)}`;
+  const bgSig = params.bgMode ?? (params.transparentBg ? 'transparent' : 'paper');
+  const cacheKey = [
+    spec ? `${getFloat32Id(spec.data)}:${spec.cols}x${spec.rows}` : '0',
+    waveformBins ? `${getRasterObjId(waveformBins)}:${waveformBins.length}` : '0',
+    fingerprintF0Runs(f0Runs),
+    showSpectrogram ? 1 : 0,
+    showWaveform ? 1 : 0,
+    showPitch ? 1 : 0,
+    hasAudio ? 1 : 0,
+    tMin.toFixed(5),
+    tMax.toFixed(5),
+    contentLeft.toFixed(2),
+    contentW.toFixed(2),
+    waveTop.toFixed(2),
+    waveH.toFixed(2),
+    specTop.toFixed(2),
+    specH.toFixed(2),
+    segSig,
+    brkSig,
+    mapSig,
+    bgSig,
+    previewMode ? 1 : 0
+  ].join('|');
+  const cached = getLruValue(risoBandCache, cacheKey);
+  if (cached) return cached;
 
   const pad = 8;
   const x0Pt = contentLeft - pad;
@@ -872,5 +1029,7 @@ export function renderRisoAcousticBandDataUrl(params: {
   const dataUrl = outCanvas.toDataURL('image/png');
   if (!dataUrl) return null;
 
-  return { dataUrl, xPt: x0Pt, yPt: y0Pt, widthPt, heightPt };
+  const res = { dataUrl, xPt: x0Pt, yPt: y0Pt, widthPt, heightPt };
+  setLruValue(risoBandCache, cacheKey, res);
+  return res;
 }

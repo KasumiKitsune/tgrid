@@ -487,18 +487,46 @@ impl IpaEngine {
                 changed: false,
             };
         }
-        let mut out = String::with_capacity(input.len());
+        let chars: Vec<char> = input.chars().collect();
+        let n = chars.len();
+        let mut out = String::with_capacity(input.len() + 8);
         let mut changed = false;
-        for ch in input.chars() {
-            if (ch as u32) > 128 || ch == '\\' {
+        let mut i = 0usize;
+        let mut code_buf = String::with_capacity(2);
+
+        while i < n {
+            let ch = chars[i];
+            if ch == '\\' {
+                if i + 2 < n {
+                    code_buf.clear();
+                    code_buf.push(chars[i + 1]);
+                    code_buf.push(chars[i + 2]);
+                    if self.praat_by_code.contains_key(&code_buf) {
+                        // Already a valid Praat trigraph (e.g. \sh, \sw, \bs, \-5, \'1): preserve verbatim
+                        out.push('\\');
+                        out.push(chars[i + 1]);
+                        out.push(chars[i + 2]);
+                        i += 3;
+                        continue;
+                    }
+                }
+                // Bare backslash not forming a valid Praat trigraph -> encode as \bs
+                out.push_str("\\bs");
+                changed = true;
+                i += 1;
+                continue;
+            }
+            if (ch as u32) > 128 {
                 if let Some(code) = self.char_to_praat.get(&ch) {
                     out.push('\\');
                     out.push_str(code);
                     changed = true;
+                    i += 1;
                     continue;
                 }
             }
             out.push(ch);
+            i += 1;
         }
         IpaConvertResult {
             text: if changed { out } else { input.to_string() },
@@ -568,10 +596,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn praat_backslash_trigraph_round_trip() {
+    fn praat_backslash_trigraph_round_trip_and_idempotency() {
         let eng = ipa_engine();
 
-        // Single backslash encodes to \bs and decodes back to \
+        // 1. Single backslash encodes to \bs and decodes back to \
         let enc = eng.encode_praat_trigraphs("\\");
         assert!(enc.changed);
         assert_eq!(enc.text, r"\bs");
@@ -579,22 +607,49 @@ mod tests {
         assert!(dec.changed);
         assert_eq!(dec.text, "\\");
 
-        // Literal trigraph-like substrings (\a^, \sw) must not be corrupted on round-trip
-        let raw = r"path\a^ and \sw with IPA ʃ ə";
-        let encoded = eng.encode_praat_trigraphs(raw);
+        // 2. Existing valid Praat trigraphs MUST NOT be double-encoded (changed == false idempotency)
+        for already_encoded in [
+            r"\sh \sw",
+            r"\sh\ae\ng\^h\-5",
+            r"\bs\sw",
+            r"\'1\-5\--",
+            r"C:\bsUsers\bsfoo with \sh \sw",
+        ] {
+            let idem = eng.encode_praat_trigraphs(already_encoded);
+            assert!(
+                !idem.changed,
+                "expected changed=false on already-encoded '{already_encoded}', got '{}'",
+                idem.text
+            );
+            assert_eq!(idem.text, already_encoded);
+        }
+
+        // 3. Mixed text: valid trigraphs (\sh, \sw, \-5) preserved verbatim while non-trigraph
+        //    backslashes (C:\Users\foo, a\b) and Unicode IPA (ʃ, ə, ˥) are encoded cleanly
+        let mixed = r"C:\Users\foo a\b and \sh \sw with IPA ʃ ə ˥";
+        let encoded = eng.encode_praat_trigraphs(mixed);
         assert!(encoded.changed);
-        assert_eq!(encoded.text, r"path\bsa^ and \bssw with IPA \sh \sw");
+        assert_eq!(
+            encoded.text,
+            r"C:\bsUsers\bsfoo a\bsb and \sh \sw with IPA \sh \sw \-5"
+        );
+        // Second call must be strictly idempotent
+        let encoded_twice = eng.encode_praat_trigraphs(&encoded.text);
+        assert!(!encoded_twice.changed);
+        assert_eq!(encoded_twice.text, encoded.text);
+
         let decoded = eng.decode_praat_trigraphs(&encoded.text);
         assert!(decoded.changed);
-        assert_eq!(decoded.text, raw);
+        assert_eq!(decoded.text, r"C:\Users\foo a\b and ʃ ə with IPA ʃ ə ˥");
 
-        // Adjacent escaped backslash + decoded trigraph: \bs\sw <-> \ə
+        // 4. Adjacent escaped backslash + decoded trigraph: \bs\sw <-> \ə
         let adj_dec = eng.decode_praat_trigraphs(r"\bs\sw");
         assert!(adj_dec.changed);
         assert_eq!(adj_dec.text, "\\ə");
         let adj_enc = eng.encode_praat_trigraphs(&adj_dec.text);
         assert!(adj_enc.changed);
         assert_eq!(adj_enc.text, r"\bs\sw");
+        assert!(!eng.encode_praat_trigraphs(&adj_enc.text).changed);
         assert_eq!(eng.decode_praat_trigraphs(&adj_enc.text).text, "\\ə");
     }
 

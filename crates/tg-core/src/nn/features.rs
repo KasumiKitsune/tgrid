@@ -53,6 +53,17 @@ fn build_hann_sinc_lut() -> Vec<f32> {
 
 /// Remove DC mean (replacing non-finite samples with 0.0) and resample to canonical 16,000 Hz
 /// using a fixed-table Hann-Sinc band-limited resampler (fc = min(7600 Hz, 0.45 * fs_in), Nz = 16).
+pub(crate) const MAX_SAFE_PCM_AMP: f32 = 1.0e7;
+
+#[inline]
+pub(crate) fn sanitize_pcm_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
+    } else {
+        0.0
+    }
+}
+
 pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     if samples.is_empty() || sample_rate == 0 {
         return Vec::new();
@@ -62,7 +73,7 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     let mut dc_cnt = 0usize;
     for &s in samples {
         if s.is_finite() {
-            dc_acc += s as f64;
+            dc_acc += sanitize_pcm_sample(s) as f64;
             dc_cnt += 1;
         }
     }
@@ -74,7 +85,13 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
 
     let clean: Vec<f32> = samples
         .iter()
-        .map(|&s| if s.is_finite() { s - dc_mean } else { 0.0 })
+        .map(|&s| {
+            if s.is_finite() {
+                (sanitize_pcm_sample(s) - dc_mean).clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
+            } else {
+                0.0
+            }
+        })
         .collect();
 
     if sample_rate == CANONICAL_SAMPLE_RATE {
@@ -332,7 +349,7 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < n {
-            x[idx as usize]
+            sanitize_pcm_sample(x[idx as usize])
         } else {
             0.0
         }
@@ -542,5 +559,32 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
         data,
         e_tot_db: e_tot,
         e_ref_db: e_ref,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_features_clean_16k_handles_nan_inf_and_f32_max_without_nan() {
+        let mut x = vec![0.15f32; 3200];
+        x[0] = f32::NAN;
+        x[1] = f32::INFINITY;
+        x[2] = f32::NEG_INFINITY;
+        x[10] = f32::MAX;
+        x[11] = -f32::MAX;
+        x[250] = f32::MAX;
+
+        let f_direct = extract_features_from_clean_16k(&x);
+        assert!(f_direct.num_frames > 0);
+        assert!(f_direct.data.iter().all(|v| v.is_finite()));
+        assert!(f_direct.e_tot_db.iter().all(|v| v.is_finite()));
+        assert!(f_direct.e_ref_db.iter().all(|v| v.is_finite()));
+
+        let f_resampled = extract_features(&x, 48_000);
+        assert!(f_resampled.num_frames > 0);
+        assert!(f_resampled.data.iter().all(|v| v.is_finite()));
+        assert!(f_resampled.e_tot_db.iter().all(|v| v.is_finite()));
     }
 }

@@ -1,6 +1,10 @@
 use crate::model::ZipEntryInput;
 use crate::CoreError;
+use std::collections::HashSet;
 use std::sync::OnceLock;
+
+/// Maximum cumulative uncompressed payload size accepted by `read_zip_store` (256 MiB).
+pub const MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 fn crc32_table() -> &'static [u32; 256] {
     static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
@@ -31,10 +35,11 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     c ^ 0xFFFF_FFFF
 }
 
-/// Validate and normalize a ZIP entry path to prevent Zip Slip / path traversal.
+/// Validate and normalize a ZIP entry path to prevent Zip Slip, `./C:/...` drive bypass, and NTFS ADS.
 ///
-/// Rejects empty paths, NUL bytes, leading `/` or `\`, Windows drive prefixes (`C:...`),
-/// and any `..` parent-directory segments. Normalizes `\` separators to `/`.
+/// Rejects empty paths, NUL bytes, leading `/` or `\`, and—after stripping `.` segments—rejects
+/// `..`, Windows drive prefixes (`C:...`), and any segment containing `:` on EVERY path segment.
+/// Normalizes `\` separators to `/`.
 pub fn sanitize_zip_entry_name(name: &str) -> Result<String, CoreError> {
     if name.is_empty() {
         return Err(CoreError::InvalidArgument(
@@ -70,6 +75,17 @@ pub fn sanitize_zip_entry_name(name: &str) -> Result<String, CoreError> {
         if seg.is_empty() || seg == "." {
             continue;
         }
+        let seg_bytes = seg.as_bytes();
+        if seg_bytes.len() >= 2 && seg_bytes[0].is_ascii_alphabetic() && seg_bytes[1] == b':' {
+            return Err(CoreError::InvalidArgument(format!(
+                "ZIP entry segment must not contain a Windows drive prefix: {name}"
+            )));
+        }
+        if seg.contains(':') {
+            return Err(CoreError::InvalidArgument(format!(
+                "ZIP entry segment must not contain ':' (drive or NTFS ADS): {name}"
+            )));
+        }
         segments.push(seg);
     }
 
@@ -88,8 +104,8 @@ pub fn sanitize_zip_entry_name(name: &str) -> Result<String, CoreError> {
 
 /// Fallible pure-Rust PKWARE ZIP archive builder (STORE method 0, UTF-8 EFS flag 0x0800).
 ///
-/// Validates all entry paths against Zip Slip traversal and uses checked integer conversions
-/// so oversized archives or names fail explicitly instead of silently truncating.
+/// Validates all entry paths against Zip Slip traversal, rejects duplicate normalized entry names,
+/// and uses checked integer conversions so oversized archives or names fail explicitly.
 pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreError> {
     let count = u16::try_from(entries.len()).map_err(|_| {
         CoreError::InvalidArgument(format!(
@@ -113,11 +129,26 @@ pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreErr
     }
 
     let mut prepared = Vec::with_capacity(entries.len());
+    let mut seen_names: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut local_size: usize = 0;
     let mut cd_size: usize = 0;
 
     for ent in entries {
         let safe_name = sanitize_zip_entry_name(&ent.name)?;
+        if !seen_names.insert(safe_name.clone()) {
+            return Err(CoreError::InvalidArgument(format!(
+                "Duplicate ZIP entry name after normalization: '{safe_name}'"
+            )));
+        }
+        let canon_trimmed = safe_name.trim_end_matches('/');
+        if canon_trimmed != safe_name && seen_names.contains(canon_trimmed)
+            || (canon_trimmed == safe_name && seen_names.contains(&format!("{safe_name}/")))
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "Conflicting file/directory ZIP entry name after normalization: '{safe_name}'"
+            )));
+        }
+
         let name_bytes = safe_name.into_bytes();
         let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
             CoreError::InvalidArgument(format!(
@@ -241,7 +272,7 @@ pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreErr
 /// Pure-Rust PKWARE ZIP archive builder (STORE method 0, UTF-8 EFS flag 0x0800).
 ///
 /// Backwards-compatible infallible wrapper around [`try_build_zip_store`].
-/// Panics if an entry name is unsafe (Zip Slip) or exceeds ZIP32 limits.
+/// Panics if an entry name is unsafe (Zip Slip), duplicated, or exceeds ZIP32 limits.
 pub fn build_zip_store(entries: &[ZipEntryInput]) -> Vec<u8> {
     try_build_zip_store(entries).unwrap_or_else(|err| panic!("build_zip_store failed: {err}"))
 }
@@ -268,8 +299,9 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, CoreError> {
 
 /// Safe reader for STORE-encoded PKWARE ZIP archives.
 ///
-/// Enforces Zip Slip path sanitization, checked bounds/offsets, STORE compression (method 0),
-/// and CRC-32 payload verification.
+/// Enforces Zip Slip path sanitization, checked bounds/offsets, mutually disjoint `[local_off, data_end)`
+/// intervals, a 256 MiB cumulative payload cap (preventing overlapping-offset OOM bombs), STORE
+/// compression (method 0), and CRC-32 payload verification.
 pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
     if bytes.len() < 22 {
         return Err(CoreError::Parse("ZIP archive shorter than EOCD".into()));
@@ -318,7 +350,18 @@ pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
         ));
     }
 
-    let mut entries = Vec::with_capacity(total_entries as usize);
+    struct VerifiedMeta {
+        safe_name: String,
+        local_off: usize,
+        data_start: usize,
+        data_end: usize,
+        expected_crc: u32,
+    }
+
+    let mut metas = Vec::with_capacity((total_entries as usize).min(4096));
+    let mut seen_names: HashSet<String> =
+        HashSet::with_capacity((total_entries as usize).min(4096));
+    let mut total_uncompressed: usize = 0;
     let mut cursor = cd_offset;
 
     for _ in 0..total_entries {
@@ -341,6 +384,15 @@ pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
             return Err(CoreError::Parse(
                 "ZIP STORE entry compressed and uncompressed sizes differ".into(),
             ));
+        }
+
+        total_uncompressed = total_uncompressed
+            .checked_add(uncomp_size)
+            .ok_or_else(|| CoreError::Parse("ZIP cumulative payload size overflow".into()))?;
+        if total_uncompressed > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(CoreError::Parse(format!(
+                "ZIP cumulative uncompressed size {total_uncompressed} exceeds maximum allowed ({MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            )));
         }
 
         let name_len = read_u16_le(bytes, cursor + 28)? as usize;
@@ -367,12 +419,23 @@ pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
         let raw_name = std::str::from_utf8(&bytes[name_start..name_end])
             .map_err(|_| CoreError::Parse("ZIP entry filename is not valid UTF-8".into()))?;
         let safe_name = sanitize_zip_entry_name(raw_name)?;
+        if !seen_names.insert(safe_name.clone()) {
+            return Err(CoreError::Parse(format!(
+                "Duplicate ZIP entry name after normalization: '{safe_name}'"
+            )));
+        }
 
         let lfh_sig = read_u32_le(bytes, local_off)?;
         if lfh_sig != 0x0403_4B50 {
             return Err(CoreError::Parse(
                 "Invalid ZIP local file header signature".into(),
             ));
+        }
+        let lfh_method = read_u16_le(bytes, local_off + 8)?;
+        if lfh_method != 0 {
+            return Err(CoreError::Parse(format!(
+                "Unsupported ZIP LFH compression method {lfh_method}"
+            )));
         }
         let lfh_name_len = read_u16_le(bytes, local_off + 26)? as usize;
         let lfh_extra_len = read_u16_le(bytes, local_off + 28)? as usize;
@@ -403,17 +466,12 @@ pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
             ));
         }
 
-        let data = &bytes[data_start..data_end];
-        let actual_crc = crc32(data);
-        if actual_crc != expected_crc {
-            return Err(CoreError::Parse(format!(
-                "ZIP CRC-32 mismatch for '{safe_name}': expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
-            )));
-        }
-
-        entries.push(ZipEntryInput {
-            name: safe_name,
-            data: data.to_vec(),
+        metas.push(VerifiedMeta {
+            safe_name,
+            local_off,
+            data_start,
+            data_end,
+            expected_crc,
         });
         cursor = next_cursor;
     }
@@ -424,6 +482,39 @@ pub fn read_zip_store(bytes: &[u8]) -> Result<Vec<ZipEntryInput>, CoreError> {
         ));
     }
 
+    // Verify `[local_off, data_end)` intervals across all entries are strictly non-overlapping
+    // BEFORE allocating any payload `Vec<u8>`.
+    if metas.len() >= 2 {
+        let mut ranges: Vec<(usize, usize)> = metas
+            .iter()
+            .map(|m| (m.local_off, m.data_end))
+            .collect();
+        ranges.sort_unstable_by_key(|r| (r.0, r.1));
+        for w in ranges.windows(2) {
+            if w[1].0 < w[0].1 {
+                return Err(CoreError::Parse(
+                    "ZIP entries have overlapping local header/payload byte ranges".into(),
+                ));
+            }
+        }
+    }
+
+    let mut entries = Vec::with_capacity(metas.len());
+    for meta in metas {
+        let data = &bytes[meta.data_start..meta.data_end];
+        let actual_crc = crc32(data);
+        if actual_crc != meta.expected_crc {
+            return Err(CoreError::Parse(format!(
+                "ZIP CRC-32 mismatch for '{}': expected 0x{:08x}, got 0x{actual_crc:08x}",
+                meta.safe_name, meta.expected_crc
+            )));
+        }
+        entries.push(ZipEntryInput {
+            name: meta.safe_name,
+            data: data.to_vec(),
+        });
+    }
+
     Ok(entries)
 }
 
@@ -432,7 +523,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_rejects_zip_slip_and_unsafe_paths() {
+    fn sanitize_rejects_zip_slip_drive_bypass_ads_and_unsafe_paths() {
         let bad_paths = [
             "",
             ".",
@@ -448,6 +539,12 @@ mod tests {
             "C:\\Users\\evil.txt",
             "C:evil.txt",
             "d:/data.txt",
+            "./C:/Windows/win.ini",
+            ".\\D:\\secret.txt",
+            "sub/C:/evil.txt",
+            "sub/e:evil.txt",
+            "safe/file.txt:Zone.Identifier",
+            ":leading_colon.txt",
             "foo\0bar.txt",
         ];
         for path in bad_paths {
@@ -469,6 +566,34 @@ mod tests {
             "图谱/score.svg"
         );
         assert_eq!(sanitize_zip_entry_name("dir\\sub\\").unwrap(), "dir/sub/");
+    }
+
+    #[test]
+    fn try_build_rejects_duplicate_normalized_entries() {
+        let dup_entries = vec![
+            ZipEntryInput {
+                name: "./assets/score.svg".to_string(),
+                data: b"v1".to_vec(),
+            },
+            ZipEntryInput {
+                name: "assets\\score.svg".to_string(),
+                data: b"v2".to_vec(),
+            },
+        ];
+        let err = try_build_zip_store(&dup_entries).unwrap_err();
+        assert!(err.to_string().contains("Duplicate"));
+
+        let file_dir_conflict = vec![
+            ZipEntryInput {
+                name: "bundle".to_string(),
+                data: b"file".to_vec(),
+            },
+            ZipEntryInput {
+                name: "bundle/".to_string(),
+                data: Vec::new(),
+            },
+        ];
+        assert!(try_build_zip_store(&file_dir_conflict).is_err());
     }
 
     #[test]
@@ -520,7 +645,6 @@ mod tests {
         }])
         .unwrap();
 
-        // Patch "safe/file.txt" (13 bytes) in both LFH and CD to "../evil.txt\0\0" or "../../evil.tx"
         let needle = b"safe/file.txt";
         let payload = b"../../evil.tx";
         assert_eq!(needle.len(), payload.len());
@@ -533,6 +657,57 @@ mod tests {
         }
         assert_eq!(patched, 2);
         assert!(read_zip_store(&archive).is_err());
+    }
+
+    #[test]
+    fn read_zip_store_rejects_overlapping_local_offsets_and_oversized_cumulative_bomb() {
+        // 1. Overlapping local offset bomb: two distinct CD entries pointing to overlapping LFH/data
+        // Craft an archive where entry 2's CD points to LFH at offset 0 (with matching LFH name via extra overlap)
+        // or two entries with overlapping [local_off, data_end) ranges.
+        let mut archive = try_build_zip_store(&[
+            ZipEntryInput {
+                name: "a.txt".to_string(),
+                data: vec![b'X'; 64],
+            },
+            ZipEntryInput {
+                name: "b.txt".to_string(),
+                data: vec![b'Y'; 64],
+            },
+        ])
+        .unwrap();
+
+        // Locate CD offset from EOCD
+        let eocd_off = archive.len() - 22;
+        let cd_off = u32::from_le_bytes(archive[eocd_off + 16..eocd_off + 20].try_into().unwrap())
+            as usize;
+        // Entry 1 LFH is at 0..99, Entry 2 LFH is at 99..198.
+        // Inflate Entry 1's comp_size & uncomp_size in CD #1 so [0, data_end_1) overlaps Entry 2's LFH at 99!
+        let overlap_len: u32 = 104; // 30 + 5 + 104 = 139 > 99 (and <= cd_off = 198)
+        archive[cd_off + 20..cd_off + 24].copy_from_slice(&overlap_len.to_le_bytes());
+        archive[cd_off + 24..cd_off + 28].copy_from_slice(&overlap_len.to_le_bytes());
+        let err = read_zip_store(&archive).unwrap_err();
+        assert!(
+            err.to_string().contains("overlapping"),
+            "expected overlapping range rejection, got: {err}"
+        );
+
+        // 2. Cumulative uncompressed cap > 256 MiB rejected immediately before allocation
+        let mut bomb = try_build_zip_store(&[ZipEntryInput {
+            name: "big.bin".to_string(),
+            data: b"tiny".to_vec(),
+        }])
+        .unwrap();
+        let b_eocd = bomb.len() - 22;
+        let b_cd =
+            u32::from_le_bytes(bomb[b_eocd + 16..b_eocd + 20].try_into().unwrap()) as usize;
+        let huge_sz = (MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES as u32) + 1024;
+        bomb[b_cd + 20..b_cd + 24].copy_from_slice(&huge_sz.to_le_bytes());
+        bomb[b_cd + 24..b_cd + 28].copy_from_slice(&huge_sz.to_le_bytes());
+        let bomb_err = read_zip_store(&bomb).unwrap_err();
+        assert!(
+            bomb_err.to_string().contains("exceeds maximum"),
+            "expected cumulative size cap error, got: {bomb_err}"
+        );
     }
 
     #[test]

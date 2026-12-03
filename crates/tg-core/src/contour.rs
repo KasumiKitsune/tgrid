@@ -1,45 +1,70 @@
 use crate::model::{ContourBox, ContourPath};
 use std::collections::HashMap;
 
-fn simplify_closed_ring(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+#[inline]
+fn point_dist_metric(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    if !dx.is_finite() || !dy.is_finite() {
+        return 0.0;
+    }
+    dx.hypot(dy)
+}
+
+#[inline]
+fn point_seg_dist(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let px = pt[0] - a[0];
+    let py = pt[1] - a[1];
+    if !dx.is_finite() || !dy.is_finite() || !px.is_finite() || !py.is_finite() {
+        return 0.0;
+    }
+    let scale = dx.abs().max(dy.abs()).max(px.abs()).max(py.abs());
+    if scale <= 1e-30 {
+        return 0.0;
+    }
+    // Scale-normalized projection prevents dx*dx + dy*dy overflow on huge box_rect coordinates
+    let ndx = dx / scale;
+    let ndy = dy / scale;
+    let npx = px / scale;
+    let npy = py / scale;
+    let len_sq = ndx * ndx + ndy * ndy;
+    if len_sq < 1e-18 {
+        npx.hypot(npy) * scale
+    } else {
+        let t = ((npx * ndx + npy * ndy) / len_sq).clamp(0.0, 1.0);
+        let cx = npx - t * ndx;
+        let cy = npy - t * ndy;
+        cx.hypot(cy) * scale
+    }
+}
+
+fn rdp_open_chain(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
     let n = pts.len();
-    if n <= 4 || eps <= 0.0 {
+    if n <= 2 || !eps.is_finite() || eps <= 0.0 {
         return pts.to_vec();
     }
-    let eps_sq = eps * eps;
     let mut keep = vec![false; n];
     keep[0] = true;
     keep[n - 1] = true;
     let mut stack = vec![(0usize, n - 1)];
 
     while let Some((a, b)) = stack.pop() {
-        let mut max_d2 = -1.0_f64;
+        if b <= a + 1 {
+            continue;
+        }
+        let mut max_d = -1.0_f64;
         let mut max_idx: Option<usize> = None;
-        let ax = pts[a][0];
-        let ay = pts[a][1];
-        let dx = pts[b][0] - ax;
-        let dy = pts[b][1] - ay;
-        let len_sq = dx * dx + dy * dy;
-
-        for (i, pt) in pts.iter().enumerate().take(b).skip(a + 1) {
-            let px = pt[0] - ax;
-            let py = pt[1] - ay;
-            let d2 = if len_sq < 1e-12 {
-                px * px + py * py
-            } else {
-                let t = ((px * dx + py * dy) / len_sq).clamp(0.0, 1.0);
-                let cx = px - t * dx;
-                let cy = py - t * dy;
-                cx * cx + cy * cy
-            };
-            if d2 > max_d2 {
-                max_d2 = d2;
+        for (i, &pt) in pts.iter().enumerate().take(b).skip(a + 1) {
+            let d = point_seg_dist(pt, pts[a], pts[b]);
+            if d > max_d {
+                max_d = d;
                 max_idx = Some(i);
             }
         }
-
         if let Some(mid) = max_idx {
-            if max_d2 > eps_sq {
+            if max_d > eps {
                 keep[mid] = true;
                 stack.push((a, mid));
                 stack.push((mid, b));
@@ -53,13 +78,178 @@ fn simplify_closed_ring(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
         .collect()
 }
 
+fn find_antipodal_pair(pts: &[[f64; 2]]) -> (usize, usize, f64) {
+    let n = pts.len();
+    let mut best_a = 0usize;
+    let mut best_b = n / 2;
+    let mut best_d = -1.0_f64;
+
+    if n <= 512 {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let d = point_dist_metric(pts[i], pts[j]);
+                if d > best_d {
+                    best_d = d;
+                    best_a = i;
+                    best_b = j;
+                }
+            }
+        }
+    } else {
+        // 8-direction extreme vertices + double farthest-point sweep for O(N) large rings
+        let mut seeds = Vec::with_capacity(12);
+        seeds.push(0usize);
+        let dirs: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0]];
+        for [ux, uy] in dirs {
+            let mut min_i = 0usize;
+            let mut max_i = 0usize;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            for (i, p) in pts.iter().enumerate() {
+                let proj = p[0] * ux + p[1] * uy;
+                if proj < min_v {
+                    min_v = proj;
+                    min_i = i;
+                }
+                if proj > max_v {
+                    max_v = proj;
+                    max_i = i;
+                }
+            }
+            seeds.push(min_i);
+            seeds.push(max_i);
+        }
+        seeds.sort_unstable();
+        seeds.dedup();
+
+        let mut far_from_0 = 0usize;
+        for &s in &seeds {
+            for (j, &pj) in pts.iter().enumerate() {
+                let d = point_dist_metric(pts[s], pj);
+                if d > best_d {
+                    best_d = d;
+                    best_a = s.min(j);
+                    best_b = s.max(j);
+                }
+                if s == 0 && d >= point_dist_metric(pts[0], pts[far_from_0]) {
+                    far_from_0 = j;
+                }
+            }
+        }
+        for (j, &pj) in pts.iter().enumerate() {
+            let d = point_dist_metric(pts[far_from_0], pj);
+            if d > best_d {
+                best_d = d;
+                best_a = far_from_0.min(j);
+                best_b = far_from_0.max(j);
+            }
+        }
+    }
+
+    (best_a.min(best_b), best_a.max(best_b), best_d)
+}
+
+/// Simplify a closed polygon ring by splitting at the farthest antipodal vertex pair `(idx_a, idx_b)`,
+/// simplifying each half-chain independently with RDP (so the arbitrary scan-order seam `pts[0]` is
+/// never artificially pinned), and rescuing apex vertices if a flat/narrow ring would collapse to 2 points.
+fn simplify_closed_ring(raw_pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    if raw_pts.is_empty() {
+        return Vec::new();
+    }
+    let pts = if raw_pts.len() >= 2
+        && point_dist_metric(raw_pts[0], raw_pts[raw_pts.len() - 1]) <= 1e-9
+    {
+        &raw_pts[..raw_pts.len() - 1]
+    } else {
+        raw_pts
+    };
+    let n = pts.len();
+    if n <= 3 || !eps.is_finite() || eps <= 0.0 {
+        return pts.to_vec();
+    }
+
+    let (idx_a, idx_b, diam) = find_antipodal_pair(pts);
+    if diam <= 1e-12 || idx_a == idx_b {
+        return Vec::new();
+    }
+
+    let chain1: Vec<[f64; 2]> = pts[idx_a..=idx_b].to_vec();
+    let mut chain2: Vec<[f64; 2]> = Vec::with_capacity(n - (idx_b - idx_a) + 1);
+    chain2.extend_from_slice(&pts[idx_b..n]);
+    chain2.extend_from_slice(&pts[..=idx_a]);
+
+    let mut simp1 = rdp_open_chain(&chain1, eps);
+    let mut simp2 = rdp_open_chain(&chain2, eps);
+
+    // Rescue flat/narrow rings (where max deviation from diameter chord <= eps on both halves)
+    // from collapsing to a degenerate 2-point segment `[pts[idx_a], pts[idx_b]]`.
+    if simp1.len() + simp2.len() < 5 {
+        let best_interior = |chain: &[[f64; 2]]| -> Option<(usize, f64)> {
+            if chain.len() <= 2 {
+                return None;
+            }
+            let mut best_i = None;
+            let mut best_d = -1.0_f64;
+            for (i, &p) in chain.iter().enumerate().take(chain.len() - 1).skip(1) {
+                let d = point_seg_dist(p, chain[0], chain[chain.len() - 1]);
+                if d > best_d {
+                    best_d = d;
+                    best_i = Some(i);
+                }
+            }
+            best_i.map(|i| (i, best_d))
+        };
+
+        let cand1 = best_interior(&chain1);
+        let cand2 = best_interior(&chain2);
+        match (cand1, cand2) {
+            (Some((i1, d1)), Some((i2, d2))) if d1 > 1e-12 && d2 > 1e-12 => {
+                if simp1.len() == 2 {
+                    simp1.insert(1, chain1[i1]);
+                }
+                if simp2.len() == 2 {
+                    simp2.insert(1, chain2[i2]);
+                }
+            }
+            (Some((i1, d1)), Some((i2, d2))) => {
+                if d1 >= d2 && d1 > 1e-12 && simp1.len() == 2 {
+                    simp1.insert(1, chain1[i1]);
+                } else if d2 > 1e-12 && simp2.len() == 2 {
+                    simp2.insert(1, chain2[i2]);
+                }
+            }
+            (Some((i1, d1)), None) if d1 > 1e-12 && simp1.len() == 2 => {
+                simp1.insert(1, chain1[i1]);
+            }
+            (None, Some((i2, d2))) if d2 > 1e-12 && simp2.len() == 2 => {
+                simp2.insert(1, chain2[i2]);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(simp1.len() + simp2.len() - 2);
+    out.extend_from_slice(&simp1[..simp1.len() - 1]);
+    out.extend_from_slice(&simp2[..simp2.len() - 1]);
+    out
+}
+
+/// Origin-shifted polygon area (`0.5 * |sum (p_i - p_0) x (p_{i+1} - p_0)|`) to prevent
+/// floating-point cancellation and `p[0] * q[1]` overflow when `box_rect.x` / `box_rect.y` are large.
 fn ring_abs_area(pts: &[[f64; 2]]) -> f64 {
     let n = pts.len();
-    let mut a = 0.0;
-    for i in 0..n {
-        let p = pts[i];
-        let q = pts[(i + 1) % n];
-        a += p[0] * q[1] - q[0] * p[1];
+    if n < 3 {
+        return 0.0;
+    }
+    let x0 = pts[0][0];
+    let y0 = pts[0][1];
+    let mut a = 0.0_f64;
+    for i in 1..(n - 1) {
+        let ax = pts[i][0] - x0;
+        let ay = pts[i][1] - y0;
+        let bx = pts[i + 1][0] - x0;
+        let by = pts[i + 1][1] - y0;
+        a += ax * by - bx * ay;
     }
     a.abs() * 0.5
 }
@@ -77,9 +267,22 @@ fn fmt_coord(n: f64) -> String {
     }
 }
 
+/// Grid-space vertex key independent of `box_rect` scale/offset so extreme `box_rect` coordinates
+/// never overflow `i64` or collapse distinct Marching Squares edge crossings.
 #[inline]
-fn v_key(p: [f64; 2]) -> (i64, i64) {
-    ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64)
+fn g_key(gp: [f64; 2]) -> Option<(i64, i64)> {
+    let kx = (gp[0] * 16384.0).round();
+    let ky = (gp[1] * 16384.0).round();
+    if !kx.is_finite()
+        || !ky.is_finite()
+        || kx < (i64::MIN as f64) * 0.5
+        || kx > (i64::MAX as f64) * 0.5
+        || ky < (i64::MIN as f64) * 0.5
+        || ky > (i64::MAX as f64) * 0.5
+    {
+        return None;
+    }
+    Some((kx as i64, ky as i64))
 }
 
 #[inline]
@@ -183,6 +386,35 @@ fn contour_fill(palette_key: &str, t_frac: f64) -> String {
     interpolate_palette(stops, t_frac)
 }
 
+#[derive(Clone, Copy)]
+struct GridSegment {
+    start_key: (i64, i64),
+    end_key: (i64, i64),
+    p0: [f64; 2],
+    p1: [f64; 2],
+}
+
+/// Format a traced chain into SVG path commands, emitting `'Z'` ONLY when `is_closed` is true.
+fn append_svg_subpath(path_str: &mut String, pts: &[[f64; 2]], is_closed: bool) {
+    let min_pts = if is_closed { 3 } else { 2 };
+    if pts.len() < min_pts || !pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return;
+    }
+    path_str.push('M');
+    path_str.push_str(&fmt_coord(pts[0][0]));
+    path_str.push(' ');
+    path_str.push_str(&fmt_coord(pts[0][1]));
+    for pt in &pts[1..] {
+        path_str.push('L');
+        path_str.push_str(&fmt_coord(pt[0]));
+        path_str.push(' ');
+        path_str.push_str(&fmt_coord(pt[1]));
+    }
+    if is_closed {
+        path_str.push('Z');
+    }
+}
+
 /// Marching Squares pure-vector contour generator with 1-cell border padding and saddle disambiguation.
 pub fn generate_spectrogram_contours(
     grid: &[f32],
@@ -202,6 +434,14 @@ pub fn generate_spectrogram_contours(
         || box_rect.width <= 0.0
         || box_rect.height <= 0.0
     {
+        return Vec::new();
+    }
+
+    // Guard extreme box_rect coordinates where x + width, y + height, or area computation overflows f64
+    let x_max = box_rect.x + box_rect.width;
+    let y_max = box_rect.y + box_rect.height;
+    let box_area = box_rect.width * box_rect.height;
+    if !x_max.is_finite() || !y_max.is_finite() || !box_area.is_finite() {
         return Vec::new();
     }
 
@@ -239,13 +479,13 @@ pub fn generate_spectrogram_contours(
 
     let inv_cols = 1.0 / ((cols - 1).max(1) as f64);
     let inv_rows = 1.0 / ((rows - 1).max(1) as f64);
-    let map_x = |gx: f64| -> f64 {
-        let u = ((gx - 1.0) * inv_cols).clamp(0.0, 1.0);
-        box_rect.x + u * box_rect.width
-    };
-    let map_y = |gy: f64| -> f64 {
-        let v = ((gy - 1.0) * inv_rows).clamp(0.0, 1.0);
-        box_rect.y + v * box_rect.height
+    let map_pt = |gp: [f64; 2]| -> [f64; 2] {
+        let u = ((gp[0] - 1.0) * inv_cols).clamp(0.0, 1.0);
+        let v = ((gp[1] - 1.0) * inv_rows).clamp(0.0, 1.0);
+        [
+            box_rect.x + u * box_rect.width,
+            box_rect.y + v * box_rect.height,
+        ]
     };
 
     let mut result = Vec::with_capacity(thresholds.len());
@@ -258,7 +498,23 @@ pub fn generate_spectrogram_contours(
         };
         let fill = contour_fill(palette_key, t_frac);
 
-        let mut segments: Vec<([f64; 2], [f64; 2])> = Vec::new();
+        let mut segments: Vec<GridSegment> = Vec::new();
+        let mut push_seg = |g0: [f64; 2], g1: [f64; 2]| {
+            if let (Some(start_key), Some(end_key)) = (g_key(g0), g_key(g1)) {
+                let p0 = map_pt(g0);
+                let p1 = map_pt(g1);
+                if p0[0].is_finite() && p0[1].is_finite() && p1[0].is_finite() && p1[1].is_finite()
+                {
+                    segments.push(GridSegment {
+                        start_key,
+                        end_key,
+                        p0,
+                        p1,
+                    });
+                }
+            }
+        };
+
         for cy in 0..(p_rows - 1) {
             let row0 = cy * p_cols;
             let row1 = (cy + 1) * p_cols;
@@ -278,44 +534,44 @@ pub fn generate_spectrogram_contours(
 
                 let cxf = cx as f64;
                 let cyf = cy as f64;
-                let top_pt = || [map_x(cxf + interp(tl, tr, thr)), map_y(cyf)];
-                let right_pt = || [map_x(cxf + 1.0), map_y(cyf + interp(tr, br, thr))];
-                let bottom_pt = || [map_x(cxf + interp(bl, br, thr)), map_y(cyf + 1.0)];
-                let left_pt = || [map_x(cxf), map_y(cyf + interp(tl, bl, thr))];
+                let top_g = || [cxf + interp(tl, tr, thr), cyf];
+                let right_g = || [cxf + 1.0, cyf + interp(tr, br, thr)];
+                let bottom_g = || [cxf + interp(bl, br, thr), cyf + 1.0];
+                let left_g = || [cxf, cyf + interp(tl, bl, thr)];
 
                 match mask {
-                    1 => segments.push((bottom_pt(), left_pt())),
-                    2 => segments.push((right_pt(), bottom_pt())),
-                    3 => segments.push((right_pt(), left_pt())),
-                    4 => segments.push((top_pt(), right_pt())),
+                    1 => push_seg(bottom_g(), left_g()),
+                    2 => push_seg(right_g(), bottom_g()),
+                    3 => push_seg(right_g(), left_g()),
+                    4 => push_seg(top_g(), right_g()),
                     5 => {
                         let avg = 0.25_f64 * (tl as f64 + tr as f64 + br as f64 + bl as f64);
                         if avg >= thr as f64 {
-                            segments.push((top_pt(), left_pt()));
-                            segments.push((bottom_pt(), right_pt()));
+                            push_seg(top_g(), left_g());
+                            push_seg(bottom_g(), right_g());
                         } else {
-                            segments.push((top_pt(), right_pt()));
-                            segments.push((bottom_pt(), left_pt()));
+                            push_seg(top_g(), right_g());
+                            push_seg(bottom_g(), left_g());
                         }
                     }
-                    6 => segments.push((top_pt(), bottom_pt())),
-                    7 => segments.push((top_pt(), left_pt())),
-                    8 => segments.push((left_pt(), top_pt())),
-                    9 => segments.push((bottom_pt(), top_pt())),
+                    6 => push_seg(top_g(), bottom_g()),
+                    7 => push_seg(top_g(), left_g()),
+                    8 => push_seg(left_g(), top_g()),
+                    9 => push_seg(bottom_g(), top_g()),
                     10 => {
                         let avg = 0.25_f64 * (tl as f64 + tr as f64 + br as f64 + bl as f64);
                         if avg >= thr as f64 {
-                            segments.push((left_pt(), bottom_pt()));
-                            segments.push((right_pt(), top_pt()));
+                            push_seg(left_g(), bottom_g());
+                            push_seg(right_g(), top_g());
                         } else {
-                            segments.push((left_pt(), top_pt()));
-                            segments.push((right_pt(), bottom_pt()));
+                            push_seg(left_g(), top_g());
+                            push_seg(right_g(), bottom_g());
                         }
                     }
-                    11 => segments.push((right_pt(), top_pt())),
-                    12 => segments.push((left_pt(), right_pt())),
-                    13 => segments.push((bottom_pt(), right_pt())),
-                    14 => segments.push((left_pt(), bottom_pt())),
+                    11 => push_seg(right_g(), top_g()),
+                    12 => push_seg(left_g(), right_g()),
+                    13 => push_seg(bottom_g(), right_g()),
+                    14 => push_seg(left_g(), bottom_g()),
                     _ => {}
                 }
             }
@@ -327,7 +583,7 @@ pub fn generate_spectrogram_contours(
 
         let mut start_map: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(segments.len());
         for (i, seg) in segments.iter().enumerate() {
-            start_map.entry(v_key(seg.0)).or_default().push(i);
+            start_map.entry(seg.start_key).or_default().push(i);
         }
 
         let mut used = vec![false; segments.len()];
@@ -338,17 +594,14 @@ pub fn generate_spectrogram_contours(
                 continue;
             }
             used[i] = true;
-            let mut ring = vec![segments[i].0, segments[i].1];
-            let start_key = v_key(ring[0]);
-            let mut cur_pt = segments[i].1;
+            let mut chain = vec![segments[i].p0, segments[i].p1];
+            let start_key = segments[i].start_key;
+            let mut cur_key = segments[i].end_key;
+            let mut is_closed = cur_key == start_key;
             let mut guard = 0usize;
 
-            while guard < segments.len() + 2 {
+            while !is_closed && guard < segments.len() + 2 {
                 guard += 1;
-                let cur_key = v_key(cur_pt);
-                if cur_key == start_key {
-                    break;
-                }
                 let Some(bucket) = start_map.get(&cur_key) else {
                     break;
                 };
@@ -363,37 +616,39 @@ pub fn generate_spectrogram_contours(
                     break;
                 };
                 used[ni] = true;
-                cur_pt = segments[ni].1;
-                ring.push(cur_pt);
+                chain.push(segments[ni].p1);
+                cur_key = segments[ni].end_key;
+                if cur_key == start_key {
+                    is_closed = true;
+                    break;
+                }
             }
 
-            if ring.len() >= 3 && v_key(ring[0]) == v_key(*ring.last().unwrap()) {
-                ring.pop();
+            if is_closed {
+                if chain.len() >= 3 {
+                    chain.pop(); // remove duplicate closing vertex
+                }
+                if chain.len() < 3 {
+                    continue;
+                }
+                let simp = simplify_closed_ring(&chain, 0.35);
+                if simp.len() < 3 || !simp.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+                    continue;
+                }
+                let area = ring_abs_area(&simp);
+                if !area.is_finite() || area < 0.45 {
+                    continue;
+                }
+                append_svg_subpath(&mut path_str, &simp, true);
+            } else {
+                let simp = rdp_open_chain(&chain, 0.35);
+                if simp.len() < 2
+                    || point_dist_metric(simp[0], simp[simp.len() - 1]) < 1.0
+                {
+                    continue;
+                }
+                append_svg_subpath(&mut path_str, &simp, false);
             }
-            if ring.len() < 3 {
-                continue;
-            }
-            let simp = simplify_closed_ring(&ring, 0.35);
-            if simp.len() < 3
-                || !simp.iter().all(|p| p[0].is_finite() && p[1].is_finite())
-            {
-                continue;
-            }
-            let area = ring_abs_area(&simp);
-            if !area.is_finite() || area < 0.45 {
-                continue;
-            }
-            path_str.push('M');
-            path_str.push_str(&fmt_coord(simp[0][0]));
-            path_str.push(' ');
-            path_str.push_str(&fmt_coord(simp[0][1]));
-            for pt in &simp[1..] {
-                path_str.push('L');
-                path_str.push_str(&fmt_coord(pt[0]));
-                path_str.push(' ');
-                path_str.push_str(&fmt_coord(pt[1]));
-            }
-            path_str.push('Z');
         }
 
         if !path_str.is_empty() {
@@ -451,7 +706,7 @@ mod tests {
         // levels == 0 returns empty
         assert!(generate_spectrogram_contours(&grid, 4, 4, b, 0, "bw").is_empty());
 
-        // Non-finite or non-positive ContourBox fields return empty
+        // Non-finite, non-positive, or overflowing ContourBox fields return empty without panic
         for bad_box in [
             ContourBox { x: f64::NAN, ..b },
             ContourBox { y: f64::INFINITY, ..b },
@@ -459,8 +714,88 @@ mod tests {
             ContourBox { height: f64::INFINITY, ..b },
             ContourBox { width: 0.0, ..b },
             ContourBox { height: -5.0, ..b },
+            ContourBox {
+                x: f64::MAX,
+                width: f64::MAX,
+                ..b
+            },
+            ContourBox {
+                x: 0.0,
+                y: 0.0,
+                width: 1e200,
+                height: 1e200,
+            },
         ] {
             assert!(generate_spectrogram_contours(&grid, 4, 4, bad_box, 4, "bw").is_empty());
+        }
+    }
+
+    #[test]
+    fn simplify_closed_ring_eliminates_collinear_seam_and_rescues_flat_rings() {
+        // 1. Square with an artificial collinear seam at pts[0] = (5, 0) and pts[n-1] = (2, 0):
+        //    Antipodal split must NOT pin pts[0] or pts[n-1]; only the 4 true corners survive!
+        let square_with_seam = [
+            [5.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [0.0, 0.0],
+            [2.0, 0.0],
+        ];
+        let simp = simplify_closed_ring(&square_with_seam, 0.35);
+        assert_eq!(simp.len(), 4, "collinear seam points must be simplified away, got {simp:?}");
+        assert!((ring_abs_area(&simp) - 100.0).abs() < 1e-9);
+
+        // 2. Long flat diamond/ridge: width = 100, half-height = 0.25 (< eps = 0.35), area = 25.0 >> 0.45.
+        //    Must NOT collapse to 2 points and be discarded!
+        let flat_ring = [
+            [0.0, 0.0],
+            [25.0, 0.125],
+            [50.0, 0.25],
+            [75.0, 0.125],
+            [100.0, 0.0],
+            [75.0, -0.125],
+            [50.0, -0.25],
+            [25.0, -0.125],
+        ];
+        let simp_flat = simplify_closed_ring(&flat_ring, 0.35);
+        assert!(
+            simp_flat.len() >= 3,
+            "flat high-area ring must not collapse to 2 points, got {simp_flat:?}"
+        );
+        assert!((ring_abs_area(&simp_flat) - 25.0).abs() < 1e-6);
+
+        // 3. Open vs closed SVG subpath emission: 'Z' emitted ONLY when is_closed == true
+        let mut open_svg = String::new();
+        append_svg_subpath(&mut open_svg, &[[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], false);
+        assert!(!open_svg.ends_with('Z'));
+
+        let mut closed_svg = String::new();
+        append_svg_subpath(&mut closed_svg, &[[0.0, 0.0], [10.0, 5.0], [20.0, 0.0]], true);
+        assert!(closed_svg.ends_with('Z'));
+    }
+
+    #[test]
+    fn large_offset_box_rect_preserves_contours_without_i64_key_collapse() {
+        let cols = 24;
+        let rows = 20;
+        let grid = sample_peak_grid(cols, rows);
+        // Large world offset (1e16 * 1000 would saturate i64::MAX under old world-space v_key!)
+        let huge_offset_box = ContourBox {
+            x: 1.0e16,
+            y: -1.0e16,
+            width: 200.0,
+            height: 100.0,
+        };
+        let paths = generate_spectrogram_contours(&grid, cols, rows, huge_offset_box, 4, "bw");
+        assert_eq!(
+            paths.len(),
+            4,
+            "grid-space stitching + origin-shifted area must preserve contours at large offsets"
+        );
+        for p in &paths {
+            assert!(p.d.starts_with('M') && p.d.ends_with('Z'));
+            assert!(!p.d.contains("NaN") && !p.d.contains("inf"));
         }
     }
 

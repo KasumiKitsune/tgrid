@@ -371,6 +371,7 @@ function applyIntervalPatch(
   if (patch.fillColor !== undefined) {
     acc.fillColor = patch.fillColor;
     acc.fillColorExplicit = true;
+    acc.swatchId = null;
     acc.hasCustom = true;
   }
   if (patch.fillOpacity !== undefined) {
@@ -444,7 +445,8 @@ function finalizeIntervalAcc(
 ): ResolvedIntervalStyle {
   const colorMode = resolveEffectiveColorMode(doc, options);
   const bw = colorMode !== 'color';
-  const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
+  const effectiveSwatchId = acc.fillColorExplicit ? null : acc.swatchId;
+  const swatch = effectiveSwatchId ? getSwatch(doc.paletteId, effectiveSwatchId) : null;
 
   const hasCustomFill =
     acc.fillColor !== undefined ||
@@ -514,7 +516,7 @@ function finalizeIntervalAcc(
   }
 
   return {
-    swatchId: acc.swatchId,
+    swatchId: effectiveSwatchId,
     fill,
     fillOpacity: clampOpacity(acc.fillOpacity, 1),
     pattern,
@@ -627,6 +629,7 @@ function applyBoundaryPatch(
   if (patch.strokeColor !== undefined) {
     acc.strokeColor = patch.strokeColor;
     acc.strokeColorExplicit = true;
+    acc.swatchId = null;
     acc.hasCustom = true;
   }
   if (patch.strokeWidth !== undefined) {
@@ -684,7 +687,8 @@ export function resolveBoundaryStyle(
 
   const colorMode = resolveEffectiveColorMode(doc, options);
   const bw = colorMode !== 'color';
-  const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
+  const effectiveSwatchId = acc.strokeColorExplicit ? null : acc.swatchId;
+  const swatch = effectiveSwatchId ? getSwatch(doc.paletteId, effectiveSwatchId) : null;
   let strokeColor = acc.strokeColor ?? (bw ? DEFAULT_BOUNDARY_BW : DEFAULT_BOUNDARY_COLOR);
   if (colorMode === 'bw-gray' && acc.hasCustom) {
     strokeColor = acc.strokeColor ? toGrayscaleHex(acc.strokeColor) : DEFAULT_BOUNDARY_BW;
@@ -693,7 +697,7 @@ export function resolveBoundaryStyle(
   }
 
   return {
-    swatchId: acc.swatchId,
+    swatchId: effectiveSwatchId,
     strokeColor,
     strokeWidth: acc.strokeWidth ?? 1,
     strokeDash: acc.strokeDash ?? 'solid',
@@ -746,6 +750,7 @@ function applyPointPatch(
   if (patch.color !== undefined) {
     acc.color = patch.color;
     acc.colorExplicit = true;
+    acc.swatchId = null;
     acc.hasCustom = true;
   }
   if (patch.shape !== undefined) {
@@ -838,7 +843,8 @@ export function resolvePointStyle(
 
   const colorMode = resolveEffectiveColorMode(doc, options);
   const bw = colorMode !== 'color';
-  const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
+  const effectiveSwatchId = acc.colorExplicit ? null : acc.swatchId;
+  const swatch = effectiveSwatchId ? getSwatch(doc.paletteId, effectiveSwatchId) : null;
   let color = acc.color ?? (bw ? DEFAULT_POINT_BW : DEFAULT_POINT_COLOR);
   let stemColor = acc.stemColor ?? color;
   let textColor = acc.textColor ?? (bw ? DEFAULT_TEXT_BW : DEFAULT_TEXT_COLOR);
@@ -861,14 +867,14 @@ export function resolvePointStyle(
 
   const shape = resolveBwPointShape(
     doc,
-    acc.swatchId,
+    effectiveSwatchId,
     acc.colorExplicit ? acc.color : undefined,
     acc.shape,
     colorMode
   );
 
   return {
-    swatchId: acc.swatchId,
+    swatchId: effectiveSwatchId,
     color,
     shape,
     size: acc.size ?? 4,
@@ -1155,7 +1161,10 @@ export function buildStyleLegendItems(
   const colorMode = resolveEffectiveColorMode(doc, options);
   const ruleMap = new Map<string, StyleRule>(doc.rules.map((r) => [r.id, r]));
   const ruleIntervalResolved = new Map<string, ResolvedIntervalStyle>();
-  const rulePointResolved = new Map<string, { color: string; shape: PointShape; stemDash: LineDash }>();
+  const rulePointResolved = new Map<
+    string,
+    { swatchId: string | null; color: string; shape: PointShape; stemDash: LineDash }
+  >();
 
   for (const rule of doc.rules) {
     if (!rule.enabled) continue;
@@ -1179,7 +1188,8 @@ export function buildStyleLegendItems(
         hasCustom: false
       };
       applyPointPatch(acc, rule.pointStyle, doc.paletteId);
-      const swatch = acc.swatchId ? getSwatch(doc.paletteId, acc.swatchId) : null;
+      const effectiveSwatchId = acc.colorExplicit ? null : acc.swatchId;
+      const swatch = effectiveSwatchId ? getSwatch(doc.paletteId, effectiveSwatchId) : null;
       let color = acc.color ?? (colorMode !== 'color' ? DEFAULT_POINT_BW : DEFAULT_POINT_COLOR);
       if (colorMode === 'bw-gray') {
         color = acc.color
@@ -1192,12 +1202,13 @@ export function buildStyleLegendItems(
       }
       const shape = resolveBwPointShape(
         doc,
-        acc.swatchId,
+        effectiveSwatchId,
         acc.colorExplicit ? acc.color : undefined,
         acc.shape,
         colorMode
       );
       rulePointResolved.set(rule.id, {
+        swatchId: effectiveSwatchId,
         color,
         shape,
         stemDash: acc.stemDash ?? 'solid'
@@ -1261,7 +1272,7 @@ export function buildStyleLegendItems(
 
         if (res.swatchId) {
           const sameRuleSwatch = Boolean(
-            matchedRule && matchedRule.pointStyle?.swatchId === res.swatchId
+            matchedRule && ruleRes && ruleRes.swatchId === res.swatchId
           );
           if (sameRuleSwatch && res.matchedRuleId) {
             usedRuleIds.add(res.matchedRuleId);
@@ -1271,6 +1282,7 @@ export function buildStyleLegendItems(
         } else if (
           matchedRule &&
           ruleRes &&
+          !ruleRes.swatchId &&
           ruleRes.color.toUpperCase() === res.color.toUpperCase() &&
           ruleRes.shape === res.shape
         ) {
@@ -1309,8 +1321,7 @@ export function buildStyleLegendItems(
         borderDash: ivRes.borderDash
       });
     } else if (ptRes) {
-      const swatchId = rule.pointStyle?.swatchId ?? null;
-      if (swatchId) ruleCoveredSwatches.add(swatchId);
+      if (ptRes.swatchId) ruleCoveredSwatches.add(ptRes.swatchId);
       items.push({
         id: `rule:${rule.id}`,
         label,
@@ -1513,6 +1524,9 @@ function mergeIntervalPatches(
     if (next.borderColor === undefined) delete merged.borderColor;
     if (next.textColor === undefined) delete merged.textColor;
   }
+  if (merged.fillColor !== undefined && next.swatchId === undefined) {
+    delete merged.swatchId;
+  }
   return merged;
 }
 
@@ -1525,6 +1539,9 @@ function mergeBoundaryPatches(
   const merged: BoundaryStylePatch = { ...base, ...next };
   if (next.swatchId !== undefined && next.swatchId !== base.swatchId) {
     if (next.strokeColor === undefined) delete merged.strokeColor;
+  }
+  if (merged.strokeColor !== undefined && next.swatchId === undefined) {
+    delete merged.swatchId;
   }
   return merged;
 }
@@ -1540,6 +1557,9 @@ function mergePointPatches(
     if (next.color === undefined) delete merged.color;
     if (next.stemColor === undefined) delete merged.stemColor;
     if (next.textColor === undefined) delete merged.textColor;
+  }
+  if (merged.color !== undefined && next.swatchId === undefined) {
+    delete merged.swatchId;
   }
   return merged;
 }

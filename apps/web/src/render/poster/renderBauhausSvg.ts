@@ -281,8 +281,8 @@ function extractSundialMarkers(
   intervalTierIndices: number[],
   primaryTier: Tier | null
 ): { markers: SundialMarker[]; mode: 'checked_stops' | 'points' | 'segments'; heading: string } {
-  // 1. Active Point Tier ALWAYS takes precedence when user selected a point tier
-  if (layout.pointTierIdx !== null) {
+  // 1. Active Point Tier takes precedence only when user selected a point tier with points inside the slice
+  if (layout.pointTierIdx !== null && layout.points.length > 0) {
     const pts: SundialMarker[] = layout.points.slice(0, 12).map((pt, idx) => {
       const hm = humanizePosterPointMark(pt.rawMark, pt.note);
       const primary = hm.shortTag || hm.primaryTag || `#${idx + 1}`;
@@ -427,6 +427,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   } = params;
 
   const isEmblem = config.framing === 'emblem_1_1';
+  const isTransparent = config.bgMode === 'transparent';
   const trimW = 900.0;
   const trimH = isEmblem ? 900.0 : 1200.0;
   const bleed = config.includeBleed ? POSTER_BLEED_PT : 0;
@@ -507,8 +508,10 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       `<g clip-path="url(#${idPfx}bh-stage-below-hdr)">` +
       `<polygon points="${shadowPolyPts}" fill="url(#${idPfx}bh-ht-yellow)" style="mix-blend-mode:multiply"/>` +
       `</g>` +
-      // 1c. Giant intact Red halftone numeral '02' cleanly inside right margin (x = 849, never cropped)
-      `<text x="${FRAME_XR - 3}" y="492" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="192" font-weight="900" fill="url(#${idPfx}bh-ht-red)" text-anchor="end" letter-spacing="-7" style="mix-blend-mode:multiply">02</text>` +
+      // 1c. Giant intact Red halftone numeral '02' cleanly inside right margin (hidden in pureVisual)
+      (config.pureVisual
+        ? ''
+        : `<text x="${FRAME_XR - 3}" y="492" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="192" font-weight="900" fill="url(#${idPfx}bh-ht-red)" text-anchor="end" letter-spacing="-7" style="mix-blend-mode:multiply">02</text>`) +
       // 1d. Constructivist architectural drafting grid & extended compass arcs
       `<g stroke="${PAL.slate}" stroke-opacity="0.30" stroke-width="0.55" fill="none">` +
       `<line x1="148" y1="${FRAME_YTOP}" x2="148" y2="${FRAME_YBOT}"/>` +
@@ -551,8 +554,8 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       DIAL_START_DEG + DIAL_SWEEP_DEG * 0.5 - (BAUHAUS_START_DEG + BAUHAUS_TOTAL_DEG * 0.5 - 90.0);
     dialBaseParts.push(
       `<g clip-path="url(#${idPfx}spec-clip)">`,
-      `<path d="${specClipPath}" fill="${PAL.blue}" fill-opacity="0.06"/>`,
-      `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) rotate(${fmtNum(specRotDeg)}) scale(${fmtNum(specScale, 4)}) translate(${fmtNum(-layout.cx)} ${fmtNum(-layout.cy)})" style="mix-blend-mode:multiply">` +
+      isTransparent ? '' : `<path d="${specClipPath}" fill="${PAL.blue}" fill-opacity="0.06"/>`,
+      `<g transform="translate(${fmtNum(cx)} ${fmtNum(cy)}) rotate(${fmtNum(specRotDeg)}) scale(${fmtNum(specScale, 4)}) translate(${fmtNum(-layout.cx)} ${fmtNum(-layout.cy)})"${isTransparent ? '' : ' style="mix-blend-mode:multiply"'}>` +
         `<image x="${fmtNum(discRaster.xPt)}" y="${fmtNum(discRaster.yPt)}" width="${fmtNum(discRaster.widthPt)}" height="${fmtNum(discRaster.heightPt)}" href="${discRaster.dataUrl}" preserveAspectRatio="none"/>` +
         `</g>`
     );
@@ -564,7 +567,9 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     dialBaseParts.push(`</g>`);
   } else {
     // Spectrogram disabled or no audio: clean Bauhaus architectural concentric guide arcs (zero fake waveforms)
-    dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.45"/>`);
+    if (!isTransparent) {
+      dialBaseParts.push(`<path d="${specClipPath}" fill="${PAL.sandSoft}" fill-opacity="0.45"/>`);
+    }
     for (const frac of [0.25, 0.5, 0.75]) {
       const rGuide = R_SPEC0 + frac * (R_SPEC1 - R_SPEC0);
       dialBaseParts.push(
@@ -657,7 +662,7 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
           ringsParts.push(
             `<path d="${arcPathSundial(cx, cy, rSectMid, a0, a1)}" fill="none" stroke="${PAL.slate}" stroke-width="0.9" stroke-dasharray="2.0 2.5"/>`
           );
-          if (isBreath && a1 - a0 > 5.0) {
+          if (!config.pureVisual && isBreath && a1 - a0 > 5.0) {
             ringsParts.push(
               renderSundialArcText({
                 cx,
@@ -688,14 +693,14 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       const secPath = sectorPathSundial(cx, cy, R_SECT0, R_SECT1, a0, a1);
       if (!secPath) continue;
 
-      // Authentic 1pt lithographic misregistration offset (-1, +1) with multiply blend
+      // Authentic 1pt lithographic misregistration offset (-1, +1); clean opacity on transparent bg
       ringsParts.push(
-        `<path d="${secPath}" transform="translate(-1 1)" fill="${fillCol}" fill-opacity="0.94" style="mix-blend-mode:multiply"/>`,
+        `<path d="${secPath}" transform="translate(-1 1)" fill="${fillCol}" ${isTransparent ? 'fill-opacity="0.88"' : 'fill-opacity="0.94" style="mix-blend-mode:multiply"'}/>`,
         `<path d="${secPath}" fill="none" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.8"/>`
       );
 
       const cleanLab = formatPosterCellText(iv.text, { stripSpeakerTag: true }).replace(/[，。,.!?]+$/, '');
-      if (cleanLab) {
+      if (!config.pureVisual && cleanLab) {
         const gLen = splitGraphemes(cleanLab).length;
         const baseFs = gLen <= 5 ? 16.5 : gLen <= 9 ? 13.8 : 12.2;
         ringsParts.push(
@@ -723,46 +728,49 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   // --------------------------------------------------------------------------
   const pointDialParts: string[] = [];
 
-  // 5a. Precision time ticks along R_DIAL = 305
-  const { majorStep, minorDiv } = chooseTickSteps(duration);
-  const minorStep = majorStep / minorDiv;
-  const nMinor = Math.floor(duration / minorStep);
-  for (let i = 0; i <= nMinor; i++) {
-    const relT = i * minorStep;
-    const t = tMin + relT;
-    if (t > tMax + 1e-5) break;
-    const ang = timeToDeg(t);
-    const isMaj = i % minorDiv === 0;
-    const [x0, y0] = polarSundial(cx, cy, R_DIAL, ang);
-    const [x1, y1] = polarSundial(cx, cy, R_DIAL + (isMaj ? 10.0 : 4.5), ang);
-    pointDialParts.push(
-      `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.ink}" stroke-opacity="0.88" stroke-width="${isMaj ? '1.0' : '0.5'}"/>`
-    );
-    if (isMaj) {
-      const lbl = Number.isInteger(t) ? `${Math.round(t)}s` : `${t.toFixed(1)}s`;
+  // 5a. Precision time ticks along R_DIAL = 305 (hidden in pureVisual)
+  if (!config.pureVisual) {
+    const { majorStep, minorDiv } = chooseTickSteps(duration);
+    const minorStep = majorStep / minorDiv;
+    const nMinor = Math.floor(duration / minorStep);
+    for (let i = 0; i <= nMinor; i++) {
+      const relT = i * minorStep;
+      const t = tMin + relT;
+      if (t > tMax + 1e-5) break;
+      const ang = timeToDeg(t);
+      const isMaj = i % minorDiv === 0;
+      const [x0, y0] = polarSundial(cx, cy, R_DIAL, ang);
+      const [x1, y1] = polarSundial(cx, cy, R_DIAL + (isMaj ? 10.0 : 4.5), ang);
       pointDialParts.push(
-        renderSundialArcText({
-          cx,
-          cy,
-          r: R_TICK_LBL,
-          deg0: ang - 6.0,
-          deg1: ang + 6.0,
-          text: lbl,
-          fontSize: 8.5,
-          fontWeight: 700,
-          fontFamily: POSTER_MONO_STACK,
-          fill: PAL.slate,
-          letterSpacingPt: 0.25,
-          flipBottom: true
-        })
+        `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.ink}" stroke-opacity="0.88" stroke-width="${isMaj ? '1.0' : '0.5'}"/>`
       );
+      if (isMaj) {
+        const lbl = Number.isInteger(t) ? `${Math.round(t)}s` : `${t.toFixed(1)}s`;
+        pointDialParts.push(
+          renderSundialArcText({
+            cx,
+            cy,
+            r: R_TICK_LBL,
+            deg0: ang - 6.0,
+            deg1: ang + 6.0,
+            text: lbl,
+            fontSize: 8.5,
+            fontWeight: 700,
+            fontFamily: POSTER_MONO_STACK,
+            fill: PAL.slate,
+            letterSpacingPt: 0.25,
+            flipBottom: true
+          })
+        );
+      }
     }
   }
 
   // Radial end-cap lines framing the 224 deg sundial
+  const endCapOuterR = config.pureVisual ? R_DIAL : R_DIAL + 12.0;
   for (const edgeDeg of [DIAL_START_DEG, DIAL_END_DEG]) {
     const [x0, y0] = polarSundial(cx, cy, R_SPEC0, edgeDeg);
-    const [x1, y1] = polarSundial(cx, cy, R_DIAL + 12.0, edgeDeg);
+    const [x1, y1] = polarSundial(cx, cy, endCapOuterR, edgeDeg);
     pointDialParts.push(
       `<line x1="${fmtNum(x0)}" y1="${fmtNum(y0)}" x2="${fmtNum(x1)}" y2="${fmtNum(y1)}" stroke="${PAL.ink}" stroke-width="1.1"/>`
     );
@@ -775,44 +783,95 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     config.intervalTierIndices,
     primaryTier
   );
-  const placedRightYs: number[] = [];
-  const placedLeftYs: number[] = [];
 
-  for (const mk of markers) {
-    const ang = timeToDeg(mk.tMid);
-    const [px0, py0] = polarSundial(cx, cy, R_DIAL + 1.0, ang);
-    const [gx, gy] = polarSundial(cx, cy, R_STOP_GLYPH, ang);
-    const [bxRaw, byRaw] = polarSundial(cx, cy, R_STOP_GLYPH + 13.0, ang);
+  if (!config.pureVisual) {
+    const placedYs: number[] = [];
 
-    // Radial leader pin + Kandinsky geometric glyph
-    pointDialParts.push(
-      `<line x1="${fmtNum(px0)}" y1="${fmtNum(py0)}" x2="${fmtNum(gx)}" y2="${fmtNum(gy)}" stroke="${PAL.ink}" stroke-opacity="0.78" stroke-width="0.8"/>`,
-      kandinskyGlyphSvg(gx, gy, mk.kind, 6.0)
-    );
+    for (const mk of markers) {
+      const ang = timeToDeg(mk.tMid);
+      const [px0, py0] = polarSundial(cx, cy, R_DIAL + 1.0, ang);
+      const [gxRaw, gyRaw] = polarSundial(cx, cy, R_STOP_GLYPH, ang);
+      const [bxRaw, byRaw] = polarSundial(cx, cy, R_STOP_GLYPH + 13.0, ang);
 
-    // Horizontal callout badge extending outward
-    const shelfDir = Math.cos((ang * Math.PI) / 180) >= -0.15 ? 1 : -1;
-    const placedYs = shelfDir > 0 ? placedRightYs : placedLeftYs;
-    let by = byRaw;
-    for (const prevY of placedYs) {
-      if (Math.abs(by - prevY) < 15.0) {
-        by = by >= prevY ? prevY + 15.5 : prevY - 15.5;
+      const isTopLeftHorn = ang < -90.0;
+      const isBottomLeftHorn = ang > 90.0;
+
+      let gx = gxRaw;
+      let gy = gyRaw;
+      let by = byRaw;
+
+      if (isTopLeftHorn) {
+        // Keep markers strictly right of the left Kandinsky legend (x <= 148) and above the dial top (y <= 384)
+        gx = Math.max(166.0, gxRaw);
+        by = Math.min(384.0, gyRaw);
+      } else if (isBottomLeftHorn) {
+        // Keep markers strictly right of bottom-left ACOUSTIC INDEX (x <= 198) and below the dial bottom (y >= 1098)
+        gx = Math.max(218.0, gxRaw);
+        by = Math.max(1098.0, byRaw);
       }
-    }
-    placedYs.push(by);
 
-    const tagCol = mk.kind === 'p' ? PAL.red : mk.kind === 'k' ? PAL.blue : PAL.ink;
-    const subLabel =
-      markerMode === 'checked_stops'
-        ? `${mk.phoneme}${mk.secondary ? ` ${mk.secondary}` : ''}`
-        : mk.secondary || mk.phoneme;
+      // Multi-pass vertical anti-collision stagger, keeping top/bottom horns clear of the dial body
+      const minY = isEmblem ? 305.0 : 336.0;
+      const maxY = isEmblem ? 1165.0 : 1140.0;
+      for (let iter = 0; iter < 6; iter++) {
+        let hit = false;
+        for (const prevY of placedYs) {
+          if (Math.abs(by - prevY) < 15.0) {
+            if (isTopLeftHorn) {
+              by = Math.max(minY, prevY - 15.5);
+            } else if (isBottomLeftHorn) {
+              by = Math.min(maxY, prevY + 15.5);
+            } else {
+              by = by >= prevY ? prevY + 15.5 : prevY - 15.5;
+            }
+            hit = true;
+          }
+        }
+        if (!hit) break;
+      }
+      by = Math.max(minY, Math.min(maxY, by));
+      placedYs.push(by);
 
-    const priTrunc = truncateByGraphemes(mk.primary, 74, `700 11.5px ${POSTER_SANS_STACK}`);
-    const subTrunc = subLabel ? truncateByGraphemes(subLabel, 96, `600 8.0px ${POSTER_IPA_STACK}`) : '';
+      let tx: number;
+      if (isTopLeftHorn || isBottomLeftHorn) {
+        // Architectural 2-segment elbow: radial tick along true angle to R_DIAL + 12, then clean leader to safe glyph
+        const [bendX, bendY] = polarSundial(cx, cy, R_DIAL + 12.0, ang);
+        gy = by;
+        tx = gx + 10.0;
+        pointDialParts.push(
+          `<path d="M ${fmtNum(px0)} ${fmtNum(py0)} L ${fmtNum(bendX)} ${fmtNum(bendY)} L ${fmtNum(gx)} ${fmtNum(gy)}" fill="none" stroke="${PAL.ink}" stroke-opacity="0.78" stroke-width="0.8" stroke-linejoin="round"/>`,
+          kandinskyGlyphSvg(gx, gy, mk.kind, 6.0)
+        );
+      } else {
+        tx = Math.max(gx + 10.0, bxRaw + 4.0);
+        pointDialParts.push(
+          `<line x1="${fmtNum(px0)}" y1="${fmtNum(py0)}" x2="${fmtNum(gx)}" y2="${fmtNum(gy)}" stroke="${PAL.ink}" stroke-opacity="0.78" stroke-width="0.8"/>`,
+          kandinskyGlyphSvg(gx, gy, mk.kind, 6.0)
+        );
+        if (Math.abs(by - gy) > 6.5) {
+          pointDialParts.push(
+            `<line x1="${fmtNum(gx + 5.0)}" y1="${fmtNum(gy)}" x2="${fmtNum(tx - 3.0)}" y2="${fmtNum(by)}" stroke="${PAL.ink}" stroke-opacity="0.45" stroke-width="0.6"/>`
+          );
+        }
+      }
 
-    if (shelfDir > 0) {
-      const tx = bxRaw + 4.0;
+      const tagCol = mk.kind === 'p' ? PAL.red : mk.kind === 'k' ? PAL.blue : PAL.ink;
+      const subLabel =
+        markerMode === 'checked_stops'
+          ? `${mk.phoneme}${mk.secondary ? ` ${mk.secondary}` : ''}`
+          : mk.secondary || mk.phoneme;
+
+      const maxRightX = isEmblem ? 795.0 : by >= 918.0 ? 606.0 : FRAME_XR - 6.0;
+      const availTotalW = Math.max(24.0, maxRightX - tx);
+      const priMaxW = Math.min(74.0, availTotalW);
+      const priTrunc = truncateByGraphemes(mk.primary, priMaxW, `700 11.5px ${POSTER_SANS_STACK}`);
       const priW = measurePx(priTrunc, `700 11.5px ${POSTER_SANS_STACK}`);
+      const remForSub = availTotalW - priW - 4.5;
+      const subTrunc =
+        subLabel && remForSub >= 18.0
+          ? truncateByGraphemes(subLabel, Math.min(96.0, remForSub), `600 8.0px ${POSTER_IPA_STACK}`)
+          : '';
+
       pointDialParts.push(
         `<text x="${fmtNum(tx)}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="11.5" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(priTrunc)}</text>`
       );
@@ -821,17 +880,6 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
           `<text x="${fmtNum(tx + priW + 4.5)}" y="${fmtNum(by + 0.5)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="600" fill="${tagCol}" dominant-baseline="central">${escapeXml(subTrunc)}</text>`
         );
       }
-    } else {
-      const tx = bxRaw - 4.0;
-      const subW = subTrunc ? measurePx(subTrunc, `600 8.0px ${POSTER_IPA_STACK}`) : 0;
-      if (subTrunc) {
-        pointDialParts.push(
-          `<text x="${fmtNum(tx)}" y="${fmtNum(by + 0.5)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="600" fill="${tagCol}" text-anchor="end" dominant-baseline="central">${escapeXml(subTrunc)}</text>`
-        );
-      }
-      pointDialParts.push(
-        `<text x="${fmtNum(tx - (subTrunc ? subW + 4.5 : 0))}" y="${fmtNum(by)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="11.5" font-weight="700" fill="${PAL.ink}" text-anchor="end" dominant-baseline="central">${escapeXml(priTrunc)}</text>`
-      );
     }
   }
 
@@ -841,10 +889,10 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
   const coreParts: string[] = [];
   const sTailScale = isEmblem ? 0.78 : 1.0;
 
-  // 6a. Kandinsky primary core (Cadmium Yellow disk + Cobalt Blue thick ring -> multiply Weimar olive)
+  // 6a. Kandinsky primary core (Cadmium Yellow disk + Cobalt Blue thick ring -> multiply Weimar olive on paper)
   coreParts.push(
-    `<circle cx="${fmtNum(cx + 13.0)}" cy="${fmtNum(cy - 10.0)}" r="46.0" fill="${PAL.yellow}" style="mix-blend-mode:multiply"/>`,
-    `<circle cx="${fmtNum(cx - 8.0)}" cy="${fmtNum(cy + 7.0)}" r="59.0" fill="none" stroke="${PAL.blue}" stroke-width="4.25" style="mix-blend-mode:multiply"/>`
+    `<circle cx="${fmtNum(cx + 13.0)}" cy="${fmtNum(cy - 10.0)}" r="46.0" fill="${PAL.yellow}"${isTransparent ? ' fill-opacity="0.88"' : ' style="mix-blend-mode:multiply"'}/>`,
+    `<circle cx="${fmtNum(cx - 8.0)}" cy="${fmtNum(cy + 7.0)}" r="59.0" fill="none" stroke="${PAL.blue}" stroke-width="4.25"${isTransparent ? ' stroke-opacity="0.88"' : ' style="mix-blend-mode:multiply"'}/>`
   );
 
   // 6b. Moholy-Nagy -38 deg Black & Vermilion dual-blade gnomon beam
@@ -903,13 +951,13 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       `<rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="${FRAME_XR - FRAME_XL}" height="2" fill="${PAL.ink}"/>`,
       `<rect x="${FRAME_XL}" y="${FRAME_YBOT - 2}" width="${FRAME_XR - FRAME_XL}" height="2" fill="${PAL.ink}"/>`,
       // Left Cadmium Yellow vertical anchor column (x = 48..148, y = 48..322) + vertical mono stamp
-      `<rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="100" height="274" fill="${PAL.yellow}" style="mix-blend-mode:multiply"/>`,
+      `<rect x="${FRAME_XL}" y="${FRAME_YTOP}" width="100" height="274" fill="${PAL.yellow}"${isTransparent ? ' fill-opacity="0.92"' : ' style="mix-blend-mode:multiply"'}/>`,
       `<text x="98" y="185" transform="rotate(-90 98 185)" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="700" letter-spacing="1.2" fill="${PAL.ink}" text-anchor="middle" dominant-baseline="central">TGRID  ·  BAUHAUS SONOGRAM  ·  NO. 02</text>`,
       // Top metadata strip
       `<text x="161" y="69" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="700" letter-spacing="0.8" fill="${PAL.ink}">WEIMAR 1923 / 2026</text>`,
       `<text x="768" y="69" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="8.0" font-weight="600" letter-spacing="0.5" fill="${PAL.slate}" text-anchor="end">${escapeXml(truncateByGraphemes(metaRight, 390, `600 8px ${POSTER_MONO_STACK}`))}</text>`,
       // Top-right Signal Vermilion seal block ('02' reverse-knockout)
-      `<rect x="782" y="${FRAME_YTOP}" width="70" height="59" fill="${PAL.red}" style="mix-blend-mode:multiply"/>`,
+      `<rect x="782" y="${FRAME_YTOP}" width="70" height="59" fill="${PAL.red}"${isTransparent ? ' fill-opacity="0.92"' : ' style="mix-blend-mode:multiply"'}/>`,
       `<text x="817" y="78" font-family="${escapeXml(POSTER_DISPLAY_SANS_STACK)}" font-size="38" font-weight="900" letter-spacing="-1.0" fill="${PAL.ivoryKo}" text-anchor="middle" dominant-baseline="central">02</text>`,
       // Vertical modernist Chinese title '包豪斯日晷' along right rail (x = 782..852)
       ...['包', '豪', '斯', '日', '晷'].map(
@@ -963,12 +1011,12 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       const ky = 398 + i * 36;
       edParts.push(
         kandinskyGlyphSvg(FRAME_XL + 7.0, ky + 4.0, item.kind, 5.5),
-        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 2)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(item.label)}</text>`,
-        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 15)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.4" font-weight="700" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(truncateByGraphemes(item.ex, 92, `700 8.4px ${POSTER_SANS_STACK}`))}</text>`
+        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 2)}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.0" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(item.label, 78, `700 8.0px ${POSTER_IPA_STACK}`))}</text>`,
+        `<text x="${FRAME_XL + 18}" y="${fmtNum(ky + 15)}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="8.4" font-weight="700" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(truncateByGraphemes(item.ex, 78, `700 8.4px ${POSTER_SANS_STACK}`))}</text>`
       );
     });
 
-    // --- LAYER 7b: BOTTOM-LEFT ACOUSTIC INDEX (x = 48..240, y = 1030..1138) ---
+    // --- LAYER 7b: BOTTOM-LEFT ACOUSTIC INDEX (x = 48..198, y = 1030..1138) ---
     const totalTracked = Math.max(1e-4, speechDur + breathDur + silDur);
     const speechPct = (speechDur / totalTracked) * 100;
     const breathPct = (breathDur / totalTracked) * 100;
@@ -990,8 +1038,9 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
       `<text x="${FRAME_XL}" y="1036" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.5" font-weight="700" letter-spacing="0.5" fill="${PAL.ink}">ACOUSTIC INDEX</text>`
     );
     statLines.forEach((sl, i) => {
+      const safeStat = truncateByGraphemes(sl, 150, `500 7.0px ${POSTER_MONO_STACK}`);
       edParts.push(
-        `<text x="${FRAME_XL}" y="${fmtNum(1051 + i * 13.5)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" font-weight="500" letter-spacing="0.2" fill="${PAL.slate}">${escapeXml(sl)}</text>`
+        `<text x="${FRAME_XL}" y="${fmtNum(1051 + i * 13.5)}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.0" font-weight="500" letter-spacing="0.2" fill="${PAL.slate}">${escapeXml(safeStat)}</text>`
       );
     });
 
@@ -1003,30 +1052,59 @@ export function renderBauhausPosterSvg(params: RenderBauhausParams): {
     );
 
     const tableRows = markers.slice(0, 6);
-    for (let i = 0; i < 7; i++) {
-      const ruleY = 963 + i * 24;
+    if (tableRows.length === 0) {
       edParts.push(
-        `<line x1="${xT}" y1="${ruleY}" x2="${FRAME_XR}" y2="${ruleY}" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.5"/>`
+        `<line x1="${xT}" y1="963" x2="${FRAME_XR}" y2="963" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.5"/>`,
+        `<text x="${xT}" y="982" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.6" font-weight="600" fill="${PAL.slate}">NO MARKERS IN ACTIVE WINDOW</text>`
       );
+    } else {
+      for (let i = 0; i <= tableRows.length; i++) {
+        const ruleY = 963 + i * 24;
+        edParts.push(
+          `<line x1="${xT}" y1="${ruleY}" x2="${FRAME_XR}" y2="${ruleY}" stroke="${PAL.ink}" stroke-opacity="0.82" stroke-width="0.5"/>`
+        );
+      }
+
+      const hasAnySecondary = tableRows.some((r) => Boolean(r.secondary));
+      const xCol1 = xT + 16.0;
+      const xCol2 = hasAnySecondary ? xCol1 + 74.0 : xCol1 + 82.0;
+      const col1MaxW = xCol2 - xCol1 - 8.0;
+      const xCol3 = xCol2 + 50.0;
+      const col2MaxW = xCol3 - xCol2 - 6.0;
+
+      tableRows.forEach((st, i) => {
+        const rowMidY = 975 + i * 24;
+        const tagCol = st.kind === 'p' ? PAL.red : st.kind === 'k' ? PAL.blue : PAL.ink;
+        const timeStr = st.isRange
+          ? `${st.t0.toFixed(2)}–${st.t1.toFixed(2)}s`
+          : `${st.tMid.toFixed(2)}s`;
+        const timeW = measurePx(timeStr, `500 7.4px ${POSTER_MONO_STACK}`);
+        const colRightLimit = FRAME_XR - timeW - 6.0;
+
+        const priDisp = truncateByGraphemes(st.primary, col1MaxW, `700 10.6px ${POSTER_SANS_STACK}`);
+        const secDisp =
+          hasAnySecondary && st.secondary
+            ? truncateByGraphemes(st.secondary, col2MaxW, `500 7.8px ${POSTER_MONO_STACK}`)
+            : '';
+        const phStartX = hasAnySecondary ? xCol3 : xCol2;
+        const phMaxW = Math.max(18.0, colRightLimit - phStartX);
+        const phDisp = st.phoneme
+          ? truncateByGraphemes(st.phoneme, phMaxW, `600 8.2px ${POSTER_IPA_STACK}`)
+          : '';
+
+        edParts.push(
+          kandinskyGlyphSvg(xT + 6.0, rowMidY, st.kind, 4.25),
+          `<text x="${fmtNum(xCol1)}" y="${rowMidY}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="10.6" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(priDisp)}</text>`,
+          secDisp
+            ? `<text x="${fmtNum(xCol2)}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(secDisp)}</text>`
+            : '',
+          phDisp
+            ? `<text x="${fmtNum(phStartX)}" y="${rowMidY}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.2" font-weight="600" fill="${tagCol}" dominant-baseline="central">${escapeXml(phDisp)}</text>`
+            : '',
+          `<text x="${FRAME_XR}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.4" fill="${PAL.slate}" text-anchor="end" dominant-baseline="central">${escapeXml(timeStr)}</text>`
+        );
+      });
     }
-
-    tableRows.forEach((st, i) => {
-      const rowMidY = 975 + i * 24;
-      const tagCol = st.kind === 'p' ? PAL.red : st.kind === 'k' ? PAL.blue : PAL.ink;
-      const timeStr = st.isRange
-        ? `${st.t0.toFixed(2)}–${st.t1.toFixed(2)}s`
-        : `${st.tMid.toFixed(2)}s`;
-
-      edParts.push(
-        kandinskyGlyphSvg(xT + 6.0, rowMidY, st.kind, 4.25),
-        `<text x="${xT + 18}" y="${rowMidY}" font-family="${escapeXml(POSTER_SANS_STACK)}" font-size="10.8" font-weight="700" fill="${PAL.ink}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.primary, 48, `700 10.8px ${POSTER_SANS_STACK}`))}</text>`,
-        st.secondary
-          ? `<text x="${xT + 46}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.8" fill="${PAL.slate}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.secondary, 44, `500 7.8px ${POSTER_MONO_STACK}`))}</text>`
-          : '',
-        `<text x="${xT + 96}" y="${rowMidY}" font-family="${escapeXml(POSTER_IPA_STACK)}" font-size="8.2" font-weight="600" fill="${tagCol}" dominant-baseline="central">${escapeXml(truncateByGraphemes(st.phoneme, 68, `600 8.2px ${POSTER_IPA_STACK}`))}</text>`,
-        `<text x="${FRAME_XR}" y="${rowMidY}" font-family="${escapeXml(POSTER_MONO_STACK)}" font-size="7.4" fill="${PAL.slate}" text-anchor="end" dominant-baseline="central">${escapeXml(timeStr)}</text>`
-      );
-    });
 
     // Archival Bauhaus colophon
     const footerStr = config.copy.footer?.trim() || 'BAUHAUS ARCHIVE · WEIMAR RAG 300G';

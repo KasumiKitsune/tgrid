@@ -37,7 +37,7 @@ function extractMonoSlice(
   startSec: number,
   endSec: number
 ): { mono: Float32Array; sampleRate: number; originSec: number } | null {
-  const sampleRate = audioBuffer.sampleRate;
+  const sampleRate = Math.round(audioBuffer.sampleRate);
   const totalSamples = audioBuffer.length;
   const numChannels = audioBuffer.numberOfChannels;
   if (
@@ -75,7 +75,7 @@ function extractMonoSlice(
 
   return {
     mono,
-    sampleRate: Math.round(sampleRate),
+    sampleRate,
     originSec: startIdx / sampleRate
   };
 }
@@ -154,7 +154,7 @@ export async function prefetchAcousticSnapPeaks(
 
       const rawPeaks = await getPlatformBridge().extractAcousticSnapPeaks(
         slice.mono,
-        slice.sampleRate,
+        Math.round(slice.sampleRate),
         slice.originSec,
         localMin,
         localMax
@@ -227,7 +227,7 @@ export async function snapBoundaryAcoustically(
 
   const res = await getPlatformBridge().snapAcousticBoundary(
     slice.mono,
-    slice.sampleRate,
+    Math.round(slice.sampleRate),
     slice.originSec,
     localTarget,
     windowSec

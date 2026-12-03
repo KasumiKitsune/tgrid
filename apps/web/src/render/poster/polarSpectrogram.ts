@@ -21,6 +21,7 @@ export interface PolarSpectrogramParams {
   rSpecIn: number;
   rSpecOut: number;
   rVinylEdge: number;
+  transparentBg?: boolean;
 }
 
 interface WorkerPayload {
@@ -45,6 +46,7 @@ interface WorkerPayload {
   specRows: number;
   specBuf: ArrayBuffer | null;
   hasSpec: boolean;
+  transparentBg: boolean;
 }
 
 const MAX_CACHE_ENTRIES = 18;
@@ -76,7 +78,8 @@ function buildCacheKey(p: PolarSpectrogramParams, pxPerPt: number): string {
     pxPerPt.toFixed(2),
     p.rSpecIn.toFixed(1),
     p.rSpecOut.toFixed(1),
-    p.rVinylEdge.toFixed(1)
+    p.rVinylEdge.toFixed(1),
+    p.transparentBg ? '1' : '0'
   ].join('|');
 }
 
@@ -117,7 +120,8 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
     specCols,
     specRows,
     specBuf,
-    hasSpec
+    hasSpec,
+    transparentBg
   } = payload;
 
   const out = new Uint8ClampedArray(sizeW * sizeH * 4);
@@ -336,10 +340,38 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
       const uTime = Math.max(0.0, Math.min(1.0, (phiDeg - startDeg) / totalDeg));
       const uFreq = Math.max(0.0, Math.min(1.0, (r - rSpecIn) / specSpan));
       const val = spec ? sampleSpec(uTime, uFreq, r) : 0.0;
-      const li = Math.max(0, Math.min(255, (val * 255.0 + 0.5) | 0));
-      let rc = lutR[li];
-      let gc = lutG[li];
-      let bc = lutB[li];
+
+      let rc: number;
+      let gc: number;
+      let bc: number;
+      let inkAlpha = 1.0;
+
+      if (transparentBg) {
+        if (val <= 0.08) continue;
+        if (val <= 0.52) {
+          rc = 38.0;
+          gc = 74.0;
+          bc = 138.0;
+          inkAlpha = Math.pow((val - 0.08) / 0.44, 1.15) * 0.9;
+        } else if (val <= 0.82) {
+          const t = (val - 0.52) / 0.3;
+          rc = 38.0 + (22.0 - 38.0) * t;
+          gc = 74.0 + (21.0 - 74.0) * t;
+          bc = 138.0 + (20.0 - 138.0) * t;
+          inkAlpha = 0.9 + ((val - 0.52) / 0.48) * 0.1;
+        } else {
+          const t = Math.min(1.0, (val - 0.82) / 0.18);
+          rc = 22.0 + (16.0 - 22.0) * t;
+          gc = 21.0 + (15.0 - 21.0) * t;
+          bc = 20.0 + (14.0 - 20.0) * t;
+          inkAlpha = 0.9 + ((val - 0.52) / 0.48) * 0.1;
+        }
+      } else {
+        const li = Math.max(0, Math.min(255, (val * 255.0 + 0.5) | 0));
+        rc = lutR[li];
+        gc = lutG[li];
+        bc = lutB[li];
+      }
 
       // High-frequency vermilion boost matching Weimar 1923 palette
       if (uFreq > 0.42 && val > 0.52) {
@@ -352,11 +384,11 @@ function synthesizePolarPixels(payload: WorkerPayload): Uint8ClampedArray {
       }
 
       // Soft anti-aliasing at radial/angular edges
-      let alpha = 1.0;
-      if (r < rSpecIn + 0.4) alpha = Math.min(alpha, Math.max(0, (r - (rSpecIn - 0.5)) / 0.9));
-      if (r > rSpecOut - 0.4) alpha = Math.min(alpha, Math.max(0, (rSpecOut + 0.5 - r) / 0.9));
-      if (phiDeg < startDeg) alpha = Math.min(alpha, Math.max(0, (phiDeg - (startDeg - 0.25)) / 0.25));
-      if (phiDeg > endDeg) alpha = Math.min(alpha, Math.max(0, (endDeg + 0.25 - phiDeg) / 0.25));
+      let alpha = inkAlpha;
+      if (r < rSpecIn + 0.4) alpha = Math.min(alpha, Math.max(0, (r - (rSpecIn - 0.5)) / 0.9) * inkAlpha);
+      if (r > rSpecOut - 0.4) alpha = Math.min(alpha, Math.max(0, (rSpecOut + 0.5 - r) / 0.9) * inkAlpha);
+      if (phiDeg < startDeg) alpha = Math.min(alpha, Math.max(0, (phiDeg - (startDeg - 0.25)) / 0.25) * inkAlpha);
+      if (phiDeg > endDeg) alpha = Math.min(alpha, Math.max(0, (endDeg + 0.25 - phiDeg) / 0.25) * inkAlpha);
 
       const off = rowOff + px * 4;
       out[off] = rc < 0 ? 0 : rc > 255 ? 255 : (rc + 0.5) | 0;
@@ -578,7 +610,8 @@ export async function renderPolarSpectrogramRaster(
     specCols,
     specRows,
     specBuf: specFloat ? (specFloat.buffer as ArrayBuffer) : null,
-    hasSpec: Boolean(specFloat)
+    hasSpec: Boolean(specFloat),
+    transparentBg: Boolean(params.transparentBg)
   });
 
   const dataUrl = pixelsToDataUrl(sizeW, sizeH, pixels);

@@ -22,7 +22,7 @@ pub struct FormantPoint {
 #[serde(rename_all = "camelCase")]
 pub struct IntensityPoint {
     pub t: f64,
-    /// Gaussian-weighted frame RMS intensity in dB SPL (relative to 20 uPa = 2e-5 reference; floored at 0.0 dB).
+    /// Gaussian-weighted frame RMS intensity in uncalibrated dB (re 2e-5 FS, Praat convention; floored at 0.0 dB).
     pub db: f64,
 }
 
@@ -34,23 +34,24 @@ pub struct AcousticConfig {
     pub pitch_floor_hz: f64,
     /// Maximum detectable F0 in Hz (default: `700.0`).
     pub pitch_ceiling_hz: f64,
-    /// Minimum pitch analysis window duration in seconds (default: `0.028`;
-    /// automatically widened to at least `3.0 / pitch_floor_hz` to span >= 3 periods of low F0).
+    /// Pitch analysis window duration in seconds (default: `0.028`;
+    /// respected directly for time resolution and dynamically shortened on sub-window clips).
     pub pitch_window_sec: f64,
     /// Pitch frame hop in seconds (default: `0.006`).
     pub pitch_hop_sec: f64,
     /// Voice-band zero-phase Butterworth lowpass -3 dB cutoff in Hz for F0 pre-filtering (default: `1700.0`).
     pub pitch_lowpass_hz: f64,
     /// Maximum formant frequency / Nyquist target in Hz (default: `5500.0`;
-    /// e.g. `5000.0` for adult male voices, `5500.0` for adult female / general speech).
+    /// e.g. `5000.0` for adult male voices, `5500.0` for adult female / general speech, `8000.0` for young children).
     pub max_formant_hz: f64,
     /// Formant analysis window duration in seconds (default: `0.030`).
     pub formant_window_sec: f64,
     /// Formant frame hop in seconds (default: `0.010`).
     pub formant_hop_sec: f64,
-    /// Optional explicit LPC order override (`None` = adaptive `round(eff_sr / 1000) + 2` clamped to `10..=18`).
+    /// Optional explicit LPC order override (`None` = adaptive `round(eff_sr / 1000) + 2` clamped to `10..=24`).
     pub lpc_order: Option<usize>,
-    /// Intensity analysis window duration in seconds (default: `0.032`).
+    /// Effective intensity analysis window duration in seconds (default: `0.032`;
+    /// evaluated over a `2 * intensity_window_sec` Praat Gaussian span to suppress low-F0 ripple).
     pub intensity_window_sec: f64,
     /// Intensity frame hop in seconds (default: `0.010`).
     pub intensity_hop_sec: f64,
@@ -189,7 +190,11 @@ impl AudioAnalysis {
         if len < 2 {
             return t;
         }
-        let center_idx = ((t - self.offset) * sr).round() as isize;
+        let center_f = ((t - self.offset) * sr).round();
+        if !center_f.is_finite() {
+            return t;
+        }
+        let center_idx = center_f as isize;
         let max_rad = ((max_window_sec * sr).ceil() as isize).max(2);
 
         for d in 0..=max_rad {
@@ -198,8 +203,10 @@ impl AudioAnalysis {
             for &off in offsets {
                 let i = center_idx + off;
                 if i >= 0 && i + 1 < len {
-                    let s0 = self.raw[i as usize] as f64;
-                    let s1 = self.raw[(i + 1) as usize] as f64;
+                    let r0 = self.raw[i as usize];
+                    let r1 = self.raw[(i + 1) as usize];
+                    let s0 = if r0.is_finite() { r0 as f64 } else { 0.0 };
+                    let s1 = if r1.is_finite() { r1 as f64 } else { 0.0 };
                     if (s0 <= 0.0 && s1 >= 0.0) || (s0 >= 0.0 && s1 <= 0.0) {
                         let denom = (s1 - s0).abs();
                         let frac = if denom > 1e-12 {
@@ -243,7 +250,7 @@ impl AudioAnalysis {
             }
             let w = seg.x1 - seg.x0;
             let dt = seg.t1 - seg.t0;
-            if w < 0.5 || dt <= 0.0 {
+            if !w.is_finite() || !dt.is_finite() || w < 0.5 || dt <= 0.0 {
                 continue;
             }
             let cols = (w.ceil() as usize).clamp(2, 4096);
@@ -258,14 +265,22 @@ impl AudioAnalysis {
                 let ia = ((ta * sr).floor() as isize).clamp(0, len as isize - 1) as usize;
                 let ib = ((tb * sr).ceil() as isize).clamp((ia + 1) as isize, len as isize) as usize;
 
-                let mut vmin = self.raw[ia];
-                let mut vmax = self.raw[ia];
-                for &s in &self.raw[ia..ib] {
-                    if s < vmin {
+                let mut vmin = 0.0_f32;
+                let mut vmax = 0.0_f32;
+                let mut any_finite = false;
+                for &raw_s in &self.raw[ia..ib] {
+                    let s = if raw_s.is_finite() { raw_s } else { 0.0 };
+                    if !any_finite {
                         vmin = s;
-                    }
-                    if s > vmax {
                         vmax = s;
+                        any_finite = true;
+                    } else {
+                        if s < vmin {
+                            vmin = s;
+                        }
+                        if s > vmax {
+                            vmax = s;
+                        }
                     }
                 }
                 let x = seg.x0 + (c as f64 + 0.5) / (cols as f64) * w;
@@ -443,12 +458,21 @@ fn solve_lpc_roots(a: &[f64]) -> Vec<(f64, f64)> {
 /// (`1 / sqrt(2)`) cutoff faithfully at `f_c = cutoff_hz` across any sample rate (8 kHz to 192+ kHz)
 /// with unity DC gain, `-24 dB/octave` stopband rolloff, and `C^1`-continuous odd-symmetric
 /// boundary reflection warm-up to suppress finite-frame edge transients.
+///
+/// Non-finite (`NaN` / `±Inf`) samples in `buf` are cleared to `0.0` at entry so a single bad
+/// sample never poisons the recursive IIR states.
 pub fn lowpass_zero_phase_butterworth_2nd(
     buf: &mut [f64],
     tmp: &mut [f64],
     sample_rate: f64,
     cutoff_hz: f64,
 ) {
+    for v in buf.iter_mut() {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+
     let n = buf.len();
     if n < 2
         || tmp.len() < n
@@ -492,7 +516,7 @@ pub fn lowpass_zero_phase_butterworth_2nd(
         let y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
-        tmp[i] = y;
+        tmp[i] = if y.is_finite() { y } else { 0.0 };
     }
 
     // Backward pass with odd-symmetric reflected warm-up for exact zero phase
@@ -511,16 +535,16 @@ pub fn lowpass_zero_phase_butterworth_2nd(
         let y = b0 * x + z1;
         z1 = b1 * x - a1 * y + z2;
         z2 = b2 * x - a2 * y;
-        buf[i] = y;
+        buf[i] = if y.is_finite() { y } else { 0.0 };
     }
 }
 
-/// Extract stable complex-conjugate vocal-tract formant poles `(freq_hz, bandwidth_hz)` from a
+/// Extract complex-conjugate vocal-tract formant poles `(freq_hz, bandwidth_hz)` from a
 /// monic LPC polynomial `a[0..=p]`.
 ///
-/// Strictly rejects unstable/divergent poles on or outside the unit circle (`|z| >= 1.0`) as well
-/// as degenerate near-unit-circle numerical artifacts (`|z| >= 0.9995`), computing true pole
-/// bandwidth `-ln(|z|) * eff_sr / pi` without clamping `|z|`.
+/// Slightly non-minimum-phase roots (`1.0 <= |z| < 1.05`) are reflected inside the unit circle via
+/// their power-spectrum-equivalent conjugate reciprocal `mag_eff = (1.0 / |z|).min(0.9995)`,
+/// while divergent roots (`|z| >= 1.05`) are strictly rejected.
 pub fn extract_formant_poles_from_lpc(
     lpc_a: &[f64],
     eff_sr: f64,
@@ -541,12 +565,17 @@ pub fn extract_formant_poles_from_lpc(
             continue;
         }
         let mag = (zr * zr + zi * zi).sqrt();
-        if !mag.is_finite() || mag <= 0.30 || mag >= 0.9995 {
+        if !mag.is_finite() || mag <= 0.30 || mag >= 1.05 {
             continue;
         }
+        let mag_eff = if mag >= 1.0 {
+            (1.0 / mag).min(0.9995)
+        } else {
+            mag.min(0.9995)
+        };
         let theta = zi.atan2(zr);
         let freq = (theta / (2.0 * PI)) * eff_sr;
-        let bw = (-mag.ln() / PI) * eff_sr;
+        let bw = (-mag_eff.ln() / PI) * eff_sr;
         let max_bw = 460.0 + 0.08 * freq;
         if freq >= 190.0 && freq <= f_nyq && bw.is_finite() && bw > 0.0 && bw <= max_bw {
             poles.push((freq, bw));
@@ -556,8 +585,13 @@ pub fn extract_formant_poles_from_lpc(
     poles
 }
 
-/// Compute a Praat-style Gaussian-weighted RMS intensity contour in dB SPL
-/// (referenced to `p_0 = 2e-5`, floored at `0.0 dB` for digital silence).
+/// Compute a Praat-style Gaussian-weighted RMS intensity contour in uncalibrated dB
+/// (`re 2e-5 FS, Praat convention`, floored at `0.0 dB` for digital silence).
+///
+/// Uses a physical Gaussian support of `2.0 * window_sec` (`w(x) = (exp(-3 x^2) - e^{-3}) / (1 - e^{-3})`
+/// over `[-window_sec, +window_sec]`) so `window_sec` represents the true effective duration `T_eff`
+/// and suppresses pitch-synchronous ripple on low-F0 voices, while gracefully clamping down to
+/// `samples.len()` when `samples.len() >= window_sec * sample_rate`.
 pub fn compute_intensity_track(
     samples: &[f32],
     sample_rate: u32,
@@ -576,12 +610,14 @@ pub fn compute_intensity_track(
         return Vec::new();
     }
     let sr = sample_rate as f64;
-    let max_win = ((sr * 0.25).ceil() as usize).clamp(2048, 65_536);
-    let win_len = ((sr * window_sec).round() as usize).clamp(32, max_win);
-    let hop = ((sr * hop_sec).round() as usize).max(16);
-    if samples.len() < win_len {
+    let max_win = ((sr * 0.50).ceil() as usize).clamp(2048, 131_072);
+    let min_req_win = ((sr * window_sec).round() as usize).clamp(32, max_win);
+    if samples.len() < min_req_win {
         return Vec::new();
     }
+    let desired_phys_win = ((sr * window_sec * 2.0).round() as usize).clamp(min_req_win, max_win);
+    let win_len = desired_phys_win.min(samples.len());
+    let hop = ((sr * hop_sec).round() as usize).max(16);
 
     let mut weights = Vec::with_capacity(win_len);
     let mut w_sum = 0.0_f64;
@@ -637,17 +673,17 @@ fn decimate_for_formants(
     sr: f64,
     max_formant_hz: f64,
 ) -> (usize, f64, Option<Vec<f32>>) {
-    let target_sr = (max_formant_hz * 2.0).clamp(4000.0, 20_000.0);
-    let dec = ((sr / target_sr).round() as usize).max(1);
+    let target_sr = (max_formant_hz * 2.0).clamp(4000.0, 48_000.0);
+    let dec = ((sr / target_sr).floor() as usize).max(1);
     let eff_sr = sr / (dec as f64);
     if dec <= 1 {
         return (dec, eff_sr, None);
     }
     let len = samples.len();
-    let lpf_half = (dec * 4).clamp(12, 128);
+    let lpf_half = (dec * 4).clamp(12, 256);
     let tap_count = lpf_half * 2 + 1;
     let mut lpf_kernel = vec![0.0_f64; tap_count];
-    let fc_norm = 0.44 / (dec as f64);
+    let fc_norm = 0.45 / (dec as f64);
     let mut k_sum = 0.0_f64;
     for k in -(lpf_half as isize)..=(lpf_half as isize) {
         let kf = k as f64;
@@ -674,11 +710,13 @@ fn decimate_for_formants(
         for k in -(lpf_half as isize)..=(lpf_half as isize) {
             let idx = center + k;
             if idx >= 0 && (idx as usize) < len {
-                acc += (samples[idx as usize] as f64)
-                    * lpf_kernel[(k + lpf_half as isize) as usize];
+                let sv = samples[idx as usize] as f64;
+                if sv.is_finite() {
+                    acc += sv * lpf_kernel[(k + lpf_half as isize) as usize];
+                }
             }
         }
-        *slot = acc as f32;
+        *slot = if acc.is_finite() { acc as f32 } else { 0.0 };
     }
     (dec, eff_sr, Some(ds))
 }
@@ -696,25 +734,35 @@ fn extract_pitch_track(
     let pitch_floor = config.pitch_floor_hz;
     let pitch_ceil = config.pitch_ceiling_hz.min(sr * 0.45);
 
-    // Ensure analysis window spans at least 3 periods of `pitch_floor` (Praat Boersma 1993 rule)
-    // and scales its upper sample cap proportionally to `sr` (up to 32768 samples at 192+ kHz)
-    // so low male F0 never suffers window truncation at high sample rates.
-    let win_sec = config.pitch_window_sec.max(3.0 / pitch_floor);
-    let p_win_max = ((sr * 0.12).ceil() as usize).clamp(2048, 32_768);
-    let p_win = ((sr * win_sec).round() as usize).clamp(224, p_win_max);
-    let p_hop = ((sr * config.pitch_hop_sec).round() as usize).max(48);
+    let min_abs_win = ((sr * 0.008).round() as usize).max(32);
+    let p_win_max = ((sr * 0.20).ceil() as usize).clamp(2048, 65_536);
+    let cfg_win = ((sr * config.pitch_window_sec).round() as usize).clamp(min_abs_win, p_win_max);
+    // Respect explicit `config.pitch_window_sec` directly (default 28 ms already spans ~1.9 periods
+    // of 68 Hz); only widen when `pitch_window_sec` is >= default 28 ms and `pitch_floor` is so low
+    // (< ~64 Hz) that `max_lag` needs >= 1.8 periods on long recordings, and dynamically shrink to
+    // `len` on short clips (e.g. 28-44 ms Mandarin neutral/checked-tone slices).
+    let desired_win = if config.pitch_window_sec >= 0.028 - 1e-9 && (1.8 / pitch_floor) > config.pitch_window_sec {
+        let floor_win = ((sr * (1.8 / pitch_floor)).round() as usize).clamp(min_abs_win, p_win_max);
+        cfg_win.max(floor_win)
+    } else {
+        cfg_win
+    };
+    let p_win = desired_win.min(len);
+    let p_hop = ((sr * config.pitch_hop_sec).round() as usize).max(8);
     let min_lag = ((sr / (pitch_ceil * 1.035)).floor() as usize).max(4);
-    let max_lag = ((sr / pitch_floor).ceil() as usize).min(p_win.saturating_sub(12));
+    let raw_max_lag = (sr / pitch_floor).ceil() as usize;
+    let max_lag = raw_max_lag.min(p_win.saturating_sub(12));
 
-    if len >= p_win && pitch_ceil > pitch_floor && max_lag > min_lag + 2 {
+    if p_win >= min_abs_win && len >= p_win && pitch_ceil > pitch_floor && max_lag > min_lag + 2 {
         let p_fft_n = (p_win * 2).next_power_of_two();
         let mut acf_re = vec![0.0_f64; p_fft_n];
         let mut acf_im = vec![0.0_f64; p_fft_n];
         let mut lp_buf = vec![0.0_f64; p_win];
         let mut lp_tmp = vec![0.0_f64; p_win];
         let mut prefix_sq = vec![0.0_f64; p_win + 1];
-        let mut nsdf = vec![0.0_f64; max_lag + 2];
-        let mut frames: Vec<PitchFrameObs> = Vec::with_capacity(len / p_hop + 2);
+        let end_lag = (max_lag + 1).min(p_win - 1);
+        let mut nsdf = vec![0.0_f64; end_lag + 1];
+        let mut frames: Vec<PitchFrameObs> = Vec::with_capacity((len - p_win) / p_hop + 2);
 
         let win_dur_sec = p_win as f64 / sr;
         let mut start = 0usize;
@@ -724,17 +772,23 @@ fn extract_pitch_track(
 
             let mut sum_v = 0.0_f64;
             for i in 0..p_win {
-                sum_v += samples[start + i] as f64;
+                let raw_s = samples[start + i];
+                if raw_s.is_finite() {
+                    sum_v += raw_s as f64;
+                }
             }
             let dc = sum_v / (p_win as f64);
 
             let mut raw_energy = 0.0_f64;
             let mut pre_energy = 0.0_f64;
             let mut zc_count = 0usize;
-            let mut prev_s = (samples[start] as f64) - dc;
+            let s0_raw = samples[start];
+            let mut prev_s = (if s0_raw.is_finite() { s0_raw as f64 } else { 0.0 }) - dc;
             for i in 0..p_win {
-                let s = (samples[start + i] as f64) - dc;
-                let ps = pre[start + i] as f64;
+                let sr_i = samples[start + i];
+                let s = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
+                let pr_i = pre[start + i];
+                let ps = if pr_i.is_finite() { pr_i as f64 } else { 0.0 };
                 lp_buf[i] = s;
                 raw_energy += s * s;
                 pre_energy += ps * ps;
@@ -746,7 +800,7 @@ fn extract_pitch_track(
 
             let raw_rms = (raw_energy / p_win as f64).sqrt();
             let pre_rms = (pre_energy / p_win as f64).sqrt();
-            let rel_rms = raw_rms / ref_rms;
+            let rel_rms = raw_rms / ref_rms.max(1e-9);
             let hf_ratio = pre_rms / raw_rms.max(1e-9);
             let zcr_hz = (zc_count as f64 * 0.5) / win_dur_sec;
 
@@ -796,32 +850,59 @@ fn extract_pitch_track(
             let inv_n = 1.0 / (p_fft_n as f64);
 
             let total_sq = prefix_sq[p_win];
-            let mut max_peak = -1.0_f64;
-            for lag in min_lag..=(max_lag + 1).min(p_win - 1) {
+            nsdf[0] = if total_sq > 1e-12 { 1.0 } else { 0.0 };
+            for lag in 1..=end_lag {
                 let acf_val = acf_re[lag] * inv_n;
                 let m = prefix_sq[p_win - lag] + (total_sq - prefix_sq[lag]);
                 let val = if m > 1e-12 { (2.0 * acf_val) / m } else { 0.0 };
-                nsdf[lag] = val;
-                if lag <= max_lag && val > max_peak {
-                    max_peak = val;
+                nsdf[lag] = if val.is_finite() {
+                    val.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+
+            // McLeod MPM step 1: advance from lag 1 past the zero-lag mainlobe's first negative
+            // zero-crossing (`nsdf[tau] <= 0.0`). If strong residual DC / subharmonic baseline
+            // drift keeps the first period trough > 0.0 while a deep local valley (< 0.55)
+            // followed by a significant periodic rise (+0.22) already occurs before any zero
+            // crossing, fall back to that first valley so valid mid/high F0 peaks are never skipped.
+            let mut raw_start = max_lag;
+            let mut min_val_seen = nsdf[0];
+            let mut min_idx_seen = 1usize;
+            for tau in 1..=max_lag {
+                let v = nsdf[tau];
+                if v <= 0.0 {
+                    raw_start = tau;
+                    break;
+                }
+                if v < min_val_seen {
+                    min_val_seen = v;
+                    min_idx_seen = tau;
+                } else if min_val_seen < 0.55 && v >= min_val_seen + 0.22 {
+                    raw_start = min_idx_seen;
+                    break;
+                }
+            }
+            let start_search = raw_start.max(min_lag).max(1);
+            let search_hi = max_lag.min(end_lag.saturating_sub(1));
+
+            // McLeod MPM step 2: compute `max_peak` strictly over positive local peaks in
+            // `[start_search..=search_hi]` so zero-lag mainlobe skirts never mask true low-F0 peaks.
+            let mut max_peak = -1.0_f64;
+            if start_search <= search_hi {
+                for lag in start_search..=search_hi {
+                    let v = nsdf[lag];
+                    if v > 0.0 && v >= nsdf[lag - 1] && v >= nsdf[lag + 1] && v > max_peak {
+                        max_peak = v;
+                    }
                 }
             }
 
             let mut cands: Vec<PitchCand> = Vec::new();
-            if max_peak >= 0.48 {
+            if max_peak >= 0.48 && start_search <= search_hi {
                 let cand_floor = (max_peak * 0.70).max(0.46);
-                // Only examine positive lobes (after the first negative/zero crossing from lag 0)
-                // so broad low-pass mainlobes at min_lag are never mistaken for high-F0 pitch!
-                let mut first_valley = min_lag;
-                while first_valley < max_lag
-                    && nsdf[first_valley] > 0.0
-                    && nsdf[first_valley + 1] <= nsdf[first_valley]
-                {
-                    first_valley += 1;
-                }
-
-                let mut lag = first_valley.max(min_lag + 1);
-                while lag < max_lag {
+                for lag in start_search..=search_hi {
                     if nsdf[lag] >= cand_floor
                         && nsdf[lag] >= nsdf[lag - 1]
                         && nsdf[lag] > nsdf[lag + 1]
@@ -866,7 +947,6 @@ fn extract_pitch_track(
                             }
                         }
                     }
-                    lag += 1;
                 }
                 cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
                 cands.truncate(4);
@@ -977,27 +1057,34 @@ fn extract_pitch_track(
             });
         }
 
-        // Prune micro-blips shorter than 6 frames (< 36 ms at 6 ms hop)
-        let mut run_start: Option<usize> = None;
-        for i in 0..=pitch_track.len() {
-            let is_v = i < pitch_track.len() && pitch_track[i].f0.is_some();
-            if is_v && run_start.is_none() {
-                run_start = Some(i);
-            } else if !is_v {
-                if let Some(rs) = run_start {
-                    if i - rs < 6 && pitch_track.len() > 12 {
-                        for item in &mut pitch_track[rs..i] {
-                            item.f0 = None;
+        // Prune micro-blips shorter than ~30 ms (`min_voiced_frames` scaled adaptively to actual hop),
+        // only on recordings long enough (`> 3 * min_voiced_frames`) so short syllable slices keep F0.
+        let eff_hop_sec = (p_hop as f64) / sr;
+        let min_voiced_frames = ((0.030 / eff_hop_sec).round().max(2.0)) as usize;
+        let min_track_for_prune = min_voiced_frames.saturating_mul(3);
+        if pitch_track.len() > min_track_for_prune {
+            let mut run_start: Option<usize> = None;
+            for i in 0..=pitch_track.len() {
+                let is_v = i < pitch_track.len() && pitch_track[i].f0.is_some();
+                if is_v && run_start.is_none() {
+                    run_start = Some(i);
+                } else if !is_v {
+                    if let Some(rs) = run_start {
+                        if i - rs < min_voiced_frames {
+                            for item in &mut pitch_track[rs..i] {
+                                item.f0 = None;
+                            }
                         }
+                        run_start = None;
                     }
-                    run_start = None;
                 }
             }
         }
 
-        // Speaker-coherent transient whistle/clink rejection
+        // Speaker-coherent transient whistle/clink rejection (adaptive to hop duration)
+        let max_whistle_frames = ((0.072 / eff_hop_sec).round().max(2.0)) as usize;
         let mut all_v: Vec<f64> = pitch_track.iter().filter_map(|p| p.f0).collect();
-        if all_v.len() >= 16 {
+        if all_v.len() >= min_track_for_prune.max(16) {
             all_v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             let med_f0 = all_v[all_v.len() / 2];
             if med_f0 < 310.0 {
@@ -1010,7 +1097,7 @@ fn extract_pitch_track(
                     } else if !is_v {
                         if let Some(rs) = rs_opt {
                             let run_len = i - rs;
-                            if run_len <= 12 {
+                            if run_len <= max_whistle_frames {
                                 let mut sum = 0.0;
                                 for item in &pitch_track[rs..i] {
                                     sum += item.f0.unwrap_or(0.0);
@@ -1052,7 +1139,7 @@ fn extract_pitch_track(
         if !f0.is_finite() {
             continue;
         }
-        if pt_len >= 2 {
+        if pt_len >= 4 {
             let has_prev = i > 0 && pitch_track[i - 1].f0.is_some();
             let has_next = i + 1 < pt_len && pitch_track[i + 1].f0.is_some();
             if !has_prev && !has_next {
@@ -1145,13 +1232,14 @@ pub fn analyze_acoustics_with_config(
             re.fill(0.0);
             im.fill(0.0);
             for k in 0..win_len {
-                re[k] = (pre[c - half_win + k] as f64) * g_win[k];
+                let pv = pre[c - half_win + k];
+                re[k] = (if pv.is_finite() { pv as f64 } else { 0.0 }) * g_win[k];
             }
             fft_in_place(&mut re, &mut im);
             let mut frame_max = -120.0_f64;
             for b in 1..=max_bin {
                 let p = re[b] * re[b] + im[b] * im[b];
-                if p > 1e-18 {
+                if p.is_finite() && p > 1e-18 {
                     let db = 10.0 * p.log10();
                     if db > frame_max {
                         frame_max = db;
@@ -1189,13 +1277,27 @@ pub fn analyze_acoustics_with_config(
                 }
             }
             let r = (s / rms_win as f64).sqrt();
-            if r > max_rms {
-                max_rms = r;
-            }
-            if r > 1e-5 {
-                rms_vals.push(r);
+            if r.is_finite() {
+                if r > max_rms {
+                    max_rms = r;
+                }
+                if r > 1e-5 {
+                    rms_vals.push(r);
+                }
             }
             i += rms_win;
+        }
+    } else if len > 0 {
+        let mut s = 0.0_f64;
+        for &raw_v in &samples {
+            let v = raw_v as f64;
+            if v.is_finite() {
+                s += v * v;
+            }
+        }
+        let r = (s / len as f64).sqrt();
+        if r.is_finite() && r > max_rms {
+            max_rms = r;
         }
     }
     rms_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -1207,7 +1309,8 @@ pub fn analyze_acoustics_with_config(
 
     // =========================================================================
     // 1. Pitch F0 + Intensity Contour + Anti-Aliased Formant Decimation
-    //    (parallelized via std::thread::scope when `parallel` feature is active on native targets)
+    //    (parallelized via std::thread::scope when `parallel` feature is active on native targets,
+    //     falling back cleanly to synchronous execution if a worker thread fails)
     // =========================================================================
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     let ((pitch_track, f0_floor, f0_ceil), intensity_track, (_dec, eff_sr, dec_owned)) =
@@ -1225,9 +1328,20 @@ pub fn analyze_acoustics_with_config(
                     (intensity, dec_res)
                 });
                 let pitch = extract_pitch_track(&samples, &pre, sr, offset, ref_rms, config);
-                let (intensity, dec_res) = worker
-                    .join()
-                    .expect("parallel acoustic analysis worker panicked");
+                let (intensity, dec_res) = match worker.join() {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let intensity = compute_intensity_track(
+                            &samples,
+                            sample_rate,
+                            offset,
+                            config.intensity_window_sec,
+                            config.intensity_hop_sec,
+                        );
+                        let dec_res = decimate_for_formants(&samples, sr, config.max_formant_hz);
+                        (intensity, dec_res)
+                    }
+                };
                 (pitch, intensity, dec_res)
             })
         } else {
@@ -1267,12 +1381,12 @@ pub fn analyze_acoustics_with_config(
     };
 
     let dec_len = dec_signal.len();
-    let f_win_dec = ((eff_sr * config.formant_window_sec).round() as usize).clamp(48, 2048);
+    let f_win_dec = ((eff_sr * config.formant_window_sec).round() as usize).clamp(48, 4096);
     let f_hop_dec = ((eff_sr * config.formant_hop_sec).round() as usize).max(16);
     // Praat-standard adaptive order: ~2 poles per kHz of Nyquist + 2 for glottal/radiation tilt
     let p_order = config
         .lpc_order
-        .unwrap_or_else(|| (((eff_sr / 1000.0).round() as usize) + 2).clamp(10, 18));
+        .unwrap_or_else(|| (((eff_sr / 1000.0).round() as usize) + 2).clamp(10, 24));
 
     if dec_len >= f_win_dec && p_order < f_win_dec {
         let mut dec_buf = vec![0.0_f64; f_win_dec];
@@ -1316,8 +1430,19 @@ pub fn analyze_acoustics_with_config(
         }
         let mut raw_frames: Vec<RawFmFrame> = Vec::new();
 
-        let priors = [500.0_f64, 1550.0_f64, 2600.0_f64];
-        let slot_bounds = [(200.0, 1050.0), (480.0, 2950.0), (1600.0, 4450.0)];
+        let fm_scale = (config.max_formant_hz / 5500.0).clamp(0.5, 3.0);
+        let priors = [
+            500.0 * fm_scale,
+            1550.0 * fm_scale,
+            2600.0 * fm_scale,
+        ];
+        let slot_bounds = [
+            (200.0 * fm_scale, 1050.0 * fm_scale),
+            (480.0 * fm_scale, 2950.0 * fm_scale),
+            (1600.0 * fm_scale, 4450.0 * fm_scale),
+        ];
+        let min_df12 = 120.0 * fm_scale.min(1.0);
+        let min_df23 = 200.0 * fm_scale.min(1.0);
         let pre_alpha = (-2.0 * PI * 50.0 / eff_sr).exp();
 
         let mut start = 0usize;
@@ -1325,15 +1450,20 @@ pub fn analyze_acoustics_with_config(
             let t_center = offset + (start as f64 + f_win_dec as f64 * 0.5) / eff_sr;
             let mut dc_sum = 0.0_f64;
             for i in 0..f_win_dec {
-                dc_sum += dec_signal[start + i] as f64;
+                let raw_s = dec_signal[start + i];
+                if raw_s.is_finite() {
+                    dc_sum += raw_s as f64;
+                }
             }
             let dc = dc_sum / (f_win_dec as f64);
 
             let mut e_sum = 0.0_f64;
             let mut zc = 0usize;
-            let mut prev_s = (dec_signal[start] as f64) - dc;
+            let d0_raw = dec_signal[start];
+            let mut prev_s = (if d0_raw.is_finite() { d0_raw as f64 } else { 0.0 }) - dc;
             for i in 0..f_win_dec {
-                let s = (dec_signal[start + i] as f64) - dc;
+                let di_raw = dec_signal[start + i];
+                let s = (if di_raw.is_finite() { di_raw as f64 } else { 0.0 }) - dc;
                 e_sum += s * s;
                 dec_buf[i] = s;
                 if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
@@ -1374,7 +1504,7 @@ pub fn analyze_acoustics_with_config(
                     num += f_val * b_val;
                     den += f_val * f_val + b_val * b_val;
                 }
-                if den <= 1e-14 {
+                if !den.is_finite() || !num.is_finite() || den <= 1e-14 {
                     valid = false;
                     break;
                 }
@@ -1406,7 +1536,7 @@ pub fn analyze_acoustics_with_config(
                         for k in (j + 1)..m_poles {
                             let f = [poles[i].0, poles[j].0, poles[k].0];
                             let b = [poles[i].1, poles[j].1, poles[k].1];
-                            if f[1] - f[0] < 120.0 || f[2] - f[1] < 200.0 {
+                            if f[1] - f[0] < min_df12 || f[2] - f[1] < min_df23 {
                                 continue;
                             }
                             let mut cost = 0.0_f64;
@@ -1438,7 +1568,7 @@ pub fn analyze_acoustics_with_config(
             if cands.is_empty() && !poles.is_empty() {
                 let mut fb = Vec::new();
                 for &(f, _) in poles.iter().take(3) {
-                    if fb.last().map_or(true, |&p| f - p >= 120.0) {
+                    if fb.last().map_or(true, |&p| f - p >= min_df12) {
                         fb.push(f);
                     }
                 }

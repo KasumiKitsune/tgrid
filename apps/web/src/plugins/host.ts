@@ -203,7 +203,7 @@ export function cloneAudioAnalysisSummary(
   if (!summary) return null;
   return {
     sessionId: summary.sessionId,
-    sampleRate: summary.sampleRate,
+    sampleRate: Math.round(summary.sampleRate),
     sampleCount: summary.sampleCount,
     duration: summary.duration,
     offset: summary.offset,
@@ -219,7 +219,15 @@ export function cloneAudioAnalysisSummary(
           t: p.t,
           freqs: Array.isArray(p.freqs) ? [...p.freqs] : []
         }))
-      : []
+      : [],
+    ...(Array.isArray(summary.intensityTrack)
+      ? {
+          intensityTrack: summary.intensityTrack.map((p) => ({
+            t: p.t,
+            db: p.db
+          }))
+        }
+      : {})
   };
 }
 
@@ -241,13 +249,14 @@ function resolveEncodedAudioBytes(input: {
     input.pcm.length > 0 &&
     typeof input.sampleRate === 'number' &&
     Number.isFinite(input.sampleRate) &&
-    input.sampleRate > 0
+    Math.round(input.sampleRate) > 0
   ) {
-    const bytes = encodeMonoPcmToWav(input.pcm, input.sampleRate);
+    const roundedSr = Math.round(input.sampleRate);
+    const bytes = encodeMonoPcmToWav(input.pcm, roundedSr);
     return {
       bytes,
       encodedFromPcm: true,
-      estimatedDuration: input.pcm.length / Math.max(1, Math.round(input.sampleRate))
+      estimatedDuration: input.pcm.length / roundedSr
     };
   }
   return { error: '无效的音频输入：请提供非空 bytes 或 pcm + 有效 sampleRate' };
@@ -581,7 +590,10 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         }
         return {
           name: s.audioName,
-          sampleRate: s.audioSampleRate,
+          sampleRate:
+            typeof s.audioSampleRate === 'number' && Number.isFinite(s.audioSampleRate)
+              ? Math.round(s.audioSampleRate)
+              : s.audioSampleRate,
           duration: s.audioDuration,
           offset: s.audioOffset,
           sessionId: s.analysis?.sessionId ?? null,
@@ -601,7 +613,7 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         const buf = getTabAudioBuffer(s.activeTabId);
         if (!buf) return null;
         const mono = mixAudioBufferToMono(buf);
-        const sr = buf.sampleRate;
+        const sr = Math.round(buf.sampleRate);
         const offset = Number.isFinite(s.audioOffset) ? s.audioOffset : 0;
 
         if (startSec === undefined && endSec === undefined) {
@@ -674,13 +686,14 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
         if (!(samples instanceof Float32Array)) {
           throw new TypeError('analyzePcm: samples 必须是 Float32Array');
         }
-        if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+        const roundedSr = Math.round(sampleRate);
+        if (!Number.isFinite(sampleRate) || roundedSr <= 0) {
           throw new RangeError(`analyzePcm: sampleRate 必须是正有限数，收到 ${String(sampleRate)}`);
         }
         const offset =
           opts?.offset !== undefined && Number.isFinite(opts.offset) ? opts.offset : 0;
         const bridge = getPlatformBridge();
-        const raw = await bridge.loadPcmSession(samples, sampleRate, offset);
+        const raw = await bridge.loadPcmSession(samples, roundedSr, offset);
         try {
           const cloned = cloneAudioAnalysisSummary(raw);
           if (!cloned) {

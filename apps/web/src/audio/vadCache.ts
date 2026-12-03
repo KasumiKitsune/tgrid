@@ -293,7 +293,7 @@ export async function ensureNeuralVadTrack(
       throw new Error('缺少有效的音频会话或 AudioBuffer，无法提取神经 VAD 特征');
     }
     monoFallback = mixAudioBufferToMono(options.audioBuffer);
-    sampleRateFallback = options.audioBuffer.sampleRate;
+    sampleRateFallback = Math.round(options.audioBuffer.sampleRate);
   }
 
   options.onProgress?.({
@@ -321,7 +321,7 @@ export async function ensureNeuralVadTrack(
         ch.end
       );
     } else {
-      const sr = sampleRateFallback;
+      const sr = Math.round(sampleRateFallback);
       const mono = monoFallback!;
       const overlapSec = 2.0;
       const padL = Math.max(0, ch.start - overlapSec);
@@ -331,7 +331,7 @@ export async function ensureNeuralVadTrack(
       const padOrigin = sLo / sr;
       const fullChunk = await bridge.extractVadPosteriorsPcm(
         mono.subarray(sLo, sHi),
-        Math.round(sr),
+        sr,
         padOrigin
       );
       // Crop fullChunk to [ch.fLo, ch.fHi)
@@ -417,7 +417,7 @@ export async function ensureRuleVadTrack(
   }
 
   const mono = mixAudioBufferToMono(options.audioBuffer);
-  const track = extractRuleFeatureTrack(mono, options.audioBuffer.sampleRate, 0, 20, 10);
+  const track = extractRuleFeatureTrack(mono, Math.round(options.audioBuffer.sampleRate), 0, 20, 10);
   if (vadCacheGeneration === startGeneration) {
     entry.ruleTrack = track;
   }

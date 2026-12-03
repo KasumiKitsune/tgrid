@@ -1,8 +1,8 @@
 use crate::acoustic_split::{
-    compute_single_cut_confidence, compute_tone_pitch_cues, extract_candidate_peaks_from_curve,
-    fallback_output_with_pins, match_pause_anchors, refine_frame_parabolic, sanitize_pinned_cuts,
-    AcousticClass, AcousticSplitInput, AcousticSplitOutput, DetectedPause, SegmentAnchor,
-    SplitGranularity,
+    build_combined_anchors, compute_single_cut_confidence, compute_tone_pitch_cues, equal_cuts,
+    extract_candidate_peaks_from_curve, fallback_output, fallback_output_with_pins,
+    refine_frame_parabolic, sanitize_pinned_cuts, sanitize_speech_span, AcousticClass,
+    AcousticSplitInput, AcousticSplitOutput, DetectedPause, SegmentAnchor, SplitGranularity,
 };
 use crate::nn::features_v2::{prescan_global_energy_profile, GlobalEnergyProfile, FEATURE_DIM_V2};
 use crate::nn::tgnn::{
@@ -224,7 +224,8 @@ pub fn detect_speech_segments_dsp(
     // Split long active runs across sustained internal low-energy pause valleys >= split_gap_sec
     let valley_th = low_th + 0.30 * (high_th - low_th);
     let step_sec = (hop_len as f64) / fs;
-    split_internal_vad_valleys(&mut active, |f| log_e[f] < valley_th, step_sec, split_gap_sec);
+    let valley_cut_starts =
+        split_internal_vad_valleys(&mut active, |f| log_e[f] < valley_th, step_sec, split_gap_sec);
 
     let mut raw: Vec<VadSegment> = Vec::new();
     let mut in_run = false;
@@ -237,8 +238,16 @@ pub fn detect_speech_segments_dsp(
         } else if !on && in_run {
             in_run = false;
             let start = ((run_start * hop_len) as f64) / fs;
-            let end = ((((f - 1) * hop_len + win_len) as f64) / fs).min(duration);
-            raw.push(VadSegment { start, end });
+            // At internal valley cuts (`v_start`), use `v_start * hop_len / fs` without `+ win_len`
+            // overhang so window overlap never swallows the valley gap and re-merges split clauses.
+            let end = if f < frame_count && valley_cut_starts[f] {
+                (((f * hop_len) as f64) / fs).min(duration)
+            } else {
+                ((((f - 1) * hop_len + win_len) as f64) / fs).min(duration)
+            };
+            if end > start {
+                raw.push(VadSegment { start, end });
+            }
         }
     }
 
@@ -634,26 +643,30 @@ pub fn detect_speech_segments_active(
     detect_speech_segments_vad_v2(mono, sample_rate, params, model.as_ref())
 }
 
-/// Splits any active speech run across sustained interior low-energy / low-speech pause valleys
-/// lasting `>= split_gap_sec` (while preserving active speech on both sides of the valley).
+/// Splits any active speech run across sustained low-energy / low-speech pause valleys
+/// lasting `>= split_gap_sec` across the full `[run_start..run_end)` span (including leading and
+/// trailing hysteresis low-probability tails so 1-frame edge islands are never left behind).
+/// Returns a boolean mask marking `v_start` positions where a preceding active sub-run was cut.
 fn split_internal_vad_valleys<F>(
     active: &mut [bool],
     is_valley: F,
     step_sec: f64,
     split_gap_sec: f64,
-) where
+) -> Vec<bool>
+where
     F: Fn(usize) -> bool,
 {
-    if active.len() < 3
+    let n = active.len();
+    let mut valley_cut_starts = vec![false; n];
+    if n < 2
         || !step_sec.is_finite()
         || step_sec <= 0.0
         || !split_gap_sec.is_finite()
         || split_gap_sec <= 0.0
     {
-        return;
+        return valley_cut_starts;
     }
     let min_valley_frames = ((split_gap_sec / step_sec).ceil() as usize).max(1);
-    let n = active.len();
     let mut i = 0usize;
     while i < n {
         if !active[i] {
@@ -665,14 +678,18 @@ fn split_internal_vad_valleys<F>(
             i += 1;
         }
         let run_end = i;
-        if run_end.saturating_sub(run_start) < min_valley_frames + 2 {
+        if run_end.saturating_sub(run_start) <= min_valley_frames {
             continue;
         }
-        let mut f = run_start + 1;
-        while f + 1 < run_end {
+        if !(run_start..run_end).any(|k| !is_valley(k)) {
+            continue;
+        }
+
+        let mut f = run_start;
+        while f < run_end {
             if is_valley(f) {
                 let v_start = f;
-                while f + 1 < run_end && is_valley(f) {
+                while f < run_end && is_valley(f) {
                     f += 1;
                 }
                 let v_end = f;
@@ -680,12 +697,16 @@ fn split_internal_vad_valleys<F>(
                     for slot in &mut active[v_start..v_end] {
                         *slot = false;
                     }
+                    if v_start > run_start {
+                        valley_cut_starts[v_start] = true;
+                    }
                 }
             } else {
                 f += 1;
             }
         }
     }
+    valley_cut_starts
 }
 
 /// Reconcile `VadParams::frame_ms` (temporal smoothing when > 20 ms) and `VadParams::hop_ms`
@@ -1212,28 +1233,7 @@ fn finalize_vad_segments(
 // Hybrid Acoustic Split (Section 4.3A) — Neuro-Symbolic Semi-Markov Viterbi
 // =========================================================================
 
-fn equal_cuts(xmin: f64, xmax: f64, k: usize) -> Vec<f64> {
-    if k <= 1 {
-        return Vec::new();
-    }
-    let dur = xmax - xmin;
-    (1..k)
-        .map(|i| xmin + (i as f64 / k as f64) * dur)
-        .collect()
-}
 
-fn fallback_output(xmin: f64, xmax: f64, k: usize, speech_span: (f64, f64)) -> AcousticSplitOutput {
-    let cuts = equal_cuts(xmin, xmax, k);
-    let cut_confidences = vec![0.0; cuts.len()];
-    AcousticSplitOutput {
-        cuts,
-        confidence: 0.0,
-        fallback_to_equal: true,
-        speech_span,
-        cut_confidences,
-        candidate_peaks: Vec::new(),
-    }
-}
 
 fn percentile_f64(vals: &[f64], p: f64) -> f64 {
     if vals.is_empty() {
@@ -1347,7 +1347,7 @@ fn extract_hybrid_nuclei(
     if nuc_curve.is_empty() || !dt.is_finite() || dt <= 0.0 || n_ve <= n_vs + 1 {
         return Vec::new();
     }
-    let rad = ((0.025 / dt).round() as usize).clamp(2, nuc_curve.len());
+    let rad = ((0.025 / dt).round() as usize).max(2).min(nuc_curve.len());
     let mut cands = Vec::new();
     for m in (n_vs + 1)..n_ve {
         if nuc_curve[m] < 0.32 {
@@ -1410,11 +1410,7 @@ pub fn align_split_boundaries_hybrid(
     let xmin = input.xmin;
     let xmax = input.xmax;
     let dur = xmax - xmin;
-    let default_span = if xmin.is_finite() && xmax.is_finite() && xmax > xmin {
-        (xmin, xmax)
-    } else {
-        (xmin, xmin)
-    };
+    let default_span = sanitize_speech_span(xmin, xmax);
 
     if k <= 1 {
         return fallback_output(xmin, xmax, k, default_span);
@@ -2133,51 +2129,26 @@ pub fn align_split_boundaries_hybrid(
         Some((sub_cuts, sub_confs, sub_conf))
     };
 
-    // Build anchors: explicit `pinned_cuts` take precedence; otherwise apply `pause_after_indices` firewall.
+    // Build combined anchors: merge explicit `pinned_cuts` with non-conflicting `pause_after_indices`
+    // anchors matched inside each sub-interval partitioned by pinned cuts.
     let valid_pins = sanitize_pinned_cuts(input.pinned_cuts, k, xmin, xmax);
-    let anchors: Vec<SegmentAnchor> = if !valid_pins.is_empty() {
-        valid_pins
-            .iter()
-            .map(|p| {
-                let pf = (((p.time_sec - xmin) / dt).round() as isize)
-                    .clamp(0, (m_frames - 1) as isize) as usize;
-                SegmentAnchor {
-                    cut_index: p.cut_index,
-                    time_sec: p.time_sec,
-                    frame_idx: pf,
-                    left_dp_ve: pf,
-                    is_pinned: true,
-                }
-            })
-            .collect()
-    } else if !input.pause_after_indices.is_empty() && !detected_pauses.is_empty() {
-        let matched = match_pause_anchors(
-            input.pause_after_indices,
-            &detected_pauses,
-            &probs,
-            &c_pref,
-            n_vs,
-            n_ve,
-            c_tot,
-            k,
-        );
-        matched
-            .into_iter()
-            .map(|(cut_idx, dp)| {
-                let t_ref = refine_frame_parabolic(&b_scores[cut_idx], dp.m_resume, xmin, dt)
-                    .clamp(xmin + 1e-4, xmax - 1e-4);
-                SegmentAnchor {
-                    cut_index: cut_idx,
-                    time_sec: t_ref,
-                    frame_idx: dp.m_resume,
-                    left_dp_ve: dp.p_s,
-                    is_pinned: false,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let anchors: Vec<SegmentAnchor> = build_combined_anchors(
+        &valid_pins,
+        input.pause_after_indices,
+        &detected_pauses,
+        &w_clean,
+        &probs,
+        &c_pref,
+        &b_scores,
+        n_vs,
+        n_ve,
+        c_tot,
+        m_frames,
+        xmin,
+        xmax,
+        dt,
+        k,
+    );
 
     let _ = TAU;
     if anchors.is_empty() {
@@ -2821,11 +2792,7 @@ pub fn align_split_boundaries_seg_v2(
     let xmin = input.xmin;
     let xmax = input.xmax;
     let dur = xmax - xmin;
-    let default_span = if xmin.is_finite() && xmax.is_finite() && xmax > xmin {
-        (xmin, xmax)
-    } else {
-        (xmin, xmin)
-    };
+    let default_span = sanitize_speech_span(xmin, xmax);
 
     if k <= 1 {
         return fallback_output(xmin, xmax, k, default_span);
@@ -3610,51 +3577,26 @@ pub fn align_split_boundaries_seg_v2(
         Some((sub_cuts, sub_confs, sub_conf))
     };
 
-    // Build anchors: explicit `pinned_cuts` take precedence; otherwise apply `pause_after_indices` firewall.
+    // Build combined anchors: merge explicit `pinned_cuts` with non-conflicting `pause_after_indices`
+    // anchors matched inside each sub-interval partitioned by pinned cuts.
     let valid_pins = sanitize_pinned_cuts(input.pinned_cuts, k, xmin, xmax);
-    let anchors: Vec<SegmentAnchor> = if !valid_pins.is_empty() {
-        valid_pins
-            .iter()
-            .map(|p| {
-                let pf = (((p.time_sec - xmin) / dt).round() as isize)
-                    .clamp(0, (m_frames - 1) as isize) as usize;
-                SegmentAnchor {
-                    cut_index: p.cut_index,
-                    time_sec: p.time_sec,
-                    frame_idx: pf,
-                    left_dp_ve: pf,
-                    is_pinned: true,
-                }
-            })
-            .collect()
-    } else if !input.pause_after_indices.is_empty() && !detected_pauses.is_empty() {
-        let matched = match_pause_anchors(
-            input.pause_after_indices,
-            &detected_pauses,
-            &probs,
-            &c_pref,
-            n_vs,
-            n_ve,
-            c_tot,
-            k,
-        );
-        matched
-            .into_iter()
-            .map(|(cut_idx, dp)| {
-                let t_ref = refine_frame_parabolic(&b_scores[cut_idx], dp.m_resume, xmin, dt)
-                    .clamp(xmin + 1e-4, xmax - 1e-4);
-                SegmentAnchor {
-                    cut_index: cut_idx,
-                    time_sec: t_ref,
-                    frame_idx: dp.m_resume,
-                    left_dp_ve: dp.p_s,
-                    is_pinned: false,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let anchors: Vec<SegmentAnchor> = build_combined_anchors(
+        &valid_pins,
+        input.pause_after_indices,
+        &detected_pauses,
+        &w_clean,
+        &probs,
+        &c_pref,
+        &b_scores,
+        n_vs,
+        n_ve,
+        c_tot,
+        m_frames,
+        xmin,
+        xmax,
+        dt,
+        k,
+    );
 
     if anchors.is_empty() {
         let Some((cuts, cut_confidences, confidence)) =
@@ -4668,5 +4610,110 @@ mod seg_v2_upgrade_tests {
         assert_eq!(out_fb.cut_confidences[0], 0.0);
         assert_eq!(out_fb.cut_confidences[1], 0.0);
         assert_eq!(out_fb.cut_confidences[2], 0.0);
+    }
+
+    #[test]
+    fn test_vad_valley_split_clears_hysteresis_tails_and_dsp_overhang_never_swallows_cut() {
+        // 1. Leading [0..28) and trailing [72..100) hysteresis low-prob tails (>= 250ms):
+        //    must NOT leave active[0] or active[99] as 1-frame isolated islands!
+        let mut active = vec![true; 100];
+        let mut probs = vec![0.85f32; 100];
+        for p in &mut probs[0..28] {
+            *p = 0.20;
+        }
+        for p in &mut probs[72..100] {
+            *p = 0.20;
+        }
+        let cut_starts =
+            split_internal_vad_valleys(&mut active, |i| probs[i] < 0.32, 0.010, 0.250);
+        assert!(!active[0], "must not leave 1-frame leading island at run_start");
+        assert!(!active[99], "must not leave 1-frame trailing island at run_end - 1");
+        assert!(active[28..72].iter().all(|&a| a));
+        assert!(cut_starts[72], "cut_starts[v_start] must mark speech->valley cut");
+
+        // 2. detect_speech_segments_dsp with wide frame_ms = 50ms, hop_ms = 10ms,
+        //    split_gap_ms = 250ms, merge_gap_ms = 250ms, and low-energy hysteresis bridge of 260ms:
+        //    Previously `(v_start - 1) * hop + win_len` added +40ms overhang, shrinking the 260ms
+        //    valley to 220ms < 250ms and causing finalize_vad_segments to re-merge the cut!
+        let sr = 16_000u32;
+        let mut mono = vec![0.0f32; sr as usize * 3];
+        // Background noise ~ -43 dB -> low_th ~ -37.3 dB, valley_th ~ -34.5 dB.
+        // Waveform valley [0.90..1.20] (300ms) yields exactly 26 pure 50ms valley frames (260ms):
+        // With old `(v_start - 1)*hop + win_len`, +40ms overhang shrank 260ms -> 220ms < 250ms!
+        for (i, s) in mono.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            *s = if (0.30..0.90).contains(&t) || (1.20..1.80).contains(&t) {
+                // Strong voiced clauses (-7.4 dB)
+                (0.60 * (TAU * 200.0 * t).sin()) as f32
+            } else if (0.90..1.20).contains(&t) {
+                // Hysteresis valley (-36.0 dB: strictly between low_th -37.3 dB and valley_th -34.5 dB)
+                (0.0224 * (TAU * 200.0 * t).sin()) as f32
+            } else {
+                (0.010 * (TAU * 130.0 * t).sin()) as f32
+            };
+        }
+        let params = VadParams {
+            frame_ms: 50.0,
+            hop_ms: 10.0,
+            min_speech_ms: 80.0,
+            merge_gap_ms: 250.0,
+            split_gap_ms: 250.0,
+            pad_ms: 0.0,
+            snap_zero_crossing: false,
+        };
+        let dsp_segs = detect_speech_segments_dsp(&mono, sr, &params);
+        assert_eq!(
+            dsp_segs.len(),
+            2,
+            "260ms internal valley must NOT be swallowed by 50ms window overhang and re-merged, got {dsp_segs:?}"
+        );
+        assert!(dsp_segs[1].start - dsp_segs[0].end >= 0.250 - 1e-6);
+    }
+
+    #[test]
+    fn test_seg_v2_pinned_cuts_and_pause_after_indices_compose() {
+        let sr = 16_000u32;
+        let mut rng = LcgRng::new(0x5EA1_2026);
+        let mut pcm = Vec::new();
+        // Clause 1: 3 merged vowels [0.00..0.60] without strong internal dips
+        append_cv_syllable(&mut pcm, &mut rng, sr, 0.02, 0.58, 175.0, 720.0, 1250.0);
+        // 0.30s clear inter-clause silence [0.60..0.90]
+        pcm.extend((0..(0.30 * sr as f64) as usize).map(|_| rng.next_f32() * 0.0004));
+        // Clause 2: 3 crisp CV syllables after 0.90s
+        append_cv_syllable(&mut pcm, &mut rng, sr, 0.07, 0.22, 180.0, 700.0, 1300.0);
+        append_cv_syllable(&mut pcm, &mut rng, sr, 0.07, 0.22, 195.0, 500.0, 2100.0);
+        append_cv_syllable(&mut pcm, &mut rng, sr, 0.07, 0.22, 170.0, 760.0, 1200.0);
+        let dur = pcm.len() as f64 / sr as f64;
+
+        let pins = [PinnedCut {
+            cut_index: 0,
+            time_sec: 0.20,
+        }];
+        let pause_idx = [2usize];
+
+        let out = align_split_boundaries_active(&AcousticSplitInput {
+            samples: &pcm,
+            sample_rate: sr,
+            samples_origin_sec: 0.0,
+            xmin: 0.0,
+            xmax: dur,
+            granularity: SplitGranularity::Syllable,
+            duration_weights: &[1.0; 6],
+            acoustic_classes: &[AcousticClass::Syllable; 6],
+            f0_frames: None,
+            pause_after_indices: &pause_idx,
+            pinned_cuts: &pins,
+        });
+
+        assert_eq!(out.cuts.len(), 5);
+        assert!(out.cuts.windows(2).all(|w| w[0] < w[1]));
+        assert!((out.cuts[0] - 0.20).abs() < 1e-9, "pinned cut[0] must stay at 0.20s");
+        assert!(
+            (out.cuts[2] - 0.90).abs() <= 0.055,
+            "pause_after_indices cut[2] must still anchor near pause resume ~0.90s alongside pinned cut[0], got {:.4}s (cuts={:?})",
+            out.cuts[2],
+            out.cuts
+        );
+        assert!(out.cuts[1] < 0.65, "cut[1] must stay in Clause 1 (< 0.65s), got {:.4}s", out.cuts[1]);
     }
 }

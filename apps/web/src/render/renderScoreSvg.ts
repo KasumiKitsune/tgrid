@@ -10,6 +10,7 @@ import {
   formatPraatDouble,
   measurePx,
   splitGraphemes,
+  stripInvalidXmlChars,
   type RichTextLayout
 } from '../layout/richText';
 import {
@@ -440,7 +441,8 @@ function computeStyleLegendLayout(
   const entries: StyleLegendPositionedItem[] = [];
 
   for (const item of items) {
-    const labelW = Math.ceil(measurePx(item.label, itemFont));
+    const cleanLabel = stripInvalidXmlChars(item.label);
+    const labelW = Math.ceil(measurePx(cleanLabel, itemFont));
     const entryW = swatchW + swatchGap + labelW;
     if (curX > boxX && curX + entryW > boxX + boxW) {
       curX = boxX;
@@ -564,7 +566,7 @@ function renderRichTextSVG(
         },
         textWrap
       );
-      gt.textContent = gl;
+      gt.textContent = stripInvalidXmlChars(gl);
       curY += glossLineH;
     }
     curY += Math.round(3 * fScale);
@@ -591,7 +593,7 @@ function renderRichTextSVG(
         !isExport && tok.kind !== 'text' ? { 'data-legend-keys': 'meta-symbols' } : {},
         tx
       );
-      ts.textContent = tok.str;
+      ts.textContent = stripInvalidXmlChars(tok.str);
       if (tok.kind === 'text') ts.setAttribute('fill', customColor || pal.ink);
       else if (tok.kind === 'wrap') {
         ts.setAttribute('fill', pal.isBw ? pal.meta : pal.faint);
@@ -626,7 +628,7 @@ function renderRichTextSVG(
         },
         textWrap
       );
-      gt.textContent = gl;
+      gt.textContent = stripInvalidXmlChars(gl);
       curY += glossLineH;
     }
   }
@@ -1916,7 +1918,7 @@ export function renderInteractiveOverlay(
       }
 
       if (text && rectW >= 20) {
-        const flat = text.replace(/[\r\n\t]+/g, ' ').trim();
+        const flat = stripInvalidXmlChars(text.replace(/[\r\n\t]+/g, ' ').trim());
         if (flat) {
           const font = `12px ${IPA_FONT_STACK}`;
           const maxTxtW = rectW - 8;
@@ -1961,7 +1963,7 @@ export function renderInteractiveOverlay(
         layerG
       );
       if (text && rectW >= 20) {
-        const flat = text.replace(/[\r\n\t]+/g, ' ').trim();
+        const flat = stripInvalidXmlChars(text.replace(/[\r\n\t]+/g, ' ').trim());
         if (flat) {
           const font = `12px ${IPA_FONT_STACK}`;
           const maxTxtW = rectW - 8;
@@ -2063,7 +2065,7 @@ export function renderInteractiveOverlay(
         fill: '#FFFFFF'
       },
       layerG
-    ).textContent = txt;
+    ).textContent = stripInvalidXmlChars(txt);
   }
 }
 
@@ -2300,8 +2302,8 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
     const capY = layout.padTop + 12;
     const leftX = layout.padX;
     const rightX = layout.width - layout.padX;
-    svgEl('text', { x: leftX, y: capY, 'text-anchor': 'start', 'font-family': sansFont, 'font-size': fs(12), 'font-weight': '600', fill: pal.ink }, capG).textContent = exportCtx.captionTitle;
-    svgEl('text', { x: rightX, y: capY, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(10), fill: pal.muted }, capG).textContent = exportCtx.captionTimeText;
+    svgEl('text', { x: leftX, y: capY, 'text-anchor': 'start', 'font-family': sansFont, 'font-size': fs(12), 'font-weight': '600', fill: pal.ink }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTitle);
+    svgEl('text', { x: rightX, y: capY, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(10), fill: pal.muted }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTimeText);
     svgEl('line', { x1: leftX, y1: capY + 6, x2: rightX, y2: capY + 6, stroke: pal.rule, 'stroke-width': sw(0.75) }, capG);
   }
 
@@ -3382,7 +3384,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
       const hb = tl.headerBox;
       const hdrG = svgEl('g', isExp ? {} : { 'data-role': 'tier-header', 'data-tier': ti, 'data-band': band.bandIndex }, tG);
       if (!isExp) {
-        svgEl('title', {}, hdrG).textContent = `${displayNum}. ${tier.name || '(空层名)'} [${tier.kind === 'intervalTier' ? 'IntervalTier' : 'TextTier'}]`;
+        svgEl('title', {}, hdrG).textContent = stripInvalidXmlChars(`${displayNum}. ${tier.name || '(空层名)'} [${tier.kind === 'intervalTier' ? 'IntervalTier' : 'TextTier'}]`);
         svgEl('rect', { class: 'hdr-hit', x: 0, y: tl.y, width: band.originX, height: tl.h, fill: 'transparent', 'data-ui-only': '1' }, hdrG);
         svgEl('rect', { class: 'hdr-bg', x: hb.x, y: hb.y, width: hb.w, height: hb.h, fill: tierStyle?.labelBg || 'transparent' }, hdrG);
         svgEl('rect', { class: 'hdr-accent', x: hb.x, y: hb.y, width: 2.5, height: hb.h, fill: accent, 'data-ui-only': '1' }, hdrG);
@@ -3431,7 +3433,8 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         } else {
           const namePxSize = (isPrimaryBand || !layout.isTinyView ? 12 : 11) * fScale;
           const nameFont = `500 ${namePxSize.toFixed(2)}px ${SANS_FONT_STACK}`;
-          const displayName = truncateTierNameMiddle(tier.name, maxNameW, nameFont);
+          const cleanTierName = stripInvalidXmlChars(tier.name);
+          const displayName = stripInvalidXmlChars(truncateTierNameMiddle(cleanTierName, maxNameW, nameFont));
           svgEl('text', {
             x: nameX, y: midY + 4, 'font-family': sansFont,
             'font-size': String(Number(namePxSize.toFixed(2))), 'font-weight': '500',
@@ -3588,7 +3591,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             if (!isExp) {
               const durMs = Math.round((iv.xmax - iv.xmin) * 1000);
               const stretchNote = vi.isStretched ? ` · 按字宽展开 ${vi.stretchRatio.toFixed(1)}×` : '';
-              svgEl('title', {}, ivG).textContent = `${iv.text ? iv.text + '\n' : ''}${formatPraatDouble(iv.xmin)} – ${formatPraatDouble(iv.xmax)} s (${durMs} ms${stretchNote})`;
+              svgEl('title', {}, ivG).textContent = stripInvalidXmlChars(`${iv.text ? iv.text + '\n' : ''}${formatPraatDouble(iv.xmin)} – ${formatPraatDouble(iv.xmax)} s (${durMs} ms${stretchNote})`);
             }
 
             const cellBg = transparentBg ? 'none' : isEmpty ? pal.emptyCell : pal.cellFill;
@@ -3756,7 +3759,9 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                   trigMode === 'raw-only'
                     ? iv.text
                     : ((trigMode === 'ipa-only' || trigMode === 'dual' || mode === 'read') && decodedG) || iv.text;
-                const flatText = hideMeta ? ghostSrc.replace(/[\n\t]+/g, ' ') : ghostSrc.replace(/\n/g, '↵').replace(/\t/g, '⇥');
+                const flatText = stripInvalidXmlChars(
+                  hideMeta ? ghostSrc.replace(/[\n\t]+/g, ' ') : ghostSrc.replace(/\n/g, '↵').replace(/\t/g, '⇥')
+                );
                 let ghostStr = '…' + flatText;
                 if (measurePx(ghostStr, ghostFont) > availGhostW) {
                   let trimmed = flatText;
@@ -3779,7 +3784,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                       ...(ivTextStyle?.color ? { opacity: '0.78' } : {})
                     },
                     contTarget
-                  ).textContent = ghostStr;
+                  ).textContent = stripInvalidXmlChars(ghostStr);
                   const railStart = vi.x0 + 8.5 + ghostW + 6;
                   const railEnd = vi.x1 - (vi.clippedRight ? 9 : 6);
                   if (railEnd - railStart >= 10) svgEl('line', { x1: railStart, y1: tieY, x2: railEnd, y2: tieY, stroke: pal.anchorStroke, 'stroke-width': sw(0.85), 'stroke-dasharray': '2 2' }, contTarget);
@@ -3991,7 +3996,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             'data-legend-keys': vp.rich ? 'labeled-point' : 'empty-point'
           }, tG);
           if (!isExp) {
-            svgEl('title', {}, pG).textContent = `${pt.mark ? pt.mark + '\n' : ''}${formatPraatDouble(pt.number)} s`;
+            svgEl('title', {}, pG).textContent = stripInvalidXmlChars(`${pt.mark ? pt.mark + '\n' : ''}${formatPraatDouble(pt.number)} s`);
           }
           if (!vp.rich) {
             if (!isExp) svgEl('rect', { x: px - 8, y: wy - 8, width: 16, height: 16, fill: 'transparent', 'data-ui-only': '1' }, pG);
@@ -4342,7 +4347,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           fill: pal.ink
         },
         slG
-      ).textContent = item.label;
+      ).textContent = stripInvalidXmlChars(item.label);
     }
   }
 

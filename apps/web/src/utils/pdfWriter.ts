@@ -578,6 +578,33 @@ function numAttr(el: Element, name: string, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function parseSvgFontSize(raw: string | null | undefined, parentFontSize: number): number {
+  if (!raw) return parentFontSize;
+  const s = raw.trim().toLowerCase();
+  const val = parseFloat(s);
+  if (!Number.isFinite(val) || val <= 0) return parentFontSize;
+  if (s.endsWith('em')) return Math.max(1, val * parentFontSize);
+  if (s.endsWith('%')) return Math.max(1, (val / 100) * parentFontSize);
+  if (s.endsWith('pt')) return Math.max(1, val * (4 / 3));
+  return Math.max(1, val);
+}
+
+function parseSvgDy(raw: string | null | undefined, fontSize: number): number {
+  if (!raw) return 0;
+  const firstToken = raw.trim().split(/[\s,]+/)[0];
+  if (!firstToken) return 0;
+  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(em|ex|px|pt|%)?$/i.exec(firstToken);
+  if (!match) return 0;
+  const val = parseFloat(match[1]);
+  if (!Number.isFinite(val)) return 0;
+  const unit = (match[2] || '').toLowerCase();
+  if (unit === 'em') return val * fontSize;
+  if (unit === 'ex') return val * fontSize * 0.5;
+  if (unit === 'pt') return val * (4 / 3);
+  if (unit === '%') return (val / 100) * fontSize;
+  return val;
+}
+
 interface InheritedSvgStyle {
   fill: string;
   stroke: string;
@@ -641,7 +668,7 @@ function resolveInheritedStyle(el: Element, parent: InheritedSvgStyle): Inherite
       : parent.strokeOpacity;
   const fontFamily = getSvgProp(el, st, 'font-family') ?? parent.fontFamily;
   const fsRaw = getSvgProp(el, st, 'font-size');
-  const fontSize = fsRaw !== null && Number.isFinite(parseFloat(fsRaw)) ? Math.max(1, parseFloat(fsRaw)) : parent.fontSize;
+  const fontSize = parseSvgFontSize(fsRaw, parent.fontSize);
   const fontWeight = getSvgProp(el, st, 'font-weight') ?? parent.fontWeight;
   const fontStyle = getSvgProp(el, st, 'font-style') ?? parent.fontStyle;
   const textAnchor = getSvgProp(el, st, 'text-anchor') ?? parent.textAnchor;
@@ -1059,14 +1086,46 @@ const PDF_STANDARD_FONTS: Record<PdfFontKey, string> = {
 };
 
 function selectPdfStandardFont(fontFamily: string, fontWeight: string, fontStyle: string): PdfFontKey {
-  const fam = fontFamily.toLowerCase();
+  const families = fontFamily
+    .split(',')
+    .map((part) => part.trim().replace(/^['"]|['"]$/g, '').toLowerCase())
+    .filter(Boolean);
+  const primary = families[0] || '';
+  const genericFallback = families[families.length - 1] || '';
+
   const isBold = fontWeight === 'bold' || Number(fontWeight) >= 600;
   const isItalic = fontStyle === 'italic' || fontStyle === 'oblique';
-  if (fam.includes('mono') || fam.includes('courier') || fam.includes('consolas') || fam.includes('menlo') || fam.includes('jetbrains')) {
+
+  const isPrimaryMono =
+    primary.includes('mono') ||
+    primary.includes('courier') ||
+    primary.includes('consolas') ||
+    primary.includes('menlo') ||
+    primary.includes('jetbrains');
+
+  const isPrimarySerif =
+    (primary.includes('serif') && !primary.includes('sans-serif') && !primary.includes('sans')) ||
+    primary.includes('charis') ||
+    primary.includes('doulos') ||
+    primary.includes('times') ||
+    primary.includes('georgia') ||
+    primary.includes('song') ||
+    primary.includes('simsun');
+
+  const isPrimarySans =
+    primary.includes('sans') ||
+    primary.includes('inter') ||
+    primary.includes('helvetica') ||
+    primary.includes('arial') ||
+    primary.includes('segoe') ||
+    primary.includes('roboto') ||
+    primary.includes('system-ui') ||
+    primary.includes('apple-system');
+
+  if (isPrimaryMono || (genericFallback === 'monospace' && !isPrimarySans && !isPrimarySerif)) {
     return isBold ? 'F6' : 'F5';
   }
-  const isSerif = (fam.includes('serif') && !fam.includes('sans-serif')) || fam.includes('times') || fam.includes('charis') || fam.includes('georgia');
-  if (isSerif) {
+  if (isPrimarySerif) {
     if (isBold) return 'F4';
     if (isItalic) return 'F8';
     return 'F3';
@@ -1207,6 +1266,8 @@ interface TextRunSpec {
   stroke: string;
   strokeWidth: number;
   opacity: number;
+  /** Accumulated baseline vertical offset in SVG user units (positive = downward, e.g. subscript). */
+  dy: number;
 }
 
 interface RasterizedTextGlyph {
@@ -1320,7 +1381,7 @@ export async function buildHybridVectorPdfFromSvg(
       runs
         .map(
           (r) =>
-            `${r.text}\x1f${r.fontFamily}\x1f${r.fontSize}\x1f${r.fontWeight}\x1f${r.fontStyle}\x1f${r.fill}\x1f${r.stroke}\x1f${r.strokeWidth}\x1f${r.opacity.toFixed(2)}`
+            `${r.text}\x1f${r.fontFamily}\x1f${r.fontSize}\x1f${r.fontWeight}\x1f${r.fontStyle}\x1f${r.fill}\x1f${r.stroke}\x1f${r.strokeWidth}\x1f${r.opacity.toFixed(2)}\x1f${r.dy.toFixed(3)}`
         )
         .join('\x1e');
     if (glyphCache.has(cacheKey)) return glyphCache.get(cacheKey) ?? null;
@@ -1334,6 +1395,8 @@ export async function buildHybridVectorPdfFromSvg(
     let totalW = 0;
     let maxFs = 10;
     let maxSw = 0;
+    let minDy = 0;
+    let maxDy = 0;
     const runWidths: number[] = [];
     for (const r of runs) {
       measureCtx.font = buildCssFont(r);
@@ -1341,16 +1404,22 @@ export async function buildHybridVectorPdfFromSvg(
       runWidths.push(w);
       totalW += w;
       if (r.fontSize > maxFs) maxFs = r.fontSize;
-      if (r.stroke !== 'none' && r.strokeWidth > maxSw) maxSw = r.strokeWidth;
+      if (r.stroke && r.stroke !== 'none' && r.stroke !== 'transparent' && r.strokeWidth > maxSw) {
+        maxSw = r.strokeWidth;
+      }
+      if (r.dy < minDy) minDy = r.dy;
+      if (r.dy > maxDy) maxDy = r.dy;
     }
     if (totalW <= 0.1) {
       glyphCache.set(cacheKey, null);
       return null;
     }
 
+    const extraTop = Math.ceil(Math.max(0, -minDy));
+    const extraBot = Math.ceil(Math.max(0, maxDy));
     const padX = Math.ceil(maxFs * 0.4 + maxSw + 2);
-    const padTop = Math.ceil(maxFs * 1.35 + maxSw + 2);
-    const padBot = Math.ceil(maxFs * 0.65 + maxSw + 2);
+    const padTop = Math.ceil(maxFs * 1.35 + maxSw + 2) + extraTop;
+    const padBot = Math.ceil(maxFs * 0.65 + maxSw + 2) + extraBot;
     const boxW = Math.ceil(totalW + padX * 2);
     const boxH = padTop + padBot;
 
@@ -1378,21 +1447,32 @@ export async function buildHybridVectorPdfFromSvg(
       baselineShift = maxFs * 0.78;
     }
 
-    let curX = padX;
     const baseY = padTop;
+
+    // Pass 1: stroke ALL runs first so halo strokes of subsequent runs never paint over earlier runs' fills
+    let curX = padX;
     for (let i = 0; i < runs.length; i++) {
       const r = runs[i];
-      ctx.font = buildCssFont(r);
-      ctx.globalAlpha = Math.max(0, Math.min(1, r.opacity));
-      if (r.stroke && r.stroke !== 'none' && r.strokeWidth > 0) {
+      if (r.stroke && r.stroke !== 'none' && r.stroke !== 'transparent' && r.strokeWidth > 0) {
+        ctx.font = buildCssFont(r);
+        ctx.globalAlpha = Math.max(0, Math.min(1, r.opacity));
         ctx.strokeStyle = r.stroke;
         ctx.lineWidth = r.strokeWidth;
         ctx.lineJoin = 'round';
-        ctx.strokeText(r.text, curX, baseY);
+        ctx.strokeText(r.text, curX, baseY + r.dy);
       }
-      if (r.fill && r.fill !== 'none') {
+      curX += runWidths[i];
+    }
+
+    // Pass 2: fill ALL runs on top
+    curX = padX;
+    for (let i = 0; i < runs.length; i++) {
+      const r = runs[i];
+      if (r.fill && r.fill !== 'none' && r.fill !== 'transparent') {
+        ctx.font = buildCssFont(r);
+        ctx.globalAlpha = Math.max(0, Math.min(1, r.opacity));
         ctx.fillStyle = r.fill;
-        ctx.fillText(r.text, curX, baseY);
+        ctx.fillText(r.text, curX, baseY + r.dy);
       }
       curX += runWidths[i];
     }
@@ -1753,12 +1833,14 @@ export async function buildHybridVectorPdfFromSvg(
     } else if (tag === 'text') {
       const tx = numAttr(el, 'x', 0);
       const ty = numAttr(el, 'y', 0);
+      const textDy = parseSvgDy(el.getAttribute('dy'), style.fontSize);
 
       // Collect styled runs from child <tspan>s or direct text
       const runs: TextRunSpec[] = [];
       const childNodes = Array.from(el.childNodes);
       const hasTspan = childNodes.some((n) => n.nodeType === 1 && (n as Element).tagName.toLowerCase() === 'tspan');
       if (hasTspan) {
+        let runDy = textDy;
         for (const node of childNodes) {
           if (node.nodeType === 3) {
             const txt = node.textContent || '';
@@ -1772,14 +1854,16 @@ export async function buildHybridVectorPdfFromSvg(
                 fill: style.fill,
                 stroke: style.stroke,
                 strokeWidth: style.strokeWidth,
-                opacity: style.opacity * style.fillOpacity
+                opacity: style.opacity * style.fillOpacity,
+                dy: runDy
               });
             }
           } else if (node.nodeType === 1 && (node as Element).tagName.toLowerCase() === 'tspan') {
             const ts = node as Element;
+            const tsStyle = resolveInheritedStyle(ts, style);
+            runDy += parseSvgDy(ts.getAttribute('dy'), tsStyle.fontSize);
             const txt = ts.textContent || '';
             if (txt.length > 0) {
-              const tsStyle = resolveInheritedStyle(ts, style);
               runs.push({
                 text: txt,
                 fontFamily: tsStyle.fontFamily,
@@ -1789,7 +1873,8 @@ export async function buildHybridVectorPdfFromSvg(
                 fill: tsStyle.fill,
                 stroke: tsStyle.stroke,
                 strokeWidth: tsStyle.strokeWidth,
-                opacity: tsStyle.opacity * tsStyle.fillOpacity
+                opacity: tsStyle.opacity * tsStyle.fillOpacity,
+                dy: runDy
               });
             }
           }
@@ -1806,7 +1891,8 @@ export async function buildHybridVectorPdfFromSvg(
             fill: style.fill,
             stroke: style.stroke,
             strokeWidth: style.strokeWidth,
-            opacity: style.opacity * style.fillOpacity
+            opacity: style.opacity * style.fillOpacity,
+            dy: textDy
           });
         }
       }
@@ -1815,7 +1901,7 @@ export async function buildHybridVectorPdfFromSvg(
         const singleUniformAscii =
           runs.length === 1 &&
           isPurePrintableAscii(runs[0].text) &&
-          (runs[0].stroke === 'none' || runs[0].strokeWidth <= 0) &&
+          (runs[0].stroke === 'none' || runs[0].stroke === 'transparent' || runs[0].strokeWidth <= 0) &&
           parseCssColor(runs[0].fill) !== null;
 
         if (singleUniformAscii) {
@@ -1827,7 +1913,7 @@ export async function buildHybridVectorPdfFromSvg(
           let drawX = tx;
           if (style.textAnchor === 'middle') drawX -= textW / 2;
           else if (style.textAnchor === 'end') drawX -= textW;
-          let drawY = ty;
+          let drawY = ty + r.dy;
           if (style.dominantBaseline === 'central' || style.dominantBaseline === 'middle') {
             drawY += r.fontSize * 0.35;
           } else if (style.dominantBaseline === 'hanging' || style.dominantBaseline === 'text-before-edge') {
@@ -2045,6 +2131,7 @@ export async function buildHybridVectorPdfFromSvg(
   writeObj(
     pageObj,
     `<< /Type /Page /Parent ${pagesObj} 0 R /MediaBox [0 0 ${wStr} ${hStr}] /CropBox [0 0 ${wStr} ${hStr}] ` +
+      `/Group << /Type /Group /S /Transparency /CS /DeviceRGB >> ` +
       `/Resources << ${resParts.join(' ')} >> /Contents ${contentObj} 0 R >>`
   );
 

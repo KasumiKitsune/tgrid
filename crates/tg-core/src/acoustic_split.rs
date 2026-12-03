@@ -94,11 +94,30 @@ pub struct AcousticSplitOutput {
     pub candidate_peaks: Vec<CandidateSplitPeak>,
 }
 
-fn equal_cuts(xmin: f64, xmax: f64, k: usize) -> Vec<f64> {
-    if k <= 1 {
+pub(crate) fn sanitize_speech_span(xmin: f64, xmax: f64) -> (f64, f64) {
+    if xmin.is_finite() && xmax.is_finite() {
+        if xmax >= xmin {
+            (xmin, xmax)
+        } else {
+            (xmin, xmin)
+        }
+    } else if xmin.is_finite() {
+        (xmin, xmin)
+    } else if xmax.is_finite() {
+        (xmax, xmax)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+pub(crate) fn equal_cuts(xmin: f64, xmax: f64, k: usize) -> Vec<f64> {
+    if k <= 1 || !xmin.is_finite() || !xmax.is_finite() || xmax <= xmin {
         return Vec::new();
     }
     let dur = xmax - xmin;
+    if !dur.is_finite() || dur <= 0.0 {
+        return Vec::new();
+    }
     (1..k)
         .map(|i| xmin + (i as f64 / k as f64) * dur)
         .collect()
@@ -106,27 +125,45 @@ fn equal_cuts(xmin: f64, xmax: f64, k: usize) -> Vec<f64> {
 
 fn weighted_cuts(t_start: f64, t_end: f64, probs: &[f64]) -> Vec<f64> {
     let k = probs.len();
-    if k <= 1 {
+    if k <= 1 || !t_start.is_finite() || !t_end.is_finite() || t_end <= t_start {
         return Vec::new();
     }
-    let dur = (t_end - t_start).max(1e-9);
+    let dur = t_end - t_start;
+    if !dur.is_finite() || dur <= 0.0 {
+        return Vec::new();
+    }
     let mut cum = 0.0f64;
     let mut out = Vec::with_capacity(k - 1);
     for &p in &probs[0..(k - 1)] {
-        cum += p;
+        if p.is_finite() {
+            cum += p;
+        }
         out.push(t_start + cum.clamp(1e-6, 1.0 - 1e-6) * dur);
     }
     out
 }
 
-fn fallback_output(xmin: f64, xmax: f64, k: usize, speech_span: (f64, f64)) -> AcousticSplitOutput {
+pub(crate) fn fallback_output(
+    xmin: f64,
+    xmax: f64,
+    k: usize,
+    speech_span: (f64, f64),
+) -> AcousticSplitOutput {
+    let safe_span = if speech_span.0.is_finite()
+        && speech_span.1.is_finite()
+        && speech_span.1 >= speech_span.0
+    {
+        speech_span
+    } else {
+        sanitize_speech_span(xmin, xmax)
+    };
     let cuts = equal_cuts(xmin, xmax, k);
     let cut_confidences = vec![0.0; cuts.len()];
     AcousticSplitOutput {
         cuts,
         confidence: 0.0,
         fallback_to_equal: true,
-        speech_span,
+        speech_span: safe_span,
         cut_confidences,
         candidate_peaks: Vec::new(),
     }
@@ -185,7 +222,12 @@ pub(crate) fn fallback_output_with_pins(
     speech_span: (f64, f64),
     pinned: &[PinnedCut],
 ) -> AcousticSplitOutput {
-    if k <= 1 {
+    if k <= 1
+        || !xmin.is_finite()
+        || !xmax.is_finite()
+        || xmax <= xmin
+        || !(xmax - xmin).is_finite()
+    {
         return fallback_output(xmin, xmax, k, speech_span);
     }
     let valid_pins = sanitize_pinned_cuts(pinned, k, xmin, xmax);
@@ -242,17 +284,26 @@ pub(crate) fn compute_single_cut_confidence(
     if m_frames == 0 || n_star >= m_frames || !dt.is_finite() || dt <= 0.0 {
         return 0.0;
     }
-    let w_loc = ((0.060 / dt).round() as usize).clamp(6, m_frames);
+    let safe_at = |idx: usize| -> f64 {
+        let v = b[idx];
+        if v.is_finite() { v } else { 0.0 }
+    };
+    let w_loc = ((0.060 / dt).round() as usize).max(6).min(m_frames);
     let lo = n_star.saturating_sub(w_loc);
     let hi = n_star.saturating_add(w_loc).min(m_frames - 1);
     let med_loc = percentile(&b[lo..=hi], 0.50);
-    let cur = b[n_star].clamp(0.0, 1.0);
+    let cur = safe_at(n_star).clamp(0.0, 1.0);
     let prom = (cur - med_loc).max(0.0);
-    let q_prom_i = (prom / prom_scale.max(1e-6)).clamp(0.0, 1.0);
+    let safe_scale = if prom_scale.is_finite() && prom_scale > 1e-6 {
+        prom_scale
+    } else {
+        0.44
+    };
+    let q_prom_i = (prom / safe_scale).clamp(0.0, 1.0);
     let q_abs_i = (cur / 0.55).clamp(0.0, 1.0);
 
-    let outer_rad = ((0.080 / dt).round() as usize).clamp(8, m_frames);
-    let inner_excl = ((0.020 / dt).round() as usize).clamp(2, m_frames);
+    let outer_rad = ((0.080 / dt).round() as usize).max(8).min(m_frames);
+    let inner_excl = ((0.020 / dt).round() as usize).max(2).min(m_frames);
     let o_lo = n_star.saturating_sub(outer_rad);
     let o_hi = n_star.saturating_add(outer_rad).min(m_frames - 1);
     let mut second_peak = f64::NEG_INFINITY;
@@ -260,8 +311,9 @@ pub(crate) fn compute_single_cut_confidence(
         if j.abs_diff(n_star) <= inner_excl {
             continue;
         }
-        if b[j] > second_peak {
-            second_peak = b[j];
+        let bj = b[j];
+        if bj.is_finite() && bj > second_peak {
+            second_peak = bj;
         }
     }
     let q_margin_i = if second_peak.is_finite() {
@@ -274,13 +326,23 @@ pub(crate) fn compute_single_cut_confidence(
         0.70
     };
 
-    let prev = b[n_star.saturating_sub(1)];
-    let next = b[(n_star + 1).min(m_frames - 1)];
+    let prev = safe_at(n_star.saturating_sub(1));
+    let next = safe_at((n_star + 1).min(m_frames - 1));
     let is_near_peak = cur >= prev - 0.02 && cur >= next - 0.02;
     let peak_factor = if is_near_peak { 1.0 } else { 0.70 };
 
+    let safe_snr = if q_snr.is_finite() {
+        q_snr.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_gamma = if gamma.is_finite() {
+        gamma.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let raw_c = (0.45 * q_prom_i + 0.30 * q_abs_i + 0.25 * q_margin_i) * peak_factor;
-    let blended = (0.88 * raw_c + 0.12 * q_snr) * gamma.clamp(0.0, 1.0);
+    let blended = (0.88 * raw_c + 0.12 * safe_snr) * safe_gamma;
     blended.clamp(0.0, 1.0)
 }
 
@@ -564,8 +626,13 @@ fn compute_voicing(
                     {
                         cursor += 1;
                     }
+                    let dist = (sorted[cursor].time_sec - t).abs();
                     let hz = sorted[cursor].f0_hz;
-                    raw[m] = if hz.is_finite() && hz > 0.0 { 1.0 } else { 0.0 };
+                    raw[m] = if dist <= 0.030 && hz.is_finite() && hz > 0.0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
                 }
                 let mut smoothed = vec![0.0f64; m_frames];
                 for m in 0..m_frames {
@@ -845,6 +912,201 @@ pub(crate) fn match_pause_anchors(
     matched
 }
 
+/// Merge explicit `valid_pins` (`PinnedCut`) with non-conflicting `pause_after_indices` anchors
+/// matched independently inside each sub-interval partitioned by the pinned cuts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_combined_anchors(
+    valid_pins: &[PinnedCut],
+    pause_after_indices: &[usize],
+    detected_pauses: &[DetectedPause],
+    w_clean: &[f64],
+    probs: &[f64],
+    c_pref: &[f64],
+    b_for_refine: &[Vec<f64>],
+    n_vs: usize,
+    n_ve: usize,
+    c_tot_full: f64,
+    m_frames: usize,
+    xmin: f64,
+    xmax: f64,
+    dt: f64,
+    k: usize,
+) -> Vec<SegmentAnchor> {
+    if k <= 1 || m_frames == 0 || !dt.is_finite() || dt <= 0.0 {
+        return Vec::new();
+    }
+
+    if valid_pins.is_empty() {
+        if pause_after_indices.is_empty() || detected_pauses.is_empty() {
+            return Vec::new();
+        }
+        let matched = match_pause_anchors(
+            pause_after_indices,
+            detected_pauses,
+            probs,
+            c_pref,
+            n_vs,
+            n_ve,
+            c_tot_full,
+            k,
+        );
+        let mut out: Vec<SegmentAnchor> = Vec::with_capacity(matched.len());
+        let mut prev_t = xmin;
+        for (cut_idx, dp) in matched {
+            let t_ref = refine_frame_parabolic(&b_for_refine[cut_idx], dp.m_resume, xmin, dt)
+                .clamp(xmin + 1e-4, xmax - 1e-4);
+            if t_ref <= prev_t + 1e-4 {
+                continue;
+            }
+            prev_t = t_ref;
+            out.push(SegmentAnchor {
+                cut_index: cut_idx,
+                time_sec: t_ref,
+                frame_idx: dp.m_resume,
+                left_dp_ve: dp.p_s,
+                is_pinned: false,
+            });
+        }
+        return out;
+    }
+
+    let pin_anchors: Vec<SegmentAnchor> = valid_pins
+        .iter()
+        .map(|p| {
+            let pf = (((p.time_sec - xmin) / dt).round() as isize)
+                .clamp(0, (m_frames - 1) as isize) as usize;
+            SegmentAnchor {
+                cut_index: p.cut_index,
+                time_sec: p.time_sec,
+                frame_idx: pf,
+                left_dp_ve: pf,
+                is_pinned: true,
+            }
+        })
+        .collect();
+
+    if pause_after_indices.is_empty() || detected_pauses.is_empty() {
+        return pin_anchors;
+    }
+
+    let mut combined: Vec<SegmentAnchor> = Vec::with_capacity(pin_anchors.len() + pause_after_indices.len());
+    for span_idx in 0..=pin_anchors.len() {
+        let seg_start = if span_idx == 0 {
+            0
+        } else {
+            pin_anchors[span_idx - 1].cut_index + 1
+        };
+        let seg_end = if span_idx == pin_anchors.len() {
+            k
+        } else {
+            pin_anchors[span_idx].cut_index + 1
+        };
+        let left_t = if span_idx == 0 {
+            xmin
+        } else {
+            pin_anchors[span_idx - 1].time_sec
+        };
+        let right_t = if span_idx == pin_anchors.len() {
+            xmax
+        } else {
+            pin_anchors[span_idx].time_sec
+        };
+        let sub_k = seg_end.saturating_sub(seg_start);
+
+        if sub_k >= 2 && right_t > left_t + 2e-3 {
+            let sub_pause_cuts: Vec<usize> = pause_after_indices
+                .iter()
+                .copied()
+                .filter(|&ci| ci >= seg_start && ci + 1 < seg_end)
+                .map(|ci| ci - seg_start)
+                .collect();
+
+            if !sub_pause_cuts.is_empty() {
+                let sub_vs = if span_idx == 0 {
+                    let rf = pin_anchors.first().map_or(n_ve, |a| a.frame_idx);
+                    if n_vs + sub_k <= rf { n_vs } else { 0 }
+                } else {
+                    pin_anchors[span_idx - 1].frame_idx
+                };
+                let sub_ve = if span_idx == pin_anchors.len() {
+                    if n_ve >= sub_vs + sub_k {
+                        n_ve
+                    } else {
+                        m_frames - 1
+                    }
+                } else {
+                    pin_anchors[span_idx].frame_idx
+                };
+
+                if sub_ve > sub_vs && (sub_ve - sub_vs) >= sub_k {
+                    let sub_pauses: Vec<DetectedPause> = detected_pauses
+                        .iter()
+                        .copied()
+                        .filter(|dp| dp.p_s > sub_vs && dp.m_resume < sub_ve)
+                        .collect();
+
+                    if !sub_pauses.is_empty() {
+                        let sub_w_sum: f64 = w_clean[seg_start..seg_end].iter().sum::<f64>().max(1e-6);
+                        let sub_probs: Vec<f64> = w_clean[seg_start..seg_end]
+                            .iter()
+                            .map(|&w| w / sub_w_sum)
+                            .collect();
+                        let sub_c_tot = (c_pref[sub_ve] - c_pref[sub_vs]).max(1e-6);
+                        let matched = match_pause_anchors(
+                            &sub_pause_cuts,
+                            &sub_pauses,
+                            &sub_probs,
+                            c_pref,
+                            sub_vs,
+                            sub_ve,
+                            sub_c_tot,
+                            sub_k,
+                        );
+
+                        let mut prev_t = left_t;
+                        let mut prev_f = sub_vs;
+                        let mut prev_seg = seg_start;
+                        for (local_cut, dp) in matched {
+                            let global_cut = seg_start + local_cut;
+                            let left_units = (global_cut + 1).saturating_sub(prev_seg);
+                            let right_units = seg_end.saturating_sub(global_cut + 1);
+                            if dp.p_s < prev_f + left_units || sub_ve < dp.m_resume + right_units {
+                                continue;
+                            }
+                            let t_ref = refine_frame_parabolic(
+                                &b_for_refine[global_cut],
+                                dp.m_resume,
+                                xmin,
+                                dt,
+                            )
+                            .clamp(left_t + 1e-4, right_t - 1e-4);
+                            if t_ref <= prev_t + 1e-4 || t_ref >= right_t - 1e-4 {
+                                continue;
+                            }
+                            prev_t = t_ref;
+                            prev_f = dp.m_resume;
+                            prev_seg = global_cut + 1;
+                            combined.push(SegmentAnchor {
+                                cut_index: global_cut,
+                                time_sec: t_ref,
+                                frame_idx: dp.m_resume,
+                                left_dp_ve: dp.p_s,
+                                is_pinned: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if span_idx < pin_anchors.len() {
+            combined.push(pin_anchors[span_idx]);
+        }
+    }
+
+    combined
+}
+
 pub(crate) struct TonePitchCues {
     pub voicing: Vec<f64>,
     pub f0_cue: Vec<f64>,
@@ -897,8 +1159,9 @@ pub(crate) fn compute_tone_pitch_cues(
                 {
                     cursor += 1;
                 }
+                let dist = (sorted[cursor].time_sec - t).abs();
                 let hz = sorted[cursor].f0_hz as f64;
-                if hz.is_finite() && (55.0..=600.0).contains(&hz) {
+                if dist <= 0.030 && hz.is_finite() && (55.0..=600.0).contains(&hz) {
                     raw_v[m] = 1.0;
                     f0_st[m] = 12.0 * (hz / 100.0).log2();
                     has_f0[m] = true;
@@ -1477,11 +1740,7 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
     let xmin = input.xmin;
     let xmax = input.xmax;
     let dur = xmax - xmin;
-    let default_span = if xmin.is_finite() && xmax.is_finite() && xmax > xmin {
-        (xmin, xmax)
-    } else {
-        (xmin, xmin)
-    };
+    let default_span = sanitize_speech_span(xmin, xmax);
 
     // Guard clauses
     if k <= 1 {
@@ -2531,50 +2790,25 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
         Some((sub_cuts, sub_confs, sub_conf))
     };
 
-    // Build anchors: explicit `pinned_cuts` take precedence; otherwise apply `pause_after_indices` firewall.
-    let anchors: Vec<SegmentAnchor> = if !valid_pins.is_empty() {
-        valid_pins
-            .iter()
-            .map(|p| {
-                let pf = (((p.time_sec - xmin) / dt).round() as isize)
-                    .clamp(0, (m_frames - 1) as isize) as usize;
-                SegmentAnchor {
-                    cut_index: p.cut_index,
-                    time_sec: p.time_sec,
-                    frame_idx: pf,
-                    left_dp_ve: pf,
-                    is_pinned: true,
-                }
-            })
-            .collect()
-    } else if !input.pause_after_indices.is_empty() && !detected_pauses.is_empty() {
-        let matched = match_pause_anchors(
-            input.pause_after_indices,
-            &detected_pauses,
-            &probs,
-            &c_pref,
-            n_vs,
-            n_ve,
-            c_tot_full,
-            k,
-        );
-        matched
-            .into_iter()
-            .map(|(cut_idx, dp)| {
-                let t_ref = refine_frame_parabolic(&raw_b_for_prom[cut_idx], dp.m_resume, xmin, dt)
-                    .clamp(xmin + 1e-4, xmax - 1e-4);
-                SegmentAnchor {
-                    cut_index: cut_idx,
-                    time_sec: t_ref,
-                    frame_idx: dp.m_resume,
-                    left_dp_ve: dp.p_s,
-                    is_pinned: false,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Build combined anchors: merge explicit `pinned_cuts` with non-conflicting `pause_after_indices`
+    // anchors matched inside each sub-interval partitioned by pinned cuts.
+    let anchors: Vec<SegmentAnchor> = build_combined_anchors(
+        &valid_pins,
+        input.pause_after_indices,
+        &detected_pauses,
+        &w_clean,
+        &probs,
+        &c_pref,
+        &raw_b_for_prom,
+        n_vs,
+        n_ve,
+        c_tot_full,
+        m_frames,
+        xmin,
+        xmax,
+        dt,
+        k,
+    );
 
     if anchors.is_empty() {
         let Some((cuts, cut_confidences, confidence)) =
@@ -3863,6 +4097,191 @@ mod tests {
             "ToneSplit cut should align near F0 inflection at {turn_t:.3}s, got {:.4}s (conf={:.3})",
             out.cuts[0],
             out.confidence
+        );
+    }
+
+    #[test]
+    fn test_compute_single_cut_confidence_short_frames_never_panics() {
+        for m in 0..=10 {
+            let curve = vec![0.42f64; m];
+            for n_star in 0..=m {
+                let c = compute_single_cut_confidence(&curve, n_star, 0.005, 0.44, 0.7, 0.9);
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+        }
+    }
+
+    #[test]
+    fn test_invalid_or_degenerate_intervals_return_safe_empty_cuts() {
+        let samples = vec![0.1f32; 16_000];
+        let weights = [1.0, 1.0, 1.0, 1.0];
+        let classes = [AcousticClass::Syllable; 4];
+        let pins = [PinnedCut {
+            cut_index: 1,
+            time_sec: 0.5,
+        }];
+
+        for (xmin, xmax) in [
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (f64::NAN, 1.0),
+            (0.0, f64::NAN),
+            (f64::NEG_INFINITY, 1.0),
+            (0.0, f64::INFINITY),
+            (-1e308, 1e308),
+        ] {
+            assert!(equal_cuts(xmin, xmax, 4).is_empty());
+
+            let fb = fallback_output(xmin, xmax, 4, (xmin, xmax));
+            assert!(fb.cuts.is_empty());
+            assert!(fb.fallback_to_equal);
+            assert_eq!(fb.confidence, 0.0);
+            assert!(fb.speech_span.0.is_finite() && fb.speech_span.1.is_finite());
+            assert!(fb.speech_span.0 <= fb.speech_span.1);
+
+            let fbp = fallback_output_with_pins(xmin, xmax, 4, (xmin, xmax), &pins);
+            assert!(fbp.cuts.is_empty());
+            assert!(fbp.fallback_to_equal);
+            assert_eq!(fbp.confidence, 0.0);
+            assert!(fbp.speech_span.0.is_finite() && fbp.speech_span.1.is_finite());
+
+            let out = align_split_boundaries(&AcousticSplitInput {
+                samples: &samples,
+                sample_rate: 16_000,
+                samples_origin_sec: 0.0,
+                xmin,
+                xmax,
+                granularity: SplitGranularity::Syllable,
+                duration_weights: &weights,
+                acoustic_classes: &classes,
+                f0_frames: None,
+                pause_after_indices: &[],
+                pinned_cuts: &pins,
+            });
+            assert!(out.cuts.is_empty(), "expected empty cuts for ({xmin}, {xmax}), got {:?}", out.cuts);
+            assert!(out.fallback_to_equal);
+            assert_eq!(out.confidence, 0.0);
+            assert!(out.speech_span.0.is_finite() && out.speech_span.1.is_finite());
+            assert!(out.speech_span.0 <= out.speech_span.1);
+        }
+    }
+
+    #[test]
+    fn test_external_f0_frames_respect_30ms_max_distance_threshold() {
+        let sr = 16_000u32;
+        let samples = vec![0.2f32; sr as usize];
+        let frame_times: Vec<f64> = (0..100).map(|m| (m as f64) * 0.010).collect();
+        let e_tot = vec![-12.0f64; 100];
+
+        // Sparse F0 frames only near [0.10..0.12] and [0.80..0.82]; interior [0.30..0.60] has NO F0 within 30ms!
+        let f0_frames = [
+            F0Frame { time_sec: 0.10, f0_hz: 180.0 },
+            F0Frame { time_sec: 0.11, f0_hz: 182.0 },
+            F0Frame { time_sec: 0.12, f0_hz: 185.0 },
+            F0Frame { time_sec: 0.80, f0_hz: 210.0 },
+            F0Frame { time_sec: 0.81, f0_hz: 212.0 },
+            F0Frame { time_sec: 0.82, f0_hz: 215.0 },
+        ];
+
+        let v = compute_voicing(
+            &samples,
+            0.0,
+            0.0,
+            sr as f64,
+            &frame_times,
+            &e_tot,
+            -60.0,
+            40.0,
+            Some(&f0_frames),
+        );
+        assert_eq!(v[11], 1.0, "within <= 30ms of voiced F0 frames must be voiced");
+        assert_eq!(v[45], 0.0, "frames > 30ms away from any F0Frame must be unvoiced (0.0)");
+
+        let cues = compute_tone_pitch_cues(
+            &samples,
+            sr,
+            0.0,
+            &frame_times,
+            0.010,
+            &e_tot,
+            -60.0,
+            40.0,
+            Some(&f0_frames),
+        );
+        assert_eq!(cues.voicing[11], 1.0);
+        assert_eq!(cues.voicing[45], 0.0, "TonePitchCues must treat distant F0Frame (>30ms) as unvoiced");
+    }
+
+    #[test]
+    fn test_pinned_cuts_and_pause_after_indices_compose_without_mutual_exclusion() {
+        let sr = 16_000u32;
+        let mut rng = XorShift64::new(0x9A05_E123);
+        let mut samples = Vec::new();
+        // Clause 1: [0.00..0.55] continuous harmonic vowel representing 3 syllables
+        samples.extend_from_slice(&gen_harmonics(
+            sr,
+            0.0,
+            (0.55 * sr as f64) as usize,
+            &[(175.0, 0.32), (740.0, 0.24)],
+        ));
+        // Clear 0.30s pause [0.55..0.85]
+        samples.extend_from_slice(&gen_white_noise(&mut rng, (0.30 * sr as f64) as usize, 0.0003));
+        // Clause 2: 3 syllables after 0.85s
+        for (idx, f1) in [720.0, 520.0, 780.0].iter().enumerate() {
+            if idx > 0 {
+                samples.extend_from_slice(&gen_highpass_noise(
+                    &mut rng,
+                    (0.05 * sr as f64) as usize,
+                    0.04,
+                ));
+            }
+            let vow_sec = if idx == 0 { 0.30 } else { 0.25 };
+            samples.extend_from_slice(&gen_harmonics(
+                sr,
+                0.0,
+                (vow_sec * sr as f64) as usize,
+                &[(180.0, 0.32), (*f1, 0.24)],
+            ));
+        }
+        let dur = samples.len() as f64 / sr as f64;
+
+        let pins = [PinnedCut {
+            cut_index: 0,
+            time_sec: 0.18,
+        }];
+        let pause_idx = [2usize];
+
+        let out = align_split_boundaries(&AcousticSplitInput {
+            samples: &samples,
+            sample_rate: sr,
+            samples_origin_sec: 0.0,
+            xmin: 0.0,
+            xmax: dur,
+            granularity: SplitGranularity::Syllable,
+            duration_weights: &[1.0; 6],
+            acoustic_classes: &[AcousticClass::Syllable; 6],
+            f0_frames: None,
+            pause_after_indices: &pause_idx,
+            pinned_cuts: &pins,
+        });
+
+        assert_eq!(out.cuts.len(), 5);
+        assert!(out.cuts.windows(2).all(|w| w[0] < w[1]));
+        assert!(
+            (out.cuts[0] - 0.18).abs() < 1e-9,
+            "pinned cut[0] must stay exact at 0.18s, got {:.6}s",
+            out.cuts[0]
+        );
+        assert!(
+            (out.cuts[2] - 0.85).abs() <= 0.035,
+            "pause_after_indices cut[2] must still anchor near 0.85s when cut[0] is pinned, got {:.4}s (cuts={:?})",
+            out.cuts[2],
+            out.cuts
+        );
+        assert!(
+            out.cuts[1] < 0.60,
+            "cut[1] must stay inside Clause 1 (< 0.60s), got {:.4}s",
+            out.cuts[1]
         );
     }
 }

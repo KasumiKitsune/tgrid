@@ -1,13 +1,31 @@
 use crate::model::{Interval, SliceOptions, TextGrid, Tier, TierDiagnostics, TierKind};
 
 /// Non-mutating TextGrid tier-subsetting & time-domain slicing, preserving 1-based original tier indices.
+///
+/// Supports both two-sided (`t_min` + `t_max`) and single-sided (`t_min` only -> `t_max = tg.xmax`;
+/// `t_max` only -> `t_min = tg.xmin`) slicing, rejects non-finite or inverted (`a >= b`) slice bounds,
+/// enforces `tier.(xmin, xmax) == (a, b)` on sliced tiers, pads leading/interior/trailing blank
+/// intervals for a continuous partition on `[a, b]`, and excludes degenerate `[b, b]` right-edge intervals.
 pub fn slice_textgrid(tg: &TextGrid, opts: &SliceOptions) -> TextGrid {
-    let has_slice = match (opts.t_min, opts.t_max) {
-        (Some(a), Some(b)) => a.is_finite() && b.is_finite() && b > a,
-        _ => false,
+    let base_min = if tg.xmin.is_finite() { tg.xmin } else { 0.0 };
+    let base_max = if tg.xmax.is_finite() && tg.xmax >= base_min {
+        tg.xmax
+    } else {
+        base_min
     };
-    let t_min = if has_slice { opts.t_min.unwrap() } else { tg.xmin };
-    let t_max = if has_slice { opts.t_max.unwrap() } else { tg.xmax };
+
+    let (has_slice, t_min, t_max) = match (opts.t_min, opts.t_max) {
+        (None, None) => (false, base_min, base_max),
+        (opt_a, opt_b) => {
+            let a = opt_a.unwrap_or(base_min);
+            let b = opt_b.unwrap_or(base_max);
+            if a.is_finite() && b.is_finite() && b > a {
+                (true, a, b)
+            } else {
+                (false, base_min, base_max)
+            }
+        }
+    };
 
     let selected: Vec<usize> = match &opts.tier_indices {
         Some(indices) if !indices.is_empty() => indices
@@ -22,53 +40,30 @@ pub fn slice_textgrid(tg: &TextGrid, opts: &SliceOptions) -> TextGrid {
         .into_iter()
         .map(|orig_idx| {
             let src = &tg.tiers[orig_idx];
-            let raw_tmin = if src.xmin.is_finite() { src.xmin } else { t_min };
-            let raw_tmax = if src.xmax.is_finite() { src.xmax } else { t_max };
-            let tier_xmin = if has_slice {
-                raw_tmin.clamp(t_min, t_max)
+            let (tier_xmin, tier_xmax) = if has_slice {
+                (t_min, t_max)
             } else {
-                raw_tmin
-            };
-            let tier_xmax = if has_slice {
-                raw_tmax.clamp(tier_xmin, t_max)
-            } else {
-                raw_tmax
+                let rmin = if src.xmin.is_finite() { src.xmin } else { t_min };
+                let rmax = if src.xmax.is_finite() && src.xmax >= rmin {
+                    src.xmax
+                } else {
+                    t_max.max(rmin)
+                };
+                (rmin, rmax)
             };
 
             match src.kind {
                 TierKind::IntervalTier => {
                     let intervals = if !has_slice {
-                        src.intervals.clone()
+                        src.intervals
+                            .iter()
+                            .filter(|iv| {
+                                iv.xmin.is_finite() && iv.xmax.is_finite() && iv.xmax >= iv.xmin
+                            })
+                            .cloned()
+                            .collect()
                     } else {
-                        let mut out = Vec::new();
-                        for iv in &src.intervals {
-                            if !iv.xmin.is_finite() || !iv.xmax.is_finite() {
-                                continue;
-                            }
-                            if iv.xmin == iv.xmax {
-                                if iv.xmin >= t_min && iv.xmin <= t_max {
-                                    out.push(iv.clone());
-                                }
-                            } else if iv.xmax > t_min && iv.xmin < t_max {
-                                let a = iv.xmin.max(t_min);
-                                let b = iv.xmax.min(t_max);
-                                if b > a {
-                                    out.push(Interval {
-                                        xmin: a,
-                                        xmax: b,
-                                        text: iv.text.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        if out.is_empty() && !src.intervals.is_empty() {
-                            out.push(Interval {
-                                xmin: tier_xmin,
-                                xmax: tier_xmax,
-                                text: String::new(),
-                            });
-                        }
-                        out
+                        slice_intervals_continuous(&src.intervals, t_min, t_max)
                     };
 
                     Tier {
@@ -113,63 +108,233 @@ pub fn slice_textgrid(tg: &TextGrid, opts: &SliceOptions) -> TextGrid {
     }
 }
 
-/// Scans all tiers for structural issues: gaps, overlaps, zero-duration intervals, micro-segments (< 5ms), and out-of-domain bounds.
+fn slice_intervals_continuous(src_intervals: &[Interval], a: f64, b: f64) -> Vec<Interval> {
+    let mut clipped: Vec<Interval> = Vec::new();
+    for iv in src_intervals {
+        if !iv.xmin.is_finite() || !iv.xmax.is_finite() || iv.xmax < iv.xmin {
+            continue;
+        }
+        if (iv.xmax - iv.xmin).abs() <= 1e-12 {
+            // Preserve zero-duration point-intervals in [a, b), strictly excluding degenerate [b, b] at right edge
+            if iv.xmin >= a && iv.xmin < b - 1e-12 {
+                clipped.push(Interval {
+                    xmin: iv.xmin,
+                    xmax: iv.xmin,
+                    text: iv.text.clone(),
+                });
+            }
+        } else if iv.xmax > a + 1e-12 && iv.xmin < b - 1e-12 {
+            let ca = iv.xmin.max(a);
+            let cb = iv.xmax.min(b);
+            if cb > ca + 1e-12 {
+                clipped.push(Interval {
+                    xmin: ca,
+                    xmax: cb,
+                    text: iv.text.clone(),
+                });
+            }
+        }
+    }
+
+    clipped.sort_by(|x, y| {
+        x.xmin
+            .total_cmp(&y.xmin)
+            .then_with(|| x.xmax.total_cmp(&y.xmax))
+    });
+
+    let mut out: Vec<Interval> = Vec::with_capacity(clipped.len() + 2);
+    let mut cursor = a;
+
+    for civ in clipped {
+        if (civ.xmax - civ.xmin).abs() <= 1e-12 {
+            if civ.xmin > cursor + 1e-9 {
+                out.push(Interval {
+                    xmin: cursor,
+                    xmax: civ.xmin,
+                    text: String::new(),
+                });
+                cursor = civ.xmin;
+            }
+            if (civ.xmin - cursor).abs() <= 1e-9 && cursor < b - 1e-12 {
+                out.push(Interval {
+                    xmin: cursor,
+                    xmax: cursor,
+                    text: civ.text,
+                });
+            }
+        } else {
+            if civ.xmin > cursor + 1e-9 {
+                out.push(Interval {
+                    xmin: cursor,
+                    xmax: civ.xmin,
+                    text: String::new(),
+                });
+                cursor = civ.xmin;
+            }
+            let eff_a = if civ.xmin > cursor { civ.xmin } else { cursor };
+            if civ.xmax > eff_a + 1e-12 {
+                out.push(Interval {
+                    xmin: eff_a,
+                    xmax: civ.xmax,
+                    text: civ.text,
+                });
+                cursor = civ.xmax;
+            }
+        }
+    }
+
+    if out.is_empty() {
+        out.push(Interval {
+            xmin: a,
+            xmax: b,
+            text: String::new(),
+        });
+    } else if cursor < b - 1e-9 {
+        out.push(Interval {
+            xmin: cursor,
+            xmax: b,
+            text: String::new(),
+        });
+    } else if let Some(last) = out.last_mut() {
+        if last.xmax > last.xmin {
+            last.xmax = b;
+        } else {
+            out.push(Interval {
+                xmin: cursor,
+                xmax: b,
+                text: String::new(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Scans all tiers for structural issues: gaps, overlaps, zero-duration intervals, micro-segments (< 5ms),
+/// inverted intervals, non-finite (`NaN`/`Inf`) coordinates, out-of-domain bounds, and `TextTier` point anomalies.
 pub fn scan_diagnostics(tg: &TextGrid) -> Vec<TierDiagnostics> {
     const MICRO_THRESHOLD: f64 = 0.005 - 1e-9;
+    let tg_finite = tg.xmin.is_finite() && tg.xmax.is_finite();
+    let tg_domain_ok = tg_finite && tg.xmax >= tg.xmin - 1e-9;
+
     tg.tiers
         .iter()
         .enumerate()
         .map(|(tier_index, tier)| {
-            let mut gap_count = 0;
-            let mut overlap_count = 0;
-            let mut zero_duration_count = 0;
-            let mut micro_segment_count = 0;
+            let mut gap_count = 0usize;
+            let mut overlap_count = 0usize;
+            let mut zero_duration_count = 0usize;
+            let mut micro_segment_count = 0usize;
 
-            if tier.kind == TierKind::IntervalTier {
-                if tier.intervals.is_empty() {
-                    if tier.xmin.is_finite()
-                        && tier.xmax.is_finite()
-                        && tier.xmax > tier.xmin + 1e-9
-                    {
-                        gap_count += 1;
-                    }
-                } else {
-                    if tier.xmin.is_finite()
-                        && tier.intervals[0].xmin.is_finite()
-                        && tier.intervals[0].xmin > tier.xmin + 1e-9
-                    {
-                        gap_count += 1;
-                    }
-                    for (i, iv) in tier.intervals.iter().enumerate() {
-                        let dur = iv.xmax - iv.xmin;
-                        if dur <= 1e-12 {
-                            zero_duration_count += 1;
-                        } else if dur < MICRO_THRESHOLD {
-                            micro_segment_count += 1;
+            let tier_finite = tier.xmin.is_finite() && tier.xmax.is_finite();
+            let tier_inverted = tier_finite && tier.xmax < tier.xmin - 1e-9;
+            let tier_domain_ok = tier_finite && !tier_inverted;
+
+            let mut out_of_domain = !tg_domain_ok
+                || !tier_domain_ok
+                || (tier.xmin - tg.xmin).abs() > 1e-9
+                || (tier.xmax - tg.xmax).abs() > 1e-9;
+
+            if !tier_finite {
+                zero_duration_count += 1;
+            } else if tier_inverted {
+                overlap_count += 1;
+            }
+
+            match tier.kind {
+                TierKind::IntervalTier => {
+                    if tier.intervals.is_empty() {
+                        if tier_domain_ok && tier.xmax > tier.xmin + 1e-9 {
+                            gap_count += 1;
                         }
-                        if i > 0 {
-                            let prev = &tier.intervals[i - 1];
-                            let diff = iv.xmin - prev.xmax;
-                            if diff > 1e-9 {
-                                gap_count += 1;
-                            } else if diff < -1e-9 {
+                    } else {
+                        let mut seen_finite = false;
+                        let mut max_xmax = f64::NEG_INFINITY;
+
+                        for iv in &tier.intervals {
+                            if !iv.xmin.is_finite() || !iv.xmax.is_finite() {
+                                out_of_domain = true;
+                                zero_duration_count += 1;
+                                continue;
+                            }
+
+                            if tier_domain_ok
+                                && (iv.xmin < tier.xmin - 1e-9
+                                    || iv.xmax > tier.xmax + 1e-9
+                                    || iv.xmax < tier.xmin - 1e-9
+                                    || iv.xmin > tier.xmax + 1e-9)
+                            {
+                                out_of_domain = true;
+                            }
+
+                            let dur = iv.xmax - iv.xmin;
+                            if dur < -1e-12 {
                                 overlap_count += 1;
+                            } else if dur <= 1e-12 {
+                                zero_duration_count += 1;
+                            } else if dur < MICRO_THRESHOLD {
+                                micro_segment_count += 1;
+                            }
+
+                            let iv_lo = iv.xmin.min(iv.xmax);
+                            let iv_hi = iv.xmax.max(iv.xmin);
+                            if !seen_finite {
+                                if tier_domain_ok && iv_lo > tier.xmin + 1e-9 {
+                                    gap_count += 1;
+                                }
+                                seen_finite = true;
+                                max_xmax = iv_hi;
+                            } else {
+                                let diff = iv.xmin - max_xmax;
+                                if diff > 1e-9 {
+                                    gap_count += 1;
+                                } else if diff < -1e-9 {
+                                    overlap_count += 1;
+                                }
+                                if iv_hi > max_xmax {
+                                    max_xmax = iv_hi;
+                                }
                             }
                         }
-                    }
-                    if let Some(last) = tier.intervals.last() {
-                        if last.xmax.is_finite()
-                            && tier.xmax.is_finite()
-                            && last.xmax < tier.xmax - 1e-9
-                        {
+
+                        if seen_finite && tier_domain_ok && max_xmax < tier.xmax - 1e-9 {
                             gap_count += 1;
                         }
                     }
                 }
-            }
+                TierKind::TextTier => {
+                    let mut seen_times: Vec<f64> = Vec::with_capacity(tier.points.len());
+                    let mut max_t: Option<f64> = None;
 
-            let out_of_domain =
-                (tier.xmin - tg.xmin).abs() > 1e-9 || (tier.xmax - tg.xmax).abs() > 1e-9;
+                    for pt in &tier.points {
+                        if !pt.number.is_finite() {
+                            out_of_domain = true;
+                            zero_duration_count += 1;
+                            continue;
+                        }
+                        if tier_domain_ok
+                            && (pt.number < tier.xmin - 1e-9 || pt.number > tier.xmax + 1e-9)
+                        {
+                            out_of_domain = true;
+                        }
+
+                        let is_dup = seen_times.iter().any(|&t| (pt.number - t).abs() <= 1e-12);
+                        if is_dup {
+                            overlap_count += 1;
+                            zero_duration_count += 1;
+                        } else if let Some(prev_max) = max_t {
+                            if pt.number < prev_max - 1e-12 {
+                                overlap_count += 1;
+                            }
+                        }
+
+                        if !is_dup {
+                            seen_times.push(pt.number);
+                        }
+                        max_t = Some(max_t.map_or(pt.number, |m| m.max(pt.number)));
+                    }
+                }
+            }
 
             TierDiagnostics {
                 tier_index,
@@ -181,4 +346,272 @@ pub fn scan_diagnostics(tg: &TextGrid) -> Vec<TierDiagnostics> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TextPoint;
+
+    fn sample_tg() -> TextGrid {
+        TextGrid {
+            name: "sample".into(),
+            xmin: 0.0,
+            xmax: 4.0,
+            tiers: vec![
+                Tier {
+                    kind: TierKind::IntervalTier,
+                    name: "words".into(),
+                    xmin: 0.5, // intentionally narrower than tg domain
+                    xmax: 3.5,
+                    intervals: vec![
+                        Interval {
+                            xmin: 1.0,
+                            xmax: 2.0,
+                            text: "hello".into(),
+                        },
+                        Interval {
+                            xmin: 2.5,
+                            xmax: 2.5,
+                            text: "zero_at_cut".into(),
+                        },
+                        Interval {
+                            xmin: 2.5,
+                            xmax: 3.5,
+                            text: "world".into(),
+                        },
+                    ],
+                    points: vec![],
+                    display_num: None,
+                },
+                Tier {
+                    kind: TierKind::TextTier,
+                    name: "tones".into(),
+                    xmin: 0.5,
+                    xmax: 3.5,
+                    intervals: vec![],
+                    points: vec![
+                        TextPoint {
+                            number: 0.2,
+                            mark: "L".into(),
+                        },
+                        TextPoint {
+                            number: 1.5,
+                            mark: "H*".into(),
+                        },
+                        TextPoint {
+                            number: 3.2,
+                            mark: "L%".into(),
+                        },
+                    ],
+                    display_num: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn slice_textgrid_single_sided_continuous_padding_and_excludes_right_edge_zero() {
+        let tg = sample_tg();
+
+        // 1. Two-sided slice [0.5, 2.5]:
+        //    - all sliced tiers must have exact domain (0.5, 2.5)
+        //    - leading blank [0.5, 1.0], "hello" [1.0, 2.0], trailing blank [2.0, 2.5]
+        //    - degenerate [2.5, 2.5] at right boundary b = 2.5 MUST be excluded!
+        let s_both = slice_textgrid(
+            &tg,
+            &SliceOptions {
+                tier_indices: None,
+                t_min: Some(0.5),
+                t_max: Some(2.5),
+            },
+        );
+        assert_eq!((s_both.xmin, s_both.xmax), (0.5, 2.5));
+        for tier in &s_both.tiers {
+            assert_eq!((tier.xmin, tier.xmax), (0.5, 2.5));
+        }
+        let ivs = &s_both.tiers[0].intervals;
+        assert_eq!(ivs.len(), 3);
+        assert_eq!((ivs[0].xmin, ivs[0].xmax, ivs[0].text.as_str()), (0.5, 1.0, ""));
+        assert_eq!((ivs[1].xmin, ivs[1].xmax, ivs[1].text.as_str()), (1.0, 2.0, "hello"));
+        assert_eq!((ivs[2].xmin, ivs[2].xmax, ivs[2].text.as_str()), (2.0, 2.5, ""));
+        assert!(
+            ivs.iter().all(|iv| !(iv.xmin == 2.5 && iv.xmax == 2.5)),
+            "degenerate [b, b] interval at right slice boundary must be excluded"
+        );
+        // Sliced TextGrid must pass scan_diagnostics with 0 gaps/overlaps/OOD
+        let diags = scan_diagnostics(&s_both);
+        assert_eq!(diags[0].gap_count, 0);
+        assert_eq!(diags[0].overlap_count, 0);
+        assert!(!diags[0].out_of_domain);
+
+        // 2. Single-sided t_min only (t_max defaults to tg.xmax = 4.0)
+        let s_min_only = slice_textgrid(
+            &tg,
+            &SliceOptions {
+                tier_indices: None,
+                t_min: Some(1.5),
+                t_max: None,
+            },
+        );
+        assert_eq!((s_min_only.xmin, s_min_only.xmax), (1.5, 4.0));
+        assert_eq!((s_min_only.tiers[0].xmin, s_min_only.tiers[0].xmax), (1.5, 4.0));
+        assert_eq!((s_min_only.tiers[1].xmin, s_min_only.tiers[1].xmax), (1.5, 4.0));
+        assert_eq!(s_min_only.tiers[0].intervals.first().unwrap().xmin, 1.5);
+        assert_eq!(s_min_only.tiers[0].intervals.last().unwrap().xmax, 4.0);
+        assert_eq!(s_min_only.tiers[1].points.len(), 2); // 1.5 and 3.2
+
+        // 3. Single-sided t_max only (t_min defaults to tg.xmin = 0.0)
+        let s_max_only = slice_textgrid(
+            &tg,
+            &SliceOptions {
+                tier_indices: None,
+                t_min: None,
+                t_max: Some(1.8),
+            },
+        );
+        assert_eq!((s_max_only.xmin, s_max_only.xmax), (0.0, 1.8));
+        assert_eq!((s_max_only.tiers[0].xmin, s_max_only.tiers[0].xmax), (0.0, 1.8));
+        assert_eq!(s_max_only.tiers[0].intervals.first().unwrap().xmin, 0.0);
+        assert_eq!(s_max_only.tiers[0].intervals.last().unwrap().xmax, 1.8);
+        assert_eq!(s_max_only.tiers[1].points.len(), 2); // 0.2 and 1.5
+
+        // 4. Reject non-finite or inverted (a >= b) slice bounds gracefully
+        for bad_opts in [
+            SliceOptions {
+                tier_indices: None,
+                t_min: Some(f64::NAN),
+                t_max: Some(2.0),
+            },
+            SliceOptions {
+                tier_indices: None,
+                t_min: Some(1.0),
+                t_max: Some(f64::INFINITY),
+            },
+            SliceOptions {
+                tier_indices: None,
+                t_min: Some(3.0),
+                t_max: Some(1.0),
+            },
+            SliceOptions {
+                tier_indices: None,
+                t_min: Some(5.0), // > tg.xmax (4.0)
+                t_max: None,
+            },
+        ] {
+            let safe = slice_textgrid(&tg, &bad_opts);
+            assert!(safe.xmin.is_finite() && safe.xmax.is_finite());
+            assert!(safe.xmin <= safe.xmax);
+            for t in &safe.tiers {
+                assert!(t.xmin.is_finite() && t.xmax.is_finite() && t.xmin <= t.xmax);
+            }
+        }
+    }
+
+    #[test]
+    fn scan_diagnostics_catches_nan_inf_inverted_intervals_and_texttier_anomalies() {
+        let tg = TextGrid {
+            name: "diag_torture".into(),
+            xmin: 0.0,
+            xmax: 3.0,
+            tiers: vec![
+                // Tier 0: NaN tier domain
+                Tier {
+                    kind: TierKind::IntervalTier,
+                    name: "nan_domain".into(),
+                    xmin: f64::NAN,
+                    xmax: 3.0,
+                    intervals: vec![Interval {
+                        xmin: 0.0,
+                        xmax: 3.0,
+                        text: "ok".into(),
+                    }],
+                    points: vec![],
+                    display_num: None,
+                },
+                // Tier 1: Interval exceeding tier domain + inverted interval + NaN interval
+                Tier {
+                    kind: TierKind::IntervalTier,
+                    name: "bad_intervals".into(),
+                    xmin: 0.0,
+                    xmax: 3.0,
+                    intervals: vec![
+                        Interval {
+                            xmin: -0.2,
+                            xmax: 1.0,
+                            text: "oob_left".into(),
+                        },
+                        Interval {
+                            xmin: 2.0,
+                            xmax: 1.5,
+                            text: "inverted".into(),
+                        },
+                        Interval {
+                            xmin: f64::NAN,
+                            xmax: 3.0,
+                            text: "nan_iv".into(),
+                        },
+                    ],
+                    points: vec![],
+                    display_num: None,
+                },
+                // Tier 2: TextTier with OOB, NaN, out-of-order, and duplicate points
+                Tier {
+                    kind: TierKind::TextTier,
+                    name: "bad_points".into(),
+                    xmin: 0.0,
+                    xmax: 3.0,
+                    intervals: vec![],
+                    points: vec![
+                        TextPoint {
+                            number: -0.1,
+                            mark: "oob".into(),
+                        },
+                        TextPoint {
+                            number: 2.0,
+                            mark: "p2".into(),
+                        },
+                        TextPoint {
+                            number: 1.0,
+                            mark: "unordered".into(),
+                        },
+                        TextPoint {
+                            number: 1.0,
+                            mark: "dup".into(),
+                        },
+                        TextPoint {
+                            number: f64::NAN,
+                            mark: "nan".into(),
+                        },
+                    ],
+                    display_num: None,
+                },
+            ],
+        };
+
+        let diags = scan_diagnostics(&tg);
+        assert_eq!(diags.len(), 3);
+
+        // Tier 0: NaN domain caught
+        assert!(diags[0].out_of_domain);
+        assert!(diags[0].zero_duration_count >= 1);
+
+        // Tier 1: OOB interval + inverted interval + NaN interval caught
+        assert!(diags[1].out_of_domain);
+        assert!(diags[1].overlap_count >= 1, "inverted interval must increment overlap_count");
+        assert!(diags[1].zero_duration_count >= 1, "NaN interval must increment anomaly count");
+
+        // Tier 2: TextTier OOB + NaN + unordered + duplicate caught
+        assert!(diags[2].out_of_domain);
+        assert!(
+            diags[2].overlap_count >= 2,
+            "unordered + duplicate points must be counted in overlap_count, got {}",
+            diags[2].overlap_count
+        );
+        assert!(
+            diags[2].zero_duration_count >= 2,
+            "duplicate + NaN points must be counted in zero_duration_count, got {}",
+            diags[2].zero_duration_count
+        );
+    }
 }

@@ -286,15 +286,18 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
 
   const activeTemplateMeta = POSTER_TEMPLATE_REGISTRY[prefs.template];
   const maxIntervalTiers = activeTemplateMeta.maxIntervalTiers;
-  const effectivePureVisual = activeTemplateMeta.supportsPureVisual && prefs.pureVisual;
+  const isEmblem = prefs.framing === 'emblem_1_1';
+  const effectivePureVisual = !isEmblem && activeTemplateMeta.supportsPureVisual && prefs.pureVisual;
   const effectivePointTierIndex = activeTemplateMeta.supportsPointTier ? pointTierIndex : null;
 
+  const orderedEnabledTierIndices = useMemo(
+    () => orderedIntervalTiers.filter((idx) => enabledIntervalTiers.includes(idx)),
+    [orderedIntervalTiers, enabledIntervalTiers]
+  );
+
   const activeIntervalTierIndices = useMemo(
-    () =>
-      orderedIntervalTiers
-        .filter((idx) => enabledIntervalTiers.includes(idx))
-        .slice(0, maxIntervalTiers),
-    [orderedIntervalTiers, enabledIntervalTiers, maxIntervalTiers]
+    () => orderedEnabledTierIndices.slice(0, maxIntervalTiers),
+    [orderedEnabledTierIndices, maxIntervalTiers]
   );
 
   const activeRange = useMemo(
@@ -775,30 +778,28 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
   };
 
   const toggleIntervalTier = (tierIdx: number) => {
-    if (activeIntervalTierIndices.includes(tierIdx)) {
-      setEnabledIntervalTiers(activeIntervalTierIndices.filter((i) => i !== tierIdx));
+    if (enabledIntervalTiers.includes(tierIdx)) {
+      setEnabledIntervalTiers((prev) => prev.filter((i) => i !== tierIdx));
       return;
     }
-    if (activeIntervalTierIndices.length >= maxIntervalTiers) {
-      showToast(`当前模板最多展示 ${maxIntervalTiers} 个区间层`);
+    if (orderedEnabledTierIndices.length >= 6) {
+      showToast('最多选择 6 个区间层');
       return;
     }
-    setEnabledIntervalTiers([...activeIntervalTierIndices, tierIdx]);
+    setEnabledIntervalTiers((prev) =>
+      orderedIntervalTiers.filter((i) => i === tierIdx || prev.includes(i))
+    );
   };
 
   const moveOrderedTier = (pos: number, delta: -1 | 1) => {
     const nextPos = pos + delta;
     if (nextPos < 0 || nextPos >= orderedIntervalTiers.length) return;
-    if (enabledIntervalTiers.length > activeIntervalTierIndices.length) {
-      setEnabledIntervalTiers(activeIntervalTierIndices);
-    }
-    setOrderedIntervalTiers((prev) => {
-      const arr = [...prev];
-      const tmp = arr[pos];
-      arr[pos] = arr[nextPos];
-      arr[nextPos] = tmp;
-      return arr;
-    });
+    const nextOrder = [...orderedIntervalTiers];
+    const tmp = nextOrder[pos];
+    nextOrder[pos] = nextOrder[nextPos];
+    nextOrder[nextPos] = tmp;
+    setOrderedIntervalTiers(nextOrder);
+    setEnabledIntervalTiers((prev) => nextOrder.filter((i) => prev.includes(i)));
   };
 
   if (!open) return null;
@@ -814,7 +815,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     : '正在生成声纹海报预览…';
 
   const isLongDuration = activeRange.duration > 10.0;
-  const isEmblem = prefs.framing === 'emblem_1_1';
   const isLinearTemplate = activeTemplateMeta.layoutKind === 'linear';
   const autoTitleDisplay = copyOverrides.title.trim() || previewRes?.autoCopy.title || '自动提取标题';
   const customNoteCount = activeTemplateMeta.supportsPointTier
@@ -1187,7 +1187,9 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                         当前模板最多展示 {maxIntervalTiers} 层
                       </span>
                       <span className="poster-muted-note">
-                        已选 {activeIntervalTierIndices.length}/{maxIntervalTiers}
+                        {orderedEnabledTierIndices.length > activeIntervalTierIndices.length
+                          ? `已选 ${orderedEnabledTierIndices.length} · 渲染 ${activeIntervalTierIndices.length}/${maxIntervalTiers}`
+                          : `已选 ${activeIntervalTierIndices.length}/${maxIntervalTiers}`}
                       </span>
                     </span>
                   </div>
@@ -1195,14 +1197,15 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                     {orderedIntervalTiers.map((tierIdx, pos) => {
                       const tier = tg.tiers[tierIdx];
                       if (!tier) return null;
-                      const activeOrder = activeIntervalTierIndices.indexOf(tierIdx);
-                      const isChecked = activeOrder >= 0;
-                      const rowDisabled =
-                        !isChecked && activeIntervalTierIndices.length >= maxIntervalTiers;
+                      const enabledOrder = orderedEnabledTierIndices.indexOf(tierIdx);
+                      const isChecked = enabledOrder >= 0;
+                      const isRendered = isChecked && enabledOrder < maxIntervalTiers;
+                      const isOverflow = isChecked && enabledOrder >= maxIntervalTiers;
+                      const rowDisabled = !isChecked && orderedEnabledTierIndices.length >= 6;
                       return (
                         <div
                           key={`iv-tier-${tierIdx}`}
-                          className={`poster-tier-row ${isChecked ? '' : 'inactive'}`}
+                          className={`poster-tier-row ${isRendered ? '' : 'inactive'}`}
                         >
                           <div className="poster-tier-left">
                             <label
@@ -1210,8 +1213,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                               style={{ minWidth: 0, flex: '1 1 auto' }}
                               title={
                                 rowDisabled
-                                  ? `当前模板最多展示 ${maxIntervalTiers} 层，请先取消已选层`
-                                  : undefined
+                                  ? '最多选择 6 个区间层'
+                                  : isOverflow
+                                    ? `已保留选择（超出当前模板上限 ${maxIntervalTiers} 层），可通过 ↑ 移至前 ${maxIntervalTiers} 位启用`
+                                    : undefined
                               }
                             >
                               <input
@@ -1221,11 +1226,16 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 onChange={() => toggleIntervalTier(tierIdx)}
                               />
                               <span className="poster-ring-idx">
-                                {isChecked ? String(activeOrder + 1).padStart(2, '0') : '—'}
+                                {isChecked ? String(enabledOrder + 1).padStart(2, '0') : '—'}
                               </span>
                               <span className="poster-tier-name" title={tier.name || `层 ${tierIdx + 1}`}>
                                 {tier.name || `层 ${tierIdx + 1}`}
                               </span>
+                              {isOverflow && (
+                                <span className="poster-muted-note" style={{ flexShrink: 0 }}>
+                                  (超出当前模板上限)
+                                </span>
+                              )}
                             </label>
                           </div>
                           {activeTemplateMeta.supportsTierReorder && (

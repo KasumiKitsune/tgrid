@@ -48,9 +48,23 @@ const LAST_DIR_KEY = 'tgrid_last_dir_v1';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+function toDataView(raw: ArrayBuffer | Uint8Array): DataView {
+  if (raw instanceof Uint8Array) {
+    return new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  }
+  return new DataView(raw);
+}
+
+function toUint8View(raw: ArrayBuffer | Uint8Array): Uint8Array {
+  if (raw instanceof Uint8Array) {
+    return raw;
+  }
+  return new Uint8Array(raw);
+}
+
 const IS_LITTLE_ENDIAN = (() => {
   const buf = new ArrayBuffer(2);
-  new DataView(buf).setInt16(0, 256, true);
+  toDataView(buf).setInt16(0, 256, true);
   return new Int16Array(buf)[0] === 256;
 })();
 
@@ -104,7 +118,7 @@ function float32ToLittleEndianBytes(samples: Float32Array): Uint8Array {
     return new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
   }
   const buf = new ArrayBuffer(samples.length * 4);
-  const dv = new DataView(buf);
+  const dv = toDataView(buf);
   for (let i = 0; i < samples.length; i++) {
     dv.setFloat32(i * 4, samples[i], true);
   }
@@ -114,7 +128,7 @@ function float32ToLittleEndianBytes(samples: Float32Array): Uint8Array {
 function packBinaryFrame(meta: unknown, payload: Uint8Array): Uint8Array {
   const metaBytes = textEncoder.encode(JSON.stringify(meta));
   const frame = new Uint8Array(4 + metaBytes.byteLength + payload.byteLength);
-  new DataView(frame.buffer).setUint32(0, metaBytes.byteLength, true);
+  toDataView(frame).setUint32(0, metaBytes.byteLength, true);
   frame.set(metaBytes, 4);
   frame.set(payload, 4 + metaBytes.byteLength);
   return frame;
@@ -127,7 +141,7 @@ function packMultiBinaryFrame(meta: unknown, chunks: Uint8Array[]): Uint8Array {
     totalPayload += chunk.byteLength;
   }
   const frame = new Uint8Array(4 + metaBytes.byteLength + totalPayload);
-  new DataView(frame.buffer).setUint32(0, metaBytes.byteLength, true);
+  toDataView(frame).setUint32(0, metaBytes.byteLength, true);
   frame.set(metaBytes, 4);
   let offset = 4 + metaBytes.byteLength;
   for (const chunk of chunks) {
@@ -137,35 +151,42 @@ function packMultiBinaryFrame(meta: unknown, chunks: Uint8Array[]): Uint8Array {
   return frame;
 }
 
-function unpackBinaryFrame<M>(buf: ArrayBuffer): { meta: M; payload: Uint8Array } {
-  if (buf.byteLength < 4) {
+/**
+ * Unpacks a Tauri binary IPC frame: `[u32 meta_json_len LE][meta_json utf-8][payload...]`.
+ * Paired with `pack_binary_frame` (Little-Endian) in `src-tauri/src/lib.rs`.
+ */
+function unpackBinaryFrame<M>(raw: ArrayBuffer | Uint8Array): { meta: M; payload: Uint8Array } {
+  const bytes = toUint8View(raw);
+  if (bytes.byteLength < 4) {
     throw new Error('Truncated binary IPC response frame');
   }
-  const dv = new DataView(buf);
+  const dv = toDataView(raw);
   const metaLen = dv.getUint32(0, true);
   const payloadStart = 4 + metaLen;
-  if (payloadStart > buf.byteLength) {
+  if (payloadStart > bytes.byteLength) {
     throw new Error('Invalid binary IPC response metadata length');
   }
-  const metaJson = textDecoder.decode(new Uint8Array(buf, 4, metaLen));
+  const metaJson = textDecoder.decode(bytes.subarray(4, payloadStart));
   const meta = JSON.parse(metaJson) as M;
-  const payload = new Uint8Array(buf.slice(payloadStart));
+  const payload = bytes.slice(payloadStart);
   return { meta, payload };
 }
 
-function unpackRgba(buf: ArrayBuffer): SpectrogramRgbaResult {
-  if (buf.byteLength < 8) {
+function unpackRgba(raw: ArrayBuffer | Uint8Array): SpectrogramRgbaResult {
+  const bytes = toUint8View(raw);
+  if (bytes.byteLength < 8) {
     return { width: 0, height: 0, rgba: new Uint8ClampedArray(0) };
   }
-  const dv = new DataView(buf);
+  const dv = toDataView(raw);
   const width = dv.getUint32(0, false);
   const height = dv.getUint32(4, false);
-  const rgba = new Uint8ClampedArray(buf, 8, buf.byteLength - 8);
+  const rgba = new Uint8ClampedArray(bytes.buffer, bytes.byteOffset + 8, bytes.byteLength - 8);
   return { width, height, rgba };
 }
 
-function unpackVadPosteriorTrack(buf: ArrayBuffer): VadPosteriorTrack {
-  if (buf.byteLength < 28) {
+function unpackVadPosteriorTrack(raw: ArrayBuffer | Uint8Array): VadPosteriorTrack {
+  const bytes = toUint8View(raw);
+  if (bytes.byteLength < 28) {
     return {
       hopMs: 10,
       originSec: 0,
@@ -175,7 +196,7 @@ function unpackVadPosteriorTrack(buf: ArrayBuffer): VadPosteriorTrack {
       pStopCl: new Uint8Array(0)
     };
   }
-  const dv = new DataView(buf);
+  const dv = toDataView(raw);
   const hopMs = dv.getUint32(0, true);
   const originSec = dv.getFloat64(4, true);
   const numFrames = dv.getUint32(12, true);
@@ -186,16 +207,16 @@ function unpackVadPosteriorTrack(buf: ArrayBuffer): VadPosteriorTrack {
   const o2 = o1 + vadLen;
   const o3 = o2 + obsLen;
   const o4 = o3 + stopLen;
-  if (o4 > buf.byteLength) {
+  if (o4 > bytes.byteLength) {
     throw new Error('Truncated VAD posterior binary payload');
   }
   return {
     hopMs,
     originSec,
     numFrames,
-    pVad: new Uint8Array(buf.slice(o1, o2)),
-    pObstruent: new Uint8Array(buf.slice(o2, o3)),
-    pStopCl: new Uint8Array(buf.slice(o3, o4))
+    pVad: bytes.slice(o1, o2),
+    pObstruent: bytes.slice(o2, o3),
+    pStopCl: bytes.slice(o3, o4)
   };
 }
 
@@ -268,24 +289,29 @@ export class TauriBridge implements PlatformBridge {
   }
 
   async serializeTextGrid(tg: TextGrid, format: TextGridFormat): Promise<Uint8Array> {
-    const out = await invoke<ArrayBuffer>('serialize_textgrid', { tg, format });
-    return new Uint8Array(out);
+    await this.ensureInit();
+    const out = await invoke<ArrayBuffer | Uint8Array>('serialize_textgrid', { tg, format });
+    return toTightUint8Array(toUint8View(out));
   }
 
   async serializeCollection(items: CollectionItem[], format: CollectionFormat): Promise<Uint8Array> {
-    const out = await invoke<ArrayBuffer>('serialize_collection', { items, format });
-    return new Uint8Array(out);
+    await this.ensureInit();
+    const out = await invoke<ArrayBuffer | Uint8Array>('serialize_collection', { items, format });
+    return toTightUint8Array(toUint8View(out));
   }
 
   async sliceTextGrid(tg: TextGrid, opts: SliceOptions): Promise<TextGrid> {
+    await this.ensureInit();
     return invoke<TextGrid>('slice_textgrid', { tg, opts });
   }
 
   async scanDiagnostics(tg: TextGrid): Promise<TierDiagnostics[]> {
+    await this.ensureInit();
     return invoke<TierDiagnostics[]>('scan_diagnostics', { tg });
   }
 
   async buildZipStore(entries: ZipEntryInput[]): Promise<Uint8Array> {
+    await this.ensureInit();
     const meta = {
       entries: entries.map((e) => ({ name: e.name, len: e.data.byteLength }))
     };
@@ -293,8 +319,8 @@ export class TauriBridge implements PlatformBridge {
       meta,
       entries.map((e) => e.data)
     );
-    const out = await invoke<ArrayBuffer>('build_zip_store', frame);
-    return new Uint8Array(out);
+    const out = await invoke<ArrayBuffer | Uint8Array>('build_zip_store', frame);
+    return toTightUint8Array(toUint8View(out));
   }
 
   async decodePraatTrigraphs(input: string): Promise<IpaConvertResult> {
@@ -329,7 +355,7 @@ export class TauriBridge implements PlatformBridge {
     await this.ensureInit();
     return invoke<AudioSummary>(
       'summarize_audio',
-      packBinaryFrame({ sampleRate }, float32ToLittleEndianBytes(samples))
+      packBinaryFrame({ sampleRate: Math.round(sampleRate) }, float32ToLittleEndianBytes(samples))
     );
   }
 
@@ -341,7 +367,10 @@ export class TauriBridge implements PlatformBridge {
     await this.ensureInit();
     return invoke<AudioAnalysisSummary>(
       'load_pcm_session',
-      packBinaryFrame({ sampleRate, offset }, float32ToLittleEndianBytes(samples))
+      packBinaryFrame(
+        { sampleRate: Math.round(sampleRate), offset },
+        float32ToLittleEndianBytes(samples)
+      )
     );
   }
 
@@ -375,7 +404,8 @@ export class TauriBridge implements PlatformBridge {
     dynRange: number,
     paletteKey: string
   ): Promise<SpectrogramRgbaResult> {
-    const raw = await invoke<ArrayBuffer>('render_spectrogram_rgba_packed', {
+    await this.ensureInit();
+    const raw = await invoke<ArrayBuffer | Uint8Array>('render_spectrogram_rgba_packed', {
       sessionId,
       segs,
       bandOriginX,
@@ -403,6 +433,7 @@ export class TauriBridge implements PlatformBridge {
     levels: number,
     paletteKey: string
   ): Promise<ContourPath[]> {
+    await this.ensureInit();
     return invoke<ContourPath[]>('compute_band_contours', {
       sessionId,
       segs,
@@ -425,10 +456,12 @@ export class TauriBridge implements PlatformBridge {
     y: number,
     h: number
   ): Promise<string> {
+    await this.ensureInit();
     return invoke<string>('compute_waveform_path', { sessionId, segs, y, h });
   }
 
   async findZeroCrossing(sessionId: number, t: number, maxWindowSec: number): Promise<number> {
+    await this.ensureInit();
     return invoke<number>('find_zero_crossing', { sessionId, t, maxWindowSec });
   }
 
@@ -437,9 +470,13 @@ export class TauriBridge implements PlatformBridge {
     params: AcousticSplitParams
   ): Promise<AcousticSplitResult> {
     await this.ensureInit();
+    const normalizedParams: AcousticSplitParams = {
+      ...params,
+      sampleRate: Math.round(params.sampleRate)
+    };
     return invoke<AcousticSplitResult>(
       'align_split_boundaries',
-      packBinaryFrame({ params }, float32ToLittleEndianBytes(samples))
+      packBinaryFrame({ params: normalizedParams }, float32ToLittleEndianBytes(samples))
     );
   }
 
@@ -451,7 +488,10 @@ export class TauriBridge implements PlatformBridge {
     await this.ensureInit();
     return invoke<VadSegmentResult[]>(
       'detect_speech_segments_nn',
-      packBinaryFrame({ sampleRate, params: params ?? null }, float32ToLittleEndianBytes(samples))
+      packBinaryFrame(
+        { sampleRate: Math.round(sampleRate), params: params ?? null },
+        float32ToLittleEndianBytes(samples)
+      )
     );
   }
 
@@ -461,7 +501,7 @@ export class TauriBridge implements PlatformBridge {
     endSec: number
   ): Promise<VadPosteriorTrack> {
     await this.ensureInit();
-    const raw = await invoke<ArrayBuffer>('extract_vad_posteriors_chunk', {
+    const raw = await invoke<ArrayBuffer | Uint8Array>('extract_vad_posteriors_chunk', {
       sessionId,
       startSec,
       endSec
@@ -475,9 +515,12 @@ export class TauriBridge implements PlatformBridge {
     originSec = 0
   ): Promise<VadPosteriorTrack> {
     await this.ensureInit();
-    const raw = await invoke<ArrayBuffer>(
+    const raw = await invoke<ArrayBuffer | Uint8Array>(
       'extract_vad_posteriors_pcm',
-      packBinaryFrame({ sampleRate, originSec }, float32ToLittleEndianBytes(samples))
+      packBinaryFrame(
+        { sampleRate: Math.round(sampleRate), originSec },
+        float32ToLittleEndianBytes(samples)
+      )
     );
     return unpackVadPosteriorTrack(raw);
   }
@@ -493,7 +536,7 @@ export class TauriBridge implements PlatformBridge {
     return invoke<AcousticSnapPeak[]>(
       'extract_acoustic_snap_peaks',
       packBinaryFrame(
-        { sampleRate, samplesOriginSec, xmin, xmax },
+        { sampleRate: Math.round(sampleRate), samplesOriginSec, xmin, xmax },
         float32ToLittleEndianBytes(samples)
       )
     );
@@ -510,7 +553,7 @@ export class TauriBridge implements PlatformBridge {
     return invoke<AcousticSnapResult>(
       'snap_acoustic_boundary',
       packBinaryFrame(
-        { sampleRate, samplesOriginSec, targetTimeSec, windowSec },
+        { sampleRate: Math.round(sampleRate), samplesOriginSec, targetTimeSec, windowSec },
         float32ToLittleEndianBytes(samples)
       )
     );
@@ -572,7 +615,7 @@ export class TauriBridge implements PlatformBridge {
       packBinaryFrame(
         {
           sessionId,
-          sampleRate,
+          sampleRate: Math.round(sampleRate),
           phoneBoundsSec,
           sylBoundsSec,
           speechSpansJson: JSON.stringify(speechSpansSec)
@@ -601,10 +644,12 @@ export class TauriBridge implements PlatformBridge {
   }
 
   async finetunePrepareSession(sessionId: number): Promise<FinetunePrepareSummary> {
+    await this.ensureInit();
     return invoke<FinetunePrepareSummary>('finetune_prepare_session', { sessionId });
   }
 
   async finetuneStepEpoch(sessionId: number): Promise<FinetuneEpochMetrics> {
+    await this.ensureInit();
     return invoke<FinetuneEpochMetrics>('finetune_step_epoch', { sessionId });
   }
 
@@ -612,7 +657,11 @@ export class TauriBridge implements PlatformBridge {
     sessionId: number,
     modelTag: string
   ): Promise<FinetuneOutputResult> {
-    const raw = await invoke<ArrayBuffer>('finetune_finish_session', { sessionId, modelTag });
+    await this.ensureInit();
+    const raw = await invoke<ArrayBuffer | Uint8Array>('finetune_finish_session', {
+      sessionId,
+      modelTag
+    });
     const { meta, payload } = unpackBinaryFrame<Omit<FinetuneOutputResult, 'tgnnBytes'>>(raw);
     return {
       beforeScore: meta.beforeScore,
@@ -626,6 +675,7 @@ export class TauriBridge implements PlatformBridge {
   }
 
   async finetuneDropSession(sessionId: number): Promise<void> {
+    await this.ensureInit();
     await invoke('finetune_drop_session', { sessionId });
   }
 
@@ -646,8 +696,8 @@ export class TauriBridge implements PlatformBridge {
     rememberDirFromPath(paths[0]);
     const results: NativeOpenedFile[] = [];
     for (const p of paths) {
-      const buf = await invoke<ArrayBuffer>('read_local_file', { path: p });
-      results.push({ path: p, name: getBaseName(p), bytes: new Uint8Array(buf) });
+      const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file', { path: p });
+      results.push({ path: p, name: getBaseName(p), bytes: toTightUint8Array(toUint8View(raw)) });
     }
     return results;
   }
@@ -674,18 +724,17 @@ export class TauriBridge implements PlatformBridge {
 
   async readNativeFile(path: string): Promise<NativeOpenedFile | null> {
     if (!hasTauriInternals()) return null;
-    const buf = await invoke<ArrayBuffer>('read_local_file', { path });
+    const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file', { path });
     rememberDirFromPath(path);
-    return { path, name: getBaseName(path), bytes: new Uint8Array(buf) };
+    return { path, name: getBaseName(path), bytes: toTightUint8Array(toUint8View(raw)) };
   }
 
   async readNativeFileIfExists(path: string): Promise<Uint8Array | null> {
     if (!hasTauriInternals()) return null;
-    const buf = await invoke<ArrayBuffer>('read_local_file_if_exists', { path });
-    if (buf.byteLength === 0) return null;
-    const tag = new Uint8Array(buf, 0, 1)[0];
-    if (tag === 0) return null;
-    return new Uint8Array(buf.slice(1));
+    const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file_if_exists', { path });
+    const bytes = toUint8View(raw);
+    if (bytes.byteLength === 0 || bytes[0] === 0) return null;
+    return bytes.slice(1);
   }
 
   async statNativeFile(path: string): Promise<NativeFileStat | null> {
@@ -711,13 +760,16 @@ export class TauriBridge implements PlatformBridge {
     return true;
   }
 
-  async openNativeDirectoryDialog(options?: { title?: string }): Promise<string | null> {
+  async openNativeDirectoryDialog(options?: {
+    title?: string;
+    defaultPath?: string;
+  }): Promise<string | null> {
     if (!hasTauriInternals()) return null;
     await this.ensureInit();
     const lastDir = loadLastDir();
     const selected = await invoke<string | null>('pick_open_directory', {
       title: options?.title ?? '选择文件夹',
-      defaultPath: lastDir || null
+      defaultPath: options?.defaultPath || lastDir || null
     });
     if (!selected) return null;
     try {

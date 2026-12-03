@@ -114,19 +114,27 @@ pub fn fft_in_place(re: &mut [f64], im: &mut [f64]) {
 }
 
 /// Praat-style +6 dB/octave pre-emphasis above 50 Hz.
+/// Non-finite (`NaN` / `±Inf`) input samples are sanitized to `0.0` at entry so a single bad
+/// sample never contaminates adjacent samples or paired STFT frames.
 pub fn pre_emphasis(raw: &[f32], sample_rate: u32) -> Vec<f32> {
     let len = raw.len();
     if len == 0 {
         return Vec::new();
     }
+    let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
     if sample_rate == 0 {
-        return raw.to_vec();
+        return raw.iter().map(|&v| sanitize(v)).collect();
     }
-    let alpha = ((-2.0 * PI * 50.0) / (sample_rate as f64)).exp() as f32;
+    let alpha = ((-2.0 * PI * 50.0) / (sample_rate as f64)).exp();
     let mut pre = vec![0.0_f32; len];
-    pre[0] = raw[0];
+    let mut prev = sanitize(raw[0]);
+    pre[0] = prev;
     for i in 1..len {
-        pre[i] = raw[i] - alpha * raw[i - 1];
+        let cur = sanitize(raw[i]);
+        let diff = (cur as f64) - alpha * (prev as f64);
+        let out = diff as f32;
+        pre[i] = if out.is_finite() { out } else { 0.0 };
+        prev = cur;
     }
     pre
 }

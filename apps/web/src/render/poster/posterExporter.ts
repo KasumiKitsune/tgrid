@@ -2,7 +2,7 @@ import type { TextGrid } from '../../bridge/types';
 import { isTauriRuntime } from '../../bridge/PlatformBridge';
 import { prefetchTrigraphCache } from '../../layout/richText';
 import { ensureIpaFontsLoaded, injectIpaFontsIntoSvg } from '../../utils/ipaFontEmbed';
-import { buildSinglePageJpegPdf } from '../../utils/pdfWriter';
+import { buildPdfFromCanvas } from '../../utils/pdfWriter';
 import {
   computeEffectivePngScale,
   getBaseStem,
@@ -461,6 +461,7 @@ export async function renderPoster(input: PosterRenderInput): Promise<PosterResu
               maxFreq,
               dynRange: input.dynRange ?? (config.template === 'vinyl' ? 60 : 52),
               previewMode,
+              transparentBg: config.bgMode === 'transparent',
               cx,
               cy,
               startDeg: config.template === 'vinyl' ? VINYL_START_DEG : BAUHAUS_START_DEG,
@@ -839,8 +840,8 @@ export async function copyPosterPngToClipboard(
 /**
  * Direct high-DPI PDF 1.4 export without triggering any OS / browser print dialog.
  * Rasterizes the font-embedded SVG at print resolution (≥ 3×, respecting 4× user setting
- * and browser canvas safety caps), encodes as high-quality RGB JPEG, and wraps into a
- * spec-compliant single-page PDF matching the poster's exact physical pt dimensions.
+ * and browser canvas safety caps), encodes as lossless `/FlateDecode` RGB/Grayscale, and
+ * wraps into a spec-compliant single-page PDF matching the poster's exact physical pt dimensions.
  */
 export async function exportPosterPdf(input: PosterRenderInput): Promise<{
   savedPath: string | null;
@@ -866,38 +867,25 @@ export async function exportPosterPdf(input: PosterRenderInput): Promise<{
 
   const url = URL.createObjectURL(new Blob([embeddedSvg], { type: 'image/svg+xml;charset=utf-8' }));
 
-  const jpegBytes = await new Promise<Uint8Array>((resolve, reject) => {
+  const canvas = await new Promise<HTMLCanvasElement>((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
       try {
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
+        const cvs = document.createElement('canvas');
+        cvs.width = w;
+        cvs.height = h;
+        const ctx = cvs.getContext('2d');
         if (!ctx) {
           URL.revokeObjectURL(url);
           reject(new Error('无法创建 2D 画布上下文'));
           return;
         }
-        // Paint opaque white paper base so transparent-background posters never turn black in JPEG
+        // Paint opaque white paper base so transparent-background posters composite onto white paper
         ctx.fillStyle = '#FFFFFF';
         ctx.fillRect(0, 0, w, h);
         ctx.drawImage(img, 0, 0, w, h);
         URL.revokeObjectURL(url);
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              reject(new Error('PDF 图像编码失败'));
-              return;
-            }
-            blob
-              .arrayBuffer()
-              .then((buf) => resolve(new Uint8Array(buf)))
-              .catch(reject);
-          },
-          'image/jpeg',
-          0.96
-        );
+        resolve(cvs);
       } catch (err) {
         URL.revokeObjectURL(url);
         reject(err);
@@ -921,12 +909,7 @@ export async function exportPosterPdf(input: PosterRenderInput): Promise<{
   });
 
   const stem = buildPosterFileStem(input.filename, input.config.template, input.config.framing);
-  const pdfBytes = buildSinglePageJpegPdf({
-    jpegBytes,
-    pixelWidth: w,
-    pixelHeight: h,
-    pageWidthPt: res.widthPt,
-    pageHeightPt: res.heightPt,
+  const pdfBytes = await buildPdfFromCanvas(canvas, res.widthPt, res.heightPt, {
     title: res.autoCopy.title || stem
   });
   const fname = `${stem}.pdf`;

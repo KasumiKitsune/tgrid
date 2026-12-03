@@ -3,7 +3,6 @@ import {
   BUILTIN_STYLE_RULE_PRESETS,
   PALETTES,
   getPalette,
-  getSwatch,
   hasAnyCustomStyle
 } from '../../style/palettes';
 import {
@@ -668,17 +667,7 @@ export const StylePanel: React.FC = () => {
                     colorRole="stroke"
                     activeSwatchId={existingOverride?.style.borderColor ? null : resolved.swatchId}
                     ariaLabel="选择区间边框颜色"
-                    onSelectHex={(hex) => {
-                      const sw =
-                        !isMulti && resolved.swatchId && !existingOverride?.style.fillColor
-                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
-                          : null;
-                      applyPatch({
-                        swatchId: null,
-                        ...(sw ? { fillColor: sw.fill } : {}),
-                        borderColor: hex
-                      });
-                    }}
+                    onSelectHex={(hex) => applyPatch({ borderColor: hex })}
                     onReset={() => applyPatch({ borderColor: undefined })}
                   />
                 </div>
@@ -750,17 +739,7 @@ export const StylePanel: React.FC = () => {
                     colorRole="text"
                     activeSwatchId={existingOverride?.style.textColor ? null : resolved.swatchId}
                     ariaLabel="选择区间文字颜色"
-                    onSelectHex={(hex) => {
-                      const sw =
-                        !isMulti && resolved.swatchId && !existingOverride?.style.fillColor
-                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
-                          : null;
-                      applyPatch({
-                        swatchId: null,
-                        ...(sw ? { fillColor: sw.fill } : {}),
-                        textColor: hex
-                      });
-                    }}
+                    onSelectHex={(hex) => applyPatch({ textColor: hex })}
                     onReset={() => applyPatch({ textColor: undefined })}
                   />
                 </div>
@@ -1140,17 +1119,7 @@ export const StylePanel: React.FC = () => {
                     colorRole="text"
                     activeSwatchId={existingOverride?.style.textColor ? null : resolved.swatchId}
                     ariaLabel="选择标点文字颜色"
-                    onSelectHex={(hex) => {
-                      const sw =
-                        resolved.swatchId && !existingOverride?.style.color
-                          ? getSwatch(styleDoc.paletteId, resolved.swatchId)
-                          : null;
-                      applyPatch({
-                        swatchId: null,
-                        ...(sw ? { color: sw.stroke, stemColor: sw.stroke } : {}),
-                        textColor: hex
-                      });
-                    }}
+                    onSelectHex={(hex) => applyPatch({ textColor: hex })}
                     onReset={() => applyPatch({ textColor: undefined })}
                   />
                 </div>

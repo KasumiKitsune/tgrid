@@ -1,6 +1,6 @@
 use crate::nn::features::{
-    fft_radix2_inplace, resample_to_16k, CANONICAL_SAMPLE_RATE, HOP_SAMPLES, N_FFT,
-    SUB_HOP_SAMPLES, WIN_SAMPLES,
+    fft_radix2_inplace, resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE, HOP_SAMPLES,
+    N_FFT, SUB_HOP_SAMPLES, WIN_SAMPLES,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -71,7 +71,9 @@ impl GlobalEnergyProfile {
 }
 
 /// Fast whole-recording energy prescan (< 3 ms for 10 min audio at 48 kHz).
-/// Computes 20 ms local-DC-removed frame energy every 50 ms without resampling.
+/// Applies boxcar anti-aliasing decimation to ~16 kHz (suppressing > 8 kHz ultrasonic energy)
+/// plus a 1st-order 60 Hz high-pass filter (suppressing DC & sub-60 Hz rumble) so the measured
+/// passband aligns with `e_tot_db` (`60..7800 Hz`).
 pub fn prescan_global_energy_profile(samples: &[f32], sample_rate: u32) -> GlobalEnergyProfile {
     if samples.is_empty() || sample_rate == 0 {
         return GlobalEnergyProfile {
@@ -81,65 +83,83 @@ pub fn prescan_global_energy_profile(samples: &[f32], sample_rate: u32) -> Globa
         };
     }
     let fs = sample_rate as f64;
-    let win = ((0.020 * fs).round() as usize).max(16);
-    let hop = ((0.050 * fs).round() as usize).max(8);
-    let stride = (sample_rate / CANONICAL_SAMPLE_RATE).max(1) as usize;
+    let decim = ((fs / (CANONICAL_SAMPLE_RATE as f64)).round() as usize).max(1);
+    let fs_eff = fs / (decim as f64);
+    let inv_decim = 1.0 / (decim as f64);
+    // 1st-order 60 Hz RC high-pass filter matching e_tot lower cutoff (60 Hz)
+    let rc_alpha = 1.0 / (1.0 + TAU * 60.0 / fs_eff.max(1000.0));
+    let preroll_blocks = ((0.010 * fs_eff).round() as usize).clamp(4, 32);
 
-    let mut frame_db = Vec::new();
-    if samples.len() < win {
-        let mut sum = 0.0f64;
+    let win = ((0.020 * fs).round() as usize).max(decim * 4).max(16);
+    let hop = ((0.050 * fs).round() as usize).max(decim * 2).max(8);
+
+    // Anti-aliased decimated sample at raw index `pos` using a 2-stage boxcar (Bartlett) kernel
+    // when decim > 1 to attenuate ultrasonic (> 8 kHz) components without full Sinc resampling.
+    let read_aa_block = |pos: usize| -> f64 {
+        if decim == 1 {
+            return sanitize_pcm_sample(samples[pos]) as f64;
+        }
+        let end = (pos + decim).min(samples.len());
+        let mut acc = 0.0f64;
+        for &s in &samples[pos..end] {
+            acc += sanitize_pcm_sample(s) as f64;
+        }
+        acc / ((end - pos).max(1) as f64)
+    };
+    let _ = inv_decim;
+
+    let eval_window_db = |base: usize, end: usize| -> f64 {
+        let pre_start = base.saturating_sub(preroll_blocks * decim);
+        let mut prev_x = read_aa_block(pre_start);
+        let mut prev_y = 0.0f64;
+        let mut idx = pre_start + decim;
+        while idx < base && idx < samples.len() {
+            let x = read_aa_block(idx);
+            prev_y = rc_alpha * (prev_y + x - prev_x);
+            prev_x = x;
+            idx += decim;
+        }
+
         let mut sum_sq = 0.0f64;
         let mut cnt = 0usize;
-        let mut i = 0usize;
-        while i < samples.len() {
-            let s = samples[i];
-            if s.is_finite() {
-                let v = s as f64;
-                sum += v;
-                sum_sq += v * v;
-                cnt += 1;
-            }
-            i += stride;
+        let mut pos = base;
+        while pos < end && pos < samples.len() {
+            let x = read_aa_block(pos);
+            let y = rc_alpha * (prev_y + x - prev_x);
+            prev_x = x;
+            prev_y = y;
+            sum_sq += y * y;
+            cnt += 1;
+            pos += decim;
         }
-        let var = if cnt > 0 {
-            let inv = 1.0 / (cnt as f64);
-            let mean = sum * inv;
-            (sum_sq * inv - mean * mean).max(0.0)
+        let power = if cnt > 0 {
+            (sum_sq / (cnt as f64)).max(0.0)
         } else {
             0.0
         };
-        frame_db.push(10.0 * (var + 1e-10).log10());
+        10.0 * (power + 1e-10).log10()
+    };
+
+    let mut frame_db = Vec::new();
+    if samples.len() < win {
+        frame_db.push(eval_window_db(0, samples.len()));
     } else {
         let n_frames = (samples.len() - win) / hop + 1;
         frame_db.reserve(n_frames);
         for f in 0..n_frames {
             let base = f * hop;
-            let end = base + win;
-            let mut sum = 0.0f64;
-            let mut sum_sq = 0.0f64;
-            let mut cnt = 0usize;
-            let mut idx = base;
-            while idx < end {
-                let s = samples[idx];
-                if s.is_finite() {
-                    let v = s as f64;
-                    sum += v;
-                    sum_sq += v * v;
-                    cnt += 1;
-                }
-                idx += stride;
-            }
-            let var = if cnt > 0 {
-                let inv = 1.0 / (cnt as f64);
-                let mean = sum * inv;
-                (sum_sq * inv - mean * mean).max(0.0)
-            } else {
-                0.0
-            };
-            frame_db.push(10.0 * (var + 1e-10).log10());
+            frame_db.push(eval_window_db(base, base + win));
         }
     }
 
+    frame_db.retain(|v| v.is_finite());
+    if frame_db.is_empty() {
+        return GlobalEnergyProfile {
+            noise_floor_db: -100.0,
+            peak_ref_db: -55.0,
+            dynamic_range_db: 0.0,
+        };
+    }
     frame_db.sort_by(|a, b| a.total_cmp(b));
     let noise_floor_db = percentile_sorted_f64(&frame_db, 0.10).clamp(-100.0, 0.0);
     let peak_ref_db = percentile_sorted_f64(&frame_db, 0.95).clamp(-55.0, 0.0);
@@ -246,20 +266,33 @@ fn compute_sliding_p08_1d(vals: &[f64], anchors: &[usize], scratch: &mut Vec<f64
     if t_len == 0 {
         return Vec::new();
     }
+    if anchors.is_empty() {
+        return vec![-100.0; t_len];
+    }
     if anchors.len() == 1 {
-        return vec![vals[0]; t_len];
+        let v0 = vals
+            .get(anchors[0].min(t_len - 1))
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(-100.0);
+        return vec![v0; t_len];
     }
 
     let mut anchor_vals = Vec::with_capacity(anchors.len());
     for &t in anchors {
-        let lo = t.saturating_sub(NOISE_FLOOR_HALF_WIN);
-        let hi = (t + NOISE_FLOOR_HALF_WIN).min(t_len - 1);
+        let tc = t.min(t_len - 1);
+        let lo = tc.saturating_sub(NOISE_FLOOR_HALF_WIN);
+        let hi = (tc + NOISE_FLOOR_HALF_WIN).min(t_len - 1);
         scratch.clear();
-        scratch.extend_from_slice(&vals[lo..=hi]);
-        let w_len = scratch.len();
-        let k = (((w_len - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
-        let (_, nth, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-        anchor_vals.push(*nth);
+        scratch.extend(vals[lo..=hi].iter().copied().filter(|v| v.is_finite()));
+        if scratch.is_empty() {
+            anchor_vals.push(-100.0);
+        } else {
+            let w_len = scratch.len();
+            let k = (((w_len - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
+            let (_, nth, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+            anchor_vals.push(*nth);
+        }
     }
 
     let mut out = vec![0.0f64; t_len];
@@ -375,7 +408,7 @@ pub fn extract_features_v2_from_clean_16k(
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < n {
-            x[idx as usize]
+            sanitize_pcm_sample(x[idx as usize])
         } else {
             0.0
         }
@@ -534,7 +567,16 @@ pub fn extract_features_v2_from_clean_16k(
     let n_sub_e = compute_sliding_p08_1d(&sub_e_mean, &anchors, &mut scratch);
     let n_hf = compute_sliding_p08_1d(&sub_hf_mean, &anchors, &mut scratch);
 
-    let profile = global_profile.unwrap_or_else(|| GlobalEnergyProfile::from_e_tot(&e_tot));
+    let profile = match global_profile {
+        Some(p)
+            if p.noise_floor_db.is_finite()
+                && p.peak_ref_db.is_finite()
+                && p.dynamic_range_db.is_finite() =>
+        {
+            p
+        }
+        _ => GlobalEnergyProfile::from_e_tot(&e_tot),
+    };
     let global_peak_ref = profile.peak_ref_db.clamp(-55.0, 0.0);
 
     // Noise-floor-gated 4 kHz decimated autocorrelation voicing (fixes e_ref-40 weak-speech bug!)
@@ -642,5 +684,88 @@ pub fn extract_features_v2_from_clean_16k(
         e_tot_db: e_tot,
         noise_floor_tot_db: n_tot,
         global_profile: profile,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_features_v2_and_p08_handle_nan_inf_and_f32_max() {
+        let mut x = vec![0.12f32; 4000];
+        x[0] = f32::NAN;
+        x[3] = f32::INFINITY;
+        x[7] = f32::NEG_INFINITY;
+        x[50] = f32::MAX;
+        x[51] = -f32::MAX;
+
+        let bad_prof = GlobalEnergyProfile {
+            noise_floor_db: f64::NAN,
+            peak_ref_db: f64::INFINITY,
+            dynamic_range_db: f64::NAN,
+        };
+        let f2 = extract_features_v2_from_clean_16k(&x, Some(bad_prof));
+        assert!(f2.num_frames > 0);
+        assert!(f2.data.iter().all(|v| v.is_finite()));
+        assert!(f2.e_tot_db.iter().all(|v| v.is_finite()));
+        assert!(f2.noise_floor_tot_db.iter().all(|v| v.is_finite()));
+        assert!(f2.global_profile.peak_ref_db.is_finite());
+
+        // Direct test of compute_sliding_p08_1d with NaN and +/-Inf
+        let vals = vec![
+            f64::NAN,
+            f64::INFINITY,
+            -60.0,
+            -50.0,
+            f64::NEG_INFINITY,
+            -40.0,
+            f64::NAN,
+        ];
+        let anchors = build_anchor_indices(vals.len());
+        let mut scratch = Vec::new();
+        let p08 = compute_sliding_p08_1d(&vals, &anchors, &mut scratch);
+        assert_eq!(p08.len(), vals.len());
+        assert!(p08.iter().all(|v| v.is_finite()));
+
+        // Prescan with f32::MAX and NaN never overflows
+        let pre_ext = prescan_global_energy_profile(&x, 48_000);
+        assert!(pre_ext.noise_floor_db.is_finite());
+        assert!(pre_ext.peak_ref_db.is_finite());
+        assert!(pre_ext.dynamic_range_db.is_finite());
+    }
+
+    #[test]
+    fn prescan_attenuates_sub60hz_rumble_and_48khz_ultrasonic_aliasing() {
+        // 1. 48 kHz 16 kHz ultrasonic tone (exact alias of raw stride=3 to DC/baseband without AA filter!)
+        let sr_hi = 48_000u32;
+        let n_hi = sr_hi as usize;
+        let ultrasonic: Vec<f32> = (0..n_hi)
+            .map(|i| 0.5 * ((TAU * 16_000.0 * (i as f64) / (sr_hi as f64)).cos() as f32))
+            .collect();
+        let pre_ultra = prescan_global_energy_profile(&ultrasonic, sr_hi);
+        let feats_ultra = extract_features_v2(&ultrasonic, sr_hi, None);
+        let etot_ultra = GlobalEnergyProfile::from_e_tot(&feats_ultra.e_tot_db);
+        assert!(
+            pre_ultra.peak_ref_db <= -45.0 && etot_ultra.peak_ref_db <= -45.0,
+            "16 kHz ultrasonic tone at 48 kHz must be rejected by anti-aliasing prescan, got {pre_ultra:?}"
+        );
+
+        // 2. 10 Hz sub-audible rumble vs 500 Hz in-band vowel tone
+        let sr = 16_000u32;
+        let rumble_10hz: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.5 * ((TAU * 10.0 * (i as f64) / (sr as f64)).sin() as f32))
+            .collect();
+        let speech_500hz: Vec<f32> = (0..sr as usize)
+            .map(|i| 0.5 * ((TAU * 500.0 * (i as f64) / (sr as f64)).sin() as f32))
+            .collect();
+        let pre_rumble = prescan_global_energy_profile(&rumble_10hz, sr);
+        let pre_speech = prescan_global_energy_profile(&speech_500hz, sr);
+        assert!(
+            pre_speech.peak_ref_db - pre_rumble.peak_ref_db > 12.0,
+            "60 Hz HPF in prescan must strongly attenuate 10 Hz rumble ({:.1} dB) relative to 500 Hz speech ({:.1} dB)",
+            pre_rumble.peak_ref_db,
+            pre_speech.peak_ref_db
+        );
     }
 }

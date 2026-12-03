@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
-use tg_core::acoustic_split::{AcousticSplitInput, AcousticSplitParams};
+use tg_core::acoustic_split::{
+    AcousticClass, AcousticSplitInput, F0Frame, PinnedCut, SplitGranularity,
+};
 use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, LinearSeg, SliceOptions, TextGrid,
     TextGridFormat, ZipEntryInput,
@@ -13,6 +15,78 @@ use wasm_bindgen::prelude::*;
 
 fn to_js_err(e: impl ToString) -> JsValue {
     JsValue::from_str(&e.to_string())
+}
+
+fn deserialize_sample_rate_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct SampleRateVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for SampleRateVisitor {
+        type Value = u32;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a positive integer or finite floating-point sample rate")
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            u32::try_from(v).map_err(|_| E::custom(format!("sampleRate out of u32 range: {v}")))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if v < 0 {
+                return Err(E::custom(format!("negative sampleRate: {v}")));
+            }
+            u32::try_from(v as u64)
+                .map_err(|_| E::custom(format!("sampleRate out of u32 range: {v}")))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            if !v.is_finite() || v < 0.0 {
+                return Err(E::custom(format!("invalid floating-point sampleRate: {v}")));
+            }
+            let rounded = v.round();
+            if rounded > (u32::MAX as f64) {
+                return Err(E::custom(format!("sampleRate out of u32 range: {v}")));
+            }
+            Ok(rounded as u32)
+        }
+    }
+
+    deserializer.deserialize_any(SampleRateVisitor)
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeAcousticSplitParams {
+    #[serde(deserialize_with = "deserialize_sample_rate_u32")]
+    sample_rate: u32,
+    #[serde(default)]
+    samples_origin_sec: f64,
+    xmin: f64,
+    xmax: f64,
+    granularity: SplitGranularity,
+    duration_weights: Vec<f64>,
+    #[serde(default)]
+    acoustic_classes: Vec<AcousticClass>,
+    #[serde(default)]
+    f0_frames: Option<Vec<F0Frame>>,
+    #[serde(default)]
+    use_nn: Option<bool>,
+    #[serde(default)]
+    pause_after_indices: Vec<usize>,
+    #[serde(default)]
+    pinned_cuts: Vec<PinnedCut>,
 }
 
 #[wasm_bindgen]
@@ -266,7 +340,7 @@ pub fn find_zero_crossing(
 
 #[wasm_bindgen]
 pub fn align_split_boundaries_json(samples: &[f32], params_json: &str) -> Result<String, JsValue> {
-    let params: AcousticSplitParams = serde_json::from_str(params_json).map_err(to_js_err)?;
+    let params: BridgeAcousticSplitParams = serde_json::from_str(params_json).map_err(to_js_err)?;
     let input = AcousticSplitInput {
         samples,
         sample_rate: params.sample_rate,
@@ -372,9 +446,14 @@ pub fn snap_acoustic_boundary_json(
 // Runtime ModelRegistry Hot-Swap & On-Device Incremental Fine-Tuning
 // =========================================================================
 
-enum FinetuneSessionSlot {
+enum FinetuneSessionKind {
     Seg(SegFinetuneSession),
     Vad(VadFinetuneSession),
+}
+
+struct FinetuneSessionSlot {
+    inner: FinetuneSessionKind,
+    accumulated_valid_frames: usize,
 }
 
 static FINETUNE_SESSIONS: OnceLock<Mutex<HashMap<u32, FinetuneSessionSlot>>> = OnceLock::new();
@@ -447,12 +526,17 @@ fn to_bridge_sample_stats(
     }
 }
 
-fn to_bridge_prepare_summary(s: tg_core::nn::PrepareSummary) -> BridgePrepareSummary {
+fn to_bridge_prepare_summary(
+    s: tg_core::nn::PrepareSummary,
+    accumulated_valid_frames: usize,
+) -> BridgePrepareSummary {
+    let split_frames = s.train_frames.saturating_add(s.val_frames);
     BridgePrepareSummary {
         total_samples: s.total_samples,
         train_samples: s.train_samples,
         val_samples: s.val_samples,
-        total_frames: s.train_frames + s.val_frames,
+        // Include guard isolation frames carved out between train and validation windows.
+        total_frames: accumulated_valid_frames.max(split_frames),
         speech_sec: s.speech_sec,
         boundary_count: s.boundary_count,
         before_score: s.before_score,
@@ -513,14 +597,14 @@ pub fn get_active_models_info() -> Result<String, JsValue> {
 
 #[wasm_bindgen]
 pub fn finetune_create_session(kind: &str, config_json: &str) -> Result<u32, JsValue> {
-    let slot = match kind {
+    let inner = match kind {
         "seg" => {
             let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
                 SegFinetuneConfig::default()
             } else {
                 serde_json::from_str(config_json).map_err(to_js_err)?
             };
-            FinetuneSessionSlot::Seg(SegFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
+            FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
         }
         "vad" => {
             let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
@@ -528,7 +612,7 @@ pub fn finetune_create_session(kind: &str, config_json: &str) -> Result<u32, JsV
             } else {
                 serde_json::from_str(config_json).map_err(to_js_err)?
             };
-            FinetuneSessionSlot::Vad(VadFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
+            FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
         }
         other => return Err(to_js_err(format!("Unknown finetune kind: {other}"))),
     };
@@ -540,7 +624,13 @@ pub fn finetune_create_session(kind: &str, config_json: &str) -> Result<u32, JsV
     while id == 0 || guard.contains_key(&id) {
         id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     }
-    guard.insert(id, slot);
+    guard.insert(
+        id,
+        FinetuneSessionSlot {
+            inner,
+            accumulated_valid_frames: 0,
+        },
+    );
     Ok(id)
 }
 
@@ -566,8 +656,8 @@ pub fn finetune_add_sample_pcm(
         .get_mut(&session_id)
         .ok_or_else(|| to_js_err(format!("Finetune session not found: {session_id}")))?;
 
-    let stats = match slot {
-        FinetuneSessionSlot::Seg(sess) => sess
+    let stats = match &mut slot.inner {
+        FinetuneSessionKind::Seg(sess) => sess
             .add_sample(
                 pcm,
                 sample_rate,
@@ -576,10 +666,13 @@ pub fn finetune_add_sample_pcm(
                 &speech_spans,
             )
             .map_err(to_js_err)?,
-        FinetuneSessionSlot::Vad(sess) => sess
+        FinetuneSessionKind::Vad(sess) => sess
             .add_sample(pcm, sample_rate, &speech_spans)
             .map_err(to_js_err)?,
     };
+    slot.accumulated_valid_frames = slot
+        .accumulated_valid_frames
+        .saturating_add(stats.valid_frames);
 
     serde_json::to_string(&to_bridge_sample_stats(stats, pcm.len(), sample_rate)).map_err(to_js_err)
 }
@@ -593,12 +686,16 @@ pub fn finetune_prepare_session(session_id: u32) -> Result<String, JsValue> {
         .get_mut(&session_id)
         .ok_or_else(|| to_js_err(format!("Finetune session not found: {session_id}")))?;
 
-    let summary = match slot {
-        FinetuneSessionSlot::Seg(sess) => sess.prepare().map_err(to_js_err)?,
-        FinetuneSessionSlot::Vad(sess) => sess.prepare().map_err(to_js_err)?,
+    let summary = match &mut slot.inner {
+        FinetuneSessionKind::Seg(sess) => sess.prepare().map_err(to_js_err)?,
+        FinetuneSessionKind::Vad(sess) => sess.prepare().map_err(to_js_err)?,
     };
 
-    serde_json::to_string(&to_bridge_prepare_summary(summary)).map_err(to_js_err)
+    serde_json::to_string(&to_bridge_prepare_summary(
+        summary,
+        slot.accumulated_valid_frames,
+    ))
+    .map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -610,15 +707,16 @@ pub fn finetune_step_epoch(session_id: u32) -> Result<String, JsValue> {
         .get_mut(&session_id)
         .ok_or_else(|| to_js_err(format!("Finetune session not found: {session_id}")))?;
 
-    let metrics = match slot {
-        FinetuneSessionSlot::Seg(sess) => sess.step_epoch().map_err(to_js_err)?,
-        FinetuneSessionSlot::Vad(sess) => sess.step_epoch().map_err(to_js_err)?,
+    let metrics = match &mut slot.inner {
+        FinetuneSessionKind::Seg(sess) => sess.step_epoch().map_err(to_js_err)?,
+        FinetuneSessionKind::Vad(sess) => sess.step_epoch().map_err(to_js_err)?,
     };
 
     serde_json::to_string(&to_bridge_epoch_metrics(metrics)).map_err(to_js_err)
 }
 
-/// Returns packed bytes: `[u32 meta_json_len BE][meta_json utf-8][tgnn_bytes...]`.
+/// Returns packed bytes: `[u32 meta_json_len LE][meta_json utf-8][tgnn_bytes...]`.
+/// Unified Little-Endian header matching `src-tauri`'s `pack_binary_frame`.
 #[wasm_bindgen]
 pub fn finetune_finish_session(session_id: u32, model_tag: &str) -> Result<Vec<u8>, JsValue> {
     let guard = finetune_sessions()
@@ -628,9 +726,9 @@ pub fn finetune_finish_session(session_id: u32, model_tag: &str) -> Result<Vec<u
         .get(&session_id)
         .ok_or_else(|| to_js_err(format!("Finetune session not found: {session_id}")))?;
 
-    let output = match slot {
-        FinetuneSessionSlot::Seg(sess) => sess.finish(model_tag).map_err(to_js_err)?,
-        FinetuneSessionSlot::Vad(sess) => sess.finish(model_tag).map_err(to_js_err)?,
+    let output = match &slot.inner {
+        FinetuneSessionKind::Seg(sess) => sess.finish(model_tag).map_err(to_js_err)?,
+        FinetuneSessionKind::Vad(sess) => sess.finish(model_tag).map_err(to_js_err)?,
     };
 
     let meta = BridgeFinetuneFinishMeta {
@@ -646,7 +744,7 @@ pub fn finetune_finish_session(session_id: u32, model_tag: &str) -> Result<Vec<u
         .map_err(|_| to_js_err("finetune finish metadata too large"))?;
 
     let mut packed = Vec::with_capacity(4 + meta_bytes.len() + output.tgnn_bytes.len());
-    packed.extend_from_slice(&meta_len.to_be_bytes());
+    packed.extend_from_slice(&meta_len.to_le_bytes());
     packed.extend_from_slice(&meta_bytes);
     packed.extend_from_slice(&output.tgnn_bytes);
     Ok(packed)

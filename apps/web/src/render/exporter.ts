@@ -815,6 +815,8 @@ export interface ExportSceneInput {
 export interface ExportRenderOutput {
   svgMarkup: string;
   layout: ScoreLayout;
+  /** Range- and tier-sliced TextGrid actually rendered. */
+  slicedTg: TextGrid;
   specStrategy: string;
   effectiveScale: number;
   scaleCapped: boolean;
@@ -1081,12 +1083,14 @@ async function renderOffscreenExportCore(
     hasAudio: effectiveHasAudio,
     audioBuffer: wantWaveform ? input.audioBuffer : null,
     audioOffset: input.audioOffset,
+    showWaveform: wantWaveform,
     showSpectrogram: specPanelAvailable,
     tierOrder: input.tierOrder,
     scaleMode: effectiveScaleMode,
     tierScaleOverrides: effectiveTierScaleOverrides,
     tickPrecision: prefs.tickPrecision,
     tickFixedDecimals: prefs.tickFixedDecimals,
+    zeroTimeOffset: prefs.zeroRelativeTime ? rangeStart : undefined,
     viewDomain: null,
     mode: 'read',
     allowSingleCompress: widthSpec.allowSingleCompress,
@@ -1110,9 +1114,11 @@ async function renderOffscreenExportCore(
             analysis: input.analysis,
             maxFreq: input.maxFreq,
             specStrategy,
+            waveformOpacity,
             specOpacity: cueOps.spec,
             pitchOpacity: cueOps.pitch,
             formantOpacity: cueOps.formant,
+            f0ScaleMode: prefs.f0ScaleMode,
             trigraphMode: prefs.trigraphMode,
             hideMetaSymbols: prefs.hideMetaSymbols,
             hideStretchCues: prefs.hideStretchCues
@@ -1391,6 +1397,7 @@ async function renderOffscreenExportCore(
     svgEl: offSvg,
     svgMarkup,
     layout: finalLayout,
+    slicedTg: vtg,
     specStrategy,
     effectiveScale: finalScaleCheck.effectiveScale,
     scaleCapped: finalScaleCheck.scaleCapped,
