@@ -41,6 +41,7 @@ import {
   importDemoToCanvas,
   writeDemoReferenceTiers,
   bindUtteranceControls,
+  synthesizeUtteranceAsync,
 } from './labModal.js';
 
 installHanziResolver();
@@ -736,7 +737,7 @@ export function createPluginController() {
     state.busyDemo = true;
     notify();
     try {
-      const res = await synthesizeAsync(
+      const res = await synthesizeUtteranceAsync(
         payload,
         buildDemoOverrides(ctx),
         { sampleRate: 24000, oversample: 4, principles: { ...DEFAULT_PRINCIPLES, ...state.labPrinciples } }

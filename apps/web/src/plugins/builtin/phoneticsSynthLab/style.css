@@ -2362,7 +2362,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 
 .psl-lab-shell {
   display: grid;
-  grid-template-columns: 274px 346px minmax(0, 1fr);
+  grid-template-columns: 294px 346px minmax(0, 1fr);
   gap: 10px;
   align-items: stretch;
   width: 100%;
@@ -2412,9 +2412,16 @@ input[type="checkbox"].psl-switch:focus-visible {
 }
 
 .psl-lab-shell .psl-hz-flow {
-  max-height: 54px;
+  max-height: 74px;
   overflow-y: auto;
-  gap: 3px 2px;
+  scrollbar-width: thin;
+  align-content: flex-start;
+  gap: 3px;
+  padding: 1px;
+}
+
+.psl-lab-shell .psl-hanzi-strip:has(.psl-hz-tray) .psl-hz-flow {
+  max-height: 60px;
 }
 
 .psl-lab-shell .psl-hz-tile {
@@ -2444,24 +2451,6 @@ input[type="checkbox"].psl-switch:focus-visible {
   min-height: 19px;
   padding: 1.5px 7px;
   font-size: 11px;
-}
-
-.psl-lab-shell button.psl-chip,
-.psl-lab-shell .psl-chip {
-  min-height: 24px;
-  padding: 3.5px 6px;
-  font-size: 11px;
-  gap: 4px;
-}
-
-.psl-lab-shell .psl-chip-hz {
-  flex: 1 1 auto;
-  font-size: 11px;
-}
-
-.psl-lab-shell .psl-chip-py {
-  flex: 0 2 auto;
-  font-size: 10px;
 }
 
 .psl-lab-shell .psl-switch-row.is-slim,
@@ -2500,20 +2489,346 @@ input[type="checkbox"].psl-switch:focus-visible {
 
 .psl-lab-shell .psl-lab-principles-card {
   flex: 1 1 auto;
+  min-height: 0;
+  justify-content: flex-start;
+}
+
+.psl-lab-principles-card .psl-pcard-head {
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+
+.psl-lab-principles-card .psl-pcard-head .psl-card-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.psl-lab-principles-card .psl-pcard-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.psl-lab-principles-card .psl-pcard-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--psl-radius-pill) !important;
+  border: 1px solid var(--psl-rule);
+  background: var(--psl-bg-subtle);
+  color: var(--psl-ink-faint);
+  font-family: var(--psl-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--psl-ease),
+    border-color 150ms var(--psl-ease),
+    color 150ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-pcard-status.is-bypass {
+  background: var(--psl-warn-soft, #FEF3C7);
+  border-color: rgba(180, 83, 9, 0.34);
+  color: var(--psl-warn, #B45309);
+}
+
+.psl-lab-principles-card .psl-pcard-reset {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
+  gap: 3px;
+}
+
+.psl-lab-principles-card .psl-pcard-reset.has-bypass {
+  background: var(--psl-accent-soft);
+  border-color: var(--psl-accent-border);
+  color: var(--psl-accent);
+  font-weight: 600;
+}
+
+.psl-lab-principles-card .psl-pcard-reset.has-bypass:hover:not(:disabled) {
+  background: #DCE7FF;
+  border-color: var(--psl-accent);
+  color: var(--psl-accent-hover);
+}
+
+/* 2x3 Modular Acoustic Principle Instrument Grid */
+.psl-lab-principles-card .psl-pgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.psl-lab-shell button.psl-ptile,
+.psl-lab-principles-card .psl-ptile {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  width: 100%;
+  height: auto !important;
+  min-height: 0;
+  padding: 6px 7px;
+  margin: 0;
+  border-radius: var(--psl-radius-sm) !important;
+  font-family: var(--psl-font-sans);
+  text-align: left;
+  white-space: normal;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  transition:
+    background-color 150ms var(--psl-ease),
+    border-color 150ms var(--psl-ease),
+    box-shadow 150ms var(--psl-ease),
+    transform 130ms var(--psl-ease);
+}
+
+.psl-lab-shell button.psl-ptile:focus-visible,
+.psl-lab-principles-card .psl-ptile:focus-visible {
+  outline: 1.5px solid var(--psl-accent);
+  outline-offset: 1px;
+}
+
+.psl-lab-shell button.psl-ptile:active,
+.psl-lab-principles-card .psl-ptile:active {
+  transform: translateY(0) scale(0.982);
+  transition-duration: 70ms;
+}
+
+/* Active (ON) State — Crisp Paper Plate + Cobalt Telemetry */
+.psl-lab-shell button.psl-ptile.is-on,
+.psl-lab-principles-card .psl-ptile.is-on {
+  background: var(--psl-bg-sheet, #FFFFFF);
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  box-shadow:
+    inset 0 2px 0 0 #2563EB,
+    0 1px 2px rgba(20, 20, 19, 0.04);
+}
+
+.psl-lab-shell button.psl-ptile.is-on:hover,
+.psl-lab-principles-card .psl-ptile.is-on:hover {
+  border-color: rgba(37, 99, 235, 0.44);
+  box-shadow:
+    inset 0 2px 0 0 var(--psl-accent),
+    0 3px 8px rgba(29, 78, 216, 0.09);
+  transform: translateY(-1px);
+}
+
+/* Bypass (OFF) State — Recessed Parchment + Dashed Amber Boundary */
+.psl-lab-shell button.psl-ptile.is-bypass,
+.psl-lab-principles-card .psl-ptile.is-bypass {
+  background: #F6F4EF;
+  border: 1px dashed rgba(180, 83, 9, 0.40);
+  box-shadow: inset 0 1px 2px rgba(120, 53, 15, 0.045);
+}
+
+.psl-lab-shell button.psl-ptile.is-bypass:hover,
+.psl-lab-principles-card .psl-ptile.is-bypass:hover {
+  background: #FAF7F0;
+  border-color: rgba(180, 83, 9, 0.62);
+  box-shadow: 0 2px 6px rgba(180, 83, 9, 0.08);
+  transform: translateY(-1px);
+}
+
+.psl-lab-principles-card .psl-ptile-top {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.psl-lab-principles-card .psl-ptile-visual {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.psl-lab-principles-card .psl-ptile-idx {
+  font-family: var(--psl-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1;
+  color: var(--psl-ink-faint);
+  flex-shrink: 0;
+  transition: color 140ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-idx {
+  color: rgba(146, 64, 14, 0.62);
+}
+
+.psl-lab-principles-card .psl-ptile-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 22px;
+  padding: 1px 3px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  transition:
+    background-color 150ms var(--psl-ease),
+    border-color 150ms var(--psl-ease),
+    color 150ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-on .psl-ptile-glyph {
+  background: rgba(37, 99, 235, 0.045);
+  border: 1px solid rgba(37, 99, 235, 0.14);
+  color: #2563EB;
+  --psl-glyph-fill: rgba(37, 99, 235, 0.13);
+}
+
+.psl-lab-principles-card .psl-ptile.is-on:hover .psl-ptile-glyph {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.24);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-glyph {
+  background: rgba(180, 83, 9, 0.045);
+  border: 1px dashed rgba(180, 83, 9, 0.22);
+  color: #9A8F82;
+  --psl-glyph-fill: rgba(180, 83, 9, 0.08);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass:hover .psl-ptile-glyph {
+  border-color: rgba(180, 83, 9, 0.34);
+  color: #847463;
+}
+
+.psl-lab-principles-card .psl-ptile-glyph .psl-p-glyph {
+  display: block;
+  width: 36px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.psl-lab-principles-card .psl-ptile-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--psl-radius-pill) !important;
+  font-family: var(--psl-font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 140ms var(--psl-ease),
+    border-color 140ms var(--psl-ease),
+    color 140ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-on .psl-ptile-state {
+  background: var(--psl-accent-soft, #EEF3FF);
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  color: var(--psl-accent, #1D4ED8);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-state {
+  background: rgba(254, 243, 199, 0.78);
+  border: 1px solid rgba(180, 83, 9, 0.28);
+  color: #92400E;
+  font-family: var(--psl-font-sans);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.psl-lab-principles-card .psl-ptile-led {
+  width: 5px;
+  height: 5px;
+  border-radius: 50% !important;
+  flex-shrink: 0;
+  transition:
+    background-color 140ms var(--psl-ease),
+    border-color 140ms var(--psl-ease),
+    box-shadow 140ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-on .psl-ptile-led {
+  background: #2563EB;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-led {
+  background: #FEF3C7;
+  border: 1.4px solid #B45309;
+  box-shadow: none;
+}
+
+.psl-lab-principles-card .psl-ptile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.psl-lab-principles-card .psl-ptile-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.28;
+  color: var(--psl-ink);
+  word-break: break-word;
+  transition: color 140ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-title {
+  color: var(--psl-ink-muted);
+}
+
+.psl-lab-principles-card .psl-ptile-desc {
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.32;
+  color: #6B7280;
+  word-break: break-word;
+  transition: color 140ms var(--psl-ease);
+}
+
+.psl-lab-principles-card .psl-ptile.is-bypass .psl-ptile-desc {
+  color: #92400E;
+  font-weight: 500;
 }
 
 .psl-lab-shell .psl-vowel-box {
   flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding: 8px 9px;
-  gap: 5px;
+  gap: 6px;
 }
 
 .psl-lab-shell .psl-plot-box {
   flex: 1 1 auto;
+  min-height: 0;
   padding: 9px 10px;
   gap: 7px;
-  justify-content: space-between;
 }
 
 .psl-lab-shell .psl-ab-bar {
@@ -2539,21 +2854,27 @@ input[type="checkbox"].psl-switch:focus-visible {
 
 .psl-vowel-stage {
   position: relative;
+  flex: 1 1 auto;
   width: 100%;
+  min-height: 220px;
   background: var(--psl-bg-bar);
   border: 1px solid var(--psl-rule);
   border-radius: var(--psl-radius-sm) !important;
   overflow: hidden;
   cursor: crosshair;
+  touch-action: none;
 }
 
 .psl-vowel-stage canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
-  height: 220px;
+  height: 100%;
 }
 
 .psl-vowel-readout {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2581,6 +2902,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 }
 
 .psl-canvas-head {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2589,6 +2911,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 }
 
 .psl-canvas-legend {
+  flex-shrink: 0;
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
@@ -2626,6 +2949,10 @@ input[type="checkbox"].psl-switch:focus-visible {
 
 .psl-canvas-stage {
   position: relative;
+  flex: 1 1 auto;
+  min-height: 334px;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   background: #FCFBF8;
   border: 1px solid var(--psl-rule);
@@ -2633,10 +2960,96 @@ input[type="checkbox"].psl-switch:focus-visible {
   overflow: hidden;
 }
 
-.psl-canvas-stage canvas {
+.psl-plot-canvas-box {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 312px;
+  width: 100%;
+}
+
+.psl-plot-canvas-box canvas {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
-  height: 330px;
+  height: 100%;
+  touch-action: none;
+}
+
+.psl-plot-canvas-box canvas.is-pannable {
+  cursor: grab;
+}
+
+.psl-plot-canvas-box canvas.is-panning {
+  cursor: grabbing;
+}
+
+.psl-plot-nav {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 21px;
+  padding: 0 7px;
+  background: var(--psl-bg-bar);
+  border-top: 1px solid var(--psl-rule);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.psl-plot-nav-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 8px;
+  background: var(--psl-bg-subtle);
+  border: 1px solid var(--psl-rule);
+  border-radius: var(--psl-radius-pill) !important;
+  overflow: hidden;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.psl-plot-nav-thumb {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0%;
+  width: 100%;
+  background: rgba(140, 136, 127, 0.3);
+  border-radius: var(--psl-radius-pill) !important;
+  transition: background-color 120ms var(--psl-ease);
+}
+
+.psl-plot-nav-thumb.is-zoomed {
+  background: rgba(29, 78, 216, 0.56);
+  cursor: grab;
+}
+
+.psl-plot-nav-track:hover .psl-plot-nav-thumb.is-zoomed,
+.psl-plot-nav-track.is-dragging .psl-plot-nav-thumb.is-zoomed {
+  background: var(--psl-accent);
+}
+
+.psl-plot-nav-track.is-dragging .psl-plot-nav-thumb.is-zoomed {
+  cursor: grabbing;
+}
+
+.psl-plot-nav-meta {
+  flex-shrink: 0;
+  font-family: var(--psl-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: var(--psl-ink-faint);
+  white-space: nowrap;
+}
+
+.psl-plot-nav-meta.is-resettable {
+  color: var(--psl-accent);
+  cursor: pointer;
+}
+
+.psl-plot-nav-meta.is-resettable:hover {
+  text-decoration: underline;
 }
 
 /* Acoustic Parameter Readout Grid */
@@ -3388,7 +3801,7 @@ input[type="checkbox"].psl-switch:focus-visible {
 
 @media (max-width: 1040px) {
   .psl-lab-shell {
-    grid-template-columns: minmax(240px, 1fr) minmax(260px, 1fr);
+    grid-template-columns: minmax(260px, 1fr) minmax(260px, 1fr);
   }
 
   .psl-lab-col-right {
@@ -3405,8 +3818,22 @@ input[type="checkbox"].psl-switch:focus-visible {
     grid-column: auto;
   }
 
+  .psl-lab-principles-card .psl-pgrid {
+    grid-template-rows: auto;
+  }
+
   .psl-readout-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .psl-lab-principles-card .psl-pcard-head {
+    flex-wrap: wrap;
+  }
+
+  .psl-lab-principles-card .psl-pgrid {
+    gap: 6px;
   }
 }
 

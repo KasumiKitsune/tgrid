@@ -1,5 +1,11 @@
-import type { PhoneticsPrinciples } from 'klatt-lf-synth/dsp';
-import type { MultilingualGroundTruth, PhoneticsLanguage } from 'klatt-lf-synth/frontends';
+import type { AsyncSynthesisResult } from 'klatt-lf-synth/browser';
+import type { PhoneticsPrinciples, SynthesizePlanOptions } from 'klatt-lf-synth/dsp';
+import type {
+  MultilingualCompileInput,
+  MultilingualCompileOverrides,
+  MultilingualGroundTruth,
+  PhoneticsLanguage
+} from 'klatt-lf-synth/frontends';
 import type {
   MandarinCompileOverrides,
   MandarinGroundTruth,
@@ -23,6 +29,12 @@ export interface PendingDemoWrite {
   duration: number;
   label: string;
 }
+
+export declare function synthesizeUtteranceAsync(
+  inputObj: MultilingualCompileInput,
+  overrides?: MultilingualCompileOverrides,
+  options?: SynthesizePlanOptions
+): Promise<AsyncSynthesisResult & { truncated?: boolean; fullPlanDuration?: number }>;
 
 export declare function getLanguageF0RefBase(
   lang: PhoneticsLanguage | string,

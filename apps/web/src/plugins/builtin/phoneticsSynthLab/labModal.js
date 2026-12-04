@@ -5,16 +5,16 @@
  * Zero CS jargon in visible copy; pure phonetics terminology for teachers & students.
  */
 
-import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
+import {
+  DEFAULT_PRINCIPLES,
+  MAX_SYNTH_DURATION_SEC,
+  synthesizeFromPlan,
+} from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
+  compileMultilingualUtterance,
   getLanguageFrontend,
 } from 'klatt-lf-synth/frontends';
-import {
-  getLanguagePresets,
-  extractPresetInput,
-  extractPresetDisplaySub,
-} from 'klatt-lf-synth/presets';
 import {
   containsHanzi,
   installHanziResolver,
@@ -22,6 +22,7 @@ import {
 } from 'klatt-lf-synth/hanzi';
 import { synthesizeAsync, playPcm, stop, isPlaying } from 'klatt-lf-synth/browser';
 import { renderIcon } from './icons.js';
+import { renderPrincipleGlyph } from './principleIcons.js';
 
 installHanziResolver();
 
@@ -68,70 +69,6 @@ const LANG_META = Object.freeze({
   },
 });
 
-const CURATED_LAB_PRESET_IDS = Object.freeze({
-  zh: ['ba-pa', 'tian-qian', 'si-shi-xi', 'ni-hao', 'ban-bang', 'shuang-lv'],
-  ja: ['ja-u-contrast', 'ja-kite-kitte', 'ja-ame-pair', 'ja-kaki-gaki', 'ja-fu-hi-ha', 'ja-devoicing-trio'],
-  en: ['en-sheep-ship', 'en-pat-bat-spy', 'en-think-sink-fink', 'en-light-right', 'en-bait-bite-boy', 'en-banana-support'],
-});
-
-function getLabQuickExamples(lang) {
-  const normLang = normalizeLang(lang);
-  const presetPack = getLanguagePresets(normLang);
-  const groups = Array.isArray(presetPack?.presets) ? presetPack.presets : [];
-  const allItems = [];
-  const byId = new Map();
-  for (const grp of groups) {
-    for (const item of grp?.items || []) {
-      if (!item) continue;
-      allItems.push(item);
-      if (item.id) byId.set(item.id, item);
-    }
-  }
-
-  const picked = [];
-  const seen = new Set();
-  for (const id of CURATED_LAB_PRESET_IDS[normLang] || []) {
-    const found = byId.get(id);
-    if (found && !seen.has(found)) {
-      picked.push(found);
-      seen.add(found);
-    }
-  }
-  if (picked.length < 6) {
-    for (const grp of groups) {
-      if (picked.length >= 6) break;
-      const first = (grp?.items || []).find((it) => it && !seen.has(it));
-      if (first) {
-        picked.push(first);
-        seen.add(first);
-      }
-    }
-  }
-  if (picked.length < 6) {
-    for (const item of allItems) {
-      if (picked.length >= 6) break;
-      if (!seen.has(item)) {
-        picked.push(item);
-        seen.add(item);
-      }
-    }
-  }
-
-  return picked.slice(0, 6).map((item) => {
-    const input = String(extractPresetInput(item, normLang) || item.text || '').trim();
-    const rawSub = String(extractPresetDisplaySub(item, normLang) || '').trim();
-    const text = String(item.text || input).trim();
-    const sub = rawSub && rawSub !== text ? rawSub : '';
-    return {
-      id: String(item.id || ''),
-      text,
-      input,
-      sub,
-      title: String(item.title || text),
-    };
-  });
-}
-
 const PRINCIPLE_ITEMS = Object.freeze([
   {
     key: 'openPhaseBreath',
@@ -168,6 +105,278 @@ const PRINCIPLE_ITEMS = Object.freeze([
 function clampVal(v, lo, hi) {
   if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+const MAX_LONG_SYNTH_DURATION_SEC = 180.0;
+const LONG_CHUNK_PAD_SEC = 0.08;
+const LONG_CHUNK_XFADE_SEC = 0.006;
+
+function interpolatePlanKnot(a, b, targetT) {
+  if (!a) return { ...b, t: targetT };
+  if (!b || Math.abs(b.t - a.t) < 1e-9) return { ...a, t: targetT };
+  const u = clampVal((targetT - a.t) / (b.t - a.t), 0, 1);
+  const out = { t: targetT };
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const k of keys) {
+    if (k === 't') continue;
+    const va = a[k];
+    const vb = b[k];
+    if (typeof va === 'number' && typeof vb === 'number' && Number.isFinite(va) && Number.isFinite(vb)) {
+      out[k] = va + (vb - va) * u;
+    } else if (va !== undefined) {
+      out[k] = va;
+    } else if (vb !== undefined) {
+      out[k] = vb;
+    }
+  }
+  return out;
+}
+
+function chooseLongSynthSplitPoints(totalDur, groundTruth, maxChunkSec) {
+  const safeMax = Math.max(6.0, maxChunkSec);
+  const minStep = Math.min(8.0, safeMax * 0.45);
+  const phones = Array.isArray(groundTruth?.phones) ? groundTruth.phones : [];
+  const syllables = Array.isArray(groundTruth?.syllables) ? groundTruth.syllables : [];
+  const splits = [0];
+  let cur = 0;
+
+  while (totalDur - cur > safeMax) {
+    const winLo = cur + minStep;
+    const winHi = cur + safeMax;
+    let bestT = null;
+
+    // Priority 1: latest substantial silence pause midpoint inside [winLo, winHi]
+    for (let i = phones.length - 1; i >= 0; i--) {
+      const ph = phones[i];
+      if (!ph || ph.role !== 'silence') continue;
+      if ((Number(ph.xmax) || 0) - (Number(ph.xmin) || 0) < 0.03) continue;
+      const mid = (Number(ph.xmin) + Number(ph.xmax)) * 0.5;
+      if (mid >= winLo && mid <= winHi) {
+        bestT = mid;
+        break;
+      }
+    }
+
+    // Priority 2: latest stop_closure midpoint or syllable boundary inside [winLo, winHi]
+    if (bestT === null) {
+      for (let i = phones.length - 1; i >= 0; i--) {
+        const ph = phones[i];
+        if (!ph || ph.role !== 'stop_closure') continue;
+        const mid = (Number(ph.xmin) + Number(ph.xmax)) * 0.5;
+        if (mid >= winLo && mid <= winHi) {
+          bestT = mid;
+          break;
+        }
+      }
+    }
+
+    if (bestT === null) {
+      for (let i = syllables.length - 1; i >= 0; i--) {
+        const tEnd = Number(syllables[i]?.xmax);
+        if (Number.isFinite(tEnd) && tEnd >= winLo && tEnd <= winHi) {
+          bestT = tEnd;
+          break;
+        }
+      }
+    }
+
+    if (bestT === null || bestT <= cur + 1.0) {
+      bestT = Math.min(totalDur - 0.5, cur + safeMax * 0.88);
+    }
+    splits.push(bestT);
+    cur = bestT;
+  }
+
+  splits.push(totalDur);
+  return splits;
+}
+
+function slicePlanForWindow(plan, sortedKnots, extStart, extEnd, chunkIndex) {
+  const chunkDur = Math.max(0.05, extEnd - extStart);
+  const knots = [];
+
+  if (sortedKnots.length > 0) {
+    let lo = 0;
+    while (lo < sortedKnots.length && sortedKnots[lo].t < extStart - 1e-6) lo++;
+    if (lo === 0) {
+      knots.push({ ...sortedKnots[0], t: 0 });
+    } else if (lo >= sortedKnots.length) {
+      knots.push({ ...sortedKnots[sortedKnots.length - 1], t: 0 });
+    } else if (Math.abs(sortedKnots[lo].t - extStart) <= 1e-6) {
+      knots.push({ ...sortedKnots[lo], t: 0 });
+      lo++;
+    } else {
+      knots.push({ ...interpolatePlanKnot(sortedKnots[lo - 1], sortedKnots[lo], extStart), t: 0 });
+    }
+
+    let hi = lo;
+    while (hi < sortedKnots.length && sortedKnots[hi].t < extEnd - 1e-6) {
+      knots.push({ ...sortedKnots[hi], t: sortedKnots[hi].t - extStart });
+      hi++;
+    }
+
+    if (hi < sortedKnots.length) {
+      if (Math.abs(sortedKnots[hi].t - extEnd) <= 1e-6) {
+        knots.push({ ...sortedKnots[hi], t: chunkDur });
+      } else if (hi > 0) {
+        knots.push({ ...interpolatePlanKnot(sortedKnots[hi - 1], sortedKnots[hi], extEnd), t: chunkDur });
+      } else {
+        knots.push({ ...sortedKnots[0], t: chunkDur });
+      }
+    } else {
+      knots.push({ ...sortedKnots[sortedKnots.length - 1], t: chunkDur });
+    }
+  }
+
+  const landmarks = (plan.landmarks || [])
+    .filter((t) => Number.isFinite(t) && t >= extStart && t <= extEnd)
+    .map((t) => t - extStart);
+
+  const stopClosures = (plan.stopClosures || [])
+    .filter((sc) => sc && sc.end > extStart && sc.start < extEnd)
+    .map((sc) => ({
+      start: Math.max(0, sc.start - extStart),
+      end: Math.min(chunkDur, sc.end - extStart),
+    }))
+    .filter((sc) => sc.end > sc.start + 1e-5);
+
+  const consonants = (plan.consonants || [])
+    .filter((c) => c && Number(c.end) > extStart && Number(c.start) < extEnd)
+    .map((c) => {
+      const shifted = {
+        ...c,
+        start: Math.max(0, Number(c.start) - extStart),
+        end: Math.min(chunkDur, Number(c.end) - extStart),
+      };
+      if (typeof c.glideStart === 'number' && Number.isFinite(c.glideStart)) {
+        shifted.glideStart = clampVal(c.glideStart - extStart, shifted.start, shifted.end);
+      }
+      return shifted;
+    })
+    .filter((c) => c.end > c.start + 1e-5);
+
+  return {
+    ...plan,
+    duration: chunkDur,
+    seed: ((plan.seed ?? 202604) + chunkIndex * 7919) | 0,
+    knots,
+    landmarks,
+    stopClosures,
+    consonants,
+  };
+}
+
+/**
+ * Synthesize arbitrarily long utterances (up to 180 s) without hitting the
+ * 25 s single-pass cap (`MAX_SYNTH_DURATION_SEC`) in `klatt-lf-synth/dsp`.
+ * Short utterances (<= ~24.9 s) delegate directly to `synthesizeAsync`.
+ */
+export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options = {}) {
+  installHanziResolver();
+  const safeOpts = {
+    sampleRate: options.sampleRate ?? 24000,
+    oversample: options.oversample ?? 4,
+    principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+  };
+  const compiled = compileMultilingualUtterance(inputObj, overrides);
+  const fullPlanDur = Math.max(0.05, Number(compiled?.plan?.duration) || 0.5);
+  const singlePassLimit = Math.max(5.0, (Number(MAX_SYNTH_DURATION_SEC) || 25.0) - 0.1);
+
+  if (fullPlanDur <= singlePassLimit) {
+    const res = await synthesizeAsync(inputObj, overrides, safeOpts);
+    return { ...res, truncated: false, fullPlanDuration: fullPlanDur };
+  }
+
+  const targetDur = Math.min(fullPlanDur, MAX_LONG_SYNTH_DURATION_SEC);
+  const truncated = fullPlanDur > MAX_LONG_SYNTH_DURATION_SEC + 1e-3;
+  const maxChunkSec = Math.max(6.0, singlePassLimit - 2.0 * LONG_CHUNK_PAD_SEC - 1.5);
+  const splits = chooseLongSynthSplitPoints(targetDur, compiled.groundTruth, maxChunkSec);
+  const sortedKnots = Array.isArray(compiled.plan.knots)
+    ? compiled.plan.knots.slice().sort((a, b) => a.t - b.t)
+    : [];
+
+  const sr = Math.round(clampVal(Number(safeOpts.sampleRate) || 24000, 16000, 96000));
+  const totalSamples = Math.max(64, Math.round(targetDur * sr));
+  const outPcm = new Float32Array(totalSamples);
+  const xfadeN = Math.max(1, Math.round(LONG_CHUNK_XFADE_SEC * sr));
+
+  const mergedTimes = [];
+  const mergedF0 = [];
+  const mergedF1 = [];
+  const mergedF2 = [];
+  const mergedF3 = [];
+  let lastCurveT = -1;
+
+  for (let cIdx = 0; cIdx < splits.length - 1; cIdx++) {
+    await new Promise((r) => setTimeout(r, 0));
+    const t0 = splits[cIdx];
+    const t1 = splits[cIdx + 1];
+    const hasPrev = cIdx > 0;
+    const hasNext = cIdx < splits.length - 2;
+    const extStart = hasPrev ? Math.max(0, t0 - LONG_CHUNK_PAD_SEC) : 0;
+    const extEnd = hasNext ? Math.min(targetDur, t1 + LONG_CHUNK_PAD_SEC) : targetDur;
+
+    const chunkPlan = slicePlanForWindow(compiled.plan, sortedKnots, extStart, extEnd, cIdx);
+    const chunkSynth = synthesizeFromPlan(chunkPlan, safeOpts);
+
+    const outStartIdx = Math.round(t0 * sr);
+    const splitEndIdx = Math.round(t1 * sr);
+    const outEndIdx = hasNext ? Math.min(totalSamples, splitEndIdx + xfadeN) : totalSamples;
+    const srcOffset = Math.round((t0 - extStart) * sr);
+    const cPcm = chunkSynth.pcm;
+
+    for (let outIdx = outStartIdx; outIdx < outEndIdx; outIdx++) {
+      const srcIdx = srcOffset + (outIdx - outStartIdx);
+      const sample = srcIdx >= 0 && srcIdx < cPcm.length ? cPcm[srcIdx] : 0;
+      const inPos = outIdx - outStartIdx;
+      if (hasPrev && inPos < xfadeN) {
+        const wIn = 0.5 * (1 - Math.cos((Math.PI * inPos) / xfadeN));
+        outPcm[outIdx] += sample * wIn;
+      } else if (hasNext && outIdx >= splitEndIdx) {
+        const outPos = outIdx - splitEndIdx;
+        const wOut = 0.5 * (1 + Math.cos((Math.PI * outPos) / xfadeN));
+        outPcm[outIdx] = sample * wOut;
+      } else {
+        outPcm[outIdx] = sample;
+      }
+    }
+
+    const cCurves = chunkSynth.curves;
+    if (cCurves && Array.isArray(cCurves.times)) {
+      for (let i = 0; i < cCurves.times.length; i++) {
+        const origT = extStart + cCurves.times[i];
+        if (origT < t0 - 1e-4) continue;
+        if (hasNext && origT > t1 + 1e-4) break;
+        if (origT > targetDur + 1e-4) break;
+        if (origT <= lastCurveT + 1e-4) continue;
+        lastCurveT = origT;
+        mergedTimes.push(Number(Math.min(targetDur, origT).toFixed(4)));
+        mergedF0.push(cCurves.f0[i]);
+        mergedF1.push(cCurves.f1[i]);
+        mergedF2.push(cCurves.f2[i]);
+        mergedF3.push(cCurves.f3[i]);
+      }
+    }
+  }
+
+  return {
+    pcm: outPcm,
+    sampleRate: sr,
+    duration: outPcm.length / sr,
+    curves: {
+      times: mergedTimes,
+      f0: mergedF0,
+      f1: mergedF1,
+      f2: mergedF2,
+      f3: mergedF3,
+    },
+    plan: compiled.plan,
+    groundTruth: compiled.groundTruth,
+    tokens: compiled.tokens,
+    meta: compiled.meta,
+    truncated,
+    fullPlanDuration: fullPlanDur,
+  };
 }
 
 function escapeHtml(str) {
@@ -720,7 +929,7 @@ export async function writeDemoReferenceTiers(ctx, groundTruth, duration, expect
 export async function importDemoToCanvas(ctx, inputObj, overrides, principles, onPendingWrite) {
   installHanziResolver();
   const lang = normalizeLang(overrides?.lang);
-  const synth = await synthesizeAsync(inputObj, { ...overrides, lang }, {
+  const synth = await synthesizeUtteranceAsync(inputObj, { ...overrides, lang }, {
     sampleRate: 44100,
     oversample: 4,
     principles,
@@ -1087,12 +1296,11 @@ const VOWEL_SPACE_SPECS = Object.freeze({
 
 function drawVowelCanvas(canvas, state) {
   const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
-  const cssW = Math.max(240, canvas.clientWidth || 326);
-  const cssH = 220;
+  const host = canvas.parentElement || canvas;
+  const cssW = Math.max(240, Math.round(host.clientWidth || canvas.clientWidth || 326));
+  const cssH = Math.max(200, Math.round(host.clientHeight || canvas.clientHeight || 220));
   const pxW = Math.round(cssW * dpr);
   const pxH = Math.round(cssH * dpr);
-  canvas.style.width = '100%';
-  canvas.style.height = `${cssH}px`;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
@@ -1410,7 +1618,7 @@ function drawVowelCanvas(canvas, state) {
   g.stroke();
 
   g.restore(); // end plot clip
-  return { pad, plotW, plotH, cxBase, cyBase, bounds: { f1Min, f1Max, f2Left, f2Right }, points: plottedPoints };
+  return { cssW, cssH, pad, plotW, plotH, cxBase, cyBase, bounds: { f1Min, f1Max, f2Left, f2Right }, points: plottedPoints };
   } finally {
     g.restore();
   }
@@ -1420,21 +1628,44 @@ function drawVowelCanvas(canvas, state) {
 // Waveform + Phoneme Shading + Events + F0 / F1-F3 + Host Measured Overlay Canvas
 // ---------------------------------------------------------------------------
 
-function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
+function computeNiceTimeTicks(viewStart, viewEnd, plotW) {
+  const span = Math.max(1e-4, viewEnd - viewStart);
+  const targetCount = Math.max(3, Math.min(8, Math.floor(plotW / 74)));
+  const candidates = [0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20];
+  let step = candidates[candidates.length - 1];
+  for (const c of candidates) {
+    if (span / c <= targetCount) {
+      step = c;
+      break;
+    }
+  }
+  const decimals = step < 0.01 ? 3 : step < 1 ? 2 : 1;
+  const firstIdx = Math.ceil(viewStart / step - 1e-9);
+  const lastIdx = Math.floor(viewEnd / step + 1e-9);
+  const ticks = [];
+  for (let i = firstIdx; i <= lastIdx; i++) {
+    const t = i * step;
+    if (t >= viewStart - 1e-9 && t <= viewEnd + 1e-9) {
+      ticks.push(Math.max(0, t));
+    }
+  }
+  return { ticks, decimals, step };
+}
+
+function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis, viewRange = null) {
   const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
-  const cssW = Math.max(320, canvas.clientWidth || 480);
-  const cssH = 330;
+  const host = canvas.parentElement || canvas;
+  const cssW = Math.max(320, Math.round(host.clientWidth || canvas.clientWidth || 480));
+  const cssH = Math.max(300, Math.round(host.clientHeight || canvas.clientHeight || 330));
   const pxW = Math.round(cssW * dpr);
   const pxH = Math.round(cssH * dpr);
-  canvas.style.width = '100%';
-  canvas.style.height = `${cssH}px`;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
   }
 
   const g = canvas.getContext('2d');
-  if (!g) return;
+  if (!g) return null;
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, pxW, pxH);
   g.save();
@@ -1449,321 +1680,444 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText('正在合成声学轨迹…', cssW / 2, cssH / 2);
-      return;
+      return null;
     }
 
-  const pad = { left: 42, right: 38, top: 20, bottom: 22 };
-  const plotW = cssW - pad.left - pad.right;
-  const waveTop = pad.top;
-  const waveH = 104;
-  const gapY = 22;
-  const trackTop = waveTop + waveH + gapY;
-  const trackH = cssH - trackTop - pad.bottom;
-  const dur = Math.max(0.05, synth.duration || 0.5);
+    const pad = { left: 42, right: 38, top: 20, bottom: 22 };
+    const plotW = Math.max(80, cssW - pad.left - pad.right);
+    const gapY = 22;
+    const availH = Math.max(160, cssH - pad.top - pad.bottom - gapY);
+    const waveTop = pad.top;
+    const waveH = Math.round(clampVal(availH * 0.37, 94, 148));
+    const trackTop = waveTop + waveH + gapY;
+    const trackH = Math.max(80, cssH - trackTop - pad.bottom);
+    const dur = Math.max(0.05, synth.duration || 0.5);
 
-  const xOfT = (t) => pad.left + clampVal(t / dur, 0, 1) * plotW;
+    const viewStart = clampVal(Number(viewRange?.start) || 0, 0, dur);
+    const rawEnd = Number.isFinite(Number(viewRange?.end)) && Number(viewRange?.end) > 0 ? Number(viewRange.end) : dur;
+    const viewEnd = clampVal(rawEnd, Math.min(dur, viewStart + 0.005), dur);
+    const viewSpan = Math.max(1e-4, viewEnd - viewStart);
 
-  // --- Top Region: Phoneme Background Bands + Waveform + Key Acoustic Events ---
-  const phones = synth.groundTruth?.phones || [];
-  let shadeIdx = 0;
-  for (const ph of phones) {
-    const x1 = xOfT(ph.xmin);
-    const x2 = xOfT(ph.xmax);
-    const w = Math.max(0, x2 - x1);
-    if (w < 1) continue;
-    if (ph.role !== 'silence') {
-      const fills = {
-        vowel: 'rgba(29, 78, 216, 0.065)',
-        devoiced_vowel: 'rgba(100, 116, 139, 0.07)',
-        aspiration: 'rgba(217, 119, 6, 0.09)',
-        stop_release: 'rgba(217, 119, 6, 0.09)',
-        coda_stop_release: 'rgba(217, 119, 6, 0.09)',
-        voiced_stop: 'rgba(217, 119, 6, 0.065)',
-        coda_voiced_stop: 'rgba(217, 119, 6, 0.065)',
-        fricative: 'rgba(147, 51, 234, 0.08)',
-        voiced_fricative: 'rgba(147, 51, 234, 0.065)',
-        coda_fricative: 'rgba(147, 51, 234, 0.08)',
-        coda_voiced_fricative: 'rgba(147, 51, 234, 0.065)',
-        affricate_release: 'rgba(147, 51, 234, 0.08)',
-        voiced_affricate: 'rgba(147, 51, 234, 0.065)',
-        coda_nasal: 'rgba(21, 128, 61, 0.085)',
-        moraic_nasal: 'rgba(21, 128, 61, 0.085)',
-        coda_lateral: 'rgba(21, 128, 61, 0.075)',
-        coda_approximant: 'rgba(21, 128, 61, 0.075)',
-        sonorant_initial: 'rgba(21, 128, 61, 0.075)',
-        tap: 'rgba(13, 148, 136, 0.09)',
-        stop_closure: 'rgba(100, 116, 139, 0.08)',
-      };
-      g.fillStyle = fills[ph.role] || (shadeIdx % 2 === 0 ? 'rgba(20,20,19,0.035)' : 'rgba(20,20,19,0.015)');
-      g.fillRect(x1, waveTop, w, waveH);
-      shadeIdx++;
+    const xOfT = (t) => pad.left + ((t - viewStart) / viewSpan) * plotW;
+
+    // --- Top Region: Phoneme Background Bands + Waveform + Key Acoustic Events ---
+    const phones = synth.groundTruth?.phones || [];
+    const fills = {
+      vowel: 'rgba(29, 78, 216, 0.065)',
+      devoiced_vowel: 'rgba(100, 116, 139, 0.07)',
+      aspiration: 'rgba(217, 119, 6, 0.09)',
+      stop_release: 'rgba(217, 119, 6, 0.09)',
+      coda_stop_release: 'rgba(217, 119, 6, 0.09)',
+      voiced_stop: 'rgba(217, 119, 6, 0.065)',
+      coda_voiced_stop: 'rgba(217, 119, 6, 0.065)',
+      fricative: 'rgba(147, 51, 234, 0.08)',
+      voiced_fricative: 'rgba(147, 51, 234, 0.065)',
+      coda_fricative: 'rgba(147, 51, 234, 0.08)',
+      coda_voiced_fricative: 'rgba(147, 51, 234, 0.065)',
+      affricate_release: 'rgba(147, 51, 234, 0.08)',
+      voiced_affricate: 'rgba(147, 51, 234, 0.065)',
+      coda_nasal: 'rgba(21, 128, 61, 0.085)',
+      moraic_nasal: 'rgba(21, 128, 61, 0.085)',
+      coda_lateral: 'rgba(21, 128, 61, 0.075)',
+      coda_approximant: 'rgba(21, 128, 61, 0.075)',
+      sonorant_initial: 'rgba(21, 128, 61, 0.075)',
+      tap: 'rgba(13, 148, 136, 0.09)',
+      stop_closure: 'rgba(100, 116, 139, 0.08)',
+    };
+
+    g.save();
+    g.beginPath();
+    g.rect(pad.left, waveTop, plotW, waveH);
+    g.clip();
+
+    let shadeIdx = 0;
+    let lastDivX = -100;
+    g.font = '600 10px "TGrid IPA Sans", "Inter", system-ui, sans-serif';
+    for (const ph of phones) {
+      if (ph.xmax <= viewStart || ph.xmin >= viewEnd) continue;
+      const rawX1 = xOfT(ph.xmin);
+      const rawX2 = xOfT(ph.xmax);
+      const rx1 = Math.max(pad.left, rawX1);
+      const rx2 = Math.min(pad.left + plotW, rawX2);
+      const w = rx2 - rx1;
+      if (w < 0.5) continue;
+
+      if (ph.role !== 'silence') {
+        g.fillStyle = fills[ph.role] || (shadeIdx % 2 === 0 ? 'rgba(20,20,19,0.035)' : 'rgba(20,20,19,0.015)');
+        g.fillRect(rx1, waveTop, w, waveH);
+        shadeIdx++;
+      }
+
+      // Subtle vertical divider (thinned when dense so long utterances stay clean)
+      if (rawX1 > pad.left + 1 && rawX1 < pad.left + plotW - 1 && rawX1 - lastDivX >= 4) {
+        lastDivX = rawX1;
+        g.strokeStyle = 'rgba(140, 136, 127, 0.25)';
+        g.lineWidth = 1;
+        g.beginPath();
+        g.moveTo(Math.round(rawX1) + 0.5, waveTop);
+        g.lineTo(Math.round(rawX1) + 0.5, waveTop + waveH);
+        g.stroke();
+      }
+
+      // Phoneme label (only draw when cell is wide enough for the text)
+      if (ph.text && w >= 14) {
+        const textW = g.measureText(ph.text).width;
+        if (w >= textW + 4) {
+          g.fillStyle = '#44403C';
+          g.textAlign = 'center';
+          g.textBaseline = 'top';
+          g.fillText(ph.text, rx1 + w * 0.5, waveTop + 3);
+        }
+      }
     }
-    // Subtle vertical divider
-    g.strokeStyle = 'rgba(140, 136, 127, 0.25)';
+
+    const waveMid = waveTop + waveH * 0.54;
+    g.strokeStyle = 'rgba(140, 136, 127, 0.35)';
     g.lineWidth = 1;
     g.beginPath();
-    g.moveTo(Math.round(x1) + 0.5, waveTop);
-    g.lineTo(Math.round(x1) + 0.5, waveTop + waveH);
+    g.moveTo(pad.left, Math.round(waveMid) + 0.5);
+    g.lineTo(pad.left + plotW, Math.round(waveMid) + 0.5);
     g.stroke();
 
-    // Phoneme label
-    if (ph.text && w >= 14) {
-      g.fillStyle = '#44403C';
-      g.font = '600 10px "TGrid IPA Sans", "Inter", system-ui, sans-serif';
-      g.textAlign = 'center';
-      g.textBaseline = 'top';
-      g.fillText(ph.text, x1 + w * 0.5, waveTop + 3);
+    // Waveform strictly within [viewStart, viewEnd]
+    const pcm = synth.pcm;
+    const totalN = pcm.length;
+    const sr = synth.sampleRate || totalN / dur;
+    const sStart = clampVal(Math.floor((viewStart / dur) * totalN), 0, Math.max(0, totalN - 1));
+    const sEnd = clampVal(Math.ceil((viewEnd / dur) * totalN), Math.min(totalN, sStart + 1), totalN);
+    const visN = Math.max(1, sEnd - sStart);
+    const cols = Math.max(1, Math.floor(plotW));
+    const ampH = waveH * 0.40;
+
+    if (visN <= cols * 2.5) {
+      // High-zoom polyline reveals individual glottal cycles & stop bursts crisply
+      g.strokeStyle = '#1E3A8A';
+      g.lineWidth = 1.25;
+      g.lineJoin = 'round';
+      g.beginPath();
+      const firstI = Math.max(0, sStart - 1);
+      const lastI = Math.min(totalN - 1, sEnd);
+      for (let i = firstI; i <= lastI; i++) {
+        const x = xOfT(i / sr);
+        const y = waveMid - pcm[i] * ampH;
+        if (i === firstI) g.moveTo(x, y);
+        else g.lineTo(x, y);
+      }
+      g.stroke();
+    } else {
+      // Per-pixel-column min/max envelope over visible slice
+      g.fillStyle = '#1E3A8A';
+      let prevTop = null;
+      let prevBot = null;
+      for (let c = 0; c < cols; c++) {
+        const i0 = sStart + Math.floor((c / cols) * visN);
+        const i1 = Math.max(i0 + 1, sStart + Math.floor(((c + 1) / cols) * visN));
+        let mn = 1;
+        let mx = -1;
+        for (let i = i0; i < i1 && i < totalN; i++) {
+          const v = pcm[i];
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+        let yTop = waveMid - mx * ampH;
+        let yBot = waveMid - mn * ampH;
+        if (prevTop !== null && prevBot !== null) {
+          if (yTop > prevBot) yTop = prevBot;
+          if (yBot < prevTop) yBot = prevTop;
+        }
+        prevTop = waveMid - mx * ampH;
+        prevBot = waveMid - mn * ampH;
+        const h = Math.max(1, yBot - yTop);
+        g.fillRect(pad.left + c, yTop, 1, h);
+      }
     }
-  }
 
-  // Wave frame & zero line
-  g.strokeStyle = '#D3CFC5';
-  g.lineWidth = 1;
-  g.strokeRect(pad.left + 0.5, waveTop + 0.5, plotW - 1, waveH - 1);
-
-  const waveMid = waveTop + waveH * 0.54;
-  g.strokeStyle = 'rgba(140, 136, 127, 0.35)';
-  g.beginPath();
-  g.moveTo(pad.left, Math.round(waveMid) + 0.5);
-  g.lineTo(pad.left + plotW, Math.round(waveMid) + 0.5);
-  g.stroke();
-
-  // Waveform min/max envelope per pixel column
-  const pcm = synth.pcm;
-  const totalN = pcm.length;
-  const cols = Math.max(1, Math.floor(plotW));
-  const ampH = waveH * 0.40;
-
-  g.fillStyle = '#1E3A8A';
-  g.strokeStyle = '#1D4ED8';
-  g.lineWidth = 1;
-  for (let c = 0; c < cols; c++) {
-    const i0 = Math.floor((c / cols) * totalN);
-    const i1 = Math.max(i0 + 1, Math.floor(((c + 1) / cols) * totalN));
-    let mn = 1;
-    let mx = -1;
-    for (let i = i0; i < i1 && i < totalN; i++) {
-      const v = pcm[i];
-      if (v < mn) mn = v;
-      if (v > mx) mx = v;
+    // Key acoustic event vertical lines (clipped & density-thinned)
+    const events = synth.groundTruth?.events || [];
+    const visibleEvents = [];
+    let lastEvtLineX = -100;
+    for (const ev of events) {
+      if (ev.kind !== '除阻' && ev.kind !== '浊音起振') continue;
+      if (ev.t < viewStart || ev.t > viewEnd) continue;
+      const ex = xOfT(ev.t);
+      const isRelease = ev.kind === '除阻';
+      visibleEvents.push({ ex, isRelease });
+      if (ex - lastEvtLineX < 3) continue;
+      lastEvtLineX = ex;
+      g.save();
+      g.strokeStyle = isRelease ? '#DC2626' : '#0D9488';
+      g.lineWidth = 1.1;
+      g.setLineDash(isRelease ? [3, 2] : [2, 2]);
+      g.beginPath();
+      g.moveTo(Math.round(ex) + 0.5, waveTop);
+      g.lineTo(Math.round(ex) + 0.5, waveTop + waveH);
+      g.stroke();
+      g.restore();
     }
-    const yTop = waveMid - mx * ampH;
-    const yBot = waveMid - mn * ampH;
-    const h = Math.max(1, yBot - yTop);
-    g.fillRect(pad.left + c, yTop, 1, h);
-  }
 
-  // Key acoustic event markers (除阻 / 浊音起振)
-  const events = synth.groundTruth?.events || [];
-  let lastEvtLabelX = -100;
-  for (const ev of events) {
-    if (ev.kind !== '除阻' && ev.kind !== '浊音起振') continue;
-    const ex = xOfT(ev.t);
-    const isRelease = ev.kind === '除阻';
-    g.save();
-    g.strokeStyle = isRelease ? '#DC2626' : '#0D9488';
-    g.lineWidth = 1.1;
-    g.setLineDash(isRelease ? [3, 2] : [2, 2]);
-    g.beginPath();
-    g.moveTo(Math.round(ex) + 0.5, waveTop);
-    g.lineTo(Math.round(ex) + 0.5, waveTop + waveH);
-    g.stroke();
-    g.restore();
+    g.restore(); // end wave region clip
 
-    if (ex - lastEvtLabelX >= 28) {
-      lastEvtLabelX = ex;
-      g.fillStyle = isRelease ? '#B91C1C' : '#0F766E';
+    // Event top labels (outside waveTop, thinned so labels never collide)
+    let lastEvtLabelX = -100;
+    for (const ev of visibleEvents) {
+      if (ev.ex < pad.left + 10 || ev.ex > pad.left + plotW - 10) continue;
+      if (ev.ex - lastEvtLabelX < 28) continue;
+      lastEvtLabelX = ev.ex;
+      g.fillStyle = ev.isRelease ? '#B91C1C' : '#0F766E';
       g.font = '600 9.5px "Noto Sans SC", system-ui, sans-serif';
       g.textAlign = 'center';
       g.textBaseline = 'bottom';
-      g.fillText(isRelease ? '除阻' : '起振', ex, waveTop - 3);
+      g.fillText(ev.isRelease ? '除阻' : '起振', ev.ex, waveTop - 3);
     }
-  }
 
-  // Top section left label
-  g.fillStyle = '#57544D';
-  g.font = '600 10px "Noto Sans SC", system-ui, sans-serif';
-  g.textAlign = 'right';
-  g.textBaseline = 'middle';
-  g.fillText('波形', pad.left - 6, waveMid);
+    // Wave frame
+    g.strokeStyle = '#D3CFC5';
+    g.lineWidth = 1;
+    g.strokeRect(pad.left + 0.5, waveTop + 0.5, plotW - 1, waveH - 1);
 
-  // --- Bottom Region: Theoretical F1-F3 + F0 + Optional Host Measured Overlay ---
-  g.fillStyle = '#FFFFFF';
-  g.fillRect(pad.left, trackTop, plotW, trackH);
-  g.strokeStyle = '#D3CFC5';
-  g.lineWidth = 1;
-  g.strokeRect(pad.left + 0.5, trackTop + 0.5, plotW - 1, trackH - 1);
-
-  const fMaxFormant = 4200;
-  let peakF0 = 0;
-  let floorF0 = Infinity;
-  if (Array.isArray(synth.curves?.f0)) {
-    for (let i = 0; i < synth.curves.f0.length; i++) {
-      const v = synth.curves.f0[i];
-      if (Number.isFinite(v) && v > 0) {
-        if (v > peakF0) peakF0 = v;
-        if (v < floorF0) floorF0 = v;
-      }
-    }
-  }
-  if (showHostAnalysis && hostAnalysis && Array.isArray(hostAnalysis.pitchTrack)) {
-    for (let i = 0; i < hostAnalysis.pitchTrack.length; i++) {
-      const pt = hostAnalysis.pitchTrack[i];
-      const v = pt?.f0 ?? pt?.hz ?? 0;
-      if (Number.isFinite(v) && v > 0) {
-        if (v > peakF0) peakF0 = v;
-        if (v < floorF0) floorF0 = v;
-      }
-    }
-  }
-  const baseFMinF0 = synth.meta?.voice === 'male' ? 60 : 100;
-  const baseFMaxF0 = synth.meta?.voice === 'male' ? 280 : 420;
-  const fMinF0 = floorF0 < baseFMinF0 ? Math.max(40, Math.floor((floorF0 * 0.9) / 10) * 10) : baseFMinF0;
-  const fMaxF0 = peakF0 > baseFMaxF0 - 15 ? Math.ceil((peakF0 * 1.12) / 20) * 20 : baseFMaxF0;
-  const yOfFormant = (hz) => trackTop + trackH - clampVal(hz / fMaxFormant, 0, 1) * trackH;
-  const yOfF0 = (hz) => trackTop + trackH - clampVal((hz - fMinF0) / (fMaxF0 - fMinF0), 0, 1) * trackH;
-
-  // Horizontal grid for formant frequency (left axis) & F0 ticks (right axis)
-  g.strokeStyle = '#ECE9E1';
-  g.lineWidth = 1;
-  for (const hz of [1000, 2000, 3000, 4000]) {
-    const y = Math.round(yOfFormant(hz)) + 0.5;
-    g.beginPath();
-    g.moveTo(pad.left, y);
-    g.lineTo(pad.left + plotW, y);
-    g.stroke();
-
-    g.fillStyle = '#767269';
-    g.font = '9.5px "JetBrains Mono", Consolas, monospace';
+    // Top section left label
+    g.fillStyle = '#57544D';
+    g.font = '600 10px "Noto Sans SC", system-ui, sans-serif';
     g.textAlign = 'right';
     g.textBaseline = 'middle';
-    g.fillText(`${hz / 1000}k`, pad.left - 5, y);
-  }
+    g.fillText('波形', pad.left - 6, waveMid);
 
-  // Right axis F0 scale ticks
-  const f0Mid = Math.round((fMinF0 + fMaxF0) * 0.5);
-  for (const hz of [fMinF0, f0Mid, fMaxF0]) {
-    const y = yOfF0(hz);
-    g.fillStyle = '#1D4ED8';
-    g.font = '9.5px "JetBrains Mono", Consolas, monospace';
-    g.textAlign = 'left';
-    g.textBaseline = 'middle';
-    g.fillText(`${hz}`, pad.left + plotW + 5, clampVal(y, trackTop + 6, trackTop + trackH - 6));
-  }
+    // --- Bottom Region: Theoretical F1-F3 + F0 + Optional Host Measured Overlay ---
+    g.fillStyle = '#FFFFFF';
+    g.fillRect(pad.left, trackTop, plotW, trackH);
+    g.strokeStyle = '#D3CFC5';
+    g.lineWidth = 1;
+    g.strokeRect(pad.left + 0.5, trackTop + 0.5, plotW - 1, trackH - 1);
 
-  // Axis headers
-  g.fillStyle = '#57544D';
-  g.font = '600 9.5px "Noto Sans SC", system-ui, sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'bottom';
-  g.fillText('共振峰 (Hz)', pad.left, trackTop - 4);
-  g.fillStyle = '#1D4ED8';
-  g.textAlign = 'right';
-  g.fillText('基频 F0 (Hz)', pad.left + plotW, trackTop - 4);
+    const fMaxFormant = 4200;
+    let peakF0 = 0;
+    let floorF0 = Infinity;
+    if (Array.isArray(synth.curves?.f0)) {
+      for (let i = 0; i < synth.curves.f0.length; i++) {
+        const v = synth.curves.f0[i];
+        if (Number.isFinite(v) && v > 0) {
+          if (v > peakF0) peakF0 = v;
+          if (v < floorF0) floorF0 = v;
+        }
+      }
+    }
+    if (showHostAnalysis && hostAnalysis && Array.isArray(hostAnalysis.pitchTrack)) {
+      for (let i = 0; i < hostAnalysis.pitchTrack.length; i++) {
+        const pt = hostAnalysis.pitchTrack[i];
+        const v = pt?.f0 ?? pt?.hz ?? 0;
+        if (Number.isFinite(v) && v > 0) {
+          if (v > peakF0) peakF0 = v;
+          if (v < floorF0) floorF0 = v;
+        }
+      }
+    }
+    const baseFMinF0 = synth.meta?.voice === 'male' ? 60 : 100;
+    const baseFMaxF0 = synth.meta?.voice === 'male' ? 280 : 420;
+    const fMinF0 = floorF0 < baseFMinF0 ? Math.max(40, Math.floor((floorF0 * 0.9) / 10) * 10) : baseFMinF0;
+    const fMaxF0 = peakF0 > baseFMaxF0 - 15 ? Math.ceil((peakF0 * 1.12) / 20) * 20 : baseFMaxF0;
+    const yOfFormant = (hz) => trackTop + trackH - clampVal(hz / fMaxFormant, 0, 1) * trackH;
+    const yOfF0 = (hz) => trackTop + trackH - clampVal((hz - fMinF0) / (fMaxF0 - fMinF0), 0, 1) * trackH;
 
-  const curves = synth.curves;
-  if (curves && Array.isArray(curves.times) && curves.times.length > 1) {
-    const drawCurve = (vals, color, lineWidth, yMapper, voicedOnly = true) => {
-      g.save();
-      g.strokeStyle = color;
-      g.lineWidth = lineWidth;
-      g.lineJoin = 'round';
-      g.lineCap = 'round';
+    // Horizontal grid for formant frequency (left axis) & F0 ticks (right axis)
+    g.strokeStyle = '#ECE9E1';
+    g.lineWidth = 1;
+    for (const hz of [1000, 2000, 3000, 4000]) {
+      const y = Math.round(yOfFormant(hz)) + 0.5;
       g.beginPath();
-      let started = false;
-      for (let i = 0; i < curves.times.length; i++) {
-        const isVoiced = curves.f0[i] > 10;
-        const v = vals[i];
-        if ((voicedOnly && !isVoiced) || !Number.isFinite(v) || v <= 0) {
-          started = false;
-          continue;
-        }
-        const x = xOfT(curves.times[i]);
-        const y = yMapper(v);
-        if (!started) {
-          g.moveTo(x, y);
-          started = true;
-        } else {
-          g.lineTo(x, y);
-        }
-      }
+      g.moveTo(pad.left, y);
+      g.lineTo(pad.left + plotW, y);
       g.stroke();
-      g.restore();
-    };
 
-    // Theoretical F1, F2, F3
-    drawCurve(curves.f1, '#DC2626', 1.8, yOfFormant, true);
-    drawCurve(curves.f2, '#D97706', 1.8, yOfFormant, true);
-    drawCurve(curves.f3, '#059669', 1.5, yOfFormant, true);
-
-    // Theoretical F0
-    drawCurve(curves.f0, '#1D4ED8', 2.0, yOfF0, true);
-  }
-
-  // Optional T·Grid host measured overlay
-  if (showHostAnalysis && hostAnalysis) {
-    const offset = Number(hostAnalysis.offset) || 0;
-    // Measured formants as crisp hollow/filled dots
-    const fColors = ['#991B1B', '#92400E', '#065F46'];
-    const fTrack = Array.isArray(hostAnalysis.formantTrack) ? hostAnalysis.formantTrack : [];
-    for (const frame of fTrack) {
-      const t = frame.t - offset;
-      if (t < 0 || t > dur) continue;
-      const x = xOfT(t);
-      const freqs = Array.isArray(frame.freqs) ? frame.freqs : [];
-      for (let fi = 0; fi < Math.min(3, freqs.length); fi++) {
-        const hz = freqs[fi];
-        if (!Number.isFinite(hz) || hz <= 50 || hz > fMaxFormant) continue;
-        const y = yOfFormant(hz);
-        g.fillStyle = fColors[fi];
-        g.beginPath();
-        g.arc(x, y, 2.0, 0, Math.PI * 2);
-        g.fill();
-      }
+      g.fillStyle = '#767269';
+      g.font = '9.5px "JetBrains Mono", Consolas, monospace';
+      g.textAlign = 'right';
+      g.textBaseline = 'middle';
+      g.fillText(`${hz / 1000}k`, pad.left - 5, y);
     }
 
-    // Measured F0 as high-contrast dashed line
-    const pTrack = Array.isArray(hostAnalysis.pitchTrack) ? hostAnalysis.pitchTrack : [];
+    // Right axis F0 scale ticks
+    const f0Mid = Math.round((fMinF0 + fMaxF0) * 0.5);
+    for (const hz of [fMinF0, f0Mid, fMaxF0]) {
+      const y = yOfF0(hz);
+      g.fillStyle = '#1D4ED8';
+      g.font = '9.5px "JetBrains Mono", Consolas, monospace';
+      g.textAlign = 'left';
+      g.textBaseline = 'middle';
+      g.fillText(`${hz}`, pad.left + plotW + 5, clampVal(y, trackTop + 6, trackTop + trackH - 6));
+    }
+
+    // Axis headers
+    g.fillStyle = '#57544D';
+    g.font = '600 9.5px "Noto Sans SC", system-ui, sans-serif';
+    g.textAlign = 'left';
+    g.textBaseline = 'bottom';
+    g.fillText('共振峰 (Hz)', pad.left, trackTop - 4);
+    g.fillStyle = '#1D4ED8';
+    g.textAlign = 'right';
+    g.fillText('基频 F0 (Hz)', pad.left + plotW, trackTop - 4);
+
+    // Clip all theoretical & measured curves strictly inside track plot box
     g.save();
-    g.strokeStyle = '#0F172A';
-    g.lineWidth = 1.6;
-    g.setLineDash([4, 3]);
     g.beginPath();
-    let started = false;
-    for (const pt of pTrack) {
-      if (pt.f0 == null || !Number.isFinite(pt.f0) || pt.f0 <= 20) {
-        started = false;
-        continue;
+    g.rect(pad.left + 1, trackTop + 1, plotW - 2, trackH - 2);
+    g.clip();
+
+    const curves = synth.curves;
+    if (curves && Array.isArray(curves.times) && curves.times.length > 1) {
+      const times = curves.times;
+      const nPts = times.length;
+      // Locate index slice spanning [viewStart, viewEnd] plus 1 neighbor on each side
+      let lo = 0;
+      let hi = nPts - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (times[mid] < viewStart) lo = mid + 1;
+        else hi = mid;
       }
-      const t = pt.t - offset;
-      if (t < 0 || t > dur) {
-        started = false;
-        continue;
+      const iStart = Math.max(0, lo - 1);
+
+      let lo2 = iStart;
+      let hi2 = nPts - 1;
+      while (lo2 < hi2) {
+        const mid = (lo2 + hi2) >> 1;
+        if (times[mid] <= viewEnd) lo2 = mid + 1;
+        else hi2 = mid;
       }
-      const x = xOfT(t);
-      const y = yOfF0(pt.f0);
-      if (!started) {
-        g.moveTo(x, y);
-        started = true;
-      } else {
-        g.lineTo(x, y);
+      const iEnd = Math.min(nPts - 1, lo2);
+
+      const drawCurve = (vals, color, lineWidth, yMapper, voicedOnly = true) => {
+        g.save();
+        g.strokeStyle = color;
+        g.lineWidth = lineWidth;
+        g.lineJoin = 'round';
+        g.lineCap = 'round';
+        g.beginPath();
+        let started = false;
+        for (let i = iStart; i <= iEnd; i++) {
+          const isVoiced = curves.f0[i] > 10;
+          const v = vals[i];
+          if ((voicedOnly && !isVoiced) || !Number.isFinite(v) || v <= 0) {
+            started = false;
+            continue;
+          }
+          const x = xOfT(times[i]);
+          const y = yMapper(v);
+          if (!started) {
+            g.moveTo(x, y);
+            started = true;
+          } else {
+            g.lineTo(x, y);
+          }
+        }
+        g.stroke();
+        g.restore();
+      };
+
+      // Theoretical F1, F2, F3
+      drawCurve(curves.f1, '#DC2626', 1.8, yOfFormant, true);
+      drawCurve(curves.f2, '#D97706', 1.8, yOfFormant, true);
+      drawCurve(curves.f3, '#059669', 1.5, yOfFormant, true);
+
+      // Theoretical F0
+      drawCurve(curves.f0, '#1D4ED8', 2.0, yOfF0, true);
+    }
+
+    // Optional T·Grid host measured overlay
+    if (showHostAnalysis && hostAnalysis) {
+      const offset = Number(hostAnalysis.offset) || 0;
+      const fColors = ['#991B1B', '#92400E', '#065F46'];
+      const fTrack = Array.isArray(hostAnalysis.formantTrack) ? hostAnalysis.formantTrack : [];
+      for (const frame of fTrack) {
+        const t = frame.t - offset;
+        if (t < viewStart || t > viewEnd) continue;
+        const x = xOfT(t);
+        const freqs = Array.isArray(frame.freqs) ? frame.freqs : [];
+        for (let fi = 0; fi < Math.min(3, freqs.length); fi++) {
+          const hz = freqs[fi];
+          if (!Number.isFinite(hz) || hz <= 50 || hz > fMaxFormant) continue;
+          const y = yOfFormant(hz);
+          g.fillStyle = fColors[fi];
+          g.beginPath();
+          g.arc(x, y, 2.0, 0, Math.PI * 2);
+          g.fill();
+        }
+      }
+
+      const pTrack = Array.isArray(hostAnalysis.pitchTrack) ? hostAnalysis.pitchTrack : [];
+      if (pTrack.length > 0) {
+        g.save();
+        g.strokeStyle = '#0F172A';
+        g.lineWidth = 1.6;
+        g.setLineDash([4, 3]);
+        g.beginPath();
+        let started = false;
+        let prevPt = null;
+        for (let i = 0; i < pTrack.length; i++) {
+          const pt = pTrack[i];
+          const t = pt.t - offset;
+          if (pt.f0 == null || !Number.isFinite(pt.f0) || pt.f0 <= 20) {
+            started = false;
+            prevPt = null;
+            continue;
+          }
+          if (t < viewStart) {
+            prevPt = { t, f0: pt.f0 };
+            continue;
+          }
+          if (t > viewEnd) {
+            if (started) {
+              g.lineTo(xOfT(t), yOfF0(pt.f0));
+            }
+            break;
+          }
+          if (!started && prevPt) {
+            g.moveTo(xOfT(prevPt.t), yOfF0(prevPt.f0));
+            started = true;
+            prevPt = null;
+          }
+          const x = xOfT(t);
+          const y = yOfF0(pt.f0);
+          if (!started) {
+            g.moveTo(x, y);
+            started = true;
+          } else {
+            g.lineTo(x, y);
+          }
+        }
+        g.stroke();
+        g.restore();
       }
     }
-    g.stroke();
-    g.restore();
-  }
 
-  // Time axis labels
-  const tickCount = 5;
-  g.fillStyle = '#767269';
-  g.font = '9.5px "JetBrains Mono", Consolas, monospace';
-  g.textBaseline = 'top';
-  for (let i = 0; i <= tickCount; i++) {
-    const t = (i / tickCount) * dur;
-    const x = xOfT(t);
-    g.textAlign = i === 0 ? 'left' : i === tickCount ? 'right' : 'center';
-    g.fillText(`${t.toFixed(2)}s`, x, trackTop + trackH + 5);
-  }
+    g.restore(); // end track plot clip
+
+    // Dynamic nice time axis ticks & labels
+    const { ticks, decimals } = computeNiceTimeTicks(viewStart, viewEnd, plotW);
+    g.strokeStyle = '#B8B3A8';
+    g.lineWidth = 1;
+    g.fillStyle = '#767269';
+    g.font = '9.5px "JetBrains Mono", Consolas, monospace';
+    g.textBaseline = 'top';
+    let lastTickLabelX = -100;
+    for (let i = 0; i < ticks.length; i++) {
+      const t = ticks[i];
+      const x = xOfT(t);
+      if (x < pad.left - 1 || x > pad.left + plotW + 1) continue;
+      const tickX = Math.round(x) + 0.5;
+      g.beginPath();
+      g.moveTo(tickX, trackTop + trackH);
+      g.lineTo(tickX, trackTop + trackH + 3.5);
+      g.stroke();
+
+      if (x - lastTickLabelX < 38) continue;
+      lastTickLabelX = x;
+      if (x <= pad.left + 16) g.textAlign = 'left';
+      else if (x >= pad.left + plotW - 16) g.textAlign = 'right';
+      else g.textAlign = 'center';
+      g.fillText(`${t.toFixed(decimals)}s`, x, trackTop + trackH + 5);
+    }
+
+    return { cssW, cssH, pad, plotW, waveTop, waveH, trackTop, trackH, viewStart, viewEnd, duration: dur };
   } finally {
     g.restore();
   }
@@ -1833,9 +2187,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       const initMeta = LANG_META[state.lang];
       rootEl.innerHTML = `
         <div class="psl-lab-shell">
-          <!-- 左栏：语音输入、例词与声学原理对照实验 -->
+          <!-- 左栏：语音输入与声学原理对照实验 -->
           <div class="psl-lab-col-left">
-            <div class="psl-card">
+            <div class="psl-card psl-lab-input-card">
               <div class="psl-card-head">
                 <span class="psl-card-title">${renderIcon('wave', 14)} 发音内容与声道</span>
                 <div class="psl-seg is-xs psl-lab-lang-seg" id="psl-lab-lang-seg" role="group" aria-label="语言选择">
@@ -1893,37 +2247,47 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                   </span>
                 </span>
               </label>
-              <div class="psl-chip-group">
-                <div class="psl-chip-group-title">快捷最小对立对</div>
-                <div class="psl-chip-grid" id="psl-lab-chips"></div>
-              </div>
             </div>
 
             <div class="psl-card psl-lab-principles-card">
-              <div class="psl-card-head">
+              <div class="psl-card-head psl-pcard-head">
                 <span class="psl-card-title">${renderIcon('hint', 14)} 声学原理对照实验</span>
-                <button type="button" class="psl-btn psl-btn-sm psl-btn-ghost" id="psl-lab-reset" title="恢复全部旋钮、元音舌位与 6 项原理开关为默认标准">
-                  ${renderIcon('reset', 12)}<span class="psl-btn-text">全部复原</span>
-                </button>
+                <div class="psl-pcard-actions">
+                  <span class="psl-pcard-status" id="psl-lab-principles-status" aria-live="polite">${PRINCIPLE_ITEMS.length}/${PRINCIPLE_ITEMS.length} 开启</span>
+                  <button type="button" class="psl-btn psl-btn-sm psl-btn-ghost psl-pcard-reset" id="psl-lab-reset" title="恢复全部旋钮、元音舌位与 6 项原理开关为默认标准">
+                    ${renderIcon('reset', 12)}<span class="psl-btn-text">全部复原</span>
+                  </button>
+                </div>
               </div>
-              <div class="psl-switch-list" id="psl-lab-principles">
-                ${PRINCIPLE_ITEMS.map(
-                  (item) => `
-                    <label class="psl-switch-row tg-switch ${state.principles[item.key] ? 'is-on' : ''}" data-principle="${item.key}">
-                      <span class="psl-switch-info tg-switch-label">
-                        <span class="psl-switch-title">${item.title}</span>
-                        <span class="psl-switch-desc">${item.desc}</span>
-                      </span>
-                      <span class="tg-switch-ctrl">
-                        <input type="checkbox" role="switch" class="tg-switch-in" data-principle-input="${item.key}" ${state.principles[item.key] ? 'checked' : ''} />
-                        <span class="tg-switch-track" aria-hidden="true">
-                          <span class="tg-switch-mark-i"></span>
-                          <span class="tg-switch-mark-o"></span>
-                          <span class="tg-switch-thumb"></span>
+              <div class="psl-pgrid" id="psl-lab-principles" role="group" aria-label="声学原理对照实验">
+                ${PRINCIPLE_ITEMS.map((item, idx) => {
+                  const isOn = Boolean(state.principles[item.key]);
+                  const chIdx = String(idx + 1).padStart(2, '0');
+                  return `
+                    <button
+                      type="button"
+                      class="psl-ptile ${isOn ? 'is-on' : 'is-bypass'}"
+                      role="switch"
+                      aria-checked="${isOn ? 'true' : 'false'}"
+                      data-principle="${item.key}"
+                      title="${escapeHtml(item.title)}：${escapeHtml(item.desc)}"
+                    >
+                      <span class="psl-ptile-top">
+                        <span class="psl-ptile-visual">
+                          <span class="psl-ptile-idx">${chIdx}</span>
+                          <span class="psl-ptile-glyph" data-principle-glyph>${renderPrincipleGlyph(item.key, isOn)}</span>
+                        </span>
+                        <span class="psl-ptile-state" data-principle-state>
+                          <span class="psl-ptile-led" aria-hidden="true"></span>
+                          <span class="psl-ptile-badge-text">${isOn ? 'ON' : '旁路'}</span>
                         </span>
                       </span>
-                    </label>`
-                ).join('')}
+                      <span class="psl-ptile-body">
+                        <span class="psl-ptile-title">${escapeHtml(item.title)}</span>
+                        <span class="psl-ptile-desc">${escapeHtml(item.desc)}</span>
+                      </span>
+                    </button>`;
+                }).join('')}
               </div>
             </div>
           </div>
@@ -1980,7 +2344,15 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                 </span>
               </div>
               <div class="psl-canvas-stage">
-                <canvas id="psl-lab-plot-canvas" width="480" height="330"></canvas>
+                <div class="psl-plot-canvas-box" id="psl-lab-plot-wrap">
+                  <canvas id="psl-lab-plot-canvas" width="480" height="330" title="滚轮缩放时间轴 · 放大后拖拽平移 · 双击显示全部"></canvas>
+                </div>
+                <div class="psl-plot-nav" id="psl-lab-plot-nav">
+                  <div class="psl-plot-nav-track" id="psl-lab-plot-track" title="点击或拖拽滑块平移时间轴">
+                    <div class="psl-plot-nav-thumb" id="psl-lab-plot-thumb"></div>
+                  </div>
+                  <span class="psl-plot-nav-meta" id="psl-lab-plot-meta">滚轮缩放 · 拖拽平移 · 双击复原</span>
+                </div>
               </div>
               <div class="psl-readout-grid">
                 <div class="psl-readout-cell">
@@ -2026,15 +2398,19 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       const voiceSeg = rootEl.querySelector('#psl-lab-voice-seg');
       const devoicingRow = rootEl.querySelector('#psl-lab-devoicing-row');
       const devoicingToggle = rootEl.querySelector('#psl-lab-devoicing');
-      const chipsWrap = rootEl.querySelector('#psl-lab-chips');
       const principlesWrap = rootEl.querySelector('#psl-lab-principles');
+      const principlesStatusEl = rootEl.querySelector('#psl-lab-principles-status');
       const resetBtn = rootEl.querySelector('#psl-lab-reset');
       const knobsWrap = rootEl.querySelector('#psl-lab-knobs');
       const vowelStage = rootEl.querySelector('#psl-lab-vowel-stage');
       const vowelCanvas = rootEl.querySelector('#psl-lab-vowel-canvas');
       const vowelValEl = rootEl.querySelector('#psl-lab-vowel-val');
       const vowelTagEl = rootEl.querySelector('#psl-lab-vowel-tag');
+      const plotWrap = rootEl.querySelector('#psl-lab-plot-wrap');
       const plotCanvas = rootEl.querySelector('#psl-lab-plot-canvas');
+      const plotNavTrack = rootEl.querySelector('#psl-lab-plot-track');
+      const plotNavThumb = rootEl.querySelector('#psl-lab-plot-thumb');
+      const plotNavMeta = rootEl.querySelector('#psl-lab-plot-meta');
       const hostToggle = rootEl.querySelector('#psl-lab-host-toggle');
       const hostLegend = rootEl.querySelector('#psl-lab-host-legend');
       const playBtn = rootEl.querySelector('#psl-lab-play');
@@ -2050,6 +2426,143 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       let vowelLayout = null;
       const knobEls = new Map();
+      const plotView = {
+        start: 0,
+        end: 0,
+        duration: 0,
+        utteranceKey: '',
+        layout: null,
+      };
+
+      function getUtteranceKey() {
+        return `${state.lang}\0${String(state.rawInput || '').trim()}`;
+      }
+
+      function getMinPlotSpan(dur) {
+        const safeDur = Math.max(0.05, Number(dur) || 0.5);
+        return Math.min(safeDur, 0.05);
+      }
+
+      function clampPlotRange(rawStart, rawEnd, dur) {
+        const safeDur = Math.max(0.05, Number(dur) || 0.5);
+        const minSpan = getMinPlotSpan(safeDur);
+        const rawSpan = Number.isFinite(rawEnd - rawStart) ? rawEnd - rawStart : safeDur;
+        const span = clampVal(rawSpan, minSpan, safeDur);
+        let s = Number.isFinite(rawStart) ? rawStart : 0;
+        s = clampVal(s, 0, Math.max(0, safeDur - span));
+        let e = s + span;
+        if (e > safeDur) {
+          e = safeDur;
+          s = Math.max(0, e - span);
+        }
+        if (safeDur - (e - s) < 1e-4) {
+          return { start: 0, end: safeDur };
+        }
+        return { start: s, end: e };
+      }
+
+      function isPlotZoomed() {
+        return plotView.duration > 0 && plotView.end - plotView.start < plotView.duration - 1e-4;
+      }
+
+      function syncPlotZoomUi() {
+        const dur = plotView.duration;
+        if (!dur || dur <= 0) {
+          if (plotNavThumb) {
+            plotNavThumb.style.left = '0%';
+            plotNavThumb.style.width = '100%';
+            plotNavThumb.classList.remove('is-zoomed');
+          }
+          if (plotNavMeta) {
+            plotNavMeta.textContent = '滚轮缩放 · 拖拽平移 · 双击复原';
+            plotNavMeta.classList.remove('is-resettable');
+            plotNavMeta.removeAttribute('title');
+          }
+          plotCanvas?.classList.remove('is-pannable');
+          return;
+        }
+        const span = Math.max(1e-4, plotView.end - plotView.start);
+        const zoomed = isPlotZoomed();
+
+        if (plotNavThumb) {
+          const leftPct = clampVal((plotView.start / dur) * 100, 0, 100);
+          const widthPct = clampVal((span / dur) * 100, 3, 100 - leftPct);
+          plotNavThumb.style.left = `${leftPct.toFixed(3)}%`;
+          plotNavThumb.style.width = `${widthPct.toFixed(3)}%`;
+          plotNavThumb.classList.toggle('is-zoomed', zoomed);
+        }
+        if (plotNavMeta) {
+          if (zoomed) {
+            const dec = span < 0.2 ? 3 : 2;
+            plotNavMeta.textContent = `${plotView.start.toFixed(dec)}–${plotView.end.toFixed(dec)}s / ${dur.toFixed(2)}s`;
+            plotNavMeta.classList.add('is-resettable');
+            plotNavMeta.title = '点击显示全部时间轴';
+          } else {
+            plotNavMeta.textContent = '滚轮缩放 · 拖拽平移 · 双击复原';
+            plotNavMeta.classList.remove('is-resettable');
+            plotNavMeta.removeAttribute('title');
+          }
+        }
+        plotCanvas?.classList.toggle('is-pannable', zoomed);
+      }
+
+      function redrawPlotCanvas() {
+        const showHost = Boolean(state.showHostAnalysis && hostAnalysis);
+        plotView.layout = drawAcousticCanvas(
+          plotCanvas,
+          currentSynth,
+          showHost ? hostAnalysis : null,
+          showHost,
+          plotView.duration > 0 ? { start: plotView.start, end: plotView.end } : null
+        );
+      }
+
+      function syncPlotViewForSynth(result) {
+        const dur = Math.max(0.05, Number(result?.duration) || 0.5);
+        const key = getUtteranceKey();
+        const prevDur = plotView.duration;
+        const wasFull = prevDur <= 0 || plotView.end - plotView.start >= prevDur - 1e-4;
+        if (plotView.utteranceKey !== key || wasFull) {
+          plotView.utteranceKey = key;
+          plotView.duration = dur;
+          plotView.start = 0;
+          plotView.end = dur;
+        } else {
+          const clamped = clampPlotRange(plotView.start, plotView.end, dur);
+          plotView.duration = dur;
+          plotView.start = clamped.start;
+          plotView.end = clamped.end;
+        }
+        syncPlotZoomUi();
+      }
+
+      function setPlotRange(rawStart, rawEnd) {
+        if (!currentSynth || plotView.duration <= 0) return;
+        const clamped = clampPlotRange(rawStart, rawEnd, plotView.duration);
+        if (Math.abs(clamped.start - plotView.start) < 1e-6 && Math.abs(clamped.end - plotView.end) < 1e-6) {
+          return;
+        }
+        plotView.start = clamped.start;
+        plotView.end = clamped.end;
+        syncPlotZoomUi();
+        redrawPlotCanvas();
+      }
+
+      function resetPlotZoom() {
+        if (!currentSynth || plotView.duration <= 0) return;
+        setPlotRange(0, plotView.duration);
+      }
+
+      function zoomPlotByFactor(factor, anchorFrac = 0.5) {
+        if (!currentSynth || plotView.duration <= 0) return;
+        const dur = plotView.duration;
+        const curSpan = Math.max(1e-4, plotView.end - plotView.start);
+        const f = clampVal(anchorFrac, 0, 1);
+        const tAnchor = plotView.start + f * curSpan;
+        const nextSpan = clampVal(curSpan * factor, getMinPlotSpan(dur), dur);
+        const nextStart = tAnchor - f * nextSpan;
+        setPlotRange(nextStart, nextStart + nextSpan);
+      }
 
       function saveCurrentDraftToLang() {
         const l = normalizeLang(state.lang);
@@ -2133,26 +2646,6 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
             f2Scale: state.f2Scale,
           },
         };
-      }
-
-      function renderLabChips() {
-        const examples = getLabQuickExamples(state.lang);
-        chipsWrap.innerHTML = examples
-          .map(
-            (ex) => `
-              <button
-                type="button"
-                class="psl-chip"
-                data-preset-id="${escapeHtml(ex.id)}"
-                data-input="${escapeHtml(ex.input)}"
-                data-text="${escapeHtml(ex.text)}"
-                title="${escapeHtml(ex.title)}"
-              >
-                <span class="psl-chip-hz">${escapeHtml(ex.text)}</span>
-                ${ex.sub ? `<span class="psl-chip-py">${escapeHtml(ex.sub)}</span>` : ''}
-              </button>`
-          )
-          .join('');
       }
 
       function updateKnobVisual(entry, def, value) {
@@ -2348,18 +2841,44 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         });
       }
 
-      function syncLabChipActiveState(explicitChip = null) {
-        const rawTrim = String(state.rawInput || '').trim();
-        const canMatchInput = state.lang !== 'zh' || !containsHanzi(rawTrim);
-        chipsWrap.querySelectorAll('.psl-chip').forEach((c) => {
-          const active = explicitChip
-            ? c === explicitChip
-            : Boolean(
-                (state.selectedPresetId && c.dataset.presetId === state.selectedPresetId) ||
-                  (canMatchInput && rawTrim && c.dataset.input === rawTrim)
-              );
-          c.classList.toggle('is-active', active);
+      function syncPrincipleTile(tile, key, isOn) {
+        if (!tile) return;
+        tile.classList.toggle('is-on', isOn);
+        tile.classList.toggle('is-bypass', !isOn);
+        tile.setAttribute('aria-checked', isOn ? 'true' : 'false');
+        const glyphEl = tile.querySelector('[data-principle-glyph]');
+        if (glyphEl) {
+          glyphEl.innerHTML = renderPrincipleGlyph(key, isOn);
+        }
+        const badgeTextEl = tile.querySelector('.psl-ptile-badge-text');
+        if (badgeTextEl) {
+          badgeTextEl.textContent = isOn ? 'ON' : '旁路';
+        }
+      }
+
+      function syncPrinciplesHeader() {
+        const total = PRINCIPLE_ITEMS.length;
+        const offCount = PRINCIPLE_ITEMS.reduce(
+          (acc, item) => acc + (state.principles[item.key] ? 0 : 1),
+          0
+        );
+        if (principlesStatusEl) {
+          principlesStatusEl.textContent =
+            offCount === 0 ? `${total}/${total} 开启` : `已旁路 ${offCount}/${total}`;
+          principlesStatusEl.classList.toggle('is-bypass', offCount > 0);
+        }
+        if (resetBtn) {
+          resetBtn.classList.toggle('has-bypass', offCount > 0);
+        }
+      }
+
+      function syncPrinciplesUi() {
+        principlesWrap?.querySelectorAll('.psl-ptile[data-principle]').forEach((tile) => {
+          const k = tile.dataset.principle;
+          if (!k) return;
+          syncPrincipleTile(tile, k, Boolean(state.principles[k]));
         });
+        syncPrinciplesHeader();
       }
 
       function syncAllControlsFromState() {
@@ -2379,7 +2898,6 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           devoicingToggle.checked = Boolean(state.jaDevoicing);
         }
         utteranceCtrl.syncFromState();
-        syncLabChipActiveState();
         voiceSeg.querySelectorAll('.psl-seg-btn').forEach((btn) => {
           btn.classList.toggle('is-active', btn.dataset.voice === state.voice);
         });
@@ -2389,12 +2907,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           if (!entry) continue;
           updateKnobVisual(entry, d, state[d.key]);
         }
-        principlesWrap.querySelectorAll('[data-principle-input]').forEach((cb) => {
-          const k = cb.dataset.principleInput;
-          cb.checked = Boolean(state.principles[k]);
-          const row = cb.closest('.psl-switch-row');
-          if (row) row.classList.toggle('is-on', cb.checked);
-        });
+        syncPrinciplesUi();
         hostToggle.checked = Boolean(state.showHostAnalysis);
         hostLegend.style.display = state.showHostAnalysis ? 'inline-flex' : 'none';
         vowelValEl.textContent = `F1 ×${state.f1Scale.toFixed(2)} · F2 ×${state.f2Scale.toFixed(2)}`;
@@ -2443,8 +2956,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       function setPlayUi(playing) {
         if (mountDisposed) return;
-        playBtn.classList.toggle('is-active', playing && !abComparing);
-        playText.textContent = playing && !abComparing ? '停止试听' : '试听当前';
+        const activeStandardPlay = playing && abActiveToken === 0;
+        playBtn.classList.toggle('is-active', activeStandardPlay);
+        playText.textContent = activeStandardPlay ? '停止试听' : '试听当前';
       }
 
       async function runSynthesis(autoPlay = false) {
@@ -2458,7 +2972,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         const inputPayload = { pinyin: state.pinyin.trim() || meta.defaultPinyin, text: state.text };
         statusEl.textContent = '正在更新声学模型与轨迹…';
         try {
-          const result = await synthesizeAsync(inputPayload, buildCurrentOverrides(), {
+          const result = await synthesizeUtteranceAsync(inputPayload, buildCurrentOverrides(), {
             sampleRate: 24000,
             oversample: 4,
             principles: { ...state.principles },
@@ -2466,8 +2980,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           if (mountDisposed || reqId !== synthReqSeq) return null;
           currentSynth = result;
           hostAnalysis = null;
+          syncPlotViewForSynth(result);
           updateReadouts();
-          drawAcousticCanvas(plotCanvas, currentSynth, null, false);
+          redrawPlotCanvas();
 
           if (state.showHostAnalysis && typeof ctx.audio?.analyzePcm === 'function') {
             statusEl.textContent = '正在提取 T·Grid 实测基频与共振峰轨迹…';
@@ -2475,8 +2990,10 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
               const summary = await ctx.audio.analyzePcm(result.pcm, result.sampleRate);
               if (!mountDisposed && reqId === synthReqSeq && state.showHostAnalysis) {
                 hostAnalysis = summary;
-                drawAcousticCanvas(plotCanvas, currentSynth, hostAnalysis, true);
-                statusEl.textContent = '已叠加 T·Grid 实测轨迹（虚线与散点），可与理论曲线直接比对。';
+                redrawPlotCanvas();
+                statusEl.textContent = result.truncated
+                  ? `已叠加 T·Grid 实测轨迹（文段超过 ${MAX_LONG_SYNTH_DURATION_SEC} 秒上限，当前显示前 ${result.duration.toFixed(1)} 秒）。`
+                  : '已叠加 T·Grid 实测轨迹（虚线与散点），可与理论曲线直接比对。';
               }
             } catch {
               if (!mountDisposed && reqId === synthReqSeq) {
@@ -2484,11 +3001,13 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
               }
             }
           } else {
-            statusEl.textContent = '声学轨迹已就绪，点击「试听当前」即可听辨调节效果。';
+            statusEl.textContent = result.truncated
+              ? `文段总时长约 ${result.fullPlanDuration.toFixed(1)} 秒，超过单次 ${MAX_LONG_SYNTH_DURATION_SEC} 秒上限，已截取前 ${result.duration.toFixed(1)} 秒合成。`
+              : '声学轨迹已就绪，点击「试听当前」即可听辨调节效果。';
           }
 
           if (autoPlay && !mountDisposed && reqId === synthReqSeq) {
-            abComparing = false;
+            cancelAbCompare();
             await playPcm(result.pcm, result.sampleRate, setPlayUi);
           }
           return result;
@@ -2526,7 +3045,6 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
             state.selectedPresetId = '';
           }
           saveCurrentDraftToLang();
-          syncLabChipActiveState();
           notifyStateSync();
           if (reason === 'polyphone' || reason === 'reset') {
             void runSynthesis(false);
@@ -2548,7 +3066,6 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         saveCurrentDraftToLang();
         state.lang = targetLang;
         restoreDraftFromLang(targetLang);
-        renderLabChips();
         syncAllControlsFromState();
         notifyStateSync();
         void runSynthesis(false);
@@ -2571,30 +3088,15 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         void runSynthesis(false);
       });
 
-      chipsWrap.addEventListener('click', (ev) => {
-        const chip = ev.target.closest('.psl-chip');
-        if (!chip) return;
-        const fallbackInput = (LANG_META[state.lang] || LANG_META.zh).defaultRawInput;
-        const nextInput = chip.dataset.input || fallbackInput;
-        state.rawInput = nextInput;
-        state.pinyin = nextInput;
-        state.text = chip.dataset.text || '';
-        state.selectedPresetId = chip.dataset.presetId || '';
-        state.polyphoneOverrides = {};
-        saveCurrentDraftToLang();
-        utteranceCtrl.syncFromState();
-        syncLabChipActiveState(chip);
-        notifyStateSync();
-        void runSynthesis(true);
-      });
-
-      principlesWrap.addEventListener('change', (ev) => {
-        const cb = ev.target.closest('[data-principle-input]');
-        if (!cb) return;
-        const key = cb.dataset.principleInput;
-        state.principles[key] = cb.checked;
-        const row = cb.closest('.psl-switch-row');
-        if (row) row.classList.toggle('is-on', cb.checked);
+      principlesWrap?.addEventListener('click', (ev) => {
+        const tile = ev.target.closest('.psl-ptile[data-principle]');
+        if (!tile) return;
+        const key = tile.dataset.principle;
+        if (!key) return;
+        const nextVal = !Boolean(state.principles[key]);
+        state.principles[key] = nextVal;
+        syncPrincipleTile(tile, key, nextVal);
+        syncPrinciplesHeader();
         updateReadouts();
         notifyStateSync();
         scheduleSynthesis(false);
@@ -2620,11 +3122,17 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       // 2D Vowel Canvas pointer dragging + double-click reset
       let draggingVowel = false;
       const updateVowelFromPointer = (ev) => {
-        if (!vowelLayout) vowelLayout = drawVowelCanvas(vowelCanvas, state);
-        if (!vowelLayout) return;
         const rect = vowelCanvas.getBoundingClientRect();
-        const x = ev.clientX - rect.left;
-        const y = ev.clientY - rect.top;
+        if (
+          !vowelLayout ||
+          Math.abs(rect.width - vowelLayout.cssW) > 1.5 ||
+          Math.abs(rect.height - vowelLayout.cssH) > 1.5
+        ) {
+          vowelLayout = drawVowelCanvas(vowelCanvas, state);
+        }
+        if (!vowelLayout) return;
+        const x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * vowelLayout.cssW;
+        const y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * vowelLayout.cssH;
         const { cxBase, cyBase, plotW, plotH } = vowelLayout;
         const f2Norm = (cxBase - x) / Math.max(1, plotW * 0.38);
         const f1Norm = (y - cyBase) / Math.max(1, plotH * 0.38);
@@ -2671,11 +3179,146 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         scheduleSynthesis(false);
       });
 
+      // Acoustic Plot Canvas timeline zoom (wheel) + pan (drag) + double-click reset + scrollbar scrubbing
+      plotCanvas.addEventListener(
+        'wheel',
+        (ev) => {
+          if (!currentSynth || plotView.duration <= 0) return;
+          ev.preventDefault();
+          const layout = plotView.layout;
+          if (!layout) return;
+          const rect = plotCanvas.getBoundingClientRect();
+          const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * layout.cssW;
+          const frac = clampVal((relX - layout.pad.left) / Math.max(1, layout.plotW), 0, 1);
+
+          // Horizontal swipe or Shift+Wheel pans smoothly when zoomed in
+          if (!ev.ctrlKey && (Math.abs(ev.deltaX) > Math.abs(ev.deltaY) || ev.shiftKey)) {
+            if (!isPlotZoomed()) return;
+            const deltaPx = Math.abs(ev.deltaX) > Math.abs(ev.deltaY) ? ev.deltaX : ev.deltaY;
+            const span = plotView.end - plotView.start;
+            const dt = (deltaPx / Math.max(1, layout.plotW)) * span * 0.9;
+            setPlotRange(plotView.start + dt, plotView.end + dt);
+            return;
+          }
+
+          const clampedDelta = clampVal(ev.deltaY, -140, 140);
+          const factor = Math.pow(1.0028, clampedDelta);
+          zoomPlotByFactor(factor, frac);
+        },
+        { passive: false }
+      );
+
+      let panningPlot = false;
+      let panStartClientX = 0;
+      let panStartViewStart = 0;
+      let panStartViewSpan = 0;
+      let panPlotPxW = 1;
+
+      plotCanvas.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+        if (!currentSynth || !isPlotZoomed() || !plotView.layout) return;
+        ev.preventDefault();
+        panningPlot = true;
+        panStartClientX = ev.clientX;
+        panStartViewStart = plotView.start;
+        panStartViewSpan = plotView.end - plotView.start;
+        const rect = plotCanvas.getBoundingClientRect();
+        panPlotPxW = Math.max(1, (plotView.layout.plotW / Math.max(1, plotView.layout.cssW)) * rect.width);
+        plotCanvas.classList.add('is-panning');
+        try {
+          plotCanvas.setPointerCapture(ev.pointerId);
+        } catch {
+          // Ignore unsupported capture
+        }
+      });
+
+      plotCanvas.addEventListener('pointermove', (ev) => {
+        if (!panningPlot) return;
+        const dx = ev.clientX - panStartClientX;
+        const dt = -(dx / panPlotPxW) * panStartViewSpan;
+        setPlotRange(panStartViewStart + dt, panStartViewStart + dt + panStartViewSpan);
+      });
+
+      const endPlotPan = (ev) => {
+        if (!panningPlot) return;
+        panningPlot = false;
+        plotCanvas.classList.remove('is-panning');
+        try {
+          plotCanvas.releasePointerCapture(ev.pointerId);
+        } catch {
+          // Ignore
+        }
+      };
+      plotCanvas.addEventListener('pointerup', endPlotPan);
+      plotCanvas.addEventListener('pointercancel', endPlotPan);
+      plotCanvas.addEventListener('dblclick', () => {
+        resetPlotZoom();
+      });
+
+      plotNavMeta?.addEventListener('click', () => {
+        if (isPlotZoomed()) resetPlotZoom();
+      });
+
+      // Mini-scrollbar track click & thumb drag scrubbing
+      let scrubbingNav = false;
+      let scrubGrabOffsetSec = 0;
+      let scrubSpan = 0;
+
+      const applyScrubPointer = (ev) => {
+        if (!plotNavTrack || plotView.duration <= 0) return;
+        const rect = plotNavTrack.getBoundingClientRect();
+        const frac = clampVal((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const tClick = frac * plotView.duration;
+        const nextStart = tClick - scrubGrabOffsetSec;
+        setPlotRange(nextStart, nextStart + scrubSpan);
+      };
+
+      plotNavTrack?.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+        if (!currentSynth || !isPlotZoomed()) return;
+        ev.preventDefault();
+        scrubbingNav = true;
+        scrubSpan = plotView.end - plotView.start;
+        const rect = plotNavTrack.getBoundingClientRect();
+        const frac = clampVal((ev.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+        const tClick = frac * plotView.duration;
+        if (tClick >= plotView.start && tClick <= plotView.end) {
+          scrubGrabOffsetSec = tClick - plotView.start;
+        } else {
+          scrubGrabOffsetSec = scrubSpan * 0.5;
+        }
+        plotNavTrack.classList.add('is-dragging');
+        try {
+          plotNavTrack.setPointerCapture(ev.pointerId);
+        } catch {
+          // Ignore
+        }
+        applyScrubPointer(ev);
+      });
+
+      plotNavTrack?.addEventListener('pointermove', (ev) => {
+        if (!scrubbingNav) return;
+        applyScrubPointer(ev);
+      });
+
+      const endScrubNav = (ev) => {
+        if (!scrubbingNav) return;
+        scrubbingNav = false;
+        plotNavTrack?.classList.remove('is-dragging');
+        try {
+          plotNavTrack?.releasePointerCapture(ev.pointerId);
+        } catch {
+          // Ignore
+        }
+      };
+      plotNavTrack?.addEventListener('pointerup', endScrubNav);
+      plotNavTrack?.addEventListener('pointercancel', endScrubNav);
+
       hostToggle.addEventListener('change', async () => {
         state.showHostAnalysis = hostToggle.checked;
         hostLegend.style.display = state.showHostAnalysis ? 'inline-flex' : 'none';
         if (!state.showHostAnalysis) {
-          drawAcousticCanvas(plotCanvas, currentSynth, null, false);
+          redrawPlotCanvas();
           statusEl.textContent = '已隐藏实测轨迹，当前仅显示物理模型理论曲线。';
           return;
         }
@@ -2694,7 +3337,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           const summary = await ctx.audio.analyzePcm(targetSynth.pcm, targetSynth.sampleRate);
           if (!mountDisposed && state.showHostAnalysis && currentSynth === targetSynth && synthReqSeq === targetSeq) {
             hostAnalysis = summary;
-            drawAcousticCanvas(plotCanvas, currentSynth, hostAnalysis, true);
+            redrawPlotCanvas();
             statusEl.textContent = '已叠加 T·Grid 实测轨迹（虚线与散点），可与理论曲线直接比对。';
           }
         } catch {
@@ -2738,7 +3381,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           const meta = LANG_META[state.lang] || LANG_META.zh;
           const inputPayload = { pinyin: state.pinyin.trim() || meta.defaultPinyin, text: state.text };
           statusEl.textContent = '对照第 1 段：正在播放「标准音色（全部原理开启）」…';
-          const standardSynth = await synthesizeAsync(
+          const standardSynth = await synthesizeUtteranceAsync(
             inputPayload,
             {
               lang: state.lang,
@@ -2808,19 +3451,19 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       // Initialize UI and first synthesis (resilient under React StrictMode remounts)
       renderKnobs();
-      renderLabChips();
       syncAllControlsFromState();
+      syncPlotZoomUi();
       if (typeof ResizeObserver === 'function') {
         resizeObserver = new ResizeObserver(() => {
           if (mountDisposed) return;
           vowelLayout = drawVowelCanvas(vowelCanvas, state);
           if (currentSynth) {
-            drawAcousticCanvas(plotCanvas, currentSynth, hostAnalysis, Boolean(state.showHostAnalysis && hostAnalysis));
+            redrawPlotCanvas();
           }
         });
         resizeObserver.observe(vowelStage);
-        if (plotCanvas.parentElement) {
-          resizeObserver.observe(plotCanvas.parentElement);
+        if (plotWrap) {
+          resizeObserver.observe(plotWrap);
         }
       }
 
