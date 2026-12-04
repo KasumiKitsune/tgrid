@@ -116,6 +116,7 @@ export interface ConsonantDescriptor {
     releaseMs?: number;
     decayFrac?: number;
     stepMix?: number;
+    burstPeakMul?: number;
     useJetModel?: boolean;
     bpLow?: number;
     bpHigh?: number;

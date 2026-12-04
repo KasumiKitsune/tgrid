@@ -328,8 +328,11 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
                 if (a > peakAbs)
                     peakAbs = a;
             }
-            const burstGain = (ampRel * refRms * 0.8) / peakAbs;
-            const headFade = Math.max(3, Math.round(0.0008 * sr));
+            const peakMul = clamp(c.burstPeakMul ?? 0.8, 0.25, 2.8);
+            const burstGain = (ampRel * refRms * peakMul) / peakAbs;
+            const headFade = c.burstPeakMul && c.burstPeakMul > 1.0
+                ? Math.max(2, Math.round(0.00045 * sr))
+                : Math.max(3, Math.round(0.0008 * sr));
             const tailFade = Math.max(5, Math.round(0.0032 * sr));
             for (let k = 0; k < len; k++) {
                 let w = 1.0;

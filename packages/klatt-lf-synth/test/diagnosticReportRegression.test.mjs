@@ -376,4 +376,39 @@ describe('Diagnostic Sample Audit Regression Suite (CN1..3, JP1..3, EN1..3, MIX1
       );
     }
   });
+
+  it('enforces sharp ch vs sh acoustic separation across all 6 voices (instant burst + open aspiration vs gradual sibilant)', () => {
+    const sr = 24000;
+    for (const voice of SUPPORTED_VOICES) {
+      const chRes = synthesize('春天穿超长衬衫吃炒菜', { voice, sampleRate: sr });
+      const shRes = synthesize('顺水拴双绳晒湿沙', { voice, sampleRate: sr });
+      const chCons = chRes.groundTruth.phones.find((p) => p.role === 'aspiration');
+      const shCons = shRes.groundTruth.phones.find((p) => p.role === 'fricative');
+      assert.ok(chCons && shCons, `Found ch and sh initial segments for ${voice}`);
+
+      // Measure RMS in first 14 ms after release vs last 28 ms before vowel onset:
+      // - ch ([tʂʰ]) explodes immediately (high early RMS from burst + short sibilant) and drops into open vowel-cavity aspiration;
+      // - sh ([ʂ]) rises gradually (low first-14ms RMS) and sustains high sibilant energy right up to vowel onset!
+      const rmsSlice = (pcm, t0, t1) => {
+        const i0 = Math.max(0, Math.floor(t0 * sr));
+        const i1 = Math.min(pcm.length, Math.ceil(t1 * sr));
+        let s = 0;
+        for (let i = i0; i < i1; i++) s += pcm[i] * pcm[i];
+        return Math.sqrt(s / Math.max(1, i1 - i0));
+      };
+      const chHeadRms = rmsSlice(chRes.pcm, chCons.xmin, chCons.xmin + 0.014);
+      const chTailRms = rmsSlice(chRes.pcm, chCons.xmax - 0.028, chCons.xmax - 0.004);
+      const shHeadRms = rmsSlice(shRes.pcm, shCons.xmin, shCons.xmin + 0.014);
+      const shMidRms = rmsSlice(shRes.pcm, shCons.xmin + 0.042, shCons.xmax - 0.010);
+
+      assert.ok(
+        chHeadRms > chTailRms * 1.35,
+        `${voice} ch must have crisp front-loaded burst+release > open aspiration tail (${chHeadRms.toFixed(4)} vs ${chTailRms.toFixed(4)})`
+      );
+      assert.ok(
+        shMidRms > shHeadRms * 1.65,
+        `${voice} sh must have gradual fricative crescendo (${shMidRms.toFixed(4)} vs ${shHeadRms.toFixed(4)})`
+      );
+    }
+  });
 });

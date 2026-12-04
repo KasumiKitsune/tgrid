@@ -544,7 +544,7 @@ describe('Difficulty-Aware Grading Calibration (L1 / L2 / L3 & Coarticulation)',
 
     const jittered = makeJitteredStudentIntervals(comp.groundTruth, (idx) => {
       if (idx === wideIdx) return 0.065; // +65 ms: outside L1 55 ms window, inside L3 80 ms window
-      return idx % 2 === 0 ? 0.015 : -0.026;
+      return idx % 2 === 0 ? 0.015 : 0.026;
     });
 
     const resL1 = gradeAnnotation({
