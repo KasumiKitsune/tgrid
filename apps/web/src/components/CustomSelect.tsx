@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { isComposingEvent } from '../shortcuts/registry';
-import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import { ChevronIcon } from './Icons';
 
 export interface CustomSelectOption<T extends string = string> {
@@ -30,15 +34,6 @@ export interface CustomSelectProps<T extends string = string> {
 const VIEWPORT_MARGIN = 8;
 const MENU_GAP = 4;
 
-interface MenuPos {
-  left: number;
-  top: number;
-  minWidth: number;
-  maxWidth: number;
-  maxHeight: number;
-  placement: 'bottom' | 'top';
-}
-
 export function CustomSelect<T extends string = string>({
   value,
   options,
@@ -57,14 +52,7 @@ export function CustomSelect<T extends string = string>({
   const openRef = useRef(false);
   openRef.current = open;
   const [focusedIndex, setFocusedIndex] = useState<number>(-1);
-  const [pos, setPos] = useState<MenuPos>({
-    left: 0,
-    top: 0,
-    minWidth: 120,
-    maxWidth: 280,
-    maxHeight: maxMenuHeight,
-    placement: 'bottom'
-  });
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -108,88 +96,41 @@ export function CustomSelect<T extends string = string>({
     [options]
   );
 
-  const updatePosition = useCallback(() => {
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
     const btn = triggerRef.current;
-    if (!btn) return;
-
-    const rawZoom = getViewportZoom();
-    const z = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
-    const rect = btn.getBoundingClientRect();
-    const { width: vw, height: vh } = getLogicalViewportSize();
-
-    const triggerLeft = rect.left / z;
-    const triggerRight = rect.right / z;
-    const triggerTop = rect.top / z;
-    const triggerBottom = rect.bottom / z;
-    const triggerWidth = Math.max(0, triggerRight - triggerLeft);
+    const menu = menuRef.current;
+    if (!btn || !menu) return;
 
     const safeMaxMenuH =
       typeof maxMenuHeight === 'number' && Number.isFinite(maxMenuHeight) && maxMenuHeight >= 72
         ? maxMenuHeight
         : 240;
 
-    const maxAllowedWidth = Math.max(120, vw - VIEWPORT_MARGIN * 2);
-    const minWidth = Math.min(Math.max(Math.round(triggerWidth), 120), maxAllowedWidth);
-    const maxWidth = Math.min(Math.max(minWidth, 260), maxAllowedWidth);
-
-    const measuredWidth = menuRef.current
-      ? Math.min(Math.max(menuRef.current.offsetWidth, minWidth), maxWidth)
-      : minWidth;
-
-    const rowH = size === 'compact' ? 27 : 30;
-    const estHeight = Math.min(safeMaxMenuH, options.length * rowH + 8);
-    const measuredHeight = menuRef.current
-      ? Math.min(safeMaxMenuH, Math.max(36, menuRef.current.scrollHeight + 2))
-      : estHeight;
-
-    const spaceBelow = Math.max(0, vh - triggerBottom - MENU_GAP - VIEWPORT_MARGIN);
-    const spaceAbove = Math.max(0, triggerTop - MENU_GAP - VIEWPORT_MARGIN);
-
-    let placement: 'bottom' | 'top' = 'bottom';
-    let availHeight = spaceBelow;
-    if (spaceBelow < measuredHeight && spaceAbove > spaceBelow) {
-      placement = 'top';
-      availHeight = spaceAbove;
-    }
-
-    const finalMaxHeight = Math.max(72, Math.min(safeMaxMenuH, Math.floor(availHeight)));
-    const actualHeight = Math.min(measuredHeight, finalMaxHeight);
-
-    let top =
-      placement === 'bottom'
-        ? triggerBottom + MENU_GAP
-        : triggerTop - actualHeight - MENU_GAP;
-    top = Math.max(VIEWPORT_MARGIN, Math.min(top, vh - actualHeight - VIEWPORT_MARGIN));
-
-    let left = align === 'right' ? triggerRight - measuredWidth : triggerLeft;
-    if (left + measuredWidth > vw - VIEWPORT_MARGIN) {
-      left = triggerRight - measuredWidth;
-    }
-    left = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - measuredWidth - VIEWPORT_MARGIN));
-
-    setPos({
-      left: Math.round(left),
-      top: Math.round(top),
-      minWidth: Math.round(minWidth),
-      maxWidth: Math.round(maxWidth),
-      maxHeight: finalMaxHeight,
-      placement
+    return bindFloatingOverlay(btn, menu, setPos, {
+      placement: align === 'right' ? 'bottom-end' : 'bottom-start',
+      offsetPx: MENU_GAP,
+      padding: VIEWPORT_MARGIN,
+      matchReferenceWidth: true,
+      minWidthFloor: 120,
+      maxWidthCap: 260,
+      maxHeightCap: safeMaxMenuH,
+      minHeightFloor: 72,
+      shiftCrossAxis: false
     });
-  }, [align, maxMenuHeight, options.length, size]);
+  }, [open, align, maxMenuHeight, options.length, size]);
 
-  useLayoutEffect(() => {
-    if (!open) return;
-    updatePosition();
-    const raf = requestAnimationFrame(updatePosition);
-    return () => cancelAnimationFrame(raf);
-  }, [open, updatePosition]);
+  const isPositioned = pos !== null;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isPositioned) return;
     if (focusedIndex >= 0) {
       optionRefs.current[focusedIndex]?.scrollIntoView({ block: 'nearest' });
     }
-  }, [open, focusedIndex]);
+  }, [open, isPositioned, focusedIndex]);
 
   useEffect(() => {
     if (disabled && open) {
@@ -229,22 +170,11 @@ export function CustomSelect<T extends string = string>({
       setOpen(false);
     };
 
-    const handleResize = () => updatePosition();
-    const handleScroll = (e: Event) => {
-      const target = e.target as Node | null;
-      if (target && menuRef.current?.contains(target)) return;
-      updatePosition();
-    };
-
     window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('resize', handleResize);
-    window.addEventListener('scroll', handleScroll, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('resize', handleResize);
-      window.removeEventListener('scroll', handleScroll, true);
     };
-  }, [open, updatePosition]);
+  }, [open]);
 
   const openMenu = useCallback(
     (initialIdx?: number) => {
@@ -350,7 +280,7 @@ export function CustomSelect<T extends string = string>({
   const menuClasses = [
     'tg-select-menu',
     size === 'compact' ? 'is-compact' : '',
-    pos.placement === 'top' ? 'is-up' : '',
+    pos?.placement.startsWith('top') ? 'is-up' : '',
     menuClassName ?? ''
   ]
     .filter(Boolean)
@@ -365,11 +295,12 @@ export function CustomSelect<T extends string = string>({
             role="listbox"
             aria-label={ariaLabel}
             style={{
-              left: pos.left,
-              top: pos.top,
-              minWidth: pos.minWidth,
-              maxWidth: pos.maxWidth,
-              maxHeight: pos.maxHeight
+              left: pos ? pos.x : 0,
+              top: pos ? pos.y : 0,
+              minWidth: pos?.minWidth ?? 120,
+              maxWidth: pos?.maxWidth ?? 260,
+              maxHeight: pos?.maxHeight ?? maxMenuHeight,
+              visibility: pos ? 'visible' : 'hidden'
             }}
           >
             {options.map((opt, idx) => {
@@ -404,7 +335,7 @@ export function CustomSelect<T extends string = string>({
               );
             })}
           </div>,
-          document.body
+          getOverlayPortalContainer(triggerRef.current)
         )
       : null;
 

@@ -18,7 +18,14 @@ custom-protocol = ["tauri/custom-protocol"]
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+arboard = "3.4"
+tempfile = "3"
+hound.workspace = true
+symphonia = { version = "0.5", default-features = false, features = [
+    "mp3", "flac", "ogg", "vorbis", "aac", "isomp4", "pcm", "wav", "opt-simd"
+] }
 serde.workspace = true
 serde_json.workspace = true
-tg-core.workspace = true
+tg-core = { path = "../../../crates/tg-core", features = ["legacy-cjk-encoding"] }
 tg-dsp = { path = "../../../crates/tg-dsp", features = ["parallel"] }

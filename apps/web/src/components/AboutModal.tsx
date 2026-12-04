@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { useEditorStore } from '../store/useEditorStore';
 import { BrandLogoIcon, CloseIcon, ExternalLinkIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 
 const GITHUB_REPO_URL = 'https://github.com/KasumiKitsune/tgrid';
 const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
@@ -144,7 +145,6 @@ export const AboutModal: React.FC = () => {
 
   const [appVersion, setAppVersion] = useState('0.2.1');
   const [updateState, setUpdateState] = useState<UpdateState>({ status: 'idle' });
-  const backdropPointerDownRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -268,21 +268,10 @@ export const AboutModal: React.FC = () => {
   }, [appVersion, isDesktop]);
 
   return (
-    <div
-      className={`modal-backdrop ${aboutOpen ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!aboutOpen}
-      aria-labelledby="about-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          setAboutOpen(false);
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open={aboutOpen}
+      onClose={() => setAboutOpen(false)}
+      ariaLabelledBy="about-modal-title"
     >
       <div className="modal-card about-modal-card">
         <div className="modal-head">
@@ -489,6 +478,6 @@ export const AboutModal: React.FC = () => {
           </button>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

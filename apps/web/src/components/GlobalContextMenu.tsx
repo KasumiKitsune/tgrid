@@ -1,8 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
-import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  createVirtualPointReference,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import { UiIcon, type IconName } from './Icons';
 
 interface GlobalMenuItem {
@@ -94,11 +100,12 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
   onOpenAudioPicker
 }) => {
   const [menu, setMenu] = useState<{
-    x: number;
-    y: number;
-    maxHeight?: number;
+    clientX: number;
+    clientY: number;
+    portalTarget: HTMLElement | null;
     items: GlobalMenuItem[];
   } | null>(null);
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -391,12 +398,7 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
           ];
         }
 
-        const z = getViewportZoom();
-        const { width: vw, height: vh } = getLogicalViewportSize();
-        const estH = Math.min(items.length * 32 + 12, Math.max(120, vh - 16));
-        const x = Math.max(8, Math.min(e.clientX / z, vw - 204));
-        const y = Math.max(8, Math.min(e.clientY / z, vh - estH - 8));
-        setMenu({ x, y, maxHeight: Math.max(120, Math.floor(vh - 16)), items });
+        setMenu({ clientX: e.clientX, clientY: e.clientY, portalTarget: target, items });
         return;
       }
 
@@ -481,12 +483,7 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
           }
         );
 
-        const z = getViewportZoom();
-        const { width: vw, height: vh } = getLogicalViewportSize();
-        const estH = Math.min(items.length * 32 + 16, Math.max(120, vh - 16));
-        const x = Math.max(8, Math.min(e.clientX / z, vw - 210));
-        const y = Math.max(8, Math.min(e.clientY / z, vh - estH - 8));
-        setMenu({ x, y, maxHeight: Math.max(120, Math.floor(vh - 16)), items });
+        setMenu({ clientX: e.clientX, clientY: e.clientY, portalTarget: target, items });
         return;
       }
 
@@ -521,16 +518,35 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
     };
   }, [onOpenTextGridPicker, onOpenAudioPicker]);
 
-  if (!menu) return null;
+  useLayoutEffect(() => {
+    if (!menu) {
+      setPos(null);
+      return;
+    }
+    const el = menuRef.current;
+    if (!el) return;
+    const virtualRef = createVirtualPointReference(menu.clientX, menu.clientY);
+    return bindFloatingOverlay(virtualRef, el, setPos, {
+      placement: 'bottom-start',
+      offsetPx: 0,
+      padding: 8,
+      maxHeightCap: Number.POSITIVE_INFINITY,
+      minHeightFloor: 120,
+      shiftCrossAxis: true
+    });
+  }, [menu]);
 
-  return (
+  if (!menu || typeof document === 'undefined') return null;
+
+  return createPortal(
     <div
       ref={menuRef}
       className="context-menu open"
       style={{
-        left: menu.x,
-        top: menu.y,
-        ...(menu.maxHeight ? { maxHeight: menu.maxHeight } : undefined)
+        left: pos ? pos.x : 0,
+        top: pos ? pos.y : 0,
+        ...(pos?.maxHeight ? { maxHeight: pos.maxHeight } : undefined),
+        ...(pos ? undefined : { visibility: 'hidden' })
       }}
       onMouseDown={(e) => e.preventDefault()}
     >
@@ -557,6 +573,7 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
           </button>
         )
       )}
-    </div>
+    </div>,
+    getOverlayPortalContainer(menu.portalTarget)
   );
 };

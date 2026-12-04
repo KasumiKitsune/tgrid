@@ -1,4 +1,12 @@
 import type { TextGrid, TextGridFormat } from '../bridge/types.ts';
+import {
+  closeSharedDB,
+  getSharedDB,
+  hasSharedDBConnection,
+  type DBSchema,
+  type IDBPDatabase,
+  type StoreNames
+} from '../utils/idbClient.ts';
 import type {
   CorpusFileFingerprint,
   CorpusItemStatus,
@@ -256,8 +264,29 @@ function estimateDraftBytes(draft: {
 
 // ---------- 单例 IndexedDB 连接管理与按 projectKey 串行操作队列 ----------
 
-let singletonDb: IDBDatabase | null = null;
-let inflightDbOpen: Promise<IDBDatabase | null> | null = null;
+interface RecoveryDBSchema extends DBSchema {
+  projects: {
+    key: string;
+    value: RecoveryProjectRecord;
+  };
+  itemDrafts: {
+    key: string;
+    value: RecoveryItemDraftRecord;
+    indexes: {
+      byProject: string;
+      byUpdatedAt: number;
+    };
+  };
+  originalSnapshots: {
+    key: string;
+    value: RecoveryOriginalSnapshotRecord;
+    indexes: {
+      byProject: string;
+      byUpdatedAt: number;
+    };
+  };
+}
+
 let boundIndexedDbFactory: IDBFactory | undefined =
   typeof indexedDB !== 'undefined' ? indexedDB : undefined;
 
@@ -266,25 +295,10 @@ let inflightProbe: Promise<RecoveryProbeResult> | null = null;
 
 const projectOpQueues = new Map<string, Promise<unknown>>();
 
-function dropSingletonDb(dbToDrop?: IDBDatabase | null): void {
-  const target = dbToDrop ?? singletonDb;
-  if (target && singletonDb === target) {
-    singletonDb = null;
-  }
-  if (target) {
-    try {
-      target.close();
-    } catch {
-      // ignore close errors
-    }
-  }
-}
-
 function syncIndexedDbFactoryBinding(): void {
   const currentFactory = typeof indexedDB !== 'undefined' ? indexedDB : undefined;
   if (currentFactory !== boundIndexedDbFactory) {
-    dropSingletonDb();
-    inflightDbOpen = null;
+    closeSharedDB(RECOVERY_DB_NAME);
     cachedProbe = null;
     inflightProbe = null;
     boundIndexedDbFactory = currentFactory;
@@ -295,8 +309,7 @@ function syncIndexedDbFactoryBinding(): void {
  * 主动关闭当前复用的单例恢复数据库连接（供测试或环境重置使用）。
  */
 export function closeRecoveryDatabase(): void {
-  dropSingletonDb();
-  inflightDbOpen = null;
+  closeSharedDB(RECOVERY_DB_NAME);
   cachedProbe = null;
   inflightProbe = null;
 }
@@ -336,89 +349,30 @@ export function isRecoveryStorageDegraded(): boolean {
   return cachedProbe?.degraded === true;
 }
 
-function openRecoveryDbRaw(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') {
-    return Promise.resolve(null);
-  }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (db: IDBDatabase | null) => {
-      if (settled) return;
-      settled = true;
-      resolve(db);
-    };
-    try {
-      const req = indexedDB.open(RECOVERY_DB_NAME, RECOVERY_DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(RECOVERY_STORE_PROJECTS)) {
-          db.createObjectStore(RECOVERY_STORE_PROJECTS, { keyPath: 'projectKey' });
-        }
-        if (!db.objectStoreNames.contains(RECOVERY_STORE_ITEM_DRAFTS)) {
-          const store = db.createObjectStore(RECOVERY_STORE_ITEM_DRAFTS, { keyPath: 'key' });
-          store.createIndex('byProject', 'projectKey', { unique: false });
-          store.createIndex('byUpdatedAt', 'updatedAt', { unique: false });
-        }
-        if (!db.objectStoreNames.contains(RECOVERY_STORE_ORIGINAL_SNAPSHOTS)) {
-          const store = db.createObjectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, {
-            keyPath: 'key'
-          });
-          store.createIndex('byProject', 'projectKey', { unique: false });
-          store.createIndex('byUpdatedAt', 'updatedAt', { unique: false });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        db.onversionchange = () => {
-          dropSingletonDb(db);
-        };
-        if ('onclose' in db) {
-          db.onclose = () => {
-            if (singletonDb === db) {
-              singletonDb = null;
-            }
-          };
-        }
-        finish(db);
-      };
-      req.onerror = () => finish(null);
-      req.onblocked = () => finish(null);
-    } catch {
-      finish(null);
-    }
-  });
-}
-
-async function getSingletonDb(forceReopen = false): Promise<IDBDatabase | null> {
+function openRecoveryDb(forceReopen = false): Promise<IDBPDatabase<RecoveryDBSchema> | null> {
   syncIndexedDbFactoryBinding();
-  if (typeof indexedDB === 'undefined') return null;
-
   if (forceReopen) {
-    dropSingletonDb();
-    inflightDbOpen = null;
+    closeSharedDB(RECOVERY_DB_NAME);
   }
-
-  if (singletonDb) {
-    return singletonDb;
-  }
-  if (inflightDbOpen) {
-    return inflightDbOpen;
-  }
-
-  const opening = openRecoveryDbRaw().then((db) => {
-    if (db) {
-      singletonDb = db;
+  return getSharedDB<RecoveryDBSchema>(RECOVERY_DB_NAME, RECOVERY_DB_VERSION, {
+    upgrade(db) {
+      if (!db.objectStoreNames.contains(RECOVERY_STORE_PROJECTS)) {
+        db.createObjectStore(RECOVERY_STORE_PROJECTS, { keyPath: 'projectKey' });
+      }
+      if (!db.objectStoreNames.contains(RECOVERY_STORE_ITEM_DRAFTS)) {
+        const store = db.createObjectStore(RECOVERY_STORE_ITEM_DRAFTS, { keyPath: 'key' });
+        store.createIndex('byProject', 'projectKey', { unique: false });
+        store.createIndex('byUpdatedAt', 'updatedAt', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(RECOVERY_STORE_ORIGINAL_SNAPSHOTS)) {
+        const store = db.createObjectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, {
+          keyPath: 'key'
+        });
+        store.createIndex('byProject', 'projectKey', { unique: false });
+        store.createIndex('byUpdatedAt', 'updatedAt', { unique: false });
+      }
     }
-    return db;
   });
-  inflightDbOpen = opening;
-  try {
-    return await opening;
-  } finally {
-    if (inflightDbOpen === opening) {
-      inflightDbOpen = null;
-    }
-  }
 }
 
 /**
@@ -441,7 +395,7 @@ export async function probeRecoveryStorage(force = false): Promise<RecoveryProbe
       return res;
     }
 
-    const db = await getSingletonDb(force && !singletonDb);
+    const db = await openRecoveryDb(force && !hasSharedDBConnection(RECOVERY_DB_NAME));
     if (!db) {
       const res: RecoveryProbeResult = {
         available: false,
@@ -452,28 +406,25 @@ export async function probeRecoveryStorage(force = false): Promise<RecoveryProbe
       return res;
     }
 
-    const ok = await new Promise<boolean>((resolve) => {
-      try {
-        const tx = db.transaction(RECOVERY_STORE_PROJECTS, 'readwrite');
-        const store = tx.objectStore(RECOVERY_STORE_PROJECTS);
-        store.put({
-          projectKey: PROBE_PROJECT_KEY,
-          projectName: '',
-          mode: 'web-fallback',
-          updatedAt: Date.now(),
-          draftCount: 0
-        } satisfies RecoveryProjectRecord);
-        store.delete(PROBE_PROJECT_KEY);
-        tx.oncomplete = () => resolve(true);
-        tx.onerror = () => resolve(false);
-        tx.onabort = () => resolve(false);
-      } catch {
-        resolve(false);
-      }
-    });
+    let ok = false;
+    try {
+      const tx = db.transaction(RECOVERY_STORE_PROJECTS, 'readwrite');
+      await tx.store.put({
+        projectKey: PROBE_PROJECT_KEY,
+        projectName: '',
+        mode: 'web-fallback',
+        updatedAt: Date.now(),
+        draftCount: 0
+      });
+      await tx.store.delete(PROBE_PROJECT_KEY);
+      await tx.done;
+      ok = true;
+    } catch {
+      ok = false;
+    }
 
     if (!ok) {
-      dropSingletonDb(db);
+      closeSharedDB(RECOVERY_DB_NAME);
     }
 
     const res: RecoveryProbeResult = ok
@@ -497,10 +448,10 @@ export async function probeRecoveryStorage(force = false): Promise<RecoveryProbe
   }
 }
 
-async function openUsableDb(forceReopen = false): Promise<IDBDatabase | null> {
+async function openUsableDb(forceReopen = false): Promise<IDBPDatabase<RecoveryDBSchema> | null> {
   const probe = await probeRecoveryStorage();
   if (!probe.available) return null;
-  const db = await getSingletonDb(forceReopen);
+  const db = await openRecoveryDb(forceReopen);
   if (!db) {
     cachedProbe = {
       available: false,
@@ -512,90 +463,25 @@ async function openUsableDb(forceReopen = false): Promise<IDBDatabase | null> {
   return db;
 }
 
-async function runReadonly<T>(
-  storeNames: string | string[],
-  executor: (tx: IDBTransaction) => Promise<T>,
+async function withRecoveryDb<T>(
+  executor: (db: IDBPDatabase<RecoveryDBSchema>) => Promise<T>,
   fallback: T
 ): Promise<T> {
   for (let attempt = 0; attempt < 2; attempt++) {
     const db = await openUsableDb(attempt > 0);
     if (!db) return fallback;
-
-    let tx: IDBTransaction;
     try {
-      tx = db.transaction(storeNames, 'readonly');
-    } catch {
-      dropSingletonDb(db);
-      continue;
+      return await executor(db);
+    } catch (err) {
+      const errName = (err as { name?: string } | null)?.name;
+      if (attempt === 0 && errName === 'InvalidStateError') {
+        closeSharedDB(RECOVERY_DB_NAME);
+        continue;
+      }
+      return fallback;
     }
-
-    return new Promise<T>((resolve) => {
-      let finished = false;
-      const done = (val: T) => {
-        if (finished) return;
-        finished = true;
-        resolve(val);
-      };
-      tx.onerror = () => done(fallback);
-      tx.onabort = () => done(fallback);
-      executor(tx)
-        .then((res) => done(res))
-        .catch(() => done(fallback));
-    });
   }
   return fallback;
-}
-
-async function runReadwrite<T>(
-  storeNames: string | string[],
-  executor: (tx: IDBTransaction) => Promise<T> | T,
-  fallback: T
-): Promise<T> {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const db = await openUsableDb(attempt > 0);
-    if (!db) return fallback;
-
-    let tx: IDBTransaction;
-    try {
-      tx = db.transaction(storeNames, 'readwrite');
-    } catch {
-      dropSingletonDb(db);
-      continue;
-    }
-
-    return new Promise<T>((resolve) => {
-      let finished = false;
-      let resultVal: T = fallback;
-      const done = (val: T) => {
-        if (finished) return;
-        finished = true;
-        resolve(val);
-      };
-      tx.oncomplete = () => done(resultVal);
-      tx.onerror = () => done(fallback);
-      tx.onabort = () => done(fallback);
-      Promise.resolve(executor(tx))
-        .then((res) => {
-          resultVal = res;
-        })
-        .catch(() => {
-          try {
-            tx.abort();
-          } catch {
-            // ignore
-          }
-          done(fallback);
-        });
-    });
-  }
-  return fallback;
-}
-
-function reqToPromise<T>(req: IDBRequest<T>): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
-  });
 }
 
 function normalizeSnapshotRecord(raw: RecoveryOriginalSnapshotRecord): RecoveryOriginalSnapshotRecord {
@@ -621,14 +507,10 @@ export async function saveProjectRecoveryMeta(
       updatedAt: record.updatedAt ?? Date.now()
     };
 
-    return runReadwrite(
-      RECOVERY_STORE_PROJECTS,
-      (tx) => {
-        tx.objectStore(RECOVERY_STORE_PROJECTS).put(full);
-        return true;
-      },
-      false
-    );
+    return withRecoveryDb(async (db) => {
+      await db.put(RECOVERY_STORE_PROJECTS, full);
+      return true;
+    }, false);
   });
 }
 
@@ -638,34 +520,22 @@ export async function getProjectRecoveryMeta(
   if (shouldSkipRecovery(projectKey)) return null;
 
   return enqueueProjectRecoveryOp(projectKey, async () => {
-    return runReadonly(
-      RECOVERY_STORE_PROJECTS,
-      async (tx) => {
-        const row = (await reqToPromise(
-          tx.objectStore(RECOVERY_STORE_PROJECTS).get(projectKey)
-        )) as RecoveryProjectRecord | undefined;
-        return row ?? null;
-      },
-      null
-    );
+    return withRecoveryDb(async (db) => {
+      const row = await db.get(RECOVERY_STORE_PROJECTS, projectKey);
+      return row ?? null;
+    }, null);
   });
 }
 
 export async function listRecoveryProjects(): Promise<RecoveryProjectRecord[]> {
   await flushAllProjectRecoveryOps();
 
-  return runReadonly(
-    RECOVERY_STORE_PROJECTS,
-    async (tx) => {
-      const rows = (await reqToPromise(
-        tx.objectStore(RECOVERY_STORE_PROJECTS).getAll()
-      )) as RecoveryProjectRecord[];
-      return (rows || [])
-        .filter((r) => r && !shouldSkipRecovery(r.projectKey))
-        .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    },
-    []
-  );
+  return withRecoveryDb(async (db) => {
+    const rows = await db.getAll(RECOVERY_STORE_PROJECTS);
+    return (rows || [])
+      .filter((r) => r && !shouldSkipRecovery(r.projectKey))
+      .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  }, []);
 }
 
 export async function saveItemDraftRecovery(
@@ -686,44 +556,41 @@ export async function saveItemDraftRecovery(
       approxBytes: draft.approxBytes ?? estimateDraftBytes(draft)
     };
 
-    const stores = projectHeader
-      ? [RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_PROJECTS]
-      : [RECOVERY_STORE_ITEM_DRAFTS];
-
-    return runReadwrite(
-      stores,
-      async (tx) => {
-        const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
-        draftStore.put(record);
-        if (projectHeader) {
-          const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
-          const existing = (await reqToPromise(projStore.get(draft.projectKey))) as
-            | RecoveryProjectRecord
-            | undefined;
-          const idx = draftStore.index('byProject');
-          const allKeys = (await reqToPromise(
-            idx.getAllKeys(IDBKeyRange.only(draft.projectKey))
-          )) as IDBValidKey[];
-          const resolvedMetaDelta =
-            projectHeader.metaDelta !== undefined
-              ? hasEffectiveRecoveryMetaDelta(projectHeader.metaDelta)
-                ? projectHeader.metaDelta
-                : undefined
-              : existing?.metaDelta;
-          projStore.put({
-            projectKey: draft.projectKey,
-            projectName: projectHeader.projectName || existing?.projectName || '语料文件夹',
-            mode: projectHeader.mode || existing?.mode || 'web-fallback',
-            nativeDirPath: projectHeader.nativeDirPath ?? existing?.nativeDirPath,
-            updatedAt: Math.max(record.updatedAt, Date.now()),
-            draftCount: Math.max(1, allKeys.length),
-            ...(resolvedMetaDelta ? { metaDelta: resolvedMetaDelta } : {})
-          } satisfies RecoveryProjectRecord);
-        }
+    return withRecoveryDb(async (db) => {
+      if (!projectHeader) {
+        await db.put(RECOVERY_STORE_ITEM_DRAFTS, record);
         return true;
-      },
-      false
-    );
+      }
+
+      const tx = db.transaction(
+        [RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_PROJECTS],
+        'readwrite'
+      );
+      const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
+      const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
+      await draftStore.put(record);
+      const existing = await projStore.get(draft.projectKey);
+      const allKeys = await draftStore
+        .index('byProject')
+        .getAllKeys(IDBKeyRange.only(draft.projectKey));
+      const resolvedMetaDelta =
+        projectHeader.metaDelta !== undefined
+          ? hasEffectiveRecoveryMetaDelta(projectHeader.metaDelta)
+            ? projectHeader.metaDelta
+            : undefined
+          : existing?.metaDelta;
+      await projStore.put({
+        projectKey: draft.projectKey,
+        projectName: projectHeader.projectName || existing?.projectName || '语料文件夹',
+        mode: projectHeader.mode || existing?.mode || 'web-fallback',
+        nativeDirPath: projectHeader.nativeDirPath ?? existing?.nativeDirPath,
+        updatedAt: Math.max(record.updatedAt, Date.now()),
+        draftCount: Math.max(1, allKeys.length),
+        ...(resolvedMetaDelta ? { metaDelta: resolvedMetaDelta } : {})
+      });
+      await tx.done;
+      return true;
+    }, false);
   });
 }
 
@@ -731,46 +598,44 @@ export async function deleteItemDraftRecovery(projectKey: string, itemId: string
   if (shouldSkipRecovery(projectKey)) return;
 
   await enqueueProjectRecoveryOp(projectKey, async () => {
-    await runReadwrite(
-      [RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_PROJECTS],
-      async (tx) => {
-        const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
-        draftStore.delete(makeRecoveryItemKey(projectKey, itemId));
-        const normItemId = itemId.normalize('NFC').trim().toLowerCase();
-        if (normItemId && normItemId !== itemId) {
-          draftStore.delete(makeRecoveryItemKey(projectKey, normItemId));
-        }
+    await withRecoveryDb(async (db) => {
+      const tx = db.transaction(
+        [RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_PROJECTS],
+        'readwrite'
+      );
+      const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
+      await draftStore.delete(makeRecoveryItemKey(projectKey, itemId));
+      const normItemId = itemId.normalize('NFC').trim().toLowerCase();
+      if (normItemId && normItemId !== itemId) {
+        await draftStore.delete(makeRecoveryItemKey(projectKey, normItemId));
+      }
 
-        const idx = draftStore.index('byProject');
-        const remainingKeys = (await reqToPromise(
-          idx.getAllKeys(IDBKeyRange.only(projectKey))
-        )) as IDBValidKey[];
+      const remainingKeys = await draftStore
+        .index('byProject')
+        .getAllKeys(IDBKeyRange.only(projectKey));
 
-        const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
-        const proj = (await reqToPromise(projStore.get(projectKey))) as
-          | RecoveryProjectRecord
-          | undefined;
-        if (proj) {
-          const nextMetaDelta = stripItemFromMetaDelta(proj.metaDelta, itemId);
-          if (remainingKeys.length === 0 && !nextMetaDelta) {
-            projStore.delete(projectKey);
-          } else {
-            const updatedProj: RecoveryProjectRecord = {
-              projectKey: proj.projectKey,
-              projectName: proj.projectName,
-              mode: proj.mode,
-              ...(proj.nativeDirPath !== undefined ? { nativeDirPath: proj.nativeDirPath } : {}),
-              draftCount: remainingKeys.length,
-              updatedAt: Date.now(),
-              ...(nextMetaDelta ? { metaDelta: nextMetaDelta } : {})
-            };
-            projStore.put(updatedProj);
-          }
+      const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
+      const proj = await projStore.get(projectKey);
+      if (proj) {
+        const nextMetaDelta = stripItemFromMetaDelta(proj.metaDelta, itemId);
+        if (remainingKeys.length === 0 && !nextMetaDelta) {
+          await projStore.delete(projectKey);
+        } else {
+          const updatedProj: RecoveryProjectRecord = {
+            projectKey: proj.projectKey,
+            projectName: proj.projectName,
+            mode: proj.mode,
+            ...(proj.nativeDirPath !== undefined ? { nativeDirPath: proj.nativeDirPath } : {}),
+            draftCount: remainingKeys.length,
+            updatedAt: Date.now(),
+            ...(nextMetaDelta ? { metaDelta: nextMetaDelta } : {})
+          };
+          await projStore.put(updatedProj);
         }
-        return true;
-      },
-      false
-    );
+      }
+      await tx.done;
+      return true;
+    }, false);
   });
 }
 
@@ -780,24 +645,23 @@ export async function loadProjectRecovery(
   if (shouldSkipRecovery(projectKey)) return null;
 
   return enqueueProjectRecoveryOp(projectKey, async () => {
-    return runReadonly(
-      [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS],
-      async (tx) => {
-        const project = ((await reqToPromise(
-          tx.objectStore(RECOVERY_STORE_PROJECTS).get(projectKey)
-        )) ?? null) as RecoveryProjectRecord | null;
-        const idx = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS).index('byProject');
-        const drafts = (await reqToPromise(
-          idx.getAll(IDBKeyRange.only(projectKey))
-        )) as RecoveryItemDraftRecord[];
-        const sortedDrafts = (drafts || []).sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
-        if (!project && sortedDrafts.length === 0) {
-          return null;
-        }
-        return { project, drafts: sortedDrafts };
-      },
-      null
-    );
+    return withRecoveryDb(async (db) => {
+      const tx = db.transaction([RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS], 'readonly');
+      const [projectRow, drafts] = await Promise.all([
+        tx.objectStore(RECOVERY_STORE_PROJECTS).get(projectKey),
+        tx
+          .objectStore(RECOVERY_STORE_ITEM_DRAFTS)
+          .index('byProject')
+          .getAll(IDBKeyRange.only(projectKey))
+      ]);
+      await tx.done;
+      const project = projectRow ?? null;
+      const sortedDrafts = (drafts || []).sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+      if (!project && sortedDrafts.length === 0) {
+        return null;
+      }
+      return { project, drafts: sortedDrafts };
+    }, null);
   });
 }
 
@@ -808,36 +672,36 @@ export async function deleteProjectRecovery(
   if (shouldSkipRecovery(projectKey)) return;
 
   await enqueueProjectRecoveryOp(projectKey, async () => {
-    const storeNames = opts?.includeSnapshots
+    const storeNames: Array<StoreNames<RecoveryDBSchema>> = opts?.includeSnapshots
       ? [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_ORIGINAL_SNAPSHOTS]
       : [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS];
 
-    await runReadwrite(
-      storeNames,
-      async (tx) => {
-        tx.objectStore(RECOVERY_STORE_PROJECTS).delete(projectKey);
+    await withRecoveryDb(async (db) => {
+      const tx = db.transaction(storeNames, 'readwrite');
+      const ops: Promise<unknown>[] = [tx.objectStore(RECOVERY_STORE_PROJECTS).delete(projectKey)];
 
-        const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
-        const draftKeys = (await reqToPromise(
-          draftStore.index('byProject').getAllKeys(IDBKeyRange.only(projectKey))
-        )) as IDBValidKey[];
-        for (const k of draftKeys) {
-          draftStore.delete(k);
-        }
+      const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
+      const draftKeys = await draftStore
+        .index('byProject')
+        .getAllKeys(IDBKeyRange.only(projectKey));
+      for (const k of draftKeys) {
+        ops.push(draftStore.delete(k));
+      }
 
-        if (opts?.includeSnapshots) {
-          const snapStore = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
-          const snapKeys = (await reqToPromise(
-            snapStore.index('byProject').getAllKeys(IDBKeyRange.only(projectKey))
-          )) as IDBValidKey[];
-          for (const k of snapKeys) {
-            snapStore.delete(k);
-          }
+      if (opts?.includeSnapshots) {
+        const snapStore = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
+        const snapKeys = await snapStore
+          .index('byProject')
+          .getAllKeys(IDBKeyRange.only(projectKey));
+        for (const k of snapKeys) {
+          ops.push(snapStore.delete(k));
         }
-        return true;
-      },
-      false
-    );
+      }
+
+      await Promise.all(ops);
+      await tx.done;
+      return true;
+    }, false);
   });
 }
 
@@ -863,19 +727,19 @@ export async function saveOriginalSnapshotOnce(
       updatedAt: input.updatedAt ?? Date.now()
     };
 
-    return runReadwrite(
-      RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
-      async (tx) => {
-        const store = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
-        if (!input.overwrite) {
-          const existing = await reqToPromise(store.get(key));
-          if (existing) return false;
+    return withRecoveryDb(async (db) => {
+      const tx = db.transaction(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, 'readwrite');
+      if (!input.overwrite) {
+        const existing = await tx.store.get(key);
+        if (existing) {
+          await tx.done;
+          return false;
         }
-        store.put(record);
-        return true;
-      },
-      false
-    );
+      }
+      await tx.store.put(record);
+      await tx.done;
+      return true;
+    }, false);
   });
 }
 
@@ -886,18 +750,13 @@ export async function getOriginalSnapshot(
   if (shouldSkipRecovery(projectKey)) return null;
 
   return enqueueProjectRecoveryOp(projectKey, async () => {
-    return runReadonly(
-      RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
-      async (tx) => {
-        const row = (await reqToPromise(
-          tx
-            .objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS)
-            .get(makeRecoveryItemKey(projectKey, itemId))
-        )) as RecoveryOriginalSnapshotRecord | undefined;
-        return row ? normalizeSnapshotRecord(row) : null;
-      },
-      null
-    );
+    return withRecoveryDb(async (db) => {
+      const row = await db.get(
+        RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
+        makeRecoveryItemKey(projectKey, itemId)
+      );
+      return row ? normalizeSnapshotRecord(row) : null;
+    }, null);
   });
 }
 
@@ -907,19 +766,14 @@ export async function listOriginalSnapshots(
   if (shouldSkipRecovery(projectKey)) return [];
 
   return enqueueProjectRecoveryOp(projectKey, async () => {
-    return runReadonly(
-      RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
-      async (tx) => {
-        const rows = (await reqToPromise(
-          tx
-            .objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS)
-            .index('byProject')
-            .getAll(IDBKeyRange.only(projectKey))
-        )) as RecoveryOriginalSnapshotRecord[];
-        return (rows || []).map(normalizeSnapshotRecord);
-      },
-      []
-    );
+    return withRecoveryDb(async (db) => {
+      const rows = await db.getAllFromIndex(
+        RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
+        'byProject',
+        IDBKeyRange.only(projectKey)
+      );
+      return (rows || []).map(normalizeSnapshotRecord);
+    }, []);
   });
 }
 
@@ -927,16 +781,10 @@ export async function deleteOriginalSnapshot(projectKey: string, itemId: string)
   if (shouldSkipRecovery(projectKey)) return;
 
   await enqueueProjectRecoveryOp(projectKey, async () => {
-    await runReadwrite(
-      RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
-      (tx) => {
-        tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS).delete(
-          makeRecoveryItemKey(projectKey, itemId)
-        );
-        return true;
-      },
-      false
-    );
+    await withRecoveryDb(async (db) => {
+      await db.delete(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, makeRecoveryItemKey(projectKey, itemId));
+      return true;
+    }, false);
   });
 }
 
@@ -960,78 +808,79 @@ export async function pruneRecoveryStorage(now = Date.now()): Promise<RecoveryPr
   const draftCutoff = now - RECOVERY_DRAFT_TTL_MS;
   const snapshotCutoff = now - RECOVERY_SNAPSHOT_TTL_MS;
 
-  return runReadwrite(
-    [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_ORIGINAL_SNAPSHOTS],
-    async (tx) => {
-      const result: RecoveryPruneResult = { ...empty };
+  return withRecoveryDb(async (db) => {
+    const tx = db.transaction(
+      [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_ORIGINAL_SNAPSHOTS],
+      'readwrite'
+    );
+    const result: RecoveryPruneResult = { ...empty };
+    const ops: Promise<unknown>[] = [];
 
-      const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
-      const allDrafts = (await reqToPromise(draftStore.getAll())) as RecoveryItemDraftRecord[];
-      const liveDraftCountByProject = new Map<string, number>();
+    const draftStore = tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS);
+    const allDrafts = await draftStore.getAll();
+    const liveDraftCountByProject = new Map<string, number>();
 
-      for (const draft of allDrafts || []) {
-        if ((draft.updatedAt ?? 0) < draftCutoff) {
-          draftStore.delete(draft.key);
-          result.removedDrafts += 1;
-          result.freedBytes += draft.approxBytes ?? 0;
-        } else {
-          liveDraftCountByProject.set(
-            draft.projectKey,
-            (liveDraftCountByProject.get(draft.projectKey) ?? 0) + 1
-          );
-        }
+    for (const draft of allDrafts || []) {
+      if ((draft.updatedAt ?? 0) < draftCutoff) {
+        ops.push(draftStore.delete(draft.key));
+        result.removedDrafts += 1;
+        result.freedBytes += draft.approxBytes ?? 0;
+      } else {
+        liveDraftCountByProject.set(
+          draft.projectKey,
+          (liveDraftCountByProject.get(draft.projectKey) ?? 0) + 1
+        );
       }
+    }
 
-      const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
-      const allProjects = (await reqToPromise(projStore.getAll())) as RecoveryProjectRecord[];
-      for (const proj of allProjects || []) {
-        if (proj.projectKey === PROBE_PROJECT_KEY) {
-          projStore.delete(proj.projectKey);
-          continue;
-        }
-        const liveCount = liveDraftCountByProject.get(proj.projectKey) ?? 0;
-        const hasMetaDelta = hasEffectiveRecoveryMetaDelta(proj.metaDelta);
-        if (liveCount === 0 && (!hasMetaDelta || (proj.updatedAt ?? 0) < draftCutoff)) {
-          projStore.delete(proj.projectKey);
-          result.removedProjects += 1;
-        } else if (proj.draftCount !== liveCount) {
-          projStore.put({ ...proj, draftCount: liveCount });
-        }
+    const projStore = tx.objectStore(RECOVERY_STORE_PROJECTS);
+    const allProjects = await projStore.getAll();
+    for (const proj of allProjects || []) {
+      if (proj.projectKey === PROBE_PROJECT_KEY) {
+        ops.push(projStore.delete(proj.projectKey));
+        continue;
       }
-
-      const snapStore = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
-      const allSnaps = (await reqToPromise(
-        snapStore.getAll()
-      )) as RecoveryOriginalSnapshotRecord[];
-      const keptSnaps: RecoveryOriginalSnapshotRecord[] = [];
-
-      for (const rawSnap of allSnaps || []) {
-        const snap = normalizeSnapshotRecord(rawSnap);
-        if ((snap.updatedAt ?? 0) < snapshotCutoff) {
-          snapStore.delete(snap.key);
-          result.removedSnapshots += 1;
-          result.freedBytes += snap.sizeBytes;
-        } else {
-          keptSnaps.push(snap);
-        }
+      const liveCount = liveDraftCountByProject.get(proj.projectKey) ?? 0;
+      const hasMetaDelta = hasEffectiveRecoveryMetaDelta(proj.metaDelta);
+      if (liveCount === 0 && (!hasMetaDelta || (proj.updatedAt ?? 0) < draftCutoff)) {
+        ops.push(projStore.delete(proj.projectKey));
+        result.removedProjects += 1;
+      } else if (proj.draftCount !== liveCount) {
+        ops.push(projStore.put({ ...proj, draftCount: liveCount }));
       }
+    }
 
-      let totalSnapBytes = keptSnaps.reduce((acc, s) => acc + s.sizeBytes, 0);
-      if (totalSnapBytes > RECOVERY_SNAPSHOT_MAX_BYTES) {
-        keptSnaps.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
-        for (const snap of keptSnaps) {
-          if (totalSnapBytes <= RECOVERY_SNAPSHOT_MAX_BYTES) break;
-          snapStore.delete(snap.key);
-          totalSnapBytes -= snap.sizeBytes;
-          result.removedSnapshots += 1;
-          result.freedBytes += snap.sizeBytes;
-        }
+    const snapStore = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
+    const allSnaps = await snapStore.getAll();
+    const keptSnaps: RecoveryOriginalSnapshotRecord[] = [];
+
+    for (const rawSnap of allSnaps || []) {
+      const snap = normalizeSnapshotRecord(rawSnap);
+      if ((snap.updatedAt ?? 0) < snapshotCutoff) {
+        ops.push(snapStore.delete(snap.key));
+        result.removedSnapshots += 1;
+        result.freedBytes += snap.sizeBytes;
+      } else {
+        keptSnaps.push(snap);
       }
+    }
 
-      return result;
-    },
-    empty
-  );
+    let totalSnapBytes = keptSnaps.reduce((acc, s) => acc + s.sizeBytes, 0);
+    if (totalSnapBytes > RECOVERY_SNAPSHOT_MAX_BYTES) {
+      keptSnaps.sort((a, b) => (a.updatedAt ?? 0) - (b.updatedAt ?? 0));
+      for (const snap of keptSnaps) {
+        if (totalSnapBytes <= RECOVERY_SNAPSHOT_MAX_BYTES) break;
+        ops.push(snapStore.delete(snap.key));
+        totalSnapBytes -= snap.sizeBytes;
+        result.removedSnapshots += 1;
+        result.freedBytes += snap.sizeBytes;
+      }
+    }
+
+    await Promise.all(ops);
+    await tx.done;
+    return result;
+  }, empty);
 }
 
 /**
@@ -1056,52 +905,51 @@ export async function getRecoveryStorageStats(): Promise<RecoveryStorageStats> {
     return degradedFallback;
   }
 
-  return runReadonly<RecoveryStorageStats>(
-    [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_ORIGINAL_SNAPSHOTS],
-    async (tx) => {
-      const projects = ((await reqToPromise(
-        tx.objectStore(RECOVERY_STORE_PROJECTS).getAll()
-      )) as RecoveryProjectRecord[]).filter((p) => p && !shouldSkipRecovery(p.projectKey));
-      const drafts = (await reqToPromise(
-        tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS).getAll()
-      )) as RecoveryItemDraftRecord[];
-      const snaps = (await reqToPromise(
-        tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS).getAll()
-      )) as RecoveryOriginalSnapshotRecord[];
+  return withRecoveryDb<RecoveryStorageStats>(async (db) => {
+    const tx = db.transaction(
+      [RECOVERY_STORE_PROJECTS, RECOVERY_STORE_ITEM_DRAFTS, RECOVERY_STORE_ORIGINAL_SNAPSHOTS],
+      'readonly'
+    );
+    const [allProjects, drafts, snaps] = await Promise.all([
+      tx.objectStore(RECOVERY_STORE_PROJECTS).getAll(),
+      tx.objectStore(RECOVERY_STORE_ITEM_DRAFTS).getAll(),
+      tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS).getAll()
+    ]);
+    await tx.done;
 
-      let draftBytes = 0;
-      for (const d of drafts || []) {
-        draftBytes +=
-          typeof d.approxBytes === 'number' && d.approxBytes > 0
-            ? d.approxBytes
-            : estimateDraftBytes(d);
-      }
+    const projects = (allProjects || []).filter((p) => p && !shouldSkipRecovery(p.projectKey));
 
-      let snapshotBytes = 0;
-      for (const s of snaps || []) {
-        const size =
-          typeof s.sizeBytes === 'number' && s.sizeBytes >= 0
-            ? s.sizeBytes
-            : s.bytes instanceof Uint8Array
-              ? s.bytes.byteLength
-              : 0;
-        snapshotBytes += size;
-      }
+    let draftBytes = 0;
+    for (const d of drafts || []) {
+      draftBytes +=
+        typeof d.approxBytes === 'number' && d.approxBytes > 0
+          ? d.approxBytes
+          : estimateDraftBytes(d);
+    }
 
-      const totalBytes = draftBytes + snapshotBytes;
-      return {
-        degraded: false,
-        projectCount: projects.length,
-        draftCount: (drafts || []).length,
-        draftBytes,
-        snapshotCount: (snaps || []).length,
-        snapshotBytes,
-        totalBytes,
-        overDraftWarnLimit: draftBytes >= RECOVERY_DRAFT_WARN_BYTES
-      };
-    },
-    degradedFallback
-  );
+    let snapshotBytes = 0;
+    for (const s of snaps || []) {
+      const size =
+        typeof s.sizeBytes === 'number' && s.sizeBytes >= 0
+          ? s.sizeBytes
+          : s.bytes instanceof Uint8Array
+            ? s.bytes.byteLength
+            : 0;
+      snapshotBytes += size;
+    }
+
+    const totalBytes = draftBytes + snapshotBytes;
+    return {
+      degraded: false,
+      projectCount: projects.length,
+      draftCount: (drafts || []).length,
+      draftBytes,
+      snapshotCount: (snaps || []).length,
+      snapshotBytes,
+      totalBytes,
+      overDraftWarnLimit: draftBytes >= RECOVERY_DRAFT_WARN_BYTES
+    };
+  }, degradedFallback);
 }
 
 /**
@@ -1121,19 +969,21 @@ export async function clearExpiredRecoverySnapshots(opts?: {
   const probe = await probeRecoveryStorage();
   if (!probe.available) return base;
 
-  const extra = await runReadwrite(
-    RECOVERY_STORE_ORIGINAL_SNAPSHOTS,
-    async (tx) => {
-      const store = tx.objectStore(RECOVERY_STORE_ORIGINAL_SNAPSHOTS);
-      const snaps = (await reqToPromise(store.getAll())) as RecoveryOriginalSnapshotRecord[];
+  const extra = await withRecoveryDb(
+    async (db) => {
+      const tx = db.transaction(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, 'readwrite');
+      const snaps = await tx.store.getAll();
       let removed = 0;
       let freed = 0;
+      const ops: Promise<unknown>[] = [];
       for (const rawSnap of snaps || []) {
         const snap = normalizeSnapshotRecord(rawSnap);
-        store.delete(snap.key);
+        ops.push(tx.store.delete(snap.key));
         removed += 1;
         freed += snap.sizeBytes;
       }
+      await Promise.all(ops);
+      await tx.done;
       return { removed, freed };
     },
     { removed: 0, freed: 0 }

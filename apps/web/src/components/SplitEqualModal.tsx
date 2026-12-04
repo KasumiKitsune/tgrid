@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import { decodeTrigraphGlossSync, primeTrigraphString } from '../layout/richText';
 import { isComposingEvent } from '../shortcuts/registry';
@@ -13,6 +12,7 @@ import {
 } from '../utils/intervalSplit';
 import { inferSmartSplit, type SmartSplitCandidate } from '../utils/smartSplit';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import { ToggleSwitch } from './ToggleSwitch';
 
 export interface SplitEqualDialogState {
@@ -108,17 +108,11 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
 
   const sliderRef = useRef<HTMLInputElement>(null);
   const customDelimInputRef = useRef<HTMLInputElement>(null);
-  const backdropPointerDownRef = useRef(false);
-  const lastStateRef = useRef<SplitEqualDialogState | null>(null);
   const openedStateRef = useRef<SplitEqualDialogState | null>(null);
   const userPickedModeRef = useRef<boolean>(false);
 
-  if (state) {
-    lastStateRef.current = state;
-  }
-
   const open = Boolean(state);
-  const view = state ?? lastStateRef.current;
+  const view = state;
 
   // Prime Praat trigraph decode cache if needed when opening modal
   useEffect(() => {
@@ -291,14 +285,6 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isComposingEvent(e)) return;
 
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onCancel();
-        return;
-      }
-
       if (
         (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter') &&
         !e.ctrlKey &&
@@ -344,7 +330,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [open, mode, onCancel, submitCurrent]);
+  }, [open, mode, submitCurrent]);
 
   if (!view) return null;
 
@@ -373,22 +359,11 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
         ? '确认拆分'
         : '确认等分';
 
-  return createPortal(
-    <div
-      className={`modal-backdrop ${open ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!open}
-      aria-labelledby="split-equal-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          onCancel();
-        }
-        backdropPointerDownRef.current = false;
-      }}
+  return (
+    <ModalShell
+      open={open}
+      onClose={onCancel}
+      ariaLabelledBy="split-equal-modal-title"
     >
       <div className="modal-card split-equal-modal-card">
         <div className="modal-head">
@@ -855,7 +830,6 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
           </div>
         </div>
       </div>
-    </div>,
-    document.body
+    </ModalShell>
   );
 };

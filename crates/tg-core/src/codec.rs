@@ -8,6 +8,7 @@ const MAX_INITIAL_CAPACITY: usize = 4096;
 const MAX_COLLECTION_DEPTH: usize = 32;
 const MAX_SOUND_CHANNELS: usize = 4096;
 
+#[cfg(not(feature = "legacy-cjk-encoding"))]
 const WIN1252_HIGH: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
@@ -136,7 +137,8 @@ fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
     classify_window(256).or_else(|| classify_window(1024))
 }
 
-fn decode_win1252(bytes: &[u8]) -> String {
+#[cfg(not(feature = "legacy-cjk-encoding"))]
+fn decode_legacy_8bit(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if (0x80..=0x9F).contains(&b) {
@@ -146,6 +148,15 @@ fn decode_win1252(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(feature = "legacy-cjk-encoding")]
+fn decode_legacy_8bit(bytes: &[u8]) -> String {
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(bytes, true);
+    let encoding = detector.guess(None, false);
+    let (decoded, _) = encoding.decode_without_bom_handling(bytes);
+    decoded.into_owned()
 }
 
 fn normalize_crlf(s: &str) -> String {
@@ -181,7 +192,7 @@ pub fn decode_praat_text_bytes(bytes: &[u8]) -> Result<String, CoreError> {
     }
     let text = match std::str::from_utf8(slice) {
         Ok(s) => s.to_string(),
-        Err(_) => decode_win1252(slice),
+        Err(_) => decode_legacy_8bit(slice),
     };
     Ok(normalize_crlf(&text))
 }
@@ -2612,6 +2623,83 @@ item []:
                 parse_praat_bytes(&bytes, "bad_bin.Sound").is_err(),
                 "Sound binary ({label}) must be rejected"
             );
+        }
+    }
+
+    #[cfg(feature = "legacy-cjk-encoding")]
+    #[test]
+    fn test_legacy_cjk_gb18030_big5_shift_jis_and_win1252_lossless() {
+        let build_tg = |tier_name: &str, items: &[&str]| -> String {
+            let mut s = format!(
+                "File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\nxmin = 0\nxmax = 1\ntiers? <exists>\nsize = 1\nitem []:\n    item [1]:\n        class = \"IntervalTier\"\n        name = \"{tier_name}\"\n        xmin = 0\n        xmax = 1\n        intervals: size = {}\n",
+                items.len()
+            );
+            let step = 1.0 / (items.len() as f64);
+            for (idx, text) in items.iter().enumerate() {
+                let a = (idx as f64) * step;
+                let b = ((idx + 1) as f64) * step;
+                s.push_str(&format!(
+                    "        intervals [{}]:\n            xmin = {a}\n            xmax = {b}\n            text = \"{text}\"\n",
+                    idx + 1
+                ));
+            }
+            s
+        };
+
+        let cases: &[(&str, &'static encoding_rs::Encoding, &str, &[&str])] = &[
+            (
+                "GB18030",
+                encoding_rs::GB18030,
+                "中文标注层",
+                &["你好世界", "语音学实验测试"],
+            ),
+            (
+                "Big5",
+                encoding_rs::BIG5,
+                "語音標註",
+                &["這是繁體中文臺灣語言學測試資料", "聲調分析"],
+            ),
+            (
+                "Shift_JIS",
+                encoding_rs::SHIFT_JIS,
+                "音声層",
+                &["こんにちは世界", "テキストグリッド音声学"],
+            ),
+            (
+                "Windows-1252",
+                encoding_rs::WINDOWS_1252,
+                "français",
+                &["café", "über", "Straße"],
+            ),
+        ];
+
+        for &(label, enc, tier_name, intervals) in cases {
+            let source = build_tg(tier_name, intervals);
+            let (encoded, _, had_unmappable) = enc.encode(&source);
+            assert!(
+                !had_unmappable,
+                "{label} test fixture must encode without unmappable chars"
+            );
+            assert!(
+                std::str::from_utf8(&encoded).is_err(),
+                "{label} fixture bytes must not be valid UTF-8"
+            );
+
+            let tg = parse_textgrid_bytes(&encoded)
+                .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            assert_eq!(tg.tiers.len(), 1, "{label} tier count");
+            assert_eq!(tg.tiers[0].name, tier_name, "{label} tier name mismatch");
+            assert_eq!(
+                tg.tiers[0].intervals.len(),
+                intervals.len(),
+                "{label} interval count"
+            );
+            for (idx, expected) in intervals.iter().enumerate() {
+                assert_eq!(
+                    tg.tiers[0].intervals[idx].text, *expected,
+                    "{label} interval[{idx}] text mismatch"
+                );
+            }
         }
     }
 }

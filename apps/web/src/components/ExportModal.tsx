@@ -27,6 +27,7 @@ import { formatPraatDouble } from '../layout/richText';
 import { buildStyleLegendItems } from '../style/resolveStyle';
 import type { StyleLegendItem } from '../style/types';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import { ScrubNumberInput } from './ScrubNumberInput';
 
 interface ExportModalProps {
@@ -181,7 +182,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
   const [stageSize, setStageSize] = useState({ w: 460, h: 420 });
 
   const stageRef = useRef<HTMLDivElement>(null);
-  const backdropPointerDownRef = useRef(false);
   const lastDocKeyRef = useRef<string>('');
   const wasOpenRef = useRef<boolean>(false);
   const blobUrlRef = useRef<string | null>(null);
@@ -581,7 +581,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
     if ((e.target as HTMLElement).closest('button, input')) return;
     e.preventDefault();
     e.stopPropagation();
-    backdropPointerDownRef.current = false;
     setDragging(true);
     const stageEl = stageRef.current;
     const pointerId = e.pointerId;
@@ -599,7 +598,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
     };
     const cleanup = () => {
       setDragging(false);
-      backdropPointerDownRef.current = false;
       try {
         if (stageEl?.hasPointerCapture(pointerId)) {
           stageEl.releasePointerCapture(pointerId);
@@ -850,20 +848,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
               : '导出 SVG';
 
   return (
-    <div
-      className="modal-backdrop open"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="export-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          setOpen(false);
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabelledBy="export-modal-title"
+      closeOnEscape={!editingLegendId}
     >
       <div className="modal-card export-modal-card">
         <div className="modal-head">
@@ -1916,6 +1905,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

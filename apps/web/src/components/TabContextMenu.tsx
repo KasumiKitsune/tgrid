@@ -2,7 +2,12 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { formatKeyCombo } from '../shortcuts/registry';
 import type { TabRecord } from '../store/useEditorStore';
-import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  createVirtualPointReference,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import { UiIcon, type IconName } from './Icons';
 import '../styles/tabMenuDrop.css';
 
@@ -94,7 +99,7 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
   onOpenCorpusFolder
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
 
   const checkUnsaved = hasTabUnsaved ?? defaultHasTabUnsaved;
   const isMac = useMemo(() => isMacPlatform(), []);
@@ -411,30 +416,28 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
     targetTab
   ]);
 
-  // 基于当前 UI 缩放与菜单实际尺寸夹紧定位，避免贴边裁切
+  // 基于当前 UI 缩放与菜单实际尺寸定位，避免贴边裁切
   useLayoutEffect(() => {
-    if (!request || items.length === 0) return;
-    const z = getViewportZoom();
-    const { width: vw, height: vh } = getLogicalViewportSize();
+    if (!request || items.length === 0) {
+      setPos(null);
+      return;
+    }
     const el = menuRef.current;
-    const rect = el?.getBoundingClientRect();
-    const menuW = rect && rect.width > 0 ? rect.width / z : 220;
-    const menuH = rect && rect.height > 0 ? rect.height / z : items.length * 30 + 12;
-
-    const rawX = request.x / z;
-    const rawY = request.y / z;
-    const left = Math.max(8, Math.min(rawX, vw - menuW - 8));
-    const top = Math.max(8, Math.min(rawY, vh - menuH - 8));
-    setPos({ left, top });
-  }, [request, items]);
+    if (!el) return;
+    const virtualRef = createVirtualPointReference(request.x, request.y);
+    return bindFloatingOverlay(virtualRef, el, setPos, {
+      placement: 'bottom-start',
+      offsetPx: 0,
+      padding: 8,
+      maxHeightCap: Number.POSITIVE_INFINITY,
+      minHeightFloor: 120,
+      shiftCrossAxis: true
+    });
+  }, [request, items.length]);
 
   if (!request || items.length === 0 || typeof document === 'undefined') {
     return null;
   }
-
-  const z = getViewportZoom();
-  const fallbackLeft = request.x / z;
-  const fallbackTop = request.y / z;
 
   return createPortal(
     <div
@@ -443,8 +446,10 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
       role="menu"
       aria-label={request.kind === 'tab' ? '标签页操作菜单' : '标签栏操作菜单'}
       style={{
-        left: pos ? pos.left : fallbackLeft,
-        top: pos ? pos.top : fallbackTop
+        left: pos ? pos.x : 0,
+        top: pos ? pos.y : 0,
+        ...(pos?.maxHeight ? { maxHeight: pos.maxHeight } : undefined),
+        ...(pos ? undefined : { visibility: 'hidden' })
       }}
       onMouseDown={(e) => e.preventDefault()}
       onContextMenu={(e) => {
@@ -479,6 +484,6 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
         )
       )}
     </div>,
-    document.body
+    getOverlayPortalContainer()
   );
 };

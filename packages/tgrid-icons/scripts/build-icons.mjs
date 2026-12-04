@@ -21,7 +21,9 @@ const OUT_CSS = path.join(SRC_DIR, 'icons.generated.css');
 const STATIC_BRAND_ICONS = new Set(['brand-logo']);
 
 const TRIGGER =
-  ':where(button, a, [role="button"], .tgi-trigger):not(:disabled):not([aria-disabled="true"])';
+  ':where(button,a,[role=button],.tgi-trigger):not(:disabled,[aria-disabled=true])';
+
+const EASE_STD = 'cubic-bezier(0.22,1,0.36,1)';
 
 const DIRECTIONAL_PRESS = {
   up: 'translateY(-0.8px) scale(0.93)',
@@ -122,7 +124,6 @@ function parseCssBlocks(rawCss) {
     if (i >= n) break;
     const header = css.slice(headerStart, i).trim();
 
-    // Find matching closing brace
     let depth = 0;
     const bodyStart = i + 1;
     while (i < n) {
@@ -134,7 +135,7 @@ function parseCssBlocks(rawCss) {
       i++;
     }
     const body = css.slice(bodyStart, i).trim();
-    i++; // consume closing '}'
+    i++;
     blocks.push({ header, body });
   }
   return blocks;
@@ -207,31 +208,94 @@ function rewriteAnimationNames(prop, val, keyframeMap) {
   return next;
 }
 
+function compactDeclValue(val, useEaseVar = true) {
+  let out = val.replace(/\s+/g, ' ').replace(/,\s+/g, ',').trim();
+  if (useEaseVar) {
+    out = out.replace(/cubic-bezier\(0\.22,1,0\.36,1\)/g, 'var(--tgi-ease)');
+  }
+  return out;
+}
+
+function selectorSpecificityKey(sel) {
+  const s = sel.replace(/:where\([^)]*\)/g, '');
+  const a = (s.match(/#[a-zA-Z0-9_-]+/g) || []).length;
+  let b = 0;
+  b += (s.match(/\.[a-zA-Z0-9_-]+/g) || []).length;
+  b += (s.match(/\[[^\]]+\]/g) || []).length;
+  b += (s.match(/(?<!:):[a-zA-Z-]+/g) || []).length;
+  const stripped = s
+    .replace(/#[a-zA-Z0-9_-]+/g, '')
+    .replace(/\.[a-zA-Z0-9_-]+/g, '')
+    .replace(/\[[^\]]+\]/g, '')
+    .replace(/::?[a-zA-Z-]+(\([^)]*\))?/g, '')
+    .replace(/[>+~*]/g, ' ');
+  const c = stripped.trim().split(/\s+/).filter(Boolean).length;
+  return `${a},${b},${c}`;
+}
+
+function extractSvgElements(innerMarkup) {
+  const els = [];
+  const tagRe = /<([a-zA-Z0-9_-]+)([^>]*)>/g;
+  let m;
+  while ((m = tagRe.exec(innerMarkup)) !== null) {
+    const tag = m[1].toLowerCase();
+    const attrs = m[2];
+    const clsMatch = attrs.match(/\bclass="([^"]*)"/);
+    const classes = clsMatch ? new Set(clsMatch[1].split(/\s+/).filter(Boolean)) : new Set();
+    els.push({ tag, classes });
+  }
+  return els;
+}
+
+function mightOverlap(selA, selB, svgEls) {
+  const tailA = selA.split(/\s+/).pop();
+  const tailB = selB.split(/\s+/).pop();
+  const classesA = (tailA.match(/\.[a-zA-Z0-9_-]+/g) || []).map((c) => c.slice(1));
+  const classesB = (tailB.match(/\.[a-zA-Z0-9_-]+/g) || []).map((c) => c.slice(1));
+  if (classesA.length === 0 || classesB.length === 0) return true;
+  for (const el of svgEls) {
+    if (classesA.every((c) => el.classes.has(c)) && classesB.every((c) => el.classes.has(c))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function propFamily(prop) {
+  if (prop.startsWith('transition')) return 'transition';
+  if (prop.startsWith('animation')) return 'animation';
+  return prop;
+}
+
+function declsConflict(declsA, declsB) {
+  const famsA = new Set(declsA.map((d) => propFamily(d.prop)));
+  return declsB.some((d) => famsA.has(propFamily(d.prop)));
+}
+
 /**
- * Compile one icon's raw <style> text into strictly scoped CSS rules.
+ * Compile one icon's raw <style> text into structured CSS rule entries + scoped @keyframes.
  */
-function compileIconCss(name, rawStyle) {
-  if (!rawStyle.trim()) return '';
+function compileIconCssRules(name, rawStyle, svgEls) {
+  if (!rawStyle.trim()) return { keyframes: [], rules: [] };
   const blocks = parseCssBlocks(rawStyle);
   const keyframeMap = new Map();
 
-  // Pass 1: collect @keyframes names
   for (const b of blocks) {
     const kfMatch = b.header.match(/^@keyframes\s+([a-zA-Z0-9_-]+)$/);
     if (kfMatch) {
-      const orig = kfMatch[1];
-      keyframeMap.set(orig, `tgi-${name}-${orig}`);
+      keyframeMap.set(kfMatch[1], `tgi-${name}-${kfMatch[1]}`);
     }
   }
 
-  const outLines = [];
+  const keyframes = [];
+  const rules = [];
 
   for (const b of blocks) {
     const kfMatch = b.header.match(/^@keyframes\s+([a-zA-Z0-9_-]+)$/);
     if (kfMatch) {
       const scopedName = keyframeMap.get(kfMatch[1]);
       const tokenizedInner = tokenizeColors(b.body).replace(/\s+/g, ' ').trim();
-      outLines.push(`@keyframes ${scopedName} { ${tokenizedInner} }`);
+      keyframes.push(`@keyframes ${scopedName}{${tokenizedInner}}`);
       continue;
     }
 
@@ -239,7 +303,6 @@ function compileIconCss(name, rawStyle) {
     const rawDecls = parseDeclarations(b.body);
     if (selectors.length === 0 || rawDecls.length === 0) continue;
 
-    // Group selectors by kind (base / bare-svg / hover / open / active)
     const normalSels = [];
     const hoverSels = [];
     const openSels = [];
@@ -261,70 +324,216 @@ function compileIconCss(name, rawStyle) {
       }
     }
 
-    const formatDecls = (decls) =>
-      decls
-        .map(({ prop, val }) => {
-          const withAnim = rewriteAnimationNames(prop, val, keyframeMap);
-          const withColors = tokenizeColors(withAnim);
-          return `  ${prop}: ${withColors};`;
-        })
-        .join('\n');
+    const canonicalizeDecls = (decls) => {
+      const hasConflict =
+        (decls.some((d) => d.prop.startsWith('transition-')) && decls.some((d) => d.prop === 'transition')) ||
+        (decls.some((d) => d.prop.startsWith('animation-')) && decls.some((d) => d.prop === 'animation'));
+      const seenProps = new Set();
+      let hasDup = false;
+      const items = decls.map(({ prop, val }) => {
+        if (seenProps.has(prop)) hasDup = true;
+        seenProps.add(prop);
+        const withAnim = rewriteAnimationNames(prop, val, keyframeMap);
+        const withColors = tokenizeColors(withAnim);
+        return { prop, val: compactDeclValue(withColors, true) };
+      });
+      if (!hasConflict && !hasDup) {
+        items.sort((a, b) => (a.prop < b.prop ? -1 : a.prop > b.prop ? 1 : 0));
+      }
+      return { items, body: items.map((d) => `${d.prop}:${d.val}`).join(';') };
+    };
 
-    // Bare `svg { cursor: pointer; overflow: visible; }` -> strip cursor/overflow; emit nothing if empty
     if (bareSvgSels.length > 0) {
       const kept = rawDecls.filter((d) => d.prop !== 'cursor' && d.prop !== 'overflow');
       if (kept.length > 0) {
-        outLines.push(`.tgi.tgi-${name} {\n${formatDecls(kept)}\n}`);
+        const { items, body } = canonicalizeDecls(kept);
+        const sel = `.tgi.tgi-${name}`;
+        rules.push({
+          icon: name,
+          phase: 0,
+          kind: 'base',
+          rawDesc: 'svg',
+          rest: null,
+          sel,
+          spec: selectorSpecificityKey(sel),
+          decls: items,
+          body,
+          svgEls
+        });
       }
     }
 
-    // Normal descendant selectors
     if (normalSels.length > 0) {
-      const scoped = normalSels.map((s) => `.tgi.tgi-${name} ${s}`).join(',\n');
-      outLines.push(`${scoped} {\n${formatDecls(rawDecls)}\n}`);
+      const { items, body } = canonicalizeDecls(rawDecls);
+      for (const s of normalSels) {
+        const sel = `.tgi.tgi-${name} ${s}`;
+        rules.push({
+          icon: name,
+          phase: 0,
+          kind: 'base',
+          rawDesc: s,
+          rest: s,
+          sel,
+          spec: selectorSpecificityKey(sel),
+          decls: items,
+          body,
+          svgEls
+        });
+      }
     }
 
-    // Hover & .is-open selectors (self + non-disabled interactive parent)
-    if (hoverSels.length > 0 || openSels.length > 0) {
-      const scoped = [
-        ...hoverSels.flatMap((s) => {
-          const rest = s.slice('svg:hover'.length);
-          return [
-            `.tgi.tgi-${name}:hover${rest}`,
-            `${TRIGGER}:hover .tgi.tgi-${name}${rest}`
-          ];
-        }),
-        ...openSels.flatMap((s) => {
-          const rest = s.slice('svg.is-open'.length);
-          return [
-            `.tgi.tgi-${name}.is-open${rest}`,
-            `${TRIGGER}.is-open .tgi.tgi-${name}${rest}`
-          ];
-        })
-      ].join(',\n');
-      outLines.push(`${scoped} {\n${formatDecls(rawDecls)}\n}`);
+    if (hoverSels.length > 0) {
+      const { items, body } = canonicalizeDecls(rawDecls);
+      for (const s of hoverSels) {
+        const rest = s.slice('svg:hover'.length);
+        rules.push({
+          icon: name,
+          phase: 1,
+          kind: 'hover',
+          rawDesc: rest.trim(),
+          rest,
+          spec: selectorSpecificityKey(`.tgi.tgi-${name}${rest}`),
+          decls: items,
+          body,
+          svgEls
+        });
+      }
     }
 
-    // Active selectors: strip `transform` (handled cleanly by unified `.tgi-press` wrapper),
-    // preserve non-transform active styles (e.g. stroke accent on chevrons / win-close).
+    if (openSels.length > 0) {
+      const { items, body } = canonicalizeDecls(rawDecls);
+      for (const s of openSels) {
+        const rest = s.slice('svg.is-open'.length);
+        rules.push({
+          icon: name,
+          phase: 1,
+          kind: 'open',
+          rawDesc: rest.trim(),
+          rest,
+          spec: selectorSpecificityKey(`.tgi.tgi-${name}${rest}`),
+          decls: items,
+          body,
+          svgEls
+        });
+      }
+    }
+
     if (activeSels.length > 0) {
       const kept = rawDecls.filter((d) => d.prop !== 'transform');
       if (kept.length > 0) {
-        const scoped = activeSels
-          .flatMap((s) => {
-            const rest = s.slice('svg:active'.length);
-            return [
-              `.tgi.tgi-${name}:active${rest}`,
-              `${TRIGGER}:active .tgi.tgi-${name}${rest}`
-            ];
-          })
-          .join(',\n');
-        outLines.push(`${scoped} {\n${formatDecls(kept)}\n}`);
+        const { items, body } = canonicalizeDecls(kept);
+        for (const s of activeSels) {
+          const rest = s.slice('svg:active'.length);
+          rules.push({
+            icon: name,
+            phase: 2,
+            kind: 'active',
+            rawDesc: rest.trim(),
+            rest,
+            spec: selectorSpecificityKey(`.tgi.tgi-${name}${rest}`),
+            decls: items,
+            body,
+            svgEls
+          });
+        }
       }
     }
   }
 
-  return outLines.join('\n');
+  // Assign cascade layers within the same icon & phase so overlapping selectors preserve exact order
+  for (let i = 0; i < rules.length; i++) {
+    let layer = 0;
+    for (let j = 0; j < i; j++) {
+      if (
+        rules[j].phase === rules[i].phase &&
+        mightOverlap(rules[j].rawDesc, rules[i].rawDesc, svgEls) &&
+        declsConflict(rules[j].decls, rules[i].decls)
+      ) {
+        layer = Math.max(layer, rules[j].layer + 1);
+      }
+    }
+    rules[i].layer = layer;
+  }
+
+  return { keyframes, rules };
+}
+
+/**
+ * Format a merged rule group into minimal, specificity-preserving CSS.
+ */
+function formatMergedGroup(group) {
+  if (group.kind === 'base') {
+    const byDesc = new Map();
+    for (const it of group.items) {
+      const d = it.rest === null ? 'svg' : it.rest;
+      if (!byDesc.has(d)) byDesc.set(d, []);
+      byDesc.get(d).push(it);
+    }
+    const parts = [];
+    for (const [d, list] of byDesc.entries()) {
+      if (d === 'svg') {
+        for (const it of list) parts.push(`.tgi.tgi-${it.icon}`);
+      } else {
+        const iconClasses = [...new Set(list.map((it) => `.tgi-${it.icon}`))].sort();
+        if (iconClasses.length >= 2) {
+          parts.push(`.tgi:is(${iconClasses.join(',')}) ${d}`);
+        } else {
+          parts.push(`.tgi${iconClasses[0]} ${d}`);
+        }
+      }
+    }
+    return `${[...new Set(parts)].join(',')}{${group.body}}`;
+  }
+
+  const pseudo = group.kind === 'hover' ? ':hover' : group.kind === 'open' ? '.is-open' : ':active';
+  // Keep hover/open trigger specificity at (0,4,0) via :where() so active (0,5,0) and external overrides win deterministically
+  const trigPrefix =
+    group.phase === 1
+      ? `:is(.tgi${pseudo},:where(${TRIGGER}${pseudo} .tgi))`
+      : `:is(.tgi${pseudo},${TRIGGER}${pseudo} .tgi)`;
+
+  const byRest = new Map();
+  for (const it of group.items) {
+    if (!byRest.has(it.rest)) byRest.set(it.rest, []);
+    byRest.get(it.rest).push(it);
+  }
+
+  const parts = [];
+  const leftovers = [];
+  for (const [rest, list] of byRest.entries()) {
+    const iconClasses = [...new Set(list.map((it) => `.tgi-${it.icon}`))].sort();
+    const factorLen = trigPrefix.length + 5 + iconClasses.join(',').length + rest.length;
+    const inLeftoversLen = iconClasses.reduce((sum, ic) => sum + 2 * (4 + ic.length + rest.length + 1), 0);
+    if (rest.startsWith(' ') && iconClasses.length >= 2 && factorLen < inLeftoversLen) {
+      parts.push(`${trigPrefix}:is(${iconClasses.join(',')})${rest}`);
+    } else {
+      leftovers.push(...list);
+    }
+  }
+
+  if (leftovers.length === 1 && parts.length === 0) {
+    const it = leftovers[0];
+    parts.push(`${trigPrefix}.tgi-${it.icon}${it.rest}`);
+  } else if (leftovers.length > 0) {
+    const selfSels = [...new Set(leftovers.map((it) => `.tgi.tgi-${it.icon}${pseudo}${it.rest}`))];
+    const descItems = leftovers.filter((it) => it.rest.startsWith(' '));
+    const nonDescItems = leftovers.filter((it) => !it.rest.startsWith(' '));
+
+    if (selfSels.length === 1) parts.push(selfSels[0]);
+    else parts.push(`:is(${selfSels.join(',')})`);
+
+    if (descItems.length === 1) {
+      parts.push(`${TRIGGER}${pseudo} .tgi.tgi-${descItems[0].icon}${descItems[0].rest}`);
+    } else if (descItems.length > 1) {
+      const inner = [...new Set(descItems.map((it) => `.tgi.tgi-${it.icon}${it.rest}`))].join(',');
+      parts.push(`${TRIGGER}${pseudo} :is(${inner})`);
+    }
+    for (const it of nonDescItems) {
+      parts.push(`${TRIGGER}${pseudo} .tgi.tgi-${it.icon}${it.rest}`);
+    }
+  }
+
+  return `${parts.join(',')}{${group.body}}`;
 }
 
 /**
@@ -378,34 +587,8 @@ function main() {
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   const registry = [];
-  const cssSections = [];
-
-  cssSections.push(`/* AUTO-GENERATED by packages/tgrid-icons/scripts/build-icons.mjs — DO NOT EDIT BY HAND */
-
-.tgi {
-  display: inline-block;
-  flex-shrink: 0;
-  vertical-align: middle;
-  overflow: visible;
-}
-
-:where(button, input, select, textarea, fieldset):disabled .tgi,
-[aria-disabled="true"] .tgi {
-  pointer-events: none;
-}
-
-/* Unified crisp press micro-interaction (100ms, scale 0.91) */
-.tgi .tgi-press {
-  transform-origin: 8px 8px;
-  transition: transform 100ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.tgi:active .tgi-press,
-${TRIGGER}:active .tgi .tgi-press {
-  transform: scale(0.91);
-}
-`);
-
+  const allKeyframes = [];
+  const allRules = [];
   const fastControlNames = [];
 
   for (const file of svgFiles) {
@@ -458,45 +641,78 @@ ${TRIGGER}:active .tgi .tgi-press {
         fastControlNames.push(name);
       }
       const combinedStyle = styleChunks.join('\n');
-      const compiledCss = compileIconCss(name, combinedStyle);
-      if (compiledCss) {
-        cssSections.push(`/* Icon: ${name} */\n${compiledCss}\n`);
-      }
+      const svgEls = extractSvgElements(inner);
+      const { keyframes, rules } = compileIconCssRules(name, combinedStyle, svgEls);
+      allKeyframes.push(...keyframes);
+      allRules.push(...rules);
     }
   }
 
-  // Emit refined semantic press overrides AFTER base .tgi-press rules
-  const pressOverrides = ['/* Refined press micro-interaction overrides */'];
+  // Deduplicate & merge rules sharing identical (phase, layer, kind, specificity, declaration body)
+  const mergedGroups = new Map();
+  for (const r of allRules) {
+    const key = `${r.phase}|${r.layer}|${r.kind}|${r.spec}|${r.body}`;
+    if (!mergedGroups.has(key)) {
+      mergedGroups.set(key, {
+        key,
+        phase: r.phase,
+        layer: r.layer,
+        kind: r.kind,
+        spec: r.spec,
+        body: r.body,
+        items: []
+      });
+    }
+    mergedGroups.get(key).items.push(r);
+  }
 
+  const orderedGroups = [...mergedGroups.values()].sort(
+    (a, b) => a.phase - b.phase || a.layer - b.layer || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+  );
+
+  const cssLines = [
+    '/* AUTO-GENERATED by packages/tgrid-icons/scripts/build-icons.mjs — DO NOT EDIT BY HAND */',
+    `.tgi{display:inline-block;flex-shrink:0;vertical-align:middle;overflow:visible;--tgi-ease:${EASE_STD}}`,
+    ':where(button,input,select,textarea,fieldset):disabled .tgi,[aria-disabled=true] .tgi{pointer-events:none}',
+    '.tgi .tgi-press{transform-origin:8px 8px;transition:transform 100ms var(--tgi-ease)}',
+    `.tgi:active .tgi-press,${TRIGGER}:active .tgi .tgi-press{transform:var(--tgi-press-tx,scale(0.91))}`
+  ];
+
+  for (const kf of allKeyframes) {
+    cssLines.push(kf);
+  }
+
+  for (const g of orderedGroups) {
+    cssLines.push(formatMergedGroup(g));
+  }
+
+  // Emit refined semantic press overrides via --tgi-press-tx AFTER base .tgi-press rules
   if (fastControlNames.length > 0) {
-    const fastBase = fastControlNames.map((n) => `.tgi.tgi-${n} .tgi-press`).join(',\n');
-    const fastActive = fastControlNames
-      .flatMap((n) => [
-        `.tgi.tgi-${n}:active .tgi-press`,
-        `${TRIGGER}:active .tgi.tgi-${n} .tgi-press`
-      ])
-      .join(',\n');
-    pressOverrides.push(
-      `${fastBase} {\n  transition-duration: 80ms;\n}\n${fastActive} {\n  transform: scale(0.92);\n}`
-    );
+    const fastClasses = fastControlNames.map((n) => `.tgi-${n}`).join(',');
+    cssLines.push(`.tgi:is(${fastClasses}) .tgi-press{transition-duration:80ms}`);
+    cssLines.push(`.tgi:is(${fastClasses}){--tgi-press-tx:scale(0.92)}`);
   }
 
-  for (const [name, transform] of Object.entries(DIRECTIONAL_PRESS)) {
-    pressOverrides.push(
-      `.tgi.tgi-${name}:active .tgi-press,\n${TRIGGER}:active .tgi.tgi-${name} .tgi-press {\n  transform: ${transform};\n}`
-    );
+  const pressByTransform = new Map();
+  for (const [name, transform] of [
+    ...Object.entries(DIRECTIONAL_PRESS),
+    ...Object.entries(ROTATIONAL_PRESS)
+  ]) {
+    const compactTx = compactDeclValue(transform, false);
+    if (!pressByTransform.has(compactTx)) pressByTransform.set(compactTx, []);
+    pressByTransform.get(compactTx).push(`.tgi-${name}`);
   }
 
-  for (const [name, transform] of Object.entries(ROTATIONAL_PRESS)) {
-    pressOverrides.push(
-      `.tgi.tgi-${name}:active .tgi-press,\n${TRIGGER}:active .tgi.tgi-${name} .tgi-press {\n  transform: ${transform};\n}`
-    );
+  for (const [tx, classes] of pressByTransform.entries()) {
+    if (classes.length === 1) {
+      cssLines.push(`.tgi${classes[0]}{--tgi-press-tx:${tx}}`);
+    } else {
+      cssLines.push(`.tgi:is(${classes.join(',')}){--tgi-press-tx:${tx}}`);
+    }
   }
-
-  cssSections.push(pressOverrides.join('\n\n') + '\n');
 
   // Write icons.generated.css
-  fs.writeFileSync(OUT_CSS, cssSections.join('\n'), 'utf8');
+  fs.writeFileSync(OUT_CSS, cssLines.join('\n') + '\n', 'utf8');
 
   // Write icons.generated.ts
   const iconNamesList = registry.map((r) => r.name);

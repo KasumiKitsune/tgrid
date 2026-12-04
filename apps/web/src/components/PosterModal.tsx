@@ -28,6 +28,7 @@ import { useEditorStore } from '../store/useEditorStore';
 import { resolveF0RangeOverride } from '../utils/f0Range';
 import { getElementRectScale } from '../utils/uiScale';
 import { ChevronIcon, CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import { ToggleSwitch } from './ToggleSwitch';
 import '../styles/posterModal.css';
 
@@ -187,7 +188,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
   const [dragging, setDragging] = useState(false);
   const [baseSize, setBaseSize] = useState({ w: 300, h: 400 });
   const stageRef = useRef<HTMLDivElement>(null);
-  const backdropPointerDownRef = useRef(false);
   const lastDocKeyRef = useRef<string>('');
   const lastPreviewContextKeyRef = useRef<string>('');
 
@@ -631,7 +631,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
     e.stopPropagation();
-    backdropPointerDownRef.current = false;
     setDragging(true);
     const stageEl = stageRef.current;
     const pointerId = e.pointerId;
@@ -649,7 +648,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     };
     const cleanup = () => {
       setDragging(false);
-      backdropPointerDownRef.current = false;
       try {
         if (stageEl?.hasPointerCapture(pointerId)) {
           stageEl.releasePointerCapture(pointerId);
@@ -827,20 +825,11 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
     customNoteCount;
 
   return (
-    <div
-      className="modal-backdrop open"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="poster-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          setOpen(false);
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open={open}
+      onClose={() => setOpen(false)}
+      ariaLabelledBy="poster-modal-title"
+      closeOnEscape={!pointMenuOpen}
     >
       <div ref={modalCardRef} tabIndex={-1} className="modal-card poster-modal-card">
         <div className="modal-head">
@@ -1619,6 +1608,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

@@ -1,5 +1,4 @@
-import { getPlatformBridge } from '../bridge/PlatformBridge';
-import type { ZipEntryInput } from '../bridge/types';
+import { zipSync, type Zippable } from 'fflate';
 import { extractZipEntries, validatePluginManifest } from '../plugins/localLoader';
 import {
   ACTIVE_MODELS_STORAGE_KEY,
@@ -384,7 +383,7 @@ export async function createBackupFile(options: CreateBackupOptions): Promise<Cr
     if (snap.activeModels) manifest.activeModels = snap.activeModels;
   }
 
-  const zipEntries: ZipEntryInput[] = [];
+  const zipEntries: Zippable = {};
   let hasBinaryAssets = false;
 
   if (options.includeAssets) {
@@ -401,7 +400,7 @@ export async function createBackupFile(options: CreateBackupOptions): Promise<Cr
       if (!bytes || bytes.byteLength === 0) continue;
       const fileName = `models/${String(i + 1).padStart(2, '0')}_${safeFileSegment(profile.id)}.tgnn`;
       modelEntries.push({ profile, fileName });
-      zipEntries.push({ name: fileName, data: bytes });
+      zipEntries[fileName] = [bytes, { level: 0 }];
       hasBinaryAssets = true;
     }
     manifest.models = modelEntries;
@@ -430,11 +429,13 @@ export async function createBackupFile(options: CreateBackupOptions): Promise<Cr
     };
   }
 
-  const bridge = getPlatformBridge();
-  const archiveBytes = await bridge.buildZipStore([
-    { name: 'backup.json', data: manifestJsonBytes },
-    ...zipEntries
-  ]);
+  const archiveBytes = zipSync(
+    {
+      'backup.json': [manifestJsonBytes, { level: 6 }],
+      ...zipEntries
+    },
+    { level: 6 }
+  );
 
   return {
     fileName: `tgrid-backup-${dateStamp}.tgrid-backup`,
@@ -460,6 +461,10 @@ function validateBackupManifest(raw: unknown): TGridBackupManifest {
   };
 }
 
+const MAX_BACKUP_ZIP_ENTRIES = 512;
+const MAX_BACKUP_ZIP_ENTRY_BYTES = 128 * 1024 * 1024;
+const MAX_BACKUP_ZIP_TOTAL_BYTES = 256 * 1024 * 1024;
+
 export async function inspectBackupBytes(
   bytes: Uint8Array,
   fileName = 'backup'
@@ -476,7 +481,11 @@ export async function inspectBackupBytes(
     format = 'archive';
     let entries: Map<string, Uint8Array>;
     try {
-      entries = await extractZipEntries(bytes);
+      entries = await extractZipEntries(bytes, {
+        maxEntryBytes: MAX_BACKUP_ZIP_ENTRY_BYTES,
+        maxTotalBytes: MAX_BACKUP_ZIP_TOTAL_BYTES,
+        maxEntries: MAX_BACKUP_ZIP_ENTRIES
+      });
     } catch {
       throw new Error('备份文件已损坏或格式不受支持');
     }

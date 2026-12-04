@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { invalidateAllVadCaches } from '../audio/vadCache';
 import { invalidateAcousticSnapCache } from '../utils/acousticSnapClient';
+import { getSharedDB, type DBSchema, type IDBPDatabase } from '../utils/idbClient.ts';
 
 // ============================================================================
 // Constants & Types
@@ -243,6 +244,13 @@ export function parseTgnnV2Header(bytes: Uint8Array): InspectedTgnnHeader {
 // IndexedDB Storage with Graceful In-Memory Fallback (file:// safe)
 // ============================================================================
 
+interface ModelDBSchema extends DBSchema {
+  modelProfiles: {
+    key: string;
+    value: StoredModelProfileRow;
+  };
+}
+
 const memoryProfiles = new Map<string, StoredModelProfileRow>();
 let modelIdbAvailability: boolean | null = null;
 
@@ -253,37 +261,29 @@ function cloneUint8Array(raw: Uint8Array | ArrayBufferLike): Uint8Array {
   return new Uint8Array(raw).slice();
 }
 
-function openModelDb(): Promise<IDBDatabase | null> {
-  if (modelIdbAvailability === false) return Promise.resolve(null);
+async function openModelDb(): Promise<IDBPDatabase<ModelDBSchema> | null> {
+  if (modelIdbAvailability === false) return null;
   if (typeof indexedDB === 'undefined') {
     modelIdbAvailability = false;
-    return Promise.resolve(null);
+    return null;
   }
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(MODEL_IDB_NAME, MODEL_IDB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_MODEL_PROFILES)) {
-          db.createObjectStore(STORE_MODEL_PROFILES, { keyPath: 'id' });
-        }
-      };
-      req.onsuccess = () => {
-        modelIdbAvailability = true;
-        resolve(req.result);
-      };
-      req.onerror = () => {
-        modelIdbAvailability = false;
-        resolve(null);
-      };
-      req.onblocked = () => {
-        resolve(null);
-      };
-    } catch {
-      modelIdbAvailability = false;
-      resolve(null);
+  let wasBlocked = false;
+  const db = await getSharedDB<ModelDBSchema>(MODEL_IDB_NAME, MODEL_IDB_VERSION, {
+    upgrade(upgradeDb) {
+      if (!upgradeDb.objectStoreNames.contains(STORE_MODEL_PROFILES)) {
+        upgradeDb.createObjectStore(STORE_MODEL_PROFILES, { keyPath: 'id' });
+      }
+    },
+    blocked() {
+      wasBlocked = true;
     }
   });
+  if (db) {
+    modelIdbAvailability = true;
+  } else if (!wasBlocked) {
+    modelIdbAvailability = false;
+  }
+  return db;
 }
 
 async function idbLoadAllModelRows(): Promise<StoredModelProfileRow[]> {
@@ -295,44 +295,22 @@ async function idbLoadAllModelRows(): Promise<StoredModelProfileRow[]> {
       bytes: r.bytes.slice()
     }));
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (rows: StoredModelProfileRow[]) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
+  try {
+    const rawRows = await db.getAll(STORE_MODEL_PROFILES);
+    const rows: StoredModelProfileRow[] = [];
+    for (const row of rawRows || []) {
+      if (row && typeof row.id === 'string' && row.meta && row.bytes) {
+        rows.push({
+          id: row.id,
+          meta: { ...row.meta },
+          bytes: cloneUint8Array(row.bytes)
+        });
       }
-      resolve(rows);
-    };
-    try {
-      const tx = db.transaction(STORE_MODEL_PROFILES, 'readonly');
-      const req = tx.objectStore(STORE_MODEL_PROFILES).getAll();
-      let resultRows: StoredModelProfileRow[] = [];
-      req.onsuccess = () => {
-        const rawRows = Array.isArray(req.result) ? (req.result as StoredModelProfileRow[]) : [];
-        const rows: StoredModelProfileRow[] = [];
-        for (const row of rawRows) {
-          if (row && typeof row.id === 'string' && row.meta && row.bytes) {
-            rows.push({
-              id: row.id,
-              meta: { ...row.meta },
-              bytes: cloneUint8Array(row.bytes)
-            });
-          }
-        }
-        resultRows = rows;
-      };
-      req.onerror = () => finish([]);
-      tx.oncomplete = () => finish(resultRows);
-      tx.onerror = () => finish([]);
-      tx.onabort = () => finish([]);
-    } catch {
-      finish([]);
     }
-  });
+    return rows;
+  } catch {
+    return [];
+  }
 }
 
 async function idbGetModelRow(id: string): Promise<StoredModelProfileRow | null> {
@@ -343,40 +321,19 @@ async function idbGetModelRow(id: string): Promise<StoredModelProfileRow | null>
       ? { id: mem.id, meta: { ...mem.meta }, bytes: mem.bytes.slice() }
       : null;
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (row: StoredModelProfileRow | null) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      resolve(row);
-    };
-    try {
-      const tx = db.transaction(STORE_MODEL_PROFILES, 'readonly');
-      const req = tx.objectStore(STORE_MODEL_PROFILES).get(id);
-      let resultRow: StoredModelProfileRow | null = null;
-      req.onsuccess = () => {
-        const row = req.result as StoredModelProfileRow | undefined;
-        if (row && row.meta && row.bytes) {
-          resultRow = {
-            id: row.id,
-            meta: { ...row.meta },
-            bytes: cloneUint8Array(row.bytes)
-          };
-        }
+  try {
+    const row = await db.get(STORE_MODEL_PROFILES, id);
+    if (row && row.meta && row.bytes) {
+      return {
+        id: row.id,
+        meta: { ...row.meta },
+        bytes: cloneUint8Array(row.bytes)
       };
-      req.onerror = () => finish(null);
-      tx.oncomplete = () => finish(resultRow);
-      tx.onerror = () => finish(null);
-      tx.onabort = () => finish(null);
-    } catch {
-      finish(null);
     }
-  });
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 async function idbPutModelRow(row: StoredModelProfileRow): Promise<void> {
@@ -391,67 +348,16 @@ async function idbPutModelRow(row: StoredModelProfileRow): Promise<void> {
     return;
   }
   memoryProfiles.delete(normalized.id);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      if (err !== undefined) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-    try {
-      const tx = db.transaction(STORE_MODEL_PROFILES, 'readwrite');
-      tx.objectStore(STORE_MODEL_PROFILES).put(normalized);
-      tx.oncomplete = () => finish();
-      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  await db.put(STORE_MODEL_PROFILES, normalized);
 }
 
 async function idbDeleteModelRow(id: string): Promise<void> {
   const db = await openModelDb();
+  memoryProfiles.delete(id);
   if (!db) {
-    memoryProfiles.delete(id);
     return;
   }
-  memoryProfiles.delete(id);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      if (err !== undefined) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-    try {
-      const tx = db.transaction(STORE_MODEL_PROFILES, 'readwrite');
-      tx.objectStore(STORE_MODEL_PROFILES).delete(id);
-      tx.oncomplete = () => finish();
-      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  await db.delete(STORE_MODEL_PROFILES, id);
 }
 
 // ============================================================================

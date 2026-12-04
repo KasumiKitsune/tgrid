@@ -1,4 +1,5 @@
 import type { LocalPluginRecord, PluginBlobStorage, PluginHostPrefs } from './types';
+import { getSharedDB, type DBSchema, type IDBPDatabase } from '../utils/idbClient.ts';
 
 export const PLUGIN_PREFS_STORAGE_KEY = 'tg_plugins_prefs_v1';
 export const PLUGIN_SETTING_PREFIX = 'tg_plugin:';
@@ -152,52 +153,53 @@ export function clearPluginSettings(pluginId: string): void {
   }
 }
 
-function openPluginDb(): Promise<IDBDatabase | null> {
-  if (idbAvailability === false) return Promise.resolve(null);
+interface PluginDBSchema extends DBSchema {
+  localPlugins: {
+    key: string;
+    value: LocalPluginRecord;
+  };
+  pluginBlobs: {
+    key: string;
+    value: StoredBlobRow;
+    indexes: {
+      pluginId: string;
+    };
+  };
+}
+
+async function openPluginDb(): Promise<IDBPDatabase<PluginDBSchema> | null> {
+  if (idbAvailability === false) return null;
   if (typeof indexedDB === 'undefined') {
     idbAvailability = false;
-    return Promise.resolve(null);
+    return null;
   }
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(PLUGIN_IDB_NAME, PLUGIN_IDB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_LOCAL_PLUGINS)) {
-          db.createObjectStore(STORE_LOCAL_PLUGINS, { keyPath: 'id' });
-        }
-        if (!db.objectStoreNames.contains(STORE_PLUGIN_BLOBS)) {
-          const blobStore = db.createObjectStore(STORE_PLUGIN_BLOBS, { keyPath: 'compositeKey' });
-          blobStore.createIndex('pluginId', 'pluginId', { unique: false });
-        }
-      };
-      req.onsuccess = () => {
-        idbAvailability = true;
-        resolve(req.result);
-      };
-      req.onerror = () => {
-        idbAvailability = false;
-        resolve(null);
-      };
-      req.onblocked = () => {
-        resolve(null);
-      };
-    } catch {
-      idbAvailability = false;
-      resolve(null);
+  let wasBlocked = false;
+  const db = await getSharedDB<PluginDBSchema>(PLUGIN_IDB_NAME, PLUGIN_IDB_VERSION, {
+    upgrade(upgradeDb) {
+      if (!upgradeDb.objectStoreNames.contains(STORE_LOCAL_PLUGINS)) {
+        upgradeDb.createObjectStore(STORE_LOCAL_PLUGINS, { keyPath: 'id' });
+      }
+      if (!upgradeDb.objectStoreNames.contains(STORE_PLUGIN_BLOBS)) {
+        const blobStore = upgradeDb.createObjectStore(STORE_PLUGIN_BLOBS, {
+          keyPath: 'compositeKey'
+        });
+        blobStore.createIndex('pluginId', 'pluginId', { unique: false });
+      }
+    },
+    blocked() {
+      wasBlocked = true;
     }
   });
+  if (db) {
+    idbAvailability = true;
+  } else if (!wasBlocked) {
+    idbAvailability = false;
+  }
+  return db;
 }
 
 export async function probePluginIndexedDb(): Promise<boolean> {
-  const db = await openPluginDb();
-  if (!db) return false;
-  try {
-    db.close();
-  } catch {
-    // ignore
-  }
-  return true;
+  return (await openPluginDb()) !== null;
 }
 
 export function isPluginIndexedDbAvailable(): boolean {
@@ -210,33 +212,12 @@ export async function loadAllLocalPluginRecords(): Promise<LocalPluginRecord[]> 
   if (!db) {
     return Array.from(memoryLocalPlugins.values()).map((r) => ({ ...r }));
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (rows: LocalPluginRecord[]) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      resolve(rows);
-    };
-    try {
-      const tx = db.transaction(STORE_LOCAL_PLUGINS, 'readonly');
-      const req = tx.objectStore(STORE_LOCAL_PLUGINS).getAll();
-      let resultRows: LocalPluginRecord[] = [];
-      req.onsuccess = () => {
-        resultRows = Array.isArray(req.result) ? (req.result as LocalPluginRecord[]) : [];
-      };
-      req.onerror = () => finish([]);
-      tx.oncomplete = () => finish(resultRows);
-      tx.onerror = () => finish([]);
-      tx.onabort = () => finish([]);
-    } catch {
-      finish([]);
-    }
-  });
+  try {
+    const rows = await db.getAll(STORE_LOCAL_PLUGINS);
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function saveLocalPluginRecord(record: LocalPluginRecord): Promise<void> {
@@ -252,67 +233,16 @@ export async function saveLocalPluginRecord(record: LocalPluginRecord): Promise<
     memoryLocalPlugins.set(record.id, record);
     return;
   }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      if (err !== undefined) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-    try {
-      const tx = db.transaction(STORE_LOCAL_PLUGINS, 'readwrite');
-      tx.objectStore(STORE_LOCAL_PLUGINS).put(record);
-      tx.oncomplete = () => finish();
-      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  await db.put(STORE_LOCAL_PLUGINS, record);
 }
 
 export async function deleteLocalPluginRecord(pluginId: string): Promise<void> {
   const db = await openPluginDb();
+  memoryLocalPlugins.delete(pluginId);
   if (!db) {
-    memoryLocalPlugins.delete(pluginId);
     return;
   }
-  memoryLocalPlugins.delete(pluginId);
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      if (err !== undefined) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-    try {
-      const tx = db.transaction(STORE_LOCAL_PLUGINS, 'readwrite');
-      tx.objectStore(STORE_LOCAL_PLUGINS).delete(pluginId);
-      tx.oncomplete = () => finish();
-      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  await db.delete(STORE_LOCAL_PLUGINS, pluginId);
 }
 
 function makeBlobCompositeKey(pluginId: string, key: string): string {
@@ -321,52 +251,18 @@ function makeBlobCompositeKey(pluginId: string, key: string): string {
 
 export async function deleteAllPluginBlobs(pluginId: string): Promise<void> {
   const db = await openPluginDb();
-  if (!db) {
-    for (const [k, row] of memoryBlobs.entries()) {
-      if (row.pluginId === pluginId) {
-        memoryBlobs.delete(k);
-      }
-    }
-    return;
-  }
   for (const [k, row] of memoryBlobs.entries()) {
     if (row.pluginId === pluginId) {
       memoryBlobs.delete(k);
     }
   }
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (err?: unknown) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // ignore
-      }
-      if (err !== undefined) {
-        reject(err);
-      } else {
-        resolve();
-      }
-    };
-    try {
-      const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readwrite');
-      const store = tx.objectStore(STORE_PLUGIN_BLOBS);
-      const req = store.index('pluginId').getAllKeys(IDBKeyRange.only(pluginId));
-      req.onsuccess = () => {
-        const keys = (req.result as IDBValidKey[]) || [];
-        for (const k of keys) {
-          store.delete(k);
-        }
-      };
-      tx.oncomplete = () => finish();
-      tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-      tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-    } catch (err) {
-      finish(err instanceof Error ? err : new Error(String(err)));
-    }
-  });
+  if (!db) {
+    return;
+  }
+  const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readwrite');
+  const keys = await tx.store.index('pluginId').getAllKeys(IDBKeyRange.only(pluginId));
+  await Promise.all(keys.map((k) => tx.store.delete(k)));
+  await tx.done;
 }
 
 export function createPluginBlobStorage(pluginId: string): PluginBlobStorage {
@@ -378,39 +274,17 @@ export function createPluginBlobStorage(pluginId: string): PluginBlobStorage {
         const row = memoryBlobs.get(compositeKey);
         return row ? row.data.slice() : null;
       }
-      return new Promise((resolve) => {
-        let settled = false;
-        const finish = (value: Uint8Array | null) => {
-          if (settled) return;
-          settled = true;
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-          resolve(value);
-        };
-        try {
-          const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readonly');
-          const req = tx.objectStore(STORE_PLUGIN_BLOBS).get(compositeKey);
-          let resultBytes: Uint8Array | null = null;
-          req.onsuccess = () => {
-            const row = req.result as StoredBlobRow | undefined;
-            if (row && row.data) {
-              resultBytes =
-                row.data instanceof Uint8Array
-                  ? row.data.slice()
-                  : new Uint8Array(row.data as ArrayBufferLike);
-            }
-          };
-          req.onerror = () => finish(null);
-          tx.oncomplete = () => finish(resultBytes);
-          tx.onerror = () => finish(null);
-          tx.onabort = () => finish(null);
-        } catch {
-          finish(null);
+      try {
+        const row = await db.get(STORE_PLUGIN_BLOBS, compositeKey);
+        if (row && row.data) {
+          return row.data instanceof Uint8Array
+            ? row.data.slice()
+            : new Uint8Array(row.data as ArrayBufferLike);
         }
-      });
+        return null;
+      } catch {
+        return null;
+      }
     },
 
     async put(key: string, data: Uint8Array): Promise<void> {
@@ -428,68 +302,17 @@ export function createPluginBlobStorage(pluginId: string): PluginBlobStorage {
         return;
       }
       memoryBlobs.delete(compositeKey);
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (err?: unknown) => {
-          if (settled) return;
-          settled = true;
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-          if (err !== undefined) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        };
-        try {
-          const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readwrite');
-          tx.objectStore(STORE_PLUGIN_BLOBS).put(row);
-          tx.oncomplete = () => finish();
-          tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-          tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-        } catch (err) {
-          finish(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
+      await db.put(STORE_PLUGIN_BLOBS, row);
     },
 
     async delete(key: string): Promise<void> {
       const compositeKey = makeBlobCompositeKey(pluginId, key);
       const db = await openPluginDb();
+      memoryBlobs.delete(compositeKey);
       if (!db) {
-        memoryBlobs.delete(compositeKey);
         return;
       }
-      memoryBlobs.delete(compositeKey);
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (err?: unknown) => {
-          if (settled) return;
-          settled = true;
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-          if (err !== undefined) {
-            reject(err);
-          } else {
-            resolve();
-          }
-        };
-        try {
-          const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readwrite');
-          tx.objectStore(STORE_PLUGIN_BLOBS).delete(compositeKey);
-          tx.oncomplete = () => finish();
-          tx.onerror = () => finish(tx.error ?? new Error('IndexedDB transaction failed'));
-          tx.onabort = () => finish(tx.error ?? new Error('IndexedDB transaction aborted'));
-        } catch (err) {
-          finish(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
+      await db.delete(STORE_PLUGIN_BLOBS, compositeKey);
     },
 
     async list(): Promise<string[]> {
@@ -501,34 +324,16 @@ export function createPluginBlobStorage(pluginId: string): PluginBlobStorage {
         }
         return keys.sort();
       }
-      return new Promise((resolve) => {
-        let settled = false;
-        const finish = (keys: string[]) => {
-          if (settled) return;
-          settled = true;
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-          resolve(keys);
-        };
-        try {
-          const tx = db.transaction(STORE_PLUGIN_BLOBS, 'readonly');
-          const req = tx.objectStore(STORE_PLUGIN_BLOBS).index('pluginId').getAll(IDBKeyRange.only(pluginId));
-          let resultKeys: string[] = [];
-          req.onsuccess = () => {
-            const rows = (req.result as StoredBlobRow[]) || [];
-            resultKeys = rows.map((r) => r.key).sort();
-          };
-          req.onerror = () => finish([]);
-          tx.oncomplete = () => finish(resultKeys);
-          tx.onerror = () => finish([]);
-          tx.onabort = () => finish([]);
-        } catch {
-          finish([]);
-        }
-      });
+      try {
+        const rows = await db.getAllFromIndex(
+          STORE_PLUGIN_BLOBS,
+          'pluginId',
+          IDBKeyRange.only(pluginId)
+        );
+        return (rows || []).map((r) => r.key).sort();
+      } catch {
+        return [];
+      }
     },
 
     async clear(): Promise<void> {

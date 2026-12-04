@@ -7,18 +7,16 @@ import {
   type Disposable,
   type PluginModalDescriptor
 } from '../plugins';
-import { isComposingEvent } from '../shortcuts/registry';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import '../styles/pluginsPanel.css';
 
 interface PluginModalDialogProps {
   modal: PluginModalDescriptor;
-  stackIndex: number;
 }
 
-const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal, stackIndex }) => {
+const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal }) => {
   const mountRef = useRef<HTMLDivElement>(null);
-  const backdropPointerDownRef = useRef(false);
   const [mountError, setMountError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -82,21 +80,11 @@ const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal, stackIndex
   };
 
   return (
-    <div
-      className="modal-backdrop open plugin-modal-backdrop"
-      style={{ zIndex: 450 + stackIndex }}
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={`plugin-modal-title-${modal.id}`}
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          closePluginModal(modal.id);
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open
+      onClose={() => closePluginModal(modal.id)}
+      ariaLabelledBy={`plugin-modal-title-${modal.id}`}
+      className="plugin-modal-backdrop"
     >
       <div className="modal-card plugin-modal-card" style={cardStyle}>
         <div className="modal-head">
@@ -134,7 +122,7 @@ const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal, stackIndex
           )}
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };
 
@@ -149,33 +137,12 @@ function getPluginModalModalMountSafe(id: string) {
 export const PluginModalHost: React.FC = () => {
   const activeModals = usePluginStore((s) => s.activeModals);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (isComposingEvent(e)) return;
-      const list = usePluginStore.getState().activeModals;
-      const top = list[list.length - 1];
-      if (!top) return;
-      if (document.querySelector('.tg-select-menu, .ipa-popover.visible, .context-menu.open')) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      closePluginModal(top.id);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, []);
-
   if (activeModals.length === 0) return null;
 
   return (
     <>
-      {activeModals.map((modal, idx) => (
-        <PluginModalDialog key={modal.id} modal={modal} stackIndex={idx} />
+      {activeModals.map((modal) => (
+        <PluginModalDialog key={modal.id} modal={modal} />
       ))}
     </>
   );

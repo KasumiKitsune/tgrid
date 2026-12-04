@@ -12,6 +12,8 @@
  *      for CJK, SIL OFL IPA, diacritics, and OpenType Chao 5-level tone contours (zero mojibake).
  */
 
+import { zlibSync } from 'fflate';
+
 export interface SinglePagePdfInput {
   /** Raw JPEG bytes (baseline RGB, SOI 0xFF 0xD8 .. EOI 0xFF 0xD9). */
   jpegBytes: Uint8Array;
@@ -84,96 +86,11 @@ function fmtNum(n: number): string {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 1950 Zlib Compression (CompressionStream('deflate') + stored fallback)
+// RFC 1950 Zlib Compression (via fflate)
 // ---------------------------------------------------------------------------
 
-function adler32(data: Uint8Array): number {
-  let s1 = 1;
-  let s2 = 0;
-  const MOD = 65521;
-  const len = data.length;
-  let i = 0;
-  while (i < len) {
-    const end = Math.min(len, i + 5552);
-    for (; i < end; i++) {
-      s1 += data[i];
-      s2 += s1;
-    }
-    s1 %= MOD;
-    s2 %= MOD;
-  }
-  return ((s2 << 16) | s1) >>> 0;
-}
-
-function zlibStoreFallback(data: Uint8Array): Uint8Array<ArrayBuffer> {
-  const maxBlock = 65535;
-  const blockCount = Math.max(1, Math.ceil(data.length / maxBlock));
-  const out = new Uint8Array(2 + data.length + blockCount * 5 + 4);
-  // RFC 1950 header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits)
-  out[0] = 0x78;
-  out[1] = 0x01;
-  let pos = 2;
-  let srcPos = 0;
-  for (let b = 0; b < blockCount; b++) {
-    const isFinal = b === blockCount - 1 ? 1 : 0;
-    const len = Math.min(maxBlock, data.length - srcPos);
-    const nlen = (~len) & 0xffff;
-    out[pos++] = isFinal;
-    out[pos++] = len & 0xff;
-    out[pos++] = (len >>> 8) & 0xff;
-    out[pos++] = nlen & 0xff;
-    out[pos++] = (nlen >>> 8) & 0xff;
-    if (len > 0) {
-      out.set(data.subarray(srcPos, srcPos + len), pos);
-      pos += len;
-      srcPos += len;
-    }
-  }
-  const sum = adler32(data);
-  out[pos++] = (sum >>> 24) & 0xff;
-  out[pos++] = (sum >>> 16) & 0xff;
-  out[pos++] = (sum >>> 8) & 0xff;
-  out[pos++] = sum & 0xff;
-  return out;
-}
-
-async function deflateZlib(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-  if (typeof CompressionStream !== 'undefined') {
-    try {
-      const cs = new CompressionStream('deflate');
-      const writer = cs.writable.getWriter();
-      const copy = new Uint8Array(data.byteLength);
-      copy.set(data);
-      const writePromise = writer.write(copy).then(() => writer.close());
-      const reader = cs.readable.getReader();
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          total += value.byteLength;
-        }
-      }
-      await writePromise;
-      if (total >= 6) {
-        const merged = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          merged.set(c, offset);
-          offset += c.byteLength;
-        }
-        // Validate RFC 1950 zlib header
-        if ((merged[0] & 0x0f) === 8 && (merged[0] * 256 + merged[1]) % 31 === 0) {
-          return merged;
-        }
-      }
-    } catch {
-      // Fall back to pure-TS stored-block zlib
-    }
-  }
-  return zlibStoreFallback(data);
+function deflateZlib(data: Uint8Array): Uint8Array<ArrayBuffer> {
+  return zlibSync(data, { level: 6 });
 }
 
 // ---------------------------------------------------------------------------

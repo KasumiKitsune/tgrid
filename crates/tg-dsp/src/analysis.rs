@@ -1,8 +1,18 @@
-use crate::fft::{build_gaussian_window, fft_in_place, pre_emphasis};
+use crate::fft::{build_gaussian_window, pre_emphasis};
+#[cfg(target_arch = "wasm32")]
+use crate::fft::wasm_realfft::{RealFftPlanner, RealToComplex};
 use crate::DspError;
+#[cfg(not(target_arch = "wasm32"))]
+use realfft::RealFftPlanner;
+use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::f64::consts::PI;
 use tg_core::model::LinearSeg;
+
+thread_local! {
+    static REAL_FFT_F64: RefCell<RealFftPlanner<f64>> = RefCell::new(RealFftPlanner::new());
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -787,8 +797,14 @@ fn extract_pitch_track(
 
     if p_win >= min_abs_win && len >= p_win && pitch_ceil > pitch_floor && max_lag > min_lag + 2 {
         let p_fft_n = (p_win * 2).next_power_of_two();
-        let mut acf_re = vec![0.0_f64; p_fft_n];
-        let mut acf_im = vec![0.0_f64; p_fft_n];
+        let (r2c, c2r) = REAL_FFT_F64.with(|planner| {
+            let mut p = planner.borrow_mut();
+            (p.plan_fft_forward(p_fft_n), p.plan_fft_inverse(p_fft_n))
+        });
+        let mut acf_time = r2c.make_input_vec();
+        let mut acf_spec = r2c.make_output_vec();
+        let acf_scratch_len = r2c.get_scratch_len().max(c2r.get_scratch_len());
+        let mut acf_scratch = vec![Complex::new(0.0_f64, 0.0_f64); acf_scratch_len];
         let mut lp_buf = vec![0.0_f64; p_win];
         let mut lp_tmp = vec![0.0_f64; p_win];
         let mut prefix_sq = vec![0.0_f64; p_win + 1];
@@ -843,11 +859,10 @@ fn extract_pitch_track(
 
             let mut lp_energy = 0.0_f64;
             prefix_sq[0] = 0.0;
-            acf_re.fill(0.0);
-            acf_im.fill(0.0);
+            acf_time.fill(0.0);
             for i in 0..p_win {
                 let lv = lp_buf[i];
-                acf_re[i] = lv;
+                acf_time[i] = lv;
                 let sq = lv * lv;
                 lp_energy += sq;
                 prefix_sq[i + 1] = lp_energy;
@@ -872,19 +887,18 @@ fn extract_pitch_track(
                 continue;
             }
 
-            // Exact autocorrelation of voice-band signal via FFT + IFFT
-            fft_in_place(&mut acf_re, &mut acf_im);
-            for k in 0..p_fft_n {
-                acf_re[k] = acf_re[k] * acf_re[k] + acf_im[k] * acf_im[k];
-                acf_im[k] = 0.0;
+            // Exact autocorrelation of voice-band signal via real FFT -> |X[k]|^2 -> inverse real FFT
+            let _ = r2c.process_with_scratch(&mut acf_time, &mut acf_spec, &mut acf_scratch);
+            for c in &mut acf_spec {
+                *c = Complex::new(c.re * c.re + c.im * c.im, 0.0);
             }
-            fft_in_place(&mut acf_re, &mut acf_im);
+            let _ = c2r.process_with_scratch(&mut acf_spec, &mut acf_time, &mut acf_scratch);
             let inv_n = 1.0 / (p_fft_n as f64);
 
             let total_sq = prefix_sq[p_win];
             nsdf[0] = if total_sq > 1e-12 { 1.0 } else { 0.0 };
             for lag in 1..=end_lag {
-                let acf_val = acf_re[lag] * inv_n;
+                let acf_val = acf_time[lag] * inv_n;
                 let m = prefix_sq[p_win - lag] + (total_sq - prefix_sq[lag]);
                 let val = if m > 1e-12 { (2.0 * acf_val) / m } else { 0.0 };
                 nsdf[lag] = if val.is_finite() {
@@ -1250,8 +1264,6 @@ pub fn analyze_acoustics_with_config(
 
     // Estimate robust P99.5 spectrogram peak dB across sampled frames so single-frame pop spikes
     // cannot raise the noise floor and wash out weak fricatives.
-    let mut re = vec![0.0_f64; fft_size];
-    let mut im = vec![0.0_f64; fft_size];
     let mut frame_peaks: Vec<f64> = Vec::new();
     let probe_step = ((sr * 0.008).round() as usize)
         .max(len / 420)
@@ -1259,18 +1271,22 @@ pub fn analyze_acoustics_with_config(
     let max_bin = (fft_size >> 1).min(((8000.0 / sr) * (fft_size as f64)).ceil() as usize);
 
     if len > half_win * 2 {
+        let r2c = REAL_FFT_F64.with(|planner| planner.borrow_mut().plan_fft_forward(fft_size));
+        let mut time_buf = r2c.make_input_vec();
+        let mut spec_buf = r2c.make_output_vec();
+        let mut scratch = r2c.make_scratch_vec();
         let mut c = half_win;
         while c < len - half_win {
-            re.fill(0.0);
-            im.fill(0.0);
+            time_buf.fill(0.0);
             for k in 0..win_len {
                 let pv = pre[c - half_win + k];
-                re[k] = (if pv.is_finite() { pv as f64 } else { 0.0 }) * g_win[k];
+                time_buf[k] = (if pv.is_finite() { pv as f64 } else { 0.0 }) * g_win[k];
             }
-            fft_in_place(&mut re, &mut im);
+            let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
             let mut frame_max = -120.0_f64;
             for b in 1..=max_bin {
-                let p = re[b] * re[b] + im[b] * im[b];
+                let bin = spec_buf[b];
+                let p = bin.re * bin.re + bin.im * bin.im;
                 if p.is_finite() && p > 1e-18 {
                     let db = 10.0 * p.log10();
                     if db > frame_max {

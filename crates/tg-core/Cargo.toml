@@ -5,7 +5,22 @@ edition.workspace = true
 license.workspace = true
 description = "Core Praat TextGrid/Collection codec, diagnostics, IPA input engine, Marching Squares contours, and ZIP bundler."
 
+[features]
+default = []
+# Desktop-only legacy CJK/non-UTF-8 encoding detection (GB18030 / Big5 / Shift_JIS)
+# Kept off on wasm32 so browser builds reuse native TextDecoder with 0 KB WASM overhead.
+legacy-cjk-encoding = ["dep:encoding_rs", "dep:chardetng"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+zip.workspace = true
+rustfft.workspace = true
+encoding_rs = { workspace = true, optional = true }
+chardetng = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+realfft.workspace = true

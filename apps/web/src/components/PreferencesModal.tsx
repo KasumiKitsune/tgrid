@@ -18,6 +18,7 @@ import {
 } from '../store/useEditorStore';
 import { useModelProfileStore } from '../plugins/modelStore';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import {
   EditModeVisualCards,
   EditingToggleDiagramCards,
@@ -181,7 +182,6 @@ export const PreferencesModal: React.FC = () => {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const modalCardRef = useRef<HTMLDivElement>(null);
-  const backdropPointerDownRef = useRef(false);
   const suppressHistoryBlurRef = useRef(false);
   const backupEscapeGuardRef = useRef<(() => boolean) | null>(null);
 
@@ -215,12 +215,23 @@ export const PreferencesModal: React.FC = () => {
   }, [preferencesOpen, refreshRecoveryStats]);
 
   // Register on initial mount (before parent App.tsx's window capture listener) so sub-view
-  // secondary confirmations, tooltips, and input drafts dismiss cleanly before closing PreferencesModal.
+  // secondary confirmations, tooltips, and input drafts dismiss cleanly before ModalShell's native Escape close.
   useEffect(() => {
     const onCaptureKeyDown = (e: KeyboardEvent) => {
       if (!preferencesOpenRef.current) return;
       if (e.key !== 'Escape') return;
       if (isComposingEvent(e)) return;
+
+      // Defer to any modal stacked above PreferencesModal in #top-layer
+      const ownDialog = modalCardRef.current?.closest('dialog');
+      if (
+        ownDialog &&
+        e.target instanceof Element &&
+        e.target.closest('dialog') &&
+        e.target.closest('dialog') !== ownDialog
+      ) {
+        return;
+      }
 
       // 1. Let shortcut key recorder handle Escape first
       if (document.querySelector('.cust-key-btn.is-recording')) {
@@ -288,12 +299,6 @@ export const PreferencesModal: React.FC = () => {
         setSearchQuery('');
         return;
       }
-
-      // 7. Finally close PreferencesModal
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      useEditorStore.getState().setPreferencesOpen(false);
     };
 
     window.addEventListener('keydown', onCaptureKeyDown, true);
@@ -301,6 +306,12 @@ export const PreferencesModal: React.FC = () => {
       window.removeEventListener('keydown', onCaptureKeyDown, true);
     };
   }, []);
+
+  const handleRequestClose = useCallback(() => {
+    if (document.querySelector('.cust-key-btn.is-recording')) return;
+    if (backupEscapeGuardRef.current?.()) return;
+    setPreferencesOpen(false);
+  }, [setPreferencesOpen]);
 
   const handleClearExpiredBackups = async () => {
     if (cleaningBackup) return;
@@ -778,23 +789,10 @@ export const PreferencesModal: React.FC = () => {
     !isSearching && (preferencesSection === 'floating' || preferencesSection === 'shortcuts');
 
   return (
-    <div
-      className={`modal-backdrop ${preferencesOpen ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!preferencesOpen}
-      aria-labelledby="prefs-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          if (!backupEscapeGuardRef.current?.()) {
-            setPreferencesOpen(false);
-          }
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open={preferencesOpen}
+      onClose={handleRequestClose}
+      ariaLabelledBy="prefs-modal-title"
     >
       <div ref={modalCardRef} className="modal-card prefs-modal-card">
         <div className="prefs-head">
@@ -936,6 +934,6 @@ export const PreferencesModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

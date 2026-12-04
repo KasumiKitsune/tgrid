@@ -1,11 +1,177 @@
 use crate::DspError;
+use rustfft::num_complex::Complex;
+#[cfg(not(target_arch = "wasm32"))]
+use rustfft::FftPlanner;
+#[cfg(target_arch = "wasm32")]
+use rustfft::{algorithm::Radix4, Fft, FftDirection};
+use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::HashMap;
 use std::f64::consts::PI;
+#[cfg(target_arch = "wasm32")]
+use std::sync::Arc;
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static FFT_PLANNER_F64: RefCell<FftPlanner<f64>> = RefCell::new(FftPlanner::new());
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static RADIX4_F64_CACHE: RefCell<HashMap<(usize, bool), Arc<Radix4<f64>>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(target_arch = "wasm32")]
+fn plan_radix4_f64(n: usize, inverse: bool) -> Arc<Radix4<f64>> {
+    RADIX4_F64_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        Arc::clone(map.entry((n, inverse)).or_insert_with(|| {
+            let dir = if inverse {
+                FftDirection::Inverse
+            } else {
+                FftDirection::Forward
+            };
+            Arc::new(Radix4::new(n, dir))
+        }))
+    })
+}
+
+/// Compact power-of-two real-FFT shim for `wasm32` backed directly by `rustfft::algorithm::Radix4`
+/// so WASM builds avoid linking `FftPlanner`'s ~500 KB of arbitrary-prime / Bluestein / Rader code.
+#[cfg(target_arch = "wasm32")]
+pub(crate) mod wasm_realfft {
+    use rustfft::{algorithm::Radix4, num_complex::Complex, Fft, FftDirection, FftNum};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    pub trait RealToComplex<T: FftNum> {
+        fn get_scratch_len(&self) -> usize;
+        fn make_input_vec(&self) -> Vec<T>;
+        fn make_output_vec(&self) -> Vec<Complex<T>>;
+        fn make_scratch_vec(&self) -> Vec<Complex<T>>;
+        fn process_with_scratch(
+            &self,
+            input: &mut [T],
+            output: &mut [Complex<T>],
+            scratch: &mut [Complex<T>],
+        ) -> Result<(), ()>;
+    }
+
+    pub struct Pow2RealForward<T: FftNum> {
+        len: usize,
+        fft: Arc<Radix4<T>>,
+    }
+
+    impl<T: FftNum> RealToComplex<T> for Pow2RealForward<T> {
+        fn get_scratch_len(&self) -> usize {
+            self.len + self.fft.get_inplace_scratch_len()
+        }
+        fn make_input_vec(&self) -> Vec<T> {
+            vec![T::zero(); self.len]
+        }
+        fn make_output_vec(&self) -> Vec<Complex<T>> {
+            vec![Complex::new(T::zero(), T::zero()); self.len / 2 + 1]
+        }
+        fn make_scratch_vec(&self) -> Vec<Complex<T>> {
+            vec![Complex::new(T::zero(), T::zero()); self.get_scratch_len()]
+        }
+        fn process_with_scratch(
+            &self,
+            input: &mut [T],
+            output: &mut [Complex<T>],
+            scratch: &mut [Complex<T>],
+        ) -> Result<(), ()> {
+            let n = self.len;
+            if input.len() != n || output.len() != n / 2 + 1 {
+                return Err(());
+            }
+            let (work, fft_scratch) = scratch.split_at_mut(n);
+            for (dst, &src) in work.iter_mut().zip(input.iter()) {
+                *dst = Complex::new(src, T::zero());
+            }
+            self.fft.process_with_scratch(work, fft_scratch);
+            output.copy_from_slice(&work[..=n / 2]);
+            Ok(())
+        }
+    }
+
+    pub struct Pow2RealInverse<T: FftNum> {
+        len: usize,
+        fft: Arc<Radix4<T>>,
+    }
+
+    impl<T: FftNum> Pow2RealInverse<T> {
+        pub fn get_scratch_len(&self) -> usize {
+            self.len + self.fft.get_inplace_scratch_len()
+        }
+        #[allow(dead_code)]
+        pub fn make_scratch_vec(&self) -> Vec<Complex<T>> {
+            vec![Complex::new(T::zero(), T::zero()); self.get_scratch_len()]
+        }
+        pub fn process_with_scratch(
+            &self,
+            input: &mut [Complex<T>],
+            output: &mut [T],
+            scratch: &mut [Complex<T>],
+        ) -> Result<(), ()> {
+            let n = self.len;
+            let half = n / 2;
+            if input.len() != half + 1 || output.len() != n {
+                return Err(());
+            }
+            let (work, fft_scratch) = scratch.split_at_mut(n);
+            work[0] = Complex::new(input[0].re, T::zero());
+            work[half] = Complex::new(input[half].re, T::zero());
+            for k in 1..half {
+                let c = input[k];
+                work[k] = c;
+                work[n - k] = Complex::new(c.re, -c.im);
+            }
+            self.fft.process_with_scratch(work, fft_scratch);
+            for (dst, src) in output.iter_mut().zip(work.iter()) {
+                *dst = src.re;
+            }
+            Ok(())
+        }
+    }
+
+    pub struct RealFftPlanner<T: FftNum> {
+        fwd: HashMap<usize, Arc<Pow2RealForward<T>>>,
+        inv: HashMap<usize, Arc<Pow2RealInverse<T>>>,
+    }
+
+    impl<T: FftNum> RealFftPlanner<T> {
+        pub fn new() -> Self {
+            Self {
+                fwd: HashMap::new(),
+                inv: HashMap::new(),
+            }
+        }
+        pub fn plan_fft_forward(&mut self, len: usize) -> Arc<Pow2RealForward<T>> {
+            Arc::clone(self.fwd.entry(len).or_insert_with(|| {
+                Arc::new(Pow2RealForward {
+                    len,
+                    fft: Arc::new(Radix4::new(len, FftDirection::Forward)),
+                })
+            }))
+        }
+        pub fn plan_fft_inverse(&mut self, len: usize) -> Arc<Pow2RealInverse<T>> {
+            Arc::clone(self.inv.entry(len).or_insert_with(|| {
+                Arc::new(Pow2RealInverse {
+                    len,
+                    fft: Arc::new(Radix4::new(len, FftDirection::Inverse)),
+                })
+            }))
+        }
+    }
+}
 
 /// Maximum spectrogram STFT FFT size (supports up to ~768 kHz with full Gaussian window taper
 /// while bounding per-frame FFT scratch memory to a few hundred kilobytes).
 pub const MAX_SPEC_FFT_SIZE: usize = 16_384;
 
-/// Checked in-place radix-2 Cooley-Tukey forward FFT.
+/// Checked in-place radix-2 forward FFT powered by `rustfft`.
 ///
 /// Validates at runtime that `re.len() == im.len()`, `re.len() > 0`, and `re.len().is_power_of_two()`.
 pub fn try_fft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError> {
@@ -25,53 +191,24 @@ pub fn try_fft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError> 
         return Ok(());
     }
 
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = (-2.0 * PI) / (len as f64);
-        let w_re = ang.cos();
-        let w_im = ang.sin();
-        let mut i = 0usize;
-        while i < n {
-            let mut cur_re = 1.0_f64;
-            let mut cur_im = 0.0_f64;
-            for k in 0..half {
-                let a = i + k;
-                let b = a + half;
-                let u_re = re[a];
-                let u_im = im[a];
-                let v_re = re[b] * cur_re - im[b] * cur_im;
-                let v_im = re[b] * cur_im + im[b] * cur_re;
-                re[a] = u_re + v_re;
-                im[a] = u_im + v_im;
-                re[b] = u_re - v_re;
-                im[b] = u_im - v_im;
-                let n_re = cur_re * w_re - cur_im * w_im;
-                cur_im = cur_re * w_im + cur_im * w_re;
-                cur_re = n_re;
-            }
-            i += len;
-        }
-        len <<= 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    let fft = FFT_PLANNER_F64.with(|planner| planner.borrow_mut().plan_fft_forward(n));
+    #[cfg(target_arch = "wasm32")]
+    let fft = plan_radix4_f64(n, false);
+    let mut buf: Vec<Complex<f64>> = re
+        .iter()
+        .zip(im.iter())
+        .map(|(&r, &i)| Complex::new(r, i))
+        .collect();
+    fft.process(&mut buf);
+    for (i, c) in buf.iter().enumerate() {
+        re[i] = c.re;
+        im[i] = c.im;
     }
     Ok(())
 }
 
-/// Checked in-place radix-2 inverse FFT (`1/N` normalized).
+/// Checked in-place radix-2 inverse FFT (`1/N` normalized) powered by `rustfft`.
 ///
 /// Validates at runtime that `re.len() == im.len()`, `re.len() > 0`, and `re.len().is_power_of_two()`.
 pub fn try_ifft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError> {
@@ -91,21 +228,25 @@ pub fn try_ifft_in_place(re: &mut [f64], im: &mut [f64]) -> Result<(), DspError>
         return Ok(());
     }
 
-    for v in im.iter_mut() {
-        *v = -*v;
-    }
-    try_fft_in_place(re, im)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let ifft = FFT_PLANNER_F64.with(|planner| planner.borrow_mut().plan_fft_inverse(n));
+    #[cfg(target_arch = "wasm32")]
+    let ifft = plan_radix4_f64(n, true);
+    let mut buf: Vec<Complex<f64>> = re
+        .iter()
+        .zip(im.iter())
+        .map(|(&r, &i)| Complex::new(r, i))
+        .collect();
+    ifft.process(&mut buf);
     let inv_n = 1.0 / (n as f64);
-    for r in re.iter_mut() {
-        *r *= inv_n;
-    }
-    for v in im.iter_mut() {
-        *v = -(*v) * inv_n;
+    for (i, c) in buf.iter().enumerate() {
+        re[i] = c.re * inv_n;
+        im[i] = c.im * inv_n;
     }
     Ok(())
 }
 
-/// In-place radix-2 Cooley-Tukey FFT. `re.len()` and `im.len()` must be equal powers of two.
+/// In-place radix-2 FFT. `re.len()` and `im.len()` must be equal powers of two.
 ///
 /// Invalid lengths (mismatched, empty, or non-power-of-two) are safely ignored without panicking
 /// or out-of-bounds indexing; prefer [`try_fft_in_place`] when explicit error reporting is desired.

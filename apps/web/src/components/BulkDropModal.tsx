@@ -8,6 +8,7 @@ import {
 } from '../utils/dropIntake';
 import { CorpusFolderIcon } from '../corpus/corpusIcons';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 import '../styles/tabMenuDrop.css';
 
 export interface BulkDropSelectionPayload {
@@ -111,14 +112,9 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
   onOpenSelected
 }) => {
   const primaryBtnRef = useRef<HTMLButtonElement>(null);
-  const backdropPointerDownRef = useRef(false);
-  const lastPlanRef = useRef<DropIntakePlan | null>(null);
-  if (plan) {
-    lastPlanRef.current = plan;
-  }
 
   const open = Boolean(plan);
-  const view = plan ?? lastPlanRef.current;
+  const view = plan;
 
   const rows = useMemo(() => (view ? buildRows(view) : []), [view]);
   const selectableKeys = useMemo(
@@ -140,20 +136,6 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
       primaryBtnRef.current?.focus();
     });
   }, [plan]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        onCancel();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, busy, onCancel]);
 
   if (!view) return null;
 
@@ -218,21 +200,14 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
   }
 
   return (
-    <div
-      className={`modal-backdrop ${open ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!open}
-      aria-labelledby="bulk-drop-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
+    <ModalShell
+      open={open}
+      onClose={() => {
+        if (!busy) onCancel();
       }}
-      onClick={(e) => {
-        if (!busy && backdropPointerDownRef.current && e.target === e.currentTarget) {
-          onCancel();
-        }
-        backdropPointerDownRef.current = false;
-      }}
+      ariaLabelledBy="bulk-drop-modal-title"
+      closeOnBackdropClick={!busy}
+      closeOnEscape={!busy}
     >
       <div className="modal-card bulk-drop-modal-card">
         <div className="modal-head">
@@ -450,6 +425,6 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

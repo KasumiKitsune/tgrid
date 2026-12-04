@@ -1,4 +1,7 @@
 use crate::DspError;
+use hound::{SampleFormat, WavReader};
+use std::io::Cursor;
+use std::ops::Range;
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
     0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
@@ -14,9 +17,18 @@ pub struct DecodedWav {
     pub mono: Vec<f32>,
 }
 
-/// Pure-Rust WAV decoder supporting PCM 8/16/24/32-bit and IEEE float 32/64-bit (including WAVE_FORMAT_EXTENSIBLE),
-/// downmixing multi-channel audio cleanly to mono `Vec<f32>`.
-pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
+struct WavHeaderInfo {
+    fmt_tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    valid_bits: u16,
+    data_range: Range<usize>,
+}
+
+/// Validates RIFF/WAVE chunk framing (rejecting wraparound sizes and truncated/unpadded chunks),
+/// `WAVE_FORMAT_EXTENSIBLE` SubFormat GUIDs, and `wValidBitsPerSample` invariants.
+fn inspect_wav_headers(bytes: &[u8]) -> Result<WavHeaderInfo, DspError> {
     if bytes.len() < 44 {
         return Err(DspError::InvalidAudio("WAV file too short".into()));
     }
@@ -25,11 +37,8 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
     }
 
     let mut pos = 12usize;
-    let mut audio_format: Option<u16> = None;
-    let mut num_channels: u16 = 0;
-    let mut sample_rate: u32 = 0;
-    let mut bits_per_sample: u16 = 0;
-    let mut data_slice: Option<&[u8]> = None;
+    let mut fmt_info: Option<(u16, u16, u32, u16, u16)> = None;
+    let mut data_range: Option<Range<usize>> = None;
 
     while pos < bytes.len() {
         let header_end = pos
@@ -49,8 +58,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
             DspError::InvalidAudio("WAV chunk size exceeds platform addressable range".into())
         })?;
 
-        let data_start = header_end;
-        let data_end = data_start
+        let data_end = header_end
             .checked_add(chunk_size)
             .ok_or_else(|| DspError::InvalidAudio("WAV chunk size overflow".into()))?;
         if data_end > bytes.len() {
@@ -58,28 +66,29 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
                 "Truncated or out-of-bounds WAV chunk".into(),
             ));
         }
-        let chunk_data = &bytes[data_start..data_end];
+        let chunk_data = &bytes[header_end..data_end];
 
         if chunk_id == b"fmt " {
             if chunk_data.len() < 16 {
                 return Err(DspError::InvalidAudio("Truncated fmt chunk".into()));
             }
             let mut fmt = u16::from_le_bytes([chunk_data[0], chunk_data[1]]);
-            num_channels = u16::from_le_bytes([chunk_data[2], chunk_data[3]]);
-            sample_rate = u32::from_le_bytes([
+            let channels = u16::from_le_bytes([chunk_data[2], chunk_data[3]]);
+            let sample_rate = u32::from_le_bytes([
                 chunk_data[4],
                 chunk_data[5],
                 chunk_data[6],
                 chunk_data[7],
             ]);
-            bits_per_sample = u16::from_le_bytes([chunk_data[14], chunk_data[15]]);
+            let bits_per_sample = u16::from_le_bytes([chunk_data[14], chunk_data[15]]);
+            let mut valid_bits = bits_per_sample;
             if fmt == 0xFFFE {
                 if chunk_data.len() < 40 {
                     return Err(DspError::InvalidAudio(
                         "Truncated WAVE_FORMAT_EXTENSIBLE fmt chunk (expected >= 40 bytes)".into(),
                     ));
                 }
-                let valid_bits = u16::from_le_bytes([chunk_data[18], chunk_data[19]]);
+                valid_bits = u16::from_le_bytes([chunk_data[18], chunk_data[19]]);
                 if valid_bits == 0 || valid_bits > bits_per_sample {
                     return Err(DspError::InvalidAudio(format!(
                         "Invalid WAVE_FORMAT_EXTENSIBLE wValidBitsPerSample={valid_bits} for bits_per_sample={bits_per_sample}"
@@ -96,19 +105,17 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
                     ));
                 }
             }
-            audio_format = Some(fmt);
+            fmt_info = Some((fmt, channels, sample_rate, bits_per_sample, valid_bits));
         } else if chunk_id == b"data" {
-            data_slice = Some(chunk_data);
+            data_range = Some(header_end..data_end);
         }
 
-        if data_slice.is_some() && audio_format.is_some() {
+        if fmt_info.is_some() && data_range.is_some() {
             break;
         }
 
-        // RIFF chunks are word-aligned (padded to an even byte boundary).
-        let pad = chunk_size & 1;
         let next_pos = data_end
-            .checked_add(pad)
+            .checked_add(chunk_size & 1)
             .ok_or_else(|| DspError::InvalidAudio("WAV chunk padding offset overflow".into()))?;
         if next_pos > bytes.len() {
             return Err(DspError::InvalidAudio("Truncated WAV chunk padding".into()));
@@ -116,129 +123,182 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         pos = next_pos;
     }
 
-    let fmt = audio_format.ok_or_else(|| DspError::InvalidAudio("Missing fmt chunk".into()))?;
-    let data = data_slice.ok_or_else(|| DspError::InvalidAudio("Missing data chunk".into()))?;
-    if num_channels == 0 || sample_rate == 0 {
+    let (fmt_tag, channels, sample_rate, bits_per_sample, valid_bits) =
+        fmt_info.ok_or_else(|| DspError::InvalidAudio("Missing fmt chunk".into()))?;
+    let data_range =
+        data_range.ok_or_else(|| DspError::InvalidAudio("Missing data chunk".into()))?;
+    if channels == 0 || sample_rate == 0 {
         return Err(DspError::InvalidAudio(
             "Invalid WAV channels or sample_rate".into(),
         ));
     }
-
-    let bytes_per_sample = (bits_per_sample / 8) as usize;
-    if bytes_per_sample == 0 || (bits_per_sample % 8) != 0 {
+    if bits_per_sample == 0 || (bits_per_sample % 8) != 0 {
         return Err(DspError::InvalidAudio("Invalid bits_per_sample".into()));
     }
-    let ch = num_channels as usize;
-    let frame_stride = bytes_per_sample
-        .checked_mul(ch)
+    let frame_stride = ((bits_per_sample / 8) as usize)
+        .checked_mul(channels as usize)
         .ok_or_else(|| DspError::InvalidAudio("WAV frame stride overflow".into()))?;
     if frame_stride == 0 {
         return Err(DspError::InvalidAudio("Invalid WAV frame stride".into()));
     }
-    let frame_count = data.len() / frame_stride;
-    let mut mono = Vec::with_capacity(frame_count);
-    let inv_ch = 1.0_f32 / (ch as f32);
-    let inv_ch_f64 = 1.0_f64 / (ch as f64);
 
-    match (fmt, bits_per_sample) {
-        (1, 8) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f32;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    sum += (data[base + c] as f32 - 128.0) / 128.0;
-                }
-                mono.push(sum * inv_ch);
+    Ok(WavHeaderInfo {
+        fmt_tag,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        valid_bits,
+        data_range,
+    })
+}
+
+#[inline]
+fn sanitize_downmixed_f64(avg: f64) -> f32 {
+    if avg.is_finite() {
+        let out = avg as f32;
+        if out.is_finite() {
+            return out;
+        }
+    }
+    0.0
+}
+
+fn decode_f64_downmix(data: &[u8], channels: u16, sample_rate: u32) -> DecodedWav {
+    let ch = channels as usize;
+    let frame_stride = ch * 8;
+    let frame_count = data.len() / frame_stride;
+    let inv_ch = 1.0_f64 / (ch as f64);
+    let mut mono = Vec::with_capacity(frame_count);
+
+    for frame in data.chunks_exact(frame_stride) {
+        let mut sum = 0.0_f64;
+        for sample_bytes in frame.chunks_exact(8) {
+            let s = f64::from_le_bytes(sample_bytes.try_into().unwrap());
+            if s.is_finite() {
+                sum += s;
             }
         }
-        (1, 16) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f32;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    let o = base + c * 2;
-                    let s = i16::from_le_bytes([data[o], data[o + 1]]);
-                    sum += s as f32 / 32768.0;
+        mono.push(sanitize_downmixed_f64(sum * inv_ch));
+    }
+
+    DecodedWav {
+        sample_rate,
+        channels,
+        mono,
+    }
+}
+
+fn decode_msb_i32_downmix(data: &[u8], channels: u16, sample_rate: u32) -> DecodedWav {
+    let ch = channels as usize;
+    let frame_stride = ch * 4;
+    let frame_count = data.len() / frame_stride;
+    let inv_ch = 1.0_f64 / (ch as f64);
+    let mut mono = Vec::with_capacity(frame_count);
+
+    for frame in data.chunks_exact(frame_stride) {
+        let mut sum = 0.0_f64;
+        for sample_bytes in frame.chunks_exact(4) {
+            let s = i32::from_le_bytes(sample_bytes.try_into().unwrap());
+            sum += (s as f64) / 2_147_483_648.0;
+        }
+        mono.push((sum * inv_ch) as f32);
+    }
+
+    DecodedWav {
+        sample_rate,
+        channels,
+        mono,
+    }
+}
+
+/// Pure-Rust WAV decoder supporting PCM 8/16/24/32-bit and IEEE float 32/64-bit
+/// (including `WAVE_FORMAT_EXTENSIBLE`), downmixing multi-channel audio cleanly to mono `Vec<f32>`.
+pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
+    let info = inspect_wav_headers(bytes)?;
+
+    // Fallback for 64-bit IEEE float (not supported by hound)
+    if info.fmt_tag == 3 && info.bits_per_sample == 64 {
+        return Ok(decode_f64_downmix(
+            &bytes[info.data_range],
+            info.channels,
+            info.sample_rate,
+        ));
+    }
+
+    // Fallback for MSB-aligned <32-bit PCM in a 32-bit WAVE_FORMAT_EXTENSIBLE container
+    // (hound masks off the top byte expecting LSB alignment)
+    if info.fmt_tag == 1 && info.bits_per_sample == 32 && info.valid_bits < 32 {
+        return Ok(decode_msb_i32_downmix(
+            &bytes[info.data_range],
+            info.channels,
+            info.sample_rate,
+        ));
+    }
+
+    let reader = WavReader::new(Cursor::new(bytes))
+        .map_err(|e| DspError::InvalidAudio(format!("Invalid WAV: {e}")))?;
+    let spec = reader.spec();
+    let ch = spec.channels as usize;
+    if ch == 0 || spec.sample_rate == 0 {
+        return Err(DspError::InvalidAudio(
+            "Invalid WAV channels or sample_rate".into(),
+        ));
+    }
+    let inv_ch = 1.0_f64 / (ch as f64);
+    let mut mono = Vec::with_capacity(reader.duration() as usize);
+
+    match (spec.sample_format, spec.bits_per_sample) {
+        (SampleFormat::Int, 8 | 16 | 24 | 32) => {
+            let scale = 1.0_f64 / ((1u64 << (spec.bits_per_sample - 1)) as f64);
+            let mut sum = 0.0_f64;
+            let mut c = 0usize;
+            for sample in reader.into_samples::<i32>() {
+                let s = sample
+                    .map_err(|e| DspError::InvalidAudio(format!("WAV sample decode error: {e}")))?;
+                sum += (s as f64) * scale;
+                c += 1;
+                if c == ch {
+                    mono.push((sum * inv_ch) as f32);
+                    sum = 0.0;
+                    c = 0;
                 }
-                mono.push(sum * inv_ch);
+            }
+            if c != 0 {
+                return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
             }
         }
-        (1, 24) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f64;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    let o = base + c * 3;
-                    let b0 = data[o] as i32;
-                    let b1 = (data[o + 1] as i32) << 8;
-                    let b2 = (data[o + 2] as i32) << 16;
-                    let raw = b0 | b1 | b2;
-                    let signed = if (raw & 0x0080_0000) != 0 {
-                        raw | !0x00FF_FFFF
-                    } else {
-                        raw
-                    };
-                    sum += (signed as f64) / 8_388_608.0;
+        (SampleFormat::Float, 32) => {
+            let mut sum = 0.0_f64;
+            let mut c = 0usize;
+            for sample in reader.into_samples::<f32>() {
+                let s = sample.map_err(|e| {
+                    DspError::InvalidAudio(format!("WAV float sample decode error: {e}"))
+                })?;
+                if s.is_finite() {
+                    sum += s as f64;
                 }
-                mono.push((sum * inv_ch_f64) as f32);
+                c += 1;
+                if c == ch {
+                    mono.push(sanitize_downmixed_f64(sum * inv_ch));
+                    sum = 0.0;
+                    c = 0;
+                }
             }
-        }
-        (1, 32) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f64;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    let o = base + c * 4;
-                    let s = i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-                    sum += (s as f64) / 2_147_483_648.0;
-                }
-                mono.push((sum * inv_ch_f64) as f32);
-            }
-        }
-        (3, 32) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f64;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    let o = base + c * 4;
-                    let s = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
-                    if s.is_finite() {
-                        sum += s as f64;
-                    }
-                }
-                let avg = sum * inv_ch_f64;
-                let out = if avg.is_finite() { avg as f32 } else { 0.0 };
-                mono.push(if out.is_finite() { out } else { 0.0 });
-            }
-        }
-        (3, 64) => {
-            for f in 0..frame_count {
-                let mut sum = 0.0_f64;
-                let base = f * frame_stride;
-                for c in 0..ch {
-                    let o = base + c * 8;
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(&data[o..o + 8]);
-                    let s = f64::from_le_bytes(arr);
-                    if s.is_finite() {
-                        sum += s;
-                    }
-                }
-                let avg = sum * inv_ch_f64;
-                let out = if avg.is_finite() { avg as f32 } else { 0.0 };
-                mono.push(if out.is_finite() { out } else { 0.0 });
+            if c != 0 {
+                return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
             }
         }
         _ => {
             return Err(DspError::InvalidAudio(format!(
-                "Unsupported WAV format={fmt} bits_per_sample={bits_per_sample}"
+                "Unsupported WAV format={:?} bits_per_sample={}",
+                spec.sample_format, spec.bits_per_sample
             )));
         }
     }
 
     Ok(DecodedWav {
-        sample_rate,
-        channels: num_channels,
+        sample_rate: spec.sample_rate,
+        channels: spec.channels,
         mono,
     })
 }

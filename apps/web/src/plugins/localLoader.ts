@@ -1,4 +1,5 @@
 import type { IconName } from '@tgrid/icons';
+import { unzipSync } from 'fflate';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import {
   ALL_PLUGIN_PERMISSIONS,
@@ -41,15 +42,12 @@ interface ActiveLocalRuntime {
 const activeLocalRuntimes = new Map<string, ActiveLocalRuntime>();
 
 // ============================================================================
-// Pure-TS Zero-Dependency ZIP Extractor (Store + Deflate via DecompressionStream)
+// ZIP Extractor (via fflate with strict entry/size/path-traversal guards)
 // ============================================================================
-
-const ZIP_SIG_LOCAL = 0x04034b50;
-const ZIP_SIG_CENTRAL = 0x02014b50;
-const ZIP_SIG_EOCD = 0x06054b50;
 
 export const MAX_ZIP_ENTRY_BYTES = 16 * 1024 * 1024; // 16 MiB per file
 export const MAX_ZIP_TOTAL_BYTES = 32 * 1024 * 1024; // 32 MiB total uncompressed
+const MAX_ZIP_ENTRY_COUNT = 128;
 
 export function deepFreeze<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value;
@@ -62,81 +60,11 @@ export function deepFreeze<T>(value: T): T {
   return value;
 }
 
-function findEocdOffset(bytes: Uint8Array, view: DataView): number {
-  const minOffset = Math.max(0, bytes.length - 65557);
-  for (let i = bytes.length - 22; i >= minOffset; i--) {
-    if (view.getUint32(i, true) === ZIP_SIG_EOCD) {
-      const commentLen = view.getUint16(i + 20, true);
-      if (i + 22 + commentLen === bytes.length) {
-        return i;
-      }
-    }
-  }
-  return -1;
-}
-
-async function inflateRawBytes(
-  compressed: Uint8Array,
-  maxBytes = MAX_ZIP_ENTRY_BYTES
-): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('当前运行环境不支持 deflate 解压（缺少 DecompressionStream），请使用无压缩 .tgplugin 或文件夹导入');
-  }
-  const ds = new DecompressionStream('deflate-raw');
-  const writer = ds.writable.getWriter();
-  const copy = new Uint8Array(compressed.byteLength);
-  copy.set(compressed);
-  const writePromise = writer.write(copy).then(() => writer.close());
-  // Prevent unhandled rejection if we abort the stream early on size overflow
-  writePromise.catch(() => {});
-
-  const chunks: Uint8Array[] = [];
-  const reader = ds.readable.getReader();
-  let totalLen = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalLen += value.byteLength;
-        if (totalLen > maxBytes) {
-          try {
-            await reader.cancel();
-          } catch {
-            // ignore cancel error
-          }
-          try {
-            await writer.abort();
-          } catch {
-            // ignore abort error
-          }
-          throw new Error(
-            `ZIP 条目解压后体积超出安全上限（最大 ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MiB），已中止解压`
-          );
-        }
-        chunks.push(value);
-      }
-    }
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // ignore
-    }
-  }
-  await writePromise;
-  const out = new Uint8Array(totalLen);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return out;
-}
-
 function normalizeArchivePath(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes('\0')) return null;
   const cleaned = rawPath.replace(/\\/g, '/').replace(/^\/+/, '').replace(/^\.\//, '');
   if (!cleaned || cleaned.endsWith('/')) return null;
+  if (/^[a-zA-Z]:/.test(cleaned)) return null;
   const segments = cleaned.split('/').filter(Boolean);
   if (segments.length === 0) return null;
   if (segments.some((seg) => seg === '..' || seg === '.')) return null;
@@ -185,96 +113,149 @@ export function stripSingleRootDirectory(
   return unwrapped;
 }
 
-/**
- * Extracts all files from a ZIP / .tgplugin archive into a normalized Map<relPath, Uint8Array>.
- * Supports compression method 0 (Store) and 8 (Deflate via standard DecompressionStream).
- */
-export async function extractZipEntries(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
-  if (bytes.byteLength < 22) {
-    throw new Error('压缩包文件损坏或过小，不是有效的 .tgplugin / .zip 文件');
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const eocdOffset = findEocdOffset(bytes, view);
-  if (eocdOffset < 0) {
-    throw new Error('未找到 ZIP 中央目录头，请确认文件为有效的 .tgplugin / .zip 归档');
-  }
+export interface ZipExtractLimits {
+  maxEntryBytes?: number;
+  maxTotalBytes?: number;
+  maxEntries?: number;
+}
 
-  const totalEntries = view.getUint16(eocdOffset + 10, true);
-  const cdSize = view.getUint32(eocdOffset + 12, true);
-  const cdOffset = view.getUint32(eocdOffset + 16, true);
-  if (cdOffset + cdSize > bytes.byteLength) {
-    throw new Error('ZIP 中央目录边界越界，归档可能已截断');
-  }
-
-  const rawEntries = new Map<string, Uint8Array>();
-  let totalExtractedBytes = 0;
-  let cursor = cdOffset;
-  for (let i = 0; i < totalEntries; i++) {
-    if (cursor + 46 > bytes.byteLength) {
-      throw new Error('ZIP 中央目录条目损坏');
+function validateZipCentralDirectory(
+  bytes: Uint8Array,
+  maxEntryBytes: number,
+  maxTotalBytes: number,
+  maxEntries: number
+): void {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const searchStart = Math.max(0, bytes.byteLength - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= searchStart; i -= 1) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
     }
-    const sig = view.getUint32(cursor, true);
-    if (sig !== ZIP_SIG_CENTRAL) {
-      throw new Error('ZIP 中央目录签名无效');
-    }
-    const method = view.getUint16(cursor + 10, true);
-    const compressedSize = view.getUint32(cursor + 20, true);
-    const declaredUncompressedSize = view.getUint32(cursor + 24, true);
-    const nameLen = view.getUint16(cursor + 28, true);
-    const extraLen = view.getUint16(cursor + 30, true);
-    const commentLen = view.getUint16(cursor + 32, true);
-    const localHeaderOffset = view.getUint32(cursor + 42, true);
+  }
+  if (eocdOffset < 0) return;
 
-    const nameBytes = bytes.subarray(cursor + 46, cursor + 46 + nameLen);
-    const rawName = textDecoder.decode(nameBytes);
-    cursor += 46 + nameLen + extraLen + commentLen;
+  const entryCount = dv.getUint16(eocdOffset + 10, true);
+  if (entryCount > maxEntries * 8) {
+    throw new Error('ZIP 归档条目数量超出安全上限');
+  }
+  const cdOffset = dv.getUint32(eocdOffset + 16, true);
+  let ptr = cdOffset;
+  let declaredTotal = 0;
+  let validFiles = 0;
+  const decoder = new TextDecoder('utf-8');
+
+  for (let idx = 0; idx < entryCount; idx += 1) {
+    if (ptr + 46 > bytes.byteLength) break;
+    if (dv.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = dv.getUint16(ptr + 10, true);
+    const compSize = dv.getUint32(ptr + 20, true);
+    const uncompSize = dv.getUint32(ptr + 24, true);
+    const nameLen = dv.getUint16(ptr + 28, true);
+    const extraLen = dv.getUint16(ptr + 30, true);
+    const commentLen = dv.getUint16(ptr + 32, true);
+    if (ptr + 46 + nameLen > bytes.byteLength) break;
+
+    const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    ptr += 46 + nameLen + extraLen + commentLen;
 
     const normalizedName = normalizeArchivePath(rawName);
     if (!normalizedName) continue;
 
-    if (declaredUncompressedSize > MAX_ZIP_ENTRY_BYTES) {
+    validFiles += 1;
+    if (validFiles > maxEntries) {
+      throw new Error(`ZIP 归档文件数量超出安全上限（最多 ${maxEntries} 个）`);
+    }
+    if (uncompSize > maxEntryBytes || (method === 0 && compSize > maxEntryBytes)) {
       throw new Error(
-        `ZIP 条目「${normalizedName}」声明解压体积超出单文件上限（${Math.round(MAX_ZIP_ENTRY_BYTES / (1024 * 1024))} MiB）`
+        `ZIP 条目「${normalizedName}」声明解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
       );
     }
-    if (totalExtractedBytes + declaredUncompressedSize > MAX_ZIP_TOTAL_BYTES) {
+    declaredTotal += uncompSize;
+    if (declaredTotal > maxTotalBytes) {
       throw new Error(
-        `ZIP 归档总解压体积超出安全上限（${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB）`
+        `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
       );
     }
+  }
+}
 
-    if (localHeaderOffset + 30 > bytes.byteLength) {
-      throw new Error(`ZIP 条目「${normalizedName}」本地头偏移越界`);
-    }
-    if (view.getUint32(localHeaderOffset, true) !== ZIP_SIG_LOCAL) {
-      throw new Error(`ZIP 条目「${normalizedName}」本地头签名无效`);
-    }
-    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
-    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
-    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
-    const dataEnd = dataStart + compressedSize;
-    if (dataEnd > bytes.byteLength) {
-      throw new Error(`ZIP 条目「${normalizedName}」数据段越界`);
-    }
+/**
+ * Extracts all files from a ZIP / .tgplugin archive into a normalized Map<relPath, Uint8Array>.
+ * Supports compression method 0 (Store) and 8 (Deflate) via fflate.
+ */
+export async function extractZipEntries(
+  bytes: Uint8Array,
+  limits?: ZipExtractLimits
+): Promise<Map<string, Uint8Array>> {
+  if (bytes.byteLength < 22) {
+    throw new Error('压缩包文件损坏或过小，不是有效的 .tgplugin / .zip 文件');
+  }
 
-    const remainingBudget = MAX_ZIP_TOTAL_BYTES - totalExtractedBytes;
-    const entryBudget = Math.min(MAX_ZIP_ENTRY_BYTES, remainingBudget);
-    const compressedSlice = bytes.subarray(dataStart, dataEnd);
-    let content: Uint8Array;
-    if (method === 0) {
-      if (compressedSlice.byteLength > entryBudget) {
-        throw new Error(`ZIP 条目「${normalizedName}」体积超出解压安全上限`);
+  const maxEntryBytes = limits?.maxEntryBytes ?? MAX_ZIP_ENTRY_BYTES;
+  const maxTotalBytes = limits?.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
+  const maxEntries = limits?.maxEntries ?? MAX_ZIP_ENTRY_COUNT;
+
+  validateZipCentralDirectory(bytes, maxEntryBytes, maxTotalBytes, maxEntries);
+
+  let seenEntries = 0;
+  let fileCount = 0;
+  let declaredTotalBytes = 0;
+
+  const unzipped = unzipSync(bytes, {
+    filter(file) {
+      seenEntries += 1;
+      if (seenEntries > maxEntries * 8) {
+        throw new Error('ZIP 归档条目数量超出安全上限');
       }
-      content = compressedSlice.slice();
-    } else if (method === 8) {
-      content = await inflateRawBytes(compressedSlice, entryBudget);
-    } else {
-      throw new Error(`ZIP 条目「${normalizedName}」使用了不支持的压缩算法 (method=${method})`);
+
+      const normalizedName = normalizeArchivePath(file.name);
+      if (!normalizedName) return false;
+
+      fileCount += 1;
+      if (fileCount > maxEntries) {
+        throw new Error(`ZIP 归档文件数量超出安全上限（最多 ${maxEntries} 个）`);
+      }
+
+      const declaredSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
+      const storedSize = Number.isFinite(file.size) ? file.size : 0;
+      if (
+        declaredSize > maxEntryBytes ||
+        (file.compression === 0 && storedSize > maxEntryBytes)
+      ) {
+        throw new Error(
+          `ZIP 条目「${normalizedName}」声明解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
+        );
+      }
+
+      declaredTotalBytes += declaredSize;
+      if (declaredTotalBytes > maxTotalBytes) {
+        throw new Error(
+          `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
+        );
+      }
+
+      return true;
     }
-    totalExtractedBytes += content.byteLength;
-    if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+  });
+
+  const rawEntries = new Map<string, Uint8Array>();
+  let actualTotalBytes = 0;
+
+  for (const [rawName, content] of Object.entries(unzipped)) {
+    const normalizedName = normalizeArchivePath(rawName);
+    if (!normalizedName) continue;
+
+    if (content.byteLength > maxEntryBytes) {
       throw new Error(
-        `ZIP 归档总解压体积超出安全上限（${Math.round(MAX_ZIP_TOTAL_BYTES / (1024 * 1024))} MiB）`
+        `ZIP 条目「${normalizedName}」解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
+      );
+    }
+    actualTotalBytes += content.byteLength;
+    if (actualTotalBytes > maxTotalBytes) {
+      throw new Error(
+        `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
       );
     }
     rawEntries.set(normalizedName, content);

@@ -134,6 +134,183 @@ function unpackFinetuneFinish(packed: Uint8Array): FinetuneOutputResult {
 
 const warnedDesktopOnlyMethods = new Set<string>();
 
+function looksLikeBomlessUtf16(bytes: Uint8Array): boolean {
+  const checkWindow = (limit: number): boolean => {
+    const len = Math.min(bytes.length, limit);
+    const totalPairs = Math.floor(len / 2);
+    if (totalPairs < 2) return false;
+    let beAscii = 0;
+    let leAscii = 0;
+    for (let i = 0; i + 1 < len; i += 2) {
+      const b0 = bytes[i];
+      const b1 = bytes[i + 1];
+      if (b0 === 0 && b1 !== 0 && b1 < 0x80) {
+        beAscii++;
+      } else if (b1 === 0 && b0 !== 0 && b0 < 0x80) {
+        leAscii++;
+      }
+    }
+    const dom = Math.max(beAscii, leAscii);
+    const opp = Math.min(beAscii, leAscii);
+    return (
+      dom >= 2 &&
+      dom * 10 >= totalPairs * 3 &&
+      (opp === 0 || (opp * 20 <= totalPairs && opp * 6 <= dom))
+    );
+  };
+  return checkWindow(256) || checkWindow(1024);
+}
+
+/**
+ * Web-side legacy GB18030/GBK TextGrid normalizer using the browser's native
+ * `TextDecoder` (keeping WASM binary overhead at 0 KB).
+ *
+ * Skips binary Praat files (`ooBinaryFile`), BOM-prefixed UTF-8/UTF-16 files,
+ * BOM-less UTF-16 files, valid UTF-8 files, and non-CJK 8-bit encodings
+ * (e.g. Western European Windows-1252, which pass through to Rust's Win-1252 fallback).
+ */
+function normalizeLegacyTextGridBytes(bytes: Uint8Array): Uint8Array {
+  if (bytes.length < 12) return bytes;
+
+  // Skip binary Praat files ("ooBinaryFile")
+  if (
+    bytes[0] === 0x6f &&
+    bytes[1] === 0x6f &&
+    bytes[2] === 0x42 &&
+    bytes[3] === 0x69 &&
+    bytes[4] === 0x6e &&
+    bytes[5] === 0x61 &&
+    bytes[6] === 0x72 &&
+    bytes[7] === 0x79 &&
+    bytes[8] === 0x46 &&
+    bytes[9] === 0x69 &&
+    bytes[10] === 0x6c &&
+    bytes[11] === 0x65
+  ) {
+    return bytes;
+  }
+
+  // Skip UTF-16BE / UTF-16LE / UTF-8 BOMs
+  if (
+    (bytes[0] === 0xfe && bytes[1] === 0xff) ||
+    (bytes[0] === 0xff && bytes[1] === 0xfe) ||
+    (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+  ) {
+    return bytes;
+  }
+
+  // Skip BOM-less UTF-16 (NUL parity in header)
+  if (looksLikeBomlessUtf16(bytes)) {
+    return bytes;
+  }
+
+  // Only inspect ASCII-header Praat text files (ooTextFile / Praat chronological)
+  let headerStart = 0;
+  const headerScanLimit = Math.min(bytes.length, 256);
+  while (
+    headerStart < headerScanLimit &&
+    (bytes[headerStart] === 0x20 ||
+      bytes[headerStart] === 0x09 ||
+      bytes[headerStart] === 0x0a ||
+      bytes[headerStart] === 0x0d)
+  ) {
+    headerStart++;
+  }
+  let line1End = Math.min(bytes.length, headerStart + 256);
+  for (let i = headerStart; i < line1End; i++) {
+    if (bytes[i] === 0x0a || bytes[i] === 0x0d) {
+      line1End = i;
+      break;
+    }
+  }
+  let line1 = '';
+  for (let i = headerStart; i < line1End; i++) {
+    line1 += String.fromCharCode(bytes[i]);
+  }
+  const isPraatTextHeader =
+    line1.includes('ooTextFile') || line1.startsWith('"Praat chronological');
+  if (!isPraatTextHeader) {
+    return bytes;
+  }
+
+  // Fast path: pure ASCII needs no re-encoding
+  let hasHighByte = false;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] >= 0x80) {
+      hasHighByte = true;
+      break;
+    }
+  }
+  if (!hasHighByte) {
+    return bytes;
+  }
+
+  // Skip valid UTF-8
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return bytes;
+  } catch {
+    // Non-UTF-8 8-bit legacy text: test GB18030/GBK heuristic below
+  }
+
+  // Heuristic check for GB18030/GBK multi-byte pairs vs Western European Win-1252
+  let highHighPairs = 0;
+  let totalGbSeqs = 0;
+  let loneHighBytes = 0;
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      i++;
+      continue;
+    }
+    if (b0 >= 0x81 && b0 <= 0xfe && i + 1 < bytes.length) {
+      const b1 = bytes[i + 1];
+      if (b1 >= 0x40 && b1 <= 0xfe && b1 !== 0x7f) {
+        totalGbSeqs++;
+        if (b0 >= 0xa1 && b1 >= 0xa1) {
+          highHighPairs++;
+        }
+        i += 2;
+        continue;
+      }
+      if (
+        b1 >= 0x30 &&
+        b1 <= 0x39 &&
+        i + 3 < bytes.length &&
+        bytes[i + 2] >= 0x81 &&
+        bytes[i + 2] <= 0xfe &&
+        bytes[i + 3] >= 0x30 &&
+        bytes[i + 3] <= 0x39
+      ) {
+        totalGbSeqs++;
+        i += 4;
+        continue;
+      }
+    }
+    loneHighBytes++;
+    i++;
+  }
+
+  if (
+    loneHighBytes > 0 ||
+    totalGbSeqs === 0 ||
+    highHighPairs === 0 ||
+    highHighPairs * 2 < totalGbSeqs
+  ) {
+    return bytes;
+  }
+
+  try {
+    const decoded = new TextDecoder('gb18030', { fatal: true }).decode(bytes);
+    if (!/[\u3400-\u9fff\uf900-\ufaff]/.test(decoded)) {
+      return bytes;
+    }
+    return new TextEncoder().encode(decoded);
+  } catch {
+    return bytes;
+  }
+}
+
 function warnDesktopOnly(method: string, detail?: string): void {
   if (!import.meta.env?.DEV || warnedDesktopOnlyMethods.has(method)) return;
   warnedDesktopOnlyMethods.add(method);
@@ -211,12 +388,14 @@ export class WebWasmBridge implements PlatformBridge {
 
   async parsePraatFile(bytes: Uint8Array, filename: string): Promise<ParsedDocument> {
     await this.init();
-    return JSON.parse(parse_praat_to_json(bytes, filename)) as ParsedDocument;
+    const normalized = normalizeLegacyTextGridBytes(bytes);
+    return JSON.parse(parse_praat_to_json(normalized, filename)) as ParsedDocument;
   }
 
   async parseTextGrid(bytes: Uint8Array): Promise<TextGrid> {
     await this.init();
-    return JSON.parse(parse_textgrid_to_json(bytes)) as TextGrid;
+    const normalized = normalizeLegacyTextGridBytes(bytes);
+    return JSON.parse(parse_textgrid_to_json(normalized)) as TextGrid;
   }
 
   async serializeTextGrid(tg: TextGrid, format: TextGridFormat): Promise<Uint8Array> {

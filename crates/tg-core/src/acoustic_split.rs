@@ -1,5 +1,82 @@
+#[cfg(not(target_arch = "wasm32"))]
+use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::f64::consts::TAU;
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_realfft_f32 {
+    use rustfft::{algorithm::Radix4, num_complex::Complex, Fft, FftDirection};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    pub struct Pow2RealForwardF32 {
+        len: usize,
+        fft: Arc<Radix4<f32>>,
+    }
+
+    impl Pow2RealForwardF32 {
+        pub fn make_input_vec(&self) -> Vec<f32> {
+            vec![0.0_f32; self.len]
+        }
+        pub fn make_output_vec(&self) -> Vec<Complex<f32>> {
+            vec![Complex::new(0.0_f32, 0.0_f32); self.len / 2 + 1]
+        }
+        pub fn make_scratch_vec(&self) -> Vec<Complex<f32>> {
+            vec![
+                Complex::new(0.0_f32, 0.0_f32);
+                self.len + self.fft.get_inplace_scratch_len()
+            ]
+        }
+        pub fn process_with_scratch(
+            &self,
+            input: &mut [f32],
+            output: &mut [Complex<f32>],
+            scratch: &mut [Complex<f32>],
+        ) -> Result<(), ()> {
+            let n = self.len;
+            if input.len() != n || output.len() != n / 2 + 1 {
+                return Err(());
+            }
+            let (work, fft_scratch) = scratch.split_at_mut(n);
+            for (dst, &src) in work.iter_mut().zip(input.iter()) {
+                *dst = Complex::new(src, 0.0_f32);
+            }
+            self.fft.process_with_scratch(work, fft_scratch);
+            output.copy_from_slice(&work[..=n / 2]);
+            Ok(())
+        }
+    }
+
+    pub struct RealFftPlanner<T> {
+        fwd: HashMap<usize, Arc<Pow2RealForwardF32>>,
+        _marker: std::marker::PhantomData<T>,
+    }
+
+    impl RealFftPlanner<f32> {
+        pub fn new() -> Self {
+            Self {
+                fwd: HashMap::new(),
+                _marker: std::marker::PhantomData,
+            }
+        }
+        pub fn plan_fft_forward(&mut self, len: usize) -> Arc<Pow2RealForwardF32> {
+            Arc::clone(self.fwd.entry(len).or_insert_with(|| {
+                Arc::new(Pow2RealForwardF32 {
+                    len,
+                    fft: Arc::new(Radix4::new(len, FftDirection::Forward)),
+                })
+            }))
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+use wasm_realfft_f32::RealFftPlanner;
+
+thread_local! {
+    static REAL_FFT_F32: RefCell<RealFftPlanner<f32>> = RefCell::new(RealFftPlanner::new());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -469,49 +546,6 @@ fn percentile(vals: &[f64], p: f64) -> f64 {
     let hi = pos.ceil() as usize;
     let frac = pos - lo as f64;
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
-fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two() && n == im.len());
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = -TAU / (len as f64);
-        let (wlen_sin, wlen_cos) = ang.sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1.0f64, 0.0f64);
-            for k in 0..half {
-                let u = start + k;
-                let v = u + half;
-                let vr = (re[v] as f64) * wr - (im[v] as f64) * wi;
-                let vi = (re[v] as f64) * wi + (im[v] as f64) * wr;
-                let ur = re[u] as f64;
-                let ui = im[u] as f64;
-                re[u] = (ur + vr) as f32;
-                im[u] = (ui + vi) as f32;
-                re[v] = (ur - vr) as f32;
-                im[v] = (ui - vi) as f32;
-                let next_wr = wr * wlen_cos - wi * wlen_sin;
-                wi = wr * wlen_sin + wi * wlen_cos;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
 }
 
 fn hz_to_mel(hz: f64) -> f64 {
@@ -1910,10 +1944,11 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
     let mut e_act = vec![-100.0f64; m_frames];
     let mut mel_db = vec![[-100.0f64; 20]; m_frames];
 
-    let mut fft_re = vec![0.0f32; n_fft];
-    let mut fft_im = vec![0.0f32; n_fft];
-    let mut p_even = vec![0.0f64; half_fft + 1];
-    let mut p_odd = vec![0.0f64; half_fft + 1];
+    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(n_fft));
+    let mut time_buf = r2c.make_input_vec();
+    let mut spec_buf = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
+    let mut p_spec = vec![0.0f64; half_fft + 1];
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < input.samples.len() {
@@ -1928,86 +1963,53 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
         }
     };
 
-    let mut pair_start = 0usize;
-    while pair_start < m_frames {
-        let has_odd = pair_start + 1 < m_frames;
-        fft_re.fill(0.0);
-        fft_im.fill(0.0);
+    for m_idx in 0..m_frames {
+        time_buf.fill(0.0);
 
-        let c0 = ((frame_times[pair_start] - input.samples_origin_sec) * fs).round() as isize;
+        let c0 = ((frame_times[m_idx] - input.samples_origin_sec) * fs).round() as isize;
         let s0 = c0 - (lw as isize) / 2;
         for j in 0..lw {
-            fft_re[j] = sample_at(s0 + j as isize) * hann[j];
+            time_buf[j] = sample_at(s0 + j as isize) * hann[j];
         }
 
-        if has_odd {
-            let c1 =
-                ((frame_times[pair_start + 1] - input.samples_origin_sec) * fs).round() as isize;
-            let s1 = c1 - (lw as isize) / 2;
-            for j in 0..lw {
-                fft_im[j] = sample_at(s1 + j as isize) * hann[j];
-            }
-        }
+        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
 
-        fft_radix2_inplace(&mut fft_re, &mut fft_im);
-
-        p_even[0] = (fft_re[0] as f64).powi(2) * power_norm;
-        p_odd[0] = (fft_im[0] as f64).powi(2) * power_norm;
-        p_even[half_fft] = (fft_re[half_fft] as f64).powi(2) * power_norm;
-        p_odd[half_fft] = (fft_im[half_fft] as f64).powi(2) * power_norm;
-
+        p_spec[0] = (spec_buf[0].re as f64).powi(2) * power_norm;
+        p_spec[half_fft] = (spec_buf[half_fft].re as f64).powi(2) * power_norm;
         for kb in 1..half_fft {
-            let kp = n_fft - kb;
-            let rk = fft_re[kb] as f64;
-            let ik = fft_im[kb] as f64;
-            let rkp = fft_re[kp] as f64;
-            let ikp = fft_im[kp] as f64;
-            let a0 = rk + rkp;
-            let b0 = ik - ikp;
-            p_even[kb] = 0.5 * (a0 * a0 + b0 * b0) * power_norm;
-            if has_odd {
-                let a1 = ik + ikp;
-                let b1 = rk - rkp;
-                p_odd[kb] = 0.5 * (a1 * a1 + b1 * b1) * power_norm;
-            }
+            let c = spec_buf[kb];
+            let re = c.re as f64;
+            let im = c.im as f64;
+            p_spec[kb] = 2.0 * (re * re + im * im) * power_norm;
         }
 
-        let mut store_frame = |m_idx: usize, spec: &[f64]| {
-            let sum_bins = |bins: &[usize]| -> f64 {
-                let mut s = 0.0f64;
-                for &b in bins {
-                    s += spec[b];
-                }
-                10.0 * (s + 1e-10).log10()
-            };
-            let el = sum_bins(&low_bins);
-            let ef1 = sum_bins(&f1_bins);
-            let ef2 = sum_bins(&f2_bins);
-            let em = sum_bins(&mid_bins);
-            let eh = sum_bins(&high_bins);
-            let et = sum_bins(&tot_bins);
-            e_low[m_idx] = el;
-            e_f1[m_idx] = ef1;
-            e_f2[m_idx] = ef2;
-            e_mid[m_idx] = em;
-            e_high[m_idx] = eh;
-            e_tot[m_idx] = et;
-            e_act[m_idx] = em.max(el - 2.0).max(eh + 6.0).max(et - 1.0);
-            for (b_idx, weights) in mel_bank.iter().enumerate() {
-                let mut ms = 0.0f64;
-                for &(bin, w) in weights {
-                    ms += w * spec[bin];
-                }
-                mel_db[m_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
+        let sum_bins = |bins: &[usize]| -> f64 {
+            let mut s = 0.0f64;
+            for &b in bins {
+                s += p_spec[b];
             }
+            10.0 * (s + 1e-10).log10()
         };
-
-        store_frame(pair_start, &p_even);
-        if has_odd {
-            store_frame(pair_start + 1, &p_odd);
+        let el = sum_bins(&low_bins);
+        let ef1 = sum_bins(&f1_bins);
+        let ef2 = sum_bins(&f2_bins);
+        let em = sum_bins(&mid_bins);
+        let eh = sum_bins(&high_bins);
+        let et = sum_bins(&tot_bins);
+        e_low[m_idx] = el;
+        e_f1[m_idx] = ef1;
+        e_f2[m_idx] = ef2;
+        e_mid[m_idx] = em;
+        e_high[m_idx] = eh;
+        e_tot[m_idx] = et;
+        e_act[m_idx] = em.max(el - 2.0).max(eh + 6.0).max(et - 1.0);
+        for (b_idx, weights) in mel_bank.iter().enumerate() {
+            let mut ms = 0.0f64;
+            for &(bin, w) in weights {
+                ms += w * p_spec[bin];
+            }
+            mel_db[m_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
         }
-
-        pair_start += 2;
     }
 
     // Dynamic noise floor clamp (only anchor to e_floor when silence frames exist)
@@ -3078,10 +3080,11 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
     let mut e_act = vec![-100.0f64; m_frames];
     let mut mel_db = vec![[-100.0f64; 20]; m_frames];
 
-    let mut fft_re = vec![0.0f32; n_fft];
-    let mut fft_im = vec![0.0f32; n_fft];
-    let mut p_even = vec![0.0f64; half_fft + 1];
-    let mut p_odd = vec![0.0f64; half_fft + 1];
+    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(n_fft));
+    let mut time_buf = r2c.make_input_vec();
+    let mut spec_buf = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
+    let mut p_spec = vec![0.0f64; half_fft + 1];
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < input.samples.len() {
@@ -3096,85 +3099,53 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
         }
     };
 
-    let mut pair_start = 0usize;
-    while pair_start < m_frames {
-        let has_odd = pair_start + 1 < m_frames;
-        fft_re.fill(0.0);
-        fft_im.fill(0.0);
+    for m_idx in 0..m_frames {
+        time_buf.fill(0.0);
 
-        let c0 = ((frame_times[pair_start] - input.samples_origin_sec) * fs).round() as isize;
+        let c0 = ((frame_times[m_idx] - input.samples_origin_sec) * fs).round() as isize;
         let s0 = c0 - (lw as isize) / 2;
         for j in 0..lw {
-            fft_re[j] = sample_at(s0 + j as isize) * hann[j];
+            time_buf[j] = sample_at(s0 + j as isize) * hann[j];
         }
 
-        if has_odd {
-            let c1 =
-                ((frame_times[pair_start + 1] - input.samples_origin_sec) * fs).round() as isize;
-            let s1 = c1 - (lw as isize) / 2;
-            for j in 0..lw {
-                fft_im[j] = sample_at(s1 + j as isize) * hann[j];
-            }
-        }
+        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
 
-        fft_radix2_inplace(&mut fft_re, &mut fft_im);
-
-        p_even[0] = (fft_re[0] as f64).powi(2) * power_norm;
-        p_odd[0] = (fft_im[0] as f64).powi(2) * power_norm;
-        p_even[half_fft] = (fft_re[half_fft] as f64).powi(2) * power_norm;
-        p_odd[half_fft] = (fft_im[half_fft] as f64).powi(2) * power_norm;
-
+        p_spec[0] = (spec_buf[0].re as f64).powi(2) * power_norm;
+        p_spec[half_fft] = (spec_buf[half_fft].re as f64).powi(2) * power_norm;
         for kb in 1..half_fft {
-            let kp = n_fft - kb;
-            let rk = fft_re[kb] as f64;
-            let ik = fft_im[kb] as f64;
-            let rkp = fft_re[kp] as f64;
-            let ikp = fft_im[kp] as f64;
-            let a0 = rk + rkp;
-            let b0 = ik - ikp;
-            p_even[kb] = 0.5 * (a0 * a0 + b0 * b0) * power_norm;
-            if has_odd {
-                let a1 = ik + ikp;
-                let b1 = rk - rkp;
-                p_odd[kb] = 0.5 * (a1 * a1 + b1 * b1) * power_norm;
-            }
+            let c = spec_buf[kb];
+            let re = c.re as f64;
+            let im = c.im as f64;
+            p_spec[kb] = 2.0 * (re * re + im * im) * power_norm;
         }
 
-        let mut store_frame = |m_idx: usize, spec: &[f64]| {
-            let sum_bins = |bins: &[usize]| -> f64 {
-                let mut s = 0.0f64;
-                for &b in bins {
-                    s += spec[b];
-                }
-                10.0 * (s + 1e-10).log10()
-            };
-            let el = sum_bins(&low_bins);
-            let ef1 = sum_bins(&f1_bins);
-            let ef2 = sum_bins(&f2_bins);
-            let em = sum_bins(&mid_bins);
-            let eh = sum_bins(&high_bins);
-            let et = sum_bins(&tot_bins);
-            e_low[m_idx] = el;
-            e_f1[m_idx] = ef1;
-            e_f2[m_idx] = ef2;
-            e_mid[m_idx] = em;
-            e_high[m_idx] = eh;
-            e_tot[m_idx] = et;
-            e_act[m_idx] = em.max(el - 2.0).max(eh + 6.0).max(et - 1.0);
-            for (b_idx, weights) in mel_bank.iter().enumerate() {
-                let mut ms = 0.0f64;
-                for &(bin, w) in weights {
-                    ms += w * spec[bin];
-                }
-                mel_db[m_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
+        let sum_bins = |bins: &[usize]| -> f64 {
+            let mut s = 0.0f64;
+            for &b in bins {
+                s += p_spec[b];
             }
+            10.0 * (s + 1e-10).log10()
         };
-
-        store_frame(pair_start, &p_even);
-        if has_odd {
-            store_frame(pair_start + 1, &p_odd);
+        let el = sum_bins(&low_bins);
+        let ef1 = sum_bins(&f1_bins);
+        let ef2 = sum_bins(&f2_bins);
+        let em = sum_bins(&mid_bins);
+        let eh = sum_bins(&high_bins);
+        let et = sum_bins(&tot_bins);
+        e_low[m_idx] = el;
+        e_f1[m_idx] = ef1;
+        e_f2[m_idx] = ef2;
+        e_mid[m_idx] = em;
+        e_high[m_idx] = eh;
+        e_tot[m_idx] = et;
+        e_act[m_idx] = em.max(el - 2.0).max(eh + 6.0).max(et - 1.0);
+        for (b_idx, weights) in mel_bank.iter().enumerate() {
+            let mut ms = 0.0f64;
+            for &(bin, w) in weights {
+                ms += w * p_spec[bin];
+            }
+            mel_db[m_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
         }
-        pair_start += 2;
     }
 
     let e_peak_act = percentile(&e_act, 0.95);

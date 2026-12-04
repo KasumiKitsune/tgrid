@@ -1,5 +1,12 @@
 import type React from 'react';
 import type { IconName } from '@tgrid/icons';
+import {
+  createKeybindingsHandler,
+  matchKeyBindingPress,
+  parseKeybinding,
+  type KeyBindingMap,
+  type KeyBindingPress
+} from 'tinykeys';
 
 export const IS_MAC: boolean =
   typeof navigator !== 'undefined' &&
@@ -784,8 +791,90 @@ export function getShortcutHint(id: string): string {
 }
 
 // ============================================================================
-// Rebindable Shortcut Normalization, Recording, Matching & Conflict Detection
+// Rebindable Shortcut Normalization, tinykeys Matching & Declarative Dispatch
 // ============================================================================
+
+export type ShortcutActionId =
+  | 'play-toggle'
+  | 'play-stop-reset'
+  | 'replay-selection'
+  | 'replay-context'
+  | 'loop-toggle'
+  | 'seek-back'
+  | 'seek-forward'
+  | 'rate-down'
+  | 'rate-up'
+  | 'nav-horizontal'
+  | 'nav-vertical'
+  | 'nav-tab'
+  | 'nav-empty-next'
+  | 'nav-empty-prev'
+  | 'nav-home-end'
+  | 'locate-playhead'
+  | 'tap-split-playhead'
+  | 'tap-split-all-tiers'
+  | 'split-mid'
+  | 'toggle-vad-panel'
+  | 'add-point-playhead'
+  | 'create-from-playrange'
+  | 'remap-block-to-playrange'
+  | 'select-left-edge'
+  | 'select-right-edge'
+  | 'inline-edit'
+  | 'delete-gentle'
+  | 'delete-structural'
+  | 'merge-right'
+  | 'merge-left'
+  | 'edit.absorbRightTextAndShift'
+  | 'edit.shiftTextRightFrom'
+  | 'clipboard-text'
+  | 'undo-redo'
+  | 'ipa-cycle'
+  | 'ipa-temp-en'
+  | 'ipa-dock-toggle'
+  | 'nudge-10ms'
+  | 'nudge-1ms'
+  | 'nudge-shared'
+  | 'snap-zero-crossing'
+  | 'mode-toggle'
+  | 'zoom-focus'
+  | 'zoom-reset'
+  | 'canvas-zoom'
+  | 'canvas-pan'
+  | 'scale-toggle'
+  | 'wrap-toggle'
+  | 'sidebar-toggle'
+  | 'sidebar-tabs'
+  | 'sidebar-pinned-plugins'
+  | 'legend-toggle'
+  | 'open-files'
+  | 'open-audio'
+  | 'save-file'
+  | 'save-as'
+  | 'corpus-save-all'
+  | 'find-open'
+  | 'replace-open'
+  | 'export-figure'
+  | 'tab-manage'
+  | 'preferences-modal'
+  | 'shortcuts-modal'
+  | 'layered-escape'
+  | 'corpus-done-next'
+  | 'corpus-doubt-next'
+  | 'corpus-trash-next'
+  | 'corpus-replay'
+  | 'corpus-prev'
+  | 'corpus-next';
+
+export type ShortcutActionHandler = (e: KeyboardEvent) => boolean | void;
+export type ShortcutHandlerMap = Partial<Record<ShortcutActionId, ShortcutActionHandler>>;
+
+export interface DispatchShortcutOptions {
+  overrides?: Record<string, string[]>;
+  inputAllowedIds?: ReadonlySet<ShortcutActionId>;
+  canDispatch?: (id: ShortcutActionId, e: KeyboardEvent) => boolean;
+  preventDefault?: boolean;
+}
 
 const SHIFTED_SYMBOLS = new Set([
   '<',
@@ -842,6 +931,50 @@ const CODE_TO_PUNCT: Record<string, [string, string]> = {
   Backquote: ['`', '~']
 };
 
+const PUNCT_TO_CODE = new Map<string, { code: string; shifted: boolean }>();
+for (const [code, [unshifted, shifted]] of Object.entries(CODE_TO_PUNCT)) {
+  PUNCT_TO_CODE.set(unshifted, { code, shifted: false });
+  PUNCT_TO_CODE.set(shifted, { code, shifted: true });
+}
+
+const KEY_ALIASES: Record<string, string> = {
+  space: 'Space',
+  spacebar: 'Space',
+  escape: 'Esc',
+  esc: 'Esc',
+  enter: 'Enter',
+  return: 'Enter',
+  tab: 'Tab',
+  backspace: 'Backspace',
+  delete: 'Delete',
+  del: 'Delete',
+  arrowleft: '←',
+  left: '←',
+  arrowright: '→',
+  right: '→',
+  arrowup: '↑',
+  up: '↑',
+  arrowdown: '↓',
+  down: '↓',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pagedown: 'PageDown',
+  insert: 'Insert'
+};
+
+const TGRID_TO_TINYKEY_NAME: Record<string, string> = {
+  Esc: 'Escape',
+  '←': 'ArrowLeft',
+  '→': 'ArrowRight',
+  '↑': 'ArrowUp',
+  '↓': 'ArrowDown'
+};
+
+const MOD_ALIASES = new Set(['mod', '$mod', 'ctrl', 'control', 'cmd', 'command', 'meta', '⌘']);
+const ALT_ALIASES = new Set(['alt', 'option', 'opt', '⌥']);
+const SHIFT_ALIASES = new Set(['shift', '⇧']);
+
 function splitComboTokens(raw: string): string[] {
   const trimmed = raw.trim();
   if (!trimmed) return [];
@@ -871,28 +1004,12 @@ function normalizeKeyName(rawKey: string): string {
   const trimmed = rawKey.trim();
   if (!trimmed) return '';
   if (trimmed.length === 1) {
-    if (/^[a-zA-Z]$/.test(trimmed)) return trimmed.toUpperCase();
-    return trimmed;
+    return /^[a-zA-Z]$/.test(trimmed) ? trimmed.toUpperCase() : trimmed;
   }
   const lower = trimmed.toLowerCase();
-  if (lower === 'space' || lower === 'spacebar') return 'Space';
-  if (lower === 'escape' || lower === 'esc') return 'Esc';
-  if (lower === 'enter' || lower === 'return') return 'Enter';
-  if (lower === 'tab') return 'Tab';
-  if (lower === 'backspace') return 'Backspace';
-  if (lower === 'delete' || lower === 'del') return 'Delete';
-  if (lower === 'arrowleft' || lower === 'left') return '←';
-  if (lower === 'arrowright' || lower === 'right') return '→';
-  if (lower === 'arrowup' || lower === 'up') return '↑';
-  if (lower === 'arrowdown' || lower === 'down') return '↓';
-  if (lower === 'home') return 'Home';
-  if (lower === 'end') return 'End';
-  if (lower === 'pageup') return 'PageUp';
-  if (lower === 'pagedown') return 'PageDown';
-  if (lower === 'insert') return 'Insert';
+  if (KEY_ALIASES[lower]) return KEY_ALIASES[lower];
   const fnMatch = /^f([1-9]|1[0-9]|2[0-4])$/i.exec(trimmed);
-  if (fnMatch) return `F${fnMatch[1]}`;
-  return trimmed;
+  return fnMatch ? `F${fnMatch[1]}` : trimmed;
 }
 
 function buildCanonicalCombo(mod: boolean, alt: boolean, shift: boolean, key: string): string {
@@ -918,20 +1035,11 @@ export function normalizeKeyCombo(combo: string): string {
     const tok = tokens[i];
     const isLast = i === tokens.length - 1;
     const lower = tok.toLowerCase();
-    if (
-      !isLast &&
-      (lower === 'mod' ||
-        lower === 'ctrl' ||
-        lower === 'control' ||
-        lower === 'cmd' ||
-        lower === 'command' ||
-        lower === 'meta' ||
-        tok === '⌘')
-    ) {
+    if (!isLast && (MOD_ALIASES.has(lower) || MOD_ALIASES.has(tok))) {
       mod = true;
-    } else if (!isLast && (lower === 'alt' || lower === 'option' || lower === 'opt' || tok === '⌥')) {
+    } else if (!isLast && (ALT_ALIASES.has(lower) || ALT_ALIASES.has(tok))) {
       alt = true;
-    } else if (!isLast && (lower === 'shift' || tok === '⇧')) {
+    } else if (!isLast && (SHIFT_ALIASES.has(lower) || SHIFT_ALIASES.has(tok))) {
       shift = true;
     } else {
       mainKey = normalizeKeyName(tok);
@@ -939,6 +1047,122 @@ export function normalizeKeyCombo(combo: string): string {
   }
 
   return buildCanonicalCombo(mod, alt, shift, mainKey);
+}
+
+/**
+ * Translate a TGrid canonical combo (e.g. `Mod+Shift+S`, `Alt+←`, `Esc`) into
+ * `tinykeys` syntax (e.g. `$mod+Shift+s`, `Alt+ArrowLeft`, `Escape`).
+ */
+export function toTinykeysCombo(combo: string): string {
+  const norm = normalizeKeyCombo(combo);
+  if (!norm) return '';
+  const tokens = splitComboTokens(norm);
+  if (tokens.length === 0) return '';
+  const key = tokens[tokens.length - 1];
+  const mods = tokens.slice(0, -1).map((m) => (m === 'Mod' ? '$mod' : m));
+  const tinyKey =
+    TGRID_TO_TINYKEY_NAME[key] ?? (/^[A-Z]$/.test(key) ? key.toLowerCase() : key);
+  return mods.length > 0 ? `${mods.join('+')}+${tinyKey}` : tinyKey;
+}
+
+function toPhysicalCode(key: string): { code: string; shifted: boolean } | null {
+  if (/^[A-Z]$/.test(key)) return { code: `Key${key}`, shifted: false };
+  if (/^[0-9]$/.test(key)) return { code: `Digit${key}`, shifted: false };
+  return PUNCT_TO_CODE.get(key) ?? null;
+}
+
+interface CompiledCombo {
+  primary: KeyBindingPress[];
+  codeFallback: KeyBindingPress[];
+}
+
+const COMPILED_COMBO_CACHE = new Map<string, CompiledCombo | null>();
+
+function compileTinykeysPress(mods: string[], keyToken: string): KeyBindingPress | null {
+  const expr = mods.length > 0 ? `${mods.join('+')}+${keyToken}` : keyToken;
+  const parsed = parseKeybinding(expr);
+  return parsed.length === 1 ? parsed[0] : null;
+}
+
+function getCompiledCombo(combo: string): CompiledCombo | null {
+  const norm = normalizeKeyCombo(combo);
+  if (!norm) return null;
+  if (COMPILED_COMBO_CACHE.has(norm)) {
+    return COMPILED_COMBO_CACHE.get(norm) ?? null;
+  }
+
+  const tokens = splitComboTokens(norm);
+  if (tokens.length === 0) {
+    COMPILED_COMBO_CACHE.set(norm, null);
+    return null;
+  }
+
+  const key = tokens[tokens.length - 1];
+  const mods = tokens.slice(0, -1).map((m) => (m === 'Mod' ? '$mod' : m));
+  const tinyKey =
+    TGRID_TO_TINYKEY_NAME[key] ?? (/^[A-Z]$/.test(key) ? key.toLowerCase() : key);
+
+  const primary: KeyBindingPress[] = [];
+  const basePress = compileTinykeysPress(mods, tinyKey);
+  if (basePress) {
+    primary.push(basePress);
+    if (key === 'Space') {
+      primary.push([basePress[0], ' ']);
+    }
+  }
+  if (SHIFTED_SYMBOLS.has(key) && !mods.includes('Shift')) {
+    const shiftedPress = compileTinykeysPress([...mods, 'Shift'], tinyKey);
+    if (shiftedPress) primary.push(shiftedPress);
+  }
+
+  // Physical event.code fallback handles macOS Option+Key dead-key/diacritic deformation
+  // (e.g. Option+P -> 'π', Option+I -> 'Dead', Option+[ -> '“', Option+Shift+, -> '¯')
+  // and non-Latin keyboard layouts when Alt or Mod is active.
+  const codeFallback: KeyBindingPress[] = [];
+  if (mods.includes('$mod') || mods.includes('Alt')) {
+    const phys = toPhysicalCode(key);
+    if (phys) {
+      const fbMods = phys.shifted && !mods.includes('Shift') ? [...mods, 'Shift'] : mods;
+      const fbPress = compileTinykeysPress(fbMods, phys.code);
+      if (fbPress) codeFallback.push(fbPress);
+    }
+  }
+
+  const compiled: CompiledCombo | null =
+    primary.length > 0 || codeFallback.length > 0 ? { primary, codeFallback } : null;
+  COMPILED_COMBO_CACHE.set(norm, compiled);
+  return compiled;
+}
+
+function isDeformedEventKey(rawKey: string): boolean {
+  if (!rawKey) return true;
+  if (rawKey === 'Dead' || rawKey === 'Process' || rawKey === 'Unidentified') return true;
+  return rawKey.length === 1 && rawKey.charCodeAt(0) > 127;
+}
+
+function toTinykeysEvent(e: KeyboardEvent | React.KeyboardEvent): KeyboardEvent {
+  const native =
+    'nativeEvent' in e && typeof KeyboardEvent !== 'undefined' && e.nativeEvent instanceof KeyboardEvent
+      ? e.nativeEvent
+      : (e as KeyboardEvent);
+  if (typeof native.getModifierState === 'function') {
+    return native;
+  }
+  return {
+    key: native.key || '',
+    code: native.code || '',
+    ctrlKey: Boolean(native.ctrlKey),
+    metaKey: Boolean(native.metaKey),
+    altKey: Boolean(native.altKey),
+    shiftKey: Boolean(native.shiftKey),
+    getModifierState(mod: string) {
+      if (mod === 'Control') return Boolean(native.ctrlKey);
+      if (mod === 'Meta') return Boolean(native.metaKey);
+      if (mod === 'Alt') return Boolean(native.altKey);
+      if (mod === 'Shift') return Boolean(native.shiftKey);
+      return false;
+    }
+  } as unknown as KeyboardEvent;
 }
 
 function resolveEventKey(e: KeyboardEvent | React.KeyboardEvent): string | null {
@@ -960,7 +1184,7 @@ function resolveEventKey(e: KeyboardEvent | React.KeyboardEvent): string | null 
       return digitCode[1];
     }
     const punctPair = CODE_TO_PUNCT[code];
-    if (punctPair && (rawKey === 'Dead' || rawKey === 'Process' || rawKey.charCodeAt(0) > 127)) {
+    if (punctPair && isDeformedEventKey(rawKey)) {
       return shift ? punctPair[1] : punctPair[0];
     }
   }
@@ -1076,11 +1300,20 @@ export function isShortcutCustomized(id: string, overrides?: Record<string, stri
 }
 
 export function matchesKeyCombo(combo: string, e: KeyboardEvent | React.KeyboardEvent): boolean {
-  const target = normalizeKeyCombo(combo);
-  if (!target) return false;
-  const actual = extractEventCombo(e);
-  if (!actual) return false;
-  return actual === target;
+  const compiled = getCompiledCombo(combo);
+  if (!compiled) return false;
+  const ev = toTinykeysEvent(e);
+  if (compiled.primary.some((press) => matchKeyBindingPress(ev, press))) {
+    return true;
+  }
+  if (
+    compiled.codeFallback.length > 0 &&
+    (ev.altKey || ev.ctrlKey || ev.metaKey) &&
+    isDeformedEventKey(ev.key || '')
+  ) {
+    return compiled.codeFallback.some((press) => matchKeyBindingPress(ev, press));
+  }
+  return false;
 }
 
 export function matchesShortcut(
@@ -1091,6 +1324,105 @@ export function matchesShortcut(
   const keys = getEffectiveKeys(id, overrides);
   if (keys.length === 0) return false;
   return keys.some((k) => matchesKeyCombo(k, e));
+}
+
+function isShortcutAllowedInInput(
+  id: string,
+  e: KeyboardEvent,
+  inputAllowedIds?: ReadonlySet<ShortcutActionId>
+): boolean {
+  const isFnKey = /^F([1-9]|1[0-2])$/i.test(e.key);
+  const isBareEvent = !(e.ctrlKey || e.metaKey) && !e.altKey && !isFnKey;
+  if (isBareEvent) return false;
+  const entry = ENTRY_MAP.get(id);
+  return entry?.scope === 'input' || Boolean(inputAllowedIds?.has(id as ShortcutActionId));
+}
+
+export function matchesAnyShortcut(
+  ids: readonly ShortcutActionId[],
+  e: KeyboardEvent,
+  overrides?: Record<string, string[]>,
+  inputAllowedIds?: ReadonlySet<ShortcutActionId>
+): boolean {
+  const editing = isEditableTarget(e.target);
+  for (const id of ids) {
+    if (editing && !isShortcutAllowedInInput(id, e, inputAllowedIds)) continue;
+    if (matchesShortcut(id, e, overrides)) return true;
+  }
+  return false;
+}
+
+/**
+ * Declaratively dispatch a KeyboardEvent against a map of registered TGrid shortcut
+ * actions using tinykeys-backed matching, respecting editable-input scope guards and
+ * custom user overrides. Returns the handled action ID, or `null` if unhandled.
+ */
+export function dispatchRegisteredShortcut(
+  e: KeyboardEvent,
+  handlers: ShortcutHandlerMap,
+  options?: DispatchShortcutOptions
+): ShortcutActionId | null {
+  const editing = isEditableTarget(e.target);
+  const autoPrevent = options?.preventDefault !== false;
+
+  for (const [id, handler] of Object.entries(handlers) as [
+    ShortcutActionId,
+    ShortcutActionHandler | undefined
+  ][]) {
+    if (!handler) continue;
+    if (editing && !isShortcutAllowedInInput(id, e, options?.inputAllowedIds)) continue;
+    if (options?.canDispatch && !options.canDispatch(id, e)) continue;
+    if (!matchesShortcut(id, e, options?.overrides)) continue;
+
+    const handled = handler(e);
+    if (handled === false) continue;
+    if (autoPrevent) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    return id;
+  }
+
+  return null;
+}
+
+/**
+ * Create a tinykeys `keydown` handler from TGrid combo strings (automatically translating
+ * `Mod` -> `$mod` and guarding IME composition / shortcut recording).
+ */
+export function createAppShortcutHandler(
+  bindings: KeyBindingMap,
+  options?: {
+    ignoreEditable?: boolean;
+    allowWhenRecording?: boolean;
+  }
+): (e: KeyboardEvent) => void {
+  const translated: KeyBindingMap = {};
+  for (const [combo, fn] of Object.entries(bindings)) {
+    const norm = normalizeKeyCombo(combo);
+    const tk = toTinykeysCombo(norm);
+    if (!tk) continue;
+    translated[tk] = fn;
+    const tokens = splitComboTokens(norm);
+    const key = tokens[tokens.length - 1] ?? '';
+    if (SHIFTED_SYMBOLS.has(key) && !tokens.slice(0, -1).includes('Shift')) {
+      const mods = tokens.slice(0, -1).map((m) => (m === 'Mod' ? '$mod' : m));
+      translated[`${[...mods, 'Shift'].join('+')}+${key}`] = fn;
+    }
+  }
+  const inner = createKeybindingsHandler(translated);
+  return (e: KeyboardEvent) => {
+    if (isComposingEvent(e)) return;
+    if (
+      !options?.allowWhenRecording &&
+      typeof document !== 'undefined' &&
+      document.querySelector('.cust-key-btn.is-recording')
+    ) {
+      return;
+    }
+    if (options?.ignoreEditable && isEditableTarget(e.target)) return;
+    inner(e);
+  };
 }
 
 function scopesOverlap(a: ShortcutScope = 'all', b: ShortcutScope = 'all'): boolean {

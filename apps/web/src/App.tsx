@@ -128,7 +128,15 @@ import {
   type TabRecord
 } from './store/useEditorStore';
 import { resolveF0RangeOverride } from './utils/f0Range';
-import { getShortcutEntry, isComposingEvent, isEditableTarget, matchesShortcut } from './shortcuts/registry';
+import {
+  dispatchRegisteredShortcut,
+  isComposingEvent,
+  isEditableTarget,
+  matchesAnyShortcut,
+  matchesShortcut,
+  type ShortcutActionId,
+  type ShortcutHandlerMap
+} from './shortcuts/registry';
 import { applyUiScaleToDom, stepCanvasScale, syncUiScaleViewportAttrs } from './utils/uiScale';
 import {
   loadPersistedSession,
@@ -449,6 +457,23 @@ function isProtectedInputEditCombo(e: KeyboardEvent): boolean {
   }
   return false;
 }
+
+const INPUT_ALLOWED_GLOBAL_SHORTCUTS: ReadonlySet<ShortcutActionId> = new Set([
+  'find-open',
+  'replace-open'
+]);
+
+const MODAL_BLOCKED_GLOBAL_SHORTCUTS: readonly ShortcutActionId[] = [
+  'find-open',
+  'replace-open',
+  'open-files',
+  'open-audio',
+  'save-file',
+  'save-as',
+  'corpus-save-all',
+  'export-figure',
+  'sidebar-toggle'
+];
 
 interface IncomingFilePayload {
   name: string;
@@ -892,7 +917,6 @@ export function App() {
   const setVolumeStore = useEditorStore((s) => s.setVolume);
   const setExportOpen = useEditorStore((s) => s.setExportOpen);
   const setPosterOpen = useEditorStore((s) => s.setPosterOpen);
-  const setAboutOpen = useEditorStore((s) => s.setAboutOpen);
   const showToast = useEditorStore((s) => s.showToast);
 
   // Initialize Web Audio controller once (with persisted volume)
@@ -8687,7 +8711,7 @@ export function App() {
     ]
   );
 
-  // Capture-phase browser shortcut blocker, desktop & multi-tab shortcut rebinding, and Ctrl/Meta+wheel zoom guard
+  // Capture-phase browser shortcut blocker, declarative global shortcut dispatch, and Ctrl/Meta+wheel zoom guard
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
       if (isComposingEvent(e)) return;
@@ -8696,20 +8720,12 @@ export function App() {
       const ctrl = e.ctrlKey || e.metaKey;
       const lower = e.key.toLowerCase();
 
+      // Layered Escape for non-<dialog> overlays (native <dialog> modals handle Escape via top-layer cancel)
       if (e.key === 'Escape') {
         if (tabCtxMenuRef.current) {
           e.preventDefault();
           e.stopPropagation();
           setTabCtxMenu(null);
-          return;
-        }
-        if (bulkDropPlanRef.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (!bulkDropBusyRef.current) {
-            setBulkDropPlan(null);
-            bulkDropPreloadedBytesRef.current.clear();
-          }
           return;
         }
         if (corpusConflictModalRef.current) {
@@ -8724,87 +8740,24 @@ export function App() {
           setCorpusConfirmModal(null);
           return;
         }
-        if (unsavedDialogRef.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (!unsavedBusyRef.current) setUnsavedDialog(null);
-          return;
-        }
-        const st = useEditorStore.getState();
-        if (st.aboutOpen) {
-          e.preventDefault();
-          e.stopPropagation();
-          setAboutOpen(false);
-          return;
-        }
-        if (st.exportOpen) {
-          const activeEl = document.activeElement;
-          if (
-            activeEl instanceof HTMLInputElement &&
-            activeEl.closest('.export-custom-range, .scrub-field')
-          ) {
-            return;
-          }
-          e.preventDefault();
-          e.stopPropagation();
-          setExportOpen(false);
-          return;
-        }
-        if (st.posterOpen) {
-          if (document.querySelector('.poster-point-menu.open')) {
-            return;
-          }
-          e.preventDefault();
-          e.stopPropagation();
-          setPosterOpen(false);
-          return;
-        }
-        if (st.preferencesOpen) {
-          const activeEl = document.activeElement;
-          if (
-            activeEl instanceof HTMLInputElement &&
-            activeEl.closest('.prefs-modal-card') &&
-            (activeEl.classList.contains('pref-hist-input') ||
-              ((activeEl.classList.contains('prefs-search-input') ||
-                activeEl.classList.contains('cust-key-search')) &&
-                activeEl.value.length > 0))
-          ) {
-            return;
-          }
-          e.preventDefault();
-          e.stopPropagation();
-          st.setPreferencesOpen(false);
-          return;
-        }
-        if (st.shortcutsOpen) {
-          e.preventDefault();
-          e.stopPropagation();
-          st.setShortcutsOpen(false);
-          return;
-        }
-        // Let child modals (e.g. SplitEqualModal / PluginModalHost), open context menus/popovers,
-        // and active text inputs handle Escape before clearing styleBrush.
         if (
           document.querySelector(
-            '.modal-backdrop.open, .context-menu.open, .tg-select-menu, .ipa-popover.visible'
+            'dialog[open], .modal-backdrop.open, .context-menu.open, .tg-select-menu, .ipa-popover.visible'
           ) ||
           isEditableTarget(e.target)
         ) {
           return;
         }
+        const st = useEditorStore.getState();
         if (st.findBarOpen) {
-          if (document.querySelector('.find-replace-tier-menu')) {
-            return;
-          }
+          if (document.querySelector('.find-replace-tier-menu')) return;
           e.preventDefault();
           e.stopPropagation();
           st.closeFindBar();
           return;
         }
         if (vadOpenRef.current) {
-          if (document.querySelector('.tg-select-menu')) {
-            return;
-          }
+          if (document.querySelector('.tg-select-menu')) return;
           e.preventDefault();
           e.stopPropagation();
           vadCloseFnRef.current();
@@ -8820,21 +8773,25 @@ export function App() {
 
       const stNow = useEditorStore.getState();
       const customShortcuts = stNow.customShortcuts;
-      const anyModalOpen = Boolean(
-        unsavedDialogRef.current ||
-          bulkDropPlanRef.current ||
-          corpusConflictModalRef.current ||
-          corpusConfirmModalRef.current ||
-          stNow.exportOpen ||
-          stNow.posterOpen ||
-          stNow.aboutOpen ||
-          stNow.shortcutsOpen ||
-          stNow.preferencesOpen ||
-          document.querySelector('.modal-backdrop.open')
-      );
-
-      const isFnKey = /^F([1-9]|1[0-2])$/i.test(e.key);
-      const isBareEvent = !ctrl && !e.altKey && !isFnKey;
+      const openDialogInDom = Boolean(document.querySelector('dialog[open], .modal-backdrop.open'));
+      const hasOtherModalOpen = (exclude?: 'preferences' | 'shortcuts'): boolean =>
+        Boolean(
+          unsavedDialogRef.current ||
+            bulkDropPlanRef.current ||
+            corpusConflictModalRef.current ||
+            corpusConfirmModalRef.current ||
+            stNow.exportOpen ||
+            stNow.posterOpen ||
+            stNow.aboutOpen ||
+            (exclude !== 'shortcuts' && stNow.shortcutsOpen) ||
+            (exclude !== 'preferences' && stNow.preferencesOpen) ||
+            (exclude === 'preferences'
+              ? !stNow.preferencesOpen && openDialogInDom
+              : exclude === 'shortcuts'
+                ? !stNow.shortcutsOpen && openDialogInDom
+                : openDialogInDom)
+        );
+      const anyModalOpen = hasOtherModalOpen();
       const isEditingInput = isEditableTarget(e.target);
 
       // Never intercept standard text-editing combos (Mod+A/C/X/V/Z/Y, Alt/Mod+Arrow/Backspace/Delete/Home/End) inside inputs
@@ -8843,57 +8800,26 @@ export function App() {
       }
 
       // Preferences center toggle (Mod+,)
-      if (ctrl && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
+      if (matchesShortcut('preferences-modal', e)) {
         e.preventDefault();
         e.stopPropagation();
-        if (
-          !unsavedDialogRef.current &&
-          !bulkDropPlanRef.current &&
-          !stNow.exportOpen &&
-          !stNow.posterOpen &&
-          !stNow.aboutOpen &&
-          !stNow.shortcutsOpen
-        ) {
+        if (!hasOtherModalOpen('preferences')) {
           stNow.setPreferencesOpen(!stNow.preferencesOpen);
         }
         return;
       }
 
-      const matchGlobalShortcut = (id: string): boolean => {
-        if (isEditingInput) {
-          if (isBareEvent) return false;
-          const entry = getShortcutEntry(id);
-          const allowedInInput =
-            entry?.scope === 'input' || id === 'find-open' || id === 'replace-open';
-          if (!allowedInInput) return false;
-        }
-        return matchesShortcut(id, e, customShortcuts);
-      };
-
       if (isDesktop) {
         // Block WebView2 / Edge browser chrome shortcuts
-        if (e.key === 'F5') {
-          e.preventDefault();
-          return;
-        }
-        if (ctrl && (lower === 'r' || lower === 'g' || lower === 'u')) {
-          e.preventDefault();
-          return;
-        }
         if (
-          import.meta.env.PROD &&
-          (e.key === 'F12' || (ctrl && e.shiftKey && lower === 'i'))
-        ) {
-          e.preventDefault();
-          return;
-        }
-        // Only suppress browser-back Alt+Arrow outside inputs when Shift is NOT held (preserve word-jump inside inputs & Shift+Alt+Arrow ±1ms nudge)
-        if (
-          !isEditingInput &&
-          e.altKey &&
-          !e.shiftKey &&
-          !ctrl &&
-          (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+          e.key === 'F5' ||
+          (ctrl && (lower === 'r' || lower === 'g' || lower === 'u')) ||
+          (import.meta.env.PROD && (e.key === 'F12' || (ctrl && e.shiftKey && lower === 'i'))) ||
+          (!isEditingInput &&
+            e.altKey &&
+            !e.shiftKey &&
+            !ctrl &&
+            (e.key === 'ArrowLeft' || e.key === 'ArrowRight'))
         ) {
           e.preventDefault();
           return;
@@ -8902,247 +8828,187 @@ export function App() {
 
       // Reclaim Mod+= / Mod++ / Mod+- / Mod+_ / Mod+0 for #sheet visual canvas zoom (synced with StatusBar 50%–200%)
       const isZoomIn =
-        ctrl &&
-        !e.altKey &&
-        (e.key === '=' || e.key === '+' || e.code === 'Equal' || e.code === 'NumpadAdd');
+        ctrl && !e.altKey && (e.key === '=' || e.key === '+' || e.code === 'Equal' || e.code === 'NumpadAdd');
       const isZoomOut =
-        ctrl &&
-        !e.altKey &&
-        (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract');
+        ctrl && !e.altKey && (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract');
       const isZoomReset =
-        ctrl &&
-        !e.altKey &&
-        !e.shiftKey &&
-        (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0');
-
+        ctrl && !e.altKey && !e.shiftKey && (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0');
       if (isZoomIn || isZoomOut || isZoomReset) {
         e.preventDefault();
-        if (anyModalOpen) return;
-        const st = useEditorStore.getState();
-        if (isZoomReset) {
-          st.setCanvasScale(1);
-          return;
+        if (!anyModalOpen) {
+          stNow.setCanvasScale(isZoomReset ? 1 : stepCanvasScale(stNow.canvasScale, isZoomIn ? 1 : -1));
         }
-        st.setCanvasScale(stepCanvasScale(st.canvasScale, isZoomIn ? 1 : -1));
         return;
       }
 
       // Shortcuts modal (default: ? / Mod+/ / F1, or custom binding)
-      if (matchGlobalShortcut('shortcuts-modal')) {
+      if (!isEditingInput && matchesShortcut('shortcuts-modal', e, customShortcuts)) {
         e.preventDefault();
         e.stopPropagation();
-        if (
-          !unsavedDialogRef.current &&
-          !bulkDropPlanRef.current &&
-          !stNow.exportOpen &&
-          !stNow.posterOpen &&
-          !stNow.aboutOpen &&
-          !stNow.preferencesOpen
-        ) {
+        if (!hasOtherModalOpen('shortcuts')) {
           stNow.setShortcutsOpen(!stNow.shortcutsOpen);
         }
         return;
       }
 
       // Block global document/tab/bar shortcuts whenever a modal dialog is open
-      const isModalBlockedShortcut =
-        ctrl &&
-        !e.altKey &&
-        (lower === 't' ||
-          lower === 'w' ||
-          lower === 'o' ||
-          lower === 's' ||
-          lower === 'p' ||
-          lower === 'b' ||
-          lower === 'f' ||
-          lower === 'h' ||
-          (e.shiftKey && lower === 'e') ||
-          e.key === 'Tab' ||
-          (!e.shiftKey && /^[1-9]$/.test(e.key)));
+      if (anyModalOpen) {
+        const isFixedGlobalShortcut =
+          ctrl &&
+          !e.altKey &&
+          (lower === 't' ||
+            lower === 'w' ||
+            lower === 'o' ||
+            lower === 's' ||
+            lower === 'p' ||
+            lower === 'b' ||
+            lower === 'f' ||
+            lower === 'h' ||
+            (e.shiftKey && lower === 'e') ||
+            e.key === 'Tab' ||
+            (!e.shiftKey && /^[1-9]$/.test(e.key)));
 
-      const matchesRebindableGlobal =
-        matchGlobalShortcut('find-open') ||
-        matchGlobalShortcut('replace-open') ||
-        matchGlobalShortcut('open-files') ||
-        matchGlobalShortcut('open-audio') ||
-        matchGlobalShortcut('save-file') ||
-        matchGlobalShortcut('save-as') ||
-        matchGlobalShortcut('corpus-save-all') ||
-        matchGlobalShortcut('export-figure') ||
-        matchGlobalShortcut('sidebar-toggle');
-
-      if (anyModalOpen && (isModalBlockedShortcut || matchesRebindableGlobal)) {
-        e.preventDefault();
+        if (
+          isFixedGlobalShortcut ||
+          matchesAnyShortcut(
+            MODAL_BLOCKED_GLOBAL_SHORTCUTS,
+            e,
+            customShortcuts,
+            INPUT_ALLOWED_GLOBAL_SHORTCUTS
+          )
+        ) {
+          e.preventDefault();
+        }
         return;
       }
 
       // Corpus workflow shortcuts (active only when current tab is a folder project)
       const activeTabNow = stNow.tabs.find((t) => t.id === stNow.activeTabId);
-      if (!anyModalOpen && activeTabNow?.kind === 'corpus' && activeTabNow.corpus) {
-        const isModEnterFallback =
+      const isCorpusTab = Boolean(activeTabNow?.kind === 'corpus' && activeTabNow.corpus);
+      if (isCorpusTab) {
+        const corpusHandlers: ShortcutHandlerMap = {
+          'corpus-done-next': () => {
+            void handleCorpusMarkAndNext('done');
+          },
+          'corpus-doubt-next': () => {
+            void handleCorpusMarkAndNext('doubt');
+          },
+          'corpus-trash-next': () => {
+            void handleCorpusMarkAndNext('trash');
+          },
+          'corpus-replay': () => {
+            handleCorpusReplay();
+          },
+          'corpus-prev': () => {
+            void handleCorpusStep(-1);
+          },
+          'corpus-next': () => {
+            void handleCorpusStep(1);
+          }
+        };
+        if (
+          dispatchRegisteredShortcut(e, corpusHandlers, {
+            overrides: customShortcuts,
+            inputAllowedIds: INPUT_ALLOWED_GLOBAL_SHORTCUTS
+          })
+        ) {
+          return;
+        }
+        if (
           ctrl &&
           !e.altKey &&
           !e.shiftKey &&
           e.key === 'Enter' &&
-          !document.querySelector('.ipa-popover.visible');
-
-        if (matchGlobalShortcut('corpus-done-next') || isModEnterFallback) {
+          !document.querySelector('.ipa-popover.visible')
+        ) {
           e.preventDefault();
           e.stopPropagation();
           void handleCorpusMarkAndNext('done');
           return;
         }
-        if (matchGlobalShortcut('corpus-doubt-next')) {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleCorpusMarkAndNext('doubt');
-          return;
-        }
-        if (matchGlobalShortcut('corpus-trash-next')) {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleCorpusMarkAndNext('trash');
-          return;
-        }
-        if (matchGlobalShortcut('corpus-replay')) {
-          e.preventDefault();
-          e.stopPropagation();
-          handleCorpusReplay();
-          return;
-        }
-        if (matchGlobalShortcut('corpus-prev')) {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleCorpusStep(-1);
-          return;
-        }
-        if (matchGlobalShortcut('corpus-next')) {
-          e.preventDefault();
-          e.stopPropagation();
-          void handleCorpusStep(1);
-          return;
-        }
       }
 
       // Multi-tab shortcuts (capture phase prevents WebView2 from closing window on Ctrl+W)
-      if (ctrl && !e.altKey && !e.shiftKey && lower === 't') {
-        e.preventDefault();
-        handleNewTab();
-        return;
-      }
-      if (ctrl && !e.altKey && !e.shiftKey && lower === 'w') {
-        e.preventDefault();
-        requestCloseTab(useEditorStore.getState().activeTabId);
-        return;
-      }
-      if (ctrl && !e.altKey && e.key === 'Tab') {
-        e.preventDefault();
-        const st = useEditorStore.getState();
-        if (st.tabs.length > 1) {
-          const curIdx = st.tabs.findIndex((t) => t.id === st.activeTabId);
-          const delta = e.shiftKey ? -1 : 1;
-          const nextIdx = (curIdx + delta + st.tabs.length) % st.tabs.length;
-          handleSwitchTab(st.tabs[nextIdx].id);
-        }
-        return;
-      }
-      if (ctrl && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
-        e.preventDefault();
-        const st = useEditorStore.getState();
-        const targetIdx = parseInt(e.key, 10) - 1;
-        if (targetIdx >= 0 && targetIdx < st.tabs.length) {
-          handleSwitchTab(st.tabs[targetIdx].id);
-        }
-        return;
-      }
-
-      // Find & Replace
-      if (matchGlobalShortcut('find-open')) {
-        e.preventDefault();
-        e.stopPropagation();
-        useEditorStore.getState().openFindBar(false);
-        return;
-      }
-      if (matchGlobalShortcut('replace-open')) {
-        e.preventDefault();
-        e.stopPropagation();
-        useEditorStore.getState().openFindBar(true);
-        return;
-      }
-
-      // Open files & companion audio (Desktop & Web)
-      if (matchGlobalShortcut('open-files')) {
-        e.preventDefault();
-        e.stopPropagation();
-        void handleOpenTextGridPicker();
-        return;
-      }
-      if (matchGlobalShortcut('open-audio')) {
-        e.preventDefault();
-        e.stopPropagation();
-        void handleOpenAudioPicker();
-        return;
-      }
-
-      // Save & Export & Sidebar
-      if (matchGlobalShortcut('corpus-save-all')) {
-        if (activeTabNow?.kind === 'corpus' && activeTabNow.corpus) {
+      if (ctrl && !e.altKey) {
+        if (!e.shiftKey && lower === 't') {
           e.preventDefault();
-          e.stopPropagation();
-          void saveAllCorpusEntries(activeTabNow.id);
+          handleNewTab();
+          return;
+        }
+        if (!e.shiftKey && lower === 'w') {
+          e.preventDefault();
+          requestCloseTab(stNow.activeTabId);
+          return;
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          if (stNow.tabs.length > 1) {
+            const curIdx = stNow.tabs.findIndex((t) => t.id === stNow.activeTabId);
+            const nextIdx = (curIdx + (e.shiftKey ? -1 : 1) + stNow.tabs.length) % stNow.tabs.length;
+            handleSwitchTab(stNow.tabs[nextIdx].id);
+          }
+          return;
+        }
+        if (!e.shiftKey && /^[1-9]$/.test(e.key)) {
+          e.preventDefault();
+          const targetIdx = parseInt(e.key, 10) - 1;
+          if (targetIdx >= 0 && targetIdx < stNow.tabs.length) {
+            handleSwitchTab(stNow.tabs[targetIdx].id);
+          }
           return;
         }
       }
-      if (matchGlobalShortcut('save-as')) {
-        e.preventDefault();
-        e.stopPropagation();
-        void handleExportAction('save-as');
-        return;
-      }
-      if (matchGlobalShortcut('save-file')) {
-        e.preventDefault();
-        e.stopPropagation();
-        void handleExportAction('save');
-        return;
-      }
-      if (matchGlobalShortcut('export-figure')) {
-        e.preventDefault();
-        e.stopPropagation();
-        setExportOpen(true);
-        return;
-      }
-      if (matchGlobalShortcut('sidebar-toggle')) {
-        e.preventDefault();
-        e.stopPropagation();
-        const st = useEditorStore.getState();
-        st.setSidebarOpen(!st.sidebarOpen);
-        return;
-      }
 
-      // Toggle VAD panel (Alt+V)
-      if (!anyModalOpen && matchGlobalShortcut('toggle-vad-panel')) {
-        e.preventDefault();
-        e.stopPropagation();
-        vadOpenFnRef.current({ toggle: true });
+      // Declarative global shortcuts (Find/Replace, File Open/Save, Export, Sidebar, VAD)
+      const globalHandlers: ShortcutHandlerMap = {
+        'find-open': () => stNow.openFindBar(false),
+        'replace-open': () => stNow.openFindBar(true),
+        'open-files': () => {
+          void handleOpenTextGridPicker();
+        },
+        'open-audio': () => {
+          void handleOpenAudioPicker();
+        },
+        'corpus-save-all': () => {
+          if (!isCorpusTab || !activeTabNow) return false;
+          void saveAllCorpusEntries(activeTabNow.id);
+        },
+        'save-as': () => {
+          void handleExportAction('save-as');
+        },
+        'save-file': () => {
+          void handleExportAction('save');
+        },
+        'export-figure': () => setExportOpen(true),
+        'sidebar-toggle': () => stNow.setSidebarOpen(!stNow.sidebarOpen),
+        'toggle-vad-panel': () => vadOpenFnRef.current({ toggle: true })
+      };
+
+      if (
+        dispatchRegisteredShortcut(e, globalHandlers, {
+          overrides: customShortcuts,
+          inputAllowedIds: INPUT_ALLOWED_GLOBAL_SHORTCUTS
+        })
+      ) {
         return;
       }
 
       // VAD preview mode quick keys: Enter to apply (edit mode only), Space to audition active preview segment
-      if (vadOpenRef.current && !anyModalOpen && !isEditingInput && !ctrl && !e.altKey && !e.shiftKey) {
+      if (vadOpenRef.current && !isEditingInput && !ctrl && !e.altKey && !e.shiftKey) {
         if (e.key === 'Enter') {
           e.preventDefault();
           e.stopPropagation();
           if (stNow.mode === 'read') {
-            const curTabForVad = stNow.tabs.find((t) => t.id === stNow.activeTabId);
             const curParseErr =
-              curTabForVad?.kind === 'corpus' && curTabForVad.corpus?.activeItemId
-                ? curTabForVad.corpus.itemMap[curTabForVad.corpus.activeItemId]?.parseError
+              activeTabNow?.kind === 'corpus' && activeTabNow.corpus?.activeItemId
+                ? activeTabNow.corpus.itemMap[activeTabNow.corpus.activeItemId]?.parseError
                 : undefined;
-            if (curParseErr) {
-              showToast('原标注文件解析损坏，已开启只读保护，禁止写入', true);
-            } else {
-              showToast('当前为只读模式，请先按 E 切至编辑模式或点击面板「进入编辑并写入」');
-            }
+            showToast(
+              curParseErr
+                ? '原标注文件解析损坏，已开启只读保护，禁止写入'
+                : '当前为只读模式，请先按 E 切至编辑模式或点击面板「进入编辑并写入」',
+              Boolean(curParseErr)
+            );
             return;
           }
           void vadApplyRef.current();
@@ -9187,8 +9053,7 @@ export function App() {
     handleCorpusStep,
     saveAllCorpusEntries,
     setExportOpen,
-    setPosterOpen,
-    setAboutOpen
+    showToast
   ]);
 
   const activePendingRecovery = activeCorpus

@@ -2,7 +2,12 @@ import React, { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
-import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  createVirtualRectReference,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import {
   IPA_POPOVER_PAGE_SIZE,
   formatIpaDisplayGlyph,
@@ -72,35 +77,24 @@ interface IpaImePopoverProps {
 export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
   const editorMode = useEditorStore((s) => s.mode);
   const popRef = useRef<HTMLDivElement>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null);
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
   const blockedInReadMode = editorMode === 'read' && !hasWritableInputFocus();
 
   useLayoutEffect(() => {
     if (!ime.showPopover || !ime.anchorRect || blockedInReadMode) {
-      setCoords(null);
+      setPos(null);
       return;
     }
-    const anchor = ime.anchorRect;
-    const z = getViewportZoom();
-    const { width: vw, height: vh } = getLogicalViewportSize();
-    const aLeft = anchor.left / z;
-    const aTop = anchor.top / z;
-    const aBottom = anchor.bottom / z;
     const el = popRef.current;
-    const popW = el ? Math.max(el.offsetWidth, 236) : 256;
-    const popH = el ? Math.max(el.offsetHeight, 180) : 220;
-
-    // Clamp horizontally so popover near right edge of sidebar never clips off-screen
-    const left = Math.max(8, Math.min(Math.max(8, vw - popW - 8), aLeft));
-
-    // Place below anchor when room permits, otherwise flip cleanly above
-    const spaceBelow = vh - aBottom - 8;
-    const top =
-      spaceBelow >= popH
-        ? Math.min(vh - popH - 8, aBottom + 6)
-        : Math.max(8, aTop - popH - 6);
-
-    setCoords({ left: Math.round(left), top: Math.round(top) });
+    if (!el) return;
+    const virtualRef = createVirtualRectReference(ime.anchorRect);
+    return bindFloatingOverlay(virtualRef, el, setPos, {
+      placement: 'bottom-start',
+      offsetPx: 6,
+      padding: 8,
+      shiftCrossAxis: true,
+      flipAlignment: false
+    });
   }, [
     blockedInReadMode,
     ime.showPopover,
@@ -120,21 +114,15 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
   const ylSlice = isYunlong ? ime.ylCands.slice(start, start + IPA_POPOVER_PAGE_SIZE) : [];
   const prSlice = !isYunlong ? ime.prMatches.slice(start, start + IPA_POPOVER_PAGE_SIZE) : [];
 
-  const zFallback = getViewportZoom();
-  const { width: vwFallback, height: vhFallback } = getLogicalViewportSize();
-  const fallbackLeft = Math.max(8, Math.min(Math.max(8, vwFallback - 264), Math.round(ime.anchorRect.left / zFallback)));
-  const fallbackTop = Math.max(
-    8,
-    Math.min(Math.max(8, vhFallback - 230), Math.round(ime.anchorRect.bottom / zFallback + 6))
-  );
-
-  const pos = coords ?? { left: fallbackLeft, top: fallbackTop };
-
   const node = (
     <div
       ref={popRef}
       className="ipa-popover visible"
-      style={{ left: pos.left, top: pos.top }}
+      style={{
+        left: pos ? pos.x : 0,
+        top: pos ? pos.y : 0,
+        visibility: pos ? 'visible' : 'hidden'
+      }}
       onMouseDown={(e) => e.preventDefault()}
     >
       <div className="ipa-pop-head">
@@ -214,5 +202,7 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
     </div>
   );
 
-  return typeof document !== 'undefined' ? createPortal(node, document.body) : node;
+  return typeof document !== 'undefined'
+    ? createPortal(node, getOverlayPortalContainer(document.activeElement))
+    : node;
 };

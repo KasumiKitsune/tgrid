@@ -1,6 +1,15 @@
 use crate::analysis::AudioAnalysis;
-use std::f32::consts::PI as PI_F32;
+#[cfg(target_arch = "wasm32")]
+use crate::fft::wasm_realfft::{RealFftPlanner, RealToComplex};
+#[cfg(not(target_arch = "wasm32"))]
+use realfft::{RealFftPlanner, RealToComplex};
+use rustfft::num_complex::Complex;
+use std::cell::RefCell;
 use tg_core::model::LinearSeg;
+
+thread_local! {
+    static REAL_FFT_F32: RefCell<RealFftPlanner<f32>> = RefCell::new(RealFftPlanner::new());
+}
 
 const GAMMA_LUT_BITS: usize = 10;
 const GAMMA_LUT_LEN: usize = (1 << GAMMA_LUT_BITS) + 1;
@@ -20,106 +29,6 @@ const INVALID_CELL_SENTINEL: f32 = -1.0;
 /// Upper bound on spectrogram pixel/cell count (`4096 * 4096 = 16,777,216` pixels,
 /// ~64 MiB normalized `f32` matrix / ~64 MiB RGBA output) to prevent OOM on malformed dimensions.
 pub const MAX_SPECTROGRAM_PIXELS: usize = 16_777_216;
-
-/// Precomputed single-precision radix-2 FFT plan with bit-reversal swap pairs and stage twiddle tables,
-/// plus exact 2-real-frames-in-1-complex-FFT packing for 2x throughput on real STFT windows.
-struct RealPairFftPlan {
-    n: usize,
-    swaps: Vec<(u32, u32)>,
-    twiddles_re: Vec<f32>,
-    twiddles_im: Vec<f32>,
-}
-
-impl RealPairFftPlan {
-    fn new(n: usize) -> Self {
-        if n < 2 || !n.is_power_of_two() || n > (u32::MAX as usize) {
-            return Self {
-                n: 0,
-                swaps: Vec::new(),
-                twiddles_re: Vec::new(),
-                twiddles_im: Vec::new(),
-            };
-        }
-        let mut swaps = Vec::with_capacity(n / 2);
-        let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while (j & bit) != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j ^= bit;
-            if i < j {
-                swaps.push((i as u32, j as u32));
-            }
-        }
-
-        let mut twiddles_re = Vec::with_capacity(n);
-        let mut twiddles_im = Vec::with_capacity(n);
-        let mut len = 2usize;
-        while len <= n {
-            let half = len >> 1;
-            let scale = (-2.0 * PI_F32) / (len as f32);
-            for k in 0..half {
-                let ang = scale * (k as f32);
-                twiddles_re.push(ang.cos());
-                twiddles_im.push(ang.sin());
-            }
-            len <<= 1;
-        }
-
-        Self {
-            n,
-            swaps,
-            twiddles_re,
-            twiddles_im,
-        }
-    }
-
-    #[inline]
-    fn exec_in_place(&self, re: &mut [f32], im: &mut [f32]) {
-        let n = self.n;
-        if n < 2 || re.len() < n || im.len() < n {
-            return;
-        }
-        for &(a, b) in &self.swaps {
-            let ia = a as usize;
-            let ib = b as usize;
-            re.swap(ia, ib);
-            im.swap(ia, ib);
-        }
-
-        let mut tw_off = 0usize;
-        let mut len = 2usize;
-        while len <= n {
-            let half = len >> 1;
-            let tw_re = &self.twiddles_re[tw_off..tw_off + half];
-            let tw_im = &self.twiddles_im[tw_off..tw_off + half];
-            let mut i = 0usize;
-            while i < n {
-                for k in 0..half {
-                    let a = i + k;
-                    let b = a + half;
-                    let wr = tw_re[k];
-                    let wi = tw_im[k];
-                    let br = re[b];
-                    let bi = im[b];
-                    let vr = br * wr - bi * wi;
-                    let vi = br * wi + bi * wr;
-                    let ur = re[a];
-                    let ui = im[a];
-                    re[a] = ur + vr;
-                    im[a] = ui + vi;
-                    re[b] = ur - vr;
-                    im[b] = ui - vi;
-                }
-                i += len;
-            }
-            tw_off += half;
-            len <<= 1;
-        }
-    }
-}
 
 fn build_gamma_lut() -> [f32; GAMMA_LUT_LEN] {
     let mut lut = [0.0_f32; GAMMA_LUT_LEN];
@@ -179,72 +88,26 @@ fn load_windowed_frame(
     }
 }
 
-/// Evaluate ONE real STFT frame into `out_a[0..=max_raw_bin]`.
+/// Evaluate ONE real STFT frame into `out[0..=max_raw_bin]` using `realfft`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_single_stft_power(
-    plan: &RealPairFftPlan,
+fn eval_stft_power(
+    r2c: &dyn RealToComplex<f32>,
     pre: &[f32],
     g_win: &[f32],
     half_win: isize,
     center: isize,
-    re: &mut [f32],
-    im: &mut [f32],
+    time_buf: &mut [f32],
+    spec_buf: &mut [Complex<f32>],
+    scratch: &mut [Complex<f32>],
     max_raw_bin: usize,
-    out_a: &mut [f32],
+    out: &mut [f32],
 ) {
-    load_windowed_frame(pre, g_win, half_win, center, re);
-    im.fill(0.0);
-    plan.exec_in_place(re, im);
+    load_windowed_frame(pre, g_win, half_win, center, time_buf);
+    let _ = r2c.process_with_scratch(time_buf, spec_buf, scratch);
     for b in 0..=max_raw_bin {
-        let r = re[b];
-        let m = im[b];
-        out_a[b] = r * r + m * m;
-    }
-}
-
-/// Evaluate TWO real STFT frames simultaneously via `z[n] = a[n] + i * b[n]` in a SINGLE complex FFT!
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn eval_paired_stft_power(
-    plan: &RealPairFftPlan,
-    pre: &[f32],
-    g_win: &[f32],
-    half_win: isize,
-    center_a: isize,
-    center_b: isize,
-    re: &mut [f32],
-    im: &mut [f32],
-    max_raw_bin: usize,
-    out_a: &mut [f32],
-    out_b: &mut [f32],
-) {
-    load_windowed_frame(pre, g_win, half_win, center_a, re);
-    load_windowed_frame(pre, g_win, half_win, center_b, im);
-    plan.exec_in_place(re, im);
-
-    let n = plan.n;
-    let nyq = n >> 1;
-    out_a[0] = re[0] * re[0];
-    out_b[0] = im[0] * im[0];
-
-    let top = max_raw_bin.min(nyq - 1);
-    for b in 1..=top {
-        let nb = n - b;
-        let zr0 = re[b];
-        let zi0 = im[b];
-        let zr1 = re[nb];
-        let zi1 = im[nb];
-        let ar = 0.5 * (zr0 + zr1);
-        let ai = 0.5 * (zi0 - zi1);
-        let br = 0.5 * (zi0 + zi1);
-        let bi = 0.5 * (zr1 - zr0);
-        out_a[b] = ar * ar + ai * ai;
-        out_b[b] = br * br + bi * bi;
-    }
-    if max_raw_bin >= nyq {
-        out_a[nyq] = re[nyq] * re[nyq];
-        out_b[nyq] = im[nyq] * im[nyq];
+        let c = spec_buf[b];
+        out[b] = c.re * c.re + c.im * c.im;
     }
 }
 
@@ -354,7 +217,7 @@ fn compute_spectrogram_core(
     let min_db = (analysis.spec_max_db - dyn_range) as f32;
     let inv_dyn_range = (1.0 / dyn_range) as f32;
     let gamma_lut = build_gamma_lut();
-    let fft_plan = RealPairFftPlan::new(fft_size);
+    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(fft_size));
     let g_win_f32: Vec<f32> = analysis.g_win.iter().map(|&w| w as f32).collect();
 
     let denom_y = (px_h - 1).max(1) as f64;
@@ -380,10 +243,10 @@ fn compute_spectrogram_core(
         return (matrix, col_active, row_valid);
     }
 
-    let mut re = vec![0.0_f32; fft_size];
-    let mut im = vec![0.0_f32; fft_size];
-    let mut raw_p_a = vec![0.0_f32; max_raw_bin + 1];
-    let mut raw_p_b = vec![0.0_f32; max_raw_bin + 1];
+    let mut time_buf = r2c.make_input_vec();
+    let mut spec_buf = r2c.make_output_vec();
+    let mut scratch = r2c.make_scratch_vec();
+    let mut raw_p = vec![0.0_f32; max_raw_bin + 1];
     let mut max_p = vec![0.0_f32; max_raw_bin + 1];
     let mut sum_p = vec![0.0_f32; max_raw_bin + 1];
 
@@ -477,31 +340,24 @@ fn compute_spectrogram_core(
                 continue;
             }
             let mut bin_frames = vec![0.0_f32; bin_frame_len];
-            let mut valid_idx: Vec<(usize, isize)> = frame_centers
-                .iter()
-                .enumerate()
-                .filter_map(|(f, &c_opt)| c_opt.map(|c| (f, c)))
-                .collect();
-
-            let mut vi = 0usize;
-            while vi + 1 < valid_idx.len() {
-                let (fa, ca) = valid_idx[vi];
-                let (fb, cb) = valid_idx[vi + 1];
-                eval_paired_stft_power(
-                    &fft_plan,
+            for (f, &c_opt) in frame_centers.iter().enumerate() {
+                let Some(center) = c_opt else {
+                    continue;
+                };
+                eval_stft_power(
+                    r2c.as_ref(),
                     &analysis.pre,
                     &g_win_f32,
                     half_win,
-                    ca,
-                    cb,
-                    &mut re,
-                    &mut im,
+                    center,
+                    &mut time_buf,
+                    &mut spec_buf,
+                    &mut scratch,
                     max_raw_bin,
-                    &mut raw_p_a,
-                    &mut raw_p_b,
+                    &mut raw_p,
                 );
                 store_normalized_bins(
-                    &raw_p_a,
+                    &raw_p,
                     max_active_bin,
                     max_raw_bin,
                     min_db,
@@ -509,44 +365,7 @@ fn compute_spectrogram_core(
                     &gamma_lut,
                     &mut bin_frames,
                     n_frames,
-                    fa,
-                );
-                store_normalized_bins(
-                    &raw_p_b,
-                    max_active_bin,
-                    max_raw_bin,
-                    min_db,
-                    inv_dyn_range,
-                    &gamma_lut,
-                    &mut bin_frames,
-                    n_frames,
-                    fb,
-                );
-                vi += 2;
-            }
-            if vi < valid_idx.len() {
-                let (fa, ca) = valid_idx.pop().unwrap();
-                eval_single_stft_power(
-                    &fft_plan,
-                    &analysis.pre,
-                    &g_win_f32,
-                    half_win,
-                    ca,
-                    &mut re,
-                    &mut im,
-                    max_raw_bin,
-                    &mut raw_p_a,
-                );
-                store_normalized_bins(
-                    &raw_p_a,
-                    max_active_bin,
-                    max_raw_bin,
-                    min_db,
-                    inv_dyn_range,
-                    &gamma_lut,
-                    &mut bin_frames,
-                    n_frames,
-                    fa,
+                    f,
                 );
             }
 
@@ -629,7 +448,6 @@ fn compute_spectrogram_core(
             let mut col_valid = vec![false; col_count];
 
             if sub_n == 1 {
-                let mut valid_cols = Vec::with_capacity(col_count);
                 for ci in 0..col_count {
                     let x = col_start + ci;
                     let frac_raw = ((x as f64 + 0.5) - px_x0) / span_px;
@@ -641,74 +459,30 @@ fn compute_spectrogram_core(
                     if let Some(center) = sample_index_in_bounds(t_x, analysis.offset, sr, len) {
                         col_valid[ci] = true;
                         col_active[x] = true;
-                        valid_cols.push((ci, center));
+                        eval_stft_power(
+                            r2c.as_ref(),
+                            &analysis.pre,
+                            &g_win_f32,
+                            half_win,
+                            center,
+                            &mut time_buf,
+                            &mut spec_buf,
+                            &mut scratch,
+                            max_raw_bin,
+                            &mut raw_p,
+                        );
+                        store_normalized_bins(
+                            &raw_p,
+                            max_active_bin,
+                            max_raw_bin,
+                            min_db,
+                            inv_dyn_range,
+                            &gamma_lut,
+                            &mut bin_cols,
+                            col_count,
+                            ci,
+                        );
                     }
-                }
-                let mut vi = 0usize;
-                while vi + 1 < valid_cols.len() {
-                    let (ca, c_a) = valid_cols[vi];
-                    let (cb, c_b) = valid_cols[vi + 1];
-                    eval_paired_stft_power(
-                        &fft_plan,
-                        &analysis.pre,
-                        &g_win_f32,
-                        half_win,
-                        c_a,
-                        c_b,
-                        &mut re,
-                        &mut im,
-                        max_raw_bin,
-                        &mut raw_p_a,
-                        &mut raw_p_b,
-                    );
-                    store_normalized_bins(
-                        &raw_p_a,
-                        max_active_bin,
-                        max_raw_bin,
-                        min_db,
-                        inv_dyn_range,
-                        &gamma_lut,
-                        &mut bin_cols,
-                        col_count,
-                        ca,
-                    );
-                    store_normalized_bins(
-                        &raw_p_b,
-                        max_active_bin,
-                        max_raw_bin,
-                        min_db,
-                        inv_dyn_range,
-                        &gamma_lut,
-                        &mut bin_cols,
-                        col_count,
-                        cb,
-                    );
-                    vi += 2;
-                }
-                if vi < valid_cols.len() {
-                    let (ca, c_a) = valid_cols[vi];
-                    eval_single_stft_power(
-                        &fft_plan,
-                        &analysis.pre,
-                        &g_win_f32,
-                        half_win,
-                        c_a,
-                        &mut re,
-                        &mut im,
-                        max_raw_bin,
-                        &mut raw_p_a,
-                    );
-                    store_normalized_bins(
-                        &raw_p_a,
-                        max_active_bin,
-                        max_raw_bin,
-                        min_db,
-                        inv_dyn_range,
-                        &gamma_lut,
-                        &mut bin_cols,
-                        col_count,
-                        ca,
-                    );
                 }
             } else {
                 let mut centers_sub = Vec::with_capacity(sub_n);
@@ -744,46 +518,21 @@ fn compute_spectrogram_core(
                     max_p.fill(0.0);
                     sum_p.fill(0.0);
 
-                    let mut si = 0usize;
-                    while si + 1 < centers_sub.len() {
-                        eval_paired_stft_power(
-                            &fft_plan,
+                    for &center in &centers_sub {
+                        eval_stft_power(
+                            r2c.as_ref(),
                             &analysis.pre,
                             &g_win_f32,
                             half_win,
-                            centers_sub[si],
-                            centers_sub[si + 1],
-                            &mut re,
-                            &mut im,
+                            center,
+                            &mut time_buf,
+                            &mut spec_buf,
+                            &mut scratch,
                             max_raw_bin,
-                            &mut raw_p_a,
-                            &mut raw_p_b,
+                            &mut raw_p,
                         );
                         for b in 0..=max_raw_bin {
-                            let pa = raw_p_a[b];
-                            let pb = raw_p_b[b];
-                            let pm = if pa > pb { pa } else { pb };
-                            if pm > max_p[b] {
-                                max_p[b] = pm;
-                            }
-                            sum_p[b] += pa + pb;
-                        }
-                        si += 2;
-                    }
-                    if si < centers_sub.len() {
-                        eval_single_stft_power(
-                            &fft_plan,
-                            &analysis.pre,
-                            &g_win_f32,
-                            half_win,
-                            centers_sub[si],
-                            &mut re,
-                            &mut im,
-                            max_raw_bin,
-                            &mut raw_p_a,
-                        );
-                        for b in 0..=max_raw_bin {
-                            let pa = raw_p_a[b];
+                            let pa = raw_p[b];
                             if pa > max_p[b] {
                                 max_p[b] = pa;
                             }
@@ -793,11 +542,11 @@ fn compute_spectrogram_core(
 
                     let inv_subs = 1.0 / (centers_sub.len() as f32);
                     for b in 0..=max_raw_bin {
-                        raw_p_a[b] = 0.72 * max_p[b] + 0.28 * (sum_p[b] * inv_subs);
+                        raw_p[b] = 0.72 * max_p[b] + 0.28 * (sum_p[b] * inv_subs);
                     }
 
                     store_normalized_bins(
-                        &raw_p_a,
+                        &raw_p,
                         max_active_bin,
                         max_raw_bin,
                         min_db,

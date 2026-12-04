@@ -20,6 +20,14 @@ thiserror = "2"
 wasm-bindgen = "0.2"
 serde-wasm-bindgen = "0.6"
 js-sys = "0.3"
+crc32fast = "1.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zip = { version = "2.2", default-features = false, features = ["deflate-flate2", "flate2"] }
+hound = "3.5.1"
+rustfft = "6.4"
+realfft = "3.5"
+encoding_rs = "0.8"
+chardetng = "0.1"
 tg-core = { path = "crates/tg-core" }
 tg-dsp = { path = "crates/tg-dsp" }
 

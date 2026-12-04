@@ -5,6 +5,7 @@ import type {
   PlatformBridge,
   ZipEntryInput
 } from '../bridge/types.ts';
+import { getSharedDB, type DBSchema, type IDBPDatabase } from '../utils/idbClient.ts';
 import { sanitizeFlatCorpusRelPath } from './projectCodec.ts';
 import {
   buildWebCorpusRootKey,
@@ -309,22 +310,23 @@ interface MirrorEntry {
   updatedAt: number;
 }
 
-function openMirrorDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(IDB_NAME, 1);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(IDB_STORE)) {
-          const store = db.createObjectStore(IDB_STORE, { keyPath: 'key' });
-          store.createIndex('rootKey', 'rootKey', { unique: false });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
+interface FallbackMirrorDBSchema extends DBSchema {
+  files: {
+    key: string;
+    value: MirrorEntry;
+    indexes: {
+      rootKey: string;
+    };
+  };
+}
+
+function openMirrorDb(): Promise<IDBPDatabase<FallbackMirrorDBSchema> | null> {
+  return getSharedDB<FallbackMirrorDBSchema>(IDB_NAME, 1, {
+    upgrade(db) {
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        const store = db.createObjectStore(IDB_STORE, { keyPath: 'key' });
+        store.createIndex('rootKey', 'rootKey', { unique: false });
+      }
     }
   });
 }
@@ -332,79 +334,38 @@ function openMirrorDb(): Promise<IDBDatabase | null> {
 async function idbLoadRootEntries(rootKey: string): Promise<MirrorEntry[]> {
   const db = await openMirrorDb();
   if (!db) return [];
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE, 'readonly');
-      const idx = tx.objectStore(IDB_STORE).index('rootKey');
-      const req = idx.getAll(IDBKeyRange.only(rootKey));
-      req.onsuccess = () => {
-        const rows = (req.result as MirrorEntry[]) || [];
-        resolve(
-          rows.map((r) => ({
-            ...r,
-            bytes: r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes)
-          }))
-        );
-      };
-      req.onerror = () => resolve([]);
-      tx.oncomplete = () => db.close();
-      tx.onerror = () => db.close();
-    } catch {
-      db.close();
-      resolve([]);
-    }
-  });
+  try {
+    const rows = await db.getAllFromIndex(IDB_STORE, 'rootKey', IDBKeyRange.only(rootKey));
+    return (rows || []).map((r) => ({
+      ...r,
+      bytes: r.bytes instanceof Uint8Array ? r.bytes : new Uint8Array(r.bytes)
+    }));
+  } catch {
+    return [];
+  }
 }
 
 async function idbPutEntry(entry: MirrorEntry): Promise<void> {
   const db = await openMirrorDb();
   if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      tx.objectStore(IDB_STORE).put(entry);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
-  });
+  try {
+    await db.put(IDB_STORE, entry);
+  } catch {
+    // ignore fallback mirror write failure
+  }
 }
 
 async function idbDeleteRootEntries(rootKey: string): Promise<void> {
   const db = await openMirrorDb();
   if (!db) return;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(IDB_STORE, 'readwrite');
-      const store = tx.objectStore(IDB_STORE);
-      const req = store.index('rootKey').getAllKeys(IDBKeyRange.only(rootKey));
-      req.onsuccess = () => {
-        const keys = (req.result as IDBValidKey[]) || [];
-        for (const k of keys) {
-          store.delete(k);
-        }
-      };
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
-    } catch {
-      db.close();
-      resolve();
-    }
-  });
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const keys = await tx.store.index('rootKey').getAllKeys(IDBKeyRange.only(rootKey));
+    await Promise.all(keys.map((k) => tx.store.delete(k)));
+    await tx.done;
+  } catch {
+    // ignore fallback mirror cleanup failure
+  }
 }
 
 // ---------- 1. Tauri 桌面端适配器 ----------

@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { PaletteSpec, SwatchSpec } from '../../style/types';
-import { getLogicalViewportSize, getViewportZoom } from '../../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../../utils/floatingPosition';
 import { ChevronIcon } from '../Icons';
 import {
   NEUTRAL_ACADEMIC_COLORS,
@@ -38,7 +42,6 @@ export interface StyleColorPickerProps {
 }
 
 const POPOVER_WIDTH = 244;
-const POPOVER_EST_HEIGHT = 208;
 const VIEWPORT_MARGIN = 10;
 
 function pickSwatchColorForRole(
@@ -72,11 +75,7 @@ export const StyleColorPicker: React.FC<StyleColorPickerProps> = ({
   onReset
 }) => {
   const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number; placement: 'bottom' | 'top' }>({
-    left: 0,
-    top: 0,
-    placement: 'bottom'
-  });
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const hexInputRef = useRef<HTMLInputElement>(null);
@@ -99,53 +98,22 @@ export const StyleColorPicker: React.FC<StyleColorPickerProps> = ({
   const useBwPattern =
     colorRole === 'fill' && (bwPrintMode || palette.id === 'journal-bw');
 
-  const updatePosition = useCallback(() => {
-    const btn = triggerRef.current;
-    if (!btn) return;
-    const z = getViewportZoom();
-    const rect = btn.getBoundingClientRect();
-    const { width: vw, height: vh } = getLogicalViewportSize();
-
-    const triggerLeft = rect.left / z;
-    const triggerRight = rect.right / z;
-    const triggerTop = rect.top / z;
-    const triggerBottom = rect.bottom / z;
-
-    const popW = popoverRef.current
-      ? Math.max(POPOVER_WIDTH, popoverRef.current.offsetWidth)
-      : POPOVER_WIDTH;
-    const popH = popoverRef.current
-      ? Math.max(140, popoverRef.current.offsetHeight)
-      : POPOVER_EST_HEIGHT;
-
-    // Align right edge with trigger right edge inside narrow right sidebar
-    let left = triggerRight - popW;
-    if (left < VIEWPORT_MARGIN) {
-      left = Math.min(triggerLeft, vw - popW - VIEWPORT_MARGIN);
-    }
-    left = Math.max(VIEWPORT_MARGIN, Math.min(left, vw - popW - VIEWPORT_MARGIN));
-
-    let top = triggerBottom + 4;
-    let placement: 'bottom' | 'top' = 'bottom';
-    if (top + popH > vh - VIEWPORT_MARGIN) {
-      const aboveTop = triggerTop - popH - 4;
-      if (aboveTop >= VIEWPORT_MARGIN) {
-        top = aboveTop;
-        placement = 'top';
-      } else {
-        top = Math.max(VIEWPORT_MARGIN, vh - popH - VIEWPORT_MARGIN);
-      }
-    }
-
-    setPos({ left: Math.round(left), top: Math.round(top), placement });
-  }, []);
-
   useLayoutEffect(() => {
-    if (!open) return;
-    updatePosition();
-    const raf = requestAnimationFrame(updatePosition);
-    return () => cancelAnimationFrame(raf);
-  }, [open, updatePosition]);
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const btn = triggerRef.current;
+    const pop = popoverRef.current;
+    if (!btn || !pop) return;
+
+    return bindFloatingOverlay(btn, pop, setPos, {
+      placement: 'bottom-end',
+      offsetPx: 4,
+      padding: VIEWPORT_MARGIN,
+      shiftCrossAxis: true
+    });
+  }, [open, onReset, palette.swatches.length]);
 
   useEffect(() => {
     if (!open) return;
@@ -164,19 +132,14 @@ export const StyleColorPicker: React.FC<StyleColorPickerProps> = ({
         triggerRef.current?.focus();
       }
     };
-    const handleRelayout = () => updatePosition();
 
     window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown, true);
-    window.addEventListener('resize', handleRelayout);
-    window.addEventListener('scroll', handleRelayout, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown, true);
-      window.removeEventListener('resize', handleRelayout);
-      window.removeEventListener('scroll', handleRelayout, true);
     };
-  }, [open, updatePosition]);
+  }, [open]);
 
   const parsedDraft = useMemo(() => parseHexColor(hexDraft), [hexDraft]);
 
@@ -212,10 +175,15 @@ export const StyleColorPicker: React.FC<StyleColorPickerProps> = ({
       ? createPortal(
           <div
             ref={popoverRef}
-            className={`sp-color-popover${pos.placement === 'top' ? ' is-up' : ''}`}
+            className={`sp-color-popover${pos?.placement.startsWith('top') ? ' is-up' : ''}`}
             role="dialog"
             aria-label={ariaLabel}
-            style={{ left: pos.left, top: pos.top, width: POPOVER_WIDTH }}
+            style={{
+              left: pos ? pos.x : 0,
+              top: pos ? pos.y : 0,
+              width: POPOVER_WIDTH,
+              visibility: pos ? 'visible' : 'hidden'
+            }}
           >
             {/* 1. Active Academic Theme Swatches */}
             <div className="sp-cp-section">
@@ -384,7 +352,7 @@ export const StyleColorPicker: React.FC<StyleColorPickerProps> = ({
               </>
             )}
           </div>,
-          document.body
+          getOverlayPortalContainer(triggerRef.current)
         )
       : null;
 

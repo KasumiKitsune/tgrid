@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React from 'react';
 import {
   IS_MAC,
   MOUSE_GESTURE_TIPS,
@@ -9,6 +9,7 @@ import {
 } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 
 interface DeleteMatrixRow {
   target: string;
@@ -75,7 +76,6 @@ export const ShortcutsModal: React.FC = () => {
   const setShortcutsOpen = useEditorStore((s) => s.setShortcutsOpen);
   const customShortcuts = useEditorStore((s) => s.customShortcuts);
   const setPreferencesOpen = useEditorStore((s) => s.setPreferencesOpen);
-  const backdropPointerDownRef = useRef(false);
 
   const modalTriggerKeys = getEffectiveKeys('shortcuts-modal', customShortcuts).map(
     formatKeyCombo
@@ -87,21 +87,10 @@ export const ShortcutsModal: React.FC = () => {
   };
 
   return (
-    <div
-      className={`modal-backdrop ${shortcutsOpen ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!shortcutsOpen}
-      aria-labelledby="shortcuts-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropPointerDownRef.current && e.target === e.currentTarget) {
-          setShortcutsOpen(false);
-        }
-        backdropPointerDownRef.current = false;
-      }}
+    <ModalShell
+      open={shortcutsOpen}
+      onClose={() => setShortcutsOpen(false)}
+      ariaLabelledBy="shortcuts-modal-title"
     >
       <div className="modal-card shortcuts-modal-card">
         <div className="modal-head">
@@ -277,6 +266,6 @@ export const ShortcutsModal: React.FC = () => {
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

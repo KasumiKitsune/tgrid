@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { CloseIcon, UiIcon } from './Icons';
+import { ModalShell } from './ModalShell';
 
 export interface UnsavedCorpusDetail {
   projectName: string;
@@ -86,14 +87,9 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
   onSave
 }) => {
   const saveBtnRef = useRef<HTMLButtonElement>(null);
-  const backdropPointerDownRef = useRef(false);
-  const lastStateRef = useRef<Exclude<UnsavedDialogState, null> | null>(null);
-  if (state) {
-    lastStateRef.current = state;
-  }
 
   const open = Boolean(state);
-  const view = state ?? lastStateRef.current;
+  const view = state;
 
   useEffect(() => {
     if (open) {
@@ -143,21 +139,14 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
   }
 
   return (
-    <div
-      className={`modal-backdrop ${open ? 'open' : ''}`}
-      role="dialog"
-      aria-modal="true"
-      aria-hidden={!open}
-      aria-labelledby="unsaved-modal-title"
-      onPointerDown={(e) => {
-        backdropPointerDownRef.current = e.target === e.currentTarget;
+    <ModalShell
+      open={open}
+      onClose={() => {
+        if (!busy) onCancel();
       }}
-      onClick={(e) => {
-        if (!busy && backdropPointerDownRef.current && e.target === e.currentTarget) {
-          onCancel();
-        }
-        backdropPointerDownRef.current = false;
-      }}
+      ariaLabelledBy="unsaved-modal-title"
+      closeOnBackdropClick={!busy}
+      closeOnEscape={!busy}
     >
       <div className="modal-card unsaved-modal-card">
         <div className="modal-head">
@@ -348,6 +337,6 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </ModalShell>
   );
 };

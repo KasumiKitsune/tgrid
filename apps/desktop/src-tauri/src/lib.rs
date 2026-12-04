@@ -1,9 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 use tg_core::acoustic_split::{
     AcousticClass, AcousticSplitInput, AcousticSplitOutput, F0Frame, PinnedCut, SplitGranularity,
 };
@@ -2411,92 +2412,51 @@ struct CorpusDirScanResult {
     word_list_files: Vec<String>,
 }
 
-fn probe_wav_duration_from_header(path: &Path, file_size: u64) -> Option<f64> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 4096];
-    let mut read_len = 0usize;
-    while read_len < buf.len() {
-        match file.read(&mut buf[read_len..]) {
-            Ok(0) => break,
-            Ok(n) => read_len += n,
-            Err(_) => return None,
-        }
-    }
-    if read_len < 44 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"WAVE" {
+fn probe_wav_duration_hound(path: &Path) -> Option<f64> {
+    let reader = hound::WavReader::open(path).ok()?;
+    let sample_rate = reader.spec().sample_rate;
+    let frames = reader.duration();
+    if sample_rate == 0 || frames == 0 {
         return None;
     }
+    let dur = (frames as f64) / (sample_rate as f64);
+    (dur.is_finite() && dur > 0.0).then_some(dur)
+}
 
-    let mut pos = 12usize;
-    let mut eff_byte_rate: Option<f64> = None;
-    let mut data_bytes: Option<f64> = None;
+fn probe_audio_duration_native(path: &Path) -> Option<f64> {
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
 
-    while pos + 8 <= read_len {
-        let chunk_id = &buf[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes([
-            buf[pos + 4],
-            buf[pos + 5],
-            buf[pos + 6],
-            buf[pos + 7],
-        ]);
-        pos += 8;
-
-        if chunk_id == b"fmt " {
-            if pos + 16 > read_len {
-                break;
-            }
-            let num_channels = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
-            let sample_rate = u32::from_le_bytes([
-                buf[pos + 4],
-                buf[pos + 5],
-                buf[pos + 6],
-                buf[pos + 7],
-            ]);
-            let byte_rate = u32::from_le_bytes([
-                buf[pos + 8],
-                buf[pos + 9],
-                buf[pos + 10],
-                buf[pos + 11],
-            ]);
-            let bits_per_sample = u16::from_le_bytes([buf[pos + 14], buf[pos + 15]]);
-
-            if byte_rate > 0 {
-                eff_byte_rate = Some(byte_rate as f64);
-            } else if sample_rate > 0 && num_channels > 0 && bits_per_sample >= 8 {
-                eff_byte_rate = Some(
-                    (sample_rate as f64)
-                        * (num_channels as f64)
-                        * ((bits_per_sample / 8) as f64),
-                );
-            }
-        } else if chunk_id == b"data" {
-            let size = if chunk_size > 0 && chunk_size != u32::MAX {
-                chunk_size as f64
-            } else {
-                file_size.saturating_sub(pos as u64) as f64
-            };
-            data_bytes = Some(size);
-            if eff_byte_rate.is_some() {
-                break;
-            }
-        }
-
-        let step = (chunk_size as usize).saturating_add((chunk_size as usize) & 1);
-        pos = match pos.checked_add(step) {
-            Some(next) if next <= read_len => next,
-            _ => break,
-        };
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(&ext.to_ascii_lowercase());
     }
 
-    let rate = eff_byte_rate?;
-    let bytes = data_bytes?;
-    if rate > 0.0 && bytes > 0.0 {
-        let dur = bytes / rate;
-        if dur.is_finite() && dur > 0.0 {
-            return Some(dur);
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed.format.default_track()?;
+    let params = &track.codec_params;
+
+    let dur = match (params.n_frames, params.sample_rate, params.time_base) {
+        (Some(frames), Some(rate), _) if rate > 0 => (frames as f64) / (rate as f64),
+        (Some(frames), _, Some(tb)) => {
+            let t = tb.calc_time(frames);
+            t.seconds as f64 + t.frac
         }
-    }
-    None
+        _ => return None,
+    };
+
+    (dur.is_finite() && dur > 0.0).then_some(dur)
 }
 
 fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
@@ -2559,7 +2519,8 @@ fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
         }
 
         if ext == "wav" {
-            let duration = probe_wav_duration_from_header(&canonical_ep, size_bytes);
+            let duration = probe_wav_duration_hound(&canonical_ep)
+                .or_else(|| probe_audio_duration_native(&canonical_ep));
             audio_files.push(CorpusScannedAudioFile {
                 rel_path: file_name,
                 stem,
@@ -2571,10 +2532,11 @@ fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
             ext.as_str(),
             "mp3" | "flac" | "ogg" | "m4a" | "aac" | "opus"
         ) {
+            let duration = probe_audio_duration_native(&canonical_ep);
             audio_files.push(CorpusScannedAudioFile {
                 rel_path: file_name,
                 stem,
-                duration: None,
+                duration,
                 size_bytes,
                 modified_ms,
             });
@@ -2801,52 +2763,33 @@ fn write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Result<(), Stri
     use std::io::Write;
     use std::time::Duration;
 
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
     let target = path_scope().resolve_for_write(&path)?;
     let parent = target
         .parent()
         .ok_or_else(|| format!("写入目标缺少父目录: {path}"))?;
-    let fname = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "file".to_string());
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{fname}.tmp.{}.{}", std::process::id(), seq));
 
-    {
-        let mut file = std::fs::File::create(&tmp_path)
-            .map_err(|e| format!("无法创建临时文件 {}: {e}", tmp_path.display()))?;
-        if let Err(e) = file.write_all(&bytes).and_then(|_| file.flush()) {
-            drop(file);
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("无法写入临时文件 {path}: {e}"));
-        }
-        let _ = file.sync_data();
-    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("无法创建临时文件 {}: {e}", target.display()))?;
+    tmp.write_all(&bytes)
+        .and_then(|_| tmp.flush())
+        .map_err(|e| format!("无法写入临时文件 {path}: {e}"))?;
+    let _ = tmp.as_file().sync_all();
 
     let retry_delays = [15u64, 40, 90];
-    let mut last_err: Option<std::io::Error> = None;
-    for attempt in 0..=retry_delays.len() {
-        match std::fs::rename(&tmp_path, &target) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                if attempt < retry_delays.len() {
-                    std::thread::sleep(Duration::from_millis(retry_delays[attempt]));
+    let mut attempt = 0usize;
+    loop {
+        match tmp.persist(&target) {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                if attempt >= retry_delays.len() {
+                    return Err(format!("无法保存文件 {path}: {}", err.error));
                 }
+                tmp = err.file;
+                std::thread::sleep(Duration::from_millis(retry_delays[attempt]));
+                attempt += 1;
             }
         }
     }
-
-    let _ = std::fs::remove_file(&tmp_path);
-    Err(format!(
-        "无法保存文件 {path}: {}",
-        last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "未知错误".to_string())
-    ))
 }
 
 #[tauri::command]
@@ -2973,52 +2916,11 @@ fn validate_reveal_path(raw: &str) -> Result<(PathBuf, String), String> {
 }
 
 #[tauri::command]
-fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let (canonical, clean_str) = validate_reveal_path(&path)?;
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let explorer_exe = std::env::var_os("SystemRoot")
-            .map(|root| PathBuf::from(root).join("explorer.exe"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("explorer.exe"));
-        let sanitized = clean_str.replace('"', "");
-        let mut cmd = std::process::Command::new(explorer_exe);
-        if canonical.is_file() {
-            cmd.raw_arg(format!("/select,\"{sanitized}\""));
-        } else {
-            cmd.raw_arg(format!("\"{sanitized}\""));
-        }
-        cmd.spawn()
-            .map_err(|e| format!("无法打开文件夹: {e}"))?;
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = clean_str;
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(&canonical)
-            .spawn()
-            .map_err(|e| format!("无法打开访达: {e}"))?;
-        return Ok(());
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = clean_str;
-        let dir = if canonical.is_dir() {
-            canonical.as_path()
-        } else {
-            canonical.parent().unwrap_or_else(|| Path::new("."))
-        };
-        std::process::Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("无法打开文件夹: {e}"))?;
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    Err("当前系统不支持定位文件夹".to_string())
+fn reveal_in_explorer(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let (canonical, _clean_str) = validate_reveal_path(&path)?;
+    app.opener()
+        .reveal_item_in_dir(&canonical)
+        .map_err(|e| format!("无法打开文件夹: {e}"))
 }
 
 fn validate_external_url(url: &str) -> Result<&str, String> {
@@ -3037,37 +2939,11 @@ fn validate_external_url(url: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
     let clean = validate_external_url(&url)?;
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", clean])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
-        return Ok(());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(clean)
-            .spawn()
-            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
-        return Ok(());
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(clean)
-            .spawn()
-            .map_err(|e| format!("无法打开外部浏览器: {e}"))?;
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    Err("当前系统不支持打开外部链接".to_string())
+    app.opener()
+        .open_url(clean, None::<&str>)
+        .map_err(|e| format!("无法打开外部浏览器: {e}"))
 }
 
 fn authorize_cli_args_from_iter<'a, I>(args: I, cwd: Option<&Path>) -> Vec<String>
@@ -3146,255 +3022,44 @@ fn normalize_clipboard_newlines(s: &str) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
 mod native_clipboard {
-    use std::ffi::c_void;
-    use std::ptr;
-    use std::thread;
-    use std::time::Duration;
+    use std::sync::{Mutex, OnceLock};
 
-    const CF_UNICODETEXT: u32 = 13;
-    const GMEM_MOVEABLE: u32 = 0x0002;
+    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
 
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-        fn GetClipboardData(format: u32) -> *mut c_void;
-        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
-    }
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
-        fn GlobalSize(mem: *mut c_void) -> usize;
-        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
-        fn GlobalUnlock(mem: *mut c_void) -> i32;
-        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
-    }
-
-    struct ClipboardGuard;
-
-    impl ClipboardGuard {
-        fn open() -> Result<Self, String> {
-            for _ in 0..8 {
-                // SAFETY: NULL associates the open clipboard with the current task.
-                if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
-                    return Ok(Self);
+    fn with_clipboard<T>(
+        f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+    ) -> Result<T, arboard::Error> {
+        let lock = CLIPBOARD.get_or_init(|| Mutex::new(arboard::Clipboard::new().ok()));
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(arboard::Clipboard::new()?);
+        }
+        let cb = guard
+            .as_mut()
+            .ok_or(arboard::Error::ClipboardNotSupported)?;
+        match f(cb) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if !matches!(err, arboard::Error::ContentNotAvailable) {
+                    *guard = None;
                 }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err("剪贴板正被其他程序占用，请稍后重试".to_string())
-        }
-    }
-
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            // SAFETY: Only constructed after a successful OpenClipboard call.
-            unsafe {
-                CloseClipboard();
-            }
-        }
-    }
-
-    struct GlobalLockGuard(*mut c_void);
-
-    impl Drop for GlobalLockGuard {
-        fn drop(&mut self) {
-            // SAFETY: Constructed only after a successful GlobalLock call.
-            unsafe {
-                GlobalUnlock(self.0);
+                Err(err)
             }
         }
     }
 
     pub fn read_text() -> Result<String, String> {
-        let _guard = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is open via ClipboardGuard; reads are strictly bounded by GlobalSize.
-        unsafe {
-            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-                return Ok(String::new());
-            }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if handle.is_null() {
-                return Ok(String::new());
-            }
-            let byte_len = GlobalSize(handle);
-            let max_u16 = byte_len / std::mem::size_of::<u16>();
-            if max_u16 == 0 {
-                return Ok(String::new());
-            }
-            let ptr_u16 = GlobalLock(handle) as *const u16;
-            if ptr_u16.is_null() {
-                return Err("无法锁定剪贴板数据".to_string());
-            }
-            let _lock_guard = GlobalLockGuard(handle);
-            let mut len = 0usize;
-            while len < max_u16 && *ptr_u16.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(ptr_u16, len);
-            let text = String::from_utf16_lossy(slice);
-            Ok(super::normalize_clipboard_newlines(&text))
+        match with_clipboard(|cb| cb.get_text()) {
+            Ok(text) => Ok(super::normalize_clipboard_newlines(&text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+            Err(e) => Err(format!("读取剪贴板失败: {e}")),
         }
     }
 
     pub fn write_text(text: &str) -> Result<(), String> {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let byte_len = wide.len() * std::mem::size_of::<u16>();
-
-        let _guard = ClipboardGuard::open()?;
-        // SAFETY: Clipboard is open via ClipboardGuard; ownership of hmem transfers to Windows on SetClipboardData success.
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return Err("清空剪贴板失败".to_string());
-            }
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-            if hmem.is_null() {
-                return Err("分配剪贴板内存失败".to_string());
-            }
-            let dst = GlobalLock(hmem) as *mut u16;
-            if dst.is_null() {
-                GlobalFree(hmem);
-                return Err("锁定剪贴板内存失败".to_string());
-            }
-            ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-            GlobalUnlock(hmem);
-
-            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                GlobalFree(hmem);
-                return Err("写入剪贴板失败".to_string());
-            }
-        }
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod native_clipboard {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    pub fn read_text() -> Result<String, String> {
-        let out = Command::new("pbpaste")
-            .env("LANG", "en_US.UTF-8")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| format!("读取剪贴板失败: {e}"))?;
-        if !out.status.success() {
-            return Err("读取剪贴板失败".to_string());
-        }
-        Ok(super::normalize_clipboard_newlines(
-            &String::from_utf8_lossy(&out.stdout),
-        ))
-    }
-
-    pub fn write_text(text: &str) -> Result<(), String> {
-        let mut child = Command::new("pbcopy")
-            .env("LANG", "en_US.UTF-8")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("写入剪贴板失败: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("写入剪贴板失败: {e}"))?;
-            drop(stdin);
-        }
-        let status = child.wait().map_err(|e| format!("写入剪贴板失败: {e}"))?;
-        if !status.success() {
-            return Err("写入剪贴板失败".to_string());
-        }
-        Ok(())
-    }
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-mod native_clipboard {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    pub fn read_text() -> Result<String, String> {
-        for (cmd, args) in [
-            ("wl-paste", vec!["--no-newline"]),
-            ("xsel", vec!["--clipboard", "--output"]),
-            ("xclip", vec!["-selection", "clipboard", "-o"]),
-        ] {
-            if let Ok(out) = Command::new(cmd)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    return Ok(super::normalize_clipboard_newlines(
-                        &String::from_utf8_lossy(&out.stdout),
-                    ));
-                }
-            }
-        }
-        Err("读取剪贴板失败".to_string())
-    }
-
-    pub fn write_text(text: &str) -> Result<(), String> {
-        // Prefer `xsel --clipboard --input` over `xclip -i` on X11 because `xsel` cleanly
-        // daemonizes without leaving foreground wait hangs.
-        for (cmd, args) in [
-            ("wl-copy", vec![]),
-            ("xsel", vec!["--clipboard", "--input"]),
-            ("xclip", vec!["-selection", "clipboard", "-i"]),
-        ] {
-            // Redirect stdout and stderr to /dev/null so daemonized clipboard holders
-            // (notably `xclip -i` and `wl-copy`) do not inherit open pipes and hang.
-            if let Ok(mut child) = Command::new(cmd)
-                .args(&args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let wrote_ok = if let Some(mut stdin) = child.stdin.take() {
-                    let res = stdin.write_all(text.as_bytes()).and_then(|_| stdin.flush());
-                    drop(stdin);
-                    res.is_ok()
-                } else {
-                    false
-                };
-                if !wrote_ok {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    continue;
-                }
-
-                // Bounded wait so an un-daemonized helper can never deadlock the IPC worker.
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            if status.success() {
-                                return Ok(());
-                            }
-                            break;
-                        }
-                        Ok(None) => {
-                            if Instant::now() >= deadline {
-                                // Tool stayed alive serving clipboard ownership after reading EOF.
-                                return Ok(());
-                            }
-                            std::thread::sleep(Duration::from_millis(15));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        }
-        Err("写入剪贴板失败".to_string())
+        let owned = text.to_string();
+        with_clipboard(|cb| cb.set_text(owned)).map_err(|e| format!("写入剪贴板失败: {e}"))
     }
 }
 
@@ -3439,6 +3104,7 @@ fn reveal_main_window(window: tauri::WebviewWindow) {
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().ok();
             let home_dir = app.path().home_dir().ok();
