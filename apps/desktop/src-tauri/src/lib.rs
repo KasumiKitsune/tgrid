@@ -2917,9 +2917,9 @@ fn validate_reveal_path(raw: &str) -> Result<(PathBuf, String), String> {
 
 #[tauri::command]
 fn reveal_in_explorer(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let (canonical, _clean_str) = validate_reveal_path(&path)?;
+    let (_canonical, clean_str) = validate_reveal_path(&path)?;
     app.opener()
-        .reveal_item_in_dir(&canonical)
+        .reveal_item_in_dir(Path::new(&clean_str))
         .map_err(|e| format!("无法打开文件夹: {e}"))
 }
 
