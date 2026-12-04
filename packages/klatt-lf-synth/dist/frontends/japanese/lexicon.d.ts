@@ -6,6 +6,8 @@ import type { JapaneseLexiconResolver, JapaneseLexiconResult } from './types.js'
 export interface TokyoAccentLexiconEntry {
     accent?: number;
     finalWa?: boolean;
+    finalE?: boolean;
+    isCopula?: boolean;
     split?: readonly string[];
 }
 export type KanaTuple = readonly [cons: string, vowel: string, romaji: string];
@@ -41,6 +43,26 @@ export declare const JAPANESE_KANJI_GLOBAL_RE: RegExp;
 export declare const KANJI_PHRASE_REPLACEMENTS: readonly (readonly [string, string])[];
 export declare const KANJI_PHRASE_REPLACEMENTS_SORTED: readonly (readonly [string, string])[];
 export declare const TOKYO_ACCENT_LEXICON: ReadonlyMap<string, TokyoAccentLexiconEntry>;
+/**
+ * Enclitic case, topic, binding, and conjunctive particles (sorted longest first)
+ * that attach prosodically to the preceding noun/stem within a single Accentual Phrase.
+ */
+export declare const ENCLITIC_PARTICLES_SORTED: readonly {
+    readonly kana: string;
+    readonly finalWa?: boolean;
+    readonly finalE?: boolean;
+    readonly flattenOdaka?: boolean;
+    readonly copula?: boolean;
+}[];
+/**
+ * Resolve stem + enclitic particle prosody when a Bunsetsu word is not an atomic root
+ * in TOKYO_ACCENT_LEXICON (e.g. "てんきは", "とうきょうの", "ふじさんと", "さくらが", "がくせいです").
+ */
+export declare function resolveBunsetsuStemAndParticle(cleanKanaKey: string): {
+    stemEntry: TokyoAccentLexiconEntry | null;
+    stemKana: string;
+    particle: (typeof ENCLITIC_PARTICLES_SORTED)[number] | null;
+};
 export declare function formatJapaneseLexiconResult(result: JapaneseLexiconResult): string | null;
 export declare function preprocessKanjiAndSplits(raw: string): string;
 export declare function expandKnownConnectedPhrases(word: string): readonly string[];

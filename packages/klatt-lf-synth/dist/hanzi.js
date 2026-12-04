@@ -557,6 +557,26 @@ function parseNonHanziSegment(segment, outItems, nextHanzi = '') {
 /**
  * Apply canonical neutral-tone readings (e.g. 东西, 知道, 看不见) to non-overridden Hanzi items.
  */
+const LIANG4_NOUN_FIRST_CHARS = new Set([
+    '轻', '重', '容', '能', '音', '流', '质', '数', '力', '产', '销', '热', '电', '雨', '分', '定', '变', '微', '批', '海', '大', '高', '低', '小',
+]);
+function applyCompoundPolyphoneFixups(items) {
+    for (let i = 0; i + 1 < items.length; i++) {
+        if (items[i].kind !== 'hanzi' || items[i + 1].kind !== 'hanzi')
+            continue;
+        // X + 量 (e.g. 超轻量 / 轻量 / 重量 / 音量 / 流量) -> liang4 (noun: weight/quantity/volume)
+        if (items[i + 1].char === '量' &&
+            !items[i + 1].overridden &&
+            LIANG4_NOUN_FIRST_CHARS.has(items[i].char)) {
+            items[i + 1].pinyinNum = 'liang4';
+            items[i + 1].pinyinMarked = 'liàng';
+            items[i + 1].defaultNum = 'liang4';
+            if (!items[i + 1].candidates.some((c) => c.num === 'liang4')) {
+                items[i + 1].candidates.unshift({ num: 'liang4', marked: 'liàng' });
+            }
+        }
+    }
+}
 function applyLexicalNeutralTonesToItems(items) {
     for (let i = 0; i < items.length; i++) {
         // 2-character neutral-tone words
@@ -566,6 +586,11 @@ function applyLexicalNeutralTonesToItems(items) {
             !items[i + 1].overridden) {
             const pair = items[i].char + items[i + 1].char;
             if (Object.hasOwn(MANDARIN_NEUTRAL_TONE_WORDS, pair)) {
+                if (pair === '一个' && !items[i].overridden) {
+                    items[i].pinyinNum = 'yi2';
+                    items[i].pinyinMarked = 'yí';
+                    items[i].defaultNum = 'yi2';
+                }
                 const targetPy = MANDARIN_NEUTRAL_TONE_WORDS[pair][1];
                 const norm = normalizeSyllable(targetPy);
                 if (norm) {
@@ -683,6 +708,7 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = null, optio
     while (items.length > 0 && items[items.length - 1].kind === 'pause') {
         items.pop();
     }
+    applyCompoundPolyphoneFixups(items);
     if (lexicalNeutralTone) {
         applyLexicalNeutralTonesToItems(items);
     }

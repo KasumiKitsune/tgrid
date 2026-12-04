@@ -20,6 +20,7 @@ import {
   ROMAJI_CV_TABLE,
   TOKYO_ACCENT_LEXICON,
   katakanaToHiraganaPreserveChoon,
+  resolveBunsetsuStemAndParticle,
   resolveSurfaceChunkToSubWords,
   type RomajiTuple,
 } from './lexicon.js';
@@ -56,6 +57,26 @@ export function isJapanesePauseToken(tok: ParsedJapaneseToken): tok is JapaneseP
   return tok.kind === 'pause';
 }
 
+function countKanaMoras(hira: string): number {
+  const chars = Array.from(hira);
+  let count = 0;
+  let i = 0;
+  while (i < chars.length) {
+    const ch = chars[i]!;
+    const two = i + 1 < chars.length ? ch + chars[i + 1]! : '';
+    if (two && KANA_DIGRAPHS[two]) {
+      count += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === 'っ' || ch === 'ん' || ch === 'ー' || KANA_MONOGRAPHS[ch]) {
+      count += 1;
+    }
+    i += 1;
+  }
+  return count;
+}
+
 export function parseWordToMoras(rawWord: string): JapaneseSyllableToken[] {
   let w = rawWord.trim();
   if (!w) return [];
@@ -67,7 +88,16 @@ export function parseWordToMoras(rawWord: string): JapaneseSyllableToken[] {
   }
   if (!w) return [];
 
-  const isAsciiWord = /^[a-zA-ZāīūēōâîûêôĀĪŪĒŌ'’↓＼˥*\-=]+$/.test(w);
+  const hadMarkerBeforeTrailingHa =
+    !isAsciiOnly(w) &&
+    w.endsWith('は') &&
+    /['’↓＼˥*=].*は$/.test(rawWord);
+  const hadMarkerBeforeTrailingHe =
+    !isAsciiOnly(w) &&
+    w.endsWith('へ') &&
+    /['’↓＼˥*=].*へ$/.test(rawWord);
+
+  const isAsciiWord = isAsciiOnly(w);
   const rawMoras: RawMora[] = [];
 
   if (isAsciiWord) {
@@ -268,12 +298,40 @@ export function parseWordToMoras(rawWord: string): JapaneseSyllableToken[] {
   const cleanKanaKey = katakanaToHiraganaPreserveChoon(
     rawMoras.map((m) => m.kana).join('')
   );
-  const lexEntry = TOKYO_ACCENT_LEXICON.get(cleanKanaKey);
-  if (lexEntry && lexEntry.finalWa) {
+  const directLexEntry = TOKYO_ACCENT_LEXICON.get(cleanKanaKey);
+  const bunsetsu = resolveBunsetsuStemAndParticle(cleanKanaKey);
+
+  // Convert topic particle は -> wa and directional particle へ -> e
+  const shouldReadFinalWa = Boolean(
+    (directLexEntry && directLexEntry.finalWa) ||
+      (bunsetsu.particle && bunsetsu.particle.finalWa) ||
+      (!directLexEntry && hadMarkerBeforeTrailingHa) ||
+      (!directLexEntry &&
+        rawMoras.length >= 4 &&
+        (cleanKanaKey.endsWith('には') ||
+          cleanKanaKey.endsWith('では') ||
+          cleanKanaKey.endsWith('とは') ||
+          cleanKanaKey.endsWith('からは') ||
+          cleanKanaKey.endsWith('までは')))
+  );
+  if (shouldReadFinalWa) {
     const lastM = rawMoras[rawMoras.length - 1]!;
     if (lastM.type === 'cv' && lastM.cons === 'h' && lastM.vowel === 'a') {
       lastM.cons = 'w';
       lastM.romaji = 'wa';
+    }
+  }
+
+  const shouldReadFinalE = Boolean(
+    (directLexEntry && directLexEntry.finalE) ||
+      (bunsetsu.particle && bunsetsu.particle.finalE) ||
+      (!directLexEntry && hadMarkerBeforeTrailingHe)
+  );
+  if (shouldReadFinalE) {
+    const lastM = rawMoras[rawMoras.length - 1]!;
+    if (lastM.type === 'cv' && lastM.cons === 'h' && lastM.vowel === 'e') {
+      lastM.cons = 'zero';
+      lastM.romaji = 'e';
     }
   }
 
@@ -288,11 +346,34 @@ export function parseWordToMoras(rawWord: string): JapaneseSyllableToken[] {
   const totalMoras = rawMoras.length;
   let accentKernel = 0;
   if (forceHeiban) {
-    accentKernel = 0;
+    // If Heiban stem is followed by enclitic copula です/でした (e.g. がくせい=です),
+    // Tokyo Japanese places the accent on で (stemMoras + 1) so final す is L and devoices.
+    if (bunsetsu.particle && bunsetsu.particle.copula) {
+      const stemMoras = countKanaMoras(bunsetsu.stemKana);
+      accentKernel = stemMoras + 1;
+    } else {
+      accentKernel = 0;
+    }
   } else if (explicitAccent !== null) {
     accentKernel = explicitAccent;
-  } else if (lexEntry && typeof lexEntry.accent === 'number') {
-    accentKernel = lexEntry.accent;
+  } else if (directLexEntry && typeof directLexEntry.accent === 'number') {
+    accentKernel = directLexEntry.accent;
+  } else if (bunsetsu.stemEntry && typeof bunsetsu.stemEntry.accent === 'number') {
+    const stemAcc = bunsetsu.stemEntry.accent;
+    const stemMoras = countKanaMoras(bunsetsu.stemKana);
+    if (bunsetsu.particle && bunsetsu.particle.copula) {
+      accentKernel = stemAcc === 0 ? stemMoras + 1 : stemAcc;
+    } else if (
+      bunsetsu.particle &&
+      bunsetsu.particle.flattenOdaka &&
+      stemMoras >= 2 &&
+      stemAcc === stemMoras
+    ) {
+      // Genitive の neutralizes Odaka nouns (e.g. やま' + の -> やまの= Heiban)
+      accentKernel = 0;
+    } else {
+      accentKernel = stemAcc;
+    }
   } else {
     accentKernel = 0;
   }
@@ -427,6 +508,53 @@ export function parseWordToMoras(rawWord: string): JapaneseSyllableToken[] {
   return syllables;
 }
 
+function isAsciiOnly(w: string): boolean {
+  return /^[a-zA-ZāīūēōâîûêôĀĪŪĒŌ'’↓＼˥*\-=]+$/.test(w);
+}
+
+const JP_DIGIT_KANA: readonly string[] = [
+  "ぜ'ろ", "い'ち", "に'", 'さん=', "よ'ん", "ご'", "ろ'く", "な'な", "は'ち", "きゅ'う",
+];
+
+function intToJapaneseKana(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n === 0) return "ぜ'ろ";
+  if (n === 100) return "ひゃ'く";
+  if (n === 1000) return "せ'ん";
+  if (n < 10) return JP_DIGIT_KANA[n] ?? '';
+  const parts: string[] = [];
+  let rem = Math.trunc(n);
+  if (rem >= 1000) {
+    const th = Math.floor(rem / 1000);
+    rem %= 1000;
+    parts.push(th === 1 ? 'せん' : th === 3 ? 'さんぜん' : th === 8 ? 'はっせん' : `${(JP_DIGIT_KANA[th] ?? '').replace(/'|=/g, '')}せん`);
+  }
+  if (rem >= 100) {
+    const h = Math.floor(rem / 100);
+    rem %= 100;
+    parts.push(h === 1 ? "ひゃ'く" : h === 3 ? 'さんびゃく' : h === 6 ? 'ろっぴゃく' : h === 8 ? 'はっぴゃく' : `${(JP_DIGIT_KANA[h] ?? '').replace(/'|=/g, '')}ひゃく`);
+  }
+  if (rem >= 10) {
+    const t = Math.floor(rem / 10);
+    rem %= 10;
+    parts.push(t === 1 ? "じゅ'う" : `${(JP_DIGIT_KANA[t] ?? '').replace(/'|=/g, '')}じゅう`);
+  }
+  if (rem > 0) {
+    parts.push(JP_DIGIT_KANA[rem] ?? '');
+  }
+  return parts.join('');
+}
+
+function normalizeJapaneseInlineTokens(src: string): string {
+  let out = src
+    .replace(/(\d+)\s*[%％]/g, (_m, d) => ` ${intToJapaneseKana(Number(d))} パーセ'ント `)
+    .replace(/[%％]/g, " パーセ'ント ")
+    .replace(/\b\d{1,4}\b/g, (d) => ` ${intToJapaneseKana(Number(d))} `);
+  // Leading topic particle は directly before Katakana/Kanji or になりました (e.g. "morning meeting はキャンセルになりました")
+  out = out.replace(/(^|[\s,，、/|])は(?=[ァ-ヴー\p{Script=Han}]|になり|です|でし)/gu, '$1わ ');
+  return out;
+}
+
 export function parseJapaneseSequence(input: JapaneseInputLike): ParsedJapaneseToken[] {
   let rawStr = '';
   if (typeof input === 'string') {
@@ -444,7 +572,7 @@ export function parseJapaneseSequence(input: JapaneseInputLike): ParsedJapaneseT
     );
   }
 
-  const parts = rawStr
+  const parts = normalizeJapaneseInlineTokens(rawStr)
     .trim()
     .split(/([\/,，、;；|。\.?!？！\n]+|\s+)/)
     .filter((p) => p.length > 0);
@@ -459,10 +587,10 @@ export function parseJapaneseSequence(input: JapaneseInputLike): ParsedJapaneseT
       }
       if (lastTok && lastTok.kind !== 'pause') {
         const isMajor = /[。\.?!？！\n;；]/.test(part);
-        const isComma = /[,，、]/.test(part);
+        const isMinorClause = /[\/,，、|]/.test(part);
         const pauseTok: JapanesePauseToken = {
           kind: 'pause',
-          durationSec: isMajor ? 0.34 : isComma ? 0.24 : 0.13,
+          durationSec: isMajor ? 0.34 : isMinorClause ? 0.24 : 0.16,
           isMajor,
         };
         tokens.push(pauseTok);
@@ -535,13 +663,13 @@ export function annotatePhraseProsodyAndDevoicing(
     const totalSyls = phr.length;
     const totalMorasInPhrase = phr.reduce((acc, s) => acc + s.moraCount, 0);
 
-    // Pass 1: Phrase boundary & downstep metadata
+    // Pass 1: Phrase boundary & Fujisaki catathesis metadata
     let catathesisSteps = 0;
     let seenAccentInCurrentAp = false;
     for (let i = 0; i < totalSyls; i++) {
       const sy = phr[i]!;
       if (sy.isApInitial && i > 0) {
-        catathesisSteps += seenAccentInCurrentAp ? 1.0 : 0.42;
+        catathesisSteps += seenAccentInCurrentAp ? 1.0 : 0.25;
       }
       if (sy.isApInitial) {
         seenAccentInCurrentAp = false;
@@ -555,7 +683,7 @@ export function annotatePhraseProsodyAndDevoicing(
       if (sy.moraPitches.includes('H*')) seenAccentInCurrentAp = true;
     }
 
-    // Pass 2: Context-sensitive High-Vowel Devoicing
+    // Pass 2: Context-sensitive High-Vowel Devoicing ([i̥, ɯ̥])
     let prevDevoiced = false;
     for (let i = 0; i < totalSyls; i++) {
       const sy = phr[i]!;
@@ -578,7 +706,9 @@ export function annotatePhraseProsodyAndDevoicing(
             !nextSy.geminate &&
             VOICELESS_OBSTRUENTS.has(nextSy.cons)
         );
-        const isFinalSu = Boolean(sy.isPhraseFinal && sy.cons === 's' && sy.vowel === 'u' && i > 0);
+        const isFinalSu = Boolean(
+          sy.isPhraseFinal && sy.cons === 's' && sy.vowel === 'u' && i > 0 && !sy.isQuestionFinal
+        );
         const isCopulaBeforeParticle =
           sy.cons === 's' &&
           sy.vowel === 'u' &&

@@ -1,5 +1,5 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.2.0`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.3.0`
  *
  * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
  * module resolution, and `verbatimModuleSyntax: true` across all 13 public subpaths.
@@ -8,6 +8,11 @@
 import {
   DEFAULT_PRINCIPLES,
   MAX_SYNTH_DURATION_SEC,
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+  resolveVoiceGender,
   synthesize,
   synthesizeToWav,
   synthesizeFromPlan,
@@ -22,14 +27,23 @@ import {
   type SynthesizeResult,
   type SynthesizeToWavResult,
   type PhoneticsLanguage,
+  type VoiceGender,
+  type VoiceProfile,
 } from 'klatt-lf-synth';
 
 import {
+  SUPPORTED_VOICES as DSP_SUPPORTED_VOICES,
+  VOICE_PROFILES as DSP_VOICE_PROFILES,
+  isSupportedVoice as isSupportedVoiceDsp,
+  resolveVoiceProfile as resolveVoiceProfileDsp,
+  resolveVoiceGender as resolveVoiceGenderDsp,
   runNormalFormResonator,
   runPoleZeroBranch,
   type SynthesisKnot,
   type SynthesisCurves,
   type SynthesizePlanOptions,
+  type VoiceGender as DspVoiceGender,
+  type VoiceProfile as DspVoiceProfile,
 } from 'klatt-lf-synth/dsp';
 
 import {
@@ -43,6 +57,11 @@ import {
 
 import {
   SUPPORTED_LANGUAGES,
+  SUPPORTED_VOICES as FE_SUPPORTED_VOICES,
+  VOICE_PROFILES as FE_VOICE_PROFILES,
+  isSupportedVoice as isSupportedVoiceFe,
+  resolveVoiceProfile as resolveVoiceProfileFe,
+  resolveVoiceGender as resolveVoiceGenderFe,
   LANGUAGE_FRONTENDS,
   normalizeLanguageCode,
   detectLanguage,
@@ -71,6 +90,8 @@ import {
   type CompileEnglishResult,
   type CompileMultilingualResult,
   type PhoneticsVoice,
+  type VoiceGender as FeVoiceGender,
+  type VoiceProfile as FeVoiceProfile,
 } from 'klatt-lf-synth/frontends';
 
 import {
@@ -141,10 +162,52 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void maxDur;
   void langs;
 
+  // 6 human voice personas & profile registry across root, /dsp, and /frontends
+  const allVoices: readonly PhoneticsVoice[] = [
+    'female',
+    'female_warm',
+    'female_bright',
+    'male',
+    'male_bright',
+    'male_deep',
+  ];
+  const voicesRoot: readonly PhoneticsVoice[] = SUPPORTED_VOICES;
+  const voicesDsp: readonly PhoneticsVoice[] = DSP_SUPPORTED_VOICES;
+  const voicesFe: readonly PhoneticsVoice[] = FE_SUPPORTED_VOICES;
+  void voicesRoot;
+  void voicesDsp;
+  void voicesFe;
+  void DSP_VOICE_PROFILES;
+  void FE_VOICE_PROFILES;
+
+  for (const v of allVoices) {
+    const prof: VoiceProfile = VOICE_PROFILES[v];
+    const dspProf: DspVoiceProfile = resolveVoiceProfileDsp(v);
+    const feProf: FeVoiceProfile = resolveVoiceProfileFe(v);
+    const rootProf: VoiceProfile = resolveVoiceProfile(v);
+    const g1: VoiceGender = resolveVoiceGender(v);
+    const g2: DspVoiceGender = resolveVoiceGenderDsp(v);
+    const g3: FeVoiceGender = resolveVoiceGenderFe(v);
+    const okRoot: boolean = isSupportedVoice(v);
+    const okDsp: boolean = isSupportedVoiceDsp(v);
+    const okFe: boolean = isSupportedVoiceFe(v);
+    void prof;
+    void dspProf;
+    void feProf;
+    void rootProf;
+    void g1;
+    void g2;
+    void g3;
+    void okRoot;
+    void okDsp;
+    void okFe;
+  }
+
   // High-level one-liner API + export formatters
-  const sOpts: SynthesizeOptions = { lang: 'auto', voice: 'female', sampleRate: 24000 };
+  const sOpts: SynthesizeOptions = { lang: 'auto', voice: 'female_warm', sampleRate: 24000 };
   const sRes: SynthesizeResult = synthesize('ni3 hao3', sOpts);
   const wavRes: SynthesizeToWavResult = synthesizeToWav('Hello world', {
+    voice: 'male_deep',
     bitDepth: 16,
     dither: false,
     textGridOptions: { includeEventsTier: true },
@@ -182,7 +245,7 @@ export async function verifyPublicApiTypes(): Promise<void> {
     lexicalNeutralTone: false,
   };
   const zhRes: CompileMandarinResult = compileMandarinUtterance(resolved, zhOpts);
-  const zhDirect: CompileMandarinResult = compileZhSubpath('ni3 hao3', zhOpts);
+  const zhDirect: CompileMandarinResult = compileZhSubpath('ni3 hao3', { voice: 'female_bright' });
   const zhTokens = parsePinyinSequence('ba1 pa1');
   const numSyls = convertArabicNumberToMandarin('2026', { isYear: true });
   registerHanziResolver(null);
@@ -199,9 +262,9 @@ export async function verifyPublicApiTypes(): Promise<void> {
   registerJapaneseLexicon((s) => (s.startsWith('東京') ? { kana: 'とうきょう', accent: 0, length: 2 } : null));
   void getJapaneseLexicon();
   clearJapaneseLexicon();
-  const jaOpts: JapaneseCompileOverrides = { voice: 'female', devoicing: true };
+  const jaOpts: JapaneseCompileOverrides = { voice: 'female_bright', devoicing: true };
   const jaRes: CompileJapaneseResult = compileJapaneseUtterance('さくら', jaOpts);
-  const jaDirect: CompileJapaneseResult = compileJaSubpath({ kana: 'さくら' }, jaOpts);
+  const jaDirect: CompileJapaneseResult = compileJaSubpath({ kana: 'さくら' }, { voice: 'male_bright' });
   const jaTokens = parseJapaneseSequence('こんにちは');
   void jaRes;
   void jaDirect;
@@ -212,9 +275,9 @@ export async function verifyPublicApiTypes(): Promise<void> {
   registerEnglishG2P((w) => (w === 'klatt' ? 'K L AE1 T' : null));
   void getEnglishG2P();
   clearEnglishG2P();
-  const enOpts: EnglishCompileOverrides = { voice: 'male', votBiasMs: 5 };
+  const enOpts: EnglishCompileOverrides = { voice: 'male_deep', votBiasMs: 5 };
   const enRes: CompileEnglishResult = compileEnglishUtterance('/ˈʃiːp / ˈʃɪp/', enOpts);
-  const enDirect: CompileEnglishResult = compileEnSubpath('sheep / ship', enOpts);
+  const enDirect: CompileEnglishResult = compileEnSubpath('sheep / ship', { voice: 'female_warm' });
   const enTokens = parseEnglishSequence('SH IY1 P');
   void enRes;
   void enDirect;
@@ -249,7 +312,10 @@ export async function verifyPublicApiTypes(): Promise<void> {
   const detected: PhoneticsLanguage = detectLanguage('Hello world');
   const enFe = getLanguageFrontend('en');
   const enViaFe: CompileEnglishResult = enFe.compileUtterance('sheep');
-  const multiRes: CompileMultilingualResult = compileMultilingualUtterance('さくら', { lang: 'auto' });
+  const multiRes: CompileMultilingualResult = compileMultilingualUtterance('さくら', {
+    lang: 'auto',
+    voice: 'male_bright',
+  });
   void code;
   void detected;
   void enViaFe;
@@ -271,8 +337,8 @@ export async function verifyPublicApiTypes(): Promise<void> {
   activateAudioRuntime();
   const playing: boolean = isPlaying();
   const gen: number = getPlayGeneration();
-  const asyncOut: AsyncSynthesisResult = await synthesizeAsync('ba1', { lang: 'zh' }, { sampleRate: 24000 });
-  const multiAsyncOut: AsyncSynthesisResult = await synthesizeMultilingualAsync('en', 'sheep');
+  const asyncOut: AsyncSynthesisResult = await synthesizeAsync('ba1', { lang: 'zh', voice: 'female_warm' }, { sampleRate: 24000 });
+  const multiAsyncOut: AsyncSynthesisResult = await synthesizeMultilingualAsync('en', 'sheep', { voice: 'male_deep' });
   const played: boolean = await playPcm(asyncOut.pcm, asyncOut.sampleRate, (_p: boolean) => {});
   stop();
   disposeAudioRuntime();
@@ -284,6 +350,12 @@ export async function verifyPublicApiTypes(): Promise<void> {
   // Negative type checks ensuring invalid voice, bitDepth, or decoupled presets fail typecheck
   // @ts-expect-error invalid voice literal must fail typecheck
   compileMandarinUtterance('ba1', { voice: 'robot' });
+
+  // @ts-expect-error invalid voice literal must fail typecheck on English frontend
+  compileEnglishUtterance('sheep', { voice: 'robot' });
+
+  // @ts-expect-error invalid voice literal must fail typecheck on Japanese frontend
+  compileJapaneseUtterance('さくら', { voice: 'robot' });
 
   // @ts-expect-error invalid WAV bitDepth literal must fail typecheck
   encodeWav(sRes.pcm, { bitDepth: 24 });

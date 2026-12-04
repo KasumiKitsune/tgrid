@@ -4,12 +4,19 @@ installHanziResolver();
 
 export {
   DEFAULT_PRINCIPLES,
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+  resolveVoiceGender,
   synthesizeFromPlan,
   type PhoneticsPrinciples,
   type SynthesisCurves,
   type SynthesisOutput,
   type SynthesisPlan,
-  type SynthesizePlanOptions
+  type SynthesizePlanOptions,
+  type VoiceGender,
+  type VoiceProfile
 } from 'klatt-lf-synth/dsp';
 export {
   VOWEL_FORMANTS,

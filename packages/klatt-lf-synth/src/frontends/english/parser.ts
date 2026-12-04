@@ -2,6 +2,7 @@
  * klatt-lf-synth — Three-Layer English Parser (IPA + ARPAbet + External/Built-in G2P) & Syllabifier
  *
  * Implements Maximal Onset Principle syllabification, positional IPA formatting,
+ * natural punctuation boundary pause hierarchy, connected-speech function-word weakening,
  * Wh-question vs Yes/No question clause detection, and seamless integration with
  * external `registerEnglishG2P` resolvers returning ARPAbet or IPA.
  */
@@ -10,8 +11,12 @@ import { CONSONANT_SPECS, VOWEL_DEFS } from './acousticTables.js';
 import {
   ARPABET_CONSONANTS,
   ARPABET_VOWELS,
+  CLAUSE_FINAL_ENCLITIC_PRONOUNS,
+  CONNECTED_LEXICAL_REDUCTIONS,
+  ENGLISH_LETTER_NAMES,
   ENGLISH_LEXICON,
   FUNCTION_WEAK_FORMS,
+  KNOWN_ACRONYMS,
   fallbackEnglishWordToArpabet,
   resolveExternalEnglishG2P,
 } from './lexicon.js';
@@ -517,6 +522,155 @@ const WH_QUESTION_WORDS: ReadonlySet<string> = new Set([
   'whats', 'wheres', 'whos', 'whens', 'whys', 'hows',
 ]);
 
+const CLEAR_COPULA_PRECEDING_WORDS: ReadonlySet<string> = new Set([
+  'you', 'we', 'they', 'these', 'those', 'there', 'here',
+  'where', 'how', 'who', 'whom', 'whose', 'what', 'when', 'why', 'which',
+]);
+
+const VERB_HETERONYMS: Readonly<Record<string, string>> = Object.freeze({
+  record: 'R IH0 K AO1 R D',
+  present: 'P R IH0 Z EH1 N T',
+  produce: 'P R AX0 D UW1 S',
+  project: 'P R AX0 JH EH1 K T',
+  object: 'AX0 B JH EH1 K T',
+  subject: 'S AX0 B JH EH1 K T',
+  conduct: 'K AX0 N D AH1 K T',
+  conflict: 'K AX0 N F L IH1 K T',
+  contrast: 'K AX0 N T R AE1 S T',
+  permit: 'P AXR0 M IH1 T',
+  suspect: 'S AX0 S P EH1 K T',
+  increase: 'IH0 N K R IY1 S',
+  decrease: 'D IH0 K R IY1 S',
+  export: 'EH0 K S P AO1 R T',
+  import: 'IH0 M P AO1 R T',
+});
+
+const MODAL_AND_AUX_TRIGGERS: ReadonlySet<string> = new Set([
+  'can', 'could', 'will', 'would', 'shall', 'should', 'may', 'might', 'must',
+  'do', 'does', 'did', "don't", "doesn't", "didn't", "won't", "wouldn't",
+  "can't", "couldn't", "shouldn't", "mustn't", 'dont', 'doesnt', 'didnt',
+  'wont', 'cant', 'couldnt', 'shouldnt', "let's", 'lets', 'please',
+]);
+
+const PREPOSITIONAL_TO_PRECEDERS: ReadonlySet<string> = new Set([
+  'go', 'goes', 'went', 'gone', 'going', 'listen', 'listens', 'listened', 'listening',
+  'according', 'due', 'prior', 'next', 'close', 'lead', 'leads', 'led', 'refer', 'refers',
+]);
+
+const OBJECT_NP_STARTERS: ReadonlySet<string> = new Set([
+  'the', 'a', 'an', 'every', 'each', 'all', 'any', 'some', 'no', 'this', 'that',
+  'these', 'those', 'my', 'your', 'our', 'their', 'his', 'her', 'its', 'it', 'them', 'us', 'me', 'you',
+]);
+
+const INTERVENING_ADVERBS: ReadonlySet<string> = new Set([
+  'also', 'even', 'still', 'never', 'always', 'often', 'just', 'only', 'not',
+  'easily', 'quickly', 'truly', 'strictly', 'clearly', 'accurately', 'fully', 'safely',
+]);
+
+const LONG_CLAUSE_STRONG_BREAKS: ReadonlySet<string> = new Set([
+  'how', 'without', 'because', 'although', 'though', 'whether', 'while',
+  'whereas', 'unless', 'until', 'before', 'after', 'whenever', 'wherever',
+]);
+
+const LONG_CLAUSE_PREDICATE_BREAKS: ReadonlySet<string> = new Set([
+  'can', 'could', 'will', 'would', 'shall', 'should', 'must', 'may', 'might',
+]);
+
+function preprocessInlineEnglishSymbols(piece: string): string {
+  return piece
+    .replace(/(^|[^A-Za-z0-9])([A-Za-z])\+\+(?=$|[^A-Za-z0-9+])/g, '$1__LETTER_$2__ plus plus')
+    .replace(/(^|[^A-Za-z0-9+])([A-Za-z])\+(?=$|[^A-Za-z0-9+])/g, '$1__LETTER_$2__ plus')
+    .replace(/(^|[^A-Za-z0-9])([A-Za-z])#(?=$|[^A-Za-z0-9])/g, '$1__LETTER_$2__ sharp')
+    .replace(/(\d+(?:\.\d+)?)\s*[%％]/g, '$1 percent');
+}
+
+function expandHyphenatedWords(rawWords: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const w of rawWords) {
+    if (/^[/[].*[/\]]$/.test(w) || IPA_SPECIAL_RE.test(w) || w.startsWith('__LETTER_')) {
+      out.push(w);
+      continue;
+    }
+    if (/^[A-Za-z0-9']+(-[A-Za-z0-9']+)+$/.test(w)) {
+      const parts = w.split('-').filter(Boolean);
+      for (let i = 0; i < parts.length; i++) {
+        const p = parts[i]!;
+        if (parts.length >= 2 && /^[A-Za-z]$/.test(p) && (i > 0 || /^[A-Z]$/.test(p))) {
+          out.push(`__LETTER_${p.toUpperCase()}__`);
+        } else {
+          out.push(p);
+        }
+      }
+    } else {
+      out.push(w);
+    }
+  }
+  return out;
+}
+
+function isVerbHeteronymContext(
+  words: readonly string[],
+  wIdx: number
+): boolean {
+  if (wIdx <= 0) return false;
+  const cleanAt = (idx: number): string =>
+    idx >= 0 && idx < words.length
+      ? words[idx]!.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '')
+      : '';
+  let prevIdx = wIdx - 1;
+  let prev = cleanAt(prevIdx);
+  if ((INTERVENING_ADVERBS.has(prev) || (prev.length > 4 && prev.endsWith('ly'))) && prevIdx >= 1) {
+    prevIdx--;
+    prev = cleanAt(prevIdx);
+  }
+  if (MODAL_AND_AUX_TRIGGERS.has(prev)) return true;
+  if (prev === 'to') {
+    const beforeTo = cleanAt(prevIdx - 1);
+    const nextW = cleanAt(wIdx + 1);
+    if (!PREPOSITIONAL_TO_PRECEDERS.has(beforeTo) && OBJECT_NP_STARTERS.has(nextW)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const NON_VERBAL_PRECEDING_WORDS: ReadonlySet<string> = new Set([
+  'to', 'for', 'with', 'from', 'of', 'in', 'on', 'at', 'by', 'as', 'into', 'onto',
+  'about', 'without', 'within', 'between', 'among', 'before', 'after', 'under', 'over',
+  'against', 'through', 'around', 'across', 'behind', 'beyond', 'below', 'above', 'upon',
+  'and', 'or', 'but', 'than', 'if', 'not', 'is', 'are', 'was', 'were', 'be', 'been',
+]);
+
+function wordStartsWithVowelSound(rawNextWord: string): boolean {
+  const stripped = rawNextWord.replace(/^[/[\]]+|[/[\]]+$/g, '');
+  if (!stripped) return false;
+
+  const ext = resolveExternalEnglishG2P(stripped);
+  if (ext !== null) {
+    const extSyls = parseExternalG2PResult(ext, stripped);
+    if (extSyls.length > 0) {
+      return (extSyls[0].onset?.length ?? 0) === 0;
+    }
+  }
+
+  const lower = stripped.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
+  if (!lower) return false;
+  const arpa = Object.hasOwn(ENGLISH_LEXICON, lower)
+    ? ENGLISH_LEXICON[lower]
+    : fallbackEnglishWordToArpabet(lower);
+  if (!arpa) return /^[aeiou]/.test(lower);
+  const firstPhone = arpa.trim().split(/\s+/)[0].replace(/[012]$/, '');
+  return ARPABET_VOWELS.has(firstPhone);
+}
+
+function getBoundaryPauseSec(punctPiece: string): number {
+  if (/[?？\n]/.test(punctPiece)) return 0.360;
+  if (/[.。!！]/.test(punctPiece)) return 0.350;
+  if (/[;；]/.test(punctPiece)) return 0.285;
+  if (punctPiece.includes('/')) return 0.255;
+  return 0.245;
+}
+
 export function parseEnglishSequence(input: EnglishInputLike): ParsedEnglishToken[] {
   let rawStr = '';
   let displayWordsHint: string[] = [];
@@ -581,28 +735,36 @@ export function parseEnglishSequence(input: EnglishInputLike): ParsedEnglishToke
         }
       }
       if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
-        const isSlash = piece.includes('/');
-        const isMajor = /[.。?!？！\n;；]/.test(piece);
-        tokens.push({ kind: 'pause', durationSec: isSlash ? 0.175 : isMajor ? 0.170 : 0.135 });
+        tokens.push({ kind: 'pause', durationSec: getBoundaryPauseSec(piece) });
       }
       continue;
     }
 
-    const words = piece
+    const rawPieceWords = piece
       .trim()
       .split(/\s+/)
       .filter(Boolean);
-    if (words.length === 0) continue;
+    if (rawPieceWords.length === 0) continue;
 
-    if (forceArpabetMode || (!forceIpaMode && isArpabetSpan(words))) {
+    if (forceArpabetMode || (!forceIpaMode && isArpabetSpan(rawPieceWords))) {
       const hint = hintWordCursor < displayWordsHint.length ? [displayWordsHint[hintWordCursor++]] : [];
-      const syls = parseArpabetTokens(words, hint);
+      const syls = parseArpabetTokens(rawPieceWords, hint);
       tokens.push(...syls);
       continue;
     }
 
-    const isConnectedClause = words.length >= 2;
     const isIpaClause = forceIpaMode || IPA_SPECIAL_RE.test(piece) || /^[/[]/.test(rawStr.trim());
+    const normalizedPiece = isIpaClause ? piece : preprocessInlineEnglishSymbols(piece);
+    const words = isIpaClause
+      ? rawPieceWords
+      : expandHyphenatedWords(normalizedPiece.trim().split(/\s+/).filter(Boolean));
+    if (words.length === 0) continue;
+
+    const isConnectedClause = words.length >= 2;
+    const clauseHasLower = /[a-z]/.test(piece);
+    const enableLongClauseChunking = !isIpaClause && words.length >= 12;
+    let wordsSinceBreak = 0;
+    const clauseTokenStart = tokens.length;
 
     for (let wIdx = 0; wIdx < words.length; wIdx++) {
       const rawW = words[wIdx];
@@ -617,8 +779,41 @@ export function parseEnglishSequence(input: EnglishInputLike): ParsedEnglishToke
         continue;
       }
 
-      const lower = stripped.toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '');
+      const letterTokenMatch = stripped.match(/^__LETTER_([A-Za-z])__$/);
+      if (letterTokenMatch) {
+        const ch = letterTokenMatch[1]!.toLowerCase();
+        const letterArpa = ENGLISH_LETTER_NAMES[ch] || 'EY1';
+        const disp =
+          hintWordCursor < displayWordsHint.length
+            ? displayWordsHint[hintWordCursor++]
+            : letterTokenMatch[1]!.toUpperCase();
+        tokens.push(...parseArpabetString(letterArpa, disp));
+        wordsSinceBreak++;
+        continue;
+      }
+
+      const cleanAlpha = stripped.replace(/^[^A-Za-z0-9']+|[^A-Za-z0-9']+$/g, '');
+      const lower = cleanAlpha.toLowerCase();
       if (!lower) continue;
+
+      if (
+        enableLongClauseChunking &&
+        wordsSinceBreak >= 3 &&
+        words.length - wIdx >= 3 &&
+        tokens.length > clauseTokenStart &&
+        tokens[tokens.length - 1].kind !== 'pause'
+      ) {
+        if (LONG_CLAUSE_STRONG_BREAKS.has(lower)) {
+          tokens.push({ kind: 'pause', durationSec: 0.084 });
+          wordsSinceBreak = 0;
+        } else if (wordsSinceBreak >= 5 && LONG_CLAUSE_PREDICATE_BREAKS.has(lower)) {
+          tokens.push({ kind: 'pause', durationSec: 0.074 });
+          wordsSinceBreak = 0;
+        } else if (wordsSinceBreak >= 6 && (lower === 'and' || lower === 'but' || lower === 'or')) {
+          tokens.push({ kind: 'pause', durationSec: 0.076 });
+          wordsSinceBreak = 0;
+        }
+      }
 
       const disp =
         hintWordCursor < displayWordsHint.length ? displayWordsHint[hintWordCursor++] : stripped;
@@ -629,41 +824,125 @@ export function parseEnglishSequence(input: EnglishInputLike): ParsedEnglishToke
         const extSyls = parseExternalG2PResult(extRes, disp);
         if (extSyls.length > 0) {
           tokens.push(...extSyls);
+          wordsSinceBreak++;
           continue;
         }
       }
 
-      // Priority 2: Built-in function-word weak forms, lexicon, morphophonemic inflections, and rule G2P
+      // Priority 2: Connected-speech reductions, lexicon, morphophonemic inflections, and rule G2P
       let arpa: string | null = null;
       const isClauseFinal = wIdx === words.length - 1;
-      if (isConnectedClause && !isClauseFinal && Object.hasOwn(FUNCTION_WEAK_FORMS, lower)) {
-        if (lower === 'the' || lower === 'to') {
-          let nextStartsWithVowel = false;
-          if (wIdx + 1 < words.length) {
-            const nextClean = words[wIdx + 1].toLowerCase().replace(/[^a-z]/g, '');
-            const nextLex = Object.hasOwn(ENGLISH_LEXICON, nextClean) ? ENGLISH_LEXICON[nextClean] : null;
-            if (nextLex) {
-              const firstSym = nextLex.split(/\s+/)[0].replace(/[012]$/, '');
-              nextStartsWithVowel = ARPABET_VOWELS.has(firstSym);
-            } else {
-              nextStartsWithVowel = /^[aeiou]/.test(nextClean);
-            }
-          }
-          if (lower === 'the' && nextStartsWithVowel) arpa = 'DH IY0';
-          else if (lower === 'to' && nextStartsWithVowel) arpa = 'T UW0';
-          else arpa = FUNCTION_WEAK_FORMS[lower];
+
+      if (isConnectedClause && Object.hasOwn(CONNECTED_LEXICAL_REDUCTIONS, lower)) {
+        arpa = CONNECTED_LEXICAL_REDUCTIONS[lower];
+      } else if (isConnectedClause && !isClauseFinal && Object.hasOwn(FUNCTION_WEAK_FORMS, lower)) {
+        const nextStartsWithVowel =
+          wIdx + 1 < words.length ? wordStartsWithVowelSound(words[wIdx + 1]) : false;
+        const prevClean =
+          wIdx > 0 ? words[wIdx - 1].toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '') : '';
+        const prevSyl =
+          tokens.length > clauseTokenStart && tokens[tokens.length - 1].kind === 'syllable'
+            ? tokens[tokens.length - 1]
+            : null;
+        const prevCoda = prevSyl?.coda ?? [];
+        const prevEndedVowelOrRhotic = Boolean(
+          prevSyl &&
+            (prevCoda.length === 0 ||
+              prevCoda[prevCoda.length - 1] === 'R' ||
+              prevSyl.nucleus === 'ER' ||
+              prevSyl.nucleus === 'AXR')
+        );
+
+        const nextClean =
+          wIdx + 1 < words.length
+            ? words[wIdx + 1].toLowerCase().replace(/^[^a-z0-9']+|[^a-z0-9']+$/g, '')
+            : '';
+        const isWhCopulaBeforeFinalPronoun =
+          lower === 'are' &&
+          wIdx === 1 &&
+          words.length === 3 &&
+          WH_QUESTION_WORDS.has(prevClean) &&
+          (nextClean === 'you' || nextClean === 'we' || nextClean === 'they');
+
+        if (isWhCopulaBeforeFinalPronoun) {
+          arpa = 'AA1 R';
+        } else if (wIdx === 0 && lower === 'are') {
+          arpa = 'AA2 R';
+        } else if (
+          lower === 'are' &&
+          (CLEAR_COPULA_PRECEDING_WORDS.has(prevClean) || prevEndedVowelOrRhotic)
+        ) {
+          arpa = 'AA2 R';
+        } else if (wIdx === 0 && lower === 'can') {
+          arpa = 'K AE0 N';
+        } else if (wIdx === 0 && lower === 'do') {
+          arpa = 'D UW0';
+        } else if (lower === 'the' && nextStartsWithVowel) {
+          arpa = 'DH IY0';
+        } else if (lower === 'to' && nextStartsWithVowel) {
+          arpa = 'T UW0';
+        } else if (lower === 'into' && nextStartsWithVowel) {
+          arpa = 'IH0 N T UW0';
+        } else if (lower === 'do' && nextStartsWithVowel) {
+          arpa = 'D UW0';
         } else {
           arpa = FUNCTION_WEAK_FORMS[lower];
         }
-      } else if (Object.hasOwn(ENGLISH_LEXICON, lower)) {
-        arpa = ENGLISH_LEXICON[lower];
-      } else {
-        arpa = fallbackEnglishWordToArpabet(lower);
+      } else if (
+        isConnectedClause &&
+        isClauseFinal &&
+        wIdx >= 1 &&
+        (Object.hasOwn(CLAUSE_FINAL_ENCLITIC_PRONOUNS, lower) ||
+          lower === 'we' ||
+          lower === 'they')
+      ) {
+        const prevClean = words[wIdx - 1].toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '');
+        const firstClean = words[0].toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '');
+        const isWhCopulaEnclitic =
+          wIdx === 2 &&
+          words.length === 3 &&
+          prevClean === 'are' &&
+          WH_QUESTION_WORDS.has(firstClean) &&
+          (lower === 'you' || lower === 'we' || lower === 'they');
+        let clauseHasPrimaryStress = false;
+        for (let k = clauseTokenStart; k < tokens.length; k++) {
+          if (tokens[k].kind === 'syllable' && tokens[k].stress === 1) {
+            clauseHasPrimaryStress = true;
+            break;
+          }
+        }
+        if (isWhCopulaEnclitic) {
+          arpa = FUNCTION_WEAK_FORMS[lower];
+        } else if (
+          Object.hasOwn(CLAUSE_FINAL_ENCLITIC_PRONOUNS, lower) &&
+          clauseHasPrimaryStress &&
+          !NON_VERBAL_PRECEDING_WORDS.has(prevClean) &&
+          !WH_QUESTION_WORDS.has(prevClean)
+        ) {
+          arpa = CLAUSE_FINAL_ENCLITIC_PRONOUNS[lower];
+        }
+      }
+
+      if (arpa === null) {
+        if (Object.hasOwn(VERB_HETERONYMS, lower) && isVerbHeteronymContext(words, wIdx)) {
+          arpa = VERB_HETERONYMS[lower]!;
+        } else if (
+          /^[A-Z]{2,5}$/.test(cleanAlpha) &&
+          (KNOWN_ACRONYMS.has(lower) || !/[AEIOUY]/.test(cleanAlpha) || clauseHasLower) &&
+          !Object.hasOwn(ENGLISH_LEXICON, lower)
+        ) {
+          arpa = fallbackEnglishWordToArpabet(cleanAlpha);
+        } else if (Object.hasOwn(ENGLISH_LEXICON, lower)) {
+          arpa = ENGLISH_LEXICON[lower];
+        } else {
+          arpa = fallbackEnglishWordToArpabet(clauseHasLower ? cleanAlpha : lower);
+        }
       }
 
       if (!arpa) continue;
       const syls = parseArpabetString(arpa, disp);
       tokens.push(...syls);
+      wordsSinceBreak++;
     }
   }
 

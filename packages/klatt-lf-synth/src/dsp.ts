@@ -10,7 +10,18 @@ export {
   synthesizeFromPlan,
 } from './dsp/index.js';
 
+export {
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+  resolveVoiceGender,
+} from './dsp/voices.js';
+
 export type {
+  VoiceGender,
+  PhoneticsVoice,
+  VoiceProfile,
   PhoneticsPrinciples,
   SynthesisKnot,
   StopClosureInterval,

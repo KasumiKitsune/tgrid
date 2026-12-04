@@ -173,26 +173,28 @@ export function makeDualScaleTrack(
 ): Float64Array {
   const raw = pchipEval(ts, ys, numSamples, sr);
   if (mode === 'fast') {
-    return gaussianSmooth3Pass(raw, 0.0020 * sr, scratchA, scratchB);
+    return gaussianSmooth3Pass(raw, 0.0018 * sr, scratchA, scratchB);
   }
   if (mode === 'pitch') {
-    return gaussianSmooth3Pass(raw, 0.0235 * sr, scratchA, scratchB);
+    return gaussianSmooth3Pass(raw, 0.0215 * sr, scratchA, scratchB);
   }
   if (mode === 'formant') {
-    const slow = gaussianSmooth3Pass(raw, 0.0110 * sr, scratchA, scratchB);
+    // Crisp tongue/lips biomechanical responsiveness at consonant-vowel loci & Japanese [ɾ] taps
+    // while keeping steady vowel interiors silky smooth
+    const slow = gaussianSmooth3Pass(raw, 0.0094 * sr, scratchA, scratchB);
     if (!fastLandmarks || !lmMask) {
       return slow;
     }
-    const mediumFast = gaussianSmooth3Pass(raw, 0.0048 * sr, scratchA, scratchB);
+    const mediumFast = gaussianSmooth3Pass(raw, 0.0038 * sr, scratchA, scratchB);
     for (let i = 0; i < numSamples; i++) {
-      const w = 0.55 * lmMask[i];
+      const w = 0.66 * lmMask[i];
       slow[i] = slow[i] * (1.0 - w) + mediumFast[i] * w;
     }
     return slow;
   }
 
-  const fastSigma = 0.0022 * sr;
-  const slowSigma = 0.0125 * sr;
+  const fastSigma = 0.002 * sr;
+  const slowSigma = 0.0108 * sr;
   const slow = gaussianSmooth3Pass(raw, slowSigma, scratchA, scratchB);
   if (!fastLandmarks || !lmMask) {
     return slow;

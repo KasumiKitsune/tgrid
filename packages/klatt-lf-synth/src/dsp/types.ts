@@ -2,6 +2,32 @@
  * klatt-lf-synth — Public & Internal Type Definitions for the Physical DSP Kernel
  */
 
+export type VoiceGender = 'female' | 'male';
+
+export type PhoneticsVoice =
+  | 'female'
+  | 'female_warm'
+  | 'female_bright'
+  | 'male'
+  | 'male_bright'
+  | 'male_deep';
+
+export interface VoiceProfile {
+  readonly id: PhoneticsVoice;
+  readonly gender: VoiceGender;
+  readonly labelZh: string;
+  readonly labelEn: string;
+  readonly f0Scale: number;
+  readonly f0SpanMul: number;
+  readonly formantScale: readonly [number, number, number, number];
+  readonly highFormantScale: number;
+  readonly bwScale: readonly [number, number, number, number];
+  readonly rdOffset: number;
+  readonly chestBodyMul: number;
+  readonly presenceDbOffset: number;
+  readonly larynxCoupling: number;
+}
+
 export interface PhoneticsPrinciples {
   openPhaseBreath: boolean;
   fastLandmarks: boolean;
@@ -40,7 +66,7 @@ export interface StopClosureInterval {
 
 export interface SynthesisPlan {
   duration: number;
-  voice: 'female' | 'male';
+  voice: PhoneticsVoice;
   f0Ref: number;
   vtScale: number;
   seed: number;

@@ -8,6 +8,8 @@ import type { JapaneseLexiconResolver, JapaneseLexiconResult } from './types.js'
 export interface TokyoAccentLexiconEntry {
   accent?: number;
   finalWa?: boolean;
+  finalE?: boolean;
+  isCopula?: boolean;
   split?: readonly string[];
 }
 
@@ -169,6 +171,41 @@ export const JAPANESE_KANJI_GLOBAL_RE = /\p{Script=Han}/gu;
 const EXPLICIT_ACCENT_MARKER_RE = /['’↓＼˥*=]/;
 
 export const KANJI_PHRASE_REPLACEMENTS: readonly (readonly [string, string])[] = Object.freeze([
+  ['科学者', "かが'くしゃ"],
+  ['科学', "か'がく"],
+  ['作りました', "つくりま'した"],
+  ['作ります', "つくりま'す"],
+  ['食べませんか', "たべませ'んか"],
+  ['飲みませんか', "のみませ'んか"],
+  ['行きませんか', "いきませ'んか"],
+  ['複雑な', 'ふくざつ=な'],
+  ['複雑', 'ふくざつ='],
+  ['実験', 'じっけ=ん'],
+  ['資料', "し'りょう"],
+  ['一緒に', 'いっしょ=に'],
+  ['一緒', 'いっしょ='],
+  ['比べて', 'くらべ=て'],
+  ['比べる', 'くらべ=る'],
+  ['買った', 'かった='],
+  ['買う', 'かう='],
+  ['持って', "も'って"],
+  ['持つ', "も'つ"],
+  ['降りました', "ふりま'した"],
+  ['降る', "ふ'る"],
+  ['前に', "ま'えに"],
+  ['近く', "ちか'く"],
+  ['近い', "ちか'い"],
+  ['甘い', 'あまい='],
+  ['三つ', "みっつ'"],
+  ['一つ', "ひと'つ"],
+  ['二つ', "ふた'つ"],
+  ['四つ', "よっつ'"],
+  ['五つ', "いつ'つ"],
+  ['鏡', "かがみ'"],
+  ['蟹', 'かに='],
+  ['作る', "つく'る"],
+  ['前', "ま'え"],
+  ['百', "ひゃ'く"],
   ['おはようございます', "おはよ=う ございま'す"],
   ['ありがとうございます', "あり'がとう ございま'す"],
   ['ありがとうございました', "あり'がとう ございま'した"],
@@ -176,26 +213,95 @@ export const KANJI_PHRASE_REPLACEMENTS: readonly (readonly [string, string])[] =
   ['こんばんは', 'こんばんは='],
   ['いい天気ですね', "い'い て'んきですね"],
   ['いい天気', "い'い て'んき"],
+  ['好きでした', "すき'でした"],
+  ['好きです', "すき'です"],
+  ['いいです', "い'いです"],
+  ['元気です', "げ'んきです"],
+  ['綺麗です', "き'れいです"],
+  ['静かです', "し'ずかです"],
+  ['富士山', "ふ'じさん"],
+  ['新幹線', "しんか'んせん"],
+  ['日本語', 'にほんご='],
+  ['咲きました', "さきま'した"],
+  ['咲きます', "さきま'す"],
+  ['行きました', "いきま'した"],
+  ['行きます', "いきま'す"],
+  ['来ました', "きま'した"],
+  ['来ます', "きま'す"],
+  ['食べました', "たべま'した"],
+  ['食べます', "たべま'す"],
+  ['飲みました', "のみま'した"],
+  ['飲みます', "のみま'す"],
+  ['見ました', "みま'した"],
+  ['見ます', "みま'す"],
+  ['美味しい', "おいし'い"],
+  ['新しい', "あたらし'い"],
+  ['暖かい', "あたたか'い"],
+  ['涼しい', "すずし'い"],
+  ['大きい', "おおき'い"],
+  ['小さい', "ちいさ'い"],
+  ['大好き', "だ'いすき"],
+  ['友達', 'ともだち='],
+  ['家族', "か'ぞく"],
+  ['会社', 'かいしゃ='],
+  ['仕事', 'しごと='],
+  ['音楽', "お'んがく"],
+  ['映画', 'えいが='],
   ['天気', "て'んき"],
   ['元気', "げ'んき"],
   ['先生', "せんせ'い"],
   ['学生', 'がくせい='],
-  ['日本語', 'にほんご='],
   ['東京', 'とうきょう='],
-  ['新幹線', "しんか'んせん"],
-  ['行きます', "いきま'す"],
-  ['咲きました', "さきま'した"],
   ['綺麗', "き'れい"],
+  ['静か', "し'ずか"],
+  ['有名', 'ゆうめい='],
   ['桜', 'さくら='],
   ['散歩', 'さんぽ='],
-  ['案内', 'あんない='],
+  ['案内', "あんな'い"],
   ['日本', "にほ'ん"],
   ['今日', "きょ'う"],
   ['明日', "あした'"],
   ['毎日', "ま'いにち"],
   ['大学', 'だいがく='],
   ['電車', 'でんしゃ='],
+  ['雑誌', 'ざっし='],
+  ['作家', 'さっか='],
+  ['切手', 'きって='],
+  ['切符', 'きっぷ='],
+  ['来て', "き'て"],
+  ['来た', 'きた='],
+  ['来る', "く'る"],
+  ['行く', 'いく='],
+  ['見る', "み'る"],
+  ['食べる', "たべ'る"],
+  ['飲む', "の'む"],
+  ['咲く', 'さく='],
+  ['高い', "たか'い"],
+  ['暑い', "あつ'い"],
+  ['寒い', "さむ'い"],
+  ['津波', 'つなみ='],
+  ['地図', "ち'ず"],
+  ['七時', "しちじ'"],
   ['好き', "すき'"],
+  ['私', 'わたし='],
+  ['僕', "ぼ'く"],
+  ['心', "こころ'"],
+  ['空', "そ'ら"],
+  ['花', "はな'"],
+  ['山', "やま'"],
+  ['川', "かわ'"],
+  ['海', "う'み"],
+  ['風', 'かぜ='],
+  ['雪', "ゆき'"],
+  ['月', "つき'"],
+  ['水', 'みず='],
+  ['お茶', 'おちゃ='],
+  ['駅', "え'き"],
+  ['車', 'くるま='],
+  ['今', "い'ま"],
+  ['朝', "あ'さ"],
+  ['昼', "ひる'"],
+  ['夜', "よ'る"],
   ['春', "は'る"],
   ['夏', "なつ'"],
   ['秋', "あ'き"],
@@ -205,6 +311,7 @@ export const KANJI_PHRASE_REPLACEMENTS: readonly (readonly [string, string])[] =
   ['箸', "は'し"],
   ['橋', "はし'"],
   ['端', 'はし='],
+  ['坂', "さか'"],
   ['柿', 'かき='],
   ['牡蠣', "か'き"],
 ] as const);
@@ -216,15 +323,74 @@ export const TOKYO_ACCENT_LEXICON: ReadonlyMap<string, TokyoAccentLexiconEntry> 
   string,
   TokyoAccentLexiconEntry
 >([
+  ['かがくしゃ', { accent: 3 }],
+  ['かがく', { accent: 1 }],
+  ['かがみ', { accent: 3 }],
+  ['かに', { accent: 0 }],
+  ['くらべて', { accent: 0 }],
+  ['くらべる', { accent: 0 }],
+  ['ふくざつな', { accent: 0 }],
+  ['ふくざつ', { accent: 0 }],
+  ['じっけん', { accent: 0 }],
+  ['しりょう', { accent: 1 }],
+  ['みっつ', { accent: 3 }],
+  ['ひとつ', { accent: 2 }],
+  ['ふたつ', { accent: 3 }],
+  ['つくりました', { accent: 4 }],
+  ['つくります', { accent: 4 }],
+  ['つくる', { accent: 2 }],
+  ['かった', { accent: 0 }],
+  ['もって', { accent: 1 }],
+  ['いっしょに', { accent: 0 }],
+  ['いっしょ', { accent: 0 }],
+  ['ふる', { accent: 1 }],
+  ['まえに', { accent: 1 }],
+  ['まえ', { accent: 1 }],
+  ['ちかく', { accent: 2 }],
+  ['ちかくで', { accent: 2 }],
+  ['あまい', { accent: 0 }],
+  ['たべませんか', { accent: 4 }],
+  ['てすと', { accent: 1 }],
+  ['てすとも', { accent: 1 }],
+  ['きゃんせる', { accent: 1 }],
+  ['ぱーせんと', { accent: 3 }],
+  ['ひゃく', { accent: 2 }],
+  ['しました', { accent: 3 }],
+  ['になりました', { accent: 4 }],
+  ['なりました', { accent: 3 }],
+  ['あしたの', { accent: 0 }],
+  ['はしの', { accent: 2 }],
+  ['あめが', { accent: 1 }],
+  ['あめを', { accent: 0 }],
   ['こんにちは', { accent: 0, finalWa: true }],
   ['こんばんは', { accent: 0, finalWa: true }],
   ['わたしは', { accent: 0, finalWa: true }],
+  ['ぼくは', { accent: 1, finalWa: true }],
   ['きょうは', { accent: 1, finalWa: true }],
+  ['あしたは', { accent: 3, finalWa: true }],
   ['これは', { accent: 0, finalWa: true }],
   ['それは', { accent: 0, finalWa: true }],
+  ['あれは', { accent: 0, finalWa: true }],
+  ['ここは', { accent: 0, finalWa: true }],
+  ['そこは', { accent: 0, finalWa: true }],
+  ['てんきは', { accent: 1, finalWa: true }],
+  ['げんきは', { accent: 1, finalWa: true }],
+  ['とうきょうは', { accent: 0, finalWa: true }],
+  ['さくらは', { accent: 0, finalWa: true }],
+  ['にほんは', { accent: 2, finalWa: true }],
+  ['にほんごは', { accent: 0, finalWa: true }],
+  ['ふじさんは', { accent: 1, finalWa: true }],
+  ['では', { accent: 1, finalWa: true }],
+  ['には', { accent: 1, finalWa: true }],
+  ['とは', { accent: 1, finalWa: true }],
   ['ありがとうございます', { split: ["あり'がとう", "ございま'す"] }],
+  ['ありがとうございました', { split: ["あり'がとう", "ございま'した"] }],
+  ['おはようございます', { split: ['おはよ=う', "ございま'す"] }],
   ['さくらがきれいにさきました', { split: ['さくら=が', "き'れいに", "さきま'した"] }],
   ['とうきょうからしんかんせんでいきます', { split: ['とうきょう=から', "しんか'んせんで", "いきま'す"] }],
+  ['ふじさんととうきょうのてんきはいいです', { split: ["ふ'じさんと", 'とうきょう=の', "て'んきは", "い'いです"] }],
+  ['いいてんきですね', { split: ["い'い", "て'んきですね"] }],
+  ['いいてんきです', { split: ["い'い", "て'んきです"] }],
   ['ありがとう', { accent: 2 }],
   ['ございます', { accent: 4 }],
   ['ございました', { accent: 4 }],
@@ -232,25 +398,58 @@ export const TOKYO_ACCENT_LEXICON: ReadonlyMap<string, TokyoAccentLexiconEntry> 
   ['さようなら', { accent: 4 }],
   ['すみません', { accent: 4 }],
   ['てんきですね', { accent: 1 }],
+  ['てんきです', { accent: 1 }],
   ['てんき', { accent: 1 }],
+  ['げんきです', { accent: 1 }],
   ['げんき', { accent: 1 }],
-  ['きれい', { accent: 1 }],
+  ['きれいです', { accent: 1 }],
   ['きれいに', { accent: 1 }],
+  ['きれい', { accent: 1 }],
+  ['しずかです', { accent: 1 }],
+  ['しずかに', { accent: 1 }],
+  ['しずか', { accent: 1 }],
   ['さくら', { accent: 0 }],
   ['さくらが', { accent: 0 }],
   ['さきました', { accent: 3 }],
+  ['さきます', { accent: 3 }],
   ['いきます', { accent: 3 }],
   ['いきました', { accent: 3 }],
+  ['きます', { accent: 2 }],
+  ['きました', { accent: 2 }],
   ['たべます', { accent: 3 }],
+  ['たべました', { accent: 3 }],
   ['のみます', { accent: 3 }],
+  ['のみました', { accent: 3 }],
+  ['みます', { accent: 2 }],
+  ['みました', { accent: 2 }],
   ['しんかんせん', { accent: 3 }],
   ['しんかんせんで', { accent: 3 }],
   ['とうきょう', { accent: 0 }],
+  ['とうきょうの', { accent: 0 }],
   ['とうきょうから', { accent: 0 }],
+  ['とうきょうに', { accent: 0 }],
+  ['とうきょうへ', { accent: 0, finalE: true }],
+  ['ふじさん', { accent: 1 }],
+  ['ふじさんと', { accent: 1 }],
+  ['ふじさんが', { accent: 1 }],
+  ['ふじさんの', { accent: 1 }],
   ['にほんご', { accent: 0 }],
   ['にほん', { accent: 2 }],
+  ['にほんへ', { accent: 2, finalE: true }],
   ['せんせい', { accent: 3 }],
   ['がくせい', { accent: 0 }],
+  ['かいしゃ', { accent: 0 }],
+  ['しごと', { accent: 0 }],
+  ['ともだち', { accent: 0 }],
+  ['かぞく', { accent: 1 }],
+  ['おんがく', { accent: 1 }],
+  ['えいが', { accent: 0 }],
+  ['だいがく', { accent: 0 }],
+  ['でんしゃ', { accent: 0 }],
+  ['わたし', { accent: 0 }],
+  ['ぼく', { accent: 1 }],
+  ['はは', { accent: 1 }],
+  ['ちち', { accent: 2 }],
   ['さんぽ', { accent: 0 }],
   ['あんない', { accent: 3 }],
   ['おばさん', { accent: 0 }],
@@ -260,17 +459,51 @@ export const TOKYO_ACCENT_LEXICON: ReadonlyMap<string, TokyoAccentLexiconEntry> 
   ['おねえさん', { accent: 2 }],
   ['おにいさん', { accent: 2 }],
   ['きて', { accent: 1 }],
+  ['きた', { accent: 0 }],
   ['きって', { accent: 0 }],
+  ['きっぷ', { accent: 0 }],
   ['さか', { accent: 2 }],
   ['さっか', { accent: 0 }],
   ['ざし', { accent: 1 }],
   ['ざっし', { accent: 0 }],
   ['かき', { accent: 0 }],
   ['がき', { accent: 0 }],
+  ['ちず', { accent: 1 }],
+  ['つなみ', { accent: 0 }],
+  ['しちじ', { accent: 3 }],
+  ['そら', { accent: 1 }],
+  ['こころ', { accent: 3 }],
+  ['やま', { accent: 2 }],
+  ['かわ', { accent: 2 }],
+  ['うみ', { accent: 1 }],
+  ['はな', { accent: 2 }],
+  ['かぜ', { accent: 0 }],
+  ['ゆき', { accent: 2 }],
+  ['みず', { accent: 0 }],
+  ['おちゃ', { accent: 0 }],
+  ['えき', { accent: 1 }],
+  ['くるま', { accent: 0 }],
   ['すき', { accent: 2 }],
+  ['だいすき', { accent: 1 }],
   ['すきです', { accent: 2 }],
-  ['です', { accent: 1 }],
-  ['ですね', { accent: 1 }],
+  ['すきでした', { accent: 2 }],
+  ['いいです', { accent: 1 }],
+  ['いいでした', { accent: 1 }],
+  ['おいしい', { accent: 3 }],
+  ['あたらしい', { accent: 4 }],
+  ['おおきい', { accent: 3 }],
+  ['ちいさい', { accent: 3 }],
+  ['たかい', { accent: 2 }],
+  ['あつい', { accent: 2 }],
+  ['さむい', { accent: 2 }],
+  ['とても', { accent: 0 }],
+  ['すごく', { accent: 2 }],
+  ['すこし', { accent: 2 }],
+  ['です', { accent: 1, isCopula: true }],
+  ['でした', { accent: 1, isCopula: true }],
+  ['ですね', { accent: 1, isCopula: true }],
+  ['ですよ', { accent: 1, isCopula: true }],
+  ['ですか', { accent: 1, isCopula: true }],
   ['ます', { accent: 1 }],
   ['ました', { accent: 1 }],
   ['いい', { accent: 1 }],
@@ -285,6 +518,126 @@ export const TOKYO_ACCENT_LEXICON: ReadonlyMap<string, TokyoAccentLexiconEntry> 
   ['こーひー', { accent: 3 }],
   ['らーめん', { accent: 1 }],
 ]);
+
+/**
+ * Enclitic case, topic, binding, and conjunctive particles (sorted longest first)
+ * that attach prosodically to the preceding noun/stem within a single Accentual Phrase.
+ */
+export const ENCLITIC_PARTICLES_SORTED: readonly {
+  readonly kana: string;
+  readonly finalWa?: boolean;
+  readonly finalE?: boolean;
+  readonly flattenOdaka?: boolean;
+  readonly copula?: boolean;
+}[] = Object.freeze([
+  { kana: 'からは', finalWa: true },
+  { kana: 'までは', finalWa: true },
+  { kana: 'でした', copula: true },
+  { kana: 'ですね', copula: true },
+  { kana: 'ですよ', copula: true },
+  { kana: 'ですか', copula: true },
+  { kana: 'には', finalWa: true },
+  { kana: 'では', finalWa: true },
+  { kana: 'とは', finalWa: true },
+  { kana: 'へは', finalWa: true },
+  { kana: 'にも' },
+  { kana: 'でも' },
+  { kana: 'から' },
+  { kana: 'まで' },
+  { kana: 'より' },
+  { kana: 'だけ' },
+  { kana: 'です', copula: true },
+  { kana: 'は', finalWa: true },
+  { kana: 'へ', finalE: true },
+  { kana: 'が' },
+  { kana: 'を' },
+  { kana: 'に' },
+  { kana: 'で' },
+  { kana: 'と' },
+  { kana: 'も' },
+  { kana: 'の', flattenOdaka: true },
+  { kana: 'や' },
+  { kana: 'ね' },
+  { kana: 'よ' },
+  { kana: 'か' },
+]);
+
+const BOUNDARY_PARTICLES_AFTER_KANJI: readonly string[] = Object.freeze([
+  'からは',
+  'までは',
+  'でした',
+  'ですね',
+  'ですよ',
+  'ですか',
+  'には',
+  'では',
+  'とは',
+  'にも',
+  'でも',
+  'から',
+  'まで',
+  'より',
+  'だけ',
+  'です',
+  'が',
+  'は',
+  'を',
+  'に',
+  'へ',
+  'で',
+  'と',
+  'も',
+  'の',
+  'や',
+]);
+
+/**
+ * Resolve stem + enclitic particle prosody when a Bunsetsu word is not an atomic root
+ * in TOKYO_ACCENT_LEXICON (e.g. "てんきは", "とうきょうの", "ふじさんと", "さくらが", "がくせいです").
+ */
+export function resolveBunsetsuStemAndParticle(cleanKanaKey: string): {
+  stemEntry: TokyoAccentLexiconEntry | null;
+  stemKana: string;
+  particle: (typeof ENCLITIC_PARTICLES_SORTED)[number] | null;
+} {
+  const direct = TOKYO_ACCENT_LEXICON.get(cleanKanaKey);
+  if (direct) {
+    return { stemEntry: direct, stemKana: cleanKanaKey, particle: null };
+  }
+  for (const p of ENCLITIC_PARTICLES_SORTED) {
+    if (cleanKanaKey.length > p.kana.length + 1 && cleanKanaKey.endsWith(p.kana)) {
+      const stem = cleanKanaKey.slice(0, cleanKanaKey.length - p.kana.length);
+      const stemEntry = TOKYO_ACCENT_LEXICON.get(stem);
+      if (stemEntry && !stemEntry.split && !stemEntry.isCopula) {
+        return { stemEntry, stemKana: stem, particle: p };
+      }
+    }
+  }
+  return { stemEntry: null, stemKana: cleanKanaKey, particle: null };
+}
+
+function matchBoundaryParticleAt(str: string, pos: number): string | null {
+  const rest = katakanaToHiraganaPreserveChoon(str.slice(pos));
+  for (const p of BOUNDARY_PARTICLES_AFTER_KANJI) {
+    if (rest.startsWith(p)) {
+      return p;
+    }
+  }
+  return null;
+}
+
+function startsWithContentWord(str: string, pos: number): boolean {
+  if (pos >= str.length) return false;
+  if (JAPANESE_KANJI_RE.test(str[pos]!)) return true;
+  const restHira = katakanaToHiraganaPreserveChoon(str.slice(pos)).replace(/['’↓＼˥*=]/g, '');
+  if (restHira.length < 2) return false;
+  for (let len = Math.min(restHira.length, 8); len >= 2; len--) {
+    const sub = restHira.slice(0, len);
+    const ent = TOKYO_ACCENT_LEXICON.get(sub);
+    if (ent && !ent.isCopula) return true;
+  }
+  return false;
+}
 
 function insertAccentMarkerIntoKana(clean: string, accent: number): string {
   if (accent === 0) return `${clean}=`;
@@ -412,36 +765,118 @@ export function formatJapaneseLexiconResult(result: JapaneseLexiconResult): stri
 }
 
 export function preprocessKanjiAndSplits(raw: string): string {
-  let s = String(raw || '');
-  for (const [k, v] of KANJI_PHRASE_REPLACEMENTS_SORTED) {
-    if (!s.includes(k)) continue;
-    const kChars = Array.from(k);
-    const startsWithKanji = JAPANESE_KANJI_RE.test(kChars[0]!);
-    const endsWithKanji = JAPANESE_KANJI_RE.test(kChars[kChars.length - 1]!);
+  const src = String(raw || '');
+  if (!JAPANESE_KANJI_RE.test(src)) return src;
 
-    let out = '';
-    let pos = 0;
-    while (pos < s.length) {
-      const idx = s.indexOf(k, pos);
-      if (idx < 0) {
-        out += s.slice(pos);
-        break;
+  const chars = Array.from(src);
+  let out = '';
+  let pos = 0;
+
+  while (pos < chars.length) {
+    let matchedRep: string | null = null;
+    let matchedEnd = pos;
+
+    for (const [k, v] of KANJI_PHRASE_REPLACEMENTS_SORTED) {
+      const kChars = Array.from(k);
+      if (pos + kChars.length > chars.length) continue;
+      let same = true;
+      for (let j = 0; j < kChars.length; j++) {
+        if (chars[pos + j] !== kChars[j]) {
+          same = false;
+          break;
+        }
       }
-      const prevChar = idx > 0 ? s[idx - 1]! : '';
-      const nextChar = idx + k.length < s.length ? s[idx + k.length]! : '';
+      if (!same) continue;
+
+      const startsWithKanji = JAPANESE_KANJI_RE.test(kChars[0]!);
+      const endsWithKanji = JAPANESE_KANJI_RE.test(kChars[kChars.length - 1]!);
+      const prevChar = pos > 0 ? chars[pos - 1]! : '';
+      const nextChar = pos + kChars.length < chars.length ? chars[pos + kChars.length]! : '';
       const leftBlocked = Boolean(startsWithKanji && prevChar && JAPANESE_KANJI_RE.test(prevChar));
       const rightBlocked = Boolean(endsWithKanji && nextChar && JAPANESE_KANJI_RE.test(nextChar));
-      if (leftBlocked || rightBlocked) {
-        out += s.slice(pos, idx + 1);
-        pos = idx + 1;
-      } else {
-        out += s.slice(pos, idx) + v;
-        pos = idx + k.length;
+      if (!leftBlocked && !rightBlocked) {
+        matchedRep = v;
+        matchedEnd = pos + kChars.length;
+        break;
       }
     }
-    s = out;
+
+    if (matchedRep !== null) {
+      if (out.length > 0 && !/\s$/.test(out)) {
+        out += ' ';
+      }
+      out += matchedRep;
+      pos = matchedEnd;
+
+      // Attach trailing enclitic particle(s) onto this Bunsetsu, then insert AP boundary
+      // space if another content word immediately follows (e.g. "桜がきれいに咲きました").
+      const restStr = chars.slice(pos).join('');
+      const part = matchBoundaryParticleAt(restStr, 0);
+      if (part) {
+        const partLen = Array.from(part).length;
+        const afterPartStr = chars.slice(pos + partLen).join('');
+        out += chars.slice(pos, pos + partLen).join('');
+        pos += partLen;
+        if (afterPartStr.length > 0 && startsWithContentWord(afterPartStr, 0)) {
+          out += ' ';
+        }
+      } else if (pos < chars.length && startsWithContentWord(restStr, 0)) {
+        out += ' ';
+      }
+    } else {
+      out += chars[pos]!;
+      pos += 1;
+    }
   }
-  return s;
+
+  return out;
+}
+
+function segmentConnectedKanaBunsetsu(cleanHira: string): string[] | null {
+  const n = cleanHira.length;
+  if (n < 5) return null;
+
+  const memo = new Map<number, string[] | null>();
+
+  const solve = (idx: number): string[] | null => {
+    if (idx === n) return [];
+    if (memo.has(idx)) return memo.get(idx)!;
+
+    // Try longest stem (+ optional enclitic particle) first so compound words stay intact
+    const maxStemEnd = Math.min(n, idx + 9);
+    for (let stemEnd = maxStemEnd; stemEnd >= idx + 2; stemEnd--) {
+      const stem = cleanHira.slice(idx, stemEnd);
+      const stemEnt = TOKYO_ACCENT_LEXICON.get(stem);
+      if (!stemEnt || stemEnt.isCopula) continue;
+
+      // Option A: stem + enclitic particle (preferred Bunsetsu boundary!)
+      for (const p of ENCLITIC_PARTICLES_SORTED) {
+        const pEnd = stemEnd + p.kana.length;
+        if (pEnd <= n && cleanHira.slice(stemEnd, pEnd) === p.kana) {
+          const rest = solve(pEnd);
+          if (rest !== null) {
+            const res = [cleanHira.slice(idx, pEnd), ...rest];
+            memo.set(idx, res);
+            return res;
+          }
+        }
+      }
+
+      // Option B: standalone known lexicon word (adverb, adjective, verb, greeting)
+      const rest = solve(stemEnd);
+      if (rest !== null) {
+        const res = [stem, ...rest];
+        memo.set(idx, res);
+        return res;
+      }
+    }
+
+    memo.set(idx, null);
+    return null;
+  };
+
+  const parts = solve(0);
+  return parts && parts.length >= 2 ? parts : null;
 }
 
 export function expandKnownConnectedPhrases(word: string): readonly string[] {
@@ -449,6 +884,18 @@ export function expandKnownConnectedPhrases(word: string): readonly string[] {
   const entry = TOKYO_ACCENT_LEXICON.get(cleanHira);
   if (entry && entry.split && !EXPLICIT_ACCENT_MARKER_RE.test(word)) {
     return entry.split;
+  }
+  if (!EXPLICIT_ACCENT_MARKER_RE.test(word) && !entry) {
+    const singleBunsetsu = resolveBunsetsuStemAndParticle(cleanHira);
+    if (singleBunsetsu.stemEntry) {
+      return [word];
+    }
+    if (/^[ぁ-んー]+$/.test(cleanHira)) {
+      const segmented = segmentConnectedKanaBunsetsu(cleanHira);
+      if (segmented) {
+        return segmented;
+      }
+    }
   }
   return [word];
 }
@@ -572,6 +1019,20 @@ export function resolveSurfaceChunkToSubWords(chunk: string): string[] {
       }
       assembled += matchedText;
       pos = matchedEnd;
+
+      const restStr = chars.slice(pos).join('');
+      const part = matchBoundaryParticleAt(restStr, 0);
+      if (part) {
+        const partLen = Array.from(part).length;
+        const afterPartStr = chars.slice(pos + partLen).join('');
+        assembled += chars.slice(pos, pos + partLen).join('');
+        pos += partLen;
+        if (afterPartStr.length > 0 && startsWithContentWord(afterPartStr, 0)) {
+          assembled += ' ';
+        }
+      } else if (pos < chars.length && startsWithContentWord(restStr, 0)) {
+        assembled += ' ';
+      }
     } else {
       assembled += chars[pos]!;
       pos += 1;

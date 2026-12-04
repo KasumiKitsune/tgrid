@@ -2,6 +2,7 @@
  * klatt-lf-synth — Three-Layer English Parser (IPA + ARPAbet + External/Built-in G2P) & Syllabifier
  *
  * Implements Maximal Onset Principle syllabification, positional IPA formatting,
+ * natural punctuation boundary pause hierarchy, connected-speech function-word weakening,
  * Wh-question vs Yes/No question clause detection, and seamless integration with
  * external `registerEnglishG2P` resolvers returning ARPAbet or IPA.
  */

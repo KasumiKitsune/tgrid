@@ -7,7 +7,13 @@
  *     one-click grading with spectrogram warning overlays & clickable boundary review list
  */
 
-import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
+import {
+  DEFAULT_PRINCIPLES,
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+} from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageFrontend,
@@ -565,7 +571,7 @@ export function createPluginController() {
     };
     const replayOverrides = {
       lang: sessionLang,
-      voice: session.voice || 'female',
+      voice: isSupportedVoice(session.voice) ? session.voice : 'female',
       speed: session.speed ?? 1.0,
       noiseFloorDb: session.addAmbient ? -33 : null,
     };
@@ -628,7 +634,7 @@ export function createPluginController() {
 
   function initFromSettings(ctx) {
     const defVoice = ctx.storage.getSetting('defaultVoice', 'female');
-    state.voice = defVoice === 'male' ? 'male' : 'female';
+    state.voice = isSupportedVoice(defVoice) ? defVoice : 'female';
   }
 
   function getToneSandhi(ctx) {
@@ -862,7 +868,7 @@ export function createPluginController() {
           if (patch.lang) {
             state.lang = normalizeLang(patch.lang);
           }
-          if (patch.voice === 'male' || patch.voice === 'female') {
+          if (isSupportedVoice(patch.voice)) {
             state.voice = patch.voice;
           }
           if (typeof patch.jaDevoicing === 'boolean') {
@@ -984,7 +990,9 @@ export function createPluginController() {
     try {
       const defVoice = ctx.storage.getSetting('defaultVoice', 'female');
       const baseOverrides = { ...(quiz.overrides || {}), lang };
-      if (!baseOverrides.voice) baseOverrides.voice = defVoice === 'male' ? 'male' : 'female';
+      if (!isSupportedVoice(baseOverrides.voice)) {
+        baseOverrides.voice = isSupportedVoice(defVoice) ? defVoice : 'female';
+      }
       if (lang === 'zh') {
         baseOverrides.toneSandhi = getToneSandhi(ctx);
       } else if (lang === 'ja' && baseOverrides.devoicing === undefined) {
@@ -1470,20 +1478,33 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const selStart = hadInputFocus ? prevInput.selectionStart : null;
     const selEnd = hadInputFocus ? prevInput.selectionEnd : null;
 
+    const activeVoiceProfile = resolveVoiceProfile(s.voice);
+
     bodyEl.innerHTML = `
       <div class="psl-card">
         <div class="psl-card-head">
           <span class="psl-card-title">${renderIcon('wave', 14)} ${escapeHtml(meta.demoTitle)}</span>
-          <span class="psl-badge-info">${s.voice === 'male' ? '男声声道' : '女声声道'}</span>
+          <span class="psl-badge-info">${escapeHtml(activeVoiceProfile.labelZh)}</span>
         </div>
 
-        <div class="psl-seg is-sm" id="psl-demo-voice" role="group" aria-label="声道类型">
-          <button type="button" class="psl-seg-btn ${s.voice === 'female' ? 'is-active' : ''}" data-voice="female">
-            ${renderIcon('female', 13)}<span class="psl-seg-btn-text">女声</span>
-          </button>
-          <button type="button" class="psl-seg-btn ${s.voice === 'male' ? 'is-active' : ''}" data-voice="male">
-            ${renderIcon('male', 13)}<span class="psl-seg-btn-text">男声</span>
-          </button>
+        <div
+          id="psl-demo-voice"
+          role="group"
+          aria-label="人声音色"
+          style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;"
+        >
+          ${SUPPORTED_VOICES.map((v) => {
+            const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
+            const active = s.voice === v;
+            return `<button
+              type="button"
+              class="psl-btn psl-btn-sm psl-btn-block ${active ? 'is-active' : ''}"
+              style="padding:0 5px;gap:3px;"
+              data-voice="${escapeHtml(v)}"
+              aria-pressed="${active ? 'true' : 'false'}"
+              title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
+            >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 12)}<span class="psl-btn-text">${escapeHtml(vp.labelZh)}</span></button>`;
+          }).join('')}
         </div>
 
         <div class="psl-field">
@@ -1635,9 +1656,9 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const btnRetryDemo = bodyEl.querySelector('#psl-btn-retry-demo-tiers');
 
     voiceSeg?.addEventListener('click', (ev) => {
-      const btn = ev.target.closest('.psl-seg-btn');
+      const btn = ev.target.closest('[data-voice]');
       if (!btn || !btn.dataset.voice) return;
-      s.voice = btn.dataset.voice === 'male' ? 'male' : 'female';
+      s.voice = isSupportedVoice(btn.dataset.voice) ? btn.dataset.voice : 'female';
       render();
     });
 

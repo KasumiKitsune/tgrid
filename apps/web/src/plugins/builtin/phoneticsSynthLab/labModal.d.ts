@@ -1,5 +1,11 @@
 import type { AsyncSynthesisResult } from 'klatt-lf-synth/browser';
-import type { PhoneticsPrinciples, SynthesizePlanOptions } from 'klatt-lf-synth/dsp';
+import type {
+  PhoneticsPrinciples,
+  PhoneticsVoice,
+  SynthesizePlanOptions,
+  VoiceGender,
+  VoiceProfile
+} from 'klatt-lf-synth/dsp';
 import type {
   MultilingualCompileInput,
   MultilingualCompileOverrides,
@@ -8,12 +14,11 @@ import type {
 } from 'klatt-lf-synth/frontends';
 import type {
   MandarinCompileOverrides,
-  MandarinGroundTruth,
-  PhoneticsVoice
+  MandarinGroundTruth
 } from 'klatt-lf-synth/frontends/mandarin';
 import type { Disposable, PluginContext, PluginMutationResult } from '../../types';
 
-export type { PhoneticsLanguage };
+export type { PhoneticsLanguage, PhoneticsVoice, VoiceGender, VoiceProfile };
 
 export interface LabLangDraft {
   rawInput: string;
@@ -38,7 +43,7 @@ export declare function synthesizeUtteranceAsync(
 
 export declare function getLanguageF0RefBase(
   lang: PhoneticsLanguage | string,
-  voice: PhoneticsVoice | string
+  voice?: PhoneticsVoice | string | null
 ): number;
 
 export declare function bindUtteranceControls(options: {

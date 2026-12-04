@@ -7,13 +7,15 @@ import { generateGaussianNoise } from './glottalLf.js';
 import {
   TWO_PI,
   biquadCoeffsHPF,
+  biquadCoeffsHighShelf,
   biquadCoeffsLPF,
+  biquadCoeffsPeakEQ,
   clamp,
   runBandpass,
   runBiquad,
 } from './resonators.js';
 import { gaussianSmooth3Pass } from './trajectory.js';
-import type { MasteringChainParams, StopClosureInterval } from './types.js';
+import type { MasteringChainParams, StopClosureInterval, VoiceProfile } from './types.js';
 
 // ---------------------------------------------------------------------------
 // O(N) Monotonic Deque 5 ms Lookahead Peak Limiter
@@ -67,7 +69,7 @@ export function applyLookaheadLimiter(
     peakNeed[i] = rawNeed[deq[head]];
   }
 
-  const smoothNeed = gaussianSmooth3Pass(peakNeed, 0.0014 * sr, scratchA, scratchB);
+  const smoothNeed = gaussianSmooth3Pass(peakNeed, 0.0016 * sr, scratchA, scratchB);
   const hardCeil = Math.pow(10.0, -0.35 / 20.0);
   for (let i = 0; i < n; i++) {
     const g = smoothNeed[i] > 1.0 ? smoothNeed[i] : 1.0;
@@ -90,7 +92,9 @@ export function applyFrameRmsLeveling(
   avArr: Float64Array | null = null
 ): number {
   const n = voicedBody.length;
-  const targetRms = Math.pow(10.0, -11.6 / 20.0);
+  // Studio broadcast headroom (-14.5 dBFS active voiced RMS):
+  // preserves ~14.5-16 dB natural human speech Crest Factor without limiter squashing!
+  const targetRms = Math.pow(10.0, -14.5 / 20.0);
 
   // Voicing gate: pure voiceless/whispered breath (av == 0) must NEVER be boosted 40x to full-scale noise
   let voicedCount = 0;
@@ -99,7 +103,7 @@ export function applyFrameRmsLeveling(
       if (avArr[i] > 0.12) voicedCount++;
     }
     if (voicedCount === 0 || voicedCount / Math.max(1, n) < 0.01) {
-      return 0.25;
+      return 0.188;
     }
   }
 
@@ -108,8 +112,8 @@ export function applyFrameRmsLeveling(
     const v = voicedBody[i];
     sq[i] = v * v;
   }
-  // Wide 105 ms smoothing preserves intra-syllable teardrop arcs and natural stressed/unstressed prosody
-  const sqSmooth = gaussianSmooth3Pass(sq, 0.105 * sr, scratchA, scratchB);
+  // Wide 250 ms phrase-scale smoothing window preserves English stress vs. schwa reduction contrast
+  const sqSmooth = gaussianSmooth3Pass(sq, 0.25 * sr, scratchA, scratchB);
   const envRms = new Float64Array(n);
   let maxEnv = 0.0;
   for (let i = 0; i < n; i++) {
@@ -119,24 +123,24 @@ export function applyFrameRmsLeveling(
   }
   const ABS_VOICED_FLOOR = 1e-4;
   if (maxEnv < ABS_VOICED_FLOOR) {
-    return 0.25;
+    return 0.188;
   }
 
-  const activeThr = Math.max(ABS_VOICED_FLOOR, 0.1 * maxEnv);
+  const activeThr = Math.max(ABS_VOICED_FLOOR, 0.12 * maxEnv);
   const stride = Math.max(1, Math.round(sr * 0.002));
   const activeVals: number[] = [];
   for (let i = 0; i < n; i += stride) {
     if ((!avArr || avArr[i] > 0.12) && envRms[i] > activeThr) activeVals.push(envRms[i]);
   }
-  if (activeVals.length === 0) return 0.25;
+  if (activeVals.length === 0) return 0.188;
   activeVals.sort((a, b) => a - b);
   const medEnv = activeVals[activeVals.length >> 1];
-  const compThr = medEnv * Math.pow(10.0, -1.2 / 20.0);
+  const compThr = medEnv * Math.pow(10.0, 2.8 / 20.0);
 
   for (let i = 0; i < n; i++) {
     const e = envRms[i];
     if (e > compThr) {
-      voicedBody[i] *= Math.pow(e / compThr, -0.11);
+      voicedBody[i] *= Math.pow(e / compThr, -0.045);
     }
   }
 
@@ -155,7 +159,72 @@ export function applyFrameRmsLeveling(
     for (let i = 0; i < n; i++) voicedBody[i] *= gain;
     return targetRms;
   }
-  return 0.25;
+  return 0.188;
+}
+
+/**
+ * Program-Adaptive Anti-Masking Spectral Balance:
+ * Prevents low-mid (310-790 Hz) upward masking and broad F1 body (220-960 Hz) tilt
+ * from burying upper-formant clarity (2.4-7.5 kHz) across diverse vowel inventories
+ * while honoring each persona's intended warmth vs. presence (`presenceDbOffset`).
+ */
+function applyAntiMaskingSpectralBalance(
+  voicedBody: Float64Array,
+  avArr: Float64Array,
+  voice: 'female' | 'male',
+  sr: number,
+  profile?: VoiceProfile
+): void {
+  const n = voicedBody.length;
+  if (n < 128) return;
+
+  const lowMid = runBandpass(voicedBody, 310.0, 790.0, sr);
+  const f1Body = runBandpass(voicedBody, 220.0, 960.0, sr);
+  const hiClar = runBandpass(voicedBody, 2400.0, Math.min(7500.0, 0.455 * sr), sr);
+
+  let lmSq = 0.0;
+  let bodySq = 0.0;
+  let hcSq = 0.0;
+  let cnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (avArr[i] > 0.2) {
+      lmSq += lowMid[i] * lowMid[i];
+      bodySq += f1Body[i] * f1Body[i];
+      hcSq += hiClar[i] * hiClar[i];
+      cnt++;
+    }
+  }
+  if (cnt < 32 || lmSq < 1e-14 || bodySq < 1e-14 || hcSq < 1e-14) return;
+
+  const presOff = clamp(profile?.presenceDbOffset ?? 0.0, -2.5, 2.5);
+  const hfScale = clamp(profile?.highFormantScale ?? 1.0, 0.85, 1.18);
+
+  const boxRatioDb = 10.0 * Math.log10(lmSq / hcSq);
+  const tiltRatioDb = 10.0 * Math.log10(bodySq / hcSq);
+  const targetBoxDiffDb = (voice === 'male' ? 16.8 : 14.0) - 0.75 * presOff;
+  const targetTiltDiffDb = (voice === 'male' ? 18.2 : 16.0) - 1.15 * presOff;
+
+  const excessBoxDb = boxRatioDb - targetBoxDiffDb;
+  const excessTiltDb = tiltRatioDb - targetTiltDiffDb;
+
+  // Strictly never lift low-mids above +0.3 dB so muddiness is never re-introduced!
+  const mudTrimDb = Math.abs(excessBoxDb) > 0.5 ? clamp(-0.34 * excessBoxDb, -2.2, 0.3) : 0.0;
+  const clarTrimDb = Math.abs(excessTiltDb) > 0.5 ? clamp(0.32 * excessTiltDb, -1.0, 2.1) : 0.0;
+
+  if (Math.abs(mudTrimDb) > 0.12) {
+    runBiquad(
+      voicedBody,
+      biquadCoeffsPeakEQ((voice === 'male' ? 460.0 : 525.0) * hfScale, sr, mudTrimDb, 0.76),
+      voicedBody
+    );
+  }
+  if (Math.abs(clarTrimDb) > 0.12 && 3200.0 < 0.44 * sr) {
+    runBiquad(
+      voicedBody,
+      biquadCoeffsHighShelf((voice === 'male' ? 2980.0 : 3320.0) * hfScale, sr, clarTrimDb, 0.62),
+      voicedBody
+    );
+  }
 }
 
 export function buildClosureMask(
@@ -166,7 +235,7 @@ export function buildClosureMask(
   const mask = new Float64Array(n);
   if (!stopClosures || stopClosures.length === 0) return mask;
   const fadeInN = Math.max(2, Math.round(0.0065 * sr));
-  const fadeOutN = Math.max(2, Math.round(0.0015 * sr));
+  const fadeOutN = Math.max(2, Math.round(0.0018 * sr));
   for (let k = 0; k < stopClosures.length; k++) {
     const cl = stopClosures[k];
     const i0 = Math.max(0, Math.floor(cl.start * sr));
@@ -190,11 +259,11 @@ export function applyCoprimeEarlyReflections(
   sr: number
 ): void {
   const n = voicedBody.length;
-  const reflSrc = runBandpass(voicedBody, 280.0, 3400.0, sr);
+  const reflSrc = runBandpass(voicedBody, 480.0, Math.min(4600.0, 0.43 * sr), sr);
   const taps = [
-    { delay: Math.round(0.0113 * sr), gain: 0.0038 },
-    { delay: Math.round(0.0197 * sr), gain: -0.0022 },
-    { delay: Math.round(0.0311 * sr), gain: 0.0014 },
+    { delay: Math.round(0.0113 * sr), gain: 0.0022 },
+    { delay: Math.round(0.0197 * sr), gain: -0.0013 },
+    { delay: Math.round(0.0311 * sr), gain: 0.0008 },
   ];
   for (let i = 0; i < n; i++) {
     let r = 0.0;
@@ -250,40 +319,47 @@ export function generateStudioAmbientNoise(n: number, sr: number, seed: number):
 
 export function applyAllPassPhaseRotator(sig: Float64Array, fRot: number, sr: number): void {
   const n = sig.length;
-  const tAp = Math.tan((Math.PI * clamp(fRot, 40, 0.4 * sr)) / sr);
+  const tAp = Math.tan((Math.PI * clamp(fRot * 0.55, 40, 0.4 * sr)) / sr);
   const a = (tAp - 1.0) / (tAp + 1.0);
-  for (let stage = 0; stage < 1; stage++) {
-    let xPrev = 0.0;
-    let yPrev = 0.0;
-    for (let i = 0; i < n; i++) {
-      const x = sig[i];
-      const y = a * x + xPrev - a * yPrev;
-      xPrev = x;
-      yPrev = y;
-      sig[i] = y;
-    }
+  let xPrev = 0.0;
+  let yPrev = 0.0;
+  for (let i = 0; i < n; i++) {
+    const x = sig[i];
+    const y = a * x + xPrev - a * yPrev;
+    xPrev = x;
+    yPrev = y;
+    sig[i] = y;
   }
 }
 
-export function runMasteringChain({
-  voicedBody,
-  closureMask,
-  avArr,
-  vStopArr,
-  openEnv,
-  scratchA,
-  scratchB,
-  voice,
-  sr,
-  seed,
-  noiseFloorDb,
-  stopClosures,
-  consonants,
-  principles,
-}: MasteringChainParams): Float64Array {
+export function runMasteringChain(
+  {
+    voicedBody,
+    closureMask,
+    avArr,
+    vStopArr,
+    openEnv,
+    scratchA,
+    scratchB,
+    voice,
+    sr,
+    seed,
+    noiseFloorDb,
+    stopClosures,
+    consonants,
+    principles,
+  }: MasteringChainParams,
+  profile?: VoiceProfile
+): Float64Array {
   const n = voicedBody.length;
+  const f0Scale = clamp(profile?.f0Scale ?? 1.0, 0.76, 1.25);
 
-  runBiquad(voicedBody, biquadCoeffsHPF(voice === 'male' ? 60.0 : 108.0, sr), voicedBody);
+  // Step 1: Persona-scaled sub-bass DC & rumble protection HPF (preserves deep H1 chest warmth)
+  const hpfCutoff = (voice === 'male' ? 58.0 : 102.0) * Math.min(1.05, f0Scale);
+  runBiquad(voicedBody, biquadCoeffsHPF(hpfCutoff, sr), voicedBody);
+
+  // Step 2: Program-adaptive anti-masking spectral balance honoring persona presenceDbOffset
+  applyAntiMaskingSpectralBalance(voicedBody, avArr, voice, sr, profile);
 
   if (!principles.unvoicedPostMix && consonants && consonants.length > 0) {
     let rawSq = 0.0;
@@ -307,23 +383,25 @@ export function runMasteringChain({
     for (let i = 0; i < n; i++) voicedBody[i] += preCons[i];
   }
 
+  // Step 3: Subtle studio early reflections
   applyCoprimeEarlyReflections(voicedBody, closureMask, sr);
 
   if (principles.allPassPhase) {
-    applyAllPassPhaseRotator(voicedBody, voice === 'male' ? 165.0 : 225.0, sr);
+    applyAllPassPhaseRotator(voicedBody, (voice === 'male' ? 165.0 : 225.0) * f0Scale, sr);
   }
 
+  // Step 4: Crisp stop-closure muting with voiced-stop voice-bar preservation
   if (stopClosures && stopClosures.length > 0) {
     for (let i = 0; i < n; i++) {
       const cm = closureMask[i];
       if (cm > 0.0) {
-        // Voiceless stop closure -> full silence; voiced stop closure (voicedStop > 0.05) -> preserve voice bar!
         const muteDepth = vStopArr[i] > 0.05 ? 0.15 * (1.0 - Math.min(1.0, vStopArr[i])) : 0.99;
         voicedBody[i] *= 1.0 - muteDepth * cm;
       }
     }
   }
 
+  // Step 5: 250 ms phrase-scale prosody-preserving loudness leveler
   const leveledVowelRms = applyFrameRmsLeveling(voicedBody, sr, scratchA, scratchB, avArr);
 
   const out = voicedBody;
@@ -339,7 +417,7 @@ export function runMasteringChain({
     );
     const airDelay = Math.round(0.0127 * sr);
     for (let i = 0; i < n; i++) {
-      const air = i >= airDelay ? consMix[i - airDelay] * 0.003 : 0.0;
+      const air = i >= airDelay ? consMix[i - airDelay] * 0.0022 : 0.0;
       out[i] += consMix[i] + air;
     }
   }
@@ -355,6 +433,7 @@ export function runMasteringChain({
     for (let i = 0; i < n; i++) out[i] += ambWarm[i] * ambGain;
   }
 
+  // Step 6: O(N) monotonic-deque 5 ms lookahead safety peak limiter
   applyLookaheadLimiter(out, sr, scratchA, scratchB);
   return out;
 }

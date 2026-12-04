@@ -1,9 +1,13 @@
 /**
  * klatt-lf-synth — English Stress-Timed Prosody & Pierrehumbert Intonation Planner
  *
- * Annotates prosodic phrases (stepping-head accents, nuclear H* accent, post-nuclear
- * L-L% tail) and evaluates smooth pitch/voice-quality contours across declarative
- * and yes/no question phrases.
+ * Implements autosegmental-metrical (Pierrehumbert) English intonation:
+ *  - Phrase-initial unstressed anacrusis soft low lead-in (-1.05 to -0.30 st)
+ *  - Arched pre-nuclear pitch accents (L+H* / H*) with early-mid vowel peak & U-shaped sagging transitions
+ *  - Non-final comma/slash continuation tune (H* L-H% gentle dip + audible continuation lift)
+ *  - Sentence-final declarative & Wh-question tune (Wh high focus + H* L-L% crisp nuclear fall,
+ *    with pre-fortis tonal compression before voiceless obstruent codas)
+ *  - Yes/No question tune (L* nuclear low scoop + continuous H-H% rising boundary)
  */
 import type { EnglishPitchSample, ParsedEnglishToken } from './types.js';
 export declare function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void;

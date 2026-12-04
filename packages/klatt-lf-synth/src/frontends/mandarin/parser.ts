@@ -166,6 +166,117 @@ function normalizeSyllableToken(rawToken: string): ParsedPinyinToken | null {
 }
 
 const HANZI_CHAR_RE = /\p{Script=Han}/u;
+const PUNCT_RUN_RE = /[\/,，、;；:：|。\.?!？！\n]+/g;
+
+/**
+ * Natural Mandarin prosodic pause hierarchy across punctuation tiers:
+ * - Enumeration comma (顿号 `、`): ~0.16s
+ * - Comma / slash / colon (`，`, `,`, `/`, `：`, `:`): ~0.24s
+ * - Semicolon (`；`, `;`): ~0.28s
+ * - Major sentence / question / exclamation (`。`, `.`, `？`, `?`, `！`, `!`, `\n`): ~0.34s
+ */
+function resolvePunctPauseSec(punct: string): number {
+  if (/[。\.?!？！\n]/.test(punct)) return 0.34;
+  if (/[;；]/.test(punct)) return 0.28;
+  if (/[,，\/:：]/.test(punct)) return 0.24;
+  if (/[、]/.test(punct)) return 0.16;
+  return 0.14;
+}
+
+/**
+ * Attach clause-boundary punctuation onto the immediately preceding syllable's `text`
+ * field (so `applyToneSandhi` can detect `?`/`？` questions and `,`/`，`/`、` continuations
+ * even after trailing pause tokens are stripped) and normalize pause durations.
+ */
+const NON_ERHUA_DISYLLABLES = new Set([
+  '女儿', '婴儿', '幼儿', '孤儿', '胎儿', '少儿', '健儿', '宠儿', '男儿', '产儿', '患儿', '弃儿', '生儿', '血儿', '儿女', '儿子', '儿童',
+]);
+
+/**
+ * Coalesce Mandarin rhotacized suffix `儿` (`dian3 + er2/er5 -> dian3r`, `hua1 + er2/er5 -> hua1r`)
+ * into a single erhua syllable while preserving lexical non-erhua words like `女儿 (nǚ ér)`.
+ */
+function coalesceErhuaTokens(tokens: ParsedPinyinToken[]): ParsedPinyinToken[] {
+  const out: ParsedPinyinToken[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i];
+    const nxt = i + 1 < tokens.length ? tokens[i + 1] : null;
+    if (
+      cur.kind === 'syllable' &&
+      nxt &&
+      nxt.kind === 'syllable' &&
+      cur.final !== 'er' &&
+      !(cur.final && cur.final.endsWith('r')) &&
+      nxt.final === 'er' &&
+      !nxt.initial &&
+      (nxt.hanzi === '儿' || nxt.tone === 5 || nxt.raw === 'er5')
+    ) {
+      const pairHz = (cur.hanzi || '') + (nxt.hanzi || '');
+      if (!(pairHz.length === 2 && NON_ERHUA_DISYLLABLES.has(pairHz))) {
+        const stemTone = cur.tone ?? 1;
+        const baseNoTone = (cur.pinyin ?? '').replace(/[0-5]$/, '');
+        const merged: ParsedPinyinToken = {
+          ...cur,
+          hanzi: cur.hanzi && nxt.hanzi ? cur.hanzi + nxt.hanzi : cur.hanzi,
+          final: `${cur.final ?? 'a'}r`,
+          pinyin: `${baseNoTone}r${stemTone}`,
+          marked: `${cur.marked ?? baseNoTone}r`,
+          text: nxt.text || cur.text,
+        };
+        out.push(merged);
+        i += 1;
+        continue;
+      }
+    }
+    out.push(cur);
+  }
+  return out;
+}
+
+function finalizeClauseBoundaries(
+  tokens: ParsedPinyinToken[],
+  rawContextText = ''
+): ParsedPinyinToken[] {
+  const rawPunctRuns = rawContextText ? rawContextText.match(PUNCT_RUN_RE) ?? [] : [];
+  // Strip leading punctuation runs that preceded the first syllable
+  const leadMatch = rawContextText.match(/^\s*[\/,，、;；:：|。\.?!？！\n]+/);
+  const effectiveRuns = leadMatch && rawPunctRuns.length > 0 ? rawPunctRuns.slice(1) : rawPunctRuns;
+
+  let pauseIdx = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== 'pause') continue;
+    const rawRun = effectiveRuns[pauseIdx] ?? '';
+    pauseIdx++;
+    const punct = rawRun.length > (tok.text?.length ?? 0) ? rawRun : (tok.text || '/');
+    tok.text = punct;
+    tok.durationSec = resolvePunctPauseSec(punct);
+    if (i > 0 && tokens[i - 1].kind === 'syllable') {
+      tokens[i - 1].text = punct;
+    }
+  }
+
+  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
+    const popped = tokens.pop();
+    if (popped?.text && tokens.length > 0 && tokens[tokens.length - 1].kind === 'syllable') {
+      tokens[tokens.length - 1].text = popped.text;
+    }
+  }
+
+  if (tokens.length > 0 && rawContextText) {
+    const trailMatch = rawContextText.match(/([\/,，、;；:：|。\.?!？！]+)\s*$/);
+    if (trailMatch) {
+      for (let k = tokens.length - 1; k >= 0; k--) {
+        if (tokens[k].kind === 'syllable') {
+          tokens[k].text = trailMatch[1];
+          break;
+        }
+      }
+    }
+  }
+
+  return coalesceErhuaTokens(tokens);
+}
 
 const ZH_DIGIT_TABLE: ReadonlyArray<readonly [string, string]> = Object.freeze([
   ['零', 'ling2'],
@@ -303,6 +414,25 @@ export const MANDARIN_NEUTRAL_TONE_WORDS: Readonly<
   怎么: ['zen3', 'me5'],
   喜欢: ['xi3', 'huan5'],
   明白: ['ming2', 'bai5'],
+  我们: ['wo3', 'men5'],
+  你们: ['ni3', 'men5'],
+  他们: ['ta1', 'men5'],
+  她们: ['ta1', 'men5'],
+  它们: ['ta1', 'men5'],
+  咱们: ['zan2', 'men5'],
+  这个: ['zhe4', 'ge5'],
+  那个: ['na4', 'ge5'],
+  这么: ['zhe4', 'me5'],
+  那么: ['na4', 'me5'],
+  觉得: ['jue2', 'de5'],
+  姑娘: ['gu1', 'niang5'],
+  裙子: ['qun2', 'zi5'],
+  柿子: ['shi4', 'zi5'],
+  孩子: ['hai2', 'zi5'],
+  桌子: ['zhuo1', 'zi5'],
+  椅子: ['yi3', 'zi5'],
+  名字: ['ming2', 'zi5'],
+  日子: ['ri4', 'zi5'],
 });
 
 let externalHanziResolver: HanziResolverFn | null = null;
@@ -330,6 +460,25 @@ const FALLBACK_NON_NEUTRAL_PHRASES = frozenNullProto<readonly string[]>({
   展览馆: ['zhan3', 'lan3', 'guan3'],
   你好: ['ni3', 'hao3'],
   世界: ['shi4', 'jie4'],
+  散步: ['san4', 'bu4'],
+  现在: ['xian4', 'zai4'],
+  今天: ['jin1', 'tian1'],
+  天气: ['tian1', 'qi4'],
+  公园: ['gong1', 'yuan2'],
+  问题: ['wen4', 'ti2'],
+  其实: ['qi2', 'shi2'],
+  容易: ['rong2', 'yi4'],
+  解决: ['jie3', 'jue2'],
+  准备: ['zhun3', 'bei4'],
+  我们: ['wo3', 'men2'],
+  你们: ['ni3', 'men2'],
+  他们: ['ta1', 'men2'],
+  她们: ['ta1', 'men2'],
+  它们: ['ta1', 'men2'],
+  咱们: ['zan2', 'men2'],
+  这个: ['zhe4', 'ge4'],
+  那个: ['na4', 'ge4'],
+  觉得: ['jue2', 'de2'],
   一个: ['yi1', 'ge4'],
   一起: ['yi1', 'qi3'],
   一天: ['yi1', 'tian1'],
@@ -338,6 +487,12 @@ const FALLBACK_NON_NEUTRAL_PHRASES = frozenNullProto<readonly string[]>({
   不是: ['bu4', 'shi4'],
   不错: ['bu4', 'cuo4'],
   银行: ['yin2', 'hang2'],
+  不行: ['bu4', 'xing2'],
+  着急: ['zhao2', 'ji2'],
+  不去: ['bu4', 'qu4'],
+  姑娘: ['gu1', 'niang2'],
+  裙子: ['qun2', 'zi3'],
+  柿子: ['shi4', 'zi3'],
   行长: ['hang2', 'zhang3'],
   音乐: ['yin1', 'yue4'],
   快乐: ['kuai4', 'le4'],
@@ -353,8 +508,8 @@ const FALLBACK_NON_NEUTRAL_PHRASES = frozenNullProto<readonly string[]>({
 });
 
 const FALLBACK_HANZI_PHRASES = frozenNullProto<readonly string[]>({
-  ...MANDARIN_NEUTRAL_TONE_WORDS,
   ...FALLBACK_NON_NEUTRAL_PHRASES,
+  ...MANDARIN_NEUTRAL_TONE_WORDS,
   看不见: ['kan4', 'bu5', 'jian4'],
   听不见: ['ting1', 'bu5', 'jian4'],
   对不起: ['dui4', 'bu5', 'qi3'],
@@ -383,27 +538,38 @@ const FALLBACK_HANZI_CHARS = frozenNullProto<string>({
   地: 'di4', 方: 'fang1', 玻: 'bo1', 璃: 'li2', 葡: 'pu2', 萄: 'tao2',
   时: 'shi2', 候: 'hou4', 什: 'shen2', 么: 'me5', 怎: 'zen3', 喜: 'xi3',
   欢: 'huan1', 明: 'ming2', 白: 'bai2', 厉: 'li4', 害: 'hai4', 他: 'ta1',
-  她: 'ta1', 它: 'ta1', 去: 'qu4', 了: 'le5', 的: 'de5', 得: 'de5',
-  说: 'shuo1', 是: 'shi4', 错: 'cuo4', 要: 'yao4', 银: 'yin2', 行: 'xing2',
-  长: 'chang2', 音: 'yin1', 乐: 'le4', 快: 'kuai4', 重: 'zhong4', 大: 'da4',
-  短: 'duan3', 春: 'chun1', 眠: 'mian2', 觉: 'jue2', 晓: 'xiao3', 处: 'chu4',
-  闻: 'wen2', 啼: 'ti2', 鸟: 'niao3', 妈: 'ma1', 爸: 'ba4', 人: 'ren2',
-  中: 'zhong1', 国: 'guo2', 学: 'xue2', 校: 'xiao4', 语: 'yu3', 合: 'he2',
-  成: 'cheng2', 实: 'shi2', 验: 'yan4', 室: 'shi4', 零: 'ling2', 二: 'er4',
-  三: 'san1', 四: 'si4', 五: 'wu3', 六: 'liu4', 七: 'qi1', 八: 'ba1',
-  九: 'jiu3', 十: 'shi2', 百: 'bai3', 千: 'qian1', 万: 'wan4', 点: 'dian3',
-  负: 'fu4', 吗: 'ma5', 呢: 'ne5', 吧: 'ba5', 啊: 'a5', 来: 'lai2',
-  及: 'ji2', 差: 'cha4', 多: 'duo1', 少: 'shao3', 小: 'xiao3', 雨: 'yu3',
-  伞: 'san3', 打: 'da3', 有: 'you3', 理: 'li3', 想: 'xiang3', 领: 'ling3',
-  导: 'dao3', 绿: 'lv4', 茶: 'cha2', 女: 'nv3', 儿: 'er2', 花: 'hua1',
-  玩: 'wan2', 趴: 'pa1', 试: 'shi4', 第: 'di4', 在: 'zai4', 和: 'he2',
-  们: 'men5', 这: 'zhe4', 那: 'na4', 里: 'li3', 外: 'wai4', 上: 'shang4',
-  下: 'xia4', 前: 'qian2', 后: 'hou4', 左: 'zuo3', 右: 'you4', 吃: 'chi1',
-  喝: 'he1', 走: 'zou3', 跑: 'pao3', 写: 'xie3', 读: 'du2', 书: 'shu1',
-  字: 'zi4', 词: 'ci2', 句: 'ju4', 话: 'hua4', 声: 'sheng1', 调: 'diao4',
-  爱: 'ai4', 家: 'jia1', 门: 'men2', 山: 'shan1', 风: 'feng1', 云: 'yun2',
-  电: 'dian4', 车: 'che1', 路: 'lu4', 桥: 'qiao2', 河: 'he2', 海: 'hai3',
-  光: 'guang1', 心: 'xin1', 手: 'shou3', 口: 'kou3', 目: 'mu4', 耳: 'er3',
+  她: 'ta1', 它: 'ta1', 咱: 'zan2', 去: 'qu4', 了: 'le5', 的: 'de5', 得: 'de5',
+  着: 'zhe5', 过: 'guo5', 说: 'shuo1', 是: 'shi4', 错: 'cuo4', 要: 'yao4',
+  银: 'yin2', 行: 'xing2', 长: 'chang2', 音: 'yin1', 乐: 'le4', 快: 'kuai4',
+  重: 'zhong4', 大: 'da4', 短: 'duan3', 春: 'chun1', 眠: 'mian2', 觉: 'jue2',
+  晓: 'xiao3', 处: 'chu4', 闻: 'wen2', 啼: 'ti2', 鸟: 'niao3', 妈: 'ma1',
+  爸: 'ba4', 人: 'ren2', 中: 'zhong1', 国: 'guo2', 学: 'xue2', 校: 'xiao4',
+  语: 'yu3', 合: 'he2', 成: 'cheng2', 实: 'shi2', 验: 'yan4', 室: 'shi4',
+  零: 'ling2', 二: 'er4', 三: 'san1', 四: 'si4', 五: 'wu3', 六: 'liu4',
+  七: 'qi1', 八: 'ba1', 九: 'jiu3', 十: 'shi2', 百: 'bai3', 千: 'qian1',
+  万: 'wan4', 点: 'dian3', 负: 'fu4', 吗: 'ma5', 呢: 'ne5', 吧: 'ba5',
+  啊: 'a5', 来: 'lai2', 及: 'ji2', 差: 'cha4', 多: 'duo1', 少: 'shao3',
+  小: 'xiao3', 雨: 'yu3', 伞: 'san3', 打: 'da3', 有: 'you3', 理: 'li3',
+  想: 'xiang3', 领: 'ling3', 导: 'dao3', 绿: 'lv4', 茶: 'cha2', 女: 'nv3',
+  儿: 'er2', 花: 'hua1', 玩: 'wan2', 趴: 'pa1', 试: 'shi4', 第: 'di4',
+  在: 'zai4', 和: 'he2', 们: 'men5', 这: 'zhe4', 那: 'na4', 里: 'li3',
+  外: 'wai4', 上: 'shang4', 下: 'xia4', 前: 'qian2', 后: 'hou4', 左: 'zuo3',
+  右: 'you4', 吃: 'chi1', 喝: 'he1', 走: 'zou3', 跑: 'pao3', 写: 'xie3',
+  读: 'du2', 书: 'shu1', 字: 'zi4', 词: 'ci2', 句: 'ju4', 话: 'hua4',
+  声: 'sheng1', 调: 'diao4', 爱: 'ai4', 家: 'jia1', 门: 'men2', 山: 'shan1',
+  风: 'feng1', 云: 'yun2', 电: 'dian4', 车: 'che1', 路: 'lu4', 桥: 'qiao2',
+  河: 'he2', 海: 'hai3', 光: 'guang1', 心: 'xin1', 手: 'shou3', 口: 'kou3',
+  目: 'mu4', 耳: 'er3', 今: 'jin1', 气: 'qi4', 真: 'zhen1', 公: 'gong1',
+  园: 'yuan2', 散: 'san4', 步: 'bu4', 现: 'xian4', 问: 'wen4', 题: 'ti2',
+  其: 'qi2', 容: 'rong2', 易: 'yi4', 解: 'jie3', 决: 'jue2', 准: 'zhun3',
+  备: 'bei4', 已: 'yi3', 经: 'jing1', 可: 'ke3', 以: 'yi3', 因: 'yin1',
+  为: 'wei4', 所: 'suo3', 如: 'ru2', 都: 'dou1', 也: 'ye3', 就: 'jiu4',
+  还: 'hai2', 给: 'gei3', 把: 'ba3', 被: 'bei4', 跟: 'gen1', 到: 'dao4',
+  智: 'zhi4', 者: 'zhe3', 坚: 'jian1', 持: 'chi2', 直: 'zhi2', 脆: 'cui4',
+  柿: 'shi4', 穿: 'chuan1', 裙: 'qun2', 姑: 'gu1', 娘: 'niang2', 站: 'zhan4',
+  安: 'an1', 静: 'jing4', 广: 'guang3', 场: 'chang3', 央: 'yang1', 仰: 'yang3',
+  望: 'wang4', 星: 'xing1', 空: 'kong1', 酒: 'jiu3', 急: 'ji2', 超: 'chao1',
+  轻: 'qing1', 量: 'liang4', 用: 'yong4', 只: 'zhi1', 橘: 'ju2', 略: 'lve4', 微: 'wei1',
 });
 
 function fallbackResolveHanziToTokens(
@@ -419,23 +585,26 @@ function fallbackResolveHanziToTokens(
     ? FALLBACK_HANZI_PHRASE_KEYS
     : FALLBACK_NON_NEUTRAL_PHRASE_KEYS;
 
-  const pushPause = (ch: string): void => {
+  const pushPause = (punctRun: string): void => {
     if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
-      const isMajor = /[。\.?!？！\n;；]/.test(ch);
-      const isComma = /[,，、]/.test(ch);
-      tokens.push({ kind: 'pause', durationSec: isMajor ? 0.33 : isComma ? 0.23 : 0.13 });
+      tokens.push({
+        kind: 'pause',
+        text: punctRun,
+        durationSec: resolvePunctPauseSec(punctRun),
+      });
     }
   };
 
   while (i < s.length) {
     const ch = s[i];
-    if (/^[\s]+$/.test(ch)) {
+    if (/^[\s]+$/.test(ch) && ch !== '\n') {
       i++;
       continue;
     }
-    if (/^[\/,，、;；|。\.?!？！\n]+$/.test(ch)) {
-      pushPause(ch);
-      i++;
+    const punctMatch = s.slice(i).match(/^[\/,，、;；:：|。\.?!？！\n]+/);
+    if (punctMatch) {
+      pushPause(punctMatch[0]);
+      i += punctMatch[0].length;
       continue;
     }
 
@@ -496,6 +665,20 @@ function fallbackResolveHanziToTokens(
         i += 3;
         continue;
       }
+      // Special fallback for 妈妈/爸爸 when lexicalNeutralTone=false
+      if (!lexicalNeutralTone && (s.startsWith('妈妈', i) || s.startsWith('爸爸', i))) {
+        const ch0 = s[i];
+        const py0 = ch0 === '妈' ? 'ma1' : 'ba4';
+        for (let k = 0; k < 2; k++) {
+          const parsed = normalizeSyllableToken(py0);
+          if (parsed) {
+            parsed.hanzi = ch0;
+            tokens.push(parsed);
+          }
+        }
+        i += 2;
+        continue;
+      }
       if (Object.hasOwn(FALLBACK_HANZI_CHARS, ch)) {
         const parsed = normalizeSyllableToken(FALLBACK_HANZI_CHARS[ch]);
         if (parsed) {
@@ -529,10 +712,7 @@ function fallbackResolveHanziToTokens(
     i++;
   }
 
-  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
-    tokens.pop();
-  }
-  return tokens;
+  return finalizeClauseBoundaries(tokens, s);
 }
 
 function resolveCitationPinyinNum(item: MandarinResolvedItemLike): string {
@@ -560,7 +740,8 @@ function resolveCitationPinyinNum(item: MandarinResolvedItemLike): string {
 
 function buildTokensFromResolvedItems(
   items: readonly MandarinResolvedItemLike[],
-  lexicalNeutralTone = true
+  lexicalNeutralTone = true,
+  rawContextText = ''
 ): ParsedPinyinToken[] {
   const tokens: ParsedPinyinToken[] = [];
   for (const it of items) {
@@ -568,9 +749,11 @@ function buildTokensFromResolvedItems(
     if (it.kind === 'pause') {
       if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
         const ch = String(it.char || '/');
-        const isMajor = /[。\.?!？！\n;；]/.test(ch);
-        const isComma = /[,，、]/.test(ch);
-        tokens.push({ kind: 'pause', durationSec: isMajor ? 0.33 : isComma ? 0.23 : 0.13 });
+        tokens.push({
+          kind: 'pause',
+          text: ch,
+          durationSec: resolvePunctPauseSec(ch),
+        });
       }
       continue;
     }
@@ -589,10 +772,7 @@ function buildTokensFromResolvedItems(
       }
     }
   }
-  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
-    tokens.pop();
-  }
-  return tokens;
+  return finalizeClauseBoundaries(tokens, rawContextText);
 }
 
 export function parsePinyinSequence(
@@ -601,13 +781,20 @@ export function parsePinyinSequence(
 ): ParsedPinyinToken[] {
   const lexicalNeutralTone = options.lexicalNeutralTone !== false;
   let rawStr = '';
+  let rawContextText = '';
   let hanziChars: string[] = [];
 
   if (typeof input === 'string') {
     rawStr = input;
+    rawContextText = input;
   } else if (input && typeof input === 'object') {
+    const maybeRaw = (input as { raw?: unknown }).raw;
+    rawContextText =
+      typeof maybeRaw === 'string' && maybeRaw.length > 0
+        ? maybeRaw
+        : String(input.text || input.input || input.pinyin || '');
     if (Array.isArray(input.items) && input.items.length > 0) {
-      return buildTokensFromResolvedItems(input.items, lexicalNeutralTone);
+      return buildTokensFromResolvedItems(input.items, lexicalNeutralTone, rawContextText);
     }
     rawStr = String(input.pinyin || input.input || input.text || '');
     if (typeof input.text === 'string') {
@@ -621,7 +808,7 @@ export function parsePinyinSequence(
     if (externalHanziResolver) {
       const resolved = externalHanziResolver(rawStr, { lexicalNeutralTone });
       if (resolved && Array.isArray(resolved.items) && resolved.items.length > 0) {
-        return buildTokensFromResolvedItems(resolved.items, lexicalNeutralTone);
+        return buildTokensFromResolvedItems(resolved.items, lexicalNeutralTone, rawStr);
       }
     }
     return fallbackResolveHanziToTokens(rawStr, lexicalNeutralTone);
@@ -630,15 +817,17 @@ export function parsePinyinSequence(
   const tokens: ParsedPinyinToken[] = [];
   const parts = rawStr
     .trim()
-    .split(/([\/,，、;；|。\.?!？！\n]+|\s+)/)
+    .split(/([\/,，、;；:：|。\.?!？！\n]+|\s+)/)
     .filter((p) => p.length > 0);
 
   for (const part of parts) {
-    if (/^[\/,，、;；|。\.?!？！\n]+$/.test(part)) {
+    if (/^[\/,，、;；:：|。\.?!？！\n]+$/.test(part)) {
       if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
-        const isMajor = /[。\.?!？！\n;；]/.test(part);
-        const isComma = /[,，、]/.test(part);
-        tokens.push({ kind: 'pause', durationSec: isMajor ? 0.33 : isComma ? 0.23 : 0.13 });
+        tokens.push({
+          kind: 'pause',
+          text: part,
+          durationSec: resolvePunctPauseSec(part),
+        });
       }
       continue;
     }
@@ -666,9 +855,7 @@ export function parsePinyinSequence(
     }
   }
 
-  while (tokens.length > 0 && tokens[tokens.length - 1].kind === 'pause') {
-    tokens.pop();
-  }
+  finalizeClauseBoundaries(tokens, rawContextText || rawStr);
 
   // Only bind hanziChars from input.text when syllable count matches 1-to-1 (prevents misaligned subtitles!)
   if (hanziChars.length > 0) {
@@ -699,7 +886,8 @@ export function decomposeFinal(
   const isRetroflex =
     initial === 'zh' || initial === 'ch' || initial === 'sh' || initial === 'r';
   const isAlveolarSib = initial === 'z' || initial === 'c' || initial === 's';
-  const isDipTone34 = surfaceTone === 3 || surfaceTone === 30 || surfaceTone === 4;
+  const isDipTone34 =
+    surfaceTone === 3 || surfaceTone === 30 || surfaceTone === 4 || surfaceTone === 40;
   const medSec = !initial ? 0.068 : initial === 'y' || initial === 'w' ? 0.022 : 0.050;
 
   if (final === 'i' && isRetroflex) return { segments: [{ v: 'zhi_ir', w: 1.0 }], coda: null };
@@ -769,10 +957,10 @@ export function decomposeFinal(
              ? { segments: [{ v: 'i', w: 0.25, fixedSec: medSec * 0.92 }, { v: 'ou_o', w: 0.34 }, { v: 'ou_u', w: 0.41 }], coda: null }
              : { segments: [{ v: 'i', w: 0.30, fixedSec: medSec }, { v: 'iu_o', w: 0.26 }, { v: 'ou_u', w: 0.44 }], coda: null },
     iou:   { segments: [{ v: 'i', w: 0.25, fixedSec: medSec * 0.92 }, { v: 'ou_o', w: 0.34 }, { v: 'ou_u', w: 0.41 }], coda: null },
-    ian:   { segments: [{ v: 'i', w: 0.25, fixedSec: medSec }, { v: 'ian_e', w: 0.75 }], coda: 'n' },
+    ian:   { segments: [{ v: 'i', w: 0.18, fixedSec: medSec * 0.56 }, { v: 'ian_e', w: 0.82 }], coda: 'n' },
     in:    { segments: [{ v: 'i', w: 1.0 }], coda: 'n' },
-    iang:  { segments: [{ v: 'i', w: 0.25, fixedSec: medSec }, { v: 'a_back', w: 0.75 }], coda: 'ng' },
-    ing:   { segments: [{ v: 'i', w: 0.56 }, { v: 'ing_tr', w: 0.44 }], coda: 'ng' },
+    iang:  { segments: [{ v: 'i', w: 0.22, fixedSec: medSec * 0.78 }, { v: 'a_back', w: 0.78 }], coda: 'ng' },
+    ing:   { segments: [{ v: 'i', w: 1.0 }], coda: 'ng' },
     iong:  { segments: [{ v: 'v', w: 0.25, fixedSec: medSec * 0.92 }, { v: 'ong_u', w: 0.75 }], coda: 'ng' },
 
     ua:    { segments: [{ v: 'u', w: 0.26, fixedSec: medSec }, { v: 'a_mid', w: 0.74 }], coda: null },
@@ -796,6 +984,77 @@ export function decomposeFinal(
   });
 
   if (Object.hasOwn(map, final)) return map[final];
+
+  // Dynamic Putonghua Erhua rhotacized finals (-r): drop -n / -i offglide and plunge F3 to 1550-1720 Hz (`er_r`)
+  if (final.length >= 2 && final.endsWith('r') && final !== 'er') {
+    const stem = final.slice(0, -1);
+    const fastMed = medSec * 0.52;
+    if (stem === 'ian') {
+      return { segments: [{ v: 'i', w: 0.16, fixedSec: fastMed }, { v: 'ian_e', w: 0.38 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'van') {
+      return { segments: [{ v: 'v', w: 0.18, fixedSec: fastMed }, { v: 'yuan_e', w: 0.38 }, { v: 'er_r', w: 0.44 }], coda: null };
+    }
+    if (stem === 'uan' || stem === 'uai' || stem === 'ua') {
+      return { segments: [{ v: 'u', w: 0.18, fixedSec: fastMed }, { v: 'er_a', w: 0.38 }, { v: 'er_r', w: 0.44 }], coda: null };
+    }
+    if (stem === 'ia') {
+      return { segments: [{ v: 'i', w: 0.18, fixedSec: fastMed }, { v: 'er_a', w: 0.38 }, { v: 'er_r', w: 0.44 }], coda: null };
+    }
+    if (stem === 'an' || stem === 'ai' || stem === 'a') {
+      return { segments: [{ v: 'er_a', w: 0.52 }, { v: 'er_r', w: 0.48 }], coda: null };
+    }
+    if (stem === 'ao') {
+      return { segments: [{ v: 'a_back', w: 0.44 }, { v: 'u_off', w: 0.18 }, { v: 'er_r', w: 0.38 }], coda: null };
+    }
+    if (stem === 'iao') {
+      return { segments: [{ v: 'i', w: 0.16, fixedSec: fastMed }, { v: 'a_back', w: 0.38 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'ou') {
+      return { segments: [{ v: 'ou_o', w: 0.48 }, { v: 'er_r', w: 0.52 }], coda: null };
+    }
+    if (stem === 'iu' || stem === 'iou') {
+      return { segments: [{ v: 'i', w: 0.18, fixedSec: fastMed }, { v: 'ou_o', w: 0.36 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'i' || stem === 'in') {
+      if (isRetroflex || isAlveolarSib) {
+        return { segments: [{ v: 'er_e', w: 0.46 }, { v: 'er_r', w: 0.54 }], coda: null };
+      }
+      return { segments: [{ v: 'i', w: 0.30, fixedSec: fastMed }, { v: 'er_e', w: 0.24 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'v' || stem === 'vn' || stem === 've') {
+      return { segments: [{ v: 'v', w: 0.28, fixedSec: fastMed }, { v: 'er_e', w: 0.26 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'ie') {
+      return { segments: [{ v: 'i', w: 0.20, fixedSec: fastMed }, { v: 'ie_e', w: 0.34 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'un' || stem === 'uen' || stem === 'ui' || stem === 'uei') {
+      return { segments: [{ v: 'u', w: 0.24, fixedSec: fastMed }, { v: 'er_e', w: 0.30 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'u') {
+      return { segments: [{ v: 'u', w: 0.54 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'uo' || stem === 'o') {
+      return { segments: [{ v: 'uo_o', w: 0.52 }, { v: 'er_r', w: 0.48 }], coda: null };
+    }
+    if (stem === 'ang') {
+      return { segments: [{ v: 'er_a', w: 0.54 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'iang') {
+      return { segments: [{ v: 'i', w: 0.18, fixedSec: fastMed }, { v: 'er_a', w: 0.38 }, { v: 'er_r', w: 0.44 }], coda: null };
+    }
+    if (stem === 'uang') {
+      return { segments: [{ v: 'u', w: 0.18, fixedSec: fastMed }, { v: 'er_a', w: 0.38 }, { v: 'er_r', w: 0.44 }], coda: null };
+    }
+    if (stem === 'ing') {
+      return { segments: [{ v: 'i', w: 0.32, fixedSec: fastMed }, { v: 'er_e', w: 0.22 }, { v: 'er_r', w: 0.46 }], coda: null };
+    }
+    if (stem === 'ong' || stem === 'iong') {
+      return { segments: [{ v: 'ong_u', w: 0.50 }, { v: 'er_r', w: 0.50 }], coda: null };
+    }
+    return { segments: [{ v: 'er_e', w: 0.50 }, { v: 'er_r', w: 0.50 }], coda: null };
+  }
+
   return { segments: [{ v: 'a_mid', w: 1.0 }], coda: null };
 }
 
@@ -884,6 +1143,17 @@ const GLIDE_VOWEL_IPA_BY_FINAL = frozenNullProto<string>({
  * Map a parsed Mandarin initial + final pair to its IPA vowel-nucleus label.
  */
 export function getVowelPhoneIpa(initial: string, final: string): string {
+  if (final.length >= 2 && final.endsWith('r') && final !== 'er') {
+    const stem = final.slice(0, -1);
+    if (stem === 'ian' || stem === 'ia') return 'iɐɚ';
+    if (stem === 'uan' || stem === 'ua' || stem === 'uai') return 'uɐɚ';
+    if (stem === 'van') return 'yɐɚ';
+    if (stem === 'an' || stem === 'ai' || stem === 'a' || stem === 'ang') return 'ɐɚ';
+    if (stem.startsWith('i')) return 'iɚ';
+    if (stem.startsWith('u')) return 'uɚ';
+    if (stem.startsWith('v')) return 'yɚ';
+    return 'ɚ';
+  }
   if (final === 'i') {
     if (ALVEOLAR_SIB_INITIALS.has(initial)) return 'ɿ';
     if (RETROFLEX_INITIALS.has(initial)) return 'ʅ';

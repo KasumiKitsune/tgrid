@@ -16,7 +16,7 @@ export function clamp(v: number, lo: number, hi: number): number {
 // ---------------------------------------------------------------------------
 
 export function biquadCoeffsHPF(fc: number, sr: number, q = Math.SQRT1_2): BiquadCoeffs {
-  const f = clamp(fc, 10, 0.46 * sr);
+  const f = clamp(fc, 10, 0.47 * sr);
   const w0 = (TWO_PI * f) / sr;
   const c = Math.cos(w0);
   const s = Math.sin(w0);
@@ -32,7 +32,7 @@ export function biquadCoeffsHPF(fc: number, sr: number, q = Math.SQRT1_2): Biqua
 }
 
 export function biquadCoeffsLPF(fc: number, sr: number, q = Math.SQRT1_2): BiquadCoeffs {
-  const f = clamp(fc, 20, 0.46 * sr);
+  const f = clamp(fc, 1.0, 0.482 * sr);
   const w0 = (TWO_PI * f) / sr;
   const c = Math.cos(w0);
   const s = Math.sin(w0);
@@ -53,7 +53,7 @@ export function biquadCoeffsHighShelf(
   gainDb: number,
   q = 0.7071
 ): BiquadCoeffs {
-  const f = clamp(fc, 80, 0.44 * sr);
+  const f = clamp(fc, 80, 0.46 * sr);
   const A = Math.pow(10.0, gainDb / 40.0);
   const w0 = (TWO_PI * f) / sr;
   const c = Math.cos(w0);
@@ -75,7 +75,7 @@ export function biquadCoeffsPeakEQ(
   gainDb: number,
   q = 1.1
 ): BiquadCoeffs {
-  const f = clamp(fc, 40, 0.45 * sr);
+  const f = clamp(fc, 40, 0.465 * sr);
   const A = Math.pow(10.0, gainDb / 40.0);
   const w0 = (TWO_PI * f) / sr;
   const c = Math.cos(w0);
@@ -120,8 +120,8 @@ export function runBandpass(
   hpStages = 1,
   lpStages = 1
 ): Float64Array {
-  const lo = clamp(fLow, 15, 0.42 * sr);
-  const hi = clamp(Math.max(fHigh, lo + 40), lo + 40, 0.46 * sr);
+  const lo = clamp(fLow, 15, 0.445 * sr);
+  const hi = clamp(Math.max(fHigh, lo + 40), lo + 40, 0.482 * sr);
   const hpC = biquadCoeffsHPF(lo, sr, 0.7071);
   const lpC = biquadCoeffsLPF(hi, sr, 0.7071);
   let buf = runBiquad(input, hpC, out);
@@ -138,6 +138,19 @@ export function runBandpass(
 // Unconditionally Stable Normal-Form Complex Resonators & Pole-Zero Branches
 // ---------------------------------------------------------------------------
 
+/**
+ * Compute physiological minimum soft-wall + lip-radiation resonator bandwidth (Hz),
+ * preventing high-Q metallic tuning-fork ringing above 1.1 kHz while preserving
+ * full narrow-formant capability below 1.0 kHz.
+ */
+function computeMinFleshBandwidth(fHz: number, nyqGuardStart: number, nyqGuardSpan: number): number {
+  const radFloor = fHz > 1050.0 ? 35.0 + 0.015 * (fHz - 1050.0) : 35.0;
+  if (fHz > nyqGuardStart) {
+    return Math.max(radFloor, 35.0 + ((fHz - nyqGuardStart) / nyqGuardSpan) * 340.0);
+  }
+  return radFloor;
+}
+
 export function runNormalFormResonator(
   x: NumericSignal,
   fArr: number | NumericSignal,
@@ -150,8 +163,8 @@ export function runNormalFormResonator(
 ): Float64Array {
   const n = x.length;
   const hop = Math.max(1, Math.round(sr * 0.001));
-  const maxF = 0.42 * sr;
-  const nyqGuardStart = 0.34 * sr;
+  const maxF = 0.45 * sr;
+  const nyqGuardStart = 0.38 * sr;
   const nyqGuardSpan = Math.max(1.0, maxF - nyqGuardStart);
   const piOverSr = Math.PI / sr;
   const twoPiOverSr = TWO_PI / sr;
@@ -161,8 +174,8 @@ export function runNormalFormResonator(
   let zi = 0.0;
 
   const f0 = clamp(typeof fArr === 'number' ? fArr : fArr[0], 110.0, maxF);
-  const minBw0 = f0 > nyqGuardStart ? 35.0 + ((f0 - nyqGuardStart) / nyqGuardSpan) * 420.0 : 35.0;
-  const bw0 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[0], minBw0, 2400.0);
+  const minBw0 = computeMinFleshBandwidth(f0, nyqGuardStart, nyqGuardSpan);
+  const bw0 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[0], minBw0, 2800.0);
   let r0 = Math.exp(-piOverSr * bw0);
   const w0 = twoPiOverSr * f0;
   let cos0 = Math.cos(w0);
@@ -176,8 +189,8 @@ export function runNormalFormResonator(
     const nextIdx = Math.min(n - 1, segEnd);
 
     const f1 = clamp(typeof fArr === 'number' ? fArr : fArr[nextIdx], 110.0, maxF);
-    const minBw1 = f1 > nyqGuardStart ? 35.0 + ((f1 - nyqGuardStart) / nyqGuardSpan) * 420.0 : 35.0;
-    const bw1 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[nextIdx], minBw1, 2400.0);
+    const minBw1 = computeMinFleshBandwidth(f1, nyqGuardStart, nyqGuardSpan);
+    const bw1 = clamp(typeof bwArr === 'number' ? bwArr : bwArr[nextIdx], minBw1, 2800.0);
     const r1 = Math.exp(-piOverSr * bw1);
     const w1 = twoPiOverSr * f1;
     const cos1 = Math.cos(w1);
@@ -211,7 +224,7 @@ export function runNormalFormResonator(
       for (let i = segStart; i < segEnd; i++) {
         let rEff = r;
         if (avArr[i] > 0.05) {
-          const dm = cOpenConst * openEnv[i];
+          const dm = clamp(cOpenConst * openEnv[i], 0.0, 0.45);
           rEff = r * (1.0 - dm + 0.5 * dm * dm - dm * dm * dm * 0.1666666667);
         }
         const pr = rEff * cw;
@@ -251,14 +264,14 @@ export function runPoleZeroBranch(
 
   const n = x.length;
   const hop = Math.max(1, Math.round(sr * 0.001));
-  const maxF = 0.42 * sr;
+  const maxF = 0.45 * sr;
   const piOverSr = Math.PI / sr;
   const twoPiOverSr = TWO_PI / sr;
   const MAX_NYQ_GAIN = 2.0; // +6 dB hard ceiling on combined pole-zero Nyquist gain
 
   const computePoleRatio = (idx: number): number => {
     const fp = clamp(typeof fpArr === 'number' ? fpArr : fpArr[idx], 110.0, maxF);
-    const bwp = clamp(typeof bwpArr === 'number' ? bwpArr : bwpArr[idx], 35.0, 2400.0);
+    const bwp = clamp(typeof bwpArr === 'number' ? bwpArr : bwpArr[idx], 35.0, 2800.0);
     const rp = Math.exp(-piOverSr * bwp);
     const pCos = rp * Math.cos(twoPiOverSr * fp);
     const rp2 = rp * rp;
@@ -269,7 +282,7 @@ export function runPoleZeroBranch(
 
   let pRatio0 = computePoleRatio(0);
   const fz0 = clamp(typeof fzArr === 'number' ? fzArr : fzArr[0], 110.0, maxF);
-  const bwz0 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[0], 35.0, 2400.0);
+  const bwz0 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[0], 35.0, 2800.0);
   const rz0 = Math.exp(-piOverSr * bwz0);
   let c1_0 = -2.0 * rz0 * Math.cos(twoPiOverSr * fz0);
   let c2_0 = rz0 * rz0;
@@ -284,7 +297,7 @@ export function runPoleZeroBranch(
 
     const pRatio1 = computePoleRatio(nextIdx);
     const fz1 = clamp(typeof fzArr === 'number' ? fzArr : fzArr[nextIdx], 110.0, maxF);
-    const bwz1 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[nextIdx], 35.0, 2400.0);
+    const bwz1 = clamp(typeof bwzArr === 'number' ? bwzArr : bwzArr[nextIdx], 35.0, 2800.0);
     const rz1 = Math.exp(-piOverSr * bwz1);
     const c1_1 = -2.0 * rz1 * Math.cos(twoPiOverSr * fz1);
     const c2_1 = rz1 * rz1;

@@ -6,7 +6,17 @@
  * `klatt-lf-synth/presets` subpath so core synthesis bundles stay lean.
  */
 
-import type { SynthesisPlan } from './dsp.js';
+import {
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+  resolveVoiceGender,
+  type SynthesisKnot,
+  type SynthesisPlan,
+  type VoiceGender,
+  type VoiceProfile,
+} from './dsp.js';
 import {
   compileMandarinUtterance,
   parsePinyinSequence,
@@ -395,10 +405,666 @@ export function getLanguageFrontend(lang: string | null = 'zh'): LanguageFronten
   return LANGUAGE_FRONTENDS[code];
 }
 
+
+interface CodeSwitchSpan {
+  lang: PhoneticsLanguage;
+  text: string;
+  pauseAfterSec: number;
+}
+
+const KANA_CHAR_RE = /[\u3040-\u309F\u30A0-\u30FFー]/;
+
+function isAllExplicitMandarinPinyinChunk(chunk: string): boolean {
+  const words = chunk.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return false;
+  for (const rawW of words) {
+    const cleaned = rawW.replace(/^[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+|[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+$/g, '');
+    if (!cleaned) return false;
+    if (/^[A-Z]{2,}$/.test(cleaned)) return false;
+    if (PINYIN_DIACRITIC_RE.test(cleaned)) continue;
+    const m = cleaned.toLowerCase().match(/^([a-z:]+)([1-5])$/);
+    if (!m || !isValidMandarinPinyinBase(m[1]!)) return false;
+  }
+  return true;
+}
+
+function shouldSegmentAsMixedString(rawText: string): boolean {
+  const s = rawText.trim();
+  if (!s || /^[/[].*[/\]]$/.test(s)) return false;
+  const hasKana = KANA_CHAR_RE.test(s);
+  const hasHan = HANZI_RE.test(s);
+  const hasLatin = /[A-Za-z]/.test(s);
+
+  if (hasKana && hasLatin) return true;
+
+  if (hasHan && hasKana) {
+    // Check if any clause has Hanzi WITHOUT Kana alongside another clause WITH Kana
+    const clauses = s.split(/[,，、;；|。?!？！\n]+|\.(?=\s|$)/).filter((c) => c.trim().length > 0);
+    if (clauses.length >= 2) {
+      const someJa = clauses.some((c) => KANA_CHAR_RE.test(c));
+      const somePureHan = clauses.some((c) => HANZI_RE.test(c) && !KANA_CHAR_RE.test(c));
+      if (someJa && somePureHan) return true;
+    }
+  }
+
+  if (hasHan && !hasKana && hasLatin) {
+    // Only treat Han + Latin as code-switching if there is at least one non-Pinyin English/symbol token
+    const latinChunks = s.match(/[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*/g) || [];
+    for (const lc of latinChunks) {
+      if (!isAllExplicitMandarinPinyinChunk(lc)) return true;
+    }
+  }
+
+  return false;
+}
+
+function getMixedPunctPauseSec(punct: string): number {
+  if (/[.。!！?？\n]/.test(punct)) return 0.340;
+  if (/[;；]/.test(punct)) return 0.275;
+  if (/[，、]/.test(punct)) return 0.250;
+  return 0.230;
+}
+
+function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
+  const s = rawText.trim();
+  const rawPieces = s.split(/([,，、;；|。?!？！\n]+|\.(?=\s|$))/);
+  const clauses: Array<{ body: string; punct: string }> = [];
+
+  for (let i = 0; i < rawPieces.length; i++) {
+    const piece = rawPieces[i]!;
+    if (!piece || !piece.trim()) continue;
+    if (/^([,，、;；|。?!？！\n]+|\.)$/.test(piece.trim())) {
+      if (clauses.length > 0) {
+        clauses[clauses.length - 1]!.punct += piece.trim();
+      }
+      continue;
+    }
+    clauses.push({ body: piece.trim(), punct: '' });
+  }
+
+  const spans: CodeSwitchSpan[] = [];
+  const tokenRegex =
+    /(?:[\u3040-\u309F\u30A0-\u30FFー]+|\p{Script=Han}+(?=[\u3040-\u309F\u30A0-\u30FFー]))+(?:\p{Script=Han}+)?|\d+(?:\.\d+)?\s*[%％]|\p{Script=Han}+|[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*|\d+(?:\.\d+)?/gu;
+
+  for (let cIdx = 0; cIdx < clauses.length; cIdx++) {
+    const { body, punct } = clauses[cIdx]!;
+    const matches = Array.from(body.matchAll(tokenRegex)).map((m) => m[0].trim()).filter(Boolean);
+    if (matches.length === 0) continue;
+
+    const clauseChunks: Array<{ lang: PhoneticsLanguage; text: string }> = [];
+
+    for (let mIdx = 0; mIdx < matches.length; mIdx++) {
+      const tok = matches[mIdx]!;
+      const prevLang: PhoneticsLanguage | null =
+        clauseChunks.length > 0
+          ? clauseChunks[clauseChunks.length - 1]!.lang
+          : spans.length > 0
+            ? spans[spans.length - 1]!.lang
+            : null;
+
+      if (KANA_CHAR_RE.test(tok)) {
+        let jaText = tok;
+        // Rewrite Japanese topic particle `は` -> `わ` immediately after an English noun phrase
+        // (`morning meeting はキャンセルになりました` -> `わキャンセルになりました`)
+        if (
+          clauseChunks.length > 0 &&
+          clauseChunks[clauseChunks.length - 1]!.lang === 'en' &&
+          /^は(?=[\u30A0-\u30FF\p{Script=Han}]|$|\s)/u.test(jaText)
+        ) {
+          jaText = 'わ' + jaText.slice(1);
+        }
+        clauseChunks.push({ lang: 'ja', text: jaText });
+        continue;
+      }
+
+      if (/^\d+(?:\.\d+)?\s*[%％]$/.test(tok)) {
+        const numVal = tok.replace(/\s*[%％]$/, '');
+        let numLang: PhoneticsLanguage = prevLang ?? 'en';
+        if (!prevLang && mIdx + 1 < matches.length) {
+          const nextTok = matches[mIdx + 1]!;
+          if (KANA_CHAR_RE.test(nextTok)) numLang = 'ja';
+          else if (HANZI_RE.test(nextTok)) numLang = 'zh';
+        }
+        if (numLang === 'zh') {
+          clauseChunks.push({
+            lang: 'zh',
+            text: numVal === '100' ? '百分之百' : `百分之${numVal}`,
+          });
+        } else {
+          clauseChunks.push({ lang: numLang, text: `${numVal}%` });
+        }
+        continue;
+      }
+
+      if (/^\d+(?:\.\d+)?$/.test(tok)) {
+        let numLang: PhoneticsLanguage = prevLang ?? 'zh';
+        if (mIdx + 1 < matches.length) {
+          const nextTok = matches[mIdx + 1]!;
+          if (KANA_CHAR_RE.test(nextTok)) numLang = 'ja';
+          else if (HANZI_RE.test(nextTok)) numLang = 'zh';
+          else if (/[A-Za-z]/.test(nextTok)) numLang = 'en';
+        }
+        clauseChunks.push({ lang: numLang, text: tok });
+        continue;
+      }
+
+      if (HANZI_RE.test(tok)) {
+        // Standalone Kanji inside an otherwise Japanese clause (e.g. before Kana particle)
+        const clauseHasKana = KANA_CHAR_RE.test(body);
+        const nextIsKana = mIdx + 1 < matches.length && KANA_CHAR_RE.test(matches[mIdx + 1]!);
+        if (clauseHasKana && (prevLang === 'ja' || nextIsKana)) {
+          clauseChunks.push({ lang: 'ja', text: tok });
+        } else {
+          clauseChunks.push({ lang: 'zh', text: tok });
+        }
+        continue;
+      }
+
+      // Latin / technical token
+      if (isAllExplicitMandarinPinyinChunk(tok)) {
+        clauseChunks.push({ lang: 'zh', text: tok });
+      } else {
+        clauseChunks.push({ lang: 'en', text: tok });
+      }
+    }
+
+    // Merge consecutive chunks with identical language inside the same clause
+    const mergedClause: Array<{ lang: PhoneticsLanguage; text: string }> = [];
+    for (const ch of clauseChunks) {
+      if (mergedClause.length > 0 && mergedClause[mergedClause.length - 1]!.lang === ch.lang) {
+        const prev = mergedClause[mergedClause.length - 1]!;
+        const sep =
+          ch.lang === 'en' ||
+          /[A-Za-z0-9%％]$/.test(prev.text) ||
+          /^[A-Za-z0-9]/.test(ch.text)
+            ? ' '
+            : '';
+        prev.text = `${prev.text}${sep}${ch.text}`;
+      } else {
+        mergedClause.push({ ...ch });
+      }
+    }
+
+    if (mergedClause.length === 0) continue;
+
+    // Preserve question intonation on the clause-final span when punctuation has ? / ？
+    if (/[?？]/.test(punct)) {
+      const lastChunk = mergedClause[mergedClause.length - 1]!;
+      lastChunk.text += lastChunk.lang === 'en' ? '?' : '？';
+    }
+
+    const isLastClause = cIdx === clauses.length - 1;
+    for (let k = 0; k < mergedClause.length; k++) {
+      const isClauseEnd = k === mergedClause.length - 1;
+      spans.push({
+        lang: mergedClause[k]!.lang,
+        text: mergedClause[k]!.text,
+        pauseAfterSec: isClauseEnd && !isLastClause ? getMixedPunctPauseSec(punct) : 0.022,
+      });
+    }
+  }
+
+  return spans;
+}
+
+function clampNum(v: number, lo: number, hi: number, fallback: number): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(lo, Math.min(hi, n));
+}
+
+function compileMixedLanguageUtterance(
+  spans: readonly CodeSwitchSpan[],
+  overrides: MultilingualCompileOverrides
+): CompileMultilingualResult {
+  const profile = resolveVoiceProfile(overrides.voice);
+  const voice = profile.id;
+  const gender = profile.gender;
+  const userF0Scale = clampNum(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const vtScale = clampNum(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
+  const speed = clampNum(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
+  const baseSeed = typeof overrides.seed === 'number' && Number.isFinite(overrides.seed)
+    ? overrides.seed | 0
+    : 20260601;
+
+  // Unified vocal-tract & speaker pitch reference across zh / ja / en
+  const unifiedBaseF0 = gender === 'male' ? 128.0 : 222.0;
+  const unifiedF0Ref = unifiedBaseF0 * profile.f0Scale * userF0Scale;
+  const unifiedPlanVtScale =
+    voice === 'female' || voice === 'male'
+      ? vtScale
+      : clampNum(vtScale / profile.highFormantScale, 0.76, 1.28, vtScale);
+
+  const langBaseF0Map: Record<PhoneticsLanguage, number> = {
+    zh: gender === 'male' ? 136.0 : 232.0,
+    ja: gender === 'male' ? 128.0 : 220.0,
+    en: gender === 'male' ? 122.0 : 212.0,
+  };
+
+  const compiledSpans: Array<{
+    span: CodeSwitchSpan;
+    res: CompileMultilingualResult;
+    trimStart: number;
+    trimEnd: number;
+  }> = [];
+
+  for (let i = 0; i < spans.length; i++) {
+    const sp = spans[i]!;
+    const fe = LANGUAGE_FRONTENDS[sp.lang];
+    const spanF0Scale = clampNum(
+      userF0Scale * (unifiedBaseF0 / langBaseF0Map[sp.lang]),
+      0.7,
+      1.4,
+      userF0Scale
+    );
+    const spanOverrides = {
+      ...overrides,
+      lang: sp.lang,
+      voice,
+      f0Scale: spanF0Scale,
+      vtScale,
+      speed,
+      seed: baseSeed + i * 7919,
+    };
+    const res = fe.compileUtterance(sp.text, spanOverrides) as CompileMultilingualResult;
+    const phones = res.groundTruth.phones;
+    const activePhones = phones.filter((p) => p.role !== 'silence' && p.text !== '');
+    if (activePhones.length === 0) continue;
+
+    const firstPhoneMin = activePhones[0]!.xmin;
+    const firstStopMin =
+      res.plan.stopClosures.length > 0 ? res.plan.stopClosures[0]!.start : Infinity;
+    const firstConsMin =
+      res.plan.consonants.length > 0 ? Number(res.plan.consonants[0]!.start ?? Infinity) : Infinity;
+    const rawActiveStart = Math.max(0.0, Math.min(firstPhoneMin, firstStopMin, firstConsMin));
+
+    const lastPhoneMax = activePhones[activePhones.length - 1]!.xmax;
+    const lastStopMax =
+      res.plan.stopClosures.length > 0
+        ? res.plan.stopClosures[res.plan.stopClosures.length - 1]!.end
+        : 0.0;
+    const lastConsMax =
+      res.plan.consonants.length > 0
+        ? Number(res.plan.consonants[res.plan.consonants.length - 1]!.end ?? 0.0)
+        : 0.0;
+    const rawActiveEnd = Math.min(
+      res.plan.duration,
+      Math.max(lastPhoneMax, lastStopMax, lastConsMax)
+    );
+
+    compiledSpans.push({
+      span: sp,
+      res,
+      trimStart: rawActiveStart,
+      trimEnd: Math.max(rawActiveStart + 0.010, rawActiveEnd),
+    });
+  }
+
+  if (compiledSpans.length === 0) {
+    return LANGUAGE_FRONTENDS.zh.compileUtterance('', overrides) as CompileMultilingualResult;
+  }
+  if (compiledSpans.length === 1) {
+    return compiledSpans[0]!.res;
+  }
+
+  const leadSil = 0.075 / speed;
+  const tailSil = 0.115 / speed;
+  let outCursor = leadSil;
+
+  const allKnots: SynthesisKnot[] = [];
+  const allLandmarks: number[] = [];
+  const allStopClosures: Array<{ start: number; end: number }> = [];
+  const allConsonants: Array<Record<string, unknown>> = [];
+  const rawPhones: GroundTruthPhone[] = [
+    { xmin: 0.0, xmax: leadSil, text: '', role: 'silence' },
+  ];
+  const activeSyllables: GroundTruthSyllable[] = [];
+  const allEvents: GroundTruthEvent[] = [];
+  const allGuideSegments: TargetGuideSegment[] = [];
+  const allTokens: any[] = [];
+
+  const getFormantsFromKnot = (k: SynthesisKnot | undefined): [number, number, number, number] => [
+    Number(k?.f1 ?? (gender === 'male' ? 440 : 500)),
+    Number(k?.f2 ?? (gender === 'male' ? 1320 : 1520)),
+    Number(k?.f3 ?? (gender === 'male' ? 2380 : 2720)),
+    Number(k?.f4 ?? (gender === 'male' ? 3420 : 3920)),
+  ];
+
+  const firstEntryKnot =
+    compiledSpans[0]!.res.plan.knots.find((k) => k.t >= compiledSpans[0]!.trimStart) ||
+    compiledSpans[0]!.res.plan.knots[0];
+  const initForm = getFormantsFromKnot(firstEntryKnot);
+  allKnots.push({
+    t: 0.0,
+    f0: unifiedF0Ref,
+    av: 0.0,
+    ah: 0.0,
+    rd: 1.24,
+    wNas: 0.0,
+    wLat: 0.0,
+    voicedStop: 0.0,
+    f1: initForm[0],
+    f2: initForm[1],
+    f3: initForm[2],
+    f4: initForm[3],
+  });
+
+  let lastExitForm: [number, number, number, number] = initForm;
+
+  for (let i = 0; i < compiledSpans.length; i++) {
+    const { span, res, trimStart, trimEnd } = compiledSpans[i]!;
+    const spanDur = trimEnd - trimStart;
+    const outStart = outCursor;
+    const outEnd = outStart + spanDur;
+    const shift = outStart - trimStart;
+
+    allTokens.push(...(res.tokens as any[]));
+
+    const spanKnots = res.plan.knots.filter(
+      (k) => k.t >= trimStart - 0.003 && k.t <= trimEnd + 0.004
+    );
+    const entryForm = getFormantsFromKnot(spanKnots[0] || res.plan.knots[0]);
+    const exitForm = getFormantsFromKnot(
+      spanKnots[spanKnots.length - 1] || res.plan.knots[res.plan.knots.length - 1]
+    );
+
+    // Smooth silent pre-posture knot right before span onset (eliminates cross-language clicks)
+    allKnots.push({
+      t: Math.max(0.001, outStart - 0.002),
+      f0: unifiedF0Ref * 0.96,
+      av: 0.0,
+      ah: 0.0,
+      rd: 1.22,
+      wNas: 0.0,
+      wLat: 0.0,
+      voicedStop: 0.0,
+      f1: entryForm[0],
+      f2: entryForm[1],
+      f3: entryForm[2],
+      f4: entryForm[3],
+    });
+
+    for (const k of spanKnots) {
+      const tMapped = Math.max(outStart, Math.min(outEnd, k.t + shift));
+      allKnots.push({ ...k, t: tMapped });
+    }
+
+    // Smooth silent release anchor at span exit
+    allKnots.push({
+      t: outEnd + 0.002,
+      f0: unifiedF0Ref * 0.92,
+      av: 0.0,
+      ah: 0.0,
+      rd: 1.32,
+      wNas: 0.0,
+      wLat: 0.0,
+      voicedStop: 0.0,
+      f1: exitForm[0],
+      f2: exitForm[1],
+      f3: exitForm[2],
+      f4: exitForm[3],
+    });
+    lastExitForm = exitForm;
+
+    for (const lm of res.plan.landmarks) {
+      if (lm >= trimStart - 1e-4 && lm <= trimEnd + 1e-4) {
+        allLandmarks.push(Math.max(outStart, Math.min(outEnd, lm + shift)));
+      }
+    }
+
+    for (const sc of res.plan.stopClosures) {
+      const s0 = Math.max(trimStart, sc.start);
+      const s1 = Math.min(trimEnd, sc.end);
+      if (s1 - s0 > 1e-4) {
+        allStopClosures.push({ start: s0 + shift, end: s1 + shift });
+      }
+    }
+
+    for (const c of res.plan.consonants) {
+      const cStart = Number(c.start ?? 0);
+      const cEnd = Number(c.end ?? 0);
+      const s0 = Math.max(trimStart, cStart);
+      const s1 = Math.min(trimEnd + 0.006, cEnd);
+      if (s1 - s0 > 1e-4) {
+        allConsonants.push({ ...c, start: s0 + shift, end: s1 + shift });
+      }
+    }
+
+    for (const ph of res.groundTruth.phones) {
+      const p0 = Math.max(trimStart, ph.xmin);
+      const p1 = Math.min(trimEnd, ph.xmax);
+      if (p1 - p0 > 1e-5) {
+        rawPhones.push({
+          ...ph,
+          xmin: p0 + shift,
+          xmax: p1 + shift,
+        });
+      }
+    }
+
+    for (const sy of res.groundTruth.syllables as GroundTruthSyllable[]) {
+      const isPauseSyl = !sy.text && !sy.pinyin && !(sy as any).phonetic && !(sy as any).kana;
+      if (isPauseSyl) continue;
+      const s0 = Math.max(trimStart, sy.xmin);
+      const s1 = Math.min(trimEnd, sy.xmax);
+      if (s1 - s0 > 1e-4) {
+        activeSyllables.push({
+          ...sy,
+          xmin: s0 + shift,
+          xmax: s1 + shift,
+        });
+      }
+    }
+
+    for (const ev of res.groundTruth.events) {
+      if (ev.t >= trimStart - 1e-4 && ev.t <= trimEnd + 1e-4) {
+        allEvents.push({
+          ...ev,
+          t: Math.max(outStart, Math.min(outEnd, ev.t + shift)),
+        });
+      }
+    }
+
+    if (res.groundTruth.targetGuide?.segments) {
+      for (const seg of res.groundTruth.targetGuide.segments) {
+        allGuideSegments.push({ ...seg });
+      }
+    }
+
+    outCursor = outEnd;
+    if (i < compiledSpans.length - 1) {
+      const gapDur = span.pauseAfterSec / speed;
+      const nextOut = outCursor + gapDur;
+      rawPhones.push({
+        xmin: outCursor,
+        xmax: nextOut,
+        text: '',
+        role: 'silence',
+      });
+      if (gapDur > 0.060) {
+        const nextFirstKnot =
+          compiledSpans[i + 1]!.res.plan.knots.find(
+            (k) => k.t >= compiledSpans[i + 1]!.trimStart
+          ) || compiledSpans[i + 1]!.res.plan.knots[0];
+        const nextForm = getFormantsFromKnot(nextFirstKnot);
+        allKnots.push({
+          t: outCursor + gapDur * 0.5,
+          f0: unifiedF0Ref * 0.94,
+          av: 0.0,
+          ah: 0.0,
+          rd: 1.24,
+          wNas: 0.0,
+          wLat: 0.0,
+          voicedStop: 0.0,
+          f1: 0.5 * (exitForm[0] + nextForm[0]),
+          f2: 0.5 * (exitForm[1] + nextForm[1]),
+          f3: 0.5 * (exitForm[2] + nextForm[2]),
+          f4: 0.5 * (exitForm[3] + nextForm[3]),
+        });
+      }
+      outCursor = nextOut;
+    }
+  }
+
+  const totalDuration = outCursor + tailSil;
+  rawPhones.push({
+    xmin: outCursor,
+    xmax: totalDuration,
+    text: '',
+    role: 'silence',
+  });
+  allKnots.push({
+    t: totalDuration,
+    f0: unifiedF0Ref * 0.88,
+    av: 0.0,
+    ah: 0.0,
+    rd: 1.42,
+    wNas: 0.0,
+    wLat: 0.0,
+    voicedStop: 0.0,
+    f1: lastExitForm[0],
+    f2: lastExitForm[1],
+    f3: lastExitForm[2],
+    f4: lastExitForm[3],
+  });
+
+  allKnots.sort((a, b) => a.t - b.t);
+  allLandmarks.sort((a, b) => a - b);
+  allEvents.sort((a, b) => a.t - b.t);
+
+  // Merge adjacent silence phones and enforce exact monotonic gapless phone boundaries [0, totalDuration]
+  const mergedPhones: GroundTruthPhone[] = [];
+  for (const ph of rawPhones) {
+    const isSil = ph.role === 'silence' || ph.text === '';
+    if (mergedPhones.length === 0) {
+      mergedPhones.push({ ...ph, xmin: 0.0 });
+      continue;
+    }
+    const prev = mergedPhones[mergedPhones.length - 1]!;
+    const prevIsSil = prev.role === 'silence' || prev.text === '';
+    if (isSil && prevIsSil) {
+      prev.xmax = Math.max(prev.xmax, ph.xmax);
+    } else {
+      const xmin = prev.xmax;
+      if (ph.xmax > xmin + 1e-5) {
+        mergedPhones.push({ ...ph, xmin });
+      }
+    }
+  }
+  if (mergedPhones.length > 0) {
+    mergedPhones[mergedPhones.length - 1]!.xmax = totalDuration;
+  }
+
+  // Build exact monotonic gapless syllable tier [0, totalDuration]
+  activeSyllables.sort((a, b) => a.xmin - b.xmin);
+  const fullSyllables: GroundTruthSyllable[] = [];
+  let sCur = 0.0;
+  for (const sy of activeSyllables) {
+    if (sy.xmin > sCur + 1e-4) {
+      fullSyllables.push({
+        xmin: sCur,
+        xmax: sy.xmin,
+        text: '',
+        pinyin: '',
+        tone: 0,
+      });
+    }
+    const xmin =
+      fullSyllables.length > 0 ? fullSyllables[fullSyllables.length - 1]!.xmax : sy.xmin;
+    if (sy.xmax > xmin + 1e-4) {
+      fullSyllables.push({ ...sy, xmin });
+      sCur = sy.xmax;
+    }
+  }
+  if (totalDuration > sCur + 1e-4) {
+    fullSyllables.push({
+      xmin: sCur,
+      xmax: totalDuration,
+      text: '',
+      pinyin: '',
+      tone: 0,
+    });
+  }
+  if (fullSyllables.length > 0) {
+    fullSyllables[fullSyllables.length - 1]!.xmax = totalDuration;
+  }
+
+  let boundaryCount = 0;
+  let lastBnd = -1;
+  for (let i = 0; i < mergedPhones.length - 1; i++) {
+    const t = mergedPhones[i]!.xmax;
+    if (t <= 0.002 || t >= totalDuration - 0.002) continue;
+    if (lastBnd >= 0 && t - lastBnd <= 0.001) continue;
+    boundaryCount++;
+    lastBnd = t;
+  }
+
+  const reindexedGuideSegments: TargetGuideSegment[] = allGuideSegments.map((seg) => ({
+    ...seg,
+  }));
+
+  const targetGuide: TargetGuide = {
+    segments: reindexedGuideSegments,
+    segmentCount: reindexedGuideSegments.length,
+    boundaryCount,
+    summary: `本题目标：切出 ${reindexedGuideSegments.length} 个音段（共 ${boundaryCount} 条边界），静音与闭塞留空`,
+    ruleSummary: '多语种混合句统一声道拼接：静音与清塞音闭塞留空，按音段顺序切出中英日各语段辅音与元音边界',
+  };
+
+  const dominantLang = compiledSpans[0]!.span.lang;
+
+  return {
+    plan: {
+      duration: totalDuration,
+      voice,
+      f0Ref: unifiedF0Ref,
+      vtScale: unifiedPlanVtScale,
+      seed: baseSeed,
+      noiseFloorDb:
+        typeof overrides.noiseFloorDb === 'number' && Number.isFinite(overrides.noiseFloorDb)
+          ? overrides.noiseFloorDb
+          : null,
+      knots: allKnots,
+      landmarks: allLandmarks,
+      stopClosures: allStopClosures,
+      consonants: allConsonants,
+    },
+    groundTruth: {
+      duration: totalDuration,
+      syllables: fullSyllables,
+      phones: mergedPhones,
+      events: allEvents,
+      targetGuide,
+    },
+    tokens: allTokens,
+    meta: {
+      lang: dominantLang,
+      voice,
+      f0Ref: unifiedF0Ref,
+      vtScale,
+      speed,
+      syllableCount: activeSyllables.length,
+    },
+  };
+}
+
 export function compileMultilingualUtterance(
   input: MultilingualCompileInput,
   overrides: MultilingualCompileOverrides = {}
 ): CompileMultilingualResult {
+  const reqLang = typeof overrides?.lang === 'string' ? overrides.lang.trim().toLowerCase() : '';
+  if (
+    typeof input === 'string' &&
+    (!reqLang || reqLang === 'auto' || reqLang === 'mix' || reqLang === 'mixed') &&
+    shouldSegmentAsMixedString(input)
+  ) {
+    const spans = segmentCodeSwitchedUtterance(input);
+    const distinctLangs = new Set(spans.map((s) => s.lang));
+    if (spans.length >= 2 && distinctLangs.size >= 2) {
+      return compileMixedLanguageUtterance(spans, overrides);
+    }
+  }
+
   let lang: PhoneticsLanguage = 'zh';
   if (overrides && overrides.lang === 'auto') {
     lang = detectLanguage(input, null);
@@ -420,6 +1086,11 @@ export function compileMultilingualUtterance(
 }
 
 export {
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
+  resolveVoiceGender,
   compileMandarinUtterance,
   parsePinyinSequence,
   convertArabicNumberToMandarin,
@@ -447,6 +1118,8 @@ export {
 };
 
 export type {
+  VoiceGender,
+  VoiceProfile,
   CompileMandarinResult,
   GroundTruthEvent,
   GroundTruthPhone,

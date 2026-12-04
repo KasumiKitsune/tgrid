@@ -2,7 +2,11 @@
  * klatt-lf-synth — Mandarin Utterance Acoustic Trajectory & Monotonic Ground-Truth Compiler
  */
 
-import type { SynthesisKnot, SynthesisPlan } from '../../dsp.js';
+import {
+  resolveVoiceProfile,
+  type SynthesisKnot,
+  type SynthesisPlan,
+} from '../../dsp.js';
 import {
   blendFormants,
   clamp,
@@ -49,13 +53,19 @@ interface KnotProps {
   bw4?: number;
 }
 
+const cosSmooth = (u: number): number => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0.0, 1.0));
+
 export function compileMandarinUtterance(
   input: MandarinInputLike,
   overrides: MandarinCompileOverrides = {}
 ): CompileMandarinResult {
-  const voice: PhoneticsVoice = overrides.voice === 'male' ? 'male' : 'female';
-  const f0Scale = clamp(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
-  const f0Span = clamp(overrides.f0Span ?? 1.0, 0.5, 1.6, 1.0);
+  const profile = resolveVoiceProfile(overrides.voice);
+  const voice: PhoneticsVoice = profile.id;
+  const gender = profile.gender;
+
+  const userF0Scale = clamp(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
+  const f0Scale = userF0Scale * profile.f0Scale;
+  const f0Span = clamp(overrides.f0Span ?? 1.0, 0.5, 1.6, 1.0) * profile.f0SpanMul;
   const rdBias = clamp(overrides.rdBias ?? 0.0, -0.5, 0.7, 0.0);
   const vtScale = clamp(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
   const speed = clamp(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
@@ -73,17 +83,35 @@ export function compileMandarinUtterance(
   const f2Mul = clamp(vShift.f2Scale ?? 1.0, 0.7, 1.4, 1.0);
   const f3Mul = clamp(vShift.f3Scale ?? 1.0, 0.75, 1.3, 1.0);
 
+  const [pF1, pF2, pF3, pF4] = profile.formantScale;
+  const [pBw1, pBw2, pBw3, pBw4] = profile.bwScale;
   const invVt = 1.0 / vtScale;
-  const locusFreqScale = (voice === 'male' ? 0.85 : 1.0) * invVt;
-  const consFreqScale = (voice === 'male' ? 0.91 : 1.0) * invVt;
-  const f0RefBase = voice === 'male' ? 136.0 : 232.0;
+  const locusBaseScale = (gender === 'male' ? 0.85 : 1.0) * invVt;
+  const consFreqScale = (gender === 'male' ? 0.91 : 1.0) * invVt * profile.highFormantScale;
+  const f0RefBase = gender === 'male' ? 136.0 : 232.0;
   const f0Ref = f0RefBase * f0Scale;
-  const baseRd = voice === 'male' ? 0.90 : 0.96;
+  const baseRd = gender === 'male' ? 0.90 : 0.96;
   const bwBase: FormantTuple =
-    voice === 'male' ? [66, 90, 132, 195] : [72, 100, 148, 220];
-  const vowelTable = VOWEL_FORMANTS[voice];
-  const nasZeroN = (voice === 'male' ? 1320.0 : 1540.0) * invVt;
-  const nasZeroNg = (voice === 'male' ? 620.0 : 720.0) * invVt;
+    gender === 'male'
+      ? [66 * pBw1, 90 * pBw2, 132 * pBw3, 195 * pBw4]
+      : [72 * pBw1, 100 * pBw2, 148 * pBw3, 220 * pBw4];
+  const vowelTable = VOWEL_FORMANTS[gender];
+  const nasZeroN = (gender === 'male' ? 1320.0 : 1540.0) * invVt * pF2;
+  const nasZeroNg = (gender === 'male' ? 620.0 : 720.0) * invVt * pF1;
+
+  // Align upper vocal-tract F5/F6/piriform scaling in synthesizeFromPlan for extended personas
+  // while keeping default 'female' and 'male' plan.vtScale 100% identical to vtScale.
+  const planVtScale =
+    voice === 'female' || voice === 'male'
+      ? vtScale
+      : clamp(vtScale / profile.highFormantScale, 0.76, 1.28);
+
+  const scaleLocusTuple = (loc: FormantTuple): MutableFormantTuple => [
+    loc[0] * locusBaseScale * pF1,
+    loc[1] * locusBaseScale * pF2,
+    loc[2] * locusBaseScale * pF3,
+    loc[3] * locusBaseScale * pF4,
+  ];
 
   const tokens = parsePinyinSequence(input, { lexicalNeutralTone });
   const firstSyl = tokens.find((tk) => tk.kind === 'syllable');
@@ -116,23 +144,25 @@ export function compileMandarinUtterance(
   const getVowelFormants = (key: string, applyVowelShift = true): MutableFormantTuple => {
     const raw = (Object.hasOwn(vowelTable, key) ? vowelTable[key] : null) ?? vowelTable.a_back;
     return [
-      raw[0] * invVt * (applyVowelShift ? f1Mul : 1.0),
-      raw[1] * invVt * (applyVowelShift ? f2Mul : 1.0),
-      raw[2] * invVt * (applyVowelShift ? f3Mul : 1.0),
-      raw[3] * invVt,
+      raw[0] * invVt * pF1 * (applyVowelShift ? f1Mul : 1.0),
+      raw[1] * invVt * pF2 * (applyVowelShift ? f2Mul : 1.0),
+      raw[2] * invVt * pF3 * (applyVowelShift ? f3Mul : 1.0),
+      raw[3] * invVt * pF4,
     ];
   };
 
   const f0FromSt = (st: number): number =>
-    clamp(f0Ref * Math.pow(2.0, (st * f0Span) / 12.0), 62.0, 560.0);
+    clamp(f0Ref * Math.pow(2.0, (st * f0Span) / 12.0), 54.0, 580.0);
 
-  const pushKnot = (t: number, props: KnotProps): void => {
+  const pushKnot = (rawT: number, props: KnotProps): void => {
     const f = props.formants;
+    const minT = knots.length > 0 ? knots[knots.length - 1].t + 1e-4 : 0.0;
+    const t = knots.length > 0 && rawT < minT ? minT : rawT;
     knots.push({
       t,
       f0: props.f0 ?? f0Ref,
       av: clamp(props.av ?? 0.0, 0.0, 1.15),
-      rd: clamp((props.rd ?? baseRd) + rdBias, 0.55, 2.45),
+      rd: clamp((props.rd ?? baseRd) + profile.rdOffset + rdBias, 0.55, 2.45),
       ah: clamp(props.ah ?? 0.0, 0.0, 1.1),
       wNas: clamp((props.wNas ?? 0.0) + (props.allowNasalBias ? nasalBias : 0.0), 0.0, 1.0),
       nasZeroHz: props.nasZeroHz ?? nasZeroN,
@@ -143,10 +173,10 @@ export function compileMandarinUtterance(
       f2: f[1],
       f3: f[2],
       f4: f[3],
-      bw1: props.bw1 ?? bwBase[0],
-      bw2: props.bw2 ?? bwBase[1],
-      bw3: props.bw3 ?? bwBase[2],
-      bw4: props.bw4 ?? bwBase[3],
+      bw1: props.bw1 !== undefined ? props.bw1 * pBw1 : bwBase[0],
+      bw2: props.bw2 !== undefined ? props.bw2 * pBw2 : bwBase[1],
+      bw3: props.bw3 !== undefined ? props.bw3 * pBw3 : bwBase[2],
+      bw4: props.bw4 !== undefined ? props.bw4 * pBw4 : bwBase[3],
     });
   };
 
@@ -157,6 +187,7 @@ export function compileMandarinUtterance(
   let prevEndSt: number | null = null;
   let prevEndedVoiced = false;
   let prevHadNasalCoda = false;
+  let prevEndAv = 0.0;
   let prevFormants: MutableFormantTuple = getVowelFormants('eng_e', false);
 
   const firstDecomp = decomposeFinal(
@@ -165,7 +196,7 @@ export function compileMandarinUtterance(
     firstSyl.surfaceTone ?? 1
   );
   const firstVFormants = getVowelFormants(firstDecomp.segments[0].v);
-  pushKnot(0.0, { f0: f0Ref, av: 0.0, rd: 1.40, formants: firstVFormants });
+  pushKnot(0.0, { f0: f0Ref, av: 0.0, rd: 1.32, formants: firstVFormants });
 
   const targetGuideSegments: TargetGuideSegment[] = [];
 
@@ -216,24 +247,25 @@ export function compileMandarinUtterance(
       const pauseDur = (tok.durationSec ?? 0.13) / speed;
       const tPauseStart = cursor;
       const tPauseEnd = cursor + pauseDur;
-      pushKnot(tPauseStart + 0.006, {
+      pushKnot(tPauseStart + 0.012, {
         f0: f0Ref * 0.92,
         av: 0.0,
         ah: 0.0,
-        rd: 1.45,
+        rd: 1.38,
         formants: prevFormants,
       });
-      pushKnot(tPauseEnd - 0.006, {
+      pushKnot(Math.max(tPauseStart + 0.018, tPauseEnd - 0.006), {
         f0: f0Ref * 0.94,
         av: 0.0,
         ah: 0.0,
-        rd: 1.45,
+        rd: 1.38,
         formants: prevFormants,
       });
       addPhone(tPauseStart, tPauseEnd, '', 'silence');
       cursor = tPauseEnd;
       prevEndedVoiced = false;
       prevHadNasalCoda = false;
+      prevEndAv = 0.0;
       prevEndSt = null;
       continue;
     }
@@ -255,70 +287,118 @@ export function compileMandarinUtterance(
     const decomp = decomposeFinal(tokInitial, tokFinal, tokSurfaceTone);
     const segs = decomp.segments;
     const coda = decomp.coda;
+    const isHighZeroFinal = !tokInitial && /^[iuv]/.test(tokFinal);
 
     const nextTok = tokens[tokIdx + 1];
     const hasNextInPhrase = Boolean(nextTok && nextTok.kind === 'syllable');
-    const nextIsZeroInitial = Boolean(hasNextInPhrase && nextTok && !nextTok.initial);
+    const nextInitial = hasNextInPhrase && nextTok ? (nextTok.initial ?? '') : '';
+    const nextFinal = hasNextInPhrase && nextTok ? (nextTok.final ?? 'a') : 'a';
     const nextSpec =
       hasNextInPhrase && nextTok
-        ? CONSONANT_SPECS_FEMALE[selectInitialCode(nextTok.initial ?? '', nextTok.final ?? 'a')] ?? null
+        ? CONSONANT_SPECS_FEMALE[selectInitialCode(nextInitial, nextFinal)] ?? null
         : null;
     const nextStartsVoiceless = Boolean(nextSpec && isVoicelessOnsetType(nextSpec.type));
+    const nextIsGlideOrHighZero = Boolean(
+      hasNextInPhrase &&
+        nextTok &&
+        (nextSpec?.type === 'glide' || (!nextInitial && /^[iuv]/.test(nextFinal)))
+    );
+    const nextFirstVowelForm: MutableFormantTuple | null =
+      hasNextInPhrase && nextTok
+        ? getVowelFormants(
+            decomposeFinal(nextInitial, nextFinal, nextTok.surfaceTone ?? 1).segments[0].v
+          )
+        : null;
     const nextLocusForm: MutableFormantTuple | null =
       nextSpec && nextSpec.locus
-        ? [
-            nextSpec.locus[0] * locusFreqScale,
-            nextSpec.locus[1] * locusFreqScale,
-            nextSpec.locus[2] * locusFreqScale,
-            nextSpec.locus[3] * locusFreqScale,
-          ]
-        : null;
+        ? scaleLocusTuple(nextSpec.locus)
+        : nextFirstVowelForm;
 
-    // Prosodic foot rhythm & phrase-medial elasticity (eliminates metronomic one-by-one chanting!)
+    // Prosodic word/foot elasticity:
+    // - Isolated 1–2 syllable drills (e.g. ba1 / pa1, ni3 hao3) retain full pedagogical length.
+    // - Connected phrases (phraseLen >= 3) compress phrase-medial non-final syllables (0.78–0.85x
+    //   relative to non-final citation base) with disyllabic/polysyllabic foot contrast while
+    //   preserving natural phrase-final lengthening (1.12–1.18x).
     const isConnectedPhrase = tokPhraseLen >= 3;
     const isNeutral = tokSurfaceTone === 5;
     const nextIsClitic = Boolean(hasNextInPhrase && nextTok && nextTok.surfaceTone === 5);
 
-    let rhymeBase = 0.206;
+    const nonFinalCitCore =
+      tokSurfaceTone === 3 ? 0.194 : tokSurfaceTone === 4 ? 0.164 : 0.180;
+    const nonFinalCitCoda = coda ? 0.030 : 0.0;
+    const nonFinalCitTri = segs.length >= 3 ? 0.018 : 0.0;
+    const nonFinalCitTotal = nonFinalCitCore + nonFinalCitCoda + nonFinalCitTri;
+
+    const isErhua = tokFinal.length >= 2 && tokFinal.endsWith('r') && tokFinal !== 'er';
+    const isOpenCompoundNeutral =
+      isNeutral &&
+      (tokFinal === 'iang' ||
+        tokFinal === 'uang' ||
+        tokFinal === 'ian' ||
+        tokFinal === 'uan' ||
+        tokFinal === 'ia' ||
+        tokFinal === 'ua' ||
+        tokFinal === 'iao' ||
+        tokFinal === 'uai' ||
+        tokFinal === 'ang' ||
+        tokFinal === 'an');
+    let rhymeBase: number;
     if (isNeutral) {
-      rhymeBase = tokIsPhraseFinal ? 0.115 : 0.098;
-    } else if (tokSurfaceTone === 3) {
-      rhymeBase = tokIsPhraseFinal ? 0.268 : 0.208;
-    } else if (tokSurfaceTone === 4) {
-      rhymeBase = tokIsPhraseFinal ? 0.218 : 0.182;
-    } else if (tokIsPhraseFinal) {
-      rhymeBase = 0.244;
-    } else if (isConnectedPhrase) {
-      if (nextIsClitic) rhymeBase = 0.180;
-      else if (tok.footRole === 'foot_fin') rhymeBase = 0.206;
-      else if (tok.footRole === 'foot_ini') rhymeBase = 0.184;
-      else rhymeBase = 0.178;
+      if (isOpenCompoundNeutral) {
+        rhymeBase = tokIsPhraseFinal ? 0.162 : 0.152;
+      } else if (coda) {
+        rhymeBase = tokIsPhraseFinal ? 0.138 : 0.128;
+      } else {
+        rhymeBase = tokIsPhraseFinal ? 0.114 : 0.103;
+      }
+    } else if (!isConnectedPhrase) {
+      if (tokIsPhraseFinal) {
+        if (tokSurfaceTone === 3) rhymeBase = 0.264;
+        else if (tokSurfaceTone === 4) rhymeBase = 0.216;
+        else rhymeBase = 0.242;
+        if (coda) rhymeBase += 0.052;
+        if (segs.length >= 3) rhymeBase += 0.026;
+      } else {
+        rhymeBase = nonFinalCitTotal;
+      }
+    } else {
+      let prosodicMul: number;
+      if (tokIsPhraseFinal) {
+        prosodicMul = tokSurfaceTone === 3 ? 1.14 : 1.11;
+      } else if (tok.footRole === 'foot_fin') {
+        prosodicMul = tokPhraseLen >= 7 ? 0.77 : 0.80;
+      } else if (nextIsClitic) {
+        prosodicMul = tokPhraseLen >= 7 ? 0.75 : 0.78;
+      } else if (tok.footRole === 'foot_ini') {
+        prosodicMul = tokPhraseLen >= 7 ? 0.73 : 0.76;
+      } else {
+        prosodicMul = tokPhraseLen >= 7 ? 0.71 : 0.74;
+      }
+      rhymeBase = nonFinalCitTotal * prosodicMul;
     }
-    if (coda) rhymeBase += isNeutral ? 0.028 : tokIsPhraseFinal ? 0.054 : 0.044;
-    if (segs.length >= 3) rhymeBase += 0.028;
+    if (isErhua) rhymeBase += 0.044;
     const rhymeDur = rhymeBase / speed;
 
-    // Phrase-medial consonant fluidity & neutral-tone lenition (preserves exact VOT on 2-syl stop drills!)
+    // Phrase-medial consonant fluidity & gentle neutral-tone lenition (preserves full VOT on 1–2 syl drills)
     const consDurMul = isNeutral
-      ? 0.68
-      : isConnectedPhrase && !tokIsPhraseInitial
-        ? tok.footRole === 'foot_ini'
-          ? 0.86
-          : 0.78
+      ? 0.58
+      : isConnectedPhrase
+        ? tokIsPhraseInitial
+          ? 0.84
+          : tokIsPhraseFinal
+            ? 0.82
+            : tok.footRole === 'foot_ini'
+              ? 0.76
+              : 0.70
         : 1.0;
-    const consAmpMul = isNeutral ? 0.50 : isConnectedPhrase && !tokIsPhraseInitial ? 0.92 : 1.0;
+    const consAmpMul = isNeutral ? (tokIsPhraseFinal ? 0.88 : 0.78) : isConnectedPhrase && !tokIsPhraseInitial ? 0.92 : 1.0;
     const scaleDur = (sec: number): number => Math.max(0.003, sec / speed);
     const scaleConsDur = (sec: number): number => Math.max(0.003, (sec * consDurMul) / speed);
     const firstVForm = getVowelFormants(segs[0].v);
 
     // Dynamic context-aware locus: blend static consonant locus slightly toward upcoming vowel F2/F3
     const rawLocus: MutableFormantTuple = spec.locus
-      ? [
-          spec.locus[0] * locusFreqScale,
-          spec.locus[1] * locusFreqScale,
-          spec.locus[2] * locusFreqScale,
-          spec.locus[3] * locusFreqScale,
-        ]
+      ? scaleLocusTuple(spec.locus)
       : firstVForm;
     // Velar stops adapt F2 locus strongly toward following vowel ("velar pinch")
     const isVelar = iniCode === 'g' || iniCode === 'k';
@@ -342,6 +422,7 @@ export function compileMandarinUtterance(
       tokPhraseLen
     );
     const f0Start = f0FromSt(toneStart.st);
+    const prevEndF0 = prevEndSt !== null ? f0FromSt(prevEndSt) : f0Start;
 
     let tSylAudibleStart = cursor;
     let tVoicingOnset = cursor;
@@ -379,10 +460,10 @@ export function compileMandarinUtterance(
     // ---------------------------------------------------------------------
     if (spec.type === 'stop_unasp') {
       const clDur = scaleConsDur(
-        (spec.closureSec ?? 0.046) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.92 : 1.0)
+        (spec.closureSec ?? 0.046) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.88 : 1.0)
       );
       const burstDur = scaleDur(spec.burstSec ?? 0.008);
-      const votDur = clamp(scaleDur(spec.votSec ?? 0.018), 0.016, 0.026);
+      const votDur = clamp(scaleConsDur(spec.votSec ?? 0.018), 0.014, 0.026);
       const tClStart = cursor;
       const tRel = tClStart + clDur;
       const tVoi = tRel + votDur;
@@ -405,16 +486,16 @@ export function compileMandarinUtterance(
       pushKnot(tRel + burstDur * 0.75, {
         f0: f0Start * 1.02,
         av: 0.0,
-        ah: 0.22,
+        ah: 0.20 * consAmpMul,
         rd: spec.onsetRd,
         formants: locusForm,
       });
       pushKnot(tVoi - 0.002, {
         f0: f0Start * 1.02,
         av: 0.0,
-        ah: 0.08,
+        ah: 0.07 * consAmpMul,
         rd: spec.onsetRd,
-        formants: blendFormants(locusForm, firstVForm, 0.10),
+        formants: blendFormants(locusForm, firstVForm, 0.12),
       });
 
       const burstPeak1 = isVelar
@@ -457,9 +538,12 @@ export function compileMandarinUtterance(
       const clDur = scaleConsDur(spec.closureSec ?? 0.046);
       const burstDur = scaleDur(spec.burstSec ?? 0.008);
       const fricSecRaw = spec.fricSec ?? 0;
-      const fricDur = fricSecRaw > 0 ? scaleDur(fricSecRaw) : 0;
-      const aspDur = Math.max(0.015, scaleDur(spec.aspSec ?? 0.048) + votBiasSec);
-      const ahLevel = spec.ahLevel ?? 0.72;
+      const fricDur = fricSecRaw > 0 ? scaleConsDur(fricSecRaw) : 0;
+      const aspDur = Math.max(
+        isConnectedPhrase ? 0.022 : 0.015,
+        scaleConsDur(spec.aspSec ?? 0.048) + votBiasSec
+      );
+      const ahLevel = (spec.ahLevel ?? 0.72) * consAmpMul;
       const tClStart = cursor;
       const tRel = tClStart + clDur;
       const tVoi = tRel + burstDur + fricDur + aspDur;
@@ -526,21 +610,21 @@ export function compileMandarinUtterance(
         f0: f0Start * 1.025,
         av: 0.0,
         ah: ahLevel,
-        rd: 1.52,
+        rd: 1.44,
         formants: locusForm,
       });
       pushKnot(tAspMid, {
         f0: f0Start * 1.022,
         av: 0.0,
-        ah: ahLevel * 0.92,
-        rd: 1.46,
+        ah: ahLevel * 0.90,
+        rd: 1.38,
         formants: blendFormants(locusForm, firstVForm, isPalatalizedLabial ? 0.22 : 0.34),
       });
       pushKnot(tVoi - 0.003, {
         f0: f0Start * 1.02,
         av: 0.0,
-        ah: ahLevel * 0.58,
-        rd: 1.34,
+        ah: ahLevel * 0.54,
+        rd: 1.24,
         formants: blendFormants(locusForm, firstVForm, isPalatalizedLabial ? 0.42 : 0.56),
       });
 
@@ -559,11 +643,15 @@ export function compileMandarinUtterance(
       tVoicingOnset = tVoi;
       onsetF0Boost = 1.026;
     } else if (spec.type === 'affricate_unasp') {
-      const clDur = scaleConsDur(
-        (spec.closureSec ?? 0.044) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.90 : 1.0)
+      // [DSP-01] Enforce 42-48 ms complete 0-amplitude pre-closure + <4 ms step-attack burst + short oral frication
+      const clDur = Math.max((isConnectedPhrase && !tokIsPhraseInitial ? 0.040 : 0.044) / speed, scaleDur((spec.closureSec ?? 0.046) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.88 : 1.0)));
+      const burstDur = clamp(scaleDur(spec.burstSec ?? 0.004), 0.003, 0.005);
+      const fricDur = clamp(
+        scaleDur((spec.fricSec ?? 0.034) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.90 : 1.0)) +
+          votBiasSec * 0.35,
+        0.025 / speed,
+        0.042 / speed
       );
-      const burstDur = scaleConsDur(spec.burstSec ?? 0.003);
-      const fricDur = Math.max(0.018, scaleConsDur(spec.fricSec ?? 0.032) + votBiasSec * 0.35);
       const tClStart = cursor;
       const tRel = tClStart + clDur;
       const tVoi = tRel + burstDur + fricDur;
@@ -587,7 +675,7 @@ export function compileMandarinUtterance(
         f0: f0Start * 1.02,
         av: 0.0,
         ah: 0.14 * consAmpMul,
-        rd: 1.18,
+        rd: 1.14,
         formants: blendFormants(locusForm, firstVForm, 0.16),
       });
       pushKnot(tVoi - 0.002, {
@@ -600,7 +688,23 @@ export function compileMandarinUtterance(
 
       consonants.push({
         start: tRel,
-        end: tVoi + 0.006,
+        end: tRel + burstDur,
+        kind: 'burst',
+        bpLow: specBp[0] * consFreqScale,
+        bpHigh: specBp[1] * consFreqScale,
+        peak1: specPeaks[0] * consFreqScale,
+        peak2: specPeaks[1] * consFreqScale,
+        bw1: (spec.bw ? spec.bw[0] : 640) * 0.72 * consFreqScale,
+        bw2: (spec.bw ? spec.bw[1] : 1020) * 0.72 * consFreqScale,
+        hpStages: spec.hpStages ?? 2,
+        softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
+        stepMix: 0.32,
+        ampRel: (spec.burstAmp ?? 0.38) * consAmpMul,
+        attackMs: 0.65,
+      });
+      consonants.push({
+        start: tRel,
+        end: tVoi + 0.004,
         kind: 'affricate',
         useJetModel: true,
         manner: 'affricate_unasp',
@@ -624,8 +728,8 @@ export function compileMandarinUtterance(
         lpStages: spec.lpStages ?? 1,
         softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
         ampRel: (spec.fricAmp ?? 0.15) * consAmpMul,
-        attackMs: 1.5,
-        crestFrac: 0.22,
+        attackMs: 0.85,
+        crestFrac: 0.24,
         endFloor: 0.12,
       });
 
@@ -644,11 +748,20 @@ export function compileMandarinUtterance(
       tVoicingOnset = tVoi;
       onsetF0Boost = 1.020;
     } else if (spec.type === 'affricate_asp') {
-      const clDur = scaleConsDur(spec.closureSec ?? 0.044);
-      const burstDur = scaleConsDur(spec.burstSec ?? 0.003);
-      const fricDur = scaleConsDur(spec.fricSec ?? 0.048);
-      const aspDur = Math.max(0.016, scaleConsDur(spec.aspSec ?? 0.034) + votBiasSec);
-      const ahLevel = spec.ahLevel ?? 0.46;
+      // [DSP-01] Enforce 43-48 ms silent closure + <4 ms step-attack burst + 58-68 ms strong frication + 30-38 ms aspiration
+      const clDur = Math.max((isConnectedPhrase && !tokIsPhraseInitial ? 0.041 : 0.045) / speed, scaleDur((spec.closureSec ?? 0.047) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.88 : 1.0)));
+      const burstDur = clamp(scaleDur(spec.burstSec ?? 0.004), 0.003, 0.005);
+      const fricDur = clamp(
+        scaleDur((spec.fricSec ?? 0.064) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.90 : 1.0)),
+        0.054 / speed,
+        0.072 / speed
+      );
+      const aspDur = clamp(
+        scaleDur((spec.aspSec ?? 0.036) * (isConnectedPhrase && !tokIsPhraseInitial ? 0.90 : 1.0)) + votBiasSec,
+        0.028 / speed,
+        0.045 / speed
+      );
+      const ahLevel = spec.ahLevel ?? 0.56;
       const tClStart = cursor;
       const tRel = tClStart + clDur;
       const tFricEnd = tRel + burstDur + fricDur;
@@ -673,27 +786,43 @@ export function compileMandarinUtterance(
         f0: f0Start * 1.022,
         av: 0.0,
         ah: ahLevel * 0.28 * consAmpMul,
-        rd: 1.44,
+        rd: 1.36,
         formants: locusForm,
       });
       pushKnot(tFricEnd, {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: ahLevel * consAmpMul,
-        rd: 1.50,
+        rd: 1.42,
         formants: blendFormants(locusForm, firstVForm, 0.26),
       });
       pushKnot(tVoi - 0.003, {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: ahLevel * 0.46 * consAmpMul,
-        rd: 1.32,
+        rd: 1.24,
         formants: blendFormants(locusForm, firstVForm, 0.58),
       });
 
       const consEnd = tVoi + 0.006;
       const holdFrac = clamp((tFricEnd - tRel) / Math.max(0.015, consEnd - tRel), 0.46, 0.74);
 
+      consonants.push({
+        start: tRel,
+        end: tRel + burstDur,
+        kind: 'burst',
+        bpLow: specBp[0] * consFreqScale,
+        bpHigh: specBp[1] * consFreqScale,
+        peak1: specPeaks[0] * consFreqScale,
+        peak2: specPeaks[1] * consFreqScale,
+        bw1: (spec.bw ? spec.bw[0] : 660) * 0.72 * consFreqScale,
+        bw2: (spec.bw ? spec.bw[1] : 1050) * 0.72 * consFreqScale,
+        hpStages: spec.hpStages ?? 2,
+        softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
+        stepMix: 0.32,
+        ampRel: (spec.burstAmp ?? 0.42) * consAmpMul,
+        attackMs: 0.65,
+      });
       consonants.push({
         start: tRel,
         end: consEnd,
@@ -721,8 +850,8 @@ export function compileMandarinUtterance(
         lpStages: spec.lpStages ?? 1,
         softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
         ampRel: (spec.fricAmp ?? 0.16) * consAmpMul,
-        attackMs: 1.5,
-        endFloor: 0.20,
+        attackMs: 0.85,
+        endFloor: 0.22,
       });
 
       landmarks.push(tClStart, tRel, tFricEnd, tVoi);
@@ -743,7 +872,7 @@ export function compileMandarinUtterance(
     } else if (spec.type === 'fricative') {
       const isSibFric = spec.label === 's' || spec.label === 'sh' || spec.label === 'x';
       const isLabiodental = tokInitial === 'f';
-      const fricDur = scaleConsDur(spec.fricSec ?? 0.090);
+      const fricDur = scaleConsDur(spec.fricSec ?? 0.088);
       const tStart = cursor;
       const tEnd = tStart + fricDur;
       const ahRel = spec.ahRelease ?? 0.10;
@@ -757,15 +886,15 @@ export function compileMandarinUtterance(
         formants: locusForm,
       });
       if (isSibFric) {
-        pushKnot(Math.max(tStart + 0.010, tEnd - 0.022), {
+        pushKnot(Math.max(tStart + 0.010, tEnd - 0.020), {
           f0: f0Start * 1.012,
           av: 0.0,
-          ah: 0.16 * consAmpMul,
-          rd: 1.24,
+          ah: 0.15 * consAmpMul,
+          rd: 1.18,
           formants: blendFormants(locusForm, firstVForm, 0.15),
         });
       } else {
-        pushKnot(tEnd - 0.014, {
+        pushKnot(Math.max(tStart + 0.008, tEnd - 0.014), {
           f0: f0Start * 1.01,
           av: 0.0,
           ah: 0.0,
@@ -776,7 +905,7 @@ export function compileMandarinUtterance(
       pushKnot(tEnd - 0.003, {
         f0: f0Start * 1.018,
         av: 0.0,
-        ah: isSibFric ? 0.14 * consAmpMul : ahRel,
+        ah: isSibFric ? 0.13 * consAmpMul : ahRel * consAmpMul,
         rd: spec.onsetRd,
         formants: blendFormants(locusForm, firstVForm, isSibFric ? 0.34 : 0.28),
       });
@@ -784,7 +913,7 @@ export function compileMandarinUtterance(
       const preOverlap = isSibFric && prevEndedVoiced ? 0.010 : 0.0;
       consonants.push({
         start: Math.max(0.0, tStart - preOverlap),
-        end: tEnd + (isSibFric ? 0.011 : 0.008),
+        end: tEnd + (isSibFric ? 0.010 : 0.007),
         kind: 'fricative',
         useJetModel: isSibFric,
         manner: isSibFric ? 'fricative_sib' : undefined,
@@ -808,8 +937,8 @@ export function compileMandarinUtterance(
         lpStages: spec.lpStages ?? (isSibFric ? 1 : 2),
         softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
         ampRel: (spec.fricAmp ?? 0.12) * consAmpMul,
-        attackMs: isSibFric ? (prevEndedVoiced ? 20 : 28) : isLabiodental ? 22 : 18,
-        releaseMs: isSibFric ? 23 : isLabiodental ? 20 : 16,
+        attackMs: isSibFric ? (prevEndedVoiced ? 18 : 26) : isLabiodental ? 20 : 16,
+        releaseMs: isSibFric ? 20 : isLabiodental ? 18 : 15,
       });
 
       landmarks.push(tStart, tEnd);
@@ -825,8 +954,8 @@ export function compileMandarinUtterance(
       tVoicingOnset = tEnd;
       onsetF0Boost = 1.018;
     } else if (spec.type === 'glottal_fric') {
-      const fricDur = scaleConsDur(spec.fricSec ?? 0.076);
-      const ahLevel = spec.ahLevel ?? 0.62;
+      const fricDur = scaleConsDur(spec.fricSec ?? 0.070);
+      const ahLevel = (spec.ahLevel ?? 0.56) * consAmpMul;
       const tStart = cursor;
       const tEnd = tStart + fricDur;
       const intervocalic = prevEndedVoiced;
@@ -835,54 +964,54 @@ export function compileMandarinUtterance(
       if (intervocalic) {
         landmarks.push(tStart);
         pushKnot(tStart + 0.005, {
-          f0: f0Start * 0.99,
-          av: 0.0,
+          f0: 0.65 * prevEndF0 + 0.35 * f0Start,
+          av: 0.12,
+          ah: ahLevel * 0.70,
+          rd: 1.38,
+          formants: blendFormants(prevFormants, locusForm, 0.72),
+        });
+        pushKnot(tStart + fricDur * 0.52, {
+          f0: f0Start,
+          av: 0.05,
           ah: ahLevel * 0.85,
-          rd: 1.75,
+          rd: 1.44,
+          formants: blendFormants(locusForm, firstVForm, 0.40),
+        });
+        pushKnot(tEnd - 0.004, {
+          f0: f0Start * 1.006,
+          av: 0.16,
+          ah: ahLevel * 0.52,
+          rd: 1.24,
+          formants: blendFormants(locusForm, firstVForm, 0.68),
+        });
+      } else {
+        pushKnot(tStart + 0.007, {
+          f0: f0Start,
+          av: 0.0,
+          ah: ahLevel * 0.80,
+          rd: 1.40,
           formants: locusForm,
         });
         pushKnot(tStart + fricDur * 0.52, {
           f0: f0Start,
           av: 0.0,
-          ah: ahLevel * 1.08,
-          rd: 1.80,
-          formants: blendFormants(locusForm, firstVForm, 0.35),
+          ah: ahLevel * 0.94,
+          rd: 1.36,
+          formants: blendFormants(locusForm, firstVForm, 0.34),
         });
         pushKnot(tEnd - 0.004, {
           f0: f0Start * 1.008,
-          av: 0.05,
-          ah: ahLevel * 0.68,
-          rd: 1.52,
+          av: 0.0,
+          ah: ahLevel * 0.58,
+          rd: 1.22,
           formants: blendFormants(locusForm, firstVForm, 0.62),
-        });
-      } else {
-        pushKnot(tStart + 0.008, {
-          f0: f0Start,
-          av: 0.0,
-          ah: ahLevel * 0.85,
-          rd: 1.52,
-          formants: locusForm,
-        });
-        pushKnot(tStart + fricDur * 0.52, {
-          f0: f0Start,
-          av: 0.0,
-          ah: ahLevel,
-          rd: 1.48,
-          formants: blendFormants(locusForm, firstVForm, 0.32),
-        });
-        pushKnot(tEnd - 0.005, {
-          f0: f0Start * 1.01,
-          av: 0.0,
-          ah: ahLevel * 0.68,
-          rd: 1.36,
-          formants: blendFormants(locusForm, firstVForm, 0.58),
         });
         landmarks.push(tStart);
       }
 
       consonants.push({
         start: tStart,
-        end: tEnd + 0.006,
+        end: tEnd + 0.005,
         kind: 'fricative',
         bpLow: specBp[0] * consFreqScale,
         bpHigh: specBp[1] * consFreqScale,
@@ -896,9 +1025,9 @@ export function compileMandarinUtterance(
         hpStages: 1,
         softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
         voiceMod: 0.0,
-        ampRel: (spec.fricAmp ?? 0.14) * consAmpMul * (intervocalic ? 0.92 : 1.0),
-        attackMs: 24,
-        releaseMs: 22,
+        ampRel: (spec.fricAmp ?? 0.14) * consAmpMul * (intervocalic ? 0.84 : 1.0),
+        attackMs: 22,
+        releaseMs: 20,
       });
 
       landmarks.push(tEnd);
@@ -912,44 +1041,57 @@ export function compileMandarinUtterance(
       });
       tSylAudibleStart = tStart;
       tVoicingOnset = tEnd;
-      onsetF0Boost = 1.010;
+      onsetF0Boost = 1.008;
     } else if (spec.type === 'nasal') {
-      const nasalHoldMul = isNeutral ? 0.74 : tokIsPhraseInitial ? 1.06 : 0.94;
-      const holdDur = scaleDur((spec.holdSec ?? 0.076) * nasalHoldMul);
-      const holdAv = spec.holdAv ?? 0.68;
-      const wNas = spec.wNas ?? 0.90;
+      const nasalHoldMul = isNeutral
+        ? (tokInitial === 'n' ? 0.78 : 0.56)
+        : isConnectedPhrase
+          ? tokIsPhraseInitial
+            ? 0.88
+            : 0.76
+          : tokIsPhraseInitial
+            ? 1.04
+            : 0.94;
+      const holdDur = scaleDur((spec.holdSec ?? 0.074) * nasalHoldMul);
+      const holdAv = spec.holdAv ?? 0.70;
+      const wNas = spec.wNas ?? 0.84;
       const tStart = cursor;
       const tRel = tStart + holdDur;
       const nz = (spec.nasZeroHz ?? 1480) * consFreqScale;
-      const sonScale = isNeutral ? 0.65 : 1.0;
+      const sonScale = isNeutral ? 0.85 : 1.0;
 
       anchorSilenceBefore(tStart, locusForm);
-      pushKnot(tStart + 0.006, {
-        f0: f0Start * (prevEndedVoiced ? 0.985 : 0.965),
-        av: holdAv * sonScale * (prevEndedVoiced ? 0.80 : 0.86),
-        rd: baseRd + 0.16,
+      const startNasAv =
+        prevEndedVoiced && prevEndAv > 0.2
+          ? clamp(0.45 * prevEndAv + 0.55 * holdAv * sonScale, 0.58, 0.76)
+          : holdAv * sonScale * 0.84;
+      pushKnot(tStart + 0.004, {
+        f0: prevEndedVoiced ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start * 0.97,
+        av: startNasAv,
+        rd: baseRd + 0.08,
         wNas,
         nasZeroHz: nz,
-        formants: locusForm,
+        formants: prevEndedVoiced ? blendFormants(prevFormants, locusForm, 0.65) : locusForm,
       });
       pushKnot(tStart + holdDur * 0.52, {
-        f0: f0Start * 0.988,
+        f0: f0Start * 0.992,
         av: holdAv * sonScale * 1.02,
-        rd: baseRd + 0.10,
+        rd: baseRd + 0.05,
         wNas,
         nasZeroHz: nz,
         formants: locusForm,
       });
-      pushKnot(tRel - 0.005, {
-        f0: f0Start * 0.995,
-        av: holdAv * sonScale * 0.98,
-        rd: baseRd + 0.08,
-        wNas: wNas * 0.84,
+      pushKnot(tRel - 0.004, {
+        f0: f0Start * 0.998,
+        av: holdAv * sonScale,
+        rd: baseRd + 0.03,
+        wNas: wNas * 0.76,
         nasZeroHz: nz,
-        formants: blendFormants(locusForm, firstVForm, 0.22),
+        formants: blendFormants(locusForm, firstVForm, 0.28),
       });
 
       if (!prevEndedVoiced) landmarks.push(tStart);
+      landmarks.push(tRel);
       addEvent(tRel, '浊音起振', `${phoneLabel} 声韵交界`);
       addPhone(tStart, tRel, phoneLabel, 'sonorant_initial');
       targetGuideSegments.push({
@@ -961,27 +1103,30 @@ export function compileMandarinUtterance(
       tSylAudibleStart = tStart;
       tVoicingOnset = tRel;
     } else if (spec.type === 'lateral') {
-      const holdDur = scaleConsDur(spec.holdSec ?? 0.068);
-      const holdAv = spec.holdAv ?? 0.44;
-      const wLat = spec.wLat ?? 0.92;
+      const holdDur = scaleConsDur(spec.holdSec ?? 0.064);
+      const holdAv = spec.holdAv ?? 0.56;
+      const wLat = spec.wLat ?? 0.88;
       const tStart = cursor;
       const tRel = tStart + holdDur;
-      const sonScale = isNeutral ? 0.66 : 1.0;
+      const sonScale = isNeutral ? 0.84 : 1.0;
 
       anchorSilenceBefore(tStart, locusForm);
-      pushKnot(tStart + 0.006, {
-        f0: f0Start * (prevEndedVoiced ? 0.99 : 0.97),
-        av: holdAv * sonScale,
-        rd: spec.onsetRd,
+      pushKnot(tStart + 0.005, {
+        f0: prevEndedVoiced ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start * 0.975,
+        av:
+          prevEndedVoiced && prevEndAv > 0.2
+            ? clamp(0.40 * prevEndAv + 0.60 * holdAv * sonScale, 0.48, 0.68)
+            : holdAv * sonScale,
+        rd: baseRd + 0.06,
         wLat,
-        formants: locusForm,
+        formants: prevEndedVoiced ? blendFormants(prevFormants, locusForm, 0.70) : locusForm,
       });
       pushKnot(tRel - 0.004, {
         f0: f0Start,
-        av: holdAv * sonScale * 1.02,
-        rd: spec.onsetRd - 0.04,
-        wLat,
-        formants: locusForm,
+        av: holdAv * sonScale * 1.05,
+        rd: baseRd + 0.03,
+        wLat: wLat * 0.88,
+        formants: blendFormants(locusForm, firstVForm, 0.22),
       });
 
       if (!prevEndedVoiced) landmarks.push(tStart);
@@ -997,34 +1142,47 @@ export function compileMandarinUtterance(
       tSylAudibleStart = tStart;
       tVoicingOnset = tRel;
     } else if (spec.type === 'approximant') {
-      const holdDur = scaleConsDur(spec.holdSec ?? 0.068);
-      const holdAv = spec.holdAv ?? 0.72;
+      const holdDur = scaleConsDur(spec.holdSec ?? 0.062);
+      const holdAv = spec.holdAv ?? 0.74;
       const tStart = cursor;
       const tRel = tStart + holdDur;
-      const sonScale = isNeutral ? 0.68 : 1.0;
+      const sonScale = isNeutral ? 0.84 : 1.0;
       const rLocus: MutableFormantTuple = [
         locusForm[0],
-        0.72 * locusForm[1] + 0.28 * firstVForm[1],
+        0.88 * locusForm[1] + 0.12 * Math.max(locusForm[1], firstVForm[1]),
         locusForm[2],
         locusForm[3],
       ];
 
       anchorSilenceBefore(tStart, rLocus);
-      pushKnot(tStart + 0.006, {
-        f0: f0Start * 0.975,
-        av: holdAv * sonScale * 0.88,
-        ah: spec.ahLevel ?? 0.05,
-        rd: baseRd + 0.08,
+      pushKnot(tStart + 0.005, {
+        f0: prevEndedVoiced ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start * 0.98,
+        av: holdAv * sonScale,
+        ah: spec.ahLevel ?? 0.04,
+        rd: baseRd + 0.06,
+        wNas: 0.0,
+        voicedStop: 0.28,
+        formants: prevEndedVoiced ? blendFormants(prevFormants, rLocus, 0.76) : rLocus,
+      });
+      pushKnot(tStart + holdDur * 0.55, {
+        f0: f0Start * 0.992,
+        av: holdAv * sonScale * 0.96,
+        ah: spec.ahLevel ?? 0.04,
+        rd: baseRd + 0.05,
+        wNas: 0.0,
+        voicedStop: 0.24,
         formants: rLocus,
       });
-      pushKnot(tRel - 0.004, {
+      pushKnot(tRel - 0.003, {
         f0: f0Start,
-        av: holdAv * sonScale * 1.06,
-        ah: (spec.ahLevel ?? 0.05) * 0.6,
+        av: holdAv * sonScale * 1.18,
+        ah: (spec.ahLevel ?? 0.04) * 0.45,
         rd: baseRd + 0.02,
+        wNas: 0.0,
+        voicedStop: 0.0,
         formants: blendFormants(rLocus, firstVForm, 0.28),
       });
-      const rTailOverlap = tokFinal === 'i' ? 0.022 : 0.016;
+      const rTailOverlap = tokFinal === 'i' ? 0.020 : 0.015;
       consonants.push({
         start: tStart,
         end: tRel + rTailOverlap,
@@ -1052,11 +1210,12 @@ export function compileMandarinUtterance(
         softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
         voiceMod: spec.voiceMod ?? 0.88,
         ampRel: (spec.fricAmp ?? 0.04) * consAmpMul,
-        attackMs: 22,
-        releaseMs: 28,
+        attackMs: 20,
+        releaseMs: 26,
       });
 
       if (!prevEndedVoiced) landmarks.push(tStart);
+      landmarks.push(tRel);
       addEvent(tRel, '浊音起振', `${phoneLabel} 声韵交界`);
       addPhone(tStart, tRel, phoneLabel, 'sonorant_initial');
       targetGuideSegments.push({
@@ -1068,6 +1227,9 @@ export function compileMandarinUtterance(
       tSylAudibleStart = tStart;
       tVoicingOnset = tRel;
     } else if (spec.type === 'glide') {
+      // Zero-initial semivowels [j, w, ɥ] (y-, w-, yu-):
+      // Maintain 100% continuous modal voicing (av 0.68–0.82, zero silence gap, zero glottal dip)
+      // after vowels or nasal codas (-n / -ng), gliding smoothly via cosine formant trajectory!
       const isHomorganic =
         (tokInitial === 'y' &&
           (tokFinal === 'i' ||
@@ -1076,31 +1238,71 @@ export function compileMandarinUtterance(
             tokFinal === 'v' ||
             tokFinal === 'vn')) ||
         (tokInitial === 'w' && tokFinal === 'u');
-      const baseHoldSec = spec.holdSec ?? 0.050;
-      const baseHoldAv = spec.holdAv ?? 0.65;
-      const holdDur = scaleDur(isHomorganic ? baseHoldSec * 0.82 : baseHoldSec);
+      const baseHoldSec = spec.holdSec ?? 0.042;
+      const rawGlideSec = prevEndedVoiced
+        ? isHomorganic
+          ? 0.034
+          : 0.026
+        : isHomorganic
+          ? baseHoldSec * 0.88
+          : 0.034;
+      const holdDur = prevEndedVoiced ? scaleConsDur(rawGlideSec) : scaleDur(rawGlideSec);
       const tStart = cursor;
       const tRel = tStart + holdDur;
-      const sonScale = isNeutral ? 0.66 : 1.0;
+      const targetGlideAv = isNeutral ? 0.66 : spec.holdAv ?? 0.76;
 
-      anchorSilenceBefore(tStart, locusForm);
-      const onsetDipAv = prevEndedVoiced ? 0.34 : isHomorganic ? 0.56 : baseHoldAv * 0.85;
-      pushKnot(tStart + 0.006, {
-        f0: f0Start * 0.985,
-        av: onsetDipAv * sonScale,
-        rd: baseRd + (prevEndedVoiced ? 0.22 : 0.10),
-        wNas: 0.0,
-        formants: locusForm,
-      });
-      pushKnot(tRel - 0.006, {
-        f0: f0Start,
-        av: (isHomorganic ? 0.80 : baseHoldAv * 1.15) * sonScale,
-        rd: baseRd + 0.04,
-        wNas: 0.0,
-        formants: blendFormants(locusForm, firstVForm, 0.35),
-      });
+      if (prevEndedVoiced) {
+        const entryAv = clamp(prevEndAv > 0.2 ? prevEndAv : 0.72, 0.68, 0.80);
+        const midAv = clamp(0.45 * entryAv + 0.55 * targetGlideAv, 0.71, 0.81);
+        const exitAv = clamp(isNeutral ? 0.66 : 0.79, 0.66, 0.82);
 
-      if (!prevEndedVoiced) landmarks.push(tStart);
+        pushKnot(tStart + holdDur * 0.24, {
+          f0: 0.70 * prevEndF0 + 0.30 * f0Start,
+          av: entryAv,
+          rd: baseRd + 0.03,
+          wNas: prevHadNasalCoda ? 0.08 : 0.0,
+          formants: blendFormants(prevFormants, locusForm, cosSmooth(0.52)),
+        });
+        pushKnot(tStart + holdDur * 0.60, {
+          f0: 0.34 * prevEndF0 + 0.66 * f0Start,
+          av: midAv,
+          rd: baseRd + 0.02,
+          wNas: 0.0,
+          formants: blendFormants(prevFormants, locusForm, cosSmooth(0.90)),
+        });
+        pushKnot(tRel - 0.002, {
+          f0: f0Start,
+          av: exitAv,
+          rd: baseRd + 0.02,
+          wNas: 0.0,
+          formants: blendFormants(locusForm, firstVForm, 0.44),
+        });
+      } else {
+        anchorSilenceBefore(tStart, locusForm);
+        pushKnot(tStart + 0.004, {
+          f0: f0Start * 0.992,
+          av: isNeutral ? 0.45 : 0.55,
+          rd: baseRd + 0.08,
+          wNas: 0.0,
+          formants: locusForm,
+        });
+        pushKnot(tStart + holdDur * 0.50, {
+          f0: f0Start * 0.996,
+          av: targetGlideAv * 0.95,
+          rd: baseRd + 0.04,
+          wNas: 0.0,
+          formants: blendFormants(locusForm, firstVForm, 0.18),
+        });
+        pushKnot(tRel - 0.003, {
+          f0: f0Start,
+          av: isNeutral ? 0.65 : 0.78,
+          rd: baseRd + 0.02,
+          wNas: 0.0,
+          formants: blendFormants(locusForm, firstVForm, 0.42),
+        });
+        landmarks.push(tStart);
+      }
+
       addPhone(tStart, tRel, phoneLabel, 'sonorant_initial');
       targetGuideSegments.push({
         label: phoneLabel,
@@ -1111,48 +1313,49 @@ export function compileMandarinUtterance(
       tSylAudibleStart = tStart;
       tVoicingOnset = tRel;
     } else {
-      const gapDur = prevHadNasalCoda || prevEndedVoiced ? scaleDur(0.040) : 0.008;
-      const tStart = cursor;
-      const tVoi = tStart + gapDur;
-      if (gapDur > 0.015) {
-        pushKnot(tStart + gapDur * 0.42, {
-          f0: f0Start * 0.96,
-          av: 0.04,
-          rd: baseRd + 0.42,
-          ah: 0.03,
-          wNas: 0.0,
-          formants: blendFormants(prevFormants, firstVForm, 0.55),
-        });
-        pushKnot(tVoi - 0.004, {
-          f0: f0Start * 0.99,
-          av: 0.18,
-          rd: baseRd + 0.20,
-          ah: 0.02,
-          wNas: 0.0,
-          formants: firstVForm,
-        });
+      // Zero-initial without y/w:
+      // 1) High-vowel medial zero-initial (i, u, v): 100% continuous voicing if prevEndedVoiced!
+      // 2) Pure open zero-initial (a, o, e, ai, ao, an, ang, en, eng, er):
+      //    - Phrase-initial / post-pause: soft click-free onset.
+      //    - Post-voiced liaison: gentle continuous voiced liaison without harsh silence gap.
+      if (prevEndedVoiced) {
+        tSylAudibleStart = cursor;
+        tVoicingOnset = cursor;
       } else {
+        const tVoi = cursor + 0.008;
         anchorSilenceBefore(tVoi, firstVForm);
         landmarks.push(tVoi);
+        tSylAudibleStart = tVoi;
+        tVoicingOnset = tVoi;
       }
-      tSylAudibleStart = tVoi;
-      tVoicingOnset = tVoi;
     }
 
     // ---------------------------------------------------------------------
     // B. Vowel Nucleus / Continuous Diphthong Trajectory + Locus Transitions
     // ---------------------------------------------------------------------
     const tRhymeEnd = tVoicingOnset + rhymeDur;
-    const codaFrac = coda === 'ng' ? 0.37 : 0.32;
-    const codaMin = coda === 'ng' ? 0.078 : 0.068;
-    const codaDur = coda ? Math.max(codaMin / speed, rhymeDur * codaFrac) : 0.0;
+    let codaDur = 0.0;
+    if (coda) {
+      if (isNeutral) {
+        codaDur = clamp(rhymeDur * 0.22, 0.026 / speed, 0.034 / speed);
+      } else if (isConnectedPhrase && !tokIsPhraseFinal) {
+        const codaFrac = coda === 'ng' ? 0.34 : 0.30;
+        const codaMin = coda === 'ng' ? 0.050 : 0.044;
+        codaDur = Math.max(codaMin / speed, rhymeDur * codaFrac);
+      } else {
+        const codaFrac = coda === 'ng' ? 0.36 : 0.32;
+        const codaMin = coda === 'ng' ? 0.072 : 0.062;
+        codaDur = Math.max(codaMin / speed, rhymeDur * codaFrac);
+      }
+      codaDur = Math.min(codaDur, rhymeDur - 0.055 / speed);
+    }
     const tVowelEnd = tRhymeEnd - codaDur;
-    const vowelDur = Math.max(0.055, tVowelEnd - tVoicingOnset);
+    const vowelDur = Math.max(0.052 / speed, tVowelEnd - tVoicingOnset);
 
     let fixedTotal = 0.0;
     let flexWeight = 0.0;
     for (const sg of segs) {
-      if (sg.fixedSec) fixedTotal += Math.min(sg.fixedSec / speed, vowelDur * 0.34);
+      if (sg.fixedSec) fixedTotal += Math.min(sg.fixedSec / speed, vowelDur * (isOpenCompoundNeutral ? 0.20 : 0.32));
       else flexWeight += sg.w;
     }
     const remDur = Math.max(0.02, vowelDur - fixedTotal);
@@ -1162,7 +1365,7 @@ export function compileMandarinUtterance(
     for (let sIdx = 0; sIdx < segs.length; sIdx++) {
       const sg = segs[sIdx];
       const dur = sg.fixedSec
-        ? Math.min(sg.fixedSec / speed, vowelDur * 0.34)
+        ? Math.min(sg.fixedSec / speed, vowelDur * (isOpenCompoundNeutral ? 0.20 : 0.32))
         : (remDur * sg.w) / Math.max(1e-6, flexWeight);
       const cFrac = sIdx === 0 && segs.length > 1 && !tokInitial ? 0.56 : 0.45;
       segIntervals.push({
@@ -1177,11 +1380,22 @@ export function compileMandarinUtterance(
     // Smooth continuous cosine interpolation across diphthong/triphthong targets
     // PLUS audible consonant-to-vowel onset locus transition & vowel-to-consonant anticipation!
     const locusWeight = spec.locusWeight ?? 0.55;
-    const transDur = Math.min(vowelDur * 0.46, scaleDur(spec.transSec ?? 0.040));
-    const anticDur = !coda && nextLocusForm ? Math.min(vowelDur * 0.28, 0.034 / speed) : 0.0;
+    const transDur = Math.min(vowelDur * (isOpenCompoundNeutral ? 0.28 : 0.44), scaleDur((spec.transSec ?? 0.036) * (isOpenCompoundNeutral ? 0.62 : 1.0)));
+    const zeroCarryDur =
+      !tokInitial && prevEndedVoiced ? Math.min(vowelDur * 0.46, 0.038 / speed) : 0.0;
+    const anticDur =
+      !coda && nextLocusForm
+        ? Math.min(
+            vowelDur * (nextIsGlideOrHighZero ? 0.38 : 0.28),
+            (nextIsGlideOrHighZero ? 0.044 : 0.034) / speed
+          )
+        : 0.0;
     const codaTargetForm = coda
       ? getVowelFormants(coda === 'ng' ? 'ng_coda' : 'n_coda', false)
       : null;
+    // Natural Mandarin schwa transition [iə̯n / yə̯n] on high-front -in / -vn rhymes (e.g. 今天 jin1, 银行 yin2)
+    const isHighFrontN = coda === 'n' && (tokFinal === 'in' || tokFinal === 'vn');
+    const schwaLiftF1 = isHighFrontN ? (gender === 'male' ? 48.0 : 56.0) * invVt * pF1 : 0.0;
 
     const sampleBaseVowelAt = (t: number): MutableFormantTuple => {
       if (segIntervals.length === 1) return getVowelFormants(segIntervals[0].v);
@@ -1193,11 +1407,10 @@ export function compileMandarinUtterance(
         const c1 = segIntervals[i + 1].center;
         if (t >= c0 && t <= c1) {
           const u = (t - c0) / Math.max(1e-4, c1 - c0);
-          const w = 0.5 - 0.5 * Math.cos(Math.PI * u);
           return blendFormants(
             getVowelFormants(segIntervals[i].v),
             getVowelFormants(segIntervals[i + 1].v),
-            w
+            cosSmooth(u)
           );
         }
       }
@@ -1209,7 +1422,6 @@ export function compileMandarinUtterance(
       const dtOn = t - tVoicingOnset;
       if (dtOn < transDur && locusWeight > 0.01 && spec.locus) {
         const u = clamp(dtOn / Math.max(1e-4, transDur), 0.0, 1.0);
-        // F1 rises slightly faster (jaw/oral opening) than tongue-body F2/F3
         const wLocusF1 = locusWeight * Math.pow(1.0 - u, 1.75);
         const wLocusF23 = locusWeight * Math.pow(1.0 - u, 1.35);
         f = [
@@ -1218,39 +1430,49 @@ export function compileMandarinUtterance(
           f[2] * (1.0 - wLocusF23) + locusForm[2] * wLocusF23,
           f[3] * (1.0 - wLocusF23) + locusForm[3] * wLocusF23,
         ];
+      } else if (zeroCarryDur > 0.004 && dtOn < zeroCarryDur) {
+        const u = clamp(dtOn / zeroCarryDur, 0.0, 1.0);
+        f = blendFormants(prevFormants, f, cosSmooth(u));
       }
       const dtEnd = tVowelEnd - t;
       if (codaTargetForm) {
-        const codaTransDur = Math.min(vowelDur * 0.42, 0.058 / speed);
+        const codaTransDur = tokFinal === 'ing' ? Math.min(vowelDur * 0.20, 0.020 / speed) : (tokFinal === 'ian' || tokFinal === 'van' || isOpenCompoundNeutral) ? Math.min(vowelDur * 0.22, 0.024 / speed) : Math.min(vowelDur * 0.36, 0.045 / speed);
         if (dtEnd < codaTransDur) {
           const u = 1.0 - clamp(dtEnd / codaTransDur, 0.0, 1.0);
-          const wCoda = 0.42 * (0.5 - 0.5 * Math.cos(Math.PI * u));
+          const s = cosSmooth(u);
+          const wCoda = 0.38 * s;
           f = blendFormants(f, codaTargetForm, wCoda);
+          if (schwaLiftF1 > 0.0) {
+            f[0] += schwaLiftF1 * Math.sin(Math.PI * Math.min(1.0, u * 0.85));
+          }
         }
       } else if (anticDur > 0.005 && dtEnd < anticDur && nextLocusForm) {
         const u = 1.0 - clamp(dtEnd / anticDur, 0.0, 1.0);
-        const wAntic = 0.28 * (0.5 - 0.5 * Math.cos(Math.PI * u));
+        const wAntic = (nextIsGlideOrHighZero ? 0.38 : 0.28) * cosSmooth(u);
         f = blendFormants(f, nextLocusForm, wAntic);
       }
       return f;
     };
 
-    // Expressive prosodic syllable amplitude contour (foot stress/unstress + soft neutral tone)
-    const footStress =
-      tokSurfaceTone === 5
-        ? 0.35
-        : tokIsPhraseFinal
-          ? 0.90
-          : tok.footRole === 'foot_ini'
-            ? 0.96
-            : tok.footRole === 'foot_fin'
-              ? 0.91
-              : 0.88;
-    const avPeak = footStress;
+    // Expressive prosodic syllable amplitude contour:
+    // Clear, warm short vowel core on neutral tones (avPeak ~ 0.65–0.71, zero creak!)
+    const avPeak = isNeutral
+      ? tokIsPhraseFinal
+        ? 0.66
+        : 0.70
+      : tokIsPhraseFinal
+        ? 0.90
+        : tok.footRole === 'foot_ini'
+          ? 0.95
+          : tok.footRole === 'foot_fin'
+            ? 0.91
+            : 0.88;
     const isNasalInitial = spec.type === 'nasal';
     const iniNasZero = isNasalInitial ? (spec.nasZeroHz ?? 1480) * consFreqScale : nasZeroN;
     const needsCleanEnd = !hasNextInPhrase || nextStartsVoiceless;
+    const vowelEndRhymeFrac = vowelDur / Math.max(1e-4, rhymeDur);
     const numVKnots = 8;
+
     for (let k = 0; k <= numVKnots; k++) {
       const frac = k / numVKnots;
       const tK = tVoicingOnset + frac * vowelDur;
@@ -1265,73 +1487,107 @@ export function compileMandarinUtterance(
         prevEndSt,
         tokPhraseLen
       );
+      const effRdMod = isNeutral ? 0.06 : clamp(tc.rdMod * 0.62, -0.06, 0.20);
 
       const dtOnset = tK - tVoicingOnset;
       const microBoost =
-        dtOnset < 0.024 ? 1.0 + (onsetF0Boost - 1.0) * (1.0 - dtOnset / 0.024) : 1.0;
+        dtOnset < 0.022 ? 1.0 + (onsetF0Boost - 1.0) * (1.0 - dtOnset / 0.022) : 1.0;
       const f0K = f0FromSt(tc.st) * microBoost;
 
-      // Continuous Kurowski-Blumstein velopharyngeal carryover across labial/alveolar release (eliminates [b] percept!)
+      // Smooth Kurowski-Blumstein velopharyngeal carryover on open oral vowels after m/n (e.g. ma1),
+      // while keeping nasal-final rhymes (coda !== null) purely oral (wNas <= 0.08) across the first 60%!
+      const carryNasSpan = coda ? 0.015 : isNeutral ? 0.020 : 0.028;
       const carryNas =
-        isNasalInitial && dtOnset < 0.062
-          ? 0.78 * Math.pow(1.0 - dtOnset / 0.062, 1.65)
+        isNasalInitial && dtOnset < carryNasSpan
+          ? (coda ? 0.075 : 0.56) * Math.pow(1.0 - dtOnset / carryNasSpan, 1.8)
+          : !tokInitial && prevHadNasalCoda && dtOnset < 0.014
+            ? 0.075 * (1.0 - dtOnset / 0.014)
+            : 0.0;
+      const preNasStartRhyme = 0.60;
+      const preNas =
+        coda && uRhyme > preNasStartRhyme && vowelEndRhymeFrac > preNasStartRhyme + 0.01
+          ? 0.20 * cosSmooth((uRhyme - preNasStartRhyme) / (vowelEndRhymeFrac - preNasStartRhyme))
           : 0.0;
-      const preNas = coda && frac > 0.62 ? Math.pow((frac - 0.62) / 0.38, 1.25) * 0.42 : 0.0;
       const wNasK = Math.max(carryNas, preNas);
       const nasZ = carryNas > preNas ? iniNasZero : coda === 'ng' ? nasZeroNg : nasZeroN;
 
-      // Natural human teardrop/bell vocal envelope (blooms around u=0.30, gently relaxes toward offset)
+      // Natural human teardrop/bell vocal envelope
+      const isSeamlessVoicedStart =
+        spec.type === 'glide' ||
+        spec.type === 'approximant' ||
+        spec.type === 'lateral' ||
+        (prevEndedVoiced && isHighZeroFinal);
       const rise =
-        1.0 - (isNasalInitial ? 0.26 : 0.36) * Math.exp(-frac / (isNasalInitial ? 0.18 : 0.14));
+        1.0 -
+        (isSeamlessVoicedStart ? 0.14 : isNasalInitial ? 0.22 : 0.34) *
+          Math.exp(-frac / (isSeamlessVoicedStart ? 0.16 : 0.14));
       const relax =
-        frac > 0.34
-          ? 1.0 - (coda ? 0.14 : 0.28) * Math.pow((frac - 0.34) / 0.66, 1.35)
+        frac > 0.36
+          ? 1.0 - (coda ? 0.10 : 0.22) * Math.pow((frac - 0.36) / 0.64, 1.35)
           : 1.0;
-      const toneTailDrop = tokSurfaceTone === 4 ? 1.0 - 0.18 * Math.pow(frac, 1.5) : 1.0;
+      const toneTailDrop = tokSurfaceTone === 4 ? 1.0 - 0.15 * Math.pow(frac, 1.55) : 1.0;
       let avK = avPeak * rise * relax * toneTailDrop;
       let ahK = 0.0;
+
       if (k === 0) {
-        const softStart =
-          spec.type === 'glottal_stop' ||
-          spec.type === 'stop_asp' ||
-          spec.type === 'affricate_asp' ||
-          spec.type === 'fricative' ||
-          spec.type === 'glottal_fric';
-        avK = isNasalInitial
-          ? Math.min(avPeak * 0.84, (spec.holdAv ?? 0.68) * 1.04)
-          : avPeak * (softStart ? 0.52 : 0.66);
+        if (spec.type === 'glide') {
+          avK = clamp(avPeak * 0.86, 0.66, 0.82);
+        } else if (isHighZeroFinal && prevEndedVoiced) {
+          avK = clamp(prevEndAv > 0.2 ? prevEndAv : 0.72, 0.68, 0.80);
+        } else if (!tokInitial && prevEndedVoiced) {
+          avK = clamp(avPeak * 0.56, 0.44, 0.60);
+        } else if (isNasalInitial) {
+          avK = Math.min(avPeak * 0.86, (spec.holdAv ?? 0.70) * 1.04);
+        } else if (spec.type === 'approximant' || spec.type === 'lateral') {
+          avK = clamp(avPeak * 0.82, 0.58, 0.80);
+        } else {
+          const softStart =
+            spec.type === 'glottal_stop' ||
+            spec.type === 'stop_asp' ||
+            spec.type === 'affricate_asp' ||
+            spec.type === 'fricative' ||
+            spec.type === 'glottal_fric';
+          avK = avPeak * (softStart ? 0.50 : 0.66);
+          if (spec.type === 'glottal_stop' && !prevEndedVoiced) {
+            ahK = 0.015;
+          }
+        }
       } else if (k === numVKnots && !coda) {
         if (needsCleanEnd) {
-          const taperDt = Math.min(hasNextInPhrase ? 0.018 : 0.028, vowelDur * 0.20);
+          // Strictly monotonic taper knot inside final interval ((numVKnots-1)/numVKnots .. 1.0)
+          const stepSpan = vowelDur / numVKnots;
+          const taperDt = Math.min(hasNextInPhrase ? 0.014 : 0.022, stepSpan * 0.72);
           const tTaper = tK - taperDt;
           pushKnot(tTaper, {
             f0: f0K,
-            av: avPeak * (hasNextInPhrase ? 0.44 : 0.36),
-            rd: baseRd + tc.rdMod + (hasNextInPhrase ? 0.12 : 0.28),
-            ah: hasNextInPhrase ? 0.0 : 0.07,
+            av: avPeak * (hasNextInPhrase ? 0.46 : 0.38),
+            rd: baseRd + effRdMod + (hasNextInPhrase ? 0.10 : 0.20),
+            ah: hasNextInPhrase ? 0.0 : 0.04,
             wNas: 0.0,
             nasZeroHz: nasZ,
             allowNasalBias: true,
             wLat: 0.0,
-            creak: tc.creak,
+            creak: 0.0,
             formants: sampleVowelFormantsAt(tTaper),
           });
           avK = 0.0;
-          ahK = hasNextInPhrase ? 0.0 : 0.05;
+          ahK = hasNextInPhrase ? 0.0 : 0.03;
+        } else if (nextIsGlideOrHighZero) {
+          avK = clamp(avPeak * 0.84, 0.68, 0.80);
         } else {
-          avK = avPeak * 0.48;
+          avK = clamp(avPeak * 0.72, 0.58, 0.76);
         }
       }
 
       const f0EffortRd = -0.05 * ((tc.st || 0.0) / 3.0);
       const rdK =
         k === 0 && (spec.type.startsWith('stop') || spec.type.startsWith('affricate'))
-          ? Math.max(spec.onsetRd, baseRd - 0.18)
+          ? Math.max(spec.onsetRd, baseRd - 0.16)
           : baseRd +
-            tc.rdMod +
+            effRdMod +
             f0EffortRd +
-            (frac > 0.72 ? 0.08 * ((frac - 0.72) / 0.28) : 0.0) +
-            (k === numVKnots && !hasNextInPhrase ? 0.24 : 0.0);
+            (needsCleanEnd && frac > 0.75 ? 0.06 * ((frac - 0.75) / 0.25) : 0.0) +
+            (k === numVKnots && !hasNextInPhrase ? 0.18 : 0.0);
 
       pushKnot(tK, {
         f0: f0K,
@@ -1340,11 +1596,15 @@ export function compileMandarinUtterance(
         ah: ahK,
         wNas: wNasK,
         nasZeroHz: nasZ,
-        allowNasalBias: !needsCleanEnd || k < numVKnots,
+        allowNasalBias: (!needsCleanEnd || k < numVKnots) && (!coda || uRhyme > preNasStartRhyme),
         wLat: 0.0,
-        creak: tc.creak,
+        creak: isNeutral ? 0.0 : tc.creak,
         formants: sampleVowelFormantsAt(tK),
       });
+
+      if (k === numVKnots && !coda) {
+        prevEndAv = avK;
+      }
     }
 
     const vowelIpa = getVowelPhoneIpa(tokInitial, tokFinal);
@@ -1359,7 +1619,7 @@ export function compileMandarinUtterance(
       hint: coda ? '元音首条周期竖纹 → 高频变暗转入鼻尾' : '元音首条周期竖纹 → 尾音结束',
     });
 
-    // Nasal Coda (n / ŋ)
+    // Nasal Coda (n / ŋ): warm, resonant nasal coupling without congested nose-block!
     if (coda) {
       const codaIpa = coda === 'ng' ? 'ŋ' : 'n';
       const codaKey = coda === 'ng' ? 'ng_coda' : 'n_coda';
@@ -1370,7 +1630,7 @@ export function compileMandarinUtterance(
 
       const tcMid = evalToneContour(
         tokSurfaceTone,
-        0.78,
+        0.80,
         prevTone,
         tokPhrasePos,
         tokDownstep,
@@ -1388,47 +1648,83 @@ export function compileMandarinUtterance(
         prevEndSt,
         tokPhraseLen
       );
+      const midRdMod = isNeutral ? 0.06 : clamp(tcMid.rdMod * 0.58, -0.05, 0.18);
+      const endRdMod = isNeutral ? 0.08 : clamp(tcEnd.rdMod * 0.58, -0.05, 0.18);
 
-      pushKnot(tVowelEnd + 0.014, {
+      const codaMidWNas = coda === 'ng' ? 0.66 : 0.62;
+      const codaEndWNas = coda === 'ng' ? 0.74 : 0.70;
+      const tCodaMid = tVowelEnd + codaDur * 0.36;
+      const tCodaLate = tRhymeEnd - Math.min(0.011, codaDur * 0.28);
+
+      pushKnot(tCodaMid, {
         f0: f0FromSt(tcMid.st),
-        av: avPeak * 0.55,
-        rd: baseRd + tcMid.rdMod + 0.12,
-        wNas: 0.88,
+        av: nextIsGlideOrHighZero ? clamp(avPeak * 0.80, 0.68, 0.80) : avPeak * 0.72,
+        rd: baseRd + midRdMod + 0.05,
+        wNas: codaMidWNas,
         nasZeroHz: nasZ,
         allowNasalBias: true,
-        creak: tcMid.creak,
+        creak: 0.0,
         formants: blendFormants(sampleVowelFormantsAt(tVowelEnd), codaForm, 0.68),
-      });
-      pushKnot(tRhymeEnd - 0.016, {
-        f0: f0FromSt(tcEnd.st),
-        av: needsCleanEnd ? avPeak * 0.25 : avPeak * 0.32,
-        rd: baseRd + tcEnd.rdMod + 0.22,
-        wNas: 0.90,
-        nasZeroHz: nasZ,
-        allowNasalBias: true,
-        creak: tcEnd.creak,
-        formants: codaForm,
       });
 
       if (needsCleanEnd) {
+        pushKnot(tCodaLate, {
+          f0: f0FromSt(tcEnd.st),
+          av: avPeak * (hasNextInPhrase ? 0.42 : 0.34),
+          rd: baseRd + endRdMod + 0.14,
+          wNas: codaEndWNas,
+          nasZeroHz: nasZ,
+          allowNasalBias: true,
+          creak: 0.0,
+          formants: codaForm,
+        });
         pushKnot(tRhymeEnd, {
           f0: f0FromSt(tcEnd.st),
           av: 0.0,
           ah: 0.0,
-          rd: baseRd + tcEnd.rdMod + 0.20,
+          rd: baseRd + endRdMod + 0.18,
           wNas: 0.0,
           nasZeroHz: nasZ,
           formants: codaForm,
         });
-      } else if (nextIsZeroInitial) {
-        pushKnot(tRhymeEnd + 0.008, {
+        prevEndAv = 0.0;
+        prevFormants = codaForm;
+      } else {
+        // Continuous voiced transition from nasal coda (-n / -ng) into [j, w, ɥ] glide or voiced sonorant!
+        const liaisonAv = nextIsGlideOrHighZero
+          ? clamp(avPeak * 0.80, 0.68, 0.78)
+          : clamp(avPeak * 0.70, 0.58, 0.74);
+        const liaisonWNas =
+          nextSpec?.type === 'nasal' ? codaEndWNas : nextIsGlideOrHighZero ? 0.18 : 0.32;
+        const lateForm =
+          nextIsGlideOrHighZero && nextLocusForm
+            ? blendFormants(codaForm, nextLocusForm, 0.18)
+            : codaForm;
+        const liaisonForm = nextLocusForm
+          ? blendFormants(codaForm, nextLocusForm, nextIsGlideOrHighZero ? 0.48 : 0.26)
+          : codaForm;
+
+        pushKnot(tCodaLate, {
           f0: f0FromSt(tcEnd.st),
-          av: 0.04,
-          rd: 1.48,
-          wNas: 0.0,
+          av: clamp(0.5 * (avPeak * 0.72 + liaisonAv), 0.66, 0.79),
+          rd: baseRd + endRdMod + 0.04,
+          wNas: nextIsGlideOrHighZero ? codaMidWNas * 0.68 : codaEndWNas * 0.86,
           nasZeroHz: nasZ,
-          formants: codaForm,
+          allowNasalBias: true,
+          creak: 0.0,
+          formants: lateForm,
         });
+        pushKnot(tRhymeEnd - 0.002, {
+          f0: f0FromSt(tcEnd.st),
+          av: liaisonAv,
+          rd: baseRd + endRdMod + 0.03,
+          wNas: liaisonWNas,
+          nasZeroHz: nasZ,
+          creak: 0.0,
+          formants: liaisonForm,
+        });
+        prevEndAv = liaisonAv;
+        prevFormants = liaisonForm;
       }
 
       addPhone(tVowelEnd, tRhymeEnd, codaIpa, 'coda_nasal');
@@ -1439,7 +1735,6 @@ export function compileMandarinUtterance(
         hint: '高频能量跌落 → 鼻韵尾收束',
       });
       addEvent(tRhymeEnd, '元音结束', `${tokMarked} 音节结束`);
-      prevFormants = codaForm;
       prevEndSt = tcEnd.st;
     } else {
       const tcFinal = evalToneContour(
@@ -1476,7 +1771,7 @@ export function compileMandarinUtterance(
         f0: f0Ref * 0.88,
         av: 0.0,
         ah: 0.0,
-        rd: 1.48,
+        rd: 1.38,
         wNas: 0.0,
         formants: prevFormants,
       });
@@ -1493,7 +1788,7 @@ export function compileMandarinUtterance(
     f0: f0Ref * 0.88,
     av: 0.0,
     ah: 0.0,
-    rd: 1.48,
+    rd: 1.38,
     wNas: 0.0,
     formants: prevFormants,
   });
@@ -1545,7 +1840,7 @@ export function compileMandarinUtterance(
     duration: totalDuration,
     voice,
     f0Ref,
-    vtScale,
+    vtScale: planVtScale,
     seed,
     noiseFloorDb,
     knots,

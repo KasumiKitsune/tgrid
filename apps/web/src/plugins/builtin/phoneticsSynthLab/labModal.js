@@ -8,6 +8,10 @@
 import {
   DEFAULT_PRINCIPLES,
   MAX_SYNTH_DURATION_SEC,
+  SUPPORTED_VOICES,
+  VOICE_PROFILES,
+  isSupportedVoice,
+  resolveVoiceProfile,
   synthesizeFromPlan,
 } from 'klatt-lf-synth/dsp';
 import {
@@ -939,7 +943,7 @@ export async function importDemoToCanvas(ctx, inputObj, overrides, principles, o
     .replace(/[\\/:*?"<>|\s]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 24);
-  const voiceTag = overrides?.voice === 'male' ? '男声' : '女声';
+  const voiceTag = resolveVoiceProfile(overrides?.voice).labelZh;
   const langTag = LANG_META[lang].label;
   const fileName = `示范_${langTag}_${cleanTag || '发音示范'}_${voiceTag}.wav`;
 
@@ -1080,7 +1084,7 @@ function createDefaultLabState(initial) {
     text,
     selectedPresetId,
     polyphoneOverrides,
-    voice: initial?.voice === 'male' ? 'male' : 'female',
+    voice: isSupportedVoice(initial?.voice) ? initial.voice : 'female',
     toneSandhi: initial?.toneSandhi !== false,
     jaDevoicing: initial?.jaDevoicing !== false,
     f0Scale: Number.isFinite(Number(initial?.f0Scale)) ? clampVal(Number(initial.f0Scale), 0.70, 1.40) : 1.0,
@@ -1128,7 +1132,9 @@ const LANG_F0_REF_BASE = Object.freeze({
 
 export function getLanguageF0RefBase(lang, voice) {
   const entry = LANG_F0_REF_BASE[normalizeLang(lang)] || LANG_F0_REF_BASE.zh;
-  return voice === 'male' ? entry.male : entry.female;
+  const prof = resolveVoiceProfile(voice);
+  const genderBase = prof.gender === 'male' ? entry.male : entry.female;
+  return Math.round(genderBase * prof.f0Scale);
 }
 
 function getKnobDefs(voice, lang = 'zh') {
@@ -1323,7 +1329,9 @@ function drawVowelCanvas(canvas, state) {
   const spec = VOWEL_SPACE_SPECS[lang] || VOWEL_SPACE_SPECS.zh;
   const fe = getLanguageFrontend(lang);
   const formants = fe?.vowelFormants || {};
-  const table = formants[state.voice] || formants.female || {};
+  const voiceProf = resolveVoiceProfile(state.voice);
+  const genderKey = voiceProf.gender === 'male' ? 'male' : 'female';
+  const table = formants[genderKey] || formants.female || {};
   const invVt = 1.0 / state.vtScale;
 
   // Pre-compute reference & shifted formant frequencies so plot bounds always keep >=16px inset
@@ -1335,8 +1343,8 @@ function drawVowelCanvas(canvas, state) {
 
   for (const v of spec.points) {
     const base = table[v.key] || [500, 1500, 2600, 3800];
-    const refF1 = base[0] * invVt;
-    const refF2 = base[1] * invVt;
+    const refF1 = base[0] * invVt * voiceProf.formantScale[0];
+    const refF2 = base[1] * invVt * voiceProf.formantScale[1];
     const curF1 = refF1 * state.f1Scale;
     const curF2 = refF2 * state.f2Scale;
     vowelFreqs.set(v.key, { refF1, refF2, curF1, curF2 });
@@ -1911,8 +1919,9 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis, viewR
         }
       }
     }
-    const baseFMinF0 = synth.meta?.voice === 'male' ? 60 : 100;
-    const baseFMaxF0 = synth.meta?.voice === 'male' ? 280 : 420;
+    const isMalePlot = resolveVoiceProfile(synth.meta?.voice || synth.plan?.voice).gender === 'male';
+    const baseFMinF0 = isMalePlot ? 60 : 100;
+    const baseFMaxF0 = isMalePlot ? 280 : 420;
     const fMinF0 = floorF0 < baseFMinF0 ? Math.max(40, Math.floor((floorF0 * 0.9) / 10) * 10) : baseFMinF0;
     const fMaxF0 = peakF0 > baseFMaxF0 - 15 ? Math.ceil((peakF0 * 1.12) / 20) * 20 : baseFMaxF0;
     const yOfFormant = (hz) => trackTop + trackH - clampVal(hz / fMaxFormant, 0, 1) * trackH;
@@ -2222,13 +2231,24 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                 </div>
                 <div id="psl-lab-reading-preview" class="psl-hanzi-strip" hidden></div>
               </div>
-              <div class="psl-seg is-sm" id="psl-lab-voice-seg" role="group" aria-label="声道类型">
-                <button type="button" class="psl-seg-btn ${state.voice === 'female' ? 'is-active' : ''}" data-voice="female">
-                  ${renderIcon('female', 13)}<span class="psl-seg-btn-text">女声</span>
-                </button>
-                <button type="button" class="psl-seg-btn ${state.voice === 'male' ? 'is-active' : ''}" data-voice="male">
-                  ${renderIcon('male', 13)}<span class="psl-seg-btn-text">男声</span>
-                </button>
+              <div
+                id="psl-lab-voice-seg"
+                role="group"
+                aria-label="人声音色"
+                style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;"
+              >
+                ${SUPPORTED_VOICES.map((v) => {
+                  const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
+                  const active = state.voice === v;
+                  return `<button
+                    type="button"
+                    class="psl-btn psl-btn-sm psl-btn-block ${active ? 'is-active' : ''}"
+                    style="padding:0 4px;gap:3px;height:24px;font-size:11px;"
+                    data-voice="${escapeHtml(v)}"
+                    aria-pressed="${active ? 'true' : 'false'}"
+                    title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
+                  >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 11)}<span class="psl-btn-text">${escapeHtml(vp.labelZh)}</span></button>`;
+                }).join('')}
               </div>
               <label
                 class="psl-switch-row is-slim tg-switch ${state.jaDevoicing ? 'is-on' : ''}"
@@ -2898,8 +2918,10 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           devoicingToggle.checked = Boolean(state.jaDevoicing);
         }
         utteranceCtrl.syncFromState();
-        voiceSeg.querySelectorAll('.psl-seg-btn').forEach((btn) => {
-          btn.classList.toggle('is-active', btn.dataset.voice === state.voice);
+        voiceSeg.querySelectorAll('[data-voice]').forEach((btn) => {
+          const active = btn.dataset.voice === state.voice;
+          btn.classList.toggle('is-active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
         });
         const defs = getKnobDefs(state.voice, state.lang);
         for (const d of defs) {
@@ -3072,9 +3094,11 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       });
 
       voiceSeg.addEventListener('click', (ev) => {
-        const btn = ev.target.closest('.psl-seg-btn');
+        const btn = ev.target.closest('[data-voice]');
         if (!btn || !btn.dataset.voice) return;
-        state.voice = btn.dataset.voice === 'male' ? 'male' : 'female';
+        const nextVoice = isSupportedVoice(btn.dataset.voice) ? btn.dataset.voice : 'female';
+        if (nextVoice === state.voice) return;
+        state.voice = nextVoice;
         syncAllControlsFromState();
         notifyStateSync();
         scheduleSynthesis(false);

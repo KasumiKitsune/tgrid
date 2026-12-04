@@ -1,9 +1,16 @@
-import type { PhoneticsPrinciples } from 'klatt-lf-synth/dsp';
+import type {
+  PhoneticsPrinciples,
+  PhoneticsVoice,
+  VoiceGender,
+  VoiceProfile
+} from 'klatt-lf-synth/dsp';
 import type { MultilingualGroundTruth } from 'klatt-lf-synth/frontends';
-import type { MandarinGroundTruth, PhoneticsVoice } from 'klatt-lf-synth/frontends/mandarin';
+import type { MandarinGroundTruth } from 'klatt-lf-synth/frontends/mandarin';
 import type { Disposable, PluginContext, PluginRibbonGroupSpec } from '../../types';
 import type { GradeAnnotationResult } from './gradingEngine.js';
 import type { LabLangDraft, PendingDemoWrite, PhoneticsLanguage } from './labModal.js';
+
+export type { PhoneticsVoice, VoiceGender, VoiceProfile };
 
 export interface PhoneticsPracticeProgressBucket {
   levelCursor: { L1: number; L2: number; L3: number };
