@@ -1,18 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const pkgRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-test('package.json exports, .js/.d.ts runtime symbol parity, and clean host decoupling', async () => {
+function walkFiles(dir, out = []) {
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkFiles(full, out);
+    else out.push(full);
+  }
+  return out;
+}
+
+test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling, and zero host residue', async () => {
   assert.equal(existsSync(path.join(pkgRoot, 'node_modules')), false, 'Package directory must not contain node_modules');
   assert.equal(existsSync(path.join(pkgRoot, 'LICENSE')), true, 'LICENSE must exist');
   assert.equal(existsSync(path.join(pkgRoot, 'README.md')), true, 'README.md must exist');
 
+  // Verify 100% single-source TypeScript in src/ (zero hand-written .d.ts or legacy .js in src/)
+  const srcFiles = walkFiles(path.join(pkgRoot, 'src'));
+  assert.ok(srcFiles.length >= 35, 'Expected modular TypeScript source tree');
+  for (const f of srcFiles) {
+    assert.ok(f.endsWith('.ts') && !f.endsWith('.d.ts'), `Unexpected non-source file in src/: ${f}`);
+  }
+
   const pkgJson = JSON.parse(readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   assert.equal(pkgJson.name, 'klatt-lf-synth');
+  assert.equal(pkgJson.version, '0.2.0');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.sideEffects, false);
   assert.equal(pkgJson.peerDependencies?.['pinyin-pro'], '^3.0.0');
@@ -26,6 +43,11 @@ test('package.json exports, .js/.d.ts runtime symbol parity, and clean host deco
     ['klatt-lf-synth/frontends/mandarin', 'dist/frontends/mandarin.d.ts'],
     ['klatt-lf-synth/frontends/japanese', 'dist/frontends/japanese.d.ts'],
     ['klatt-lf-synth/frontends/english', 'dist/frontends/english.d.ts'],
+    ['klatt-lf-synth/export', 'dist/export.d.ts'],
+    ['klatt-lf-synth/presets', 'dist/presets.d.ts'],
+    ['klatt-lf-synth/presets/mandarin', 'dist/presets/mandarin.d.ts'],
+    ['klatt-lf-synth/presets/japanese', 'dist/presets/japanese.d.ts'],
+    ['klatt-lf-synth/presets/english', 'dist/presets/english.d.ts'],
     ['klatt-lf-synth/hanzi', 'dist/hanzi.d.ts'],
     ['klatt-lf-synth/browser', 'dist/browser.d.ts'],
   ];
@@ -35,7 +57,7 @@ test('package.json exports, .js/.d.ts runtime symbol parity, and clean host deco
     const runtimeKeys = Object.keys(mod).sort();
     assert.ok(runtimeKeys.length > 0, `${spec} must export runtime symbols`);
 
-    if (spec !== 'klatt-lf-synth') {
+    if (!['klatt-lf-synth', 'klatt-lf-synth/dsp', 'klatt-lf-synth/frontends/mandarin', 'klatt-lf-synth/frontends/japanese', 'klatt-lf-synth/frontends/english'].includes(spec)) {
       const dtsText = readFileSync(path.join(pkgRoot, dtsRel), 'utf8');
       for (const key of runtimeKeys) {
         assert.ok(
@@ -46,20 +68,37 @@ test('package.json exports, .js/.d.ts runtime symbol parity, and clean host deco
     }
   }
 
-  // Ensure zero host editor / UI plugin residue in shipped dist artifacts
-  const distFiles = [
-    'dist/index.js',
-    'dist/dsp.js',
-    'dist/frontends.js',
-    'dist/frontends/mandarin.js',
-    'dist/frontends/japanese.js',
-    'dist/frontends/english.js',
-    'dist/hanzi.js',
-    'dist/browser.js',
+  // Verify presets & practice banks are completely decoupled from /frontends runtime modules
+  const forbiddenInFrontends = [
+    'PRESETS',
+    'PRACTICE_BANK',
+    'MANDARIN_PRESETS',
+    'MANDARIN_PRACTICE_BANK',
+    'JAPANESE_PRESETS',
+    'JAPANESE_PRACTICE_BANK',
+    'ENGLISH_PRESETS',
+    'ENGLISH_PRACTICE_BANK',
+    'getLanguagePresets',
+    'extractPresetInput',
+    'extractPresetDisplaySub',
   ];
+  for (const feSpec of [
+    'klatt-lf-synth/frontends',
+    'klatt-lf-synth/frontends/mandarin',
+    'klatt-lf-synth/frontends/japanese',
+    'klatt-lf-synth/frontends/english',
+  ]) {
+    const feMod = await import(feSpec);
+    for (const sym of forbiddenInFrontends) {
+      assert.equal(sym in feMod, false, `${feSpec} must not bundle preset/quiz symbol "${sym}"`);
+    }
+  }
+
+  // Ensure zero host editor / UI plugin residue in all shipped dist .js artifacts
+  const distJsFiles = walkFiles(path.join(pkgRoot, 'dist')).filter((f) => f.endsWith('.js'));
   const forbiddenRe = /Phonetics Synth Lab|T·Grid|WebView2|Tauri|gradingEngine|uiPanel|labModal|useEditorStore/;
-  for (const rel of distFiles) {
-    const content = readFileSync(path.join(pkgRoot, rel), 'utf8');
-    assert.equal(forbiddenRe.test(content), false, `${rel} contains host UI coupling residue`);
+  for (const full of distJsFiles) {
+    const content = readFileSync(full, 'utf8');
+    assert.equal(forbiddenRe.test(content), false, `${path.relative(pkgRoot, full)} contains host UI coupling residue`);
   }
 });

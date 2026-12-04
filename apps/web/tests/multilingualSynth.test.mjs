@@ -2,30 +2,27 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
-import {
-  compileMandarinUtterance,
-  PRACTICE_BANK as MANDARIN_PRACTICE_BANK,
-} from 'klatt-lf-synth/frontends/mandarin';
-import {
-  compileJapaneseUtterance,
-  JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
-} from 'klatt-lf-synth/frontends/japanese';
-import {
-  compileEnglishUtterance,
-  ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
-} from 'klatt-lf-synth/frontends/english';
+import { compileMandarinUtterance } from 'klatt-lf-synth/frontends/mandarin';
+import { compileJapaneseUtterance } from 'klatt-lf-synth/frontends/japanese';
+import { compileEnglishUtterance } from 'klatt-lf-synth/frontends/english';
 import {
   SUPPORTED_LANGUAGES,
   LANGUAGE_FRONTENDS,
   normalizeLanguageCode,
   detectLanguage,
   getLanguageFrontend,
-  extractPresetInput,
-  extractPresetDisplaySub,
   compileMultilingualUtterance,
 } from 'klatt-lf-synth/frontends';
+import {
+  getLanguagePresets,
+  extractPresetInput,
+  extractPresetDisplaySub,
+  MANDARIN_PRACTICE_BANK,
+  JAPANESE_PRESETS,
+  JAPANESE_PRACTICE_BANK,
+  ENGLISH_PRESETS,
+  ENGLISH_PRACTICE_BANK,
+} from 'klatt-lf-synth/presets';
 import { installHanziResolver } from 'klatt-lf-synth/hanzi';
 import {
   synthesizeAsync,
@@ -188,8 +185,10 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
       assert.equal(typeof fe.compileUtterance, 'function');
       assert.equal(typeof fe.parseSequence, 'function');
       assert.ok(fe.vowelFormants?.female && fe.vowelFormants?.male);
-      assert.ok(Array.isArray(fe.presets) && fe.presets.length >= 5);
-      for (const grp of fe.presets) {
+
+      const presetPack = getLanguagePresets(lang);
+      assert.ok(Array.isArray(presetPack.presets) && presetPack.presets.length >= 5);
+      for (const grp of presetPack.presets) {
         assert.ok(typeof grp.group === 'string' && grp.group.length > 0);
         assert.ok(typeof grp.desc === 'string' && grp.desc.length > 0);
         assert.ok(Array.isArray(grp.items) && grp.items.length >= 3);
@@ -202,9 +201,9 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
           assert.ok(sub.length > 0, `${lang}/${item.id}: extractPresetDisplaySub must be non-empty`);
         }
       }
-      assert.ok(fe.practiceBank?.L1?.length >= 4);
-      assert.ok(fe.practiceBank?.L2?.length >= 4);
-      assert.ok(fe.practiceBank?.L3?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L1?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L2?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L3?.length >= 4);
     }
 
     // Fallback when unknown/ko language requested defaults safely to zh

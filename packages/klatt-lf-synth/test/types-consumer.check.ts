@@ -1,18 +1,26 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.2.0`
  *
- * Verified via `tsc --noEmit` with strict mode, NodeNext module resolution,
- * and `verbatimModuleSyntax: true` across all public subpath exports.
+ * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
+ * module resolution, and `verbatimModuleSyntax: true` across all 13 public subpaths.
  */
 
 import {
   DEFAULT_PRINCIPLES,
   MAX_SYNTH_DURATION_SEC,
+  synthesize,
+  synthesizeToWav,
   synthesizeFromPlan,
   compileMultilingualUtterance,
+  encodeWav,
+  groundTruthToTextGrid,
+  groundTruthToTsv,
   type PhoneticsPrinciples,
   type SynthesisPlan,
   type SynthesisOutput,
+  type SynthesizeOptions,
+  type SynthesizeResult,
+  type SynthesizeToWavResult,
   type PhoneticsLanguage,
 } from 'klatt-lf-synth';
 
@@ -25,31 +33,38 @@ import {
 } from 'klatt-lf-synth/dsp';
 
 import {
+  encodeWav as encodeWavSub,
+  groundTruthToTextGrid as toTextGridSub,
+  groundTruthToTsv as toTsvSub,
+  type WavEncodeOptions,
+  type TextGridExportOptions,
+  type TsvExportOptions,
+} from 'klatt-lf-synth/export';
+
+import {
   SUPPORTED_LANGUAGES,
   LANGUAGE_FRONTENDS,
   normalizeLanguageCode,
   detectLanguage,
   getLanguageFrontend,
-  extractPresetInput,
-  extractPresetDisplaySub,
   compileMandarinUtterance,
   parsePinyinSequence,
   convertArabicNumberToMandarin,
   registerHanziResolver,
   MANDARIN_NEUTRAL_TONE_WORDS,
-  MANDARIN_PRESETS,
-  MANDARIN_PRACTICE_BANK,
   MANDARIN_VOWEL_FORMANTS,
   compileJapaneseUtterance,
   parseJapaneseSequence,
-  JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
+  registerJapaneseLexicon,
+  clearJapaneseLexicon,
+  getJapaneseLexicon,
   JAPANESE_VOWEL_FORMANTS,
   compileEnglishUtterance,
   parseEnglishSequence,
+  registerEnglishG2P,
+  clearEnglishG2P,
+  getEnglishG2P,
   ENGLISH_LEXICON,
-  ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
   ENGLISH_VOWEL_FORMANTS,
   type CompileMandarinResult,
   type CompileJapaneseResult,
@@ -61,31 +76,46 @@ import {
 import {
   compileUtterance as compileZhSubpath,
   VOWEL_FORMANTS as ZH_FORMANTS_SUB,
-  PRACTICE_BANK as ZH_BANK_SUB,
-  PRESETS as ZH_PRESETS_SUB,
   type MandarinCompileOverrides,
 } from 'klatt-lf-synth/frontends/mandarin';
 
 import {
   compileUtterance as compileJaSubpath,
   VOWEL_FORMANTS as JA_FORMANTS_SUB,
-  PRACTICE_BANK as JA_BANK_SUB,
-  PRESETS as JA_PRESETS_SUB,
   type JapaneseCompileOverrides,
 } from 'klatt-lf-synth/frontends/japanese';
 
 import {
   compileUtterance as compileEnSubpath,
   VOWEL_FORMANTS as EN_FORMANTS_SUB,
-  PRACTICE_BANK as EN_BANK_SUB,
-  PRESETS as EN_PRESETS_SUB,
   type EnglishCompileOverrides,
 } from 'klatt-lf-synth/frontends/english';
 
 import {
+  LANGUAGE_PRESETS,
+  getLanguagePresets,
+  extractPresetInput,
+  extractPresetDisplaySub,
+  MANDARIN_PRESETS,
+  MANDARIN_PRACTICE_BANK,
+  JAPANESE_PRESETS,
+  JAPANESE_PRACTICE_BANK,
+  ENGLISH_PRESETS,
+  ENGLISH_PRACTICE_BANK,
+} from 'klatt-lf-synth/presets';
+
+import { PRESETS as ZH_PRESETS_SUB, PRACTICE_BANK as ZH_BANK_SUB } from 'klatt-lf-synth/presets/mandarin';
+import { PRESETS as JA_PRESETS_SUB, PRACTICE_BANK as JA_BANK_SUB } from 'klatt-lf-synth/presets/japanese';
+import { PRESETS as EN_PRESETS_SUB, PRACTICE_BANK as EN_BANK_SUB } from 'klatt-lf-synth/presets/english';
+
+import {
   containsHanzi,
   resolveUtteranceInput,
+  resolveUtteranceInputAsync,
   installHanziResolver,
+  registerPinyinEngine,
+  getPinyinEngine,
+  loadPinyinEngineAsync,
   type UtteranceResolution,
   type PolyphoneOverrideInput,
 } from 'klatt-lf-synth/hanzi';
@@ -111,30 +141,64 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void maxDur;
   void langs;
 
-  // Mandarin compilation + Hanzi resolution
+  // High-level one-liner API + export formatters
+  const sOpts: SynthesizeOptions = { lang: 'auto', voice: 'female', sampleRate: 24000 };
+  const sRes: SynthesizeResult = synthesize('ni3 hao3', sOpts);
+  const wavRes: SynthesizeToWavResult = synthesizeToWav('Hello world', {
+    bitDepth: 16,
+    dither: false,
+    textGridOptions: { includeEventsTier: true },
+    tsvOptions: { tier: 'phones', includeEmpty: false },
+  });
+  const wavOpts: WavEncodeOptions = { sampleRate: 24000, bitDepth: 32 };
+  const tgOpts: TextGridExportOptions = { syllableTierName: 'words' };
+  const tsvOpts: TsvExportOptions = { tier: 'units' };
+  const wavBytes: Uint8Array = encodeWav(sRes.pcm, wavOpts);
+  const wavBytes2: Uint8Array = encodeWavSub(sRes.pcm, wavOpts);
+  const tgStr: string = groundTruthToTextGrid(sRes.groundTruth, tgOpts);
+  const tgStr2: string = toTextGridSub(sRes.groundTruth, tgOpts);
+  const tsvStr: string = groundTruthToTsv(sRes.groundTruth, tsvOpts);
+  const tsvStr2: string = toTsvSub(sRes.groundTruth, tsvOpts);
+  void wavRes;
+  void wavBytes;
+  void wavBytes2;
+  void tgStr;
+  void tgStr2;
+  void tsvStr;
+  void tsvStr2;
+
+  // Mandarin compilation + Hanzi resolution + lexicalNeutralTone
   installHanziResolver();
+  registerPinyinEngine(getPinyinEngine());
+  await loadPinyinEngineAsync();
   const hasZh: boolean = containsHanzi('银行行长');
   const overridesMap: PolyphoneOverrideInput = new Map([[1, 'xing2']]);
   const resolved: UtteranceResolution = resolveUtteranceInput('银行行长', overridesMap);
-  const zhOpts: MandarinCompileOverrides = { voice, speed: 1.0, toneSandhi: true };
+  const resolvedAsync: UtteranceResolution = await resolveUtteranceInputAsync('东西', null);
+  const zhOpts: MandarinCompileOverrides = {
+    voice,
+    speed: 1.0,
+    toneSandhi: true,
+    lexicalNeutralTone: false,
+  };
   const zhRes: CompileMandarinResult = compileMandarinUtterance(resolved, zhOpts);
   const zhDirect: CompileMandarinResult = compileZhSubpath('ni3 hao3', zhOpts);
   const zhTokens = parsePinyinSequence('ba1 pa1');
   const numSyls = convertArabicNumberToMandarin('2026', { isYear: true });
   registerHanziResolver(null);
   void hasZh;
+  void resolvedAsync;
   void zhDirect;
   void zhTokens;
   void numSyls;
   void MANDARIN_NEUTRAL_TONE_WORDS;
-  void MANDARIN_PRESETS;
-  void MANDARIN_PRACTICE_BANK;
   void MANDARIN_VOWEL_FORMANTS;
   void ZH_FORMANTS_SUB;
-  void ZH_BANK_SUB;
-  void ZH_PRESETS_SUB;
 
-  // Japanese & English frontends
+  // Japanese & English frontends + pluggable lexicon / G2P hooks
+  registerJapaneseLexicon((s) => (s.startsWith('東京') ? { kana: 'とうきょう', accent: 0, length: 2 } : null));
+  void getJapaneseLexicon();
+  clearJapaneseLexicon();
   const jaOpts: JapaneseCompileOverrides = { voice: 'female', devoicing: true };
   const jaRes: CompileJapaneseResult = compileJapaneseUtterance('さくら', jaOpts);
   const jaDirect: CompileJapaneseResult = compileJaSubpath({ kana: 'さくら' }, jaOpts);
@@ -142,13 +206,12 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void jaRes;
   void jaDirect;
   void jaTokens;
-  void JAPANESE_PRESETS;
-  void JAPANESE_PRACTICE_BANK;
   void JAPANESE_VOWEL_FORMANTS;
   void JA_FORMANTS_SUB;
-  void JA_BANK_SUB;
-  void JA_PRESETS_SUB;
 
+  registerEnglishG2P((w) => (w === 'klatt' ? 'K L AE1 T' : null));
+  void getEnglishG2P();
+  clearEnglishG2P();
   const enOpts: EnglishCompileOverrides = { voice: 'male', votBiasMs: 5 };
   const enRes: CompileEnglishResult = compileEnglishUtterance('/ˈʃiːp / ˈʃɪp/', enOpts);
   const enDirect: CompileEnglishResult = compileEnSubpath('sheep / ship', enOpts);
@@ -157,26 +220,39 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void enDirect;
   void enTokens;
   void ENGLISH_LEXICON;
-  void ENGLISH_PRESETS;
-  void ENGLISH_PRACTICE_BANK;
   void ENGLISH_VOWEL_FORMANTS;
   void EN_FORMANTS_SUB;
-  void EN_BANK_SUB;
+
+  // Opt-in presets & practice banks (/presets)
+  const zhPresetPack = getLanguagePresets('zh');
+  const presetInput: string = extractPresetInput(ENGLISH_PRESETS[0]!.items[0], 'en');
+  const presetSub: string = extractPresetDisplaySub(ENGLISH_PRESETS[0]!.items[0], 'en');
+  void LANGUAGE_PRESETS;
+  void zhPresetPack;
+  void presetInput;
+  void presetSub;
+  void MANDARIN_PRESETS;
+  void MANDARIN_PRACTICE_BANK;
+  void JAPANESE_PRESETS;
+  void JAPANESE_PRACTICE_BANK;
+  void ENGLISH_PRESETS;
+  void ENGLISH_PRACTICE_BANK;
+  void ZH_PRESETS_SUB;
+  void ZH_BANK_SUB;
+  void JA_PRESETS_SUB;
+  void JA_BANK_SUB;
   void EN_PRESETS_SUB;
+  void EN_BANK_SUB;
 
   // Registry helpers & narrowed language frontend overloads
   const code: PhoneticsLanguage | null = normalizeLanguageCode('en-US');
   const detected: PhoneticsLanguage = detectLanguage('Hello world');
   const enFe = getLanguageFrontend('en');
   const enViaFe: CompileEnglishResult = enFe.compileUtterance('sheep');
-  const presetInput: string = extractPresetInput(ENGLISH_PRESETS[0].items[0], 'en');
-  const presetSub: string = extractPresetDisplaySub(ENGLISH_PRESETS[0].items[0], 'en');
   const multiRes: CompileMultilingualResult = compileMultilingualUtterance('さくら', { lang: 'auto' });
   void code;
   void detected;
   void enViaFe;
-  void presetInput;
-  void presetSub;
   void multiRes;
   void LANGUAGE_FRONTENDS;
 
@@ -205,10 +281,13 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void multiAsyncOut;
   void played;
 
-  // Negative type checks ensuring invalid voice or option types are rejected
+  // Negative type checks ensuring invalid voice, bitDepth, or decoupled presets fail typecheck
   // @ts-expect-error invalid voice literal must fail typecheck
   compileMandarinUtterance('ba1', { voice: 'robot' });
 
-  // @ts-expect-error invalid sampleRate type must fail typecheck
-  synthesizeFromPlan(plan, { sampleRate: '24000' });
+  // @ts-expect-error invalid WAV bitDepth literal must fail typecheck
+  encodeWav(sRes.pcm, { bitDepth: 24 });
+
+  // @ts-expect-error presets are decoupled from /frontends descriptor in v0.2.0
+  void enFe.presets;
 }

@@ -1,6 +1,6 @@
 {
   "name": "klatt-lf-synth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency physical vocal-tract speech synthesizer combining a 4x-oversampled Fant LF glottal source, normal-form complex-pole Klatt cascade/parallel resonators with pole-zero branches, and millisecond-accurate ground-truth phonetic frontends for Mandarin, Japanese, and English.",
   "keywords": [
     "speech-synthesis",
@@ -69,6 +69,31 @@
       "import": "./dist/frontends/english.js",
       "default": "./dist/frontends/english.js"
     },
+    "./export": {
+      "types": "./dist/export.d.ts",
+      "import": "./dist/export.js",
+      "default": "./dist/export.js"
+    },
+    "./presets": {
+      "types": "./dist/presets.d.ts",
+      "import": "./dist/presets.js",
+      "default": "./dist/presets.js"
+    },
+    "./presets/mandarin": {
+      "types": "./dist/presets/mandarin.d.ts",
+      "import": "./dist/presets/mandarin.js",
+      "default": "./dist/presets/mandarin.js"
+    },
+    "./presets/japanese": {
+      "types": "./dist/presets/japanese.d.ts",
+      "import": "./dist/presets/japanese.js",
+      "default": "./dist/presets/japanese.js"
+    },
+    "./presets/english": {
+      "types": "./dist/presets/english.d.ts",
+      "import": "./dist/presets/english.js",
+      "default": "./dist/presets/english.js"
+    },
     "./hanzi": {
       "types": "./dist/hanzi.d.ts",
       "import": "./dist/hanzi.js",
@@ -99,7 +124,7 @@
   },
   "scripts": {
     "build": "node ./scripts/build.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.check.json --noEmit",
     "test": "node --test test/*.test.mjs",
     "prepublishOnly": "npm run build && npm run typecheck && npm test"
   },

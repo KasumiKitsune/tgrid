@@ -11,9 +11,12 @@ import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageFrontend,
+} from 'klatt-lf-synth/frontends';
+import {
+  getLanguagePresets,
   extractPresetInput,
   extractPresetDisplaySub,
-} from 'klatt-lf-synth/frontends';
+} from 'klatt-lf-synth/presets';
 import {
   containsHanzi,
   installHanziResolver,
@@ -946,8 +949,8 @@ export function createPluginController() {
     if (state.busyQuiz) return;
     const lang = normalizeLang(state.lang);
     const meta = LANG_UI_META[lang];
-    const fe = getLanguageFrontend(lang);
-    const bankRoot = fe?.practiceBank || {};
+    const presetPack = getLanguagePresets(lang);
+    const bankRoot = presetPack?.practiceBank || {};
     const levelKey = bankRoot[state.level] ? state.level : 'L1';
     const bank = bankRoot[levelKey];
     if (!bank || bank.length === 0) return;
@@ -1452,8 +1455,8 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const s = ctrl.state;
     const lang = normalizeLang(s.lang);
     const meta = LANG_UI_META[lang];
-    const fe = getLanguageFrontend(lang);
-    const presetGroups = Array.isArray(fe?.presets) ? fe.presets : [];
+    const presetPack = getLanguagePresets(lang);
+    const presetGroups = Array.isArray(presetPack?.presets) ? presetPack.presets : [];
     const snap = ctx.document.getSnapshot();
     const showPendingWrite =
       s.pendingDemoWrite && (!s.pendingDemoWrite.tabId || s.pendingDemoWrite.tabId === snap?.tabId);
@@ -1932,8 +1935,8 @@ export function mountSidebarPanel(el, ctx, ctrl) {
 
     const activeLang = normalizeLang(s.lang);
     const activeMeta = LANG_UI_META[activeLang];
-    const activeFe = getLanguageFrontend(activeLang);
-    const activeBankRoot = activeFe?.practiceBank || {};
+    const activePresetPack = getLanguagePresets(activeLang);
+    const activeBankRoot = activePresetPack?.practiceBank || {};
     const targetGuide = session ? resolveTargetGuide(session.groundTruth) : null;
     const bankCount = (activeBankRoot[s.level] || activeBankRoot.L1 || []).length;
     const activeLevelLabel = levelLabels[s.level] || '入门';

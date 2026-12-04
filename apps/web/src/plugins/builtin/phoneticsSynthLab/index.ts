@@ -12,8 +12,6 @@ export {
   type SynthesizePlanOptions
 } from 'klatt-lf-synth/dsp';
 export {
-  MANDARIN_PRESETS,
-  PRACTICE_BANK,
   VOWEL_FORMANTS,
   compileMandarinUtterance,
   parsePinyinSequence,
@@ -23,14 +21,18 @@ export {
   type GroundTruthSyllable,
   type MandarinCompileOverrides,
   type MandarinGroundTruth,
-  type MandarinPresetGroup,
-  type MandarinPresetItem,
   type ParsedPinyinToken,
   type PhoneticsVoice,
-  type PracticeQuizItem,
   type TargetGuide,
   type TargetGuideSegment
 } from 'klatt-lf-synth/frontends/mandarin';
+export {
+  MANDARIN_PRESETS,
+  PRACTICE_BANK,
+  type MandarinPresetGroup,
+  type MandarinPresetItem,
+  type PracticeQuizItem
+} from 'klatt-lf-synth/presets/mandarin';
 export {
   containsHanzi,
   installHanziResolver,

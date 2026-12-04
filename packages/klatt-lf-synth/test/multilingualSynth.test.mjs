@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { synthesize, synthesizeToWav } from 'klatt-lf-synth';
 import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
@@ -8,18 +9,21 @@ import {
   normalizeLanguageCode,
   detectLanguage,
   getLanguageFrontend,
-  extractPresetInput,
-  extractPresetDisplaySub,
   compileMultilingualUtterance,
   compileMandarinUtterance,
-  MANDARIN_PRACTICE_BANK,
   compileJapaneseUtterance,
+  compileEnglishUtterance,
+} from 'klatt-lf-synth/frontends';
+import {
+  getLanguagePresets,
+  extractPresetInput,
+  extractPresetDisplaySub,
+  MANDARIN_PRACTICE_BANK,
   JAPANESE_PRESETS,
   JAPANESE_PRACTICE_BANK,
-  compileEnglishUtterance,
   ENGLISH_PRESETS,
   ENGLISH_PRACTICE_BANK,
-} from 'klatt-lf-synth/frontends';
+} from 'klatt-lf-synth/presets';
 import { compileUtterance as compileMandarinDirect } from 'klatt-lf-synth/frontends/mandarin';
 import { compileUtterance as compileJapaneseDirect } from 'klatt-lf-synth/frontends/japanese';
 import { compileUtterance as compileEnglishDirect } from 'klatt-lf-synth/frontends/english';
@@ -179,8 +183,14 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
       assert.equal(typeof fe.compileUtterance, 'function');
       assert.equal(typeof fe.parseSequence, 'function');
       assert.ok(fe.vowelFormants?.female && fe.vowelFormants?.male);
-      assert.ok(Array.isArray(fe.presets) && fe.presets.length >= 5);
-      for (const grp of fe.presets) {
+      assert.equal('presets' in fe, false, 'Core frontend descriptor must not carry presets');
+      assert.equal('practiceBank' in fe, false, 'Core frontend descriptor must not carry practiceBank');
+
+      const presetPack = getLanguagePresets(lang);
+      assert.equal(presetPack.lang, lang);
+      assert.equal(presetPack.name, expectedNames[lang]);
+      assert.ok(Array.isArray(presetPack.presets) && presetPack.presets.length >= 5);
+      for (const grp of presetPack.presets) {
         assert.ok(typeof grp.group === 'string' && grp.group.length > 0);
         assert.ok(typeof grp.desc === 'string' && grp.desc.length > 0);
         assert.ok(Array.isArray(grp.items) && grp.items.length >= 3);
@@ -193,9 +203,9 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
           assert.ok(sub.length > 0, `${lang}/${item.id}: extractPresetDisplaySub must be non-empty`);
         }
       }
-      assert.ok(fe.practiceBank?.L1?.length >= 4);
-      assert.ok(fe.practiceBank?.L2?.length >= 4);
-      assert.ok(fe.practiceBank?.L3?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L1?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L2?.length >= 4);
+      assert.ok(presetPack.practiceBank?.L3?.length >= 4);
     }
 
     // Fallback when unknown/ko language requested defaults safely to zh
@@ -536,5 +546,21 @@ describe('Frontend Hardening — Prototype Safety, NaN Clamping, Routing, G2P & 
     const dxComp = compileEnglishUtterance('W AO1 DX AXR0', { voice: 'female' });
     assertStrictGroundTruth(dxComp.groundTruth, dxComp.plan.duration, 'en-dx-flap');
     assert.ok(dxComp.groundTruth.phones.some((p) => p.role === 'tap' && p.text === 'ɾ'));
+  });
+  it('provides one-call root synthesize() and synthesizeToWav() with auto-detected languages', () => {
+    const zhOut = synthesize('ni3 hao3');
+    assert.equal(zhOut.meta.lang, 'zh');
+    assert.ok(zhOut.pcm instanceof Float32Array && zhOut.pcm.length > 4000);
+    assertStrictGroundTruth(zhOut.groundTruth, zhOut.plan.duration, 'root-zh');
+
+    const jaOut = synthesize('さくら', { voice: 'female' });
+    assert.equal(jaOut.meta.lang, 'ja');
+    assert.ok(jaOut.pcm.length > 4000);
+
+    const enWav = synthesizeToWav('Hello world', { sampleRate: 24000, bitDepth: 32 });
+    assert.equal(enWav.meta.lang, 'en');
+    assert.equal(String.fromCharCode(...enWav.wav.subarray(0, 4)), 'RIFF');
+    assert.ok(enWav.textGrid.includes('ooTextFile') && enWav.textGrid.includes('TextGrid'));
+    assert.ok(/^\d+\.\d+\t\d+\.\d+\t\S+/m.test(enWav.tsv));
   });
 });

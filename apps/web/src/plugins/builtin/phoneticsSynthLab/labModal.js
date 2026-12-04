@@ -9,9 +9,12 @@ import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageFrontend,
+} from 'klatt-lf-synth/frontends';
+import {
+  getLanguagePresets,
   extractPresetInput,
   extractPresetDisplaySub,
-} from 'klatt-lf-synth/frontends';
+} from 'klatt-lf-synth/presets';
 import {
   containsHanzi,
   installHanziResolver,
@@ -73,8 +76,8 @@ const CURATED_LAB_PRESET_IDS = Object.freeze({
 
 function getLabQuickExamples(lang) {
   const normLang = normalizeLang(lang);
-  const fe = getLanguageFrontend(normLang);
-  const groups = Array.isArray(fe?.presets) ? fe.presets : [];
+  const presetPack = getLanguagePresets(normLang);
+  const groups = Array.isArray(presetPack?.presets) ? presetPack.presets : [];
   const allItems = [];
   const byId = new Map();
   for (const grp of groups) {
