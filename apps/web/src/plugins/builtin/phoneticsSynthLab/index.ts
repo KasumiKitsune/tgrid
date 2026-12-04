@@ -1,3 +1,7 @@
+import { installHanziResolver } from 'klatt-lf-synth/hanzi';
+
+installHanziResolver();
+
 export {
   DEFAULT_PRINCIPLES,
   synthesizeFromPlan,
@@ -6,7 +10,7 @@ export {
   type SynthesisOutput,
   type SynthesisPlan,
   type SynthesizePlanOptions
-} from './dspKernel.js';
+} from 'klatt-lf-synth/dsp';
 export {
   MANDARIN_PRESETS,
   PRACTICE_BANK,
@@ -26,7 +30,17 @@ export {
   type PracticeQuizItem,
   type TargetGuide,
   type TargetGuideSegment
-} from './mandarinFrontend.js';
+} from 'klatt-lf-synth/frontends/mandarin';
+export {
+  containsHanzi,
+  installHanziResolver,
+  resolveUtteranceInput,
+  type PolyphoneCandidateOption,
+  type PolyphoneOverrideInput,
+  type UtteranceItemKind,
+  type UtteranceResolution,
+  type UtteranceResolvedItem
+} from 'klatt-lf-synth/hanzi';
 export {
   buildDiffIntervals,
   buildGradingOverlayStyle,
@@ -45,7 +59,7 @@ export {
   stop,
   synthesizeAsync,
   type AsyncSynthesisResult
-} from './audioRuntime.js';
+} from 'klatt-lf-synth/browser';
 export {
   importDemoToCanvas,
   openAcousticLabModal,

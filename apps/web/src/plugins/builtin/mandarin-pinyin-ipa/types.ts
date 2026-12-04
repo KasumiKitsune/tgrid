@@ -1,7 +1,69 @@
-import type { AcousticSegmentClass } from '../../../utils/smartSplit.ts';
-import type { PunctuationMode } from '../../../utils/intervalSplit.ts';
+import {
+  getPresetIpaGranular,
+  type AcousticSegmentClass,
+  type ApicalVowelStyle,
+  type ConvertedSyllableUnit,
+  type ConvertPinyinResult,
+  type ConvertTextOptions,
+  type ConvertTextResult,
+  type DigitMode,
+  type ErhuaMode,
+  type IpaConversionOptions,
+  type IpaGranularConfig,
+  type IpaPreset,
+  type IpaToneStyle,
+  type LatinInIpaMode,
+  type MandarinConvertOptions,
+  type MandarinIpaConfig,
+  type MandarinIpaConfigOverrides,
+  type MandarinTone,
+  type NeutralToneConfig,
+  type NeutralToneMark,
+  type ParsedPinyinSyllable,
+  type PinyinFormat,
+  type PolyphoneCandidate,
+  type PolyphoneOverrideMap,
+  type PunctuationMode,
+  type RetroflexStyle,
+  type RInitialStyle,
+  type SandhiConfig,
+  type SyllableUnitKind,
+  type ZeroInitialMode
+} from 'mandarin-ipa';
 
-export type { PunctuationMode };
+export { getPresetIpaGranular };
+
+export type {
+  AcousticSegmentClass,
+  ApicalVowelStyle,
+  ConvertedSyllableUnit,
+  ConvertPinyinResult,
+  ConvertTextOptions,
+  ConvertTextResult,
+  DigitMode,
+  ErhuaMode,
+  IpaConversionOptions,
+  IpaGranularConfig,
+  IpaPreset,
+  IpaToneStyle,
+  LatinInIpaMode,
+  MandarinConvertOptions,
+  MandarinIpaConfig,
+  MandarinIpaConfigOverrides,
+  MandarinTone,
+  NeutralToneConfig,
+  NeutralToneMark,
+  ParsedPinyinSyllable,
+  PinyinFormat,
+  PolyphoneCandidate,
+  PolyphoneOverrideMap,
+  PunctuationMode,
+  RetroflexStyle,
+  RInitialStyle,
+  SandhiConfig,
+  SyllableUnitKind,
+  ZeroInitialMode
+};
 
 export type InputMode = 'tier' | 'manual';
 export type TierScope = 'all' | 'selected' | 'playRange';
@@ -9,43 +71,7 @@ export type AlignMode = 'mirror-1to1' | 'split-equal' | 'split-acoustic';
 export type ManualTargetMode = 'selected-interval' | 'non-empty-intervals' | 'full-span';
 export type WriteMode = 'create-new' | 'overwrite-existing' | 'fill-empty-only';
 
-export type IpaPreset = 'sinological' | 'broad' | 'strict';
-export type IpaToneStyle = 'chao-contour' | 'chao-single' | 'superscript' | 'digits' | 'none';
-export type PinyinFormat = 'tone-marks' | 'tone-numbers' | 'tone-numbers-v' | 'toneless';
-export type DigitMode = 'keep' | 'verbalize';
-export type ErhuaMode = 'auto' | 'off';
-export type NeutralToneMark = 'none' | 'dot' | 'zero';
-export type ZeroInitialMode = 'bare' | 'glottal';
-export type LatinInIpaMode = 'keep' | 'skip';
-
-export type ApicalVowelStyle = 'sinological' | 'strict-fricative' | 'strict-approximant';
-export type RInitialStyle = 'ʐ' | 'ɻ';
-export type RetroflexStyle = 'ʈʂ' | 'tʂ';
-
-export type MandarinTone = 0 | 1 | 2 | 3 | 4;
-
-export interface SandhiConfig {
-  thirdTone: boolean;
-  halfThirdTone: boolean;
-  yiSandhi: boolean;
-  buSandhi: boolean;
-}
-
-export interface NeutralToneConfig {
-  mark: NeutralToneMark;
-  reduceVowel: boolean;
-}
-
-export interface IpaGranularConfig {
-  apicalVowel: ApicalVowelStyle;
-  rInitial: RInitialStyle;
-  retroflex: RetroflexStyle;
-  tieBar: boolean;
-  narrowVowels: boolean;
-  scriptG: boolean;
-}
-
-export interface MandarinPluginConfig {
+export interface MandarinPluginConfig extends MandarinIpaConfig {
   inputMode: InputMode;
   sourceTierIndex: number;
   tierScope: TierScope;
@@ -57,46 +83,15 @@ export interface MandarinPluginConfig {
   generateIpa: boolean;
   pinyinTierName: string;
   ipaTierName: string;
-  pinyinFormat: PinyinFormat;
-  ipaPreset: IpaPreset;
-  ipaToneStyle: IpaToneStyle;
-  sandhi: SandhiConfig;
-  erhua: ErhuaMode;
-  neutralTone: NeutralToneConfig;
-  zeroInitial: ZeroInitialMode;
-  ipaGranular: IpaGranularConfig;
-  punctuationMode: PunctuationMode;
-  digitMode: DigitMode;
-  latinInIpa: LatinInIpaMode;
-  customDict: Record<string, string>;
 }
 
-export interface PolyphoneCandidate {
-  intervalIndex: number;
-  charIndex: number;
-  char: string;
-  context: string;
-  selectedPinyin: string;
-  candidates: string[];
-  timeSec?: number;
-}
-
-export type SyllableUnitKind = 'hanzi' | 'latin' | 'digit' | 'punctuation' | 'silence' | 'other';
-
-export interface ConvertedSyllableUnit {
-  kind: SyllableUnitKind;
-  sourceText: string;
-  pinyin: string;
-  ipa: string;
-  tone?: MandarinTone;
-  isHalfThird?: boolean;
-  isErhua?: boolean;
-  durationWeight: number;
-  acousticClass: AcousticSegmentClass;
-  /** Optional codepoint start/end offsets in the input string (used for multi-interval phrase mapping) */
-  sourceCharStart?: number;
-  sourceCharEnd?: number;
-}
+export type MandarinPluginConfigOverrides = Partial<
+  Omit<MandarinPluginConfig, 'sandhi' | 'neutralTone' | 'ipaGranular'>
+> & {
+  sandhi?: Partial<SandhiConfig>;
+  neutralTone?: Partial<NeutralToneConfig>;
+  ipaGranular?: Partial<IpaGranularConfig>;
+};
 
 export interface ConversionPreviewRow {
   intervalIndex: number;
@@ -107,66 +102,6 @@ export interface ConversionPreviewRow {
   ipaText: string;
   polyphones: PolyphoneCandidate[];
   syllables?: ConvertedSyllableUnit[];
-}
-
-export interface ParsedPinyinSyllable {
-  raw: string;
-  initial: string;
-  final: string;
-  bare: string;
-  tone: MandarinTone;
-  isErhua: boolean;
-  isValid: boolean;
-}
-
-export interface IpaConversionOptions {
-  preset: IpaPreset;
-  toneStyle: IpaToneStyle;
-  neutralTone: NeutralToneConfig;
-  zeroInitial: ZeroInitialMode;
-  granular: IpaGranularConfig;
-  isHalfThird?: boolean;
-  prevTone?: MandarinTone;
-}
-
-export interface ConvertTextResult {
-  sourceText: string;
-  pinyinText: string;
-  ipaText: string;
-  syllables: ConvertedSyllableUnit[];
-  polyphones: PolyphoneCandidate[];
-}
-
-export function getPresetIpaGranular(preset: IpaPreset): IpaGranularConfig {
-  switch (preset) {
-    case 'sinological':
-      return {
-        apicalVowel: 'sinological',
-        rInitial: 'ʐ',
-        retroflex: 'ʈʂ',
-        tieBar: false,
-        narrowVowels: false,
-        scriptG: true
-      };
-    case 'broad':
-      return {
-        apicalVowel: 'strict-approximant',
-        rInitial: 'ɻ',
-        retroflex: 'tʂ',
-        tieBar: false,
-        narrowVowels: false,
-        scriptG: false
-      };
-    case 'strict':
-      return {
-        apicalVowel: 'strict-fricative',
-        rInitial: 'ʐ',
-        retroflex: 'ʈʂ',
-        tieBar: true,
-        narrowVowels: true,
-        scriptG: true
-      };
-  }
 }
 
 export const DEFAULT_MANDARIN_CONFIG: MandarinPluginConfig = {
@@ -193,7 +128,8 @@ export const DEFAULT_MANDARIN_CONFIG: MandarinPluginConfig = {
   erhua: 'auto',
   neutralTone: {
     mark: 'none',
-    reduceVowel: true
+    reduceVowel: true,
+    voicingInNeutral: false
   },
   zeroInitial: 'bare',
   ipaGranular: getPresetIpaGranular('sinological'),
@@ -204,7 +140,7 @@ export const DEFAULT_MANDARIN_CONFIG: MandarinPluginConfig = {
 };
 
 export function createDefaultMandarinConfig(
-  overrides?: Partial<MandarinPluginConfig>
+  overrides?: MandarinPluginConfigOverrides
 ): MandarinPluginConfig {
   const preset = overrides?.ipaPreset ?? DEFAULT_MANDARIN_CONFIG.ipaPreset;
   const presetGranular = getPresetIpaGranular(preset);
@@ -217,7 +153,16 @@ export function createDefaultMandarinConfig(
     },
     neutralTone: {
       ...DEFAULT_MANDARIN_CONFIG.neutralTone,
-      ...(overrides?.neutralTone ?? {})
+      ...(overrides?.neutralTone ?? {}),
+      mark: overrides?.neutralTone?.mark ?? DEFAULT_MANDARIN_CONFIG.neutralTone.mark,
+      reduceVowel:
+        typeof overrides?.neutralTone?.reduceVowel === 'boolean'
+          ? overrides.neutralTone.reduceVowel
+          : DEFAULT_MANDARIN_CONFIG.neutralTone.reduceVowel,
+      voicingInNeutral:
+        typeof overrides?.neutralTone?.voicingInNeutral === 'boolean'
+          ? overrides.neutralTone.voicingInNeutral
+          : DEFAULT_MANDARIN_CONFIG.neutralTone.voicingInNeutral
     },
     ipaGranular: {
       ...presetGranular,

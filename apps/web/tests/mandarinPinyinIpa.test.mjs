@@ -1,19 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  createDefaultMandarinConfig,
-  getPresetIpaGranular
-} from '../src/plugins/builtin/mandarin-pinyin-ipa/types.ts';
-import {
   buildIpaOptionsFromConfig,
+  convertMandarinText,
   formatPinyinSyllable,
+  getPresetIpaGranular,
+  parseCustomDictWithDiagnostics,
   parsePinyinSyllable,
   pinyinSyllableToIpa
-} from '../src/plugins/builtin/mandarin-pinyin-ipa/ipaRules.ts';
+} from 'mandarin-ipa';
 import {
-  convertMandarinText,
-  parseCustomDictWithDiagnostics
-} from '../src/plugins/builtin/mandarin-pinyin-ipa/converter.ts';
+  DEFAULT_MANDARIN_CONFIG,
+  createDefaultMandarinConfig
+} from '../src/plugins/builtin/mandarin-pinyin-ipa/types.ts';
 import {
   applyMandarinConversionPlan,
   buildMandarinConversionPlan,
@@ -1028,4 +1027,61 @@ test('Advanced sandhi: 小展览馆 (1+[2]+1), 水很冷 (degree adv 1+2), 一�
   assert.equal((await convertMandarinText('你\n好', cfg)).pinyinText, 'nǐ hǎo');
   assert.equal((await convertMandarinText('买\n马', cfg)).pinyinText, 'mǎi mǎ');
   assert.equal((await convertMandarinText('买  马', cfg)).pinyinText, 'mǎi mǎ');
+});
+
+test('neutralTone.voicingInNeutral defaults safely for legacy configs and outputs voiced lenition into TextGrid IPA tier', async () => {
+  assert.equal(DEFAULT_MANDARIN_CONFIG.neutralTone.voicingInNeutral, false);
+  const legacyMerged = createDefaultMandarinConfig({
+    neutralTone: { mark: 'none', reduceVowel: true }
+  });
+  assert.equal(legacyMerged.neutralTone.voicingInNeutral, false);
+
+  const tg = {
+    name: 'neutral_voicing.TextGrid',
+    xmin: 0,
+    xmax: 3.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'hanzi',
+        xmin: 0,
+        xmax: 3.0,
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: '这个' },
+          { xmin: 1.0, xmax: 2.0, text: '桌子' },
+          { xmin: 2.0, xmax: 3.0, text: '石头' }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  // Default (voicingInNeutral: false): unaspirated voiceless initials stay voiceless (kə, tsɿ)
+  const defaultPlan = await buildMandarinConversionPlan(tg, legacyMerged);
+  const defaultProd = produceTgMutation(tg, (draft, ctx) =>
+    applyMandarinConversionPlan(draft, ctx, defaultPlan)
+  );
+  assert.deepEqual(
+    defaultProd.nextTg.tiers[2].intervals.map((iv) => iv.text),
+    ['ʈʂɤ˥˩ kə', 'ʈʂuo˥˥ tsɿ', 'ʂʅ˧˥ tʰou']
+  );
+
+  // Enabled (voicingInNeutral: true): neutral-tone unaspirated stops/affricates voice (ɡə, dzɿ), while aspirated tʰou stays voiceless
+  const voicedCfg = createDefaultMandarinConfig({
+    sourceTierIndex: 0,
+    alignMode: 'split-equal',
+    generatePinyin: false,
+    generateIpa: true,
+    neutralTone: { mark: 'none', reduceVowel: true, voicingInNeutral: true }
+  });
+  const voicedPlan = await buildMandarinConversionPlan(tg, voicedCfg);
+  const voicedProd = produceTgMutation(tg, (draft, ctx) =>
+    applyMandarinConversionPlan(draft, ctx, voicedPlan)
+  );
+  const ipaTier = voicedProd.nextTg.tiers[1];
+  assert.equal(validateContiguousTiling(ipaTier).ok, true);
+  assert.deepEqual(
+    ipaTier.intervals.map((iv) => iv.text),
+    ['ʈʂɤ˥˩', 'ɡə', 'ʈʂuo˥˥', 'dzɿ', 'ʂʅ˧˥', 'tʰou']
+  );
 });

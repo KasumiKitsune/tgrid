@@ -5,16 +5,22 @@
  * Zero CS jargon in visible copy; pure phonetics terminology for teachers & students.
  */
 
-import { DEFAULT_PRINCIPLES } from './dspKernel.js';
+import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageFrontend,
   extractPresetInput,
   extractPresetDisplaySub,
-} from './languageRegistry.js';
-import { containsHanzi, resolveUtteranceInput } from './hanziToPinyin.js';
+} from 'klatt-lf-synth/frontends';
+import {
+  containsHanzi,
+  installHanziResolver,
+  resolveUtteranceInput,
+} from 'klatt-lf-synth/hanzi';
+import { synthesizeAsync, playPcm, stop, isPlaying } from 'klatt-lf-synth/browser';
 import { renderIcon } from './icons.js';
-import { synthesizeAsync, playPcm, stop, isPlaying } from './audioRuntime.js';
+
+installHanziResolver();
 
 const VISIBLE_LANGUAGES = SUPPORTED_LANGUAGES.filter((l) => l === 'zh' || l === 'ja' || l === 'en');
 const LANG_LIST = VISIBLE_LANGUAGES.length > 0 ? VISIBLE_LANGUAGES : ['zh', 'ja', 'en'];
@@ -209,6 +215,7 @@ export function bindUtteranceControls({
   onCompositionEnd = null,
   isDisposed = () => false,
 }) {
+  installHanziResolver();
   let composing = false;
   let activePolyphoneIndex = -1;
   let prevHanziChars =
@@ -708,6 +715,7 @@ export async function writeDemoReferenceTiers(ctx, groundTruth, duration, expect
 }
 
 export async function importDemoToCanvas(ctx, inputObj, overrides, principles, onPendingWrite) {
+  installHanziResolver();
   const lang = normalizeLang(overrides?.lang);
   const synth = await synthesizeAsync(inputObj, { ...overrides, lang }, {
     sampleRate: 44100,
@@ -1771,6 +1779,7 @@ function drawAcousticCanvas(canvas, synth, hostAnalysis, showHostAnalysis) {
  * @returns {{ dispose: () => void }}
  */
 export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
+  installHanziResolver();
   const state = createDefaultLabState(initialState);
   let mountGeneration = 0;
   let explicitlyDisposed = false;

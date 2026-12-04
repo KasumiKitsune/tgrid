@@ -2,13 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   containsHanzi,
+  installHanziResolver,
   resolveUtteranceInput,
-} from '../src/plugins/builtin/phoneticsSynthLab/hanziToPinyin.js';
+} from 'klatt-lf-synth/hanzi';
 import {
   compileMandarinUtterance,
   parsePinyinSequence,
-} from '../src/plugins/builtin/phoneticsSynthLab/mandarinFrontend.js';
-import { synthesizeFromPlan } from '../src/plugins/builtin/phoneticsSynthLab/dspKernel.js';
+} from 'klatt-lf-synth/frontends/mandarin';
+import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
+
+installHanziResolver();
 
 function assertCompilesAndSynthesizes(res, label) {
   assert.ok(res.pinyin.length > 0, `${label}: pinyin should be non-empty`);

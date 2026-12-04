@@ -19,6 +19,8 @@
     "@tgrid/icons": "*",
     "fflate": "^0.8.3",
     "idb": "^8.0.4",
+    "klatt-lf-synth": "*",
+    "mandarin-ipa": "*",
     "pinyin-pro": "^3.29.5",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

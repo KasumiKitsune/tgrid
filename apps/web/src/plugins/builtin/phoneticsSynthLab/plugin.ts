@@ -1,3 +1,5 @@
+import { activateAudioRuntime } from 'klatt-lf-synth/browser';
+import { installHanziResolver } from 'klatt-lf-synth/hanzi';
 import { pluginHost } from '../../host';
 import type { PluginContext, TGridPlugin } from '../../types';
 import { PhoneticsSynthLabPanel } from './PhoneticsSynthLabPanel';
@@ -10,8 +12,9 @@ import {
 } from './controller';
 import pluginIconSvg from './icon.svg?raw';
 import pluginCssText from './style.css?raw';
-import { activateAudioRuntime } from './audioRuntime.js';
 import { buildRibbonGroups, mountSidebarPanel } from './uiPanel.js';
+
+installHanziResolver();
 
 export { PHONETICS_SYNTH_LAB_ID };
 
@@ -128,6 +131,7 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
 
   activate(ctx) {
     activeCtx = ctx;
+    installHanziResolver();
     activateAudioRuntime();
     injectBuiltinPluginStyle();
 
@@ -180,6 +184,7 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
   },
 
   mount(container, ctx) {
+    installHanziResolver();
     if (!activeCtx) {
       activeCtx = ctx;
       injectBuiltinPluginStyle();
@@ -197,6 +202,7 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
   },
 
   getRibbonGroups(ctx) {
+    installHanziResolver();
     if (!activeCtx) {
       activeCtx = ctx;
     }

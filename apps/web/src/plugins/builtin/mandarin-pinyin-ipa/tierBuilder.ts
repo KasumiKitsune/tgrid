@@ -4,7 +4,7 @@ import {
   convertMandarinText,
   isWholeSilenceTag,
   type PolyphoneOverrideMap
-} from './converter.ts';
+} from 'mandarin-ipa';
 import type {
   AlignMode,
   ConversionPreviewRow,

@@ -17,11 +17,13 @@ import {
 import { buildMandarinConversionPlan } from './tierBuilder';
 import {
   getPresetIpaGranular,
-  type AlignMode,
   type IpaPreset,
   type IpaToneStyle,
-  type MandarinPluginConfig,
   type PinyinFormat
+} from 'mandarin-ipa';
+import type {
+  AlignMode,
+  MandarinPluginConfig
 } from './types';
 import customDictSvg from './icons/customDict.svg?raw';
 import generateDualSvg from './icons/generateDual.svg?raw';

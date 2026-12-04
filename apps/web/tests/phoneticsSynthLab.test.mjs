@@ -282,10 +282,13 @@ const {
   gradeAnnotation,
   buildGradingOverlayStyle,
   phoneticsSynthLabPlugin,
+  synthesizeAsync,
   synthesizeFromPlan
 } = await import('../src/plugins/builtin/phoneticsSynthLab/index.ts');
 const { buildPracticeDiagItems, createPluginController } = await import('../src/plugins/builtin/phoneticsSynthLab/uiPanel.js');
-const { MAX_SYNTH_DURATION_SEC, runPoleZeroBranch } = await import('../src/plugins/builtin/phoneticsSynthLab/dspKernel.js');
+const { MAX_SYNTH_DURATION_SEC, runPoleZeroBranch } = await import('klatt-lf-synth/dsp');
+const { registerHanziResolver } = await import('klatt-lf-synth/frontends/mandarin');
+const { installHanziResolver } = await import('klatt-lf-synth/hanzi');
 const { buildDiffIntervals } = await import('../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js');
 const { getLanguageF0RefBase, writeDemoReferenceTiers } = await import('../src/plugins/builtin/phoneticsSynthLab/labModal.js');
 const {
@@ -675,4 +678,32 @@ test('cross-tab write guard, tier domain preservation, language f0RefBase, permi
   assert.equal(ctrl.state.gradeResultsByTab.size, 0);
   assert.equal(ctrl.state.pendingDemoWrite, null);
   assert.equal(ctrl.state.pendingQuizInit, null);
+});
+
+test('tree-shaking guard: plugin.ts, uiPanel.js, and index.ts explicitly mount installHanziResolver() for arbitrary Hanzi polyphones', async () => {
+  // Simulate a bundler stripping top-level side effects by clearing the resolver
+  registerHanziResolver(null);
+  const fallbackOnly = compileMandarinUtterance('重庆长寿', { voice: 'female' });
+  assert.deepEqual(
+    fallbackOnly.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['zhong4', 'chang2']
+  );
+
+  // Re-initializing controller or re-enabling plugin explicitly calls installHanziResolver()
+  createPluginController();
+  const compiled = compileMandarinUtterance('重庆长寿', { voice: 'female' });
+  assert.deepEqual(
+    compiled.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['chong2', 'qing4', 'chang2', 'shou4']
+  );
+
+  // Plugin activate path also explicitly installs Hanzi resolver
+  registerHanziResolver(null);
+  await usePluginStore.getState().disablePlugin(PHONETICS_SYNTH_LAB_ID);
+  await usePluginStore.getState().enablePlugin(PHONETICS_SYNTH_LAB_ID);
+  const synthRes = await synthesizeAsync('重庆长寿', { voice: 'female' }, { sampleRate: 24000, oversample: 2 });
+  assert.equal(synthRes.meta.syllableCount, 4);
+  assert.ok(synthRes.pcm.length > 2000);
+
+  installHanziResolver();
 });

@@ -1,12 +1,13 @@
-import type { Disposable, PluginContext, PluginMutationResult } from '../../types';
-import type { PhoneticsPrinciples } from './dspKernel.js';
+import type { PhoneticsPrinciples } from 'klatt-lf-synth/dsp';
+import type { MultilingualGroundTruth, PhoneticsLanguage } from 'klatt-lf-synth/frontends';
 import type {
   MandarinCompileOverrides,
   MandarinGroundTruth,
   PhoneticsVoice
-} from './mandarinFrontend.js';
+} from 'klatt-lf-synth/frontends/mandarin';
+import type { Disposable, PluginContext, PluginMutationResult } from '../../types';
 
-export type PhoneticsLanguage = 'zh' | 'ja' | 'en';
+export type { PhoneticsLanguage };
 
 export interface LabLangDraft {
   rawInput: string;
@@ -18,7 +19,7 @@ export interface LabLangDraft {
 
 export interface PendingDemoWrite {
   tabId: string;
-  groundTruth: MandarinGroundTruth;
+  groundTruth: MultilingualGroundTruth | MandarinGroundTruth;
   duration: number;
   label: string;
 }
@@ -54,7 +55,7 @@ export declare function bindUtteranceControls(options: {
 
 export declare function writeDemoReferenceTiers(
   ctx: PluginContext,
-  groundTruth: MandarinGroundTruth,
+  groundTruth: MultilingualGroundTruth | MandarinGroundTruth,
   duration: number,
   expectedTabId?: string | null
 ): Promise<PluginMutationResult>;

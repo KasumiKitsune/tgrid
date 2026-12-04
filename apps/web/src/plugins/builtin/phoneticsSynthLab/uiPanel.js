@@ -7,20 +7,18 @@
  *     one-click grading with spectrogram warning overlays & clickable boundary review list
  */
 
-import { DEFAULT_PRINCIPLES } from './dspKernel.js';
+import { DEFAULT_PRINCIPLES } from 'klatt-lf-synth/dsp';
 import {
   SUPPORTED_LANGUAGES,
   getLanguageFrontend,
   extractPresetInput,
   extractPresetDisplaySub,
-} from './languageRegistry.js';
-import { containsHanzi, resolveUtteranceInput } from './hanziToPinyin.js';
+} from 'klatt-lf-synth/frontends';
 import {
-  gradeAnnotation,
-  buildGradingOverlayStyle,
-  buildDiffIntervals,
-} from './gradingEngine.js';
-import { RIBBON_ICONS, renderIcon } from './icons.js';
+  containsHanzi,
+  installHanziResolver,
+  resolveUtteranceInput,
+} from 'klatt-lf-synth/hanzi';
 import {
   synthesizeAsync,
   playPcm,
@@ -28,13 +26,21 @@ import {
   isPlaying,
   getPlayGeneration,
   disposeAudioRuntime,
-} from './audioRuntime.js';
+} from 'klatt-lf-synth/browser';
+import {
+  gradeAnnotation,
+  buildGradingOverlayStyle,
+  buildDiffIntervals,
+} from './gradingEngine.js';
+import { RIBBON_ICONS, renderIcon } from './icons.js';
 import {
   openAcousticLabModal,
   importDemoToCanvas,
   writeDemoReferenceTiers,
   bindUtteranceControls,
 } from './labModal.js';
+
+installHanziResolver();
 
 const STORAGE_SESSIONS_KEY = 'practiceSessions';
 const MAX_STORED_SESSIONS = 15;
@@ -465,6 +471,7 @@ function cloneDraft(d) {
 }
 
 export function createPluginController() {
+  installHanziResolver();
   const listeners = new Set();
 
   const state = {
@@ -1407,6 +1414,7 @@ export function createPluginController() {
 // ---------------------------------------------------------------------------
 
 export function mountSidebarPanel(el, ctx, ctrl) {
+  installHanziResolver();
   el.innerHTML = `
     <div class="psl-root">
       <div class="psl-topbar">

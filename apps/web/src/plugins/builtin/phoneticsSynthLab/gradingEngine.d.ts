@@ -1,6 +1,6 @@
+import type { MultilingualGroundTruth } from 'klatt-lf-synth/frontends';
+import type { MandarinGroundTruth } from 'klatt-lf-synth/frontends/mandarin';
 import type { StyleDocument } from '../../../style/types';
-import type { MultilingualGroundTruth } from './languageRegistry.js';
-import type { MandarinGroundTruth } from './mandarinFrontend.js';
 
 export type PracticeDifficultyLevel = 'L1' | 'L2' | 'L3';
 

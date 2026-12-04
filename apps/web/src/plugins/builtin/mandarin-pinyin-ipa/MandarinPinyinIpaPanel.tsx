@@ -16,24 +16,27 @@ import {
   useMandarinDocumentSnapshot,
   useMandarinPolyphoneOverrides
 } from './configSync';
-import { convertMandarinText, parseCustomDictWithDiagnostics } from './converter';
-import { buildMandarinConversionPlan, type MandarinConversionPlan } from './tierBuilder';
 import {
+  convertMandarinText,
   getPresetIpaGranular,
-  type AlignMode,
+  parseCustomDictWithDiagnostics,
   type ApicalVowelStyle,
   type DigitMode,
   type IpaPreset,
   type IpaToneStyle,
   type LatinInIpaMode,
-  type MandarinPluginConfig,
-  type ManualTargetMode,
   type NeutralToneMark,
   type PinyinFormat,
   type PolyphoneCandidate,
   type PunctuationMode,
-  type RInitialStyle,
-  type WriteMode
+  type RInitialStyle
+} from 'mandarin-ipa';
+import { buildMandarinConversionPlan, type MandarinConversionPlan } from './tierBuilder';
+import type {
+  AlignMode,
+  MandarinPluginConfig,
+  ManualTargetMode,
+  WriteMode
 } from './types';
 
 const SAMPLE_SENTENCE = '我说妈这个词';
@@ -895,6 +898,19 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               updateConfig((c) => ({
                 ...c,
                 neutralTone: { ...c.neutralTone, reduceVowel: checked }
+              }))
+            }
+          />
+
+          <ToggleSwitch
+            compact
+            label="轻声清塞音/塞擦音浊化"
+            title="轻声不送气清塞音/塞擦音声母弱化浊化（b/d/g/z/zh/j）"
+            checked={Boolean(effectiveConfig.neutralTone.voicingInNeutral)}
+            onChange={(checked) =>
+              updateConfig((c) => ({
+                ...c,
+                neutralTone: { ...c.neutralTone, voicingInNeutral: checked }
               }))
             }
           />

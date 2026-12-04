@@ -1,7 +1,8 @@
+import type { PhoneticsPrinciples } from 'klatt-lf-synth/dsp';
+import type { MultilingualGroundTruth } from 'klatt-lf-synth/frontends';
+import type { MandarinGroundTruth, PhoneticsVoice } from 'klatt-lf-synth/frontends/mandarin';
 import type { Disposable, PluginContext, PluginRibbonGroupSpec } from '../../types';
-import type { PhoneticsPrinciples } from './dspKernel.js';
 import type { GradeAnnotationResult } from './gradingEngine.js';
-import type { MandarinGroundTruth, PhoneticsVoice } from './mandarinFrontend.js';
 import type { LabLangDraft, PendingDemoWrite, PhoneticsLanguage } from './labModal.js';
 
 export interface PhoneticsPracticeProgressBucket {
@@ -56,6 +57,7 @@ export interface PhoneticsControllerState {
       readOnlyNotice: boolean;
     }
   >;
+  quizAudioCacheByTab: Map<string, { pcm: Float32Array; sampleRate: number }>;
   activeDiagKeyByTab: Map<string, string | null>;
   diagFilterByTab: Map<string, 'issues' | 'all'>;
   activeDiagIndex: number;
@@ -81,7 +83,7 @@ export interface PhoneticsPracticeSession {
   devoicing?: boolean;
   addAmbient: boolean;
   duration: number;
-  groundTruth: MandarinGroundTruth;
+  groundTruth: MultilingualGroundTruth | MandarinGroundTruth;
   createdAt?: number;
 }
 

@@ -9,12 +9,14 @@ import {
   type MandarinConversionPlan
 } from './tierBuilder';
 import {
-  createDefaultMandarinConfig,
   getPresetIpaGranular,
   type IpaPreset,
   type IpaToneStyle,
-  type MandarinPluginConfig,
   type PinyinFormat
+} from 'mandarin-ipa';
+import {
+  createDefaultMandarinConfig,
+  type MandarinPluginConfig
 } from './types';
 
 export const MANDARIN_CONFIG_SYNC_EVENT = 'tgrid-mandarin-config-sync';

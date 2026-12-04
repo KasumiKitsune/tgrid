@@ -1,21 +1,21 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { synthesizeFromPlan } from '../src/plugins/builtin/phoneticsSynthLab/dspKernel.js';
+import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
 import {
   compileMandarinUtterance,
   PRACTICE_BANK as MANDARIN_PRACTICE_BANK,
-} from '../src/plugins/builtin/phoneticsSynthLab/mandarinFrontend.js';
+} from 'klatt-lf-synth/frontends/mandarin';
 import {
   compileJapaneseUtterance,
   JAPANESE_PRESETS,
   JAPANESE_PRACTICE_BANK,
-} from '../src/plugins/builtin/phoneticsSynthLab/japaneseFrontend.js';
+} from 'klatt-lf-synth/frontends/japanese';
 import {
   compileEnglishUtterance,
   ENGLISH_PRESETS,
   ENGLISH_PRACTICE_BANK,
-} from '../src/plugins/builtin/phoneticsSynthLab/englishFrontend.js';
+} from 'klatt-lf-synth/frontends/english';
 import {
   SUPPORTED_LANGUAGES,
   LANGUAGE_FRONTENDS,
@@ -25,16 +25,19 @@ import {
   extractPresetInput,
   extractPresetDisplaySub,
   compileMultilingualUtterance,
-} from '../src/plugins/builtin/phoneticsSynthLab/languageRegistry.js';
+} from 'klatt-lf-synth/frontends';
+import { installHanziResolver } from 'klatt-lf-synth/hanzi';
 import {
   synthesizeAsync,
   synthesizeMultilingualAsync,
-} from '../src/plugins/builtin/phoneticsSynthLab/audioRuntime.js';
+} from 'klatt-lf-synth/browser';
 import {
   gradeAnnotation,
   buildDiffIntervals,
   buildGradingOverlayStyle,
 } from '../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js';
+
+installHanziResolver();
 
 const JARGON_REGEX = /\b(MAE|RMSE|DP|Ground Truth|F1|IoU|Precision|Recall)\b/i;
 
