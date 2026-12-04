@@ -29,7 +29,7 @@ test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling,
 
   const pkgJson = JSON.parse(readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   assert.equal(pkgJson.name, 'klatt-lf-synth');
-  assert.equal(pkgJson.version, '0.3.0');
+  assert.equal(pkgJson.version, '0.3.1');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.sideEffects, false);
   assert.equal(pkgJson.peerDependencies?.['pinyin-pro'], '^3.0.0');

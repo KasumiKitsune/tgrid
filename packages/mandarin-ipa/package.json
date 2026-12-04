@@ -1,6 +1,6 @@
 {
   "name": "mandarin-ipa",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Phonologically accurate Mandarin Chinese (Putonghua) Hanzi & Pinyin to IPA converter supporting Sinological, Broad, and Strict IPA transcriptions, prosodic tone sandhi, Beijing erhua rhotacization, and neutral-tone lenition.",
   "license": "MIT",
   "author": "KasumiKitsune & T·Grid Contributors",
@@ -42,7 +42,7 @@
     "node": ">=18.0.0"
   },
   "peerDependencies": {
-    "pinyin-pro": ">=3.20.0"
+    "pinyin-pro": ">=3.24.1"
   },
   "peerDependenciesMeta": {
     "pinyin-pro": {

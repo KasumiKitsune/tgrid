@@ -1,6 +1,6 @@
 {
   "name": "klatt-lf-synth",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-dependency physical vocal-tract speech synthesizer combining a 4x-oversampled Fant LF glottal source, normal-form complex-pole Klatt cascade/parallel resonators with pole-zero branches, and millisecond-accurate ground-truth phonetic frontends for Mandarin, Japanese, and English.",
   "keywords": [
     "speech-synthesis",

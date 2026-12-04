@@ -1,14 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import {
+  applyMandarinSandhi,
   convertMandarinText,
   convertPinyinSequence,
+  countPinyinToneDiacritics,
   createDefaultMandarinConfig,
   DEFAULT_MANDARIN_CONFIG,
   extractPolyphones,
@@ -671,9 +674,10 @@ test('Lexical 得/吧 retain full tones and 一两个/一两天 apply 一 sandhi
   assert.equal(await mandarinToPinyin('一二三'), 'yī èr sān');
 });
 
-test('er+erhua maps to ɚ˞ and neutral ya/wa reduce to jɐ/wɐ', async () => {
+test('er+erhua maps to single-rhotic ɚ/ɑɻ and neutral ya/wa reduce to jɐ/wɐ', async () => {
   const opts = buildIpaOptionsFromConfig();
-  assert.equal(pinyinSyllableToIpa('er2r', opts), 'ɚ˞˧˥');
+  assert.equal(pinyinSyllableToIpa('er2r', opts), 'ɚ˧˥');
+  assert.equal(pinyinSyllableToIpa('er2r', buildIpaOptionsFromConfig({ ipaPreset: 'strict' })), 'ɑɻ˧˥');
 
   const haoya = await convertMandarinText('好呀');
   assert.equal(haoya.pinyinText, 'hǎo ya');
@@ -800,6 +804,486 @@ test('loadPinyinPro resolves when installed and throws clear actionable message 
       encoding: 'utf8'
     });
     assert.match(stdout, /ISOLATION_OK/);
+  } finally {
+    rmSync(isoDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. Audit Regression Suite (Phonotactics, Mixed Pinyin, Sandhi, Reduplication, IPA, Robustness)
+// ---------------------------------------------------------------------------
+
+test('Strict phonotactics fix connected -n/-ng + y/w Pinyin, reject English/illegal syllables, and emit exact offsets', () => {
+  const connectedCases = [
+    ['hànyǔ', 'hàn yǔ', 'xan˥˩ y˨˩˦'],
+    ['pīnyīn', 'pīn yīn', 'pʰin˥˥ in˥˥'],
+    ['hànyǔpīnyīn', 'hàn yǔ pīn yīn', 'xan˥˩ y˨˩˦ pʰin˥˥ in˥˥'],
+    ['yīngyǔ', 'yīng yǔ', 'iŋ˥˥ y˨˩˦'],
+    ['shēngyīn', 'shēng yīn', 'ʂəŋ˥˥ in˥˥'],
+    ['péngyou', 'péng you', 'pʰəŋ˧˥ jou'],
+    ['diànyǐng', 'diàn yǐng', 'tiɛn˥˩ iŋ˨˩˦'],
+    ['xīnwén', 'xīn wén', 'ɕin˥˥ wən˧˥'],
+    ['yīnwèi', 'yīn wèi', 'in˥˥ wei˥˩'],
+    ['shàngwǔ', 'shàng wǔ', 'ʂaŋ˥˩ u˨˩˦'],
+    ['fānyì', 'fān yì', 'fan˥˥ i˥˩'],
+    ['guānyú', 'guān yú', 'kuan˥˥ y˧˥'],
+    ['chángyòng', 'cháng yòng', 'ʈʂʰaŋ˧˥ ɥuŋ˥˩'],
+    ['nánwàng', 'nán wàng', 'nan˧˥ waŋ˥˩'],
+    ["fēié'r", "fēi é'r", 'fei˥˥ ɤ˞˧˥'],
+    ['báié', 'bái é', 'pai˧˥ ɤ˧˥'],
+    ['hǎiōu', 'hǎi ōu', 'xai˨˩˦ ou˥˥'],
+    ['kǒuàn', 'kǒu àn', 'kʰou˨˩˦ an˥˩']
+  ];
+  for (const [input, expPy, expIpa] of connectedCases) {
+    const res = convertPinyinSequence(input);
+    assert.equal(res.pinyinText, expPy, `pinyinText for ${input}`);
+    assert.equal(res.ipaText, expIpa, `ipaText for ${input}`);
+  }
+
+  // Illegal initial+final combinations and stray quotes/erhua interjections are rejected
+  for (const bogus of [
+    'nyin', 'nyu', 'nwei', 'gwu', 'kyin', 'two', 'swan', 'ryan', 'fyi', 'bya',
+    'fi', 'gi', 'ki', 'hi', 'tia', 'ber1r', 'i1', 'u1', 'v1', 'in1', 'ing1',
+    'ong1', 'ie1', 'iou1', 'ian1', 'uan1', "'''a'''", 'mr', 'nr', 'hmr', 'ngr', 'êr'
+  ]) {
+    assert.equal(parsePinyinSyllable(bogus).isValid, false, `Expected invalid syllable: ${bogus}`);
+  }
+
+  // Common English words pass through as kind: 'latin'
+  for (const word of [
+    'Mr', 'hi', 'no', 'go', 'do', 'to', 'so', 'be', 'two', 'swan', 'bye',
+    'in', 'am', 'him', 'ham', 'king', 'ring', 'sing', 'going', 'doing', 'being'
+  ]) {
+    const res = convertPinyinSequence(word);
+    assert.equal(res.syllables.length, 1, `Expected single token for ${word}`);
+    assert.equal(res.syllables[0].kind, 'latin', `Expected latin passthrough for ${word}`);
+  }
+
+  // Exact per-syllable offsets on split connected & apostrophe words
+  const xian = convertPinyinSequence("xī'ān");
+  assert.deepEqual(
+    xian.syllables.map((s) => [s.sourceCharStart, s.sourceCharEnd]),
+    [[0, 2], [3, 5]]
+  );
+  const zhongguo = convertPinyinSequence('zhōngguó');
+  assert.deepEqual(
+    zhongguo.syllables.map((s) => [s.sourceCharStart, s.sourceCharEnd]),
+    [[0, 5], [5, 8]]
+  );
+});
+
+test('Uppercase diacritic, NFD, typographic, colon-umlaut, erhua-apostrophe, interjection & conflicting-tone Pinyin', () => {
+  const seqCases = [
+    ['Ānhuī', 'ān huī'],
+    ['Ài qíng', 'ài qíng'],
+    ['Èr shí', 'èr shí'],
+    ['Ér tóng', 'ér tóng'],
+    ['NǏ HǍO', 'ní hǎo'],
+    ['BĚIJĪNG', 'běi jīng'],
+    ["XĪ'ĀN", 'xī ān'],
+    ['LǙ', 'lǚ'],
+    ['Ê', 'ê'],
+    ['Ế', 'ế'],
+    ['mā má mǎ mà'.normalize('NFD'), 'mā má mǎ mà'],
+    ['lǜ nǚ'.normalize('NFD'), 'lǜ nǚ'],
+    ['ế'.normalize('NFD'), 'ế'],
+    ['lu\u0304\u0308', 'lǖ'],
+    ['nĭ hăo', 'ní hǎo'],
+    ['ｎｉ３　ｈａｏ３', 'ní hǎo'],
+    ['nu:', 'nü'],
+    ['lu:', 'lü'],
+    ['nu:, lu:.', 'nü lü'],
+    ['shuō:nǐ hǎo', 'shuō ní hǎo'],
+    ['shu:yì', 'shu yì'],
+    ["é'r-men", "é'r men"],
+    ["yi1dian3'rde", 'yī diǎnr de'],
+    ['é\u2019r', "é'r"],
+    ["zhuang'r214ma1", 'zhuǎngr mā'],
+    ['hua˥˥r', 'huār'],
+    ['hua214r', 'huǎr']
+  ];
+  for (const [input, expected] of seqCases) {
+    assert.equal(convertPinyinSequence(input).pinyinText, expected, `convertPinyinSequence(${JSON.stringify(input)})`);
+  }
+
+  // Interjection combining diacritics & tone-marks roundtrips
+  assert.equal(parsePinyinSyllable('m\u0300').tone, 4);
+  assert.equal(parsePinyinSyllable('m\u0304').tone, 1);
+  assert.equal(parsePinyinSyllable('m\u030c').tone, 3);
+  assert.equal(parsePinyinSyllable('n\u0304').tone, 1);
+  assert.equal(parsePinyinSyllable('hm\u0300').tone, 4);
+  assert.equal(countPinyinToneDiacritics('m\u0300'), 1);
+  for (const syl of ['m1', 'm3', 'm4', 'n1', 'ng1', 'hm4', 'hng1']) {
+    const parsed = parsePinyinSyllable(syl);
+    const formatted = formatPinyinSyllable(parsed, 'tone-marks');
+    const reparsed = parsePinyinSyllable(formatted);
+    assert.equal(reparsed.isValid, true, `Roundtrip valid for ${syl}`);
+    assert.equal(reparsed.tone, parsed.tone, `Roundtrip tone preserved for ${syl}`);
+  }
+
+  // Conflicting/duplicate tones rejected & formatPinyinSyllable normalizes ü in bare
+  for (const bad of ['bāò', 'xīān', 'mā2', 'mā0', 'mā5', 'ê\u03042']) {
+    assert.equal(parsePinyinSyllable(bad).isValid, false, `Expected conflicting tone rejected: ${bad}`);
+  }
+  assert.equal(convertPinyinSequence('mà˥˥').syllables[0].kind, 'latin');
+  assert.equal(convertPinyinSequence('mà55').syllables[0].kind, 'latin');
+  assert.equal(formatPinyinSyllable({ bare: 'lü', tone: 4, isErhua: false }, 'tone-marks'), 'lǜ');
+  assert.equal(formatPinyinSyllable({ bare: 'lü', tone: 4, isErhua: false }, 'tone-numbers-v'), 'lv4');
+});
+
+test('convertMandarinText handles inline diacritic/NFD/numeric Pinyin, accented Latin, and customDict trailingErhuaMerged', async () => {
+  assert.equal(await mandarinToIpa('nǐ hǎo'), 'ni˧˥ xau˨˩˦');
+  assert.equal(await mandarinToPinyin('nǐ hǎo'.normalize('NFD')), 'ní hǎo');
+  assert.equal(await mandarinToPinyin("xī'ān"), 'xī ān');
+  assert.equal(await mandarinToPinyin("xi1'an1"), 'xī ān');
+  assert.equal(await mandarinToIpa('花儿 huār'), 'xua˞˥˥ xua˞˥˥');
+  assert.equal(await mandarinToPinyin('lu:4'), 'lǜ');
+  assert.equal(await mandarinToPinyin('nu:3'), 'nǚ');
+  assert.equal(await mandarinToPinyin('lu:e4'), 'lüè');
+  assert.equal(await mandarinToPinyin('NI3 HAO3'), 'ní hǎo');
+  assert.equal(await mandarinToPinyin('ni3hao3'), 'ní hǎo');
+  assert.equal(await mandarinToPinyin('hua1r'), 'huār');
+  assert.equal(await mandarinToPinyin("e2'r"), "é'r");
+  assert.equal(await mandarinToPinyin('ma˥˥'), 'mā');
+  assert.equal(await mandarinToPinyin('hua˥˥r'), 'huār');
+  assert.equal(await mandarinToPinyin('测 ma3 和 nǐ hǎo'), 'cè mǎ hé ní hǎo');
+  assert.equal(await mandarinToPinyin('测试 lǜ'), 'cè shì lǜ');
+
+  // Accented non-Pinyin Latin and alphanumeric codes stay intact
+  assert.equal(await mandarinToIpa('café'), 'café');
+  assert.equal(await mandarinToIpa('Über'), 'Über');
+  assert.equal(await mandarinToPinyin('测A1和O2'), 'cè A1 hé O2');
+
+  // customDict trailingErhuaMerged must not misalign subsequent 儿 tokens
+  const dictCfg = { customDict: { 花儿: 'huār' } };
+  assert.equal(await mandarinToPinyin('花儿儿童', dictCfg), 'huār ér tóng');
+  assert.equal(await mandarinToPinyin('花儿玩儿', dictCfg), 'huār wánr');
+  assert.equal(await mandarinToPinyin('花儿儿女', dictCfg), 'huār ér nǚ');
+  assert.equal(await mandarinToPinyin('花儿这儿那儿', dictCfg), 'huār zhèr nàr');
+});
+
+test('Sandhi fixes: 一 lookbehind/reduplication/RTL, V-不-C false positives, Step 1 lexical protection, and T3 grouping', async () => {
+  // P0-6: YI_CITATION_PREV no longer blocks quantifiers/adverbials/place-values
+  const yiLookbehindCases = [
+    ['配合一下', 'pèi hé yí xià'],
+    ['简单一点', 'jiǎn dān yì diǎn'],
+    ['系统一直', 'xì tǒng yì zhí'],
+    ['千万一定要', 'qiān wàn yí dìng yào'],
+    ['每周一次', 'měi zhōu yí cì'],
+    ['升级一下', 'shēng jí yí xià'],
+    ['上楼一看', 'shàng lóu yí kàn'],
+    ['散步一小时', 'sàn bù yì xiǎo shí'],
+    ['型号一样', 'xíng hào yí yàng'],
+    ['当初一起', 'dāng chū yì qǐ'],
+    ['三千一百', 'sān qiān yì bǎi'],
+    ['3100', 'sān qiān yì bǎi'],
+    ['两万一千', 'liǎng wàn yì qiān'],
+    ['第一百名', 'dì yì bǎi míng'],
+    ['第一千', 'dì yì qiān'],
+    ['第一万', 'dì yí wàn'],
+    ['第一名', 'dì yī míng'],
+    ['初一', 'chū yī'],
+    ['星期一', 'xīng qī yī'],
+    ['统一', 'tǒng yī']
+  ];
+  for (const [inp, exp] of yiLookbehindCases) {
+    assert.equal(await mandarinToPinyin(inp), exp, `一 sandhi for ${inp}`);
+  }
+
+  // P0-7: 一X一X and 一一一
+  assert.equal(await mandarinToPinyin('一天一天'), 'yì tiān yì tiān');
+  assert.equal(await mandarinToPinyin('一个一个'), 'yí gè yí gè');
+  assert.equal(await mandarinToPinyin('一点儿一点儿'), 'yì diǎnr yì diǎnr');
+  assert.equal(await mandarinToPinyin('一一一'), 'yī yī yī');
+
+  // P0-8 & P1-9: Overbroad V-不-C fixed, 一动不动 fixed, missing complements added
+  const buCases = [
+    ['晚上不去', 'wǎn shàng bú qù'],
+    ['本来不好', 'běn lái bù hǎo'],
+    ['从来不去', 'cóng lái bú qù'],
+    ['同学不去', 'tóng xué bú qù'],
+    ['绝对不错', 'jué duì bú cuò'],
+    ['银行不开门', 'yín háng bù kāi mén'],
+    ['不上不下', 'bú shàng bú xià'],
+    ['供不应求', 'gōng bú yìng qiú'],
+    ['锲而不舍', 'qiè ér bù shě'],
+    ['屡教不改', 'lǚ jiào bù gǎi'],
+    ['一不做二不休', 'yì bú zuò èr bù xiū'],
+    ['一动不动', 'yí dòng bú dòng'],
+    ['想不通', 'xiǎng bu tōng'],
+    ['摆不平', 'bǎi bu píng'],
+    ['洗不净', 'xǐ bu jìng'],
+    ['看不惯', 'kàn bu guàn']
+  ];
+  for (const [inp, exp] of buCases) {
+    assert.equal(await mandarinToPinyin(inp), exp, `不 sandhi for ${inp}`);
+  }
+
+  // P1-7 & P1-8: RTL 不+一, counting/years/decimals, 不一, UNDERLYING_T4_AFTER_YI
+  assert.equal(await mandarinToPinyin('不一般'), 'bú yì bān');
+  assert.equal(await mandarinToPinyin('不一起'), 'bú yì qǐ');
+  assert.equal(await mandarinToPinyin('不一直'), 'bú yì zhí');
+  assert.equal(await mandarinToPinyin('不不不'), 'bù bú bù');
+  assert.equal(await mandarinToPinyin('一一对应'), 'yī yī duì yìng');
+  assert.equal(await mandarinToPinyin('数一二三'), 'shù yī èr sān');
+  assert.equal(await mandarinToPinyin('三点一四'), 'sān diǎn yī sì');
+  assert.equal(await mandarinToPinyin('零点一五'), 'líng diǎn yī wǔ');
+  assert.equal(await mandarinToPinyin('不一而足'), 'bù yī ér zú');
+  assert.equal(
+    applyMandarinSandhi(
+      [{ char: '一', bare: 'yi', tone: 1, isHanzi: true }, { char: '直', bare: 'zhi', tone: 0, isHanzi: true }],
+      DEFAULT_MANDARIN_CONFIG.sandhi
+    )[0].tone,
+    4
+  );
+  assert.equal(
+    applyMandarinSandhi(
+      [{ char: '一', bare: 'yi', tone: 1, isHanzi: true }, { char: '些', bare: 'xie', tone: 0, isHanzi: true }],
+      DEFAULT_MANDARIN_CONFIG.sandhi
+    )[0].tone,
+    4
+  );
+
+  // P0-9: Step 1 lexical protection
+  const lexicalCases = [
+    ['他得到了', 'tā dé dào le'],
+    ['我得分了', 'wǒ dé fēn le'],
+    ['很得意', 'hěn dé yì'],
+    ['他得罪了我', 'tā dé zuì le wǒ'],
+    ['只得离开', 'zhī dé lí kāi'],
+    ['不得不去', 'bù dé bú qù'],
+    ['值得', 'zhí dé'],
+    ['值得买', 'zhí dé mǎi'],
+    ['一一得一', 'yī yī dé yī'],
+    ['在吧台', 'zài bā tái'],
+    ['注射吗啡', 'zhù shè mǎ fēi'],
+    ['啦啦队', 'lā lā duì'],
+    ['哇哇大哭', 'wā wā dà kū'],
+    ['咖啡吧', 'kā fēi bā'],
+    ['学生过马路', 'xué shēng guò mǎ lù'],
+    ['男生过生日', 'nán shēng guò shēng rì'],
+    ['放过我', 'fàng guò wǒ'],
+    ['跳过这一步', 'tiào guò zhè yí bù'],
+    ['走过', 'zǒu guo']
+  ];
+  for (const [inp, exp] of lexicalCases) {
+    assert.equal(await mandarinToPinyin(inp), exp, `Step 1 lexical check for ${inp}`);
+  }
+
+  // P1-10 & P2-6: Multi-syllable T3 grouping & sandhi invariants
+  assert.equal(await mandarinToPinyin('老总统'), 'lǎo zóng tǒng');
+  assert.equal(await mandarinToPinyin('请总统府演讲'), 'qǐng zóng tóng fǔ yán jiǎng');
+  assert.equal(await mandarinToPinyin('有展览馆好'), 'yǒu zhán lán guán hǎo');
+  assert.equal(await mandarinToPinyin('请老虎跑好'), 'qǐng láo hǔ páo hǎo');
+  assert.equal(convertPinyinSequence('qǐyǒucǐlǐ').pinyinText, 'qí yǒu cí lǐ');
+  assert.equal(convertPinyinSequence('zhǐzhǐdiǎndiǎn').pinyinText, 'zhí zhǐ dián diǎn');
+
+  const clearedHalf = applyMandarinSandhi(
+    [{ bare: 'ni', tone: 3, explicitHalfThird: true, lockedTone: false }, { bare: 'hao', tone: 3 }],
+    DEFAULT_MANDARIN_CONFIG.sandhi
+  );
+  assert.equal(clearedHalf[0].tone, 2);
+  assert.equal(clearedHalf[0].isHalfThird, false);
+
+  const breakParticle = applyMandarinSandhi(
+    [{ char: '我', bare: 'wo', tone: 3, isHanzi: true }, { char: '的', bare: 'de', tone: 4, isHanzi: true, isDomainBreak: true }],
+    DEFAULT_MANDARIN_CONFIG.sandhi
+  );
+  assert.equal(breakParticle[1].tone, 4);
+});
+
+test('Reduplication sandhi (AA, AA+儿, ABB, AABB, ABAB) and neutralParticles / reduplication toggles', async () => {
+  const redupCases = [
+    ['看看', 'kàn kan'],
+    ['想想', 'xiáng xiang'],
+    ['走走', 'zóu zou'],
+    ['慢慢儿', 'màn mānr'],
+    ['早早儿', 'zǎo zāor'],
+    ['远远儿', 'yuǎn yuānr'],
+    ['好好儿', 'hǎo hāor'],
+    ['高高兴兴', 'gāo gao xìng xìng'],
+    ['清清楚楚', 'qīng qing chú chǔ'],
+    ['老老实实', 'lǎo lao shí shí'],
+    ['沉甸甸', 'chén diān diān'],
+    ['圆滚滚', 'yuán gūn gūn'],
+    ['研究研究', 'yán jiū yan jiu'],
+    ['打扫打扫', 'dá sǎo da sao']
+  ];
+  for (const [inp, exp] of redupCases) {
+    assert.equal(await mandarinToPinyin(inp), exp, `Reduplication for ${inp}`);
+  }
+
+  // Disabling reduplication / neutralParticles cleanly restores underlying tones
+  assert.equal(await mandarinToPinyin('看看', { sandhi: { reduplication: false } }), 'kàn kàn');
+  assert.equal(await mandarinToPinyin('慢慢儿', { sandhi: { reduplication: false } }), 'màn mànr');
+  assert.equal(await mandarinToPinyin('高高兴兴', { sandhi: { reduplication: false } }), 'gāo gāo xìng xìng');
+  assert.equal(await mandarinToPinyin('去过', { sandhi: { neutralParticles: false } }), 'qù guò');
+  assert.equal(await mandarinToPinyin('走得快', { sandhi: { neutralParticles: false } }), 'zǒu dé kuài');
+});
+
+test('IPA accuracy fixes: strict zero-initial you/wei/wen, yong/iong, yo/yo1r, ia/ua neutral, hm/hng, er glottal & proto safety', () => {
+  const sin = buildIpaOptionsFromConfig({ ipaPreset: 'sinological' });
+  const brd = buildIpaOptionsFromConfig({ ipaPreset: 'broad' });
+  const str = buildIpaOptionsFromConfig({ ipaPreset: 'strict' });
+  const glotSin = buildIpaOptionsFromConfig({ ipaPreset: 'sinological', zeroInitial: 'glottal' });
+  const glotStr = buildIpaOptionsFromConfig({ ipaPreset: 'strict', zeroInitial: 'glottal' });
+
+  // Strict zero-initial you/wei/wen retain full vowel under T1/T2
+  assert.equal(pinyinSyllableToIpa('you1', str), 'joʊ˥˥');
+  assert.equal(pinyinSyllableToIpa('wei2', str), 'weɪ˧˥');
+  assert.equal(pinyinSyllableToIpa('wen2', str), 'wən˧˥');
+
+  // Consistent rounded palatal medial for yong & -iong across presets & erhua
+  assert.equal(pinyinSyllableToIpa('yong1', sin), 'ɥuŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('yong1', brd), 'ɥuŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('yong1', str), 'ɥʊŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('jiong1', sin), 'tɕyuŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('jiong1', brd), 'tɕyuŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('jiong1', str), 't\u0361ɕyʊŋ˥˥');
+  assert.equal(pinyinSyllableToIpa('jiong1r', str), 't\u0361ɕyʊ\u0303˞˥˥');
+
+  // yo strict & erhua
+  assert.equal(pinyinSyllableToIpa('yo1', str), 'jɔ˥˥');
+  assert.equal(pinyinSyllableToIpa('yo1r', sin), 'jo˞˥˥');
+  assert.equal(pinyinSyllableToIpa('yo1r', str), 'jɔ˞˥˥');
+
+  // Post-consonantal ia/ua neutral vowel reduction
+  assert.equal(pinyinSyllableToIpa('jia0', sin), 'tɕiɐ');
+  assert.equal(pinyinSyllableToIpa('xia0', sin), 'ɕiɐ');
+  assert.equal(pinyinSyllableToIpa('hua0', sin), 'xuɐ');
+
+  // Interjection glottal [h], zero-initial er glottal stop, yü normalization, prototype lookup safety
+  assert.equal(pinyinSyllableToIpa('hm2', sin), 'hm̩˧˥');
+  assert.equal(pinyinSyllableToIpa('hng4', sin), 'hŋ̍˥˩');
+  assert.equal(pinyinSyllableToIpa('er2', glotSin), 'ʔɚ˧˥');
+  assert.equal(pinyinSyllableToIpa('er2', glotStr), 'ʔɑɻ˧˥');
+  assert.equal(parsePinyinSyllable('yü4').isValid, true);
+
+  const protoIpa = pinyinSyllableToIpa(
+    { raw: 'toString1', initial: '', final: 'toString', bare: 'toString', tone: 1, isErhua: false, isValid: true },
+    sin
+  );
+  assert.equal(protoIpa.includes('undefined'), false);
+});
+
+test('Numeric verbalization, erhua disambiguation, phantom-free & toneless polyphones, attach-prev & CJK Ext-B', async () => {
+  // Multi-dot, negative, percent, thousands comma, 亿, and decimal T3 sandhi
+  assert.equal(await mandarinToPinyin('1.2.3'), 'yī diǎn èr diǎn sān');
+  assert.equal(await mandarinToPinyin('2026.12.04'), 'èr líng èr liù diǎn yī èr diǎn líng sì');
+  assert.equal(await mandarinToPinyin('192.168.1.1'), 'yī jiǔ èr diǎn yī liù bā diǎn yī diǎn yī');
+  assert.equal(await mandarinToPinyin('3.5'), 'sān dián wǔ');
+  assert.equal(await mandarinToPinyin('-5度'), 'fù wǔ dù');
+  assert.equal(await mandarinToPinyin('50%'), 'bǎi fēn zhī wǔ shí');
+  assert.equal(await mandarinToPinyin('1,000'), 'yì qiān');
+  assert.equal(await mandarinToPinyin('100000000'), 'yí yì');
+  assert.equal(await mandarinToPinyin('2儿'), 'èr ér');
+
+  // Erhua disambiguation (non-erhua compounds, colloquial erhua, double-rhotic block, Traditional 兒)
+  assert.equal(await mandarinToPinyin('做儿皇帝'), 'zuò ér huáng dì');
+  assert.equal(await mandarinToPinyin('妻儿'), 'qī ér');
+  assert.equal(await mandarinToPinyin('流浪儿'), 'liú làng ér');
+  assert.equal(await mandarinToPinyin('生儿育女'), 'shēng ér yù nǚ');
+  assert.equal(await mandarinToPinyin('耳儿'), 'ěr ér');
+  assert.equal(await mandarinToPinyin('二儿'), 'èr ér');
+  assert.equal(await mandarinToPinyin('小孩儿'), 'xiǎo háir');
+  assert.equal(await mandarinToPinyin('小女孩儿'), 'xiáo nǚ háir');
+  assert.equal(await mandarinToPinyin('男孩儿'), 'nán háir');
+  assert.equal(await mandarinToPinyin('酒托儿'), 'jiǔ tuōr');
+  assert.equal(await mandarinToPinyin('花兒'), 'huār');
+
+  // No phantom 儿 polyphone on absorbed erhua
+  for (const w of ['一会儿', '带头儿', '鱼儿']) {
+    const res = await convertMandarinText(w);
+    assert.equal(res.polyphones.some((p) => p.char === '儿'), false, `Unexpected phantom 儿 polyphone on ${w}`);
+  }
+
+  // Toneless format keeps deduplicated tone-bearing polyphone candidates; invalid overrides/customDict rejected
+  const tonelessPolys = await extractPolyphones('你好', { pinyinFormat: 'toneless' });
+  const haoPoly = tonelessPolys.find((p) => p.char === '好');
+  assert.deepEqual(haoPoly?.candidates, ['hǎo', 'hào']);
+  assert.equal(await mandarinToPinyin('银行', { customDict: { 银行: 'foo1 bar2' } }), 'yín háng');
+  assert.equal(await mandarinToPinyin('银行', { polyphoneOverrides: { 1: 'xyz3' } }), 'yín háng');
+
+  // attach-prev: pure punct preserved, latinInIpa: 'skip' keeps IPA punct, opening brackets attach right
+  assert.equal((await convertMandarinText('！？', { punctuationMode: 'attach-prev' })).pinyinText, '！？');
+  assert.equal(convertPinyinSequence('！？', { punctuationMode: 'attach-prev' }).pinyinText, '！？');
+  assert.equal(
+    (await convertMandarinText('测F0，好', { punctuationMode: 'attach-prev', latinInIpa: 'skip' })).ipaText,
+    'tsʰɤ˥˩， xau˨˩˦'
+  );
+  assert.equal(
+    convertPinyinSequence('nǐ hǎo VOT!', { punctuationMode: 'attach-prev', latinInIpa: 'skip' }).ipaText,
+    'ni˧˥ xau˨˩˦!'
+  );
+  assert.equal((await convertMandarinText('他说：“你好”', { punctuationMode: 'attach-prev' })).pinyinText, 'tā shuō： “ní hǎo”');
+  assert.equal((await convertMandarinText('你（好）', { punctuationMode: 'attach-prev' })).pinyinText, 'nǐ （hǎo）');
+
+  // Unknown CJK Ext-B Hanzi acts as a domain break for half-third tone
+  assert.equal(await mandarinToIpa('你𠀀', { sandhi: { halfThirdTone: true } }), 'ni˨˩˦ 𠀀');
+});
+
+test('Runtime defensive guards, frozen defaults, linear ReDoS scaling, and legacy pinyin-pro (<3.24) fallback', async () => {
+  // Deeply frozen DEFAULT_MANDARIN_CONFIG
+  assert.equal(Object.isFrozen(DEFAULT_MANDARIN_CONFIG), true);
+  assert.equal(Object.isFrozen(DEFAULT_MANDARIN_CONFIG.sandhi), true);
+  assert.equal(Object.isFrozen(DEFAULT_MANDARIN_CONFIG.neutralTone), true);
+  assert.equal(Object.isFrozen(DEFAULT_MANDARIN_CONFIG.ipaGranular), true);
+
+  // Invalid runtime options / null inputs fall back cleanly without crashing
+  const fallbackCfg = createDefaultMandarinConfig({ ipaPreset: /** @type {any} */ ('invalid') });
+  assert.equal(fallbackCfg.ipaPreset, 'sinological');
+  assert.equal(pinyinToIpa('ni3', { ipaPreset: /** @type {any} */ ('narrow') }), 'ni˨˩˦');
+  assert.equal(
+    (await convertMandarinText('你好', { ipaToneStyle: /** @type {any} */ ('bad') })).ipaText,
+    'ni˧˥ xau˨˩˦'
+  );
+  assert.equal(
+    (await convertMandarinText('你好', { customDict: /** @type {any} */ ({ 你好: 123 }) })).pinyinText,
+    'ní hǎo'
+  );
+  assert.equal((await convertMandarinText(/** @type {any} */ (null))).pinyinText, '');
+  assert.equal(convertPinyinSequence(/** @type {any} */ (null)).pinyinText, '');
+
+  // Linear-time guard against former O(N^2)/ReDoS patterns
+  for (const input of ['a' + '˥'.repeat(20000) + 'x', '['.repeat(20000), 'ma'.repeat(3000)]) {
+    const t0 = performance.now();
+    convertPinyinSequence(input);
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 500, `Expected linear-time handling (<500ms), got ${elapsedMs.toFixed(1)}ms`);
+  }
+
+  // Legacy pinyin-pro (<3.24) without segment() or OutputFormat falls back to pinyin()
+  const isoDir = mkdtempSync(join(tmpdir(), 'mandarin-ipa-legacy-pp-'));
+  try {
+    cpSync(fileURLToPath(new URL('../dist', import.meta.url)), join(isoDir, 'dist'), { recursive: true });
+    cpSync(fileURLToPath(new URL('../package.json', import.meta.url)), join(isoDir, 'package.json'));
+    const mockDir = join(isoDir, 'node_modules', 'pinyin-pro');
+    mkdirSync(mockDir, { recursive: true });
+    writeFileSync(
+      join(mockDir, 'package.json'),
+      JSON.stringify({ name: 'pinyin-pro', version: '3.20.0', type: 'module', main: './index.js' })
+    );
+    writeFileSync(
+      join(mockDir, 'index.js'),
+      `export function pinyin(text) {
+        const map = { '你': { origin: '你', pinyin: 'ni3', polyphonic: ['ni3'], result: 'ni3' }, '好': { origin: '好', pinyin: 'hao3', polyphonic: ['hao3', 'hao4'], result: 'hao3' } };
+        return [...text].map((ch) => map[ch] ?? { origin: ch, pinyin: '', polyphonic: [], result: ch });
+      }\n`
+    );
+    const script = `
+      import { mandarinToPinyin, mandarinToIpa } from './dist/index.js';
+      const py = await mandarinToPinyin('你好');
+      const ipa = await mandarinToIpa('你好');
+      if (py !== 'ní hǎo' || ipa !== 'ni˧˥ xau˨˩˦') {
+        throw new Error('Legacy fallback mismatch: ' + py + ' | ' + ipa);
+      }
+      console.log('LEGACY_FALLBACK_OK');
+    `;
+    const stdout = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: isoDir,
+      encoding: 'utf8'
+    });
+    assert.match(stdout, /LEGACY_FALLBACK_OK/);
   } finally {
     rmSync(isoDir, { recursive: true, force: true });
   }

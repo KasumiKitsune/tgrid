@@ -1,5 +1,5 @@
 /**
- * klatt-lf-synth — Public & Internal Type Definitions for the Physical DSP Kernel
+ * klatt-lf-synth — Public & Internal Type Definitions for the Unified Klatt-LF Physical DSP Kernel
  */
 
 export type VoiceGender = 'female' | 'male';
@@ -124,6 +124,24 @@ export interface GlottalSourceParams {
 export interface GlottalSourceOutput {
   glottal: Float64Array;
   openEnv: Float64Array;
+  periodBoundary: Uint8Array;
+  glottalMod50: Float64Array;
+}
+
+export interface ParallelTractTracks {
+  f2Arr: Float64Array;
+  f3Arr: Float64Array;
+  f4Arr: Float64Array;
+  f5Arr: Float64Array;
+  f6Arr: Float64Array;
+  bw2Arr: Float64Array;
+  bw3Arr: Float64Array;
+  bw4Arr: Float64Array;
+  bw5Arr: Float64Array;
+  bw6Arr: Float64Array;
+  periodBoundary: Uint8Array;
+  glottalMod50: Float64Array;
+  avArr: Float64Array;
 }
 
 export interface ConsonantDescriptor {
@@ -186,4 +204,5 @@ export interface MasteringChainParams {
   stopClosures: ReadonlyArray<StopClosureInterval>;
   consonants: ReadonlyArray<Record<string, unknown>>;
   principles: PhoneticsPrinciples;
+  tractTracks?: ParallelTractTracks;
 }

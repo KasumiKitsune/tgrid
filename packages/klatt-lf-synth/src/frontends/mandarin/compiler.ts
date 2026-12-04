@@ -54,6 +54,7 @@ interface KnotProps {
 }
 
 const cosSmooth = (u: number): number => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0.0, 1.0));
+const dbToGain = (db: number): number => Math.pow(10.0, db / 20.0);
 
 export function compileMandarinUtterance(
   input: MandarinInputLike,
@@ -159,7 +160,7 @@ export function compileMandarinUtterance(
     const minT = knots.length > 0 ? knots[knots.length - 1].t + 1e-4 : 0.0;
     const t = knots.length > 0 && rawT < minT ? minT : rawT;
     knots.push({
-      t,
+      t: Math.max(knots.length > 0 ? knots[knots.length - 1]!.t + 1e-4 : 0.0, t),
       f0: props.f0 ?? f0Ref,
       av: clamp(props.av ?? 0.0, 0.0, 1.15),
       rd: clamp((props.rd ?? baseRd) + profile.rdOffset + rdBias, 0.55, 2.45),
@@ -427,6 +428,11 @@ export function compileMandarinUtterance(
     let tSylAudibleStart = cursor;
     let tVoicingOnset = cursor;
     let onsetF0Boost = 1.0;
+    const openGlotBw1 = (gender === 'male' ? 198.0 : 218.0) * profile.bwScale[0];
+    const openGlotBw2 = (gender === 'male' ? 148.0 : 165.0) * profile.bwScale[1];
+    let handoffVowelFrac = 0.0;
+    let onsetAhCarry = 0.0;
+    const hasPrevSylInPhrase = tokIdx > 0 && tokens[tokIdx - 1]?.kind === 'syllable';
 
     const anchorSilenceBefore = (tOnset: number, formants: FormantTuple): void => {
       if (!prevEndedVoiced) {
@@ -468,12 +474,25 @@ export function compileMandarinUtterance(
       const tRel = tClStart + clDur;
       const tVoi = tRel + votDur;
 
+      handoffVowelFrac = 0.28;
+      onsetAhCarry = 0.025 * consAmpMul;
       stopClosures.push({ start: tClStart, end: tRel });
       pushKnot(tClStart + 0.002, {
-        f0: f0Start,
+        f0: hasPrevSylInPhrase ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start,
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.85,
+        bw2: openGlotBw2 * 0.88,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.14) : blendFormants(locusForm, firstVForm, 0.04),
+      });
+      pushKnot(tClStart + clDur * 0.52, {
+        f0: f0Start * 1.01,
+        av: 0.0,
+        ah: 0.0,
+        rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
         formants: locusForm,
       });
       pushKnot(tRel - 0.002, {
@@ -481,21 +500,27 @@ export function compileMandarinUtterance(
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.12),
       });
       pushKnot(tRel + burstDur * 0.75, {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: 0.20 * consAmpMul,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.18),
       });
       pushKnot(tVoi - 0.002, {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: 0.07 * consAmpMul,
         rd: spec.onsetRd,
-        formants: blendFormants(locusForm, firstVForm, 0.12),
+        bw1: openGlotBw1 * 0.84,
+        bw2: openGlotBw2 * 0.86,
+        formants: blendFormants(locusForm, firstVForm, 0.28),
       });
 
       const burstPeak1 = isVelar
@@ -550,10 +575,21 @@ export function compileMandarinUtterance(
 
       stopClosures.push({ start: tClStart, end: tRel });
       pushKnot(tClStart + 0.002, {
-        f0: f0Start,
+        f0: hasPrevSylInPhrase ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start,
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.86,
+        bw2: openGlotBw2 * 0.88,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.14) : blendFormants(locusForm, firstVForm, 0.04),
+      });
+      pushKnot(tClStart + clDur * 0.52, {
+        f0: f0Start * 1.012,
+        av: 0.0,
+        ah: 0.0,
+        rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.92,
+        bw2: openGlotBw2 * 0.92,
         formants: locusForm,
       });
       pushKnot(tRel - 0.002, {
@@ -561,7 +597,9 @@ export function compileMandarinUtterance(
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.14),
       });
 
       const burstPeak1 = isVelar
@@ -605,27 +643,35 @@ export function compileMandarinUtterance(
         });
       }
       const isPalatalizedLabial = iniCode === 'p_i';
+      handoffVowelFrac = isPalatalizedLabial ? 0.48 : 0.62;
+      onsetAhCarry = ahLevel * 0.24;
       const tAspMid = tRel + (tVoi - tRel) * 0.48;
       pushKnot(tRel + burstDur * 0.65, {
         f0: f0Start * 1.025,
         av: 0.0,
         ah: ahLevel,
         rd: 1.44,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.20),
       });
       pushKnot(tAspMid, {
         f0: f0Start * 1.022,
         av: 0.0,
         ah: ahLevel * 0.90,
         rd: 1.38,
-        formants: blendFormants(locusForm, firstVForm, isPalatalizedLabial ? 0.22 : 0.34),
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, isPalatalizedLabial ? 0.34 : 0.44),
       });
-      pushKnot(tVoi - 0.003, {
+      pushKnot(tVoi - 0.0025, {
         f0: f0Start * 1.02,
         av: 0.0,
-        ah: ahLevel * 0.54,
+        ah: ahLevel * 0.46,
         rd: 1.24,
-        formants: blendFormants(locusForm, firstVForm, isPalatalizedLabial ? 0.42 : 0.56),
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
+        formants: blendFormants(locusForm, firstVForm, handoffVowelFrac),
       });
 
       landmarks.push(tClStart, tRel, tVoi);
@@ -666,9 +712,20 @@ export function compileMandarinUtterance(
       const bP1 = (isRetroAff ? 3580 : isPalAff ? 4550 : 5350) * consFreqScale;
       const bP2 = (isRetroAff ? 5400 : isPalAff ? 6650 : 7950) * consFreqScale;
 
+      handoffVowelFrac = 0.36;
+      onsetAhCarry = 0.025 * consAmpMul;
       stopClosures.push({ start: tClStart, end: tRel });
       pushKnot(tClStart + 0.002, {
-        f0: f0Start,
+        f0: hasPrevSylInPhrase ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start,
+        av: 0.0,
+        ah: 0.0,
+        rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.14) : blendFormants(locusForm, firstVForm, 0.04),
+      });
+      pushKnot(tClStart + clDur * 0.52, {
+        f0: f0Start * 1.01,
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
@@ -679,21 +736,27 @@ export function compileMandarinUtterance(
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.12),
       });
       pushKnot(Math.max(tRel + 0.005, tVoi - 0.010), {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: 0.12 * consAmpMul,
         rd: 1.12,
-        formants: blendFormants(locusForm, firstVForm, 0.18),
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.24),
       });
       pushKnot(tVoi - 0.002, {
         f0: f0Start * 1.02,
         av: 0.0,
         ah: 0.08 * consAmpMul,
         rd: spec.onsetRd,
-        formants: blendFormants(locusForm, firstVForm, 0.32),
+        bw1: openGlotBw1 * 0.86,
+        bw2: openGlotBw2 * 0.88,
+        formants: blendFormants(locusForm, firstVForm, handoffVowelFrac),
       });
 
       consonants.push({
@@ -792,9 +855,20 @@ export function compileMandarinUtterance(
       const bP1 = (isRetroAff ? 3580 : isPalAff ? 4550 : 5350) * consFreqScale;
       const bP2 = (isRetroAff ? 5400 : isPalAff ? 6650 : 7950) * consFreqScale;
 
+      handoffVowelFrac = 0.84;
+      onsetAhCarry = ahLevel * 0.20 * consAmpMul;
       stopClosures.push({ start: tClStart, end: tRel });
       pushKnot(tClStart + 0.002, {
-        f0: f0Start,
+        f0: hasPrevSylInPhrase ? 0.55 * prevEndF0 + 0.45 * f0Start : f0Start,
+        av: 0.0,
+        ah: 0.0,
+        rd: spec.onsetRd,
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.14) : blendFormants(locusForm, firstVForm, 0.04),
+      });
+      pushKnot(tClStart + clDur * 0.52, {
+        f0: f0Start * 1.012,
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
@@ -805,35 +879,45 @@ export function compileMandarinUtterance(
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.12),
       });
       pushKnot(tRel + (burstDur + fricDur) * 0.55, {
         f0: f0Start * 1.024,
         av: 0.0,
         ah: ahLevel * 0.24 * consAmpMul,
         rd: 1.38,
-        formants: blendFormants(locusForm, firstVForm, 0.28),
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.30),
       });
       pushKnot(tFricEnd, {
         f0: f0Start * 1.022,
         av: 0.0,
         ah: ahLevel * consAmpMul,
         rd: 1.46,
-        formants: blendFormants(locusForm, firstVForm, 0.62),
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.56),
       });
       pushKnot(tFricEnd + aspDur * 0.55, {
         f0: f0Start * 1.020,
         av: 0.0,
         ah: ahLevel * 0.88 * consAmpMul,
         rd: 1.42,
-        formants: blendFormants(locusForm, firstVForm, 0.82),
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.74),
       });
-      pushKnot(tVoi - 0.003, {
+      pushKnot(tVoi - 0.0025, {
         f0: f0Start * 1.018,
         av: 0.0,
         ah: ahLevel * 0.44 * consAmpMul,
         rd: 1.24,
-        formants: blendFormants(locusForm, firstVForm, 0.92),
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
+        formants: blendFormants(locusForm, firstVForm, handoffVowelFrac),
       });
 
       consonants.push({
@@ -936,37 +1020,56 @@ export function compileMandarinUtterance(
       const tEnd = tStart + fricDur;
       const ahRel = spec.ahRelease ?? 0.10;
 
+      handoffVowelFrac = isSibFric ? 0.42 : 0.36;
+      onsetAhCarry = (isSibFric ? 0.035 : ahRel * 0.36) * consAmpMul;
       anchorSilenceBefore(tStart, locusForm);
       pushKnot(tStart + 0.003, {
-        f0: f0Start,
+        f0: hasPrevSylInPhrase ? 0.58 * prevEndF0 + 0.42 * f0Start : f0Start,
         av: 0.0,
         ah: 0.0,
         rd: spec.onsetRd,
-        formants: locusForm,
+        bw1: openGlotBw1 * 0.90,
+        bw2: openGlotBw2 * 0.90,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.16) : blendFormants(locusForm, firstVForm, 0.06),
+      });
+      pushKnot(tStart + fricDur * 0.44, {
+        f0: f0Start * 1.008,
+        av: 0.0,
+        ah: (isSibFric ? 0.06 : 0.0) * consAmpMul,
+        rd: spec.onsetRd,
+        bw1: openGlotBw1,
+        bw2: openGlotBw2,
+        formants: blendFormants(locusForm, firstVForm, 0.18),
       });
       if (isSibFric) {
-        pushKnot(Math.max(tStart + 0.010, tEnd - 0.016), {
+        pushKnot(Math.max(tStart + fricDur * 0.68, tEnd - 0.016), {
           f0: f0Start * 1.012,
           av: 0.0,
           ah: 0.10 * consAmpMul,
           rd: 1.16,
-          formants: blendFormants(locusForm, firstVForm, 0.15),
+          bw1: openGlotBw1,
+          bw2: openGlotBw2,
+          formants: blendFormants(locusForm, firstVForm, 0.30),
         });
       } else {
-        pushKnot(Math.max(tStart + 0.008, tEnd - 0.014), {
+        pushKnot(Math.max(tStart + fricDur * 0.68, tEnd - 0.014), {
           f0: f0Start * 1.01,
           av: 0.0,
           ah: 0.0,
           rd: spec.onsetRd,
-          formants: blendFormants(locusForm, firstVForm, 0.15),
+          bw1: openGlotBw1,
+          bw2: openGlotBw2,
+          formants: blendFormants(locusForm, firstVForm, 0.26),
         });
       }
-      pushKnot(tEnd - 0.003, {
+      pushKnot(tEnd - 0.0025, {
         f0: f0Start * 1.018,
         av: 0.0,
         ah: isSibFric ? 0.08 * consAmpMul : ahRel * consAmpMul,
         rd: spec.onsetRd,
-        formants: blendFormants(locusForm, firstVForm, isSibFric ? 0.34 : 0.28),
+        bw1: openGlotBw1 * 0.88,
+        bw2: openGlotBw2 * 0.90,
+        formants: blendFormants(locusForm, firstVForm, handoffVowelFrac),
       });
 
       const preOverlap = isSibFric && prevEndedVoiced ? 0.010 : 0.0;
@@ -1098,6 +1201,8 @@ export function compileMandarinUtterance(
         role: 'fricative',
         hint: '舌根气流擦音起 → 元音共振峰亮起',
       });
+      handoffVowelFrac = intervocalic ? 0.68 : 0.62;
+      onsetAhCarry = ahLevel * 0.18;
       tSylAudibleStart = tStart;
       tVoicingOnset = tEnd;
       onsetF0Boost = 1.008;
@@ -1130,7 +1235,7 @@ export function compileMandarinUtterance(
         rd: baseRd + 0.08,
         wNas,
         nasZeroHz: nz,
-        formants: prevEndedVoiced ? blendFormants(prevFormants, locusForm, 0.65) : locusForm,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.24) : locusForm,
       });
       pushKnot(tStart + holdDur * 0.52, {
         f0: f0Start * 0.992,
@@ -1178,7 +1283,7 @@ export function compileMandarinUtterance(
             : holdAv * sonScale,
         rd: baseRd + 0.06,
         wLat,
-        formants: prevEndedVoiced ? blendFormants(prevFormants, locusForm, 0.70) : locusForm,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.24) : locusForm,
       });
       pushKnot(tRel - 0.004, {
         f0: f0Start,
@@ -1221,7 +1326,7 @@ export function compileMandarinUtterance(
         rd: baseRd + 0.06,
         wNas: 0.0,
         voicedStop: 0.28,
-        formants: prevEndedVoiced ? blendFormants(prevFormants, rLocus, 0.76) : rLocus,
+        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, rLocus, 0.24) : rLocus,
       });
       pushKnot(tStart + holdDur * 0.55, {
         f0: f0Start * 0.992,
@@ -1438,7 +1543,7 @@ export function compileMandarinUtterance(
 
     // Smooth continuous cosine interpolation across diphthong/triphthong targets
     // PLUS audible consonant-to-vowel onset locus transition & vowel-to-consonant anticipation!
-    const locusWeight = spec.locusWeight ?? 0.55;
+    const locusWeight = handoffVowelFrac > 0.01 ? clamp(1.0 - handoffVowelFrac, 0.08, 0.72) : (spec.locusWeight ?? 0.55);
     const transDur = Math.min(vowelDur * (isOpenCompoundNeutral ? 0.28 : 0.44), scaleDur((spec.transSec ?? 0.036) * (isOpenCompoundNeutral ? 0.62 : 1.0)));
     const zeroCarryDur =
       !tokInitial && prevEndedVoiced ? Math.min(vowelDur * 0.46, 0.038 / speed) : 0.0;
@@ -1606,28 +1711,47 @@ export function compileMandarinUtterance(
             spec.type === 'affricate_asp' ||
             spec.type === 'fricative' ||
             spec.type === 'glottal_fric';
-          avK = avPeak * (softStart ? 0.50 : 0.66);
-          if (spec.type === 'glottal_stop' && !prevEndedVoiced) {
-            ahK = 0.015;
-          }
+          avK = avPeak * (softStart ? dbToGain(-10.5) : dbToGain(-8.0));
+          ahK = onsetAhCarry > 0.0 ? onsetAhCarry : spec.type === 'glottal_stop' && !prevEndedVoiced ? 0.015 : 0.0;
         }
       } else if (k === numVKnots && !coda) {
         if (needsCleanEnd) {
-          // Strictly monotonic taper knot inside final interval ((numVKnots-1)/numVKnots .. 1.0)
           const stepSpan = vowelDur / numVKnots;
-          const taperDt = Math.min(hasNextInPhrase ? 0.014 : 0.022, stepSpan * 0.72);
-          const tTaper = tK - taperDt;
-          pushKnot(tTaper, {
+          const offSpan = Math.min(hasNextInPhrase ? 0.015 : 0.022, stepSpan * 0.82);
+          pushKnot(tK - offSpan, {
             f0: f0K,
-            av: avPeak * (hasNextInPhrase ? 0.46 : 0.38),
-            rd: baseRd + effRdMod + (hasNextInPhrase ? 0.10 : 0.20),
-            ah: hasNextInPhrase ? 0.0 : 0.04,
+            av: avPeak * dbToGain(-3.5),
+            rd: baseRd + effRdMod + (hasNextInPhrase ? 0.06 : 0.12),
+            ah: 0.0,
             wNas: 0.0,
             nasZeroHz: nasZ,
             allowNasalBias: true,
             wLat: 0.0,
             creak: 0.0,
-            formants: sampleVowelFormantsAt(tTaper),
+            formants: sampleVowelFormantsAt(tK - offSpan),
+          });
+          pushKnot(tK - offSpan * 0.48, {
+            f0: f0K,
+            av: avPeak * dbToGain(-11.5),
+            rd: baseRd + effRdMod + (hasNextInPhrase ? 0.09 : 0.16),
+            ah: hasNextInPhrase ? 0.0 : 0.02,
+            wNas: 0.0,
+            nasZeroHz: nasZ,
+            allowNasalBias: true,
+            wLat: 0.0,
+            creak: 0.0,
+            formants: sampleVowelFormantsAt(tK - offSpan * 0.48),
+          });
+          pushKnot(tK - offSpan * 0.18, {
+            f0: f0K,
+            av: avPeak * dbToGain(-23.0),
+            rd: baseRd + effRdMod + (hasNextInPhrase ? 0.12 : 0.19),
+            ah: hasNextInPhrase ? 0.0 : 0.03,
+            wNas: 0.0,
+            nasZeroHz: nasZ,
+            wLat: 0.0,
+            creak: 0.0,
+            formants: sampleVowelFormantsAt(tK - offSpan * 0.18),
           });
           avK = 0.0;
           ahK = hasNextInPhrase ? 0.0 : 0.03;
@@ -1640,8 +1764,8 @@ export function compileMandarinUtterance(
 
       const f0EffortRd = -0.05 * ((tc.st || 0.0) / 3.0);
       const rdK =
-        k === 0 && (spec.type.startsWith('stop') || spec.type.startsWith('affricate'))
-          ? Math.max(spec.onsetRd, baseRd - 0.16)
+        k === 0 && isVoicelessOnsetType(spec.type)
+          ? Math.max(spec.onsetRd, baseRd + 0.11)
           : baseRd +
             effRdMod +
             f0EffortRd +
@@ -1661,6 +1785,37 @@ export function compileMandarinUtterance(
         formants: sampleVowelFormantsAt(tK),
       });
 
+      if (k === 0 && isVoicelessOnsetType(spec.type)) {
+        const stepSpan = vowelDur / numVKnots;
+        const dt1 = Math.min(0.0055, stepSpan * 0.34);
+        const dt2 = Math.min(0.0135, stepSpan * 0.72);
+        pushKnot(tVoicingOnset + dt1, {
+          f0: f0K * 0.997,
+          av: avPeak * dbToGain(-3.2),
+          rd: baseRd + effRdMod + 0.055,
+          ah: onsetAhCarry * 0.32,
+          wNas: wNasK,
+          nasZeroHz: nasZ,
+          allowNasalBias: !coda,
+          wLat: 0.0,
+          creak: 0.0,
+          formants: sampleVowelFormantsAt(tVoicingOnset + dt1),
+        });
+        if (dt2 > dt1 + 0.002) {
+          pushKnot(tVoicingOnset + dt2, {
+            f0: f0K * 0.994,
+            av: avPeak * dbToGain(-0.6),
+            rd: baseRd + effRdMod + 0.018,
+            ah: 0.0,
+            wNas: wNasK,
+            nasZeroHz: nasZ,
+            allowNasalBias: !coda,
+            wLat: 0.0,
+            creak: 0.0,
+            formants: sampleVowelFormantsAt(tVoicingOnset + dt2),
+          });
+        }
+      }
       if (k === numVKnots && !coda) {
         prevEndAv = avK;
       }
@@ -1727,6 +1882,8 @@ export function compileMandarinUtterance(
       });
 
       if (needsCleanEnd) {
+        const codaExitLate = hasNextInPhrase && nextLocusForm ? blendFormants(codaForm, nextLocusForm, 0.18) : codaForm;
+        const codaExitEnd = hasNextInPhrase && nextLocusForm ? blendFormants(codaForm, nextLocusForm, 0.34) : codaForm;
         pushKnot(tCodaLate, {
           f0: f0FromSt(tcEnd.st),
           av: avPeak * (hasNextInPhrase ? 0.42 : 0.34),
@@ -1735,7 +1892,7 @@ export function compileMandarinUtterance(
           nasZeroHz: nasZ,
           allowNasalBias: true,
           creak: 0.0,
-          formants: codaForm,
+          formants: codaExitLate,
         });
         pushKnot(tRhymeEnd, {
           f0: f0FromSt(tcEnd.st),
@@ -1744,10 +1901,10 @@ export function compileMandarinUtterance(
           rd: baseRd + endRdMod + 0.18,
           wNas: 0.0,
           nasZeroHz: nasZ,
-          formants: codaForm,
+          formants: codaExitEnd,
         });
         prevEndAv = 0.0;
-        prevFormants = codaForm;
+        prevFormants = codaExitEnd;
       } else {
         // Continuous voiced transition from nasal coda (-n / -ng) into [j, w, ɥ] glide or voiced sonorant!
         const liaisonAv = nextIsGlideOrHighZero

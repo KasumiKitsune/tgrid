@@ -31,7 +31,10 @@ function createTpdfPrng(seed = 0x6d2b79f5) {
  * and supports `bitDepth = 32` (IEEE 754 Float32, format code `3`) for lossless
  * scientific preservation.
  */
-export function encodeWav(pcm, options = {}) {
+export function encodeWav(pcm, optionsOrSampleRate = {}, maybeOptions) {
+    const options = typeof optionsOrSampleRate === 'number'
+        ? { ...(maybeOptions ?? {}), sampleRate: optionsOrSampleRate }
+        : optionsOrSampleRate ?? {};
     const rawSr = options.sampleRate ?? 44100;
     if (!Number.isFinite(rawSr) || rawSr <= 0) {
         throw new RangeError(`Invalid WAV sampleRate: ${String(options.sampleRate)}`);

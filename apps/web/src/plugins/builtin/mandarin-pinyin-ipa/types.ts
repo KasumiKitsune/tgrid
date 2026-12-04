@@ -123,7 +123,9 @@ export const DEFAULT_MANDARIN_CONFIG: MandarinPluginConfig = {
     thirdTone: true,
     halfThirdTone: false,
     yiSandhi: true,
-    buSandhi: true
+    buSandhi: true,
+    neutralParticles: true,
+    reduplication: true
   },
   erhua: 'auto',
   neutralTone: {
@@ -149,7 +151,31 @@ export function createDefaultMandarinConfig(
     ...overrides,
     sandhi: {
       ...DEFAULT_MANDARIN_CONFIG.sandhi,
-      ...(overrides?.sandhi ?? {})
+      ...(overrides?.sandhi ?? {}),
+      thirdTone:
+        typeof overrides?.sandhi?.thirdTone === 'boolean'
+          ? overrides.sandhi.thirdTone
+          : DEFAULT_MANDARIN_CONFIG.sandhi.thirdTone,
+      halfThirdTone:
+        typeof overrides?.sandhi?.halfThirdTone === 'boolean'
+          ? overrides.sandhi.halfThirdTone
+          : DEFAULT_MANDARIN_CONFIG.sandhi.halfThirdTone,
+      yiSandhi:
+        typeof overrides?.sandhi?.yiSandhi === 'boolean'
+          ? overrides.sandhi.yiSandhi
+          : DEFAULT_MANDARIN_CONFIG.sandhi.yiSandhi,
+      buSandhi:
+        typeof overrides?.sandhi?.buSandhi === 'boolean'
+          ? overrides.sandhi.buSandhi
+          : DEFAULT_MANDARIN_CONFIG.sandhi.buSandhi,
+      neutralParticles:
+        typeof overrides?.sandhi?.neutralParticles === 'boolean'
+          ? overrides.sandhi.neutralParticles
+          : DEFAULT_MANDARIN_CONFIG.sandhi.neutralParticles,
+      reduplication:
+        typeof overrides?.sandhi?.reduplication === 'boolean'
+          ? overrides.sandhi.reduplication
+          : DEFAULT_MANDARIN_CONFIG.sandhi.reduplication
     },
     neutralTone: {
       ...DEFAULT_MANDARIN_CONFIG.neutralTone,

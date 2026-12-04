@@ -103,8 +103,13 @@ function createTpdfPrng(seed = 0x6d2b79f5): () => number {
  */
 export function encodeWav(
   pcm: Float32Array | Float64Array | ArrayLike<number>,
-  options: WavEncodeOptions = {}
+  optionsOrSampleRate: WavEncodeOptions | number = {},
+  maybeOptions?: Omit<WavEncodeOptions, 'sampleRate'>
 ): Uint8Array {
+  const options: WavEncodeOptions =
+    typeof optionsOrSampleRate === 'number'
+      ? { ...(maybeOptions ?? {}), sampleRate: optionsOrSampleRate }
+      : optionsOrSampleRate ?? {};
   const rawSr = options.sampleRate ?? 44100;
   if (!Number.isFinite(rawSr) || rawSr <= 0) {
     throw new RangeError(`Invalid WAV sampleRate: ${String(options.sampleRate)}`);

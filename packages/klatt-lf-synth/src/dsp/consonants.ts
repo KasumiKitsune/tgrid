@@ -1,8 +1,9 @@
 /**
- * klatt-lf-synth — Click-Free Physical Front-Cavity Consonant Synthesizer
+ * klatt-lf-synth — Unified Klatt Parallel Vocal-Tract Formant Bank (`-F2..F6 + AB`)
+ * & Aerodynamic Front-Cavity Consonant Synthesizer (`LpNoiseSource` + 50% Glottal Modulation)
  */
 
-import { generateGaussianNoise } from './glottalLf.js';
+import { LpNoiseSource, generateGaussianNoise } from './glottalLf.js';
 import {
   biquadCoeffsHPF,
   biquadCoeffsHighShelf,
@@ -11,10 +12,11 @@ import {
   clamp,
   runBandpass,
   runBiquad,
+  runKlattParallelResonator,
   runNormalFormResonator,
   runPoleZeroBranch,
 } from './resonators.js';
-import type { ConsonantDescriptor } from './types.js';
+import type { ConsonantDescriptor, ParallelTractTracks } from './types.js';
 
 export function rmsNormalizeSlice(buf: Float64Array, offset: number, len: number): number {
   let sq = 0.0;
@@ -27,23 +29,106 @@ export function rmsNormalizeSlice(buf: Float64Array, offset: number, len: number
 }
 
 /**
- * Gently shapes raw Gaussian excitation into aerodynamic vortex turbulence (Shadle 1990):
- * removes digital white-noise grain via subtle dipole radiation pre-emphasis + micro-eddy smoothing
- * while preserving full 5-11.6 kHz sibilant brilliance.
+ * Generates Klatt `LpNoiseSource` aerodynamic turbulence + first-difference radiation (`x[n] - x[n-1]`),
+ * blending low-pass eddy smoothness with crisp tooth/lip dipole edge so fricatives & bursts sound
+ * physically connected to the vocal tract without white-noise hiss.
  */
-function shapeAerodynamicExcitation(raw: Float64Array, sr: number): void {
-  const n = raw.length;
-  if (n < 4) return;
-  const lpAlpha = 1.0 - Math.exp((-2.0 * Math.PI * Math.min(11200.0, 0.472 * sr)) / sr);
-  let prev = raw[0];
-  let smooth = 0.0;
-  for (let i = 0; i < n; i++) {
-    const x = raw[i];
-    const dipole = x - 0.38 * prev;
+function buildKlattTurbulenceExcitation(workLen: number, sr: number, seed: number): Float64Array {
+  const lpSrc = new LpNoiseSource(sr, seed);
+  const lp = lpSrc.fill(new Float64Array(workLen));
+  const raw = new Float64Array(workLen);
+  let prev = lp[0];
+  for (let i = 0; i < workLen; i++) {
+    const x = lp[i];
+    // Klatt DifferencingFilter (`x - prev`) + warm low-frequency body (`0.22 * x`)
+    const diff = x - prev;
     prev = x;
-    smooth += lpAlpha * (dipole - smooth);
-    raw[i] = 0.74 * smooth + 0.26 * x;
+    raw[i] = 1.35 * diff + 0.22 * x;
   }
+  return raw;
+}
+
+/**
+ * Synthesizes the live coarticulated Klatt parallel vocal-tract resonance response
+ * (`-F2, +F3, -F4, +F5, -F6`) over `[iStart - pad .. iStart + len)` locked directly to
+ * the speaker's instantaneous `f2Arr..f6Arr` & `bw2Arr..bw6Arr` trajectories.
+ */
+function computeCoarticulatedParallelBank(
+  raw: Float64Array,
+  tract: ParallelTractTracks,
+  iStart: number,
+  pad: number,
+  workLen: number,
+  sr: number,
+  bpLow: number,
+  bpHigh: number
+): Float64Array {
+  const nTotal = tract.f2Arr.length;
+  const f2Sub = new Float64Array(workLen);
+  const f3Sub = new Float64Array(workLen);
+  const f4Sub = new Float64Array(workLen);
+  const f5Sub = new Float64Array(workLen);
+  const f6Sub = new Float64Array(workLen);
+  const bw2Sub = new Float64Array(workLen);
+  const bw3Sub = new Float64Array(workLen);
+  const bw4Sub = new Float64Array(workLen);
+  const bw5Sub = new Float64Array(workLen);
+  const bw6Sub = new Float64Array(workLen);
+  const pbSub = new Uint8Array(workLen);
+
+  for (let k = 0; k < workLen; k++) {
+    const idx = Math.max(0, Math.min(nTotal - 1, iStart + k - pad));
+    f2Sub[k] = tract.f2Arr[idx];
+    f3Sub[k] = tract.f3Arr[idx];
+    f4Sub[k] = tract.f4Arr[idx];
+    f5Sub[k] = tract.f5Arr[idx];
+    f6Sub[k] = tract.f6Arr[idx];
+    bw2Sub[k] = Math.max(110.0, tract.bw2Arr[idx] * 1.25);
+    bw3Sub[k] = Math.max(145.0, tract.bw3Arr[idx] * 1.28);
+    bw4Sub[k] = Math.max(195.0, tract.bw4Arr[idx] * 1.25);
+    bw5Sub[k] = Math.max(250.0, tract.bw5Arr[idx] * 1.2);
+    bw6Sub[k] = Math.max(340.0, tract.bw6Arr[idx] * 1.2);
+    pbSub[k] = tract.periodBoundary[idx];
+  }
+  pbSub[0] = 1;
+
+  // Weight parallel formant amplitudes (`A2..A6`) smoothly by the consonant's passband `[bpLow, bpHigh]`
+  const bandWeight = (fMid: number): number => {
+    const loGate = clamp((fMid - bpLow * 0.58) / Math.max(350.0, bpLow * 0.55), 0.14, 1.0);
+    const hiGate = clamp((bpHigh * 1.25 - fMid) / Math.max(600.0, bpHigh * 0.35), 0.12, 1.0);
+    return loGate * hiGate;
+  };
+
+  const midIdx = workLen >> 1;
+  const a2 = 0.62 * bandWeight(f2Sub[midIdx]);
+  const a3 = 0.78 * bandWeight(f3Sub[midIdx]);
+  const a4 = 0.72 * bandWeight(f4Sub[midIdx]);
+  const a5 = f5Sub[midIdx] < 0.44 * sr ? 0.56 * bandWeight(f5Sub[midIdx]) : 0.0;
+  const a6 = f6Sub[midIdx] < 0.445 * sr ? 0.42 * bandWeight(f6Sub[midIdx]) : 0.0;
+
+  const bank = new Float64Array(workLen);
+  const tmp = new Float64Array(workLen);
+
+  // Alternating Klatt signs (-A2, +A3, -A4, +A5, -A6) create natural inter-formant zeros
+  runKlattParallelResonator(raw, f2Sub, bw2Sub, sr, tmp, pbSub, -a2);
+  for (let k = 0; k < workLen; k++) bank[k] += tmp[k];
+
+  runKlattParallelResonator(raw, f3Sub, bw3Sub, sr, tmp, pbSub, +a3);
+  for (let k = 0; k < workLen; k++) bank[k] += tmp[k];
+
+  runKlattParallelResonator(raw, f4Sub, bw4Sub, sr, tmp, pbSub, -a4);
+  for (let k = 0; k < workLen; k++) bank[k] += tmp[k];
+
+  if (a5 > 0.02) {
+    runKlattParallelResonator(raw, f5Sub, bw5Sub, sr, tmp, pbSub, +a5);
+    for (let k = 0; k < workLen; k++) bank[k] += tmp[k];
+  }
+  if (a6 > 0.02) {
+    runKlattParallelResonator(raw, f6Sub, bw6Sub, sr, tmp, pbSub, -a6);
+    for (let k = 0; k < workLen; k++) bank[k] += tmp[k];
+  }
+
+  return bank;
 }
 
 export function synthesizeConsonantTrack(
@@ -53,7 +138,8 @@ export function synthesizeConsonantTrack(
   refRms: number,
   eddyFlutter: boolean,
   seed: number,
-  openEnv: Float64Array | null = null
+  openEnv: Float64Array | null = null,
+  tract: ParallelTractTracks | null = null
 ): Float64Array {
   const out = new Float64Array(n);
   if (!consonants || consonants.length === 0 || refRms <= 1e-8) return out;
@@ -64,9 +150,9 @@ export function synthesizeConsonantTrack(
     flutter = runBandpass(rawF, 14.0, 38.0, sr, rawF);
     let sq = 0.0;
     for (let i = 0; i < n; i++) sq += flutter[i] * flutter[i];
-    const scale = sq > 1e-12 ? 0.052 / Math.sqrt(sq / n) : 0.0;
+    const scale = sq > 1e-12 ? 0.048 / Math.sqrt(sq / n) : 0.0;
     for (let i = 0; i < n; i++) {
-      flutter[i] = clamp(1.0 + flutter[i] * scale, 0.82, 1.18);
+      flutter[i] = clamp(1.0 + flutter[i] * scale, 0.84, 1.16);
     }
   }
 
@@ -84,8 +170,7 @@ export function synthesizeConsonantTrack(
         ? Math.min(48, Math.round(0.0015 * sr))
         : Math.min(128, Math.round(0.004 * sr));
     const workLen = len + pad;
-    const raw = generateGaussianNoise(workLen, (seed + cIdx * 7919) ^ 0x243f6a88);
-    shapeAerodynamicExcitation(raw, sr);
+    const raw = buildKlattTurbulenceExcitation(workLen, sr, (seed + cIdx * 7919) ^ 0x243f6a88);
 
     if (kind === 'burst') {
       const coreLen = Math.max(4, len - ringExtra);
@@ -103,8 +188,8 @@ export function synthesizeConsonantTrack(
         }
         raw[k] *= env;
       }
-      // Zero-DC-offset smooth aerodynamic oral-pressure release wave (click-free bipolar pulse)
-      const stepScale = (c.stepMix ?? 0.32) * 0.65;
+      // Zero-DC-offset smooth aerodynamic oral-pressure release wave (`AB` labial/alveolar bypass)
+      const stepScale = (c.stepMix ?? 0.32) * 0.58;
       const stepAtk = Math.max(4, Math.round(0.0011 * sr));
       const stepSpan = Math.max(stepAtk * 2 + 2, Math.round(0.0042 * sr));
       for (let k = 0; k < stepSpan && pad + k < workLen; k++) {
@@ -116,14 +201,12 @@ export function synthesizeConsonantTrack(
     }
 
     if (c.useJetModel) {
-      // Physical Dipole Oral-Jet + Multi-Mode Cavity Radiation Model (Shadle 1990)
       const bpLow = clamp(c.bpLow ?? 1800, 180, 0.43 * sr);
       const bpHigh = clamp(c.bpHigh ?? 9000, bpLow + 280, 0.482 * sr);
       const hpStages = c.hpStages ?? 2;
       const lpStages = c.lpStages ?? 1;
       const bp = runBandpass(raw, bpLow, bpHigh, sr, new Float64Array(workLen), hpStages, lpStages);
 
-      // Sub-cavity / sublingual antiresonance notch
       if (c.zeroHz && c.zeroHz > 180 && c.zeroHz < 0.44 * sr) {
         runBiquad(
           bp,
@@ -161,7 +244,6 @@ export function synthesizeConsonantTrack(
       runNormalFormResonator(bp, p1Arg, bw1, sr, r1);
       runNormalFormResonator(bp, p2Arg, bw2, sr, r2);
 
-      // Broadband obstacle-jet dipole continuum + crisp tooth-edge 7-11.6 kHz sibilant air
       const jetLo = clamp(c.jetLow ?? p1Start * 0.86, 400, 0.435 * sr);
       const jetHi = clamp(
         c.jetHigh ?? Math.max(bpHigh, p2Start * 1.2),
@@ -171,29 +253,51 @@ export function synthesizeConsonantTrack(
       const jetBuf = runBandpass(raw, jetLo, jetHi, sr, new Float64Array(workLen), 2, 1);
       if (c.tiltDbPerOct !== 0) {
         const shelfHz = clamp(Math.sqrt(jetLo * jetHi), 1400, 0.43 * sr);
-        const sibilantAirBoost = p1Start >= 3600.0 ? 3.2 : 1.6;
+        const sibilantAirBoost = p1Start >= 3600.0 ? 2.8 : 1.4;
         runBiquad(
           jetBuf,
-          biquadCoeffsHighShelf(shelfHz, sr, (c.jetShelfDb ?? 2.5) + sibilantAirBoost, 0.65),
+          biquadCoeffsHighShelf(shelfHz, sr, (c.jetShelfDb ?? 2.2) + sibilantAirBoost, 0.65),
           jetBuf
         );
+      }
+
+      // Live coarticulated Klatt parallel formant bank (`-F2..F6`)
+      let parBank: Float64Array | null = null;
+      let gPar = 0.0;
+      if (tract !== null) {
+        parBank = computeCoarticulatedParallelBank(
+          bp,
+          tract,
+          iStart,
+          pad,
+          workLen,
+          sr,
+           Math.min(bpLow, 1600.0),
+          bpHigh
+        );
+        gPar = rmsNormalizeSlice(parBank, pad, len);
       }
 
       const g1 = rmsNormalizeSlice(r1, pad, len);
       const g2 = rmsNormalizeSlice(r2, pad, len);
       const gJ = rmsNormalizeSlice(jetBuf, pad, len);
 
-      const w1 = (c.w1 ?? 0.44) * 0.88;
-      const w2 = c.w2 ?? 0.32;
-      const wJ = (c.jetMix ?? 0.3) + (p1Start >= 3600.0 ? 0.2 : 0.14);
+      const wPar = parBank !== null ? (p1Start >= 3600.0 ? 0.30 : 0.38) : 0.0;
+      const frontScale = 1.0 - 0.42 * wPar;
+      const w1 = (c.w1 ?? 0.44) * 0.88 * frontScale;
+      const w2 = (c.w2 ?? 0.32) * frontScale;
+      const wJ = ((c.jetMix ?? 0.3) + (p1Start >= 3600.0 ? 0.18 : 0.12)) * frontScale;
 
       const shaped = new Float64Array(len);
       for (let k = 0; k < len; k++) {
-        shaped[k] =
-          w1 * r1[k + pad] * g1 + w2 * r2[k + pad] * g2 + wJ * jetBuf[k + pad] * gJ;
+        let s = w1 * r1[k + pad] * g1 + w2 * r2[k + pad] * g2 + wJ * jetBuf[k + pad] * gJ;
+        if (parBank !== null) {
+          s += wPar * parBank[k + pad] * gPar;
+        }
+        shaped[k] = s;
       }
 
-      const earDipDb = clamp(c.earDipDb ?? -2.5, -3.4, 0.0);
+      const earDipDb = clamp(c.earDipDb ?? -2.2, -3.4, 0.0);
       if (earDipDb < -0.1 && 3700 < 0.44 * sr) {
         runBiquad(shaped, biquadCoeffsPeakEQ(c.earDipHz ?? 3720, sr, earDipDb, 1.28), shaped);
       }
@@ -219,7 +323,6 @@ export function synthesizeConsonantTrack(
       const manner = c.manner || (kind === 'affricate' ? 'affricate_unasp' : 'fricative_sib');
 
       if (manner === 'affricate_unasp') {
-        // Steep <2 ms step-attack plosive release crest + short high-slope oral frication (prevents fricative perceptual collapse)
         const atkN = Math.max(
           2,
           Math.min(Math.floor(len * 0.09), Math.round((c.attackMs ?? 0.85) * 0.001 * sr))
@@ -247,7 +350,6 @@ export function synthesizeConsonantTrack(
           env[k] = e;
         }
       } else if (manner === 'affricate_asp') {
-        // Steep <2 ms step-attack burst crest -> sustained strong oral frication -> aspiration handoff
         const atkN = Math.max(
           2,
           Math.min(Math.floor(len * 0.08), Math.round((c.attackMs ?? 0.90) * 0.001 * sr))
@@ -315,14 +417,19 @@ export function synthesizeConsonantTrack(
       const voiceMod = clamp(c.voiceMod ?? 0.0, 0.0, 0.95);
       const hfPlaceLift = 1.0 + 0.34 * clamp((p1Start - 3300.0) / 3800.0, 0.0, 1.0);
       const diffuseLift = p1Start < 2200.0 || (c.bw1 ?? 0) >= 1000.0 ? 1.16 : 1.0;
-      const gain = (ampRel * 0.96 * hfPlaceLift * diffuseLift * refRms) / envRms;
+      const gain = (ampRel * 0.94 * hfPlaceLift * diffuseLift * refRms) / envRms;
 
       for (let k = 0; k < len; k++) {
-        const fl = flutter ? flutter[iStart + k] : 1.0;
-        const oe = openEnv ? openEnv[iStart + k] : 0.0;
+        const idx = iStart + k;
+        const fl = flutter ? flutter[idx] : 1.0;
+        const oe = openEnv ? openEnv[idx] : 0.0;
+        const klattMod =
+          tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
         const vm =
-          voiceMod > 0.0 && openEnv ? 1.0 - voiceMod + voiceMod * 1.45 * Math.pow(oe, 0.82) : 1.0;
-        out[iStart + k] += shaped[k] * env[k] * gain * fl * vm;
+          voiceMod > 0.0 && openEnv
+            ? 1.0 - voiceMod + voiceMod * 1.45 * Math.pow(oe, 0.82)
+            : klattMod;
+        out[idx] += shaped[k] * env[k] * gain * fl * vm;
       }
       continue;
     }
@@ -380,17 +487,38 @@ export function synthesizeConsonantTrack(
     runNormalFormResonator(bp, p1Arg, bw1, sr, r1);
     runNormalFormResonator(bp, p2Arg, bw2, sr, r2);
 
+    let parBank: Float64Array | null = null;
+    let gPar = 0.0;
+    if (tract !== null) {
+      parBank = computeCoarticulatedParallelBank(
+        bp,
+        tract,
+        iStart,
+        pad,
+        workLen,
+        sr,
+        bpLow,
+        bpHigh
+      );
+      gPar = rmsNormalizeSlice(parBank, pad, len);
+    }
+
     const g1 = rmsNormalizeSlice(r1, pad, len);
     const g2 = rmsNormalizeSlice(r2, pad, len);
     const gAir = rmsNormalizeSlice(bp, pad, len);
-    const mix2 = c.peak2Mix ?? 0.34;
-    const mixAir = kind === 'burst' ? 0.32 : 0.28;
-    const mix1 = Math.max(0.25, 1.0 - 0.55 * mix2 - 0.5 * mixAir);
+    const wPar = parBank !== null ? 0.42 : 0.0;
+    const frontScale = 1.0 - 0.45 * wPar;
+    const mix2 = (c.peak2Mix ?? 0.34) * frontScale;
+    const mixAir = (kind === 'burst' ? 0.28 : 0.24) * frontScale;
+    const mix1 = Math.max(0.22, 1.0 - 0.55 * mix2 - 0.5 * mixAir - 0.4 * wPar);
 
     const shaped = new Float64Array(len);
     for (let k = 0; k < len; k++) {
-      shaped[k] =
-        mix1 * r1[k + pad] * g1 + mix2 * r2[k + pad] * g2 + mixAir * bp[k + pad] * gAir;
+      let s = mix1 * r1[k + pad] * g1 + mix2 * r2[k + pad] * g2 + mixAir * bp[k + pad] * gAir;
+      if (parBank !== null) {
+        s += wPar * parBank[k + pad] * gPar;
+      }
+      shaped[k] = s;
     }
     if (kind === 'burst') {
       runBiquad(shaped, biquadCoeffsHPF(Math.max(185.0, bpLow * 0.68), sr, 0.7071), shaped);
@@ -458,10 +586,15 @@ export function synthesizeConsonantTrack(
         if (len - 1 - k < tailN) {
           env *= 0.5 - 0.5 * Math.cos((Math.PI * (len - 1 - k)) / tailN);
         }
-        const fl = flutter ? flutter[iStart + k] : 1.0;
+        const idx = iStart + k;
+        const fl = flutter ? flutter[idx] : 1.0;
+        const klattMod =
+          tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
         const vm =
-          voiceMod > 0.0 && openEnv ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[iStart + k] : 1.0;
-        out[iStart + k] += shaped[k] * targetScale * env * fl * vm;
+          voiceMod > 0.0 && openEnv
+            ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[idx]
+            : klattMod;
+        out[idx] += shaped[k] * targetScale * env * fl * vm;
       }
     } else {
       const atkN = Math.max(
@@ -481,10 +614,15 @@ export function synthesizeConsonantTrack(
         }
         const uMid = k / Math.max(1, len - 1);
         env *= 0.9 + 0.14 * Math.sin(Math.PI * uMid);
-        const fl = flutter ? flutter[iStart + k] : 1.0;
+        const idx = iStart + k;
+        const fl = flutter ? flutter[idx] : 1.0;
+        const klattMod =
+          tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
         const vm =
-          voiceMod > 0.0 && openEnv ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[iStart + k] : 1.0;
-        out[iStart + k] += shaped[k] * targetScale * env * fl * vm;
+          voiceMod > 0.0 && openEnv
+            ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[idx]
+            : klattMod;
+        out[idx] += shaped[k] * targetScale * env * fl * vm;
       }
     }
   }

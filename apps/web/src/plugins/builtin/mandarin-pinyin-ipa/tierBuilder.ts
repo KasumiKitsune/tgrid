@@ -16,12 +16,19 @@ import type {
 const BOUNDARY_EPS = 1e-6;
 const MIN_INTERVAL_DUR = 1e-9;
 
+export interface AcousticCutsByRole {
+  pinyin?: ReadonlyMap<number, readonly number[]>;
+  ipa?: ReadonlyMap<number, readonly number[]>;
+}
+
 export interface BuildPreviewOptions {
   selectedIntervalIndices?: readonly number[];
   playRange?: { start: number; end: number } | null;
   polyphoneOverrides?: PolyphoneOverrideMap;
   /** Precomputed interior acoustic cuts keyed by ConversionPreviewRow.intervalIndex */
   acousticCutsByInterval?: ReadonlyMap<number, readonly number[]>;
+  /** Per-role precomputed interior acoustic cuts (prevents desync when pinyin & ipa active units differ) */
+  acousticCutsByRole?: AcousticCutsByRole;
 }
 
 export interface PlannedTierAction {
@@ -595,11 +602,19 @@ export async function buildMandarinConversionPlan(
         ivIdx: number,
         charIdx: number
       ): string | undefined => {
-        if (!overrides) return undefined;
-        const key = `${ivIdx}:${charIdx}`;
-        return overrides instanceof Map
-          ? overrides.get(key)
-          : (overrides as Readonly<Record<string, string>>)[key];
+        if (!overrides || charIdx < 0) return undefined;
+        const scopedKey = `${ivIdx}:${charIdx}`;
+        const plainKey = String(charIdx);
+        if (overrides instanceof Map) {
+          return (
+            overrides.get(scopedKey) ??
+            (ivIdx === 0 ? overrides.get(plainKey) ?? overrides.get(charIdx) : undefined)
+          );
+        }
+        const rec = overrides as Readonly<Record<string, string>>;
+        const scopedVal = Object.hasOwn(rec, scopedKey) ? rec[scopedKey] : undefined;
+        if (scopedVal !== undefined) return scopedVal;
+        return ivIdx === 0 && Object.hasOwn(rec, plainKey) ? rec[plainKey] : undefined;
       };
 
       for (const group of groups) {
@@ -765,6 +780,10 @@ export async function buildMandarinConversionPlan(
     if (!enabled) continue;
 
     // Build planned spans for active rows
+    const roleCutsMap =
+      role === 'pinyin'
+        ? options?.acousticCutsByRole?.pinyin
+        : options?.acousticCutsByRole?.ipa;
     const plannedSpans: PlannedSpan[] = rows.map((row) => ({
       xmin: row.xmin,
       xmax: row.xmax,
@@ -772,7 +791,8 @@ export async function buildMandarinConversionPlan(
         row,
         role,
         config.alignMode,
-        options?.acousticCutsByInterval?.get(row.intervalIndex)
+        roleCutsMap?.get(row.intervalIndex) ??
+          options?.acousticCutsByInterval?.get(row.intervalIndex)
       )
     }));
 

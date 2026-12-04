@@ -26,6 +26,8 @@ function blendFormants(fA, fB, wB) {
         fA[3] * wA + fB[3] * w,
     ];
 }
+const dbToGain = (db) => Math.pow(10.0, db / 20.0);
+const cosSmooth = (u) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0.0, 1.0));
 /**
  * 2nd-order critically damped step response G_a(m) = 1 - (1 + β m) exp(-β m) for m >= 0.
  * Coupled with the DSP kernel's biomechanical pitch smoother (σ = 23.5 ms), β ≈ 3.8 mora^-1
@@ -246,6 +248,11 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         bwRaw[2] * profile.bwScale[2],
         bwRaw[3] * profile.bwScale[3],
     ];
+    // Open-glottis bandwidth widening during voiceless aspiration, /h/, and devoiced vowels [i̥, ɯ̥]
+    const openGlotBw1Full = (isMale ? 205.0 : 225.0) * profile.bwScale[0];
+    const openGlotBw2Full = (isMale ? 152.0 : 170.0) * profile.bwScale[1];
+    const openGlotBw1Mid = (isMale ? 154.0 : 172.0) * profile.bwScale[0];
+    const openGlotBw2Mid = (isMale ? 124.0 : 140.0) * profile.bwScale[1];
     const vowelTable = JAPANESE_VOWEL_FORMANTS[profile.gender];
     const defaultNasZero = (isMale ? 1300.0 : 1520.0) * invVt * profileConsMul;
     const tokens = parseJapaneseSequence(input);
@@ -286,14 +293,37 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             raw[3] * invVt * profile.formantScale[3],
         ];
     };
+    const getSyllableInitialTargetFormants = (sy) => {
+        if (!sy)
+            return getVowelFormants('a');
+        if (sy.unitType === 'N') {
+            return getVowelFormants('N_uvular', false);
+        }
+        const sk = selectConsonantSpecKey(sy.cons, sy.vowel);
+        const sp = CONSONANT_SPECS_FEMALE[sk];
+        if (sp && sp.locus) {
+            return [
+                sp.locus[0] * locusFreqScale,
+                sp.locus[1] * locusFreqScale,
+                sp.locus[2] * locusFreqScale,
+                sp.locus[3] * locusFreqScale,
+            ];
+        }
+        return getVowelFormants(selectVowelKey(sy.cons, sy.vowel));
+    };
     const f0FromSt = (st) => clamp(f0Ref * Math.pow(2.0, (st * f0SpanEff) / 12.0), 58.0, 560.0);
     const pushKnot = (t, props) => {
+        const minT = knots.length > 0 ? knots[knots.length - 1].t + 1e-4 : 0.0;
+        const safeT = Math.max(minT, t);
+        const avVal = clamp(props.av ?? 0.0, 0.0, 1.15);
+        const rawRd = props.rd ?? baseRd;
+        const boundedRd = avVal > 0.05 ? clamp(rawRd, baseRd - 0.072, baseRd + 0.075) : rawRd;
         const f = props.formants;
         knots.push({
-            t,
+            t: safeT,
             f0: props.f0 ?? f0Ref,
-            av: clamp(props.av ?? 0.0, 0.0, 1.15),
-            rd: clamp((props.rd ?? baseRd) + rdBias, 0.55, 2.45),
+            av: avVal,
+            rd: clamp(boundedRd + rdBias, 0.55, 2.45),
             ah: clamp(props.ah ?? 0.0, 0.0, 1.1),
             wNas: clamp((props.wNas ?? 0.0) + (props.allowNasalBias ? nasalBias : 0.0), 0.0, 1.0),
             nasZeroHz: props.nasZeroHz ?? defaultNasZero,
@@ -343,25 +373,39 @@ export function compileJapaneseUtterance(input, overrides = {}) {
     const tailSil = 0.095;
     let cursor = leadSil;
     let prevEndedVoiced = false;
+    let hasPrevInPhrase = false;
+    let prevEndedWithMoraicN = false;
     let prevWasDevoiced = false;
     let prevEndSt = null;
+    let prevEndF0 = f0Ref;
+    let prevEndAv = 0.0;
     const firstSyl = tokens.find(isJapaneseSyllableToken);
-    const firstFormants = firstSyl && firstSyl.unitType === 'cv'
-        ? getVowelFormants(selectVowelKey(firstSyl.cons, firstSyl.vowel))
-        : getVowelFormants('a');
+    const firstFormants = getSyllableInitialTargetFormants(firstSyl);
     let prevFormants = firstFormants;
-    pushKnot(0.0, { f0: f0Ref, av: 0.0, ah: 0.0, rd: baseRd + 0.02, formants: firstFormants });
+    pushKnot(0.0, {
+        f0: f0Ref,
+        av: 0.0,
+        ah: 0.0,
+        rd: baseRd + 0.04,
+        bw1: openGlotBw1Mid,
+        bw2: openGlotBw2Mid,
+        formants: firstFormants,
+    });
     const anchorSilenceBefore = (tAnchor, f0Val, formants) => {
+        if (hasPrevInPhrase)
+            return;
         const lastT = knots.length > 0 ? knots[knots.length - 1].t : -1.0;
-        const tPre = Math.max(0.002, tAnchor - 0.004);
+        const tPre = Math.max(0.002, tAnchor - 0.0062);
         if (tPre > lastT + 0.0015) {
             pushKnot(tPre, {
                 f0: f0Val,
                 av: 0.0,
                 ah: 0.0,
-                rd: baseRd + 0.02,
+                rd: baseRd + 0.08,
                 wNas: 0.0,
                 voicedStop: 0.0,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
                 formants,
             });
         }
@@ -374,13 +418,55 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const tP0 = cursor;
             const tP1 = cursor + pauseDur;
             const pauseStartF0 = prevEndSt !== null ? f0FromSt(prevEndSt) : f0Ref * 0.92;
-            pushKnot(tP0 + 0.014, { f0: pauseStartF0, av: 0.0, ah: 0.0, rd: baseRd + 0.02, formants: prevFormants });
-            pushKnot(tP1 - 0.010, { f0: f0Ref * 0.94, av: 0.0, ah: 0.0, rd: baseRd + 0.02, formants: prevFormants });
+            let nextAfterPause;
+            for (let j = tokIdx + 1; j < tokens.length; j++) {
+                const cand = tokens[j];
+                if (cand && isJapaneseSyllableToken(cand)) {
+                    nextAfterPause = cand;
+                    break;
+                }
+            }
+            const nextPauseForm = nextAfterPause
+                ? getSyllableInitialTargetFormants(nextAfterPause)
+                : prevFormants;
+            pushKnot(tP0 + 0.014, {
+                f0: pauseStartF0,
+                av: 0.0,
+                ah: 0.0,
+                rd: baseRd + 0.06,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
+                formants: prevFormants,
+            });
+            if (pauseDur > 0.08) {
+                pushKnot(tP0 + pauseDur * 0.55, {
+                    f0: 0.5 * (pauseStartF0 + f0Ref * 0.94),
+                    av: 0.0,
+                    ah: 0.0,
+                    rd: baseRd + 0.06,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: blendFormants(prevFormants, nextPauseForm, 0.55),
+                });
+            }
+            pushKnot(tP1 - 0.010, {
+                f0: f0Ref * 0.94,
+                av: 0.0,
+                ah: 0.0,
+                rd: baseRd + 0.06,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
+                formants: nextPauseForm,
+            });
             addPhone(tP0, tP1, '', 'silence');
             cursor = tP1;
             prevEndedVoiced = false;
+            hasPrevInPhrase = false;
+            prevEndedWithMoraicN = false;
             prevWasDevoiced = false;
             prevEndSt = null;
+            prevEndAv = 0.0;
+            prevFormants = nextPauseForm;
             continue;
         }
         if (!isJapaneseSyllableToken(tok))
@@ -421,6 +507,17 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const tcEnd = evalJapanesePitchSt(tok, 0.94, prevEndSt, phrModel);
             if (!prevEndedVoiced) {
                 anchorSilenceBefore(tStart, f0FromSt(tc0.st), nasForm);
+                pushKnot(tStart - 0.002, {
+                    f0: f0FromSt(tc0.st),
+                    av: 0.72 * dbToGain(-27.0),
+                    ah: 0.0,
+                    rd: baseRd + 0.11,
+                    wNas: nasInfo.wNas * 0.65,
+                    nasZeroHz: nasZ,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: hasPrevInPhrase ? blendFormants(prevFormants, nasForm, 0.22) : nasForm,
+                });
                 landmarks.push(tStart);
             }
             addEvent(tStart, '鼻音起', `ん [${nasInfo.phoneLabel}] 拨音起`);
@@ -428,19 +525,55 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 addEvent(tStart + nDur * 0.55, '音调降阶', `${tok.kana} 音调核降阶`);
             }
             const cleanEnd = !hasNextInPhrase || nextStartsVoiceless;
-            pushKnot(tStart + 0.012, {
-                f0: f0FromSt(tc0.st),
-                av: 0.72,
-                rd: baseRd + 0.03 + tc0.rdMod * 0.5,
-                ah: 0.0,
-                wNas: nasInfo.wNas * 0.88,
-                nasZeroHz: nasZ,
-                allowNasalBias: true,
-                formants: blendFormants(prevFormants, nasForm, 0.68),
-            });
-            pushKnot(tStart + nDur * 0.52, {
+            const nextIsOralVoicedObstr = Boolean(nextTok &&
+                nextTok.unitType === 'cv' &&
+                (nextTok.cons === 'b' ||
+                    nextTok.cons === 'bj' ||
+                    nextTok.cons === 'd' ||
+                    nextTok.cons === 'g' ||
+                    nextTok.cons === 'gj' ||
+                    nextTok.cons === 'dz' ||
+                    nextTok.cons === 'dʑ'));
+            const nextAfterNForm = nextTok ? getSyllableInitialTargetFormants(nextTok) : nasForm;
+            const coreNasAv = nasInfo.phoneLabel === 'ɰ̃' ? 0.60 : 0.70;
+            if (prevEndedVoiced) {
+                const entryAv = clamp(0.38 * (prevEndAv > 0.2 ? prevEndAv : 0.64) + 0.62 * coreNasAv, 0.52, 0.70);
+                pushKnot(tStart + 0.008, {
+                    f0: 0.55 * prevEndF0 + 0.45 * f0FromSt(tc0.st),
+                    av: entryAv,
+                    rd: baseRd + 0.03 + tc0.rdMod * 0.5,
+                    ah: 0.0,
+                    wNas: nasInfo.wNas * 0.82,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    formants: blendFormants(prevFormants, nasForm, 0.62),
+                });
+            }
+            else {
+                pushKnot(tStart + 0.004, {
+                    f0: f0FromSt(tc0.st),
+                    av: 0.72 * dbToGain(-9.5),
+                    rd: baseRd + 0.06,
+                    ah: 0.0,
+                    wNas: nasInfo.wNas * 0.84,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    formants: nasForm,
+                });
+                pushKnot(tStart + 0.014, {
+                    f0: f0FromSt(tc0.st),
+                    av: 0.72 * dbToGain(-1.8),
+                    rd: baseRd + 0.035 + tc0.rdMod * 0.5,
+                    ah: 0.0,
+                    wNas: nasInfo.wNas * 0.92,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    formants: nasForm,
+                });
+            }
+            pushKnot(tStart + nDur * 0.50, {
                 f0: f0FromSt(tcMid.st),
-                av: nasInfo.phoneLabel === 'ɰ̃' ? 0.60 : 0.70,
+                av: coreNasAv,
                 rd: baseRd + 0.04 + tcMid.rdMod * 0.5,
                 ah: 0.0,
                 wNas: nasInfo.wNas,
@@ -448,27 +581,79 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 allowNasalBias: true,
                 formants: nasForm,
             });
-            pushKnot(tEnd - 0.013, {
-                f0: f0FromSt(tcEnd.st),
-                av: cleanEnd ? 0.34 : 0.56,
-                rd: baseRd + 0.05 + tcEnd.rdMod * 0.5,
-                ah: 0.0,
-                wNas: nasInfo.wNas,
-                nasZeroHz: nasZ,
-                allowNasalBias: true,
-                formants: nasForm,
-            });
             if (cleanEnd) {
+                const offSpan = Math.min(hasNextInPhrase ? 0.015 : 0.022, nDur * 0.28);
+                const exitForm = hasNextInPhrase ? blendFormants(nasForm, nextAfterNForm, 0.30) : nasForm;
+                pushKnot(tEnd - offSpan, {
+                    f0: f0FromSt(tcEnd.st),
+                    av: coreNasAv * dbToGain(-3.2),
+                    rd: baseRd + 0.045 + tcEnd.rdMod * 0.5,
+                    ah: 0.0,
+                    wNas: nasInfo.wNas,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    formants: blendFormants(nasForm, exitForm, 0.35),
+                });
+                pushKnot(tEnd - offSpan * 0.45, {
+                    f0: f0FromSt(tcEnd.st),
+                    av: coreNasAv * dbToGain(-11.5),
+                    rd: baseRd + 0.062,
+                    ah: 0.0,
+                    wNas: nasInfo.wNas * 0.65,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    formants: blendFormants(nasForm, exitForm, 0.70),
+                });
+                pushKnot(tEnd - offSpan * 0.16, {
+                    f0: f0FromSt(tcEnd.st),
+                    av: coreNasAv * dbToGain(-27.5),
+                    rd: baseRd + 0.10,
+                    ah: 0.0,
+                    wNas: 0.0,
+                    nasZeroHz: nasZ,
+                    bw1: openGlotBw1Mid * 0.86,
+                    bw2: openGlotBw2Mid * 0.88,
+                    formants: exitForm,
+                });
                 pushKnot(tEnd, {
                     f0: f0FromSt(tcEnd.st),
                     av: 0.0,
                     ah: 0.0,
-                    rd: baseRd + 0.03,
+                    rd: baseRd + 0.11,
                     wNas: 0.0,
                     nasZeroHz: nasZ,
-                    formants: nasForm,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: exitForm,
                 });
                 landmarks.push(tEnd);
+                prevEndAv = 0.0;
+                prevFormants = exitForm;
+            }
+            else {
+                const liaisonForm = blendFormants(nasForm, nextAfterNForm, 0.34);
+                pushKnot(tEnd - 0.012, {
+                    f0: f0FromSt(tcEnd.st),
+                    av: coreNasAv * 0.94,
+                    rd: baseRd + 0.04 + tcEnd.rdMod * 0.5,
+                    ah: 0.0,
+                    wNas: nextIsOralVoicedObstr ? nasInfo.wNas * 0.55 : nasInfo.wNas * 0.90,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: !nextIsOralVoicedObstr,
+                    formants: blendFormants(nasForm, liaisonForm, 0.55),
+                });
+                pushKnot(tEnd - 0.002, {
+                    f0: f0FromSt(tcEnd.st),
+                    av: nextIsOralVoicedObstr ? 0.52 : coreNasAv * 0.92,
+                    rd: baseRd + 0.035 + tcEnd.rdMod * 0.5,
+                    ah: 0.0,
+                    wNas: nextIsOralVoicedObstr ? 0.0 : nasInfo.wNas * 0.58,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: !nextIsOralVoicedObstr,
+                    formants: liaisonForm,
+                });
+                prevEndAv = nextIsOralVoicedObstr ? 0.52 : coreNasAv * 0.92;
+                prevFormants = liaisonForm;
             }
             addEvent(tEnd, '元音结束', `${tok.kana} 拨音结束`);
             addPhone(tStart, tEnd, nasInfo.phoneLabel, 'moraic_nasal');
@@ -491,10 +676,12 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 tone: toneCode,
             });
             cursor = tEnd;
+            hasPrevInPhrase = true;
             prevEndedVoiced = !cleanEnd;
+            prevEndedWithMoraicN = !cleanEnd && !nextIsOralVoicedObstr;
             prevWasDevoiced = false;
-            prevFormants = nasForm;
             prevEndSt = tcEnd.st;
+            prevEndF0 = f0FromSt(tcEnd.st);
             continue;
         }
         // -------------------------------------------------------------------
@@ -506,6 +693,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         const vKey = selectVowelKey(tok.cons, tok.vowel);
         const mainVForm = getVowelFormants(vKey);
         const palatalStartForm = spec.palatalGlide ? getVowelFormants('i') : null;
+        const targetVForm = palatalStartForm ?? mainVForm;
         const locusForm = spec.locus
             ? [
                 spec.locus[0] * locusFreqScale,
@@ -526,9 +714,13 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             ]
             : nextTok && nextTok.unitType === 'N'
                 ? getVowelFormants(resolveMoraicNasalAllophone(tokens[tokIdx + 2]).vowelKey, false)
-                : null;
+                : nextTok && nextTok.unitType === 'cv'
+                    ? getVowelFormants(selectVowelKey(nextTok.cons, nextTok.vowel))
+                    : null;
         const tcOnset = evalJapanesePitchSt(tok, 0.0, prevEndSt, phrModel);
         const f0Onset = f0FromSt(tcOnset.st);
+        const hasAccentStar = tok.moraPitches.includes('H*');
+        const avPeak = hasAccentStar ? 0.95 : tok.isPhraseFinal ? 0.88 : 0.91;
         const medialConsScale = !tok.isPhraseInitial && phraseMoras >= 4 && !tok.geminate ? 0.86 : 1.0;
         const postDevoicedClScale = prevWasDevoiced && !tok.geminate ? 0.66 : 1.0;
         let tSylStart = cursor;
@@ -536,7 +728,9 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         let consConsumedInMora = 0.0;
         let onsetF0Micro = 1.0;
         let plannedDevoicedVowelDur = 0.0;
-        // ----- A. Consonant Phase -----
+        let handoffVowelFrac = 0.38;
+        let customOnsetStartForm = null;
+        // ----- A. Consonant Phase (Continuous Tongue Trajectory + dB Pre-Voicing) -----
         if (spec.type === 'stop_voiceless') {
             const closureSec = spec.closureSec ?? 0.044;
             const burstSec = spec.burstSec ?? 0.0065;
@@ -568,52 +762,89 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             if (tok.geminate || prevEndedVoiced) {
                 addEvent(tClStart, '闭塞起', tok.geminate ? `っ${phoneLabel} 促音闭塞起` : `${phoneLabel} 闭塞起`);
             }
+            const clPreCoart = tok.geminate ? 0.20 : 0.16;
             pushKnot(tClStart + 0.002, {
-                f0: f0Onset,
+                f0: prevEndedVoiced ? 0.55 * prevEndF0 + 0.45 * f0Onset : f0Onset,
                 av: 0.0,
                 ah: 0.0,
-                rd: spec.onsetRd,
+                rd: baseRd + 0.12,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
+                formants: hasPrevInPhrase
+                    ? blendFormants(prevFormants, locusForm, 0.18)
+                    : blendFormants(locusForm, targetVForm, 0.04),
+            });
+            pushKnot(tClStart + clDur * 0.50, {
+                f0: f0Onset * 1.014,
+                av: 0.0,
+                ah: 0.0,
+                rd: baseRd + 0.12,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
                 formants: locusForm,
             });
             pushKnot(tRel - 0.002, {
                 f0: f0Onset * 1.028,
                 av: 0.0,
                 ah: 0.0,
-                rd: spec.onsetRd,
-                formants: locusForm,
+                rd: baseRd + 0.13,
+                bw1: openGlotBw1Full,
+                bw2: openGlotBw2Full,
+                formants: blendFormants(locusForm, targetVForm, clPreCoart),
             });
-            const tAspPeak = tRel + Math.min(burstDur * 0.60, votTotal * 0.26);
+            const tAspPeak = tRel + Math.min(burstDur * 0.60, votTotal * 0.24);
+            const votCoartEnd = clamp(0.36 + votTotal * 4.4, 0.40, 0.56);
+            handoffVowelFrac = votCoartEnd;
             pushKnot(tAspPeak, {
                 f0: f0Onset * 1.028,
                 av: 0.0,
                 ah: effAh * (tok.devoiced ? 1.02 : 1.0),
-                rd: spec.onsetRd,
-                formants: locusForm,
+                rd: baseRd + 0.14,
+                bw1: openGlotBw1Full,
+                bw2: openGlotBw2Full,
+                formants: blendFormants(locusForm, targetVForm, clPreCoart + 0.08),
             });
             if (tok.devoiced) {
                 pushKnot(tVoi - 0.002, {
                     f0: f0Onset * 1.022,
                     av: 0.0,
                     ah: 0.22,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.38),
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(locusForm, targetVForm, 0.46),
                 });
             }
             else {
-                const tAhZero = Math.max(tRel + votTotal * 0.42, tVoi - 0.0072);
+                if (votTotal >= 0.020) {
+                    pushKnot(tRel + votTotal * 0.46, {
+                        f0: f0Onset * 1.026,
+                        av: 0.0,
+                        ah: effAh * 0.38,
+                        rd: baseRd + 0.13,
+                        bw1: openGlotBw1Mid,
+                        bw2: openGlotBw2Mid,
+                        formants: blendFormants(locusForm, targetVForm, votCoartEnd * 0.68),
+                    });
+                }
+                const tAhZero = Math.min(tVoi - 0.0062, Math.max(tAspPeak + 0.0012, tVoi - 0.0078));
                 pushKnot(tAhZero, {
                     f0: f0Onset * 1.024,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-28.0),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.28),
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: blendFormants(locusForm, targetVForm, votCoartEnd * 0.86),
                 });
-                pushKnot(tVoi - 0.0015, {
+                pushKnot(tVoi - 0.0018, {
                     f0: f0Onset * 1.022,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-26.5),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.40),
+                    rd: baseRd + 0.095,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: blendFormants(locusForm, targetVForm, votCoartEnd),
                 });
             }
             consonants.push({
@@ -657,7 +888,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             else if (spec.fricTailAmp && votTotal > 0.017 && !tok.geminate) {
                 consonants.push({
                     start: tRel + burstDur * 0.5,
-                    end: Math.min(tVoi, tRel + burstDur + 0.019),
+                    end: Math.min(tVoi + 0.004, tRel + burstDur + 0.022),
                     kind: 'affricate',
                     useJetModel: specKey === 'k_i' || specKey === 'kj' || specKey === 'k_e',
                     manner: 'affricate_unasp',
@@ -671,7 +902,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                     softLpHz: spec.softLpHz ? spec.softLpHz * consFreqScale : undefined,
                     ampRel: spec.fricTailAmp,
                     attackMs: 1.5,
-                    endFloor: 0.14,
+                    endFloor: 0.12,
                 });
             }
             landmarks.push(tClStart, tRel, tVoi);
@@ -701,14 +932,15 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 const tMid = tStart + lenDur * 0.52;
                 const tVoi = tStart + lenDur;
                 const velNasZ = 2150 * consFreqScale;
+                handoffVowelFrac = 0.36;
                 pushKnot(tStart + 0.004, {
-                    f0: f0Onset * 0.98,
+                    f0: 0.55 * prevEndF0 + 0.45 * (f0Onset * 0.98),
                     av: 0.56,
                     rd: baseRd + 0.04,
                     voicedStop: 0.24,
                     wNas: 0.38,
                     nasZeroHz: velNasZ,
-                    formants: blendFormants(prevFormants, locusForm, 0.70),
+                    formants: blendFormants(prevFormants, locusForm, 0.24),
                 });
                 pushKnot(tMid, {
                     f0: f0Onset * 0.975,
@@ -726,7 +958,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                     voicedStop: 0.0,
                     wNas: 0.16,
                     nasZeroHz: velNasZ,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.34),
+                    formants: blendFormants(locusForm, targetVForm, 0.36),
                 });
                 landmarks.push(tStart, tVoi);
                 addEvent(tStart, '浊音起振', `${phoneLabel} 词中柔和通音起`);
@@ -760,30 +992,42 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 const tClStart = cursor;
                 const tRel = tClStart + clDur;
                 const tVoi = tRel + votDur;
+                handoffVowelFrac = 0.30;
                 stopClosures.push({ start: tClStart, end: tRel });
                 if (!prevEndedVoiced) {
                     anchorSilenceBefore(tClStart, f0Onset * 0.95, locusForm);
                 }
-                pushKnot(tClStart + 0.005, {
-                    f0: f0Onset * 0.95,
+                pushKnot(tClStart + 0.004, {
+                    f0: prevEndedVoiced ? 0.58 * prevEndF0 + 0.42 * (f0Onset * 0.95) : f0Onset * 0.95,
                     av: voiceBarAv,
-                    rd: baseRd + 0.06,
+                    rd: baseRd + 0.055,
+                    wNas: 0.0,
+                    voicedStop: voicedStopVal,
+                    formants: hasPrevInPhrase ? blendFormants(prevFormants, locusForm, 0.22) : locusForm,
+                });
+                pushKnot(tClStart + clDur * 0.52, {
+                    f0: f0Onset * 0.956,
+                    av: voiceBarAv * 0.98,
+                    rd: baseRd + 0.048,
+                    wNas: 0.0,
                     voicedStop: voicedStopVal,
                     formants: locusForm,
                 });
-                pushKnot(tRel - 0.003, {
-                    f0: f0Onset * 0.96,
+                pushKnot(tRel - 0.0025, {
+                    f0: f0Onset * 0.964,
                     av: voiceBarAv * 0.96,
                     rd: baseRd + 0.04,
+                    wNas: 0.0,
                     voicedStop: voicedStopVal,
-                    formants: locusForm,
+                    formants: blendFormants(locusForm, targetVForm, 0.15),
                 });
                 pushKnot(tVoi - 0.0015, {
                     f0: f0Onset * 0.974,
-                    av: 0.76,
+                    av: 0.74,
                     rd: spec.onsetRd,
+                    wNas: 0.0,
                     voicedStop: 0.0,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.28),
+                    formants: blendFormants(locusForm, targetVForm, 0.30),
                 });
                 consonants.push({
                     start: tRel,
@@ -839,6 +1083,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const tRel = tClStart + clDur;
             const tFricEnd = tRel + fricDur;
             const tVoi = tFricEnd + aspDur;
+            handoffVowelFrac = 0.50;
             if (tok.devoiced) {
                 plannedDevoicedVowelDur = Math.max(0.036 / speed, scaleDur(0.038));
             }
@@ -847,57 +1092,91 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 addEvent(tClStart, '闭塞起', tok.geminate ? `っ${phoneLabel} 促音闭塞起` : `${phoneLabel} 闭塞起`);
             }
             pushKnot(tClStart + 0.002, {
-                f0: f0Onset,
+                f0: prevEndedVoiced ? 0.55 * prevEndF0 + 0.45 * f0Onset : f0Onset,
                 av: 0.0,
                 ah: 0.0,
-                rd: spec.onsetRd,
+                rd: baseRd + 0.12,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
+                formants: hasPrevInPhrase
+                    ? blendFormants(prevFormants, locusForm, 0.18)
+                    : blendFormants(locusForm, targetVForm, 0.04),
+            });
+            pushKnot(tClStart + clDur * 0.50, {
+                f0: f0Onset * 1.012,
+                av: 0.0,
+                ah: 0.0,
+                rd: baseRd + 0.12,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
                 formants: locusForm,
             });
             pushKnot(tRel - 0.002, {
                 f0: f0Onset * 1.022,
                 av: 0.0,
                 ah: 0.0,
-                rd: spec.onsetRd,
-                formants: locusForm,
+                rd: baseRd + 0.13,
+                bw1: openGlotBw1Full,
+                bw2: openGlotBw2Full,
+                formants: blendFormants(locusForm, targetVForm, 0.14),
             });
             if (tok.devoiced) {
+                pushKnot(tRel + fricDur * 0.45, {
+                    f0: f0Onset * 1.022,
+                    av: 0.0,
+                    ah: ahLevel * 0.65,
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(locusForm, targetVForm, 0.28),
+                });
                 pushKnot(tFricEnd, {
                     f0: f0Onset * 1.022,
                     av: 0.0,
                     ah: ahLevel,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.30),
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(locusForm, targetVForm, 0.40),
                 });
                 pushKnot(tVoi - 0.002, {
                     f0: f0Onset * 1.018,
                     av: 0.0,
                     ah: 0.20,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.48),
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(locusForm, targetVForm, 0.50),
                 });
             }
             else {
-                pushKnot(tRel + fricDur * 0.42, {
+                pushKnot(tRel + fricDur * 0.40, {
                     f0: f0Onset * 1.022,
                     av: 0.0,
                     ah: ahLevel * 0.50,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.24),
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(locusForm, targetVForm, 0.28),
                 });
-                const tAffAhZero = Math.max(tRel + fricDur * 0.68, tVoi - 0.0075);
+                const tAffAhZero = Math.min(tVoi - 0.0062, Math.max(tRel + fricDur * 0.68, tVoi - 0.0080));
                 pushKnot(tAffAhZero, {
                     f0: f0Onset * 1.020,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-28.0),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.38),
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: blendFormants(locusForm, targetVForm, 0.42),
                 });
-                pushKnot(tVoi - 0.0015, {
+                pushKnot(tVoi - 0.0018, {
                     f0: f0Onset * 1.018,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-26.5),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.50),
+                    rd: baseRd + 0.095,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: blendFormants(locusForm, targetVForm, 0.50),
                 });
             }
             consonants.push({
@@ -916,7 +1195,9 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 ampRel: popAmp * (tok.geminate ? 1.15 : tok.devoiced ? 1.28 : 1.0),
                 attackMs: 0.65,
             });
-            const affEnd = tok.devoiced ? tVoi + plannedDevoicedVowelDur - (hasNextInPhrase ? 0.0065 : 0.003) : tVoi;
+            const affEnd = tok.devoiced
+                ? tVoi + plannedDevoicedVowelDur - (hasNextInPhrase ? 0.0065 : 0.003)
+                : tVoi + 0.004;
             consonants.push({
                 start: tRel,
                 end: affEnd,
@@ -942,7 +1223,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 softLpHz: softLpHz * consFreqScale,
                 ampRel: fricAmp * (tok.geminate ? 1.10 : tok.devoiced ? 1.42 : 1.0),
                 attackMs: 0.85,
-                endFloor: tok.devoiced ? 0.22 : 0.24,
+                endFloor: tok.devoiced ? 0.22 : 0.20,
             });
             landmarks.push(tClStart, tRel, tVoi);
             addEvent(tRel, '除阻', `${phoneLabel} 塞擦除阻`);
@@ -981,6 +1262,7 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const tClStart = cursor;
             const tRel = tClStart + clDur;
             const tVoi = tRel + fricDur;
+            handoffVowelFrac = 0.42;
             if (!isLenitedMedial) {
                 stopClosures.push({ start: tClStart, end: tRel });
             }
@@ -988,22 +1270,32 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 anchorSilenceBefore(tClStart, f0Onset * 0.95, locusForm);
             }
             pushKnot(tClStart + 0.004, {
-                f0: f0Onset * 0.96,
-                av: isLenitedMedial ? 0.42 : voiceBarAv,
+                f0: prevEndedVoiced ? 0.58 * prevEndF0 + 0.42 * (f0Onset * 0.96) : f0Onset * 0.96,
+                av: isLenitedMedial ? 0.44 : voiceBarAv,
                 rd: baseRd + 0.04,
+                wNas: 0.0,
                 voicedStop: isLenitedMedial ? 0.20 : voicedStopVal,
-                formants: locusForm,
+                formants: hasPrevInPhrase ? blendFormants(prevFormants, locusForm, 0.22) : locusForm,
             });
-            pushKnot(tRel + fricDur * 0.5, {
-                f0: f0Onset * 0.975,
-                av: 0.40,
+            pushKnot(tRel + fricDur * 0.46, {
+                f0: f0Onset * 0.974,
+                av: 0.42,
                 rd: baseRd + 0.05,
+                wNas: 0.0,
                 voicedStop: 0.0,
-                formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.34),
+                formants: blendFormants(locusForm, targetVForm, 0.24),
+            });
+            pushKnot(tVoi - 0.002, {
+                f0: f0Onset * 0.985,
+                av: 0.66,
+                rd: baseRd + 0.035,
+                wNas: 0.0,
+                voicedStop: 0.0,
+                formants: blendFormants(locusForm, targetVForm, 0.42),
             });
             consonants.push({
                 start: tRel,
-                end: tVoi + 0.002,
+                end: tVoi + 0.003,
                 kind: isLenitedMedial ? 'fricative' : 'affricate',
                 useJetModel: true,
                 manner: isLenitedMedial ? 'fricative_sib' : 'affricate_asp',
@@ -1072,76 +1364,105 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                     ? Math.max(0.068 / speed, scaleDur(0.074))
                     : Math.max(0.036 / speed, scaleDur(0.038));
             }
+            const fricAnchorForm = spec.type === 'fricative_glottal'
+                ? hasPrevInPhrase
+                    ? blendFormants(prevFormants, mainVForm, 0.25)
+                    : blendFormants(getVowelFormants('a'), mainVForm, 0.72)
+                : locusForm;
+            customOnsetStartForm = fricAnchorForm;
+            const fricHandoffFrac = spec.type === 'fricative_glottal' ? 0.84 : 0.52;
+            handoffVowelFrac = fricHandoffFrac;
             if (!prevEndedVoiced) {
-                anchorSilenceBefore(tStart, f0Onset, locusForm);
+                anchorSilenceBefore(tStart, f0Onset, fricAnchorForm);
             }
             // Hold ah === 0 for the first 5.8 ms inside the voiceless fricative so Gaussian fast-track
             // smoothing (~5.4 ms support) NEVER bleeds backward into a preceding voiced vowel (e.g. ま in 咲きました, で in です)!
             pushKnot(tStart + 0.0058, {
-                f0: f0Onset,
+                f0: prevEndedVoiced ? 0.60 * prevEndF0 + 0.40 * f0Onset : f0Onset,
                 av: 0.0,
                 ah: 0.0,
-                rd: spec.onsetRd,
-                formants: locusForm,
+                rd: baseRd + 0.12,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
+                formants: spec.type === 'fricative_glottal'
+                    ? fricAnchorForm
+                    : hasPrevInPhrase
+                        ? blendFormants(prevFormants, locusForm, 0.26)
+                        : blendFormants(locusForm, targetVForm, 0.06),
             });
             const rawAhMid = spec.type === 'fricative_sib'
                 ? tok.devoiced
                     ? isFinalDevoicedSu
                         ? 0.16
                         : 0.12
-                    : 0.03
-                : (spec.ahLevel ?? 0.16) * (!tok.isPhraseInitial && !tok.geminate ? 0.82 : 1.0);
+                    : 0.035
+                : (spec.ahLevel ?? 0.16) * (!tok.isPhraseInitial && !tok.geminate ? 0.84 : 1.0);
             if (tok.devoiced) {
                 pushKnot(tStart + Math.max(0.011, fricDur * 0.26), {
                     f0: f0Onset * 1.008,
                     av: 0.0,
-                    ah: rawAhMid * 0.72,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.16),
+                    ah: rawAhMid * 0.74,
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(fricAnchorForm, targetVForm, 0.18),
                 });
                 pushKnot(tStart + fricDur * 0.58, {
                     f0: f0Onset * 1.015,
                     av: 0.0,
                     ah: rawAhMid,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.34),
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(fricAnchorForm, targetVForm, 0.36),
                 });
                 pushKnot(tEnd - 0.0025, {
                     f0: f0Onset * 1.018,
                     av: 0.0,
                     ah: isFinalDevoicedSu ? 0.22 : 0.17,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.52),
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(fricAnchorForm, targetVForm, 0.54),
                 });
             }
             else {
-                pushKnot(tStart + Math.max(0.011, fricDur * 0.36), {
+                pushKnot(tStart + Math.max(0.011, fricDur * 0.34), {
                     f0: f0Onset * 1.010,
                     av: 0.0,
                     ah: rawAhMid,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.26),
+                    rd: baseRd + 0.13,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: blendFormants(fricAnchorForm, targetVForm, fricHandoffFrac * 0.42),
                 });
-                pushKnot(Math.max(tStart + fricDur * 0.62, tEnd - 0.013), {
+                pushKnot(Math.max(tStart + fricDur * 0.60, tEnd - 0.014), {
                     f0: f0Onset * 1.015,
                     av: 0.0,
-                    ah: rawAhMid * 0.18,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.44),
+                    ah: rawAhMid * 0.32,
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: blendFormants(fricAnchorForm, targetVForm, fricHandoffFrac * 0.72),
                 });
-                pushKnot(Math.max(tStart + fricDur * 0.78, tEnd - 0.0075), {
+                const tFricAhZero = Math.min(tEnd - 0.0062, Math.max(tStart + fricDur * 0.76, tEnd - 0.0080));
+                pushKnot(tFricAhZero, {
                     f0: f0Onset * 1.017,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-28.0),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.52),
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: blendFormants(fricAnchorForm, targetVForm, fricHandoffFrac * 0.88),
                 });
-                pushKnot(tEnd - 0.0015, {
+                pushKnot(tEnd - 0.0018, {
                     f0: f0Onset * 1.018,
-                    av: 0.0,
+                    av: avPeak * dbToGain(-26.5),
                     ah: 0.0,
-                    rd: spec.onsetRd,
-                    formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.60),
+                    rd: baseRd + 0.095,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: blendFormants(fricAnchorForm, targetVForm, fricHandoffFrac),
                 });
             }
             const useJet = spec.type === 'fricative_sib' || spec.type === 'fricative_palatal';
@@ -1150,13 +1471,14 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 ? tEnd + plannedDevoicedVowelDur - (isFinalDevoicedSu ? 0.002 : hasNextInPhrase ? 0.0065 : 0.003)
                 : spec.type === 'fricative_glottal'
                     ? tEnd - 0.003
-                    : tEnd;
+                    : spec.type === 'fricative_sib'
+                        ? tEnd + 0.0045
+                        : tEnd;
             const effReleaseMs = isFinalDevoicedSu
                 ? 68
                 : tok.devoiced
                     ? 24
-                    : 15;
-            // [JP-04] Boost devoiced [ɸ] (`複雑な` ふ) & [ç] (`ひ`) by +6.5..+7.5 dB so devoiced initial moras are never swallowed
+                    : 16;
             const devoicedFricBoost = isWeakDevoicedFric
                 ? spec.type === 'fricative_bilabial'
                     ? 2.35
@@ -1215,33 +1537,87 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         }
         else if (spec.type === 'nasal') {
             const holdSec = spec.holdSec ?? 0.056;
-            const holdAv = spec.holdAv ?? 0.70;
+            const holdAv = Math.min(0.72, spec.holdAv ?? 0.72);
             const wNas = spec.wNas ?? 0.90;
             const nasZeroHz = spec.nasZeroHz ?? 1520;
             const holdDur = scaleDur(holdSec * medialConsScale);
             const tStart = cursor;
             const tEnd = tStart + holdDur;
             const nz = nasZeroHz * consFreqScale;
-            if (!prevEndedVoiced) {
+            handoffVowelFrac = 0.34;
+            if (prevEndedVoiced) {
+                const entryAv = clamp(0.48 * (prevEndAv > 0.2 ? prevEndAv : 0.70) + 0.52 * holdAv, 0.62, 0.78);
+                pushKnot(tStart + 0.004, {
+                    f0: 0.66 * prevEndF0 + 0.34 * (f0Onset * 0.985),
+                    av: entryAv,
+                    rd: baseRd + 0.045,
+                    wNas: prevEndedWithMoraicN ? wNas : wNas * 0.80,
+                    nasZeroHz: nz,
+                    formants: blendFormants(prevFormants, locusForm, 0.24),
+                });
+                pushKnot(tStart + holdDur * 0.52, {
+                    f0: 0.25 * prevEndF0 + 0.75 * (f0Onset * 0.992),
+                    av: holdAv,
+                    rd: baseRd + 0.04,
+                    wNas,
+                    nasZeroHz: nz,
+                    formants: locusForm,
+                });
+                pushKnot(tEnd - 0.0035, {
+                    f0: f0Onset * 0.998,
+                    av: clamp(0.5 * (holdAv + avPeak * 0.88), 0.66, 0.84),
+                    rd: baseRd + 0.028,
+                    wNas: wNas * 0.76,
+                    nasZeroHz: nz,
+                    formants: blendFormants(locusForm, targetVForm, 0.34),
+                });
+            }
+            else {
                 anchorSilenceBefore(tStart, f0Onset * 0.97, locusForm);
+                pushKnot(tStart - 0.002, {
+                    f0: f0Onset * 0.975,
+                    av: holdAv * dbToGain(-27.0),
+                    rd: baseRd + 0.11,
+                    wNas: wNas * 0.65,
+                    nasZeroHz: nz,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: hasPrevInPhrase ? blendFormants(prevFormants, locusForm, 0.15) : locusForm,
+                });
+                pushKnot(tStart + 0.004, {
+                    f0: f0Onset * 0.982,
+                    av: holdAv * dbToGain(-9.5),
+                    rd: baseRd + 0.06,
+                    wNas,
+                    nasZeroHz: nz,
+                    formants: hasPrevInPhrase ? blendFormants(prevFormants, locusForm, 0.36) : locusForm,
+                });
+                pushKnot(tStart + 0.013, {
+                    f0: f0Onset * 0.988,
+                    av: holdAv * dbToGain(-1.8),
+                    rd: baseRd + 0.045,
+                    wNas,
+                    nasZeroHz: nz,
+                    formants: locusForm,
+                });
+                pushKnot(tStart + holdDur * 0.55, {
+                    f0: f0Onset * 0.993,
+                    av: holdAv,
+                    rd: baseRd + 0.04,
+                    wNas,
+                    nasZeroHz: nz,
+                    formants: locusForm,
+                });
+                pushKnot(tEnd - 0.0035, {
+                    f0: f0Onset * 0.998,
+                    av: holdAv * 1.04,
+                    rd: baseRd + 0.028,
+                    wNas: wNas * 0.78,
+                    nasZeroHz: nz,
+                    formants: blendFormants(locusForm, targetVForm, 0.34),
+                });
                 landmarks.push(tStart);
             }
-            pushKnot(tStart + 0.006, {
-                f0: f0Onset * 0.985,
-                av: holdAv * 0.88,
-                rd: baseRd + 0.05,
-                wNas,
-                nasZeroHz: nz,
-                formants: locusForm,
-            });
-            pushKnot(tEnd - 0.004, {
-                f0: f0Onset * 0.996,
-                av: holdAv,
-                rd: baseRd + 0.03,
-                wNas: wNas * 0.84,
-                nasZeroHz: nz,
-                formants: blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.26),
-            });
             landmarks.push(tEnd);
             addEvent(tEnd, '浊音起振', `${phoneLabel} 鼻音释放`);
             addPhone(tStart, tEnd, phoneLabel, 'sonorant_initial');
@@ -1256,10 +1632,6 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             consConsumedInMora = holdDur * 0.62;
         }
         else if (spec.type === 'tap') {
-            // Calibrated Japanese Apico-Alveolar Tap / Flap [ɾ] (Iteration 3):
-            // True apico-alveolar locus (F2 ~ 1920 Hz, F3 ~ 2890 Hz -> zero velar pinch after /u, o/),
-            // fast-landmark 21 ms V-notch (~11 dB tongue-tip graze) with minimal neck-wall murmur
-            // (voicedStop = 0.06 intervocalic) and crisp 3.4/4.9 kHz alveolar flick, zero [d] stop boom!
             const tapSec = spec.tapSec ?? 0.021;
             const bp = spec.bp ?? [2400, 6300];
             const peaks = spec.peaks ?? [3420, 4920];
@@ -1277,21 +1649,24 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const tStart = cursor;
             const tMid = tStart + tapDur * 0.50;
             const tEnd = tStart + tapDur;
+            handoffVowelFrac = isPalatalTap ? 0.62 : 0.58;
             if (!isIntervocalicTap) {
                 anchorSilenceBefore(tStart, f0Onset * 0.98, locusForm);
             }
             pushKnot(tStart + 0.002, {
-                f0: f0Onset * 0.99,
+                f0: isIntervocalicTap ? 0.62 * prevEndF0 + 0.38 * (f0Onset * 0.99) : f0Onset * 0.99,
                 av: isPalatalTap ? 0.20 : isIntervocalicTap ? 0.30 : 0.28,
-                rd: baseRd + 0.05,
+                rd: baseRd + 0.045,
+                wNas: prevEndedWithMoraicN ? 0.14 : 0.0,
                 voicedStop: isIntervocalicTap ? 0.04 : 0.14,
                 wLat: 0.06,
-                formants: isIntervocalicTap ? blendFormants(prevFormants, locusForm, 0.88) : locusForm,
+                formants: hasPrevInPhrase ? blendFormants(prevFormants, locusForm, 0.34) : locusForm,
             });
             pushKnot(tMid, {
                 f0: f0Onset * 0.985,
                 av: isPalatalTap ? 0.08 : isIntervocalicTap ? 0.15 : 0.21,
-                rd: baseRd + 0.08,
+                rd: baseRd + 0.068,
+                wNas: 0.0,
                 voicedStop: isIntervocalicTap ? 0.05 : 0.18,
                 wLat: 0.10,
                 bw1: bwBase[0] + 34,
@@ -1302,11 +1677,10 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 f0: f0Onset * 0.998,
                 av: isPalatalTap ? 0.72 : 0.80,
                 rd: spec.onsetRd,
+                wNas: 0.0,
                 voicedStop: 0.0,
                 wLat: 0.0,
-                formants: isPalatalTap && palatalStartForm
-                    ? blendFormants(locusForm, palatalStartForm, 0.62)
-                    : blendFormants(locusForm, palatalStartForm ?? mainVForm, 0.30),
+                formants: blendFormants(locusForm, targetVForm, handoffVowelFrac),
             });
             consonants.push({
                 start: tEnd - 0.002,
@@ -1343,22 +1717,61 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             const holdDur = scaleDur(holdSec * medialConsScale);
             const tStart = cursor;
             const tEnd = tStart + holdDur;
-            if (!prevEndedVoiced) {
+            handoffVowelFrac = 0.44;
+            if (prevEndedVoiced) {
+                const entryAv = clamp(0.52 * (prevEndAv > 0.2 ? prevEndAv : 0.74) + 0.48 * (holdAv * 1.04), 0.68, 0.84);
+                pushKnot(tStart + 0.004, {
+                    f0: 0.68 * prevEndF0 + 0.32 * (f0Onset * 0.992),
+                    av: entryAv,
+                    rd: baseRd + 0.03,
+                    wNas: prevEndedWithMoraicN ? 0.18 : 0.0,
+                    formants: blendFormants(prevFormants, locusForm, 0.28),
+                });
+                pushKnot(tStart + holdDur * 0.56, {
+                    f0: 0.30 * prevEndF0 + 0.70 * (f0Onset * 0.996),
+                    av: clamp(holdAv * 1.06, 0.70, 0.84),
+                    rd: baseRd + 0.025,
+                    wNas: prevEndedWithMoraicN ? 0.05 : 0.0,
+                    formants: blendFormants(prevFormants, locusForm, cosSmooth(0.92)),
+                });
+                pushKnot(tEnd - 0.003, {
+                    f0: f0Onset,
+                    av: clamp(holdAv * 1.10, 0.72, 0.86),
+                    rd: baseRd + 0.02,
+                    wNas: 0.0,
+                    formants: blendFormants(locusForm, mainVForm, 0.44),
+                });
+            }
+            else {
                 anchorSilenceBefore(tStart, f0Onset * 0.985, locusForm);
+                pushKnot(tStart - 0.002, {
+                    f0: f0Onset * 0.986,
+                    av: holdAv * dbToGain(-27.0),
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Mid * 0.88,
+                    bw2: openGlotBw2Mid * 0.90,
+                    formants: locusForm,
+                });
+                pushKnot(tStart + 0.004, {
+                    f0: f0Onset * 0.990,
+                    av: holdAv * dbToGain(-9.5),
+                    rd: baseRd + 0.055,
+                    formants: locusForm,
+                });
+                pushKnot(tStart + Math.min(0.012, holdDur * 0.34), {
+                    f0: f0Onset * 0.994,
+                    av: holdAv * dbToGain(-1.8),
+                    rd: baseRd + 0.032,
+                    formants: blendFormants(locusForm, mainVForm, 0.12),
+                });
+                pushKnot(tEnd - 0.003, {
+                    f0: f0Onset,
+                    av: holdAv * 1.08,
+                    rd: baseRd + 0.02,
+                    formants: blendFormants(locusForm, mainVForm, 0.44),
+                });
                 landmarks.push(tStart);
             }
-            pushKnot(tStart + 0.005, {
-                f0: f0Onset * 0.992,
-                av: prevEndedVoiced ? 0.54 : holdAv * 0.88,
-                rd: baseRd + 0.04,
-                formants: prevEndedVoiced ? blendFormants(prevFormants, locusForm, 0.76) : locusForm,
-            });
-            pushKnot(tEnd - 0.004, {
-                f0: f0Onset,
-                av: holdAv * 1.08,
-                rd: baseRd + 0.02,
-                formants: blendFormants(locusForm, mainVForm, 0.42),
-            });
             addEvent(tEnd, '浊音起振', `${phoneLabel} 半元音过渡`);
             addPhone(tStart, tEnd, phoneLabel, 'glide');
             targetGuideSegments.push({
@@ -1372,12 +1785,22 @@ export function compileJapaneseUtterance(input, overrides = {}) {
             consConsumedInMora = holdDur * 0.65;
         }
         else {
-            // [JP-05] Phrase/clause-initial onsetless short vowel (`雨が`, `明日の`):
-            // Do NOT dump full consonant+vowel mora budget onto steady vowel plateau (which stretches `あ` into `アー`).
+            handoffVowelFrac = 1.0;
             const initPrePad = !prevEndedVoiced && !tok.long ? scaleDur(0.022) : 0.0;
             const tVoi = cursor + initPrePad;
             if (!prevEndedVoiced) {
                 anchorSilenceBefore(tVoi, f0Onset, mainVForm);
+                if (!tok.devoiced) {
+                    pushKnot(tVoi - 0.002, {
+                        f0: f0Onset,
+                        av: avPeak * dbToGain(-27.0),
+                        ah: 0.0,
+                        rd: baseRd + 0.11,
+                        bw1: openGlotBw1Mid * 0.88,
+                        bw2: openGlotBw2Mid * 0.90,
+                        formants: mainVForm,
+                    });
+                }
                 landmarks.push(tVoi);
             }
             addEvent(tVoi, '浊音起振', `${tok.kana} 元音起振`);
@@ -1410,58 +1833,71 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         const tVowelEnd = tVoicingOnset + vowelDur;
         const baseVDisp = tok.vowel === 'u' ? 'ɯ' : tok.vowel;
         const vowelPhoneText = tok.devoiced
-            ? `${baseVDisp}\u0325`
+            ? `${baseVDisp}̥`
             : tok.long
                 ? `${baseVDisp}ː`
                 : baseVDisp;
         if (tok.devoiced) {
             const isFinalBreathTail = !hasNextInPhrase;
+            const devEntryForm = blendFormants(customOnsetStartForm ?? locusForm, mainVForm, 0.62);
             addEvent(tVoicingOnset, '元音清化', `${tok.kana} [${vowelPhoneText}] 高元音清化`);
             if (isFinalBreathTail) {
                 pushKnot(tVoicingOnset + 0.005, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.24,
-                    rd: baseRd + 0.03,
-                    formants: blendFormants(locusForm, mainVForm, 0.70),
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: devEntryForm,
                 });
                 pushKnot(tVoicingOnset + vowelDur * 0.48, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.135,
-                    rd: baseRd + 0.03,
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
                     formants: mainVForm,
                 });
                 pushKnot(tVowelEnd - 0.006, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.02,
-                    rd: baseRd + 0.025,
+                    rd: baseRd + 0.10,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
                     formants: mainVForm,
                 });
                 pushKnot(tVowelEnd, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.0,
-                    rd: baseRd + 0.02,
+                    rd: baseRd + 0.09,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
                     formants: mainVForm,
                 });
+                prevFormants = mainVForm;
             }
             else {
-                // Phrase-medial devoiced [i̥, ɯ̥]: strictly contain ah inside the devoiced mora,
-                // shutting ah cleanly to 0.0 >= 7.5 ms before tVowelEnd so zero breathiness leaks forward!
+                const endDevForm = nextLocusForm ? blendFormants(mainVForm, nextLocusForm, 0.36) : mainVForm;
                 pushKnot(tVoicingOnset + 0.004, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.17,
-                    rd: baseRd + 0.025,
-                    formants: blendFormants(locusForm, mainVForm, 0.70),
+                    rd: baseRd + 0.12,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
+                    formants: devEntryForm,
                 });
                 pushKnot(tVoicingOnset + vowelDur * 0.38, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.105,
-                    rd: baseRd + 0.025,
+                    rd: baseRd + 0.11,
+                    bw1: openGlotBw1Full,
+                    bw2: openGlotBw2Full,
                     formants: mainVForm,
                 });
                 const tDevAhZero = Math.max(tVoicingOnset + vowelDur * 0.64, tVowelEnd - 0.0075);
@@ -1469,16 +1905,21 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.0,
-                    rd: baseRd + 0.02,
+                    rd: baseRd + 0.10,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
                     formants: nextLocusForm ? blendFormants(mainVForm, nextLocusForm, 0.24) : mainVForm,
                 });
                 pushKnot(tVowelEnd - 0.0015, {
                     f0: f0Onset,
                     av: 0.0,
                     ah: 0.0,
-                    rd: baseRd + 0.02,
-                    formants: nextLocusForm ? blendFormants(mainVForm, nextLocusForm, 0.34) : mainVForm,
+                    rd: baseRd + 0.09,
+                    bw1: openGlotBw1Mid,
+                    bw2: openGlotBw2Mid,
+                    formants: endDevForm,
                 });
+                prevFormants = endDevForm;
             }
             landmarks.push(tVowelEnd);
             addEvent(tVowelEnd, '元音结束', `${tok.kana} 清化元音结束`);
@@ -1490,30 +1931,41 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 hint: '高元音清化段（无声带基频横杠，保留清晰元音共振峰气声平滑衔接）',
             });
             prevEndedVoiced = false;
+            prevEndedWithMoraicN = false;
             prevWasDevoiced = true;
+            prevEndAv = 0.0;
             prevEndSt = evalJapanesePitchSt(tok, 1.0, prevEndSt, phrModel).st;
+            prevEndF0 = f0FromSt(prevEndSt);
         }
         else {
             const isSeamlessHiatus = spec.type === 'zero' && prevEndedVoiced;
-            const locusWeight = isSeamlessHiatus ? 0.60 : (spec.locusWeight ?? 0.52);
-            const transDur = Math.min(vowelDur * 0.44, scaleDur(isSeamlessHiatus ? 0.044 : (spec.transSec ?? 0.034)));
-            const effectiveStartForm = isSeamlessHiatus ? prevFormants : locusForm;
-            const glideDur = palatalStartForm ? Math.min(vowelDur * (specKey === 'ɾj' ? 0.42 : 0.36), scaleDur(specKey === 'ɾj' ? 0.056 : 0.046)) : 0.0;
+            const hasLocusOrGlottalCoart = Boolean(spec.locus) || spec.type === 'fricative_glottal';
+            const effLocusWeight = isSeamlessHiatus
+                ? 0.58
+                : hasLocusOrGlottalCoart
+                    ? clamp(1.0 - handoffVowelFrac, 0.08, 0.74)
+                    : 0.0;
+            const transDur = Math.min(vowelDur * (tok.long ? 0.16 : 0.42), scaleDur(isSeamlessHiatus ? 0.044 : tok.long && spec.type === 'tap' ? 0.019 : (spec.transSec ?? 0.034)));
+            const effectiveStartForm = isSeamlessHiatus
+                ? prevFormants
+                : (customOnsetStartForm ?? locusForm);
+            const glideDur = palatalStartForm
+                ? Math.min(vowelDur * (specKey === 'ɾj' ? 0.42 : 0.36), scaleDur(specKey === 'ɾj' ? 0.056 : 0.046))
+                : 0.0;
             const anticDur = nextLocusForm
-                ? Math.min(vowelDur * 0.26, scaleDur(nextHasGeminate ? 0.036 : 0.026))
+                ? Math.min(vowelDur * 0.34, scaleDur(nextHasGeminate ? 0.038 : 0.032))
                 : 0.0;
             const sampleFormantsAt = (t) => {
                 let f = mainVForm;
                 const dtOn = t - tVoicingOnset;
                 if (palatalStartForm && dtOn < glideDur) {
                     const ug = clamp(dtOn / Math.max(1e-4, glideDur), 0.0, 1.0);
-                    const wg = 0.5 - 0.5 * Math.cos(Math.PI * ug);
-                    f = blendFormants(palatalStartForm, mainVForm, wg);
+                    f = blendFormants(palatalStartForm, mainVForm, cosSmooth(ug));
                 }
-                if (dtOn < transDur && locusWeight > 0.01 && (spec.locus || isSeamlessHiatus)) {
+                if (dtOn < transDur && effLocusWeight > 0.01 && (hasLocusOrGlottalCoart || isSeamlessHiatus)) {
                     const u = clamp(dtOn / Math.max(1e-4, transDur), 0.0, 1.0);
-                    const wF1 = locusWeight * Math.pow(1.0 - u, 1.65);
-                    const wF23 = locusWeight * Math.pow(1.0 - u, 1.30);
+                    const wF1 = effLocusWeight * Math.pow(1.0 - u, 1.65);
+                    const wF23 = effLocusWeight * Math.pow(1.0 - u, 1.35);
                     f = [
                         f[0] * (1.0 - wF1) + effectiveStartForm[0] * wF1,
                         f[1] * (1.0 - wF23) + effectiveStartForm[1] * wF23,
@@ -1524,116 +1976,151 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                 const dtEnd = tVowelEnd - t;
                 if (anticDur > 0.005 && dtEnd < anticDur && nextLocusForm) {
                     const u = 1.0 - clamp(dtEnd / anticDur, 0.0, 1.0);
-                    const wAnt = (nextHasGeminate ? 0.36 : 0.24) * (0.5 - 0.5 * Math.cos(Math.PI * u));
+                    const wAnt = (nextHasGeminate ? 0.40 : 0.34) * cosSmooth(u);
                     f = blendFormants(f, nextLocusForm, wAnt);
                 }
                 return f;
             };
             const isNasalOnset = spec.type === 'nasal';
             const isTapOnset = spec.type === 'tap';
+            const isOralVoicedObstrOnset = spec.type === 'stop_voiced' || spec.type === 'affricate_voiced';
             const iniNasZero = isNasalOnset
                 ? (spec.nasZeroHz ?? 1520) * consFreqScale
                 : defaultNasZero;
             const needsCleanEnd = !hasNextInPhrase || nextStartsVoiceless || Boolean(tok.glottalCut);
-            const hasAccentStar = tok.moraPitches.includes('H*');
-            const avPeak = hasAccentStar ? 0.95 : tok.isPhraseFinal ? 0.88 : 0.91;
             if (hasAccentStar) {
                 const starFrac = vowelMoras === 2 && tok.accentedMoraOffset === 0 ? 0.38 : 0.52;
                 addEvent(tVoicingOnset + vowelDur * starFrac, '音调降阶', `${tok.kana} 音调核降阶`);
             }
-            const isFricOnset = spec.type === 'fricative_sib' ||
+            const isVoicelessOnset = spec.type === 'stop_voiceless' ||
+                spec.type === 'affricate_voiceless' ||
+                spec.type === 'fricative_sib' ||
                 spec.type === 'fricative_palatal' ||
                 spec.type === 'fricative_bilabial' ||
-                spec.type === 'fricative_glottal';
-            const numKnots = tok.long ? 10 : 7;
-            const stepDt = vowelDur / numKnots;
-            for (let k = 0; k <= numKnots; k++) {
-                const frac = k / numKnots;
-                const rawTK = tVoicingOnset + frac * vowelDur;
-                const tK = k === 0 && knots.length > 0 && rawTK <= knots[knots.length - 1].t + 1e-4
-                    ? knots[knots.length - 1].t + 0.001
-                    : rawTK;
+                spec.type === 'fricative_glottal' ||
+                (spec.type === 'zero' && !prevEndedVoiced);
+            const preNasSpan = nextTok && nextTok.unitType === 'N'
+                ? Math.min(vowelDur * 0.52, scaleDur(0.056))
+                : 0.0;
+            const nextMoraicNasZ = nextTok && nextTok.unitType === 'N'
+                ? resolveMoraicNasalAllophone(tokens[tokIdx + 2]).nasZeroFemale * consFreqScale
+                : defaultNasZero;
+            const emitJaVowelKnot = (tK, avOverride, rdExtra, bwRelaxFrac, isFinalMute = false) => {
+                const frac = clamp((tK - tVoicingOnset) / Math.max(1e-4, vowelDur), 0.0, 1.0);
                 const tc = evalJapanesePitchSt(tok, frac, prevEndSt, phrModel);
                 const dtOn = tK - tVoicingOnset;
                 const microF0 = dtOn < 0.022 ? 1.0 + (onsetF0Micro - 1.0) * (1.0 - dtOn / 0.022) : 1.0;
                 const f0K = f0FromSt(tc.st) * microF0;
                 const f0EffortRd = clamp(-0.01 * (tc.st / 3.0), -0.015, 0.015);
-                const carryNas = isNasalOnset && dtOn < 0.046 ? 0.68 * Math.pow(1.0 - dtOn / 0.046, 1.65) : 0.0;
-                const preNas = nextTok && nextTok.unitType === 'N' && frac > 0.68
-                    ? 0.34 * Math.pow((frac - 0.68) / 0.32, 1.25)
+                const carryNas = isNasalOnset && dtOn < 0.036
+                    ? 0.66 * Math.pow(1.0 - dtOn / 0.036, 1.65)
+                    : !isOralVoicedObstrOnset && spec.type === 'zero' && prevEndedWithMoraicN && dtOn < 0.028
+                        ? 0.44 * Math.pow(1.0 - dtOn / 0.028, 1.60)
+                        : 0.0;
+                const dtEnd = tVowelEnd - tK;
+                const preNas = preNasSpan > 0.005 && dtEnd < preNasSpan
+                    ? 0.42 * cosSmooth(1.0 - dtEnd / preNasSpan)
                     : 0.0;
-                const wNasK = Math.max(carryNas, preNas);
+                const wNasK = isOralVoicedObstrOnset && preNas === 0.0 ? 0.0 : Math.max(carryNas, preNas);
+                const nasZ = carryNas >= preNas ? iniNasZero : nextMoraicNasZ;
                 const rise = isSeamlessHiatus
                     ? 0.90 + 0.10 * Math.sin(Math.PI * Math.min(1.0, frac * 1.5))
-                    : 1.0 - (isNasalOnset || isTapOnset ? 0.16 : 0.28) * Math.exp(-frac / 0.12);
+                    : 1.0 - (!isVoicelessOnset ? 0.15 : 0.25) * Math.exp(-frac / 0.12);
+                const relaxStart = tok.long ? 0.74 : 0.42;
                 const relax = nextHasGeminate || tok.glottalCut
                     ? 1.0
-                    : frac > 0.40
+                    : frac > relaxStart
                         ? 1.0 -
-                            (tok.isPhraseFinal ? 0.32 : needsCleanEnd ? 0.18 : 0.11) *
-                                Math.pow((frac - 0.40) / 0.60, 1.38)
+                            (tok.isPhraseFinal ? 0.30 : needsCleanEnd ? 0.17 : 0.08) *
+                                Math.pow((frac - relaxStart) / (1.0 - relaxStart), 1.38)
                         : 1.0;
-                let avK = avPeak * rise * relax;
-                let rdExtra = 0.0;
-                if (k === 0) {
-                    if (isSeamlessHiatus) {
-                        avK = tok.isApInitial ? avPeak * 0.74 : avPeak * 0.86;
-                        rdExtra = tok.isApInitial ? 0.015 : 0.005;
-                    }
-                    else {
-                        avK = isNasalOnset || isTapOnset ? avPeak * 0.84 : isFricOnset ? avPeak * 0.58 : avPeak * 0.66;
-                    }
-                }
-                else if (k === numKnots && needsCleanEnd) {
-                    // Monotonic pre-offset knot strictly after k = numKnots - 1 (eliminates PCHIP double-bounce!)
-                    const taperDt = Math.min(0.0065, stepDt * 0.48);
-                    const tTaper = tK - taperDt;
-                    if (nextHasGeminate || tok.glottalCut) {
-                        pushKnot(tTaper, {
-                            f0: f0K,
-                            av: avPeak * 0.74,
-                            rd: baseRd + tc.rdMod + f0EffortRd - 0.02,
-                            ah: 0.0,
-                            wNas: 0.0,
-                            creak: 0.0,
-                            formants: sampleFormantsAt(tTaper),
-                        });
-                        avK = 0.0;
-                        rdExtra = -0.01;
-                    }
-                    else {
-                        pushKnot(tTaper, {
-                            f0: f0K,
-                            av: avPeak * (hasNextInPhrase ? 0.44 : 0.30),
-                            rd: baseRd + tc.rdMod + f0EffortRd + (hasNextInPhrase ? 0.02 : 0.03),
-                            ah: 0.0,
-                            wNas: 0.0,
-                            creak: 0.0,
-                            formants: sampleFormantsAt(tTaper),
-                        });
-                        avK = 0.0;
-                        rdExtra = hasNextInPhrase ? 0.025 : 0.035;
-                    }
-                }
-                else if (k === numKnots) {
-                    const nextIsZeroSameAp = Boolean(nextTok && nextTok.unitType === 'cv' && nextTok.cons === 'zero' && !nextTok.isApInitial);
-                    const nextIsTap = Boolean(nextTok && nextTok.unitType === 'cv' && (nextTok.cons === 'ɾ' || nextTok.cons === 'ɾj'));
-                    avK = nextIsZeroSameAp ? avPeak * 0.86 : nextIsTap ? avPeak * 0.58 : avPeak * 0.62;
-                }
+                const avK = avOverride !== null ? avOverride : avPeak * rise * relax;
+                const bw1Hint = bwRelaxFrac > 0.01
+                    ? bwBase[0] + bwRelaxFrac * (openGlotBw1Mid * 0.84 - bwBase[0])
+                    : undefined;
+                const bw2Hint = bwRelaxFrac > 0.01
+                    ? bwBase[1] + bwRelaxFrac * (openGlotBw2Mid * 0.86 - bwBase[1])
+                    : undefined;
                 pushKnot(tK, {
                     f0: f0K,
                     av: avK,
                     rd: baseRd + tc.rdMod + f0EffortRd + rdExtra,
                     ah: 0.0,
-                    wNas: wNasK,
-                    nasZeroHz: iniNasZero,
-                    allowNasalBias: !needsCleanEnd || k < numKnots,
+                    wNas: isFinalMute ? 0.0 : wNasK,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: !isFinalMute && (!isOralVoicedObstrOnset || preNas > 0.0),
                     creak: tc.creak,
+                    bw1: bw1Hint,
+                    bw2: bw2Hint,
                     formants: sampleFormantsAt(tK),
                 });
+                return avK;
+            };
+            if (isVoicelessOnset) {
+                const dt1 = Math.min(0.0058, vowelDur * 0.10);
+                const dt2 = Math.min(0.015, vowelDur * 0.22);
+                emitJaVowelKnot(tVoicingOnset, avPeak * dbToGain(-11.0), 0.052, 0.68);
+                emitJaVowelKnot(tVoicingOnset + dt1, avPeak * dbToGain(-3.0), 0.026, 0.30);
+                emitJaVowelKnot(tVoicingOnset + dt2, avPeak * dbToGain(-0.5), 0.006, 0.0);
+            }
+            else {
+                let startAv;
+                if (isSeamlessHiatus) {
+                    startAv = tok.isApInitial
+                        ? clamp(0.5 * (prevEndAv > 0.2 ? prevEndAv : 0.72) + 0.5 * (avPeak * 0.76), 0.64, 0.82)
+                        : clamp(0.5 * (prevEndAv > 0.2 ? prevEndAv : 0.78) + 0.5 * (avPeak * 0.88), 0.72, 0.88);
+                }
+                else if (spec.type === 'glide') {
+                    startAv = clamp(avPeak * 0.88, 0.72, 0.88);
+                }
+                else if (isNasalOnset || isTapOnset) {
+                    startAv = avPeak * 0.84;
+                }
+                else {
+                    startAv = avPeak * 0.76;
+                }
+                emitJaVowelKnot(tVoicingOnset, startAv, isSeamlessHiatus && tok.isApInitial ? 0.015 : 0.006, 0.0);
+                emitJaVowelKnot(tVoicingOnset + Math.min(0.012, vowelDur * 0.18), avPeak * 0.94, 0.0, 0.0);
+            }
+            const lastOnsetKnotT = knots.length > 0 ? knots[knots.length - 1].t : tVoicingOnset;
+            const interiorFracs = tok.long
+                ? [0.14, 0.26, 0.38, 0.50, 0.62, 0.74, 0.85]
+                : [0.22, 0.38, 0.54, 0.70, 0.83];
+            for (const frac of interiorFracs) {
+                const tK = tVoicingOnset + frac * vowelDur;
+                if (tK <= lastOnsetKnotT + 0.005)
+                    continue;
+                if (needsCleanEnd && tVowelEnd - tK < 0.019)
+                    continue;
+                emitJaVowelKnot(tK, null, 0.0, 0.0);
             }
             if (needsCleanEnd) {
+                if (nextHasGeminate || tok.glottalCut) {
+                    const cutSpan = Math.min(0.011, vowelDur * 0.20);
+                    emitJaVowelKnot(tVowelEnd - cutSpan, avPeak * 0.80, -0.015, 0.0);
+                    emitJaVowelKnot(tVowelEnd - cutSpan * 0.42, avPeak * dbToGain(-10.5), -0.01, 0.0);
+                    emitJaVowelKnot(tVowelEnd, 0.0, -0.01, 0.25, true);
+                    prevEndAv = 0.0;
+                }
+                else {
+                    const offSpan = Math.min(hasNextInPhrase ? 0.015 : 0.022, vowelDur * 0.25);
+                    emitJaVowelKnot(tVowelEnd - offSpan, avPeak * dbToGain(-3.2), hasNextInPhrase ? 0.025 : 0.035, 0.16);
+                    emitJaVowelKnot(tVowelEnd - offSpan * 0.46, avPeak * dbToGain(-11.5), hasNextInPhrase ? 0.045 : 0.055, 0.40);
+                    emitJaVowelKnot(tVowelEnd - offSpan * 0.16, avPeak * dbToGain(-27.5), 0.10, 0.70, true);
+                    emitJaVowelKnot(tVowelEnd, 0.0, 0.11, 0.85, true);
+                    prevEndAv = 0.0;
+                }
                 landmarks.push(tVowelEnd);
+            }
+            else {
+                const nextIsZeroSameAp = Boolean(nextTok && nextTok.unitType === 'cv' && nextTok.cons === 'zero' && !nextTok.isApInitial);
+                const nextIsTap = Boolean(nextTok && nextTok.unitType === 'cv' && (nextTok.cons === 'ɾ' || nextTok.cons === 'ɾj'));
+                const endVoicedAv = nextIsZeroSameAp
+                    ? avPeak * 0.88
+                    : nextIsTap
+                        ? avPeak * 0.60
+                        : avPeak * 0.78;
+                prevEndAv = emitJaVowelKnot(tVowelEnd, endVoicedAv, 0.005, 0.0);
             }
             addEvent(tVowelEnd, '元音结束', `${tok.kana} 元音结束`);
             addPhone(tVoicingOnset, tVowelEnd, vowelPhoneText, 'vowel');
@@ -1648,9 +2135,11 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                         : '元音周期共振峰稳态段',
             });
             prevEndedVoiced = !needsCleanEnd;
+            prevEndedWithMoraicN = false;
             prevWasDevoiced = false;
             prevFormants = sampleFormantsAt(tVowelEnd);
             prevEndSt = evalJapanesePitchSt(tok, 1.0, prevEndSt, phrModel).st;
+            prevEndF0 = f0FromSt(prevEndSt);
         }
         syllablesGT.push({
             xmin: tSylStart,
@@ -1667,15 +2156,18 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         });
         if (!hasNextInPhrase) {
             const endPhraseF0 = prevEndSt !== null ? f0FromSt(prevEndSt) : f0Ref * 0.90;
-            pushKnot(tVowelEnd + 0.005, {
+            pushKnot(tVowelEnd + 0.006, {
                 f0: endPhraseF0,
                 av: 0.0,
                 ah: 0.0,
-                rd: baseRd + 0.02,
+                rd: baseRd + 0.08,
                 wNas: 0.0,
+                bw1: openGlotBw1Mid,
+                bw2: openGlotBw2Mid,
                 formants: prevFormants,
             });
         }
+        hasPrevInPhrase = true;
         cursor = tVowelEnd;
     }
     const totalDuration = cursor + tailSil;

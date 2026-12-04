@@ -7,5 +7,6 @@ export {
   mandarinToPinyin,
   parseCustomDictWithDiagnostics,
   type CustomDictDiagnostic,
+  type PinyinProAllItem,
   type PinyinProModule
 } from './converter.js';

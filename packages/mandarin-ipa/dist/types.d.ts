@@ -17,6 +17,8 @@ export interface SandhiConfig {
     halfThirdTone: boolean;
     yiSandhi: boolean;
     buSandhi: boolean;
+    neutralParticles: boolean;
+    reduplication: boolean;
 }
 export interface NeutralToneConfig {
     mark: NeutralToneMark;

@@ -12,6 +12,7 @@ export interface PinyinProModule {
         type: 'all';
         toneType?: 'symbol' | 'num' | 'none';
         toneSandhi?: boolean;
+        v?: boolean;
     }): PinyinProAllItem[];
     segment(text: string, options: {
         format?: number;

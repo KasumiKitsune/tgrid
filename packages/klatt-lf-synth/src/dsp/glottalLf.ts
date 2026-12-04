@@ -1,12 +1,12 @@
 /**
- * klatt-lf-synth — Deterministic PRNG, Gaussian Noise & 4x Oversampled Fant LF Glottal Source
+ * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & 4x Oversampled Fant LF Glottal Source
  */
 
 import { TWO_PI, biquadCoeffsLPF, clamp, runBiquad } from './resonators.js';
 import type { GlottalSourceOutput, GlottalSourceParams } from './types.js';
 
 // ---------------------------------------------------------------------------
-// Deterministic PRNG & Gaussian White Noise
+// Deterministic PRNG, Gaussian White Noise & Klatt `LpNoiseSource`
 // ---------------------------------------------------------------------------
 
 export function createPrng(seed = 1337): () => number {
@@ -34,6 +34,47 @@ export function generateGaussianNoise(n: number, seed: number): Float64Array {
     }
   }
   return out;
+}
+
+/**
+ * Sample-rate-invariant Klatt `klsyn88` / `chdh/klatt-syn` aerodynamic low-pass turbulence source:
+ * Matches the 10 kHz Klatt `y[n] = x[n] + 0.75 * y[n-1]` spectrum across arbitrary sample rates
+ * (`g(1000 Hz) ~= 0.423215`, `f_-3dB ~= 466.8 Hz`, smooth -6 dB/oct roll-off, zero digital white-noise hiss).
+ */
+export class LpNoiseSource {
+  private readonly rand: () => number;
+  private readonly b: number;
+  private readonly dcComp: number;
+  private y1 = 0.0;
+
+  constructor(sr: number, seed = 1337) {
+    this.rand = createPrng(seed);
+    const oldB = 0.75;
+    const f1k = 1000.0;
+    const g1k =
+      (1.0 - oldB) /
+      Math.sqrt(1.0 - 2.0 * oldB * Math.cos((TWO_PI * f1k) / 10000.0) + oldB * oldB);
+    const g2 = g1k * g1k;
+    const cosW = Math.cos((TWO_PI * Math.min(f1k, 0.42 * sr)) / sr);
+    const q = (1.0 - g2 * cosW) / Math.max(1e-12, 1.0 - g2);
+    this.b = clamp(q - Math.sqrt(Math.max(0.0, q * q - 1.0)), 0.0, 0.995);
+    this.dcComp = 1.0 - this.b;
+  }
+
+  next(): number {
+    // Sum of 4 uniform RVs -> smooth bell-shaped turbulence without outlier spikes
+    const u = this.rand() + this.rand() + this.rand() + this.rand() - 2.0;
+    const y = this.dcComp * u + this.b * this.y1;
+    this.y1 = y;
+    return y;
+  }
+
+  fill(out: Float64Array): Float64Array {
+    for (let i = 0; i < out.length; i++) {
+      out[i] = this.next();
+    }
+    return out;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -116,14 +157,14 @@ export function solveLfCycleParams(rd: number): LfCycleParams {
 
 const LF_RD_MIN = 0.5;
 const LF_RD_MAX = 2.5;
-const LF_RD_STEPS = 64; // 65 rows (step = 0.03125)
+const LF_RD_STEPS = 64;
 const LF_PHASE_N = 2048;
 let CACHED_LF_LUT: LfLut | null = null;
 
 function getLfLut(): LfLut {
   if (CACHED_LF_LUT) return CACHED_LF_LUT;
   const rows = LF_RD_STEPS + 1;
-  const stride = LF_PHASE_N + 1; // +1 guard point for wrap-around linear interpolation
+  const stride = LF_PHASE_N + 1;
   const wave = new Float64Array(rows * stride);
   const open = new Float64Array(rows * stride);
   const eTmp = new Float64Array(LF_PHASE_N);
@@ -131,11 +172,10 @@ function getLfLut(): LfLut {
   const rawRow = new Float64Array(LF_PHASE_N);
   const invN = 1.0 / LF_PHASE_N;
 
-  // Calibrated vocal-fold mucosal zipper-contact rounding (~0.30% of T0, sigma ~ 6.2 bins):
-  // Smooths >5 kHz C1 cusp buzz while keeping modal H1..H24 harmonics vivid, open, and clear,
-  // with extra return-phase silkiness on warm higher-Rd voices.
-  const kRadius = 24;
-  const kSigmaBase = 6.2;
+  // Crisp mucosal contact rounding (kSigmaBase = 2.85 on 2048-pt LUT):
+  // Preserves natural 2-4 kHz vocal-fold closure harmonics without sawtooth aliasing buzz
+  const kRadius = 14;
+  const kSigmaBase = 2.85;
   const kernel = new Float64Array(2 * kRadius + 1);
 
   for (let r = 0; r < rows; r++) {
@@ -168,7 +208,7 @@ function getLfLut(): LfLut {
       rawRow[k] = eTmp[k] - dcCoeff * wTmp[k];
     }
 
-    const sigmaBins = kSigmaBase * (0.87 + 0.25 * clamp((rd - 0.72) / 1.2, 0.0, 1.2));
+    const sigmaBins = kSigmaBase * (0.88 + 0.25 * clamp((rd - 0.72) / 1.2, 0.0, 1.2));
     const inv2Sig2 = 0.5 / (sigmaBins * sigmaBins);
     let kSum = 0.0;
     for (let m = -kRadius; m <= kRadius; m++) {
@@ -193,7 +233,6 @@ function getLfLut(): LfLut {
       const tau = k * invN;
       if (tau < te) {
         const sOpen = Math.sin(Math.PI * tau * invTe);
-        // Strictly gated to open-phase glottal orifice so closed-phase resonance remains pure
         open[rowOff + k] = sOpen > 0.0 ? Math.pow(sOpen, 1.38) : 0.0;
       } else {
         open[rowOff + k] = 0.0;
@@ -245,29 +284,28 @@ export function generateGlottalSource({
   const n = f0Arr.length;
   const os = Math.max(2, oversample | 0);
   const srOS = sr * os;
+  const invSr = 1.0 / sr;
   const invSrOS = 1.0 / srOS;
   const nOS = n * os;
   const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 620.0) : 180.0;
-  // Smooth intra-cycle parameter interpolation (~0.62 ms time constant)
   const glottalSmoothAlpha = 1.0 - Math.exp((-TWO_PI * 255.0) / srOS);
 
   const glottalOS = new Float64Array(nOS);
   const openEnvOS = new Float64Array(nOS);
+  const mod50OS = new Float64Array(nOS);
+  mod50OS.fill(1.0);
+  const periodBoundary = new Uint8Array(n);
   const { wave: lfWave, open: lfOpen, stride: lfStride } = getLfLut();
 
   const rand = createPrng(seed ^ 0x9e3779b9);
-  const driftNoise = generateGaussianNoise(n, seed ^ 0x517cc1b7);
-  const driftLP = runBiquad(driftNoise, biquadCoeffsLPF(2.4, sr), driftNoise);
-  let dSumSq = 0.0;
-  for (let i = 0; i < n; i++) dSumSq += driftLP[i] * driftLP[i];
-  const dScale = dSumSq > 1e-12 ? 0.0028 / Math.sqrt(dSumSq / n) : 0.0;
+  const flutterTimeOffset = rand() * 120.0;
 
-  // Ultra-slow (<1.7 Hz) physiological Rd contour drift — zero cycle-to-cycle vocal roughness
+  // Ultra-slow (<1.6 Hz) physiological Rd contour drift — zero cycle-to-cycle roughness
   const rdDriftNoise = generateGaussianNoise(n, seed ^ 0x7f4a7c15);
-  const rdDriftLP = runBiquad(rdDriftNoise, biquadCoeffsLPF(1.7, sr), rdDriftNoise);
+  const rdDriftLP = runBiquad(rdDriftNoise, biquadCoeffsLPF(1.6, sr), rdDriftNoise);
   let rdSumSq = 0.0;
   for (let i = 0; i < n; i++) rdSumSq += rdDriftLP[i] * rdDriftLP[i];
-  const rdDriftScale = rdSumSq > 1e-12 ? 0.0023 / Math.sqrt(rdSumSq / n) : 0.0;
+  const rdDriftScale = rdSumSq > 1e-12 ? 0.002 / Math.sqrt(rdSumSq / n) : 0.0;
 
   // Subglottal pressure slow envelope (~65 ms) for natural phrase-tail spectral tilt softening
   const avSlow = runBiquad(avArr, biquadCoeffsLPF(2.5, sr), new Float64Array(n));
@@ -275,10 +313,8 @@ export function generateGlottalSource({
   let cycleIdx = 0;
   let shimmerState = 0.0;
   let jitterState = 0.0;
-  let vibPhase = rand() * TWO_PI;
   let voicedDurSec = 0.0;
 
-  // Cycle-synchronous states updated smoothly at every glottal closure boundary
   let activeVoicing = false;
   let phase = 0.0;
   let curRdF = 24.0;
@@ -292,53 +328,50 @@ export function generateGlottalSource({
     const rdBase = rdArr[baseIdx];
     const creak = creakArr ? clamp(creakArr[baseIdx], 0.0, 1.0) : 0.0;
 
-    // Silky physiological micro-shimmer (~0.27%) & micro-jitter (~0.05%) — crystal-pure HNR
+    // Silky physiological micro-shimmer (~0.14%) & micro-jitter (~0.025%)
     const rGauss = (rand() + rand() + rand() - 1.5) * 0.88;
     shimmerState = 0.88 * shimmerState + 0.12 * rGauss;
-    const shimmer = clamp(0.0027 * shimmerState, -0.0075, 0.0075);
+    const shimmer = clamp(0.0014 * shimmerState, -0.0045, 0.0045);
 
     const jGauss = (rand() + rand() - 1.0) * 0.9;
-    jitterState = 0.86 * jitterState + 0.14 * jGauss;
-    const microJitter = clamp(0.0005 * jitterState, -0.0014, 0.0014);
+    jitterState = 0.88 * jitterState + 0.12 * jGauss;
+    const microJitter = clamp(0.00025 * jitterState, -0.0008, 0.0008);
 
-    const rdSlowDrift = clamp(rdDriftLP[baseIdx] * rdDriftScale, -0.006, 0.006);
+    const rdSlowDrift = clamp(rdDriftLP[baseIdx] * rdDriftScale, -0.005, 0.005);
 
-    const drift = driftLP[baseIdx] * dScale;
-    const vibDepth =
-      voicedDurSec > 0.095 ? 0.0024 * Math.min(1.0, (voicedDurSec - 0.095) / 0.12) : 0.0;
-    const vibMod = vibDepth * Math.sin(vibPhase);
+    // Klatt 1990 3-sine quasi-periodic physiological flutter (12.7 Hz + 7.1 Hz + 4.7 Hz)
+    const tFl = baseIdx * invSr + flutterTimeOffset;
+    const wFl = TWO_PI * tFl;
+    const klattFlutter =
+      0.00024 * (Math.sin(12.7 * wFl) + Math.sin(7.1 * wFl) + Math.sin(4.7 * wFl));
 
-    let freqMul = 1.0 + drift + microJitter + vibMod;
+    let freqMul = 1.0 + klattFlutter + microJitter;
     let ampCreak = 1.0;
 
-    // Effort-coupled spectral tilt (Subglottal pressure & vocal-fold medial compression):
-    //  - Stressed/high-effort peaks (av > 0.82): firmer vocal-fold adduction (Rd ~ -0.032)
-    //  - Phrase/syllable decrescendo tails (av < avSlow & tapering): gentler return phase (Rd ~ +0.04)
-    const f0Base = clamp(f0Arr[baseIdx], 48.0, 620.0);
     const effortFirm =
-      av > 0.82 ? -0.033 * clamp((av - 0.82) / 0.15, 0.0, 1.0) : 0.0;
+      av > 0.82 ? -0.036 * clamp((av - 0.82) / 0.15, 0.0, 1.0) : 0.0;
     const decrescendo = clamp((avSlow[baseIdx] - av - 0.012) / 0.13, 0.0, 1.0);
     const tailSoften =
       av < 0.82
-        ? 0.036 * decrescendo + 0.014 * clamp((0.75 - av) / 0.28, 0.0, 1.0) * decrescendo
+        ? 0.038 * decrescendo + 0.016 * clamp((0.75 - av) / 0.28, 0.0, 1.0) * decrescendo
         : 0.0;
     const sustainSoften =
-      voicedDurSec > 0.085 ? 0.014 * Math.min(1.0, (voicedDurSec - 0.085) / 0.12) : 0.0;
+      voicedDurSec > 0.085 ? 0.012 * Math.min(1.0, (voicedDurSec - 0.085) / 0.12) : 0.0;
 
-    // Deep bass-baritone folds (<135 Hz) maintain rich thyroarytenoid medial body closure
-    const bassClosure = -0.046 * clamp((172.0 - f0Base) / 98.0, 0.0, 1.25);
+    // Thicker male thyroarytenoid vocal-fold body (<175 Hz) maintains firmer closed quotient (~52%)
+    const bassClosure = -0.18 * clamp((205.0 - safeF0Ref) / 85.0, 0.0, 1.25);
 
     let rdEff =
       rdBase +
       effortFirm +
       tailSoften +
-      0.02 * clamp(0.98 - rdBase, 0.0, 0.35) +
+      0.018 * clamp(0.98 - rdBase, 0.0, 0.35) +
       bassClosure +
       sustainSoften +
       rdSlowDrift;
 
     if (av < 0.5) {
-      rdEff += 0.19 * (0.5 - av);
+      rdEff += 0.18 * (0.5 - av);
     }
 
     if (creak > 0.05) {
@@ -357,7 +390,7 @@ export function generateGlottalSource({
       ampCreak *
       (1.0 + shimmer) *
       Math.pow(f0Approx / safeF0Ref, 0.21) *
-      Math.pow(1.02 / rdEff, 0.17);
+      Math.pow(1.02 / rdEff, 0.19);
     cycleIdx++;
   };
 
@@ -367,12 +400,14 @@ export function generateGlottalSource({
 
     if (!activeVoicing) {
       if (av < 1e-4) {
+        periodBoundary[baseIdx] = 1;
         voicedDurSec = 0.0;
         continue;
       }
       activeVoicing = true;
       phase = 0.0;
       voicedDurSec = 0.0;
+      periodBoundary[baseIdx] = 1;
       startNewCycle(baseIdx);
       smoothRdF = curRdF;
       smoothAmpScale = curAmpScale;
@@ -381,37 +416,40 @@ export function generateGlottalSource({
     smoothRdF += glottalSmoothAlpha * (curRdF - smoothRdF);
     smoothAmpScale += glottalSmoothAlpha * (curAmpScale - smoothAmpScale);
 
-    const rIdx = Math.min(LF_RD_STEPS - 1, smoothRdF | 0);
+    const rIdx = Math.min(LF_RD_STEPS - 1, Math.max(0, smoothRdF | 0));
     const rFrac = smoothRdF - rIdx;
-    const row0 = rIdx * lfStride;
-    const row1 = row0 + lfStride;
+    const phScaled = phase * LF_PHASE_N;
+    const kIdx = phScaled | 0;
+    const kFrac = phScaled - kIdx;
 
-    const pScaled = phase * LF_PHASE_N;
-    const kIdx = pScaled | 0;
-    const kFrac = pScaled - kIdx;
+    const off0 = rIdx * lfStride + kIdx;
+    const off1 = off0 + lfStride;
 
-    const w0 = lfWave[row0 + kIdx] + kFrac * (lfWave[row0 + kIdx + 1] - lfWave[row0 + kIdx]);
-    const w1 = lfWave[row1 + kIdx] + kFrac * (lfWave[row1 + kIdx + 1] - lfWave[row1 + kIdx]);
-    const eVal = w0 + rFrac * (w1 - w0);
+    const w0 = lfWave[off0] + kFrac * (lfWave[off0 + 1] - lfWave[off0]);
+    const w1 = lfWave[off1] + kFrac * (lfWave[off1 + 1] - lfWave[off1]);
+    const sampleVal = (w0 + rFrac * (w1 - w0)) * av * smoothAmpScale;
 
-    const o0 = lfOpen[row0 + kIdx] + kFrac * (lfOpen[row0 + kIdx + 1] - lfOpen[row0 + kIdx]);
-    const o1 = lfOpen[row1 + kIdx] + kFrac * (lfOpen[row1 + kIdx + 1] - lfOpen[row1 + kIdx]);
-    const oVal = o0 + rFrac * (o1 - o0);
+    const o0 = lfOpen[off0] + kFrac * (lfOpen[off0 + 1] - lfOpen[off0]);
+    const o1 = lfOpen[off1] + kFrac * (lfOpen[off1 + 1] - lfOpen[off1]);
+    const openVal = o0 + rFrac * (o1 - o0);
 
-    glottalOS[p] = eVal * av * smoothAmpScale;
-    openEnvOS[p] = av > 1e-4 ? oVal : 0.0;
+    glottalOS[p] = sampleVal;
+    openEnvOS[p] = openVal;
+    // Klatt `Mod = 0.5`: attenuate aspiration/frication by 50% in the closed half-cycle when voiced
+    mod50OS[p] = av > 0.08 && phase >= 0.5 ? 0.5 : 1.0;
 
-    const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 620.0);
-    phase += f0Inst * invSrOS;
-    vibPhase += TWO_PI * 5.22 * invSrOS;
     if (av > 0.15) {
       voicedDurSec += invSrOS;
     } else {
       voicedDurSec = Math.max(0.0, voicedDurSec - 2.0 * invSrOS);
     }
 
+    const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 620.0);
+    phase += f0Inst * invSrOS;
+
     if (phase >= 1.0) {
       phase -= 1.0;
+      periodBoundary[baseIdx] = 1;
       if (av < 1e-4) {
         activeVoicing = false;
         phase = 0.0;
@@ -420,6 +458,7 @@ export function generateGlottalSource({
       }
     }
   }
+  if (n > 0) periodBoundary[0] = 1;
 
   const firTaps = os * 16 + 1;
   const fir = designLowpassSincFIR(firTaps, 0.472 / os);
@@ -427,6 +466,7 @@ export function generateGlottalSource({
 
   const glottal = new Float64Array(n);
   const openEnv = new Float64Array(n);
+  const glottalMod50 = new Float64Array(n);
   const invOs = 1.0 / os;
 
   for (let i = 0; i < n; i++) {
@@ -443,11 +483,14 @@ export function generateGlottalSource({
     glottal[i] = acc;
 
     let envSum = 0.0;
+    let modSum = 0.0;
     for (let k = 0; k < os; k++) {
       envSum += openEnvOS[center + k];
+      modSum += mod50OS[center + k];
     }
     openEnv[i] = envSum * invOs;
+    glottalMod50[i] = modSum * invOs;
   }
 
-  return { glottal, openEnv };
+  return { glottal, openEnv, periodBoundary, glottalMod50 };
 }

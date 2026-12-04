@@ -16,6 +16,11 @@
 
 Unlike black-box neural TTS models whose internal frame alignments must be estimated post-hoc, `klatt-lf-synth` compiles every utterance into explicit biomechanical control knots and exact acoustic landmark timestamps (`0 .. duration` with zero gaps) before synthesizing audio through a 4x-oversampled Fant LF glottal source and normal-form complex-pole Klatt vocal tract. Every stop closure, burst/release, voice onset time (VOT), nasal/lateral pole-zero coupling, tap, and devoiced vowel in the output waveform aligns deterministically with its returned `groundTruth` phone and syllable intervals—and exports directly to **16/32-bit `.wav`**, **Praat `.TextGrid`**, and **`.tsv`** files.
 
+### Highlights in v0.3.1 (Unified Klatt-LF Source-Tract Continuity & Zero-Coloration Upgrade)
+
+- **Unified `klatt-syn` / `klsyn88` Source-Tract DSP Kernel (`./dsp`)**: Pitch-synchronous parameter latching (`periodBoundary`), zero post-cascade fixed-EQ / comb-reflection coloration, unity-DC `LpFilter1(3000 Hz)` dynamic spectral tilt, sample-rate-invariant `LpNoiseSource` aerodynamic turbulence with 50% glottal-cycle modulation, Fant (1997) open-glottis `B1/B2` tracheal damping, live coarticulated parallel formant bank (`-F2..F6 + AB`) for consonants, smooth `-48 dB` oral stop-closure attenuation, and static whole-utterance active-voiced RMS normalization.
+- **Trilingual Coarticulation Continuity & dB-Domain Crossfades (`./frontends`)**: Continuous tongue formant trajectories across voiceless closures and fricatives (eliminating backward splices at `tVoicingOnset`), multi-knot linear-in-dB (`10–20 ms`) `ah/af <-> av` crossfades with soft `Rd` relaxation, and uninterrupted voiced sonorant liaisons.
+
 ### Highlights in v0.3.0 (Acoustic, Prosodic, 6-Persona & Code-Switching Overhaul)
 
 - **6 Biomechanical Human Voice Personas & Anti-Vocoder Coupling (`./dsp`)**:
@@ -104,6 +109,11 @@ const jaAudio = synthesize('音声学の研究', { lang: 'ja', devoicing: true }
 ## 中文说明
 
 `klatt-lf-synth` 是一个**零运行时依赖**、**100% 纯 TypeScript 模块化构建**的物理声道共振峰语音合成器与**毫秒级真值音素边界（Ground-Truth Alignment）引擎**，原生支持**普通话（`zh`）**、**日语（`ja`）**与**美式英语（`en`）**。
+
+### v0.3.1 统一 Klatt-LF 物理声道连续性与零染色内核升级
+
+- **统一单一声道级联+并联架构与零后置染色（`./dsp`）**：引入基音周期同步参数锁存（`periodBoundary`）、`klsyn88` 下行共振峰能量守恒缩放、零后置固定多段均衡/零梳状早反射/零 `12.7 ms` 辅音回声、`LpFilter1(3000 Hz)` 恒定直流动态频谱倾斜、`LpNoiseSource` 气动湍流源与 50% 声门开闭调制、Fant (1997) 开声门 `B1/B2` 气管阻尼耦合、实时锁定说话人 `F2..F6` 的并联辅音共振峰组，以及全句静态有声段有效值归一（彻底消除 `250 ms` 滑窗呼吸抽吸效应）。
+- **三语连续舌位轨迹与分贝域平滑交叠（`./frontends`）**：打通清闭塞/送气/擦音内部的连续舌位运动，消除 `tVoicingOnset` 处的反向跳变，采用 `10–20 ms` 分贝域线性起振/收尾与起振软 `Rd` 弛豫曲线，保持全浊响音跨词连读不断流。
 
 ### v0.3.0 声学与韵律自然度全面升级
 

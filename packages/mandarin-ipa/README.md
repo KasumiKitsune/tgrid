@@ -10,7 +10,7 @@ Phonologically accurate Mandarin Chinese (Putonghua) **Hanzi & Pinyin → IPA** 
 
 - **Dual Entrypoints / 双入口按需架构**
   - `mandarin-ipa`: Full Hanzi / Pinyin / digits / silence-tag mixed-text transcription; lazily loads optional `pinyin-pro` via dynamic `import('pinyin-pro')` only when Hanzi or verbalized digits are encountered.
-  - `mandarin-ipa/pinyin`: **Zero external dependencies** (`~10.0 KB` minified + gzipped), providing syllable parsing/formatting, multi-syllable Pinyin sandhi (`convertPinyinSequence`), erhua rhotacization, and IPA conversion.
+  - `mandarin-ipa/pinyin`: **Zero external dependencies** (`~19.2 KB` minified + gzipped), providing strict Mandarin phonotactic syllable parsing/formatting, multi-syllable Pinyin sandhi (`convertPinyinSequence`), erhua rhotacization, and IPA conversion.
 - **Three Phonetic Transcription Schools / 三套音标学派与细粒度开关**
   - `'sinological'` (赵元任/罗常培汉学派传统: `ɿ / ʅ`, `ʈʂ / ʐ`, `ɤ`, `ɡ`)
   - `'broad'` (宽式音位标音: `ɹ̩ / ɻ̩`, `tʂ / ɻ`, `po`, ASCII `g`)
@@ -23,7 +23,7 @@ Phonologically accurate Mandarin Chinese (Putonghua) **Hanzi & Pinyin → IPA** 
 - **Word-Aware Beijing Erhua / 词法感知的儿化音系**
   - Merges genuine erhua suffixes (`花儿 huār → xua˞˥˥`, `一点儿 yì diǎnr → i˥˩ tia˞˨˩˦`, `字儿 zìr → tsə˞˥˩`, `鹅儿 é'r → ɤ˞˧˥`, nasalized `-ŋr → ã˞ / ə̃˞ / ũ˞`) while keeping non-erhua words intact (`儿童 ér tóng`, `儿子 ér zi`, `女儿 nǚ ér`, `婴儿 yīng ér`).
 - **Neutral-Tone Vowel Reduction & Obstruent Voicing / 轻声央化与清塞音弱化浊化**
-  - Optional `neutralTone.reduceVowel` (`ɤ → ə`, `a / ya / wa → ɐ / jɐ / wɐ`, enabled by default).
+  - Optional `neutralTone.reduceVowel` (`ɤ → ə`, `a / ya / wa / ia / ua → ɐ / jɐ / wɐ / iɐ / uɐ`, enabled by default).
   - Optional `neutralTone.voicingInNeutral` (default `false`): voices unaspirated stops and affricates `b, d, g, j, z, zh` in neutral-tone syllables (`tone === 0`) to `[b, d, ɡ/g, dʑ/d͡ʑ, dz/d͡z, ɖʐ/ɖ͡ʐ/dʐ/d͡ʐ]`, while keeping aspirated `p, t, k, q, c, ch` voiceless aspirated.
 
 ---
@@ -64,7 +64,7 @@ await mandarinToIpa('爸爸看着我的桌子。', {
   sandhi: { halfThirdTone: true },
   neutralTone: { voicingInNeutral: true }
 });
-// => "pa˥˩ bɐ kʰan˥˩ ɖ͡ʐə wo˨˩ də ʈ͡ʂuɔ˥˥ d͡zz̩"
+// => "pa˥˩ bɐ kʰan˥˩ ɖ͡ʐə wɔ˨˩ də ʈ͡ʂuɔ˥˥ d͡zz̩"
 
 // Rich structured output with syllable units, character offsets & polyphone candidates
 const res = await convertMandarinText('银行2026年 <pau> 花儿开了', {
@@ -122,7 +122,7 @@ All high-level functions (`mandarinToIpa`, `mandarinToPinyin`, `convertMandarinT
 | `ipaToneStyle` | `'chao-contour' \| 'chao-single' \| 'superscript' \| 'digits' \| 'none'` | `'chao-contour'` | Tone notation (`˥˥`, `˥`, `⁵⁵`, `55`, or none) |
 | `pinyinFormat` | `'tone-marks' \| 'tone-numbers' \| 'tone-numbers-v' \| 'toneless'` | `'tone-marks'` | Formatted Pinyin style (`lǜ`, `lü4`, `lv4`, `lü`) |
 | `erhua` | `'auto' \| 'off'` | `'auto'` | Word-aware Beijing erhua merging in Hanzi mode |
-| `zeroInitial` | `'bare' \| 'glottal'` | `'bare'` | Prepend `ʔ` on zero-initial `a/o/e/ê` finals (`ʔan˥˥`) |
+| `zeroInitial` | `'bare' \| 'glottal'` | `'bare'` | Prepend `ʔ` on zero-initial `a/o/e/ê/er` finals (`ʔan˥˥`, `ʔɚ˧˥`) |
 | `punctuationMode` | `'ignore' \| 'attach-prev' \| 'keep'` | `'ignore'` | Punctuation handling in output tokens |
 | `digitMode` | `'verbalize' \| 'keep'` | `'verbalize'` | Verbalize Arabic digits to Chinese numerals in Hanzi mode |
 | `latinInIpa` | `'keep' \| 'skip'` | `'keep'` | Keep or omit non-Pinyin Latin tokens (e.g. `F0`, `VOT`) in IPA |
@@ -130,12 +130,14 @@ All high-level functions (`mandarinToIpa`, `mandarinToPinyin`, `convertMandarinT
 | `sandhi.halfThirdTone` | `boolean` | `false` | Output half-third `˨˩` / `²¹` / `21` before non-T3 syllables |
 | `sandhi.yiSandhi` | `boolean` | `true` | Morphological `一` sandhi (Hanzi mode) |
 | `sandhi.buSandhi` | `boolean` | `true` | Morphological `不` sandhi (Hanzi mode) |
+| `sandhi.neutralParticles` | `boolean` | `true` | Lexical particle & aspectual neutralization (`的/地/得/了/着/过/吧/吗/呢/啊`) |
+| `sandhi.reduplication` | `boolean` | `true` | Reduplication tone sandhi (`AA`, `AA+儿`, `ABB`, `AABB`, `ABAB`) |
 | `neutralTone.mark` | `'none' \| 'dot' \| 'zero'` | `'none'` | Neutral tone suffix (`꜋/꜊/꜉/꜌`, `·`, `0` / `⁰`) |
-| `neutralTone.reduceVowel` | `boolean` | `true` | Centralize neutral `e → ə` and `a/ya/wa → ɐ/jɐ/wɐ` |
+| `neutralTone.reduceVowel` | `boolean` | `true` | Centralize neutral `e → ə` and `a/ya/wa/ia/ua → ɐ/jɐ/wɐ/iɐ/uɐ` |
 | `neutralTone.voicingInNeutral` | `boolean` | `false` | Voice unaspirated `b/d/g/j/z/zh` in neutral tone (`tone === 0`) |
 | `ipaGranular` | `Partial<IpaGranularConfig>` | *(per preset)* | Override `apicalVowel`, `rInitial`, `retroflex`, `tieBar`, `narrowVowels`, `scriptG` |
 | `customDict` | `Record<string, string>` | `{}` | Longest-match word Pinyin overrides (supports 2-char erhua like `{ 花儿: 'huār' }`) |
-| `polyphoneOverrides` | `Map \| Record` | `undefined` | Per-occurrence character reading override (`"charIndex"` or `"intervalIndex:charIndex"`) |
+| `polyphoneOverrides` | `Map \| Record` | `undefined` | Per-occurrence character reading override (`"charIndex"` when `intervalIndex === 0`, or `"intervalIndex:charIndex"` for any interval) |
 
 ---
 
@@ -170,18 +172,18 @@ All high-level functions (`mandarinToIpa`, `mandarinToPinyin`, `convertMandarinT
 
 ## Bundle Size / 打包体积数据
 
-Measured directly on the compiled ESM output in `dist/` using `terser --module --compress --mangle` and `gzip -9` (excluding optional peer dependency `pinyin-pro`, which is dynamically imported on demand only in Hanzi mode):
+Measured directly on the compiled ESM output in `dist/` using `esbuild` minification and `gzip -9` (excluding optional peer dependency `pinyin-pro`, which is dynamically imported on demand only in Hanzi mode):
 
-| Entrypoint / Module | Raw Size (`dist/`) | `terser` Minified | `terser` + `gzip -9` | External Dependencies |
+| Entrypoint / Module | Raw Size (`dist/`) | Minified (`esbuild`) | Minified + `gzip -9` | External Dependencies |
 | --- | ---: | ---: | ---: | --- |
-| **`mandarin-ipa/pinyin`** *(complete reachable graph: 4 ESM modules)* | **61,072 B (59.64 KB)** | **28,699 B (28.03 KB)** | **10,209 B (9.97 KB)** | **0 (Zero-dep)** |
-| **`mandarin-ipa`** *(complete reachable graph: 6 ESM modules)* | **97,338 B (95.06 KB)** | **41,649 B (40.67 KB)** | **14,145 B (13.81 KB)** | Optional lazy `pinyin-pro` |
-| `dist/types.js` | 3,712 B (3.62 KB) | 2,333 B (2.28 KB) | 724 B (0.71 KB) | — |
-| `dist/ipaRules.js` | 18,752 B (18.31 KB) | 10,105 B (9.87 KB) | 3,700 B (3.61 KB) | — |
-| `dist/sandhi.js` | 19,251 B (18.80 KB) | 8,163 B (7.97 KB) | 3,558 B (3.47 KB) | — |
-| `dist/pinyin.js` *(subpath entry module)* | 19,357 B (18.90 KB) | 8,098 B (7.91 KB) | 2,774 B (2.71 KB) | — |
-| `dist/converter.js` *(Hanzi & mixed-text engine)* | 36,084 B (35.24 KB) | 12,782 B (12.48 KB) | 4,943 B (4.83 KB) | Dynamic `import('pinyin-pro')` |
-| `dist/index.js` *(main re-export entry)* | 182 B (0.18 KB) | 168 B (0.16 KB) | 144 B (0.14 KB) | — |
+| **`mandarin-ipa/pinyin`** *(complete reachable graph: 4 ESM modules)* | **123,105 B (120.22 KB)** | **63,426 B (61.94 KB)** | **19,617 B (19.16 KB)** | **0 (Zero-dep)** |
+| **`mandarin-ipa`** *(complete reachable graph: 6 ESM modules)* | **178,366 B (174.19 KB)** | **85,425 B (83.42 KB)** | **26,556 B (25.93 KB)** | Optional lazy `pinyin-pro` |
+| `dist/types.js` | 4,508 B (4.40 KB) | 2,452 B (2.39 KB) | 853 B (0.83 KB) | — |
+| `dist/ipaRules.js` | 26,111 B (25.50 KB) | 15,854 B (15.48 KB) | 4,430 B (4.33 KB) | — |
+| `dist/sandhi.js` | 56,642 B (55.31 KB) | 31,638 B (30.90 KB) | 9,746 B (9.52 KB) | — |
+| `dist/pinyin.js` *(subpath entry module)* | 35,844 B (35.00 KB) | 13,482 B (13.17 KB) | 4,753 B (4.64 KB) | — |
+| `dist/converter.js` *(Hanzi & mixed-text engine)* | 55,079 B (53.79 KB) | 21,649 B (21.14 KB) | 7,846 B (7.66 KB) | Dynamic `import('pinyin-pro')` |
+| `dist/index.js` *(main re-export entry)* | 182 B (0.18 KB) | 350 B (0.34 KB) | 193 B (0.19 KB) | — |
 
 ---
 

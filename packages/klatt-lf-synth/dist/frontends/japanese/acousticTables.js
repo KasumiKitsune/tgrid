@@ -87,6 +87,44 @@ const RAW_CONSONANT_SPECS_FEMALE = {
         locusWeight: 0.72,
         transSec: 0.040,
     },
+    p_e: {
+        type: 'stop_voiceless',
+        phoneLabel: 'p',
+        closureSec: 0.044,
+        burstSec: 0.006,
+        votSec: 0.023,
+        ahLevel: 0.22,
+        locus: [246, 1340, 2740, 3990],
+        bp: [360, 2850],
+        peaks: [880, 1940],
+        bw: [320, 560],
+        hpStages: 1,
+        softLpHz: 3180,
+        stepMix: 0.40,
+        burstAmp: 0.246,
+        onsetRd: 0.99,
+        locusWeight: 0.70,
+        transSec: 0.038,
+    },
+    p_o: {
+        type: 'stop_voiceless',
+        phoneLabel: 'p',
+        closureSec: 0.044,
+        burstSec: 0.006,
+        votSec: 0.021,
+        ahLevel: 0.22,
+        locus: [244, 790, 2500, 3880],
+        bp: [340, 2650],
+        peaks: [740, 1620],
+        bw: [310, 540],
+        hpStages: 1,
+        softLpHz: 2980,
+        stepMix: 0.42,
+        burstAmp: 0.248,
+        onsetRd: 0.99,
+        locusWeight: 0.66,
+        transSec: 0.036,
+    },
     pj: {
         type: 'stop_voiceless',
         phoneLabel: 'pʲ',
@@ -287,6 +325,46 @@ const RAW_CONSONANT_SPECS_FEMALE = {
         onsetRd: 0.94,
         locusWeight: 0.76,
         transSec: 0.040,
+    },
+    b_e: {
+        type: 'stop_voiced',
+        phoneLabel: 'b',
+        closureSec: 0.038,
+        burstSec: 0.006,
+        votSec: 0.007,
+        voicedStop: 0.90,
+        voiceBarAv: 0.28,
+        locus: [236, 1320, 2730, 3990],
+        bp: [340, 2580],
+        peaks: [830, 1840],
+        bw: [320, 540],
+        hpStages: 1,
+        softLpHz: 2820,
+        stepMix: 0.34,
+        burstAmp: 0.208,
+        onsetRd: 0.94,
+        locusWeight: 0.74,
+        transSec: 0.038,
+    },
+    b_o: {
+        type: 'stop_voiced',
+        phoneLabel: 'b',
+        closureSec: 0.038,
+        burstSec: 0.006,
+        votSec: 0.007,
+        voicedStop: 0.90,
+        voiceBarAv: 0.28,
+        locus: [234, 780, 2490, 3880],
+        bp: [310, 2350],
+        peaks: [710, 1540],
+        bw: [310, 520],
+        hpStages: 1,
+        softLpHz: 2600,
+        stepMix: 0.36,
+        burstAmp: 0.212,
+        onsetRd: 0.94,
+        locusWeight: 0.70,
+        transSec: 0.036,
     },
     bj: {
         type: 'stop_voiced',
@@ -693,6 +771,30 @@ const RAW_CONSONANT_SPECS_FEMALE = {
         locusWeight: 0.52,
         transSec: 0.038,
     },
+    m_i: {
+        type: 'nasal',
+        phoneLabel: 'm',
+        holdSec: 0.058,
+        holdAv: 0.76,
+        wNas: 0.92,
+        nasZeroHz: 860,
+        locus: [280, 1520, 2820, 4010],
+        onsetRd: 1.01,
+        locusWeight: 0.58,
+        transSec: 0.040,
+    },
+    m_o: {
+        type: 'nasal',
+        phoneLabel: 'm',
+        holdSec: 0.058,
+        holdAv: 0.76,
+        wNas: 0.92,
+        nasZeroHz: 780,
+        locus: [288, 920, 2500, 3890],
+        onsetRd: 1.01,
+        locusWeight: 0.50,
+        transSec: 0.036,
+    },
     mj: {
         type: 'nasal',
         phoneLabel: 'mʲ',
@@ -830,10 +932,31 @@ export function selectConsonantSpecKey(cons, vowel) {
             return 'g_o';
         return 'g';
     }
-    if (cons === 'p' && vowel === 'i')
-        return 'p_i';
-    if (cons === 'b' && vowel === 'i')
-        return 'b_i';
+    if (cons === 'p') {
+        if (vowel === 'i')
+            return 'p_i';
+        if (vowel === 'e')
+            return 'p_e';
+        if (vowel === 'o')
+            return 'p_o';
+        return 'p';
+    }
+    if (cons === 'b') {
+        if (vowel === 'i')
+            return 'b_i';
+        if (vowel === 'e')
+            return 'b_e';
+        if (vowel === 'o')
+            return 'b_o';
+        return 'b';
+    }
+    if (cons === 'm') {
+        if (vowel === 'i')
+            return 'm_i';
+        if (vowel === 'o')
+            return 'm_o';
+        return 'm';
+    }
     if (cons === 'ɾ' && vowel === 'i')
         return 'ɾ_i';
     return cons;

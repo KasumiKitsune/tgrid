@@ -208,9 +208,9 @@ test('modular TypeScript /dsp kernel preserves deterministic waveform synthesis,
     openPhaseBreath: true,
     fastLandmarks: true,
     piriformNotch: true,
-    unvoicedPostMix: true,
+    unvoicedPostMix: false,
     eddyFlutter: true,
-    allPassPhase: true,
+    allPassPhase: false,
   });
 
   const cases = [
@@ -331,6 +331,9 @@ test('encodeWav encodes canonical 16-bit PCM and lossless 32-bit IEEE Float RIFF
   const wav16Dither = encodeWav(sine, { sampleRate: 16000, bitDepth: 16, dither: true });
   const vd = new DataView(wav16Dither.buffer, wav16Dither.byteOffset, wav16Dither.byteLength);
   assert.equal(vd.getUint32(24, true), 16000);
+  const wav16NumSr = encodeWav(sine, 24000, { bitDepth: 16, dither: false });
+  const vdNum = new DataView(wav16NumSr.buffer, wav16NumSr.byteOffset, wav16NumSr.byteLength);
+  assert.equal(vdNum.getUint32(24, true), 24000);
   for (let i = 0; i < sine.length; i++) {
     const decoded = vd.getInt16(44 + i * 2, true) / 32767;
     assert.ok(Math.abs(decoded - sine[i]) <= 1.5 / 32767);

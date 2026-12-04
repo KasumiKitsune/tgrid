@@ -819,11 +819,11 @@ test('Lexical 得/吧 retain full tones and 一两个/一两天 apply 一 sandhi
   assert.equal((await convertMandarinText('一二三', cfg)).pinyinText, 'yī èr sān');
 });
 
-test('er+erhua maps to ɚ˞ and neutral ya/wa reduce to jɐ/wɐ', async () => {
+test('er+erhua maps to single-rhotic ɚ and neutral ya/wa reduce to jɐ/wɐ', async () => {
   const cfg = createDefaultMandarinConfig();
   const opts = buildIpaOptionsFromConfig(cfg);
 
-  assert.equal(pinyinSyllableToIpa('er2r', opts), 'ɚ˞˧˥');
+  assert.equal(pinyinSyllableToIpa('er2r', opts), 'ɚ˧˥');
 
   const haoya = await convertMandarinText('好呀', cfg);
   assert.equal(haoya.pinyinText, 'hǎo ya');
@@ -1084,4 +1084,87 @@ test('neutralTone.voicingInNeutral defaults safely for legacy configs and output
     ipaTier.intervals.map((iv) => iv.text),
     ['ʈʂɤ˥˩', 'ɡə', 'ʈʂuo˥˥', 'dzɿ', 'ʂʅ˧˥', 'tʰou']
   );
+});
+
+test('SandhiConfig neutralParticles & reduplication default to true, P1-21 per-role acoustic cuts align latinInIpa=skip, and P2-9 respects interval-0 plain overrides', async () => {
+  assert.equal(DEFAULT_MANDARIN_CONFIG.sandhi.neutralParticles, true);
+  assert.equal(DEFAULT_MANDARIN_CONFIG.sandhi.reduplication, true);
+  const legacySandhiCfg = createDefaultMandarinConfig({
+    sandhi: { thirdTone: false, halfThirdTone: false, yiSandhi: true, buSandhi: true }
+  });
+  assert.equal(legacySandhiCfg.sandhi.neutralParticles, true);
+  assert.equal(legacySandhiCfg.sandhi.reduplication, true);
+
+  // P1-21: acousticCutsByRole prevents silent weighted fallback when Pinyin (3 units) & IPA (2 units) differ
+  const mixedTg = {
+    name: 'mixed_latin.TextGrid',
+    xmin: 0,
+    xmax: 1.2,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'hanzi',
+        xmin: 0,
+        xmax: 1.2,
+        intervals: [{ xmin: 0, xmax: 1.2, text: '测F0好' }],
+        points: []
+      }
+    ]
+  };
+  const acCfg = createDefaultMandarinConfig({
+    sourceTierIndex: 0,
+    alignMode: 'split-acoustic',
+    generatePinyin: true,
+    generateIpa: true,
+    latinInIpa: 'skip'
+  });
+  const acPlan = await buildMandarinConversionPlan(mixedTg, acCfg, {
+    acousticCutsByRole: {
+      pinyin: new Map([[0, [0.35, 0.72]]]),
+      ipa: new Map([[0, [0.55]]])
+    }
+  });
+  const acProd = produceTgMutation(mixedTg, (draft, ctx) =>
+    applyMandarinConversionPlan(draft, ctx, acPlan)
+  );
+  const pyTier = acProd.nextTg.tiers[1];
+  const ipaTier = acProd.nextTg.tiers[2];
+  assert.equal(validateContiguousTiling(pyTier).ok, true);
+  assert.equal(validateContiguousTiling(ipaTier).ok, true);
+  assert.deepEqual(pyTier.intervals, [
+    { xmin: 0, xmax: 0.35, text: 'cè' },
+    { xmin: 0.35, xmax: 0.72, text: 'F0' },
+    { xmin: 0.72, xmax: 1.2, text: 'hǎo' }
+  ]);
+  assert.deepEqual(ipaTier.intervals, [
+    { xmin: 0, xmax: 0.55, text: 'tsʰɤ˥˩' },
+    { xmin: 0.55, xmax: 1.2, text: 'xau˨˩˦' }
+  ]);
+
+  // P2-9: Multi-interval phrase grouping respects plain "charIndex" override on intervalIndex === 0
+  const phraseTg = {
+    name: 'phrase_ov.TextGrid',
+    xmin: 0,
+    xmax: 1.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'hanzi',
+        xmin: 0,
+        xmax: 1.0,
+        intervals: [
+          { xmin: 0.0, xmax: 0.5, text: '银行' },
+          { xmin: 0.5, xmax: 1.0, text: '门' }
+        ],
+        points: []
+      }
+    ]
+  };
+  const ovPlan = await buildMandarinConversionPlan(
+    phraseTg,
+    createDefaultMandarinConfig({ sourceTierIndex: 0, generateIpa: false }),
+    { polyphoneOverrides: { '1': 'xíng' } }
+  );
+  assert.equal(ovPlan.rows[0].pinyinText, 'yín xíng');
+  assert.equal(ovPlan.rows[1].pinyinText, 'mén');
 });

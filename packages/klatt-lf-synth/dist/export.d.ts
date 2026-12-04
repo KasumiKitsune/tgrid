@@ -67,7 +67,7 @@ export interface TsvExportOptions {
  * and supports `bitDepth = 32` (IEEE 754 Float32, format code `3`) for lossless
  * scientific preservation.
  */
-export declare function encodeWav(pcm: Float32Array | Float64Array | ArrayLike<number>, options?: WavEncodeOptions): Uint8Array;
+export declare function encodeWav(pcm: Float32Array | Float64Array | ArrayLike<number>, optionsOrSampleRate?: WavEncodeOptions | number, maybeOptions?: Omit<WavEncodeOptions, 'sampleRate'>): Uint8Array;
 /**
  * Serialize a `groundTruth` timeline into a standard Praat UTF-8 Long Text `.TextGrid`.
  */

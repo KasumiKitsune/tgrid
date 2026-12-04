@@ -1,14 +1,10 @@
+function normalizeIpaPreset(preset) {
+    return preset === 'sinological' || preset === 'broad' || preset === 'strict'
+        ? preset
+        : 'sinological';
+}
 export function getPresetIpaGranular(preset) {
     switch (preset) {
-        case 'sinological':
-            return {
-                apicalVowel: 'sinological',
-                rInitial: 'ʐ',
-                retroflex: 'ʈʂ',
-                tieBar: false,
-                narrowVowels: false,
-                scriptG: true
-            };
         case 'broad':
             return {
                 apicalVowel: 'strict-approximant',
@@ -27,9 +23,26 @@ export function getPresetIpaGranular(preset) {
                 narrowVowels: true,
                 scriptG: true
             };
+        case 'sinological':
+        default:
+            return {
+                apicalVowel: 'sinological',
+                rInitial: 'ʐ',
+                retroflex: 'ʈʂ',
+                tieBar: false,
+                narrowVowels: false,
+                scriptG: true
+            };
     }
 }
-export const DEFAULT_MANDARIN_CONFIG = {
+function deepFreezeConfig(config) {
+    Object.freeze(config.sandhi);
+    Object.freeze(config.neutralTone);
+    Object.freeze(config.ipaGranular);
+    Object.freeze(config.customDict);
+    return Object.freeze(config);
+}
+export const DEFAULT_MANDARIN_CONFIG = deepFreezeConfig({
     pinyinFormat: 'tone-marks',
     ipaPreset: 'sinological',
     ipaToneStyle: 'chao-contour',
@@ -37,7 +50,9 @@ export const DEFAULT_MANDARIN_CONFIG = {
         thirdTone: true,
         halfThirdTone: false,
         yiSandhi: true,
-        buSandhi: true
+        buSandhi: true,
+        neutralParticles: true,
+        reduplication: true
     },
     erhua: 'auto',
     neutralTone: {
@@ -51,9 +66,9 @@ export const DEFAULT_MANDARIN_CONFIG = {
     digitMode: 'verbalize',
     latinInIpa: 'keep',
     customDict: {}
-};
+});
 export function createDefaultMandarinConfig(overrides) {
-    const preset = overrides?.ipaPreset ?? DEFAULT_MANDARIN_CONFIG.ipaPreset;
+    const preset = normalizeIpaPreset(overrides?.ipaPreset ?? DEFAULT_MANDARIN_CONFIG.ipaPreset);
     const presetGranular = getPresetIpaGranular(preset);
     return {
         pinyinFormat: overrides?.pinyinFormat ?? DEFAULT_MANDARIN_CONFIG.pinyinFormat,
@@ -63,7 +78,9 @@ export function createDefaultMandarinConfig(overrides) {
             thirdTone: overrides?.sandhi?.thirdTone ?? DEFAULT_MANDARIN_CONFIG.sandhi.thirdTone,
             halfThirdTone: overrides?.sandhi?.halfThirdTone ?? DEFAULT_MANDARIN_CONFIG.sandhi.halfThirdTone,
             yiSandhi: overrides?.sandhi?.yiSandhi ?? DEFAULT_MANDARIN_CONFIG.sandhi.yiSandhi,
-            buSandhi: overrides?.sandhi?.buSandhi ?? DEFAULT_MANDARIN_CONFIG.sandhi.buSandhi
+            buSandhi: overrides?.sandhi?.buSandhi ?? DEFAULT_MANDARIN_CONFIG.sandhi.buSandhi,
+            neutralParticles: overrides?.sandhi?.neutralParticles ?? DEFAULT_MANDARIN_CONFIG.sandhi.neutralParticles,
+            reduplication: overrides?.sandhi?.reduplication ?? DEFAULT_MANDARIN_CONFIG.sandhi.reduplication
         },
         erhua: overrides?.erhua ?? DEFAULT_MANDARIN_CONFIG.erhua,
         neutralTone: {
@@ -84,6 +101,8 @@ export function createDefaultMandarinConfig(overrides) {
         punctuationMode: overrides?.punctuationMode ?? DEFAULT_MANDARIN_CONFIG.punctuationMode,
         digitMode: overrides?.digitMode ?? DEFAULT_MANDARIN_CONFIG.digitMode,
         latinInIpa: overrides?.latinInIpa ?? DEFAULT_MANDARIN_CONFIG.latinInIpa,
-        customDict: overrides?.customDict ? { ...overrides.customDict } : {}
+        customDict: overrides?.customDict && typeof overrides.customDict === 'object'
+            ? { ...overrides.customDict }
+            : {}
     };
 }

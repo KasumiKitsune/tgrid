@@ -1,3 +1,4 @@
+const dbToGain = (db) => Math.pow(10.0, db / 20.0);
 /**
  * klatt-lf-synth — English Utterance Acoustic Trajectory & Ground-Truth Compiler
  *
@@ -180,7 +181,7 @@ export function compileEnglishUtterance(input, overrides = {}) {
     const pushKnot = (t, props) => {
         const f = props.formants;
         knots.push({
-            t,
+            t: Math.max(knots.length > 0 ? knots[knots.length - 1].t + 1e-4 : 0.0, t),
             f0: props.f0 ?? f0Ref,
             av: clamp(props.av ?? 0.0, 0.0, 1.15),
             rd: clamp((props.rd ?? baseRd) + rdBias, 0.55, 2.45),
@@ -459,14 +460,21 @@ export function compileEnglishUtterance(input, overrides = {}) {
         const consAmpMul = isUnstressed ? 0.78 : 1.0;
         let tSylStart = null;
         let onsetF0Boost = 1.0;
+        let handoffVowelFrac = 0.0;
+        let onsetAhCarry = 0.0;
+        const openGlotBw1 = (isMale ? 200.0 : 220.0) * profile.bwScale[0];
+        const openGlotBw2 = (isMale ? 152.0 : 168.0) * profile.bwScale[1];
+        const hasPrevSylInPhrase = Boolean(prevTok && prevTok.kind === 'syllable');
         let lastOnsetSpec = null;
         let lastOnsetLocus = firstVForm;
         let breathyVowelOnsetFromH = false;
         let linkedFromVoiced = false;
         let hiatusVowelLink = false;
         const anchorSilenceIfNeeded = (tAnchor, form) => {
-            if (!prevEndedVoiced) {
-                pushKnot(Math.max(0.002, tAnchor - 0.004), {
+            const lastT = knots.length > 0 ? knots[knots.length - 1].t : -1.0;
+            const tPre = Math.max(0.002, tAnchor - 0.004);
+            if (!prevEndedVoiced && !hasPrevSylInPhrase && tPre > lastT + 0.002) {
+                pushKnot(tPre, {
                     f0: f0SylStart,
                     av: 0.0,
                     ah: 0.0,
@@ -536,6 +544,17 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: 0.0,
                         ah: 0.0,
                         rd: spec.onsetRd,
+                        bw1: openGlotBw1 * 0.88,
+                        bw2: openGlotBw2 * 0.90,
+                        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.24) : blendFormants(locusForm, nextTargetForm, 0.05),
+                    });
+                    pushKnot(tCl0 + clDur * 0.52, {
+                        f0: f0SylStart * 1.016,
+                        av: 0.0,
+                        ah: 0.0,
+                        rd: spec.onsetRd,
+                        bw1: openGlotBw1 * 0.92,
+                        bw2: openGlotBw2 * 0.92,
                         formants: locusForm,
                     });
                     pushKnot(tRel - 0.002, {
@@ -543,7 +562,9 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: 0.0,
                         ah: 0.0,
                         rd: spec.onsetRd,
-                        formants: locusForm,
+                        bw1: openGlotBw1,
+                        bw2: openGlotBw2,
+                        formants: blendFormants(locusForm, nextTargetForm, 0.16),
                     });
                     const bPeak1 = spec.velar
                         ? clamp(locusForm[1] * 1.06, 1100 * consFreqScale, 2450 * consFreqScale)
@@ -584,12 +605,15 @@ export function compileEnglishUtterance(input, overrides = {}) {
                             endFloor: 0.14,
                         });
                     }
-                    // Lips/tongue open rapidly into upcoming vowel posture during [pʰ, tʰ, kʰ] aspiration
+                    handoffVowelFrac = 0.78;
+                    onsetAhCarry = ahLevel * 0.20 * consAmpMul;
                     pushKnot(tRel + burstDur * 0.7, {
                         f0: f0SylStart * 1.032,
                         av: 0.0,
                         ah: ahLevel * consAmpMul,
                         rd: 1.48,
+                        bw1: openGlotBw1,
+                        bw2: openGlotBw2,
                         formants: blendFormants(locusForm, nextTargetForm, 0.28),
                     });
                     pushKnot(tRel + (tVoi - tRel) * 0.50, {
@@ -597,14 +621,18 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: 0.0,
                         ah: ahLevel * 0.88 * consAmpMul,
                         rd: 1.42,
-                        formants: blendFormants(locusForm, nextTargetForm, 0.58),
+                        bw1: openGlotBw1,
+                        bw2: openGlotBw2,
+                        formants: blendFormants(locusForm, nextTargetForm, 0.56),
                     });
-                    pushKnot(tVoi - 0.003, {
+                    pushKnot(tVoi - 0.0025, {
                         f0: f0SylStart * 1.020,
                         av: 0.0,
-                        ah: ahLevel * 0.46 * consAmpMul,
+                        ah: ahLevel * 0.44 * consAmpMul,
                         rd: 1.28,
-                        formants: blendFormants(locusForm, nextTargetForm, 0.82),
+                        bw1: openGlotBw1 * 0.88,
+                        bw2: openGlotBw2 * 0.90,
+                        formants: blendFormants(locusForm, nextTargetForm, handoffVowelFrac),
                     });
                     landmarks.push(tCl0, tRel, tVoi);
                     addEvent(tRel, '除阻', `${spec.ipa} 除阻`);
@@ -672,13 +700,15 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         voicedStop: 0.0,
                         formants: locusForm,
                     });
+                    handoffVowelFrac = 0.30;
+                    onsetAhCarry = isIntervocalicTap ? 0.0 : 0.025;
                     pushKnot(tVoi - 0.002, {
                         f0: f0SylStart * 1.015,
                         av: isIntervocalicTap ? 0.50 : 0.0,
                         ah: isIntervocalicTap ? 0.02 : 0.06,
                         rd: spec.onsetRd,
                         voicedStop: 0.0,
-                        formants: blendFormants(locusForm, nextTargetForm, 0.26),
+                        formants: blendFormants(locusForm, nextTargetForm, handoffVowelFrac),
                     });
                     const bPeak1 = spec.velar
                         ? clamp(locusForm[1] * 1.06, 1100 * consFreqScale, 2450 * consFreqScale)
@@ -907,8 +937,19 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         });
                     }
                     else {
+                        handoffVowelFrac = 0.54;
+                        onsetAhCarry = ahLevel * 0.18 * consAmpMul;
                         pushKnot(tCl0 + 0.002, {
                             f0: f0SylStart,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: spec.onsetRd,
+                            bw1: openGlotBw1 * 0.88,
+                            bw2: openGlotBw2 * 0.90,
+                            formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.24) : locusForm,
+                        });
+                        pushKnot(tCl0 + clDur * 0.52, {
+                            f0: f0SylStart * 1.012,
                             av: 0.0,
                             ah: 0.0,
                             rd: spec.onsetRd,
@@ -919,21 +960,27 @@ export function compileEnglishUtterance(input, overrides = {}) {
                             av: 0.0,
                             ah: 0.0,
                             rd: spec.onsetRd,
-                            formants: locusForm,
+                            bw1: openGlotBw1,
+                            bw2: openGlotBw2,
+                            formants: blendFormants(locusForm, nextTargetForm, 0.14),
                         });
                         pushKnot(tRel + fricDur * 0.65, {
                             f0: f0SylStart * 1.02,
                             av: 0.0,
                             ah: ahLevel * 0.55 * consAmpMul,
                             rd: 1.44,
-                            formants: locusForm,
+                            bw1: openGlotBw1,
+                            bw2: openGlotBw2,
+                            formants: blendFormants(locusForm, nextTargetForm, 0.34),
                         });
-                        pushKnot(tEnd - 0.003, {
+                        pushKnot(tEnd - 0.0025, {
                             f0: f0SylStart * 1.02,
                             av: 0.0,
                             ah: ahLevel * 0.48 * consAmpMul,
                             rd: 1.30,
-                            formants: blendFormants(locusForm, nextTargetForm, 0.50),
+                            bw1: openGlotBw1 * 0.88,
+                            bw2: openGlotBw2 * 0.90,
+                            formants: blendFormants(locusForm, nextTargetForm, handoffVowelFrac),
                         });
                     }
                     consonants.push({
@@ -1049,26 +1096,43 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         });
                     }
                     else {
+                        handoffVowelFrac = 0.40;
+                        onsetAhCarry = (spec.ahRelease ?? 0.08) * 0.42 * fricAmpScale;
                         pushKnot(t0 + 0.004, {
                             f0: f0SylStart,
                             av: 0.0,
                             ah: 0.0,
                             rd: spec.onsetRd,
-                            formants: locusForm,
+                            bw1: openGlotBw1 * 0.88,
+                            bw2: openGlotBw2 * 0.90,
+                            formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.24) : blendFormants(locusForm, nextTargetForm, 0.06),
                         });
-                        pushKnot(t1 - 0.016, {
+                        pushKnot(t0 + fricDur * 0.44, {
+                            f0: f0SylStart * 1.008,
+                            av: 0.0,
+                            ah: (spec.ahRelease ?? 0.08) * 0.35 * fricAmpScale,
+                            rd: 1.22,
+                            bw1: openGlotBw1,
+                            bw2: openGlotBw2,
+                            formants: blendFormants(locusForm, nextTargetForm, 0.18),
+                        });
+                        pushKnot(Math.max(t0 + fricDur * 0.68, t1 - 0.016), {
                             f0: f0SylStart * 1.015,
                             av: 0.0,
                             ah: (spec.ahRelease ?? 0.08) * 0.72 * fricAmpScale,
                             rd: 1.24,
-                            formants: blendFormants(locusForm, nextTargetForm, 0.20),
+                            bw1: openGlotBw1,
+                            bw2: openGlotBw2,
+                            formants: blendFormants(locusForm, nextTargetForm, 0.28),
                         });
-                        pushKnot(t1 - 0.003, {
+                        pushKnot(t1 - 0.0025, {
                             f0: f0SylStart * 1.02,
                             av: 0.0,
                             ah: (spec.ahRelease ?? 0.08) * fricAmpScale,
                             rd: spec.onsetRd,
-                            formants: blendFormants(locusForm, nextTargetForm, 0.36),
+                            bw1: openGlotBw1 * 0.88,
+                            bw2: openGlotBw2 * 0.90,
+                            formants: blendFormants(locusForm, nextTargetForm, handoffVowelFrac),
                         });
                     }
                     const nextIsStop = cIdx + 1 < onsetLen && ['P', 'T', 'K'].includes(sylOnset[cIdx + 1]);
@@ -1135,6 +1199,8 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: intervocalic ? 0.18 : 0.0,
                         ah: ahLevel * 0.72,
                         rd: intervocalic ? 1.36 : 1.28,
+                        bw1: openGlotBw1,
+                        bw2: openGlotBw2,
                         formants: hStartForm,
                     });
                     pushKnot(t0 + fricDur * 0.45, {
@@ -1142,13 +1208,17 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: intervocalic ? 0.20 : 0.0,
                         ah: ahLevel,
                         rd: intervocalic ? 1.32 : 1.24,
-                        formants: nextTargetForm,
+                        bw1: openGlotBw1,
+                        bw2: openGlotBw2,
+                        formants: blendFormants(hStartForm, nextTargetForm, 0.65),
                     });
                     pushKnot(t1 - 0.010, {
                         f0: f0SylStart * 1.004,
-                        av: intervocalic ? 0.28 : 0.06,
+                        av: intervocalic ? 0.28 : 0.04,
                         ah: ahLevel * 0.36,
                         rd: 1.18,
+                        bw1: openGlotBw1 * 0.90,
+                        bw2: openGlotBw2 * 0.92,
                         formants: nextTargetForm,
                     });
                     pushKnot(t1 - 0.002, {
@@ -1156,6 +1226,8 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: intervocalic ? 0.38 : 0.18,
                         ah: ahLevel * 0.08,
                         rd: 1.10,
+                        bw1: openGlotBw1 * 0.78,
+                        bw2: openGlotBw2 * 0.80,
                         formants: nextTargetForm,
                     });
                     // Coarticulated cavity-shaped glottal aspiration tracking exact F2 & F3 of the upcoming vowel
@@ -1206,11 +1278,11 @@ export function compileEnglishUtterance(input, overrides = {}) {
                     anchorSilenceIfNeeded(t0, locusForm);
                     pushKnot(t0 + (softAttack ? 0.006 : 0.005), {
                         f0: f0SylStart * 0.975,
-                        av: holdAv * avScale * (softAttack ? 0.42 : 0.88),
-                        rd: baseRd + (softAttack ? 0.20 : 0.14),
+                        av: holdAv * avScale * (softAttack ? 0.42 : 0.90),
+                        rd: baseRd + (softAttack ? 0.20 : 0.12),
                         wNas,
                         nasZeroHz: nz,
-                        formants: locusForm,
+                        formants: hasPrevSylInPhrase ? blendFormants(prevFormants, locusForm, 0.32) : locusForm,
                     });
                     pushKnot(t0 + holdDur * 0.50, {
                         f0: f0SylStart * 0.985,
@@ -1310,7 +1382,11 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: holdAv * avScale * (softAttack ? 0.38 : fromPalatalRelease ? 0.68 : 0.86),
                         ah: fromPalatalRelease ? 0.04 : spec.kind === 'approximant_r' ? 0.012 : 0.0,
                         rd: spec.onsetRd + (softAttack ? 0.12 : 0.0),
-                        formants: fromPalatalRelease ? blendFormants(palatalLocusForm, locusForm, 0.72) : locusForm,
+                        formants: fromPalatalRelease
+                            ? blendFormants(palatalLocusForm, locusForm, 0.72)
+                            : (hasPrevSylInPhrase || cIdx > 0)
+                                ? blendFormants(prevFormants, locusForm, 0.30)
+                                : locusForm,
                     });
                     pushKnot(t0 + holdDur * 0.52, {
                         f0: f0SylStart * 0.99,
@@ -1340,6 +1416,7 @@ export function compileEnglishUtterance(input, overrides = {}) {
                     prevEndedVoiced = true;
                     prevEndedPalatalized = false;
                 }
+                prevFormants = knots.length > 0 ? [knots[knots.length - 1].f1, knots[knots.length - 1].f2, knots[knots.length - 1].f3, knots[knots.length - 1].f4] : locusForm;
                 lastOnsetSpec = spec;
                 lastOnsetLocus = locusForm;
             }
@@ -1452,7 +1529,7 @@ export function compileEnglishUtterance(input, overrides = {}) {
         const onsetTransDur = lastOnsetSpec
             ? Math.min(vowelDur * (fastPlateauProtect ? 0.24 : vDef.diphthong ? 0.32 : 0.42), scaleDur((lastOnsetSpec.transSec ?? 0.038) * (fastPlateauProtect ? 0.62 : 1.0)))
             : 0.0;
-        const onsetLocusW = lastOnsetSpec ? lastOnsetSpec.locusWeight ?? 0.60 : 0.0;
+        const onsetLocusW = handoffVowelFrac > 0.01 ? clamp(1.0 - handoffVowelFrac, 0.10, 0.74) : lastOnsetSpec ? lastOnsetSpec.locusWeight ?? 0.60 : 0.0;
         const linkTransDur = linkedFromVoiced
             ? Math.min(vowelDur * 0.34, scaleDur(0.022))
             : 0.0;
@@ -1552,7 +1629,9 @@ export function compileEnglishUtterance(input, overrides = {}) {
             let avK = avPeak * rise * relax;
             let ahK = breathyVowelOnsetFromH && dtOn < 0.009
                 ? 0.06 * Math.pow(1.0 - dtOn / 0.009, 1.5)
-                : 0.0;
+                : k === 0 && onsetAhCarry > 0.0
+                    ? onsetAhCarry
+                    : 0.0;
             if (k === 0) {
                 avK = breathyVowelOnsetFromH
                     ? avPeak * 0.68
@@ -1562,7 +1641,7 @@ export function compileEnglishUtterance(input, overrides = {}) {
                             ? avPeak * 0.80
                             : onsetLen === 0
                                 ? avPeak * 0.38
-                                : avPeak * 0.62;
+                                : avPeak * dbToGain(-10.5);
             }
             else if (k === numVKnots && vowelNeedsCleanMuteEnd) {
                 const taperDt = Math.min(firstCodaIsVoicelessStop ? 0.013 : 0.020, vowelDur * 0.18);
@@ -1575,14 +1654,18 @@ export function compileEnglishUtterance(input, overrides = {}) {
                     wNas: wNasK,
                     nasZeroHz: nasZ,
                     allowNasalBias: true,
-                    creak: firstCodaWillBeUnreleasedStop ? 0.05 : 0.0,
+                    creak: 0.0,
                     formants: sampleFullVowelFormantsAt(tTaper),
                 });
                 avK = 0.0;
                 ahK = 0.0;
             }
             const f0EffortRd = -0.05 * (pc.st / 3.0);
-            const hBreathRd = breathyVowelOnsetFromH && dtOn < 0.010 ? 0.06 * (1.0 - dtOn / 0.010) : 0.0;
+            const hBreathRd = breathyVowelOnsetFromH && dtOn < 0.010
+                ? 0.06 * (1.0 - dtOn / 0.010)
+                : k === 0 && !prevEndedVoiced && onsetLen > 0
+                    ? 0.11
+                    : 0.0;
             const rdK = baseRd + pc.rdMod + f0EffortRd + hBreathRd + (isUnstressed ? 0.03 : 0.0);
             pushKnot(tK, {
                 f0: f0K,
@@ -1597,6 +1680,39 @@ export function compileEnglishUtterance(input, overrides = {}) {
                 bw1: isAuxAre ? bwBase[0] + 14 : bwBase[0],
                 formants: sampleFullVowelFormantsAt(tK),
             });
+            if (k === 0 && !prevEndedVoiced && onsetLen > 0 && !breathyVowelOnsetFromH) {
+                const stepSpan = vowelDur / numVKnots;
+                const dt1 = Math.min(0.0055, stepSpan * 0.36);
+                const dt2 = Math.min(0.0135, stepSpan * 0.72);
+                pushKnot(tVowelStart + dt1, {
+                    f0: f0K * 0.996,
+                    av: avPeak * dbToGain(-3.0),
+                    rd: baseRd + pc.rdMod + f0EffortRd + 0.05,
+                    ah: onsetAhCarry * 0.30,
+                    wNas: wNasK,
+                    nasZeroHz: nasZ,
+                    allowNasalBias: true,
+                    wLat: 0.0,
+                    creak: pc.creak,
+                    bw1: isAuxAre ? bwBase[0] + 14 : bwBase[0],
+                    formants: sampleFullVowelFormantsAt(tVowelStart + dt1),
+                });
+                if (dt2 > dt1 + 0.002) {
+                    pushKnot(tVowelStart + dt2, {
+                        f0: f0K * 0.993,
+                        av: avPeak * dbToGain(-0.5),
+                        rd: baseRd + pc.rdMod + f0EffortRd + 0.015,
+                        ah: 0.0,
+                        wNas: wNasK,
+                        nasZeroHz: nasZ,
+                        allowNasalBias: true,
+                        wLat: 0.0,
+                        creak: pc.creak,
+                        bw1: isAuxAre ? bwBase[0] + 14 : bwBase[0],
+                        formants: sampleFullVowelFormantsAt(tVowelStart + dt2),
+                    });
+                }
+            }
         }
         const vowelIpa = vDef.ipa;
         addPhone(tVowelStart, tVowelEnd, vowelIpa, 'vowel', {
@@ -1844,6 +1960,13 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         av: 0.0,
                         ah: 0.0,
                         rd: 1.32,
+                        formants: blendFormants(prevFormants, codaForm, 0.38),
+                    });
+                    pushKnot(tCl0 + clDur * 0.55, {
+                        f0: f0Coda,
+                        av: 0.0,
+                        ah: 0.0,
+                        rd: 1.32,
                         formants: codaForm,
                     });
                     pushKnot(tEnd - 0.002, {
@@ -1969,6 +2092,14 @@ export function compileEnglishUtterance(input, overrides = {}) {
                         ah: 0.0,
                         rd: isAlveolarFlapLink ? baseRd + 0.06 : 1.32,
                         voicedStop: isAlveolarFlapLink ? 0.62 : 0.0,
+                        formants: blendFormants(prevFormants, codaForm, 0.34),
+                    });
+                    pushKnot(tCl0 + clDur * 0.55, {
+                        f0: f0Coda,
+                        av: isAlveolarFlapLink ? 0.28 : 0.0,
+                        ah: 0.0,
+                        rd: isAlveolarFlapLink ? baseRd + 0.06 : 1.32,
+                        voicedStop: isAlveolarFlapLink ? 0.60 : 0.0,
                         formants: codaForm,
                     });
                     pushKnot(tRel - 0.002, {

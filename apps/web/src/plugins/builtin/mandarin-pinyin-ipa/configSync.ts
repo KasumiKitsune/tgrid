@@ -16,6 +16,8 @@ import {
 } from 'mandarin-ipa';
 import {
   createDefaultMandarinConfig,
+  type ConversionPreviewRow,
+  type ConvertedSyllableUnit,
   type MandarinPluginConfig
 } from './types';
 
@@ -616,40 +618,86 @@ export async function runMandarinGeneration(
         return initialPlan;
       }
 
-      const multiSyllableRows = initialPlan.rows.filter((row) => {
-        const active = (row.syllables ?? []).filter((u) =>
-          effectiveConfig.generateIpa ? u.ipa.length > 0 : u.pinyin.length > 0
-        );
-        return active.length >= 2;
-      });
+      interface RowAcousticWork {
+        row: ConversionPreviewRow;
+        pinyinActive: ConvertedSyllableUnit[];
+        ipaActive: ConvertedSyllableUnit[];
+        sameUnits: boolean;
+      }
 
-      const acousticCutsByInterval = new Map<number, number[]>();
-      for (let i = 0; i < multiSyllableRows.length; i++) {
-        if (signal?.aborted) {
-          throw new DOMException('Job cancelled', 'AbortError');
-        }
-        const row = multiSyllableRows[i];
-        const active = (row.syllables ?? []).filter((u) =>
-          effectiveConfig.generateIpa ? u.ipa.length > 0 : u.pinyin.length > 0
-        );
-        report?.({
-          stage: `声学边界对齐 (${i + 1}/${multiSyllableRows.length})`,
-          ratio: 0.2 + ((i + 1) / Math.max(1, multiSyllableRows.length)) * 0.68,
-          detail: row.sourceText.slice(0, 20)
-        });
+      const workItems: RowAcousticWork[] = [];
+      for (const row of initialPlan.rows) {
+        const syllables = row.syllables ?? [];
+        const pinyinActive = effectiveConfig.generatePinyin
+          ? syllables.filter((u) => u.pinyin.length > 0)
+          : [];
+        const ipaActive = effectiveConfig.generateIpa
+          ? syllables.filter((u) => u.ipa.length > 0)
+          : [];
+        const needsPinyin = pinyinActive.length >= 2;
+        const needsIpa = ipaActive.length >= 2;
+        if (!needsPinyin && !needsIpa) continue;
+        const sameUnits =
+          needsPinyin &&
+          needsIpa &&
+          pinyinActive.length === ipaActive.length &&
+          pinyinActive.every((u, idx) => u === ipaActive[idx]);
+        workItems.push({ row, pinyinActive, ipaActive, sameUnits });
+      }
 
+      const pinyinCutsByInterval = new Map<number, number[]>();
+      const ipaCutsByInterval = new Map<number, number[]>();
+      const audioOffset = ctx.audio.getActiveAudioMeta().offset;
+
+      const runAcousticForUnits = async (
+        row: ConversionPreviewRow,
+        units: readonly ConvertedSyllableUnit[]
+      ): Promise<number[] | null> => {
+        if (units.length < 2) return null;
         const res = await alignSplitBoundariesAcoustically({
           audioBuffer,
           xmin: row.xmin,
           xmax: row.xmax,
           granularity: 'syllable',
-          durationWeights: active.map((u) => u.durationWeight),
-          acousticClasses: active.map((u) => u.acousticClass),
+          durationWeights: units.map((u) => u.durationWeight),
+          acousticClasses: units.map((u) => u.acousticClass),
           useNn: useEditorStore.getState().acousticEngineMode === 'neural',
-          audioOffset: ctx.audio.getActiveAudioMeta().offset
+          audioOffset
         });
-        if (res && res.usedAcoustic && res.cuts.length === active.length - 1) {
-          acousticCutsByInterval.set(row.intervalIndex, res.cuts);
+        return res && res.usedAcoustic && res.cuts.length === units.length - 1
+          ? res.cuts
+          : null;
+      };
+
+      for (let i = 0; i < workItems.length; i++) {
+        if (signal?.aborted) {
+          throw new DOMException('Job cancelled', 'AbortError');
+        }
+        const { row, pinyinActive, ipaActive, sameUnits } = workItems[i];
+        report?.({
+          stage: `声学边界对齐 (${i + 1}/${workItems.length})`,
+          ratio: 0.2 + ((i + 1) / Math.max(1, workItems.length)) * 0.68,
+          detail: row.sourceText.slice(0, 20)
+        });
+
+        if (sameUnits) {
+          const cuts = await runAcousticForUnits(row, ipaActive);
+          if (cuts) {
+            pinyinCutsByInterval.set(row.intervalIndex, cuts);
+            ipaCutsByInterval.set(row.intervalIndex, cuts);
+          }
+        } else {
+          if (pinyinActive.length >= 2) {
+            const pCuts = await runAcousticForUnits(row, pinyinActive);
+            if (pCuts) pinyinCutsByInterval.set(row.intervalIndex, pCuts);
+          }
+          if (signal?.aborted) {
+            throw new DOMException('Job cancelled', 'AbortError');
+          }
+          if (ipaActive.length >= 2) {
+            const iCuts = await runAcousticForUnits(row, ipaActive);
+            if (iCuts) ipaCutsByInterval.set(row.intervalIndex, iCuts);
+          }
         }
       }
 
@@ -662,7 +710,10 @@ export async function runMandarinGeneration(
         selectedIntervalIndices,
         playRange: snapshot.playRange,
         polyphoneOverrides: resolvedPolyphoneOverrides,
-        acousticCutsByInterval
+        acousticCutsByRole: {
+          pinyin: pinyinCutsByInterval,
+          ipa: ipaCutsByInterval
+        }
       });
     };
 

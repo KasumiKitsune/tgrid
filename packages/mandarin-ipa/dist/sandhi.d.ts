@@ -4,6 +4,7 @@ export interface SandhiSyllableInput {
     bare: string;
     tone: MandarinTone;
     isHanzi?: boolean;
+    isErhua?: boolean;
     isDomainBreak?: boolean;
     wordId?: number;
     posInWord?: number;
@@ -14,6 +15,14 @@ export interface SandhiSyllableInput {
 export interface SandhiSyllableOutput {
     tone: MandarinTone;
     isHalfThird: boolean;
-    sandhiApplied?: 'third-tone' | 'half-third' | 'yi' | 'bu' | 'neutral-particle';
+    sandhiApplied?: 'third-tone' | 'half-third' | 'yi' | 'bu' | 'neutral-particle' | 'reduplication';
 }
-export declare function applyMandarinSandhi(items: readonly SandhiSyllableInput[], sandhiConfig: SandhiConfig): SandhiSyllableOutput[];
+/**
+ * Accepts full SandhiConfig as well as legacy 4-field configs where
+ * neutralParticles and reduplication default to true when omitted.
+ */
+export type SandhiConfigInput = Omit<SandhiConfig, 'neutralParticles' | 'reduplication'> & {
+    neutralParticles?: boolean;
+    reduplication?: boolean;
+};
+export declare function applyMandarinSandhi(items: readonly SandhiSyllableInput[], sandhiConfig: SandhiConfigInput): SandhiSyllableOutput[];
