@@ -247,11 +247,28 @@ fn main() {
     let vad2_path = Path::new(&args[2]);
     let vad2_bytes = fs::read(vad2_path).expect("read vad2 .tgnn");
     let vad2 = VadNetV2::from_bytes(&vad2_bytes).expect("parse vad2 .tgnn");
-    let v1_bytes = fs::read(root.join("tools/microseg-train/artifacts/tgrid-acouseg-1.0.tgnn"))
-        .or_else(|_| fs::read(root.join("tools/microseg-train/artifacts/tgrid_microseg_v3_h96.tgnn")))
-        .expect("read AcouSeg 1.0 backup .tgnn for comparison");
-    let v1_net = MicroSegNet::from_bytes(&v1_bytes).expect("parse AcouSeg 1.0 .tgnn");
-    let v1 = &v1_net;
+
+    let v1_candidates = [
+        root.join("crates/tg-core/src/nn/weights/tgrid-acouseg-1.0.tgnn"),
+        root.join("tools/microseg-train/artifacts/tgrid-acouseg-1.0.tgnn"),
+        root.join("tools/microseg-train/artifacts/tgrid_microseg_v3_h96.tgnn"),
+    ];
+    let v1_net: Option<MicroSegNet> = v1_candidates
+        .iter()
+        .find_map(|p| fs::read(p).ok())
+        .and_then(|bytes| match MicroSegNet::from_bytes(&bytes) {
+            Ok(net) => Some(net),
+            Err(err) => {
+                eprintln!("[note] Skipping invalid AcouSeg 1.0 .tgnn: {err}");
+                None
+            }
+        });
+    if v1_net.is_none() {
+        println!(
+            "[note] Legacy AcouSeg 1.0 .tgnn not found locally; benchmarking DSP and TGrid-VAD 1.0."
+        );
+    }
+
     let params = VadParams::default();
 
     println!(
@@ -285,42 +302,66 @@ fn main() {
 
     for (wav_rel, tg_rel, tiers) in &real_cases {
         let Ok((samples, sr)) = read_wav_mono(&root.join(wav_rel)) else { continue; };
-        let gt = load_gt_segments(&root.join(tg_rel), tiers);
+        let tg_full = root.join(tg_rel);
+        if !tg_full.exists() {
+            continue;
+        }
+        let gt = load_gt_segments(&tg_full, tiers);
         let dur = samples.len() as f64 / sr as f64;
 
         let s_dsp = detect_speech_segments_dsp(&samples, sr, &params);
-        let s_v1 = detect_speech_segments_nn(&samples, sr, &params, v1);
         let s_v2 = detect_speech_segments_vad_v2(&samples, sr, &params, &vad2);
 
         let (df1, _dp, drec, dh) = eval_frame_metrics(dur, &gt, &s_dsp);
-        let (v1f1, _v1p, v1rec, v1h) = eval_frame_metrics(dur, &gt, &s_v1);
         let (v2f1, _v2p, v2rec, v2h) = eval_frame_metrics(dur, &gt, &s_v2);
+        let v1_col = if let Some(ref v1) = v1_net {
+            let s_v1 = detect_speech_segments_nn(&samples, sr, &params, v1);
+            let (v1f1, _v1p, v1rec, v1h) = eval_frame_metrics(dur, &gt, &s_v1);
+            v1_holes_total += v1h;
+            format!("{:6.2}%/{:6.2}%/{:3}   ", v1f1, v1rec, v1h)
+        } else {
+            format!("{:^22}", "N/A")
+        };
 
         let name = Path::new(wav_rel).file_name().unwrap().to_string_lossy();
         println!(
-            "{:<36} | {:5.2}%/{:5.2}%/{:2} | {:6.2}%/{:6.2}%/{:3}    | {:6.2}%/{:6.2}%/{:3}",
-            name, df1, drec, dh, v1f1, v1rec, v1h, v2f1, v2rec, v2h
+            "{:<36} | {:5.2}%/{:5.2}%/{:2} | {} | {:6.2}%/{:6.2}%/{:3}",
+            name, df1, drec, dh, v1_col, v2f1, v2rec, v2h
         );
         clean_f1_sum += v2f1;
         clean_rec_sum += v2rec;
         clean_cnt += 1;
-        v1_holes_total += v1h;
         v2_holes_total += v2h;
     }
-    println!(
-        "Mean VAD 1.0 F1={:.2}% Rec={:.2}% | Total Mid-Speech Holes: AcouSeg1={} -> VAD1.0={}",
-        clean_f1_sum / clean_cnt.max(1) as f64,
-        clean_rec_sum / clean_cnt.max(1) as f64,
-        v1_holes_total,
-        v2_holes_total
-    );
+    if v1_net.is_some() {
+        println!(
+            "Mean VAD 1.0 F1={:.2}% Rec={:.2}% | Total Mid-Speech Holes: AcouSeg1={} -> VAD1.0={}",
+            clean_f1_sum / clean_cnt.max(1) as f64,
+            clean_rec_sum / clean_cnt.max(1) as f64,
+            v1_holes_total,
+            v2_holes_total
+        );
+    } else {
+        println!(
+            "Mean VAD 1.0 F1={:.2}% Rec={:.2}% | Total Mid-Speech Holes: AcouSeg1=N/A -> VAD1.0={}",
+            clean_f1_sum / clean_cnt.max(1) as f64,
+            clean_rec_sum / clean_cnt.max(1) as f64,
+            v2_holes_total
+        );
+    }
 
     // Also inspect raw p_vad mean & low-dip rate on real samples
     println!("\n--- [1b] Mid-Speech Raw Probability Stability (p_vad on GT speech frames) ---");
     for (wav_rel, tg_rel, tiers) in &real_cases[..6] {
         let Ok((samples, sr)) = read_wav_mono(&root.join(wav_rel)) else { continue; };
-        let gt = load_gt_segments(&root.join(tg_rel), tiers);
-        let t_v1 = extract_vad_posteriors_nn_with_model(&samples, sr, 0.0, v1);
+        let tg_full = root.join(tg_rel);
+        if !tg_full.exists() {
+            continue;
+        }
+        let gt = load_gt_segments(&tg_full, tiers);
+        let t_v1 = v1_net
+            .as_ref()
+            .map(|v1| extract_vad_posteriors_nn_with_model(&samples, sr, 0.0, v1));
         let t_v2 = extract_vad_posteriors_v2_with_model(&samples, sr, 0.0, None, &vad2);
         let mut s1 = 0.0f64;
         let mut s2 = 0.0f64;
@@ -328,26 +369,45 @@ fn main() {
         let mut dip2 = 0usize;
         let mut cnt = 0usize;
         for &(a, b) in &gt {
-            // Trim 80ms edges to measure core interior speech
-            if b - a < 0.25 { continue; }
+            if b - a < 0.25 {
+                continue;
+            }
             let lo = ((a + 0.08) * 100.0).ceil() as usize;
             let hi = ((b - 0.08) * 100.0).floor() as usize;
-            for f in lo..hi.min(t_v1.num_frames).min(t_v2.num_frames) {
-                let p1 = t_v1.p_vad[f] as f64 / 255.0;
+            let max_f = t_v1
+                .as_ref()
+                .map(|t| t.num_frames.min(t_v2.num_frames))
+                .unwrap_or(t_v2.num_frames);
+            for f in lo..hi.min(max_f) {
+                if let Some(ref tv1) = t_v1 {
+                    let p1 = tv1.p_vad[f] as f64 / 255.0;
+                    s1 += p1;
+                    if p1 < 0.44 {
+                        dip1 += 1;
+                    }
+                }
                 let p2 = t_v2.p_vad[f] as f64 / 255.0;
-                s1 += p1;
                 s2 += p2;
-                if p1 < 0.44 { dip1 += 1; }
-                if p2 < 0.44 { dip2 += 1; }
+                if p2 < 0.44 {
+                    dip2 += 1;
+                }
                 cnt += 1;
             }
         }
         let name = Path::new(wav_rel).file_name().unwrap().to_string_lossy();
+        let v1_summary = if t_v1.is_some() {
+            format!(
+                "AcouSeg1 mean={:.3} (<0.44: {:5.1}%)",
+                s1 / cnt.max(1) as f64,
+                dip1 as f64 / cnt.max(1) as f64 * 100.0
+            )
+        } else {
+            "AcouSeg1=N/A".to_string()
+        };
         println!(
-            "{:<36} | AcouSeg1 mean={:.3} (<0.44: {:5.1}%) | VAD1.0 mean={:.3} (<0.44: {:5.1}%)",
+            "{:<36} | {} | VAD1.0 mean={:.3} (<0.44: {:5.1}%)",
             name,
-            s1 / cnt.max(1) as f64,
-            dip1 as f64 / cnt.max(1) as f64 * 100.0,
+            v1_summary,
             s2 / cnt.max(1) as f64,
             dip2 as f64 / cnt.max(1) as f64 * 100.0
         );
@@ -355,9 +415,12 @@ fn main() {
 
     // 2. Dynamic Range Stress Test: Loud (-6 dBFS) beside Weak (-40 dBFS) on -62 dBFS floor (SNR +22 dB)
     println!("\n--- [2] Strong-Voice Blinding Stress Test (-6 dBFS beside -40 dBFS, Floor -62 dBFS, Weak SNR +22 dB) ---");
-    if let Ok((raw_mono, sr_m)) = read_wav_mono(&root.join("samples/tts_split_eval/01_long_monologue_zh.wav")) {
-        let gt_m = load_gt_segments(&root.join("samples/tts_split_eval/01_long_monologue_zh.TextGrid"), &["句子"]);
-        // Pick two clean ~2.2s speech segments from real speech
+    let mono_tg = root.join("samples/tts_split_eval/01_long_monologue_zh.TextGrid");
+    if let (Ok((raw_mono, sr_m)), true) = (
+        read_wav_mono(&root.join("samples/tts_split_eval/01_long_monologue_zh.wav")),
+        mono_tg.exists(),
+    ) {
+        let gt_m = load_gt_segments(&mono_tg, &["句子"]);
         let seg_loud_src = gt_m.iter().find(|&&(a, b)| b - a >= 2.0).copied().unwrap_or((1.0, 3.2));
         let seg_weak_src = gt_m.iter().rev().find(|&&(a, b)| b - a >= 2.0).copied().unwrap_or((5.0, 7.2));
 
@@ -383,7 +446,6 @@ fn main() {
         let pink = gen_pink_noise(n_tot, 0x1122_3344);
         let mut mix: Vec<f32> = pink.iter().map(|&v| (v * floor_amp) as f32).collect();
 
-        // Place loud at [2.0..4.2], adjacent weak at [4.8..7.0] (0.6s after loud!), far weak at [11.5..13.7]
         let place = |buf: &mut [f32], clip: &[f32], t0: f64| -> (f64, f64) {
             let off = (t0 * sr_m as f64).round() as usize;
             let len = clip.len().min(buf.len().saturating_sub(off));
@@ -408,19 +470,30 @@ fn main() {
         };
 
         let d_s = detect_speech_segments_dsp(&mix, sr_m, &params);
-        let v1_s = detect_speech_segments_nn(&mix, sr_m, &params, v1);
+        let v1_s = v1_net
+            .as_ref()
+            .map(|v1| detect_speech_segments_nn(&mix, sr_m, &params, v1));
         let v2_s = detect_speech_segments_vad_v2(&mix, sr_m, &params, &vad2);
 
+        let v1_adj = v1_s
+            .as_ref()
+            .map(|s| format!("{:6.2}%", weak_recall(s, r_weak_adj)))
+            .unwrap_or_else(|| "   N/A ".to_string());
+        let v1_far = v1_s
+            .as_ref()
+            .map(|s| format!("{:6.2}%", weak_recall(s, r_weak_far)))
+            .unwrap_or_else(|| "   N/A ".to_string());
+
         println!(
-            "Adjacent Weak (-40dB, 0.6s after -6dB) Recall | DSP={:6.2}% | AcouSeg1={:6.2}% | VAD1.0={:6.2}%",
+            "Adjacent Weak (-40dB, 0.6s after -6dB) Recall | DSP={:6.2}% | AcouSeg1={} | VAD1.0={:6.2}%",
             weak_recall(&d_s, r_weak_adj),
-            weak_recall(&v1_s, r_weak_adj),
+            v1_adj,
             weak_recall(&v2_s, r_weak_adj)
         );
         println!(
-            "Far Weak (-40dB, 7.3s after -6dB)      Recall | DSP={:6.2}% | AcouSeg1={:6.2}% | VAD1.0={:6.2}%",
+            "Far Weak (-40dB, 7.3s after -6dB)      Recall | DSP={:6.2}% | AcouSeg1={} | VAD1.0={:6.2}%",
             weak_recall(&d_s, r_weak_far),
-            weak_recall(&v1_s, r_weak_far),
+            v1_far,
             weak_recall(&v2_s, r_weak_far)
         );
     }
@@ -428,16 +501,23 @@ fn main() {
     // 3. Harsh Low-SNR Fieldwork (+5 dB & 0 dB)
     println!("\n--- [3] Harsh Low-SNR Fieldwork (+5 dB & 0 dB pink+hum noise on 01_code_switch & 04_fieldwork) ---");
     for snr_db in [5.0f64, 0.0f64] {
-        let mut d_rec_s = 0.0; let mut d_fp_s = 0.0;
-        let mut v1_rec_s = 0.0; let mut v1_fp_s = 0.0;
-        let mut v2_rec_s = 0.0; let mut v2_fp_s = 0.0;
+        let mut d_rec_s = 0.0;
+        let mut d_fp_s = 0.0;
+        let mut v1_rec_s = 0.0;
+        let mut v1_fp_s = 0.0;
+        let mut v2_rec_s = 0.0;
+        let mut v2_fp_s = 0.0;
         let mut n_f = 0usize;
         for (wav_rel, tg_rel) in [
             ("samples/tts_stress_tests/01_code_switch_fast_pause.wav", "samples/tts_stress_tests/01_code_switch_fast_pause.TextGrid"),
             ("samples/tts_stress_tests/04_fieldwork_carrier_ipa.wav", "samples/tts_stress_tests/04_fieldwork_carrier_ipa.TextGrid"),
         ] {
             let Ok((clean, sr)) = read_wav_mono(&root.join(wav_rel)) else { continue; };
-            let gt = load_gt_segments(&root.join(tg_rel), &["utterance"]);
+            let tg_full = root.join(tg_rel);
+            if !tg_full.exists() {
+                continue;
+            }
+            let gt = load_gt_segments(&tg_full, &["utterance"]);
             let speech_db = rms_db_active(&clean, sr, &gt);
             let noise_rms = 10.0_f64.powf((speech_db - snr_db) / 20.0);
             let pink = gen_pink_noise(clean.len(), (snr_db as u64).wrapping_add(0xABC0));
@@ -457,10 +537,14 @@ fn main() {
                 let mut g = vec![false; n];
                 let mut p = vec![false; n];
                 for &(a, b) in &gt {
-                    for s in &mut g[(a * 100.0).floor() as usize..((b * 100.0).ceil() as usize).min(n)] { *s = true; }
+                    for s in &mut g[(a * 100.0).floor() as usize..((b * 100.0).ceil() as usize).min(n)] {
+                        *s = true;
+                    }
                 }
                 for seg in segs {
-                    for s in &mut p[(seg.start * 100.0).floor() as usize..((seg.end * 100.0).ceil() as usize).min(n)] { *s = true; }
+                    for s in &mut p[(seg.start * 100.0).floor() as usize..((seg.end * 100.0).ceil() as usize).min(n)] {
+                        *s = true;
+                    }
                 }
                 let (mut tp, mut fp, mut tn, mut fn_) = (0usize, 0usize, 0usize, 0usize);
                 for i in 0..n {
@@ -477,19 +561,32 @@ fn main() {
             };
 
             let (dr, df) = calc_rec_fp(&detect_speech_segments_dsp(&noisy, sr, &params));
-            let (r1, f1) = calc_rec_fp(&detect_speech_segments_nn(&noisy, sr, &params, v1));
+            if let Some(ref v1) = v1_net {
+                let (r1, f1) = calc_rec_fp(&detect_speech_segments_nn(&noisy, sr, &params, v1));
+                v1_rec_s += r1;
+                v1_fp_s += f1;
+            }
             let (r2, f2) = calc_rec_fp(&detect_speech_segments_vad_v2(&noisy, sr, &params, &vad2));
-            d_rec_s += dr; d_fp_s += df;
-            v1_rec_s += r1; v1_fp_s += f1;
-            v2_rec_s += r2; v2_fp_s += f2;
+            d_rec_s += dr;
+            d_fp_s += df;
+            v2_rec_s += r2;
+            v2_fp_s += f2;
             n_f += 1;
         }
+        let denom = n_f.max(1) as f64;
+        let v1_str = if v1_net.is_some() {
+            format!("AcouSeg1 Rec={:5.2}% FP={:5.2}%", v1_rec_s / denom, v1_fp_s / denom)
+        } else {
+            "AcouSeg1=N/A".to_string()
+        };
         println!(
-            "SNR {:+4.1} dB | DSP Rec={:5.2}% FP={:5.2}% | AcouSeg1 Rec={:5.2}% FP={:5.2}% | VAD1.0 Rec={:5.2}% FP={:5.2}%",
+            "SNR {:+4.1} dB | DSP Rec={:5.2}% FP={:5.2}% | {} | VAD1.0 Rec={:5.2}% FP={:5.2}%",
             snr_db,
-            d_rec_s / n_f as f64, d_fp_s / n_f as f64,
-            v1_rec_s / n_f as f64, v1_fp_s / n_f as f64,
-            v2_rec_s / n_f as f64, v2_fp_s / n_f as f64
+            d_rec_s / denom,
+            d_fp_s / denom,
+            v1_str,
+            v2_rec_s / denom,
+            v2_fp_s / denom
         );
     }
 
@@ -574,11 +671,16 @@ fn main() {
         ("Pure Instrumental Music", &neg_music),
     ] {
         let fp_d = fp_rate_pct(dur_neg, &detect_speech_segments_dsp(pcm, sr_neg, &params));
-        let fp_1 = fp_rate_pct(dur_neg, &detect_speech_segments_nn(pcm, sr_neg, &params, v1));
         let fp_2 = fp_rate_pct(dur_neg, &detect_speech_segments_vad_v2(pcm, sr_neg, &params, &vad2));
+        let v1_fp_str = if let Some(ref v1) = v1_net {
+            let fp_1 = fp_rate_pct(dur_neg, &detect_speech_segments_nn(pcm, sr_neg, &params, v1));
+            format!("AcouSeg1 FP={:5.2}%", fp_1)
+        } else {
+            "AcouSeg1 FP=  N/A ".to_string()
+        };
         println!(
-            "{:<30} | DSP FP={:5.2}% | AcouSeg1 FP={:5.2}% | VAD1.0 FP={:5.2}%",
-            name, fp_d, fp_1, fp_2
+            "{:<30} | DSP FP={:5.2}% | {} | VAD1.0 FP={:5.2}%",
+            name, fp_d, v1_fp_str, fp_2
         );
     }
 
@@ -586,17 +688,25 @@ fn main() {
     println!("\n--- [5] 60 s Audio VAD Latency (Native Rust) ---");
     let pcm_60s: Vec<f32> = gen_pink_noise(16_000 * 60, 0x9999).into_iter().map(|v| (v * 0.05) as f32).collect();
     let _ = detect_speech_segments_vad_v2(&pcm_60s[..16_000], 16_000, &params, &vad2);
-    let t0 = Instant::now();
-    let _ = detect_speech_segments_nn(&pcm_60s, 16_000, &params, v1);
-    let ms_v1 = t0.elapsed().as_secs_f64() * 1000.0;
 
     let t1 = Instant::now();
     let _ = detect_speech_segments_vad_v2(&pcm_60s, 16_000, &params, &vad2);
     let ms_v2 = t1.elapsed().as_secs_f64() * 1000.0;
-    println!(
-        "60 s VAD Latency | AcouSeg 1.0 = {:.1} ms | TGrid-VAD 1.0 = {:.1} ms (Speedup = {:.2}x)",
-        ms_v1,
-        ms_v2,
-        ms_v1 / ms_v2.max(0.1)
-    );
+
+    if let Some(ref v1) = v1_net {
+        let t0 = Instant::now();
+        let _ = detect_speech_segments_nn(&pcm_60s, 16_000, &params, v1);
+        let ms_v1 = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "60 s VAD Latency | AcouSeg 1.0 = {:.1} ms | TGrid-VAD 1.0 = {:.1} ms (Speedup = {:.2}x)",
+            ms_v1,
+            ms_v2,
+            ms_v1 / ms_v2.max(0.1)
+        );
+    } else {
+        println!(
+            "60 s VAD Latency | AcouSeg 1.0 = N/A | TGrid-VAD 1.0 = {:.1} ms",
+            ms_v2
+        );
+    }
 }

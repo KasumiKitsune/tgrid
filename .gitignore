@@ -28,6 +28,9 @@ desktop.ini
 /tools/microseg-train/**/*.pt
 /tools/microseg-train/**/*.pth
 /tools/microseg-train/**/*.npz
+/tools/microseg-train/**/*.npy
+/tools/microseg-train/**/*.fp16
+/tools/microseg-train/**/*.u8
 /tools/microseg-train/**/*.f16
 /tools/microseg-train/**/*.f32
 /tools/microseg-train/**/*.wav

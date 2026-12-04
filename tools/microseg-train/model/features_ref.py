@@ -18,6 +18,26 @@ SINC_ZERO_CROSSINGS = 16
 SINC_LUT_PER_ZC = 512
 SINC_LUT_LEN = SINC_ZERO_CROSSINGS * SINC_LUT_PER_ZC
 
+MAX_SAFE_PCM_AMP = np.float32(1.0e7)
+
+
+def _round_half_away(x: float) -> int:
+    xf = float(x)
+    if not math.isfinite(xf):
+        return 0
+    frac, integ = math.modf(xf)
+    if xf >= 0.0:
+        return int(integ) + (1 if frac >= 0.5 else 0)
+    return int(integ) - (1 if frac <= -0.5 else 0)
+
+
+def _sanitize_pcm(arr: np.ndarray) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.float32).reshape(-1)
+    if a.size == 0:
+        return np.zeros((0,), dtype=np.float32)
+    finite = np.where(np.isfinite(a), a, np.float32(0.0))
+    return np.clip(finite, -MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP).astype(np.float32)
+
 
 def _build_hann_sinc_lut() -> np.ndarray:
     idx = np.arange(SINC_LUT_LEN + 2, dtype=np.float64)
@@ -64,7 +84,7 @@ def _build_mel_matrix_24() -> tuple[np.ndarray, np.ndarray]:
         w[mask_l] = (freqs[mask_l] - f_l) / max(f_c - f_l, 1e-9)
         w[mask_r] = (f_r - freqs[mask_r]) / max(f_r - f_c, 1e-9)
         if not np.any(w > 0.0):
-            k_near = int(np.clip(round(f_c / df), 0, half))
+            k_near = int(np.clip(_round_half_away(f_c / df), 0, half))
             mat[b, k_near] = g_pre[k_near]
         else:
             mat[b] = w * g_pre
@@ -98,8 +118,17 @@ def resample_to_16k(samples: np.ndarray, sample_rate: int) -> np.ndarray:
         return np.zeros((0,), dtype=np.float32)
 
     finite_mask = np.isfinite(arr)
-    dc_mean = np.float32(np.mean(arr[finite_mask], dtype=np.float64)) if np.any(finite_mask) else np.float32(0.0)
-    clean = np.where(finite_mask, arr - dc_mean, np.float32(0.0)).astype(np.float32)
+    sanitized = _sanitize_pcm(arr)
+    dc_mean = (
+        np.float32(np.mean(sanitized[finite_mask], dtype=np.float64))
+        if np.any(finite_mask)
+        else np.float32(0.0)
+    )
+    clean = np.where(
+        finite_mask,
+        np.clip(sanitized - dc_mean, -MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP),
+        np.float32(0.0),
+    ).astype(np.float32)
 
     if sample_rate == CANONICAL_SAMPLE_RATE:
         return clean
@@ -107,7 +136,7 @@ def resample_to_16k(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     fs_in = float(sample_rate)
     fs_out = float(CANONICAL_SAMPLE_RATE)
     n_in = clean.size
-    n_out = max(1, int(round(n_in * fs_out / fs_in)))
+    n_out = max(1, _round_half_away(n_in * fs_out / fs_in))
 
     fc = min(7600.0, 0.45 * fs_in)
     two_fc_norm = 2.0 * fc / fs_in
@@ -156,11 +185,15 @@ def _compute_e_ref(e_tot: np.ndarray) -> np.ndarray:
         max(_percentile_f64(e_tot[max(0, t - half_win) : min(t_len, t + half_win + 1)], 0.95), -45.0)
         for t in anchors_t
     ]
-    return np.interp(np.arange(t_len, dtype=np.float64), np.array(anchors_t, dtype=np.float64), np.array(anchors_v, dtype=np.float64))
+    return np.interp(
+        np.arange(t_len, dtype=np.float64),
+        np.array(anchors_t, dtype=np.float64),
+        np.array(anchors_v, dtype=np.float64),
+    )
 
 
 def extract_features_from_clean_16k(x: np.ndarray) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float32).reshape(-1)
+    x = _sanitize_pcm(x)
     n = x.size
     if n == 0:
         return np.zeros((0, FEATURE_DIM), dtype=np.float32)

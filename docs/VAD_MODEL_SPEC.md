@@ -2,9 +2,9 @@
 
 > **模型名称**：`TGrid-VAD 1.0`（内置权重文件 `crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn`，精确体积 `194,676 bytes / 190.11 KiB`，载荷 IEEE CRC32 `0x1274d3a6`）
 >
-> **配套体积预算**：与内置声学边界分割模型 [`TGrid-AcouSeg 2.0`](ACOUSEG_MODEL_SPEC.md)（`731,008 B / 713.88 KiB`）合计 `925,684 B`（`903.99 KiB < 1 MiB`），双模型共用同一套 48 维双锚点声学前端与纯 Rust `.tgnn v2` 推理引擎。
+> **命名与版本标识说明**：`TGrid-VAD 1.0` 为 T·Grid 首代独立发布的专用语音端点检测产品模型（故内置文件名定为 `tgrid-vad-1.0.tgnn`），底层采用第二代 `.tgnn v2` 二进制推理架构（`version = 2, arch_id = 2`，PyTorch 类名 `VadNetV2`，训练脚手架 `train_vad_v2.py`），文件头 28 字节内部标识字段为 `model_tag = 'tgrid-vad-2.0-ultra'`。三者指向同一 `194,676 B` 生产模型。
 >
-> **文档定位**：本文档系统说明 `TGrid-VAD 1.0` 的核心定位与体积预算、48 维双锚点声学前端与全录音能量画像、13 层 ConvNeXt-LocalSE + 双层 BiGRU 架构、`.tgnn v2` 二进制协议、三阶段尺度自适应 QAT 训练协议、多维度实测评测基准、适用边界，以及复现训练与领域微调指南。
+> **配套体积预算**：与内置声学边界分割模型 [`TGrid-AcouSeg 2.0`](ACOUSEG_MODEL_SPEC.md)（`731,008 B / 713.88 KiB`）合计 `925,684 B`（`903.99 KiB < 1 MiB`），双模型共用同一套 48 维双锚点声学前端与纯 Rust `.tgnn v2` 推理引擎。
 
 ---
 
@@ -102,7 +102,7 @@
 
 | 字节区间 | 大小 (Bytes) | 字段结构与说明 |
 | :--- | ---: | :--- |
-| `0..64` | `64` | **文件头 `TgnnHeader`**：Magic `b"TGNN"`；`version=2 (u16)`；`arch_id=2 (u16)`；`sample_rate=16000 (u32)`；`hop_samples=160 (u16)`；`in_dim=48 (u16)`；`out_dim=6 (u16)`；`hidden_dim=64 (u16)`；`num_layers=13 (u16)`；`reserved=0 (u16)`；`weight_bytes=176128 (u32)`；`channel_count=2278 (u32)`；`crc32_ieee=0x1274d3a6 (u32)`（覆盖 `64..EOF` 全部载荷）。 |
+| `0..64` | `64` | **文件头 `TgnnHeader`**：Magic `b"TGNN"`；`version=2 (u16)`；`arch_id=2 (u16)`；`sample_rate=16000 (u32)`；`hop_samples=160 (u16)`；`in_dim=48 (u16)`；`out_dim=6 (u16)`；`hidden_dim=64 (u16)`；`num_layers=13 (u16)`；`reserved=0 (u16)`；`weight_bytes=176128 (u32)`；`channel_count=2278 (u32)`；`crc32_ieee=0x1274d3a6 (u32)`（覆盖 `64..EOF` 全部载荷）；`model_tag='tgrid-vad-2.0-ultra'`（28 B 零填充）。 |
 | `64..324` | `260` | **层描述表 `[LayerDescV2; 13]`（每项 20 B，`<BBBBHHHHII`）**：记录算子、激活、残差路由、核宽、步长、空洞率、通道数与参数/权重偏移。 |
 | `324..9,436` | `9,112` | **逐通道无损反量化尺度 `scales: [f32; 2278]`**（每行满足 $W_{\text{fp32}}[o] \approx \text{scales}[o] \times W_{\text{i8}}[o]$）。 |
 | `9,436..18,548` | `9,112` | **折叠 BN 后的偏置 `biases: [f32; 2278]`**（`BiGRU` 门控顺序与 PyTorch 一致为 `[r, z, n]`，前/后向 `ih/hh` 依次连续排列）。 |
@@ -123,21 +123,28 @@
 
 ## 四、数据合成与三阶段尺度自适应 QAT 协议
 
-### 4.1 洁净双教师三通道真值与七大声学场景合成
+### 4.1 洁净三通道真值与 `12 秒` 四类动态均衡窗口合成
 
-为彻底隔离众包录音首尾常见的点击杂音、近讲喷麦与标签噪声，训练流水线采用「**未退化洁净语料双教师三通道精标 → 物理声学退化合成（Clean-to-Corrupted KD）**」范式，所有说话人、纯器乐曲目与环境噪声源在混音前均按严格隔离集切分：
+为彻底隔离众包录音首尾点击杂音、近讲喷麦与标签噪声，数据与训练流水线（`dataset/prepare_vad_v2_data.py` + `train_vad_v2.py`）采用「**未退化洁净语料双锚定三通道精标 → `12 s`（`1,200` 帧）多场景物理退化合成**」范式，所有说话人、纯器乐曲目与环境噪声源在混音前均按严格训练/验证隔离集切分：
 
-- **多源公开语料底座**：融合普通话朗读语料（`Google FLEURS cmn_hans_cn`）、英语多音素朗读语料（`LibriSpeech`）、人工筛选去除歌剧/人声后的纯古典与爵士器乐库（`GTZAN`）以及剔除 10 类人声事件后的 40 类非人声环境/机械/键盘瞬态噪声库（`ESC-50`）。
-- **洁净双教师三通道真值**：在未混入噪声、伴奏或混响的洁净语音上联合提取高一致性主语音软/硬标签（辅以 `-56 dBFS` 静音门控与 `±20 ms` 边缘平滑权重），并直接将洁净语音上的 `obstruent` 与 `stop_cl` 后验映射为强退化样本的监督目标（纯噪声与纯器乐段三通道严格置 `0`），迫使网络在强噪与伴奏掩蔽下保持弱清辅音与词内塞音闭塞的辨识力。
-- **七大声学退化场景（8 秒长窗训练）**：覆盖 ① 纯净语音、② 日常带噪（`6–18 dB SNR`）、③ 极端强噪（`-2.5~4.5 dB SNR`）、④ 人声叠加真实器乐 BGM（`0–11 dB` 信乐比）、⑤ 远场房间混响（`RT60 = 0.25–0.68 s` + 随机频响着色）、⑥ 同轨强弱音悬殊（同轨相差 `20–33 dB`，弱音低至 `-45 dBFS`）、⑦ 高难纯负样本（纯古典/爵士铜管弦乐、复合环境音、连续敲击脉冲）。
+- **多源金标 + 方言/跨语种公开语料底座**：
+  1. **人工/金标音素对齐语音**：普通话 `THCHS-30`、英语 `TIMIT`、多口音英语 `L2-ARCTIC` 及 `LibriSpeech` MFA 对齐语料，结合 Silero VAD v5 交叉校验生成精确三通道真值 `[vad, obstruent, stop_cl]`；
+  2. **汉语方言与跨语种自然语音**：粤语 `MDCC`、闽南语 `Taiwanese-Minnan-Sutiau`、八大方言区 `KeSpeech`、越南语 `VIVOS` 与法语 `MLS`（经能量包络与 Silero v5 共识标注生成主语音通道真值，起止过渡带置 `mask = 0`，未标辅音通道 `mask[:, 1:3] = 0`）；
+  3. **真实器乐、环境噪声与房间冲激响应（RIR）**：剔除含人声流派（hiphop/pop/rap/vocal）后的 `GTZAN` 纯器乐库、`ESC-50` 环境瞬态噪声库以及 `RT60 = 0.12–0.95 s` 多反射混响库。
+- **`12 秒`（`WIN_SEC = 12`，`1,200` 帧）四大均衡合成场景与全录音画像模拟**：
+  1. **连续多语种/方言朗读与对话（`35%`）**：2–5 段语速扰动、频响倾斜与 RIR 混响语音拼接，叠加 `6–32 dB SNR` 背景噪声/器乐及停顿期偶发键盘/翻纸瞬态干扰；
+  2. **高动态范围同轨强弱音交替（`25%`）**：在同一 `12 s` 窗口内交替排布 `-14 ~ -5 dBFS` 近讲强音与 `-48 ~ -24 dBFS` 远场轻声/短促孤立词/清擦音（相距 `0.25–1.4 s`），彻底根治强声致盲；
+  3. **高难纯非语音负样本（`25%`）**：覆盖真实 `GTZAN` 器乐与合成多声部和弦鼓点（含乐曲骤停/骤起）、`ESC-50` 复合环境音、连续键盘敲击脉冲、翻纸呼吸摩擦、`50/60 Hz` 工频哼声与数字静音，损失函数中施加 **2× 纯负样本误报惩罚**；
+  4. **极端低信噪比田野语音（`15%`）**：`-2 ~ +8 dB SNR` 强噪与混响叠加；同时以 `45%` 概率模拟整条长录音的 `GlobalEnergyProfile`，确保分块推理零漂移。
+  此外，`finetune_vad_v2_wordlist.py` 进一步引入孤立单音节/短词引出表（`100–400 ms` 塞音/清擦音音节 + `0.35–1.35 s` 清晰停顿，融合金标与方言语料池）专项强化词表切分。
 
-### 4.2 三阶段尺度自适应 QAT 与离散网格精修
+### 4.2 FP32 预训练与三阶段尺度自适应 INT8 QAT 精修管线
 
-面向极紧凑 INT8 权重的量化精度保持，训练与精修遵循三阶段协议：
+`train_vad_v2.py` 采用掩码 Focal BCE（$\gamma=1.5$）+ 2× 纯负样本惩罚 + Soft Dice + 语段内部一阶时序平滑损失 + 清阻音/闭塞正样本加权 BCE（`pos_weight = 2.5 / 3.0`），并在 FP32 预训练（`--fp32-epochs`）收敛后依次执行完整的三阶段 INT8 精修，全程以**真实离散 INT8 前向指标**（`evaluate_val(..., use_quant_int8=True)`）做单调不退化门控选优：
 
-1. **阶段 A — 逐层量化步长自适应 QAT**：按各层张量初始 INT8 量化步长 $s_l = \text{mean}(\max |W_o| / 127)$ 与全网中位步长之比动态缩放学习率 $\text{clip}((s_l / s_{\text{med}})^{0.65}, 0.55, 2.20)$，叠加深度分层系数保护底层声学滤波器，结合 `SoftOracleBCE + FocalHardBCE(γ=1.4)`、非语音帧加权、在线短时 SpecAugment 与指数滑动平均（`EMA`），激活全部 13 层（含小参数 `DWConv1d`）的有效量化权重。
-2. **阶段 B — 离散 INT8 网格锁定 + 无损 Float32 尺度/偏置精修**：固定全部 `176,128` 个离散 `int8` 整数权重 $q_o \in [-127, 127]$，直接在真实离散 INT8 前向图上对 `.tgnn v2` 中以无损 `float32` 存储的 `2,278` 个通道尺度与 `2,278` 个偏置做精确优化，消除伪量化导出舍入跳变。
-3. **阶段 C — 冻结主干输出头平衡校准**：冻结特征主干与双层 `BiGRU`（`L00–L10`），仅对末端 `L11–L12` 执行清阻音正样本加权与阈值平衡校准，同步守住低信噪比召回率、纯负样本零误报与弱辅音防切能力。
+1. **Stage A — 逐层量化尺度自适应 STE QAT + EMA（`--qat-epochs`）**：折叠全部 `BatchNorm1d` 后开启 `enable_qat(True)`（含 `torch._VF.gru` 双向循环层伪量化）与 GPU 端特征增强 `gpu_feature_augment`；按各层初始量化步长 $s_l = \text{mean}(\max |W_o| / 127)$ 与全网中位数 $s_{\text{med}}$ 之比分配参数组学习率倍率 $\text{clip}((s_l / s_{\text{med}})^{0.65}, 0.55, 2.20)$，维护指数滑动平均（`EMA`）影子权重并在真实 INT8 验证集上对比原始模型与 EMA 模型选优；Stage A 结束时载入最优 INT8 权重并**立即停止全局 EMA 更新**，严防覆盖后续阶段。
+2. **Stage B — 锁定离散 `int8` 整数网格 + 无损 Float32 `scales/biases` 精修（`--stage-b-epochs`）**：将全网 13 层共 `176,128` 个离散 `int8` 权重 $q_o = \text{clip}(\text{round}(W_o / s_o), -127, 127)$ 锁定为不可导常量缓冲，将 `2,278` 个通道的对数尺度 $\log s_o$（$s_o = \exp(\log s_o) > 0$）与 `2,278` 个 `float32` 偏置设为叶子可导参数，通过可微函数式前向直接消除伪量化导出舍入误差，仅在刷新或持平真实 INT8 验证指标时更新检查点。
+3. **Stage C — 冻结 `L00–L10` 主干输出头校准 + 真实 INT8 温度缩放（`--stage-c-epochs`）**：冻结卷积与双层 `BiGRU` 主干（`L00–L10`），仅微调末端 `L11–L12` 输出头，最后在**真实离散 INT8 验证集 Logits** 上拟合三通道温度缩放因子 $(T_{\text{vad}}, T_{\text{obs}}, T_{\text{stop}})$ 并无损折叠进 `head_out`，保存纯原生 Python 标量与 CPU 张量的 PyTorch 2.6+ `weights_only=True` 安全检查点与 `.tgnn v2` 二进制文件。
 
 ---
 
@@ -185,46 +192,77 @@
 
 ## 六、复现训练与领域微调指南
 
-`TGrid-VAD 1.0` 完整训练、导出与微调工具位于 `tools/microseg-train/`，接口与二进制结构细则另见 [`tools/microseg-train/VAD_V2_FINETUNE_SPEC.md`](../tools/microseg-train/VAD_V2_FINETUNE_SPEC.md)。
+`TGrid-VAD 1.0` 完整训练、导出与微调工具位于 `tools/microseg-train/`，逐字节二进制协议与代码模板另见 [`tools/microseg-train/VAD_V2_FINETUNE_SPEC.md`](../tools/microseg-train/VAD_V2_FINETUNE_SPEC.md)。
 
-### 6.1 从零复现训练（GPU）
+### 6.1 从零复现训练（Google Colab / Linux GPU）
+
+可直接运行一键脚本 `bash tools/microseg-train/run_colab_vad_v2.sh`，或分步执行以下标准命令（注：`prepare_vad_v2_data.py` 使用 `--work-dir` 指定输出缓存目录）：
 
 ```bash
 cd tools/microseg-train
 pip install -r requirements.txt
 
-# 1. 准备多场景合成训练与验证数据
-python dataset/prepare_vad_v2_data.py --out-dir ./data/vad_v2
+# 1. 准备金标 + 多方言/跨语种语音 + GTZAN/ESC-50/RIR memmap 分片
+python dataset/prepare_vad_v2_data.py \
+  --work-dir ./data/vad_v2 \
+  --max-thchs-tr 1600 \
+  --max-libri-tr 1600 \
+  --max-dialect-per 400
 
-# 2. 训练 VadNetV2 并执行 INT8 QAT 与 .tgnn v2 导出
-python train_vad_v2.py --data-dir ./data/vad_v2 --out-dir ./artifacts
+# 2. 执行 FP32 预训练 + 三阶段 INT8 QAT (Stage A/B/C) + 真实 INT8 温度校准并导出 .tgnn v2
+python train_vad_v2.py \
+  --data-dir ./data/vad_v2 \
+  --out-dir ./artifacts/vad_v2 \
+  --fp32-epochs 28 \
+  --qat-epochs 8 \
+  --stage-b-epochs 4 \
+  --stage-c-epochs 4 \
+  --out-tgnn ./artifacts/vad_v2/tgrid-vad-1.0.tgnn
 ```
 
-### 6.2 自有领域语料微调与部署验证
+### 6.2 基于仓库内置 `.tgnn` 的词表/方言微调与回归验证
 
-针对特定录音设备、极弱耳语或带唱词背景音乐场景进行微调时：
-
-1. **加载浮点检查点与精确前端**：直接从已折叠 BN 的 `.pt` 权重起步，开启 `model.enable_qat(True)`；统一调用 `model.features_ref_v2.extract_features_v2(pcm, sr, global_profile)` 提取 48 维特征，使用 `6–12 s` 长窗以保持 `±4.0 s` 噪声底锚点与 `BiGRU` 上下文完整。
-2. **负样本比例与辅助通道蒸馏**：训练批中保留至少 `25%` 纯静音/环境噪声/纯音乐负样本防止误报回升；对缺乏音素级标注的自有语料，用冻结原模型输出对 `obstruent` 与 `stop_cl` 通道施加软标签蒸馏以保留辅音防切能力；学习率建议控制在 `5e-5 ~ 1.5e-4`，并在收尾阶段固定离散 INT8 权重微调 `scales / biases`。
-3. **导出、刷新黄金对拍并回归验证**：
+`finetune_vad_v2_wordlist.py` 支持**直接以仓库内置 `crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn` 为底座开箱微调**（同样兼容 `weights_only=True` 加载 `.pt` 检查点并自动乘回旧温度还原原始 Logit 尺度），并在真实离散 INT8 前向 Logits 上重拟合温度校准：
 
 ```bash
-# 导出新权重后刷新 Rust 黄金对拍固件
+cd tools/microseg-train
+
+# 1. 离线快速冒烟验证（零网络下载，验证完整反量化加载 -> QAT 微调 -> INT8 校准 -> .tgnn 导出）
+python finetune_vad_v2_wordlist.py \
+  --base-model ../../crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn \
+  --out-dir ./artifacts/vad2_ft_smoke \
+  --epochs 2 \
+  --smoke-test
+
+# 2. 基于已准备好的分片目录（或在线流式拉取多方言 + 金标词表）执行完整微调
+python finetune_vad_v2_wordlist.py \
+  --base-model ../../crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn \
+  --data-dir ./data/vad_v2 \
+  --out-dir ./artifacts/vad2_ft_out \
+  --epochs 12 \
+  --lr 2.5e-4
+```
+
+刷新 Rust 黄金对拍向量并运行回归门禁（注：`cargo test -p tg-core --test nn_parity_test` 为零外部依赖自包含门禁；`vad_v2_bench` 示例会额外对照本地 `tools/microseg-train/artifacts/tgrid-acouseg-1.0.tgnn` 历史基线及可选 `samples/` 实录目录）：
+
+```bash
 cd tools/microseg-train
 python export_vad_v2_tgnn.py \
   --from-tgnn ../../crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn \
   --golden-out ../../crates/tg-core/tests/fixtures/nn_parity_vad_v2_golden.bin
 
-# 回到仓库根目录执行 Rust 对拍、基准压测与 WASM 重建
 cd ../..
 cargo test -p tg-core --test nn_parity_test
+# 若本地包含历史 v1 基线与 samples/ 评测音频，可运行完整对比压测：
 cargo run --release -p tg-core --example vad_v2_bench -- . crates/tg-core/src/nn/weights/tgrid-vad-1.0.tgnn
 npm run build:wasm
 ```
 
-### 6.3 应用内方言模型适配与运行时热切换
+### 6.3 应用内轻量微调（Rust `finetune.rs`）与 Python 全功能微调的职责边界
 
-对于常规录音底噪特征、方言语流节奏或特定静音切分口径，无需配置 Python 环境或重新编译 Rust/WASM，T·Grid 已直接提供运行时模型热切换与应用内冻结主干输出头适配能力：
-
-- **运行时 `ModelRegistry` 热切换**（`crates/tg-core/src/nn/mod.rs`）：通过 `inspect_tgnn_bytes` 校验 `.tgnn v2` 文件头（`version = 2`、`arch_id = 2`）与 IEEE CRC32 后，调用 `set_active_vad2_model_bytes` 以原子引用计数（`Arc<VadNetV2>`）即时切换当前生效的语音端点检测模型；调用 `reset_active_vad2_model` 可随时恢复内置默认 `tgrid-vad-1.0.tgnn`，`active_models_info` 返回当前激活的模型标识。
-- **应用内冻结主干输出头微调**（`crates/tg-core/src/nn/finetune.rs::VadFinetuneSession` 与内置插件 `tgrid.dialect-finetune`「方言模型适配」）：基于当前文档或字表项目中已核校的有声段标注与音频，对冻结主干与双层 BiGRU（`L00–L10`）执行一次前向计算并缓存隐层特征，随后按轮次增量优化末端输出头（`L11–L12`），在主语音通道监督的同时对清辅音与塞音闭塞通道施加教师软标签蒸馏与 L2 权重锚定，经验证集选优后直接重打包为标准 `.tgnn v2` 权重，支持应用内即时生效、多模型管理与文件导出分享。
+| 对比维度 | 应用内轻量微调（Rust `finetune.rs::VadFinetuneSession` + 插件 `tgrid.dialect-finetune`） | Python 全功能微调（`finetune_vad_v2_wordlist.py` / `train_vad_v2.py`） |
+| :--- | :--- | :--- |
+| **运行环境** | 桌面端与浏览器 Web/单文件 WASM 内置运行，零 Python 环境依赖 | 本地 CPU 或 Linux/Colab GPU（Python + PyTorch） |
+| **可训练层范围** | 冻结卷积主干与双层 BiGRU（`L00–L10`）并缓存隐层表征，仅解析优化末端输出头（`L11–L12`） | 全网 13 层（含双层 BiGRU 长程门控）联合 INT8 QAT、Stage B 离散网格尺度精修与 Stage C 温度校准 |
+| **负样本与防遗忘** | 依托 L2 预训练锚点与 `obstruent/stop_cl` 教师软标签蒸馏，保护既有辅音防切能力 | 动态合成 `12 s` 强弱音交替、孤立短词表、多方言语流及 ≥25% 真实器乐/键盘/环境困难负样本 |
+| **典型适用场景** | 特定话筒底噪、田野静音切分口径的快速适配与运行时 `ModelRegistry` 即时热切换 | 新型背景干扰（如特定器乐/带唱词 BGM）抑制、大规模多方言词表专项适配与主干重训 |

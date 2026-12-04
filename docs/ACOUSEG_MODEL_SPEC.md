@@ -1,6 +1,6 @@
 # `TGrid-AcouSeg 2.0` 跨语种声学边界分割模型技术规范
 
-> **模型名称**：`TGrid-AcouSeg 2.0`（内置权重文件 `crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn`，精确体积 `731,008 bytes / 713.88 KiB`，载荷 IEEE CRC32 `0x30c9d517`）
+> **模型名称**：`TGrid-AcouSeg 2.0`（内置权重文件 `crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn`，精确体积 `731,008 bytes / 713.88 KiB`，载荷 IEEE CRC32 `0x30c9d517`，文件头内部 `model_tag = 'tgrid-seg-2.0-pro'`）
 >
 > **配套体积预算**：与内置语音端点检测模型 [`TGrid-VAD 1.0`](VAD_MODEL_SPEC.md)（`194,676 B / 190.11 KiB`）合计 `925,684 B`（`903.99 KiB < 1 MiB`），双模型共用同一套 48 维声学前端与纯 Rust `.tgnn v2` 推理引擎。
 >
@@ -105,7 +105,7 @@ T·Grid 面向语言学田野调查、实验语音学分析与语音学课堂教
 
 | 字节区间 | 大小 (Bytes) | 字段结构与说明 |
 | :--- | ---: | :--- |
-| `0..64` | `64` | **文件头 `TgnnHeader`**：Magic `b"TGNN"`；`version=2 (u16)`；`arch_id=3 (u16)`；`sample_rate=16000 (u32)`；`hop_samples=160 (u16)`；`in_dim=48 (u16)`；`out_dim=16 (u16)`；`hidden_dim=144 (u16)`；`num_layers=32 (u16)`；`reserved=0 (u16)`；`weight_bytes=690112 (u32)`；`channel_count=5024 (u32)`；`crc32_ieee=0x30c9d517 (u32)`（覆盖 `64..EOF` 全部字节）；`model_tag`（28 B 零填充）。 |
+| `0..64` | `64` | **文件头 `TgnnHeader`**：Magic `b"TGNN"`；`version=2 (u16)`；`arch_id=3 (u16)`；`sample_rate=16000 (u32)`；`hop_samples=160 (u16)`；`in_dim=48 (u16)`；`out_dim=16 (u16)`；`hidden_dim=144 (u16)`；`num_layers=32 (u16)`；`reserved=0 (u16)`；`weight_bytes=690112 (u32)`；`channel_count=5024 (u32)`；`crc32_ieee=0x30c9d517 (u32)`（覆盖 `64..EOF` 全部字节）；`model_tag`（28 B 零填充，内置文件为 `'tgrid-seg-2.0-pro'`）。 |
 | `64..704` | `640` | **层描述表 `[LayerDescV2; 32]`（每项 20 B，`<BBBBHHHHII`）**：`op_kind`（`0=PW, 1=DW, 2=Conv1d, 3=LocalSE, 4=BiGRU, 5=ConcatSkipPW`）、`act_kind`、`res_mode`、`kernel`、`stride`、`dilation`、`c_in`、`c_out`、`param_idx`、`weight_off`。 |
 | `704..20,800` | `20,096` | **逐输出通道反量化尺度 `scales: [f32; 5024]`**（满足 $W_{\text{fp32}}[o] \approx \text{scales}[o] \times W_{\text{i8}}[o]$）。 |
 | `20,800..40,896` | `20,096` | **BN 折叠后偏置 `biases: [f32; 5024]`**（`40,896 = 639 × 64`，下一权重区精确 64 字节对齐）。 |
@@ -133,13 +133,16 @@ Rust 推理引擎（`crates/tg-core/src/nn/tgnn_v2.rs::SegNetV2`）采用 `f64` 
 2. **第二层（无文本偏见 IPA 教师 + 5 ms 声学精修汉语方言语料）**：针对粤语（`MDCC`）、闽南语（`Common Voice Minnan` / `Taiwanese-Minnan-Sutiau`）及 `KeSpeech` 区域官话（严格留出 2 个完整方言区作为完全未见区盲测），采用 **`facebook/wav2vec2-lv-60-espeak-cv-ft`** 无词典 IPA 声学教师直接生成音素边界，完全规避拼音转换导致的复元音塌缩与方言同字异音偏差。教师输出先在金标 `THCHS-30 + TIMIT` 上做中位延迟标定（校准偏置 `-5.0 ms`），再在 `±22 ms` 窗口内通过 `5 ms` 声学谱变化曲线执行物理边界吸附精修。
 3. **第三层（跨语种音类扩展）**：纳入越南语 `VIVOS`（唯闭塞音韵尾与内爆浊音）及 `Multilingual LibriSpeech` 法语/德语（真浊阻塞音、鼻化元音、小舌颤音），同时将西班牙语 `MLS Spanish` 完全留作零样本未见语种盲测。
 
-### 4.2 抗音色偏置增强、多任务对比损失与 INT8 QAT
+### 4.2 窗口采样、抗音色偏置增强、多任务对比损失与多阶段 INT8 QAT
 
+- **无状态确定性多进程窗口采样与物理底噪桥接**（`train_seg_v2.py::MemmapSegWindowDataset`）：以 `4.0 s`（`400` 帧 `100 Hz`）为标准训练窗口，按 `(seed, epoch, worker_id, idx)` 无状态派生随机数流（跨 worker 与跨 epoch 零重复采样）；短句双句拼接时在 `10–25` 帧句间间隙合成真实环境底噪过渡帧（衰减局部 SNR、清零瞬态脉冲并叠加微幅高斯抖动，掩码严格置 `0`），避免全零张量造成的虚假特征断崖。
 - **抗音色偏置与田野物理增强**（`dataset/augment_seg_v2.py`）：每条训练语料生成 1 份洁净/轻均衡视角 + 2 份物理增强视角，涵盖语速缩放（`0.80–1.25×`，同步精确缩放边界时间戳）、相位一致波形声道长度扰动 **VTLP**（$\alpha \in [0.85, 1.15]$，改变共振峰与音色而零边界位移）、随机三段参数均衡 **EQ**（`±8 dB`）、260 条直达声零延迟对齐多房间 **RIR** 混响、真实 `ESC-50` / `GTZAN` 背景加噪（`5–28 dB SNR`）及 GPU 端温和窄带梅尔 **SpecAugment**（不破坏 5 ms 时间边界）。
 - **五项多任务与边界对比联合损失**（`model/losses_seg_v2.py`）：
   $$\mathcal{L} = 2.5\,\mathcal{L}_{\text{Focal, phone-5ms}} + 2.0\,\mathcal{L}_{\text{Focal, syl-10ms}} + 1.0\,\mathcal{L}_{\text{WCE, manner}} + 1.0\,\mathcal{L}_{\text{BCE, attr-5}} + 0.5\,\mathcal{L}_{\text{Contrastive}}$$
   其中边界局部对比损失 $\mathcal{L}_{\text{Contrastive}}$ 直接作用于 `144` 维融合主干表征，在真实音素边界两侧（`±15 ms`）推开隐层余弦相似度、在同音素稳态内部拉近相邻帧表征，强化对未见语种声学突变的几何敏感性。
-- **多阶段 INT8 QAT 与离散尺度校准**：在 FP32 预训练完成后解析折叠全部 `BatchNorm1d`，启用逐输出通道对称 `INT8` 伪量化（`[-127, 127]`，STE 直通梯度）结合选择性浅层冻结（`L00–L16` 保护底层通用声学滤波器）、跨信噪比去噪蒸馏与离散 INT8 网格锁定下的 Float32 通道 `scales`/`biases` 精修，最后直接导出无损 `.tgnn v2`。
+- **两阶段 INT8 QAT 与离散网格尺度精修**（`train_seg_v2.py`）：
+  1. **Stage A（选择性浅层冻结 + STE INT8 QAT，`--qat-epochs`）**：在 FP32 预训练完成后调用 `fold_bn_copy()` 解析折叠全部 `BatchNorm1d`；默认启用 `--freeze-shallow` 冻结浅层通用声学滤波器（`stem` + `blocks[0..3]`，即 `L00–L16`，并将冻结层全部置 `.eval()`），对深层上下文块、跳连融合与三解耦头（`L17–L31`）开启逐输出通道对称 `INT8` 伪量化（`[-127, 127]`，STE 直通梯度）。
+  2. **Stage B（离散 INT8 网格锁定 + 无损 Float32 `scales/biases` 精修，`--stage-b-epochs`）**：将全网 32 层离散整数权重 $q_o \in [-127, 127]$ 固定为不可导整数缓冲，直接对逐通道对数尺度 $\log s_o$（$s_o = \exp(\log s_o) > 0$）与 `float32` 偏置 $b_o$ 执行精确梯度下降，并以真实量化 INT8 验证损失（`quantize_folded_seg_v2` / `forward_seg_v2_quantized_numpy`）做单调不退化门控选优，最终导出无损 `.tgnn v2`。
 - **混合解码器物理 VOT 起振门控**（`crates/tg-core/src/nn/hybrid.rs`）：在音素/声韵级解码分支对 `清阻音 → 元音` 边界叠加纯局部 5 ms 物理浊音度、低频能量与频谱倾斜度三联 VOT 门控，在送气清塞音/塞擦音处抑制过早的爆破脉冲误切并精准对齐至元音周期起振沿，同时严格保持不送气音与纯耳语段零副作用。
 
 ### 4.3 上游语料与教师模型许可说明
@@ -203,9 +206,11 @@ T·Grid 源码、推理引擎与训练脚本均采用 **MIT 协议**开源。若
 
 ## 六、复现训练与方言定制微调指南
 
-所有数据构建、训练、量化导出与数值对拍工具均位于 `tools/microseg-train/` 目录。
+所有数据构建、训练、微调、量化导出与数值对拍工具均位于 `tools/microseg-train/` 目录。
 
 ### 6.1 从零复现训练（Google Colab / Linux GPU）
+
+可直接运行一键脚本 `bash tools/microseg-train/run_colab_seg_v2.sh`，或分步执行以下标准命令（注：`prepare_seg_v2_data.py` 会将打包好的盲测包输出至 `<out-dir>/blind_eval_bundle.tar.gz`）：
 
 ```bash
 cd tools/microseg-train
@@ -214,32 +219,58 @@ pip install -r requirements.txt
 # 1. 构建 48 维双锚点特征与三层级跨语种 memmap 语料（含 IPA 教师标定与 5 ms 声学精修）
 python dataset/prepare_seg_v2_data.py \
   --out-dir ./data/seg2 \
-  --blind-out ./artifacts/blind_eval_bundle.tar.gz
+  --blind-dir ./data/seg2_blind_eval \
+  --blind-out ./artifacts/blind_eval_bundle.tar.gz \
+  --work-dir ./data/seg2_work \
+  --aug-copies 2
 
-# 2. 执行 42 轮 FP32 预训练 + 10 轮逐通道 INT8 QAT，并导出 tgrid-seg-2.0.tgnn 与黄金对拍固件
+# 2. 执行 42 轮 FP32 预训练 + 10 轮浅层冻结 INT8 QAT (Stage A) + 4 轮离散网格尺度精修 (Stage B)
 python train_seg_v2.py \
   --data-dir ./data/seg2 \
-  --out-dir ./artifacts \
+  --out-dir ./artifacts/seg2 \
   --epochs 42 \
-  --qat-epochs 10
+  --qat-epochs 10 \
+  --stage-b-epochs 4 \
+  --freeze-shallow
 ```
 
-### 6.2 针对特定方言或标注规范的定制微调
+### 6.2 基于仓库内置 `.tgnn` 的 Python 全功能方言定制微调
 
-若需针对特定方言或固定 VOT 标界惯例做领域适配，可基于 `tools/microseg-train/artifacts/tgrid-seg-2.0.pt` 加载已折叠 BN 的 `SegNetV2` 权重：
-
-1. 使用 `model.features_ref_v2.extract_features_v2(pcm, sr, global_profile)` 提取与 Rust 端完全一致的 48 维特征；
-2. 冻结浅层通用声学特征块（`stem` 与 `blocks[0..3]`），仅解冻深层上下文块（`blocks[4..5]`）、`skip_fuse` 与目标输出头，以小学习率（`5e-5 ~ 1.5e-4`）开启 `model.enable_qat(True)` 微调，并在未标注任务头上使用冻结原模型输出做软标签蒸馏；
-3. 调用 `export_seg_v2_tgnn.pack_seg_v2_tgnn_bytes` 与 `generate_seg_v2_parity_golden` 导出新的 `tgrid-seg-2.0.tgnn` 与对拍固件，覆盖至 `crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn` 后执行全量回归验证：
+`finetune_dialect.py` 原生支持直接从仓库自带的 **`crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn`** 反量化加载 `SegNetV2`（无需额外 `.pt` 检查点，同时也兼容 `weights_only=True` 安全加载 `.pt` 检查点）。脚本支持 `1` 条以上的少样本语料、仅含音节/汉字层或双层 `.TextGrid`（兼容 Praat 长/短格式、`utf-8-sig`/`utf-16`/`gb18030`、非零 `xmin` 切片自动归零及双声道 Audio+EGG 第 1 声道保护）：
 
 ```bash
+cd tools/microseg-train
+
+# 直接以内置 tgrid-seg-2.0.tgnn 为底座，对配对 .wav + .TextGrid 语料执行 QAT 微调并导出新 .tgnn v2
+python finetune_dialect.py \
+  --input ./my_dialect_corpus \
+  --output ./artifacts/my_dialect_seg2.tgnn \
+  --base-model ../../crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn \
+  --tag seg-2.0-dialect \
+  --epochs 16 \
+  --kd-weight 0.25
+```
+
+如需将新导出的权重作为编译期默认权重回归验证（也可直接通过应用内插件导入热切换，无需重编译）：
+
+```bash
+cd tools/microseg-train
+python export_seg_v2_tgnn.py \
+  --from-tgnn ../../crates/tg-core/src/nn/weights/tgrid-seg-2.0.tgnn \
+  --golden-out ../../crates/tg-core/tests/fixtures/nn_parity_seg_v2_golden.bin
+
+cd ../..
 cargo test -p tg-core --test nn_parity_test
 npm run build:wasm
 ```
 
-### 6.3 应用内方言模型适配与运行时热切换
+### 6.3 应用内轻量微调（Rust `finetune.rs`）与 Python 全功能微调的职责边界
 
-对于常规方言音系差异或特定 VOT 标界惯例，无需配置 Python 环境或重新编译 Rust/WASM，T·Grid 已在核心引擎与内置插件中直接提供运行时模型热切换与应用内冻结主干输出头适配能力：
+T·Grid 同时提供**应用内零环境微调**与**Python 离线全功能微调**两条互补路径，二者职责边界清晰：
 
-- **运行时 `ModelRegistry` 热切换**（`crates/tg-core/src/nn/mod.rs`）：通过 `inspect_tgnn_bytes` 校验 `.tgnn v2` 文件头（`version = 2`、`arch_id = 3`）与 IEEE CRC32 后，调用 `set_active_seg2_model_bytes` 以原子引用计数（`Arc<SegNetV2>`）即时替换当前生效的边界分割模型；调用 `reset_active_seg2_model` 可随时切回编译期内置的 `tgrid-seg-2.0.tgnn`，`active_models_info` 用于查询当前激活配置。
-- **应用内冻结主干输出头微调**（`crates/tg-core/src/nn/finetune.rs::SegFinetuneSession` 与内置插件 `tgrid.dialect-finetune`「方言模型适配」）：读取当前文档或字表项目中已核校的 `.TextGrid` 与音频样本，对冻结主干（`L00–L25`）逐样本执行一次前向提取并缓存特征，随后按轮次（`prepare()` → `step_epoch()` → `finish()`）以解析反向传播与 AdamW 仅优化轻量音素/音节输出头（`L26–L29`），结合 Focal BCE、原模型软标签蒸馏与预训练权重 L2 锚定正则及留出验证集选优，最终无损重打包为标准 `.tgnn v2` 权重，支持直接在应用内激活切换与导出分享。
+| 对比维度 | 应用内轻量微调（Rust `finetune.rs::SegFinetuneSession` + 插件 `tgrid.dialect-finetune`） | Python 全功能微调（`tools/microseg-train/finetune_dialect.py`） |
+| :--- | :--- | :--- |
+| **运行环境** | 桌面端（Tauri）与浏览器 Web/单文件 WASM 开箱即用，零 Python / GPU 依赖 | 本地 CPU 或 Linux/Colab GPU（Python + PyTorch） |
+| **可训练层范围** | 冻结 `L00–L25` 主干并一次性缓存主干特征，仅解析反传优化轻量音素/音节输出头（`L26–L29`） | 冻结浅层 `L00–L16`（锁定归一化 `.eval()`），解冻深层空洞卷积块 `blocks[4..5]`、`skip_fuse` 与全部三解耦头（`L17–L31`） |
+| **数据增强与监督** | 基于当前项目已核校样本直接微调输出头，叠加 Focal BCE + 教师蒸馏 + L2 预训练锚点 | 支持在线波形语速扰动、加噪、频响均衡增强（`--aug-copies`）、边界局部对比损失与掩码教师蒸馏 |
+| **典型适用场景** | 日常十余条至数十条田野样本的快速音系/VOT 标界惯例适配与运行时 `ModelRegistry` 即时热切换 | 数十至数百分钟方言专向语料库建设、深层韵律上下文重塑及批量自动化训练评测 |

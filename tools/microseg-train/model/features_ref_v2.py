@@ -19,9 +19,12 @@ import numpy as np
 from model.features_ref import (
     CANONICAL_SAMPLE_RATE,
     HOP_SAMPLES,
+    MAX_SAFE_PCM_AMP,
     N_FFT,
     SUB_HOP_SAMPLES,
     WIN_SAMPLES,
+    _round_half_away,
+    _sanitize_pcm,
     resample_to_16k,
 )
 
@@ -67,36 +70,103 @@ def prescan_global_energy_profile(samples: np.ndarray, sample_rate: int) -> Glob
     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
     if arr.size == 0 or sample_rate <= 0:
         return GlobalEnergyProfile(-100.0, -55.0, 0.0)
+
     fs = float(sample_rate)
-    win = max(16, int(round(0.020 * fs)))
-    hop = max(8, int(round(0.050 * fs)))
-    stride = max(1, int(sample_rate) // CANONICAL_SAMPLE_RATE)
+    decim = max(1, _round_half_away(fs / float(CANONICAL_SAMPLE_RATE)))
+    fs_eff = fs / float(decim)
+    rc_alpha = 1.0 / (1.0 + 2.0 * math.pi * 60.0 / max(fs_eff, 1000.0))
+    preroll_blocks = min(32, max(4, _round_half_away(0.010 * fs_eff)))
 
-    if arr.size < win:
-        sub = arr[::stride]
-        finite = sub[np.isfinite(sub)].astype(np.float64)
-        if finite.size > 0:
-            mean = float(np.mean(finite))
-            var = max(0.0, float(np.mean(finite * finite) - mean * mean))
-        else:
-            var = 0.0
-        frame_db = np.array([10.0 * math.log10(var + 1e-10)], dtype=np.float64)
+    win = max(16, decim * 4, _round_half_away(0.020 * fs))
+    hop = max(8, decim * 2, _round_half_away(0.050 * fs))
+
+    san = _sanitize_pcm(arr).astype(np.float64)
+    n_samples = san.size
+
+    def _read_aa_scalar(pos: int) -> float:
+        if decim == 1:
+            return float(san[pos])
+        end_b = min(pos + decim, n_samples)
+        acc = 0.0
+        for k in range(pos, end_b):
+            acc += float(san[k])
+        return acc / float(max(1, end_b - pos))
+
+    def _eval_window_db_scalar(base: int, end: int) -> float:
+        pre_start = max(0, base - preroll_blocks * decim)
+        prev_x = _read_aa_scalar(pre_start)
+        prev_y = 0.0
+        idx = pre_start + decim
+        while idx < base and idx < n_samples:
+            x_val = _read_aa_scalar(idx)
+            prev_y = rc_alpha * (prev_y + x_val - prev_x)
+            prev_x = x_val
+            idx += decim
+
+        sum_sq = 0.0
+        cnt = 0
+        pos = base
+        while pos < end and pos < n_samples:
+            x_val = _read_aa_scalar(pos)
+            y_val = rc_alpha * (prev_y + x_val - prev_x)
+            prev_x = x_val
+            prev_y = y_val
+            sum_sq += y_val * y_val
+            cnt += 1
+            pos += decim
+        power = max(0.0, sum_sq / float(cnt)) if cnt > 0 else 0.0
+        return 10.0 * math.log10(power + 1e-10)
+
+    if n_samples < win:
+        frame_db = np.array([_eval_window_db_scalar(0, n_samples)], dtype=np.float64)
     else:
-        n_frames = (arr.size - win) // hop + 1
-        offsets = np.arange(0, win, stride, dtype=np.int64)
-        starts = np.arange(n_frames, dtype=np.int64) * hop
-        idx = starts[:, None] + offsets[None, :]
-        vals = arr[idx]
-        fin = np.isfinite(vals)
-        vf = np.where(fin, vals.astype(np.float64), 0.0)
-        cnt = np.sum(fin, axis=1)
-        safe_cnt = np.maximum(cnt, 1).astype(np.float64)
-        mean = np.sum(vf, axis=1) / safe_cnt
-        mean_sq = np.sum(vf * vf, axis=1) / safe_cnt
-        var = np.where(cnt > 0, np.maximum(0.0, mean_sq - mean * mean), 0.0)
-        frame_db = 10.0 * np.log10(var + 1e-10)
+        n_frames = (n_samples - win) // hop + 1
+        frame_db = np.empty((n_frames,), dtype=np.float64)
+        pre_span = preroll_blocks * decim
+        f_vec_start = 0
+        while f_vec_start < n_frames and f_vec_start * hop < pre_span:
+            b0 = f_vec_start * hop
+            frame_db[f_vec_start] = _eval_window_db_scalar(b0, b0 + win)
+            f_vec_start += 1
 
-    s = np.sort(frame_db)
+        if f_vec_start < n_frames:
+            bases = np.arange(f_vec_start, n_frames, dtype=np.int64) * hop
+            pre_starts = bases - pre_span
+            n_win_blocks = (win + decim - 1) // decim
+
+            def _read_aa_vec(pos_arr: np.ndarray) -> np.ndarray:
+                if decim == 1:
+                    return san[pos_arr]
+                acc = np.zeros_like(pos_arr, dtype=np.float64)
+                for d in range(decim):
+                    p_d = pos_arr + d
+                    valid = p_d < n_samples
+                    acc += np.where(valid, san[np.minimum(p_d, n_samples - 1)], 0.0)
+                counts = np.maximum(1, np.minimum(decim, n_samples - pos_arr)).astype(np.float64)
+                return acc / counts
+
+            prev_x = _read_aa_vec(pre_starts)
+            prev_y = np.zeros_like(prev_x, dtype=np.float64)
+            for step in range(1, preroll_blocks):
+                x_cur = _read_aa_vec(pre_starts + step * decim)
+                prev_y = rc_alpha * (prev_y + x_cur - prev_x)
+                prev_x = x_cur
+
+            sum_sq = np.zeros_like(prev_x, dtype=np.float64)
+            for step in range(n_win_blocks):
+                x_cur = _read_aa_vec(bases + step * decim)
+                y_cur = rc_alpha * (prev_y + x_cur - prev_x)
+                prev_x = x_cur
+                prev_y = y_cur
+                sum_sq += y_cur * y_cur
+
+            power = np.maximum(0.0, sum_sq / float(n_win_blocks)) if n_win_blocks > 0 else np.zeros_like(sum_sq)
+            frame_db[f_vec_start:] = 10.0 * np.log10(power + 1e-10)
+
+    finite_db = frame_db[np.isfinite(frame_db)]
+    if finite_db.size == 0:
+        return GlobalEnergyProfile(-100.0, -55.0, 0.0)
+    s = np.sort(finite_db)
     noise_floor = float(np.clip(_percentile_sorted_f64(s, 0.10), -100.0, 0.0))
     peak_ref = float(np.clip(_percentile_sorted_f64(s, 0.95), -55.0, 0.0))
     return GlobalEnergyProfile(noise_floor, peak_ref, max(0.0, peak_ref - noise_floor))
@@ -141,7 +211,7 @@ def _build_mel_matrix_32() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
         if w_sum > 0.0:
             mat[b] = (w / w_sum) * g_pre
         else:
-            k_near = int(np.clip(round(f_c / df), 0, half))
+            k_near = int(np.clip(_round_half_away(f_c / df), 0, half))
             mat[b, k_near] = g_pre[k_near]
 
     tot_mask = (freqs >= 60.0) & (freqs <= 7800.0)
@@ -158,13 +228,16 @@ _POWER_NORM_V2 = 1.0 / (N_FFT * float(np.sum(_HANN_V2.astype(np.float64) ** 2)))
 def _compute_sliding_p08_2d(vals: np.ndarray) -> np.ndarray:
     """
     Vectorized exact mirror of Rust `compute_sliding_p08_1d` across all columns simultaneously.
-    vals: [T, C] float64 -> returns [T, C] float64.
+    vals: [T, C] float64 -> returns [T, C] float64 (filtering non-finite values with -100.0 fallback).
     """
-    t_len, n_ch = vals.shape
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"_compute_sliding_p08_2d expects 2D array, got shape={arr.shape}")
+    t_len, n_ch = arr.shape
     if t_len == 0:
         return np.zeros((0, n_ch), dtype=np.float64)
     if t_len == 1:
-        return vals.copy()
+        return np.where(np.isfinite(arr), arr, -100.0).astype(np.float64)
 
     anchors = list(range(0, t_len, NOISE_FLOOR_STEP))
     if anchors[-1] != t_len - 1:
@@ -172,12 +245,23 @@ def _compute_sliding_p08_2d(vals: np.ndarray) -> np.ndarray:
     n_anc = len(anchors)
     anc_vals = np.empty((n_anc, n_ch), dtype=np.float64)
 
+    all_finite = bool(np.all(np.isfinite(arr)))
     for idx_a, t in enumerate(anchors):
         lo = max(0, t - NOISE_FLOOR_HALF_WIN)
         hi = min(t_len - 1, t + NOISE_FLOOR_HALF_WIN)
-        seg = vals[lo : hi + 1]
-        k = int(math.floor((seg.shape[0] - 1) * NOISE_FLOOR_QUANTILE))
-        anc_vals[idx_a] = np.partition(seg, k, axis=0)[k]
+        seg = arr[lo : hi + 1]
+        if all_finite or bool(np.all(np.isfinite(seg))):
+            k = int(math.floor((seg.shape[0] - 1) * NOISE_FLOOR_QUANTILE))
+            anc_vals[idx_a] = np.partition(seg, k, axis=0)[k]
+        else:
+            for c in range(n_ch):
+                col = seg[:, c]
+                fin_c = col[np.isfinite(col)]
+                if fin_c.size == 0:
+                    anc_vals[idx_a, c] = -100.0
+                else:
+                    k_c = int(math.floor((fin_c.size - 1) * NOISE_FLOOR_QUANTILE))
+                    anc_vals[idx_a, c] = float(np.partition(fin_c, k_c)[k_c])
 
     # Exact piecewise linear interpolation matching Rust anchor loop
     out = np.empty((t_len, n_ch), dtype=np.float64)
@@ -200,7 +284,7 @@ def extract_features_v2_from_clean_16k(
     x: np.ndarray,
     global_profile: Optional[GlobalEnergyProfile] = None,
 ) -> np.ndarray:
-    x = np.asarray(x, dtype=np.float32).reshape(-1)
+    x = _sanitize_pcm(x)
     n = x.size
     if n == 0:
         return np.zeros((0, FEATURE_DIM_V2), dtype=np.float32)
@@ -269,7 +353,15 @@ def extract_features_v2_from_clean_16k(
     n_sub_e = floors[:, 33]
     n_hf = floors[:, 34]
 
-    prof = global_profile if global_profile is not None else global_profile_from_e_tot(e_tot)
+    if (
+        global_profile is not None
+        and math.isfinite(float(global_profile.noise_floor_db))
+        and math.isfinite(float(global_profile.peak_ref_db))
+        and math.isfinite(float(global_profile.dynamic_range_db))
+    ):
+        prof = global_profile
+    else:
+        prof = global_profile_from_e_tot(e_tot)
     global_peak_ref = float(np.clip(prof.peak_ref_db, -55.0, 0.0))
 
     # Noise-floor-gated 4 kHz autocorrelation voicing (FFT vectorized)

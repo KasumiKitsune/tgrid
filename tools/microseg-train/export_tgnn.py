@@ -8,7 +8,7 @@ from __future__ import annotations
 import struct
 import zlib
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple, Union
 
 import numpy as np
 import torch
@@ -17,14 +17,42 @@ from model.features_ref import extract_features
 from model.microseg_net import MicroSegNet, forward_quantized_numpy, quantize_folded_model
 
 
+def _encode_model_tag_28(model_tag: str) -> bytes:
+    """UTF-8 encode `model_tag`, safely truncating on UTF-8 codepoint boundary to <= 28 bytes and zero-padding to 28 bytes."""
+    if not isinstance(model_tag, str):
+        raise TypeError(f"model_tag must be str, got {type(model_tag).__name__}")
+    if "\x00" in model_tag:
+        model_tag = model_tag.split("\x00", 1)[0]
+    raw_tag = model_tag.encode("utf-8")
+    if len(raw_tag) > 28:
+        cut = 28
+        while cut > 0 and (raw_tag[cut] & 0xC0) == 0x80:
+            cut -= 1
+        raw_tag = raw_tag[:cut]
+    return raw_tag + b"\x00" * (28 - len(raw_tag))
+
+
+def _decode_model_tag_28(tag_raw: bytes) -> str:
+    head = tag_raw.split(b"\x00", 1)[0]
+    try:
+        return head.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Invalid UTF-8 in .tgnn model_tag: {exc}") from exc
+
+
 def pack_tgnn_bytes(model: MicroSegNet, model_tag: str = "tgrid-acouseg-1.0") -> bytes:
     """
     Pack a `MicroSegNet` into exact 64-byte-aligned `.tgnn` binary format.
     """
     specs, scales, biases, weights_i8 = quantize_folded_model(model)
+    if not np.all(np.isfinite(scales)) or not np.all(np.isfinite(biases)):
+        raise ValueError("Refusing to pack non-finite scales or biases into .tgnn")
+
     num_layers = len(specs)
     channel_count = int(scales.size)
-    weight_bytes = int(weights_i8.size)
+    raw_weight_bytes = int(weights_i8.size)
+    if channel_count != int(biases.size):
+        raise ValueError(f"scales/biases count mismatch: {channel_count} vs {biases.size}")
 
     # Layer descriptors: 16 bytes each
     # op_kind(u8), act_kind(u8), res_mode(u8), kernel(u8), dilation(u16), c_in(u16), c_out(u16), param_idx(u16), weight_off(u32)
@@ -32,6 +60,10 @@ def pack_tgnn_bytes(model: MicroSegNet, model_tag: str = "tgrid-acouseg-1.0") ->
     p_idx = 0
     w_off = 0
     for spec in specs:
+        if p_idx > 0xFFFF or spec.c_in > 0xFFFF or spec.c_out > 0xFFFF or spec.dilation > 0xFFFF:
+            raise ValueError(f"Layer {spec.name} exceeds u16 descriptor bounds")
+        if w_off > 0xFFFFFFFF:
+            raise ValueError(f"Layer {spec.name} exceeds u32 weight_off bounds")
         desc_buf += struct.pack(
             "<BBBBHHHHI",
             spec.op_kind,
@@ -48,18 +80,22 @@ def pack_tgnn_bytes(model: MicroSegNet, model_tag: str = "tgrid-acouseg-1.0") ->
         w_off += (spec.c_in * spec.c_out) if spec.op_kind == 0 else (spec.kernel * spec.c_out)
 
     assert p_idx == channel_count
-    assert w_off == weight_bytes
+    assert w_off == raw_weight_bytes
+
+    # Dynamic 64-byte alignment padding for arbitrary hidden_dim
+    cur_offset = 64 + len(desc_buf) + channel_count * 8 + raw_weight_bytes
+    pad_bytes = (64 - (cur_offset % 64)) % 64
+    weight_bytes = raw_weight_bytes + pad_bytes
 
     payload = (
         bytes(desc_buf)
         + np.ascontiguousarray(scales, dtype="<f4").tobytes()
         + np.ascontiguousarray(biases, dtype="<f4").tobytes()
         + np.ascontiguousarray(weights_i8, dtype="i1").tobytes()
+        + (b"\x00" * pad_bytes)
     )
     crc = zlib.crc32(payload) & 0xFFFFFFFF
-
-    tag_bytes = model_tag.encode("utf-8")[:27]
-    tag_padded = tag_bytes + b"\x00" * (28 - len(tag_bytes))
+    tag_padded = _encode_model_tag_28(model_tag)
 
     # 64-byte header
     header = struct.pack(
@@ -71,16 +107,18 @@ def pack_tgnn_bytes(model: MicroSegNet, model_tag: str = "tgrid-acouseg-1.0") ->
         160,                    # hop_samples
         model.in_dim,           # in_dim = 32
         model.out_dim,          # out_dim = 12
-        model.hidden_dim,       # hidden_dim (48 or 96)
+        model.hidden_dim,       # hidden_dim (48, 96, or arbitrary)
         num_layers,             # num_layers = 18
-        0,                      # reserved
+        pad_bytes,              # reserved (records alignment pad bytes, ignored by Rust v1 header parser)
         weight_bytes,
         channel_count,
         crc,
         tag_padded,
     )
     assert len(header) == 64
-    return header + payload
+    out_bytes = header + payload
+    assert len(out_bytes) % 64 == 0
+    return out_bytes
 
 
 def generate_parity_golden(model: MicroSegNet, out_path: Path) -> Tuple[int, dict]:
@@ -154,14 +192,23 @@ def generate_parity_golden(model: MicroSegNet, out_path: Path) -> Tuple[int, dic
     return len(buf), info
 
 
-def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
+def load_tgnn_into_model(path: Union[str, Path, bytes, bytearray]) -> Tuple[MicroSegNet, Dict[str, object]]:
     """
     Load a verified `.tgnn` binary weight file directly into a BN-folded `MicroSegNet`
     (ready for inference or INT8 QAT dialect fine-tuning without external `.pt` checkpoints).
     """
-    raw = path.read_bytes()
+    if isinstance(path, (bytes, bytearray)):
+        raw = bytes(path)
+        src_label = "<bytes>"
+    elif isinstance(path, (str, Path)):
+        p_obj = Path(path)
+        raw = p_obj.read_bytes()
+        src_label = str(p_obj)
+    else:
+        raise TypeError(f"Unsupported input type for load_tgnn_into_model: {type(path).__name__}")
+
     if len(raw) < 64:
-        raise ValueError(f"Invalid .tgnn file (too short: {len(raw)} bytes): {path}")
+        raise ValueError(f"Invalid .tgnn file (too short: {len(raw)} bytes): {src_label}")
 
     (
         magic,
@@ -173,7 +220,7 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
         out_d,
         hid,
         n_layers,
-        _res,
+        pad_hint,
         w_bytes,
         ch_cnt,
         crc_expected,
@@ -184,20 +231,50 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
         raise ValueError(f"Invalid .tgnn magic: {magic!r}")
     if ver != 1 or arch != 1:
         raise ValueError(f"Unsupported .tgnn version/arch: ver={ver}, arch={arch}")
+    if sr != 16000 or hop != 160 or in_d == 0 or out_d == 0 or hid == 0 or n_layers < 3 or (n_layers - 3) % 3 != 0:
+        raise ValueError(f"Invalid .tgnn header dimensions in {src_label}")
+    if w_bytes == 0 or ch_cnt == 0:
+        raise ValueError(f"Invalid .tgnn zero parameter counts in {src_label}")
+
+    expected_total = 64 + n_layers * 16 + ch_cnt * 8 + w_bytes
+    if len(raw) != expected_total:
+        raise ValueError(f"Invalid .tgnn byte length in {src_label}: expected {expected_total}, got {len(raw)}")
 
     crc_actual = zlib.crc32(raw[64:]) & 0xFFFFFFFF
     if crc_actual != crc_expected:
         raise ValueError(
-            f".tgnn CRC32 mismatch in {path}: expected 0x{crc_expected:08x}, got 0x{crc_actual:08x}"
+            f".tgnn CRC32 mismatch in {src_label}: expected 0x{crc_expected:08x}, got 0x{crc_actual:08x}"
         )
 
-    tag = tag_raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    tag = _decode_model_tag_28(tag_raw)
 
     off = 64
     descs = []
-    for _ in range(n_layers):
-        descs.append(struct.unpack("<BBBBHHHHI", raw[off : off + 16]))
+    p_spans: List[Tuple[int, int, int]] = []
+    w_spans: List[Tuple[int, int, int]] = []
+    for layer_idx in range(n_layers):
+        desc = struct.unpack("<BBBBHHHHI", raw[off : off + 16])
         off += 16
+        op, act, res_m, k, dil, c_in, c_out, p_idx, w_off = desc
+        if c_in == 0 or c_out == 0 or act > 1 or res_m > 2 or op not in (0, 1):
+            raise ValueError(f"Invalid layer descriptor #{layer_idx} in {src_label}")
+        if op == 1 and (c_in != c_out or k == 0 or k % 2 == 0 or dil == 0):
+            raise ValueError(f"Invalid depthwise layer descriptor #{layer_idx} in {src_label}")
+        n_w = (c_in * c_out) if op == 0 else (k * c_out)
+        if p_idx + c_out > ch_cnt or w_off + n_w > w_bytes:
+            raise ValueError(f"Out-of-bounds slice in layer descriptor #{layer_idx} in {src_label}")
+        p_spans.append((p_idx, p_idx + c_out, layer_idx))
+        w_spans.append((w_off, w_off + n_w, layer_idx))
+        descs.append(desc)
+
+    p_spans.sort(key=lambda r: (r[0], r[1]))
+    for a, b in zip(p_spans, p_spans[1:]):
+        if b[0] < a[1]:
+            raise ValueError(f"Overlapping param_idx spans between layers #{a[2]} and #{b[2]}")
+    w_spans.sort(key=lambda r: (r[0], r[1]))
+    for a, b in zip(w_spans, w_spans[1:]):
+        if b[0] < a[1]:
+            raise ValueError(f"Overlapping weight_off spans between layers #{a[2]} and #{b[2]}")
 
     scales = np.frombuffer(raw[off : off + ch_cnt * 4], dtype="<f4").copy()
     off += ch_cnt * 4
@@ -205,7 +282,9 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
     off += ch_cnt * 4
     weights_i8 = np.frombuffer(raw[off : off + w_bytes], dtype="i1").copy()
     if off + w_bytes != len(raw):
-        raise ValueError(f"Unexpected trailing bytes in {path}: expected {off + w_bytes}, got {len(raw)}")
+        raise ValueError(f"Unexpected trailing bytes in {src_label}: expected {off + w_bytes}, got {len(raw)}")
+    if not np.all(np.isfinite(scales)) or not np.all(np.isfinite(biases)):
+        raise ValueError(f"Non-finite scales or biases in {src_label}")
 
     # Recover block dilations from descriptors (indices 1, 4, 7, 10, 13 for 5 ConvNeXt blocks)
     block_dilations = tuple(int(descs[1 + 3 * b][4]) for b in range((n_layers - 3) // 3))
@@ -217,8 +296,20 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
         raise ValueError(f"Layer count mismatch: model has {len(specs)}, file has {n_layers}")
 
     with torch.no_grad():
-        for spec, desc in zip(specs, descs):
-            op, _act, _res_m, k, _dil, c_in, c_out, p_idx, w_off = desc
+        for layer_idx, (spec, desc) in enumerate(zip(specs, descs)):
+            assert spec.module is not None
+            op, act, res_m, k, dil, c_in, c_out, p_idx, w_off = desc
+            if (
+                op != spec.op_kind
+                or act != spec.act_kind
+                or res_m != spec.res_mode
+                or k != spec.kernel
+                or dil != spec.dilation
+                or c_in != spec.c_in
+                or c_out != spec.c_out
+            ):
+                raise ValueError(f"Layer #{layer_idx} ({spec.name}) topology mismatch with .tgnn descriptor")
+
             sc = scales[p_idx : p_idx + c_out]
             bi = biases[p_idx : p_idx + c_out]
             if op == 0:
@@ -230,12 +321,16 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
                 # Depthwise weights are stored [K, c_out] -> transpose to [c_out, 1, K]
                 w_q = weights_i8[w_off : w_off + n_w].reshape(k, c_out).T.astype(np.float32)
                 w_fp32 = (w_q * sc[:, None]).reshape(c_out, 1, k)
+            if not np.all(np.isfinite(w_fp32)) or not np.all(np.isfinite(bi)):
+                raise ValueError(f"Non-finite dequantized weights/biases in layer #{layer_idx}")
+
             spec.module.conv.weight.data.copy_(torch.from_numpy(w_fp32))
             if spec.module.conv.bias is None:
                 spec.module.conv.bias = torch.nn.Parameter(torch.from_numpy(bi.copy()))
             else:
                 spec.module.conv.bias.data.copy_(torch.from_numpy(bi))
 
+    model.eval()
     header_info: Dict[str, object] = {
         "version": ver,
         "arch_id": arch,
@@ -245,6 +340,7 @@ def load_tgnn_into_model(path: Path) -> Tuple[MicroSegNet, Dict[str, object]]:
         "out_dim": out_d,
         "hidden_dim": hid,
         "num_layers": n_layers,
+        "pad_bytes": pad_hint,
         "weight_bytes": w_bytes,
         "channel_count": ch_cnt,
         "crc32_ieee": f"0x{crc_expected:08x}",

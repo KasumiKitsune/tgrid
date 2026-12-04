@@ -14,9 +14,8 @@ Covers:
      - Checked-tone unreleased stop codas (-p̚, -t̚, -k̚ -> STOP_CL), nasal codas (-m/-n/-ŋ), affricates
   2. Taiwanese Hokkien / Minnan (sarahwei/Taiwanese-Minnan-Sutiau + jiyuntu/common_voice_minnan):
      - True voiced stops/affricates (b/g/dz -> OBS_VD), checked-tone codas (-p̚/-t̚/-k̚/-ʔ -> STOP_CL), nasalized vowels
-  3. Chinese 8-Dialect Group (TwinkStart/KeSpeech test, speaker-disjoint split):
-     - Northeastern, Southwestern, Zhongyuan, Jiang-Huai, Lan-Yin, Ji-Lu, Jiao-Liao, Beijing
-  4. Vietnamese (ademax/vivos-vie-speech2text):
+  3. Chinese Regional Dialects (TwinkStart/KeSpeech test, speaker-disjoint split & unseen dialect holdout)
+  4. Vietnamese (ademax/vivos-vie-speech2text, speaker-disjoint split):
      - Checked-tone unreleased codas (-p̚/-t̚/-k̚ -> STOP_CL) + voiced/implosive obstruents (b/d/g/v/z)
   5. French (facebook/multilingual_librispeech french, speaker-disjoint split):
      - True pre-voiced obstruents (b/d/g/v/z/ʒ -> OBS_VD) + nasalized vowels
@@ -25,18 +24,74 @@ Every aligned phone is emitted as canonical IPA verified 100% explicitly mapped 
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import logging
 import math
+import os
 import re
+import sys
 import time
 import unicodedata
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import soundfile as sf
-import torch
-import torchaudio
 from scipy.signal import resample_poly
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+try:
+    import torchaudio
+except ImportError:
+    torchaudio = None  # type: ignore[assignment]
+
+_inference_mode = torch.inference_mode() if torch is not None else (lambda fn: fn)
+
+logger = logging.getLogger(__name__)
+
+# -------------------------------------------------------------------------
+# Shared Dialect Metadata, Speaker Extraction & Audio Decoding Helpers
+# -------------------------------------------------------------------------
+
+KESPEECH_STD_MANDARIN_NORM: frozenset[str] = frozenset({
+    "mandarin",
+    "standardmandarin",
+    "putonghua",
+    "standardchinese",
+    "普通话",
+    "标准普通话",
+    "北京官话",
+    "beijingmandarin",
+    "官话",
+})
+KESPEECH_UNKNOWN_NORM: frozenset[str] = frozenset({
+    "",
+    "unknown",
+    "unk",
+    "none",
+    "null",
+    "na",
+    "n/a",
+    "nan",
+    "未知",
+})
+KESPEECH_UNSEEN_SUBSTRINGS: frozenset[str] = frozenset({
+    "southwestern",
+    "jianghuai",
+    "西南",
+    "江淮",
+})
+_VIVOS_SPK_RE = re.compile(r"(VIVOS(?:SPK|DEV)\d+)", re.IGNORECASE)
+_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002ceaf]")
+_GENERIC_DIR_NAMES = frozenset({
+    "", ".", "audio", "audios", "wav", "wavs", "waves", "clips", "train", "test", "dev", "validation", "data",
+})
 
 
 def _fast_16k(arr: np.ndarray, sr: int) -> np.ndarray:
@@ -46,30 +101,249 @@ def _fast_16k(arr: np.ndarray, sr: int) -> np.ndarray:
     x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
     x = x - np.float32(np.mean(x, dtype=np.float64))
     if sr == 16000:
-        return x.astype(np.float32)
+        return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     g = math.gcd(16000, int(sr))
-    return resample_poly(x.astype(np.float64), 16000 // g, int(sr) // g).astype(np.float32)
+    y = resample_poly(x.astype(np.float64), 16000 // g, int(sr) // g)
+    return np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
 def _decode_audio(audio_field) -> Optional[np.ndarray]:
+    """
+    Unified 16 kHz mono decoder supporting `str`/`Path` via `sf.read`, and `dict`
+    via `"array"`, `"bytes"`, `"path"`, with non-finite sample sanitization.
+    """
     if audio_field is None:
         return None
     try:
-        if isinstance(audio_field, dict):
+        if isinstance(audio_field, (str, Path)):
+            p = str(audio_field).strip()
+            if not p or not os.path.exists(p):
+                return None
+            arr, sr = sf.read(p, dtype="float32")
+        elif isinstance(audio_field, dict):
             if audio_field.get("array") is not None:
                 arr = np.asarray(audio_field["array"], dtype=np.float32)
-                sr = int(audio_field["sampling_rate"])
+                sr = int(audio_field.get("sampling_rate") or audio_field.get("sr") or 16000)
             elif audio_field.get("bytes"):
                 arr, sr = sf.read(io.BytesIO(audio_field["bytes"]), dtype="float32")
+            elif audio_field.get("path"):
+                p = str(audio_field["path"]).strip()
+                if not p or not os.path.exists(p):
+                    return None
+                arr, sr = sf.read(p, dtype="float32")
             else:
                 return None
         else:
             return None
+        arr = np.nan_to_num(np.asarray(arr, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         if arr.ndim == 2:
             arr = np.mean(arr, axis=1)
+        elif arr.ndim > 2:
+            arr = np.mean(arr.reshape(arr.shape[0], -1), axis=1)
         return _fast_16k(arr, int(sr))
     except Exception:
         return None
+
+
+decode_audio_dict = _decode_audio
+
+
+def normalize_dialect_name(raw_dialect: Optional[str]) -> str:
+    """Lowercase and strip all hyphens, underscores, and whitespace (e.g. 'Jiang-Huai' -> 'jianghuai')."""
+    if raw_dialect is None:
+        return ""
+    return re.sub(r"[\s\-_]+", "", str(raw_dialect).strip().lower())
+
+
+def get_kespeech_dialect_raw(row: dict) -> str:
+    """Case-insensitively read KeSpeech dialect column (`Dialect`, `dialect`, `subdialect`, `Subdialect`)."""
+    for k in ("Dialect", "dialect", "subdialect", "Subdialect"):
+        v = row.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    for k, v in row.items():
+        if str(k).strip().lower() in ("dialect", "subdialect") and v is not None and str(v).strip():
+            return str(v).strip()
+    return ""
+
+
+def classify_kespeech_dialect(
+    row: dict,
+    unseen_dialects: Sequence[str] = ("Southwestern", "Jiang-Huai"),
+) -> Tuple[str, str, str]:
+    """
+    Classify a KeSpeech row's dialect into `('skip' | 'unseen' | 'seen', raw_dialect, norm_dialect)`:
+      - Empty or 'unknown' -> 'skip'
+      - Standard Mandarin ('mandarin', 'standardmandarin', '普通话', '北京官话', bare '官话') -> 'skip'
+        (strictly preserving '西南官话', '江淮官话', 'southwesternmandarin', etc.)
+      - Normalized substring match against unseen holdout set {'southwestern', 'jianghuai', '西南', '江淮'} -> 'unseen'
+      - Otherwise -> 'seen'
+    """
+    raw = get_kespeech_dialect_raw(row)
+    norm = normalize_dialect_name(raw)
+    if norm in KESPEECH_UNKNOWN_NORM:
+        return "skip", raw, norm
+    if norm in KESPEECH_STD_MANDARIN_NORM:
+        return "skip", raw, norm
+
+    unseen_tokens = set(KESPEECH_UNSEEN_SUBSTRINGS)
+    for d in unseen_dialects:
+        nd = normalize_dialect_name(d)
+        if nd:
+            unseen_tokens.add(nd)
+    if any(tok in norm for tok in unseen_tokens):
+        return "unseen", raw, norm
+    return "seen", raw, norm
+
+
+def extract_kespeech_speaker_and_uid(row: dict, idx: int) -> Tuple[str, str]:
+    """
+    Case-insensitively extract `(speaker_id, utt_id)` from KeSpeech row (`speaker_id`, `SpeakerID`,
+    `ID`, `id`, `utt_id`), supporting both `_` and `-` delimiters.
+    """
+    explicit_spk = ""
+    for k in ("speaker_id", "SpeakerID"):
+        v = row.get(k)
+        if v is not None:
+            sv = str(v).strip()
+            if sv and normalize_dialect_name(sv) not in KESPEECH_UNKNOWN_NORM:
+                explicit_spk = sv
+                break
+    if not explicit_spk:
+        for k, v in row.items():
+            if str(k).strip().lower() in ("speaker_id", "speakerid", "spk_id", "speaker") and v is not None:
+                sv = str(v).strip()
+                if sv and normalize_dialect_name(sv) not in KESPEECH_UNKNOWN_NORM:
+                    explicit_spk = sv
+                    break
+
+    raw_id = ""
+    for k in ("ID", "id", "utt_id"):
+        v = row.get(k)
+        if v is not None:
+            sv = str(v).strip()
+            if sv and normalize_dialect_name(sv) not in KESPEECH_UNKNOWN_NORM:
+                raw_id = sv
+                break
+    if not raw_id:
+        for k, v in row.items():
+            if str(k).strip().lower() in ("id", "utt_id", "uttid") and v is not None:
+                sv = str(v).strip()
+                if sv and normalize_dialect_name(sv) not in KESPEECH_UNKNOWN_NORM:
+                    raw_id = sv
+                    break
+
+    aud_path = ""
+    aud = row.get("audio") or row.get("speech")
+    if isinstance(aud, dict) and aud.get("path"):
+        aud_path = str(aud["path"]).strip()
+    elif isinstance(aud, (str, Path)):
+        aud_path = str(aud).strip()
+    elif row.get("path"):
+        aud_path = str(row["path"]).strip()
+
+    uid = raw_id or (Path(aud_path).stem if aud_path else f"ks_{idx}")
+    if explicit_spk:
+        return explicit_spk, uid
+
+    if raw_id:
+        parts = [p for p in re.split(r"[_\-]+", Path(raw_id).stem) if p]
+        if parts:
+            if parts[0].lower() in ("spk", "speaker", "ks", "kespeech", "user") and len(parts) >= 3:
+                return f"{parts[0]}_{parts[1]}", uid
+            return parts[0], uid
+
+    if aud_path:
+        p = Path(aud_path)
+        if p.parent.name and p.parent.name.lower() not in _GENERIC_DIR_NAMES:
+            return p.parent.name, uid
+        parts = [pt for pt in re.split(r"[_\-]+", p.stem) if pt]
+        if len(parts) >= 2:
+            if parts[0].lower() in ("spk", "speaker", "ks", "kespeech", "user") and len(parts) >= 3:
+                return f"{parts[0]}_{parts[1]}", uid
+            return parts[0], uid
+
+    return f"ks_anon_{idx // 10:04d}", uid
+
+
+def extract_vivos_speaker_id(row: dict, fallback_idx: int = 0) -> str:
+    """Extract Vietnamese VIVOS speaker ID from `speaker_id` or filename/path regex `r'(VIVOS(?:SPK|DEV)\\d+)'`."""
+    for k in ("speaker_id", "SpeakerID", "speaker", "spk_id", "client_id"):
+        v = row.get(k)
+        if v is not None:
+            s = str(v).strip()
+            if s and s.lower() not in ("unknown", "none", "null", "nan"):
+                m = _VIVOS_SPK_RE.search(s)
+                return m.group(1).upper() if m else s
+
+    candidates: List[str] = []
+    aud = row.get("audio")
+    if isinstance(aud, dict) and aud.get("path"):
+        candidates.append(str(aud["path"]))
+    elif isinstance(aud, (str, Path)):
+        candidates.append(str(aud))
+    for k in ("path", "file", "filename", "id", "utt_id"):
+        if row.get(k):
+            candidates.append(str(row[k]))
+
+    for c in candidates:
+        m = _VIVOS_SPK_RE.search(c)
+        if m:
+            return m.group(1).upper()
+
+    for c in candidates:
+        p = Path(c)
+        if p.parent.name and p.parent.name.lower() not in _GENERIC_DIR_NAMES:
+            return p.parent.name
+        parts = [pt for pt in re.split(r"[_\-]+", p.stem) if pt]
+        if len(parts) >= 2:
+            return parts[0]
+
+    return f"vivos_anon_{fallback_idx // 20:03d}"
+
+
+def extract_minnan_speaker_id(row: dict, source_tag: str, idx: int, uid: str = "") -> str:
+    """
+    Extract Minnan speaker ID prioritizing `client_id` / `speaker_id` / audio directory prefix,
+    falling back to deterministic sub-source hash bucket when metadata is absent.
+    """
+    for k in ("client_id", "speaker_id", "SpeakerID", "speaker", "spk_id"):
+        v = row.get(k)
+        if v is not None:
+            s = str(v).strip()
+            if s and s.lower() not in ("unknown", "none", "null", "nan"):
+                return f"{source_tag}_spk_{s}"
+
+    aud = row.get("audio")
+    aud_path = ""
+    if isinstance(aud, dict) and aud.get("path"):
+        aud_path = str(aud["path"]).strip()
+    elif isinstance(aud, (str, Path)):
+        aud_path = str(aud).strip()
+    elif row.get("path"):
+        aud_path = str(row["path"]).strip()
+
+    if aud_path:
+        p = Path(aud_path)
+        if p.parent.name and p.parent.name.lower() not in _GENERIC_DIR_NAMES:
+            return f"{source_tag}_dir_{p.parent.name}"
+
+    key_str = f"{source_tag}:{uid or idx}"
+    bucket = int.from_bytes(hashlib.sha1(key_str.encode("utf-8")).digest()[:4], "big") % 28
+    return f"{source_tag}_hgrp_{bucket:02d}"
+
+
+def extract_mdcc_text(row: dict) -> str:
+    """Read Cantonese MDCC text from `jyutping`, `transcript`, `transcription`, or `sentence`."""
+    for k in ("jyutping", "transcript", "transcription", "sentence"):
+        v = row.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    for k, v in row.items():
+        if str(k).strip().lower() in ("jyutping", "transcript", "transcription", "sentence") and v is not None:
+            if str(v).strip():
+                return str(v).strip()
+    return ""
 
 
 def _strip_accents_ascii(s: str) -> str:
@@ -96,7 +370,6 @@ def parse_jyutping_syllable(syl: str) -> Optional[Tuple[str, List[Tuple[int, str
     s = re.sub(r"[^a-z]", "", syl.lower())
     if not s:
         return None
-    # Syllabic nasals m / ng
     if s == "m":
         return "m", [(1, "m̩")]
     if s == "ng":
@@ -123,10 +396,46 @@ def parse_jyutping_syllable(syl: str) -> Optional[Tuple[str, List[Tuple[int, str
     return s, segs
 
 
+def cantonese_text_to_parsed_jyutping(txt: str) -> List[Tuple[str, List[Tuple[int, str]]]]:
+    """
+    Convert Cantonese text (either Latin Jyutping or CJK characters via `pycantonese.characters_to_jyutping`)
+    into parsed `(ascii_syl, [(char_len, ipa_sym), ...])` entries.
+    Logs an explicit warning if CJK text is encountered when `pycantonese` is not installed.
+    """
+    s = str(txt or "").strip()
+    if not s:
+        return []
+    parsed: List[Tuple[str, List[Tuple[int, str]]]] = []
+    if _CJK_RE.search(s):
+        try:
+            import pycantonese  # type: ignore[import-not-found]
+        except ImportError:
+            msg = "[WARN][cantonese] pycantonese is not installed; cannot convert CJK Cantonese transcript to Jyutping!"
+            logger.warning(msg)
+            print(msg, flush=True)
+            return []
+        jp_pairs = pycantonese.characters_to_jyutping(s)
+        for item in jp_pairs:
+            jp_str = item[1] if isinstance(item, (tuple, list)) and len(item) >= 2 else (item if isinstance(item, str) else None)
+            if not jp_str:
+                continue
+            for syl in re.findall(r"[a-z]+[1-6]?", str(jp_str).lower()):
+                p = parse_jyutping_syllable(syl)
+                if p:
+                    parsed.append(p)
+        return parsed
+
+    for syl in re.findall(r"[a-z]+[1-6]?", s.lower()):
+        p = parse_jyutping_syllable(syl)
+        if p:
+            parsed.append(p)
+    return parsed
+
+
 _TAILO_ONSETS = [
     ("tsh", "tsʰ"), ("chh", "tsʰ"), ("ph", "pʰ"), ("th", "tʰ"), ("kh", "kʰ"),
     ("ng", "ŋ"), ("ts", "ts"), ("ch", "ts"),
-    ("b", "b"), ("g", "g"), ("j", "dz"),  # True voiced obstruents in Hokkien/Minnan!
+    ("b", "b"), ("g", "g"), ("j", "dz"),
     ("p", "p"), ("t", "t"), ("k", "k"), ("s", "s"), ("h", "h"),
     ("m", "m"), ("n", "n"), ("l", "l"),
 ]
@@ -151,7 +460,6 @@ def parse_tailo_syllable(syl: str) -> Optional[Tuple[str, List[Tuple[int, str]]]
             rem = rem[len(pref):]
             break
     coda = None
-    # Strip nasalization marker 'nn' into vowel nucleus before checking codas
     if rem.endswith("nn") and len(rem) > 2:
         segs.append((len(rem), "a"))
         return s, segs
@@ -227,7 +535,7 @@ def parse_viet_syllable(word: str) -> Optional[Tuple[str, List[Tuple[int, str]]]
     segs: List[Tuple[int, str]] = []
     rem = s
     if is_d_bar and len(rem) > 1:
-        segs.append((1, "d"))  # Vietnamese đ = voiced alveolar implosive/stop -> OBS_VD
+        segs.append((1, "d"))
         rem = rem[1:]
     else:
         for pref, ipa in _VIET_ONSETS:
@@ -255,7 +563,7 @@ _FR_DIGRAPHS = [
     ("eau", "a"), ("ou", "a"), ("au", "a"), ("ai", "a"), ("ei", "a"), ("eu", "a"), ("oi", "a"),
 ]
 _FR_SINGLE = {
-    "b": "b", "d": "d", "g": "g", "v": "v", "z": "z", "j": "ʒ",  # True voiced obstruents!
+    "b": "b", "d": "d", "g": "g", "v": "v", "z": "z", "j": "ʒ",
     "p": "p", "t": "t", "k": "k", "c": "k", "q": "k",
     "f": "f", "s": "s", "x": "s", "h": "h",
     "m": "m", "n": "n",
@@ -281,7 +589,6 @@ def parse_french_word(word: str) -> Optional[Tuple[str, List[Tuple[int, str]]]]:
         if matched:
             continue
         ch = s[i]
-        # Collapse consecutive identical letters or vowel clusters
         j = i + 1
         if ch in "aeiouy":
             while j < len(s) and s[j] in "aeiouy":
@@ -303,6 +610,8 @@ def parse_french_word(word: str) -> Optional[Tuple[str, List[Tuple[int, str]]]]:
 
 class MmsGpuAligner:
     def __init__(self, device: Optional[torch.device] = None):
+        if torch is None or torchaudio is None:
+            raise ImportError("torchaudio is required for MmsGpuAligner (torchaudio.pipelines.MMS_FA)")
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.bundle = torchaudio.pipelines.MMS_FA
         self.model = self.bundle.get_model().to(self.device).eval()
@@ -310,7 +619,7 @@ class MmsGpuAligner:
         self.aligner = self.bundle.get_aligner()
         self.valid_chars = set(self.bundle.get_dict().keys())
 
-    @torch.inference_mode()
+    @_inference_mode
     def align_utterance(
         self,
         x16: np.ndarray,
@@ -391,9 +700,9 @@ def _filter_top_confidence(raw_items: List[Tuple[float, dict]], drop_bottom_frac
 def load_cantonese_mdcc(aligner: MmsGpuAligner, max_train: int = 1600, max_val: int = 240) -> Tuple[List[dict], List[dict], dict]:
     """Cantonese MDCC (`ming030890/mdcc`): checked-tone -p̚/-t̚/-k̚ codas, nasal codas, affricates."""
     from datasets import Audio, load_dataset
-    import pycantonese
 
     t0 = time.time()
+
     def _run_split(split_name: str, limit: int) -> List[Tuple[float, dict]]:
         out = []
         try:
@@ -401,21 +710,15 @@ def load_cantonese_mdcc(aligner: MmsGpuAligner, max_train: int = 1600, max_val: 
             for idx, row in enumerate(ds):
                 if len(out) >= limit:
                     break
-                txt = str(row.get("transcript") or "").strip()
+                txt = extract_mdcc_text(row)
                 if not txt:
                     continue
                 x16 = _decode_audio(row.get("audio"))
                 if x16 is None or len(x16) < 4800 or len(x16) > 16000 * 14:
                     continue
-                jp_pairs = pycantonese.characters_to_jyutping(txt)
-                parsed = []
-                for _, jp in jp_pairs:
-                    if not jp:
-                        continue
-                    for syl in re.findall(r"[a-z]+[1-6]?", jp.lower()):
-                        p = parse_jyutping_syllable(syl)
-                        if p:
-                            parsed.append(p)
+                parsed = cantonese_text_to_parsed_jyutping(txt)
+                if not parsed:
+                    continue
                 res = aligner.align_utterance(x16, parsed)
                 if res is None:
                     continue
@@ -456,14 +759,14 @@ def load_cantonese_mdcc(aligner: MmsGpuAligner, max_train: int = 1600, max_val: 
 
 
 def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: int = 150) -> Tuple[List[dict], List[dict], dict]:
-    """Taiwanese Hokkien / Minnan (`sarahwei/Taiwanese-Minnan-Sutiau` + `jiyuntu/common_voice_minnan`): voiced b/g/dz + checked-tone -p̚/-t̚/-k̚/-ʔ."""
+    """Taiwanese Hokkien / Minnan (`sarahwei/Taiwanese-Minnan-Sutiau` + `jiyuntu/common_voice_minnan`) with speaker-disjoint split."""
     from datasets import Audio, load_dataset
 
     t0 = time.time()
-    all_raw: List[Tuple[float, dict]] = []
+    by_spk: Dict[str, List[Tuple[float, dict]]] = {}
     sources_used = []
+    total_cnt = 0
 
-    # Source A: jiyuntu/common_voice_minnan (sentence-level with explicit `tailo` column!)
     try:
         ds = load_dataset("jiyuntu/common_voice_minnan", split="train", streaming=True)
         for cname, feat in ds.features.items():
@@ -484,8 +787,11 @@ def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: i
             if res is None:
                 continue
             phones, syls, conf = res
-            all_raw.append((conf, {
-                "id": f"minnan_cv_{idx}",
+            uid = f"minnan_cv_{idx}"
+            spk_id = extract_minnan_speaker_id(row, "minnan_cv", idx, uid)
+            by_spk.setdefault(spk_id, []).append((conf, {
+                "id": uid,
+                "speaker_id": spk_id,
                 "corpus": "hokkien_minnan",
                 "lang": "dialect",
                 "alphabet": "ipa",
@@ -496,17 +802,17 @@ def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: i
                 "syllables": syls,
             }))
             cnt += 1
+            total_cnt += 1
         if cnt > 0:
             sources_used.append(f"common_voice_minnan({cnt})")
     except Exception as e:
         print(f"[dialect] common_voice_minnan skipped: {e}", flush=True)
 
-    # Source B: sarahwei/Taiwanese-Minnan-Sutiau (short Hokkien words/phrases with `minnan roman`!)
-    if len(all_raw) < max_train + max_val:
+    if total_cnt < max_train + max_val:
         try:
             ds = load_dataset("sarahwei/Taiwanese-Minnan-Sutiau", split="train", streaming=True).cast_column("audio", Audio(decode=False))
             cnt = 0
-            need = max_train + max_val - len(all_raw)
+            need = max_train + max_val - total_cnt
             for idx, row in enumerate(ds):
                 if cnt >= need:
                     break
@@ -521,8 +827,11 @@ def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: i
                 if res is None:
                     continue
                 phones, syls, conf = res
-                all_raw.append((conf, {
-                    "id": f"minnan_sutiau_{idx}",
+                uid = f"minnan_sutiau_{idx}"
+                spk_id = extract_minnan_speaker_id(row, "minnan_st", idx, uid)
+                by_spk.setdefault(spk_id, []).append((conf, {
+                    "id": uid,
+                    "speaker_id": spk_id,
                     "corpus": "hokkien_minnan",
                     "lang": "dialect",
                     "alphabet": "ipa",
@@ -533,22 +842,25 @@ def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: i
                     "syllables": syls,
                 }))
                 cnt += 1
+                total_cnt += 1
             if cnt > 0:
                 sources_used.append(f"Taiwanese-Minnan-Sutiau({cnt})")
         except Exception as e:
             print(f"[dialect] Taiwanese-Minnan-Sutiau skipped: {e}", flush=True)
 
-    # Deterministic 85/15 split by utterance hash before confidence filtering
-    tr_raw = [pair for i, pair in enumerate(all_raw) if i % 7 != 0]
-    va_raw = [pair for i, pair in enumerate(all_raw) if i % 7 == 0]
+    spks = sorted(by_spk.keys())
+    n_val_spks = max(1, len(spks) // 7) if len(spks) >= 2 else 0
+    val_spks = set(spks[:n_val_spks])
+    tr_raw = [pair for s, lst in by_spk.items() if s not in val_spks for pair in lst]
+    va_raw = [pair for s, lst in by_spk.items() if s in val_spks for pair in lst]
     tr, tr_th = _filter_top_confidence(tr_raw, 0.25)
-    va, va_th = _filter_top_confidence(va_raw, 0.25)
+    va, _ = _filter_top_confidence(va_raw, 0.25)
     dur_h = (sum(len(it["audio"]) for it in tr + va) / 16000.0) / 3600.0
     info = {
         "name": "Taiwanese Hokkien / Minnan (MMS_FA top-75%)",
         "sources": sources_used,
         "status": "ok" if tr else "skipped",
-        "aligned_raw": len(all_raw),
+        "aligned_raw": total_cnt,
         "kept_train": len(tr),
         "kept_val": len(va),
         "conf_thresh_train": tr_th,
@@ -560,12 +872,14 @@ def load_hokkien_minnan(aligner: MmsGpuAligner, max_train: int = 900, max_val: i
 
 
 def load_kespeech_dialects(aligner: MmsGpuAligner, max_total: int = 1100) -> Tuple[List[dict], List[dict], dict]:
-    """KeSpeech 8 Chinese Regional Dialects (`TwinkStart/KeSpeech` test) with strict speaker-disjoint val."""
+    """KeSpeech Regional Dialects (`TwinkStart/KeSpeech` test) with strict dialect filtering & speaker-disjoint val."""
     from datasets import Audio, load_dataset
     from pypinyin import Style, lazy_pinyin
 
     t0 = time.time()
-    by_spk: Dict[str, List[Tuple[float, dict]]] = {}
+    seen_by_spk: Dict[str, List[Tuple[float, dict]]] = {}
+    unseen_va_raw: List[Tuple[float, dict]] = []
+    unseen_spks: set[str] = set()
     dialect_counts: Dict[str, int] = {}
     try:
         ds = load_dataset("TwinkStart/KeSpeech", split="test", streaming=True).cast_column("audio", Audio(decode=False))
@@ -573,10 +887,10 @@ def load_kespeech_dialects(aligner: MmsGpuAligner, max_total: int = 1100) -> Tup
         for idx, row in enumerate(ds):
             if total >= max_total:
                 break
-            dialect = str(row.get("Dialect") or "unknown")
-            if dialect.lower() == "mandarin":
-                continue  # Focus exclusively on the 8 non-standard regional dialects!
-            txt = str(row.get("Text") or "").strip()
+            d_cls, raw_dialect, norm_dialect = classify_kespeech_dialect(row)
+            if d_cls == "skip":
+                continue
+            txt = str(row.get("Text") or row.get("text") or row.get("transcript") or "").strip()
             if not txt:
                 continue
             x16 = _decode_audio(row.get("audio"))
@@ -588,10 +902,11 @@ def load_kespeech_dialects(aligner: MmsGpuAligner, max_total: int = 1100) -> Tup
             if res is None:
                 continue
             phones, syls, conf = res
-            uid = str(row.get("ID") or f"ks_{idx}")
-            spk = uid.split("_")[0]
-            by_spk.setdefault(spk, []).append((conf, {
+            spk, uid = extract_kespeech_speaker_and_uid(row, idx)
+            item_pair = (conf, {
                 "id": f"kespeech_{uid}",
+                "speaker_id": spk,
+                "dialect": norm_dialect,
                 "corpus": "kespeech_dialects",
                 "lang": "dialect",
                 "alphabet": "ipa",
@@ -600,25 +915,31 @@ def load_kespeech_dialects(aligner: MmsGpuAligner, max_total: int = 1100) -> Tup
                 "audio": x16,
                 "phones": phones,
                 "syllables": syls,
-            }))
-            dialect_counts[dialect] = dialect_counts.get(dialect, 0) + 1
+            })
+            if d_cls == "unseen":
+                unseen_va_raw.append(item_pair)
+                unseen_spks.add(spk)
+            else:
+                seen_by_spk.setdefault(spk, []).append(item_pair)
+            dialect_counts[raw_dialect] = dialect_counts.get(raw_dialect, 0) + 1
             total += 1
     except Exception as e:
         print(f"[dialect] KeSpeech skipped: {e}", flush=True)
 
-    spks = sorted(by_spk.keys())
-    n_val_spks = max(1, len(spks) // 6) if len(spks) >= 4 else 0
-    val_spks = set(spks[:n_val_spks])
-    tr_raw = [pair for s, lst in by_spk.items() if s not in val_spks for pair in lst]
-    va_raw = [pair for s, lst in by_spk.items() if s in val_spks for pair in lst]
+    # Ensure zero speaker overlap even if any speaker appears across subsets
+    seen_spks = sorted(s for s in seen_by_spk.keys() if s not in unseen_spks)
+    n_val_spks = max(1, len(seen_spks) // 6) if len(seen_spks) >= 2 else 0
+    val_spks = set(seen_spks[:n_val_spks]) | unseen_spks
+    tr_raw = [pair for s, lst in seen_by_spk.items() if s not in val_spks for pair in lst]
+    va_raw = [pair for s, lst in seen_by_spk.items() if s in val_spks for pair in lst] + unseen_va_raw
     tr, tr_th = _filter_top_confidence(tr_raw, 0.25)
-    va, va_th = _filter_top_confidence(va_raw, 0.25)
+    va, _ = _filter_top_confidence(va_raw, 0.25)
     dur_h = (sum(len(it["audio"]) for it in tr + va) / 16000.0) / 3600.0
     info = {
-        "name": "KeSpeech 8 Regional Dialects (TwinkStart/KeSpeech + MMS_FA top-75%)",
-        "status": "ok" if tr else "skipped",
+        "name": "KeSpeech Regional Dialects (TwinkStart/KeSpeech + MMS_FA top-75%)",
+        "status": "ok" if (tr or va) else "skipped",
         "dialects": dialect_counts,
-        "train_speakers": len(spks) - len(val_spks),
+        "train_speakers": len(seen_spks) - n_val_spks,
         "val_speakers": len(val_spks),
         "kept_train": len(tr),
         "kept_val": len(va),
@@ -631,17 +952,18 @@ def load_kespeech_dialects(aligner: MmsGpuAligner, max_total: int = 1100) -> Tup
 
 
 def load_vietnamese_vivos(aligner: MmsGpuAligner, max_total: int = 900) -> Tuple[List[dict], List[dict], dict]:
-    """Vietnamese VIVOS (`ademax/vivos-vie-speech2text`): checked-tone -p̚/-t̚/-k̚ codas & voiced stops."""
+    """Vietnamese VIVOS (`ademax/vivos-vie-speech2text`) with speaker-disjoint train/val split."""
     from datasets import Audio, load_dataset
 
     t0 = time.time()
-    all_raw: List[Tuple[float, dict]] = []
+    by_spk: Dict[str, List[Tuple[float, dict]]] = {}
+    total_cnt = 0
     try:
         ds = load_dataset("ademax/vivos-vie-speech2text", split="train", streaming=True).cast_column("audio", Audio(decode=False))
         for idx, row in enumerate(ds):
-            if len(all_raw) >= max_total:
+            if total_cnt >= max_total:
                 break
-            txt = str(row.get("transcription") or row.get("raw_transcription") or "").strip()
+            txt = str(row.get("transcription") or row.get("raw_transcription") or row.get("sentence") or "").strip()
             if not txt:
                 continue
             x16 = _decode_audio(row.get("audio"))
@@ -652,8 +974,10 @@ def load_vietnamese_vivos(aligner: MmsGpuAligner, max_total: int = 900) -> Tuple
             if res is None:
                 continue
             phones, syls, conf = res
-            all_raw.append((conf, {
-                "id": f"vivos_vi_{idx}",
+            spk_id = extract_vivos_speaker_id(row, idx)
+            by_spk.setdefault(spk_id, []).append((conf, {
+                "id": f"vivos_{spk_id}_{idx}",
+                "speaker_id": spk_id,
                 "corpus": "vietnamese_vivos",
                 "lang": "dialect",
                 "alphabet": "ipa",
@@ -663,18 +987,24 @@ def load_vietnamese_vivos(aligner: MmsGpuAligner, max_total: int = 900) -> Tuple
                 "phones": phones,
                 "syllables": syls,
             }))
+            total_cnt += 1
     except Exception as e:
         print(f"[dialect] Vietnamese VIVOS skipped: {e}", flush=True)
 
-    tr_raw = [pair for i, pair in enumerate(all_raw) if i % 7 != 0]
-    va_raw = [pair for i, pair in enumerate(all_raw) if i % 7 == 0]
+    spks = sorted(by_spk.keys())
+    n_val_spks = max(1, len(spks) // 6) if len(spks) >= 2 else 0
+    val_spks = set(spks[:n_val_spks])
+    tr_raw = [pair for s, lst in by_spk.items() if s not in val_spks for pair in lst]
+    va_raw = [pair for s, lst in by_spk.items() if s in val_spks for pair in lst]
     tr, tr_th = _filter_top_confidence(tr_raw, 0.25)
-    va, va_th = _filter_top_confidence(va_raw, 0.25)
+    va, _ = _filter_top_confidence(va_raw, 0.25)
     dur_h = (sum(len(it["audio"]) for it in tr + va) / 16000.0) / 3600.0
     info = {
         "name": "Vietnamese VIVOS (ademax/vivos-vie-speech2text + MMS_FA top-75%)",
         "status": "ok" if tr else "skipped",
-        "aligned_raw": len(all_raw),
+        "aligned_raw": total_cnt,
+        "train_speakers": len(spks) - len(val_spks),
+        "val_speakers": len(val_spks),
         "kept_train": len(tr),
         "kept_val": len(va),
         "conf_thresh_train": tr_th,
@@ -690,6 +1020,7 @@ def load_french_mls(aligner: MmsGpuAligner, max_train: int = 380, max_val: int =
     from datasets import Audio, load_dataset
 
     t0 = time.time()
+
     def _run_split(split_name: str, limit: int) -> List[Tuple[float, dict]]:
         out = []
         try:
@@ -726,7 +1057,7 @@ def load_french_mls(aligner: MmsGpuAligner, max_train: int = 380, max_val: int =
     tr_raw = _run_split("train", max_train)
     va_raw = _run_split("dev", max_val)
     tr, tr_th = _filter_top_confidence(tr_raw, 0.25)
-    va, va_th = _filter_top_confidence(va_raw, 0.25)
+    va, _ = _filter_top_confidence(va_raw, 0.25)
     dur_h = (sum(len(it["audio"]) for it in tr + va) / 16000.0) / 3600.0
     info = {
         "name": "French MLS (facebook/multilingual_librispeech french + MMS_FA top-75%)",
@@ -762,9 +1093,8 @@ def load_all_dialects_mms() -> Tuple[List[dict], List[dict], List[dict]]:
         tr_all.extend(tr)
         va_all.extend(va)
 
-    # Release GPU memory before training!
     del aligner
-    if torch.cuda.is_available():
+    if torch is not None and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
     return tr_all, va_all, manifests

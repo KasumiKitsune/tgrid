@@ -5,14 +5,15 @@ TGrid-VAD 2.0 PyTorch model definition (~190 KiB INT8 `.tgnn v2`):
   - 2x ConvNeXt-SE blocks (h=64, exp=96, k=5, d=1,2, LocalSE pool=51)
   - 2x BiGRU layers at 50 Hz (h_dir=64 -> 128, Layer 2 wrapped with residual)
   - Subframe Head: 128 -> 64 (BN + ReLU6) -> 6 (split into 2x 10 ms subframes [p_vad, p_obstruent, p_stop_cl])
-  - Exact BN folding, per-channel symmetric INT8 QAT (including cuDNN-accelerated `torch._VF.gru` QAT!),
-    and exact NumPy float32/f64 quantized simulation matching Rust `crates/tg-core/src/nn/tgnn_v2.rs`.
+  - Exact BN folding, per-channel symmetric INT8 QAT (via standard public PyTorch ops),
+    and exact NumPy float32 quantized simulation matching Rust `crates/tg-core/src/nn/tgnn_v2.rs`.
 """
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -74,20 +75,40 @@ class ReplicateConv1dV2(nn.Module):
         self.qat_enabled = False
 
     def fold_bn(self) -> None:
-        if self.bn is None:
-            return
         with torch.no_grad():
-            bn = self.bn
-            std = torch.sqrt(bn.running_var + bn.eps)
-            scale = bn.weight / std
             w = self.conv.weight.data
+            if not torch.isfinite(w).all():
+                raise ValueError("Non-finite Conv1d weight encountered in fold_bn")
+            if self.conv.bias is not None and not torch.isfinite(self.conv.bias.data).all():
+                raise ValueError("Non-finite Conv1d bias encountered in fold_bn")
+            if self.bn is None:
+                return
+            bn = self.bn
+            if bn.running_mean is None or bn.running_var is None:
+                raise ValueError("BatchNorm1d is missing running statistics in fold_bn")
+            if not torch.isfinite(bn.running_mean).all() or not torch.isfinite(bn.running_var).all():
+                raise ValueError("Non-finite BatchNorm1d running_mean/running_var in fold_bn")
+            if bn.weight is not None and not torch.isfinite(bn.weight).all():
+                raise ValueError("Non-finite BatchNorm1d weight in fold_bn")
+            if bn.bias is not None and not torch.isfinite(bn.bias).all():
+                raise ValueError("Non-finite BatchNorm1d bias in fold_bn")
+
+            var_clamped = bn.running_var.float().clamp(min=0.0)
+            std = torch.sqrt(var_clamped + float(bn.eps))
+            bn_w = bn.weight.float() if bn.weight is not None else torch.ones_like(var_clamped)
+            bn_b = bn.bias.float() if bn.bias is not None else torch.zeros_like(var_clamped)
+            scale = bn_w / std
+
             b = (
-                self.conv.bias.data
+                self.conv.bias.data.float()
                 if self.conv.bias is not None
-                else torch.zeros(self.c_out, device=w.device, dtype=w.dtype)
+                else torch.zeros(self.c_out, device=w.device, dtype=torch.float32)
             )
-            w_folded = w * scale.view(-1, 1, 1)
-            b_folded = (b - bn.running_mean) * scale + bn.bias
+            w_folded = (w.float() * scale.view(-1, 1, 1)).to(w.dtype)
+            b_folded = ((b - bn.running_mean.float()) * scale + bn_b).to(w.dtype)
+            if not torch.isfinite(w_folded).all() or not torch.isfinite(b_folded).all():
+                raise ValueError("Non-finite folded Conv1d parameters produced in fold_bn")
+
             self.conv.weight.data.copy_(w_folded)
             if self.conv.bias is None:
                 self.conv.bias = nn.Parameter(b_folded.clone())
@@ -96,6 +117,8 @@ class ReplicateConv1dV2(nn.Module):
             self.bn = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.size(-1) == 0:
+            return x.new_zeros((x.size(0), self.c_out, 0)) + (x.sum() * 0.0 if x.requires_grad else 0.0)
         if self.pad > 0:
             x = F.pad(x, (self.pad, self.pad), mode="replicate")
         w = fake_quant_per_channel(self.conv.weight) if self.qat_enabled else self.conv.weight
@@ -135,6 +158,8 @@ class LocalSE1d(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, C, T]
+        if x.size(-1) == 0:
+            return x
         s = F.avg_pool1d(F.pad(x, (self.pad, self.pad), mode="replicate"), kernel_size=self.pool_kernel, stride=1)
         w1 = fake_quant_per_channel(self.fc1.weight) if self.qat_enabled else self.fc1.weight
         w2 = fake_quant_per_channel(self.fc2.weight) if self.qat_enabled else self.fc2.weight
@@ -174,8 +199,36 @@ class ConvNeXtSEBlock1d(nn.Module):
         return x + h
 
 
+def _run_gru_direction(
+    x: torch.Tensor,
+    w_ih: torch.Tensor,
+    w_hh: torch.Tensor,
+    b_ih: Optional[torch.Tensor],
+    b_hh: Optional[torch.Tensor],
+    hidden_size: int,
+    reverse: bool = False,
+) -> torch.Tensor:
+    """Standard PyTorch GRU recurrence matching `nn.GRU` gate ordering `[r, z, n]` with separate `b_ih` and `b_hh`."""
+    bsz, t_len, _ = x.shape
+    gi_all = F.linear(x, w_ih, b_ih)  # [B, T, 3*H]
+    h_t = torch.zeros((bsz, hidden_size), device=x.device, dtype=gi_all.dtype)
+    outs: List[torch.Tensor] = [h_t] * t_len
+    steps = range(t_len - 1, -1, -1) if reverse else range(t_len)
+    for t in steps:
+        gi_t = gi_all[:, t, :]
+        gh_t = F.linear(h_t, w_hh, b_hh)
+        gi_r, gi_z, gi_n = gi_t.chunk(3, dim=-1)
+        gh_r, gh_z, gh_n = gh_t.chunk(3, dim=-1)
+        r = torch.sigmoid(gi_r + gh_r)
+        z = torch.sigmoid(gi_z + gh_z)
+        n = torch.tanh(gi_n + r * gh_n)
+        h_t = (1.0 - z) * n + z * h_t
+        outs[t] = h_t
+    return torch.stack(outs, dim=1)
+
+
 class QuantBiGRU1d(nn.Module):
-    """Bidirectional GRU supporting cuDNN-accelerated per-channel INT8 QAT via `torch._VF.gru`."""
+    """Bidirectional GRU supporting per-channel INT8 QAT using purely public PyTorch ops."""
 
     def __init__(self, input_size: int, hidden_size: int, residual: bool = False):
         super().__init__()
@@ -189,19 +242,30 @@ class QuantBiGRU1d(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: [B, T, D]
+        if x.size(1) == 0:
+            out = x.new_zeros((x.size(0), 0, 2 * self.hidden_size))
+            if torch.is_grad_enabled() and x.requires_grad:
+                out = out + x.sum() * 0.0
+            return out
+
         if self.qat_enabled:
-            hx = x.new_zeros((2, x.size(0), self.hidden_size))
-            params = [
-                fake_quant_per_channel(self.gru.weight_ih_l0),
-                fake_quant_per_channel(self.gru.weight_hh_l0),
-                self.gru.bias_ih_l0,
-                self.gru.bias_hh_l0,
-                fake_quant_per_channel(self.gru.weight_ih_l0_reverse),
-                fake_quant_per_channel(self.gru.weight_hh_l0_reverse),
+            w_ih_f = fake_quant_per_channel(self.gru.weight_ih_l0)
+            w_hh_f = fake_quant_per_channel(self.gru.weight_hh_l0)
+            w_ih_b = fake_quant_per_channel(self.gru.weight_ih_l0_reverse)
+            w_hh_b = fake_quant_per_channel(self.gru.weight_hh_l0_reverse)
+            y_f = _run_gru_direction(
+                x, w_ih_f, w_hh_f, self.gru.bias_ih_l0, self.gru.bias_hh_l0, self.hidden_size, reverse=False
+            )
+            y_b = _run_gru_direction(
+                x,
+                w_ih_b,
+                w_hh_b,
                 self.gru.bias_ih_l0_reverse,
                 self.gru.bias_hh_l0_reverse,
-            ]
-            y, _ = torch._VF.gru(x, hx, params, True, 1, 0.0, self.training, True, True)
+                self.hidden_size,
+                reverse=True,
+            )
+            y = torch.cat([y_f, y_b], dim=-1)
         else:
             y, _ = self.gru(x)
         if self.residual:
@@ -220,7 +284,9 @@ class ExportLayerSpecV2:
     dilation: int
     c_in: int
     c_out: int
-    module: nn.Module
+    module: Optional[nn.Module] = None
+    param_idx: Optional[int] = None
+    weight_off: Optional[int] = None
 
 
 class VadNetV2(nn.Module):
@@ -281,23 +347,55 @@ class VadNetV2(nn.Module):
 
     def fold_all_bn(self) -> None:
         self.eval()
-        for spec in self.all_layer_specs():
-            if isinstance(spec.module, ReplicateConv1dV2):
-                spec.module.fold_bn()
+        for m in self.modules():
+            if isinstance(m, ReplicateConv1dV2):
+                m.fold_bn()
+        for p in self.parameters():
+            if not torch.isfinite(p).all():
+                raise ValueError("Non-finite parameter found in VadNetV2 after fold_all_bn")
+
+    def fold_bn_copy(self) -> "VadNetV2":
+        cloned = copy.deepcopy(self).cpu().eval()
+        cloned.fold_all_bn()
+        return cloned
 
     def enable_qat(self, enabled: bool = True) -> None:
         for spec in self.all_layer_specs():
-            if hasattr(spec.module, "qat_enabled"):
+            if spec.module is not None and hasattr(spec.module, "qat_enabled"):
                 spec.module.qat_enabled = enabled
 
-    def apply_temperature_calibration(self, temps: Tuple[float, float, float]) -> None:
+    def apply_temperature_calibration(self, temps: Sequence[float]) -> None:
         """Fold per-channel temperature scaling directly into head_out (zero runtime overhead)."""
-        t_vec = torch.tensor([temps[0], temps[1], temps[2], temps[0], temps[1], temps[2]], dtype=torch.float32)
+        if len(temps) != 3:
+            raise ValueError(f"Expected 3 temperature values, got {len(temps)}")
+        safe_t: List[float] = []
+        for idx, t in enumerate(temps):
+            tf = float(t)
+            if not math.isfinite(tf) or tf <= 0.0:
+                raise ValueError(f"Invalid temperature at index {idx}: {t!r} (must be finite and > 0)")
+            safe_t.append(max(tf, 1e-3))
+
+        t_vec = torch.tensor(
+            [safe_t[0], safe_t[1], safe_t[2], safe_t[0], safe_t[1], safe_t[2]],
+            dtype=torch.float32,
+        )
         with torch.no_grad():
-            t_dev = t_vec.to(self.head_out.conv.weight.device)
-            self.head_out.conv.weight.data.div_(t_dev.view(6, 1, 1))
+            w = self.head_out.conv.weight.data
+            if not torch.isfinite(w).all():
+                raise ValueError("Non-finite head_out weight before temperature calibration")
+            t_dev = t_vec.to(device=w.device, dtype=torch.float32)
+            w_scaled = (w.float() / t_dev.view(6, 1, 1)).to(w.dtype)
+            if not torch.isfinite(w_scaled).all():
+                raise ValueError("Non-finite head_out weight after temperature calibration")
+            w.copy_(w_scaled)
             if self.head_out.conv.bias is not None:
-                self.head_out.conv.bias.data.div_(t_dev)
+                b = self.head_out.conv.bias.data
+                if not torch.isfinite(b).all():
+                    raise ValueError("Non-finite head_out bias before temperature calibration")
+                b_scaled = (b.float() / t_dev).to(b.dtype)
+                if not torch.isfinite(b_scaled).all():
+                    raise ValueError("Non-finite head_out bias after temperature calibration")
+                b.copy_(b_scaled)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
@@ -307,6 +405,12 @@ class VadNetV2(nn.Module):
             logits: [B, T, 3] float32 logits at 100 Hz ([vad, obstruent, stop_cl])
         """
         B, T, _ = x.shape
+        if T == 0:
+            out = x.new_zeros((B, 0, 3))
+            if torch.is_grad_enabled() and x.requires_grad:
+                out = out + x.sum() * 0.0
+            return out
+
         h = x.transpose(1, 2)  # [B, 48, T]
         h = self.stem(h)  # [B, 64, T_half]
         for blk in self.blocks:
@@ -327,61 +431,88 @@ class VadNetV2(nn.Module):
 def _quantize_rows(mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """Symmetric per-row INT8 quantization. mat: [R, C] -> (scales [R], q [R, C] int8)."""
     mat = np.asarray(mat, dtype=np.float32)
+    if not np.all(np.isfinite(mat)):
+        raise ValueError("Non-finite weight matrix passed to _quantize_rows")
     max_abs = np.maximum(np.max(np.abs(mat), axis=1), 1e-8)
     scale = (max_abs / 127.0).astype(np.float32)
-    q = np.clip(np.round(mat / scale[:, None]), -127, 127).astype(np.int8)
+    if not np.all(np.isfinite(scale)) or np.any(scale <= 0.0):
+        raise ValueError("Non-finite or non-positive scale computed in _quantize_rows")
+    scaled = mat / scale[:, None]
+    # Symmetric half-away-from-zero rounding matching Rust f32::round()
+    q = np.clip(np.floor(np.abs(scaled) + 0.5) * np.sign(scaled), -127.0, 127.0).astype(np.int8)
     return scale, q
 
 
 def quantize_folded_vad_v2(
     model: VadNetV2,
 ) -> Tuple[List[ExportLayerSpecV2], np.ndarray, np.ndarray, np.ndarray]:
-    m = copy.deepcopy(model).cpu().eval()
-    m.fold_all_bn()
+    m = model.fold_bn_copy()
     specs = m.all_layer_specs()
 
     scales_list: List[np.ndarray] = []
     biases_list: List[np.ndarray] = []
     weights_list: List[np.ndarray] = []
+    p_idx = 0
+    w_off = 0
 
     for spec in specs:
         mod = spec.module
+        assert mod is not None
+        spec.param_idx = p_idx
+        spec.weight_off = w_off
+
         if spec.op_kind == OP_POINTWISE_1D:
-            w = mod.conv.weight.detach().cpu().numpy().reshape(spec.c_out, spec.c_in)
-            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)
+            w = mod.conv.weight.detach().cpu().numpy().reshape(spec.c_out, spec.c_in)  # type: ignore[attr-defined]
+            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)  # type: ignore[attr-defined]
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             sc, q = _quantize_rows(w)
             scales_list.append(sc)
             biases_list.append(b)
             weights_list.append(q.reshape(-1))
+            p_idx += spec.c_out
+            w_off += spec.c_out * spec.c_in
         elif spec.op_kind == OP_DEPTHWISE_1D:
-            w = mod.conv.weight.detach().cpu().numpy().reshape(spec.c_out, spec.kernel)
-            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)
+            w = mod.conv.weight.detach().cpu().numpy().reshape(spec.c_out, spec.kernel)  # type: ignore[attr-defined]
+            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)  # type: ignore[attr-defined]
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             sc, q = _quantize_rows(w)
             # Store [K, C] channel-contiguous
             scales_list.append(sc)
             biases_list.append(b)
             weights_list.append(np.ascontiguousarray(q.T).reshape(-1))
+            p_idx += spec.c_out
+            w_off += spec.kernel * spec.c_out
         elif spec.op_kind == OP_CONV_1D:
             # PyTorch Conv1d weight is [c_out, c_in, K]; Rust expects [c_out, K, c_in]
-            w_ock = mod.conv.weight.detach().cpu().numpy()  # [c_out, c_in, K]
+            w_ock = mod.conv.weight.detach().cpu().numpy()  # type: ignore[attr-defined]
             w_okc = np.ascontiguousarray(np.transpose(w_ock, (0, 2, 1))).reshape(spec.c_out, spec.kernel * spec.c_in)
-            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)
+            b = mod.conv.bias.detach().cpu().numpy().astype(np.float32)  # type: ignore[attr-defined]
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             sc, q = _quantize_rows(w_okc)
             scales_list.append(sc)
             biases_list.append(b)
             weights_list.append(q.reshape(-1))
+            p_idx += spec.c_out
+            w_off += spec.c_out * spec.kernel * spec.c_in
         elif spec.op_kind == OP_LOCAL_SE:
-            w1 = mod.fc1.weight.detach().cpu().numpy().reshape(spec.c_out, spec.c_in)
-            b1 = mod.fc1.bias.detach().cpu().numpy().astype(np.float32)
-            w2 = mod.fc2.weight.detach().cpu().numpy().reshape(spec.c_in, spec.c_out)
-            b2 = mod.fc2.bias.detach().cpu().numpy().astype(np.float32)
+            w1 = mod.fc1.weight.detach().cpu().numpy().reshape(spec.c_out, spec.c_in)  # type: ignore[attr-defined]
+            b1 = mod.fc1.bias.detach().cpu().numpy().astype(np.float32)  # type: ignore[attr-defined]
+            w2 = mod.fc2.weight.detach().cpu().numpy().reshape(spec.c_in, spec.c_out)  # type: ignore[attr-defined]
+            b2 = mod.fc2.bias.detach().cpu().numpy().astype(np.float32)  # type: ignore[attr-defined]
+            if not np.all(np.isfinite(b1)) or not np.all(np.isfinite(b2)):
+                raise ValueError(f"Non-finite bias in LocalSE layer {spec.name}")
             sc1, q1 = _quantize_rows(w1)
             sc2, q2 = _quantize_rows(w2)
             scales_list.extend([sc1, sc2])
             biases_list.extend([b1, b2])
             weights_list.extend([q1.reshape(-1), q2.reshape(-1)])
+            p_idx += spec.c_out + spec.c_in
+            w_off += 2 * spec.c_out * spec.c_in
         elif spec.op_kind == OP_BIGRU:
-            g = mod.gru
+            g = mod.gru  # type: ignore[attr-defined]
             for w_t, b_t in [
                 (g.weight_ih_l0, g.bias_ih_l0),
                 (g.weight_hh_l0, g.bias_hh_l0),
@@ -390,29 +521,40 @@ def quantize_folded_vad_v2(
             ]:
                 w_np = w_t.detach().cpu().numpy()
                 b_np = b_t.detach().cpu().numpy().astype(np.float32)
+                if not np.all(np.isfinite(b_np)):
+                    raise ValueError(f"Non-finite BiGRU bias in layer {spec.name}")
                 sc, q = _quantize_rows(w_np)
                 scales_list.append(sc)
                 biases_list.append(b_np)
                 weights_list.append(q.reshape(-1))
+            p_idx += 12 * spec.c_out
+            w_off += 6 * spec.c_out * (spec.c_in + spec.c_out)
         else:
             raise ValueError(f"Unknown op_kind: {spec.op_kind}")
 
-    return (
-        specs,
-        np.concatenate(scales_list).astype(np.float32),
-        np.concatenate(biases_list).astype(np.float32),
-        np.concatenate(weights_list).astype(np.int8),
-    )
+    scales_arr = np.concatenate(scales_list).astype(np.float32)
+    biases_arr = np.concatenate(biases_list).astype(np.float32)
+    weights_arr = np.concatenate(weights_list).astype(np.int8)
+    if not np.all(np.isfinite(scales_arr)) or not np.all(np.isfinite(biases_arr)):
+        raise ValueError("Non-finite scales or biases in quantized VadNetV2")
+
+    return specs, scales_arr, biases_arr, weights_arr
+
+
+def _sigmoid_f32_np(v: np.ndarray) -> np.ndarray:
+    v_clipped = np.clip(v.astype(np.float32), -88.0, 88.0)
+    return (np.float32(1.0) / (np.float32(1.0) + np.exp(-v_clipped))).astype(np.float32)
 
 
 def _apply_act_np(v: np.ndarray, act_kind: int) -> np.ndarray:
+    v32 = v.astype(np.float32)
     if act_kind == ACT_RELU6:
-        return np.clip(v, 0.0, 6.0).astype(np.float32)
+        return np.clip(v32, 0.0, 6.0).astype(np.float32)
     if act_kind == ACT_SILU:
-        return (v / (1.0 + np.exp(-v))).astype(np.float32)
+        return (v32 * _sigmoid_f32_np(v32)).astype(np.float32)
     if act_kind == ACT_HARDSWISH:
-        return (v * np.clip(v + 3.0, 0.0, 6.0) / 6.0).astype(np.float32)
-    return v.astype(np.float32)
+        return (v32 * np.clip(v32 + np.float32(3.0), 0.0, 6.0) / np.float32(6.0)).astype(np.float32)
+    return v32
 
 
 def forward_vad_v2_quantized_numpy(
@@ -422,9 +564,12 @@ def forward_vad_v2_quantized_numpy(
     biases: np.ndarray,
     weights_i8: np.ndarray,
 ) -> np.ndarray:
-    """Exact NumPy simulation of Rust `VadNetV2::forward_features` (< 1e-5 parity)."""
+    """Exact NumPy float32 simulation of Rust `VadNetV2::forward_features` (< 1e-5 parity)."""
     x = np.asarray(feat, dtype=np.float32)
     t_orig = x.shape[0]
+    if t_orig == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+
     p_idx = 0
     w_off = 0
     res_buf = None
@@ -433,65 +578,70 @@ def forward_vad_v2_quantized_numpy(
         t_in = x.shape[0]
         c_in = spec.c_in
         c_out = spec.c_out
+        cur_p = int(spec.param_idx) if spec.param_idx is not None else p_idx
+        cur_w = int(spec.weight_off) if spec.weight_off is not None else w_off
+
         if spec.res_mode == RES_PUSH_AND_KEEP:
             res_buf = x.copy()
 
         if spec.op_kind == OP_POINTWISE_1D:
-            sc = scales[p_idx : p_idx + c_out].astype(np.float64)
-            bi = biases[p_idx : p_idx + c_out].astype(np.float64)
-            p_idx += c_out
+            sc = scales[cur_p : cur_p + c_out].astype(np.float32)
+            bi = biases[cur_p : cur_p + c_out].astype(np.float32)
+            p_idx = cur_p + c_out
             n_w = c_out * c_in
-            w = weights_i8[w_off : w_off + n_w].reshape(c_out, c_in).astype(np.float64)
-            w_off += n_w
-            y = _apply_act_np((x.astype(np.float64) @ w.T * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+            w = weights_i8[cur_w : cur_w + n_w].reshape(c_out, c_in).astype(np.float32)
+            w_off = cur_w + n_w
+            acc = x.astype(np.float32) @ w.T
+            y = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
 
         elif spec.op_kind == OP_DEPTHWISE_1D:
-            sc = scales[p_idx : p_idx + c_out].astype(np.float64)
-            bi = biases[p_idx : p_idx + c_out].astype(np.float64)
-            p_idx += c_out
+            sc = scales[cur_p : cur_p + c_out].astype(np.float32)
+            bi = biases[cur_p : cur_p + c_out].astype(np.float32)
+            p_idx = cur_p + c_out
             k, s, d = spec.kernel, max(1, spec.stride), max(1, spec.dilation)
             n_w = k * c_out
-            w_kc = weights_i8[w_off : w_off + n_w].reshape(k, c_out).astype(np.float64)
-            w_off += n_w
+            w_kc = weights_i8[cur_w : cur_w + n_w].reshape(k, c_out).astype(np.float32)
+            w_off = cur_w + n_w
             t_out = (t_in + s - 1) // s
             half = (k // 2) * d
             centers = np.arange(t_out, dtype=np.int64) * s
-            acc = np.zeros((t_out, c_out), dtype=np.float64)
+            acc = np.zeros((t_out, c_out), dtype=np.float32)
             for tap in range(k):
                 src = np.clip(centers + tap * d - half, 0, t_in - 1)
-                acc += x[src].astype(np.float64) * w_kc[tap][None, :]
-            y = _apply_act_np((acc * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+                acc += x[src].astype(np.float32) * w_kc[tap][None, :]
+            y = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
 
         elif spec.op_kind == OP_CONV_1D:
-            sc = scales[p_idx : p_idx + c_out].astype(np.float64)
-            bi = biases[p_idx : p_idx + c_out].astype(np.float64)
-            p_idx += c_out
+            sc = scales[cur_p : cur_p + c_out].astype(np.float32)
+            bi = biases[cur_p : cur_p + c_out].astype(np.float32)
+            p_idx = cur_p + c_out
             k, s, d = spec.kernel, max(1, spec.stride), max(1, spec.dilation)
             kc = k * c_in
             n_w = c_out * kc
-            w = weights_i8[w_off : w_off + n_w].reshape(c_out, kc).astype(np.float64)
-            w_off += n_w
+            w = weights_i8[cur_w : cur_w + n_w].reshape(c_out, kc).astype(np.float32)
+            w_off = cur_w + n_w
             t_out = (t_in + s - 1) // s
             half = (k // 2) * d
             centers = np.arange(t_out, dtype=np.int64) * s
-            patches = np.empty((t_out, kc), dtype=np.float64)
+            patches = np.empty((t_out, kc), dtype=np.float32)
             for tap in range(k):
                 src = np.clip(centers + tap * d - half, 0, t_in - 1)
-                patches[:, tap * c_in : (tap + 1) * c_in] = x[src].astype(np.float64)
-            y = _apply_act_np((patches @ w.T * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+                patches[:, tap * c_in : (tap + 1) * c_in] = x[src].astype(np.float32)
+            acc = patches @ w.T
+            y = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
 
         elif spec.op_kind == OP_LOCAL_SE:
             c_mid = c_out
-            sc1 = scales[p_idx : p_idx + c_mid].astype(np.float64)
-            bi1 = biases[p_idx : p_idx + c_mid].astype(np.float64)
-            sc2 = scales[p_idx + c_mid : p_idx + c_mid + c_in].astype(np.float64)
-            bi2 = biases[p_idx + c_mid : p_idx + c_mid + c_in].astype(np.float64)
-            p_idx += c_mid + c_in
+            sc1 = scales[cur_p : cur_p + c_mid].astype(np.float32)
+            bi1 = biases[cur_p : cur_p + c_mid].astype(np.float32)
+            sc2 = scales[cur_p + c_mid : cur_p + c_mid + c_in].astype(np.float32)
+            bi2 = biases[cur_p + c_mid : cur_p + c_mid + c_in].astype(np.float32)
+            p_idx = cur_p + c_mid + c_in
             n_w1 = c_mid * c_in
             n_w2 = c_in * c_mid
-            w1 = weights_i8[w_off : w_off + n_w1].reshape(c_mid, c_in).astype(np.float64)
-            w2 = weights_i8[w_off + n_w1 : w_off + n_w1 + n_w2].reshape(c_in, c_mid).astype(np.float64)
-            w_off += n_w1 + n_w2
+            w1 = weights_i8[cur_w : cur_w + n_w1].reshape(c_mid, c_in).astype(np.float32)
+            w2 = weights_i8[cur_w + n_w1 : cur_w + n_w1 + n_w2].reshape(c_in, c_mid).astype(np.float32)
+            w_off = cur_w + n_w1 + n_w2
 
             pool_k = spec.kernel
             half = pool_k // 2
@@ -499,9 +649,9 @@ def forward_vad_v2_quantized_numpy(
             cs = np.concatenate([np.zeros((1, c_in), dtype=np.float64), np.cumsum(x_pad, axis=0)], axis=0)
             pooled = ((cs[pool_k:] - cs[:-pool_k]) / float(pool_k)).astype(np.float32)
 
-            mid = _apply_act_np((pooled.astype(np.float64) @ w1.T * sc1[None, :] + bi1[None, :]).astype(np.float32), spec.act_kind)
-            gate_lin = (mid.astype(np.float64) @ w2.T * sc2[None, :] + bi2[None, :]).astype(np.float32)
-            gate = (1.0 / (1.0 + np.exp(-gate_lin))).astype(np.float32)
+            mid = _apply_act_np((pooled @ w1.T) * sc1[None, :] + bi1[None, :], spec.act_kind)
+            gate_lin = (mid @ w2.T) * sc2[None, :] + bi2[None, :]
+            gate = _sigmoid_f32_np(gate_lin)
             y = (x * gate).astype(np.float32)
 
         elif spec.op_kind == OP_BIGRU:
@@ -510,33 +660,33 @@ def forward_vad_v2_quantized_numpy(
             w_ih_len = g3 * c_in
             w_hh_len = g3 * h
 
-            sc_ih_f = scales[p_idx : p_idx + g3].astype(np.float64)
-            bi_ih_f = biases[p_idx : p_idx + g3].astype(np.float64)
-            sc_hh_f = scales[p_idx + g3 : p_idx + 2 * g3].astype(np.float64)
-            bi_hh_f = biases[p_idx + g3 : p_idx + 2 * g3].astype(np.float64)
-            sc_ih_b = scales[p_idx + 2 * g3 : p_idx + 3 * g3].astype(np.float64)
-            bi_ih_b = biases[p_idx + 2 * g3 : p_idx + 3 * g3].astype(np.float64)
-            sc_hh_b = scales[p_idx + 3 * g3 : p_idx + 4 * g3].astype(np.float64)
-            bi_hh_b = biases[p_idx + 3 * g3 : p_idx + 4 * g3].astype(np.float64)
-            p_idx += 4 * g3
+            sc_ih_f = scales[cur_p : cur_p + g3].astype(np.float32)
+            bi_ih_f = biases[cur_p : cur_p + g3].astype(np.float32)
+            sc_hh_f = scales[cur_p + g3 : cur_p + 2 * g3].astype(np.float32)
+            bi_hh_f = biases[cur_p + g3 : cur_p + 2 * g3].astype(np.float32)
+            sc_ih_b = scales[cur_p + 2 * g3 : cur_p + 3 * g3].astype(np.float32)
+            bi_ih_b = biases[cur_p + 2 * g3 : cur_p + 3 * g3].astype(np.float32)
+            sc_hh_b = scales[cur_p + 3 * g3 : cur_p + 4 * g3].astype(np.float32)
+            bi_hh_b = biases[cur_p + 3 * g3 : cur_p + 4 * g3].astype(np.float32)
+            p_idx = cur_p + 4 * g3
 
-            w_ih_f = weights_i8[w_off : w_off + w_ih_len].reshape(g3, c_in).astype(np.float64)
-            w_hh_f = weights_i8[w_off + w_ih_len : w_off + w_ih_len + w_hh_len].reshape(g3, h).astype(np.float64)
-            b_off = w_off + w_ih_len + w_hh_len
-            w_ih_b = weights_i8[b_off : b_off + w_ih_len].reshape(g3, c_in).astype(np.float64)
-            w_hh_b = weights_i8[b_off + w_ih_len : b_off + w_ih_len + w_hh_len].reshape(g3, h).astype(np.float64)
-            w_off += 2 * (w_ih_len + w_hh_len)
+            w_ih_f = weights_i8[cur_w : cur_w + w_ih_len].reshape(g3, c_in).astype(np.float32)
+            w_hh_f = weights_i8[cur_w + w_ih_len : cur_w + w_ih_len + w_hh_len].reshape(g3, h).astype(np.float32)
+            b_off = cur_w + w_ih_len + w_hh_len
+            w_ih_b = weights_i8[b_off : b_off + w_ih_len].reshape(g3, c_in).astype(np.float32)
+            w_hh_b = weights_i8[b_off + w_ih_len : b_off + w_ih_len + w_hh_len].reshape(g3, h).astype(np.float32)
+            w_off = cur_w + 2 * (w_ih_len + w_hh_len)
 
             def _run_dir(w_ih, sc_ih, bi_ih, w_hh, sc_hh, bi_hh, reverse: bool) -> np.ndarray:
-                gi_all = x.astype(np.float64) @ w_ih.T * sc_ih[None, :] + bi_ih[None, :]
+                gi_all = ((x.astype(np.float32) @ w_ih.T) * sc_ih[None, :] + bi_ih[None, :]).astype(np.float64)
                 h_cur = np.zeros((h,), dtype=np.float32)
                 out_dir = np.empty((t_in, h), dtype=np.float32)
                 order = range(t_in - 1, -1, -1) if reverse else range(t_in)
                 for t in order:
                     gi = gi_all[t]
-                    gh = (w_hh @ h_cur.astype(np.float64)) * sc_hh + bi_hh
-                    r = 1.0 / (1.0 + np.exp(-(gi[:h] + gh[:h])))
-                    z = 1.0 / (1.0 + np.exp(-(gi[h : 2 * h] + gh[h : 2 * h])))
+                    gh = ((w_hh @ h_cur) * sc_hh + bi_hh).astype(np.float64)
+                    r = 1.0 / (1.0 + np.exp(-np.clip(gi[:h] + gh[:h], -88.0, 88.0)))
+                    z = 1.0 / (1.0 + np.exp(-np.clip(gi[h : 2 * h] + gh[h : 2 * h], -88.0, 88.0)))
                     n = np.tanh(gi[2 * h :] + r * gh[2 * h :])
                     h_cur = ((1.0 - z) * n + z * h_cur.astype(np.float64)).astype(np.float32)
                     out_dir[t] = h_cur

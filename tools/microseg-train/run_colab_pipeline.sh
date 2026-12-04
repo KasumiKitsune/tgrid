@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
-# End-to-end training script for TGrid-AcouSeg 1.0 on Google Colab (T4 / L4 GPU) or Linux GPU host.
-# Pass `--skip-dialects` to prepare_corpora.py if you want a strictly permissive-license reproduction
+# [ARCHIVED v1] Historical training script for legacy TGrid-AcouSeg 1.0 (MicroSegNet, .tgnn v1).
+# NOTE: Production T·Grid uses v2 models (`tgrid-seg-2.0.tgnn` & `tgrid-vad-1.0.tgnn`).
+# To reproduce current v2 models, run `bash run_colab_seg_v2.sh` and `bash run_colab_vad_v2.sh` instead!
+#
+# Pass `EXTRA_PREP_ARGS="--skip-dialects"` if you want a strictly permissive-license v1 reproduction
 # without Meta MMS_FA (CC-BY-NC-4.0) aligned dialect subsets.
 set -euo pipefail
+
+echo "================================================================================"
+echo "[ARCHIVE NOTICE] Running historical v1 TGrid-AcouSeg 1.0 pipeline (MicroSegNet)."
+echo "For production v2 models, use ./run_colab_seg_v2.sh and ./run_colab_vad_v2.sh."
+echo "================================================================================"
 
 export MPLBACKEND=Agg
 export HF_HUB_DISABLE_PROGRESS_BARS=1
@@ -23,9 +31,10 @@ python3 --version
 echo "=== [2/5] Install Python dependencies ==="
 pip install -q -r "$SCRIPT_DIR/requirements.txt"
 
-echo "=== [3/5] Prepare multilingual & dialect corpora ==="
+echo "=== [3/5] Prepare multilingual & dialect corpora (v1) ==="
 cd "$SCRIPT_DIR"
 WORKERS=$(nproc)
+# shellcheck disable=SC2086
 python3 dataset/prepare_corpora.py \
   --work-dir "$DATA" \
   --aug-copies 2 \
@@ -57,4 +66,4 @@ python3 train_qat.py \
 
 cp "$DATA/corpus_manifest_acouseg-1.0.json" "$OUT/corpus_manifest_acouseg-1.0.json"
 ls -lh "$OUT"
-echo "=== TGRID-ACOUSEG 1.0 TRAINING PIPELINE COMPLETED ==="
+echo "=== TGRID-ACOUSEG 1.0 (ARCHIVED v1) TRAINING PIPELINE COMPLETED ==="

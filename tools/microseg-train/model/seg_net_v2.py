@@ -39,6 +39,7 @@ from model.vad_net_v2 import (
     ReplicateConv1dV2,
     _apply_act_np,
     _quantize_rows,
+    _sigmoid_f32_np,
 )
 
 OP_CONCAT_SKIP_PW = 5
@@ -130,17 +131,36 @@ class SegNetV2(nn.Module):
             if isinstance(m, (ReplicateConv1dV2, LocalSE1d)):
                 m.qat_enabled = enabled
 
-    def fold_bn_copy(self) -> "SegNetV2":
-        cloned = copy.deepcopy(self).cpu().eval()
-        for m in cloned.modules():
+    def fold_all_bn(self) -> None:
+        self.eval()
+        for m in self.modules():
             if isinstance(m, ReplicateConv1dV2):
                 m.fold_bn()
+        for p in self.parameters():
+            if not torch.isfinite(p).all():
+                raise ValueError("Non-finite parameter found in SegNetV2 after fold_all_bn")
+
+    def fold_bn_copy(self) -> "SegNetV2":
+        cloned = copy.deepcopy(self).cpu().eval()
+        cloned.fold_all_bn()
         return cloned
 
     def forward(
         self, x: torch.Tensor, return_trunk: bool = False
     ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor]:
         # x: [B, T, 48]
+        bsz, t_len, _ = x.shape
+        if t_len == 0:
+            logits_empty = x.new_zeros((bsz, 0, SEG_V2_OUT_DIM))
+            trunk_empty = x.new_zeros((bsz, 0, self.hidden_dim))
+            if torch.is_grad_enabled() and x.requires_grad:
+                anchor = x.sum() * 0.0
+                logits_empty = logits_empty + anchor
+                trunk_empty = trunk_empty + anchor
+            if return_trunk:
+                return logits_empty, trunk_empty
+            return logits_empty
+
         h = self.stem(x.transpose(1, 2))  # [B, 144, T]
         h_skip = None
         for idx, blk in enumerate(self.blocks):
@@ -256,53 +276,74 @@ def quantize_folded_seg_v2(
     scales_all: List[np.ndarray] = []
     biases_all: List[np.ndarray] = []
     weights_all: List[np.ndarray] = []
+    p_idx = 0
+    w_off = 0
 
     for spec in specs:
+        spec.param_idx = p_idx
+        spec.weight_off = w_off
         if spec.op_kind in (OP_POINTWISE_1D, OP_CONCAT_SKIP_PW):
-            mod: ReplicateConv1dV2 = spec.module  # type: ignore
+            mod: ReplicateConv1dV2 = spec.module  # type: ignore[assignment]
             w = mod.conv.weight.detach().numpy()[:, :, 0]  # [c_out, c_in]
             b = mod.conv.bias.detach().numpy().astype(np.float32)
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             sc, q = _quantize_rows(w)
             scales_all.append(sc)
             biases_all.append(b)
             weights_all.append(q.reshape(-1))
+            p_idx += spec.c_out
+            w_off += spec.c_out * spec.c_in
         elif spec.op_kind == OP_DEPTHWISE_1D:
-            mod = spec.module  # type: ignore
+            mod = spec.module  # type: ignore[assignment]
             w = mod.conv.weight.detach().numpy()[:, 0, :]  # [c, k]
             b = mod.conv.bias.detach().numpy().astype(np.float32)
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             sc, q = _quantize_rows(w)
             scales_all.append(sc)
             biases_all.append(b)
             weights_all.append(np.ascontiguousarray(q.T).reshape(-1))  # [k, c]
+            p_idx += spec.c_out
+            w_off += spec.kernel * spec.c_out
         elif spec.op_kind == OP_CONV_1D:
-            mod = spec.module  # type: ignore
+            mod = spec.module  # type: ignore[assignment]
             w = mod.conv.weight.detach().numpy()  # [c_out, c_in, k]
             b = mod.conv.bias.detach().numpy().astype(np.float32)
+            if not np.all(np.isfinite(b)):
+                raise ValueError(f"Non-finite bias in layer {spec.name}")
             w_ck = np.ascontiguousarray(np.transpose(w, (0, 2, 1)))  # [c_out, k, c_in]
             sc, q = _quantize_rows(w_ck.reshape(spec.c_out, -1))
             scales_all.append(sc)
             biases_all.append(b)
             weights_all.append(q.reshape(-1))
+            p_idx += spec.c_out
+            w_off += spec.c_out * spec.kernel * spec.c_in
         elif spec.op_kind == OP_LOCAL_SE:
-            se: LocalSE1d = spec.module  # type: ignore
+            se: LocalSE1d = spec.module  # type: ignore[assignment]
             w1 = se.fc1.weight.detach().numpy()[:, :, 0]  # [c_mid, c_in]
             b1 = se.fc1.bias.detach().numpy().astype(np.float32)
-            sc1, q1 = _quantize_rows(w1)
             w2 = se.fc2.weight.detach().numpy()[:, :, 0]  # [c_in, c_mid]
             b2 = se.fc2.bias.detach().numpy().astype(np.float32)
+            if not np.all(np.isfinite(b1)) or not np.all(np.isfinite(b2)):
+                raise ValueError(f"Non-finite bias in LocalSE layer {spec.name}")
+            sc1, q1 = _quantize_rows(w1)
             sc2, q2 = _quantize_rows(w2)
             scales_all.extend([sc1, sc2])
             biases_all.extend([b1, b2])
             weights_all.extend([q1.reshape(-1), q2.reshape(-1)])
+            p_idx += spec.c_out + spec.c_in
+            w_off += 2 * spec.c_out * spec.c_in
         else:
             raise ValueError(f"Unsupported op_kind={spec.op_kind} in SegNetV2")
 
-    return (
-        specs,
-        np.concatenate(scales_all).astype(np.float32),
-        np.concatenate(biases_all).astype(np.float32),
-        np.concatenate(weights_all).astype(np.int8),
-    )
+    scales_arr = np.concatenate(scales_all).astype(np.float32)
+    biases_arr = np.concatenate(biases_all).astype(np.float32)
+    weights_arr = np.concatenate(weights_all).astype(np.int8)
+    if not np.all(np.isfinite(scales_arr)) or not np.all(np.isfinite(biases_arr)):
+        raise ValueError("Non-finite scales or biases in quantized SegNetV2")
+
+    return specs, scales_arr, biases_arr, weights_arr
 
 
 def forward_seg_v2_quantized_numpy(
@@ -312,7 +353,7 @@ def forward_seg_v2_quantized_numpy(
     biases: np.ndarray,
     weights_i8: np.ndarray,
 ) -> np.ndarray:
-    """Bit-accurate NumPy simulation of Rust `SegNetV2::forward_features` -> `[T, 16]` float32."""
+    """Bit-accurate NumPy float32 simulation of Rust `SegNetV2::forward_features` -> `[T, 16]` float32."""
     t_len = feats.shape[0]
     if t_len == 0:
         return np.zeros((0, SEG_V2_OUT_DIM), dtype=np.float32)
@@ -328,6 +369,8 @@ def forward_seg_v2_quantized_numpy(
     for spec in specs:
         ci = spec.c_in
         co = spec.c_out
+        cur_p = int(spec.param_idx) if spec.param_idx is not None else p_idx
+        cur_w = int(spec.weight_off) if spec.weight_off is not None else w_off
         inp = trunk_buf if spec.res_mode == RES_HEAD_START else cur
         assert inp is not None
 
@@ -335,70 +378,73 @@ def forward_seg_v2_quantized_numpy(
             res_buf = inp.copy()
 
         if spec.op_kind == OP_POINTWISE_1D:
-            sc = scales[p_idx : p_idx + co].astype(np.float64)
-            bi = biases[p_idx : p_idx + co].astype(np.float64)
-            p_idx += co
-            w = weights_i8[w_off : w_off + ci * co].reshape(co, ci).astype(np.float64)
-            w_off += ci * co
-            out = _apply_act_np((inp.astype(np.float64) @ w.T * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+            sc = scales[cur_p : cur_p + co].astype(np.float32)
+            bi = biases[cur_p : cur_p + co].astype(np.float32)
+            p_idx = cur_p + co
+            w = weights_i8[cur_w : cur_w + ci * co].reshape(co, ci).astype(np.float32)
+            w_off = cur_w + ci * co
+            acc = inp.astype(np.float32) @ w.T
+            out = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
         elif spec.op_kind == OP_CONCAT_SKIP_PW:
             assert skip_buf is not None
-            cat_in = np.concatenate([inp, skip_buf], axis=1)
-            sc = scales[p_idx : p_idx + co].astype(np.float64)
-            bi = biases[p_idx : p_idx + co].astype(np.float64)
-            p_idx += co
-            w = weights_i8[w_off : w_off + ci * co].reshape(co, ci).astype(np.float64)
-            w_off += ci * co
-            out = _apply_act_np((cat_in.astype(np.float64) @ w.T * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+            sc = scales[cur_p : cur_p + co].astype(np.float32)
+            bi = biases[cur_p : cur_p + co].astype(np.float32)
+            p_idx = cur_p + co
+            w = weights_i8[cur_w : cur_w + ci * co].reshape(co, ci).astype(np.float32)
+            w_off = cur_w + ci * co
+            ca = inp.shape[1]
+            acc = (inp.astype(np.float32) @ w[:, :ca].T) + (skip_buf.astype(np.float32) @ w[:, ca:].T)
+            out = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
         elif spec.op_kind == OP_DEPTHWISE_1D:
-            sc = scales[p_idx : p_idx + ci].astype(np.float64)
-            bi = biases[p_idx : p_idx + ci].astype(np.float64)
-            p_idx += ci
+            sc = scales[cur_p : cur_p + ci].astype(np.float32)
+            bi = biases[cur_p : cur_p + ci].astype(np.float32)
+            p_idx = cur_p + ci
             k, d = spec.kernel, max(1, spec.dilation)
-            w_kc = weights_i8[w_off : w_off + k * ci].reshape(k, ci).astype(np.float64)
-            w_off += k * ci
+            w_kc = weights_i8[cur_w : cur_w + k * ci].reshape(k, ci).astype(np.float32)
+            w_off = cur_w + k * ci
             half = (k // 2) * d
             centers = np.arange(t_len, dtype=np.int64)
-            acc = np.zeros((t_len, ci), dtype=np.float64)
+            acc = np.zeros((t_len, ci), dtype=np.float32)
             for tap in range(k):
                 src = np.clip(centers + tap * d - half, 0, t_len - 1)
-                acc += inp[src].astype(np.float64) * w_kc[tap][None, :]
-            out = _apply_act_np((acc * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+                acc += inp[src].astype(np.float32) * w_kc[tap][None, :]
+            out = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
         elif spec.op_kind == OP_CONV_1D:
-            sc = scales[p_idx : p_idx + co].astype(np.float64)
-            bi = biases[p_idx : p_idx + co].astype(np.float64)
-            p_idx += co
+            sc = scales[cur_p : cur_p + co].astype(np.float32)
+            bi = biases[cur_p : cur_p + co].astype(np.float32)
+            p_idx = cur_p + co
             k, d = spec.kernel, max(1, spec.dilation)
             kc = k * ci
-            w = weights_i8[w_off : w_off + co * kc].reshape(co, kc).astype(np.float64)
-            w_off += co * kc
+            w = weights_i8[cur_w : cur_w + co * kc].reshape(co, kc).astype(np.float32)
+            w_off = cur_w + co * kc
             half = (k // 2) * d
             centers = np.arange(t_len, dtype=np.int64)
-            patches = np.empty((t_len, kc), dtype=np.float64)
+            patches = np.empty((t_len, kc), dtype=np.float32)
             for tap in range(k):
                 src = np.clip(centers + tap * d - half, 0, t_len - 1)
-                patches[:, tap * ci : (tap + 1) * ci] = inp[src].astype(np.float64)
-            out = _apply_act_np((patches @ w.T * sc[None, :] + bi[None, :]).astype(np.float32), spec.act_kind)
+                patches[:, tap * ci : (tap + 1) * ci] = inp[src].astype(np.float32)
+            acc = patches @ w.T
+            out = _apply_act_np(acc * sc[None, :] + bi[None, :], spec.act_kind)
         elif spec.op_kind == OP_LOCAL_SE:
             c_mid = co
-            sc1 = scales[p_idx : p_idx + c_mid].astype(np.float64)
-            bi1 = biases[p_idx : p_idx + c_mid].astype(np.float64)
-            sc2 = scales[p_idx + c_mid : p_idx + c_mid + ci].astype(np.float64)
-            bi2 = biases[p_idx + c_mid : p_idx + c_mid + ci].astype(np.float64)
-            p_idx += c_mid + ci
+            sc1 = scales[cur_p : cur_p + c_mid].astype(np.float32)
+            bi1 = biases[cur_p : cur_p + c_mid].astype(np.float32)
+            sc2 = scales[cur_p + c_mid : cur_p + c_mid + ci].astype(np.float32)
+            bi2 = biases[cur_p + c_mid : cur_p + c_mid + ci].astype(np.float32)
+            p_idx = cur_p + c_mid + ci
             n_w1 = c_mid * ci
             n_w2 = ci * c_mid
-            w1 = weights_i8[w_off : w_off + n_w1].reshape(c_mid, ci).astype(np.float64)
-            w2 = weights_i8[w_off + n_w1 : w_off + n_w1 + n_w2].reshape(ci, c_mid).astype(np.float64)
-            w_off += n_w1 + n_w2
+            w1 = weights_i8[cur_w : cur_w + n_w1].reshape(c_mid, ci).astype(np.float32)
+            w2 = weights_i8[cur_w + n_w1 : cur_w + n_w1 + n_w2].reshape(ci, c_mid).astype(np.float32)
+            w_off = cur_w + n_w1 + n_w2
             pool_k = spec.kernel
             half = pool_k // 2
             x_pad = np.pad(inp.astype(np.float64), ((half, half), (0, 0)), mode="edge")
             cs = np.concatenate([np.zeros((1, ci), dtype=np.float64), np.cumsum(x_pad, axis=0)], axis=0)
             pooled = ((cs[pool_k:] - cs[:-pool_k]) / float(pool_k)).astype(np.float32)
-            mid = _apply_act_np((pooled.astype(np.float64) @ w1.T * sc1[None, :] + bi1[None, :]).astype(np.float32), spec.act_kind)
-            gate_lin = (mid.astype(np.float64) @ w2.T * sc2[None, :] + bi2[None, :]).astype(np.float32)
-            gate = (1.0 / (1.0 + np.exp(-gate_lin))).astype(np.float32)
+            mid = _apply_act_np((pooled @ w1.T) * sc1[None, :] + bi1[None, :], spec.act_kind)
+            gate_lin = (mid @ w2.T) * sc2[None, :] + bi2[None, :]
+            gate = _sigmoid_f32_np(gate_lin)
             out = (inp * gate).astype(np.float32)
         else:
             raise ValueError(f"Unknown op_kind={spec.op_kind}")

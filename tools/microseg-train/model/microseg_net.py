@@ -9,9 +9,8 @@ TGrid-AcouSeg 1.0 (MicroSegNet) PyTorch model definition with:
 from __future__ import annotations
 
 import copy
-import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -22,13 +21,18 @@ import torch.nn.functional as F
 class SymmetricPerChannelFakeQuant(torch.autograd.Function):
     @staticmethod
     def forward(ctx, weight: torch.Tensor) -> torch.Tensor:
-        # weight: [C_out, ...]
-        flat = weight.view(weight.shape[0], -1)
-        max_abs = flat.abs().amax(dim=1).clamp(min=1e-8)
-        scale = max_abs / 127.0
-        scale_view = scale.view(-1, *([1] * (weight.ndim - 1)))
-        q = torch.round(weight / scale_view).clamp(-127.0, 127.0)
-        return q * scale_view
+        # Compute in float32 to prevent float16 underflow (scale == 0 -> 0/0 = NaN)
+        orig_dtype = weight.dtype
+        w_f32 = weight.float()
+        flat = w_f32.reshape(w_f32.shape[0], -1)
+        max_abs = flat.abs().amax(dim=1)
+        scale = (max_abs / 127.0).clamp(min=1e-8)
+        scale_view = scale.view(-1, *([1] * (w_f32.ndim - 1)))
+        scaled = w_f32 / scale_view
+        # Symmetric half-away-from-zero rounding matching Rust f32::round()
+        q = (torch.floor(scaled.abs() + 0.5) * torch.sign(scaled)).clamp(-127.0, 127.0)
+        deq = q * scale_view
+        return deq.to(orig_dtype)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
@@ -75,20 +79,40 @@ class ReplicateConv1d(nn.Module):
         self.qat_enabled = False
 
     def fold_bn(self) -> None:
-        if self.bn is None:
-            return
         with torch.no_grad():
-            bn = self.bn
-            std = torch.sqrt(bn.running_var + bn.eps)
-            scale = bn.weight / std
             w = self.conv.weight.data
+            if not torch.isfinite(w).all():
+                raise ValueError("Non-finite Conv1d weight encountered in fold_bn")
+            if self.conv.bias is not None and not torch.isfinite(self.conv.bias.data).all():
+                raise ValueError("Non-finite Conv1d bias encountered in fold_bn")
+            if self.bn is None:
+                return
+            bn = self.bn
+            if bn.running_mean is None or bn.running_var is None:
+                raise ValueError("BatchNorm1d is missing running statistics in fold_bn")
+            if not torch.isfinite(bn.running_mean).all() or not torch.isfinite(bn.running_var).all():
+                raise ValueError("Non-finite BatchNorm1d running_mean/running_var in fold_bn")
+            if bn.weight is not None and not torch.isfinite(bn.weight).all():
+                raise ValueError("Non-finite BatchNorm1d weight in fold_bn")
+            if bn.bias is not None and not torch.isfinite(bn.bias).all():
+                raise ValueError("Non-finite BatchNorm1d bias in fold_bn")
+
+            var_clamped = bn.running_var.float().clamp(min=0.0)
+            std = torch.sqrt(var_clamped + float(bn.eps))
+            bn_w = bn.weight.float() if bn.weight is not None else torch.ones_like(var_clamped)
+            bn_b = bn.bias.float() if bn.bias is not None else torch.zeros_like(var_clamped)
+            scale = bn_w / std
+
             b = (
-                self.conv.bias.data
+                self.conv.bias.data.float()
                 if self.conv.bias is not None
-                else torch.zeros(self.c_out, device=w.device, dtype=w.dtype)
+                else torch.zeros(self.c_out, device=w.device, dtype=torch.float32)
             )
-            w_folded = w * scale.view(-1, 1, 1)
-            b_folded = (b - bn.running_mean) * scale + bn.bias
+            w_folded = (w.float() * scale.view(-1, 1, 1)).to(w.dtype)
+            b_folded = ((b - bn.running_mean.float()) * scale + bn_b).to(w.dtype)
+            if not torch.isfinite(w_folded).all() or not torch.isfinite(b_folded).all():
+                raise ValueError("Non-finite folded Conv1d parameters produced in fold_bn")
+
             self.conv.weight.data.copy_(w_folded)
             if self.conv.bias is None:
                 self.conv.bias = nn.Parameter(b_folded.clone())
@@ -97,6 +121,8 @@ class ReplicateConv1d(nn.Module):
             self.bn = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.size(-1) == 0:
+            return x.new_zeros((x.size(0), self.c_out, 0)) + (x.sum() * 0.0 if x.requires_grad else 0.0)
         if self.pad > 0:
             x = F.pad(x, (self.pad, self.pad), mode="replicate")
         w = fake_quant_per_channel(self.conv.weight) if self.qat_enabled else self.conv.weight
@@ -145,7 +171,9 @@ class ExportLayerSpec:
     dilation: int
     c_in: int
     c_out: int
-    module: ReplicateConv1d
+    module: Optional[ReplicateConv1d] = None
+    param_idx: Optional[int] = None
+    weight_off: Optional[int] = None
 
 
 class MicroSegNet(nn.Module):
@@ -185,10 +213,20 @@ class MicroSegNet(nn.Module):
     def fold_all_bn(self) -> None:
         self.eval()
         for spec in self.all_conv_layers():
+            assert spec.module is not None
             spec.module.fold_bn()
+        for p in self.parameters():
+            if not torch.isfinite(p).all():
+                raise ValueError("Non-finite parameter found in MicroSegNet after fold_all_bn")
+
+    def fold_bn_copy(self) -> "MicroSegNet":
+        cloned = copy.deepcopy(self).cpu().eval()
+        cloned.fold_all_bn()
+        return cloned
 
     def enable_qat(self, enabled: bool = True) -> None:
         for spec in self.all_conv_layers():
+            assert spec.module is not None
             spec.module.qat_enabled = enabled
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -198,6 +236,12 @@ class MicroSegNet(nn.Module):
         Returns:
             logits: [B, T, 12] float32 logits
         """
+        if x.size(1) == 0:
+            out = x.new_zeros((x.size(0), 0, self.out_dim))
+            if torch.is_grad_enabled() and x.requires_grad:
+                out = out + x.sum() * 0.0
+            return out
+
         h = x.transpose(1, 2)  # [B, 32, T]
         h = self.stem_pw(h)
         for blk in self.blocks:
@@ -219,19 +263,29 @@ def quantize_folded_model(model: MicroSegNet) -> Tuple[List[ExportLayerSpec], np
     scales_list: List[np.ndarray] = []
     biases_list: List[np.ndarray] = []
     weights_list: List[np.ndarray] = []
+    p_idx = 0
+    w_off = 0
 
     for spec in specs:
+        assert spec.module is not None
         w = spec.module.conv.weight.detach().cpu().numpy().astype(np.float32)
         b = (
             spec.module.conv.bias.detach().cpu().numpy().astype(np.float32)
             if spec.module.conv.bias is not None
             else np.zeros((spec.c_out,), dtype=np.float32)
         )
+        if not np.all(np.isfinite(w)) or not np.all(np.isfinite(b)):
+            raise ValueError(f"Non-finite weights or biases in layer {spec.name}")
+
         # w shape: Pointwise [c_out, c_in, 1], Depthwise [c_out, 1, K]
         flat = w.reshape(spec.c_out, -1)
         max_abs = np.maximum(np.max(np.abs(flat), axis=1), 1e-8)
         scale = (max_abs / 127.0).astype(np.float32)
-        q = np.clip(np.round(flat / scale[:, None]), -127, 127).astype(np.int8)
+        if not np.all(np.isfinite(scale)) or np.any(scale <= 0.0):
+            raise ValueError(f"Non-finite or non-positive quantization scale in layer {spec.name}")
+
+        scaled = flat / scale[:, None]
+        q = np.clip(np.floor(np.abs(scaled) + 0.5) * np.sign(scaled), -127.0, 127.0).astype(np.int8)
 
         if spec.op_kind == 0:
             # Pointwise: [c_out, c_in] row-major
@@ -241,16 +295,22 @@ def quantize_folded_model(model: MicroSegNet) -> Tuple[List[ExportLayerSpec], np
             # flat is [c_out, K] -> transpose to [K, c_out]
             w_packed = np.ascontiguousarray(q.T).reshape(-1)
 
+        spec.param_idx = p_idx
+        spec.weight_off = w_off
+        p_idx += spec.c_out
+        w_off += int(w_packed.size)
+
         scales_list.append(scale)
         biases_list.append(b)
         weights_list.append(w_packed)
 
-    return (
-        specs,
-        np.concatenate(scales_list).astype(np.float32),
-        np.concatenate(biases_list).astype(np.float32),
-        np.concatenate(weights_list).astype(np.int8),
-    )
+    scales_arr = np.concatenate(scales_list).astype(np.float32)
+    biases_arr = np.concatenate(biases_list).astype(np.float32)
+    weights_arr = np.concatenate(weights_list).astype(np.int8)
+    if not np.all(np.isfinite(scales_arr)) or not np.all(np.isfinite(biases_arr)):
+        raise ValueError("Non-finite scales or biases in quantized MicroSegNet")
+
+    return specs, scales_arr, biases_arr, weights_arr
 
 
 def forward_quantized_numpy(
@@ -266,6 +326,10 @@ def forward_quantized_numpy(
     """
     x = np.asarray(feat, dtype=np.float32)  # [T, 32]
     t_len = x.shape[0]
+    if t_len == 0:
+        out_dim = specs[-1].c_out if specs else 12
+        return np.zeros((0, out_dim), dtype=np.float32)
+
     p_idx = 0
     w_off = 0
     res_buf = None
@@ -273,25 +337,27 @@ def forward_quantized_numpy(
     for spec in specs:
         c_in = spec.c_in
         c_out = spec.c_out
-        sc = scales[p_idx : p_idx + c_out]
-        bi = biases[p_idx : p_idx + c_out]
-        p_idx += c_out
+        cur_p = int(spec.param_idx) if spec.param_idx is not None else p_idx
+        cur_w = int(spec.weight_off) if spec.weight_off is not None else w_off
+        sc = scales[cur_p : cur_p + c_out]
+        bi = biases[cur_p : cur_p + c_out]
+        p_idx = cur_p + c_out
 
         if spec.res_mode == 1:
             res_buf = x.copy()
 
         if spec.op_kind == 0:
             n_w = c_out * c_in
-            w_mat = weights_i8[w_off : w_off + n_w].reshape(c_out, c_in).astype(np.float64)
-            w_off += n_w
+            w_mat = weights_i8[cur_w : cur_w + n_w].reshape(c_out, c_in).astype(np.float64)
+            w_off = cur_w + n_w
             acc = x.astype(np.float64) @ w_mat.T
             y = (acc * sc.astype(np.float64)[None, :] + bi.astype(np.float64)[None, :]).astype(np.float32)
         else:
             k = spec.kernel
             d = spec.dilation
             n_w = k * c_out
-            w_kc = weights_i8[w_off : w_off + n_w].reshape(k, c_out).astype(np.float64)
-            w_off += n_w
+            w_kc = weights_i8[cur_w : cur_w + n_w].reshape(k, c_out).astype(np.float64)
+            w_off = cur_w + n_w
             half = (k // 2) * d
             t_idx = np.arange(t_len, dtype=np.int64)
             acc = np.zeros((t_len, c_out), dtype=np.float64)

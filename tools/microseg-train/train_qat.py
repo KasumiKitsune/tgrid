@@ -1,5 +1,5 @@
 """
-Two-Stage Training Pipeline for TGrid-AcouSeg 1.0:
+Two-Stage Training Pipeline for TGrid-AcouSeg 1.0 (Historical v1 Archive):
   Stage 1: FP32 pretraining with AdamW + CosineAnnealingLR
   Stage 2: Analytical BatchNorm folding + Per-Channel Symmetric INT8 QAT fine-tuning
   Export:  Exact `.tgnn` binary + optional `nn_parity_golden.bin` + validation metrics JSON
@@ -11,7 +11,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -35,12 +35,13 @@ class ChunkDataset(Dataset):
         self.sbnd_mask = data["sbnd_mask"]
         self.vad = data["vad"]
         self.vad_mask = data["vad_mask"]
+        self.frame_valid_mask = data["frame_valid_mask"] if "frame_valid_mask" in data.files else None
 
     def __len__(self) -> int:
         return int(self.feats.shape[0])
 
     def __getitem__(self, idx: int):
-        return (
+        base = (
             torch.from_numpy(self.feats[idx].astype(np.float32)),
             torch.from_numpy(self.manner[idx].astype(np.int64)),
             torch.from_numpy(self.manner_mask[idx].astype(np.float32)),
@@ -51,6 +52,9 @@ class ChunkDataset(Dataset):
             torch.from_numpy(self.vad[idx].astype(np.float32)),
             torch.from_numpy(self.vad_mask[idx].astype(np.float32)),
         )
+        if self.frame_valid_mask is not None:
+            return base + (torch.from_numpy(self.frame_valid_mask[idx].astype(np.float32)),)
+        return base
 
 
 def _peak_pick_1d(prob: np.ndarray, threshold: float = 0.30, min_dist: int = 3) -> np.ndarray:
@@ -64,7 +68,6 @@ def _peak_pick_1d(prob: np.ndarray, threshold: float = 0.30, min_dist: int = 3) 
             cands.append(i)
     if not cands:
         return np.zeros((0,), dtype=np.int64)
-    # Greedy NMS by descending probability
     cands.sort(key=lambda idx: float(prob[idx]), reverse=True)
     kept = []
     for c in cands:
@@ -74,7 +77,9 @@ def _peak_pick_1d(prob: np.ndarray, threshold: float = 0.30, min_dist: int = 3) 
     return np.array(kept, dtype=np.int64)
 
 
-def _boundary_f1(pred_times_ms: np.ndarray, gt_times_ms: np.ndarray, tol_ms: float = 20.0) -> tuple[int, int, int, list[float]]:
+def _boundary_f1(
+    pred_times_ms: np.ndarray, gt_times_ms: np.ndarray, tol_ms: float = 20.0
+) -> tuple[int, int, int, list[float]]:
     """One-to-one greedy matching within tolerance tol_ms."""
     used = np.zeros(len(gt_times_ms), dtype=bool)
     tp = 0
@@ -95,7 +100,13 @@ def _boundary_f1(pred_times_ms: np.ndarray, gt_times_ms: np.ndarray, tol_ms: flo
 
 
 @torch.no_grad()
-def evaluate_model(model: MicroSegNet, loader: DataLoader, criterion: MicroSegLoss, device: torch.device) -> Dict[str, float]:
+def evaluate_model(
+    model: MicroSegNet,
+    loader: DataLoader,
+    criterion: MicroSegLoss,
+    device: torch.device,
+    valid_lengths: Optional[Sequence[int]] = None,
+) -> Dict[str, float]:
     model.eval()
     loss_sum = 0.0
     n_batches = 0
@@ -105,10 +116,21 @@ def evaluate_model(model: MicroSegNet, loader: DataLoader, criterion: MicroSegLo
     p10_tp = p10_fp = p10_fn = 0
     p20_tp = p20_fp = p20_fn = 0
     s20_tp = s20_fp = s20_fn = 0
-    p_errs = []
+    p_errs: list[float] = []
+    sample_cursor = 0
 
     for batch in loader:
-        feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device) for b in batch]
+        if len(batch) >= 10:
+            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m, f_vm = [b.to(device) for b in batch[:10]]
+            valid_f = f_vm > 0.5
+            m_m = torch.where(valid_f, m_m, torch.zeros_like(m_m))
+            p_m = torch.where(valid_f.unsqueeze(-1), p_m, torch.zeros_like(p_m))
+            s_m = torch.where(valid_f, s_m, torch.zeros_like(s_m))
+            v_m = torch.where(valid_f, v_m, torch.zeros_like(v_m))
+        else:
+            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device) for b in batch[:9]]
+            f_vm = None
+
         logits = model(feats)
         loss, _ = criterion(logits, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m)
         loss_sum += float(loss.item())
@@ -127,44 +149,71 @@ def evaluate_model(model: MicroSegNet, loader: DataLoader, criterion: MicroSegLo
         vad_fp += int((v_pred & (~v_gt) & (v_m > 0.5)).sum().item())
         vad_fn += int(((~v_pred) & v_gt).sum().item())
 
-        # Free boundary F1 @ 10ms and 20ms
+        # Free boundary F1 @ 10ms and 20ms (evaluates phone & syllable tiers independently!)
         pb_prob = torch.sigmoid(logits[:, :, 8:10]).cpu().numpy()
         pb_gt = p_t.cpu().numpy()
         pb_mk = p_m.cpu().numpy()
         sb_prob = torch.sigmoid(logits[:, :, 10]).cpu().numpy()
         sb_gt = s_t.cpu().numpy()
         sb_mk = s_m.cpu().numpy()
+        vm_np = v_m.cpu().numpy()
+        mm_np = m_m.cpu().numpy()
+        fvm_np = f_vm.cpu().numpy() if f_vm is not None else None
 
-        for b in range(pb_prob.shape[0]):
-            valid_len = int(pb_mk[b, :, 0].sum())
-            if valid_len < 10:
+        bsz = pb_prob.shape[0]
+        for b in range(bsz):
+            if valid_lengths is not None and (sample_cursor + b) < len(valid_lengths):
+                valid_len = int(valid_lengths[sample_cursor + b])
+            elif fvm_np is not None:
+                valid_len = int((fvm_np[b] > 0.5).sum())
+            else:
+                valid_len = int(
+                    max(
+                        pb_mk[b, :, 0].sum(),
+                        sb_mk[b].sum(),
+                        vm_np[b].sum(),
+                        mm_np[b].sum(),
+                    )
+                )
+            valid_len = min(valid_len, pb_prob.shape[1])
+            if valid_len < 6:
                 continue
-            pr5 = pb_prob[b, :valid_len].reshape(-1)
-            gt5 = pb_gt[b, :valid_len].reshape(-1)
-            pr_pks = _peak_pick_1d(pr5, threshold=0.32, min_dist=4) * 5.0 + 2.5
-            gt_pks = _peak_pick_1d(gt5, threshold=0.80, min_dist=4) * 5.0 + 2.5
-            if len(gt_pks) > 0:
-                tp, fp, fn, _ = _boundary_f1(pr_pks, gt_pks, tol_ms=10.0)
-                p10_tp += tp; p10_fp += fp; p10_fn += fn
-                tp, fp, fn, errs = _boundary_f1(pr_pks, gt_pks, tol_ms=20.0)
-                p20_tp += tp; p20_fp += fp; p20_fn += fn
-                p_errs.extend(errs)
 
-            if sb_mk[b, :valid_len].sum() > 10:
-                sp_pr = _peak_pick_1d(sb_prob[b, :valid_len], threshold=0.32, min_dist=6) * 10.0 + 5.0
-                sp_gt = _peak_pick_1d(sb_gt[b, :valid_len], threshold=0.80, min_dist=6) * 10.0 + 5.0
+            if pb_mk[b, :valid_len, 0].sum() >= 6:
+                pr5 = pb_prob[b, :valid_len].reshape(-1)
+                gt5 = pb_gt[b, :valid_len].reshape(-1)
+                pr_pks = _peak_pick_1d(pr5, threshold=0.32, min_dist=4) * 5.0 + 2.5
+                gt_pks = _peak_pick_1d(gt5, threshold=0.70, min_dist=4) * 5.0 + 2.5
+                if len(gt_pks) > 0:
+                    tp, fp, fn, _ = _boundary_f1(pr_pks, gt_pks, tol_ms=10.0)
+                    p10_tp += tp
+                    p10_fp += fp
+                    p10_fn += fn
+                    tp, fp, fn, errs = _boundary_f1(pr_pks, gt_pks, tol_ms=20.0)
+                    p20_tp += tp
+                    p20_fp += fp
+                    p20_fn += fn
+                    p_errs.extend(errs)
+
+            if sb_mk[b, :valid_len].sum() >= 6:
+                sp_pr = _peak_pick_1d(sb_prob[b, :valid_len], threshold=0.30, min_dist=6) * 10.0 + 5.0
+                sp_gt = _peak_pick_1d(sb_gt[b, :valid_len], threshold=0.70, min_dist=6) * 10.0 + 5.0
                 if len(sp_gt) > 0:
                     tp, fp, fn, _ = _boundary_f1(sp_pr, sp_gt, tol_ms=20.0)
-                    s20_tp += tp; s20_fp += fp; s20_fn += fn
+                    s20_tp += tp
+                    s20_fp += fp
+                    s20_fn += fn
 
-    def _f1(tp, fp, fn):
+        sample_cursor += bsz
+
+    def _f1(tp: int, fp: int, fn: int):
         p = tp / max(1, tp + fp)
         r = tp / max(1, tp + fn)
         f1 = 2 * p * r / max(1e-9, p + r)
         return round(f1 * 100.0, 2), round(p * 100.0, 2), round(r * 100.0, 2)
 
     vad_f1, _, _ = _f1(vad_tp, vad_fp, vad_fn)
-    p10_f1, p10_p, p10_r = _f1(p10_tp, p10_fp, p10_fn)
+    p10_f1, _, _ = _f1(p10_tp, p10_fp, p10_fn)
     p20_f1, p20_p, p20_r = _f1(p20_tp, p20_fp, p20_fn)
     s20_f1, _, _ = _f1(s20_tp, s20_fp, s20_fn)
 
@@ -196,20 +245,31 @@ def train_and_export(args):
     val_ds = ChunkDataset(data_dir / "val_chunks.npz")
     print(f"[train] Loaded chunks: train={len(train_ds)} val={len(val_ds)}")
 
+    tr_bs = min(args.batch_size, max(1, len(train_ds)))
+    va_bs = min(args.batch_size, max(1, len(val_ds)))
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
+        train_ds,
+        batch_size=tr_bs,
+        shuffle=True,
+        num_workers=2,
+        pin_memory=(device.type == "cuda"),
+        drop_last=(len(train_ds) >= 2 * tr_bs),
     )
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=True)
+    val_loader = DataLoader(
+        val_ds, batch_size=va_bs, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda")
+    )
 
     model = MicroSegNet(in_dim=32, hidden_dim=args.hidden_dim, out_dim=12).to(device)
     criterion = MicroSegLoss().to(device)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.fp32_epochs, eta_min=5e-5)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.fp32_epochs), eta_min=5e-5
+    )
 
     t0 = time.time()
     best_val_loss = float("inf")
-    best_state = None
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     history = []
 
     # Stage 1: FP32 Pretraining
@@ -218,7 +278,7 @@ def train_and_export(args):
         tr_loss = 0.0
         n_b = 0
         for batch in train_loader:
-            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device, non_blocking=True) for b in batch]
+            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device, non_blocking=True) for b in batch[:9]]
             optimizer.zero_grad(set_to_none=True)
             logits = model(feats)
             loss, _ = criterion(logits, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m)
@@ -241,8 +301,7 @@ def train_and_export(args):
                 best_val_loss = val_m["val_loss"]
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
-    if best_state is not None:
-        model.load_state_dict(best_state)
+    model.load_state_dict(best_state)
     fp32_final = evaluate_model(model, val_loader, criterion, device)
     print(f"[Stage 1 Best FP32] {fp32_final}")
 
@@ -263,7 +322,7 @@ def train_and_export(args):
         tr_loss = 0.0
         n_b = 0
         for batch in train_loader:
-            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device, non_blocking=True) for b in batch]
+            feats, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m = [b.to(device, non_blocking=True) for b in batch[:9]]
             qat_opt.zero_grad(set_to_none=True)
             logits = model(feats)
             loss, _ = criterion(logits, m_t, m_m, p_t, p_m, s_t, s_m, v_t, v_m)
@@ -290,16 +349,14 @@ def train_and_export(args):
     qat_final = evaluate_model(model, val_loader, criterion, device)
     print(f"[Stage 2 Best INT8 QAT] {qat_final}")
 
-    # Evaluate on speaker-disjoint dialect validation subset if present
     dialect_val_metrics = None
     dialect_npz = data_dir / "val_dialect_chunks.npz"
     if dialect_npz.exists():
         d_ds = ChunkDataset(dialect_npz)
-        d_loader = DataLoader(d_ds, batch_size=args.batch_size, shuffle=False, num_workers=2, pin_memory=True)
+        d_loader = DataLoader(d_ds, batch_size=va_bs, shuffle=False, num_workers=2, pin_memory=(device.type == "cuda"))
         dialect_val_metrics = evaluate_model(model, d_loader, criterion, device)
         print(f"[Stage 2 Dialect-Only Val ({len(d_ds)} chunks)] {dialect_val_metrics}")
 
-    # Verify exact INT8 numpy parity vs PyTorch QAT forward pass
     model.cpu().eval()
     specs, scales, biases, weights_i8 = quantize_folded_model(model)
     sample_x = val_ds.feats[0].astype(np.float32)
@@ -309,7 +366,6 @@ def train_and_export(args):
     pt_vs_np_diff = float(np.max(np.abs(pt_logits - np_logits)))
     print(f"[parity] PyTorch QAT vs NumPy INT8 max_abs_diff = {pt_vs_np_diff:.2e}")
 
-    # Export .tgnn
     ver = args.version_tag
     if ver == "acouseg-1.0":
         tag = "tgrid-acouseg-1.0" if args.hidden_dim == 96 else f"tgrid-acouseg-1.0-h{args.hidden_dim}"
@@ -328,7 +384,6 @@ def train_and_export(args):
         g_size, golden_info = generate_parity_golden(model, out_dir / g_name)
         print(f"[export] Wrote {g_name} ({g_size} bytes): {golden_info}")
 
-    # Save training log JSON
     log = {
         "version": ver,
         "hidden_dim": args.hidden_dim,

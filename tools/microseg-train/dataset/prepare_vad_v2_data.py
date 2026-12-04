@@ -5,18 +5,20 @@ Downloads & caches 16 kHz mono float32 waveforms + Silero VAD v5 / Gold phone cr
 frame masks (eliminating MMS_FA CTC swiss-cheese holes!) into a compact directory cache:
   - Gold-aligned speech (Mandarin THCHS-30, English TIMIT, L2-ARCTIC, LibriSpeech MFA):
       exact frame-level y_vad, y_obstruent, y_stop_cl + boundary transition ignore masks (+/-30 ms)
-  - Dialect & Multilingual speech (Cantonese MDCC, Minnan Sutiau, KeSpeech 8 dialects,
-      Vietnamese VIVOS, French MLS):
+  - Dialect & Multilingual speech (Cantonese MDCC, Minnan Sutiau, KeSpeech regional dialects,
+      Vietnamese VIVOS, French MLS) with strict speaker-disjoint train/val splits:
       Silero VAD v5 + energy-envelope consensus y_vad with ambiguity ignore masks (obs/stop masked=0)
-  - Real Non-Speech Hard Negatives:
-      MUSAN (HF mirror) music + noise, ESC-50 (all 2,000 real environmental sounds),
-      plus real HF RIRs (with realistic synthetic RIR fallback guaranteeing rirs > 0)
+  - Real Non-Speech Hard Negatives (strictly vocal-free!):
+      GTZAN pure instrumental music (`classical` / `jazz` whitelist + Silero `max(p) < 0.35` filter),
+      ESC-50 non-human environmental sounds (strictly excluding 10 human vocal/body categories, targets 20..29),
+      plus realistic multi-reflection room RIRs.
 """
 from __future__ import annotations
 
 import argparse
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -28,25 +30,49 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import soundfile as sf
-import torch
 from scipy.signal import resample_poly
 
+try:
+    import torch
+except ImportError:
+    torch = None  # type: ignore[assignment]
+
+_no_grad = torch.no_grad() if torch is not None else (lambda fn: fn)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from dataset.align_dialects_mms import (
+    classify_kespeech_dialect,
+    extract_kespeech_speaker_and_uid,
+    extract_minnan_speaker_id,
+    extract_vivos_speaker_id,
+)
 from dataset.ipa_manner_map import (
     MANNER_BURST_ASP,
     MANNER_FRIC_VL,
     MANNER_SIL,
     MANNER_STOP_CL,
+    NEEDS_CLOSURE_BURST_SPLIT,
     map_phone_to_manner,
+    split_closure_burst,
 )
 from dataset.prepare_corpora import (
+    ESC50_HUMAN_CATEGORIES,
+    ESC50_HUMAN_TARGETS,
+    GTZAN_INSTRUMENTAL_GENRES,
     _decode_audio_dict,
+    decode_audio_dict,
     fast_resample_to_16k,
+    is_esc50_human_row,
+    is_gtzan_instrumental_row,
     load_l2arctic_zips,
     load_librispeech_mfa_hf,
     load_thchs30_hf,
     load_timit_hf,
+    resolve_gtzan_genre,
 )
+
+_decode_audio = _decode_audio_dict
+logger = logging.getLogger(__name__)
 
 
 def load_silero_vad_model(device: torch.device):
@@ -67,7 +93,7 @@ def load_silero_vad_model(device: torch.device):
     return model
 
 
-@torch.no_grad()
+@_no_grad
 def run_silero_batch_100hz(
     audios: List[np.ndarray],
     silero_model,
@@ -85,7 +111,6 @@ def run_silero_batch_100hz(
         return []
 
     chunk = 512
-    # Sort indices by length to minimize padding waste per batch
     order = sorted(range(n_total), key=lambda i: audios[i].size)
     t0 = time.time()
 
@@ -111,7 +136,7 @@ def run_silero_batch_100hz(
         for c_i in range(n_chunks):
             p = silero_model(x_b[:, c_i, :], 16000)
             outs.append(p.reshape(B))
-        probs_b = torch.stack(outs, dim=1).detach().cpu().numpy()  # [B, n_chunks]
+        probs_b = torch.stack(outs, dim=1).detach().cpu().numpy()
 
         for row_i, orig_i in enumerate(b_idx):
             n = audios[orig_i].size
@@ -170,20 +195,25 @@ def build_gold_vad_targets(
     manner = np.zeros((t_len,), dtype=np.int32)
     for xmin, xmax, lbl in phones:
         m = map_phone_to_manner(lbl, alphabet=alphabet)
-        f0 = max(0, int(round(xmin * 100.0)))
-        f1 = min(t_len, int(round(xmax * 100.0)))
-        if f1 > f0:
-            manner[f0:f1] = m
+        if m == NEEDS_CLOSURE_BURST_SPLIT:
+            sub_segs, _ = split_closure_burst(audio, xmin, xmax)
+            for ss, se, sm in sub_segs:
+                f0 = max(0, int(round(ss * 100.0)))
+                f1 = min(t_len, int(round(se * 100.0)))
+                if f1 > f0:
+                    manner[f0:f1] = sm
+        else:
+            f0 = max(0, int(round(xmin * 100.0)))
+            f1 = min(t_len, int(round(xmax * 100.0)))
+            if f1 > f0:
+                manner[f0:f1] = m
 
     y = np.zeros((t_len, 3), dtype=np.float32)
     mask = np.ones((t_len, 3), dtype=np.float32)
 
-    # Obstruent & stop_cl exact gold targets
     y[:, 1] = ((manner == MANNER_FRIC_VL) | (manner == MANNER_BURST_ASP)).astype(np.float32)
     y[:, 2] = (manner == MANNER_STOP_CL).astype(np.float32)
 
-    # Speech VAD from gold manner, keeping short internal stop closures <= 80 ms as vad=1
-    # and masking long stop closures (> 80 ms) from VAD loss (bridged by stop_cl head instead)
     active_non_stop = (manner != MANNER_SIL) & (manner != MANNER_STOP_CL)
     y[:, 0] = active_non_stop.astype(np.float32)
 
@@ -204,12 +234,9 @@ def build_gold_vad_targets(
         else:
             i += 1
 
-    # Cross-check SIL frames with Silero v5: if alignment says SIL but Silero > 0.45,
-    # mask it out (likely unlabeled breath, hesitation, or boundary slop)
     sil_conflict = (manner == MANNER_SIL) & (p_silero > 0.45)
     mask[sil_conflict, 0] = 0.0
 
-    # Mask +/-30 ms transitions on VAD channel only
     mask[:, 0] = _apply_transition_ignore_mask(y[:, 0], mask[:, 0], radius=3)
     return y, mask
 
@@ -221,7 +248,6 @@ def build_consensus_vad_targets(
     """
     Build zero-hole consensus VAD labels for unaligned dialect/multilingual corpora
     using Silero VAD v5 + frame RMS energy envelope cross-validation.
-    Obstruent & stop_cl channels have mask=0 so they are never corrupted.
     """
     t_len = p_silero.size
     e_db = compute_frame_rms_db(audio)
@@ -233,8 +259,6 @@ def build_consensus_vad_targets(
     pos = p_silero >= 0.50
     neg = (p_silero <= 0.15) & (e_db <= nf + 6.0)
 
-    # Bridge short dips <= 120 ms inside speech so internal closures/unstressed syllables
-    # are never labeled as negative holes
     i = 0
     while i < t_len:
         if not pos[i]:
@@ -242,7 +266,6 @@ def build_consensus_vad_targets(
             while j < t_len and not pos[j]:
                 j += 1
             if i > 0 and j < t_len and (j - i) <= 12:
-                # Inside speech: never supervise as negative; if energy present, mark positive
                 neg[i:j] = False
                 if float(np.mean(e_db[i:j])) > nf + 4.0:
                     pos[i:j] = True
@@ -256,72 +279,151 @@ def build_consensus_vad_targets(
     return y, mask
 
 
+def _split_items_by_speaker(items: List[dict], val_ratio: float = 0.12) -> Tuple[List[dict], List[dict]]:
+    if not items:
+        return [], []
+    if len(items) == 1:
+        return list(items), []
+    by_spk: Dict[str, List[dict]] = {}
+    for it in items:
+        spk = str(it.get("speaker_id") or it["id"])
+        by_spk.setdefault(spk, []).append(it)
+    spks = sorted(by_spk.keys())
+    if len(spks) < 2:
+        n_val = max(1, int(round(len(items) * val_ratio)))
+        return items[:-n_val], items[-n_val:]
+    n_val_spks = max(1, int(round(len(spks) * val_ratio)))
+    if n_val_spks >= len(spks):
+        n_val_spks = len(spks) - 1
+    val_spks = set(spks[:n_val_spks])
+    tr = [it for s, lst in by_spk.items() if s not in val_spks for it in lst]
+    va = [it for s, lst in by_spk.items() if s in val_spks for it in lst]
+    return tr, va
+
+
 def load_unaligned_dialects_multilingual(
     max_per_corpus: int = 800,
 ) -> Tuple[List[dict], List[dict]]:
     """
     Load clean unaligned real speech from dialects & multiple languages (NO MMS_FA!).
-    Returns (train_items, val_items) with strict speaker/split separation.
+    Returns `(train_items, val_items)` with strict speaker-disjoint & dialect-filtered splits.
     """
     from datasets import Audio, load_dataset
 
     train_out: List[dict] = []
     val_out: List[dict] = []
 
-    def _pull(repo: str, config: Optional[str], split: str, tag: str, limit: int) -> List[dict]:
-        items: List[dict] = []
+    def _pull_rows(repo: str, config: Optional[str], split: str, tag: str, limit: int) -> List[Tuple[int, dict, np.ndarray]]:
+        rows_out: List[Tuple[int, dict, np.ndarray]] = []
         t0 = time.time()
         try:
-            if config is not None:
-                ds = load_dataset(repo, config, split=split, streaming=True)
-            else:
-                ds = load_dataset(repo, split=split, streaming=True)
-            for cname, feat in ds.features.items():
-                if isinstance(feat, Audio):
-                    ds = ds.cast_column(cname, Audio(decode=False))
+            ds = (
+                load_dataset(repo, config, split=split, streaming=True)
+                if config is not None
+                else load_dataset(repo, split=split, streaming=True)
+            )
+            if hasattr(ds, "features") and ds.features:
+                for cname, feat in ds.features.items():
+                    if isinstance(feat, Audio):
+                        ds = ds.cast_column(cname, Audio(decode=False))
             for idx, row in enumerate(ds):
-                if len(items) >= limit:
+                if len(rows_out) >= limit:
                     break
-                aud = row.get("audio") or row.get("speech")
+                aud = row.get("audio") or row.get("speech") or row.get("path")
                 x16 = _decode_audio_dict(aud)
                 if x16 is None or x16.size < 8000 or x16.size > 16000 * 14:
                     continue
                 if float(np.max(np.abs(x16))) < 1e-3:
                     continue
-                items.append({"id": f"{tag}_{idx}", "corpus": tag, "audio": x16})
-            print(f"[vad2-data] {tag} ({split}): {len(items)} utts in {time.time()-t0:.1f}s", flush=True)
+                rows_out.append((idx, row, x16))
+            print(f"[vad2-data] {tag} ({split}): {len(rows_out)} raw utts in {time.time()-t0:.1f}s", flush=True)
         except Exception as e:
             print(f"[vad2-data] WARN {tag} ({repo} {split}) failed: {e}", flush=True)
-        return items
+        return rows_out
 
-    # Cantonese MDCC
-    train_out.extend(_pull("ming030890/mdcc", None, "train", "mdcc_yue", max_per_corpus))
-    val_out.extend(_pull("ming030890/mdcc", None, "validation", "mdcc_yue", max(80, max_per_corpus // 8)))
+    # 1. Cantonese MDCC (explicit train / validation splits)
+    for idx, _, x16 in _pull_rows("ming030890/mdcc", None, "train", "mdcc_yue", max_per_corpus):
+        train_out.append({"id": f"mdcc_yue_tr_{idx}", "corpus": "mdcc_yue", "audio": x16})
+    for idx, _, x16 in _pull_rows("ming030890/mdcc", None, "validation", "mdcc_yue", max(80, max_per_corpus // 8)):
+        val_out.append({"id": f"mdcc_yue_va_{idx}", "corpus": "mdcc_yue", "audio": x16})
 
-    # Taiwanese Minnan
-    minnan = _pull("sarahwei/Taiwanese-Minnan-Sutiau", None, "train", "minnan", max_per_corpus)
-    if len(minnan) > 20:
-        n_val = max(40, len(minnan) // 10)
-        val_out.extend(minnan[-n_val:])
-        train_out.extend(minnan[:-n_val])
+    # 2. Taiwanese Minnan (speaker-disjoint split)
+    minnan_items = []
+    for idx, row, x16 in _pull_rows("sarahwei/Taiwanese-Minnan-Sutiau", None, "train", "minnan", max_per_corpus):
+        uid = f"minnan_{idx}"
+        spk = extract_minnan_speaker_id(row, "minnan", idx, uid)
+        minnan_items.append({"id": uid, "speaker_id": spk, "corpus": "minnan", "audio": x16})
+    mn_tr, mn_va = _split_items_by_speaker(minnan_items, val_ratio=0.12)
+    train_out.extend(mn_tr)
+    val_out.extend(mn_va)
 
-    # KeSpeech 8 Regional Dialects
-    ke = _pull("TwinkStart/KeSpeech", None, "test", "kespeech", max_per_corpus)
-    if len(ke) > 20:
-        n_val = max(60, len(ke) // 10)
-        val_out.extend(ke[-n_val:])
-        train_out.extend(ke[:-n_val])
+    # 3. KeSpeech Regional Dialects (case-insensitive dialect filtering, skip Mandarin/unknown, speaker-disjoint + unseen holdout!)
+    ke_seen_items: List[dict] = []
+    ke_unseen_items: List[dict] = []
+    ke_unseen_spks: set[str] = set()
+    try:
+        t0 = time.time()
+        ds_ke = load_dataset("TwinkStart/KeSpeech", split="test", streaming=True)
+        if hasattr(ds_ke, "features") and ds_ke.features:
+            for cname, feat in ds_ke.features.items():
+                if isinstance(feat, Audio):
+                    ds_ke = ds_ke.cast_column(cname, Audio(decode=False))
+        kept_ke = 0
+        for idx, row in enumerate(ds_ke):
+            if kept_ke >= max_per_corpus:
+                break
+            d_cls, _, norm_dialect = classify_kespeech_dialect(row)
+            if d_cls == "skip":
+                continue
+            aud = row.get("audio") or row.get("speech") or row.get("path")
+            x16 = _decode_audio_dict(aud)
+            if x16 is None or x16.size < 8000 or x16.size > 16000 * 14:
+                continue
+            if float(np.max(np.abs(x16))) < 1e-3:
+                continue
+            spk, uid = extract_kespeech_speaker_and_uid(row, idx)
+            entry = {
+                "id": f"kespeech_{uid}",
+                "speaker_id": spk,
+                "dialect": norm_dialect,
+                "corpus": "kespeech",
+                "audio": x16,
+            }
+            if d_cls == "unseen":
+                ke_unseen_items.append(entry)
+                ke_unseen_spks.add(spk)
+            else:
+                ke_seen_items.append(entry)
+            kept_ke += 1
+        print(
+            f"[vad2-data] kespeech: seen={len(ke_seen_items)}, unseen_holdout={len(ke_unseen_items)} in {time.time()-t0:.1f}s",
+            flush=True,
+        )
+    except Exception as e:
+        print(f"[vad2-data] WARN kespeech failed: {e}", flush=True)
 
-    # Vietnamese VIVOS
-    vi = _pull("ademax/vivos-vie-speech2text", None, "train", "vivos_vi", max_per_corpus // 2)
-    if len(vi) > 20:
-        n_val = max(40, len(vi) // 10)
-        val_out.extend(vi[-n_val:])
-        train_out.extend(vi[:-n_val])
+    ke_seen_filtered = [it for it in ke_seen_items if it["speaker_id"] not in ke_unseen_spks]
+    ke_seen_leak_to_val = [it for it in ke_seen_items if it["speaker_id"] in ke_unseen_spks]
+    ke_tr, ke_va = _split_items_by_speaker(ke_seen_filtered, val_ratio=0.14)
+    train_out.extend(ke_tr)
+    val_out.extend(ke_va)
+    val_out.extend(ke_seen_leak_to_val)
+    val_out.extend(ke_unseen_items)
 
-    # French MLS
-    train_out.extend(_pull("facebook/multilingual_librispeech", "french", "train", "mls_fr", max_per_corpus // 2))
-    val_out.extend(_pull("facebook/multilingual_librispeech", "french", "dev", "mls_fr", 60))
+    # 4. Vietnamese VIVOS (speaker-disjoint split via VIVOSSPK/VIVOSDEV regex / speaker_id)
+    vi_items = []
+    for idx, row, x16 in _pull_rows("ademax/vivos-vie-speech2text", None, "train", "vivos_vi", max(2, max_per_corpus // 2)):
+        spk = extract_vivos_speaker_id(row, idx)
+        vi_items.append({"id": f"vivos_vi_{spk}_{idx}", "speaker_id": spk, "corpus": "vivos_vi", "audio": x16})
+    vi_tr, vi_va = _split_items_by_speaker(vi_items, val_ratio=0.14)
+    train_out.extend(vi_tr)
+    val_out.extend(vi_va)
+
+    # 5. French MLS
+    for idx, _, x16 in _pull_rows("facebook/multilingual_librispeech", "french", "train", "mls_fr", max(2, max_per_corpus // 2)):
+        train_out.append({"id": f"mls_fr_tr_{idx}", "corpus": "mls_fr", "audio": x16})
+    for idx, _, x16 in _pull_rows("facebook/multilingual_librispeech", "french", "dev", "mls_fr", 60):
+        val_out.append({"id": f"mls_fr_va_{idx}", "corpus": "mls_fr", "audio": x16})
 
     return train_out, val_out
 
@@ -330,37 +432,52 @@ def load_real_music_and_noise_pools(
     max_esc50: int = 1800,
     max_musan_music: int = 1200,
     max_musan_noise: int = 800,
+    silero_model=None,
+    device: Optional[torch.device] = None,
 ) -> Tuple[List[np.ndarray], List[np.ndarray]]:
     """
-    Load real non-speech music and environmental noise pools from HuggingFace.
-    Returns (music_pool, noise_pool) as 16 kHz float32 arrays.
+    Load real vocal-free music and non-human environmental noise pools from HuggingFace:
+      1. `ashraq/esc50`: strictly drops all 10 human vocal/body categories (`ESC50_HUMAN_CATEGORIES` / targets 20..29).
+      2. `GTZAN`: strict pure-instrumental genre whitelist (`classical`, `jazz`) + Silero VAD screen (`max(p_silero) < 0.35`)
+         when `silero_model` is loaded, eliminating vocal jazz & opera singing.
+    Returns `(music_pool, noise_pool)` as 16 kHz float32 arrays.
     """
     from datasets import Audio, load_dataset
 
     music_pool: List[np.ndarray] = []
     noise_pool: List[np.ndarray] = []
+    dev = device or (torch.device("cpu") if torch is not None else None)
 
-    # 1. ESC-50 (2,000 real 5s environmental non-speech recordings: keyboard, clapping, cough, breath, wind, etc.)
+    # 1. Non-human ESC-50 environmental recordings (excluding 10 human categories, targets 20..29)
     try:
         t0 = time.time()
-        ds = load_dataset("ashraq/esc50", split="train", streaming=True).cast_column("audio", Audio(decode=False))
+        ds = load_dataset("ashraq/esc50", split="train", streaming=True)
+        if hasattr(ds, "features") and ds.features and "audio" in ds.features:
+            ds = ds.cast_column("audio", Audio(decode=False))
+        skipped_human = 0
         for row in ds:
             if len(noise_pool) >= max_esc50:
                 break
+            if is_esc50_human_row(row):
+                skipped_human += 1
+                continue
             x16 = _decode_audio_dict(row.get("audio"))
             if x16 is not None and x16.size >= 16000 and float(np.max(np.abs(x16))) > 1e-4:
                 noise_pool.append(x16)
-        print(f"[vad2-data] ESC-50 loaded: {len(noise_pool)} clips in {time.time()-t0:.1f}s", flush=True)
+        print(
+            f"[vad2-data] ESC-50 non-human loaded: {len(noise_pool)} clips (dropped {skipped_human} human clips) in {time.time()-t0:.1f}s",
+            flush=True,
+        )
     except Exception as e:
         print(f"[vad2-data] WARN ESC-50 failed: {e}", flush=True)
 
-    # 2. Real Music (verified fast HF mirror `sanchit-gandhi/gtzan` - 724+ 15s music clips!)
+    # 2. Pure-instrumental GTZAN music (`classical` / `jazz` whitelist + optional Silero vocal screen)
     music_fallbacks = [
         ("sanchit-gandhi/gtzan", None, "train"),
         ("confit/gtzan-parquet", None, "train"),
     ]
     for repo, cfg, split in music_fallbacks:
-        if len(music_pool) >= 700:
+        if len(music_pool) >= min(700, max_musan_music):
             break
         try:
             t0 = time.time()
@@ -369,25 +486,61 @@ def load_real_music_and_noise_pools(
                 if cfg
                 else load_dataset(repo, split=split, streaming=True)
             )
-            for cname, feat in ds.features.items():
-                if isinstance(feat, Audio):
-                    ds = ds.cast_column(cname, Audio(decode=False))
-            added = 0
+            genre_feat = None
+            if hasattr(ds, "features") and ds.features:
+                genre_feat = ds.features.get("genre")
+                for cname, feat in ds.features.items():
+                    if isinstance(feat, Audio):
+                        ds = ds.cast_column(cname, Audio(decode=False))
+
+            cand_segs: List[np.ndarray] = []
             for row in ds:
-                if len(music_pool) >= 800:
+                if len(music_pool) >= max_musan_music:
                     break
-                genre = str(row.get("genre") or "").lower()
-                if any(v in genre for v in ["hiphop", "pop", "rap", "vocal"]):
+                if not is_gtzan_instrumental_row(row, genre_feat=genre_feat):
                     continue
                 x16 = _decode_audio_dict(row.get("audio"))
                 if x16 is None or x16.size < 32000:
                     continue
-                for start in range(0, min(x16.size - 32000, 16000 * 30), 16000 * 15):
-                    seg = x16[start : start + 16000 * 15]
-                    if float(np.max(np.abs(seg))) > 1e-4:
-                        music_pool.append(seg)
-                        added += 1
-            print(f"[vad2-data] Real music ({repo}) loaded: {added} clips in {time.time()-t0:.1f}s", flush=True)
+                if x16.size < 16000 * 15:
+                    if float(np.max(np.abs(x16))) > 1e-4:
+                        cand_segs.append(x16)
+                else:
+                    max_end = max(16000 * 15, min(x16.size - 16000 * 15 + 1, 16000 * 30))
+                    for start in range(0, max_end, 16000 * 15):
+                        seg = x16[start : start + 16000 * 15]
+                        if seg.size >= 32000 and float(np.max(np.abs(seg))) > 1e-4:
+                            cand_segs.append(seg)
+
+                if len(cand_segs) >= 32:
+                    if silero_model is not None:
+                        probs = run_silero_batch_100hz(cand_segs, silero_model, dev, batch_size=32)
+                        for seg, p_sil in zip(cand_segs, probs):
+                            if len(music_pool) >= max_musan_music:
+                                break
+                            if p_sil.size == 0 or float(np.max(p_sil)) < 0.35:
+                                music_pool.append(seg)
+                    else:
+                        music_pool.extend(cand_segs[: max_musan_music - len(music_pool)])
+                    cand_segs = []
+
+            if cand_segs and len(music_pool) < max_musan_music:
+                if silero_model is not None:
+                    probs = run_silero_batch_100hz(cand_segs, silero_model, dev, batch_size=32)
+                    for seg, p_sil in zip(cand_segs, probs):
+                        if len(music_pool) >= max_musan_music:
+                            break
+                        if p_sil.size == 0 or float(np.max(p_sil)) < 0.35:
+                            music_pool.append(seg)
+                else:
+                    music_pool.extend(cand_segs[: max_musan_music - len(music_pool)])
+
+            print(
+                f"[vad2-data] Instrumental music ({repo}) loaded: {len(music_pool)} clips in {time.time()-t0:.1f}s",
+                flush=True,
+            )
+            if len(music_pool) > 0:
+                break
         except Exception as e:
             print(f"[vad2-data] Music source {repo} unavailable: {e}", flush=True)
 
@@ -414,6 +567,35 @@ def load_real_rirs(max_rirs: int = 250) -> List[np.ndarray]:
     return rirs
 
 
+def split_wave_pool(
+    pool: List[np.ndarray],
+    rng: Optional[np.random.Generator] = None,
+    val_frac: float = 0.12,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """
+    Split non-speech wave pool into strictly disjoint `(train_pool, val_pool)`:
+      - `len(pool) == 0` -> `([], [])`
+      - `len(pool) == 1` -> warns and returns `(list(pool), [])` (NEVER duplicates into both!)
+      - `2 <= len(pool) < 10` -> `n_val = max(1, len(pool) // 5)`, returns `(ordered[:-n_val], ordered[-n_val:])`
+      - `len(pool) >= 10` -> `n_val = min(len(pool) - 1, max(2, int(round(len(pool) * val_frac))))`
+    """
+    n = len(pool)
+    if n == 0:
+        return [], []
+    if n == 1:
+        msg = "[WARN][vad2-data] Wave pool has only 1 clip; assigning to train only (val=[]) to prevent leakage!"
+        logger.warning(msg)
+        print(msg, flush=True)
+        return [pool[0]], []
+
+    ordered = [pool[int(i)] for i in rng.permutation(n)] if rng is not None else list(pool)
+    if n < 10:
+        n_val = max(1, n // 5)
+    else:
+        n_val = min(n - 1, max(2, int(round(n * val_frac))))
+    return ordered[:-n_val], ordered[-n_val:]
+
+
 def _save_speech_shard(prefix_dir: Path, name: str, items: List[dict]) -> None:
     """Save processed speech items as zero-copy memmap-friendly .npy files (low peak RAM!)."""
     import gc
@@ -422,7 +604,14 @@ def _save_speech_shard(prefix_dir: Path, name: str, items: List[dict]) -> None:
     total_f = sum(it["y"].shape[0] for it in items)
     a_off = np.zeros((len(items) + 1,), dtype=np.int64)
     f_off = np.zeros((len(items) + 1,), dtype=np.int64)
-    corpora = []
+    corpora = [it["corpus"] for it in items]
+
+    if total_a == 0 or total_f == 0:
+        np.save(prefix_dir / f"{name}_audio.npy", np.zeros((0,), dtype=np.float32))
+        np.save(prefix_dir / f"{name}_y.npy", np.zeros((0, 3), dtype=np.uint8))
+        np.save(prefix_dir / f"{name}_mask.npy", np.zeros((0, 3), dtype=np.uint8))
+        np.savez(prefix_dir / f"{name}_meta.npz", a_off=a_off, f_off=f_off, corpora=np.array(corpora))
+        return
 
     audio_mm = np.lib.format.open_memmap(
         prefix_dir / f"{name}_audio.npy", mode="w+", dtype=np.float32, shape=(total_a,)
@@ -436,7 +625,7 @@ def _save_speech_shard(prefix_dir: Path, name: str, items: List[dict]) -> None:
 
     ap, fp = 0, 0
     for i, it in enumerate(items):
-        a = it["audio"]
+        a = np.clip(np.nan_to_num(it["audio"], nan=0.0, posinf=0.99, neginf=-0.99), -0.99, 0.99)
         y = it["y"]
         m = it["mask"]
         na = a.size
@@ -448,8 +637,6 @@ def _save_speech_shard(prefix_dir: Path, name: str, items: List[dict]) -> None:
         fp += nf
         a_off[i + 1] = ap
         f_off[i + 1] = fp
-        corpora.append(it["corpus"])
-        # Free item buffers immediately while streaming out
         it["audio"] = None
         it["y"] = None
         it["mask"] = None
@@ -465,30 +652,41 @@ def _save_speech_shard(prefix_dir: Path, name: str, items: List[dict]) -> None:
 def _save_wave_pool(prefix_dir: Path, name: str, waves: List[np.ndarray]) -> None:
     import gc
 
-    total = sum(w.size for w in waves)
+    total = sum(w.size for w in waves if w is not None)
     off = np.zeros((len(waves) + 1,), dtype=np.int64)
+    if total == 0:
+        np.save(prefix_dir / f"{name}_audio.npy", np.zeros((0,), dtype=np.float32))
+        np.save(prefix_dir / f"{name}_off.npy", off)
+        return
+
     mm = np.lib.format.open_memmap(
         prefix_dir / f"{name}_audio.npy", mode="w+", dtype=np.float32, shape=(total,)
     )
     p = 0
     for i, w in enumerate(waves):
-        n = w.size
-        mm[p : p + n] = w.astype(np.float32, copy=False)
+        clean_w = np.clip(np.nan_to_num(w, nan=0.0, posinf=0.99, neginf=-0.99), -0.99, 0.99)
+        n = clean_w.size
+        mm[p : p + n] = clean_w.astype(np.float32, copy=False)
         p += n
         off[i + 1] = p
-        waves[i] = None
+        waves[i] = None  # type: ignore[call-overload]
     mm.flush()
     del mm
     np.save(prefix_dir / f"{name}_off.npy", off)
     gc.collect()
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--work-dir", type=str, required=True)
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Prepare clean dataset cache for TGrid-VAD 2.0")
+    ap.add_argument("--work-dir", "--out-dir", dest="work_dir", type=str, required=True)
     ap.add_argument("--max-thchs-tr", type=int, default=2600)
     ap.add_argument("--max-libri-tr", type=int, default=2600)
     ap.add_argument("--max-dialect-per", type=int, default=700)
+    return ap
+
+
+def main() -> None:
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     work = Path(args.work_dir)
@@ -498,7 +696,6 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[vad2-data] Loading Silero VAD v5 on {device} ...", flush=True)
     silero = load_silero_vad_model(device)
-    # Fail-fast smoke test on batched Silero inference before downloading anything
     _smoke = run_silero_batch_100hz(
         [np.zeros(16000, dtype=np.float32), np.zeros(24000, dtype=np.float32)],
         silero,
@@ -575,23 +772,14 @@ def main() -> None:
     import gc
     gc.collect()
 
-    # 3. Load real music, noise, and RIRs (after freeing speech RAM!)
-    music_pool, noise_pool = load_real_music_and_noise_pools()
+    # 3. Load vocal-free instrumental music (Silero-screened), non-human ESC-50 noise, and RIRs
+    music_pool, noise_pool = load_real_music_and_noise_pools(silero_model=silero, device=device)
     rir_pool = load_real_rirs()
 
-    # Split non-speech pools cleanly into train (88%) and val (12%) so val has unseen music/noise/RIRs!
     rng = np.random.default_rng(42)
-
-    def _split_pool(pool: List[np.ndarray], val_frac: float = 0.12) -> Tuple[List[np.ndarray], List[np.ndarray]]:
-        if len(pool) < 10:
-            return pool, pool
-        idx = rng.permutation(len(pool))
-        n_val = max(4, int(round(len(pool) * val_frac)))
-        return [pool[i] for i in idx[n_val:]], [pool[i] for i in idx[:n_val]]
-
-    music_tr, music_va = _split_pool(music_pool)
-    noise_tr, noise_va = _split_pool(noise_pool)
-    rir_tr, rir_va = _split_pool(rir_pool)
+    music_tr, music_va = split_wave_pool(music_pool, rng=rng, val_frac=0.12)
+    noise_tr, noise_va = split_wave_pool(noise_pool, rng=rng, val_frac=0.12)
+    rir_tr, rir_va = split_wave_pool(rir_pool, rng=rng, val_frac=0.12)
     del music_pool, noise_pool, rir_pool
 
     n_m_tr, n_m_va = len(music_tr), len(music_va)
