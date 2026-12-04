@@ -3,6 +3,7 @@
 /node_modules
 /apps/web/node_modules
 /apps/web/dist
+/apps/web/dist-desktop
 /apps/web/dist-singlefile
 /apps/web/src/wasm-pkg
 /apps/desktop/src-tauri/target

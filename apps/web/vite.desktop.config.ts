@@ -1,0 +1,64 @@
+import { defineConfig, type Plugin } from 'vite';
+import react from '@vitejs/plugin-react';
+import { cpSync, existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const normalizePath = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+
+const DESKTOP_PUBLIC_ASSETS = [
+  'favicon.ico',
+  'favicon.png',
+  'icon.svg',
+  'samples'
+];
+
+function stubWebWasmBridgePlugin(): Plugin {
+  const targetBase = normalizePath(path.resolve(__dirname, 'src/bridge/WebWasmBridge'));
+  const stubPath = path.resolve(__dirname, 'src/bridge/WebWasmBridge.desktopStub.ts');
+
+  return {
+    name: 'stub-web-wasm-bridge',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (!importer || !source.startsWith('.')) return null;
+      const cleanSource = source.split('?')[0];
+      const resolved = normalizePath(
+        path.resolve(path.dirname(importer), cleanSource).replace(/\.tsx?$/, '')
+      );
+      if (resolved === targetBase) {
+        return stubPath;
+      }
+      return null;
+    }
+  };
+}
+
+function copyDesktopPublicAssetsPlugin(): Plugin {
+  return {
+    name: 'copy-desktop-public-assets',
+    closeBundle() {
+      const publicDir = path.resolve(__dirname, 'public');
+      const outDir = path.resolve(__dirname, 'dist-desktop');
+      mkdirSync(outDir, { recursive: true });
+      for (const rel of DESKTOP_PUBLIC_ASSETS) {
+        const src = path.join(publicDir, rel);
+        if (existsSync(src)) {
+          cpSync(src, path.join(outDir, rel), { recursive: true });
+        }
+      }
+    }
+  };
+}
+
+export default defineConfig({
+  base: './',
+  publicDir: false,
+  plugins: [react(), stubWebWasmBridgePlugin(), copyDesktopPublicAssetsPlugin()],
+  build: {
+    outDir: 'dist-desktop',
+    emptyOutDir: true,
+    target: 'es2022'
+  }
+});

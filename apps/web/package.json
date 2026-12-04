@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test tests/*.test.mjs",
     "build": "tsc --noEmit && vite build",
+    "build:desktop": "vite build --config vite.desktop.config.ts",
     "build:singlefile": "tsc --noEmit && vite build --config vite.singlefile.config.ts",
     "preview": "vite preview"
   },
