@@ -51,7 +51,7 @@
       {
         "@type": "SoftwareSourceCode",
         "name": "klatt-lf-synth",
-        "version": "0.4.1",
+        "version": "0.5.0",
         "description": "Zero-dependency physical vocal-tract speech and singing synthesizer combining a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 vocal-tract profiles, P-Center/Saitou trilingual singing synthesis, Mandarin/Japanese/English speech code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
         "codeRepository": "https://github.com/KasumiKitsune/tgrid/tree/main/packages/klatt-lf-synth",
         "url": "https://www.npmjs.com/package/klatt-lf-synth",
@@ -116,7 +116,7 @@
         </span>
         <span class="hero-stage">
           <span class="hero-row hero-row-1" data-coord="mandarin-ipa · v0.2.0"><span class="hero-display">普通话汉字转 IPA</span></span>
-          <span class="hero-row hero-row-2" data-coord="klatt-lf-synth · v0.4.1"><span class="hero-display">物理声道语音合成</span></span>
+          <span class="hero-row hero-row-2" data-coord="klatt-lf-synth · v0.5.0"><span class="hero-display">物理声道语音合成</span></span>
         </span>
       </h1>
       <p class="hero-desc">
@@ -136,8 +136,8 @@
           <span class="telemetry-meta">MIT · 双入口 · ./pinyin 零依赖 (~19.2 KB gz)</span>
         </a>
         <a class="telemetry-card" href="#klatt-lf-synth">
-          <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.4.1</span></div>
-          <span class="telemetry-meta">MIT · 0 Deps · 说话 + 10 分钟歌唱 · WAV + TextGrid</span>
+          <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.5.0</span></div>
+          <span class="telemetry-meta">MIT · 0 Deps · 通用 IPA + 说话/歌唱 · WAV + TextGrid</span>
         </a>
       </div>
     </div>
@@ -352,7 +352,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
           <button type="button" class="seg-btn" role="tab" aria-selected="false" data-mode="singing">歌唱 Singing</button>
         </div>
       </div>
-      <span class="spec-chip is-teal">v0.4.1 · 0 Deps · 24 kHz</span>
+      <span class="spec-chip is-teal">v0.5.0 · 0 Deps · 24 kHz</span>
     </div>
 
     <!-- Shared 6-Voice Switcher -->
@@ -505,7 +505,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
 
   <details class="tech-drawer" data-reveal>
     <summary>
-      <span>接入代码与 Subpath 树摇体积（v0.4.1 · 含 <code>/singing</code>、<code>/export</code> 与 <code>/browser</code>）</span>
+      <span>接入代码与 Subpath 树摇体积（v0.5.0 · 含 <code>/ipa</code>、<code>/singing</code>、<code>/export</code> 与 <code>/browser</code>）</span>
       <span class="drawer-plus" aria-hidden="true">+</span>
     </summary>
     <div class="tech-drawer-body">
@@ -558,7 +558,7 @@ console.log(mixed.duration.toFixed(2), mixed.groundTruth.phones.length);</code><
 
       <div class="table-wrap">
         <div class="table-caption-bar">
-          <span>SUBPATH EXPORTS · v0.4.1 独立闭包 gzip -9 体积</span>
+          <span>SUBPATH EXPORTS · v0.5.0 独立闭包（Tree-Shakable）</span>
           <span class="table-caption-tag">Tree-Shakable Pure ESM</span>
         </div>
         <table class="spec-table is-subpath">

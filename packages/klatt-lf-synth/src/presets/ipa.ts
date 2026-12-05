@@ -73,19 +73,19 @@ export const IPA_PRESETS: readonly IpaPresetGroup[] = Object.freeze([
   Object.freeze({
     group: '上海吴语弛声与喉塞入声',
     description:
-      '对比上海吴语标志性的清音浊流（弛声 [bʱ, dʑʱ] 低频气声调制）与短促喉塞入声韵尾 [-ʔ]',
+      '对比标准沪语窄式连读变调、标志性清音浊流（弛声 [bʱ, dʑʱ, ɦ] 低频气声调制）与短促喉塞入声韵尾 [-ʔ]',
     items: Object.freeze([
       Object.freeze({
-        id: 'ipa-wuu-slack-glottal',
-        title: '爸 爬 · 七 极（清音浊流弛声与促声喉塞入声对立）',
-        text: '爸 爬 七 极',
-        ipa: '/pɑ˥˧ bʱɑ˩˧ tɕʰiʔ˥˥ dʑʱiʔ˩˨/',
+        id: 'ipa-wuu-shanghai',
+        title: '上海话 · 侬好（标准沪语窄式连读变调与浊擦弛声 [z, ɦ]）',
+        text: '上海话 侬好',
+        ipa: '/zɑ̃˨˨ hɛ˥˥ ɦo˨˩ | nʊŋ˨˨ hɔ˧˦/',
       }),
       Object.freeze({
-        id: 'ipa-wuu-shanghai',
-        title: '上海闲话（吴语浊擦弛声与鼻化韵连读）',
-        text: '上海闲话',
-        ipa: '/zʱɑ̃˩˧ he˧˦ | ɦɛ˩˧ ɦo˨˩/',
+        id: 'ipa-wuu-slack-glottal-paused',
+        title: '爸 / 爬 / 七 / 极（清浊弛声与促声喉塞入声分立最小对立）',
+        text: '爸 · 爬 · 七 · 极',
+        ipa: '/pɑ˥˧ | bʱɑ˩˧ | tɕʰiʔ˥˥ | dʑʱiʔ˩˨/',
       }),
       Object.freeze({
         id: 'ipa-wuu-checked-pair',
@@ -93,12 +93,18 @@ export const IPA_PRESETS: readonly IpaPresetGroup[] = Object.freeze([
         text: '八 白 铁 叠',
         ipa: '/pɐʔ˥˥ bʱɐʔ˩˨ | tʰiʔ˥˥ dʱiʔ˩˨/',
       }),
+      Object.freeze({
+        id: 'ipa-wuu-slack-glottal',
+        title: '爸 爬 七 极（清浊弛声与促声连续读法对照）',
+        text: '爸 爬 七 极',
+        ipa: '/pɑ˥˧ bʱɑ˩˧ tɕʰiʔ˥˥ dʑʱiʔ˩˨/',
+      }),
     ]),
   }),
   Object.freeze({
     group: '东亚与欧洲特征元辅音',
     description:
-      '涵盖日语高低音调核下倾（ꜜ）与不圆唇 [ɯ]、法语前圆唇滑音及鼻化元音、齿龈颤音 [r] 与闪音 [ɾ]',
+      '涵盖日语高低音调核下倾（ꜜ）、法语前圆唇滑音与节奏组词末韵律拱形、西班牙语词重音 H* 峰及闪颤音对立',
     items: Object.freeze([
       Object.freeze({
         id: 'ipa-ja-pitch-accent',
@@ -107,14 +113,26 @@ export const IPA_PRESETS: readonly IpaPresetGroup[] = Object.freeze([
         ipa: '/haꜜɕi | haɕiꜜ | sakɯɾa/',
       }),
       Object.freeze({
+        id: 'ipa-fr-oxytonic-phrase',
+        title: 'lui / bonjour / merci（法语滑音 [ɥ]、鼻化元音 [ɔ̃] 与词末韵律拱形）',
+        text: 'lui · bonjour · merci',
+        ipa: '/lɥi | bɔ̃.ʒuʁ | mɛʁ.si/',
+      }),
+      Object.freeze({
+        id: 'ipa-es-stressed-tap-trill',
+        title: 'pero / perro（西语主重音 H* 峰与单击闪音 [ɾ] vs 多击颤音 [r] 对立）',
+        text: 'pero · perro',
+        ipa: '/ˈpe.ɾo | ˈpe.ro/',
+      }),
+      Object.freeze({
         id: 'ipa-fr-rounded-nasal',
-        title: 'lui / bonjour（法语前圆唇滑音 [ɥ]、鼻化元音 [ɔ̃] 与小舌擦音 [ʁ]）',
+        title: 'lui / bonjour（法语无点号自动音节切分与延续升调示范）',
         text: 'lui · bonjour',
         ipa: '/lɥi | bɔ̃ʒuʁ/',
       }),
       Object.freeze({
         id: 'ipa-es-trill-tap',
-        title: 'perro / pero（齿龈颤音 [r] vs 单击闪音 [ɾ] 最小对立）',
+        title: 'perro / pero（齿龈颤音 [r] vs 单击闪音 [ɾ] 无标重音对照）',
         text: 'perro · pero',
         ipa: '/pero | peɾo/',
       }),

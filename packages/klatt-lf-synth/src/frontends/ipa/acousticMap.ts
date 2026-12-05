@@ -192,6 +192,17 @@ export function resolveIpaVowelTarget(
     f4 = Math.min(f4, 3660.0);
   }
 
+  if (mods.nasalized) {
+    // Authentic Romance/French nasal vowel opening: prevents [ɔ̃, ɛ̃, œ̃] from sounding muffled like [u/e]
+    if (normBase === 'ɛ' || normBase === 'œ' || normBase === 'e' || normBase === 'ø') {
+      f1 = Math.min(760.0, f1 + 48.0);
+      f2 *= 0.94;
+    } else if (normBase === 'ɔ' || normBase === 'o') {
+      f1 = Math.max(f1, 615.0);
+      f2 = Math.min(f2, 940.0);
+    }
+  }
+
   // Enforce strict monotonic formant separation before tract scaling
   f1 = clamp(f1, 225.0, 940.0);
   f2 = clamp(f2, Math.max(620.0, f1 + 185.0), 3150.0);
@@ -215,8 +226,8 @@ export function resolveIpaVowelTarget(
 
   // 3. Bandwidth damping & phonation / nasalization operators
   if (mods.nasalized) {
-    b1 += 85.0;
-    b2 += 24.0;
+    b1 += 26.0;
+    b2 += 14.0;
   }
   if (mods.breathy || mods.voiceless) {
     b1 += 42.0;
@@ -247,13 +258,17 @@ export function resolveIpaVowelTarget(
     rdDelta -= 0.16;
   }
 
+  // Adaptive nasal anti-formant placed cleanly above F1 so oral vowel openness stays unmistakable
+  const rawNasZeroFem = mods.nasalized
+    ? clamp(f1 * 1.38, 680.0, Math.min(1080.0, Math.max(900.0, 0.52 * (f1 + f2))))
+    : 480.0;
   const nasScale = (profile.gender === 'male' ? 0.90 : 1.0) * invVt * profile.formantScale[0];
 
   return {
     formants,
     bandwidths,
-    wNas: mods.nasalized ? 0.68 : 0.0,
-    nasZeroHz: Math.round(480.0 * nasScale),
+    wNas: mods.nasalized ? 0.28 : 0.0,
+    nasZeroHz: Math.round(rawNasZeroFem * nasScale),
     rdDelta,
     ahMin,
     creakMin,
@@ -325,44 +340,44 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('p', {
     category: 'stop',
     voiced: false,
-    closureSec: 0.048,
-    burstSec: 0.007,
-    votSec: 0.011,
-    locus: [240, 920, 2550, 3900],
-    locusWeight: 0.72,
-    bpLow: 360,
-    bpHigh: 2950,
-    peak1: 840,
-    peak2: 1800,
-    bw1: 320,
-    bw2: 540,
+    closureSec: 0.050,
+    burstSec: 0.008,
+    votSec: 0.012,
+    locus: [240, 980, 2520, 3880],
+    locusWeight: 0.66,
+    bpLow: 300,
+    bpHigh: 2250,
+    peak1: 680,
+    peak2: 1460,
+    bw1: 360,
+    bw2: 620,
     hpStages: 1,
-    softLpHz: 3250,
-    stepMix: 0.45,
-    burstAmp: 0.36,
-    transSec: 0.040,
+    softLpHz: 2550,
+    stepMix: 0.30,
+    burstAmp: 0.24,
+    transSec: 0.034,
   }),
   makeSpec('b', {
     category: 'stop',
     voiced: true,
-    closureSec: 0.046,
-    burstSec: 0.0065,
+    closureSec: 0.048,
+    burstSec: 0.007,
     votSec: 0.008,
     voicedStop: 0.88,
     voiceBarAv: 0.38,
-    locus: [235, 920, 2550, 3900],
-    locusWeight: 0.72,
-    bpLow: 330,
-    bpHigh: 2750,
-    peak1: 800,
-    peak2: 1720,
-    bw1: 320,
-    bw2: 540,
+    locus: [235, 980, 2520, 3880],
+    locusWeight: 0.66,
+    bpLow: 280,
+    bpHigh: 2100,
+    peak1: 640,
+    peak2: 1400,
+    bw1: 360,
+    bw2: 600,
     hpStages: 1,
-    softLpHz: 3050,
-    stepMix: 0.40,
-    burstAmp: 0.22,
-    transSec: 0.038,
+    softLpHz: 2400,
+    stepMix: 0.26,
+    burstAmp: 0.16,
+    transSec: 0.032,
   }),
   makeSpec('m', {
     category: 'nasal',
@@ -420,17 +435,19 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ʙ', {
     category: 'trill',
     voiced: true,
-    holdSec: 0.088,
+    holdSec: 0.100,
     holdAv: 0.78,
-    trillRateHz: 25.0,
+    voicedStop: 0.38,
+    trillRateHz: 26.0,
     locus: [295, 960, 2540, 3900],
     locusWeight: 0.64,
-    bpLow: 380,
+    bpLow: 520,
     bpHigh: 2600,
     peak1: 820,
     peak2: 1750,
     softLpHz: 2900,
-    transSec: 0.038,
+    burstAmp: 0.025,
+    transSec: 0.030,
   }),
 
   // =========================================================================
@@ -706,9 +723,10 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('z', {
     category: 'fricative',
     voiced: true,
-    fricSec: 0.080,
-    holdSec: 0.080,
-    holdAv: 0.54,
+    fricSec: 0.076,
+    holdSec: 0.076,
+    holdAv: 0.60,
+    ahLevel: 0.02,
     useJetModel: true,
     locus: [286, 1720, 3080, 4130],
     locusWeight: 0.62,
@@ -721,16 +739,16 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     bw2: 1450,
     w1: 0.45,
     w2: 0.32,
-    jetMix: 0.30,
+    jetMix: 0.28,
     jetLow: 5100,
-    jetShelfDb: 1.6,
+    jetShelfDb: 1.2,
     earDipDb: -2.5,
     hpStages: 2,
     lpStages: 1,
     softLpHz: 10600,
-    voiceMod: 0.84,
-    fricAmp: dbToLin(-17.4),
-    transSec: 0.036,
+    voiceMod: 0.86,
+    fricAmp: dbToLin(-20.8),
+    transSec: 0.034,
   }),
   makeSpec('ts', {
     category: 'affricate',
@@ -798,32 +816,39 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ɾ', {
     category: 'tap',
     voiced: true,
-    holdSec: 0.022,
-    holdAv: 0.42,
-    locus: [305, 1820, 2920, 4050],
-    locusWeight: 0.68,
-    bpLow: 1850,
-    bpHigh: 5800,
-    peak1: 3250,
-    peak2: 4850,
-    softLpHz: 6200,
-    burstAmp: 0.12,
-    transSec: 0.020,
+    holdSec: 0.028,
+    holdAv: 0.72,
+    voicedStop: 0.65,
+    ahLevel: 0.0,
+    locus: [340, 1720, 2580, 3980],
+    locusWeight: 0.72,
+    bpLow: 1800,
+    bpHigh: 5200,
+    peak1: 3100,
+    peak2: 4650,
+    softLpHz: 5600,
+    burstSec: 0.004,
+    burstAmp: 0.035,
+    transSec: 0.018,
   }),
   makeSpec('r', {
     category: 'trill',
     voiced: true,
-    holdSec: 0.086,
-    holdAv: 0.78,
-    trillRateHz: 26.5,
-    locus: [335, 1680, 2620, 3980],
-    locusWeight: 0.66,
-    bpLow: 1750,
-    bpHigh: 5600,
+    holdSec: 0.108,
+    holdAv: 0.82,
+    voicedStop: 0.12,
+    ahLevel: 0.0,
+    trillRateHz: 28.5,
+    locus: [340, 1720, 2580, 3980],
+    locusWeight: 0.68,
+    bpLow: 1800,
+    bpHigh: 5200,
     peak1: 3050,
     peak2: 4650,
-    softLpHz: 6000,
-    transSec: 0.036,
+    softLpHz: 5800,
+    burstSec: 0.004,
+    burstAmp: 0.030,
+    transSec: 0.026,
   }),
 
   // =========================================================================
@@ -885,17 +910,20 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ɽ', {
     category: 'tap',
     voiced: true,
-    holdSec: 0.022,
-    holdAv: 0.42,
-    locus: [318, 1680, 2060, 3800],
-    locusWeight: 0.72,
-    bpLow: 1550,
-    bpHigh: 5200,
+    holdSec: 0.028,
+    holdAv: 0.72,
+    voicedStop: 0.65,
+    ahLevel: 0.0,
+    locus: [340, 1660, 2060, 3800],
+    locusWeight: 0.74,
+    bpLow: 1600,
+    bpHigh: 5000,
     peak1: 2520,
     peak2: 3920,
-    softLpHz: 5600,
-    burstAmp: 0.13,
-    transSec: 0.022,
+    softLpHz: 5400,
+    burstSec: 0.004,
+    burstAmp: 0.035,
+    transSec: 0.020,
   }),
   makeSpec('ʂ', {
     category: 'fricative',
@@ -1044,9 +1072,10 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ʒ', {
     category: 'fricative',
     voiced: true,
-    fricSec: 0.078,
-    holdSec: 0.078,
-    holdAv: 0.56,
+    fricSec: 0.074,
+    holdSec: 0.074,
+    holdAv: 0.62,
+    ahLevel: 0.02,
     useJetModel: true,
     locus: [290, 1990, 2540, 3920],
     locusWeight: 0.64,
@@ -1059,16 +1088,16 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     bw2: 1100,
     w1: 0.48,
     w2: 0.32,
-    jetMix: 0.28,
+    jetMix: 0.26,
     jetLow: 2360,
     jetShelfDb: 0.0,
     earDipDb: -3.2,
     hpStages: 2,
     lpStages: 2,
     softLpHz: 7300,
-    voiceMod: 0.84,
-    fricAmp: dbToLin(-17.8),
-    transSec: 0.040,
+    voiceMod: 0.86,
+    fricAmp: dbToLin(-20.2),
+    transSec: 0.036,
   }),
   makeSpec('tʃ', {
     category: 'affricate',
@@ -1365,9 +1394,10 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ʑ', {
     category: 'fricative',
     voiced: true,
-    fricSec: 0.078,
-    holdSec: 0.078,
-    holdAv: 0.56,
+    fricSec: 0.074,
+    holdSec: 0.074,
+    holdAv: 0.60,
+    ahLevel: 0.02,
     useJetModel: true,
     locus: [284, 2740, 3440, 4200],
     locusWeight: 0.68,
@@ -1380,16 +1410,16 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     bw2: 1200,
     w1: 0.44,
     w2: 0.32,
-    jetMix: 0.28,
+    jetMix: 0.26,
     jetLow: 3900,
-    jetShelfDb: 0.5,
+    jetShelfDb: 0.4,
     earDipDb: -3.4,
     hpStages: 2,
     lpStages: 2,
     softLpHz: 8500,
-    voiceMod: 0.85,
-    fricAmp: dbToLin(-18.6),
-    transSec: 0.040,
+    voiceMod: 0.86,
+    fricAmp: dbToLin(-21.2),
+    transSec: 0.036,
   }),
   makeSpec('tɕ', {
     category: 'affricate',
@@ -1466,11 +1496,12 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ɥ', {
     category: 'glide',
     voiced: true,
-    holdSec: 0.044,
-    holdAv: 0.76,
-    locus: [305, 2140, 2480, 3900],
-    locusWeight: 0.58,
-    transSec: 0.034,
+    holdSec: 0.062,
+    holdAv: 0.78,
+    ahLevel: 0.0,
+    locus: [305, 2080, 2520, 3920],
+    locusWeight: 0.72,
+    transSec: 0.040,
   }),
 
   // =========================================================================
@@ -1532,32 +1563,33 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('x', {
     category: 'fricative',
     voiced: false,
-    fricSec: 0.088,
-    ahLevel: 0.36,
+    fricSec: 0.078,
+    ahLevel: 0.30,
     useJetModel: false,
-    locus: [335, 1420, 2620, 3980],
-    locusWeight: 0.56,
-    bpLow: 850,
-    bpHigh: 3900,
-    peak1: 1460,
-    peak2: 2740,
-    bw1: 460,
-    bw2: 840,
+    locus: [420, 1460, 2660, 3980],
+    locusWeight: 0.28,
+    bpLow: 680,
+    bpHigh: 2950,
+    peak1: 1280,
+    peak2: 2380,
+    bw1: 620,
+    bw2: 980,
     hpStages: 1,
-    softLpHz: 4300,
-    fricAmp: dbToLin(-17.8),
-    transSec: 0.040,
+    softLpHz: 3200,
+    fricAmp: 0.022,
+    transSec: 0.026,
   }),
   makeSpec('ɣ', {
     category: 'fricative',
     voiced: true,
-    fricSec: 0.068,
-    holdSec: 0.068,
-    holdAv: 0.60,
+    fricSec: 0.066,
+    holdSec: 0.066,
+    holdAv: 0.64,
+    ahLevel: 0.02,
     useJetModel: false,
     locus: [310, 1400, 2600, 3960],
     locusWeight: 0.58,
-    bpLow: 800,
+    bpLow: 820,
     bpHigh: 3600,
     peak1: 1400,
     peak2: 2620,
@@ -1565,9 +1597,9 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     bw2: 820,
     hpStages: 1,
     softLpHz: 4000,
-    voiceMod: 0.84,
-    fricAmp: dbToLin(-20.5),
-    transSec: 0.038,
+    voiceMod: 0.86,
+    fricAmp: dbToLin(-23.5),
+    transSec: 0.036,
   }),
   makeSpec('w', {
     category: 'glide',
@@ -1666,38 +1698,44 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('ʁ', {
     category: 'fricative',
     voiced: true,
-    fricSec: 0.072,
-    holdSec: 0.072,
-    holdAv: 0.62,
+    fricSec: 0.054,
+    holdSec: 0.054,
+    holdAv: 0.36,
+    ahLevel: 0.04,
+    onsetRdDelta: 0.08,
     useJetModel: false,
-    locus: [415, 1120, 2660, 3940],
-    locusWeight: 0.64,
-    bpLow: 500,
-    bpHigh: 3200,
-    peak1: 940,
-    peak2: 2150,
-    bw1: 500,
+    locus: [475, 1280, 2660, 3940],
+    locusWeight: 0.58,
+    bpLow: 880,
+    bpHigh: 3500,
+    peak1: 1260,
+    peak2: 2480,
+    bw1: 520,
     bw2: 880,
     hpStages: 1,
-    softLpHz: 3500,
+    softLpHz: 3650,
     voiceMod: 0.86,
-    fricAmp: dbToLin(-19.8),
-    transSec: 0.040,
+    fricAmp: 0.068,
+    transSec: 0.028,
   }),
   makeSpec('ʀ', {
     category: 'trill',
     voiced: true,
-    holdSec: 0.088,
-    holdAv: 0.76,
-    trillRateHz: 25.0,
-    locus: [415, 1120, 2660, 3940],
+    holdSec: 0.102,
+    holdAv: 0.78,
+    voicedStop: 0.34,
+    ahLevel: 0.0,
+    trillRateHz: 26.5,
+    locus: [460, 1080, 2580, 3940],
     locusWeight: 0.66,
-    bpLow: 500,
-    bpHigh: 3100,
-    peak1: 950,
-    peak2: 2150,
-    softLpHz: 3400,
-    transSec: 0.040,
+    bpLow: 900,
+    bpHigh: 3200,
+    peak1: 1150,
+    peak2: 2350,
+    softLpHz: 3500,
+    burstSec: 0.004,
+    burstAmp: 0.022,
+    transSec: 0.030,
   }),
 
   // =========================================================================
@@ -1761,9 +1799,9 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
   makeSpec('h', {
     category: 'fricative',
     voiced: false,
-    fricSec: 0.072,
-    ahLevel: 0.62,
-    onsetRdDelta: 0.14,
+    fricSec: 0.064,
+    ahLevel: 0.24,
+    onsetRdDelta: 0.22,
     useJetModel: false,
     locus: [515, 1560, 2760, 3980],
     locusWeight: 0.0,
@@ -1775,19 +1813,19 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     bw2: 980,
     hpStages: 1,
     softLpHz: 4400,
-    fricAmp: dbToLin(-23.0),
-    transSec: 0.032,
+    fricAmp: 0.0,
+    transSec: 0.026,
   }),
   makeSpec('ɦ', {
     category: 'fricative',
     voiced: true,
     phonation: 'breathy',
-    fricSec: 0.066,
-    holdSec: 0.066,
-    holdAv: 0.52,
-    ahLevel: 0.58,
-    onsetRdDelta: 0.56,
-    f0PerturbSt: -0.55,
+    fricSec: 0.050,
+    holdSec: 0.050,
+    holdAv: 0.54,
+    ahLevel: 0.08,
+    onsetRdDelta: 0.34,
+    f0PerturbSt: -0.45,
     useJetModel: false,
     locus: [515, 1560, 2760, 3980],
     locusWeight: 0.0,
@@ -1800,8 +1838,8 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     hpStages: 1,
     softLpHz: 4200,
     voiceMod: 0.86,
-    fricAmp: dbToLin(-24.5),
-    transSec: 0.032,
+    fricAmp: 0.0,
+    transSec: 0.024,
   }),
 
   // =========================================================================
@@ -1819,18 +1857,18 @@ const RAW_CONSONANT_LIST: readonly IpaConsonantAcousticSpec[] = [
     wNas: 0.86,
     nasZeroHz: 780,
     locus: [250, 960, 2540, 3900],
-    locusWeight: 0.70,
-    bpLow: 340,
-    bpHigh: 2750,
-    peak1: 800,
-    peak2: 1720,
+    locusWeight: 0.66,
+    bpLow: 550,
+    bpHigh: 3000,
+    peak1: 1050,
+    peak2: 2050,
     bw1: 320,
     bw2: 540,
     hpStages: 1,
-    softLpHz: 3050,
-    stepMix: 0.38,
-    burstAmp: 0.21,
-    transSec: 0.038,
+    softLpHz: 3400,
+    stepMix: 0.22,
+    burstAmp: 0.14,
+    transSec: 0.034,
   }),
   makeSpec('ⁿd', {
     category: 'stop',
@@ -1931,23 +1969,24 @@ const ASPIRATED_VOT_BY_BASE: Readonly<Record<string, { vot: number; ah: number }
 });
 
 const BREATHY_VOT_BY_BASE: Readonly<Record<string, number>> = Object.freeze({
-  b:  0.050,
-  d:  0.053,
-  ɖ:  0.055,
-  ȡ:  0.055,
-  ɟ:  0.056,
-  ɡ:  0.058,
-  ɢ:  0.060,
-  dz: 0.052,
-  dʐ: 0.054,
-  dʒ: 0.054,
-  dʑ: 0.054,
-  ᵐb: 0.048,
-  ⁿd: 0.050,
-  ᵑɡ: 0.052,
+  b:  0.041,
+  d:  0.043,
+  ɖ:  0.044,
+  ȡ:  0.044,
+  ɟ:  0.045,
+  ɡ:  0.046,
+  ɢ:  0.048,
+  dz: 0.028,
+  dʐ: 0.028,
+  dʒ: 0.028,
+  dʑ: 0.028,
+  ᵐb: 0.039,
+  ⁿd: 0.041,
+  ᵑɡ: 0.043,
 });
 
-const DORSAL_VELARS = new Set(['k', 'ɡ', 'ŋ', 'x', 'ɣ', 'ᵑɡ']);
+const DORSAL_VELARS = new Set(['k', 'ɡ', 'ŋ', 'ᵑɡ']);
+const BILABIAL_COART_BASES = new Set(['p', 'b', 'ᵐb']);
 
 function normalizeConsonantBase(base: string): string {
   if (Object.hasOwn(IPA_CONSONANT_TABLE_FEMALE, base)) return base;
@@ -2012,18 +2051,29 @@ export function resolveIpaConsonantSpec(
     f0PerturbSt = 0.30;
   } else if (isStopOrAff && !isGlottalStop) {
     if (voiced && (mods.breathy || mods.aspirated)) {
-      // 4th way: Breathy-voiced / Wu slack / Hindi murmured [bʱ, dʱ, ɡʱ, dzʱ, dʑʱ]
+      // 4th way: Clean Wu "清音浊流" / slack-voiced [bʱ, dʱ, ɡʱ, dzʱ, dʑʱ] (clean seal + murmured release, zero stop hiss!)
       phonation = 'breathy';
-      voicedStop = 0.84;
-      voiceBarAv = 0.34;
-      holdAv = 0.46;
-      votSec = BREATHY_VOT_BY_BASE[normBase] ?? 0.054;
-      ahLevel = 0.64;
-      onsetRdDelta = 0.65;
-      voiceMod = 0.85;
-      f0PerturbSt = -0.92;
-      burstAmp = Math.max(burstAmp, 0.24);
-      fricAmp = Math.max(fricAmp, dbToLin(-19.5));
+      voicedStop = 0.12;
+      voiceBarAv = 0.08;
+      holdAv = 0.48;
+      votSec = BREATHY_VOT_BY_BASE[normBase] ?? (category === 'affricate' ? 0.028 : 0.040);
+      ahLevel = 0.09;
+      voiceMod = 0.80;
+      if (category === 'affricate') {
+        onsetRdDelta = 0.36;
+        f0PerturbSt = -0.88;
+        closureSec = Math.max(closureSec, 0.050 * lenMul);
+        fricSec = 0.046 * lenMul;
+        burstAmp = baseSpec.burstAmp * 0.72;
+        fricAmp = clamp(baseSpec.fricAmp * 0.62, 0.095, 0.120);
+      } else {
+        onsetRdDelta = 0.38;
+        f0PerturbSt = -0.92;
+        closureSec = Math.max(closureSec, 0.054 * lenMul);
+        burstAmp = normBase === 'b' || normBase === 'ᵐb' ? 0.18 : baseSpec.burstAmp * 0.72;
+        fricSec = 0.0;
+        fricAmp = 0.0;
+      }
     } else if (voiced) {
       // 3rd way: Pure voiced [b, d, ɡ, dz, dʑ] with pre-voiced neck-wall voice bar
       phonation = mods.creaky ? 'creaky' : 'voiced';
@@ -2056,10 +2106,10 @@ export function resolveIpaConsonantSpec(
     // Sonorants, fricatives, trills, taps
     if (mods.breathy) {
       phonation = 'breathy';
-      ahLevel = Math.max(ahLevel, 0.52);
-      onsetRdDelta = Math.max(onsetRdDelta, 0.55);
+      ahLevel = normBase === 'ɦ' ? 0.08 : Math.max(ahLevel, 0.12);
+      onsetRdDelta = normBase === 'ɦ' ? 0.34 : Math.max(onsetRdDelta, 0.36);
       voiceMod = Math.max(voiceMod, 0.85);
-      f0PerturbSt -= 0.50;
+      f0PerturbSt -= 0.45;
     } else if (mods.aspirated && !voiced) {
       phonation = 'aspirated';
       ahLevel = Math.max(ahLevel, 0.68);
@@ -2100,6 +2150,27 @@ export function resolveIpaConsonantSpec(
   if (locusWeight <= 0.01 && followFem) {
     // Glottal [ʔ, h, ɦ] adopt adjacent vocal-tract shape directly
     [lf1, lf2, lf3, lf4] = followFem;
+  } else if (
+    BILABIAL_COART_BASES.has(normBase) &&
+    followFem &&
+    followFem[1] > 1700.0 &&
+    !mods.labialized &&
+    !mods.velarized &&
+    !mods.palatalized
+  ) {
+    // Unconstrained tongue body during bilabial closure before front vowels [i, e, ɛ, y, ø]:
+    // Preserve true labial upward scoop (~62% of vowel F2 over 26 ms) while keeping low labial burst intact!
+    lf2 = Math.max(lf2, followFem[1] * 0.62);
+    lf3 = 0.45 * lf3 + 0.55 * followFem[2];
+    locusWeight = Math.min(locusWeight, 0.62);
+    transSec = Math.min(transSec, 0.026);
+  } else if (normBase === 'm' && followFem && followFem[1] > 1700.0 && !mods.palatalized) {
+    // Bilabial [m] keeps closed-lip murmur resonance during hold, with agile 26 ms release into front vowels
+    transSec = Math.min(transSec, 0.026);
+  } else if ((normBase === 'x' || normBase === 'ɣ') && followFem) {
+    lf1 = 0.35 * lf1 + 0.65 * followFem[0];
+    lf2 = 0.28 * lf2 + 0.72 * followFem[1];
+    peak1 = clamp(0.35 * peak1 + 0.65 * followFem[1], 920.0, 2050.0);
   } else if (DORSAL_VELARS.has(normBase) && followFem) {
     // Contextual velar pinch: front vowels pull velar locus/burst high, rounded back vowels pull low
     lf2 = 0.56 * lf2 + 0.44 * followFem[1];

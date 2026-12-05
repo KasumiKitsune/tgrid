@@ -321,7 +321,7 @@ describe('v0.5.0 Track 3 — Singing Engine Cross-Language IPA Lyrics & Acoustic
     const bonMidKnot = highComp.plan.knots.find(
       (k) => k.t >= hNotes[1].beatTime + 0.20 && k.t <= hNotes[1].beatTime + 0.40
     );
-    assert.ok(bonMidKnot && (bonMidKnot.wNas ?? 0) >= 0.55, `Expected nasalized vowel wNas >= 0.55, got ${bonMidKnot?.wNas}`);
+    assert.ok(bonMidKnot && (bonMidKnot.wNas ?? 0) >= 0.24 && (bonMidKnot.wNas ?? 0) <= 0.55, `Expected balanced nasalized vowel wNas in [0.24, 0.55], got ${bonMidKnot?.wNas}`);
 
     // Checked glottal stop [-ʔ] in [tɕʰiʔ] emits unreleased coda stop with zero burst
     const glotCoda = hPhones.find((p) => p.role === 'coda_stop_unreleased' && p.text === 'ʔ');

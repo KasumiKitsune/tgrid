@@ -273,12 +273,23 @@ test('2. Full 74-consonant cross-linguistic coverage and place/manner acoustic o
 });
 
 test('3. 12 orthogonal IPA diacritic & secondary-articulation operators', () => {
-  // 1) Nasalized vowel: wNas = 0.68, nasZeroHz = 480, B1 +85 Hz
+  // 1) Nasalized vowel: wNas = 0.28, adaptive nasZeroHz above F1, B1 +26 Hz
   const plainA = resolveIpaVowelTarget(seg('a', 'vowel', true), 'female', 1.0);
   const nasA = resolveIpaVowelTarget(seg('a', 'vowel', true, { nasalized: true }, 'ã'), 'female', 1.0);
-  assert.equal(nasA.wNas, 0.68);
-  assert.equal(nasA.nasZeroHz, 480);
-  assert.ok(Math.abs(nasA.bandwidths[0] - (plainA.bandwidths[0] + 85)) < 1e-6);
+  const nasOn = resolveIpaVowelTarget(seg('ɔ', 'vowel', true, { nasalized: true }, 'ɔ̃'), 'female', 1.0);
+  const nasEn = resolveIpaVowelTarget(seg('ɛ', 'vowel', true, { nasalized: true }, 'ɛ̃'), 'female', 1.0);
+  assert.equal(nasA.wNas, 0.28);
+  assert.equal(nasOn.wNas, 0.28);
+  assert.ok(
+    nasOn.nasZeroHz >= 680 && nasOn.nasZeroHz <= 960 && nasOn.nasZeroHz > nasOn.formants[0] + 150,
+    `Expected adaptive nasZeroHz above F1 for [ɔ̃], got ${nasOn.nasZeroHz} vs F1=${nasOn.formants[0]}`
+  );
+  assert.ok(
+    nasEn.nasZeroHz >= 680 && nasEn.nasZeroHz <= 1020 && nasEn.nasZeroHz > nasEn.formants[0] + 150,
+    `Expected adaptive nasZeroHz above F1 for [ɛ̃], got ${nasEn.nasZeroHz} vs F1=${nasEn.formants[0]}`
+  );
+  assert.ok(nasA.nasZeroHz > plainA.formants[0] && nasA.nasZeroHz < plainA.formants[1]);
+  assert.ok(Math.abs(nasA.bandwidths[0] - (plainA.bandwidths[0] + 26)) < 1e-6);
 
   // 2) Length multipliers (ː 1.65x, ˑ 1.28x, ̆ 0.58x)
   const longI = resolveIpaVowelTarget(seg('i', 'vowel', true, { lengthMul: 1.65 }, 'iː'));
@@ -397,8 +408,18 @@ test('4. Four-way laryngeal VOT waveform synthesis ([pa, pʰa, ba, bʱa]) & DSP 
   assert.ok(asp.spec.votSec >= 0.055 && asp.spec.votSec <= 0.085 && asp.spec.ahLevel >= 0.68);
   assert.equal(voiced.spec.voicedStop, 0.88);
   assert.equal(voiced.spec.voiceBarAv, 0.38);
-  assert.ok(slack.spec.votSec >= 0.048 && slack.spec.votSec <= 0.060);
-  assert.ok(slack.spec.onsetRdDelta >= 0.60 && slack.spec.ahLevel >= 0.60 && slack.spec.voiceMod >= 0.80);
+  assert.ok(slack.spec.votSec >= 0.038 && slack.spec.votSec <= 0.048);
+  assert.ok(
+    Math.abs(slack.spec.onsetRdDelta - 0.38) < 0.03 &&
+      slack.spec.ahLevel <= 0.10 &&
+      slack.spec.fricAmp === 0 &&
+      slack.spec.voiceMod >= 0.80
+  );
+  assert.equal(
+    slack.res.plan.consonants.filter((c) => c.kind === 'fricative').length,
+    0,
+    'Slack stop [bʱ] must emit ZERO parallel wideband fricative noise descriptors'
+  );
 
   // Closure voice-bar energy: [ba] closure has strong neck-wall murmur vs silent [pa] closure
   const closP = unasp.res.plan.stopClosures[0];
@@ -439,7 +460,7 @@ test('4. Four-way laryngeal VOT waveform synthesis ([pa, pʰa, ba, bʱa]) & DSP 
 test('5. Trill ~26 Hz periodic contact envelope ([r, ʀ, ʙ]), agile tap ([ɾ]), checked [-p̚, -t̚, -k̚] zero-burst & [-ʔ] glottal cutoff', () => {
   const sr = 24000;
 
-  // 5A. Alveolar trill [ra] periodic av modulation (0.78 -> 0.18 -> 0.80)
+  // 5A. Alveolar trill [ra]: continuous vocal-fold voicing + 3 periodic ~12 ms stopClosures (~96-112 ms)
   const trillRes = compileIpaFromTokens([
     syl({
       raw: 'ra',
@@ -451,24 +472,36 @@ test('5. Trill ~26 Hz periodic contact envelope ([r, ʀ, ʙ]), agile tap ([ɾ]),
   const trillOut = synthesizeFromPlan(trillRes.plan, { sampleRate: sr });
   assert.ok(trillOut.pcm.every((x) => Number.isFinite(x)));
   const rPhone = trillRes.groundTruth.phones.find((p) => p.role === 'onset');
+  const rDur = rPhone.xmax - rPhone.xmin;
+  assert.ok(rDur >= 0.096 && rDur <= 0.112, `Expected 96-112 ms alveolar trill duration, got ${(rDur * 1000).toFixed(1)} ms`);
   const trillKnots = trillRes.plan.knots.filter((k) => k.t >= rPhone.xmin && k.t <= rPhone.xmax);
-  const dipKnots = trillKnots.filter((k) => (k.av ?? 0) <= 0.22);
-  const crestKnots = trillKnots.filter((k) => (k.av ?? 0) >= 0.75);
-  assert.ok(dipKnots.length >= 2 && crestKnots.length >= 3, 'Trill [r] must contain >= 2 periodic contact dips and >= 3 open crests');
+  assert.ok(
+    trillKnots.length >= 6 && trillKnots.every((k) => (k.av ?? 0) >= 0.72),
+    'Trill [r] must maintain continuous vocal-fold vibration (av >= 0.72) throughout all contacts'
+  );
+  const trillClosures = trillRes.plan.stopClosures.filter(
+    (cl) => cl.start >= rPhone.xmin - 1e-4 && cl.end <= rPhone.xmax + 1e-4
+  );
+  assert.equal(trillClosures.length, 3, 'Alveolar trill [r] must emit 3 periodic tongue-tip stopClosures');
 
-  // Verify actual synthesized waveform envelope dips during trill contacts
-  const dipRms = sliceRms(trillOut.pcm, sr, dipKnots[0].t - 0.003, dipKnots[0].t + 0.003);
-  const crestRms = sliceRms(trillOut.pcm, sr, crestKnots[0].t - 0.003, crestKnots[0].t + 0.003);
-  assert.ok(crestRms > dipRms * 1.5, `Expected clear trill waveform amplitude modulation (crest=${crestRms.toFixed(4)}, dip=${dipRms.toFixed(4)})`);
+  // Verify actual synthesized waveform envelope dips during trill contacts vs inter-tap open bursts
+  const c0Mid = 0.5 * (trillClosures[0].start + trillClosures[0].end);
+  const open1Mid = 0.5 * (trillClosures[0].end + trillClosures[1].start);
+  const dipRms = sliceRms(trillOut.pcm, sr, c0Mid - 0.0025, c0Mid + 0.0025);
+  const crestRms = sliceRms(trillOut.pcm, sr, open1Mid - 0.003, open1Mid + 0.003);
+  assert.ok(crestRms > dipRms * 3.0, `Expected deep trill waveform amplitude modulation (crest=${crestRms.toFixed(4)}, dip=${dipRms.toFixed(4)})`);
 
-  // 5B. Agile alveolar tap [aɾa] (~22 ms)
+  // 5B. Agile alveolar tap [aɾa] (26-30 ms with 1 centered 14 ms stopClosure & continuous av)
   const tapRes = compileIpaFromTokens([
     syl({ raw: 'a', nucleus: seg('a', 'vowel', true) }),
     syl({ raw: 'ɾa', onset: [seg('ɾ', 'tap', true)], nucleus: seg('a', 'vowel', true) }),
   ]);
   const tapPhone = tapRes.groundTruth.phones.find((p) => p.text === 'ɾ');
   const tapDur = tapPhone.xmax - tapPhone.xmin;
-  assert.ok(tapDur >= 0.018 && tapDur <= 0.026, `Expected ~22 ms tap duration, got ${(tapDur * 1000).toFixed(1)} ms`);
+  assert.ok(tapDur >= 0.026 && tapDur <= 0.030, `Expected 26-30 ms tap duration, got ${(tapDur * 1000).toFixed(1)} ms`);
+  assert.equal(tapRes.plan.stopClosures.length, 1, 'Tap [ɾ] must emit 1 central 14 ms stopClosure');
+  const tapClosDur = tapRes.plan.stopClosures[0].end - tapRes.plan.stopClosures[0].start;
+  assert.ok(tapClosDur >= 0.009 && tapClosDur <= 0.015, `Expected 9-15 ms tap stopClosure, got ${(tapClosDur * 1000).toFixed(1)} ms`);
 
   // 5C. Checked syllables [-p̚, -t̚, -k̚] vs open syllable & [-ʔ] glottal stop
   const openSyl = compileIpaFromTokens([
@@ -540,9 +573,12 @@ test('5. Trill ~26 Hz periodic contact envelope ([r, ʀ, ʙ]), agile tap ([ɾ]),
     `Expected bilabial F2 drop (${endVowelKnot(chkP).f2}) vs alveolar F2 rise (${endVowelKnot(chkT).f2})`
   );
 
-  // Glottal coda [-ʔ] tightens rd -> ~0.65 and raises creak >= 0.50 at vowel end
+  // Glottal coda [-ʔ] cleanly tightens rd -> ~0.76 while strictly bounding creak <= 0.06 (zero subharmonic crackle!)
   const glotEndK = endVowelKnot(chkGlot);
-  assert.ok(glotEndK.rd <= 0.72 && glotEndK.creak >= 0.48, `Expected pressed glottal cutoff on [-ʔ], got rd=${glotEndK.rd}, creak=${glotEndK.creak}`);
+  assert.ok(
+    glotEndK.rd <= 0.78 && chkGlot.plan.knots.every((k) => (k.creak ?? 0) <= 0.06),
+    `Expected clean pressed glottal cutoff on [-ʔ] with creak <= 0.06, got rd=${glotEndK.rd}, maxCreak=${Math.max(...chkGlot.plan.knots.map((k) => k.creak ?? 0))}`
+  );
 });
 
 test('6. Diphthong laxing, syllabic sonorants, prenasalized stops, high-F0 F1 guard, >=25ms silent F0 preset, speed [0.5..2.5], and gapless groundTruth', () => {
@@ -699,4 +735,230 @@ test('7. Prosodic duration ratios (neutral 58%, primary stress 1.20x, phrase-fin
   assertGaplessMonotonicGroundTruth(affs.groundTruth, affs.plan.duration);
   const out = synthesizeFromPlan(affs.plan, { sampleRate: sr });
   assert.ok(out.pcm.every((v) => Number.isFinite(v)) && out.pcm.length > sr * 0.8);
+});
+
+function evalSubsampleNccf(x, offset, wlen, tau) {
+  let mean0 = 0;
+  for (let i = 0; i < wlen; i++) mean0 += x[offset + i];
+  mean0 /= wlen;
+  let e0 = 0;
+  for (let i = 0; i < wlen; i++) {
+    const d = x[offset + i] - mean0;
+    e0 += d * d;
+  }
+  if (e0 < 1e-16) return 0;
+
+  const tauInt = Math.floor(tau);
+  const frac = tau - tauInt;
+  const xt = new Float64Array(wlen);
+  if (Math.abs(frac) < 1e-6) {
+    for (let i = 0; i < wlen; i++) xt[i] = x[offset + tauInt + i];
+  } else {
+    const half = 6;
+    const weights = new Float64Array(2 * half);
+    for (let m = -half + 1; m <= half; m++) {
+      const d = frac - m;
+      const sinc = Math.abs(d) < 1e-9 ? 1.0 : Math.sin(Math.PI * d) / (Math.PI * d);
+      const win = 0.5 + 0.5 * Math.cos((Math.PI * d) / half);
+      weights[m + half - 1] = sinc * win;
+    }
+    for (let m = -half + 1; m <= half; m++) {
+      const w = weights[m + half - 1];
+      const base = offset + tauInt + m;
+      if (base >= 0 && base + wlen <= x.length) {
+        for (let i = 0; i < wlen; i++) xt[i] += w * x[base + i];
+      }
+    }
+  }
+  let meanT = 0;
+  for (let i = 0; i < wlen; i++) meanT += xt[i];
+  meanT /= wlen;
+  let et = 0;
+  let dot = 0;
+  for (let i = 0; i < wlen; i++) {
+    const d0 = x[offset + i] - mean0;
+    const dt = xt[i] - meanT;
+    et += dt * dt;
+    dot += d0 * dt;
+  }
+  return et > 1e-16 ? dot / Math.sqrt(e0 * et) : 0;
+}
+
+function measureBroadbandHnrDb(pcm, sr, t0, t1) {
+  const i0 = Math.max(0, Math.floor(t0 * sr));
+  const i1 = Math.min(pcm.length, Math.ceil(t1 * sr));
+  const segBuf = Float64Array.from(pcm.subarray(i0, i1));
+  const lagMin = Math.max(2, Math.floor(sr / 480));
+  const lagMax = Math.ceil(sr / 75);
+  const wlen = Math.min(Math.round(0.024 * sr), segBuf.length - lagMax - 8);
+  assert.ok(wlen >= Math.round(0.015 * sr), 'Segment too short for broadband HNR analysis');
+  const hop = Math.max(1, Math.round(0.008 * sr));
+  const vals = [];
+  for (let st = 0; st + wlen + lagMax + 7 <= segBuf.length; st += hop) {
+    let bestLag = lagMin;
+    let bestR = -1;
+    for (let tau = lagMin; tau <= lagMax; tau++) {
+      const r = evalSubsampleNccf(segBuf, st, wlen, tau);
+      if (r > bestR) {
+        bestR = r;
+        bestLag = tau;
+      }
+    }
+    for (let k = -5; k <= 5; k++) {
+      const r = evalSubsampleNccf(segBuf, st, wlen, bestLag + k * 0.1);
+      if (r > bestR) bestR = r;
+    }
+    if (bestR > 0.4) {
+      const rc = Math.min(0.99995, bestR);
+      vals.push(10 * Math.log10(rc / (1 - rc)));
+    }
+  }
+  assert.ok(vals.length > 0, 'Expected voiced pitch frames inside vowel core');
+  vals.sort((a, b) => a - b);
+  return vals[vals.length >> 1];
+}
+
+test('8. Shanghai Wu slack/murmured [bʱɑ, dʑʱiʔ, ɦo] zero-hiss physical phonation & broadband vowel HNR gates', () => {
+  const sr = 24000;
+
+  // Verify [ɦ] and [h] emit ZERO parallel consonant descriptors, and [dʑʱ] uses gentle 0.065-0.085 sibilance
+  const hoRes = compileIpaUtterance('/ɦo/', { voice: 'female', seed: 101 });
+  const heRes = compileIpaUtterance('/hɛ˥˧/', { voice: 'female', seed: 101 });
+  const bhaRes = compileIpaUtterance('/bʱɑ/', { voice: 'female', seed: 101 });
+  const dzhiqRes = compileIpaUtterance('/dʑʱiʔ/', { voice: 'female', seed: 101 });
+
+  assert.equal(hoRes.plan.consonants.length, 0, '[ɦo] must emit 0 parallel consonant descriptors');
+  assert.equal(heRes.plan.consonants.length, 0, '[hɛ] must emit 0 parallel scraping consonant descriptors');
+  assert.equal(
+    bhaRes.plan.consonants.filter((c) => c.kind === 'fricative').length,
+    0,
+    '[bʱɑ] must emit 0 parallel fricative descriptors'
+  );
+  assert.equal(dzhiqRes.plan.consonants.length, 1);
+  assert.ok(
+    dzhiqRes.plan.consonants[0].ampRel >= 0.065 && dzhiqRes.plan.consonants[0].ampRel <= 0.125,
+    `Expected [dʑʱ] fricAmp in [0.065, 0.125], got ${dzhiqRes.plan.consonants[0].ampRel}`
+  );
+  assert.ok(
+    dzhiqRes.plan.knots.every((k) => (k.creak ?? 0) <= 0.06),
+    'Checked [-ʔ] syllable must enforce creak <= 0.06 across all knots'
+  );
+
+  // Quantitative broadband HNR gate across Wu slack/glottal syllables (/bʱɑ/, /dʑʱiʔ/, /ɦo/ and tonal citation forms)
+  for (const [ipaStr, minHnrDb] of [
+    ['/bʱɑ˧˧/', 30.0],
+    ['/dʑʱiʔ˥˥/', 24.0],
+    ['/ɦo˧˧/', 30.0],
+    ['/bʱɑ/', 16.5],
+    ['/bʱɑ˩˧/', 16.0],
+    ['/dʑʱiʔ˩˨/', 22.0],
+    ['/ɦo˨˧/', 22.0],
+  ]) {
+    const comp = compileIpaUtterance(ipaStr, { voice: 'female', seed: 2026 });
+    const out = synthesizeFromPlan(comp.plan, { sampleRate: sr });
+    const vPh = comp.groundTruth.phones.find((p) => p.role === 'vowel');
+    const tailTrim = ipaStr.includes('ʔ') ? 0.018 : 0.015;
+    const hnrDb = measureBroadbandHnrDb(out.pcm, sr, vPh.xmin + 0.010, vPh.xmax - tailTrim);
+    assert.ok(
+      hnrDb >= minHnrDb,
+      `Expected clean broadband HNR >= ${minHnrDb} dB on ${ipaStr}, got ${hnrDb.toFixed(2)} dB`
+    );
+  }
+
+  // Full Shanghai Wu phrase synthesis & gapless monotonic groundTruth check
+  const wuFull = compileIpaUtterance(
+    '/pɑ˥˧ bʱɑ˩˧ | tɕʰiʔ˥˥ dʑʱiʔ˩˨ ‖ zɑ̃˨˨ hɛ˥˧ ɦo˨˧ | ȵi˨˨ ɦɔ˧˦/',
+    { voice: 'female', seed: 2026 }
+  );
+  assertGaplessMonotonicGroundTruth(wuFull.groundTruth, wuFull.plan.duration);
+  assert.ok(wuFull.plan.knots.every((k) => (k.creak ?? 0) <= 0.06));
+  const wuAudio = synthesizeFromPlan(wuFull.plan, { sampleRate: sr });
+  assert.ok(wuAudio.pcm.every((v) => Number.isFinite(v)));
+});
+
+test('9. French /lɥi | bɔ̃.ʒuʁ/ & Spanish /ˈpe.ɾo | ˈpe.ro/ front-vowel bilabial tracking, [ɥ]/[ʁ] clarity, and trill >=2 valleys modulation depth', () => {
+  const sr = 24000;
+
+  // 9A. Bilabial [p, b, m] before front vowels (F2 > 1700 Hz) tracks 82% of vowel F2 with locusWeight <= 0.35 & transSec <= 22 ms
+  const eTarget = resolveIpaVowelTarget(seg('e', 'vowel', true), 'female', 1.0);
+  const pBeforeE = resolveIpaConsonantSpec(seg('p', 'stop', false), 'female', 1.0, eTarget.formants);
+  const bBeforeE = resolveIpaConsonantSpec(seg('b', 'stop', true), 'female', 1.0, eTarget.formants);
+  const mBeforeI = resolveIpaConsonantSpec(
+    seg('m', 'nasal', true),
+    'female',
+    1.0,
+    resolveIpaVowelTarget(seg('i', 'vowel', true), 'female', 1.0).formants
+  );
+  assert.ok(Math.abs(pBeforeE.locus[1] / eTarget.formants[1] - 0.62) < 0.03);
+  assert.ok(pBeforeE.locusWeight <= 0.65 && pBeforeE.transSec <= 0.026);
+  assert.ok(bBeforeE.locusWeight <= 0.65 && bBeforeE.transSec <= 0.026);
+  assert.ok(mBeforeI.locusWeight <= 0.55 && mBeforeI.transSec <= 0.026);
+  assert.ok(pBeforeE.bpLow <= 360 && pBeforeE.peak1 <= 750 && pBeforeE.burstAmp <= 0.26 && bBeforeE.burstAmp <= 0.18);
+
+  // 9B. French /lɥi | bɔ̃.ʒuʁ | mɛʁ.si/: [ɥ] >= 58 ms & uvular [ʁ] constriction dip (avoids fake [o] vowel)
+  const frComp = compileIpaUtterance('/lɥi | bɔ̃.ʒuʁ | mɛʁ.si/', { voice: 'female', seed: 303 });
+  assertGaplessMonotonicGroundTruth(frComp.groundTruth, frComp.plan.duration);
+  const yuPh = frComp.groundTruth.phones.find((p) => p.text === 'ɥ');
+  assert.ok(yuPh && yuPh.xmax - yuPh.xmin >= 0.058, `Expected French [ɥ] duration >= 58 ms, got ${((yuPh?.xmax - yuPh?.xmin) * 1000).toFixed(1)} ms`);
+  const uvularSpec = resolveIpaConsonantSpec(seg('ʁ', 'fricative', true), 'female', 1.0);
+  assert.ok(uvularSpec.holdAv >= 0.30 && uvularSpec.holdAv <= 0.45 && uvularSpec.fricAmp >= 0.05 && uvularSpec.fricAmp <= 0.085);
+
+  // 9C. Spanish /ˈpeɾo/ vs /ˈpero/: [r] has >= 2 prominent envelope valleys & significantly deeper modulation than [ɾ]
+  const peroComp = compileIpaUtterance('/ˈpeɾo/', { voice: 'female', seed: 404 });
+  const perroComp = compileIpaUtterance('/ˈpero/', { voice: 'female', seed: 404 });
+  const peroAudio = synthesizeFromPlan(peroComp.plan, { sampleRate: sr });
+  const perroAudio = synthesizeFromPlan(perroComp.plan, { sampleRate: sr });
+
+  // Verify [e] onset F2 in /ˈpeɾo/ starts in labial-front scoop (> 1850 Hz, < 2280 Hz), avoiding both [pwolo] (< 1400 Hz) and alveolar [tero] (> 2320 Hz)
+  const ePh = peroComp.groundTruth.phones.find((p) => p.text === 'e' && p.role === 'vowel');
+  const eFirstKnot = peroComp.plan.knots.find((k) => k.t >= ePh.xmin);
+  assert.ok(eFirstKnot && eFirstKnot.f2 > 1850 && eFirstKnot.f2 < 2300, `Expected front [e] labial-scoop onset F2 in (1850, 2300) Hz after [p], got ${eFirstKnot?.f2}`);
+
+  const analyzeSpanEnvelope = (pcm, t0, t1) => {
+    const half = Math.round(0.0025 * sr); // 5 ms RMS analysis window
+    const env = [];
+    for (let t = t0; t <= t1 + 1e-9; t += 0.001) {
+      const c = Math.round(t * sr);
+      const a = Math.max(0, c - half);
+      const b = Math.min(pcm.length, c + half);
+      let sq = 0;
+      for (let i = a; i < b; i++) sq += pcm[i] * pcm[i];
+      env.push({ t, rms: Math.sqrt(sq / Math.max(1, b - a)) });
+    }
+    const maxRms = Math.max(...env.map((e) => e.rms));
+    const minRms = Math.min(...env.map((e) => e.rms));
+    const valleys = [];
+    for (let i = 2; i < env.length - 2; i++) {
+      const cur = env[i].rms;
+      if (cur <= env[i - 1].rms && cur < env[i + 1].rms && cur < 0.55 * maxRms) {
+        if (valleys.length === 0 || env[i].t - valleys[valleys.length - 1].t > 0.016) {
+          valleys.push(env[i]);
+        } else if (cur < valleys[valleys.length - 1].rms) {
+          valleys[valleys.length - 1] = env[i];
+        }
+      }
+    }
+    return {
+      maxRms,
+      minRms,
+      modDepth: (maxRms - minRms) / Math.max(1e-9, maxRms),
+      dipDb: 20 * Math.log10(maxRms / Math.max(1e-9, minRms)),
+      valleys,
+    };
+  };
+
+  const tapPh = peroComp.groundTruth.phones.find((p) => p.text === 'ɾ');
+  const trillPh = perroComp.groundTruth.phones.find((p) => p.text === 'r');
+  const tapStats = analyzeSpanEnvelope(peroAudio.pcm, tapPh.xmin - 0.006, tapPh.xmax + 0.006);
+  const trillStats = analyzeSpanEnvelope(perroAudio.pcm, trillPh.xmin - 0.003, trillPh.xmax + 0.003);
+
+  assert.equal(tapStats.valleys.length, 1, `Expected 1 tap valley on /ˈpeɾo/, got ${tapStats.valleys.length}`);
+  assert.ok(
+    trillStats.valleys.length >= 2,
+    `Expected >= 2 prominent trill envelope valleys on /ˈpero/, got ${trillStats.valleys.length}`
+  );
+  assert.ok(
+    trillStats.modDepth > tapStats.modDepth && trillStats.dipDb > tapStats.dipDb + 6.0,
+    `Expected /ˈpero/ trill modulation (${trillStats.dipDb.toFixed(1)} dB) to significantly exceed /ˈpeɾo/ tap (${tapStats.dipDb.toFixed(1)} dB)`
+  );
 });

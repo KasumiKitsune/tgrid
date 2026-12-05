@@ -31,7 +31,7 @@ function scheduleTokensUniform(tokens, sylDurSec = 0.22) {
   return schedule;
 }
 
-describe('klatt-lf-synth v0.5.0 Track 1 — Universal Tonal IPA Tokenizer & Causal qTA Prosody', () => {
+describe('klatt-lf-synth v0.5.0 Track 1 & Track 2 — Universal Tonal IPA Tokenizer & Causal qTA Prosody', () => {
   it('1. protects palatal fricative ç under selective NFD while decomposing precomposed tone/nasal/centralized vowels', () => {
     const tokens = parseIpaSequence('/çá . çã . çä/');
     const syls = tokens.filter((t) => t.kind === 'syllable');
@@ -496,7 +496,7 @@ describe('klatt-lf-synth v0.5.0 Track 1 — Universal Tonal IPA Tokenizer & Caus
     );
   });
 
-  it('14. generates 5 ms dense samples, binary-search sampleAt(t), pitch-covariant rdDelta/tiltDb, and creak in [0.12, 0.26] below -4.2 st', () => {
+  it('14. generates 5 ms dense samples, binary-search sampleAt(t), pitch-covariant rdDelta/tiltDb, and gentle creak in [0.02, 0.06] below -4.5 st', () => {
     const toks = parseIpaSequence('/ma˥˥ ma˩˩/');
     const sched = scheduleTokensUniform(toks, 0.25);
     const plan = buildIpaProsodyPlan(sched, { f0Ref: 200, declination: true });
@@ -512,13 +512,28 @@ describe('klatt-lf-synth v0.5.0 Track 1 — Universal Tonal IPA Tokenizer & Caus
     assert.ok(highEnd.tiltDb <= -2.0 && highEnd.tiltDb >= -2.41);
     assert.equal(highEnd.creak, 0);
 
-    assert.ok(lowEnd.semitones < -4.2);
+    assert.ok(lowEnd.semitones < -4.5);
     assert.ok(lowEnd.rdDelta > 0.2);
     assert.ok(lowEnd.tiltDb > 3.5 && lowEnd.tiltDb <= 5.21);
     assert.ok(
-      lowEnd.creak >= 0.12 && lowEnd.creak <= 0.26,
-      `Expected deep-low creak in [0.12, 0.26], got ${lowEnd.creak.toFixed(3)}`
+      lowEnd.creak >= 0.02 && lowEnd.creak <= 0.06,
+      `Expected gentle deep-low creak in [0.02, 0.06], got ${lowEnd.creak.toFixed(3)}`
     );
+
+    // Ensure Shanghai Wu slack/low tones (22, 13, 12, 21) and Cantonese 21 never exceed creak 0.06
+    const wuuToks = parseIpaSequence('/zɑ̃˨˨ hɛ˥˥ ɦo˨˩ | pɑ˥˧ | bʱɑ˩˧ | dʑʱiʔ˩˨/');
+    const wuuPlan = buildIpaProsodyPlan(scheduleTokensUniform(wuuToks, 0.22), {
+      f0Ref: 132,
+      declination: true,
+    });
+    for (const sp of wuuPlan.spans) {
+      for (const s of sp.samples) {
+        assert.ok(s.creak <= 0.06, `Expected subharmonic-free creak <= 0.06, got ${s.creak}`);
+        if (s.semitones >= -4.5) {
+          assert.equal(s.creak, 0);
+        }
+      }
+    }
 
     const midQuery = plan.sampleAt(0.287);
     assert.ok(Math.abs(midQuery.f0Hz - 200 * Math.pow(2, midQuery.semitones / 12)) < 1e-6);
@@ -528,15 +543,18 @@ describe('klatt-lf-synth v0.5.0 Track 1 — Universal Tonal IPA Tokenizer & Caus
     assert.equal(compiled.meta.hasLexicalTone, true);
   });
 
-  it('15. supports auto third-tone sandhi (214+214 -> 35+214), stress prominence, and phrase-boundary pauses (|, ‖, ↘)', () => {
+  it('15. supports auto third-tone sandhi (214+214 -> 35+214), stress prominence, and breathable phrase-boundary pauses (| 0.18s, ‖ 0.30s, ↘ 0.30s)', () => {
     const bounds = parseIpaSequence('/ˈma˥ | ˌma˧ ‖ ma˧↘/');
     assert.equal(bounds.length, 6);
     assert.equal(bounds[1].kind, 'pause');
     assert.equal(bounds[1].boundary, 'minor');
+    assert.equal(bounds[1].durationSec, 0.18);
     assert.equal(bounds[3].kind, 'pause');
     assert.equal(bounds[3].boundary, 'major');
+    assert.equal(bounds[3].durationSec, 0.30);
     assert.equal(bounds[5].kind, 'pause');
     assert.equal(bounds[5].boundary, 'major');
+    assert.equal(bounds[5].durationSec, 0.30);
 
     const pair214 = parseIpaSequence('/ni˨˩˦ xau˨˩˦/');
     const sched = scheduleTokensUniform(pair214, 0.24);
@@ -545,6 +563,132 @@ describe('klatt-lf-synth v0.5.0 Track 1 — Universal Tonal IPA Tokenizer & Caus
     assert.ok(
       autoSandhi.spans[0].endF0Hz > noSandhi.spans[0].endF0Hz * 1.05,
       'Expected sandhiMode: auto to raise first 214 syllable into 35 rising contour'
+    );
+  });
+
+  it('16. syllabifies French & Spanish words (lɥi, bɔ̃ʒuʁ, bɔ̃.ʒuʁ, ˈpeɾo, ˈpero) cleanly with medial ɥ and tap ɾ vs trill r', () => {
+    const lui = parseIpaSequence('/lɥi/');
+    assert.equal(lui.length, 1);
+    assert.deepEqual(lui[0].onset.map((s) => s.base), ['l']);
+    assert.deepEqual(lui[0].medial.map((s) => s.base), ['ɥ']);
+    assert.equal(lui[0].nucleus.base, 'i');
+
+    const bonjourUndotted = parseIpaSequence('/bɔ̃ʒuʁ/');
+    const bonjourDotted = parseIpaSequence('/bɔ̃.ʒuʁ/');
+    for (const bj of [bonjourUndotted, bonjourDotted]) {
+      assert.equal(bj.length, 2);
+      assert.deepEqual(bj[0].onset.map((s) => s.base), ['b']);
+      assert.equal(bj[0].nucleus.base, 'ɔ');
+      assert.equal(bj[0].nucleus.modifiers.nasalized, true);
+      assert.equal(bj[0].coda.length, 0);
+      assert.equal(bj[0].wordInitial, true);
+      assert.equal(bj[0].wordFinal, false);
+
+      assert.deepEqual(bj[1].onset.map((s) => s.base), ['ʒ']);
+      assert.equal(bj[1].nucleus.base, 'u');
+      assert.deepEqual(bj[1].coda.map((s) => s.base), ['ʁ']);
+      assert.equal(bj[1].wordInitial, false);
+      assert.equal(bj[1].wordFinal, true);
+    }
+
+    const pero = parseIpaSequence('/ˈpeɾo/');
+    assert.equal(pero.length, 2);
+    assert.equal(pero[0].stress, 1);
+    assert.equal(pero[0].onset[0].base, 'p');
+    assert.equal(pero[0].nucleus.base, 'e');
+    assert.equal(pero[1].stress, 0);
+    assert.equal(pero[1].onset[0].base, 'ɾ');
+    assert.equal(pero[1].onset[0].category, 'tap');
+    assert.equal(pero[1].nucleus.base, 'o');
+
+    const perro = parseIpaSequence('/ˈpero/');
+    assert.equal(perro.length, 2);
+    assert.equal(perro[0].stress, 1);
+    assert.equal(perro[0].onset[0].base, 'p');
+    assert.equal(perro[0].nucleus.base, 'e');
+    assert.equal(perro[1].stress, 0);
+    assert.equal(perro[1].onset[0].base, 'r');
+    assert.equal(perro[1].onset[0].category, 'trill');
+    assert.equal(perro[1].nucleus.base, 'o');
+  });
+
+  it('17. shapes Spanish H* (+2.6 st) -> L (-1.6 st) stressed contours and French oxytonic continuation rise (+1.8..+2.2 st) + final arch (+1.4 -> -1.2 st)', () => {
+    // 1) Spanish stressed contrast: /ˈpe.ɾo | ˈpe.ro/
+    const esToks = parseIpaSequence('/ˈpe.ɾo | ˈpe.ro/');
+    const esPlan = buildIpaProsodyPlan(scheduleTokensUniform(esToks, 0.22), {
+      f0Ref: 132,
+      declination: true,
+    });
+    assert.equal(esPlan.spans.length, 4);
+
+    for (const [stressedIdx, tailIdx] of [
+      [0, 1],
+      [2, 3],
+    ]) {
+      const stressed = esPlan.spans[stressedIdx];
+      const tail = esPlan.spans[tailIdx];
+      const maxStressedSt = Math.max(...stressed.samples.map((s) => s.semitones));
+      const midStressedTilt =
+        stressed.samples[Math.floor(stressed.samples.length / 2)].tiltDb;
+      const endTailSt = tail.samples[tail.samples.length - 1].semitones;
+
+      assert.equal(stressed.amplitudeMul, 1.12);
+      assert.ok(
+        maxStressedSt >= 2.4 && maxStressedSt <= 2.8,
+        `Expected H* peak ~ +2.6 st, got ${maxStressedSt.toFixed(2)} st`
+      );
+      assert.ok(
+        midStressedTilt >= -2.0 && midStressedTilt <= -1.6,
+        `Expected bright H* tiltDb ~ -1.8 dB, got ${midStressedTilt.toFixed(2)} dB`
+      );
+      assert.ok(
+        endTailSt >= -1.85 && endTailSt <= -1.35,
+        `Expected post-stress L-L% tail ~ -1.6 st, got ${endTailSt.toFixed(2)} st`
+      );
+      assert.ok(tail.amplitudeMul < 0.95);
+    }
+
+    // 2) French unmarked oxytonic rhythmic groups: /lɥi | bɔ̃.ʒuʁ | mɛʁ.si/
+    const frToks = parseIpaSequence('/lɥi | bɔ̃.ʒuʁ | mɛʁ.si/');
+    const frPlan = buildIpaProsodyPlan(scheduleTokensUniform(frToks, 0.24), {
+      f0Ref: 132,
+      declination: true,
+    });
+    assert.equal(frPlan.spans.length, 5);
+
+    // Non-final phrase ends (lɥi = span 0, -ʒuʁ = span 2): Continuation Rise in [+1.8, +2.2] st
+    for (const contIdx of [0, 2]) {
+      const endSt =
+        frPlan.spans[contIdx].samples[frPlan.spans[contIdx].samples.length - 1].semitones;
+      assert.ok(
+        endSt >= 1.8 && endSt <= 2.2,
+        `Expected French continuation rise in [1.8, 2.2] st on span ${contIdx}, got ${endSt.toFixed(2)} st`
+      );
+    }
+
+    // Pre-tonic initial syllables (bɔ̃- = span 1, mɛʁ- = span 3): steady around +0.3 st
+    for (const initIdx of [1, 3]) {
+      const midSt =
+        frPlan.spans[initIdx].samples[Math.floor(frPlan.spans[initIdx].samples.length / 2)]
+          .semitones;
+      assert.ok(
+        midSt >= 0.15 && midSt <= 0.45,
+        `Expected steady +0.3 st pre-tonic baseline on span ${initIdx}, got ${midSt.toFixed(2)} st`
+      );
+    }
+
+    // Utterance-final syllable (-si = span 4): arches near +1.4 st then settles near -1.2 st
+    const finalSpan = frPlan.spans[4];
+    const finalSts = finalSpan.samples.map((s) => s.semitones);
+    const archPeakSt = Math.max(...finalSts);
+    const finalEndSt = finalSts[finalSts.length - 1];
+    assert.ok(
+      archPeakSt >= 1.2 && archPeakSt <= 1.6,
+      `Expected utterance-final oxytonic arch peak ~ +1.4 st, got ${archPeakSt.toFixed(2)} st`
+    );
+    assert.ok(
+      finalEndSt >= -1.45 && finalEndSt <= -1.0,
+      `Expected utterance-final cadence fall ~ -1.2 st, got ${finalEndSt.toFixed(2)} st`
     );
   });
 });

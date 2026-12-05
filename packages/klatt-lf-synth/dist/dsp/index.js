@@ -650,7 +650,7 @@ export function synthesizeFromPlan(plan, options = {}) {
             }
             if (ah > 1e-4) {
                 const adductFrac = clamp((av - 0.24) / 0.38, 0.0, 1.0);
-                const rdAbduct = clamp((rdArr[i] - 1.28) / 0.55, 0.0, 0.65);
+                const rdAbduct = clamp((rdArr[i] - 1.32) / 0.60, 0.0, 0.16);
                 const adductGate = 1.0 - (0.985 - rdAbduct) * adductFrac;
                 const ahScale = ah * 0.42 * srcRefRms * adductGate * f1ScaleComp * glottalMod50[i];
                 excitation += ahScale * aspRaw[i] * aspNorm;

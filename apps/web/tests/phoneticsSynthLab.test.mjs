@@ -732,11 +732,11 @@ test('v0.5.0 universal IPA & X-SAMPA adaptation: presets, f0Scale, ground truth 
   assert.equal(getLanguageF0RefBase('ipa', 'female'), 225);
   assert.equal(getLanguageF0RefBase('ipa', 'male'), 132);
 
-  // 2. IPA preset pack (5 groups, 16 presets) and vowel table (.f format)
+  // 2. IPA preset pack (5 groups, 19 presets) and vowel table (.f format)
   const ipaPack = getLanguagePresets('ipa');
   assert.equal(ipaPack.presets.length, 5);
   const totalIpaPresets = ipaPack.presets.reduce((acc, g) => acc + g.items.length, 0);
-  assert.equal(totalIpaPresets, 16);
+  assert.equal(totalIpaPresets, 19);
   for (const grp of ipaPack.presets) {
     for (const item of grp.items) {
       assert.ok(extractPresetInput(item, 'ipa').length > 0);

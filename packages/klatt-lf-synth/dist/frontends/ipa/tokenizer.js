@@ -987,6 +987,7 @@ function scanWordAtoms(word) {
     }
     return out;
 }
+const UVULAR_RHOTIC_PRE_BASES = new Set(['p', 'b', 't', 'd', 'k', 'ɡ', 'f', 'v']);
 function isValidComplexOnset(cluster) {
     const n = cluster.length;
     if (n === 0)
@@ -1005,7 +1006,8 @@ function isValidComplexOnset(cluster) {
         const isC1Approximant = c1.category === 'glide' ||
             c1.category === 'liquid' ||
             c1.category === 'tap' ||
-            c1.category === 'trill';
+            c1.category === 'trill' ||
+            (c1.base === 'ʁ' && UVULAR_RHOTIC_PRE_BASES.has(c0.base));
         if (isC0Obstruent && isC1Approximant) {
             // Cross-linguistically disallowed alveolar stop + lateral onset (*tl-, *dl-)
             if ((c0.base === 't' || c0.base === 'd') && c1.base === 'l') {
@@ -1013,8 +1015,8 @@ function isValidComplexOnset(cluster) {
             }
             return true;
         }
-        // Nasal / liquid + palatal/labial glide (mj, nj, lj, nw, lw)
-        if ((c0.category === 'nasal' || c0.category === 'liquid') &&
+        // Nasal / liquid / uvular rhotic + palatal/labial glide (mj, nj, lj, lɥ, mɥ, ʁw, nw, lw)
+        if ((c0.category === 'nasal' || c0.category === 'liquid' || c0.base === 'ʁ') &&
             MEDIAL_GLIDE_BASES.has(c1.base)) {
             return true;
         }
@@ -1032,8 +1034,21 @@ function isValidComplexOnset(cluster) {
         const isApproximant = c2.category === 'glide' ||
             c2.category === 'liquid' ||
             c2.category === 'tap' ||
-            c2.category === 'trill';
-        return isSibilant && isVoicelessStop && isApproximant;
+            c2.category === 'trill' ||
+            c2.base === 'ʁ';
+        if (isSibilant && isVoicelessStop && isApproximant) {
+            return true;
+        }
+        // French/Romance obstruent + liquid/rhotic + medial glide (e.g. plɥi, bʁɥi, tʁwa)
+        const isC0Obstruent = (c0.category === 'stop' || c0.category === 'fricative') && c0.base !== 'ʔ';
+        const isC1LiquidOrRhotic = c1.category === 'liquid' ||
+            c1.category === 'tap' ||
+            c1.category === 'trill' ||
+            (c1.base === 'ʁ' && UVULAR_RHOTIC_PRE_BASES.has(c0.base));
+        if (isC0Obstruent && isC1LiquidOrRhotic && MEDIAL_GLIDE_BASES.has(c2.base)) {
+            return true;
+        }
+        return false;
     }
     return false;
 }
@@ -1755,62 +1770,62 @@ function splitTopLevelPieces(normalized) {
             const nextSpace = i + 1 >= cps.length || /\s/.test(cps[i + 1]);
             flushWord();
             if (prevSpace && nextSpace && pieces.length > 0 && i + 1 < cps.length) {
-                pieces.push({ kind: 'pause', raw: '/', boundary: 'minor', durationSec: 0.1 });
+                pieces.push({ kind: 'pause', raw: '/', boundary: 'minor', durationSec: 0.18 });
             }
             i += 1;
             continue;
         }
         if (ch === '‖') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: '‖', boundary: 'major', durationSec: 0.24 });
+            pieces.push({ kind: 'pause', raw: '‖', boundary: 'major', durationSec: 0.30 });
             i += 1;
             continue;
         }
         if (ch === '|') {
             flushWord();
             if (cps[i + 1] === '|') {
-                pieces.push({ kind: 'pause', raw: '||', boundary: 'major', durationSec: 0.24 });
+                pieces.push({ kind: 'pause', raw: '||', boundary: 'major', durationSec: 0.30 });
                 i += 2;
             }
             else {
-                pieces.push({ kind: 'pause', raw: '|', boundary: 'minor', durationSec: 0.1 });
+                pieces.push({ kind: 'pause', raw: '|', boundary: 'minor', durationSec: 0.18 });
                 i += 1;
             }
             continue;
         }
         if (ch === '↗') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: '↗', boundary: 'question', durationSec: 0.22 });
+            pieces.push({ kind: 'pause', raw: '↗', boundary: 'question', durationSec: 0.26 });
             i += 1;
             continue;
         }
         if (ch === '↘') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: '↘', boundary: 'major', durationSec: 0.22 });
+            pieces.push({ kind: 'pause', raw: '↘', boundary: 'major', durationSec: 0.30 });
             i += 1;
             continue;
         }
         if (ch === ',' || ch === '，' || ch === '、' || ch === ';' || ch === '；') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: ch, boundary: 'minor', durationSec: 0.1 });
+            pieces.push({ kind: 'pause', raw: ch, boundary: 'minor', durationSec: 0.18 });
             i += 1;
             continue;
         }
         if (ch === '?' || ch === '？') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: ch, boundary: 'question', durationSec: 0.22 });
+            pieces.push({ kind: 'pause', raw: ch, boundary: 'question', durationSec: 0.26 });
             i += 1;
             continue;
         }
         if (ch === '!' || ch === '！') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: ch, boundary: 'exclamation', durationSec: 0.22 });
+            pieces.push({ kind: 'pause', raw: ch, boundary: 'exclamation', durationSec: 0.26 });
             i += 1;
             continue;
         }
         if (ch === '。') {
             flushWord();
-            pieces.push({ kind: 'pause', raw: ch, boundary: 'major', durationSec: 0.24 });
+            pieces.push({ kind: 'pause', raw: ch, boundary: 'major', durationSec: 0.30 });
             i += 1;
             continue;
         }
@@ -1820,7 +1835,7 @@ function splitTopLevelPieces(normalized) {
             const nextEndOrSpace = i + 1 >= cps.length || /\s/.test(cps[i + 1]);
             if (prevSpace && nextEndOrSpace) {
                 flushWord();
-                pieces.push({ kind: 'pause', raw: '.', boundary: 'major', durationSec: 0.24 });
+                pieces.push({ kind: 'pause', raw: '.', boundary: 'major', durationSec: 0.30 });
                 i += 1;
                 continue;
             }

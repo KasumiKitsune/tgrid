@@ -163,8 +163,13 @@ function glideSegToVowelTarget(
     };
   }
   if (seg.base === 'ɥ') {
+    const yBase = resolveIpaVowelTarget({ ...seg, base: 'y', category: 'vowel' }, voice, vtScale);
+    const yuSpec = resolveIpaConsonantSpec(seg, voice, vtScale);
     return {
-      target: resolveIpaVowelTarget({ ...seg, base: 'y', category: 'vowel' }, voice, vtScale),
+      target: {
+        ...yBase,
+        formants: yuSpec.locus,
+      },
       wLat: 0.0,
     };
   }
@@ -496,16 +501,23 @@ export function compileIpaFromTokens(
             : 0.0;
         durSec = closureDur + fricDur + votDur;
       } else if (sp.category === 'fricative') {
-        fricDur = Math.max(0.35 * sp.fricSec, sp.fricSec * effConsScale);
+        fricDur =
+          sp.base === 'ɦ'
+            ? clamp(sp.fricSec * effConsScale, 0.036, 0.055)
+            : Math.max(0.35 * sp.fricSec, sp.fricSec * effConsScale);
         durSec = fricDur;
       } else if (sp.category === 'trill') {
-        // Guarantee at least 2 full ~26 Hz contact-opening cycles
-        const minTrill = 2.0 / Math.max(20.0, sp.trillRateHz || 26.0);
+        // Guarantee 3 crisp alveolar taps (~96-112 ms at normal speed)
+        const minTrill =
+          speed <= 1.15
+            ? 0.098
+            : Math.max(0.35 * sp.holdSec, 2.0 / Math.max(22.0, sp.trillRateHz || 28.0));
         durSec = Math.max(minTrill, sp.holdSec * Math.max(0.55, effConsScale));
       } else if (sp.category === 'tap') {
-        durSec = clamp(sp.holdSec * clamp(consSpeedMul, 0.72, 1.15), 0.015, 0.028);
+        durSec = clamp(sp.holdSec * clamp(consSpeedMul, 0.72, 1.15), 0.020, 0.032);
       } else {
-        durSec = Math.max(0.35 * sp.holdSec, sp.holdSec * effConsScale);
+        const rawHold = Math.max(0.35 * sp.holdSec, sp.holdSec * effConsScale);
+        durSec = sp.base === 'ɥ' && speed <= 1.05 ? Math.max(0.058, rawHold) : rawHold;
       }
 
       onsetItems.push({
@@ -527,13 +539,15 @@ export function compileIpaFromTokens(
       : LAX_SHORT_VOWELS.has(tok.nucleus.base)
         ? 0.148
         : 0.176;
+    const hasLabiopalatalMedial = tok.medial.some((m) => m.base === 'ɥ');
+    const medialBaseAdd = hasLabiopalatalMedial ? 0.048 : 0.0;
     const offglideBaseAdd =
       tok.offglide.length === 0
         ? 0.0
         : tok.offglide.length === 1
           ? 0.044
           : 0.068;
-    let rawVocalicSec = (baseNucSec + offglideBaseAdd) * nucResolved.durationMul;
+    let rawVocalicSec = (baseNucSec + medialBaseAdd + offglideBaseAdd) * nucResolved.durationMul;
 
     if (isChecked) {
       rawVocalicSec *= 0.52; // Checked rhyme shortened to 52% (within 48%–56%)
@@ -555,8 +569,16 @@ export function compileIpaFromTokens(
     const vocalicNodes: ResolvedVocalicNode[] = [];
     let remVocDur = totalVocalicDur;
     if (medialResolved.length > 0) {
-      const medShare = clamp(0.22 * medialResolved.length, 0.18, 0.34);
-      const medTotal = totalVocalicDur * medShare;
+      const medShare = clamp(
+        (hasLabiopalatalMedial ? 0.30 : 0.22) * medialResolved.length,
+        0.18,
+        0.42
+      );
+      const minMedTotal =
+        hasLabiopalatalMedial && !isChecked
+          ? Math.min(totalVocalicDur * 0.45, Math.max(0.059 * vowelSpeedMul, 0.059))
+          : 0.0;
+      const medTotal = Math.max(minMedTotal, totalVocalicDur * medShare);
       const perMed = medTotal / medialResolved.length;
       for (let m = 0; m < medialResolved.length; m++) {
         vocalicNodes.push({
@@ -631,10 +653,13 @@ export function compileIpaFromTokens(
         const prosMul = isChecked ? 0.62 : isNeutral ? 0.68 : isPhraseFinal ? 1.12 : 1.0;
         durSec = Math.max(0.35 * baseHold, baseHold * prosMul * consSpeedMul * codaClusterScale);
       } else if (sp.category === 'trill') {
-        const minTrill = 2.0 / Math.max(20.0, sp.trillRateHz || 26.0);
+        const minTrill =
+          speed <= 1.15
+            ? 0.096
+            : Math.max(0.35 * sp.holdSec, 2.0 / Math.max(22.0, sp.trillRateHz || 28.0));
         durSec = Math.max(minTrill, sp.holdSec * Math.max(0.55, consSpeedMul));
       } else if (sp.category === 'tap') {
-        durSec = clamp(sp.holdSec * clamp(consSpeedMul, 0.72, 1.15), 0.015, 0.028);
+        durSec = clamp(sp.holdSec * clamp(consSpeedMul, 0.72, 1.15), 0.020, 0.032);
       } else if (sp.category === 'stop') {
         const clos = Math.max(0.022, sp.closureSec * 0.85 * consSpeedMul * codaClusterScale);
         durSec = clos + sp.burstSec + 0.012;
@@ -988,72 +1013,135 @@ export function compileIpaFromTokens(
     t0: number,
     t1: number,
     spec: IpaConsonantAcousticSpec,
+    nextTargetForm: IpaFormantQuad,
     evalF0At: (t: number) => { f0Hz: number; tiltDb: number; ampMul: number }
   ): void => {
-    const dur = t1 - t0;
-    const rate = Math.max(20.0, spec.trillRateHz || 26.0);
-    const nTaps = clamp(Math.round(dur * rate), 2, 4);
-    const period = dur / nTaps;
+    const dur = Math.max(0.036, t1 - t0);
+    // Fixed 3 crisp tongue-tip contacts (~28 Hz) for alveolar [r] at normal durations; 2-3 for [ʀ, ʙ]
+    const nTaps = spec.base === 'r' ? (dur >= 0.076 ? 3 : 2) : dur >= 0.092 ? 3 : 2;
+    const closDur = clamp(0.012 * (dur / 0.104), 0.0085, 0.0125);
+    const openTotal = Math.max(0.016, dur - nTaps * closDur);
+    const leadOpen = nTaps === 3 ? openTotal * 0.16 : openTotal * 0.22;
+    const tailOpen = nTaps === 3 ? openTotal * 0.18 : openTotal * 0.26;
+    const interOpen =
+      nTaps > 1 ? (openTotal - leadOpen - tailOpen) / (nTaps - 1) : 0.0;
+
+    const openF1 = Math.max(spec.locus[0] + 125.0, 0.35 * spec.locus[0] + 0.65 * nextTargetForm[0]);
+    const openForm: IpaFormantQuad = [
+      openF1,
+      0.62 * spec.locus[1] + 0.38 * nextTargetForm[1],
+      0.75 * spec.locus[2] + 0.25 * nextTargetForm[2],
+      spec.locus[3],
+    ];
+    const closForm: IpaFormantQuad = [
+      Math.max(220.0, spec.locus[0] - 45.0),
+      spec.locus[1],
+      spec.locus[2],
+      spec.locus[3],
+    ];
 
     landmarks.push(t0);
+    // Initial voiced open phase before Tap 1 so vocal folds sustain full vibration (av ~ 0.78-0.82)
+    const tLeadMid = t0 + Math.max(0.002, 0.5 * leadOpen);
+    const pLead = evalF0At(tLeadMid);
+    pushKnot(tLeadMid, {
+      f0: pLead.f0Hz,
+      av: 0.79 * pLead.ampMul,
+      ah: 0.0,
+      rd: baseRd + spec.onsetRdDelta,
+      tiltDb: pLead.tiltDb,
+      voicedStop: 0.0,
+      formants: openForm,
+    });
+
+    let cur = t0 + leadOpen;
+    // Deep, crisp contact valleys (voicedStop = 0.06, NOT [d]-like heavy voice-bar!) so 3 tongue rolls pop cleanly
+    const vStopVal = 0.06;
+
     for (let k = 0; k < nTaps; k++) {
-      const cStart = t0 + k * period;
-      const tOpen1 = cStart + 0.18 * period;
-      const tDip = cStart + 0.52 * period;
-      const tOpen2 = cStart + 0.86 * period;
+      const cStart = cur;
+      const cEnd = Math.min(t1 - 0.004, cStart + closDur);
+      const cMid = 0.5 * (cStart + cEnd);
+      stopClosures.push({ start: cStart, end: cEnd });
+      landmarks.push(cStart, cMid, cEnd);
 
-      const p1 = evalF0At(tOpen1);
-      const pDip = evalF0At(tDip);
-      const p2 = evalF0At(tOpen2);
-
-      const openForm1: IpaFormantQuad = [
-        spec.locus[0] + 24.0,
-        spec.locus[1],
-        spec.locus[2],
-        spec.locus[3],
-      ];
-      const dipForm: IpaFormantQuad = [
-        Math.max(195.0, spec.locus[0] - 80.0),
-        spec.locus[1] * 0.97,
-        spec.locus[2],
-        spec.locus[3],
-      ];
-      const openForm2: IpaFormantQuad = [
-        spec.locus[0] + 30.0,
-        spec.locus[1],
-        spec.locus[2],
-        spec.locus[3],
-      ];
-
-      pushKnot(tOpen1, {
-        f0: p1.f0Hz,
-        av: 0.78 * p1.ampMul,
-        ah: 0.06,
-        rd: baseRd + spec.onsetRdDelta,
-        tiltDb: p1.tiltDb,
-        formants: openForm1,
-      });
-      landmarks.push(tDip);
-      pushKnot(tDip, {
-        f0: pDip.f0Hz,
-        av: 0.18 * pDip.ampMul,
+      const pClos = evalF0At(cMid);
+      pushKnot(cMid, {
+        f0: pClos.f0Hz,
+        av: 0.76 * pClos.ampMul,
         ah: 0.0,
-        rd: baseRd - 0.05,
-        tiltDb: pDip.tiltDb + 1.5,
-        voicedStop: 0.35,
-        formants: dipForm,
+        rd: baseRd - 0.02,
+        tiltDb: pClos.tiltDb + 0.6,
+        voicedStop: vStopVal,
+        formants: closForm,
       });
-      landmarks.push(tOpen2);
-      pushKnot(tOpen2, {
-        f0: p2.f0Hz,
-        av: 0.80 * p2.ampMul,
-        ah: 0.08,
+
+      const openSpan = k < nTaps - 1 ? interOpen : tailOpen;
+      const tOpenMid = cEnd + Math.max(0.002, 0.52 * openSpan);
+      const pOpen = evalF0At(tOpenMid);
+      const outForm =
+        k === nTaps - 1
+          ? blendIpaFormants(openForm, nextTargetForm, 0.58)
+          : blendIpaFormants(openForm, nextTargetForm, 0.35);
+      pushKnot(Math.min(t1 - 0.0008, tOpenMid), {
+        f0: pOpen.f0Hz,
+        av: 0.88 * pOpen.ampMul,
+        ah: 0.015,
         rd: baseRd + spec.onsetRdDelta,
-        tiltDb: p2.tiltDb,
-        formants: openForm2,
+        tiltDb: pOpen.tiltDb - 0.4,
+        voicedStop: 0.0,
+        formants: outForm,
       });
+
+      cur = cEnd + openSpan;
     }
     landmarks.push(t1);
+  };
+
+  const emitTapTrajectory = (
+    t0: number,
+    t1: number,
+    spec: IpaConsonantAcousticSpec,
+    entryForm: IpaFormantQuad,
+    exitForm: IpaFormantQuad,
+    f0Hz: number,
+    ampMul: number,
+    startVoiced: boolean
+  ): void => {
+    const dur = Math.max(0.016, t1 - t0);
+    const tMid = 0.5 * (t0 + t1);
+    const halfClos = Math.min(0.0052, dur * 0.22);
+    const closStart = tMid - halfClos;
+    const closEnd = tMid + halfClos;
+
+    stopClosures.push({ start: closStart, end: closEnd });
+    landmarks.push(t0, closStart, tMid, closEnd, t1);
+
+    pushKnot(t0 + 0.001, {
+      f0: f0Hz,
+      av: (startVoiced ? 0.76 : 0.70) * ampMul,
+      ah: 0.0,
+      rd: baseRd,
+      voicedStop: 0.0,
+      formants: blendIpaFormants(entryForm, spec.locus, 0.55),
+    });
+    pushKnot(tMid, {
+      f0: f0Hz,
+      av: 0.76 * ampMul,
+      ah: 0.0,
+      rd: baseRd - 0.02,
+      // Light alveolar flick (0.14), NEVER 0.82 voiced plosive [d]!
+      voicedStop: 0.14,
+      formants: spec.locus,
+    });
+    pushKnot(t1 - 0.001, {
+      f0: f0Hz,
+      av: 0.78 * ampMul,
+      ah: 0.01,
+      rd: baseRd,
+      voicedStop: 0.0,
+      formants: blendIpaFormants(spec.locus, exitForm, 0.55),
+    });
   };
 
   for (let pIdx = 0; pIdx < planned.length; pIdx++) {
@@ -1156,8 +1244,8 @@ export function compileIpaFromTokens(
             f0: f0Onset,
             av: 0.0,
             ah: 0.0,
-            rd: 0.72,
-            creak: 0.38,
+            rd: 0.74,
+            creak: 0.04,
             formants: nextTargetForm,
           });
           pushKnot(tC1 - 0.001, {
@@ -1165,7 +1253,7 @@ export function compileIpaFromTokens(
             av: 0.0,
             ah: 0.0,
             rd: 0.76,
-            creak: 0.42,
+            creak: 0.04,
             formants: nextTargetForm,
           });
           landmarks.push(tC1);
@@ -1201,12 +1289,20 @@ export function compileIpaFromTokens(
           landmarks.push(tOralStart);
           stopClosures.push({ start: tOralStart, end: tRelease });
 
-          const barAv = sp.voiced ? sp.voiceBarAv * cPros0.ampMul : 0.0;
+          const rawBarAv =
+            sp.voiced && sp.phonation === 'breathy'
+              ? tok.wordInitial
+                ? 0.0
+                : prevEndedVoiced
+                  ? 0.16
+                  : sp.voiceBarAv
+              : sp.voiceBarAv;
+          const barAv = sp.voiced ? rawBarAv * cPros0.ampMul : 0.0;
           pushKnot(tOralStart + 0.002, {
             f0: f0Onset,
             av: barAv,
             ah: 0.0,
-            rd: baseRd + (sp.voiced ? -0.02 : 0.16),
+            rd: baseRd + (sp.voiced ? (sp.phonation === 'breathy' ? 0.08 : -0.02) : 0.16),
             voicedStop: sp.voicedStop,
             wNas: 0.0,
             formants: coartLocus,
@@ -1215,7 +1311,7 @@ export function compileIpaFromTokens(
             f0: f0Onset,
             av: barAv,
             ah: 0.0,
-            rd: baseRd + (sp.voiced ? -0.02 : 0.18),
+            rd: baseRd + (sp.voiced ? (sp.phonation === 'breathy' ? 0.12 : -0.02) : 0.18),
             voicedStop: sp.voicedStop,
             wNas: 0.0,
             formants: coartLocus,
@@ -1230,7 +1326,14 @@ export function compileIpaFromTokens(
               tRelease + oItem.burstDur,
               sp,
               sp.burstAmp,
-              { burstPeakMul: sp.phonation === 'aspirated' ? 1.18 : 0.88 }
+              {
+                burstPeakMul:
+                  sp.phonation === 'aspirated'
+                    ? 1.18
+                    : sp.phonation === 'breathy'
+                      ? 0.96
+                      : 0.88,
+              }
             );
             addEvent(tRelease, '塞音除阻', `${oItem.seg.raw} 爆破冲直条`);
           }
@@ -1238,22 +1341,16 @@ export function compileIpaFromTokens(
           if (oItem.votDur > 0.002) {
             const tBurstEnd = Math.min(tC1 - 0.001, tRelease + oItem.burstDur);
             if (sp.phonation === 'breathy' && sp.voiced) {
-              // 4th way: Wu/Hindi voiced breathy aspiration [bʱ, dʱ, ɡʱ]
-              pushConsonantTurbulence(
-                'fricative',
-                'fricative',
-                tBurstEnd,
-                tC1,
-                sp,
-                sp.fricAmp,
-                { attackMs: 4.0, releaseMs: 14.0 }
-              );
+              // 4th way: Wu slack / murmured [bʱ, dʱ, ɡʱ] — pure LF open-quotient softening (rd = baseRd + 0.38),
+              // ultra-restrained homorganic breath (ah: 0.10 -> 0.04 -> 0.0), tiltDb +2.2, ZERO parallel fricative!
               const tMidBreathy = 0.5 * (tRelease + tC1);
+              const slackRd = baseRd + sp.onsetRdDelta;
               pushKnot(tRelease + 0.002, {
                 f0: f0Onset,
                 av: sp.holdAv * cPros0.ampMul,
-                ah: sp.ahLevel,
-                rd: baseRd + sp.onsetRdDelta,
+                ah: Math.min(0.10, sp.ahLevel),
+                rd: slackRd,
+                tiltDb: nucProsStart.tiltDb + 2.2,
                 voicedStop: 0.0,
                 formants: coartLocus,
               });
@@ -1263,10 +1360,11 @@ export function compileIpaFromTokens(
                   48.0,
                   960.0
                 ),
-                av: (sp.holdAv + 0.12) * cPros0.ampMul,
-                ah: sp.ahLevel * 0.88,
-                rd: baseRd + sp.onsetRdDelta * 0.85,
-                formants: blendIpaFormants(coartLocus, nextTargetForm, 0.45),
+                av: 0.64 * cPros0.ampMul,
+                ah: 0.04,
+                rd: slackRd,
+                tiltDb: nucProsStart.tiltDb + 2.2,
+                formants: blendIpaFormants(coartLocus, nextTargetForm, 0.68),
               });
               pushKnot(tC1 - 0.001, {
                 f0: clamp(
@@ -1274,10 +1372,11 @@ export function compileIpaFromTokens(
                   48.0,
                   960.0
                 ),
-                av: 0.68 * cPros0.ampMul,
-                ah: sp.ahLevel * 0.45,
-                rd: baseRd + sp.onsetRdDelta * 0.55,
-                formants: blendIpaFormants(coartLocus, nextTargetForm, 0.72),
+                av: 0.74 * cPros0.ampMul,
+                ah: 0.0,
+                rd: baseRd + sp.onsetRdDelta * 0.85,
+                tiltDb: nucProsStart.tiltDb + 1.8,
+                formants: blendIpaFormants(coartLocus, nextTargetForm, 0.88),
               });
             } else if (sp.phonation === 'aspirated') {
               // 2nd way: Voiceless aspirated [pʰ, tʰ, kʰ]
@@ -1341,12 +1440,20 @@ export function compileIpaFromTokens(
         landmarks.push(tC0);
         stopClosures.push({ start: tC0, end: tRelease });
 
-        const barAv = sp.voiced ? sp.voiceBarAv * cPros0.ampMul : 0.0;
+        const rawAffBarAv =
+          sp.voiced && sp.phonation === 'breathy'
+            ? tok.wordInitial
+              ? 0.0
+              : prevEndedVoiced
+                ? 0.16
+                : sp.voiceBarAv
+            : sp.voiceBarAv;
+        const barAv = sp.voiced ? rawAffBarAv * cPros0.ampMul : 0.0;
         pushKnot(tC0 + 0.002, {
           f0: f0Onset,
           av: barAv,
           ah: 0.0,
-          rd: baseRd + (sp.voiced ? -0.02 : 0.16),
+          rd: baseRd + (sp.voiced ? (sp.phonation === 'breathy' ? 0.08 : -0.02) : 0.16),
           voicedStop: sp.voicedStop,
           formants: coartLocus,
         });
@@ -1354,7 +1461,7 @@ export function compileIpaFromTokens(
           f0: f0Onset,
           av: barAv,
           ah: 0.0,
-          rd: baseRd + (sp.voiced ? -0.02 : 0.18),
+          rd: baseRd + (sp.voiced ? (sp.phonation === 'breathy' ? 0.12 : -0.02) : 0.18),
           voicedStop: sp.voicedStop,
           formants: coartLocus,
         });
@@ -1364,27 +1471,28 @@ export function compileIpaFromTokens(
         const isBreathyAff = sp.phonation === 'breathy' && sp.voiced;
         const turbEnd = isAspAff
           ? Math.min(tC1, tFricEnd + oItem.votDur * 0.45)
-          : isBreathyAff
-            ? Math.min(tC1, tFricEnd + oItem.votDur * 0.65)
-            : tFricEnd;
+          : tFricEnd;
         pushConsonantTurbulence(
           'affricate',
           isAspAff ? 'affricate_asp' : 'affricate_unasp',
           tRelease,
           turbEnd,
           sp,
-          sp.fricAmp
+          sp.fricAmp,
+          isBreathyAff ? { endFloor: 0.44 } : {}
         );
         addEvent(tRelease, '塞擦除阻', `${oItem.seg.raw} 塞擦乱流起始`);
 
         if (isBreathyAff) {
+          // Keep oral constriction narrow & moderate av during sibilant release so [dzʱ, dʑʱ] never blurs into [j]!
           pushKnot(tRelease + 0.003, {
             f0: f0Onset,
-            av: sp.holdAv * cPros0.ampMul,
-            ah: sp.ahLevel * 0.72,
+            av: 0.30 * cPros0.ampMul,
+            ah: Math.min(0.09, sp.ahLevel),
             rd: baseRd + sp.onsetRdDelta,
+            tiltDb: nucProsStart.tiltDb + 1.8,
             voicedStop: 0.0,
-            formants: coartLocus,
+            formants: sp.locus,
           });
           pushKnot(tFricEnd, {
             f0: clamp(
@@ -1392,10 +1500,11 @@ export function compileIpaFromTokens(
               48.0,
               960.0
             ),
-            av: (sp.holdAv + 0.10) * cPros0.ampMul,
-            ah: sp.ahLevel,
-            rd: baseRd + sp.onsetRdDelta * 0.85,
-            formants: blendIpaFormants(coartLocus, nextTargetForm, 0.45),
+            av: 0.52 * cPros0.ampMul,
+            ah: 0.05,
+            rd: baseRd + sp.onsetRdDelta,
+            tiltDb: nucProsStart.tiltDb + 2.0,
+            formants: blendIpaFormants(sp.locus, nextTargetForm, 0.45),
           });
           pushKnot(tC1 - 0.001, {
             f0: clamp(
@@ -1403,10 +1512,11 @@ export function compileIpaFromTokens(
               48.0,
               960.0
             ),
-            av: 0.68 * cPros0.ampMul,
-            ah: sp.ahLevel * 0.45,
-            rd: baseRd + sp.onsetRdDelta * 0.55,
-            formants: blendIpaFormants(coartLocus, nextTargetForm, 0.75),
+            av: 0.74 * cPros0.ampMul,
+            ah: 0.0,
+            rd: baseRd + sp.onsetRdDelta * 0.80,
+            tiltDb: nucProsStart.tiltDb + 1.5,
+            formants: blendIpaFormants(coartLocus, nextTargetForm, 0.80),
           });
         } else if (isAspAff) {
           pushKnot(tRelease + 0.003, {
@@ -1451,52 +1561,117 @@ export function compileIpaFromTokens(
         landmarks.push(tC1);
       } else if (sp.category === 'fricative') {
         landmarks.push(tC0);
-        pushConsonantTurbulence(
-          'fricative',
-          sp.useJetModel ? 'fricative_sib' : 'fricative',
-          tC0,
-          tC1,
-          sp,
-          sp.fricAmp,
-          { attackMs: 22.0, releaseMs: 20.0 }
-        );
         addEvent(tC0, '擦音起始', `${oItem.seg.raw} 擦音段`);
+        const firstVocBw = pSyl.vocalicNodes[0]!.target.bandwidths;
 
-        const fricAv = sp.voiced ? sp.holdAv * cPros0.ampMul : 0.0;
-        pushKnot(tC0 + 0.003, {
-          f0: f0Onset,
-          av: fricAv,
-          ah: sp.ahLevel,
-          rd: baseRd + sp.onsetRdDelta,
-          wLat: sp.wLat,
-          wNas: sp.wNas,
-          nasZeroHz: sp.nasZeroHz,
-          formants: coartLocus,
-        });
-        pushKnot(tC0 + oItem.durSec * 0.65, {
-          f0: f0Onset,
-          av: fricAv,
-          ah: sp.ahLevel,
-          rd: baseRd + sp.onsetRdDelta,
-          wLat: sp.wLat,
-          wNas: sp.wNas,
-          nasZeroHz: sp.nasZeroHz,
-          formants: blendIpaFormants(coartLocus, nextTargetForm, 0.35),
-        });
-        pushKnot(tC1 - 0.001, {
-          f0: f0Onset,
-          av: fricAv,
-          ah: sp.ahLevel * 0.45,
-          rd: baseRd + sp.onsetRdDelta * 0.7,
-          wLat: sp.wLat * 0.5,
-          wNas: sp.wNas * 0.4,
-          nasZeroHz: sp.nasZeroHz,
-          formants: blendIpaFormants(coartLocus, nextTargetForm, 0.65),
-        });
+        if (sp.base === 'ɦ') {
+          // Pure cascade homorganic breathy glottal glide-in (0 parallel consonant noise!)
+          landmarks.push(tC0 + oItem.durSec * 0.32);
+          const nGlotSteps = 5;
+          for (let gs = 0; gs <= nGlotSteps; gs++) {
+            const u = gs / nGlotSteps;
+            const cs = cosSmooth(u);
+            const riseU = u <= 0.32 ? 0.0 : cosSmooth((u - 0.32) / 0.68);
+            const tt = tC0 + 0.0015 + u * Math.max(0.002, oItem.durSec - 0.0025);
+            const pr = evalProsodyForSyllable(pSyl, sylSeqIdx, tt);
+            const f0G = clamp(
+              pr.f0Hz * Math.pow(2.0, (sp.f0PerturbSt * (1.0 - 0.65 * cs)) / 12.0),
+              48.0,
+              960.0
+            );
+            const avG = (0.35 + (0.72 - 0.35) * riseU) * pr.ampMul;
+            const rdG = baseRd + 0.34 + (0.12 - 0.34) * cs;
+            const ahG = 0.08 + (0.02 - 0.08) * cs;
+            const guardedNext = applyVowelHighPitchF1Guard(nextTargetForm, f0G, avG);
+            pushKnot(tt, {
+              f0: f0G,
+              av: avG,
+              ah: ahG,
+              rd: rdG,
+              tiltDb: pr.tiltDb + 2.0 * (1.0 - 0.45 * cs),
+              formants: guardedNext,
+              bandwidths: firstVocBw,
+            });
+          }
+        } else if (sp.base === 'h') {
+          // Pure cascade homorganic voiceless glottal aspiration (ah = 0.24, 0 parallel scraping noise!)
+          const hForm = applyVowelHighPitchF1Guard(nextTargetForm, nucProsStart.f0Hz, 0.5);
+          pushKnot(tC0 + 0.002, {
+            f0: f0Onset,
+            av: prevEndedVoiced ? 0.12 * cPros0.ampMul : 0.0,
+            ah: sp.ahLevel,
+            rd: baseRd + 0.24,
+            tiltDb: nucProsStart.tiltDb + 1.2,
+            formants: hForm,
+            bandwidths: firstVocBw,
+          });
+          pushKnot(tC0 + oItem.durSec * 0.62, {
+            f0: nucProsStart.f0Hz,
+            av: 0.0,
+            ah: sp.ahLevel * 0.90,
+            rd: baseRd + 0.22,
+            tiltDb: nucProsStart.tiltDb + 1.0,
+            formants: hForm,
+            bandwidths: firstVocBw,
+          });
+          pushKnot(tC1 - 0.001, {
+            f0: nucProsStart.f0Hz,
+            av: 0.18 * cPros0.ampMul,
+            ah: sp.ahLevel * 0.35,
+            rd: baseRd + 0.14,
+            tiltDb: nucProsStart.tiltDb + 0.6,
+            formants: hForm,
+            bandwidths: firstVocBw,
+          });
+        } else {
+          if (sp.fricAmp > 1e-4) {
+            pushConsonantTurbulence(
+              'fricative',
+              sp.useJetModel ? 'fricative_sib' : 'fricative',
+              tC0,
+              tC1,
+              sp,
+              sp.fricAmp,
+              { attackMs: 22.0, releaseMs: 20.0 }
+            );
+          }
+
+          const fricAv = sp.voiced ? sp.holdAv * cPros0.ampMul : 0.0;
+          pushKnot(tC0 + 0.003, {
+            f0: f0Onset,
+            av: fricAv,
+            ah: sp.ahLevel,
+            rd: baseRd + sp.onsetRdDelta,
+            wLat: sp.wLat,
+            wNas: sp.wNas,
+            nasZeroHz: sp.nasZeroHz,
+            formants: coartLocus,
+          });
+          pushKnot(tC0 + oItem.durSec * 0.65, {
+            f0: f0Onset,
+            av: fricAv,
+            ah: sp.ahLevel,
+            rd: baseRd + sp.onsetRdDelta,
+            wLat: sp.wLat,
+            wNas: sp.wNas,
+            nasZeroHz: sp.nasZeroHz,
+            formants: blendIpaFormants(coartLocus, nextTargetForm, 0.35),
+          });
+          pushKnot(tC1 - 0.001, {
+            f0: f0Onset,
+            av: fricAv,
+            ah: sp.ahLevel * 0.45,
+            rd: baseRd + sp.onsetRdDelta * 0.7,
+            wLat: sp.wLat * 0.5,
+            wNas: sp.wNas * 0.4,
+            nasZeroHz: sp.nasZeroHz,
+            formants: blendIpaFormants(coartLocus, nextTargetForm, 0.65),
+          });
+        }
         landmarks.push(tC1);
       } else if (sp.category === 'trill') {
         addEvent(tC0, '颤音起始', `${oItem.seg.raw} 多周期拍击`);
-        emitTrillTrajectory(tC0, tC1, sp, (tt) => {
+        emitTrillTrajectory(tC0, tC1, sp, nextTargetForm, (tt) => {
           const pr = evalProsodyForSyllable(pSyl, sylSeqIdx, tt);
           return {
             f0Hz: clamp(pr.f0Hz * Math.pow(2.0, (sp.f0PerturbSt * 0.5) / 12.0), 48.0, 960.0),
@@ -1506,32 +1681,17 @@ export function compileIpaFromTokens(
         });
       } else if (sp.category === 'tap') {
         const tMid = 0.5 * (tC0 + tC1);
-        landmarks.push(tC0);
-        landmarks.push(tMid);
-        landmarks.push(tC1);
         addEvent(tMid, '闪音轻击', `${oItem.seg.raw} 快速弹击`);
-        pushKnot(tC0 + 0.001, {
-          f0: f0Onset,
-          av: (prevEndedVoiced ? 0.68 : 0.45) * cPros0.ampMul,
-          ah: 0.0,
-          rd: baseRd,
-          formants: blendIpaFormants(coartLocus, nextTargetForm, 0.35),
-        });
-        pushKnot(tMid, {
-          f0: f0Onset,
-          av: 0.22 * cPros0.ampMul,
-          ah: 0.0,
-          rd: baseRd - 0.04,
-          voicedStop: 0.42,
-          formants: [Math.max(210.0, coartLocus[0] - 55.0), coartLocus[1], coartLocus[2], coartLocus[3]],
-        });
-        pushKnot(tC1 - 0.001, {
-          f0: f0Onset,
-          av: 0.70 * cPros0.ampMul,
-          ah: 0.04,
-          rd: baseRd,
-          formants: blendIpaFormants(coartLocus, nextTargetForm, 0.55),
-        });
+        emitTapTrajectory(
+          tC0,
+          tC1,
+          sp,
+          prevEndedVoiced ? prevExitFormants : coartLocus,
+          nextTargetForm,
+          f0Onset,
+          cPros0.ampMul,
+          prevEndedVoiced
+        );
       } else {
         // Sonorants: nasals [m, n, ɲ, ŋ, ɴ], liquids [l, ȴ, ʎ, ɹ, ɻ], glides [j, ɥ, w, ʋ, ɰ]
         landmarks.push(tC0);
@@ -1558,7 +1718,7 @@ export function compileIpaFromTokens(
             wNas: sp.wNas * (u > 0.82 ? 1.0 - 0.45 * ((u - 0.82) / 0.18) : 1.0),
             nasZeroHz: sp.nasZeroHz,
             wLat: sp.wLat * (u > 0.80 ? 1.0 - 0.50 * ((u - 0.80) / 0.20) : 1.0),
-            creak: pr.creak,
+            creak: Math.min(0.045, pr.creak * 0.18),
             formants: form,
           });
         }
@@ -1605,16 +1765,39 @@ export function compileIpaFromTokens(
       vCur = t1;
     }
 
-    const lastOnsetSpec =
+    const lastOnsetItem =
       pSyl.onsetItems.length > 0
-        ? pSyl.onsetItems[pSyl.onsetItems.length - 1]!.spec
+        ? pSyl.onsetItems[pSyl.onsetItems.length - 1]!
         : null;
+    const lastOnsetSpec = lastOnsetItem ? lastOnsetItem.spec : null;
+    // Account for formant transition already completed during post-release VOT / affricate release!
+    const postReleaseElapsed = lastOnsetItem
+      ? lastOnsetItem.spec.category === 'stop'
+        ? lastOnsetItem.votDur
+        : lastOnsetItem.spec.category === 'affricate'
+          ? lastOnsetItem.fricDur * 0.55 + lastOnsetItem.votDur
+          : 0.0
+      : 0.0;
+    const remLocusFrac = lastOnsetSpec
+      ? postReleaseElapsed > 0.002
+        ? clamp(1.0 - postReleaseElapsed / Math.max(0.024, lastOnsetSpec.transSec * 1.25), 0.16, 1.0)
+        : 1.0
+      : 0.0;
     const onsetLocusForm: IpaFormantQuad | null =
       lastOnsetSpec && lastOnsetSpec.locusWeight > 0.05
-        ? blendIpaFormants(firstVocForm, lastOnsetSpec.locus, lastOnsetSpec.locusWeight)
+        ? blendIpaFormants(
+            firstVocForm,
+            lastOnsetSpec.locus,
+            lastOnsetSpec.locusWeight * remLocusFrac
+          )
         : null;
+    const firstSpanDur = vSpans[0]!.t1 - vSpans[0]!.t0;
+    const firstIsMedial = vSpans[0]!.node.role === 'medial';
     const onsetTransDur = lastOnsetSpec
-      ? Math.min(vTotal * 0.45, lastOnsetSpec.transSec)
+      ? Math.min(
+          firstIsMedial ? firstSpanDur * 0.36 : vTotal * 0.45,
+          Math.max(0.012, lastOnsetSpec.transSec * remLocusFrac)
+        )
       : 0.0;
 
     const firstCoda = pSyl.codaItems.length > 0 ? pSyl.codaItems[0]! : null;
@@ -1622,6 +1805,15 @@ export function compileIpaFromTokens(
     const hasLateralCoda = Boolean(firstCoda && firstCoda.spec.wLat >= 0.55);
     const hasUnrelStopCoda = Boolean(firstCoda && firstCoda.isUnreleasedStop);
     const hasGlottalCoda = Boolean(firstCoda && firstCoda.isGlottalStop);
+    const glotShutWin = hasGlottalCoda ? Math.min(0.018, vTotal * 0.42) : 0.0;
+    if (hasGlottalCoda && glotShutWin > 0.004) {
+      landmarks.push(vEnd - glotShutWin);
+    }
+
+    const nextAdjacentSyl =
+      !pSyl.isPhraseFinal && pIdx + 1 < planned.length && planned[pIdx + 1]!.kind === 'syllable'
+        ? (planned[pIdx + 1] as PlannedSyllable)
+        : null;
 
     const sampleBaseVocalicAt = (tt: number): {
       formants: IpaFormantQuad;
@@ -1652,9 +1844,12 @@ export function compileIpaFromTokens(
       let ahM = cur.node.target.ahMin;
       let crM = cur.node.target.creakMin;
 
-      if (idx + 1 < vSpans.length && localU > 0.45) {
+      const fwdSplit = cur.node.role === 'medial' ? 0.58 : 0.45;
+      const bwdSplit = idx > 0 && vSpans[idx - 1]!.node.role === 'medial' ? 0.34 : 0.45;
+
+      if (idx + 1 < vSpans.length && localU > fwdSplit) {
         const nxt = vSpans[idx + 1]!;
-        const w = cosSmooth((localU - 0.45) / 0.55) * 0.50;
+        const w = cosSmooth((localU - fwdSplit) / (1.0 - fwdSplit)) * 0.50;
         form = blendIpaFormants(form, nxt.node.target.formants, w);
         bw = blendIpaFormants(bw, nxt.node.target.bandwidths, w);
         wNas = wNas * (1.0 - w) + nxt.node.target.wNas * w;
@@ -1662,9 +1857,9 @@ export function compileIpaFromTokens(
         rdD = rdD * (1.0 - w) + nxt.node.target.rdDelta * w;
         ahM = ahM * (1.0 - w) + nxt.node.target.ahMin * w;
         crM = crM * (1.0 - w) + nxt.node.target.creakMin * w;
-      } else if (idx > 0 && localU < 0.45) {
+      } else if (idx > 0 && localU < bwdSplit) {
         const prv = vSpans[idx - 1]!;
-        const w = (1.0 - cosSmooth(localU / 0.45)) * 0.50;
+        const w = (1.0 - cosSmooth(localU / bwdSplit)) * 0.50;
         form = blendIpaFormants(form, prv.node.target.formants, w);
         bw = blendIpaFormants(bw, prv.node.target.bandwidths, w);
         wNas = wNas * (1.0 - w) + prv.node.target.wNas * w;
@@ -1677,7 +1872,7 @@ export function compileIpaFromTokens(
         form = blendIpaFormants(form, onsetLocusForm, wLoc * 0.85);
       }
 
-      // Anticipatory coarticulation into coda
+      // Anticipatory coarticulation into coda (or across connected syllable boundary)
       if (firstCoda) {
         if (hasUnrelStopCoda) {
           // Checked unreleased oral stop [-p̚, -t̚, -k̚]: final 24 ms rapid place convergence
@@ -1687,13 +1882,12 @@ export function compileIpaFromTokens(
             form = blendIpaFormants(form, firstCoda.spec.locus, 0.84 * uPinch);
           }
         } else if (hasGlottalCoda) {
-          // Glottal stop coda [-ʔ]: final 26 ms pressed glottal tightening (rd -> 0.65, creak -> 0.55)
-          const glotWin = Math.min(0.026, vTotal * 0.48);
-          if (vEnd - tt <= glotWin) {
-            const uGlot = cosSmooth(1.0 - (vEnd - tt) / Math.max(1e-4, glotWin));
-            const targetPressedDelta = 0.65 - baseRd;
+          // Glottal stop coda [-ʔ]: final 18 ms clean pressed-glottis tightening (rd -> 0.76, creak <= 0.04)
+          if (vEnd - tt <= glotShutWin) {
+            const uGlot = cosSmooth(1.0 - (vEnd - tt) / Math.max(1e-4, glotShutWin));
+            const targetPressedDelta = 0.76 - baseRd;
             rdD = rdD * (1.0 - uGlot) + targetPressedDelta * uGlot;
-            crM = Math.max(crM, 0.55 * uGlot);
+            crM = Math.max(crM, 0.04 * uGlot);
           }
         } else {
           // Anticipatory formant + velic/lateral coarticulation into sonorant/obstruent coda
@@ -1701,14 +1895,20 @@ export function compileIpaFromTokens(
           if (vEnd - tt <= codaWin && firstCoda.spec.locusWeight > 0.05) {
             const uCoda = cosSmooth(1.0 - (vEnd - tt) / Math.max(1e-4, codaWin));
             form = blendIpaFormants(form, firstCoda.spec.locus, 0.46 * uCoda);
-            if (hasNasalCoda && wNas < 0.55) {
-              wNas = Math.max(wNas, 0.52 * uCoda);
+            if (hasNasalCoda && wNas < 0.40) {
+              wNas = Math.max(wNas, 0.40 * uCoda);
               nasZ = firstCoda.spec.nasZeroHz;
             }
             if (hasLateralCoda) {
               wLat = Math.max(wLat, 0.45 * uCoda);
             }
           }
+        }
+      } else if (nextAdjacentSyl && nextAdjacentSyl.onsetItems.length > 0) {
+        const nextWin = Math.min(0.016, vTotal * 0.20);
+        if (vEnd - tt <= nextWin) {
+          const uNext = cosSmooth(1.0 - (vEnd - tt) / Math.max(1e-4, nextWin));
+          form = blendIpaFormants(form, nextAdjacentSyl.prepFormants, 0.26 * uNext);
         }
       }
 
@@ -1728,14 +1928,15 @@ export function compileIpaFromTokens(
 
     const knotStep = 0.0075; // 7.5 ms dense vocalic sampling (within 5–10 ms spec!)
     const nVocSteps = Math.max(3, Math.ceil(vTotal / knotStep));
+    // First 35% of vowel cosine-relaxes slack onset Rd back to modal baseRd
     const breathyCarryDur =
       lastOnsetSpec && lastOnsetSpec.phonation === 'breathy'
-        ? Math.min(0.036, vTotal * 0.42)
+        ? vTotal * 0.35
         : 0.0;
 
     for (let s = 0; s <= nVocSteps; s++) {
       const u = s / nVocSteps;
-      const tt = vStart + u * Math.max(0.001, vTotal - 0.0008);
+      const tt = vStart + u * Math.max(0.001, vTotal - 0.0006);
       const pr = evalProsodyForSyllable(pSyl, sylSeqIdx, tt);
       const dtFromOnset = tt - vStart;
 
@@ -1752,25 +1953,56 @@ export function compileIpaFromTokens(
       }
       if (hasUnrelStopCoda && vEnd - tt < 0.014) {
         envAv *= 0.35 + 0.65 * cosSmooth((vEnd - tt) / 0.014);
-      } else if (hasGlottalCoda && vEnd - tt < 0.012) {
-        envAv *= 0.25 + 0.75 * cosSmooth((vEnd - tt) / 0.012);
+      } else if (hasGlottalCoda && vEnd - tt <= glotShutWin) {
+        // Rapid cosine shutoff to zero over final 18 ms for crisp Wu checked [-ʔ]
+        const uShut = cosSmooth(1.0 - (vEnd - tt) / Math.max(1e-4, glotShutWin));
+        envAv *= 1.0 - uShut;
       } else if (pSyl.codaItems.length === 0 && pSyl.isPhraseFinal && u > 0.78) {
         const uFade = (u - 0.78) / 0.22;
         envAv *= 1.0 - 0.62 * cosSmooth(uFade);
+      } else if (
+        pSyl.codaItems.length === 0 &&
+        nextAdjacentSyl &&
+        nextAdjacentSyl.onsetItems.length > 0 &&
+        (nextAdjacentSyl.onsetItems[0]!.spec.category === 'stop' ||
+          nextAdjacentSyl.onsetItems[0]!.spec.category === 'affricate') &&
+        vEnd - tt < 0.018
+      ) {
+        const uSeal = 1.0 - (vEnd - tt) / 0.018;
+        envAv *= 1.0 - 0.72 * cosSmooth(uSeal);
       }
 
       if (vs.voiceless) {
         envAv = 0.0;
       }
 
-      // Smoothly blend out slack/breathy consonant carryover at vowel onset
+      // Smoothly cosine-relax slack/breathy consonant Rd over first 35% of vowel without hiss
       let ahVal = vs.ahMin;
       let rdVal = baseRd + pr.rdDelta + vs.rdDelta;
+      let tiltVal = pr.tiltDb;
       if (breathyCarryDur > 0.002 && dtFromOnset < breathyCarryDur && lastOnsetSpec) {
         const wBr = 1.0 - cosSmooth(dtFromOnset / breathyCarryDur);
-        ahVal = Math.max(ahVal, lastOnsetSpec.ahLevel * 0.55 * wBr);
-        rdVal += lastOnsetSpec.onsetRdDelta * 0.48 * wBr;
+        if (lastOnsetSpec.base === 'ɦ') {
+          rdVal += 0.12 * wBr;
+          ahVal = Math.max(ahVal, 0.02 * wBr);
+          tiltVal += 1.1 * wBr;
+        } else {
+          const carryRd = lastOnsetSpec.onsetRdDelta * 0.75 * wBr;
+          // Do not dilute terminal [-ʔ] pressed tightening if vowel is very short
+          if (!(hasGlottalCoda && vEnd - tt <= glotShutWin)) {
+            rdVal += carryRd;
+          } else {
+            rdVal += carryRd * clamp((vEnd - tt) / Math.max(1e-4, glotShutWin), 0.0, 1.0);
+          }
+          tiltVal += 1.5 * wBr;
+        }
       }
+
+      // Keep modal & low-register tones free of >0.05 subharmonic period-doubling buzz unless [◌̰] is requested
+      const safeCreak =
+        vs.creakMin > 0.05
+          ? Math.max(pr.creak, vs.creakMin)
+          : Math.max(vs.creakMin, Math.min(0.045, pr.creak * 0.18));
 
       const guardedForm = vs.protectHighF1
         ? applyVowelHighPitchF1Guard(vs.formants, f0Inst, envAv)
@@ -1781,11 +2013,11 @@ export function compileIpaFromTokens(
         av: envAv,
         ah: ahVal,
         rd: rdVal,
-        tiltDb: pr.tiltDb,
+        tiltDb: tiltVal,
         wNas: vs.wNas,
         nasZeroHz: vs.nasZeroHz,
         wLat: vs.wLat,
-        creak: Math.max(pr.creak, vs.creakMin),
+        creak: safeCreak,
         formants: guardedForm,
         bandwidths: vs.bandwidths,
       });
@@ -1838,23 +2070,25 @@ export function compileIpaFromTokens(
           hint: '唯闭塞音静默持阻（零爆破）',
         });
       } else if (cItem.isGlottalStop) {
-        // Glottal stop coda [-ʔ]: abrupt pressed glottal cutoff, ZERO burst!
+        // Glottal stop coda [-ʔ]: clean silent pressed-glottis cutoff (creak <= 0.04, ZERO burst!)
         landmarks.push(tC0);
         stopClosures.push({ start: tC0, end: tC1 });
         pushKnot(tC0 + 0.0015, {
-          f0: prevExitF0 * 0.96,
+          f0: prevExitF0 * 0.98,
           av: 0.0,
           ah: 0.0,
-          rd: 0.65,
-          creak: 0.55,
+          rd: 0.76,
+          creak: 0.04,
+          voicedStop: 0.0,
           formants: prevExitFormants,
         });
         pushKnot(tC1 - 0.001, {
-          f0: prevExitF0 * 0.95,
+          f0: prevExitF0 * 0.97,
           av: 0.0,
           ah: 0.0,
-          rd: 0.75,
-          creak: 0.35,
+          rd: 0.76,
+          creak: 0.0,
+          voicedStop: 0.0,
           formants: prevExitFormants,
         });
         landmarks.push(tC1);
@@ -1869,11 +2103,26 @@ export function compileIpaFromTokens(
         });
       } else if (sp.category === 'trill') {
         addEvent(tC0, '韵尾颤音', `${cItem.seg.raw} 韵尾颤音`);
-        emitTrillTrajectory(tC0, tC1, sp, (tt) => {
+        emitTrillTrajectory(tC0, tC1, sp, sp.locus, (tt) => {
           const pr = evalProsodyForSyllable(pSyl, sylSeqIdx, tt);
           prevExitF0 = pr.f0Hz;
           return { f0Hz: pr.f0Hz, tiltDb: pr.tiltDb, ampMul: pr.ampMul };
         });
+      } else if (sp.category === 'tap') {
+        const tMid = 0.5 * (tC0 + tC1);
+        const prMid = evalProsodyForSyllable(pSyl, sylSeqIdx, tMid);
+        addEvent(tMid, '韵尾闪音', `${cItem.seg.raw} 韵尾轻击`);
+        emitTapTrajectory(
+          tC0,
+          tC1,
+          sp,
+          prevExitFormants,
+          sp.locus,
+          prMid.f0Hz,
+          prMid.ampMul,
+          true
+        );
+        prevExitF0 = prMid.f0Hz;
         prevExitFormants = sp.locus;
         prevEndedVoiced = true;
         addPhone(tC0, tC1, cItem.seg.raw, 'coda');
@@ -1881,7 +2130,7 @@ export function compileIpaFromTokens(
           label: cItem.seg.raw,
           pinyinPart: cItem.seg.raw,
           role: 'coda',
-          hint: '韵尾颤音',
+          hint: '韵尾闪音',
         });
       } else if (sp.category === 'nasal' || sp.category === 'liquid' || sp.category === 'glide') {
         landmarks.push(tC0);
@@ -1904,7 +2153,7 @@ export function compileIpaFromTokens(
             wNas: sp.wNas,
             nasZeroHz: sp.nasZeroHz,
             wLat: sp.wLat,
-            creak: pr.creak,
+            creak: Math.min(0.045, pr.creak * 0.18),
             formants: form,
           });
           prevExitF0 = pr.f0Hz;
@@ -1980,35 +2229,82 @@ export function compileIpaFromTokens(
           hint: '塞/塞擦韵尾除阻',
         });
       } else {
-        // Coda fricative / tap
+        // Coda fricative / approximant (including French uvular [ʁ] regressive/final devoicing)
         landmarks.push(tC0);
-        pushConsonantTurbulence(
-          'fricative',
-          sp.useJetModel ? 'fricative_sib' : 'fricative',
-          tC0,
-          tC1,
-          sp,
-          sp.fricAmp * 0.84,
-          { attackMs: 16.0, releaseMs: 18.0 }
-        );
-        pushKnot(tC0 + 0.002, {
-          f0: prevExitF0,
-          av: sp.voiced ? sp.holdAv * 0.75 : 0.0,
-          ah: sp.ahLevel,
-          rd: baseRd + 0.12,
-          wLat: sp.wLat,
-          formants: sp.locus,
-        });
-        pushKnot(tC1 - 0.001, {
-          f0: prevExitF0,
-          av: 0.0,
-          ah: 0.0,
-          rd: baseRd + 0.18,
-          formants: sp.locus,
-        });
+        const followedByVoiceless =
+          Boolean(
+            nextAdjacentSyl &&
+              nextAdjacentSyl.onsetItems.length > 0 &&
+              !nextAdjacentSyl.onsetItems[0]!.spec.voiced
+          ) ||
+          (k + 1 < pSyl.codaItems.length && !pSyl.codaItems[k + 1]!.spec.voiced);
+        const isDevoicedUvular =
+          sp.base === 'ʁ' && (followedByVoiceless || pSyl.isPhraseFinal);
+
+        if (sp.base !== 'ɦ' && sp.base !== 'h' && sp.fricAmp > 1e-4) {
+          const turbEnd = sp.voiced && !isDevoicedUvular
+            ? tC0 + cItem.durSec * 0.82
+            : tC1;
+          pushConsonantTurbulence(
+            'fricative',
+            sp.useJetModel ? 'fricative_sib' : 'fricative',
+            tC0,
+            turbEnd,
+            sp,
+            sp.fricAmp * (isDevoicedUvular ? 1.05 : 0.85),
+            { attackMs: 10.0, releaseMs: 16.0 }
+          );
+        }
+        if (sp.voiced) {
+          const nFricCodaSteps = Math.max(3, Math.ceil(cItem.durSec / 0.012));
+          for (let fs = 0; fs <= nFricCodaSteps; fs++) {
+            const u = fs / nFricCodaSteps;
+            const tt = tC0 + 0.0015 + u * Math.max(0.002, cItem.durSec - 0.0025);
+            const pr = evalProsodyForSyllable(pSyl, sylSeqIdx, tt);
+            const isTerminal = pSyl.isPhraseFinal && k === pSyl.codaItems.length - 1;
+            const taper = isDevoicedUvular
+              ? (1.0 - 0.88 * cosSmooth(u)) * 0.65
+              : isTerminal && u > 0.55
+                ? 1.0 - 0.85 * cosSmooth((u - 0.55) / 0.45)
+                : 1.0 - 0.22 * u;
+            const form = blendIpaFormants(
+              prevExitFormants,
+              sp.locus,
+              0.42 + 0.58 * cosSmooth(Math.min(1.0, u / 0.65))
+            );
+            pushKnot(tt, {
+              f0: pr.f0Hz,
+              av: sp.holdAv * pr.ampMul * taper,
+              ah: sp.ahLevel * (1.0 - 0.5 * u),
+              rd: baseRd + pr.rdDelta + sp.onsetRdDelta + (isTerminal ? 0.14 * u : 0.04),
+              tiltDb: pr.tiltDb + 1.2 + (isTerminal ? 1.8 * u : 0.0),
+              wLat: sp.wLat,
+              creak: Math.min(0.04, pr.creak * 0.15),
+              formants: form,
+            });
+            prevExitF0 = pr.f0Hz;
+          }
+          prevEndedVoiced = !pSyl.isPhraseFinal;
+        } else {
+          pushKnot(tC0 + 0.002, {
+            f0: prevExitF0,
+            av: 0.0,
+            ah: sp.base === 'h' ? sp.ahLevel * 0.75 : sp.ahLevel,
+            rd: baseRd + 0.16,
+            wLat: sp.wLat,
+            formants: sp.base === 'h' ? prevExitFormants : sp.locus,
+          });
+          pushKnot(tC1 - 0.001, {
+            f0: prevExitF0,
+            av: 0.0,
+            ah: 0.0,
+            rd: baseRd + 0.20,
+            formants: sp.base === 'h' ? prevExitFormants : sp.locus,
+          });
+          prevEndedVoiced = false;
+        }
         landmarks.push(tC1);
-        prevExitFormants = sp.locus;
-        prevEndedVoiced = false;
+        prevExitFormants = sp.base === 'h' || sp.base === 'ɦ' ? prevExitFormants : sp.locus;
         addPhone(tC0, tC1, cItem.seg.raw, 'coda');
         addEvent(tC0, '韵尾擦音', `${cItem.seg.raw} 韵尾擦音`);
         guideSegments.push({

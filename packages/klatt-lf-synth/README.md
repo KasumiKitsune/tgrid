@@ -222,24 +222,24 @@ Measured by bundling each entry's complete internal ESM closure via Rollup (`pin
 
 | Subpath | Raw Bundle | Minified | Gzip (`-9`) | Description |
 | :--- | ---: | ---: | ---: | :--- |
-| `klatt-lf-synth` | 1548.31 KiB | 632.67 KiB | **207.36 KiB** | Universal main entry (`synthesize`, `synthesizeIpa`, `sing`, `./dsp`, `./frontends`, `./singing`, `./export`) |
+| `klatt-lf-synth` | 1575.37 KiB | 639.89 KiB | **209.66 KiB** | Universal main entry (`synthesize`, `synthesizeIpa`, `sing`, `./dsp`, `./frontends`, `./singing`, `./export`) |
 | `klatt-lf-synth/dsp` | 119.30 KiB | 42.18 KiB | **16.91 KiB** | 4x-oversampled Fant LF glottal source + normal-form Klatt vocal-tract DSP kernel |
-| `klatt-lf-synth/ipa` | 354.58 KiB | 137.62 KiB | **45.87 KiB** | Standalone Universal Tonal IPA & X-SAMPA speech synthesizer (`synthesizeIpa`, `synthesizeIpaToWav`) |
-| `klatt-lf-synth/singing` | 963.41 KiB | 437.05 KiB | **141.19 KiB** | Multilingual & IPA physical singing synthesizer (P-Center, Saitou F0, vibrato, F1–F0 tracking, DSL) |
+| `klatt-lf-synth/ipa` | 381.62 KiB | 144.75 KiB | **48.12 KiB** | Standalone Universal Tonal IPA & X-SAMPA speech synthesizer (`synthesizeIpa`, `synthesizeIpaToWav`) |
+| `klatt-lf-synth/singing` | 967.22 KiB | 438.41 KiB | **141.61 KiB** | Multilingual & IPA physical singing synthesizer (P-Center, Saitou F0, vibrato, F1–F0 tracking, DSL) |
 | `klatt-lf-synth/export` | 14.86 KiB | 6.18 KiB | **2.43 KiB** | 16/32-bit RIFF `.wav`, Praat `.TextGrid`, and `.tsv` ground-truth alignment exporters |
-| `klatt-lf-synth/frontends` | 1012.11 KiB | 449.63 KiB | **145.06 KiB** | Complete Mandarin, Japanese, English & Universal Tonal IPA speech trajectory compilers |
+| `klatt-lf-synth/frontends` | 1039.15 KiB | 456.73 KiB | **147.33 KiB** | Complete Mandarin, Japanese, English & Universal Tonal IPA speech trajectory compilers |
 | `klatt-lf-synth/frontends/mandarin` | 237.59 KiB | 121.98 KiB | **43.12 KiB** | Mandarin PENTA prosody, 3,793-char zero-dep Hanzi, sandhi, Erhua & trajectory compiler |
 | `klatt-lf-synth/frontends/japanese` | 231.06 KiB | 106.64 KiB | **30.59 KiB** | Japanese mora acoustics, devoicing, 160-word Kanji fallback & Fujisaki pitch-accent compiler |
 | `klatt-lf-synth/frontends/english` | 294.63 KiB | 116.45 KiB | **39.46 KiB** | American English allophones, C+V linking, Pierrehumbert intonation & 1,099-word lexicon compiler |
-| `klatt-lf-synth/frontends/ipa` | 224.34 KiB | 90.89 KiB | **27.39 KiB** | Universal Tonal IPA & X-SAMPA tokenizer, 36-vowel/74-consonant map & causal qTA compiler only |
-| `klatt-lf-synth/presets` | 258.76 KiB | 179.71 KiB | **62.00 KiB** | Opt-in acoustic contrast examples (zh/ja/en/ipa) & 11 public-domain singing scores |
+| `klatt-lf-synth/frontends/ipa` | 251.38 KiB | 97.90 KiB | **29.63 KiB** | Universal Tonal IPA & X-SAMPA tokenizer, 36-vowel/74-consonant map & causal qTA compiler only |
+| `klatt-lf-synth/presets` | 259.72 KiB | 180.75 KiB | **62.27 KiB** | Opt-in acoustic contrast examples (zh/ja/en/ipa) & 11 public-domain singing scores |
 | `klatt-lf-synth/presets/mandarin` | 3.27 KiB | 3.47 KiB | **1.22 KiB** | Mandarin minimal-pair acoustic contrast examples only (zero imports) |
 | `klatt-lf-synth/presets/japanese` | 8.08 KiB | 7.60 KiB | **2.14 KiB** | Japanese minimal-pair acoustic contrast examples only (zero imports) |
 | `klatt-lf-synth/presets/english` | 4.72 KiB | 5.35 KiB | **1.77 KiB** | English minimal-pair acoustic contrast examples only (zero imports) |
-| `klatt-lf-synth/presets/ipa` | 6.21 KiB | 6.48 KiB | **1.98 KiB** | Universal Tonal IPA & dialectal (Cantonese, Wu, French, 4-way VOT) presets (zero imports) |
+| `klatt-lf-synth/presets/ipa` | 7.17 KiB | 7.53 KiB | **2.29 KiB** | Universal Tonal IPA & dialectal (Cantonese, Wu, French, 4-way VOT) presets (zero imports) |
 | `klatt-lf-synth/presets/singing` | 17.56 KiB | 17.11 KiB | **5.99 KiB** | Zero-import public-domain singing score presets (11 songs across 6 vocal-tract profiles) |
 | `klatt-lf-synth/hanzi` | 115.45 KiB | 81.20 KiB | **29.40 KiB** | CJK Hanzi polyphone disambiguation bridge (`pinyin-pro` kept external) |
-| `klatt-lf-synth/browser` | 1527.62 KiB | 622.71 KiB | **204.08 KiB** | WebAudio audition player + async speech/IPA/singing synthesis scheduler |
+| `klatt-lf-synth/browser` | 1554.69 KiB | 629.93 KiB | **206.38 KiB** | WebAudio audition player + async speech/IPA/singing synthesis scheduler |
 
 ### Speech Synthesis Quick Start
 
@@ -409,24 +409,24 @@ await playPcm(webAudioRes.pcm, webAudioRes.sampleRate);
 
 | 导入入口 | Raw 闭包 | Minified | Gzip (`-9`) | 说明 |
 | :--- | ---: | ---: | ---: | :--- |
-| `klatt-lf-synth` | 1548.31 KiB | 632.67 KiB | **207.36 KiB** | 全量主入口（`synthesize` + `synthesizeIpa` + `sing` + `./dsp` + 四路 `./frontends` + `./singing` + `./export`） |
+| `klatt-lf-synth` | 1575.37 KiB | 639.89 KiB | **209.66 KiB** | 全量主入口（`synthesize` + `synthesizeIpa` + `sing` + `./dsp` + 四路 `./frontends` + `./singing` + `./export`） |
 | `klatt-lf-synth/dsp` | 119.30 KiB | 42.18 KiB | **16.91 KiB** | 4x 过采样 Fant LF 声门源 + 正规形 Klatt 零染色物理声道内核 |
-| `klatt-lf-synth/ipa` | 354.58 KiB | 137.62 KiB | **45.87 KiB** | 通用带声调 IPA 与 X-SAMPA 独立语音合成入口（`synthesizeIpa`、`synthesizeIpaToWav`） |
-| `klatt-lf-synth/singing` | 963.41 KiB | 437.05 KiB | **141.19 KiB** | 多语种与通用 IPA 物理歌唱合成引擎（P-Center 踩拍、Saitou 二阶 F0、颤音、开颌追踪、DSL） |
+| `klatt-lf-synth/ipa` | 381.62 KiB | 144.75 KiB | **48.12 KiB** | 通用带声调 IPA 与 X-SAMPA 独立语音合成入口（`synthesizeIpa`、`synthesizeIpaToWav`） |
+| `klatt-lf-synth/singing` | 967.22 KiB | 438.41 KiB | **141.61 KiB** | 多语种与通用 IPA 物理歌唱合成引擎（P-Center 踩拍、Saitou 二阶 F0、颤音、开颌追踪、DSL） |
 | `klatt-lf-synth/export` | 14.86 KiB | 6.18 KiB | **2.43 KiB** | 16/32-bit WAV + Praat `.TextGrid` + `.tsv` 真值对齐导出工具 |
-| `klatt-lf-synth/frontends` | 1012.11 KiB | 449.63 KiB | **145.06 KiB** | 中/日/英/通用带调 IPA 四路完整说话前端聚合入口 |
+| `klatt-lf-synth/frontends` | 1039.15 KiB | 456.73 KiB | **147.33 KiB** | 中/日/英/通用带调 IPA 四路完整说话前端聚合入口 |
 | `klatt-lf-synth/frontends/mandarin` | 237.59 KiB | 121.98 KiB | **43.12 KiB** | 普通话 PENTA 韵律、3,793 字零依赖词表、变调、儿化与声学轨迹编译器 |
 | `klatt-lf-synth/frontends/japanese` | 231.06 KiB | 106.64 KiB | **30.59 KiB** | 日语拍音声学、无声化、160 词汉字兜底与连续 Fujisaki 音调轨迹编译器 |
 | `klatt-lf-synth/frontends/english` | 294.63 KiB | 116.45 KiB | **39.46 KiB** | 美式英语音位变体、跨词连读、Pierrehumbert 语调与 1,099 词编译器 |
-| `klatt-lf-synth/frontends/ipa` | 224.34 KiB | 90.89 KiB | **27.39 KiB** | 通用带调 IPA / X-SAMPA 分词分音节、36 元音/74 辅音映射与因果 qTA 轨迹编译器 |
-| `klatt-lf-synth/presets` | 258.76 KiB | 179.71 KiB | **62.00 KiB** | 可选四路声学/方言对立示例与 11 首歌唱曲谱预设聚合入口 |
+| `klatt-lf-synth/frontends/ipa` | 251.38 KiB | 97.90 KiB | **29.63 KiB** | 通用带调 IPA / X-SAMPA 分词分音节、36 元音/74 辅音映射与因果 qTA 轨迹编译器 |
+| `klatt-lf-synth/presets` | 259.72 KiB | 180.75 KiB | **62.27 KiB** | 可选四路声学/方言对立示例与 11 首歌唱曲谱预设聚合入口 |
 | `klatt-lf-synth/presets/mandarin` | 3.27 KiB | 3.47 KiB | **1.22 KiB** | 普通话最小对立声学示例（纯数据零导入） |
 | `klatt-lf-synth/presets/japanese` | 8.08 KiB | 7.60 KiB | **2.14 KiB** | 日语最小对立声学示例（纯数据零导入） |
 | `klatt-lf-synth/presets/english` | 4.72 KiB | 5.35 KiB | **1.77 KiB** | 英语最小对立声学示例（纯数据零导入） |
-| `klatt-lf-synth/presets/ipa` | 6.21 KiB | 6.48 KiB | **1.98 KiB** | 通用带调 IPA、粤语九声、吴语弛声与跨语种声学对立预设（纯数据零导入） |
+| `klatt-lf-synth/presets/ipa` | 7.17 KiB | 7.53 KiB | **2.29 KiB** | 通用带调 IPA、粤语九声、吴语弛声与跨语种声学对立预设（纯数据零导入） |
 | `klatt-lf-synth/presets/singing` | 17.56 KiB | 17.11 KiB | **5.99 KiB** | 零运行时导入的公有领域歌唱曲谱预设库（11 首曲目覆盖全部 6 组声道参数预设） |
 | `klatt-lf-synth/hanzi` | 115.45 KiB | 81.20 KiB | **29.40 KiB** | 汉字多音字消歧桥接层（`pinyin-pro` 词典保持 external） |
-| `klatt-lf-synth/browser` | 1527.62 KiB | 622.71 KiB | **204.08 KiB** | WebAudio 试听播放器 + 异步语音/IPA/歌唱合成调度器 |
+| `klatt-lf-synth/browser` | 1554.69 KiB | 629.93 KiB | **206.38 KiB** | WebAudio 试听播放器 + 异步语音/IPA/歌唱合成调度器 |
 
 ### 开发与校验命令
 

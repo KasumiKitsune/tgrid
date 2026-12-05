@@ -1,4 +1,5 @@
 import type {
+  IpaBoundaryKind,
   IpaProsodyOptions,
   IpaProsodyPlan,
   IpaProsodySample,
@@ -10,6 +11,7 @@ import type {
 const SAMPLE_STEP_SEC = 0.005; // 5 ms dense prosody grid
 const SLOPE_ANTICIPATION_ETA = 0.14; // η = 0.14 anticipatory lag compensation
 const CONCAVE_PIVOT_RATIO = 0.54; // 0.54 * D_i split for 3-point contour tones
+const OXYTONIC_ARCH_PIVOT_RATIO = 0.44; // 0.44 * D_i peak for utterance-final oxytonic arch
 
 const LAMBDA_LEVEL = 34.0;
 const LAMBDA_CONTOUR = 38.0;
@@ -17,7 +19,10 @@ const LAMBDA_CONCAVE_FALL = 45.0;
 const LAMBDA_CONCAVE_RISE = 46.0;
 const LAMBDA_CHECKED = 60.0;
 const LAMBDA_NEUTRAL = 22.0;
-const LAMBDA_ACCENT = 30.0;
+const LAMBDA_ACCENT = 32.0;
+const LAMBDA_STRESS_PEAK = 38.0;
+const LAMBDA_STRESS_FALL = 40.0;
+const LAMBDA_OXYTONIC_ARCH = 42.0;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -93,13 +98,14 @@ interface IntonationPhrase {
   readonly tEnd: number;
   readonly hasLexicalTone: boolean;
   readonly endsWithQuestion: boolean;
+  readonly trailingBoundary: IpaBoundaryKind | 'eof';
 }
 
 function groupIntoPhrases(schedule: readonly IpaScheduledItem[]): IntonationPhrase[] {
   const phrases: IntonationPhrase[] = [];
   let buf: PhraseSyllableEntry[] = [];
 
-  const flush = (endsWithQuestion: boolean): void => {
+  const flush = (trailingBoundary: IpaBoundaryKind | 'eof'): void => {
     if (buf.length === 0) return;
     const tStart = buf[0]!.item.tStart;
     const tEnd = buf[buf.length - 1]!.item.tEnd;
@@ -111,19 +117,20 @@ function groupIntoPhrases(schedule: readonly IpaScheduledItem[]): IntonationPhra
       tStart,
       tEnd,
       hasLexicalTone,
-      endsWithQuestion,
+      endsWithQuestion: trailingBoundary === 'question',
+      trailingBoundary,
     });
     buf = [];
   };
 
   for (const item of schedule) {
     if (item.token.kind === 'pause') {
-      flush(item.token.boundary === 'question');
+      flush(item.token.boundary);
     } else {
       buf.push({ item, syl: item.token });
     }
   }
-  flush(false);
+  flush('eof');
   return phrases;
 }
 
@@ -178,7 +185,8 @@ function computeCovariationSample(
   semitones: number,
   f0Ref: number,
   isNeutral: boolean,
-  phraseTailFactor: number
+  phraseTailFactor: number,
+  isPrimaryStressAccent: boolean = false
 ): IpaProsodySample {
   const f0Hz = f0Ref * Math.pow(2.0, semitones / 12.0);
 
@@ -190,22 +198,27 @@ function computeCovariationSample(
     0.55
   );
 
-  // Dynamic Klatt spectral tilt bias: brightens up to -2.4 dB on high tones, softens up to +5.2 dB on low/neutral/final
-  const tiltFromPitch =
-    semitones > 0.0
+  // Dynamic Klatt spectral tilt bias:
+  // - Bright ~ -1.8 dB on Pierrehumbert H* primary stress peaks
+  // - Up to -2.4 dB on high lexical tones, softens up to +5.2 dB on low/neutral/final
+  const tiltFromPitch = isPrimaryStressAccent
+    ? -1.8 - 0.22 * clamp((semitones - 2.6) / 2.0, -1.0, 1.0)
+    : semitones > 0.0
       ? -2.4 * clamp(semitones / 4.8, 0.0, 1.0)
       : 3.6 * clamp(-semitones / 6.0, 0.0, 1.0);
+  const tiltTailGain = isPrimaryStressAccent ? 0.55 : 1.6;
   const tiltDb = clamp(
-    tiltFromPitch + (isNeutral ? 1.4 : 0.0) + phraseTailFactor * 1.6,
+    tiltFromPitch + (isNeutral ? 1.4 : 0.0) + phraseTailFactor * tiltTailGain,
     -2.4,
     5.2
   );
 
-  // Physiological deep-bottom vocal fry / subharmonic creak when s(t) < -4.2 st -> 0.12..0.26
+  // Gentle deep-bottom warmth when s(t) < -4.5 st -> [0.02, 0.06] (capped at 0.05 so
+  // glottalLf never triggers harsh subharmonic odd-even jitter unless ◌̰ is explicit!)
   let creak = 0.0;
-  if (semitones < -4.2) {
-    const x = clamp((-4.2 - semitones) / 2.4, 0.0, 1.0);
-    creak = 0.26 * x * x * (3.0 - 2.0 * x);
+  if (semitones < -4.5) {
+    const x = clamp((-4.5 - semitones) / 2.2, 0.0, 1.0);
+    creak = 0.05 * x * x * (3.0 - 2.0 * x);
   }
 
   return {
@@ -231,7 +244,10 @@ export function buildIpaProsodyPlan(
   const spans: IpaSyllableProsodySpan[] = [];
   let globalSylIndex = 0;
 
-  for (const phrase of phrases) {
+  for (let phraseIdx = 0; phraseIdx < phrases.length; phraseIdx++) {
+    const phrase = phrases[phraseIdx]!;
+    const isContinuationPhrase =
+      phrase.trailingBoundary === 'minor' && phraseIdx < phrases.length - 1;
     const surfaceTargetsList = resolvePhraseSurfaceTargets(phrase.entries, sandhiMode);
     const anyDownstepInPhrase = phrase.entries.some((e) => Boolean(e.syl.tone.downstepAfter));
     const anyStressInPhrase = phrase.entries.some((e) => e.syl.stress > 0);
@@ -263,6 +279,8 @@ export function buildIpaProsodyPlan(
 
       let stages: QtaStage[] = [];
       let amplitudeMul = 1.0;
+      let isPrimaryStressAccent = false;
+      let isContinuationRise = false;
 
       if (phrase.hasLexicalTone) {
         // Stress prominence scaling in tonal utterances
@@ -345,33 +363,20 @@ export function buildIpaProsodyPlan(
           ];
           prevLastChaoLevel = p1;
         }
-      } else {
-        // Non-tonal pitch-accent (Japanese `ꜜ`) or stress-timed (English `ˈ` / `ˌ`) phrase
+      } else if (anyDownstepInPhrase) {
+        // Non-tonal pitch-accent phrase (Japanese `ꜜ` nuclear drop)
         let basePitchSt = 0.0;
-        if (anyDownstepInPhrase) {
-          // Pitch-accent phrase: initial unaccented mora starts slightly lower, plateau rises to H before `ꜜ`
-          if (syl.tone.downstepAfter) {
-            basePitchSt = 3.1;
-          } else if (isPhraseInitial && registerOffsetSt >= -0.1) {
-            basePitchSt = 0.6;
-          } else if (registerOffsetSt >= -0.1) {
-            basePitchSt = 2.6;
-          } else {
-            // After `ꜜ` downstep (-5.5 st applied to registerOffsetSt): settles into low L tail (~ -2.4 st)
-            basePitchSt = 3.1;
-          }
-        } else if (anyStressInPhrase) {
-          if (syl.stress === 1) {
-            basePitchSt = 3.0;
-            passedNuclearStress = true;
-          } else if (syl.stress === 2) {
-            basePitchSt = 1.5;
-          } else {
-            basePitchSt = passedNuclearStress ? -1.4 : -0.3;
-          }
+        if (syl.tone.downstepAfter) {
+          basePitchSt = 3.1;
+        } else if (isPhraseInitial && registerOffsetSt >= -0.1) {
+          basePitchSt = 0.6;
+        } else if (registerOffsetSt >= -0.1) {
+          basePitchSt = 2.6;
+        } else {
+          // After `ꜜ` downstep (-5.5 st applied to registerOffsetSt): settles into low L tail (~ -2.4 st)
+          basePitchSt = 3.1;
         }
-
-        amplitudeMul = syl.stress === 1 ? 1.1 : syl.stress === 2 ? 1.04 : anyStressInPhrase ? 0.96 : 1.0;
+        amplitudeMul = syl.stress === 1 ? 1.12 : syl.stress === 2 ? 1.04 : 1.0;
         const st0 = basePitchSt + registerOffsetSt + declStart;
         const st1 = basePitchSt + registerOffsetSt + declEnd + questionLiftEnd;
         const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_ACCENT;
@@ -384,6 +389,183 @@ export function buildIpaProsodyPlan(
             eta: questionLiftEnd > 0 ? SLOPE_ANTICIPATION_ETA : 0.0,
           },
         ];
+      } else if (anyStressInPhrase) {
+        // Stress-accented European/Romance phrase (e.g. Spanish /ˈpe.ɾo/, /ˈpe.ro/):
+        // Reset word-level nuclear fall if a subsequent word in the same phrase carries primary stress
+        if (
+          syl.wordInitial &&
+          idx > 0 &&
+          phrase.entries.slice(idx).some((e) => e.syl.stress === 1)
+        ) {
+          passedNuclearStress = false;
+        }
+
+        const declScale = 0.25;
+        if (syl.stress === 1) {
+          // Pierrehumbert H* focal peak (+2.6 st, amplitudeMul 1.12, bright tiltDb -1.8 dB)
+          isPrimaryStressAccent = true;
+          amplitudeMul = 1.12;
+          passedNuclearStress = true;
+
+          if (isPhraseFinal && !phrase.endsWithQuestion) {
+            // Oxytone stressed phrase-final syllable (e.g. /ka.ˈfe/): H* peak +2.6 st then gentle cadence
+            const d1 = 0.56 * dur;
+            const d2 = dur - d1;
+            const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_STRESS_PEAK;
+            stages = [
+              {
+                dur: d1,
+                t0Target: (isPhraseInitial ? 2.45 : 2.15) + registerOffsetSt + declStart * declScale,
+                t1Target: 2.72 + registerOffsetSt + declMid * declScale,
+                lambda: lam,
+                eta: SLOPE_ANTICIPATION_ETA,
+              },
+              {
+                dur: d2,
+                t0Target: 2.60 + registerOffsetSt + declMid * declScale,
+                t1Target: 0.15 + registerOffsetSt + declEnd * declScale,
+                lambda: lam,
+                eta: SLOPE_ANTICIPATION_ETA,
+              },
+            ];
+          } else {
+            const st0 = (isPhraseInitial ? 2.52 : 2.25) + registerOffsetSt + declStart * declScale;
+            const st1 = 2.66 + registerOffsetSt + declEnd * declScale + questionLiftEnd;
+            const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_STRESS_PEAK;
+            stages = [
+              {
+                dur,
+                t0Target: st0,
+                t1Target: st1,
+                lambda: lam,
+                eta: SLOPE_ANTICIPATION_ETA,
+              },
+            ];
+          }
+        } else if (syl.stress === 2) {
+          amplitudeMul = 1.05;
+          const basePitchSt = passedNuclearStress ? 0.65 : 1.35;
+          const st0 = basePitchSt + registerOffsetSt + declStart * declScale;
+          const st1 = basePitchSt + registerOffsetSt + declEnd * declScale + questionLiftEnd;
+          const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_ACCENT;
+          stages = [
+            {
+              dur,
+              t0Target: st0,
+              t1Target: st1,
+              lambda: lam,
+              eta: questionLiftEnd > 0 ? SLOPE_ANTICIPATION_ETA : 0.0,
+            },
+          ];
+        } else if (passedNuclearStress) {
+          // Post-nuclear unstressed tail (e.g. -ɾo / -ro): crisp L-L% fall to -1.6 st
+          amplitudeMul = 0.90;
+          const st0 = -1.60 + registerOffsetSt + declStart * declScale;
+          const st1 = -1.60 + registerOffsetSt + declEnd * declScale + questionLiftEnd;
+          const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_STRESS_FALL;
+          stages = [
+            {
+              dur,
+              t0Target: st0,
+              t1Target: st1,
+              lambda: lam,
+              eta: SLOPE_ANTICIPATION_ETA,
+            },
+          ];
+        } else {
+          // Pre-nuclear unstressed anacrusis
+          amplitudeMul = 0.95;
+          const st0 = 0.15 + registerOffsetSt + declStart * declScale;
+          const st1 = 0.25 + registerOffsetSt + declEnd * declScale + questionLiftEnd;
+          const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_ACCENT;
+          stages = [
+            {
+              dur,
+              t0Target: st0,
+              t1Target: st1,
+              lambda: lam,
+              eta: 0.0,
+            },
+          ];
+        }
+      } else {
+        // Unmarked non-tonal rhythmic group (French / Romance Oxytonic Accent, e.g. /lɥi | bɔ̃.ʒuʁ | mɛʁ.si/):
+        // - Non-final syllables (e.g. bɔ̃-, mɛʁ-) hold steady around +0.3 st
+        // - Non-utterance-final phrase-final syllables carry Continuation Rise (+1.8 ~ +2.2 st)
+        // - Utterance-final phrase-final syllables arch gently to +1.4 st then settle to -1.2 st
+        const declScale = 0.20;
+        if (isPhraseFinal) {
+          if (phrase.endsWithQuestion) {
+            isContinuationRise = true;
+            amplitudeMul = 1.08;
+            stages = [
+              {
+                dur,
+                t0Target: 0.40 + registerOffsetSt + declStart * declScale,
+                t1Target: 0.40 + registerOffsetSt + declEnd * declScale + questionLiftEnd,
+                lambda: syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_CONTOUR,
+                eta: SLOPE_ANTICIPATION_ETA,
+              },
+            ];
+          } else if (isContinuationPhrase) {
+            isContinuationRise = true;
+            amplitudeMul = 1.08;
+            stages = [
+              {
+                dur,
+                t0Target: (isPhraseInitial ? 0.45 : 0.55) + registerOffsetSt + declStart * declScale,
+                t1Target: 2.15 + registerOffsetSt + declEnd * declScale,
+                lambda: syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_CONTOUR,
+                eta: SLOPE_ANTICIPATION_ETA,
+              },
+            ];
+          } else {
+            amplitudeMul = 1.06;
+            const d1 = OXYTONIC_ARCH_PIVOT_RATIO * dur;
+            const d2 = dur - d1;
+            const lam = syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_OXYTONIC_ARCH;
+            stages = [
+              {
+                dur: d1,
+                t0Target: (isPhraseInitial ? 0.45 : 0.50) + registerOffsetSt + declStart * declScale,
+                t1Target: 1.56 + registerOffsetSt + declMid * declScale,
+                lambda: lam,
+                eta: 0.16,
+              },
+              {
+                dur: d2,
+                t0Target: 1.42 + registerOffsetSt + declMid * declScale,
+                t1Target: -1.32 + registerOffsetSt + declEnd * declScale,
+                lambda: lam,
+                eta: 0.16,
+              },
+            ];
+          }
+        } else if (syl.wordFinal) {
+          // Word-final oxytonic prominence on an internal word before space within the same phrase
+          amplitudeMul = 1.05;
+          stages = [
+            {
+              dur,
+              t0Target: 0.35 + registerOffsetSt + declStart * declScale,
+              t1Target: 1.35 + registerOffsetSt + declEnd * declScale,
+              lambda: syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_LEVEL,
+              eta: SLOPE_ANTICIPATION_ETA,
+            },
+          ];
+        } else {
+          // Pre-tonic initial/medial syllable (e.g. bɔ̃- in bɔ̃.ʒuʁ): steady around +0.3 st
+          amplitudeMul = 0.98;
+          stages = [
+            {
+              dur,
+              t0Target: 0.30 + registerOffsetSt + declStart * declScale,
+              t1Target: 0.34 + registerOffsetSt + declEnd * declScale,
+              lambda: syl.tone.isChecked ? LAMBDA_CHECKED : LAMBDA_ACCENT,
+              eta: 0.0,
+            },
+          ];
+        }
       }
 
       // Initialize phrase-initial qTA state smoothly at initial target with zero velocity
@@ -399,7 +581,7 @@ export function buildIpaProsodyPlan(
 
       // Pre-evaluate intermediate stage boundary states so multi-stage evaluation is O(1) per sample
       const stageStarts: number[] = [0.0];
-      const stageInitStates: QtaState[] = [ { y: qtaState.y, v: qtaState.v } ];
+      const stageInitStates: QtaState[] = [{ y: qtaState.y, v: qtaState.v }];
       for (let sIdx = 0; sIdx < stages.length; sIdx++) {
         const endState = evaluateQtaStage(stages[sIdx]!, stageInitStates[sIdx]!, stages[sIdx]!.dur);
         if (sIdx + 1 < stages.length) {
@@ -424,9 +606,18 @@ export function buildIpaProsodyPlan(
         const stState = evaluateQtaStage(stages[activeIdx]!, stageInitStates[activeIdx]!, localTau);
 
         const phraseTailFactor =
-          isPhraseFinal && !phrase.endsWithQuestion ? clamp((uSyl - 0.35) / 0.65, 0.0, 1.0) : 0.0;
+          isPhraseFinal && !phrase.endsWithQuestion && !isContinuationRise
+            ? clamp((uSyl - 0.35) / 0.65, 0.0, 1.0) * (isContinuationPhrase ? 0.35 : 1.0)
+            : 0.0;
 
-        const samp = computeCovariationSample(t, stState.y, f0Ref, isNeutral, phraseTailFactor);
+        const samp = computeCovariationSample(
+          t,
+          stState.y,
+          f0Ref,
+          isNeutral,
+          phraseTailFactor,
+          isPrimaryStressAccent
+        );
         samples.push(samp);
         f0Sum += samp.f0Hz;
       }
