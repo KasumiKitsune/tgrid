@@ -1,8 +1,8 @@
 /* Artistic Voiceprint Poster Modal — Archival Swiss Styling */
 .modal-card.poster-modal-card {
   width: min(1040px, calc(var(--vw) - 32px));
-  height: min(820px, calc(var(--vh) - 24px));
-  max-height: calc(var(--vh) - 24px);
+  height: min(820px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px));
+  max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
 }
 
 .modal-card.poster-modal-card:focus {

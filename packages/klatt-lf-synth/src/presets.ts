@@ -8,6 +8,7 @@
 import type { PhoneticsLanguage } from './frontends.js';
 import { parsePinyinSequence } from './frontends/mandarin/parser.js';
 import { parseEnglishSequence } from './frontends/english/parser.js';
+import { isUniversalIpaString } from './frontends/ipa/tokenizer.js';
 import {
   MANDARIN_PRESETS,
   type MandarinPresetGroup,
@@ -24,6 +25,11 @@ import {
   type EnglishPresetItem,
 } from './presets/english.js';
 import {
+  IPA_PRESETS,
+  type IpaPresetGroup,
+  type IpaPresetItem,
+} from './presets/ipa.js';
+import {
   MANDARIN_SINGING_PRESETS,
   JAPANESE_SINGING_PRESETS,
   ENGLISH_SINGING_PRESETS,
@@ -38,25 +44,37 @@ import {
   type SingingPresetsByLang,
 } from './presets/singing.js';
 
-const PRESET_LANG_ALIASES: Readonly<Record<string, PhoneticsLanguage>> = {
-  zh: 'zh',
-  'zh-cn': 'zh',
-  'zh-hans': 'zh',
-  'zh-hant': 'zh',
-  cmn: 'zh',
-  chinese: 'zh',
-  mandarin: 'zh',
-  ja: 'ja',
-  'ja-jp': 'ja',
-  jp: 'ja',
-  jpn: 'ja',
-  japanese: 'ja',
-  en: 'en',
-  'en-us': 'en',
-  'en-gb': 'en',
-  eng: 'en',
-  english: 'en',
-};
+declare module './presets/singing.js' {
+  interface SingingPresetsByLang {
+    readonly ipa: readonly SingingPresetItem[];
+  }
+}
+
+const PRESET_LANG_ALIASES: Readonly<Record<string, PhoneticsLanguage>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, PhoneticsLanguage>, {
+    zh: 'zh',
+    'zh-cn': 'zh',
+    'zh-hans': 'zh',
+    'zh-hant': 'zh',
+    cmn: 'zh',
+    chinese: 'zh',
+    mandarin: 'zh',
+    ja: 'ja',
+    'ja-jp': 'ja',
+    jp: 'ja',
+    jpn: 'ja',
+    japanese: 'ja',
+    en: 'en',
+    'en-us': 'en',
+    'en-gb': 'en',
+    eng: 'en',
+    english: 'en',
+    ipa: 'ipa',
+    xsampa: 'ipa',
+    'x-sampa': 'ipa',
+    phonetic: 'ipa',
+  })
+);
 
 function normalizeLanguageCode(lang?: string | null): PhoneticsLanguage | null {
   if (!lang || typeof lang !== 'string') return null;
@@ -64,7 +82,11 @@ function normalizeLanguageCode(lang?: string | null): PhoneticsLanguage | null {
   return Object.hasOwn(PRESET_LANG_ALIASES, key) ? PRESET_LANG_ALIASES[key]! : null;
 }
 
-export type MultilingualPresetItem = MandarinPresetItem | JapanesePresetItem | EnglishPresetItem;
+export type MultilingualPresetItem =
+  | MandarinPresetItem
+  | JapanesePresetItem
+  | EnglishPresetItem
+  | IpaPresetItem;
 
 export interface NormalizedPresetGroup<TItem = MultilingualPresetItem> {
   readonly group: string;
@@ -84,6 +106,7 @@ export interface LanguagePresetMap {
   readonly zh: LanguagePresetPack<MandarinPresetItem>;
   readonly ja: LanguagePresetPack<JapanesePresetItem>;
   readonly en: LanguagePresetPack<EnglishPresetItem>;
+  readonly ipa: LanguagePresetPack<IpaPresetItem>;
 }
 
 function normalizePresetGroups<T extends object>(
@@ -121,6 +144,12 @@ export const LANGUAGE_PRESETS: LanguagePresetMap = Object.freeze(
       shortLabel: '英语',
       presets: normalizePresetGroups(ENGLISH_PRESETS),
     }),
+    ipa: Object.freeze({
+      lang: 'ipa' as const,
+      name: '国际音标',
+      shortLabel: 'IPA',
+      presets: normalizePresetGroups(IPA_PRESETS),
+    }),
   })
 );
 
@@ -138,6 +167,7 @@ export interface PresetLikeObject {
   kana?: string;
   romaji?: string;
   ipa?: string;
+  xsampa?: string;
   arpabet?: string;
   lang?: string;
 }
@@ -166,9 +196,19 @@ export function extractPresetInput(
     }
     return String(item.ipa || item.arpabet || rawText || '').trim();
   }
+  if (code === 'ipa') {
+    return String(item.ipa || item.xsampa || item.text || '').trim();
+  }
 
   return String(
-    item.pinyin || item.kana || item.romaji || item.ipa || item.arpabet || item.text || ''
+    item.pinyin ||
+      item.kana ||
+      item.romaji ||
+      item.xsampa ||
+      item.ipa ||
+      item.arpabet ||
+      item.text ||
+      ''
   ).trim();
 }
 
@@ -211,7 +251,8 @@ function formatEnglishIpaSub(textStr: string): string {
     }
     const sylTok = tk as unknown as Record<string, unknown>;
     const wKey = `${String(sylTok.word || '')}:${Number(sylTok.wordSylCount || 1)}`;
-    const isNewWord = Boolean(sylTok.wordInitial) || sylTok.syllableIndex === 0 || wKey !== lastWordKey;
+    const isNewWord =
+      Boolean(sylTok.wordInitial) || sylTok.syllableIndex === 0 || wKey !== lastWordKey;
     if (isNewWord && curWord) {
       parts.push(curWord);
       curWord = '';
@@ -233,7 +274,19 @@ export function extractPresetDisplaySub(
   const code =
     normalizeLanguageCode(lang) ||
     normalizeLanguageCode(item.lang) ||
-    (item.pinyin ? 'zh' : item.kana || item.romaji ? 'ja' : item.ipa || item.arpabet ? 'en' : 'zh');
+    (item.pinyin
+      ? 'zh'
+      : item.kana || item.romaji
+        ? 'ja'
+        : item.xsampa
+          ? 'ipa'
+          : item.ipa
+            ? isUniversalIpaString(item.ipa)
+              ? 'ipa'
+              : 'en'
+            : item.arpabet
+              ? 'en'
+              : 'zh');
 
   if (code === 'zh') {
     const py = String(item.pinyin || item.input || '').trim();
@@ -247,6 +300,9 @@ export function extractPresetDisplaySub(
     if (typeof item.arpabet === 'string' && item.arpabet.trim()) return item.arpabet.trim();
     return formatEnglishIpaSub(String(item.text || item.input || ''));
   }
+  if (code === 'ipa') {
+    return String(item.ipa || item.xsampa || item.text || item.input || '').trim();
+  }
   return '';
 }
 
@@ -254,6 +310,7 @@ export {
   MANDARIN_PRESETS,
   JAPANESE_PRESETS,
   ENGLISH_PRESETS,
+  IPA_PRESETS,
   MANDARIN_SINGING_PRESETS,
   JAPANESE_SINGING_PRESETS,
   ENGLISH_SINGING_PRESETS,
@@ -271,6 +328,8 @@ export type {
   JapanesePresetItem,
   EnglishPresetGroup,
   EnglishPresetItem,
+  IpaPresetGroup,
+  IpaPresetItem,
   SingingPresetCategory,
   SingingPresetItem,
   SingingPresetGroup,

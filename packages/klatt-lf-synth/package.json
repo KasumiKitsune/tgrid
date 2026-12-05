@@ -1,7 +1,7 @@
 {
   "name": "klatt-lf-synth",
-  "version": "0.4.1",
-  "description": "Zero-dependency physical vocal-tract speech & singing synthesizer combining a 4x-oversampled Fant LF glottal source, normal-form complex-pole Klatt cascade/parallel resonators with pole-zero branches, P-Center/Saitou singing synthesis, and millisecond-accurate ground-truth phonetic frontends for Mandarin, Japanese, and English.",
+  "version": "0.5.0",
+  "description": "Zero-dependency physical vocal-tract speech & singing synthesizer combining a 4x-oversampled Fant LF glottal source, normal-form complex-pole Klatt cascade/parallel resonators, P-Center/Saitou singing synthesis, Universal Tonal IPA (Chao 1-5 & X-SAMPA) direct synthesis, and millisecond-accurate ground-truth frontends for Mandarin, Japanese, and English.",
   "keywords": [
     "speech-synthesis",
     "singing-synthesis",
@@ -22,7 +22,13 @@
     "ipa",
     "arpabet",
     "dsp",
-    "webaudio"
+    "webaudio",
+    "tonal-ipa",
+    "xsampa",
+    "chao-tone-letters",
+    "cantonese",
+    "wu-chinese",
+    "dialectology"
   ],
   "license": "MIT",
   "author": "KasumiKitsune & T·Grid Contributors",
@@ -54,6 +60,11 @@
       "import": "./dist/dsp.js",
       "default": "./dist/dsp.js"
     },
+    "./ipa": {
+      "types": "./dist/ipa.d.ts",
+      "import": "./dist/ipa.js",
+      "default": "./dist/ipa.js"
+    },
     "./frontends": {
       "types": "./dist/frontends.d.ts",
       "import": "./dist/frontends.js",
@@ -73,6 +84,11 @@
       "types": "./dist/frontends/english.d.ts",
       "import": "./dist/frontends/english.js",
       "default": "./dist/frontends/english.js"
+    },
+    "./frontends/ipa": {
+      "types": "./dist/frontends/ipa.d.ts",
+      "import": "./dist/frontends/ipa.js",
+      "default": "./dist/frontends/ipa.js"
     },
     "./singing": {
       "types": "./dist/singing.d.ts",
@@ -103,6 +119,11 @@
       "types": "./dist/presets/english.d.ts",
       "import": "./dist/presets/english.js",
       "default": "./dist/presets/english.js"
+    },
+    "./presets/ipa": {
+      "types": "./dist/presets/ipa.d.ts",
+      "import": "./dist/presets/ipa.js",
+      "default": "./dist/presets/ipa.js"
     },
     "./presets/singing": {
       "types": "./dist/presets/singing.d.ts",

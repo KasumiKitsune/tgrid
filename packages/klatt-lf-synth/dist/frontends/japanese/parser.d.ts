@@ -1,6 +1,7 @@
 /**
  * klatt-lf-synth — Pure-Rule Hiragana, Katakana & Hepburn/Kunrei Romaji Mora Parser
- * and Phonological Context Resolver (Sokuon, 4-Way Moraic Nasal & High-Vowel Devoicing)
+ * and Phonological Context Resolver (Sokuon, 4-Way Moraic Nasal, Loanword Digraphs,
+ * Labiodental Voiced Fricative /v/, Zero-Dep High-Freq Kanji Fallback & Devoicing)
  */
 import type { JapaneseInputLike, JapanesePauseToken, JapaneseSyllableToken, MoraicNasalAllophone, ParsedJapaneseToken } from './types.js';
 export declare const VOICELESS_OBSTRUENTS: ReadonlySet<string>;

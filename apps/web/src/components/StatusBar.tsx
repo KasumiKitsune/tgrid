@@ -138,12 +138,13 @@ export const StatusBar: React.FC = () => {
 
         <button
           type="button"
-          className={ipaClass}
+          className={`${ipaClass} ipa-ctrl-noblur`}
           title={
             ipaCycleHint
               ? `点击切换音标输入模式 (${ipaCycleHint})`
               : '点击切换音标输入模式'
           }
+          onMouseDown={(e) => e.preventDefault()}
           onClick={cycleIpaMode}
         >
           <UiIcon name="ipaMode" size={11} />

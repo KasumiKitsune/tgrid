@@ -1,5 +1,5 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.4.1`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.5.0`
  *
  * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
  * module resolution, and `verbatimModuleSyntax: true` across all 15 public subpaths.
@@ -8,6 +8,7 @@
 import {
   DEFAULT_PRINCIPLES,
   MAX_SYNTH_DURATION_SEC,
+  MAX_SPEECH_DURATION_SEC,
   SUPPORTED_VOICES,
   VOICE_PROFILES,
   isSupportedVoice,
@@ -471,3 +472,30 @@ const _v041Aligned = sing(
   { leadSilenceSec: 0, tailSilenceSec: 0.16, autoDynamics: true, voice: 'female_bright', style: 'pop' }
 );
 void _v041Aligned;
+
+// v0.4.2 speech backport type check
+const maxSpeechDur: number = MAX_SPEECH_DURATION_SEC;
+void maxSpeechDur;
+
+// v0.5.0 Universal Tonal IPA & IPA Singing consumer type check
+import {
+  synthesizeIpa,
+  synthesizeIpaToWav,
+  compileIpaUtterance,
+  parseIpaSequence,
+  type CompileIpaResult,
+  type SynthesizeIpaResult,
+} from 'klatt-lf-synth/ipa';
+import { resolveIpaVowelTarget } from 'klatt-lf-synth/frontends/ipa';
+import { IPA_PRESETS, type IpaPresetGroup } from 'klatt-lf-synth/presets/ipa';
+
+const ipaGroups: readonly IpaPresetGroup[] = IPA_PRESETS;
+const ipaParsed = parseIpaSequence('/tɕin˥ tʰjɛn˥/');
+const ipaComp: CompileIpaResult = compileIpaUtterance(ipaParsed, { voice: 'female', toneRangeSt: 11.0 });
+const ipaSynth: SynthesizeIpaResult = synthesizeIpa('/ma˥˥ ma˧˥ ma˨˩˦ ma˥˩/');
+const ipaWav = synthesizeIpaToWav('/sɪk˥ sɛk˧ sɪk˨/');
+void ipaGroups;
+void ipaComp;
+void ipaSynth;
+void ipaWav;
+void resolveIpaVowelTarget;

@@ -277,7 +277,13 @@ registerHooks({
 
 const {
   PHONETICS_SYNTH_LAB_ID,
+  IPA_VOWEL_TABLE_FEMALE,
   compileMandarinUtterance,
+  compileMultilingualUtterance,
+  extractPresetDisplaySub,
+  extractPresetInput,
+  getLanguageFrontend,
+  getLanguagePresets,
   getPhoneticsSynthLabController,
   gradeAnnotation,
   buildGradingOverlayStyle,
@@ -290,7 +296,14 @@ const { MAX_SYNTH_DURATION_SEC, runPoleZeroBranch } = await import('klatt-lf-syn
 const { registerHanziResolver } = await import('klatt-lf-synth/frontends/mandarin');
 const { installHanziResolver } = await import('klatt-lf-synth/hanzi');
 const { buildDiffIntervals } = await import('../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js');
-const { getLanguageF0RefBase, writeDemoReferenceTiers } = await import('../src/plugins/builtin/phoneticsSynthLab/labModal.js');
+const {
+  IPA_QUICK_SYMBOLS,
+  XSAMPA_QUICK_SYMBOLS,
+  getLanguageF0RefBase,
+  insertSymbolAtCursor,
+  synthesizeUtteranceAsync,
+  writeDemoReferenceTiers
+} = await import('../src/plugins/builtin/phoneticsSynthLab/labModal.js');
 const {
   clearPluginHostBridgeHooks,
   initializePluginHost,
@@ -680,13 +693,19 @@ test('cross-tab write guard, tier domain preservation, language f0RefBase, permi
   assert.equal(ctrl.state.pendingQuizInit, null);
 });
 
-test('tree-shaking guard: plugin.ts, uiPanel.js, and index.ts explicitly mount installHanziResolver() for arbitrary Hanzi polyphones', async () => {
-  // Simulate a bundler stripping top-level side effects by clearing the resolver
+test('tree-shaking guard: v0.5.0 built-in 3,793-char Hanzi fallback works zero-dep and installHanziResolver() restores phrase polyphone disambiguation', async () => {
+  // Simulate a bundler stripping top-level side effects by clearing the external pinyin-pro resolver
   registerHanziResolver(null);
-  const fallbackOnly = compileMandarinUtterance('重庆长寿', { voice: 'female' });
+  const builtinOnly = compileMandarinUtterance('重庆长寿', { voice: 'female' });
   assert.deepEqual(
-    fallbackOnly.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
-    ['zhong4', 'chang2']
+    builtinOnly.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['zhong4', 'qing4', 'chang2', 'shou4']
+  );
+  // Rare character outside the built-in 3,793-char table degrades gracefully without crashing
+  const rareFallback = compileMandarinUtterance('中龘文', { voice: 'female' });
+  assert.deepEqual(
+    rareFallback.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['zhong1', 'wen2']
   );
 
   // Re-initializing controller or re-enabling plugin explicitly calls installHanziResolver()
@@ -706,4 +725,150 @@ test('tree-shaking guard: plugin.ts, uiPanel.js, and index.ts explicitly mount i
   assert.ok(synthRes.pcm.length > 2000);
 
   installHanziResolver();
+});
+
+test('v0.5.0 universal IPA & X-SAMPA adaptation: presets, f0Scale, ground truth alignment, vowel table, and controller practice fallback', async () => {
+  // 1. Language F0 reference bases include IPA
+  assert.equal(getLanguageF0RefBase('ipa', 'female'), 225);
+  assert.equal(getLanguageF0RefBase('ipa', 'male'), 132);
+
+  // 2. IPA preset pack (5 groups, 16 presets) and vowel table (.f format)
+  const ipaPack = getLanguagePresets('ipa');
+  assert.equal(ipaPack.presets.length, 5);
+  const totalIpaPresets = ipaPack.presets.reduce((acc, g) => acc + g.items.length, 0);
+  assert.equal(totalIpaPresets, 16);
+  for (const grp of ipaPack.presets) {
+    for (const item of grp.items) {
+      assert.ok(extractPresetInput(item, 'ipa').length > 0);
+      assert.ok(extractPresetDisplaySub(item, 'ipa').length > 0);
+    }
+  }
+  const ipaFe = getLanguageFrontend('ipa');
+  assert.equal(ipaFe.vowelFormants, IPA_VOWEL_TABLE_FEMALE);
+  for (const v of ['i', 'e', 'ɛ', 'a', 'ɑ', 'ɔ', 'o', 'u', 'y', 'ɯ', 'ə']) {
+    const entry = ipaFe.vowelFormants[v];
+    assert.ok(entry && Array.isArray(entry.f) && entry.f.length === 4, `Missing .f quad for IPA vowel ${v}`);
+  }
+
+  // 3. Universal IPA synthesis with Chao 5-level tones, Wu slack voice, Cantonese checked codas, and f0Scale scaling
+  const lowF0 = await synthesizeUtteranceAsync(
+    { ipa: '/ma˥˥ ma˧˥ ma˨˩˦ ma˥˩/', text: '妈 麻 马 骂' },
+    { lang: 'ipa', voice: 'female', f0Scale: 0.85, toneRangeSt: 11.0 },
+    { sampleRate: 24000, oversample: 2 }
+  );
+  const highF0 = await synthesizeUtteranceAsync(
+    { ipa: '/ma˥˥ ma˧˥ ma˨˩˦ ma˥˩/', text: '妈 麻 马 骂' },
+    { lang: 'ipa', voice: 'female', f0Scale: 1.15, toneRangeSt: 11.0 },
+    { sampleRate: 24000, oversample: 2 }
+  );
+  assert.equal(lowF0.meta.lang, 'ipa');
+  assert.equal(lowF0.meta.syllableCount, 4);
+  assert.deepEqual(lowF0.vowelRenderMeta, {
+    f1Scale: 1,
+    f2Scale: 1,
+    vtScale: 1,
+    voiceFormantScale: [1, 1],
+    gender: 'female',
+  });
+  const shiftedIpa = await synthesizeUtteranceAsync(
+    { ipa: '/i˥˥ ɛ˥˥/', text: 'i ɛ' },
+    { lang: 'ipa', voice: 'female', vtScale: 1.05, vowelFormantShift: { f1Scale: 1.15, f2Scale: 0.9 } },
+    { sampleRate: 24000, oversample: 2 }
+  );
+  assert.equal(shiftedIpa.vowelRenderMeta.f1Scale, 1.15);
+  assert.equal(shiftedIpa.vowelRenderMeta.f2Scale, 0.9);
+  assert.equal(shiftedIpa.vowelRenderMeta.vtScale, 1.05);
+  assert.ok(lowF0.pcm instanceof Float32Array && lowF0.pcm.length > 4000);
+  assert.ok(lowF0.pcm.every((v) => Number.isFinite(v)));
+  const meanVoicedF0 = (res) => {
+    const vals = res.curves.f0.filter((v) => v > 40);
+    return vals.reduce((a, b) => a + b, 0) / Math.max(1, vals.length);
+  };
+  assert.ok(
+    meanVoicedF0(highF0) > meanVoicedF0(lowF0) * 1.2,
+    `Expected f0Scale=1.15 (${meanVoicedF0(highF0).toFixed(1)} Hz) > 1.2x f0Scale=0.85 (${meanVoicedF0(lowF0).toFixed(1)} Hz)`
+  );
+
+  // Verify { pinyin, text } legacy object normalization when lang='ipa' (must NOT parse Chinese display text as IPA)
+  const legacyObjIpa = await synthesizeUtteranceAsync(
+    { pinyin: '/pɑ˥˧ bʱɑ˩˧ tɕʰiʔ˥˥ dʑʱiʔ˩˨/', text: '爸 爬 七 极' },
+    { lang: 'ipa', voice: 'male' },
+    { sampleRate: 24000, oversample: 2 }
+  );
+  assert.equal(legacyObjIpa.meta.syllableCount, 4);
+  assert.ok(legacyObjIpa.pcm.every((v) => Number.isFinite(v)));
+
+  // 4. X-SAMPA synthesis and ground truth alignment
+  const xsampaRes = await synthesizeUtteranceAsync(
+    { xsampa: 'p_ha_T_T || t_ha_M_T', text: 'X-SAMPA' },
+    { lang: 'ipa', format: 'xsampa', voice: 'female' },
+    { sampleRate: 24000, oversample: 2 }
+  );
+  assert.equal(xsampaRes.meta.lang, 'ipa');
+  assert.equal(xsampaRes.meta.format, 'xsampa');
+  assert.equal(xsampaRes.meta.syllableCount, 2);
+  assert.ok(xsampaRes.pcm.length > 2000 && xsampaRes.pcm.every((v) => Number.isFinite(v)));
+
+  // Ground truth intervals are monotonic and write cleanly to 3 TextGrid reference tiers
+  const phones = xsampaRes.groundTruth.phones;
+  assert.ok(phones.length >= 4);
+  for (let i = 1; i < phones.length; i++) {
+    assert.ok(phones[i].xmin >= phones[i - 1].xmax - 1e-4, 'IPA phones must stay monotonic');
+  }
+  const ipaDoc = { xmin: 0, xmax: xsampaRes.duration, tiers: [] };
+  const mockIpaCtx = {
+    document: {
+      getSnapshot: () => ({ tabId: 'ipa-tab', tg: ipaDoc, mode: 'edit' }),
+      async commitMutation(mutator) {
+        return { ok: mutator(ipaDoc) !== false };
+      }
+    }
+  };
+  const tierRes = await writeDemoReferenceTiers(mockIpaCtx, xsampaRes.groundTruth, xsampaRes.duration, 'ipa-tab');
+  assert.equal(tierRes.ok, true);
+  assert.deepEqual(
+    ipaDoc.tiers.map((t) => t.name),
+    ['音节与声调', '音素', '声学事件']
+  );
+
+  // 5. Controller IPA language switching, draft preservation, quick-insert helper, and practice fallback to zh
+  const ctrl = createPluginController();
+  ctrl.setLanguage('ipa');
+  assert.equal(ctrl.state.lang, 'ipa');
+  assert.ok(ctrl.state.rawInput.includes('tɕin˥'));
+  assert.equal(ctrl.state.ipaFormat, 'auto');
+  assert.ok(ctrl.state.levelCursor && typeof ctrl.state.levelCursor.L1 === 'number');
+  assert.ok(Array.isArray(ctrl.state.levelDecks.L1));
+
+  // Verify quick-insert symbols & cursor insertion helper
+  assert.equal(IPA_QUICK_SYMBOLS.length, 16);
+  assert.equal(XSAMPA_QUICK_SYMBOLS.length, 16);
+  const mockInput = { value: '/pa/', selectionStart: 2, selectionEnd: 2, focus() {}, setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }, dispatchEvent() {} };
+  insertSymbolAtCursor(mockInput, 'ʰ');
+  assert.equal(mockInput.value, '/pʰa/');
+  assert.equal(mockInput.selectionStart, 3);
+
+  // Verify starting a practice quiz while in IPA mode falls back cleanly to zh (never 0 quizzes)
+  const ctx = pluginHost.getPluginContext(PHONETICS_SYNTH_LAB_ID);
+  assert.ok(ctx);
+  setPluginHostBridgeHooks({
+    async importAudio(params) {
+      const tabId = useEditorStore.getState()._newTab(params.name, 1.0);
+      return { ok: true, tabId, name: params.name, duration: 1.0, sampleRate: 44100 };
+    }
+  });
+  try {
+    await ctrl.startNewPracticeQuiz(ctx);
+    const activeSession = ctrl.getActiveTabSession(ctx);
+    assert.ok(activeSession);
+    assert.equal(activeSession.lang, 'zh');
+    assert.ok((activeSession.quizTotal ?? 0) > 0);
+  } finally {
+    clearPluginHostBridgeHooks();
+  }
+
+  // Verify compileMultilingualUtterance directly supports Cantonese IPA preset
+  const yueCompiled = compileMultilingualUtterance('/sɐp˨ | paːt˧ | lʊk˨/', { lang: 'ipa', voice: 'female' });
+  assert.equal(yueCompiled.meta.lang, 'ipa');
+  assert.equal(yueCompiled.meta.syllableCount, 3);
 });

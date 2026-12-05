@@ -21,10 +21,10 @@ export declare function parsePitchToMidi(pitch: string | number | null | undefin
  * 3/1 好  3/0.5 一  5/0.5 朵  6/0.5 美  1'/0.5 丽  1'/0.5 的  6/0.5 茉  5/1 莉  5/0.5 -  6/0.5 -  5/1 花
  * 0/0.5 换气
  * ```
- * Or English with multi-syllable `+` continuation:
+ * Or universal IPA (`@lang ipa` or inline `[...]` / `/.../`):
  * ```text
- * @bpm 96 @lang en @voice female
- * C4/1 Twinkle  C4/1 +  G4/1 twinkle  G4/1 +  A4/1 little  A4/1 +  G4/2 star
+ * @bpm 92 @lang ipa @voice female
+ * C4/1 [kʷɔːŋ]  D4/1 -  E4/2 [tʊŋ]
  * ```
  */
 export declare function parseSingingDsl(dsl: string): VocalScore;

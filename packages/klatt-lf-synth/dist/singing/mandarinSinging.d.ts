@@ -5,7 +5,7 @@
  *  1. Cross-note whole-phrase Mandarin polyphone disambiguation (`resolveMandarinSingingLyrics`):
  *     Reconstructs contiguous Hanzi clauses across melisma/tie tokens (`-`, `~`, `ー`, `_slur_`)
  *     so split words like `长(G3) - (A3) 亭(C4)` resolve to `chang2 ting2` while `长(G3) 大(A3)`
- *     resolves to `zhang3 da4`, with zero external runtime dependencies.
+ *     resolves to `zhang3 da4`, with zero external runtime dependencies via unified `builtinHanzi`.
  *  2. Singing-specific Erhua (`儿化韵`) decomposition (`decomposeMandarinSingingSyllable` &
  *     `computeErhuaSingingSplit`):
  *     Unlike speech where rhotic coloration starts early, singing erhua (`"花儿"`, `"鸟儿"`,
@@ -13,6 +13,8 @@
  *     the first 82%–88% of the note (and 100% of intermediate melisma notes), gliding smoothly
  *     into `offglideKey = 'er_r'` (low F3 ~1555–1710 Hz `[ɚ]`) only in the final 60–100 ms.
  */
+import { SINGING_HANZI_PINYIN, SINGING_POLYPHONE_PHRASES } from '../frontends/mandarin/builtinHanzi.js';
+export { SINGING_HANZI_PINYIN, SINGING_POLYPHONE_PHRASES };
 export interface MandarinSingingSyllableDecomp {
     initial: string;
     final: string;
@@ -53,8 +55,6 @@ export interface ErhuaSingingDurationSplit {
     erhuaOffglideDurSec: number;
     nonRetroflexRatio: number;
 }
-export declare const SINGING_POLYPHONE_PHRASES: Readonly<Record<string, readonly string[]>>;
-export declare const SINGING_HANZI_PINYIN: Readonly<Record<string, string>>;
 /**
  * Compute the singing duration split for an erhua (`儿化韵`) note so that:
  *  - The first 82%–88%+ of the note sustains a pure non-retroflex main vowel nucleus.

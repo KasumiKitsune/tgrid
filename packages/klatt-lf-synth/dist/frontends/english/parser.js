@@ -536,11 +536,12 @@ function expandHyphenatedWords(rawWords) {
             out.push(w);
             continue;
         }
-        if (/^[A-Za-z0-9']+(-[A-Za-z0-9']+)+$/.test(w)) {
-            const parts = w.split('-').filter(Boolean);
+        if (/^[A-Za-z0-9']+([-_][A-Za-z0-9']+)+$/.test(w) &&
+            !ARPABET_CONSONANTS.has(w.toUpperCase())) {
+            const parts = w.split(/[-_]/).filter(Boolean);
             for (let i = 0; i < parts.length; i++) {
                 const p = parts[i];
-                if (parts.length >= 2 && /^[A-Za-z]$/.test(p) && (i > 0 || /^[A-Z]$/.test(p))) {
+                if (parts.length >= 2 && /^[A-Za-z]$/.test(p) && (i > 0 || /^[A-Z]$/.test(p)) && w.includes('-')) {
                     out.push(`__LETTER_${p.toUpperCase()}__`);
                 }
                 else {

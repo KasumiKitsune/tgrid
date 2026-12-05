@@ -34,6 +34,33 @@ export {
   type TargetGuideSegment
 } from 'klatt-lf-synth/frontends/mandarin';
 export {
+  IPA_VOWEL_TABLE_FEMALE,
+  compileIpaUtterance,
+  compileMultilingualUtterance,
+  getLanguageFrontend,
+  parseIpaSequence,
+  xsampaToIpa,
+  type CompileIpaResult,
+  type CompileMultilingualResult,
+  type IpaCompileOverrides,
+  type IpaGroundTruth,
+  type IpaInputFormat,
+  type MultilingualCompileInput,
+  type MultilingualCompileOverrides,
+  type MultilingualGroundTruth,
+  type ParsedIpaToken,
+  type PhoneticsLanguage
+} from 'klatt-lf-synth/frontends';
+export {
+  IPA_PRESETS,
+  LANGUAGE_PRESETS,
+  extractPresetDisplaySub,
+  extractPresetInput,
+  getLanguagePresets,
+  type IpaPresetGroup,
+  type IpaPresetItem
+} from 'klatt-lf-synth/presets';
+export {
   MANDARIN_PRESETS,
   type MandarinPresetGroup,
   type MandarinPresetItem

@@ -43,6 +43,9 @@ import {
 } from './gradingEngine.js';
 import { RIBBON_ICONS, renderIcon } from './icons.js';
 import {
+  IPA_QUICK_SYMBOLS,
+  XSAMPA_QUICK_SYMBOLS,
+  insertSymbolAtCursor,
   openAcousticLabModal,
   importDemoToCanvas,
   writeDemoReferenceTiers,
@@ -55,10 +58,17 @@ installHanziResolver();
 
 const STORAGE_SESSIONS_KEY = 'practiceSessions';
 const MAX_STORED_SESSIONS = 15;
-const VISIBLE_LANGUAGES = SUPPORTED_LANGUAGES.filter((l) => l === 'zh' || l === 'ja' || l === 'en');
-const LANG_LIST = VISIBLE_LANGUAGES.length > 0 ? VISIBLE_LANGUAGES : ['zh', 'ja', 'en'];
+const ALL_LANGUAGES = ['zh', 'ja', 'en', 'ipa'];
+const VISIBLE_LANGUAGES = ALL_LANGUAGES.filter(
+  (l) => SUPPORTED_LANGUAGES.includes(l) || Boolean(getLanguageFrontend(l))
+);
+const LANG_LIST = VISIBLE_LANGUAGES.length > 0 ? VISIBLE_LANGUAGES : ALL_LANGUAGES;
 
 function normalizeLang(lang) {
+  return lang === 'ja' || lang === 'en' || lang === 'ipa' ? lang : 'zh';
+}
+
+function normalizePracticeLang(lang) {
   return lang === 'ja' || lang === 'en' ? lang : 'zh';
 }
 
@@ -123,6 +133,27 @@ const LANG_UI_META = Object.freeze({
       polyphoneOverrides: {},
     },
   },
+  ipa: {
+    label: 'IPA',
+    demoTitle: '国际音标 IPA 发音示范',
+    inputSub: '任意 IPA 或 X-SAMPA · 回车试听',
+    placeholder: '输入任意 IPA 或 X-SAMPA，如：/ma˥˥ ma˧˥/、[pʰa˥]',
+    xsampaPlaceholder: '输入 X-SAMPA，如：p_ha_T_T || t_ha_M_T',
+    emptyToast: '请先输入 IPA / X-SAMPA 音标或点选下方示范词',
+    errorToast: '未能合成当前 IPA / X-SAMPA 输入，请检查音标符号或格式切换',
+    guideStep3: '清塞音从「除阻竖条」切到「元音首条周期竖纹」；不用填文字也能直接点「核对答案」。',
+    practiceEmptyHint:
+      '点击上方「出一道新题」，系统将自动生成普通话音频与空白「我的切分」层，完成切分后即可一键批改与声学复盘。',
+    badgePrefix: 'IPA',
+    fileLangTag: 'IPA',
+    defaultDraft: {
+      rawInput: '/tɕin˥ tʰjɛn˥ tʰjɛn˥ tɕʰi˥˩/',
+      pinyin: '/tɕin˥ tʰjɛn˥ tʰjɛn˥ tɕʰi˥˩/',
+      text: '今天天气',
+      selectedPresetId: 'ipa-cmn-jintian',
+      polyphoneOverrides: {},
+    },
+  },
 });
 
 function escapeHtml(str) {
@@ -152,7 +183,7 @@ function formatDisplaySub(inputStr, lang = 'zh') {
         parts.push(tk.marked);
       } else if (normLang === 'ja' && tk.romaji) {
         parts.push(tk.romaji);
-      } else if (normLang === 'en' && tk.ipa) {
+      } else if ((normLang === 'en' || normLang === 'ipa') && tk.ipa) {
         parts.push(tk.ipa);
       }
     }
@@ -486,10 +517,11 @@ export function createPluginController() {
   const listeners = new Set();
 
   const state = {
-    lang: 'zh', // 'zh' | 'ja' | 'en'
+    lang: 'zh', // 'zh' | 'ja' | 'en' | 'ipa'
     tabMode: 'demo', // 'demo' | 'practice'
     voice: 'female',
     jaDevoicing: true,
+    ipaFormat: 'auto', // 'auto' | 'xsampa'
     labParams: {
       f0Scale: 1.0,
       f0Span: 1.0,
@@ -506,6 +538,7 @@ export function createPluginController() {
       zh: cloneDraft(LANG_UI_META.zh.defaultDraft),
       ja: cloneDraft(LANG_UI_META.ja.defaultDraft),
       en: cloneDraft(LANG_UI_META.en.defaultDraft),
+      ipa: cloneDraft(LANG_UI_META.ipa.defaultDraft),
     },
     rawInput: LANG_UI_META.zh.defaultDraft.rawInput,
     pinyin: LANG_UI_META.zh.defaultDraft.pinyin,
@@ -526,16 +559,16 @@ export function createPluginController() {
       en: createPracticeProgressBucket(),
     },
     get levelCursor() {
-      return this.practiceProgressByLang[normalizeLang(this.lang)].levelCursor;
+      return this.practiceProgressByLang[normalizePracticeLang(this.lang)].levelCursor;
     },
     get levelDecks() {
-      return this.practiceProgressByLang[normalizeLang(this.lang)].levelDecks;
+      return this.practiceProgressByLang[normalizePracticeLang(this.lang)].levelDecks;
     },
     get levelLastIndex() {
-      return this.practiceProgressByLang[normalizeLang(this.lang)].levelLastIndex;
+      return this.practiceProgressByLang[normalizePracticeLang(this.lang)].levelLastIndex;
     },
     get levelPassCount() {
-      return this.practiceProgressByLang[normalizeLang(this.lang)].levelPassCount;
+      return this.practiceProgressByLang[normalizePracticeLang(this.lang)].levelPassCount;
     },
     gradeResultsByTab: new Map(),
     quizAudioCacheByTab: new Map(),
@@ -562,7 +595,7 @@ export function createPluginController() {
     if (tabId && state.quizAudioCacheByTab.has(tabId)) {
       return state.quizAudioCacheByTab.get(tabId);
     }
-    const sessionLang = normalizeLang(session.lang);
+    const sessionLang = normalizePracticeLang(session.lang);
     const replayInput = {
       pinyin: session.pinyin,
       text: session.text,
@@ -693,7 +726,14 @@ export function createPluginController() {
       return { pinyin: resolved.pinyin.trim(), text: resolved.displayText };
     }
     saveActiveDraftToLang();
-    return { pinyin: String(state.pinyin || '').trim(), text: String(state.text || '') };
+    const cleaned = String(state.pinyin || '').trim();
+    const text = String(state.text || '');
+    if (lang === 'ipa') {
+      return state.ipaFormat === 'xsampa'
+        ? { xsampa: cleaned, pinyin: cleaned, text }
+        : { ipa: cleaned, pinyin: cleaned, text };
+    }
+    return { pinyin: cleaned, text };
   }
 
   function buildDemoOverrides(ctx) {
@@ -718,6 +758,9 @@ export function createPluginController() {
       out.toneSandhi = getToneSandhi(ctx);
     } else if (lang === 'ja') {
       out.devoicing = state.jaDevoicing;
+    } else if (lang === 'ipa') {
+      out.format = state.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+      out.toneRangeSt = Math.max(3.0, Math.min(20.0, 11.0 * (lp.f0Span ?? 1.0)));
     }
     return out;
   }
@@ -833,7 +876,7 @@ export function createPluginController() {
     }
     const payload = resolveDemoPayload();
     const draftsSnapshot = {};
-    for (const l of ['zh', 'ja', 'en']) {
+    for (const l of ALL_LANGUAGES) {
       draftsSnapshot[l] = cloneDraft(state.draftsByLang[l] || LANG_UI_META[l].defaultDraft);
     }
     const modal = openAcousticLabModal(
@@ -849,6 +892,7 @@ export function createPluginController() {
         voice: state.voice,
         toneSandhi: getToneSandhi(ctx),
         jaDevoicing: state.jaDevoicing,
+        ipaFormat: state.ipaFormat,
         ...state.labParams,
         principles: { ...DEFAULT_PRINCIPLES, ...state.labPrinciples },
       },
@@ -860,7 +904,7 @@ export function createPluginController() {
         onStateSync: (patch) => {
           if (!patch || typeof patch !== 'object') return;
           if (patch.draftsByLang && typeof patch.draftsByLang === 'object') {
-            for (const l of ['zh', 'ja', 'en']) {
+            for (const l of ALL_LANGUAGES) {
               if (patch.draftsByLang[l]) {
                 state.draftsByLang[l] = cloneDraft(patch.draftsByLang[l]);
               }
@@ -874,6 +918,9 @@ export function createPluginController() {
           }
           if (typeof patch.jaDevoicing === 'boolean') {
             state.jaDevoicing = patch.jaDevoicing;
+          }
+          if (patch.ipaFormat === 'xsampa' || patch.ipaFormat === 'auto') {
+            state.ipaFormat = patch.ipaFormat;
           }
           if (patch.rawInput !== undefined) state.rawInput = String(patch.rawInput);
           if (patch.pinyin !== undefined) state.pinyin = String(patch.pinyin);
@@ -955,7 +1002,7 @@ export function createPluginController() {
 
   async function startNewPracticeQuiz(ctx) {
     if (state.busyQuiz) return;
-    const lang = normalizeLang(state.lang);
+    const lang = normalizePracticeLang(state.lang);
     const meta = LANG_UI_META[lang];
     const bankRoot = getLanguagePracticeBank(lang) || {};
     const levelKey = bankRoot[state.level] ? state.level : 'L1';
@@ -1479,6 +1526,10 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const selEnd = hadInputFocus ? prevInput.selectionEnd : null;
 
     const activeVoiceProfile = resolveVoiceProfile(s.voice);
+    const isIpa = lang === 'ipa';
+    const isXsampa = isIpa && s.ipaFormat === 'xsampa';
+    const inputPlaceholder = isXsampa && meta.xsampaPlaceholder ? meta.xsampaPlaceholder : meta.placeholder;
+    const quickSymbols = isXsampa ? XSAMPA_QUICK_SYMBOLS : IPA_QUICK_SYMBOLS;
 
     bodyEl.innerHTML = `
       <div class="psl-card">
@@ -1524,10 +1575,10 @@ export function mountSidebarPanel(el, ctx, ctrl) {
           <div class="psl-input-wrap">
             <input
               id="psl-demo-pinyin"
-              class="psl-input is-lg has-clear"
+              class="psl-input is-lg has-clear ${isIpa ? 'is-ipa' : ''}"
               type="text"
               value="${escapeHtml(s.rawInput)}"
-              placeholder="${escapeHtml(meta.placeholder)}"
+              placeholder="${escapeHtml(inputPlaceholder)}"
             />
             <button
               type="button"
@@ -1539,6 +1590,31 @@ export function mountSidebarPanel(el, ctx, ctrl) {
             >${renderIcon('close', 11)}</button>
           </div>
           <div id="psl-demo-reading-preview" class="psl-hanzi-strip" hidden></div>
+          ${
+            isIpa
+              ? `<div class="psl-ipa-bar" id="psl-demo-ipa-bar">
+                  <div class="psl-ipa-bar-head">
+                    <span class="psl-ipa-bar-label">快插符号</span>
+                    <div class="psl-seg is-xs psl-ipa-fmt-seg" id="psl-demo-ipa-fmt" role="group" aria-label="音标格式">
+                      <button type="button" class="psl-seg-btn ${!isXsampa ? 'is-active' : ''}" data-ipa-format="auto" title="国际音标 Unicode（自动识别）">
+                        <span class="psl-seg-btn-text">IPA</span>
+                      </button>
+                      <button type="button" class="psl-seg-btn ${isXsampa ? 'is-active' : ''}" data-ipa-format="xsampa" title="X-SAMPA ASCII 转写格式">
+                        <span class="psl-seg-btn-text">X-SAMPA</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="psl-ipa-keys" id="psl-demo-ipa-keys">
+                    ${quickSymbols
+                      .map(
+                        (sym) =>
+                          `<button type="button" class="psl-ipa-key" data-insert="${escapeHtml(sym.char)}" title="${escapeHtml(sym.title)}">${escapeHtml(sym.label)}</button>`
+                      )
+                      .join('')}
+                  </div>
+                </div>`
+              : ''
+          }
         </div>
 
         ${
@@ -1658,6 +1734,8 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const pinyinInput = bodyEl.querySelector('#psl-demo-pinyin');
     const clearInputBtn = bodyEl.querySelector('#psl-demo-clear');
     const readingPreviewEl = bodyEl.querySelector('#psl-demo-reading-preview');
+    const ipaFmtSeg = bodyEl.querySelector('#psl-demo-ipa-fmt');
+    const ipaKeysWrap = bodyEl.querySelector('#psl-demo-ipa-keys');
     const devoicingToggle = bodyEl.querySelector('#psl-demo-devoicing');
     const btnAudition = bodyEl.querySelector('#psl-btn-audition');
     const btnToCanvas = bodyEl.querySelector('#psl-btn-to-canvas');
@@ -1669,6 +1747,27 @@ export function mountSidebarPanel(el, ctx, ctrl) {
       if (!btn || !btn.dataset.voice) return;
       s.voice = isSupportedVoice(btn.dataset.voice) ? btn.dataset.voice : 'female';
       render();
+    });
+
+    ipaFmtSeg?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.psl-seg-btn');
+      if (!btn || !btn.dataset.ipaFormat) return;
+      const nextFmt = btn.dataset.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+      if (nextFmt === s.ipaFormat) return;
+      s.ipaFormat = nextFmt;
+      render();
+    });
+
+    ipaKeysWrap?.addEventListener('mousedown', (ev) => {
+      if (ev.target.closest('.psl-ipa-key')) {
+        ev.preventDefault();
+      }
+    });
+
+    ipaKeysWrap?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.psl-ipa-key');
+      if (!btn || !btn.dataset.insert) return;
+      insertSymbolAtCursor(pinyinInput, btn.dataset.insert);
     });
 
     devoicingToggle?.addEventListener('change', () => {
@@ -1732,6 +1831,9 @@ export function mountSidebarPanel(el, ctx, ctrl) {
         s.pinyin = nextInput;
         s.text = chip.dataset.text || '';
         s.polyphoneOverrides = {};
+        if (lang === 'ipa') {
+          s.ipaFormat = 'auto';
+        }
         ctrl.saveActiveDraftToLang();
         render();
         void ctrl.auditionDemo(ctx, { forcePlay: true });
@@ -1964,7 +2066,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
       `;
     }
 
-    const activeLang = normalizeLang(s.lang);
+    const activeLang = normalizePracticeLang(s.lang);
     const activeMeta = LANG_UI_META[activeLang];
     const activeBankRoot = getLanguagePracticeBank(activeLang) || {};
     const targetGuide = session ? resolveTargetGuide(session.groundTruth) : null;
@@ -1972,7 +2074,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     const activeLevelLabel = levelLabels[s.level] || '入门';
     const settingsBadgeText = `${activeMeta.badgePrefix}${activeLevelLabel} · ${bankCount}题`;
 
-    const sessionLang = session ? normalizeLang(session.lang) : activeLang;
+    const sessionLang = session ? normalizePracticeLang(session.lang) : activeLang;
     const sessionMeta = LANG_UI_META[sessionLang];
     const sessionLevelLabel = session ? levelLabels[session.level] || session.level : '';
     const sessionBadgeText =
@@ -2216,10 +2318,16 @@ export function mountSidebarPanel(el, ctx, ctrl) {
     modeSeg.querySelectorAll('.psl-seg-btn').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.mode === ctrl.state.tabMode);
     });
+    const isPractice = ctrl.state.tabMode === 'practice';
+    const visibleActiveLang = isPractice
+      ? normalizePracticeLang(ctrl.state.lang)
+      : normalizeLang(ctrl.state.lang);
+    langSeg?.classList.toggle('is-practice', isPractice);
     langSeg?.querySelectorAll('.psl-seg-btn').forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.lang === ctrl.state.lang);
+      btn.hidden = isPractice && btn.dataset.lang === 'ipa';
+      btn.classList.toggle('is-active', btn.dataset.lang === visibleActiveLang);
     });
-    if (ctrl.state.tabMode === 'practice') {
+    if (isPractice) {
       renderPracticeView();
     } else {
       renderDemoView();

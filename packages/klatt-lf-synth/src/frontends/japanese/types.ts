@@ -105,6 +105,7 @@ export type JapaneseConsonantType =
   | 'fricative_sib'
   | 'fricative_palatal'
   | 'fricative_bilabial'
+  | 'fricative_voiced'
   | 'fricative_glottal'
   | 'nasal'
   | 'tap'
@@ -146,6 +147,7 @@ export interface JapaneseConsonantSpec {
   popBp?: readonly [number, number];
   popAmp?: number;
   stepMix?: number;
+  burstPeakMul?: number;
   burstAmp?: number;
   fricAmp?: number;
   fricTailAmp?: number;

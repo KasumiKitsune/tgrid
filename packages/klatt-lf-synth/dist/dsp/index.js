@@ -236,6 +236,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     const kAV = new Float64Array(m);
     const kRd = new Float64Array(m);
     const kAH = new Float64Array(m);
+    const kTiltDb = new Float64Array(m);
     const kWNas = new Float64Array(m);
     const kNasZ = new Float64Array(m);
     const kWLat = new Float64Array(m);
@@ -250,6 +251,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     const kBW3 = new Float64Array(m);
     const kBW4 = new Float64Array(m);
     const validNum = (v, fallback) => typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+    let hasTiltDb = false;
     let hasWNas = false;
     let hasWLat = false;
     let hasCreak = false;
@@ -260,6 +262,9 @@ export function synthesizeFromPlan(plan, options = {}) {
         kAV[i] = clamp(validNum(k.av, 0.0), 0.0, 1.2);
         kRd[i] = clamp(validNum(k.rd, defModalRd), 0.5, 2.5);
         kAH[i] = clamp(validNum(k.ah, 0.0), 0.0, 1.2);
+        kTiltDb[i] = clamp(validNum(k.tiltDb, 0.0), -12.0, 20.0);
+        if (Math.abs(kTiltDb[i]) > 1e-6)
+            hasTiltDb = true;
         kWNas[i] = clamp(validNum(k.wNas, 0.0), 0.0, 1.0);
         if (kWNas[i] > 1e-6)
             hasWNas = true;
@@ -298,6 +303,9 @@ export function synthesizeFromPlan(plan, options = {}) {
     const avArr = evalDualScaleTrack(ts, kAV, n, sr, lmMask, principles.fastLandmarks, rawWork, fastWork, scratchA, scratchB, pchipH, pchipDelta, pchipD, 'source');
     let rdArr = evalDualScaleTrack(ts, kRd, n, sr, lmMask, principles.fastLandmarks, rawWork, fastWork, scratchA, scratchB, pchipH, pchipDelta, pchipD, 'source');
     let ahArr = evalDualScaleTrack(ts, kAH, n, sr, lmMask, principles.fastLandmarks, rawWork, fastWork, scratchA, scratchB, pchipH, pchipDelta, pchipD, 'fast');
+    let knotTiltArr = hasTiltDb
+        ? evalDualScaleTrack(ts, kTiltDb, n, sr, lmMask, false, rawWork, fastWork, scratchA, scratchB, pchipH, pchipDelta, pchipD, 'source')
+        : null;
     let wNasArr = hasWNas
         ? evalDualScaleTrack(ts, kWNas, n, sr, lmFormantMask, principles.fastLandmarks, rawWork, fastWork, scratchA, scratchB, pchipH, pchipDelta, pchipD, 'formant')
         : null;
@@ -480,8 +488,10 @@ export function synthesizeFromPlan(plan, options = {}) {
         const effortBrighten = av > 0.82 ? -1.15 * clamp((av - 0.82) / 0.15, 0.0, 1.0) : 0.0;
         const lowEffortSoft = 2.25 * clamp((0.68 - av) / 0.34, 0.0, 1.0) + 1.35 * decresc;
         const rdTilt = 1.45 * clamp(rdArr[i] - defModalRd, -0.25, 0.85);
-        tiltDbArr[i] = clamp(baseTiltDb + effortBrighten + lowEffortSoft + rdTilt, 0.1, 16.0);
+        const knotTilt = knotTiltArr !== null ? 0.40 * knotTiltArr[i] : 0.0;
+        tiltDbArr[i] = clamp(baseTiltDb + effortBrighten + lowEffortSoft + rdTilt + knotTilt, 0.1, 16.0);
     }
+    knotTiltArr = null;
     const sig = new Float64Array(n);
     runKlattTiltFilter(voicedPreTilt, tiltDbArr, sr, sig, periodBoundary);
     let vtActSq = 0.0;
@@ -640,7 +650,8 @@ export function synthesizeFromPlan(plan, options = {}) {
             }
             if (ah > 1e-4) {
                 const adductFrac = clamp((av - 0.24) / 0.38, 0.0, 1.0);
-                const adductGate = 1.0 - 0.985 * adductFrac;
+                const rdAbduct = clamp((rdArr[i] - 1.28) / 0.55, 0.0, 0.65);
+                const adductGate = 1.0 - (0.985 - rdAbduct) * adductFrac;
                 const ahScale = ah * 0.42 * srcRefRms * adductGate * f1ScaleComp * glottalMod50[i];
                 excitation += ahScale * aspRaw[i] * aspNorm;
             }

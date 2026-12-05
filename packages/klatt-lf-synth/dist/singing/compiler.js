@@ -23,6 +23,7 @@ import { getVowelPhoneIpa, selectInitialCode, } from '../frontends/mandarin/pars
 import { computeErhuaSingingSplit, resolveMandarinSingingLyrics, } from './mandarinSinging.js';
 import { computeSingingBandwidths, computeSingingGlottalParams, tuneSingingFormants, } from './acoustics.js';
 import { ENGLISH_CLOSED_CONSONANT_SPECS, ENGLISH_SINGING_EXTRA_VOWELS, MELISMA_LYRIC_TOKENS, applyEnglishCrossBeatLiaison, buildEnglishOnsetClusterPlan, detectSingingLanguage, getEnglishConsonantLocus, resolveEnglishNoteLyrics, } from './englishLyrics.js';
+import { buildIpaOnsetClusterPlan, isCrossLanguageIpaNoteLyric, parseSingleIpaSingingLyric, resolveIpaNoteLyrics, } from './ipaLyrics.js';
 import { buildSingingPitchContour, } from './pitchModel.js';
 import { midiToHz, parsePitchToMidi, parseSingingDsl } from './pitchParser.js';
 const clamp = (v, lo, hi) => v < lo ? lo : v > hi ? hi : v;
@@ -248,6 +249,31 @@ function estimateRawPreUtteranceSec(sub, consonantVelocity, prevWasGeminateBeat,
             startsVoiceless: sub.kind === 'geminate_beat',
         };
     }
+    if (sub.lang === 'ipa') {
+        const plan = buildIpaOnsetClusterPlan(sub.ipaSyl, 1.0);
+        if (plan.rawPreSec <= 0.0) {
+            return {
+                rawPreSec: 0.0,
+                category: plan.category,
+                startsVoiceless: plan.startsVoiceless,
+            };
+        }
+        const len = plan.segments.length;
+        const isSingleTap = len === 1 && plan.segments[0].item.seg.category === 'tap';
+        const hasAffricate = plan.segments.some((s) => s.item.seg.category === 'affricate');
+        const floorSec = isSingleTap
+            ? 0.014
+            : len >= 2
+                ? 0.019 + 0.008 * (len - 1)
+                : hasAffricate
+                    ? 0.021
+                    : 0.019;
+        return {
+            rawPreSec: applySafePreUtteranceScale(plan.rawPreSec, combinedScale, floorSec),
+            category: plan.category,
+            startsVoiceless: plan.startsVoiceless,
+        };
+    }
     if (sub.lang === 'en') {
         const plan = buildEnglishOnsetClusterPlan(sub.enSyl, 1.0);
         if (plan.rawPreSec <= 0.0) {
@@ -468,10 +494,12 @@ export function compileSingingScore(input, overrides = {}) {
     };
     const bpm = clamp(Number(score.bpm ?? 92), 24, 300);
     const secPerBeat = 60.0 / bpm;
-    const rawLang = score.lang ?? 'auto';
-    const lang = rawLang === 'zh' || rawLang === 'ja' || rawLang === 'en'
+    const rawLang = typeof score.lang === 'string' ? score.lang.trim().toLowerCase() : 'auto';
+    const lang = rawLang === 'zh' || rawLang === 'ja' || rawLang === 'en' || rawLang === 'ipa'
         ? rawLang
-        : detectSingingLanguage(score.notes);
+        : rawLang === 'xsampa' || rawLang === 'x-sampa' || rawLang === 'phonetic'
+            ? 'ipa'
+            : detectSingingLanguage(score.notes);
     const profile = resolveVoiceProfile(score.voice);
     const voice = profile.id;
     const gender = profile.gender;
@@ -576,12 +604,25 @@ export function compileSingingScore(input, overrides = {}) {
             }
             if (MELISMA_LYRIC_TOKENS.has(lyr))
                 return '-';
+            if (isCrossLanguageIpaNoteLyric(lyr, 'zh'))
+                return '啊';
             return lyr || '啊';
         }))
         : null;
-    const enResolvedNotes = lang === 'en' ? resolveEnglishNoteLyrics(score.notes, parsedMidis) : null;
+    const ipaResolvedNotes = lang === 'ipa' ? resolveIpaNoteLyrics(score.notes, parsedMidis, voice, vtScale) : null;
+    const enCrossIpaMask = lang === 'en'
+        ? score.notes.map((nt, idx) => {
+            const m = parsedMidis[idx];
+            const lyr = String(nt.lyric ?? '').trim();
+            return m !== null && isCrossLanguageIpaNoteLyric(lyr, 'en');
+        })
+        : [];
+    const enResolvedNotes = lang === 'en'
+        ? resolveEnglishNoteLyrics(score.notes.map((nt, idx) => enCrossIpaMask[idx] ? { ...nt, lyric: 'ah' } : nt), parsedMidis)
+        : null;
     if (enResolvedNotes) {
-        applyEnglishCrossBeatLiaison(enResolvedNotes, legatoFlags);
+        const enLegatoSafe = legatoFlags.map((flg, idx) => enCrossIpaMask[idx] || (idx > 0 && enCrossIpaMask[idx - 1]) ? false : flg);
+        applyEnglishCrossBeatLiaison(enResolvedNotes, enLegatoSafe);
     }
     for (let i = 0; i < score.notes.length; i++) {
         const rawNote = score.notes[i];
@@ -591,7 +632,63 @@ export function compileSingingScore(input, overrides = {}) {
         const midi = parsedMidis[i];
         const rawLyric = String(rawNote.lyric ?? '').trim();
         let subSpec;
-        if (lang === 'en' && enResolvedNotes) {
+        if (lang === 'ipa' && ipaResolvedNotes) {
+            const r = ipaResolvedNotes[i];
+            if (r.kind === 'rest') {
+                subSpec = {
+                    lang: 'ipa',
+                    kind: 'rest',
+                    displayText: rawNote.breath ? 'breath' : '',
+                    phoneticText: '',
+                };
+            }
+            else if (r.kind === 'melisma') {
+                if (activeLyricSpec) {
+                    subSpec = {
+                        lang: 'ipa',
+                        kind: 'melisma',
+                        displayText: '-',
+                        phoneticText: '-',
+                    };
+                }
+                else {
+                    const fallbackIpa = parseSingleIpaSingingLyric('a', voice, vtScale);
+                    subSpec = {
+                        lang: 'ipa',
+                        kind: 'lyric',
+                        displayText: 'a',
+                        phoneticText: fallbackIpa.phoneticText,
+                        ipaSyl: fallbackIpa,
+                    };
+                    activeLyricSpec = subSpec;
+                }
+            }
+            else {
+                subSpec = {
+                    lang: 'ipa',
+                    kind: 'lyric',
+                    displayText: r.displayText,
+                    phoneticText: r.phoneticText,
+                    ipaSyl: r.syllable,
+                };
+                activeLyricSpec = subSpec;
+            }
+        }
+        else if (midi !== null &&
+            rawLyric.toLowerCase() !== 'r' &&
+            rawLyric.toLowerCase() !== 'rest' &&
+            isCrossLanguageIpaNoteLyric(rawLyric, lang)) {
+            const ipaSpec = parseSingleIpaSingingLyric(rawLyric, voice, vtScale);
+            subSpec = {
+                lang: 'ipa',
+                kind: 'lyric',
+                displayText: rawLyric,
+                phoneticText: ipaSpec.phoneticText,
+                ipaSyl: ipaSpec,
+            };
+            activeLyricSpec = subSpec;
+        }
+        else if (lang === 'en' && enResolvedNotes) {
             const r = enResolvedNotes[i];
             if (r.kind === 'rest') {
                 subSpec = {
@@ -604,7 +701,7 @@ export function compileSingingScore(input, overrides = {}) {
             else if (r.kind === 'melisma') {
                 if (activeLyricSpec) {
                     subSpec = {
-                        lang: 'en',
+                        lang: activeLyricSpec.lang,
                         kind: 'melisma',
                         displayText: '-',
                         phoneticText: '-',
@@ -645,7 +742,7 @@ export function compileSingingScore(input, overrides = {}) {
         }
         else if (MELISMA_LYRIC_TOKENS.has(rawLyric) && activeLyricSpec) {
             subSpec = {
-                lang,
+                lang: activeLyricSpec.lang,
                 kind: 'melisma',
                 displayText: '-',
                 phoneticText: '-',
@@ -777,9 +874,11 @@ export function compileSingingScore(input, overrides = {}) {
             }
             else {
                 const prevDur = prev.nominalEnd - prev.beatTime;
-                const prevHasEnCoda = Boolean(prev.sustainedSpec?.lang === 'en' &&
-                    !prev.defersTailToMelisma &&
-                    (prev.sustainedSpec.enSyl?.coda.length ?? 0) > 0);
+                const prevHasEnCoda = Boolean(!prev.defersTailToMelisma &&
+                    ((prev.sustainedSpec?.lang === 'en' &&
+                        (prev.sustainedSpec.enSyl?.coda.length ?? 0) > 0) ||
+                        (prev.sustainedSpec?.lang === 'ipa' &&
+                            (prev.sustainedSpec.ipaSyl?.coda.length ?? 0) > 0)));
                 const prevShortU = clamp((prevDur - 0.090) / (0.22 - 0.090), 0.0, 1.0);
                 const baseBorrowFrac = prevHasEnCoda ? 0.38 : 0.42;
                 const borrowFrac = prevDur < 0.22
@@ -928,8 +1027,10 @@ export function compileSingingScore(input, overrides = {}) {
                 if (!followedByRestOrEnd)
                     continue;
                 const hasTrailingSokuon = Boolean(cur.sustainedSpec?.lang === 'ja' && cur.sustainedSpec.jaTrailingSokuon);
-                const hasEnObstruentCoda = Boolean(cur.sustainedSpec?.lang === 'en' &&
-                    (cur.sustainedSpec.enSyl?.coda ?? []).some((c) => !(EN_CONSONANTS[c.specKey]?.sonorant ?? false)));
+                const hasEnObstruentCoda = Boolean((cur.sustainedSpec?.lang === 'en' &&
+                    (cur.sustainedSpec.enSyl?.coda ?? []).some((c) => !(EN_CONSONANTS[c.specKey]?.sonorant ?? false))) ||
+                    (cur.sustainedSpec?.lang === 'ipa' &&
+                        (cur.sustainedSpec.ipaSyl?.coda ?? []).some((c) => !c.sonorant)));
                 if (!hasTrailingSokuon && !hasEnObstruentCoda) {
                     cur.autoPhraseSigh = true;
                     cur.sigh = true;
@@ -1027,6 +1128,9 @@ export function compileSingingScore(input, overrides = {}) {
     const getPrimarySpeechFormants = (sub, forMelisma = false) => {
         if (!sub) {
             return getRawSpeechFormants(lang === 'zh' ? 'a_mid' : lang === 'ja' ? 'a' : 'AA');
+        }
+        if (sub.lang === 'ipa' && sub.ipaSyl) {
+            return [...sub.ipaSyl.primaryVowelTarget.formants];
         }
         if (sub.lang === 'zh') {
             const k = forMelisma
@@ -2076,6 +2180,1138 @@ export function compileSingingScore(input, overrides = {}) {
             f1Tracking,
             vibSignal: pBeat.vibSignal,
         });
+        // =======================================================================
+        // Branch C-IPA: Universal Cross-Language IPA Singing Synthesis
+        // (32+ Vowels, Nasalized Vowels, 4-Way VOT Clusters, Checked Stop Codas)
+        // =======================================================================
+        if (activeSub.lang === 'ipa') {
+            const ipaSyl = activeSub.ipaSyl;
+            let onsetLocusForm = null;
+            let onsetLocusWeight = 0.0;
+            let onsetTransSec = 0.0;
+            let onsetAhCarry = 0.0;
+            let onsetRdCarry = 0.0;
+            let isNasalOnset = false;
+            let iniNasZero = nasZeroN;
+            // 1. Pre-Utterance IPA Onset Cluster Synthesis in [tConsStart, tBeat]
+            if (!isMelisma && it.preUtteranceSec > 0.003 && ipaSyl.onset.length > 0) {
+                const preDur = it.preUtteranceSec;
+                const clusterPlan = buildIpaOnsetClusterPlan(ipaSyl, 1.0);
+                const segs = clusterPlan.segments;
+                const scaleRatio = preDur / Math.max(1e-4, clusterPlan.rawPreSec);
+                let segCursor = tConsStart;
+                for (let cIdx = 0; cIdx < segs.length; cIdx++) {
+                    const segPlan = segs[cIdx];
+                    const cItem = segPlan.item;
+                    const cSeg = cItem.seg;
+                    const sp = cItem.spec;
+                    const isLastInCluster = cIdx === segs.length - 1;
+                    const tSeg0 = segCursor;
+                    const tSeg1 = isLastInCluster ? tBeat : segCursor + segPlan.rawDurSec * scaleRatio;
+                    const segDur = Math.max(0.008, tSeg1 - tSeg0);
+                    segCursor = tSeg1;
+                    const pSegMid = pitchContour.sampleAt(0.5 * (tSeg0 + tSeg1));
+                    const pSegEnd = pitchContour.sampleAt(tSeg1);
+                    const rawLoc = [
+                        sp.locus[0],
+                        sp.locus[1],
+                        sp.locus[2],
+                        sp.locus[3],
+                    ];
+                    const closedLoc = tuneClosedEnglishFormants(rawLoc, pSegMid.f0Hz, it.dynamics, 0.0);
+                    const nextInCluster = !isLastInCluster ? segs[cIdx + 1] : null;
+                    const nextTargetForm = nextInCluster
+                        ? [...nextInCluster.item.spec.locus]
+                        : tunedOnsetVowel;
+                    if (cSeg.base === 'ʔ') {
+                        stopClosures.push({ start: tSeg0, end: tSeg1 });
+                        pushKnot(tSeg0 + 0.002, {
+                            f0: pSegMid.f0Hz,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: Math.max(0.62, baseRd - 0.10),
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: tunedOnsetVowel,
+                        });
+                        pushKnot(Math.max(tSeg0 + 0.005, tSeg1 - 0.002), {
+                            f0: pSegEnd.f0Hz,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: Math.max(0.62, baseRd - 0.12),
+                            bw: [openGlotBw1 * 0.85, openGlotBw2 * 0.85, bwBase[2], bwBase[3]],
+                            formants: tunedOnsetVowel,
+                        });
+                        landmarks.push(tSeg0, tSeg1);
+                        addPhone(tSeg0, tSeg1, 'ʔ', 'glottal_stop');
+                        prevFormants = tunedOnsetVowel;
+                        prevEndedVoiced = false;
+                        prevEndAv = 0.0;
+                    }
+                    else if (cSeg.category === 'stop') {
+                        const isBreathy = Boolean(cSeg.modifiers.breathy) || sp.phonation === 'breathy';
+                        const isAsp = Boolean(cSeg.modifiers.aspirated) || sp.phonation === 'aspirated';
+                        const isVoiced = sp.voiced || isBreathy;
+                        if (isBreathy) {
+                            const votDur = clamp(segDur * 0.42, 0.012, 0.032);
+                            const tRel = Math.max(tSeg0 + 0.010, tSeg1 - votDur);
+                            const burstDur = clamp(sp.burstSec || 0.007, 0.005, votDur);
+                            const gState = computeSingingGlottalParams(pSegMid.f0Hz, f0Ref, it.dynamics * 0.85, gender, baseRd, style, 0.0);
+                            const vBarAv = clamp(gState.av * 0.52, 0.32, 0.44);
+                            stopClosures.push({ start: tSeg0, end: tRel });
+                            pushKnot(tSeg0 + 0.003, {
+                                f0: pSegMid.f0Hz,
+                                av: prevEndedVoiced ? 0.40 * prevEndAv + 0.60 * vBarAv : vBarAv * 0.78,
+                                ah: 0.18,
+                                rd: gState.rd + 0.28,
+                                voicedStop: 0.74,
+                                bw: [openGlotBw1 * 0.82, openGlotBw2 * 0.85, bwBase[2], bwBase[3]],
+                                formants: closedLoc,
+                            });
+                            pushKnot(tRel - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: vBarAv * 0.94,
+                                ah: 0.24,
+                                rd: gState.rd + 0.32,
+                                voicedStop: 0.68,
+                                bw: [openGlotBw1 * 0.85, openGlotBw2 * 0.88, bwBase[2], bwBase[3]],
+                                formants: closedLoc,
+                            });
+                            pushKnot(tSeg1 - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: vBarAv * 1.18,
+                                ah: 0.38,
+                                rd: gState.rd + 0.36,
+                                voicedStop: 0.0,
+                                bw: [openGlotBw1 * 0.88, openGlotBw2 * 0.90, bwBase[2], bwBase[3]],
+                                formants: blendFormants(closedLoc, nextTargetForm, 0.35),
+                            });
+                            consonants.push({
+                                start: tRel,
+                                end: tRel + burstDur,
+                                kind: 'burst',
+                                bpLow: sp.bpLow * consFreqScale,
+                                bpHigh: sp.bpHigh * consFreqScale,
+                                peak1: sp.peak1 * consFreqScale,
+                                peak2: sp.peak2 * consFreqScale,
+                                bw1: sp.bw1 * consFreqScale,
+                                bw2: sp.bw2 * consFreqScale,
+                                hpStages: sp.hpStages,
+                                softLpHz: sp.softLpHz * consFreqScale,
+                                stepMix: sp.stepMix,
+                                burstPeakMul: 1.24,
+                                ampRel: Math.min(0.32, Math.max(0.14, sp.burstAmp * 0.85)),
+                                attackMs: 0.7,
+                            });
+                            landmarks.push(tSeg0, tRel, tSeg1);
+                            addPhone(tSeg0, tSeg1, cItem.ipa, 'voiced_stop');
+                            prevFormants = closedLoc;
+                            prevEndedVoiced = true;
+                            prevEndAv = vBarAv * 1.18;
+                            if (isLastInCluster) {
+                                onsetLocusForm = closedLoc;
+                                onsetLocusWeight = 0.48;
+                                onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.038);
+                                onsetAhCarry = 0.28;
+                                onsetRdCarry = 0.26;
+                            }
+                        }
+                        else if (isVoiced) {
+                            const votDur = clamp(segDur * 0.24, 0.008, 0.013);
+                            const tRel = Math.max(tSeg0 + 0.010, tSeg1 - votDur);
+                            const burstDur = clamp(sp.burstSec || 0.007, 0.005, votDur);
+                            const gState = computeSingingGlottalParams(pSegMid.f0Hz, f0Ref, it.dynamics * 0.85, gender, baseRd, style, 0.0);
+                            const vBarAv = clamp(gState.av * 0.56, 0.34, 0.46);
+                            stopClosures.push({ start: tSeg0, end: tRel });
+                            pushKnot(tSeg0 + 0.003, {
+                                f0: pSegMid.f0Hz,
+                                av: prevEndedVoiced ? 0.40 * prevEndAv + 0.60 * vBarAv : vBarAv * 0.80,
+                                rd: gState.rd + 0.06,
+                                voicedStop: 0.86,
+                                bw: computeSingingBandwidths(bwBase, pSegMid.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            pushKnot(tRel - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: vBarAv * 0.94,
+                                rd: gState.rd + 0.05,
+                                voicedStop: 0.82,
+                                bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            pushKnot(tSeg1 - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: vBarAv * 1.15,
+                                rd: gState.rd + 0.02,
+                                voicedStop: 0.0,
+                                bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            consonants.push({
+                                start: tRel,
+                                end: tRel + burstDur,
+                                kind: 'burst',
+                                bpLow: sp.bpLow * consFreqScale,
+                                bpHigh: sp.bpHigh * consFreqScale,
+                                peak1: sp.peak1 * consFreqScale,
+                                peak2: sp.peak2 * consFreqScale,
+                                bw1: sp.bw1 * consFreqScale,
+                                bw2: sp.bw2 * consFreqScale,
+                                hpStages: sp.hpStages,
+                                softLpHz: sp.softLpHz * consFreqScale,
+                                stepMix: sp.stepMix,
+                                burstPeakMul: 1.25,
+                                ampRel: Math.min(0.36, Math.max(0.16, sp.burstAmp * 0.92)),
+                                attackMs: 0.65,
+                            });
+                            landmarks.push(tSeg0, tRel, tSeg1);
+                            addPhone(tSeg0, tSeg1, cItem.ipa, 'voiced_stop');
+                            prevFormants = closedLoc;
+                            prevEndedVoiced = true;
+                            prevEndAv = vBarAv * 1.15;
+                            if (isLastInCluster) {
+                                onsetLocusForm = closedLoc;
+                                onsetLocusWeight = 0.50;
+                                onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.036);
+                            }
+                        }
+                        else {
+                            const votMax = isAsp ? 0.048 : 0.016;
+                            const votMin = isAsp ? Math.min(0.022, segDur * 0.55) : Math.min(0.009, segDur * 0.42);
+                            const votDur = clamp(segDur * (1.0 - segPlan.closureFrac), votMin, Math.min(votMax, segDur * 0.64));
+                            const tRel = Math.max(tSeg0 + Math.min(0.008, segDur * 0.34), tSeg1 - votDur);
+                            const burstDur = clamp(sp.burstSec || 0.007, 0.005, Math.max(0.005, votDur * 0.65));
+                            stopClosures.push({ start: tSeg0, end: tRel });
+                            pushKnot(tSeg0 + 0.002, {
+                                f0: pSegMid.f0Hz,
+                                av: 0.0,
+                                ah: 0.0,
+                                rd: baseRd + 0.12,
+                                bw: [openGlotBw1 * 0.88, openGlotBw2 * 0.90, bwBase[2], bwBase[3]],
+                                formants: blendFormants(prevFormants, rawLoc, 0.30),
+                            });
+                            pushKnot(tRel - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: 0.0,
+                                rd: baseRd + 0.14,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, 0.18),
+                            });
+                            const ahPeak = isAsp ? Math.max(0.46, sp.ahLevel * 0.82) : 0.12;
+                            pushKnot(tRel + (tSeg1 - tRel) * 0.45, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: ahPeak,
+                                rd: isAsp ? 1.38 : baseRd + 0.12,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, isAsp ? 0.44 : 0.26),
+                            });
+                            pushKnot(tSeg1 - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: ahPeak * 0.36,
+                                rd: isAsp ? 1.22 : baseRd + 0.10,
+                                bw: [openGlotBw1 * 0.88, openGlotBw2 * 0.90, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, isAsp ? 0.68 : 0.36),
+                            });
+                            consonants.push({
+                                start: tRel,
+                                end: tRel + burstDur,
+                                kind: 'burst',
+                                bpLow: sp.bpLow * consFreqScale,
+                                bpHigh: sp.bpHigh * consFreqScale,
+                                peak1: sp.peak1 * consFreqScale,
+                                peak2: sp.peak2 * consFreqScale,
+                                bw1: sp.bw1 * consFreqScale,
+                                bw2: sp.bw2 * consFreqScale,
+                                hpStages: sp.hpStages,
+                                softLpHz: sp.softLpHz * consFreqScale,
+                                stepMix: sp.stepMix,
+                                burstPeakMul: 1.48,
+                                ampRel: Math.min(0.44, Math.max(0.20, sp.burstAmp) * fastClarityGain),
+                                attackMs: 0.6,
+                            });
+                            if (isAsp && votDur > 0.018) {
+                                consonants.push({
+                                    start: tRel + burstDur * 0.40,
+                                    end: tSeg1 + 0.002,
+                                    kind: 'affricate',
+                                    bpLow: sp.bpLow * consFreqScale,
+                                    bpHigh: sp.bpHigh * consFreqScale,
+                                    peak1: sp.peak1 * consFreqScale,
+                                    peak2: sp.peak2 * consFreqScale,
+                                    bw1: sp.bw1 * consFreqScale,
+                                    bw2: sp.bw2 * consFreqScale,
+                                    hpStages: sp.hpStages,
+                                    softLpHz: sp.softLpHz * consFreqScale,
+                                    ampRel: Math.min(0.22, sp.fricAmp * 0.55),
+                                    attackMs: 1.4,
+                                    crestFrac: 0.24,
+                                    endFloor: 0.12,
+                                });
+                            }
+                            landmarks.push(tSeg0, tRel, tSeg1);
+                            addPhone(tRel, tSeg1, cItem.ipa, isAsp ? 'aspiration' : 'stop_release');
+                            prevFormants = blendFormants(rawLoc, nextTargetForm, isAsp ? 0.68 : 0.36);
+                            prevEndedVoiced = false;
+                            prevEndAv = 0.0;
+                            if (isLastInCluster) {
+                                onsetLocusForm = rawLoc;
+                                onsetLocusWeight = isAsp ? 0.28 : 0.46;
+                                onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.036);
+                                onsetAhCarry = isAsp ? ahPeak * 0.18 : 0.02;
+                            }
+                        }
+                    }
+                    else if (cSeg.category === 'affricate') {
+                        const isBreathy = Boolean(cSeg.modifiers.breathy) || sp.phonation === 'breathy';
+                        const isAsp = Boolean(cSeg.modifiers.aspirated) || sp.phonation === 'aspirated';
+                        const isVoiced = sp.voiced || isBreathy;
+                        const minAffFric = Math.min(0.015, segDur * 0.70);
+                        const tRel = tSeg0 + clamp(segDur * segPlan.closureFrac, 0.006, Math.max(0.006, segDur - minAffFric));
+                        stopClosures.push({ start: tSeg0, end: tRel });
+                        if (isVoiced) {
+                            const vAv = 0.38;
+                            pushKnot(tSeg0 + 0.003, {
+                                f0: pSegMid.f0Hz,
+                                av: vAv,
+                                ah: isBreathy ? 0.16 : 0.0,
+                                rd: baseRd + (isBreathy ? 0.28 : 0.08),
+                                voicedStop: 0.80,
+                                bw: computeSingingBandwidths(bwBase, pSegMid.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            pushKnot(tRel + (tSeg1 - tRel) * 0.5, {
+                                f0: pSegEnd.f0Hz,
+                                av: vAv * 1.06,
+                                ah: isBreathy ? 0.28 : 0.02,
+                                rd: baseRd + (isBreathy ? 0.32 : 0.08),
+                                voicedStop: 0.32,
+                                bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            pushKnot(tSeg1 - 0.0025, {
+                                f0: pSegEnd.f0Hz,
+                                av: vAv * 1.18,
+                                ah: isBreathy ? 0.30 : 0.01,
+                                rd: baseRd + (isBreathy ? 0.30 : 0.03),
+                                voicedStop: 0.0,
+                                bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            if (isBreathy && isLastInCluster) {
+                                onsetAhCarry = 0.24;
+                                onsetRdCarry = 0.24;
+                            }
+                        }
+                        else {
+                            const ahLvl = isAsp ? 0.52 : 0.26;
+                            pushKnot(tSeg0 + 0.002, {
+                                f0: pSegMid.f0Hz,
+                                av: 0.0,
+                                ah: 0.0,
+                                rd: baseRd + 0.12,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: rawLoc,
+                            });
+                            pushKnot(tRel + (tSeg1 - tRel) * 0.55, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: ahLvl * 0.70,
+                                rd: 1.36,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, 0.36),
+                            });
+                            pushKnot(tSeg1 - 0.0025, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: ahLvl * 0.45,
+                                rd: 1.22,
+                                bw: [openGlotBw1 * 0.88, openGlotBw2 * 0.90, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, 0.58),
+                            });
+                            onsetAhCarry = ahLvl * 0.16;
+                        }
+                        consonants.push({
+                            start: tRel,
+                            end: tSeg1 + 0.003,
+                            kind: 'affricate',
+                            useJetModel: sp.useJetModel,
+                            manner: isAsp ? 'affricate_asp' : 'affricate_unasp',
+                            holdFrac: 0.56,
+                            bpLow: sp.bpLow * consFreqScale,
+                            bpHigh: sp.bpHigh * consFreqScale,
+                            zeroHz: sp.zeroHz ? sp.zeroHz * consFreqScale : undefined,
+                            peak1: sp.peak1 * consFreqScale,
+                            peak2: sp.peak2 * consFreqScale,
+                            bw1: sp.bw1 * consFreqScale,
+                            bw2: sp.bw2 * consFreqScale,
+                            w1: sp.w1,
+                            w2: sp.w2,
+                            jetMix: sp.jetMix,
+                            hpStages: sp.hpStages,
+                            lpStages: sp.lpStages,
+                            softLpHz: sp.softLpHz * consFreqScale,
+                            voiceMod: isVoiced ? Math.max(0.65, sp.voiceMod) : 0.0,
+                            ampRel: Math.min(0.35, Math.max(0.16, sp.fricAmp) * (isVoiced ? 1.0 : fastClarityGain)),
+                            attackMs: 1.2,
+                            endFloor: 0.16,
+                        });
+                        landmarks.push(tSeg0, tRel, tSeg1);
+                        addPhone(isVoiced ? tSeg0 : tRel, tSeg1, cItem.ipa, isVoiced ? 'voiced_affricate' : 'affricate_release');
+                        prevFormants = isVoiced ? closedLoc : rawLoc;
+                        prevEndedVoiced = isVoiced;
+                        prevEndAv = isVoiced ? 0.45 : 0.0;
+                        if (isLastInCluster) {
+                            onsetLocusForm = isVoiced ? closedLoc : rawLoc;
+                            onsetLocusWeight = 0.44;
+                            onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.038);
+                        }
+                    }
+                    else if (cSeg.category === 'fricative') {
+                        const isGlottal = cSeg.base === 'h' || cSeg.base === 'ɦ';
+                        const isBreathy = cSeg.base === 'ɦ' || Boolean(cSeg.modifiers.breathy);
+                        const isVoiced = sp.voiced || isBreathy;
+                        if (isGlottal) {
+                            const ahLvl = isBreathy ? 0.38 : 0.40;
+                            pushKnot(tSeg0 + 0.004, {
+                                f0: pSegMid.f0Hz,
+                                av: isVoiced ? 0.34 : prevEndedVoiced ? 0.14 : 0.0,
+                                ah: ahLvl * 0.72,
+                                rd: baseRd + 0.30,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: nextTargetForm,
+                            });
+                            pushKnot(tSeg1 - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: isVoiced ? 0.46 : 0.16,
+                                ah: ahLvl * 0.36,
+                                rd: baseRd + (isBreathy ? 0.28 : 0.14),
+                                bw: [openGlotBw1 * 0.85, openGlotBw2 * 0.86, bwBase[2], bwBase[3]],
+                                formants: nextTargetForm,
+                            });
+                            if (isBreathy && isLastInCluster) {
+                                onsetAhCarry = 0.22;
+                                onsetRdCarry = 0.22;
+                            }
+                            else {
+                                onsetAhCarry = 0.08;
+                            }
+                        }
+                        else if (isVoiced) {
+                            const vAv = 0.42;
+                            pushKnot(tSeg0 + 0.004, {
+                                f0: pSegMid.f0Hz,
+                                av: prevEndedVoiced ? 0.38 * prevEndAv + 0.62 * vAv : vAv * 0.78,
+                                ah: isBreathy ? 0.22 : 0.02,
+                                rd: baseRd + (isBreathy ? 0.26 : 0.06),
+                                voicedStop: 0.28,
+                                bw: [bwBase[0] + 42, bwBase[1] + 52, bwBase[2], bwBase[3]],
+                                formants: closedLoc,
+                            });
+                            pushKnot(tSeg1 - 0.0025, {
+                                f0: pSegEnd.f0Hz,
+                                av: vAv * 1.16,
+                                ah: isBreathy ? 0.24 : 0.01,
+                                rd: baseRd + (isBreathy ? 0.24 : 0.03),
+                                voicedStop: 0.0,
+                                bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                            if (isBreathy && isLastInCluster) {
+                                onsetAhCarry = 0.22;
+                                onsetRdCarry = 0.22;
+                            }
+                        }
+                        else {
+                            pushKnot(tSeg0 + 0.004, {
+                                f0: pSegMid.f0Hz,
+                                av: 0.0,
+                                ah: 0.0,
+                                rd: baseRd + 0.12,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: blendFormants(prevFormants, rawLoc, 0.34),
+                            });
+                            pushKnot(tSeg0 + segDur * 0.52, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: 0.06,
+                                rd: 1.26,
+                                bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, 0.30),
+                            });
+                            pushKnot(tSeg1 - 0.002, {
+                                f0: pSegEnd.f0Hz,
+                                av: 0.0,
+                                ah: 0.03,
+                                rd: baseRd + 0.10,
+                                bw: [openGlotBw1 * 0.88, openGlotBw2 * 0.90, bwBase[2], bwBase[3]],
+                                formants: blendFormants(rawLoc, nextTargetForm, 0.54),
+                            });
+                            onsetAhCarry = 0.03;
+                        }
+                        consonants.push({
+                            start: tSeg0,
+                            end: tSeg1 + 0.003,
+                            kind: 'fricative',
+                            useJetModel: sp.useJetModel,
+                            manner: sp.useJetModel ? 'fricative_sib' : undefined,
+                            bpLow: sp.bpLow * consFreqScale,
+                            bpHigh: sp.bpHigh * consFreqScale,
+                            zeroHz: sp.zeroHz ? sp.zeroHz * consFreqScale : undefined,
+                            peak1: sp.peak1 * consFreqScale,
+                            peak2: sp.peak2 * consFreqScale,
+                            bw1: sp.bw1 * consFreqScale,
+                            bw2: sp.bw2 * consFreqScale,
+                            w1: sp.w1,
+                            w2: sp.w2,
+                            jetMix: sp.jetMix,
+                            hpStages: sp.hpStages,
+                            lpStages: sp.lpStages,
+                            softLpHz: sp.softLpHz * consFreqScale,
+                            voiceMod: isVoiced ? Math.max(0.72, sp.voiceMod) : 0.0,
+                            ampRel: Math.min(0.30, Math.max(0.06, sp.fricAmp * 0.82) * (isVoiced ? 1.0 : fastClarityGain)),
+                            attackMs: 16,
+                            releaseMs: 15,
+                        });
+                        landmarks.push(tSeg0, tSeg1);
+                        addPhone(tSeg0, tSeg1, cItem.ipa, isVoiced ? 'voiced_fricative' : 'fricative');
+                        prevFormants = isVoiced ? closedLoc : rawLoc;
+                        prevEndedVoiced = isVoiced;
+                        prevEndAv = isVoiced ? 0.48 : 0.0;
+                        if (isLastInCluster && !isGlottal) {
+                            onsetLocusForm = isVoiced ? closedLoc : rawLoc;
+                            onsetLocusWeight = 0.42;
+                            onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.036);
+                        }
+                    }
+                    else if (cSeg.category === 'trill') {
+                        const rateHz = Math.max(22, sp.trillRateHz || 26);
+                        const steps = Math.max(5, Math.ceil(segDur * rateHz * 2.5));
+                        for (let tr = 0; tr <= steps; tr++) {
+                            const uTr = tr / steps;
+                            const tTr = tSeg0 + uTr * segDur;
+                            const pTr = pitchContour.sampleAt(tTr);
+                            const mod = 0.5 - 0.5 * Math.cos(2.0 * Math.PI * rateHz * (tTr - tSeg0));
+                            const avTr = 0.24 + 0.38 * mod;
+                            pushKnot(tTr + (tr === 0 ? 0.002 : 0.0), {
+                                f0: pTr.f0Hz,
+                                av: avTr,
+                                rd: baseRd + 0.06,
+                                voicedStop: 0.35 * (1.0 - mod),
+                                bw: computeSingingBandwidths(bwBase, pTr.f0Hz, false),
+                                formants: closedLoc,
+                            });
+                        }
+                        landmarks.push(tSeg0, tSeg1);
+                        addPhone(tSeg0, tSeg1, cItem.ipa, 'trill');
+                        prevFormants = closedLoc;
+                        prevEndedVoiced = true;
+                        prevEndAv = 0.56;
+                        if (isLastInCluster) {
+                            onsetLocusForm = closedLoc;
+                            onsetLocusWeight = 0.46;
+                            onsetTransSec = Math.min(rimeDur * 0.28, 0.030);
+                        }
+                    }
+                    else if (cSeg.category === 'tap') {
+                        const tMid = 0.5 * (tSeg0 + tSeg1);
+                        stopClosures.push({ start: tMid - 0.004, end: tMid + 0.003 });
+                        pushKnot(tSeg0 + 0.002, {
+                            f0: pSegMid.f0Hz,
+                            av: 0.30,
+                            rd: baseRd + 0.06,
+                            voicedStop: 0.42,
+                            bw: computeSingingBandwidths(bwBase, pSegMid.f0Hz, false),
+                            formants: blendFormants(prevFormants, closedLoc, 0.75),
+                        });
+                        pushKnot(tMid, {
+                            f0: pSegEnd.f0Hz,
+                            av: 0.12,
+                            rd: baseRd + 0.10,
+                            voicedStop: 0.82,
+                            bw: [bwBase[0] + 34, bwBase[1] + 42, bwBase[2], bwBase[3]],
+                            formants: closedLoc,
+                        });
+                        pushKnot(tSeg1 - 0.0015, {
+                            f0: pSegEnd.f0Hz,
+                            av: 0.54,
+                            rd: baseRd + 0.02,
+                            voicedStop: 0.0,
+                            bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                            formants: closedLoc,
+                        });
+                        consonants.push({
+                            start: tMid + 0.002,
+                            end: tMid + 0.008,
+                            kind: 'burst',
+                            bpLow: sp.bpLow * consFreqScale,
+                            bpHigh: sp.bpHigh * consFreqScale,
+                            peak1: sp.peak1 * consFreqScale,
+                            peak2: sp.peak2 * consFreqScale,
+                            bw1: sp.bw1 * consFreqScale,
+                            bw2: sp.bw2 * consFreqScale,
+                            hpStages: 1,
+                            softLpHz: sp.softLpHz * consFreqScale,
+                            stepMix: 0.16,
+                            burstPeakMul: 1.28,
+                            ampRel: 0.14,
+                            attackMs: 0.6,
+                        });
+                        landmarks.push(tSeg0, tMid, tSeg1);
+                        addPhone(tSeg0, tSeg1, cItem.ipa, 'tap');
+                        prevFormants = closedLoc;
+                        prevEndedVoiced = true;
+                        prevEndAv = 0.54;
+                        if (isLastInCluster) {
+                            onsetLocusForm = closedLoc;
+                            onsetLocusWeight = 0.44;
+                            onsetTransSec = Math.min(rimeDur * 0.25, 0.024);
+                        }
+                    }
+                    else {
+                        // Voiced sonorants: nasals (m, n, ɲ, ŋ, ɴ), liquids (l, ɭ, ʎ, ɹ), glides (j, w, ɥ)
+                        const gState = computeSingingGlottalParams(pSegMid.f0Hz, f0Ref, it.dynamics * 0.86, gender, baseRd, style, 0.0);
+                        const isNas = cSeg.category === 'nasal';
+                        const isLat = cSeg.category === 'liquid' && cSeg.base !== 'ɹ' && cSeg.base !== 'ɻ';
+                        const isGlide = cSeg.category === 'glide';
+                        if (isNas && isLastInCluster)
+                            isNasalOnset = true;
+                        const wNas = isNas ? Math.max(0.84, sp.wNas) : 0.0;
+                        const wLat = isLat ? Math.max(0.78, sp.wLat) : 0.0;
+                        const nz = cSeg.base === 'm' || cSeg.base === 'ɱ'
+                            ? nasZeroM
+                            : cSeg.base === 'ŋ' || cSeg.base === 'ɴ'
+                                ? nasZeroNg
+                                : nasZeroN;
+                        if (isNas)
+                            iniNasZero = nz;
+                        const sonAv = isGlide
+                            ? clamp(gState.av * 0.74, 0.46, 0.70)
+                            : isLat
+                                ? clamp(gState.av * 0.52, 0.34, 0.50)
+                                : clamp(gState.av * 0.60, 0.38, 0.56);
+                        pushKnot(tSeg0 + 0.003, {
+                            f0: pitchContour.sampleAt(tSeg0 + 0.003).f0Hz,
+                            av: prevEndedVoiced ? clamp(0.42 * prevEndAv + 0.58 * sonAv, 0.40, 0.72) : sonAv * 0.64,
+                            rd: gState.rd + 0.06,
+                            wNas,
+                            nasZeroHz: nz,
+                            wLat,
+                            bw: computeSingingBandwidths(bwBase, pSegMid.f0Hz, false),
+                            formants: prevEndedVoiced
+                                ? blendFormants(prevFormants, closedLoc, 0.48)
+                                : closedLoc,
+                        });
+                        pushKnot(tSeg0 + segDur * 0.54, {
+                            f0: pSegMid.f0Hz,
+                            av: sonAv,
+                            rd: gState.rd + 0.04,
+                            wNas,
+                            nasZeroHz: nz,
+                            wLat,
+                            bw: computeSingingBandwidths(bwBase, pSegMid.f0Hz, false),
+                            formants: closedLoc,
+                        });
+                        pushKnot(tSeg1 - 0.0025, {
+                            f0: pSegEnd.f0Hz,
+                            av: sonAv * 1.05,
+                            rd: gState.rd + 0.02,
+                            wNas: wNas * 0.80,
+                            nasZeroHz: nz,
+                            wLat: wLat * 0.85,
+                            bw: computeSingingBandwidths(bwBase, pSegEnd.f0Hz, false),
+                            formants: closedLoc,
+                        });
+                        if (isLat)
+                            landmarks.push(tSeg1);
+                        addPhone(tSeg0, tSeg1, cItem.ipa, 'sonorant_initial');
+                        prevFormants = closedLoc;
+                        prevEndedVoiced = true;
+                        prevEndAv = sonAv * 1.05;
+                        if (isLastInCluster) {
+                            onsetLocusForm = closedLoc;
+                            onsetLocusWeight = 0.46;
+                            onsetTransSec = Math.min(rimeDur * 0.30, sp.transSec || 0.036);
+                        }
+                    }
+                }
+            }
+            else if (!prevEndedVoiced) {
+                if (tBeat >= 0.007) {
+                    pushKnot(tBeat - 0.005, {
+                        f0: pBeat.f0Hz,
+                        av: 0.0,
+                        ah: 0.0,
+                        rd: baseRd + 0.14,
+                        bw: [openGlotBw1 * 0.9, openGlotBw2 * 0.9, bwBase[2], bwBase[3]],
+                        formants: tunedOnsetVowel,
+                    });
+                }
+                landmarks.push(tBeat);
+            }
+            eventsGT.push({
+                t: tBeat,
+                kind: isMelisma ? '连音拍点' : '元音拍点',
+                label: `${it.spec.displayText} 拍点 (${it.f0TargetHz.toFixed(1)} Hz)`,
+            });
+            // 2. Partition IPA Rime: 85%–92% Primary Vowel Core + Deferred Offglide & Codas
+            const effectiveCodas = it.defersTailToMelisma
+                ? []
+                : ipaSyl.coda;
+            const sonorantCodas = [];
+            const obstruentCodas = [];
+            for (const cItem of effectiveCodas) {
+                if (cItem.sonorant && obstruentCodas.length === 0) {
+                    sonorantCodas.push(cItem);
+                }
+                else {
+                    obstruentCodas.push(cItem);
+                }
+            }
+            const isPhraseEndOrRest = !nextIt || nextIt.spec.kind === 'rest';
+            let sonCodaDur = 0.0;
+            let obsCodaDur = 0.0;
+            if (sonorantCodas.length > 0 && obstruentCodas.length === 0) {
+                const maxS = Math.min(0.088, rimeDur * 0.125);
+                const minS = Math.min(0.044, maxS);
+                sonCodaDur = clamp(rimeDur * 0.115, minS, maxS);
+            }
+            else if (sonorantCodas.length === 0 && obstruentCodas.length > 0) {
+                const isUnrel = obstruentCodas[0].unreleased;
+                const maxO = Math.min(isUnrel ? 0.048 : 0.056, rimeDur * 0.12);
+                const minO = Math.min(isUnrel ? 0.026 : 0.034, maxO);
+                obsCodaDur = clamp(rimeDur * 0.095, minO, maxO);
+            }
+            else if (sonorantCodas.length > 0 && obstruentCodas.length > 0) {
+                sonCodaDur = clamp(rimeDur * 0.08, Math.min(0.036, rimeDur * 0.09), Math.min(0.056, rimeDur * 0.09));
+                obsCodaDur = clamp(rimeDur * 0.05, Math.min(0.024, rimeDur * 0.05), Math.min(0.038, rimeDur * 0.05));
+            }
+            const tVowelEnd = Math.max(tBeat + 0.026, tRimeEnd - sonCodaDur - obsCodaDur);
+            const vowelDur = tVowelEnd - tBeat;
+            const medialDur = !isMelisma && ipaSyl.medialVowelTarget
+                ? Math.min(0.028, vowelDur * 0.065)
+                : 0.0;
+            const hasOffglide = !it.defersTailToMelisma && Boolean(ipaSyl.offglideVowelTarget);
+            const offglideDur = hasOffglide
+                ? clamp(vowelDur * 0.105, Math.min(0.040, vowelDur * 0.12), Math.min(0.085, vowelDur * 0.125))
+                : 0.0;
+            const tMedialEnd = tBeat + medialDur;
+            const tOffglideStart = tVowelEnd - offglideDur;
+            const medFormBase = ipaSyl.medialVowelTarget
+                ? [...ipaSyl.medialVowelTarget.formants]
+                : null;
+            const nucFormBase = [
+                ...ipaSyl.primaryVowelTarget.formants,
+            ];
+            const offFormBase = hasOffglide && ipaSyl.offglideVowelTarget
+                ? [...ipaSyl.offglideVowelTarget.formants]
+                : null;
+            let anticCodaForm = null;
+            let anticCodaWeight = 0.0;
+            if (effectiveCodas.length > 0) {
+                const firstCoda = effectiveCodas[0];
+                if (firstCoda.seg.base !== 'ʔ') {
+                    anticCodaForm = [...firstCoda.spec.locus];
+                    anticCodaWeight = firstCoda.unreleased ? 0.56 : 0.28;
+                }
+            }
+            const anticSpan = anticCodaForm ? Math.min(0.026, vowelDur * 0.12) : 0.0;
+            const sampleUntunedIpaVowelAt = (t) => {
+                let f = [
+                    nucFormBase[0],
+                    nucFormBase[1],
+                    nucFormBase[2],
+                    nucFormBase[3],
+                ];
+                if (medFormBase && medialDur > 0.003 && t < tMedialEnd + 0.016) {
+                    const uMed = clamp((t - tBeat) / (medialDur + 0.016), 0.0, 1.0);
+                    f = blendFormants(medFormBase, nucFormBase, cosSmooth(uMed));
+                }
+                else if (offFormBase && offglideDur > 0.004 && t > tOffglideStart) {
+                    const uOff = clamp((t - tOffglideStart) / Math.max(1e-4, offglideDur), 0.0, 1.0);
+                    f = blendFormants(nucFormBase, offFormBase, cosSmooth(uOff));
+                }
+                if (anticCodaForm && anticSpan > 0.003 && t > tVowelEnd - anticSpan) {
+                    const uAnt = clamp((t - (tVowelEnd - anticSpan)) / anticSpan, 0.0, 1.0);
+                    f = blendFormants(f, anticCodaForm, anticCodaWeight * cosSmooth(uAnt));
+                }
+                return f;
+            };
+            const hasAnyCoda = effectiveCodas.length > 0;
+            const firstCodaVoicelessOrChecked = hasAnyCoda && (!effectiveCodas[0].spec.voiced || effectiveCodas[0].unreleased);
+            const vowelNeedsTaperEnd = firstCodaVoicelessOrChecked || (!hasAnyCoda && !nextIsVoicedContinuation);
+            const vowelReleaseSpan = vowelNeedsTaperEnd
+                ? !hasAnyCoda && isPhraseEndOrRest
+                    ? it.autoPhraseSigh
+                        ? Math.min(0.088, vowelDur * 0.30)
+                        : Math.min(0.065, vowelDur * 0.28)
+                    : Math.min(0.016, vowelDur * 0.16)
+                : 0.0;
+            const ipaReonsetInSpan = it.samePitchVowelReonset && prevEndedVoiced ? Math.min(0.022, vowelDur * 0.28) : 0.0;
+            const ipaReonsetOutSpan = !hasAnyCoda && nextSamePitchVowelReonset ? Math.min(0.018, vowelDur * 0.26) : 0.0;
+            if (ipaReonsetInSpan > 0.002) {
+                landmarks.push(tBeat);
+            }
+            const vStepSec = ipaReonsetInSpan > 0.002 || ipaReonsetOutSpan > 0.002 ? 0.005 : 0.010;
+            const vSteps = Math.max(4, Math.ceil(vowelDur / vStepSec));
+            const intrinsicVowelWNas = ipaSyl.primaryVowelTarget.wNas;
+            const intrinsicNasZero = ipaSyl.primaryVowelTarget.nasZeroHz * invVt * pF1;
+            const firstCodaIsNasal = sonorantCodas.length > 0 && sonorantCodas[0].seg.category === 'nasal';
+            const codaNasZ = sonorantCodas[0]?.seg.base === 'm'
+                ? nasZeroM
+                : sonorantCodas[0]?.seg.base === 'ŋ' || sonorantCodas[0]?.seg.base === 'ɴ'
+                    ? nasZeroNg
+                    : nasZeroN;
+            const endsWithGlottalCheck = obstruentCodas.length > 0 && obstruentCodas[0].seg.base === 'ʔ';
+            for (let k = 0; k <= vSteps; k++) {
+                const u = k / vSteps;
+                const tK = tBeat + u * vowelDur;
+                const dtFromBeat = tK - tBeat;
+                const dtToEnd = tVowelEnd - tK;
+                const pAt = pitchContour.sampleAt(tK);
+                const dynAt = pAt.dynamics;
+                const breathyDecay = onsetRdCarry > 0.01 && dtFromBeat < 0.042
+                    ? (1.0 - cosSmooth(dtFromBeat / 0.042))
+                    : 0.0;
+                const gAt = computeExpressiveGlottal(pAt.f0Hz, dynAt, pAt.vibSignal, pAt.rdDelta + onsetRdCarry * breathyDecay);
+                const baseForm = sampleUntunedIpaVowelAt(tK);
+                let tunedForm = tuneSingingFormants({
+                    baseFormants: baseForm,
+                    f0Hz: pAt.f0Hz,
+                    dynamics: dynAt,
+                    gender,
+                    style,
+                    f1Tracking,
+                    vibSignal: pAt.vibSignal,
+                });
+                const carryWindow = ipaReonsetInSpan > 0.002 ? 0.022 : 0.034;
+                if (onsetLocusForm && dtFromBeat < onsetTransSec && onsetLocusWeight > 0.01) {
+                    const wLoc = onsetLocusWeight * Math.pow(1.0 - dtFromBeat / onsetTransSec, 1.55);
+                    tunedForm = blendFormants(tunedForm, onsetLocusForm, wLoc);
+                }
+                else if (!onsetLocusForm && prevEndedVoiced && dtFromBeat < carryWindow) {
+                    const wCarry = 0.46 * (1.0 - cosSmooth(dtFromBeat / carryWindow));
+                    tunedForm = blendFormants(tunedForm, prevFormants, wCarry);
+                }
+                const swell = isMelisma ? 1.0 : 1.0 - 0.16 * Math.exp(-dtFromBeat / 0.024);
+                const gentleArch = 1.0 + 0.045 * Math.sin(Math.PI * Math.min(1.0, u));
+                let avK = gAt.av * swell * gentleArch;
+                let rdK = gAt.rd + ipaSyl.primaryVowelTarget.rdDelta * 0.35;
+                const ahCarrySpan = onsetRdCarry > 0.01 ? 0.038 : 0.018;
+                let ahK = dtFromBeat < ahCarrySpan
+                    ? onsetAhCarry * (1.0 - dtFromBeat / ahCarrySpan)
+                    : ipaSyl.primaryVowelTarget.ahMin * 0.25;
+                if (endsWithGlottalCheck && dtToEnd < 0.022) {
+                    const uGlot = cosSmooth(1.0 - dtToEnd / 0.022);
+                    rdK = Math.max(0.58, rdK - 0.14 * uGlot);
+                }
+                let reonsetBwAdd = 0.0;
+                if (ipaReonsetInSpan > 0.002 && dtFromBeat < ipaReonsetInSpan) {
+                    const uRise = cosSmooth(dtFromBeat / ipaReonsetInSpan);
+                    avK = gAt.av * (0.16 + 0.84 * uRise) * gentleArch;
+                    rdK += 0.14 * (1.0 - uRise);
+                    reonsetBwAdd = 65.0 * (1.0 - uRise);
+                }
+                else if (k === 0 && !isMelisma) {
+                    if (it.onsetCategory === 'voiceless' || !prevEndedVoiced) {
+                        avK = gAt.av * dbToGain(-9.5);
+                        rdK = Math.max(rdK, baseRd + 0.10);
+                    }
+                    else if (prevEndedVoiced) {
+                        avK = clamp(0.45 * prevEndAv + 0.55 * gAt.av, 0.45, 0.92);
+                    }
+                }
+                if (ipaReonsetOutSpan > 0.002 && dtToEnd < ipaReonsetOutSpan) {
+                    const uDip = cosSmooth(1.0 - dtToEnd / ipaReonsetOutSpan);
+                    avK *= 1.0 - 0.84 * uDip;
+                    rdK += 0.14 * uDip;
+                    reonsetBwAdd = Math.max(reonsetBwAdd, 65.0 * uDip);
+                }
+                else if (vowelReleaseSpan > 0.004 && dtToEnd < vowelReleaseSpan) {
+                    const uRel = clamp(dtToEnd / vowelReleaseSpan, 0.0, 1.0);
+                    if (k === vSteps) {
+                        avK = 0.0;
+                        ahK = 0.0;
+                        rdK = endsWithGlottalCheck ? Math.max(0.58, rdK - 0.10) : rdK + 0.16;
+                    }
+                    else {
+                        const attenDb = (endsWithGlottalCheck ? -30.0 : -25.0) * Math.pow(1.0 - uRel, 1.6);
+                        avK *= dbToGain(attenDb);
+                    }
+                }
+                const carryNas = isNasalOnset && dtFromBeat < 0.026
+                    ? 0.48 * Math.pow(1.0 - dtFromBeat / 0.026, 1.6)
+                    : 0.0;
+                const preCodaNas = firstCodaIsNasal && dtToEnd < 0.040
+                    ? 0.28 * cosSmooth(1.0 - dtToEnd / 0.040)
+                    : 0.0;
+                const wNasK = avK > 0.02 ? Math.max(intrinsicVowelWNas, carryNas, preCodaNas) : 0.0;
+                const nasZK = intrinsicVowelWNas >= Math.max(carryNas, preCodaNas) && intrinsicVowelWNas > 0.05
+                    ? intrinsicNasZero
+                    : carryNas >= preCodaNas
+                        ? iniNasZero
+                        : codaNasZ;
+                const baseBws = computeSingingBandwidths(bwBase, pAt.f0Hz, f1Tracking);
+                const effBws = reonsetBwAdd > 0.5
+                    ? [baseBws[0] + reonsetBwAdd, baseBws[1] + 0.7 * reonsetBwAdd, baseBws[2], baseBws[3]]
+                    : baseBws;
+                pushKnot(tK, {
+                    f0: pAt.f0Hz,
+                    av: avK,
+                    rd: rdK,
+                    ah: ahK,
+                    wNas: wNasK,
+                    nasZeroHz: nasZK,
+                    bw: effBws,
+                    formants: tunedForm,
+                });
+                if (k === vSteps) {
+                    prevFormants = tunedForm;
+                    prevEndAv = avK;
+                }
+            }
+            const nucLabel = ipaSyl.nucleusSeg.modifiers.nasalized
+                ? `${ipaSyl.nucleusSeg.base}̃`
+                : ipaSyl.nucleusSeg.base;
+            if (hasOffglide && ipaSyl.offglideSeg && offglideDur > 0.005) {
+                addPhone(tBeat, tOffglideStart, isMelisma ? `${nucLabel}_melisma` : nucLabel, 'vowel');
+                addPhone(tOffglideStart, tVowelEnd, ipaSyl.offglideSeg.base, 'vowel_offglide');
+            }
+            else {
+                addPhone(tBeat, tVowelEnd, isMelisma ? `${nucLabel}_melisma` : nucLabel, 'vowel');
+            }
+            // 3. Deferred Sonorant Codas (-m, -n, -ɲ, -ŋ, -ɴ, -l, -ɾ, -r)
+            let codaCursor = tVowelEnd;
+            if (sonorantCodas.length > 0 && sonCodaDur > 0.005) {
+                const eachSonDur = sonCodaDur / sonorantCodas.length;
+                for (let sIdx = 0; sIdx < sonorantCodas.length; sIdx++) {
+                    const sItem = sonorantCodas[sIdx];
+                    const sSeg = sItem.seg;
+                    const sSpec = sItem.spec;
+                    const isLastCodaOverall = sIdx === sonorantCodas.length - 1 && obstruentCodas.length === 0;
+                    const nextCodaVoiceless = sIdx === sonorantCodas.length - 1 &&
+                        obstruentCodas.length > 0 &&
+                        (!obstruentCodas[0].spec.voiced || obstruentCodas[0].unreleased);
+                    const needsMuteTail = isLastCodaOverall ? !nextIsVoicedContinuation : nextCodaVoiceless;
+                    const tS0 = codaCursor;
+                    const tS1 = isLastCodaOverall ? tRimeEnd : codaCursor + eachSonDur;
+                    codaCursor = tS1;
+                    const sDur = Math.max(0.005, tS1 - tS0);
+                    const sSteps = Math.max(3, Math.ceil(sDur / 0.012));
+                    const rawSonForm = [...sSpec.locus];
+                    const isNas = sSeg.category === 'nasal';
+                    const isLat = sSeg.category === 'liquid' && sSeg.base !== 'ɹ' && sSeg.base !== 'ɻ';
+                    const nz = sSeg.base === 'm' || sSeg.base === 'ɱ'
+                        ? nasZeroM
+                        : sSeg.base === 'ŋ' || sSeg.base === 'ɴ'
+                            ? nasZeroNg
+                            : nasZeroN;
+                    for (let c = 1; c <= sSteps; c++) {
+                        const uC = c / sSteps;
+                        const tC = tS0 + uC * sDur;
+                        const pAt = pitchContour.sampleAt(tC);
+                        const gAt = computeExpressiveGlottal(pAt.f0Hz, it.dynamics * 0.85, pAt.vibSignal, pAt.rdDelta);
+                        const targetCodaForm = tuneClosedEnglishFormants(rawSonForm, pAt.f0Hz, it.dynamics, pAt.vibSignal);
+                        const blended = blendFormants(prevFormants, targetCodaForm, cosSmooth(Math.min(1.0, uC * 1.25)));
+                        let avC = gAt.av * 0.74;
+                        let wNasC = isNas ? Math.max(0.84, sSpec.wNas) : 0.0;
+                        let wLatC = isLat ? Math.max(0.76, sSpec.wLat) : 0.0;
+                        if (needsMuteTail) {
+                            if (c === sSteps) {
+                                avC = 0.0;
+                                wNasC = 0.0;
+                                wLatC = 0.0;
+                            }
+                            else if (uC > 0.56) {
+                                const uFade = (uC - 0.56) / 0.44;
+                                avC *= dbToGain(-22.0 * Math.pow(uFade, 1.5));
+                            }
+                        }
+                        pushKnot(tC, {
+                            f0: pAt.f0Hz,
+                            av: avC,
+                            rd: gAt.rd + 0.05,
+                            wNas: wNasC,
+                            nasZeroHz: nz,
+                            wLat: wLatC,
+                            bw: computeSingingBandwidths(bwBase, pAt.f0Hz, false),
+                            formants: blended,
+                        });
+                        if (c === sSteps) {
+                            prevFormants = blended;
+                            prevEndAv = avC;
+                        }
+                    }
+                    const sonRole = isNas
+                        ? 'coda_nasal'
+                        : isLat
+                            ? 'coda_lateral'
+                            : 'coda_approximant';
+                    addPhone(tS0, tS1, sItem.ipa, sonRole);
+                }
+            }
+            // 4. Deferred Obstruent & Checked Codas (-p̚, -t̚, -k̚, -ʔ, fricatives, released stops)
+            let endedOnVoicelessObstruent = false;
+            if (obstruentCodas.length > 0 && obsCodaDur > 0.005) {
+                const eachObsDur = obsCodaDur / obstruentCodas.length;
+                for (let oIdx = 0; oIdx < obstruentCodas.length; oIdx++) {
+                    const oItem = obstruentCodas[oIdx];
+                    const oSeg = oItem.seg;
+                    const oSpec = oItem.spec;
+                    const isLastObs = oIdx === obstruentCodas.length - 1;
+                    const tO0 = codaCursor;
+                    const tO1 = isLastObs ? tRimeEnd : codaCursor + eachObsDur;
+                    codaCursor = tO1;
+                    const oDur = Math.max(0.006, tO1 - tO0);
+                    const pMid = pitchContour.sampleAt(0.5 * (tO0 + tO1));
+                    const obsLoc = oSeg.base === 'ʔ'
+                        ? prevFormants
+                        : oSpec.voiced
+                            ? tuneClosedEnglishFormants(oSpec.locus, pMid.f0Hz, it.dynamics, 0.0)
+                            : [...oSpec.locus];
+                    if (oItem.unreleased || oSeg.base === 'ʔ') {
+                        // Checked unreleased oral stop (-p̚, -t̚, -k̚) or glottal stop (-ʔ): zero burst!
+                        stopClosures.push({ start: tO0, end: tO1 });
+                        pushKnot(tO0 + 0.002, {
+                            f0: pMid.f0Hz,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: oSeg.base === 'ʔ' ? Math.max(0.58, baseRd - 0.10) : 1.28,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: blendFormants(prevFormants, obsLoc, 0.60),
+                        });
+                        pushKnot(Math.max(tO0 + 0.005, tO1 - 0.002), {
+                            f0: pMid.f0Hz,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: oSeg.base === 'ʔ' ? Math.max(0.58, baseRd - 0.10) : 1.28,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: obsLoc,
+                        });
+                        landmarks.push(tO0, tO1);
+                        addPhone(tO0, tO1, oSeg.base === 'ʔ' ? 'ʔ' : oItem.ipa.endsWith('̚') ? oItem.ipa : `${oSeg.base}̚`, 'coda_stop_unreleased');
+                        prevFormants = obsLoc;
+                        prevEndAv = 0.0;
+                        endedOnVoicelessObstruent = true;
+                    }
+                    else if (oSeg.category === 'stop') {
+                        const clDur = clamp(oDur * 0.58, 0.016, 0.032);
+                        const tRel = tO0 + clDur;
+                        const burstDur = Math.min(0.007, Math.max(0.004, (tO1 - tRel) * 0.55));
+                        stopClosures.push({ start: tO0, end: tRel });
+                        pushKnot(tO0 + 0.002, {
+                            f0: pMid.f0Hz,
+                            av: oSpec.voiced ? 0.30 : 0.0,
+                            ah: 0.0,
+                            rd: baseRd + 0.14,
+                            voicedStop: oSpec.voiced ? 0.82 : 0.0,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: obsLoc,
+                        });
+                        pushKnot(tO1, {
+                            f0: pMid.f0Hz,
+                            av: 0.0,
+                            ah: 0.0,
+                            rd: 1.36,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: obsLoc,
+                        });
+                        consonants.push({
+                            start: tRel,
+                            end: tRel + burstDur,
+                            kind: 'burst',
+                            bpLow: oSpec.bpLow * consFreqScale,
+                            bpHigh: oSpec.bpHigh * consFreqScale,
+                            peak1: oSpec.peak1 * consFreqScale,
+                            peak2: oSpec.peak2 * consFreqScale,
+                            bw1: oSpec.bw1 * consFreqScale,
+                            bw2: oSpec.bw2 * consFreqScale,
+                            hpStages: oSpec.hpStages,
+                            softLpHz: oSpec.softLpHz * consFreqScale,
+                            stepMix: oSpec.stepMix * 0.85,
+                            ampRel: Math.max(0.08, oSpec.burstAmp * 0.38),
+                            attackMs: 0.9,
+                        });
+                        landmarks.push(tO0, tRel);
+                        addPhone(oSpec.voiced ? tO0 : tRel, tO1, oItem.ipa, 'coda_stop_release');
+                        prevFormants = obsLoc;
+                        prevEndAv = 0.0;
+                        endedOnVoicelessObstruent = true;
+                    }
+                    else {
+                        const isAff = oSeg.category === 'affricate';
+                        const tFric0 = isAff ? tO0 + oDur * 0.38 : tO0;
+                        if (isAff)
+                            stopClosures.push({ start: tO0, end: tFric0 });
+                        const keepVoiced = oSpec.voiced && isLastObs && nextIsVoicedContinuation;
+                        pushKnot(tO0 + 0.003, {
+                            f0: pMid.f0Hz,
+                            av: oSpec.voiced ? 0.34 : 0.0,
+                            ah: oSpec.voiced ? 0.02 : 0.06,
+                            rd: baseRd + 0.14,
+                            voicedStop: oSpec.voiced ? 0.28 : 0.0,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: obsLoc,
+                        });
+                        pushKnot(tO1 - 0.002, {
+                            f0: pMid.f0Hz,
+                            av: keepVoiced ? 0.26 : 0.0,
+                            ah: 0.0,
+                            rd: baseRd + 0.16,
+                            bw: [openGlotBw1, openGlotBw2, bwBase[2], bwBase[3]],
+                            formants: obsLoc,
+                        });
+                        consonants.push({
+                            start: tFric0,
+                            end: tO1,
+                            kind: isAff ? 'affricate' : 'fricative',
+                            useJetModel: oSpec.useJetModel,
+                            bpLow: oSpec.bpLow * consFreqScale,
+                            bpHigh: oSpec.bpHigh * consFreqScale,
+                            peak1: oSpec.peak1 * consFreqScale,
+                            peak2: oSpec.peak2 * consFreqScale,
+                            bw1: oSpec.bw1 * consFreqScale,
+                            bw2: oSpec.bw2 * consFreqScale,
+                            w1: oSpec.w1,
+                            w2: oSpec.w2,
+                            jetMix: oSpec.jetMix,
+                            hpStages: oSpec.hpStages,
+                            lpStages: oSpec.lpStages,
+                            softLpHz: oSpec.softLpHz * consFreqScale,
+                            voiceMod: oSpec.voiced ? Math.max(0.72, oSpec.voiceMod) : 0.0,
+                            ampRel: Math.max(0.05, oSpec.fricAmp * 0.65),
+                            attackMs: 12,
+                            releaseMs: 18,
+                        });
+                        addPhone(tO0, tO1, oItem.ipa, isAff ? 'coda_affricate' : 'coda_fricative');
+                        prevFormants = obsLoc;
+                        prevEndAv = keepVoiced ? 0.26 : 0.0;
+                        endedOnVoicelessObstruent = !keepVoiced;
+                    }
+                }
+            }
+            prevEndedVoiced = !endedOnVoicelessObstruent && nextIsVoicedContinuation;
+            prevEndedWithNasal =
+                prevEndedVoiced &&
+                    sonorantCodas.length > 0 &&
+                    obstruentCodas.length === 0 &&
+                    sonorantCodas[sonorantCodas.length - 1].seg.category === 'nasal';
+            notesGT.push({
+                index: i,
+                xmin: tConsStart,
+                beatTime: tBeat,
+                xmax: tRimeEnd,
+                text: it.spec.displayText,
+                phonetic: activeSub.phoneticText,
+                midi: it.midi,
+                f0Hz: Number(it.f0TargetHz.toFixed(2)),
+                preUtteranceSec: Number(it.preUtteranceSec.toFixed(4)),
+                isMelisma,
+                isRest: false,
+            });
+            continue;
+        }
         // =======================================================================
         // Branch C-EN: English Singing Synthesis (Clusters, 86/14 Diphthongs, Codas)
         // =======================================================================

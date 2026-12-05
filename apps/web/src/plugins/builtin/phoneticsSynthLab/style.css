@@ -310,13 +310,32 @@
   background: rgba(255, 255, 255, 0.56);
 }
 
+.psl-lang-seg .psl-seg-btn {
+  padding: 0 3px;
+  font-size: 10.5px;
+}
+
 .psl-lang-seg .psl-seg-btn.is-active {
   box-shadow: inset 0 -1.5px 0 0 var(--psl-accent);
+}
+
+.psl-lang-seg.is-practice .psl-seg-btn[data-lang="en"] {
+  border-right: none;
 }
 
 .psl-lab-lang-seg {
   width: auto;
   flex-shrink: 0;
+  grid-auto-columns: auto;
+}
+
+.psl-lab-lang-seg .psl-seg-btn {
+  padding: 0 5.5px;
+  font-size: 10.5px;
+}
+
+.psl-seg-btn[hidden] {
+  display: none !important;
 }
 
 .psl-seg-btn:last-child {
@@ -425,6 +444,134 @@
 .psl-input.is-mono {
   font-family: var(--psl-font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.psl-input.is-ipa {
+  font-family: var(--psl-font-ipa);
+  font-size: 13.5px;
+  letter-spacing: 0.01em;
+}
+
+.psl-lab-shell .psl-input.is-ipa {
+  font-size: 12.5px;
+}
+
+/* Compact IPA / X-SAMPA Quick-Insert Symbol Bar */
+.psl-ipa-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+  padding: 6px 7px;
+  background: var(--psl-bg-bar);
+  border: 1px solid var(--psl-rule);
+  border-radius: var(--psl-radius-sm) !important;
+}
+
+.psl-ipa-bar[hidden] {
+  display: none !important;
+}
+
+.psl-ipa-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.psl-ipa-bar-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--psl-ink-muted);
+  white-space: nowrap;
+}
+
+.psl-ipa-fmt-seg {
+  width: auto;
+  flex-shrink: 0;
+  grid-auto-columns: auto;
+}
+
+.psl-ipa-fmt-seg .psl-seg-btn {
+  height: 18px;
+  padding: 0 6px;
+  font-size: 9.5px;
+  font-family: var(--psl-font-mono);
+}
+
+.psl-ipa-keys {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.psl-root button.psl-ipa-key,
+.psl-lab-shell button.psl-ipa-key,
+.psl-ipa-key {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  height: 22px !important;
+  padding: 0 2px;
+  margin: 0;
+  border: 1px solid var(--psl-rule);
+  border-radius: var(--psl-radius-sm) !important;
+  background: var(--psl-bg-sheet);
+  color: var(--psl-ink);
+  font-family: var(--psl-font-ipa);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--psl-shadow-xs);
+  transition:
+    background-color 110ms var(--psl-ease),
+    border-color 110ms var(--psl-ease),
+    color 110ms var(--psl-ease),
+    transform 80ms var(--psl-ease);
+}
+
+.psl-root button.psl-ipa-key:hover,
+.psl-lab-shell button.psl-ipa-key:hover,
+.psl-ipa-key:hover {
+  background: var(--psl-accent-soft);
+  border-color: var(--psl-accent-border);
+  color: var(--psl-accent);
+}
+
+.psl-root button.psl-ipa-key:active,
+.psl-lab-shell button.psl-ipa-key:active,
+.psl-ipa-key:active {
+  background: #DCE7FF;
+  border-color: var(--psl-accent);
+  color: var(--psl-accent-hover);
+  transform: scale(0.93);
+}
+
+.psl-root button.psl-ipa-key:focus-visible,
+.psl-lab-shell button.psl-ipa-key:focus-visible,
+.psl-ipa-key:focus-visible {
+  outline: 1.5px solid var(--psl-accent);
+  outline-offset: 0;
+}
+
+.psl-ipa-bar.is-lab {
+  padding: 4px 5px;
+  gap: 3px;
+}
+
+.psl-ipa-bar.is-lab .psl-ipa-keys {
+  gap: 2.5px;
+}
+
+.psl-lab-shell .psl-ipa-bar.is-lab button.psl-ipa-key {
+  height: 19px !important;
+  font-size: 11px;
 }
 
 .psl-textarea {
@@ -1957,6 +2104,28 @@ button.psl-hz-tile.is-poly.is-open {
   border-color: var(--psl-accent-border);
 }
 
+.psl-knob-item.is-disabled {
+  opacity: 0.46;
+  cursor: not-allowed;
+}
+
+.psl-knob-item.is-disabled:hover {
+  background: transparent;
+  border-color: transparent;
+}
+
+.psl-knob-item.is-disabled .psl-knob-cap,
+.psl-knob-item.is-disabled:hover .psl-knob-cap {
+  fill: var(--psl-bg-subtle);
+  stroke: var(--psl-rule);
+}
+
+.psl-knob-item.is-disabled .psl-knob-needle,
+.psl-knob-item.is-disabled .psl-knob-dot {
+  stroke: var(--psl-ink-faint);
+  fill: var(--psl-ink-faint);
+}
+
 .psl-knob-svg {
   width: 46px;
   height: 46px;
@@ -2863,6 +3032,10 @@ input[type="checkbox"].psl-switch:focus-visible {
   overflow: hidden;
   cursor: crosshair;
   touch-action: none;
+}
+
+.psl-vowel-stage.is-readonly {
+  cursor: default;
 }
 
 .psl-vowel-stage canvas {

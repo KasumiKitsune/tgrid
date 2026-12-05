@@ -41,6 +41,9 @@
   --ui-scale: 1;
   --vw: calc(100vw / var(--ui-scale, 1));
   --vh: calc(100vh / var(--ui-scale, 1));
+  --tg-chrome-top-h: 32px;
+  --tg-chrome-bottom-h: 25px;
+  --modal-avail-h: calc(var(--vh) - var(--tg-chrome-top-h) - var(--tg-chrome-bottom-h));
 }
 
 * {

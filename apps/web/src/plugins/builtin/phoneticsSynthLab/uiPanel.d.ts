@@ -24,6 +24,7 @@ export interface PhoneticsControllerState {
   tabMode: 'demo' | 'practice';
   voice: PhoneticsVoice;
   jaDevoicing: boolean;
+  ipaFormat: 'auto' | 'xsampa';
   labParams: {
     f0Scale: number;
     f0Span: number;
@@ -50,7 +51,7 @@ export interface PhoneticsControllerState {
   pendingQuizInit: { tabId: string; promptText: string; duration: number } | null;
   level: 'L1' | 'L2' | 'L3';
   addAmbient: boolean;
-  practiceProgressByLang: Record<PhoneticsLanguage, PhoneticsPracticeProgressBucket>;
+  practiceProgressByLang: Record<'zh' | 'ja' | 'en', PhoneticsPracticeProgressBucket>;
   readonly levelCursor: { L1: number; L2: number; L3: number };
   readonly levelDecks: { L1: number[]; L2: number[]; L3: number[] };
   readonly levelLastIndex: { L1: number; L2: number; L3: number };

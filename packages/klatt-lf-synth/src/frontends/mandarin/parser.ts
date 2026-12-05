@@ -3,6 +3,13 @@
  */
 
 import { clamp, CONSONANT_SPECS_FEMALE } from './acousticTables.js';
+import {
+  MANDARIN_NEUTRAL_TONE_WORDS,
+  applyContextualPolyphoneRules,
+  getBuiltinHanziMap,
+  getBuiltinSpeechPhraseKeys,
+  getBuiltinSpeechPhrases,
+} from './builtinHanzi.js';
 import type {
   DecomposedFinal,
   HanziResolverFn,
@@ -12,6 +19,8 @@ import type {
   MandarinResolvedItemLike,
   ParsedPinyinToken,
 } from './types.js';
+
+export { MANDARIN_NEUTRAL_TONE_WORDS };
 
 function frozenNullProto<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
   return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
@@ -166,6 +175,7 @@ function normalizeSyllableToken(rawToken: string): ParsedPinyinToken | null {
 }
 
 const HANZI_CHAR_RE = /\p{Script=Han}/u;
+const HANZI_RUN_RE = /^\p{Script=Han}+/u;
 const PUNCT_RUN_RE = /[\/,，、;；:：|。\.?!？！\n]+/g;
 
 /**
@@ -183,11 +193,6 @@ function resolvePunctPauseSec(punct: string): number {
   return 0.14;
 }
 
-/**
- * Attach clause-boundary punctuation onto the immediately preceding syllable's `text`
- * field (so `applyToneSandhi` can detect `?`/`？` questions and `,`/`，`/`、` continuations
- * even after trailing pause tokens are stripped) and normalize pause durations.
- */
 const NON_ERHUA_DISYLLABLES = new Set([
   '女儿', '婴儿', '幼儿', '孤儿', '胎儿', '少儿', '健儿', '宠儿', '男儿', '产儿', '患儿', '弃儿', '生儿', '血儿', '儿女', '儿子', '儿童',
 ]);
@@ -399,42 +404,6 @@ export function convertArabicNumberToMandarin(
   return out;
 }
 
-export const MANDARIN_NEUTRAL_TONE_WORDS: Readonly<
-  Record<string, readonly [string, string]>
-> = frozenNullProto<readonly [string, string]>({
-  东西: ['dong1', 'xi5'],
-  知道: ['zhi1', 'dao5'],
-  先生: ['xian1', 'sheng5'],
-  朋友: ['peng2', 'you5'],
-  地方: ['di4', 'fang5'],
-  玻璃: ['bo1', 'li5'],
-  葡萄: ['pu2', 'tao5'],
-  时候: ['shi2', 'hou5'],
-  什么: ['shen2', 'me5'],
-  怎么: ['zen3', 'me5'],
-  喜欢: ['xi3', 'huan5'],
-  明白: ['ming2', 'bai5'],
-  我们: ['wo3', 'men5'],
-  你们: ['ni3', 'men5'],
-  他们: ['ta1', 'men5'],
-  她们: ['ta1', 'men5'],
-  它们: ['ta1', 'men5'],
-  咱们: ['zan2', 'men5'],
-  这个: ['zhe4', 'ge5'],
-  那个: ['na4', 'ge5'],
-  这么: ['zhe4', 'me5'],
-  那么: ['na4', 'me5'],
-  觉得: ['jue2', 'de5'],
-  姑娘: ['gu1', 'niang5'],
-  裙子: ['qun2', 'zi5'],
-  柿子: ['shi4', 'zi5'],
-  孩子: ['hai2', 'zi5'],
-  桌子: ['zhuo1', 'zi5'],
-  椅子: ['yi3', 'zi5'],
-  名字: ['ming2', 'zi5'],
-  日子: ['ri4', 'zi5'],
-});
-
 let externalHanziResolver: HanziResolverFn | null = null;
 
 export function registerHanziResolver(resolverFn: HanziResolverFn | null): void {
@@ -449,129 +418,6 @@ export function getHanziResolver(): HanziResolverFn | null {
   return externalHanziResolver;
 }
 
-const FALLBACK_NON_NEUTRAL_PHRASES = frozenNullProto<readonly string[]>({
-  银行行长: ['yin2', 'hang2', 'hang2', 'zhang3'],
-  音乐快乐: ['yin1', 'yue4', 'kuai4', 'le4'],
-  重要重来: ['zhong4', 'yao4', 'chong2', 'lai2'],
-  长大长短: ['zhang3', 'da4', 'chang2', 'duan3'],
-  纸老虎: ['zhi3', 'lao3', 'hu3'],
-  我很好: ['wo3', 'hen3', 'hao3'],
-  买水果: ['mai3', 'shui3', 'guo3'],
-  展览馆: ['zhan3', 'lan3', 'guan3'],
-  你好: ['ni3', 'hao3'],
-  世界: ['shi4', 'jie4'],
-  散步: ['san4', 'bu4'],
-  现在: ['xian4', 'zai4'],
-  今天: ['jin1', 'tian1'],
-  天气: ['tian1', 'qi4'],
-  公园: ['gong1', 'yuan2'],
-  问题: ['wen4', 'ti2'],
-  其实: ['qi2', 'shi2'],
-  容易: ['rong2', 'yi4'],
-  解决: ['jie3', 'jue2'],
-  准备: ['zhun3', 'bei4'],
-  我们: ['wo3', 'men2'],
-  你们: ['ni3', 'men2'],
-  他们: ['ta1', 'men2'],
-  她们: ['ta1', 'men2'],
-  它们: ['ta1', 'men2'],
-  咱们: ['zan2', 'men2'],
-  这个: ['zhe4', 'ge4'],
-  那个: ['na4', 'ge4'],
-  觉得: ['jue2', 'de2'],
-  一个: ['yi1', 'ge4'],
-  一起: ['yi1', 'qi3'],
-  一天: ['yi1', 'tian1'],
-  不对: ['bu4', 'dui4'],
-  不要: ['bu4', 'yao4'],
-  不是: ['bu4', 'shi4'],
-  不错: ['bu4', 'cuo4'],
-  银行: ['yin2', 'hang2'],
-  不行: ['bu4', 'xing2'],
-  着急: ['zhao2', 'ji2'],
-  不去: ['bu4', 'qu4'],
-  姑娘: ['gu1', 'niang2'],
-  裙子: ['qun2', 'zi3'],
-  柿子: ['shi4', 'zi3'],
-  行长: ['hang2', 'zhang3'],
-  音乐: ['yin1', 'yue4'],
-  快乐: ['kuai4', 'le4'],
-  重要: ['zhong4', 'yao4'],
-  重来: ['chong2', 'lai2'],
-  长大: ['zhang3', 'da4'],
-  长短: ['chang2', 'duan3'],
-  厉害: ['li4', 'hai4'],
-  中国: ['zhong1', 'guo2'],
-  普通话: ['pu3', 'tong1', 'hua4'],
-  北京: ['bei3', 'jing1'],
-  上海: ['shang4', 'hai3'],
-});
-
-const FALLBACK_HANZI_PHRASES = frozenNullProto<readonly string[]>({
-  ...FALLBACK_NON_NEUTRAL_PHRASES,
-  ...MANDARIN_NEUTRAL_TONE_WORDS,
-  看不见: ['kan4', 'bu5', 'jian4'],
-  听不见: ['ting1', 'bu5', 'jian4'],
-  对不起: ['dui4', 'bu5', 'qi3'],
-  来不及: ['lai2', 'bu5', 'ji2'],
-  差不多: ['cha4', 'bu5', 'duo1'],
-  了不起: ['liao3', 'bu5', 'qi3'],
-  妈妈: ['ma1', 'ma5'],
-  爸爸: ['ba4', 'ba5'],
-});
-
-const FALLBACK_HANZI_PHRASE_KEYS = Object.freeze(
-  Object.keys(FALLBACK_HANZI_PHRASES).sort((a, b) => b.length - a.length)
-);
-
-const FALLBACK_NON_NEUTRAL_PHRASE_KEYS = Object.freeze(
-  Object.keys(FALLBACK_NON_NEUTRAL_PHRASES).sort((a, b) => b.length - a.length)
-);
-
-const FALLBACK_HANZI_CHARS = frozenNullProto<string>({
-  你: 'ni3', 好: 'hao3', 世: 'shi4', 界: 'jie4', 我: 'wo3', 很: 'hen3',
-  纸: 'zhi3', 老: 'lao3', 虎: 'hu3', 买: 'mai3', 水: 'shui3', 果: 'guo3',
-  展: 'zhan3', 览: 'lan3', 馆: 'guan3', 看: 'kan4', 不: 'bu4', 见: 'jian4',
-  听: 'ting1', 对: 'dui4', 起: 'qi3', 一: 'yi1', 个: 'ge4', 天: 'tian1',
-  年: 'nian2', 月: 'yue4', 日: 'ri4', 块: 'kuai4', 东: 'dong1', 西: 'xi1',
-  知: 'zhi1', 道: 'dao4', 先: 'xian1', 生: 'sheng1', 朋: 'peng2', 友: 'you3',
-  地: 'di4', 方: 'fang1', 玻: 'bo1', 璃: 'li2', 葡: 'pu2', 萄: 'tao2',
-  时: 'shi2', 候: 'hou4', 什: 'shen2', 么: 'me5', 怎: 'zen3', 喜: 'xi3',
-  欢: 'huan1', 明: 'ming2', 白: 'bai2', 厉: 'li4', 害: 'hai4', 他: 'ta1',
-  她: 'ta1', 它: 'ta1', 咱: 'zan2', 去: 'qu4', 了: 'le5', 的: 'de5', 得: 'de5',
-  着: 'zhe5', 过: 'guo5', 说: 'shuo1', 是: 'shi4', 错: 'cuo4', 要: 'yao4',
-  银: 'yin2', 行: 'xing2', 长: 'chang2', 音: 'yin1', 乐: 'le4', 快: 'kuai4',
-  重: 'zhong4', 大: 'da4', 短: 'duan3', 春: 'chun1', 眠: 'mian2', 觉: 'jue2',
-  晓: 'xiao3', 处: 'chu4', 闻: 'wen2', 啼: 'ti2', 鸟: 'niao3', 妈: 'ma1',
-  爸: 'ba4', 人: 'ren2', 中: 'zhong1', 国: 'guo2', 学: 'xue2', 校: 'xiao4',
-  语: 'yu3', 合: 'he2', 成: 'cheng2', 实: 'shi2', 验: 'yan4', 室: 'shi4',
-  零: 'ling2', 二: 'er4', 三: 'san1', 四: 'si4', 五: 'wu3', 六: 'liu4',
-  七: 'qi1', 八: 'ba1', 九: 'jiu3', 十: 'shi2', 百: 'bai3', 千: 'qian1',
-  万: 'wan4', 点: 'dian3', 负: 'fu4', 吗: 'ma5', 呢: 'ne5', 吧: 'ba5',
-  啊: 'a5', 来: 'lai2', 及: 'ji2', 差: 'cha4', 多: 'duo1', 少: 'shao3',
-  小: 'xiao3', 雨: 'yu3', 伞: 'san3', 打: 'da3', 有: 'you3', 理: 'li3',
-  想: 'xiang3', 领: 'ling3', 导: 'dao3', 绿: 'lv4', 茶: 'cha2', 女: 'nv3',
-  儿: 'er2', 花: 'hua1', 玩: 'wan2', 趴: 'pa1', 试: 'shi4', 第: 'di4',
-  在: 'zai4', 和: 'he2', 们: 'men5', 这: 'zhe4', 那: 'na4', 里: 'li3',
-  外: 'wai4', 上: 'shang4', 下: 'xia4', 前: 'qian2', 后: 'hou4', 左: 'zuo3',
-  右: 'you4', 吃: 'chi1', 喝: 'he1', 走: 'zou3', 跑: 'pao3', 写: 'xie3',
-  读: 'du2', 书: 'shu1', 字: 'zi4', 词: 'ci2', 句: 'ju4', 话: 'hua4',
-  声: 'sheng1', 调: 'diao4', 爱: 'ai4', 家: 'jia1', 门: 'men2', 山: 'shan1',
-  风: 'feng1', 云: 'yun2', 电: 'dian4', 车: 'che1', 路: 'lu4', 桥: 'qiao2',
-  河: 'he2', 海: 'hai3', 光: 'guang1', 心: 'xin1', 手: 'shou3', 口: 'kou3',
-  目: 'mu4', 耳: 'er3', 今: 'jin1', 气: 'qi4', 真: 'zhen1', 公: 'gong1',
-  园: 'yuan2', 散: 'san4', 步: 'bu4', 现: 'xian4', 问: 'wen4', 题: 'ti2',
-  其: 'qi2', 容: 'rong2', 易: 'yi4', 解: 'jie3', 决: 'jue2', 准: 'zhun3',
-  备: 'bei4', 已: 'yi3', 经: 'jing1', 可: 'ke3', 以: 'yi3', 因: 'yin1',
-  为: 'wei4', 所: 'suo3', 如: 'ru2', 都: 'dou1', 也: 'ye3', 就: 'jiu4',
-  还: 'hai2', 给: 'gei3', 把: 'ba3', 被: 'bei4', 跟: 'gen1', 到: 'dao4',
-  智: 'zhi4', 者: 'zhe3', 坚: 'jian1', 持: 'chi2', 直: 'zhi2', 脆: 'cui4',
-  柿: 'shi4', 穿: 'chuan1', 裙: 'qun2', 姑: 'gu1', 娘: 'niang2', 站: 'zhan4',
-  安: 'an1', 静: 'jing4', 广: 'guang3', 场: 'chang3', 央: 'yang1', 仰: 'yang3',
-  望: 'wang4', 星: 'xing1', 空: 'kong1', 酒: 'jiu3', 急: 'ji2', 超: 'chao1',
-  轻: 'qing1', 量: 'liang4', 用: 'yong4', 只: 'zhi1', 橘: 'ju2', 略: 'lve4', 微: 'wei1',
-});
-
 function fallbackResolveHanziToTokens(
   rawStr: string,
   lexicalNeutralTone = true
@@ -580,10 +426,9 @@ function fallbackResolveHanziToTokens(
   const tokens: ParsedPinyinToken[] = [];
   let i = 0;
 
-  const phraseDict = lexicalNeutralTone ? FALLBACK_HANZI_PHRASES : FALLBACK_NON_NEUTRAL_PHRASES;
-  const phraseKeys = lexicalNeutralTone
-    ? FALLBACK_HANZI_PHRASE_KEYS
-    : FALLBACK_NON_NEUTRAL_PHRASE_KEYS;
+  const phraseDict = getBuiltinSpeechPhrases(lexicalNeutralTone);
+  const phraseKeys = getBuiltinSpeechPhraseKeys(lexicalNeutralTone);
+  const charMap = getBuiltinHanziMap(lexicalNeutralTone);
 
   const pushPause = (punctRun: string): void => {
     if (tokens.length > 0 && tokens[tokens.length - 1].kind !== 'pause') {
@@ -596,7 +441,7 @@ function fallbackResolveHanziToTokens(
   };
 
   while (i < s.length) {
-    const ch = s[i];
+    const ch = s[i]!;
     if (/^[\s]+$/.test(ch) && ch !== '\n') {
       i++;
       continue;
@@ -626,67 +471,57 @@ function fallbackResolveHanziToTokens(
       continue;
     }
 
-    // Match Hanzi phrases longest-first, then single Hanzi
-    if (HANZI_CHAR_RE.test(ch)) {
-      let matchedPhrase: string | null = null;
-      for (const pk of phraseKeys) {
-        if (s.startsWith(pk, i)) {
-          matchedPhrase = pk;
-          break;
-        }
-      }
-      if (matchedPhrase) {
-        const pyArr = phraseDict[matchedPhrase];
-        const pChars = Array.from(matchedPhrase);
-        for (let k = 0; k < pChars.length; k++) {
-          const parsed = normalizeSyllableToken(pyArr[k]);
-          if (parsed) {
-            parsed.hanzi = pChars[k];
-            tokens.push(parsed);
+    // Match contiguous Hanzi run via longest-first phrase dictionary + contextual polyphones + 3755+ char map
+    const hanRunMatch = s.slice(i).match(HANZI_RUN_RE);
+    if (hanRunMatch) {
+      const runStr = hanRunMatch[0];
+      const runChars = Array.from(runStr);
+      const runLen = runChars.length;
+      const pinyins = new Array<string>(runLen).fill('');
+      const locked = new Array<boolean>(runLen).fill(false);
+
+      let pos = 0;
+      while (pos < runLen) {
+        let matchedPhrase: string | null = null;
+        for (let pkIdx = 0; pkIdx < phraseKeys.length; pkIdx++) {
+          const pk = phraseKeys[pkIdx]!;
+          if (runStr.startsWith(pk, pos)) {
+            matchedPhrase = pk;
+            break;
           }
         }
-        i += matchedPhrase.length;
-        continue;
-      }
-      // Special fallback for 了不起 ('liao3') when lexicalNeutralTone=false
-      if (!lexicalNeutralTone && s.startsWith('了不起', i)) {
-        const trio: ReadonlyArray<readonly [string, string]> = [
-          ['了', 'liao3'],
-          ['不', 'bu4'],
-          ['起', 'qi3'],
-        ];
-        for (const [hc, py] of trio) {
-          const parsed = normalizeSyllableToken(py);
-          if (parsed) {
-            parsed.hanzi = hc;
-            tokens.push(parsed);
+        if (matchedPhrase) {
+          const pyArr = phraseDict[matchedPhrase]!;
+          const pLen = Array.from(matchedPhrase).length;
+          for (let k = 0; k < pLen; k++) {
+            pinyins[pos + k] = pyArr[k]!;
+            locked[pos + k] = true;
           }
+          pos += pLen;
+          continue;
         }
-        i += 3;
-        continue;
-      }
-      // Special fallback for 妈妈/爸爸 when lexicalNeutralTone=false
-      if (!lexicalNeutralTone && (s.startsWith('妈妈', i) || s.startsWith('爸爸', i))) {
-        const ch0 = s[i];
-        const py0 = ch0 === '妈' ? 'ma1' : 'ba4';
-        for (let k = 0; k < 2; k++) {
-          const parsed = normalizeSyllableToken(py0);
-          if (parsed) {
-            parsed.hanzi = ch0;
-            tokens.push(parsed);
-          }
+
+        const c = runChars[pos]!;
+        if (Object.hasOwn(charMap, c)) {
+          pinyins[pos] = charMap[c]!;
+        } else {
+          locked[pos] = true;
         }
-        i += 2;
-        continue;
+        pos++;
       }
-      if (Object.hasOwn(FALLBACK_HANZI_CHARS, ch)) {
-        const parsed = normalizeSyllableToken(FALLBACK_HANZI_CHARS[ch]);
+
+      applyContextualPolyphoneRules(runChars, pinyins, locked);
+
+      for (let k = 0; k < runLen; k++) {
+        const py = pinyins[k];
+        if (!py) continue;
+        const parsed = normalizeSyllableToken(py);
         if (parsed) {
-          parsed.hanzi = ch;
+          parsed.hanzi = runChars[k]!;
           tokens.push(parsed);
         }
       }
-      i++;
+      i += runStr.length;
       continue;
     }
 
@@ -729,8 +564,9 @@ function resolveCitationPinyinNum(item: MandarinResolvedItemLike): string {
     if (citationCand) return citationCand.num;
   }
   const ch = String(item.char || '');
-  if (ch && Object.hasOwn(FALLBACK_HANZI_CHARS, ch)) {
-    const fb = FALLBACK_HANZI_CHARS[ch];
+  const citChars = getBuiltinHanziMap(false);
+  if (ch && Object.hasOwn(citChars, ch)) {
+    const fb = citChars[ch]!;
     if (fb.slice(0, -1) === stem && /^[1-4]$/.test(fb.slice(-1))) {
       return fb;
     }
@@ -763,7 +599,7 @@ function buildTokensFromResolvedItems(
         : String(it.pinyinNum || '');
     const pyParts = rawPy.trim().split(/\s+/).filter(Boolean);
     for (let k = 0; k < pyParts.length; k++) {
-      const parsed = normalizeSyllableToken(pyParts[k]);
+      const parsed = normalizeSyllableToken(pyParts[k]!);
       if (parsed) {
         if ((it.kind === 'hanzi' || it.kind === 'number') && k === 0 && it.char) {
           parsed.hanzi = it.char;

@@ -8,6 +8,8 @@
  *  - Sentence-final declarative & Wh-question tune (Wh high focus + H* L-L% crisp nuclear fall,
  *    with pre-fortis tonal compression before voiceless obstruent codas)
  *  - Yes/No question tune (L* nuclear low scoop + continuous H-H% rising boundary)
+ *  - Stress- & boundary-coupled dynamic Klatt `tiltDb` (bright -1.8..-2.8 dB on primary/focus stress,
+ *    warm +2.5..+5.5 dB damping on unstressed schwa & declarative L-L% tails)
  */
 
 import type { EnglishPitchSample, ParsedEnglishToken } from './types.js';
@@ -165,6 +167,8 @@ export function evalEnglishPitchContour(
   const accentRank = syl.accentRank ?? 0;
   const isConnected = phraseLen >= 3;
   const hasVoicelessCoda = Boolean(syl.coda && syl.coda.some((c) => VOICELESS_CODA_SET.has(c)));
+  const isReducedVowel =
+    syl.nucleus === 'AX' || syl.nucleus === 'IX' || syl.nucleus === 'AXR';
   const cleanWord = String(syl.word || '')
     .toLowerCase()
     .replace(/^[^a-z']+|[^a-z']+$/g, '');
@@ -184,6 +188,7 @@ export function evalEnglishPitchContour(
   let st = 0.0;
   let rdMod = 0.0;
   let creak = 0.0;
+  let tiltDb = 0.0;
 
   // -------------------------------------------------------------------------
   // 1. Yes/No Question Intonation: Pierrehumbert L* H-H%
@@ -195,19 +200,23 @@ export function evalEnglishPitchContour(
         const endSpan = hasVoicelessCoda ? 0.74 : 0.84;
         if (cu <= dipU) {
           st = smoothCosineInterp(-0.45, -1.05, cu / dipU);
+          tiltDb = smoothCosineInterp(-1.45, -0.85, cu / dipU);
         } else {
           const riseFrac = Math.min(1.0, (cu - dipU) / (endSpan - dipU));
           st = -1.05 + 5.25 * Math.pow(riseFrac, 0.90);
           if (cu > endSpan) {
             st += 0.35 * ((cu - endSpan) / (1.0 - endSpan));
           }
+          tiltDb = smoothCosineInterp(-0.85, -2.35, riseFrac);
         }
         rdMod = -0.02;
       } else {
         if (cu <= 0.42) {
           st = smoothCosineInterp(-0.35, -1.10, cu / 0.42);
+          tiltDb = smoothCosineInterp(-1.85, -1.20, cu / 0.42);
         } else {
           st = smoothCosineInterp(-1.10, 0.68, (cu - 0.42) / 0.58);
+          tiltDb = smoothCosineInterp(-1.20, -2.15, (cu - 0.42) / 0.58);
         }
         rdMod = 0.0;
       }
@@ -218,10 +227,12 @@ export function evalEnglishPitchContour(
       const globalTailU = (pIdx + effCu) / pCount;
       st = 0.58 + 4.10 * Math.pow(globalTailU, 0.90);
       rdMod = -0.02;
+      tiltDb = smoothCosineInterp(-0.80, -2.10, globalTailU);
     } else if (syl.stress === 1) {
       const headBase = Math.max(0.90, 1.55 - 0.28 * accentRank);
       st = evalSkewedArch(cu, headBase - 0.45, headBase + 0.45, headBase - 0.50, 0.38);
       rdMod = -0.02;
+      tiltDb = evalSkewedArch(cu, -1.85, -2.28, -1.75, 0.38);
     } else if (accentRank === 0) {
       // Soft natural low-mid lead-in for clause-initial inverted auxiliaries ("Are you ready?", "Are they here?")
       const aCount = Math.max(1, meta?.anacrusisCount ?? 1);
@@ -230,9 +241,11 @@ export function evalEnglishPitchContour(
       const s1 = 0.32 - (0.62 * (aIdx + 1)) / aCount;
       st = smoothCosineInterp(s0, s1, cu);
       rdMod = syl.stress === 2 ? 0.0 : 0.02;
+      tiltDb = syl.stress === 2 ? 0.35 : isReducedVowel ? 3.25 : 2.65;
     } else {
       st = -0.52 - 0.18 * Math.sin(Math.PI * cu);
       rdMod = 0.02;
+      tiltDb = isReducedVowel ? 3.35 : 2.75;
     }
   }
   // -------------------------------------------------------------------------
@@ -255,16 +268,20 @@ export function evalEnglishPitchContour(
         const liftEndU = hasVoicelessCoda ? 0.78 : 0.92;
         if (cu <= peakU) {
           st = smoothCosineInterp(nuclearBase - 0.42, nuclearBase + 0.38, cu / peakU);
+          tiltDb = smoothCosineInterp(-1.85, -2.35, cu / peakU);
         } else if (cu <= dipU) {
           st = smoothCosineInterp(nuclearBase + 0.38, -0.38, (cu - peakU) / (dipU - peakU));
+          tiltDb = smoothCosineInterp(-2.35, 1.15, (cu - peakU) / (dipU - peakU));
         } else {
           const liftFrac = Math.min(1.0, (cu - dipU) / (liftEndU - dipU));
           st = smoothCosineInterp(-0.38, 0.98, liftFrac);
+          tiltDb = smoothCosineInterp(1.15, -0.55, liftFrac);
         }
         rdMod = -0.02 + 0.03 * cu;
       } else {
         st = evalSkewedArch(cu, nuclearBase - 0.42, nuclearBase + 0.48, 0.20, 0.36);
         rdMod = -0.02 + 0.03 * cu;
+        tiltDb = evalSkewedArch(cu, -1.85, -2.45, 0.45, 0.36);
       }
     } else {
       if (syl.isPhraseFinal || !hasPostNuclearTail) {
@@ -273,16 +290,22 @@ export function evalEnglishPitchContour(
         const fallEndU = hasVoicelessCoda ? 0.72 : 0.84;
         if (cu <= peakU) {
           st = smoothCosineInterp(nuclearBase - 0.45, nuclearBase + 0.45, cu / peakU);
+          tiltDb = smoothCosineInterp(-1.90, -2.50, cu / peakU);
         } else if (cu <= fallEndU) {
-          st = smoothCosineInterp(nuclearBase + 0.45, -2.65, (cu - peakU) / (fallEndU - peakU));
+          const fFrac = (cu - peakU) / (fallEndU - peakU);
+          st = smoothCosineInterp(nuclearBase + 0.45, -2.65, fFrac);
+          tiltDb = smoothCosineInterp(-2.50, 3.65, fFrac);
         } else {
-          st = smoothCosineInterp(-2.65, -3.05, (cu - fallEndU) / (1.0 - fallEndU));
+          const tFrac = (cu - fallEndU) / (1.0 - fallEndU);
+          st = smoothCosineInterp(-2.65, -3.05, tFrac);
+          tiltDb = smoothCosineInterp(3.65, 4.75, tFrac);
         }
         rdMod = -0.02 + 0.05 * cu;
         creak = 0.0;
       } else {
         st = evalSkewedArch(cu, nuclearBase - 0.65, nuclearBase + 0.58, -0.35, 0.34);
         rdMod = -0.03 + 0.04 * cu;
+        tiltDb = evalSkewedArch(cu, -1.92, -2.62, 0.75, 0.34);
       }
     }
   } else if (syl.isPostNuclear) {
@@ -293,10 +316,13 @@ export function evalEnglishPitchContour(
       const liftSpan = hasVoicelessCoda ? 0.76 : 0.86;
       if (pCount === 1) {
         st = smoothCosineInterp(-0.35, 0.92, Math.min(1.0, cu / liftSpan));
+        tiltDb = smoothCosineInterp(2.55, 0.85, Math.min(1.0, cu / liftSpan));
       } else if (!syl.isPhraseFinal) {
         st = smoothCosineInterp(-0.10, -0.58, cu);
+        tiltDb = smoothCosineInterp(2.65, 3.25, cu);
       } else {
         st = smoothCosineInterp(-0.48, 0.92, Math.min(1.0, cu / liftSpan));
+        tiltDb = smoothCosineInterp(3.15, 0.95, Math.min(1.0, cu / liftSpan));
       }
       rdMod = 0.01 + 0.02 * cu;
     } else {
@@ -310,6 +336,11 @@ export function evalEnglishPitchContour(
       if (syl.isPhraseFinal && cu > fallSpan) {
         st = segEnd - 0.25 * ((cu - fallSpan) / (1.0 - fallSpan));
       }
+      const tiltTop = isReducedVowel ? 3.25 : 2.85;
+      const tiltBottom = isReducedVowel ? 5.20 : 4.85;
+      const tSeg0 = tiltTop + ((tiltBottom - tiltTop) * pIdx) / pCount;
+      const tSeg1 = tiltTop + ((tiltBottom - tiltTop) * (pIdx + 1)) / pCount;
+      tiltDb = smoothCosineInterp(tSeg0, tSeg1, cu);
       rdMod = 0.02 + 0.03 * cu;
       creak = 0.0;
     }
@@ -326,23 +357,29 @@ export function evalEnglishPitchContour(
         : 1.36 + 0.68 * Math.pow(0.74, accentRank);
     st = evalSkewedArch(cu, headBase - 0.58, headBase + 0.60, headBase - 0.48, 0.38);
     rdMod = isInitialWhFocus ? -0.04 : -0.02;
+    const peakTilt = isInitialWhFocus ? -2.68 : accentRank === 0 ? -2.38 : -2.08;
+    tiltDb = evalSkewedArch(cu, peakTilt + 0.28, peakTilt, peakTilt + 0.34, 0.38);
   } else if (syl.stress === 2) {
     if (syl.isPhraseInitial && accentRank === 0 && INITIAL_AUX_WORDS.has(cleanWord)) {
       // Gentle low-mid lead-in when an inverted auxiliary starts an unpunctuated clause ("Are you ready")
       st = evalSkewedArch(cu, -0.28, 0.16, -0.10, 0.40);
       rdMod = 0.0;
+      tiltDb = 0.45;
     } else if (clauseIsWh && accentRank >= 1 && cleanWord === 'are') {
       // Smooth downward stepping bridge after high Wh-focus ("Where are you going?", "How are you?")
       st = smoothCosineInterp(0.58, 0.02, cu);
       rdMod = 0.0;
+      tiltDb = smoothCosineInterp(0.35, 1.15, cu);
     } else if (accentRank === 0 && cleanWord === 'are') {
       // Natural mid-low copula step before nuclear predicate ("You are right.")
       st = evalSkewedArch(cu, -0.12, 0.36, 0.08, 0.40);
       rdMod = 0.0;
+      tiltDb = 0.35;
     } else {
       const secBase = Math.max(0.55, 0.95 - 0.14 * accentRank);
       st = evalSkewedArch(cu, secBase - 0.26, secBase + 0.28, secBase - 0.22, 0.38);
       rdMod = 0.0;
+      tiltDb = evalSkewedArch(cu, 0.15, -0.55, 0.30, 0.38);
     }
   } else {
     if (accentRank === 0) {
@@ -352,6 +389,7 @@ export function evalEnglishPitchContour(
       const endAnac = -1.02 + (0.70 * (aIdx + 1)) / aCount;
       st = smoothCosineInterp(startAnac, endAnac, cu);
       rdMod = 0.02;
+      tiltDb = (isReducedVowel ? 3.45 : 2.80) + 0.35 * (1.0 - cu);
     } else {
       const vCount = Math.max(1, meta?.valleyCount ?? 1);
       const vIdx = meta?.valleyIdx ?? 0;
@@ -362,6 +400,7 @@ export function evalEnglishPitchContour(
       const sagDepth = vCount >= 2 ? 0.44 : 0.36;
       st = valleyFloor - sagDepth * Math.sin(Math.PI * globalU);
       rdMod = 0.02;
+      tiltDb = (isReducedVowel ? 3.50 : 2.85) + 0.45 * Math.sin(Math.PI * globalU);
     }
   }
 
@@ -372,5 +411,7 @@ export function evalEnglishPitchContour(
     const wCarry = carryW * Math.pow(1.0 - cu / carrySpan, 1.85);
     outSt = outSt * (1.0 - wCarry) + prevEndSt * wCarry;
   }
-  return { st: outSt, rdMod, creak };
+
+  const outTiltDb = Math.max(-2.8, Math.min(5.5, tiltDb));
+  return { st: outSt, rdMod, creak, tiltDb: outTiltDb };
 }

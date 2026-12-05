@@ -30,11 +30,72 @@ import { renderPrincipleGlyph } from './principleIcons.js';
 
 installHanziResolver();
 
-const VISIBLE_LANGUAGES = SUPPORTED_LANGUAGES.filter((l) => l === 'zh' || l === 'ja' || l === 'en');
-const LANG_LIST = VISIBLE_LANGUAGES.length > 0 ? VISIBLE_LANGUAGES : ['zh', 'ja', 'en'];
+const ALL_LANGUAGES = ['zh', 'ja', 'en', 'ipa'];
+const VISIBLE_LANGUAGES = ALL_LANGUAGES.filter(
+  (l) => SUPPORTED_LANGUAGES.includes(l) || Boolean(getLanguageFrontend(l))
+);
+const LANG_LIST = VISIBLE_LANGUAGES.length > 0 ? VISIBLE_LANGUAGES : ALL_LANGUAGES;
 
 function normalizeLang(lang) {
-  return lang === 'ja' || lang === 'en' ? lang : 'zh';
+  return lang === 'ja' || lang === 'en' || lang === 'ipa' ? lang : 'zh';
+}
+
+export const IPA_QUICK_SYMBOLS = Object.freeze([
+  { char: 'ʰ', label: 'ʰ', title: '送气（如 pʰ, tʰ, kʰ）' },
+  { char: 'ʱ', label: 'ʱ', title: '浊送气 / 吴语弛声（如 bʱ, dʑʱ）' },
+  { char: 'ː', label: 'ː', title: '长音（如 aː, iː）' },
+  { char: '\u0303', label: '◌̃', title: '鼻化附加符（加在元音后，如 ɔ̃）' },
+  { char: '\u0324', label: '◌̤', title: '气声附加符（加在音段后，如 a̤）' },
+  { char: '\u0330', label: '◌̰', title: '嘎裂声附加符（加在音段后，如 a̰）' },
+  { char: '\u031A', label: '◌̚', title: '唯闭塞音 / 入声尾（如 p̚, t̚, k̚）' },
+  { char: 'ʔ', label: 'ʔ', title: '喉塞音（如吴语入声尾 -ʔ）' },
+  { char: 'ŋ', label: 'ŋ', title: '软腭鼻音（如 aŋ, ɔːŋ）' },
+  { char: '˥', label: '˥', title: '五度调号 · 高 5' },
+  { char: '˦', label: '˦', title: '五度调号 · 半高 4' },
+  { char: '˧', label: '˧', title: '五度调号 · 中 3' },
+  { char: '˨', label: '˨', title: '五度调号 · 半低 2' },
+  { char: '˩', label: '˩', title: '五度调号 · 低 1' },
+  { char: 'ˈ', label: 'ˈ', title: '主重音符号（置于音节前）' },
+  { char: '/', label: '/', title: '音标斜线定界或语流停顿' },
+]);
+
+export const XSAMPA_QUICK_SYMBOLS = Object.freeze([
+  { char: '_h', label: '_h', title: '送气（X-SAMPA，等价于 ʰ）' },
+  { char: '_t', label: '_t', title: '气声（X-SAMPA，等价于 ◌̤）' },
+  { char: ':', label: ':', title: '长音（X-SAMPA，等价于 ː）' },
+  { char: '_~', label: '_~', title: '鼻化（X-SAMPA，等价于 ◌̃）' },
+  { char: '_k', label: '_k', title: '嘎裂声（X-SAMPA，等价于 ◌̰）' },
+  { char: '_}', label: '_}', title: '唯闭入声尾（X-SAMPA，等价于 ◌̚）' },
+  { char: '?', label: '?', title: '喉塞音（X-SAMPA，等价于 ʔ）' },
+  { char: 'N', label: 'N', title: '软腭鼻音（X-SAMPA，等价于 ŋ）' },
+  { char: 'S', label: 'S', title: '齿龈后清擦音（X-SAMPA，等价于 ʃ）' },
+  { char: '@', label: '@', title: '央元音 schwa（X-SAMPA，等价于 ə）' },
+  { char: '_T', label: '_T', title: '五度调号 · 高 5（˥）' },
+  { char: '_H', label: '_H', title: '五度调号 · 半高 4（˦）' },
+  { char: '_M', label: '_M', title: '五度调号 · 中 3（˧）' },
+  { char: '_L', label: '_L', title: '五度调号 · 半低 2（˨）' },
+  { char: '_B', label: '_B', title: '五度调号 · 低 1（˩）' },
+  { char: '||', label: '||', title: '短语停顿分隔符（‖）' },
+]);
+
+export function insertSymbolAtCursor(inputEl, symbol) {
+  if (!inputEl || !symbol) return '';
+  const val = String(inputEl.value ?? '');
+  const start = typeof inputEl.selectionStart === 'number' ? inputEl.selectionStart : val.length;
+  const end = typeof inputEl.selectionEnd === 'number' ? inputEl.selectionEnd : start;
+  const nextVal = val.slice(0, start) + symbol + val.slice(end);
+  inputEl.value = nextVal;
+  const caret = start + symbol.length;
+  try {
+    inputEl.focus({ preventScroll: true });
+    inputEl.setSelectionRange(caret, caret);
+  } catch {
+    // Ignore unsupported selection APIs in headless/DOM shims
+  }
+  if (typeof Event === 'function') {
+    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  return nextVal;
 }
 
 const LANG_META = Object.freeze({
@@ -70,6 +131,18 @@ const LANG_META = Object.freeze({
     ariaLabel: '发音内容（英文单词或 IPA）',
     errorHint: '未能识别当前输入，请尝试输入英文单词或 IPA（如 sheep / ship、/ˈθɪŋk/）。',
     vowelTag: '英语 · 紧/松双圈',
+  },
+  ipa: {
+    label: 'IPA',
+    defaultRawInput: '/tɕin˥ tʰjɛn˥ tʰjɛn˥ tɕʰi˥˩/',
+    defaultPinyin: '/tɕin˥ tʰjɛn˥ tʰjɛn˥ tɕʰi˥˩/',
+    defaultText: '今天天气',
+    defaultPresetId: 'ipa-cmn-jintian',
+    placeholder: '输入任意 IPA（如 /ma˥˥ ma˧˥/、[pʰa˥]）或切 X-SAMPA',
+    xsampaPlaceholder: '输入 X-SAMPA（如 p_ha_T_T || t_ha_M_T）',
+    ariaLabel: '发音内容（国际音标 IPA 或 X-SAMPA）',
+    errorHint: '未能识别当前 IPA / X-SAMPA 输入，请检查音标符号或格式切换（IPA / X-SAMPA）。',
+    vowelTag: 'IPA · 36 元音表',
   },
 });
 
@@ -275,6 +348,36 @@ function slicePlanForWindow(plan, sortedKnots, extStart, extEnd, chunkIndex) {
  * 25 s single-pass cap (`MAX_SYNTH_DURATION_SEC`) in `klatt-lf-synth/dsp`.
  * Short utterances (<= ~24.9 s) delegate directly to `synthesizeAsync`.
  */
+function applyVowelFormantShiftToPlan(plan, f1Scale, f2Scale) {
+  if (!plan || !Array.isArray(plan.knots)) return { plan, shifted: false };
+  const s1 = Number.isFinite(Number(f1Scale)) ? clampVal(Number(f1Scale), 0.72, 1.35) : 1.0;
+  const s2 = Number.isFinite(Number(f2Scale)) ? clampVal(Number(f2Scale), 0.72, 1.35) : 1.0;
+  if (Math.abs(s1 - 1.0) <= 1e-4 && Math.abs(s2 - 1.0) <= 1e-4) {
+    return { plan, shifted: false };
+  }
+  const shiftedKnots = plan.knots.map((k) => {
+    if (!k || typeof k !== 'object') return k;
+    const hasF1 = typeof k.f1 === 'number' && Number.isFinite(k.f1) && k.f1 > 0;
+    const hasF2 = typeof k.f2 === 'number' && Number.isFinite(k.f2) && k.f2 > 0;
+    if (!hasF1 && !hasF2) return k;
+    const nextF1 = hasF1 ? clampVal(k.f1 * s1, 180, 1180) : k.f1;
+    const minF2 = typeof nextF1 === 'number' && Number.isFinite(nextF1) ? nextF1 + 80 : 520;
+    const nextF2 = hasF2 ? clampVal(k.f2 * s2, minF2, 3450) : k.f2;
+    let nextF3 = k.f3;
+    if (
+      typeof nextF3 === 'number' &&
+      Number.isFinite(nextF3) &&
+      typeof nextF2 === 'number' &&
+      Number.isFinite(nextF2) &&
+      nextF3 < nextF2 + 120
+    ) {
+      nextF3 = Math.min(4400, nextF2 + 120);
+    }
+    return { ...k, f1: nextF1, f2: nextF2, f3: nextF3 };
+  });
+  return { plan: { ...plan, knots: shiftedKnots }, shifted: true };
+}
+
 export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options = {}) {
   installHanziResolver();
   const safeOpts = {
@@ -282,21 +385,77 @@ export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options
     oversample: options.oversample ?? 4,
     principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
   };
-  const compiled = compileMultilingualUtterance(inputObj, overrides);
-  const fullPlanDur = Math.max(0.05, Number(compiled?.plan?.duration) || 0.5);
+  let normalizedInput = inputObj;
+  if (
+    overrides?.lang === 'ipa' &&
+    inputObj &&
+    typeof inputObj === 'object' &&
+    !Array.isArray(inputObj) &&
+    !inputObj.ipa &&
+    !inputObj.xsampa &&
+    typeof inputObj.pinyin === 'string' &&
+    inputObj.pinyin.trim()
+  ) {
+    normalizedInput =
+      overrides.format === 'xsampa'
+        ? { ...inputObj, xsampa: inputObj.pinyin }
+        : { ...inputObj, ipa: inputObj.pinyin };
+  }
+  const compiled = compileMultilingualUtterance(normalizedInput, overrides);
+  let activePlan = compiled.plan;
+  let ipaPlanShifted = false;
+  if (overrides?.lang === 'ipa' && overrides?.vowelFormantShift) {
+    const resShift = applyVowelFormantShiftToPlan(
+      compiled.plan,
+      overrides.vowelFormantShift.f1Scale,
+      overrides.vowelFormantShift.f2Scale
+    );
+    activePlan = resShift.plan;
+    ipaPlanShifted = resShift.shifted;
+  }
+  const fullPlanDur = Math.max(0.05, Number(activePlan?.duration) || 0.5);
   const singlePassLimit = Math.max(5.0, (Number(MAX_SYNTH_DURATION_SEC) || 25.0) - 0.1);
 
+  const synthVoiceProf = resolveVoiceProfile(overrides?.voice);
+  const vowelRenderMeta = {
+    f1Scale: clampVal(Number(overrides?.vowelFormantShift?.f1Scale) || 1.0, 0.72, 1.35),
+    f2Scale: clampVal(Number(overrides?.vowelFormantShift?.f2Scale) || 1.0, 0.72, 1.35),
+    vtScale: Number(overrides?.vtScale) > 0 ? Number(overrides.vtScale) : 1.0,
+    voiceFormantScale: [
+      Number(synthVoiceProf?.formantScale?.[0]) || 1.0,
+      Number(synthVoiceProf?.formantScale?.[1]) || 1.0,
+    ],
+    gender: synthVoiceProf?.gender === 'male' ? 'male' : 'female',
+  };
+
   if (fullPlanDur <= singlePassLimit) {
-    const res = await synthesizeAsync(inputObj, overrides, safeOpts);
-    return { ...res, truncated: false, fullPlanDuration: fullPlanDur };
+    if (ipaPlanShifted) {
+      await new Promise((r) => setTimeout(r, 0));
+      const synthOut = synthesizeFromPlan(activePlan, safeOpts);
+      return {
+        pcm: synthOut.pcm,
+        sampleRate: synthOut.sampleRate,
+        duration: synthOut.duration,
+        curves: synthOut.curves,
+        plan: activePlan,
+        groundTruth: compiled.groundTruth,
+        tokens: compiled.tokens,
+        meta: compiled.meta,
+        vowelRenderMeta,
+        truncated: false,
+        fullPlanDuration: fullPlanDur,
+      };
+    }
+    const res = await synthesizeAsync(normalizedInput, overrides, safeOpts);
+    return { ...res, vowelRenderMeta, truncated: false, fullPlanDuration: fullPlanDur };
   }
 
   const targetDur = Math.min(fullPlanDur, MAX_LONG_SYNTH_DURATION_SEC);
   const truncated = fullPlanDur > MAX_LONG_SYNTH_DURATION_SEC + 1e-3;
   const maxChunkSec = Math.max(6.0, singlePassLimit - 2.0 * LONG_CHUNK_PAD_SEC - 1.5);
   const splits = chooseLongSynthSplitPoints(targetDur, compiled.groundTruth, maxChunkSec);
-  const sortedKnots = Array.isArray(compiled.plan.knots)
-    ? compiled.plan.knots.slice().sort((a, b) => a.t - b.t)
+  const sortedKnots = Array.isArray(activePlan.knots)
+    ? activePlan.knots.slice().sort((a, b) => a.t - b.t)
     : [];
 
   const sr = Math.round(clampVal(Number(safeOpts.sampleRate) || 24000, 16000, 96000));
@@ -320,7 +479,7 @@ export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options
     const extStart = hasPrev ? Math.max(0, t0 - LONG_CHUNK_PAD_SEC) : 0;
     const extEnd = hasNext ? Math.min(targetDur, t1 + LONG_CHUNK_PAD_SEC) : targetDur;
 
-    const chunkPlan = slicePlanForWindow(compiled.plan, sortedKnots, extStart, extEnd, cIdx);
+    const chunkPlan = slicePlanForWindow(activePlan, sortedKnots, extStart, extEnd, cIdx);
     const chunkSynth = synthesizeFromPlan(chunkPlan, safeOpts);
 
     const outStartIdx = Math.round(t0 * sr);
@@ -378,6 +537,7 @@ export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options
     groundTruth: compiled.groundTruth,
     tokens: compiled.tokens,
     meta: compiled.meta,
+    vowelRenderMeta,
     truncated,
     fullPlanDuration: fullPlanDur,
   };
@@ -939,7 +1099,9 @@ export async function importDemoToCanvas(ctx, inputObj, overrides, principles, o
     principles,
   });
 
-  const cleanTag = String(inputObj?.text || inputObj?.pinyin || '示范音频')
+  const cleanTag = String(
+    inputObj?.text || inputObj?.ipa || inputObj?.xsampa || inputObj?.pinyin || '示范音频'
+  )
     .replace(/[\\/:*?"<>|\s]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 24);
@@ -1015,9 +1177,10 @@ function createDefaultLabState(initial) {
     zh: createDefaultDraftForLang('zh'),
     ja: createDefaultDraftForLang('ja'),
     en: createDefaultDraftForLang('en'),
+    ipa: createDefaultDraftForLang('ipa'),
   };
   if (initial?.draftsByLang && typeof initial.draftsByLang === 'object') {
-    for (const l of ['zh', 'ja', 'en']) {
+    for (const l of ALL_LANGUAGES) {
       const src = initial.draftsByLang[l];
       if (src && typeof src === 'object') {
         draftsByLang[l] = {
@@ -1087,6 +1250,7 @@ function createDefaultLabState(initial) {
     voice: isSupportedVoice(initial?.voice) ? initial.voice : 'female',
     toneSandhi: initial?.toneSandhi !== false,
     jaDevoicing: initial?.jaDevoicing !== false,
+    ipaFormat: initial?.ipaFormat === 'xsampa' ? 'xsampa' : 'auto',
     f0Scale: Number.isFinite(Number(initial?.f0Scale)) ? clampVal(Number(initial.f0Scale), 0.70, 1.40) : 1.0,
     f0Span: Number.isFinite(Number(initial?.f0Span)) ? clampVal(Number(initial.f0Span), 0.50, 1.60) : 1.0,
     rdBias: Number.isFinite(Number(initial?.rdBias)) ? clampVal(Number(initial.rdBias), -0.45, 0.65) : 0.0,
@@ -1128,6 +1292,7 @@ const LANG_F0_REF_BASE = Object.freeze({
   zh: Object.freeze({ male: 136, female: 232 }),
   ja: Object.freeze({ male: 132, female: 228 }),
   en: Object.freeze({ male: 122, female: 212 }),
+  ipa: Object.freeze({ male: 132, female: 225 }),
 });
 
 export function getLanguageF0RefBase(lang, voice) {
@@ -1138,7 +1303,9 @@ export function getLanguageF0RefBase(lang, voice) {
 }
 
 function getKnobDefs(voice, lang = 'zh') {
-  const baseF0 = getLanguageF0RefBase(lang, voice);
+  const normLang = normalizeLang(lang);
+  const isIpa = normLang === 'ipa';
+  const baseF0 = getLanguageF0RefBase(normLang, voice);
   return [
     {
       key: 'f0Scale',
@@ -1150,19 +1317,21 @@ function getKnobDefs(voice, lang = 'zh') {
       defaultVal: 1.0,
       bipolar: false,
       decimals: 2,
+      disabled: false,
       format: (v) => `${Math.round(baseF0 * v)} Hz`,
     },
     {
       key: 'f0Span',
       label: '调域宽窄',
-      sub: '声调起伏幅度',
+      sub: isIpa ? '五度声调与音高跨度（半音）' : '声调起伏幅度',
       min: 0.50,
       max: 1.60,
       step: 0.05,
       defaultVal: 1.0,
       bipolar: false,
       decimals: 2,
-      format: (v) => `${Math.round(v * 100)}%`,
+      disabled: false,
+      format: (v) => (isIpa ? `${(11.0 * v).toFixed(0)} st` : `${Math.round(v * 100)}%`),
     },
     {
       key: 'rdBias',
@@ -1174,6 +1343,7 @@ function getKnobDefs(voice, lang = 'zh') {
       defaultVal: 0.0,
       bipolar: true,
       decimals: 2,
+      disabled: false,
       format: (v) => formatPhonationText(v),
     },
     {
@@ -1186,6 +1356,7 @@ function getKnobDefs(voice, lang = 'zh') {
       defaultVal: 1.0,
       bipolar: false,
       decimals: 2,
+      disabled: false,
       format: (v) => `×${v.toFixed(2)}`,
     },
     {
@@ -1198,31 +1369,34 @@ function getKnobDefs(voice, lang = 'zh') {
       defaultVal: 1.0,
       bipolar: false,
       decimals: 2,
+      disabled: false,
       format: (v) => `${v.toFixed(2)}×`,
     },
     {
       key: 'votBiasMs',
       label: '送气 VOT',
-      sub: '清塞音与塞擦音送气微调',
+      sub: isIpa ? 'IPA 模式下请用 [p / pʰ / b / bʱ] 音标符号控制' : '清塞音与塞擦音送气微调',
       min: -25,
       max: 35,
       step: 1,
       defaultVal: 0,
       bipolar: true,
       decimals: 0,
-      format: (v) => formatVotText(v),
+      disabled: isIpa,
+      format: (v) => (isIpa ? '音标控制' : formatVotText(v)),
     },
     {
       key: 'nasalBias',
       label: '鼻音耦合',
-      sub: '软腭开启与鼻腔共鸣',
+      sub: isIpa ? 'IPA 模式下请用鼻化符 [◌̃] 直接标记' : '软腭开启与鼻腔共鸣',
       min: -0.30,
       max: 0.40,
       step: 0.05,
       defaultVal: 0.0,
       bipolar: true,
       decimals: 2,
-      format: (v) => formatNasalText(v),
+      disabled: isIpa,
+      format: (v) => (isIpa ? '音标控制' : formatNasalText(v)),
     },
   ];
 }
@@ -1298,9 +1472,111 @@ const VOWEL_SPACE_SPECS = Object.freeze({
     ],
     font: '600 10.5px "TGrid IPA Sans", "Inter", system-ui, sans-serif',
   },
+  ipa: {
+    outerPoly: ['i', 'u', 'o', 'ɔ', 'ɑ', 'a', 'ɛ', 'e'],
+    innerPoly: null,
+    points: [
+      { key: 'i', ipa: 'i', tier: 'outer', dx: -7, dy: -2, align: 'right' },
+      { key: 'e', ipa: 'e', tier: 'outer', dx: -8, dy: 0, align: 'right' },
+      { key: 'ɛ', ipa: 'ɛ', tier: 'outer', dx: -8, dy: 0, align: 'right' },
+      { key: 'a', ipa: 'a', tier: 'outer', dx: -6, dy: 9, align: 'right' },
+      { key: 'ɑ', ipa: 'ɑ', tier: 'outer', dx: 6, dy: 9, align: 'left' },
+      { key: 'ɔ', ipa: 'ɔ', tier: 'outer', dx: 8, dy: 0, align: 'left' },
+      { key: 'o', ipa: 'o', tier: 'outer', dx: 8, dy: 0, align: 'left' },
+      { key: 'u', ipa: 'u', tier: 'outer', dx: 7, dy: -2, align: 'left' },
+      { key: 'y', ipa: 'y', tier: 'inner', dx: 0, dy: -9, align: 'center' },
+      { key: 'ɯ', ipa: 'ɯ', tier: 'inner', dx: 0, dy: -9, align: 'center' },
+      { key: 'ə', ipa: 'ə', tier: 'anchor', dx: 7, dy: 0, align: 'left' },
+    ],
+    font: '600 10.5px "TGrid IPA Sans", "Inter", system-ui, sans-serif',
+  },
 });
 
-function drawVowelCanvas(canvas, state) {
+function resolveVowelEntryFormants(rawEntry) {
+  if (Array.isArray(rawEntry) && rawEntry.length >= 2) {
+    return rawEntry;
+  }
+  if (rawEntry && typeof rawEntry === 'object' && Array.isArray(rawEntry.f) && rawEntry.f.length >= 2) {
+    return rawEntry.f;
+  }
+  return [500, 1500, 2600, 3800];
+}
+
+function extractIpaVowelTrajectory(synth, ratioF1 = 1.0, ratioF2 = 1.0) {
+  const curves = synth?.curves;
+  if (!curves || !Array.isArray(curves.times) || curves.times.length === 0) {
+    return { strokes: [], targets: [], avgF1: null, avgF2: null };
+  }
+  const times = curves.times;
+  const f0s = curves.f0 || [];
+  const f1s = curves.f1 || [];
+  const f2s = curves.f2 || [];
+  const phones = Array.isArray(synth?.groundTruth?.phones) ? synth.groundTruth.phones : [];
+  const hasLiveRatio =
+    (Number.isFinite(ratioF1) && Math.abs(ratioF1 - 1.0) > 1e-4) ||
+    (Number.isFinite(ratioF2) && Math.abs(ratioF2 - 1.0) > 1e-4);
+  const scalePoint = (rawF1, rawF2) => {
+    if (!hasLiveRatio) return { f1: rawF1, f2: rawF2 };
+    const f1 = clampVal(rawF1 * ratioF1, 180, 1180);
+    const f2 = clampVal(rawF2 * ratioF2, f1 + 80, 3450);
+    return { f1, f2 };
+  };
+
+  const strokes = [];
+  const targets = [];
+  let sumF1 = 0;
+  let sumF2 = 0;
+  let sumN = 0;
+
+  const vowelPhones = phones.filter(
+    (ph) => ph && (ph.role === 'vowel' || ph.role === 'final') && Number(ph.xmax) > Number(ph.xmin) + 0.008
+  );
+
+  for (const ph of vowelPhones) {
+    const t0 = Number(ph.xmin);
+    const t1 = Number(ph.xmax);
+    const tMid = (t0 + t1) * 0.5;
+    const pts = [];
+    let bestIdx = -1;
+    let bestDist = Infinity;
+
+    for (let i = 0; i < times.length; i++) {
+      const t = times[i];
+      if (t < t0 || t > t1) continue;
+      if (!Number.isFinite(f0s[i]) || f0s[i] <= 10) continue;
+      const rawF1 = f1s[i];
+      const rawF2 = f2s[i];
+      if (!Number.isFinite(rawF1) || !Number.isFinite(rawF2) || rawF1 < 120 || rawF1 > 1400 || rawF2 < 300 || rawF2 > 3900) {
+        continue;
+      }
+      pts.push(scalePoint(rawF1, rawF2));
+      const d = Math.abs(t - tMid);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    if (pts.length >= 2) {
+      strokes.push(pts);
+    }
+    if (bestIdx >= 0) {
+      const pt = scalePoint(f1s[bestIdx], f2s[bestIdx]);
+      targets.push({ f1: pt.f1, f2: pt.f2, label: String(ph.text || '').trim() });
+      sumF1 += pt.f1;
+      sumF2 += pt.f2;
+      sumN++;
+    }
+  }
+
+  return {
+    strokes,
+    targets,
+    avgF1: sumN > 0 ? Math.round(sumF1 / sumN) : null,
+    avgF2: sumN > 0 ? Math.round(sumF2 / sumN) : null,
+  };
+}
+
+function drawVowelCanvas(canvas, state, synth = null) {
   const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1;
   const host = canvas.parentElement || canvas;
   const cssW = Math.max(240, Math.round(host.clientWidth || canvas.clientWidth || 326));
@@ -1326,13 +1602,37 @@ function drawVowelCanvas(canvas, state) {
   const plotH = cssH - pad.top - pad.bottom;
 
   const lang = normalizeLang(state.lang);
+  const isIpa = lang === 'ipa';
   const spec = VOWEL_SPACE_SPECS[lang] || VOWEL_SPACE_SPECS.zh;
   const fe = getLanguageFrontend(lang);
   const formants = fe?.vowelFormants || {};
   const voiceProf = resolveVoiceProfile(state.voice);
   const genderKey = voiceProf.gender === 'male' ? 'male' : 'female';
-  const table = formants[genderKey] || formants.female || {};
+  const hasGenderBuckets = Boolean(formants && (formants.female || formants.male));
+  const table = hasGenderBuckets ? formants[genderKey] || formants.female || {} : formants || {};
   const invVt = 1.0 / state.vtScale;
+  const effF1Scale = state.f1Scale;
+  const effF2Scale = state.f2Scale;
+  let liveRatioF1 = 1.0;
+  let liveRatioF2 = 1.0;
+  if (isIpa && synth?.vowelRenderMeta) {
+    const vm = synth.vowelRenderMeta;
+    const curMaleF1 = !hasGenderBuckets && voiceProf.gender === 'male' ? 0.865 : 1.0;
+    const prevMaleF1 = !hasGenderBuckets && vm.gender === 'male' ? 0.865 : 1.0;
+    const curMaleF2 = !hasGenderBuckets && voiceProf.gender === 'male' ? 0.855 : 1.0;
+    const prevMaleF2 = !hasGenderBuckets && vm.gender === 'male' ? 0.855 : 1.0;
+    liveRatioF1 =
+      (effF1Scale / (vm.f1Scale || 1.0)) *
+      ((vm.vtScale || 1.0) / (state.vtScale || 1.0)) *
+      (((voiceProf.formantScale?.[0] || 1.0) * curMaleF1) /
+        ((vm.voiceFormantScale?.[0] || 1.0) * prevMaleF1 || 1.0));
+    liveRatioF2 =
+      (effF2Scale / (vm.f2Scale || 1.0)) *
+      ((vm.vtScale || 1.0) / (state.vtScale || 1.0)) *
+      (((voiceProf.formantScale?.[1] || 1.0) * curMaleF2) /
+        ((vm.voiceFormantScale?.[1] || 1.0) * prevMaleF2 || 1.0));
+  }
+  const ipaTraj = isIpa && synth ? extractIpaVowelTrajectory(synth, liveRatioF1, liveRatioF2) : null;
 
   // Pre-compute reference & shifted formant frequencies so plot bounds always keep >=16px inset
   let dataMinF1 = Infinity;
@@ -1342,17 +1642,29 @@ function drawVowelCanvas(canvas, state) {
   const vowelFreqs = new Map();
 
   for (const v of spec.points) {
-    const base = table[v.key] || [500, 1500, 2600, 3800];
-    const refF1 = base[0] * invVt * voiceProf.formantScale[0];
-    const refF2 = base[1] * invVt * voiceProf.formantScale[1];
-    const curF1 = refF1 * state.f1Scale;
-    const curF2 = refF2 * state.f2Scale;
+    const base = resolveVowelEntryFormants(table[v.key]);
+    const isBackRounded = !hasGenderBuckets && (v.key === 'u' || v.key === 'o');
+    const maleScaleF1 = !hasGenderBuckets && voiceProf.gender === 'male' ? 0.865 : 1.0;
+    const maleScaleF2 =
+      !hasGenderBuckets && voiceProf.gender === 'male' ? (isBackRounded ? 0.89 : 0.848) : 1.0;
+    const refF1 = base[0] * maleScaleF1 * invVt * voiceProf.formantScale[0];
+    const refF2 = base[1] * maleScaleF2 * invVt * voiceProf.formantScale[1];
+    const curF1 = refF1 * effF1Scale;
+    const curF2 = refF2 * effF2Scale;
     vowelFreqs.set(v.key, { refF1, refF2, curF1, curF2 });
 
     dataMinF1 = Math.min(dataMinF1, refF1, curF1);
     dataMaxF1 = Math.max(dataMaxF1, refF1, curF1);
     dataMinF2 = Math.min(dataMinF2, refF2, curF2);
     dataMaxF2 = Math.max(dataMaxF2, refF2, curF2);
+  }
+  if (ipaTraj) {
+    for (const t of ipaTraj.targets) {
+      dataMinF1 = Math.min(dataMinF1, t.f1);
+      dataMaxF1 = Math.max(dataMaxF1, t.f1);
+      dataMinF2 = Math.min(dataMinF2, t.f2);
+      dataMaxF2 = Math.max(dataMaxF2, t.f2);
+    }
   }
 
   const [f1Min, f1Max] = fitAxisBounds(
@@ -1459,7 +1771,8 @@ function drawVowelCanvas(canvas, state) {
   g.rect(pad.left + 1, pad.top + 1, plotW - 2, plotH - 2);
   g.clip();
 
-  const hasShift = Math.abs(state.f1Scale - 1.0) > 0.005 || Math.abs(state.f2Scale - 1.0) > 0.005;
+  const hasShift =
+    Math.abs(state.f1Scale - 1.0) > 0.005 || Math.abs(state.f2Scale - 1.0) > 0.005;
 
   // Standard reference outer polygon (dashed gray)
   g.save();
@@ -1580,9 +1893,62 @@ function drawVowelCanvas(canvas, state) {
     };
   }
 
-  // Interactive central drag handle representing (f2Scale, f1Scale)
+  // Interactive central drag handle (all languages) + live synthesized vowel trajectory overlay for IPA
   const cxBase = pad.left + plotW * 0.5;
   const cyBase = pad.top + plotH * 0.5;
+  if (isIpa && ipaTraj) {
+    // Dynamic vowel trajectory strokes
+    g.save();
+    g.strokeStyle = 'rgba(217, 119, 6, 0.58)';
+    g.lineWidth = 1.7;
+    g.lineJoin = 'round';
+    g.lineCap = 'round';
+    for (const stroke of ipaTraj.strokes) {
+      g.beginPath();
+      for (let i = 0; i < stroke.length; i++) {
+        const sx = xOfF2(stroke[i].f2);
+        const sy = yOfF1(stroke[i].f1);
+        if (i === 0) g.moveTo(sx, sy);
+        else g.lineTo(sx, sy);
+      }
+      g.stroke();
+    }
+    g.restore();
+
+    // Vowel nucleus midpoint targets (amber dots + non-colliding IPA labels)
+    const placedLabels = [];
+    for (const tgt of ipaTraj.targets) {
+      const tx = xOfF2(tgt.f2);
+      const ty = yOfF1(tgt.f1);
+      g.fillStyle = 'rgba(217, 119, 6, 0.18)';
+      g.beginPath();
+      g.arc(tx, ty, 7.5, 0, Math.PI * 2);
+      g.fill();
+
+      g.fillStyle = '#D97706';
+      g.strokeStyle = '#FFFFFF';
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.arc(tx, ty, 4.0, 0, Math.PI * 2);
+      g.fill();
+      g.stroke();
+
+      if (tgt.label && placedLabels.length < 10) {
+        const tooClose = placedLabels.some((p) => Math.hypot(p.x - tx, p.y - ty) < 18);
+        if (!tooClose) {
+          placedLabels.push({ x: tx, y: ty });
+          const lx = clampVal(tx, pad.left + 8, pad.left + plotW - 8);
+          const ly = clampVal(ty - 10, pad.top + 8, pad.top + plotH - 8);
+          g.fillStyle = '#B45309';
+          g.font = '700 10.5px "TGrid IPA Sans", "Inter", system-ui, sans-serif';
+          g.textAlign = 'center';
+          g.textBaseline = 'middle';
+          g.fillText(tgt.label, lx, ly);
+        }
+      }
+    }
+  }
+
   // Map f2Scale in [0.72..1.35] -> left/right (higher F2 = more front = left)
   // Map f1Scale in [0.72..1.35] -> up/down (higher F1 = more open = down)
   const rawHx = cxBase - ((state.f2Scale - 1.0) / 0.35) * (plotW * 0.38);
@@ -1626,7 +1992,20 @@ function drawVowelCanvas(canvas, state) {
   g.stroke();
 
   g.restore(); // end plot clip
-  return { cssW, cssH, pad, plotW, plotH, cxBase, cyBase, bounds: { f1Min, f1Max, f2Left, f2Right }, points: plottedPoints };
+  return {
+    cssW,
+    cssH,
+    pad,
+    plotW,
+    plotH,
+    cxBase,
+    cyBase,
+    bounds: { f1Min, f1Max, f2Left, f2Right },
+    points: plottedPoints,
+    ipaSummary: ipaTraj
+      ? { count: ipaTraj.targets.length, avgF1: ipaTraj.avgF1, avgF2: ipaTraj.avgF2 }
+      : null,
+  };
   } finally {
     g.restore();
   }
@@ -2193,7 +2572,11 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       }
       let mountDisposed = false;
 
-      const initMeta = LANG_META[state.lang];
+      const initMeta = LANG_META[state.lang] || LANG_META.zh;
+      const initPlaceholder =
+        state.lang === 'ipa' && state.ipaFormat === 'xsampa' && initMeta.xsampaPlaceholder
+          ? initMeta.xsampaPlaceholder
+          : initMeta.placeholder;
       rootEl.innerHTML = `
         <div class="psl-lab-shell">
           <!-- 左栏：语音输入与声学原理对照实验 -->
@@ -2214,10 +2597,10 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                 <div class="psl-input-wrap">
                   <input
                     id="psl-lab-pinyin"
-                    class="psl-input has-clear"
+                    class="psl-input has-clear ${state.lang === 'ipa' ? 'is-ipa' : ''}"
                     type="text"
                     value="${escapeHtml(state.rawInput)}"
-                    placeholder="${escapeHtml(initMeta.placeholder)}"
+                    placeholder="${escapeHtml(initPlaceholder)}"
                     aria-label="${escapeHtml(initMeta.ariaLabel)}"
                   />
                   <button
@@ -2230,6 +2613,20 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                   >${renderIcon('close', 11)}</button>
                 </div>
                 <div id="psl-lab-reading-preview" class="psl-hanzi-strip" hidden></div>
+                <div id="psl-lab-ipa-bar" class="psl-ipa-bar is-lab" ${state.lang === 'ipa' ? '' : 'hidden'}>
+                  <div class="psl-ipa-bar-head">
+                    <span class="psl-ipa-bar-label">快插符号</span>
+                    <div class="psl-seg is-xs psl-ipa-fmt-seg" id="psl-lab-ipa-fmt" role="group" aria-label="音标格式">
+                      <button type="button" class="psl-seg-btn ${state.ipaFormat !== 'xsampa' ? 'is-active' : ''}" data-ipa-format="auto" title="国际音标 Unicode（自动识别）">
+                        <span class="psl-seg-btn-text">IPA</span>
+                      </button>
+                      <button type="button" class="psl-seg-btn ${state.ipaFormat === 'xsampa' ? 'is-active' : ''}" data-ipa-format="xsampa" title="X-SAMPA ASCII 转写格式">
+                        <span class="psl-seg-btn-text">X-SAMPA</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="psl-ipa-keys" id="psl-lab-ipa-keys"></div>
+                </div>
               </div>
               <div
                 id="psl-lab-voice-seg"
@@ -2333,8 +2730,8 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
             <div class="psl-vowel-box">
               <div class="psl-card-head">
-                <span class="psl-card-title">${renderIcon('jump', 14)} 元音舌位空间（拖拽调节）</span>
-                <span class="psl-hint">双击复位</span>
+                <span class="psl-card-title" id="psl-lab-vowel-title">${renderIcon('jump', 14)} ${state.lang === 'ipa' ? '元音舌位空间（实时轨迹）' : '元音舌位空间（拖拽调节）'}</span>
+                <span class="psl-hint" id="psl-lab-vowel-hint">双击复位</span>
               </div>
               <div class="psl-vowel-stage" id="psl-lab-vowel-stage">
                 <canvas id="psl-lab-vowel-canvas" width="326" height="220"></canvas>
@@ -2424,6 +2821,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       const pinyinInput = rootEl.querySelector('#psl-lab-pinyin');
       const clearInputBtn = rootEl.querySelector('#psl-lab-clear');
       const readingPreviewEl = rootEl.querySelector('#psl-lab-reading-preview');
+      const ipaBarEl = rootEl.querySelector('#psl-lab-ipa-bar');
+      const ipaFmtSeg = rootEl.querySelector('#psl-lab-ipa-fmt');
+      const ipaKeysWrap = rootEl.querySelector('#psl-lab-ipa-keys');
       const voiceSeg = rootEl.querySelector('#psl-lab-voice-seg');
       const devoicingRow = rootEl.querySelector('#psl-lab-devoicing-row');
       const devoicingToggle = rootEl.querySelector('#psl-lab-devoicing');
@@ -2431,6 +2831,8 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       const principlesStatusEl = rootEl.querySelector('#psl-lab-principles-status');
       const resetBtn = rootEl.querySelector('#psl-lab-reset');
       const knobsWrap = rootEl.querySelector('#psl-lab-knobs');
+      const vowelTitleEl = rootEl.querySelector('#psl-lab-vowel-title');
+      const vowelHintEl = rootEl.querySelector('#psl-lab-vowel-hint');
       const vowelStage = rootEl.querySelector('#psl-lab-vowel-stage');
       const vowelCanvas = rootEl.querySelector('#psl-lab-vowel-canvas');
       const vowelValEl = rootEl.querySelector('#psl-lab-vowel-val');
@@ -2464,7 +2866,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       };
 
       function getUtteranceKey() {
-        return `${state.lang}\0${String(state.rawInput || '').trim()}`;
+        return `${state.lang}\0${state.ipaFormat}\0${String(state.rawInput || '').trim()}`;
       }
 
       function getMinPlotSpan(dur) {
@@ -2623,7 +3025,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       function notifyStateSync() {
         if (mountDisposed || typeof callbacks.onStateSync !== 'function') return;
         const draftsCopy = {};
-        for (const l of ['zh', 'ja', 'en']) {
+        for (const l of ALL_LANGUAGES) {
           const d = state.draftsByLang[l] || createDefaultDraftForLang(l);
           draftsCopy[l] = {
             rawInput: d.rawInput,
@@ -2638,6 +3040,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           voice: state.voice,
           toneSandhi: state.toneSandhi,
           jaDevoicing: state.jaDevoicing,
+          ipaFormat: state.ipaFormat,
           rawInput: state.rawInput,
           pinyin: state.pinyin,
           text: state.text,
@@ -2657,8 +3060,19 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         });
       }
 
+      function buildLabInputPayload() {
+        const meta = LANG_META[state.lang] || LANG_META.zh;
+        const raw = state.pinyin.trim() || meta.defaultPinyin;
+        if (state.lang === 'ipa') {
+          return state.ipaFormat === 'xsampa'
+            ? { xsampa: raw, pinyin: raw, text: state.text }
+            : { ipa: raw, pinyin: raw, text: state.text };
+        }
+        return { pinyin: raw, text: state.text };
+      }
+
       function buildCurrentOverrides() {
-        return {
+        const out = {
           lang: state.lang,
           voice: state.voice,
           f0Scale: state.f0Scale,
@@ -2675,33 +3089,73 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
             f2Scale: state.f2Scale,
           },
         };
+        if (state.lang === 'ipa') {
+          out.format = state.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+          out.toneRangeSt = clampVal(11.0 * state.f0Span, 3.0, 20.0);
+        }
+        return out;
+      }
+
+      function renderIpaQuickKeys() {
+        if (!ipaKeysWrap) return;
+        const syms = state.ipaFormat === 'xsampa' ? XSAMPA_QUICK_SYMBOLS : IPA_QUICK_SYMBOLS;
+        ipaKeysWrap.innerHTML = syms
+          .map(
+            (s) =>
+              `<button type="button" class="psl-ipa-key" data-insert="${escapeHtml(s.char)}" title="${escapeHtml(s.title)}">${escapeHtml(s.label)}</button>`
+          )
+          .join('');
+      }
+
+      function redrawVowelCanvasAndReadout() {
+        vowelLayout = drawVowelCanvas(vowelCanvas, state, state.lang === 'ipa' ? currentSynth : null);
+        const scaleTxt = `F1 ×${state.f1Scale.toFixed(2)} · F2 ×${state.f2Scale.toFixed(2)}`;
+        if (state.lang === 'ipa') {
+          const sum = vowelLayout?.ipaSummary;
+          if (sum && sum.count > 0 && sum.avgF1 && sum.avgF2) {
+            vowelValEl.textContent = `${scaleTxt} · 均 ${sum.avgF1}/${sum.avgF2} Hz`;
+          } else {
+            vowelValEl.textContent = scaleTxt;
+          }
+        } else {
+          vowelValEl.textContent = scaleTxt;
+        }
       }
 
       function updateKnobVisual(entry, def, value) {
-        const ang = computeKnobAngle(def, value);
-        const arcPath = computeKnobArcPath(def, value);
+        const isDisabled = Boolean(def.disabled);
+        const effVal = isDisabled ? def.defaultVal : value;
+        const ang = computeKnobAngle(def, effVal);
+        const arcPath = isDisabled ? '' : computeKnobArcPath(def, effVal);
         const formatted = def.format(value);
-        const isModified = Math.abs(value - def.defaultVal) > def.step * 0.4;
+        const isModified = !isDisabled && Math.abs(value - def.defaultVal) > def.step * 0.4;
+        const tip = isDisabled
+          ? `${def.label}：${def.sub}`
+          : `${def.label}（${def.sub}）：按住上下拖拽调节（按住 Shift 微调），滚轮微调，双击复原`;
 
         entry.arcEl.setAttribute('d', arcPath);
         entry.rotorEl.setAttribute('transform', `rotate(${ang.toFixed(2)} ${KNOB_CX} ${KNOB_CY})`);
         entry.valEl.textContent = formatted;
         entry.itemEl.classList.toggle('is-modified', isModified);
-        entry.itemEl.setAttribute('aria-valuenow', String(value));
+        entry.itemEl.classList.toggle('is-disabled', isDisabled);
+        entry.itemEl.setAttribute('aria-disabled', isDisabled ? 'true' : 'false');
+        entry.itemEl.setAttribute('tabindex', isDisabled ? '-1' : '0');
+        entry.itemEl.setAttribute('aria-valuenow', String(effVal));
         entry.itemEl.setAttribute('aria-valuetext', formatted);
+        entry.itemEl.setAttribute('title', tip);
       }
 
       function applyKnobValue(key, rawValue) {
         const defs = getKnobDefs(state.voice, state.lang);
         const def = defs.find((d) => d.key === key);
         const entry = knobEls.get(key);
-        if (!def || !entry) return;
+        if (!def || !entry || def.disabled) return;
         const nextVal = quantizeKnobValue(def, rawValue);
         if (Math.abs(nextVal - state[key]) < 1e-9) return;
         state[key] = nextVal;
         updateKnobVisual(entry, def, nextVal);
         if (key === 'vtScale') {
-          vowelLayout = drawVowelCanvas(vowelCanvas, state);
+          redrawVowelCanvasAndReadout();
         }
         updateReadouts();
         notifyStateSync();
@@ -2793,6 +3247,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
           itemEl.addEventListener('pointerdown', (ev) => {
             if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+            if (itemEl.classList.contains('is-disabled')) return;
             ev.preventDefault();
             dragging = true;
             startY = ev.clientY;
@@ -2831,6 +3286,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           itemEl.addEventListener(
             'wheel',
             (ev) => {
+              if (itemEl.classList.contains('is-disabled')) return;
               ev.preventDefault();
               const dir = ev.deltaY < 0 ? 1 : -1;
               const mult = ev.shiftKey ? 1 : d.step <= 0.01 ? 2 : 1;
@@ -2840,10 +3296,12 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           );
 
           itemEl.addEventListener('dblclick', () => {
+            if (itemEl.classList.contains('is-disabled')) return;
             applyKnobValue(d.key, d.defaultVal);
           });
 
           itemEl.addEventListener('keydown', (ev) => {
+            if (itemEl.classList.contains('is-disabled')) return;
             const mult = ev.shiftKey ? 5 : 1;
             if (ev.key === 'ArrowUp' || ev.key === 'ArrowRight') {
               ev.preventDefault();
@@ -2912,12 +3370,29 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       function syncAllControlsFromState() {
         const meta = LANG_META[state.lang] || LANG_META.zh;
+        const isIpa = state.lang === 'ipa';
         langSeg?.querySelectorAll('.psl-seg-btn').forEach((btn) => {
           btn.classList.toggle('is-active', btn.dataset.lang === state.lang);
         });
         if (pinyinInput) {
-          pinyinInput.placeholder = meta.placeholder;
+          pinyinInput.classList.toggle('is-ipa', isIpa);
+          pinyinInput.placeholder =
+            isIpa && state.ipaFormat === 'xsampa' && meta.xsampaPlaceholder
+              ? meta.xsampaPlaceholder
+              : meta.placeholder;
           pinyinInput.setAttribute('aria-label', meta.ariaLabel);
+        }
+        if (ipaBarEl) {
+          ipaBarEl.hidden = !isIpa;
+        }
+        if (ipaFmtSeg) {
+          ipaFmtSeg.querySelectorAll('.psl-seg-btn').forEach((btn) => {
+            const fmt = btn.dataset.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+            btn.classList.toggle('is-active', fmt === state.ipaFormat);
+          });
+        }
+        if (isIpa) {
+          renderIpaQuickKeys();
         }
         if (devoicingRow) {
           devoicingRow.hidden = state.lang !== 'ja';
@@ -2941,27 +3416,43 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         syncPrinciplesUi();
         hostToggle.checked = Boolean(state.showHostAnalysis);
         hostLegend.style.display = state.showHostAnalysis ? 'inline-flex' : 'none';
-        vowelValEl.textContent = `F1 ×${state.f1Scale.toFixed(2)} · F2 ×${state.f2Scale.toFixed(2)}`;
+        if (vowelTitleEl) {
+          vowelTitleEl.innerHTML = `${renderIcon('jump', 14)} 元音舌位空间（拖拽调节）`;
+        }
+        if (vowelHintEl) {
+          vowelHintEl.textContent = '双击复位';
+        }
+        vowelStage?.classList.remove('is-readonly');
         if (vowelTagEl) {
           vowelTagEl.textContent = meta.vowelTag;
         }
-        vowelLayout = drawVowelCanvas(vowelCanvas, state);
+        redrawVowelCanvasAndReadout();
         updateReadouts();
       }
 
       function updateReadouts() {
-        roVot.textContent = formatVotText(state.votBiasMs);
+        const isIpa = state.lang === 'ipa';
+        roVot.textContent = isIpa ? `${(11.0 * state.f0Span).toFixed(0)} st` : formatVotText(state.votBiasMs);
+        const roVotLabel = roVot?.nextElementSibling;
+        if (roVotLabel) {
+          roVotLabel.textContent = isIpa ? '调域跨度' : '送气微调';
+        }
         const offCount = Object.values(state.principles).filter((v) => !v).length;
-        const paramChanged =
-          Math.abs(state.f0Scale - 1.0) > 0.005 ||
-          Math.abs(state.f0Span - 1.0) > 0.01 ||
-          Math.abs(state.rdBias) > 0.01 ||
-          Math.abs(state.vtScale - 1.0) > 0.005 ||
-          Math.abs(state.speed - 1.0) > 0.01 ||
-          Math.abs(state.votBiasMs) >= 1 ||
-          Math.abs(state.nasalBias) > 0.01 ||
-          Math.abs(state.f1Scale - 1.0) > 0.01 ||
-          Math.abs(state.f2Scale - 1.0) > 0.01;
+        const paramChanged = isIpa
+          ? Math.abs(state.f0Scale - 1.0) > 0.005 ||
+            Math.abs(state.f0Span - 1.0) > 0.01 ||
+            Math.abs(state.rdBias) > 0.01 ||
+            Math.abs(state.vtScale - 1.0) > 0.005 ||
+            Math.abs(state.speed - 1.0) > 0.01
+          : Math.abs(state.f0Scale - 1.0) > 0.005 ||
+            Math.abs(state.f0Span - 1.0) > 0.01 ||
+            Math.abs(state.rdBias) > 0.01 ||
+            Math.abs(state.vtScale - 1.0) > 0.005 ||
+            Math.abs(state.speed - 1.0) > 0.01 ||
+            Math.abs(state.votBiasMs) >= 1 ||
+            Math.abs(state.nasalBias) > 0.01 ||
+            Math.abs(state.f1Scale - 1.0) > 0.01 ||
+            Math.abs(state.f2Scale - 1.0) > 0.01;
 
         if (offCount > 0) {
           roMode.textContent = `关 ${offCount} 项原理`;
@@ -3000,7 +3491,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         }
         const reqId = ++synthReqSeq;
         const meta = LANG_META[state.lang] || LANG_META.zh;
-        const inputPayload = { pinyin: state.pinyin.trim() || meta.defaultPinyin, text: state.text };
+        const inputPayload = buildLabInputPayload();
         statusEl.textContent = '正在更新声学模型与轨迹…';
         try {
           const result = await synthesizeUtteranceAsync(inputPayload, buildCurrentOverrides(), {
@@ -3014,6 +3505,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           syncPlotViewForSynth(result);
           updateReadouts();
           redrawPlotCanvas();
+          if (state.lang === 'ipa') {
+            redrawVowelCanvasAndReadout();
+          }
 
           if (state.showHostAnalysis && typeof ctx.audio?.analyzePcm === 'function') {
             statusEl.textContent = '正在提取 T·Grid 实测基频与共振峰轨迹…';
@@ -3097,9 +3591,33 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         saveCurrentDraftToLang();
         state.lang = targetLang;
         restoreDraftFromLang(targetLang);
+        currentSynth = null;
         syncAllControlsFromState();
         notifyStateSync();
         void runSynthesis(false);
+      });
+
+      ipaFmtSeg?.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.psl-seg-btn');
+        if (!btn || !btn.dataset.ipaFormat) return;
+        const nextFmt = btn.dataset.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+        if (nextFmt === state.ipaFormat) return;
+        state.ipaFormat = nextFmt;
+        syncAllControlsFromState();
+        notifyStateSync();
+        scheduleSynthesis(false);
+      });
+
+      ipaKeysWrap?.addEventListener('mousedown', (ev) => {
+        if (ev.target.closest('.psl-ipa-key')) {
+          ev.preventDefault();
+        }
+      });
+
+      ipaKeysWrap?.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.psl-ipa-key');
+        if (!btn || !btn.dataset.insert) return;
+        insertSymbolAtCursor(pinyinInput, btn.dataset.insert);
       });
 
       voiceSeg.addEventListener('click', (ev) => {
@@ -3161,7 +3679,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
           Math.abs(rect.width - vowelLayout.cssW) > 1.5 ||
           Math.abs(rect.height - vowelLayout.cssH) > 1.5
         ) {
-          vowelLayout = drawVowelCanvas(vowelCanvas, state);
+          vowelLayout = drawVowelCanvas(vowelCanvas, state, state.lang === 'ipa' ? currentSynth : null);
         }
         if (!vowelLayout) return;
         const x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * vowelLayout.cssW;
@@ -3171,8 +3689,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         const f1Norm = (y - cyBase) / Math.max(1, plotH * 0.38);
         state.f2Scale = Number(clampVal(1.0 + f2Norm * 0.35, 0.72, 1.35).toFixed(2));
         state.f1Scale = Number(clampVal(1.0 + f1Norm * 0.35, 0.72, 1.35).toFixed(2));
-        vowelValEl.textContent = `F1 ×${state.f1Scale.toFixed(2)} · F2 ×${state.f2Scale.toFixed(2)}`;
-        vowelLayout = drawVowelCanvas(vowelCanvas, state);
+        redrawVowelCanvasAndReadout();
         updateReadouts();
         notifyStateSync();
         scheduleSynthesis(false);
@@ -3205,8 +3722,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       vowelStage.addEventListener('dblclick', () => {
         state.f1Scale = 1.0;
         state.f2Scale = 1.0;
-        vowelValEl.textContent = 'F1 ×1.00 · F2 ×1.00';
-        vowelLayout = drawVowelCanvas(vowelCanvas, state);
+        redrawVowelCanvasAndReadout();
         updateReadouts();
         notifyStateSync();
         scheduleSynthesis(false);
@@ -3411,17 +3927,20 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         abBtn.classList.add('is-active');
         abText.textContent = '正在对照…';
         try {
-          const meta = LANG_META[state.lang] || LANG_META.zh;
-          const inputPayload = { pinyin: state.pinyin.trim() || meta.defaultPinyin, text: state.text };
+          const inputPayload = buildLabInputPayload();
           statusEl.textContent = '对照第 1 段：正在播放「标准音色（全部原理开启）」…';
+          const standardOverrides = {
+            lang: state.lang,
+            voice: state.voice,
+            toneSandhi: state.toneSandhi,
+            devoicing: true,
+          };
+          if (state.lang === 'ipa') {
+            standardOverrides.format = state.ipaFormat === 'xsampa' ? 'xsampa' : 'auto';
+          }
           const standardSynth = await synthesizeUtteranceAsync(
             inputPayload,
-            {
-              lang: state.lang,
-              voice: state.voice,
-              toneSandhi: state.toneSandhi,
-              devoicing: true,
-            },
+            standardOverrides,
             { sampleRate: 24000, oversample: 4, principles: { ...DEFAULT_PRINCIPLES } }
           );
           if (abActiveToken !== myAbToken || mountDisposed) return;
@@ -3460,8 +3979,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
         importBtn.disabled = true;
         statusEl.textContent = '正在生成高保真示范音频并导入 T·Grid 画布…';
         try {
-          const meta = LANG_META[state.lang] || LANG_META.zh;
-          const inputPayload = { pinyin: state.pinyin.trim() || meta.defaultPinyin, text: state.text };
+          const inputPayload = buildLabInputPayload();
           await importDemoToCanvas(
             ctx,
             inputPayload,
@@ -3489,7 +4007,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
       if (typeof ResizeObserver === 'function') {
         resizeObserver = new ResizeObserver(() => {
           if (mountDisposed) return;
-          vowelLayout = drawVowelCanvas(vowelCanvas, state);
+          redrawVowelCanvasAndReadout();
           if (currentSynth) {
             redrawPlotCanvas();
           }
@@ -3502,7 +4020,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
 
       const startInitialRender = () => {
         if (mountDisposed) return;
-        vowelLayout = drawVowelCanvas(vowelCanvas, state);
+        redrawVowelCanvasAndReadout();
         void runSynthesis(false);
       };
       if (typeof requestAnimationFrame === 'function') {

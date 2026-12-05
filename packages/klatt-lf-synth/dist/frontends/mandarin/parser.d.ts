@@ -1,12 +1,13 @@
 /**
  * klatt-lf-synth — Mandarin Pinyin & Hanzi Fallback Parser + Final Trajectory Segmenter
  */
+import { MANDARIN_NEUTRAL_TONE_WORDS } from './builtinHanzi.js';
 import type { DecomposedFinal, HanziResolverFn, MandarinInputLike, MandarinNumberSyllable, MandarinParseOptions, ParsedPinyinToken } from './types.js';
+export { MANDARIN_NEUTRAL_TONE_WORDS };
 export declare function formatMarkedPinyin(base: string, tone: number): string;
 export declare function convertArabicNumberToMandarin(numStr: string, options?: {
     isYear?: boolean;
 }): MandarinNumberSyllable[];
-export declare const MANDARIN_NEUTRAL_TONE_WORDS: Readonly<Record<string, readonly [string, string]>>;
 export declare function registerHanziResolver(resolverFn: HanziResolverFn | null): void;
 export declare function clearHanziResolver(): void;
 export declare function getHanziResolver(): HanziResolverFn | null;

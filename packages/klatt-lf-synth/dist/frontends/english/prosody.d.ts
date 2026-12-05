@@ -8,6 +8,8 @@
  *  - Sentence-final declarative & Wh-question tune (Wh high focus + H* L-L% crisp nuclear fall,
  *    with pre-fortis tonal compression before voiceless obstruent codas)
  *  - Yes/No question tune (L* nuclear low scoop + continuous H-H% rising boundary)
+ *  - Stress- & boundary-coupled dynamic Klatt `tiltDb` (bright -1.8..-2.8 dB on primary/focus stress,
+ *    warm +2.5..+5.5 dB damping on unstressed schwa & declarative L-L% tails)
  */
 import type { EnglishPitchSample, ParsedEnglishToken } from './types.js';
 export declare function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void;

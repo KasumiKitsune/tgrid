@@ -15,7 +15,7 @@ import type {
 } from '../export.js';
 import type { GroundTruthEvent, GroundTruthPhone } from '../frontends/mandarin.js';
 
-export type SingingLanguage = 'zh' | 'ja' | 'en';
+export type SingingLanguage = 'zh' | 'ja' | 'en' | 'ipa';
 
 export type SingingStyle = 'pop' | 'ballad' | 'classical';
 
@@ -53,7 +53,9 @@ export interface SingingNote {
    *    ('だい', 'かい', 'アイ', 'せい', 'エム', 'ここ'), or Romaji ('sa', 'kya', 'sen', 'dai')
    *  - English: single word ('star', 'sky'), syllable ('twin', 'kle'), multi-syllable word
    *    paired with '+' on subsequent notes ('twinkle', '+'), '/IPA/', or ARPAbet ('S K AY1')
-   *  - Syllable continuation: '+' (assigns next syllable of a multi-syllable English word)
+   *  - Universal IPA (`lang: 'ipa'` or inline `[...]` / `/.../` on any note in `zh/ja/en`):
+   *    cross-language IPA syllables ('[kʷɔːŋ]', '/sakɯɾa/', '[bʱa]', '/bɔ̃/', '[sɪk̚]')
+   *  - Syllable continuation: '+' (assigns next syllable of a multi-syllable English or IPA word)
    *  - Melisma / tie continuation: '-' or '~' or 'ー' (sustains previous vowel nucleus)
    *  - Rest / breath: '' or 'R' or 'rest'
    */
@@ -87,7 +89,7 @@ export interface SingingNote {
 export interface VocalScore {
   /** Tempo in beats per minute (default: 92). */
   bpm?: number;
-  /** Lyric language ('zh' | 'ja' | 'en' | 'auto'; defaults to 'auto' script/lexicon detection). */
+  /** Lyric language ('zh' | 'ja' | 'en' | 'ipa' | 'auto'; defaults to 'auto' script/lexicon detection). */
   lang?: SingingLanguage | 'auto';
   /** Vocal-tract & register profile from the 6 built-in voice presets (default: 'female'). */
   voice?: PhoneticsVoice;
@@ -95,7 +97,7 @@ export interface VocalScore {
   style?: SingingStyle;
   /** Mandarin lexical tone interaction mode ('neutral' 100% melody pitch, or 'ornamental' grace scoop). */
   toneMode?: MandarinSingingToneMode;
-  /** Enable Cantor Digitalis / Sundberg high-pitch F1 >= F0 + 52 Hz open-jaw resonance tuning (default: true). */
+  /** Enable Cantor Digitalis / Sundberg high-pitch F1 >= F0 + 38 Hz open-jaw resonance tuning (default: true). */
   f1Tracking?: boolean;
   /** Enable automatic tessitura & phrase breath-arch dynamics for notes omitting explicit `dynamics` (default: true). */
   autoDynamics?: boolean;

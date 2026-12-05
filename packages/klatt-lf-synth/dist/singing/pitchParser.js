@@ -132,10 +132,10 @@ function parseBracketNoteAttrs(attrText) {
  * 3/1 好  3/0.5 一  5/0.5 朵  6/0.5 美  1'/0.5 丽  1'/0.5 的  6/0.5 茉  5/1 莉  5/0.5 -  6/0.5 -  5/1 花
  * 0/0.5 换气
  * ```
- * Or English with multi-syllable `+` continuation:
+ * Or universal IPA (`@lang ipa` or inline `[...]` / `/.../`):
  * ```text
- * @bpm 96 @lang en @voice female
- * C4/1 Twinkle  C4/1 +  G4/1 twinkle  G4/1 +  A4/1 little  A4/1 +  G4/2 star
+ * @bpm 92 @lang ipa @voice female
+ * C4/1 [kʷɔːŋ]  D4/1 -  E4/2 [tʊŋ]
  * ```
  */
 export function parseSingingDsl(dsl) {
@@ -179,8 +179,11 @@ export function parseSingingDsl(dsl) {
             }
             if (directive === 'lang' && val) {
                 const l = val.toLowerCase();
-                if (l === 'zh' || l === 'ja' || l === 'en' || l === 'auto') {
+                if (l === 'zh' || l === 'ja' || l === 'en' || l === 'ipa' || l === 'auto') {
                     lang = l;
+                }
+                else if (l === 'xsampa' || l === 'x-sampa' || l === 'phonetic') {
+                    lang = 'ipa';
                 }
                 else if (l.startsWith('en-') || l === 'english') {
                     lang = 'en';
@@ -288,11 +291,22 @@ export function parseSingingDsl(dsl) {
                 if (!peek.startsWith('@') && peek !== '|' && !isNoteDurationToken(peek)) {
                     inlineLyric = peek;
                     i++;
+                    if (inlineLyric.startsWith('[') && !inlineLyric.includes(']')) {
+                        while (i + 1 < tokens.length) {
+                            const nxtTok = tokens[i + 1];
+                            if (nxtTok.startsWith('@') || nxtTok === '|' || isNoteDurationToken(nxtTok))
+                                break;
+                            inlineLyric += ` ${nxtTok}`;
+                            i++;
+                            if (nxtTok.includes(']'))
+                                break;
+                        }
+                    }
                 }
             }
             const midi = parsePitchToMidi(rawPitchPart, keyBaseMidi);
             let portamento = modFlags.includes('~');
-            let hasCaretFlag = modFlags.includes('^');
+            const hasCaretFlag = modFlags.includes('^');
             let ornament = modFlags.includes('*')
                 ? true
                 : modFlags.includes('!')
@@ -309,7 +323,7 @@ export function parseSingingDsl(dsl) {
                 if (parsedAttrs.sigh !== undefined)
                     sigh = parsedAttrs.sigh;
                 let lyric = (inlineLyric ?? '').trim();
-                if (!lyric.startsWith('/')) {
+                if (!lyric.startsWith('/') && !lyric.startsWith('[')) {
                     while (lyric.length > 1) {
                         const tail = lyric[lyric.length - 1];
                         if (tail === '~') {
@@ -364,7 +378,7 @@ export function parseSingingDsl(dsl) {
                 continue;
             }
             let lyric = (inlineLyric ?? '').trim();
-            if (!lyric.startsWith('/')) {
+            if (!lyric.startsWith('/') && !lyric.startsWith('[')) {
                 while (lyric.length > 1) {
                     const tail = lyric[lyric.length - 1];
                     if (tail === '~') {

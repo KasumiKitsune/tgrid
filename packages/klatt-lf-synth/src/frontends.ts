@@ -1,9 +1,9 @@
 /**
- * klatt-lf-synth — Unified Multilingual Phonetics Frontend Registry (zh / ja / en)
+ * klatt-lf-synth — Unified Multilingual Phonetics Frontend Registry (zh / ja / en / ipa)
  *
  * Pure zero-dependency acoustic trajectory & ground-truth compiler registry.
- * Pedagogical demo presets and tiered segmentation quiz banks live in the opt-in
- * `klatt-lf-synth/presets` subpath so core synthesis bundles stay lean.
+ * Pedagogical demo presets live in the opt-in `klatt-lf-synth/presets` subpath
+ * so core synthesis bundles stay lean.
  */
 
 import {
@@ -75,6 +75,49 @@ import {
   type ParsedEnglishToken,
 } from './frontends/english.js';
 
+import {
+  DEFAULT_IPA_MODIFIERS,
+  IPA_CONSONANT_TABLE_FEMALE,
+  IPA_VOWEL_TABLE_FEMALE,
+  buildIpaProsodyPlan,
+  chaoLevelToSemitones,
+  compileIpaFromTokens,
+  compileIpaUtterance,
+  isUniversalIpaString,
+  parseIpaSequence,
+  resolveIpaConsonantSpec,
+  resolveIpaVowelTarget,
+  xsampaToIpa,
+  type CompileIpaResult,
+  type ConcaveCircumflexMode,
+  type IpaBoundaryKind,
+  type IpaCompileOverrides,
+  type IpaConsonantAcousticSpec,
+  type IpaFormantQuad,
+  type IpaGroundTruth,
+  type IpaInputFormat,
+  type IpaInputLike,
+  type IpaParseOptions,
+  type IpaPhonationMode,
+  type IpaProsodyOptions,
+  type IpaProsodyPlan,
+  type IpaProsodySample,
+  type IpaSandhiMode,
+  type IpaScheduledItem,
+  type IpaSegmentCategory,
+  type IpaSegmentModifiers,
+  type IpaStructuredInput,
+  type IpaSyllableProsodySpan,
+  type IpaVowelAcousticTarget,
+  type NormalizedToneSpec,
+  type ParsedIpaPauseToken,
+  type ParsedIpaSegment,
+  type ParsedIpaSyllableToken,
+  type ParsedIpaToken,
+  type ToneDiacriticMode,
+  type ToneNumberMode,
+} from './frontends/ipa.js';
+
 export type {
   MandarinPresetGroup,
   MandarinPresetItem,
@@ -87,18 +130,24 @@ export type {
   EnglishPresetGroup,
   EnglishPresetItem,
 } from './presets/english.js';
+export type {
+  IpaPresetGroup,
+  IpaPresetItem,
+} from './presets/ipa.js';
 
-export type PhoneticsLanguage = 'zh' | 'ja' | 'en';
+export type PhoneticsLanguage = 'zh' | 'ja' | 'en' | 'ipa';
 
 export type MultilingualGroundTruth =
   | MandarinGroundTruth
   | JapaneseGroundTruth
-  | EnglishGroundTruth;
+  | EnglishGroundTruth
+  | IpaGroundTruth;
 
 export interface MultilingualCompileOverrides
   extends MandarinCompileOverrides,
     JapaneseCompileOverrides,
-    EnglishCompileOverrides {
+    EnglishCompileOverrides,
+    IpaCompileOverrides {
   lang?: PhoneticsLanguage | 'auto' | string;
 }
 
@@ -110,6 +159,7 @@ export interface MultilingualStructuredInput {
   kana?: string;
   romaji?: string;
   ipa?: string;
+  xsampa?: string;
   arpabet?: string;
   items?: readonly unknown[];
   tokens?: readonly unknown[];
@@ -121,12 +171,22 @@ export type MultilingualCompileInput =
   | MultilingualStructuredInput
   | MandarinInputLike
   | EnglishInputLike
-  | readonly (ParsedPinyinToken | ParsedJapaneseToken | ParsedEnglishToken)[];
+  | IpaInputLike
+  | readonly (
+      | ParsedPinyinToken
+      | ParsedJapaneseToken
+      | ParsedEnglishToken
+      | ParsedIpaToken
+    )[];
 
 export interface CompileMultilingualResult {
   plan: SynthesisPlan;
   groundTruth: MultilingualGroundTruth;
-  tokens: ParsedPinyinToken[] | ParsedJapaneseToken[] | ParsedEnglishToken[];
+  tokens:
+    | ParsedPinyinToken[]
+    | ParsedJapaneseToken[]
+    | ParsedEnglishToken[]
+    | ParsedIpaToken[];
   meta: {
     lang: PhoneticsLanguage;
     voice: PhoneticsVoice;
@@ -138,13 +198,27 @@ export interface CompileMultilingualResult {
     lexicalNeutralTone?: boolean;
     devoicing?: boolean;
     moraCount?: number;
+    hasLexicalTone?: boolean;
+    format?: IpaInputFormat;
   };
 }
 
 export interface LanguageFrontendDescriptor<
-  TCompileResult = CompileMandarinResult | CompileJapaneseResult | CompileEnglishResult,
-  TToken = ParsedPinyinToken | ParsedJapaneseToken | ParsedEnglishToken,
-  TVowelMap = typeof MANDARIN_VOWEL_FORMANTS | typeof JAPANESE_VOWEL_FORMANTS | typeof ENGLISH_VOWEL_FORMANTS,
+  TCompileResult =
+    | CompileMandarinResult
+    | CompileJapaneseResult
+    | CompileEnglishResult
+    | CompileIpaResult,
+  TToken =
+    | ParsedPinyinToken
+    | ParsedJapaneseToken
+    | ParsedEnglishToken
+    | ParsedIpaToken,
+  TVowelMap =
+    | typeof MANDARIN_VOWEL_FORMANTS
+    | typeof JAPANESE_VOWEL_FORMANTS
+    | typeof ENGLISH_VOWEL_FORMANTS
+    | typeof IPA_VOWEL_TABLE_FEMALE,
 > {
   readonly lang: PhoneticsLanguage;
   readonly name: string;
@@ -170,6 +244,11 @@ export interface LanguageFrontendMap {
     ParsedEnglishToken,
     typeof ENGLISH_VOWEL_FORMANTS
   >;
+  readonly ipa: LanguageFrontendDescriptor<
+    CompileIpaResult,
+    ParsedIpaToken,
+    typeof IPA_VOWEL_TABLE_FEMALE
+  >;
 }
 
 const LANG_ALIASES: Readonly<Record<string, PhoneticsLanguage>> = Object.freeze(
@@ -191,11 +270,17 @@ const LANG_ALIASES: Readonly<Record<string, PhoneticsLanguage>> = Object.freeze(
     'en-gb': 'en',
     eng: 'en',
     english: 'en',
+    ipa: 'ipa',
+    xsampa: 'ipa',
+    'x-sampa': 'ipa',
+    phonetic: 'ipa',
   })
 );
 
 const HANZI_RE = /\p{Script=Han}/u;
 const PINYIN_DIACRITIC_RE = /[āáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜüńňǹḿ]/i;
+const INLINE_PHONETIC_SPAN_RE =
+  /(?<![A-Za-z0-9])\/(?![\s/])(?:[^/\r\n]*[^\s/]|[^\s/\r\n])\/(?![A-Za-z0-9])|\[(?![\s\]])(?:[^\]\r\n]*[^\s\]]|[^\s\]\r\n])\]/gu;
 
 const PINYIN_INITIALS = [
   'zh', 'ch', 'sh',
@@ -269,6 +354,40 @@ function isValidMandarinPinyinBase(rawBase: string): boolean {
   return true;
 }
 
+function isDelimitedPhoneticText(s: string): boolean {
+  return (
+    (s.startsWith('/') && s.endsWith('/') && s.length >= 2) ||
+    (s.startsWith('[') && s.endsWith(']') && s.length >= 2)
+  );
+}
+
+function isUniversalIpaTextCandidate(s: string): boolean {
+  const trimmed = s.trim();
+  if (!trimmed) return false;
+  // In un-delimited prose, ASCII 'q' and 'y' belong to English/Pinyin/Romaji orthography
+  // ("The quick brown fox", "you", "qu1", "kyoto"); inside /.../ or [...] they are IPA [q], [y].
+  const probe = isDelimitedPhoneticText(trimmed) ? trimmed : trimmed.replace(/[qyQY]/g, '');
+  return Boolean(probe && isUniversalIpaString(probe));
+}
+
+function isInlinePhoneticSpanCandidate(span: string): boolean {
+  if (span.startsWith('/') && span.endsWith('/')) {
+    const inner = span.slice(1, -1).trim();
+    if (!inner || /^\d+(?:\.\d+)?$/.test(inner)) return false;
+    return (
+      isUniversalIpaString(span) ||
+      /[θðɹɪʊæʌɜɚɝˈˌɫʃʒːɡɾ]/u.test(inner) ||
+      /^[a-zA-Z\sˈˌː.|]+$/.test(inner)
+    );
+  }
+  if (span.startsWith('[') && span.endsWith(']')) {
+    const inner = span.slice(1, -1).trim();
+    if (!inner || /^[0-9+\-=:.,\s]+$/.test(inner) || /^[A-Z0-9_-]+$/.test(inner)) return false;
+    return isUniversalIpaString(span) || /[θðɹɪʊæʌɜɚɝˈˌɫʃʒːɡɾ]/u.test(inner);
+  }
+  return false;
+}
+
 export const SUPPORTED_LANGUAGES: readonly PhoneticsLanguage[] = Object.freeze(['zh', 'ja', 'en']);
 
 export const LANGUAGE_FRONTENDS: LanguageFrontendMap = Object.freeze(
@@ -297,6 +416,14 @@ export const LANGUAGE_FRONTENDS: LanguageFrontendMap = Object.freeze(
       parseSequence: parseEnglishSequence,
       vowelFormants: ENGLISH_VOWEL_FORMANTS,
     }),
+    ipa: Object.freeze({
+      lang: 'ipa' as const,
+      name: '国际音标',
+      shortLabel: 'IPA',
+      compileUtterance: compileIpaUtterance,
+      parseSequence: parseIpaSequence,
+      vowelFormants: IPA_VOWEL_TABLE_FEMALE,
+    }),
   })
 );
 
@@ -313,14 +440,32 @@ export function detectLanguage(
   const norm = normalizeLanguageCode(explicitLang);
   if (norm) return norm;
 
-  if (input && typeof input === 'object' && !Array.isArray(input)) {
+  if (Array.isArray(input)) {
+    const firstSyl = input.find(
+      (tk) => tk && typeof tk === 'object' && (tk as { kind?: string }).kind === 'syllable'
+    ) as Record<string, unknown> | undefined;
+    if (firstSyl && typeof firstSyl.nucleus === 'object' && firstSyl.nucleus !== null) {
+      return 'ipa';
+    }
+    if (firstSyl && typeof firstSyl.arpabet === 'string') return 'en';
+    if (firstSyl && typeof firstSyl.kana === 'string') return 'ja';
+    return 'zh';
+  }
+
+  if (input && typeof input === 'object') {
     const rec = input as Record<string, unknown>;
     if (typeof rec.lang === 'string') {
       const objNorm = normalizeLanguageCode(rec.lang);
       if (objNorm) return objNorm;
     }
+    if (typeof rec.xsampa === 'string' && rec.xsampa.trim().length > 0) {
+      return 'ipa';
+    }
     if ((rec.kana || rec.romaji) && !rec.pinyin) return 'ja';
-    if ((rec.ipa || rec.arpabet) && !rec.pinyin && !rec.kana) return 'en';
+    if (rec.arpabet && !rec.pinyin && !rec.kana) return 'en';
+    if (rec.ipa && !rec.pinyin && !rec.kana) {
+      return isUniversalIpaString(String(rec.ipa)) ? 'ipa' : 'en';
+    }
   }
 
   const rec =
@@ -333,6 +478,7 @@ export function detectLanguage(
       ? input
       : String(
           rec?.text ||
+            rec?.xsampa ||
             rec?.ipa ||
             rec?.arpabet ||
             rec?.kana ||
@@ -346,6 +492,10 @@ export function detectLanguage(
   if (HANZI_RE.test(text)) return 'zh';
 
   const trimmed = text.trim();
+  if (isUniversalIpaTextCandidate(trimmed)) {
+    return 'ipa';
+  }
+
   if (
     /[θðɹɪʊæʌɜɚɝˈˌɫʃʒ]/.test(text) ||
     (/^\/.+\/$/.test(trimmed) && !/[1-5]/.test(trimmed))
@@ -401,8 +551,7 @@ export function getLanguageFrontend(lang: string | null = 'zh'): LanguageFronten
   return LANGUAGE_FRONTENDS[code];
 }
 
-
-interface CodeSwitchSpan {
+export interface CodeSwitchSpan {
   lang: PhoneticsLanguage;
   text: string;
   pauseAfterSec: number;
@@ -414,7 +563,10 @@ function isAllExplicitMandarinPinyinChunk(chunk: string): boolean {
   const words = chunk.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return false;
   for (const rawW of words) {
-    const cleaned = rawW.replace(/^[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+|[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+$/g, '');
+    const cleaned = rawW.replace(
+      /^[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+|[^A-Za-z0-9:üÜāáǎàōóǒòēéěèīíǐìūúǔùǖǘǚǜńňǹḿ]+$/g,
+      ''
+    );
     if (!cleaned) return false;
     if (/^[A-Z]{2,}$/.test(cleaned)) return false;
     if (PINYIN_DIACRITIC_RE.test(cleaned)) continue;
@@ -426,16 +578,37 @@ function isAllExplicitMandarinPinyinChunk(chunk: string): boolean {
 
 function shouldSegmentAsMixedString(rawText: string): boolean {
   const s = rawText.trim();
-  if (!s || /^[/[].*[/\]]$/.test(s)) return false;
-  const hasKana = KANA_CHAR_RE.test(s);
-  const hasHan = HANZI_RE.test(s);
-  const hasLatin = /[A-Za-z]/.test(s);
+  if (!s) return false;
+
+  const inlineSpans: string[] = [];
+  const textWithoutPhoneticSpans = s.replace(INLINE_PHONETIC_SPAN_RE, (m) => {
+    if (isInlinePhoneticSpanCandidate(m)) {
+      inlineSpans.push(m);
+      return ' ';
+    }
+    return m;
+  });
+
+  const outsideHasContent = /[\p{Script=Han}\u3040-\u309F\u30A0-\u30FFーA-Za-z]/u.test(
+    textWithoutPhoneticSpans
+  );
+  if (inlineSpans.length > 0 && outsideHasContent) {
+    return true;
+  }
+  if (/^[/[].*[/\]]$/.test(s) && !outsideHasContent) {
+    return false;
+  }
+
+  const hasKana = KANA_CHAR_RE.test(textWithoutPhoneticSpans);
+  const hasHan = HANZI_RE.test(textWithoutPhoneticSpans);
+  const hasLatin = /[A-Za-z]/.test(textWithoutPhoneticSpans);
 
   if (hasKana && hasLatin) return true;
 
   if (hasHan && hasKana) {
-    // Check if any clause has Hanzi WITHOUT Kana alongside another clause WITH Kana
-    const clauses = s.split(/[,，、;；|。?!？！\n]+|\.(?=\s|$)/).filter((c) => c.trim().length > 0);
+    const clauses = textWithoutPhoneticSpans
+      .split(/[,，、;；|。?!？！\n]+|\.(?=\s|$)/)
+      .filter((c) => c.trim().length > 0);
     if (clauses.length >= 2) {
       const someJa = clauses.some((c) => KANA_CHAR_RE.test(c));
       const somePureHan = clauses.some((c) => HANZI_RE.test(c) && !KANA_CHAR_RE.test(c));
@@ -444,8 +617,10 @@ function shouldSegmentAsMixedString(rawText: string): boolean {
   }
 
   if (hasHan && !hasKana && hasLatin) {
-    // Only treat Han + Latin as code-switching if there is at least one non-Pinyin English/symbol token
-    const latinChunks = s.match(/[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*/g) || [];
+    const latinChunks =
+      textWithoutPhoneticSpans.match(
+        /[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*/g
+      ) || [];
     for (const lc of latinChunks) {
       if (!isAllExplicitMandarinPinyinChunk(lc)) return true;
     }
@@ -461,9 +636,18 @@ function getMixedPunctPauseSec(punct: string): number {
   return 0.230;
 }
 
-function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
+export function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
   const s = rawText.trim();
-  const rawPieces = s.split(/([,，、;；|。?!？！\n]+|\.(?=\s|$))/);
+  const savedPhoneticSpans: Array<{ lang: 'ipa' | 'en'; text: string }> = [];
+  const protectedText = s.replace(INLINE_PHONETIC_SPAN_RE, (m) => {
+    if (!isInlinePhoneticSpanCandidate(m)) return m;
+    const spanLang: 'ipa' | 'en' = isUniversalIpaString(m) ? 'ipa' : 'en';
+    const idx = savedPhoneticSpans.length;
+    savedPhoneticSpans.push({ lang: spanLang, text: m });
+    return ` \uE000PHON${idx}\uE001 `;
+  });
+
+  const rawPieces = protectedText.split(/([,，、;；|。?!？！\n]+|\.(?=\s|$))/);
   const clauses: Array<{ body: string; punct: string }> = [];
 
   for (let i = 0; i < rawPieces.length; i++) {
@@ -480,7 +664,7 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
 
   const spans: CodeSwitchSpan[] = [];
   const tokenRegex =
-    /(?:[\u3040-\u309F\u30A0-\u30FFー]+|\p{Script=Han}+(?=[\u3040-\u309F\u30A0-\u30FFー]))+(?:\p{Script=Han}+)?|\d+(?:\.\d+)?\s*[%％]|\p{Script=Han}+|[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*|\d+(?:\.\d+)?/gu;
+    /\uE000PHON\d+\uE001|(?:[\u3040-\u309F\u30A0-\u30FFー]+|\p{Script=Han}+(?=[\u3040-\u309F\u30A0-\u30FFー]))+(?:\p{Script=Han}+)?|\d+(?:\.\d+)?\s*[%％]|\p{Script=Han}+|[A-Za-z][A-Za-z0-9'+#.-]*(?:\s+[A-Za-z][A-Za-z0-9'+#.-]*)*|\d+(?:\.\d+)?/gu;
 
   for (let cIdx = 0; cIdx < clauses.length; cIdx++) {
     const { body, punct } = clauses[cIdx]!;
@@ -491,6 +675,15 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
 
     for (let mIdx = 0; mIdx < matches.length; mIdx++) {
       const tok = matches[mIdx]!;
+      const phonMatch = tok.match(/^\uE000PHON(\d+)\uE001$/);
+      if (phonMatch) {
+        const saved = savedPhoneticSpans[Number(phonMatch[1]!)];
+        if (saved) {
+          clauseChunks.push({ lang: saved.lang, text: saved.text });
+        }
+        continue;
+      }
+
       const prevLang: PhoneticsLanguage | null =
         clauseChunks.length > 0
           ? clauseChunks[clauseChunks.length - 1]!.lang
@@ -500,8 +693,6 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
 
       if (KANA_CHAR_RE.test(tok)) {
         let jaText = tok;
-        // Rewrite Japanese topic particle `は` -> `わ` immediately after an English noun phrase
-        // (`morning meeting はキャンセルになりました` -> `わキャンセルになりました`)
         if (
           clauseChunks.length > 0 &&
           clauseChunks[clauseChunks.length - 1]!.lang === 'en' &&
@@ -515,8 +706,8 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
 
       if (/^\d+(?:\.\d+)?\s*[%％]$/.test(tok)) {
         const numVal = tok.replace(/\s*[%％]$/, '');
-        let numLang: PhoneticsLanguage = prevLang ?? 'en';
-        if (!prevLang && mIdx + 1 < matches.length) {
+        let numLang: PhoneticsLanguage = prevLang && prevLang !== 'ipa' ? prevLang : 'en';
+        if ((!prevLang || prevLang === 'ipa') && mIdx + 1 < matches.length) {
           const nextTok = matches[mIdx + 1]!;
           if (KANA_CHAR_RE.test(nextTok)) numLang = 'ja';
           else if (HANZI_RE.test(nextTok)) numLang = 'zh';
@@ -533,7 +724,7 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
       }
 
       if (/^\d+(?:\.\d+)?$/.test(tok)) {
-        let numLang: PhoneticsLanguage = prevLang ?? 'zh';
+        let numLang: PhoneticsLanguage = prevLang && prevLang !== 'ipa' ? prevLang : 'zh';
         if (mIdx + 1 < matches.length) {
           const nextTok = matches[mIdx + 1]!;
           if (KANA_CHAR_RE.test(nextTok)) numLang = 'ja';
@@ -545,7 +736,6 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
       }
 
       if (HANZI_RE.test(tok)) {
-        // Standalone Kanji inside an otherwise Japanese clause (e.g. before Kana particle)
         const clauseHasKana = KANA_CHAR_RE.test(body);
         const nextIsKana = mIdx + 1 < matches.length && KANA_CHAR_RE.test(matches[mIdx + 1]!);
         if (clauseHasKana && (prevLang === 'ja' || nextIsKana)) {
@@ -556,7 +746,6 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
         continue;
       }
 
-      // Latin / technical token
       if (isAllExplicitMandarinPinyinChunk(tok)) {
         clauseChunks.push({ lang: 'zh', text: tok });
       } else {
@@ -564,18 +753,23 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
       }
     }
 
-    // Merge consecutive chunks with identical language inside the same clause
     const mergedClause: Array<{ lang: PhoneticsLanguage; text: string }> = [];
     for (const ch of clauseChunks) {
       if (mergedClause.length > 0 && mergedClause[mergedClause.length - 1]!.lang === ch.lang) {
         const prev = mergedClause[mergedClause.length - 1]!;
-        const sep =
-          ch.lang === 'en' ||
-          /[A-Za-z0-9%％]$/.test(prev.text) ||
-          /^[A-Za-z0-9]/.test(ch.text)
-            ? ' '
-            : '';
-        prev.text = `${prev.text}${sep}${ch.text}`;
+        if (ch.lang === 'ipa') {
+          const cleanPrev = prev.text.replace(/^[/[]+|[/\]]+$/g, '').trim();
+          const cleanNext = ch.text.replace(/^[/[]+|[/\]]+$/g, '').trim();
+          prev.text = `/${cleanPrev} | ${cleanNext}/`;
+        } else {
+          const sep =
+            ch.lang === 'en' ||
+            /[A-Za-z0-9%％]$/.test(prev.text) ||
+            /^[A-Za-z0-9]/.test(ch.text)
+              ? ' '
+              : '';
+          prev.text = `${prev.text}${sep}${ch.text}`;
+        }
       } else {
         mergedClause.push({ ...ch });
       }
@@ -583,10 +777,14 @@ function segmentCodeSwitchedUtterance(rawText: string): CodeSwitchSpan[] {
 
     if (mergedClause.length === 0) continue;
 
-    // Preserve question intonation on the clause-final span when punctuation has ? / ？
     if (/[?？]/.test(punct)) {
       const lastChunk = mergedClause[mergedClause.length - 1]!;
-      lastChunk.text += lastChunk.lang === 'en' ? '?' : '？';
+      if (lastChunk.lang === 'ipa') {
+        const cleanIpa = lastChunk.text.replace(/^[/[]+|[/\]]+$/g, '').trim();
+        lastChunk.text = `/${cleanIpa} ?/`;
+      } else {
+        lastChunk.text += lastChunk.lang === 'en' ? '?' : '？';
+      }
     }
 
     const isLastClause = cIdx === clauses.length - 1;
@@ -618,12 +816,12 @@ function compileMixedLanguageUtterance(
   const gender = profile.gender;
   const userF0Scale = clampNum(overrides.f0Scale ?? 1.0, 0.7, 1.4, 1.0);
   const vtScale = clampNum(overrides.vtScale ?? 1.0, 0.82, 1.18, 1.0);
-  const speed = clampNum(overrides.speed ?? 1.0, 0.6, 1.4, 1.0);
+  const speed = clampNum(overrides.speed ?? 1.0, 0.5, 2.5, 1.0);
   const baseSeed = typeof overrides.seed === 'number' && Number.isFinite(overrides.seed)
     ? overrides.seed | 0
     : 20260601;
 
-  // Unified vocal-tract & speaker pitch reference across zh / ja / en
+  // Unified vocal-tract & speaker pitch reference across zh / ja / en / ipa
   const unifiedBaseF0 = gender === 'male' ? 128.0 : 222.0;
   const unifiedF0Ref = unifiedBaseF0 * profile.f0Scale * userF0Scale;
   const unifiedPlanVtScale =
@@ -635,6 +833,7 @@ function compileMixedLanguageUtterance(
     zh: gender === 'male' ? 136.0 : 232.0,
     ja: gender === 'male' ? 128.0 : 220.0,
     en: gender === 'male' ? 122.0 : 212.0,
+    ipa: gender === 'male' ? 132.0 : 225.0,
   };
 
   const compiledSpans: Array<{
@@ -653,7 +852,7 @@ function compileMixedLanguageUtterance(
       1.4,
       userF0Scale
     );
-    const spanOverrides = {
+    const spanOverrides: Record<string, unknown> = {
       ...overrides,
       lang: sp.lang,
       voice,
@@ -662,6 +861,9 @@ function compileMixedLanguageUtterance(
       speed,
       seed: baseSeed + i * 7919,
     };
+    if (sp.lang === 'ipa' && overrides.f0 === undefined) {
+      spanOverrides.f0 = unifiedF0Ref;
+    }
     const res = fe.compileUtterance(sp.text, spanOverrides) as CompileMultilingualResult;
     const phones = res.groundTruth.phones;
     const activePhones = phones.filter((p) => p.role !== 'silence' && p.text !== '');
@@ -726,13 +928,40 @@ function compileMixedLanguageUtterance(
     Number(k?.f4 ?? (gender === 'male' ? 3420 : 3920)),
   ];
 
+  const getSpanFirstVoicedF0 = (item: (typeof compiledSpans)[number]): number => {
+    const active = item.res.plan.knots.filter(
+      (k) => k.t >= item.trimStart - 0.003 && k.t <= item.trimEnd + 0.004
+    );
+    const voiced =
+      active.find((k) => Number(k.av ?? 0) > 0.08 && Number.isFinite(Number(k.f0))) ||
+      item.res.plan.knots.find(
+        (k) => k.t >= item.trimStart && Number(k.av ?? 0) > 0.08 && Number.isFinite(Number(k.f0))
+      ) ||
+      active[0];
+    const f0Val = Number(voiced?.f0);
+    return Number.isFinite(f0Val) && f0Val > 40 ? f0Val : unifiedF0Ref;
+  };
+
+  const getSpanLastVoicedF0 = (spanKnots: readonly SynthesisKnot[]): number => {
+    for (let kIdx = spanKnots.length - 1; kIdx >= 0; kIdx--) {
+      const k = spanKnots[kIdx]!;
+      const f0Val = Number(k.f0);
+      if (Number(k.av ?? 0) > 0.08 && Number.isFinite(f0Val) && f0Val > 40) {
+        return f0Val;
+      }
+    }
+    const fallback = Number(spanKnots[spanKnots.length - 1]?.f0);
+    return Number.isFinite(fallback) && fallback > 40 ? fallback : unifiedF0Ref * 0.92;
+  };
+
   const firstEntryKnot =
     compiledSpans[0]!.res.plan.knots.find((k) => k.t >= compiledSpans[0]!.trimStart) ||
     compiledSpans[0]!.res.plan.knots[0];
+  const firstEntryF0 = getSpanFirstVoicedF0(compiledSpans[0]!);
   const initForm = getFormantsFromKnot(firstEntryKnot);
   allKnots.push({
     t: 0.0,
-    f0: unifiedF0Ref,
+    f0: firstEntryF0,
     av: 0.0,
     ah: 0.0,
     rd: 1.24,
@@ -748,7 +977,8 @@ function compileMixedLanguageUtterance(
   let lastExitForm: [number, number, number, number] = initForm;
 
   for (let i = 0; i < compiledSpans.length; i++) {
-    const { span, res, trimStart, trimEnd } = compiledSpans[i]!;
+    const curItem = compiledSpans[i]!;
+    const { span, res, trimStart, trimEnd } = curItem;
     const spanDur = trimEnd - trimStart;
     const outStart = outCursor;
     const outEnd = outStart + spanDur;
@@ -759,15 +989,16 @@ function compileMixedLanguageUtterance(
     const spanKnots = res.plan.knots.filter(
       (k) => k.t >= trimStart - 0.003 && k.t <= trimEnd + 0.004
     );
+    const entryVoicedF0 = getSpanFirstVoicedF0(curItem);
+    const exitVoicedF0 = getSpanLastVoicedF0(spanKnots);
     const entryForm = getFormantsFromKnot(spanKnots[0] || res.plan.knots[0]);
     const exitForm = getFormantsFromKnot(
       spanKnots[spanKnots.length - 1] || res.plan.knots[res.plan.knots.length - 1]
     );
 
-    // Smooth silent pre-posture knot right before span onset (eliminates cross-language clicks)
     allKnots.push({
       t: Math.max(0.001, outStart - 0.002),
-      f0: unifiedF0Ref * 0.96,
+      f0: entryVoicedF0,
       av: 0.0,
       ah: 0.0,
       rd: 1.22,
@@ -782,13 +1013,13 @@ function compileMixedLanguageUtterance(
 
     for (const k of spanKnots) {
       const tMapped = Math.max(outStart, Math.min(outEnd, k.t + shift));
-      allKnots.push({ ...k, t: tMapped });
+      const patchedF0 = k.t < trimStart && Number(k.av ?? 0) === 0 ? entryVoicedF0 : k.f0;
+      allKnots.push({ ...k, t: tMapped, f0: patchedF0 });
     }
 
-    // Smooth silent release anchor at span exit
     allKnots.push({
       t: outEnd + 0.002,
-      f0: unifiedF0Ref * 0.92,
+      f0: exitVoicedF0 * 0.98,
       av: 0.0,
       ah: 0.0,
       rd: 1.32,
@@ -826,15 +1057,20 @@ function compileMixedLanguageUtterance(
       }
     }
 
+    const spanAudiblePhones: GroundTruthPhone[] = [];
     for (const ph of res.groundTruth.phones) {
       const p0 = Math.max(trimStart, ph.xmin);
       const p1 = Math.min(trimEnd, ph.xmax);
       if (p1 - p0 > 1e-5) {
-        rawPhones.push({
+        const shiftedPhone: GroundTruthPhone = {
           ...ph,
           xmin: p0 + shift,
           xmax: p1 + shift,
-        });
+        };
+        rawPhones.push(shiftedPhone);
+        if (shiftedPhone.role !== 'silence' && shiftedPhone.text !== '') {
+          spanAudiblePhones.push(shiftedPhone);
+        }
       }
     }
 
@@ -861,9 +1097,21 @@ function compileMixedLanguageUtterance(
       }
     }
 
-    if (res.groundTruth.targetGuide?.segments) {
+    if (
+      res.groundTruth.targetGuide?.segments &&
+      res.groundTruth.targetGuide.segments.length === spanAudiblePhones.length
+    ) {
       for (const seg of res.groundTruth.targetGuide.segments) {
         allGuideSegments.push({ ...seg });
+      }
+    } else {
+      for (const ph of spanAudiblePhones) {
+        allGuideSegments.push({
+          label: ph.text,
+          pinyinPart: ph.text,
+          role: ph.role,
+          hint: `${span.lang.toUpperCase()} 音段 [${ph.text}]`,
+        });
       }
     }
 
@@ -877,15 +1125,18 @@ function compileMixedLanguageUtterance(
         text: '',
         role: 'silence',
       });
+      const nextItem = compiledSpans[i + 1]!;
+      const nextEntryVoicedF0 = getSpanFirstVoicedF0(nextItem);
+      const nextFirstKnot =
+        nextItem.res.plan.knots.find((k) => k.t >= nextItem.trimStart) ||
+        nextItem.res.plan.knots[0];
+      const nextForm = getFormantsFromKnot(nextFirstKnot);
       if (gapDur > 0.060) {
-        const nextFirstKnot =
-          compiledSpans[i + 1]!.res.plan.knots.find(
-            (k) => k.t >= compiledSpans[i + 1]!.trimStart
-          ) || compiledSpans[i + 1]!.res.plan.knots[0];
-        const nextForm = getFormantsFromKnot(nextFirstKnot);
+        const tMid = outCursor + gapDur * 0.45;
+        const tPre = Math.max(tMid + 0.008, nextOut - Math.min(0.032, gapDur * 0.32));
         allKnots.push({
-          t: outCursor + gapDur * 0.5,
-          f0: unifiedF0Ref * 0.94,
+          t: tMid,
+          f0: nextEntryVoicedF0,
           av: 0.0,
           ah: 0.0,
           rd: 1.24,
@@ -896,6 +1147,37 @@ function compileMixedLanguageUtterance(
           f2: 0.5 * (exitForm[1] + nextForm[1]),
           f3: 0.5 * (exitForm[2] + nextForm[2]),
           f4: 0.5 * (exitForm[3] + nextForm[3]),
+        });
+        if (tPre < nextOut - 0.004) {
+          allKnots.push({
+            t: tPre,
+            f0: nextEntryVoicedF0,
+            av: 0.0,
+            ah: 0.0,
+            rd: 1.22,
+            wNas: 0.0,
+            wLat: 0.0,
+            voicedStop: 0.0,
+            f1: 0.2 * exitForm[0] + 0.8 * nextForm[0],
+            f2: 0.2 * exitForm[1] + 0.8 * nextForm[1],
+            f3: 0.2 * exitForm[2] + 0.8 * nextForm[2],
+            f4: 0.2 * exitForm[3] + 0.8 * nextForm[3],
+          });
+        }
+      } else if (gapDur > 0.012) {
+        allKnots.push({
+          t: outCursor + gapDur * 0.55,
+          f0: nextEntryVoicedF0,
+          av: 0.0,
+          ah: 0.0,
+          rd: 1.22,
+          wNas: 0.0,
+          wLat: 0.0,
+          voicedStop: 0.0,
+          f1: 0.35 * exitForm[0] + 0.65 * nextForm[0],
+          f2: 0.35 * exitForm[1] + 0.65 * nextForm[1],
+          f3: 0.35 * exitForm[2] + 0.65 * nextForm[2],
+          f4: 0.35 * exitForm[3] + 0.65 * nextForm[3],
         });
       }
       outCursor = nextOut;
@@ -928,7 +1210,6 @@ function compileMixedLanguageUtterance(
   allLandmarks.sort((a, b) => a - b);
   allEvents.sort((a, b) => a.t - b.t);
 
-  // Merge adjacent silence phones and enforce exact monotonic gapless phone boundaries [0, totalDuration]
   const mergedPhones: GroundTruthPhone[] = [];
   for (const ph of rawPhones) {
     const isSil = ph.role === 'silence' || ph.text === '';
@@ -951,7 +1232,6 @@ function compileMixedLanguageUtterance(
     mergedPhones[mergedPhones.length - 1]!.xmax = totalDuration;
   }
 
-  // Build exact monotonic gapless syllable tier [0, totalDuration]
   activeSyllables.sort((a, b) => a.xmin - b.xmin);
   const fullSyllables: GroundTruthSyllable[] = [];
   let sCur = 0.0;
@@ -1004,7 +1284,7 @@ function compileMixedLanguageUtterance(
     segmentCount: reindexedGuideSegments.length,
     boundaryCount,
     summary: `本题目标：切出 ${reindexedGuideSegments.length} 个音段（共 ${boundaryCount} 条边界），静音与闭塞留空`,
-    ruleSummary: '多语种混合句统一声道拼接：静音与清塞音闭塞留空，按音段顺序切出中英日各语段辅音与元音边界',
+    ruleSummary: '多语种混合句统一声道拼接：静音与清塞音闭塞留空，按音段顺序切出各语段辅音与元音边界',
   };
 
   const dominantLang = compiledSpans[0]!.span.lang;
@@ -1049,6 +1329,12 @@ export function compileMultilingualUtterance(
   overrides: MultilingualCompileOverrides = {}
 ): CompileMultilingualResult {
   const reqLang = typeof overrides?.lang === 'string' ? overrides.lang.trim().toLowerCase() : '';
+  const recObj =
+    input && typeof input === 'object' && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : null;
+  const objLang = typeof recObj?.lang === 'string' ? recObj.lang.trim().toLowerCase() : '';
+
   if (
     typeof input === 'string' &&
     (!reqLang || reqLang === 'auto' || reqLang === 'mix' || reqLang === 'mixed') &&
@@ -1066,15 +1352,45 @@ export function compileMultilingualUtterance(
     lang = detectLanguage(input, null);
   } else if (overrides && overrides.lang) {
     lang = normalizeLanguageCode(overrides.lang) || 'zh';
-  } else if (input && typeof input === 'object' && !Array.isArray(input)) {
-    const rec = input as Record<string, unknown>;
-    if (typeof rec.lang === 'string') {
-      lang = normalizeLanguageCode(rec.lang) || 'zh';
+  } else if (recObj) {
+    if (typeof recObj.lang === 'string') {
+      lang = normalizeLanguageCode(recObj.lang) || 'zh';
+    } else if (typeof recObj.xsampa === 'string' && recObj.xsampa.trim().length > 0) {
+      lang = 'ipa';
+    } else if (typeof recObj.ipa === 'string' && isUniversalIpaString(recObj.ipa)) {
+      lang = 'ipa';
     }
   }
 
   const fe = LANGUAGE_FRONTENDS[lang] || LANGUAGE_FRONTENDS.zh;
-  const result = fe.compileUtterance(input, overrides) as CompileMultilingualResult;
+  let effectiveOverrides: Record<string, unknown> = { ...overrides };
+  if (lang === 'ipa') {
+    const isExplicitXsampa =
+      reqLang === 'xsampa' ||
+      reqLang === 'x-sampa' ||
+      (!reqLang && (objLang === 'xsampa' || objLang === 'x-sampa'));
+    if (isExplicitXsampa && !effectiveOverrides.format) {
+      effectiveOverrides.format = 'xsampa';
+    } else if (
+      recObj &&
+      typeof recObj.xsampa === 'string' &&
+      recObj.xsampa.trim().length > 0 &&
+      !effectiveOverrides.format
+    ) {
+      effectiveOverrides.format = 'xsampa';
+    }
+    if (
+      effectiveOverrides.f0 === undefined &&
+      typeof overrides.f0Scale === 'number' &&
+      Number.isFinite(overrides.f0Scale)
+    ) {
+      const prof = resolveVoiceProfile(overrides.voice);
+      const scale = clampNum(overrides.f0Scale, 0.7, 1.4, 1.0);
+      effectiveOverrides.f0 = (prof.gender === 'male' ? 132.0 : 225.0) * prof.f0Scale * scale;
+    }
+  }
+
+  const result = fe.compileUtterance(input, effectiveOverrides) as CompileMultilingualResult;
   if (result && result.meta && !result.meta.lang) {
     result.meta.lang = lang;
   }
@@ -1111,6 +1427,18 @@ export {
   ENGLISH_LEXICON,
   ENGLISH_VOWEL_FORMANTS,
   ENGLISH_CONSONANT_SPECS,
+  DEFAULT_IPA_MODIFIERS,
+  IPA_VOWEL_TABLE_FEMALE,
+  IPA_CONSONANT_TABLE_FEMALE,
+  xsampaToIpa,
+  isUniversalIpaString,
+  parseIpaSequence,
+  chaoLevelToSemitones,
+  buildIpaProsodyPlan,
+  resolveIpaVowelTarget,
+  resolveIpaConsonantSpec,
+  compileIpaFromTokens,
+  compileIpaUtterance,
 };
 
 export type {
@@ -1141,4 +1469,32 @@ export type {
   EnglishGroundTruth,
   EnglishInputLike,
   ParsedEnglishToken,
+  IpaInputFormat,
+  ToneDiacriticMode,
+  ToneNumberMode,
+  ConcaveCircumflexMode,
+  IpaSandhiMode,
+  IpaSegmentCategory,
+  IpaPhonationMode,
+  NormalizedToneSpec,
+  IpaSegmentModifiers,
+  ParsedIpaSegment,
+  ParsedIpaSyllableToken,
+  IpaBoundaryKind,
+  ParsedIpaPauseToken,
+  ParsedIpaToken,
+  IpaParseOptions,
+  IpaStructuredInput,
+  IpaInputLike,
+  IpaProsodySample,
+  IpaSyllableProsodySpan,
+  IpaProsodyPlan,
+  IpaProsodyOptions,
+  IpaScheduledItem,
+  IpaFormantQuad,
+  IpaVowelAcousticTarget,
+  IpaConsonantAcousticSpec,
+  IpaCompileOverrides,
+  IpaGroundTruth,
+  CompileIpaResult,
 };

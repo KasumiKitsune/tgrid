@@ -7,6 +7,7 @@
 import { CONSONANT_SPECS, ENGLISH_VOWEL_FORMANTS, VOWEL_DEFS, } from '../frontends/english/acousticTables.js';
 import { ENGLISH_LEXICON } from '../frontends/english/lexicon.js';
 import { formatPhoneIpa, isAspiratedOnsetStop, parseArpabetString, parseEnglishSequence, } from '../frontends/english/parser.js';
+import { isUniversalIpaSingingLyric } from './ipaLyrics.js';
 export const MELISMA_LYRIC_TOKENS = new Set(['-', '~', 'ー', '_slur_']);
 export const SYLLABLE_CONT_TOKENS = new Set(['+']);
 const KANA_CHAR_RE = /[\u3040-\u309F\u30A0-\u30FFー]/u;
@@ -177,7 +178,6 @@ function hasDistinctiveEnglishOrthography(lower) {
         return true;
     if (BOUND_SECOND_SYLLABLES.has(lower))
         return true;
-    // Clusters and digraphs impossible in Mandarin Pinyin and Japanese Romaji
     if (/^(st|sk|sp|str|spr|spl|skr|skw|tw|dw|kw|pl|pr|bl|br|tr|dr|kl|kr|gl|gr|fl|fr|thr|shr|sw|sl|sm|sn|cl|cr|wh|th|kn|wr|ph)/.test(lower)) {
         return true;
     }
@@ -186,7 +186,6 @@ function hasDistinctiveEnglishOrthography(lower) {
     if (/(le|ve|ce|se|ze|ge|re|ke|te|pe|be)$/.test(lower) && lower !== 're' && lower !== 'se' && lower !== 'te' && lower !== 'ke' && lower !== 'ge' && lower !== 'be') {
         return true;
     }
-    // Closed consonant endings impossible in Mandarin (-n/-ng/er) and Japanese (-n)
     if (/[bcdfklmpstvwxz]$/.test(lower))
         return true;
     if (lower.endsWith('r') && lower !== 'er')
@@ -204,26 +203,51 @@ function isArpabetLyricString(raw) {
     return false;
 }
 /**
- * Auto-detect `'zh' | 'ja' | 'en'` from score note lyrics without false positives on
- * Mandarin Pinyin (`chun, guang, xing`) or Japanese Romaji (`sakura`).
+ * Auto-detect `'zh' | 'ja' | 'en' | 'ipa'` from score note lyrics without false positives on
+ * Mandarin Pinyin (`chun, guang, xing`), Japanese Romaji (`sakura`), or American English IPA (`/ˈdaɪ.mənd/`).
  */
 export function detectSingingLanguage(notes) {
+    let sawUniversalIpa = false;
+    let sawEnglishPhonetic = false;
+    let sawNonPhoneticWord = false;
     for (const nt of notes) {
         const lyr = String(nt.lyric ?? '').trim();
         if (!lyr || MELISMA_LYRIC_TOKENS.has(lyr))
             continue;
-        if (SYLLABLE_CONT_TOKENS.has(lyr))
-            return 'en';
+        const low = lyr.toLowerCase();
+        if (low === 'r' || low === 'rest' || low === 'sil' || low === 'br' || low === 'breath') {
+            continue;
+        }
         if (KANA_CHAR_RE.test(lyr))
             return 'ja';
         if (HANZI_CHAR_RE.test(lyr))
             return 'zh';
+        if (SYLLABLE_CONT_TOKENS.has(lyr))
+            continue;
+        if (isUniversalIpaSingingLyric(lyr)) {
+            sawUniversalIpa = true;
+            continue;
+        }
         if ((lyr.startsWith('/') && lyr.endsWith('/') && lyr.length > 2) ||
             (lyr.startsWith('[') && lyr.endsWith(']') && lyr.length > 2) ||
             IPA_SINGING_RE.test(lyr) ||
             isArpabetLyricString(lyr)) {
-            return 'en';
+            sawEnglishPhonetic = true;
+            continue;
         }
+        sawNonPhoneticWord = true;
+    }
+    if (sawUniversalIpa && !sawNonPhoneticWord) {
+        return 'ipa';
+    }
+    if (sawEnglishPhonetic && !sawNonPhoneticWord) {
+        return 'en';
+    }
+    if (notes.some((nt) => SYLLABLE_CONT_TOKENS.has(String(nt.lyric ?? '').trim()))) {
+        return sawUniversalIpa && !sawNonPhoneticWord ? 'ipa' : 'en';
+    }
+    if (sawEnglishPhonetic) {
+        return 'en';
     }
     let enStrong = 0;
     let enWeak = 0;
@@ -232,8 +256,12 @@ export function detectSingingLanguage(notes) {
     let hasUppercasePronounI = false;
     for (const nt of notes) {
         const raw = String(nt.lyric ?? '').trim();
-        if (!raw || MELISMA_LYRIC_TOKENS.has(raw) || SYLLABLE_CONT_TOKENS.has(raw))
+        if (!raw ||
+            MELISMA_LYRIC_TOKENS.has(raw) ||
+            SYLLABLE_CONT_TOKENS.has(raw) ||
+            isUniversalIpaSingingLyric(raw)) {
             continue;
+        }
         const stripped = raw.replace(/^[^A-Za-z0-9üv']+|[^A-Za-z0-9üv']+$/g, '');
         if (!stripped)
             continue;
@@ -241,7 +269,6 @@ export function detectSingingLanguage(notes) {
         if (lower === 'r' || lower === 'rest' || lower === 'sil' || lower === 'br' || lower === 'breath') {
             continue;
         }
-        // Explicit Mandarin Pinyin tone digit (e.g. mo4, chun1, lv4)
         if (/^[a-züv]+[1-5]$/.test(lower)) {
             return 'zh';
         }
@@ -265,7 +292,6 @@ export function detectSingingLanguage(notes) {
             zhStrong += 3;
         }
         else if (isZhPy && isJaRom) {
-            // Single CV syllables shared by Pinyin & Romaji (e.g. ma, ni, ta, ha, mi, na)
             zhStrong += 1;
             jaStrong += 1;
         }
@@ -287,6 +313,9 @@ export function detectSingingLanguage(notes) {
     }
     if (enWeak > 0 && hasUppercasePronounI) {
         return 'en';
+    }
+    if (sawUniversalIpa) {
+        return 'ipa';
     }
     return jaStrong > 0 ? 'ja' : 'zh';
 }
@@ -394,7 +423,6 @@ function fitParsedSyllablesToSlots(rawSyls, slotCount) {
     if (syls.length <= slotCount || slotCount <= 0) {
         return syls;
     }
-    // Pass 1: Remove medial onsetless/codaless hiatus schwa (e.g. "di-a-mond" -> "dia-mond" on 2 notes)
     while (syls.length > slotCount) {
         let removed = false;
         for (let k = 1; k < syls.length - 1; k++) {
@@ -411,7 +439,6 @@ function fitParsedSyllablesToSlots(rawSyls, slotCount) {
         if (!removed)
             break;
     }
-    // Pass 2: Fold trailing onsetless schwa/rhotic (e.g. "fire" / "flower" on 1 note -> diphthong + R)
     while (syls.length > slotCount && syls.length >= 2) {
         const last = syls[syls.length - 1];
         const prev = syls[syls.length - 2];
@@ -429,7 +456,6 @@ function fitParsedSyllablesToSlots(rawSyls, slotCount) {
             break;
         }
     }
-    // Pass 3: General fallback merge into final slot so final consonants are preserved
     while (syls.length > slotCount && syls.length >= 2) {
         const last = syls.pop();
         const prev = syls[syls.length - 1];
@@ -445,7 +471,6 @@ function parseWordIntoTokens(rawWord, nextWordRaw, isBoundStandalone = false) {
     const trimmed = rawWord.trim();
     if (!trimmed)
         return parseArpabetString('AA1', 'ah');
-    // Direct /IPA/ or [IPA] or ARPAbet input
     if ((trimmed.startsWith('/') && trimmed.endsWith('/') && trimmed.length > 2) ||
         (trimmed.startsWith('[') && trimmed.endsWith(']') && trimmed.length > 2) ||
         IPA_SINGING_RE.test(trimmed) ||
@@ -458,7 +483,6 @@ function parseWordIntoTokens(rawWord, nextWordRaw, isBoundStandalone = false) {
     const lower = clean.toLowerCase();
     if (!lower)
         return parseArpabetString('AA1', trimmed || 'ah');
-    // Context-sensitive articles in singing ('a', 'an', 'the')
     if (!isBoundStandalone) {
         if (lower === 'a') {
             return parseArpabetString('AX0', clean);
@@ -480,7 +504,6 @@ function parseWordIntoTokens(rawWord, nextWordRaw, isBoundStandalone = false) {
             return parseArpabetString(nextStartsVowel ? 'DH IY0' : 'DH AX0', clean);
         }
     }
-    // Singing multi-syllable curated split overrides
     if (Object.hasOwn(SINGING_WORD_SYLLABLES_OVERRIDE, lower)) {
         const arpaSyls = SINGING_WORD_SYLLABLES_OVERRIDE[lower];
         return arpaSyls.map((arpa, idx) => {
@@ -493,7 +516,6 @@ function parseWordIntoTokens(rawWord, nextWordRaw, isBoundStandalone = false) {
             return parsed;
         });
     }
-    // Standalone bound syllable fragment (e.g. 'kle', 'tle', 'bove', 'der', 'mond')
     if (Object.hasOwn(STANDALONE_SYLLABLE_ARPABET, lower)) {
         return parseArpabetString(STANDALONE_SYLLABLE_ARPABET[lower], clean);
     }
@@ -519,14 +541,6 @@ function findNextLexicalWord(notes, parsedMidis, afterIdx) {
     }
     return null;
 }
-/**
- * Resolve all notes in an English `VocalScore` into structured syllables, handling:
- *  1. Multi-syllable words across `+` continuation notes (`"twinkle" +`, `"wonder" +`, `"above" +`, `"diamond" +`)
- *     including melisma `-` interleaved within a word (`"wonder" - +`).
- *  2. Split-syllable note pairs (`"twin" "kle"`, `"lit" "tle"`, `"won" "der"`, `"a" "bove"`, `"dia" "mond"`,
- *     or hyphenated `"twin-" "-kle"`).
- *  3. Direct `/IPA/` or ARPAbet (`"S K AY1"`).
- */
 export function resolveEnglishNoteLyrics(notes, parsedMidis) {
     const n = notes.length;
     const out = new Array(n).fill(null);
@@ -553,7 +567,6 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
             i++;
             continue;
         }
-        // Orphan '+' without a preceding multi-syllable head degrades gracefully to melisma
         if (SYLLABLE_CONT_TOKENS.has(rawLyric)) {
             out[i] = {
                 kind: 'melisma',
@@ -564,7 +577,6 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
             i++;
             continue;
         }
-        // Collect any subsequent `+` (and interleaved `-` melisma) notes belonging to this word
         const slotNoteIndices = [i];
         let scan = i + 1;
         while (scan < n) {
@@ -587,8 +599,6 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
                 break;
             }
         }
-        // Check if there are NO `+` continuations, and `i` + `scan` form a manual split-syllable word
-        // (e.g. `twin` + `kle`, `lit` + `tle`, `won` + `der`, `a` + `bove`, `dia` + `mond`, or `twin-` + `kle`)
         if (slotNoteIndices.length === 1 &&
             scan < n &&
             !isRestNote(notes[scan], parsedMidis[scan]) &&
@@ -600,6 +610,7 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
                 !MELISMA_LYRIC_TOKENS.has(nextRaw) &&
                 !SYLLABLE_CONT_TOKENS.has(nextRaw) &&
                 !nextRaw.startsWith('/') &&
+                !nextRaw.startsWith('[') &&
                 !isArpabetLyricString(nextRaw)) {
                 const hasExplicitHyphen = rawLyric.endsWith('-') || nextRaw.startsWith('-');
                 const c1 = cleanWordSurface(rawLyric).replace(/^-+|-+$/g, '').toLowerCase();
@@ -657,9 +668,7 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
             const nIdx = slotNoteIndices[sIdx];
             if (sIdx < fitted.length) {
                 const pTok = fitted[sIdx];
-                const disp = sIdx === 0
-                    ? cleanDispHead
-                    : `${cleanDispHead}(${sIdx + 1})`;
+                const disp = sIdx === 0 ? cleanDispHead : `${cleanDispHead}(${sIdx + 1})`;
                 const sylSpec = buildSyllableSpecFromToken(pTok, disp);
                 sylSpec.wordInitial = sIdx === 0;
                 sylSpec.wordFinal = sIdx === slotNoteIndices.length - 1;
@@ -672,7 +681,6 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
                 };
             }
             else {
-                // If user wrote more '+' than syllables in word, sustain last syllable smoothly
                 out[nIdx] = {
                     kind: 'melisma',
                     displayText: '-',
@@ -689,20 +697,11 @@ export function resolveEnglishNoteLyrics(notes, parsedMidis) {
         phoneticText: '',
     });
 }
-/**
- * Apply English Cross-Beat Liaison (Resyllabification):
- * When a syllable's final note (after any melisma chain) ends with a linkable consonant
- * (e.g. `up` `-P`, `like` `-K`, `in` `-N`, `what` `-T`, `hold` `-D` in `hold on`, `diamond` `-D` in `diamond in`)
- * and the immediately following note is `legato`, pitched, non-rest, non-melisma, and has
- * ZERO onset consonants (`onset.length === 0`, e.g. `above`, `a`, `in`, `on`),
- * transfer that final coda consonant into the next note's pre-utterance `onset`!
- */
 export function applyEnglishCrossBeatLiaison(resolved, legatoFlags) {
     for (let i = 0; i < resolved.length - 1; i++) {
         const cur = resolved[i];
         if (cur.kind !== 'lyric' || !cur.syllable)
             continue;
-        // Walk to the end of any melisma chain attached to `cur`
         let tailNoteIdx = i;
         while (tailNoteIdx + 1 < resolved.length && resolved[tailNoteIdx + 1].kind === 'melisma') {
             tailNoteIdx++;
@@ -720,7 +719,6 @@ export function applyEnglishCrossBeatLiaison(resolved, legatoFlags) {
         if (curCoda.length === 0 || nxtOnset.length > 0)
             continue;
         const lastCoda = curCoda[curCoda.length - 1];
-        // Velar nasal /ŋ/ cannot form a legal English syllable onset
         if (lastCoda.sym === 'NG')
             continue;
         const moved = curCoda.pop();
@@ -744,10 +742,6 @@ export function applyEnglishCrossBeatLiaison(resolved, legatoFlags) {
         nxt.phoneticText = nxt.syllable.phoneticText;
     }
 }
-/**
- * Estimate raw pre-utterance duration and segment breakdown for an English onset cluster
- * (`0..3` consonants), enforcing post-`/s/` de-aspiration (`~28 ms` closure + `~12 ms` VOT).
- */
 export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
     if (!syl || syl.onset.length === 0) {
         return { segments: [], rawPreSec: 0.0, category: 'zero', startsVoiceless: false };
@@ -773,7 +767,6 @@ export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
                 break;
             }
             case 'stop_unasp': {
-                // Post-/s/ rule (star, sky, spy): short ~28 ms closure + ultra-short ~12 ms VOT!
                 const cl = afterS
                     ? followedBySonorant
                         ? 0.024
@@ -787,7 +780,8 @@ export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
                 break;
             }
             case 'stop_voiced': {
-                const cl = (followedBySonorant ? 0.030 : item.fromLiaison ? 0.028 : 0.038) * (len >= 3 ? 0.85 : 1.0);
+                const cl = (followedBySonorant ? 0.030 : item.fromLiaison ? 0.028 : 0.038) *
+                    (len >= 3 ? 0.85 : 1.0);
                 const vot = 0.010;
                 rawDur = (cl + vot) * velScale;
                 closureFrac = cl / (cl + vot);
@@ -817,7 +811,10 @@ export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
                             ? 0.056
                             : 0.080
                         : 0.072;
-                rawDur = baseFric * (len >= 3 ? 0.82 : len === 2 && !spec.sibilant ? 0.78 : 1.0) * velScale;
+                rawDur =
+                    baseFric *
+                        (len >= 3 ? 0.82 : len === 2 && !spec.sibilant ? 0.78 : 1.0) *
+                        velScale;
                 break;
             }
             case 'glottal_fric': {
@@ -830,7 +827,8 @@ export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
             }
             case 'lateral_clear':
             case 'lateral_dark': {
-                rawDur = (followedBySonorant || idx > 0 ? 0.040 : item.fromLiaison ? 0.046 : 0.056) * velScale;
+                rawDur =
+                    (followedBySonorant || idx > 0 ? 0.040 : item.fromLiaison ? 0.046 : 0.056) * velScale;
                 break;
             }
             case 'approximant_r': {
@@ -866,10 +864,6 @@ export function buildEnglishOnsetClusterPlan(syl, consonantVelocity) {
     };
 }
 const LABIAL_CONSONANT_IPA = new Set(['pʰ', 'p', 'b', 'm', 'f', 'v']);
-/**
- * Compute coarticulated locus formants (F1–F4 Hz) for an English consonant given the
- * adjacent vowel/sonorant formant target.
- */
 export function getEnglishConsonantLocus(spec, refVowelForm, gender, invVt, formantScale) {
     if (spec.kind === 'glottal_fric') {
         return [refVowelForm[0], refVowelForm[1], refVowelForm[2], refVowelForm[3]];

@@ -202,4 +202,5 @@ export interface EnglishPitchSample {
   st: number;
   rdMod: number;
   creak: number;
+  tiltDb?: number;
 }

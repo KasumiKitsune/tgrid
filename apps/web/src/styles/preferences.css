@@ -623,7 +623,7 @@
    ============================================================================ */
 .modal-card.prefs-modal-card {
   width: min(760px, calc(var(--vw) - 28px));
-  height: min(520px, calc(var(--vh) - 28px));
+  height: min(520px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 28px));
   background: var(--bg-sheet);
   box-shadow: 0 20px 48px rgba(20, 20, 19, 0.18);
 }

@@ -75,7 +75,7 @@ export interface MoraicNasalAllophone {
     wNas: number;
     nasZeroFemale: number;
 }
-export type JapaneseConsonantType = 'stop_voiceless' | 'stop_voiced' | 'affricate_voiceless' | 'affricate_voiced' | 'fricative_sib' | 'fricative_palatal' | 'fricative_bilabial' | 'fricative_glottal' | 'nasal' | 'tap' | 'glide' | 'zero';
+export type JapaneseConsonantType = 'stop_voiceless' | 'stop_voiced' | 'affricate_voiceless' | 'affricate_voiced' | 'fricative_sib' | 'fricative_palatal' | 'fricative_bilabial' | 'fricative_voiced' | 'fricative_glottal' | 'nasal' | 'tap' | 'glide' | 'zero';
 export interface JapaneseConsonantSpec {
     type: JapaneseConsonantType;
     phoneLabel: string;
@@ -111,6 +111,7 @@ export interface JapaneseConsonantSpec {
     popBp?: readonly [number, number];
     popAmp?: number;
     stepMix?: number;
+    burstPeakMul?: number;
     burstAmp?: number;
     fricAmp?: number;
     fricTailAmp?: number;

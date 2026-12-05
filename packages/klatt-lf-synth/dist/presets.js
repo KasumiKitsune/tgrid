@@ -6,11 +6,13 @@
  */
 import { parsePinyinSequence } from './frontends/mandarin/parser.js';
 import { parseEnglishSequence } from './frontends/english/parser.js';
+import { isUniversalIpaString } from './frontends/ipa/tokenizer.js';
 import { MANDARIN_PRESETS, } from './presets/mandarin.js';
 import { JAPANESE_PRESETS, } from './presets/japanese.js';
 import { ENGLISH_PRESETS, } from './presets/english.js';
+import { IPA_PRESETS, } from './presets/ipa.js';
 import { MANDARIN_SINGING_PRESETS, JAPANESE_SINGING_PRESETS, ENGLISH_SINGING_PRESETS, SINGING_PRESETS, SINGING_PRESETS_BY_LANG, SINGING_PRESET_GROUPS, getSingingPresets, getSingingPresetById, } from './presets/singing.js';
-const PRESET_LANG_ALIASES = {
+const PRESET_LANG_ALIASES = Object.freeze(Object.assign(Object.create(null), {
     zh: 'zh',
     'zh-cn': 'zh',
     'zh-hans': 'zh',
@@ -28,7 +30,11 @@ const PRESET_LANG_ALIASES = {
     'en-gb': 'en',
     eng: 'en',
     english: 'en',
-};
+    ipa: 'ipa',
+    xsampa: 'ipa',
+    'x-sampa': 'ipa',
+    phonetic: 'ipa',
+}));
 function normalizeLanguageCode(lang) {
     if (!lang || typeof lang !== 'string')
         return null;
@@ -62,6 +68,12 @@ export const LANGUAGE_PRESETS = Object.freeze(Object.assign(Object.create(null),
         shortLabel: '英语',
         presets: normalizePresetGroups(ENGLISH_PRESETS),
     }),
+    ipa: Object.freeze({
+        lang: 'ipa',
+        name: '国际音标',
+        shortLabel: 'IPA',
+        presets: normalizePresetGroups(IPA_PRESETS),
+    }),
 }));
 export function getLanguagePresets(lang = 'zh') {
     const code = normalizeLanguageCode(lang) || 'zh';
@@ -89,7 +101,17 @@ export function extractPresetInput(item, lang = null) {
         }
         return String(item.ipa || item.arpabet || rawText || '').trim();
     }
-    return String(item.pinyin || item.kana || item.romaji || item.ipa || item.arpabet || item.text || '').trim();
+    if (code === 'ipa') {
+        return String(item.ipa || item.xsampa || item.text || '').trim();
+    }
+    return String(item.pinyin ||
+        item.kana ||
+        item.romaji ||
+        item.xsampa ||
+        item.ipa ||
+        item.arpabet ||
+        item.text ||
+        '').trim();
 }
 function formatMandarinSub(pinyinStr) {
     const raw = String(pinyinStr || '').trim();
@@ -149,7 +171,19 @@ export function extractPresetDisplaySub(item, lang = null) {
         return '';
     const code = normalizeLanguageCode(lang) ||
         normalizeLanguageCode(item.lang) ||
-        (item.pinyin ? 'zh' : item.kana || item.romaji ? 'ja' : item.ipa || item.arpabet ? 'en' : 'zh');
+        (item.pinyin
+            ? 'zh'
+            : item.kana || item.romaji
+                ? 'ja'
+                : item.xsampa
+                    ? 'ipa'
+                    : item.ipa
+                        ? isUniversalIpaString(item.ipa)
+                            ? 'ipa'
+                            : 'en'
+                        : item.arpabet
+                            ? 'en'
+                            : 'zh');
     if (code === 'zh') {
         const py = String(item.pinyin || item.input || '').trim();
         return formatMandarinSub(py);
@@ -164,6 +198,9 @@ export function extractPresetDisplaySub(item, lang = null) {
             return item.arpabet.trim();
         return formatEnglishIpaSub(String(item.text || item.input || ''));
     }
+    if (code === 'ipa') {
+        return String(item.ipa || item.xsampa || item.text || item.input || '').trim();
+    }
     return '';
 }
-export { MANDARIN_PRESETS, JAPANESE_PRESETS, ENGLISH_PRESETS, MANDARIN_SINGING_PRESETS, JAPANESE_SINGING_PRESETS, ENGLISH_SINGING_PRESETS, SINGING_PRESETS, SINGING_PRESETS_BY_LANG, SINGING_PRESET_GROUPS, getSingingPresets, getSingingPresetById, };
+export { MANDARIN_PRESETS, JAPANESE_PRESETS, ENGLISH_PRESETS, IPA_PRESETS, MANDARIN_SINGING_PRESETS, JAPANESE_SINGING_PRESETS, ENGLISH_SINGING_PRESETS, SINGING_PRESETS, SINGING_PRESETS_BY_LANG, SINGING_PRESET_GROUPS, getSingingPresets, getSingingPresetById, };

@@ -35,6 +35,16 @@ export interface PendingDemoWrite {
   label: string;
 }
 
+export interface IpaQuickSymbol {
+  readonly char: string;
+  readonly label: string;
+  readonly title: string;
+}
+
+export declare const IPA_QUICK_SYMBOLS: readonly IpaQuickSymbol[];
+export declare const XSAMPA_QUICK_SYMBOLS: readonly IpaQuickSymbol[];
+export declare function insertSymbolAtCursor(inputEl: HTMLInputElement | null, symbol: string): string;
+
 export declare function synthesizeUtteranceAsync(
   inputObj: MultilingualCompileInput,
   overrides?: MultilingualCompileOverrides,
@@ -79,8 +89,8 @@ export declare function writeDemoReferenceTiers(
 
 export declare function importDemoToCanvas(
   ctx: PluginContext,
-  inputObj: { pinyin: string; text?: string },
-  overrides: MandarinCompileOverrides & { lang?: PhoneticsLanguage; devoicing?: boolean },
+  inputObj: { pinyin?: string; ipa?: string; xsampa?: string; text?: string },
+  overrides: MultilingualCompileOverrides,
   principles: PhoneticsPrinciples,
   onPendingWrite?: (info: PendingDemoWrite | null) => void
 ): Promise<{
@@ -105,6 +115,7 @@ export declare function openAcousticLabModal(
     voice?: PhoneticsVoice;
     toneSandhi?: boolean;
     jaDevoicing?: boolean;
+    ipaFormat?: 'auto' | 'xsampa';
     f0Scale?: number;
     f0Span?: number;
     rdBias?: number;
@@ -123,6 +134,7 @@ export declare function openAcousticLabModal(
       voice: PhoneticsVoice;
       toneSandhi?: boolean;
       jaDevoicing: boolean;
+      ipaFormat?: 'auto' | 'xsampa';
       rawInput: string;
       pinyin: string;
       text: string;

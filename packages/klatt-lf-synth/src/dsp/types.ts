@@ -43,6 +43,7 @@ export interface SynthesisKnot {
   av?: number;
   rd?: number;
   ah?: number;
+  tiltDb?: number;
   wNas?: number;
   nasZeroHz?: number;
   wLat?: number;

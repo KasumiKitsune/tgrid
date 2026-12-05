@@ -1992,7 +1992,7 @@ button.tg-select-trigger.is-open .chev {
 /* Custom Right-Click Context Menu */
 .context-menu {
   position: fixed;
-  z-index: 420;
+  z-index: 465;
   min-width: 188px;
   max-height: calc(100vh - 24px);
   overflow-y: auto;
@@ -2297,17 +2297,21 @@ button.tg-select-trigger.is-open .chev {
   border-color: #FAF9F6;
 }
 
-/* Animated Architectural Modals (Soft Enter, Crisp Fast Exit) */
+/* Animated Architectural Modals (Soft Enter, Crisp Fast Exit)
+   Bounded strictly below the topmost tab/title bar and above the bottom status bar */
 .modal-backdrop {
   position: fixed;
-  inset: 0;
+  top: var(--tg-chrome-top-h, 32px);
+  bottom: var(--tg-chrome-bottom-h, 25px);
+  left: 0;
+  right: 0;
   z-index: 440;
   background: rgba(20, 20, 19, 0.34);
   backdrop-filter: none;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 14px;
+  padding: 12px 14px;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
@@ -2328,7 +2332,7 @@ button.tg-select-trigger.is-open .chev {
 
 .modal-card {
   width: min(468px, calc(var(--vw) - 24px));
-  max-height: calc(var(--vh) - 24px);
+  max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
   background: var(--bg-bar);
   border: 1px solid var(--ink);
   display: flex;
@@ -2360,20 +2364,24 @@ button.tg-select-trigger.is-open .chev {
   }
 }
 
-/* Native <dialog> Top-Layer Modal Shell */
+/* Non-Modal <dialog> Shell (preserves topmost tab/title bar & bottom status bar above backdrop) */
 dialog.tg-modal-shell,
 dialog.tg-modal-shell.modal-backdrop,
 dialog.tg-modal-shell.modal-backdrop.open {
   position: fixed;
-  inset: 0;
+  top: var(--tg-chrome-top-h, 32px);
+  bottom: var(--tg-chrome-bottom-h, 25px);
+  left: 0;
+  right: 0;
+  z-index: 440;
   margin: 0;
-  padding: 14px;
+  padding: 12px 14px;
   border: none;
-  background: transparent;
-  backdrop-filter: none;
+  background: rgba(20, 20, 19, 0.34);
+  backdrop-filter: blur(2px);
   color: inherit;
-  width: 100%;
-  height: 100%;
+  width: auto;
+  height: auto;
   max-width: none;
   max-height: none;
   overflow: visible;
@@ -2800,7 +2808,7 @@ button.ipa-mode-pill.is-praat:active:not(:disabled) {
 
 .ipa-dock.floating {
   position: fixed;
-  z-index: 210;
+  z-index: 470;
   width: min(840px, calc(var(--vw) - 24px));
   max-height: min(410px, calc(var(--vh) - 68px));
   border: 1px solid var(--ink);
@@ -3102,8 +3110,8 @@ button.ipa-mode-pill.is-praat:active:not(:disabled) {
 /* Publication-Grade Image Export Modal */
 .modal-card.export-modal-card {
   width: min(980px, calc(var(--vw) - 24px));
-  height: min(740px, calc(var(--vh) - 24px));
-  max-height: calc(var(--vh) - 24px);
+  height: min(740px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px));
+  max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
 }
 
 .export-split {
@@ -5991,7 +5999,7 @@ a.about-link-btn:focus-visible {
 .modal-card.shortcuts-modal-card {
   width: min(780px, calc(var(--vw) - 24px));
   max-width: 780px;
-  max-height: calc(var(--vh) - 24px);
+  max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
 }
 
 .shortcuts-modal-body {

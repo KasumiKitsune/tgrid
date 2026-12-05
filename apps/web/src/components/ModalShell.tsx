@@ -27,15 +27,20 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 }) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const backdropDownRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useIsomorphicLayoutEffect(() => {
     const el = dialogRef.current;
     if (!open || !el) return;
 
+    // Open in non-modal mode (without Top-Layer showModal()) so the topmost tab/title bar,
+    // bottom status bar (IPA mode switcher), floating IpaDock, and IPA candidate popovers
+    // remain visible and interactive while modals are open.
     if (!el.open) {
-      if (el.isConnected && typeof el.showModal === 'function') {
+      if (typeof el.show === 'function') {
         try {
-          el.showModal();
+          el.show();
         } catch {
           el.setAttribute('open', '');
         }
@@ -61,6 +66,38 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       }
     };
   }, [open]);
+
+  // Close the topmost open ModalShell on Escape when no higher transient popover/menu consumes it.
+  useEffect(() => {
+    if (!open || !closeOnEscape || typeof window === 'undefined') return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      const el = dialogRef.current;
+      if (!el || !el.open) return;
+
+      // Defer to active transient overlays (IPA IME popover, select menus, context menus, shortcut recorder)
+      if (
+        document.querySelector(
+          '.ipa-popover.visible, .tg-select-menu, .context-menu.open, .wlr-cselect-menu, .cust-key-btn.is-recording'
+        )
+      ) {
+        return;
+      }
+
+      // Only the topmost (last in DOM order) open ModalShell should handle Escape
+      const openShells = document.querySelectorAll('dialog.tg-modal-shell[open]');
+      if (openShells.length > 0 && openShells[openShells.length - 1] !== el) {
+        return;
+      }
+
+      e.preventDefault();
+      e.stopPropagation();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', onWindowKeyDown);
+    return () => window.removeEventListener('keydown', onWindowKeyDown);
+  }, [open, closeOnEscape]);
 
   if (!open) return null;
 

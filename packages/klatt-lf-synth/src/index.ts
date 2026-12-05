@@ -2,9 +2,9 @@
  * klatt-lf-synth — Physical Fant LF + Klatt Vocal Tract Speech Synthesizer
  *
  * Zero-dependency universal main entry combining:
- *  - High-level one-call `synthesize()` and `synthesizeToWav()` helpers
+ *  - High-level one-call `synthesize()`, `synthesizeToWav()`, `synthesizeIpa()`, and `synthesizeIpaToWav()` helpers
  *  - `./dsp`: 4x-oversampled Fant LF glottal source + normal-form Klatt vocal tract
- *  - `./frontends`: Mandarin, Japanese, and English trajectory & ground-truth compilers
+ *  - `./frontends`: Mandarin, Japanese, English, and universal tonal IPA trajectory & ground-truth compilers
  *  - `./export`: RIFF WAVE (`encodeWav`), Praat `.TextGrid` (`groundTruthToTextGrid`), & TSV exporters
  */
 
@@ -32,6 +32,16 @@ export * from './dsp.js';
 export * from './frontends.js';
 export * from './export.js';
 export * from './singing.js';
+export {
+  synthesizeIpa,
+  synthesizeIpaToWav,
+  type SynthesizeIpaOptions,
+  type SynthesizeIpaResult,
+  type SynthesizeIpaToWavOptions,
+  type SynthesizeIpaToWavResult,
+} from './ipa.js';
+
+export const MAX_SPEECH_DURATION_SEC = 600.0;
 
 export interface SynthesizeOptions
   extends MultilingualCompileOverrides,
@@ -55,9 +65,9 @@ export interface SynthesizeToWavResult extends SynthesizeResult {
 }
 
 /**
- * Compile and synthesize speech from Pinyin, Kana/Romaji, IPA, ARPAbet, or lexicon text
- * in a single synchronous zero-dependency call. Defaults to `lang: 'auto'` script detection
- * when `options.lang` is omitted.
+ * Compile and synthesize speech from Pinyin, Kana/Romaji, universal tonal IPA, X-SAMPA,
+ * ARPAbet, or lexicon text in a single synchronous zero-dependency call.
+ * Defaults to `lang: 'auto'` script/phonetic detection when `options.lang` is omitted.
  */
 export function synthesize(
   input: MultilingualCompileInput,
@@ -72,6 +82,7 @@ export function synthesize(
     sampleRate: options.sampleRate,
     oversample: options.oversample,
     principles: options.principles,
+    maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
   });
   return {
     ...compiled,

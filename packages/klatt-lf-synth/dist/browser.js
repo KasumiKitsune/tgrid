@@ -5,13 +5,16 @@
  *  - Lightweight WebAudio audition manager: playPcm, stop, isPlaying,
  *    activateAudioRuntime, disposeAudioRuntime, getPlayGeneration
  *  - Click-free 4 ms linear fade-out on stop and monotonic playGen / disposed guards
- *  - Async speech & singing schedulers: synthesizeAsync, synthesizeMultilingualAsync, singAsync
- *    Supports Mandarin ('zh', default), Japanese ('ja'), and English ('en')
- *    via `overrides.lang` / `options.lang` (or `'auto'` script detection).
+ *  - Async speech & singing schedulers: synthesizeAsync, synthesizeMultilingualAsync,
+ *    synthesizeIpaAsync, singAsync
+ *    Supports Mandarin ('zh', default), Japanese ('ja'), English ('en'), and universal
+ *    tonal IPA ('ipa') via `overrides.lang` / `options.lang` (or `'auto'` detection).
  */
 import { DEFAULT_PRINCIPLES, synthesizeFromPlan, } from './dsp.js';
 import { compileMultilingualUtterance, } from './frontends.js';
+import { compileIpaUtterance, } from './frontends/ipa.js';
 import { MAX_SING_DURATION_SEC, compileSingingScore, } from './singing.js';
+export const MAX_SPEECH_DURATION_SEC = 600.0;
 // ---------------------------------------------------------------------------
 // 1. WebAudio Audition Player
 // ---------------------------------------------------------------------------
@@ -261,7 +264,7 @@ export async function playPcm(pcm, sampleRate = 24000, onStateChange = null) {
     });
 }
 // ---------------------------------------------------------------------------
-// 2. Main-Thread Async Synthesis Scheduler (Multilingual Speech & Singing)
+// 2. Main-Thread Async Synthesis Scheduler (Multilingual Speech, IPA & Singing)
 // ---------------------------------------------------------------------------
 function runMainThreadAsync(input, overrides, options) {
     return new Promise((resolve, reject) => {
@@ -272,7 +275,7 @@ function runMainThreadAsync(input, overrides, options) {
                     sampleRate: options.sampleRate ?? 24000,
                     oversample: options.oversample ?? 4,
                     principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
-                    maxDurationSec: options.maxDurationSec,
+                    maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
                 });
                 resolve({
                     ...synth,
@@ -289,27 +292,50 @@ function runMainThreadAsync(input, overrides, options) {
     });
 }
 /**
- * Compile and synthesize an utterance asynchronously (`zh` default, `ja`, `en`, or `'auto'`).
+ * Compile and synthesize an utterance asynchronously (`zh` default, `ja`, `en`, `ipa`, or `'auto'`).
  */
 export function synthesizeAsync(input, overrides = {}, options = {}) {
     const safeOptions = {
         sampleRate: options.sampleRate ?? 24000,
         oversample: options.oversample ?? 4,
         principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
-        maxDurationSec: options.maxDurationSec,
+        maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
     };
-    // Schedule via macrotask yield (~15-60ms pure JS) to avoid Worker serialization
-    // stalls in constrained browser runtimes while preserving main-thread responsiveness.
     return runMainThreadAsync(input, overrides, safeOptions);
 }
 /**
- * Explicit language-first async synthesis helper.
+ * Explicit language-first async synthesis helper (`'zh' | 'ja' | 'en' | 'ipa' | 'auto'`).
  */
 export function synthesizeMultilingualAsync(lang, input, overrides = {}, options = {}) {
     return synthesizeAsync(input, { ...overrides, lang }, options);
 }
+export function synthesizeIpaAsync(input, optionsOrOverrides = {}, planOptions) {
+    const mergedPlanOpts = planOptions
+        ? { ...optionsOrOverrides, ...planOptions }
+        : optionsOrOverrides;
+    return new Promise((resolve, reject) => {
+        setTimeout(() => {
+            try {
+                const compiled = compileIpaUtterance(input, optionsOrOverrides);
+                const rendered = synthesizeFromPlan(compiled.plan, {
+                    sampleRate: mergedPlanOpts.sampleRate ?? 24000,
+                    oversample: mergedPlanOpts.oversample,
+                    principles: mergedPlanOpts.principles,
+                    maxDurationSec: mergedPlanOpts.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
+                });
+                resolve({
+                    ...compiled,
+                    ...rendered,
+                });
+            }
+            catch (err) {
+                reject(err);
+            }
+        }, 0);
+    });
+}
 /**
- * Compile and synthesize a singing score asynchronously (`zh`, `ja`, `en`, or `'auto'`)
+ * Compile and synthesize a singing score asynchronously (`zh`, `ja`, `en`, `ipa`, or `'auto'`)
  * using a zero-Worker macrotask yield identical in PCM output to synchronous `sing()`.
  */
 export function singAsync(score, options = {}) {

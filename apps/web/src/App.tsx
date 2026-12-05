@@ -226,6 +226,7 @@ import {
 } from './style/styleCodec';
 import type { ReconcileReport, StyleDocument } from './style/types';
 import { PluginModalHost } from './components/PluginModalHost';
+import { GlobalPluginIpaIme } from './components/GlobalPluginIpaIme';
 import {
   clearPluginHostBridgeHooks,
   initializePluginHost,
@@ -8909,6 +8910,27 @@ export function App() {
 
       // Block global document/tab/bar shortcuts whenever a modal dialog is open
       if (anyModalOpen) {
+        const isRecordingShortcut = Boolean(document.querySelector('.cust-key-btn.is-recording'));
+        if (!isRecordingShortcut) {
+          if (matchesShortcut('ipa-cycle', e, customShortcuts)) {
+            e.preventDefault();
+            e.stopPropagation();
+            stNow.cycleIpaMode();
+            return;
+          }
+          if (matchesShortcut('ipa-dock-toggle', e, customShortcuts)) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!stNow.ipaDockOpen) {
+              stNow.setIpaFloating(true);
+              stNow.setIpaDockOpen(true);
+            } else {
+              stNow.setIpaDockOpen(false);
+            }
+            return;
+          }
+        }
+
         const isFixedGlobalShortcut =
           ctrl &&
           !e.altKey &&
@@ -9743,6 +9765,8 @@ export function App() {
       />
 
       <PluginModalHost />
+
+      <GlobalPluginIpaIme />
 
       <Toast />
 

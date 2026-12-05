@@ -72,11 +72,63 @@ function isEnterKey(e: { key?: string; code?: string }): boolean {
   return e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
 }
 
+export type IpaEditableElement = HTMLTextAreaElement | HTMLInputElement;
+
+export function insertTextIntoDomInput(
+  el: IpaEditableElement,
+  sym: string,
+  isTieBar = false
+): boolean {
+  if (el.disabled || el.readOnly) return false;
+  const curVal = el.value ?? '';
+  const start = el.selectionStart ?? curVal.length;
+  const end = el.selectionEnd ?? curVal.length;
+  let nextVal = '';
+  let nextCaret = start + sym.length;
+  if (isTieBar && start === end) {
+    const split = findSmartTieBarSplit(curVal.slice(0, start));
+    if (split) {
+      nextVal = curVal.slice(0, split.splitAt) + sym + curVal.slice(split.splitAt);
+      nextCaret = start + sym.length;
+    } else {
+      nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+    }
+  } else {
+    nextVal = curVal.slice(0, start) + sym + curVal.slice(end);
+  }
+
+  const proto =
+    el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeSetter) {
+    nativeSetter.call(el, nextVal);
+  } else {
+    el.value = nextVal;
+  }
+  try {
+    el.setSelectionRange(nextCaret, nextCaret);
+  } catch {
+    // ignore selection range errors on unsupported input types
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  try {
+    if (document.activeElement !== el) {
+      el.focus();
+    }
+    el.setSelectionRange(nextCaret, nextCaret);
+  } catch {
+    // ignore focus / selection range errors
+  }
+  return true;
+}
+
 export interface UseIpaImeOptions {
-  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  textareaRef: React.RefObject<IpaEditableElement | null>;
   value: string;
   onChangeValue: (nextVal: string) => void;
   active?: boolean;
+  /** When true, reads/writes directly against an uncontrolled DOM input/textarea (e.g. plugin fields) */
+  uncontrolledDom?: boolean;
   onUnhandledKeyDown?: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
 }
 
@@ -101,6 +153,7 @@ export interface IpaImeState {
   stepPopPage: (delta: -1 | 1) => void;
   toggleTempEn: () => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  handleNativeKeyDown: (e: KeyboardEvent) => boolean;
   onKeyUp: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
   onBlur: () => void;
   onCompositionStart: () => void;
@@ -115,7 +168,7 @@ interface QueuedKeySnapshot {
   altKey: boolean;
   shiftKey: boolean;
   keyCode: number;
-  syntheticEvent: React.KeyboardEvent<HTMLTextAreaElement>;
+  syntheticEvent?: React.KeyboardEvent<HTMLTextAreaElement>;
 }
 
 export function useIpaIme({
@@ -123,6 +176,7 @@ export function useIpaIme({
   value,
   onChangeValue,
   active = true,
+  uncontrolledDom = false,
   onUnhandledKeyDown
 }: UseIpaImeOptions): IpaImeState {
   const ipaMode = useEditorStore((s) => s.ipaMode);
@@ -261,6 +315,14 @@ export function useIpaIme({
       if (expectedGen !== sessionGenRef.current) return false;
       const el = textareaRef.current;
       if (!el) return false;
+      if (uncontrolledDom) {
+        const ok = insertTextIntoDomInput(el, sym, isTieBar);
+        if (ok) {
+          valueRef.current = el.value ?? '';
+          onChangeValue(valueRef.current);
+        }
+        return ok;
+      }
       const curVal = valueRef.current;
       const start = el.selectionStart ?? curVal.length;
       const end = el.selectionEnd ?? curVal.length;
@@ -286,7 +348,7 @@ export function useIpaIme({
       });
       return true;
     },
-    [textareaRef, onChangeValue]
+    [textareaRef, onChangeValue, uncontrolledDom]
   );
 
   const insertAtCaret = useCallback(
@@ -306,7 +368,8 @@ export function useIpaIme({
   );
 
   const resolvePendingValue = useCallback((): string => {
-    const curVal = valueRef.current;
+    const el = textareaRef.current;
+    const curVal = uncontrolledDom && el ? (el.value ?? '') : valueRef.current;
     const buf = ylBufRef.current;
     const cands = ylCandsRef.current;
     const pfx = prPrefixRef.current;
@@ -318,14 +381,13 @@ export function useIpaIme({
       commitStr = '\\' + pfx;
     }
     if (!commitStr) return curVal;
-    const el = textareaRef.current;
     if (el) {
       const start = el.selectionStart ?? curVal.length;
       const end = el.selectionEnd ?? curVal.length;
       return curVal.slice(0, start) + commitStr + curVal.slice(end);
     }
     return curVal + commitStr;
-  }, [textareaRef]);
+  }, [textareaRef, uncontrolledDom]);
 
   const toggleTempEn = useCallback(() => {
     const gen = sessionGenRef.current;
@@ -350,7 +412,7 @@ export function useIpaIme({
     (snap: QueuedKeySnapshot, gen: number) => {
       if (gen !== sessionGenRef.current) return;
       const handler = onUnhandledRef.current;
-      if (!handler) return;
+      if (!handler || !snap.syntheticEvent) return;
       const el = textareaRef.current;
       if (snap.syntheticEvent.currentTarget || !el) {
         handler(snap.syntheticEvent);
@@ -657,31 +719,39 @@ export function useIpaIme({
     [processKeyStepAsync]
   );
 
-  const onKeyDown = useCallback(
-    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-      const nativeComposing = Boolean(e.nativeEvent.isComposing || e.keyCode === 229);
-      if (nativeComposing) return;
+  const processKeyDownEvent = useCallback(
+    (
+      e: React.KeyboardEvent<HTMLTextAreaElement> | KeyboardEvent,
+      syntheticEvent?: React.KeyboardEvent<HTMLTextAreaElement>
+    ): boolean => {
+      const nativeComposing = Boolean(
+        ('nativeEvent' in e ? e.nativeEvent.isComposing : e.isComposing) || e.keyCode === 229
+      );
+      if (nativeComposing) return false;
       if (osComposingRef.current) {
-        if (e.ctrlKey || e.metaKey || !active) {
+        if (e.ctrlKey || e.metaKey || !activeRef.current) {
           osComposingRef.current = false;
         } else {
-          return;
+          return false;
         }
       }
+
+      const curMode = ipaModeRef.current;
+      const curTempEn = ipaTempEnRef.current;
 
       if (matchesShortcut('ipa-cycle', e, customShortcuts)) {
         e.preventDefault();
         e.stopPropagation();
         clearComposing();
         cycleIpaMode();
-        return;
+        return true;
       }
 
-      if (ipaMode !== 'off' && matchesShortcut('ipa-temp-en', e, customShortcuts)) {
+      if (curMode !== 'off' && matchesShortcut('ipa-temp-en', e, customShortcuts)) {
         e.preventDefault();
         e.stopPropagation();
         toggleTempEn();
-        return;
+        return true;
       }
 
       const snap: QueuedKeySnapshot = {
@@ -692,7 +762,7 @@ export function useIpaIme({
         altKey: e.altKey,
         shiftKey: e.shiftKey,
         keyCode: e.keyCode,
-        syntheticEvent: e
+        syntheticEvent
       };
 
       const hasInFlight = pendingOpsRef.current > 0;
@@ -704,9 +774,10 @@ export function useIpaIme({
 
       // If an earlier IME key is still awaiting IPC, serialize all follow-up editing/commit keys
       // behind it in the queue so fast typing (e.g. char + Tab/Enter/Space/Backspace) never races or leaks!
-      if (hasInFlight && ipaMode !== 'off' && !ipaTempEn) {
+      if (hasInFlight && curMode !== 'off' && !curTempEn) {
         e.preventDefault();
         if (
+          uncontrolledDom ||
           e.key === 'Escape' ||
           e.key === 'Tab' ||
           isEnterKey(e) ||
@@ -716,7 +787,7 @@ export function useIpaIme({
           e.stopPropagation();
         }
         enqueueKeyStep(snap);
-        return;
+        return true;
       }
 
       // Synchronous popover navigation & selection when queue is idle
@@ -733,8 +804,9 @@ export function useIpaIme({
             const targetIdx = popPageRef.current * IPA_POPOVER_PAGE_SIZE + (digit - 1);
             if ((curYlBuf && curYlCands[targetIdx]) || (curPrPrefix !== null && curPrMatches[targetIdx])) {
               e.preventDefault();
+              if (uncontrolledDom) e.stopPropagation();
               void processKeyStepAsync(snap, sessionGenRef.current);
-              return;
+              return true;
             }
           }
         }
@@ -743,67 +815,87 @@ export function useIpaIme({
           e.preventDefault();
           e.stopPropagation();
           clearComposing();
-          return;
+          return true;
         }
         if ((e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'PageDown' || e.key === 'PageUp') && popListLen > 0) {
           e.preventDefault();
+          if (uncontrolledDom) e.stopPropagation();
           void processKeyStepAsync(snap, sessionGenRef.current);
-          return;
+          return true;
         }
         if (isEnterKey(e) && (e.ctrlKey || e.metaKey) && !e.altKey) {
           e.preventDefault();
           e.stopPropagation();
           void processKeyStepAsync(snap, sessionGenRef.current);
-          return;
+          return true;
         }
         if (
           (e.key === ' ' && !e.altKey && !e.ctrlKey && !e.metaKey) ||
           (isEnterKey(e) && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
         ) {
           e.preventDefault();
+          if (uncontrolledDom) e.stopPropagation();
           void processKeyStepAsync(snap, sessionGenRef.current);
-          return;
+          return true;
         }
         if (e.key === 'Backspace') {
           e.preventDefault();
+          if (uncontrolledDom) e.stopPropagation();
           enqueueKeyStep(snap);
-          return;
+          return true;
         }
       }
 
       // Printable character interception in Yunlong / Praat modes
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && !ipaTempEn) {
-        if (ipaMode === 'yunlong') {
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && !curTempEn) {
+        if (curMode === 'yunlong') {
           e.preventDefault();
+          if (uncontrolledDom) e.stopPropagation();
           enqueueKeyStep(snap);
-          return;
+          return true;
         }
-        if (ipaMode === 'praat') {
+        if (curMode === 'praat') {
           if (curPrPrefix !== null || pendingPraatOpenRef.current || e.key === '\\') {
             e.preventDefault();
+            if (uncontrolledDom) e.stopPropagation();
             if (curPrPrefix === null && e.key === '\\') {
               pendingPraatOpenRef.current = true;
             }
             enqueueKeyStep(snap);
-            return;
+            return true;
           }
         }
       }
 
-      onUnhandledKeyDown?.(e);
+      if (syntheticEvent) {
+        onUnhandledKeyDown?.(syntheticEvent);
+      }
+      return false;
     },
     [
-      active,
       clearComposing,
       customShortcuts,
       cycleIpaMode,
       enqueueKeyStep,
-      ipaMode,
-      ipaTempEn,
       onUnhandledKeyDown,
       processKeyStepAsync,
-      toggleTempEn
+      toggleTempEn,
+      uncontrolledDom
     ]
+  );
+
+  const onKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      processKeyDownEvent(e, e);
+    },
+    [processKeyDownEvent]
+  );
+
+  const handleNativeKeyDown = useCallback(
+    (e: KeyboardEvent): boolean => {
+      return processKeyDownEvent(e, undefined);
+    },
+    [processKeyDownEvent]
   );
 
   const onKeyUp = useCallback((_e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -845,6 +937,7 @@ export function useIpaIme({
     stepPopPage,
     toggleTempEn,
     onKeyDown,
+    handleNativeKeyDown,
     onKeyUp,
     onBlur,
     onCompositionStart,

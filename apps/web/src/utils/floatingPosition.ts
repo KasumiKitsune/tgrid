@@ -147,13 +147,20 @@ export const scaledPlatform: Platform = {
 };
 
 /**
- * Returns the nearest enclosing `<dialog>` element (for `#top-layer` portal
- * compatibility inside native modal dialogs), falling back to `document.body`.
+ * Returns the nearest enclosing Top-Layer modal `<dialog>` (`:modal`) so popovers
+ * inside true Top-Layer dialogs are not obscured; otherwise returns `document.body`
+ * so popovers participate in the root z-index hierarchy (above non-modal dialogs and floating docks).
  */
 export function getOverlayPortalContainer(anchorEl?: Element | null): HTMLElement {
   const dialog = anchorEl?.closest?.('dialog');
   if (dialog instanceof HTMLElement) {
-    return dialog;
+    try {
+      if (typeof dialog.matches === 'function' && dialog.matches(':modal')) {
+        return dialog;
+      }
+    } catch {
+      // ignore unsupported :modal selector
+    }
   }
   return document.body;
 }

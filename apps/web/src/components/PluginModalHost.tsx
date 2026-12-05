@@ -75,8 +75,8 @@ const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal }) => {
       ? `min(${safeWidth}px, calc(var(--vw, 100vw) - 24px))`
       : 'min(680px, calc(var(--vw, 100vw) - 24px))',
     maxHeight: safeMaxHeight
-      ? `min(${safeMaxHeight}px, calc(var(--vh, 100vh) - 24px))`
-      : 'calc(var(--vh, 100vh) - 24px)'
+      ? `min(${safeMaxHeight}px, calc(var(--modal-avail-h, calc(var(--vh, 100vh) - 57px)) - 24px))`
+      : 'calc(var(--modal-avail-h, calc(var(--vh, 100vh) - 57px)) - 24px)'
   };
 
   return (
