@@ -2239,6 +2239,15 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
               >
                 ${SUPPORTED_VOICES.map((v) => {
                   const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
+                  const shortVoiceLabels = {
+                    female: '标准女声',
+                    female_warm: '女中音',
+                    female_bright: '女高音',
+                    male: '标准男声',
+                    male_bright: '男高音',
+                    male_deep: '男低音',
+                  };
+                  const btnLabel = shortVoiceLabels[v] || vp.labelZh;
                   const active = state.voice === v;
                   return `<button
                     type="button"
@@ -2247,7 +2256,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                     data-voice="${escapeHtml(v)}"
                     aria-pressed="${active ? 'true' : 'false'}"
                     title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
-                  >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 11)}<span class="psl-btn-text">${escapeHtml(vp.labelZh)}</span></button>`;
+                  >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 11)}<span class="psl-btn-text">${escapeHtml(btnLabel)}</span></button>`;
                 }).join('')}
               </div>
               <label

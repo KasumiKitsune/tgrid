@@ -1484,7 +1484,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
       <div class="psl-card">
         <div class="psl-card-head">
           <span class="psl-card-title">${renderIcon('wave', 14)} ${escapeHtml(meta.demoTitle)}</span>
-          <span class="psl-badge-info">${escapeHtml(activeVoiceProfile.labelZh)}</span>
+          <span class="psl-badge-info" title="${escapeHtml(`${activeVoiceProfile.labelZh} (${activeVoiceProfile.labelEn})`)}">${escapeHtml(({ female: '标准女声', female_warm: '女中音', female_bright: '女高音', male: '标准男声', male_bright: '男高音', male_deep: '男低音' })[s.voice] || activeVoiceProfile.labelZh)}</span>
         </div>
 
         <div
@@ -1495,6 +1495,15 @@ export function mountSidebarPanel(el, ctx, ctrl) {
         >
           ${SUPPORTED_VOICES.map((v) => {
             const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
+            const shortVoiceLabels = {
+              female: '标准女声',
+              female_warm: '女中音',
+              female_bright: '女高音',
+              male: '标准男声',
+              male_bright: '男高音',
+              male_deep: '男低音',
+            };
+            const btnLabel = shortVoiceLabels[v] || vp.labelZh;
             const active = s.voice === v;
             return `<button
               type="button"
@@ -1503,7 +1512,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
               data-voice="${escapeHtml(v)}"
               aria-pressed="${active ? 'true' : 'false'}"
               title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
-            >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 12)}<span class="psl-btn-text">${escapeHtml(vp.labelZh)}</span></button>`;
+            >${renderIcon(vp.gender === 'male' ? 'male' : 'female', 12)}<span class="psl-btn-text">${escapeHtml(btnLabel)}</span></button>`;
           }).join('')}
         </div>
 
