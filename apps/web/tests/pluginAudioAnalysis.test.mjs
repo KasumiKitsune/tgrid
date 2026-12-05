@@ -1309,3 +1309,316 @@ test('closePluginModal cleans up modal cleanly and enable/disable lifecycle lock
   assert.equal(cleanupCalls, 1);
   assert.equal(usePluginStore.getState().activeModals.length, 0);
 });
+
+// ============================================================================
+// corpus.createProject
+// ============================================================================
+
+test('corpus.createProject enforces corpus:write permission and validates inputs', async () => {
+  localStorage.clear();
+  clearPluginHostBridgeHooks();
+  await pluginHost.init();
+
+  const readOnlyId = 'test.corpus-create-ro';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: readOnlyId,
+        version: '1.0.0',
+        name: 'Corpus Create RO',
+        shortTitle: 'RO',
+        description: 'No corpus:write permission',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['corpus:read'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(readOnlyId);
+  const roCtx = pluginHost.getPluginContext(readOnlyId);
+  assert.ok(roCtx);
+
+  await assert.rejects(
+    () =>
+      roCtx.corpus.createProject({
+        name: 'Denied',
+        items: [{ stem: '001_a', pcm: new Float32Array(160), sampleRate: 16000 }]
+      }),
+    /缺少权限：corpus:write/
+  );
+
+  const rwId = 'test.corpus-create-rw';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: rwId,
+        version: '1.0.0',
+        name: 'Corpus Create RW',
+        shortTitle: 'RW',
+        description: 'Has corpus:write permission',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['corpus:read', 'corpus:write'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(rwId);
+  const rwCtx = pluginHost.getPluginContext(rwId);
+  assert.ok(rwCtx);
+
+  // Empty items rejected
+  const emptyRes = await rwCtx.corpus.createProject({ name: 'Empty', items: [] });
+  assert.equal(emptyRes.ok, false);
+  assert.match(emptyRes.error, /至少需要包含 1 条/);
+
+  // Bridge hook missing
+  const noHookRes = await rwCtx.corpus.createProject({
+    name: 'NoHook',
+    items: [{ stem: '001_a', pcm: new Float32Array(160), sampleRate: 16000 }]
+  });
+  assert.equal(noHookRes.ok, false);
+  assert.match(noHookRes.error, /尚未就绪/);
+
+  setPluginHostBridgeHooks({
+    createCorpusProject: async ({ count }) => ({
+      ok: true,
+      tabId: 'tab-new',
+      projectId: 'proj-new',
+      count
+    })
+  });
+
+  try {
+    // Path traversal stem rejected
+    const badStemRes = await rwCtx.corpus.createProject({
+      name: 'BadStem',
+      items: [{ stem: '../evil', pcm: new Float32Array(160), sampleRate: 16000 }]
+    });
+    assert.equal(badStemRes.ok, false);
+    assert.match(badStemRes.error, /无效/);
+
+    // Neither audio nor TextGrid rejected
+    const noPayloadRes = await rwCtx.corpus.createProject({
+      name: 'NoPayload',
+      items: [{ stem: '001_empty' }]
+    });
+    assert.equal(noPayloadRes.ok, false);
+    assert.match(noPayloadRes.error, /缺少有效音频或 TextGrid/);
+
+    // Invalid TextGrid invariants rejected
+    const badTgRes = await rwCtx.corpus.createProject({
+      name: 'BadTg',
+      items: [
+        {
+          stem: '001_badtg',
+          pcm: new Float32Array(160),
+          sampleRate: 16000,
+          textGrid: { name: 'bad', xmin: 1, xmax: 0, tiers: [] }
+        }
+      ]
+    });
+    assert.equal(badTgRes.ok, false);
+    assert.match(badTgRes.error, /TextGrid 无效/);
+  } finally {
+    clearPluginHostBridgeHooks();
+  }
+});
+
+test('corpus.createProject encodes WAV, serializes TextGrid, deduplicates stems, and builds .tgrid-project.json', async () => {
+  localStorage.clear();
+  clearPluginHostBridgeHooks();
+  await pluginHost.init();
+
+  const serializedCalls = [];
+  __setMockPlatformBridge({
+    async serializeTextGrid(tg, format) {
+      serializedCalls.push({ name: tg.name, format });
+      return new TextEncoder().encode(`File type = "ooTextFile"\nObject class = "TextGrid"\n// ${tg.name}\n`);
+    }
+  });
+
+  const pluginId = 'test.corpus-create-ok';
+  pluginHost.registerBuiltinPlugin(
+    {
+      manifest: {
+        id: pluginId,
+        version: '1.0.0',
+        name: 'Corpus Create OK',
+        shortTitle: 'CreateOK',
+        description: 'Creates memory corpus projects',
+        platforms: ['web', 'singlefile', 'desktop'],
+        permissions: ['corpus:read', 'corpus:write'],
+        source: 'builtin'
+      }
+    },
+    undefined,
+    { defaultEnabled: true }
+  );
+  await usePluginStore.getState().enablePlugin(pluginId);
+  const ctx = pluginHost.getPluginContext(pluginId);
+  assert.ok(ctx);
+
+  const capturedPayloads = [];
+  setPluginHostBridgeHooks({
+    createCorpusProject: async (params) => {
+      capturedPayloads.push(params);
+      return {
+        ok: true,
+        tabId: `tab-${capturedPayloads.length}`,
+        projectId: `proj-${capturedPayloads.length}`,
+        count: params.count
+      };
+    }
+  });
+
+  try {
+    const preEncodedWav = encodeMonoPcmToWav(new Float32Array(4000), 16000); // 0.25s
+    const tg0 = {
+      name: '001_ti.TextGrid',
+      xmin: 0,
+      xmax: 0.5,
+      tiers: [
+        {
+          kind: 'intervalTier',
+          name: '字词',
+          xmin: 0,
+          xmax: 0.5,
+          intervals: [{ xmin: 0, xmax: 0.5, text: '题' }],
+          points: []
+        },
+        {
+          kind: 'intervalTier',
+          name: '音标',
+          xmin: 0,
+          xmax: 0.5,
+          intervals: [{ xmin: 0, xmax: 0.5, text: 'tʰi35' }],
+          points: []
+        }
+      ]
+    };
+    const tgOnly = {
+      name: '003_tgonly.TextGrid',
+      xmin: 0,
+      xmax: 0.8,
+      tiers: [
+        {
+          kind: 'intervalTier',
+          name: '字词',
+          xmin: 0,
+          xmax: 0.8,
+          intervals: [{ xmin: 0, xmax: 0.8, text: '云' }],
+          points: []
+        },
+        {
+          kind: 'intervalTier',
+          name: '音标',
+          xmin: 0,
+          xmax: 0.8,
+          intervals: [{ xmin: 0, xmax: 0.8, text: 'yn35' }],
+          points: []
+        }
+      ]
+    };
+
+    const res = await ctx.corpus.createProject({
+      name: '方言字表录音',
+      activateIndex: 1,
+      items: [
+        {
+          stem: '001_题',
+          label: '题',
+          group: '齐韵',
+          pcm: new Float32Array(8000), // 0.5s @ 16kHz
+          sampleRate: 16000,
+          textGrid: tg0
+        },
+        {
+          stem: '002_地.wav',
+          label: '地',
+          audioBytes: preEncodedWav
+        },
+        {
+          stem: '001_题', // duplicate stem -> auto-deduped to 001_题_2
+          label: '题(重录)',
+          pcm: new Float32Array(4000),
+          sampleRate: 16000
+        },
+        {
+          stem: '003_云',
+          label: '云',
+          textGrid: tgOnly
+        }
+      ]
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.tabId, 'tab-1');
+    assert.equal(res.projectId, 'proj-1');
+    assert.equal(res.count, 4);
+    assert.equal(capturedPayloads.length, 1);
+
+    const payload = capturedPayloads[0];
+    assert.equal(payload.projectName, '方言字表录音');
+    assert.equal(payload.openSidebar, true);
+    assert.equal(payload.preferredItemId, '002_地');
+    assert.ok(payload.rootKey.startsWith(`plugin:${pluginId}:`));
+
+    const fileMap = new Map(payload.files.map((f) => [f.relPath, f.bytes]));
+    assert.ok(fileMap.has('001_题.wav'));
+    assert.ok(fileMap.has('001_题.TextGrid'));
+    assert.ok(fileMap.has('002_地.wav'));
+    assert.ok(!fileMap.has('002_地.TextGrid'));
+    assert.ok(fileMap.has('001_题_2.wav'));
+    assert.ok(!fileMap.has('003_云.wav'));
+    assert.ok(fileMap.has('003_云.TextGrid'));
+    assert.ok(fileMap.has('.tgrid-project.json'));
+
+    // Verify PCM -> WAV encoding validity
+    assert.equal(probeWavDurationBytes(fileMap.get('001_题.wav')), 0.5);
+    assert.equal(probeWavDurationBytes(fileMap.get('002_地.wav')), 0.25);
+    assert.equal(probeWavDurationBytes(fileMap.get('001_题_2.wav')), 0.25);
+
+    // Verify serialized TextGrid calls
+    assert.equal(serializedCalls.length, 2);
+    assert.equal(serializedCalls[0].format, 'longText');
+
+    // Verify .tgrid-project.json contents
+    const projJson = JSON.parse(new TextDecoder().decode(fileMap.get('.tgrid-project.json')));
+    assert.equal(projJson.schemaVersion, 1);
+    assert.equal(projJson.projectName, '方言字表录音');
+    assert.equal(projJson.activeItemId, '002_地');
+    assert.deepEqual(projJson.tierTemplate, [
+      { name: '字词', kind: 'intervalTier' },
+      { name: '音标', kind: 'intervalTier' }
+    ]);
+    assert.deepEqual(projJson.options, { autoPlay: false, autoVad: false, targetTierIndex: 1 });
+    assert.equal(projJson.items['001_题'].label, '题');
+    assert.equal(projJson.items['001_题'].ipaPreview, 'tʰi35');
+    assert.equal(projJson.items['001_题'].note, '齐韵');
+    assert.deepEqual(projJson.items['001_题'].meta, { group: '齐韵' });
+    assert.equal(projJson.items['001_题'].duration, 0.5);
+    assert.equal(projJson.items['002_地'].label, '地');
+    assert.equal(projJson.items['002_地'].duration, 0.25);
+    assert.equal(projJson.items['001_题_2'].label, '题(重录)');
+    assert.equal(projJson.items['003_云'].audioRelPath, '');
+    assert.equal(projJson.items['003_云'].duration, 0.8);
+
+    // Second call gets a distinct rootKey and respects openSidebar: false
+    const res2 = await ctx.corpus.createProject({
+      name: '第二批次',
+      openSidebar: false,
+      activateIndex: 99,
+      items: [{ stem: '001_a', pcm: new Float32Array(160), sampleRate: 16000 }]
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(capturedPayloads[1].openSidebar, false);
+    assert.equal(capturedPayloads[1].preferredItemId, '001_a');
+    assert.notEqual(capturedPayloads[1].rootKey, capturedPayloads[0].rootKey);
+  } finally {
+    clearPluginHostBridgeHooks();
+  }
+});

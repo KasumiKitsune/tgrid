@@ -2397,7 +2397,13 @@ export function App() {
   const openCorpusWithAdapter = useCallback(
     async (
       adapter: CorpusWorkspaceAdapter,
-      opts?: { preferredItemId?: string | null; silent?: boolean; rethrowOnError?: boolean }
+      opts?: {
+        preferredItemId?: string | null;
+        silent?: boolean;
+        rethrowOnError?: boolean;
+        sidebarOpen?: boolean;
+        toastMessage?: string;
+      }
     ): Promise<string | null> => {
       try {
         const probe = await probeRecoveryStorage();
@@ -2524,7 +2530,7 @@ export function App() {
           activeItemId: null,
           filter: { query: '', status: 'all' },
           options: reconciled.options,
-          sidebarOpen: true,
+          sidebarOpen: opts?.sidebarOpen ?? true,
           sidebarWidth: 272,
           dirtyCount: adapter.getPendingExportCount(),
           unsavedItemIds: [],
@@ -2569,10 +2575,14 @@ export function App() {
         }
 
         if (!opts?.silent) {
-          const doneCount = reconciled.items.filter((it) => it.status === 'done').length;
-          showToast(
-            `已打开文件夹：${reconciled.projectName}（已完成 ${doneCount} / 共 ${reconciled.items.length} 条）`
-          );
+          if (opts?.toastMessage) {
+            showToast(opts.toastMessage);
+          } else {
+            const doneCount = reconciled.items.filter((it) => it.status === 'done').length;
+            showToast(
+              `已打开文件夹：${reconciled.projectName}（已完成 ${doneCount} / 共 ${reconciled.items.length} 条）`
+            );
+          }
         }
         return tabId;
       } catch (err) {
@@ -4710,6 +4720,49 @@ export function App() {
         if (switchToNew) {
           await switchCorpusEntry(tabId, item.id);
         }
+      },
+
+      createCorpusProject: async ({
+        rootKey,
+        projectName,
+        files,
+        preferredItemId,
+        openSidebar,
+        count
+      }) => {
+        const adapter = createMemoryCorpusAdapter({
+          rootKey,
+          projectName,
+          files
+        });
+        const projectId = adapter.projectId;
+        const tabId = await openCorpusWithAdapter(adapter, {
+          preferredItemId,
+          sidebarOpen: openSidebar,
+          toastMessage: `已载入语料库项目：${projectName}（共 ${count} 条）`
+        });
+        if (!tabId) {
+          return {
+            ok: false,
+            error: '无法打开语料库项目标签页'
+          };
+        }
+        useEditorStore.getState().toggleCorpusSidebar(openSidebar, tabId);
+        const openedTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
+        const actualProjectId =
+          openedTab?.kind === 'corpus' && openedTab.corpus
+            ? openedTab.corpus.projectId
+            : projectId;
+        const actualCount =
+          openedTab?.kind === 'corpus' && openedTab.corpus
+            ? openedTab.corpus.items.length
+            : count;
+        return {
+          ok: true,
+          tabId,
+          projectId: actualProjectId,
+          count: actualCount
+        };
       }
     });
 
@@ -4720,6 +4773,7 @@ export function App() {
     flushActiveEdits,
     loadAudioBytesForTab,
     loadCorpusAudioEntry,
+    openCorpusWithAdapter,
     persistDiskProjectIndex,
     setAudioMetaForTab,
     switchCorpusEntry,
@@ -5472,7 +5526,9 @@ export function App() {
   const getCorpusNativeDirPath = useCallback((tabId: string): string | null => {
     const tab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
     if (!tab || tab.kind !== 'corpus' || !tab.corpus) return null;
-    if (tab.corpus.rootKey.startsWith('sample:')) return null;
+    if (tab.corpus.rootKey.startsWith('sample:') || tab.corpus.rootKey.startsWith('plugin:')) {
+      return null;
+    }
     return getCorpusAdapter(tab.corpus.projectId)?.nativeDirPath ?? null;
   }, []);
 
@@ -9167,7 +9223,11 @@ export function App() {
             onDiscardAllDrafts={() => discardAllCorpusDrafts(activeTabId)}
             onRestoreItemBackup={(itemId) => void restoreOriginalSnapshot(activeTabId, itemId)}
             onToggleAutoSave={activeCorpus.writable ? handleToggleCorpusAutoSave : undefined}
-            canRevealItem={isDesktop && !activeCorpus.rootKey.startsWith('sample:')}
+            canRevealItem={
+              isDesktop &&
+              !activeCorpus.rootKey.startsWith('sample:') &&
+              !activeCorpus.rootKey.startsWith('plugin:')
+            }
             onRevealItem={(itemId) => void handleCorpusRevealItem(itemId)}
             onCopyItemText={(text, label) => void handleCorpusCopyItemText(text, label)}
             onExportModifiedZip={

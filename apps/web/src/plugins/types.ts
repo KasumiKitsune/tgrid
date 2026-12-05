@@ -334,6 +334,31 @@ export interface PluginAddCorpusItemResult {
   error?: string;
 }
 
+export interface PluginCreateCorpusProjectItem {
+  stem: string;
+  label?: string;
+  group?: string;
+  audioBytes?: Uint8Array;
+  pcm?: Float32Array;
+  sampleRate?: number;
+  textGrid?: TextGrid;
+}
+
+export interface PluginCreateCorpusProjectInput {
+  name: string;
+  items: PluginCreateCorpusProjectItem[];
+  activateIndex?: number;
+  openSidebar?: boolean;
+}
+
+export interface PluginCreateCorpusProjectResult {
+  ok: boolean;
+  tabId?: string;
+  projectId?: string;
+  count?: number;
+  error?: string;
+}
+
 export interface PluginSaveFileOptions {
   defaultName: string;
   bytes: Uint8Array;
@@ -386,6 +411,14 @@ export interface PluginHostBridgeHooks {
     item: CorpusItemRecord;
     switchToNew: boolean;
   }) => Promise<void>;
+  createCorpusProject?: (params: {
+    rootKey: string;
+    projectName: string;
+    files: Array<{ relPath: string; bytes: Uint8Array }>;
+    preferredItemId: string | null;
+    openSidebar: boolean;
+    count: number;
+  }) => Promise<PluginCreateCorpusProjectResult>;
 }
 
 export interface PluginBlobStorage {
@@ -432,6 +465,7 @@ export interface PluginCorpusApi {
     opts?: PluginWriteCorpusAudioOptions
   ): Promise<PluginWriteCorpusAudioResult>;
   addItem(input: PluginAddCorpusItemInput): Promise<PluginAddCorpusItemResult>;
+  createProject(input: PluginCreateCorpusProjectInput): Promise<PluginCreateCorpusProjectResult>;
 }
 
 export interface PluginStorageApi {

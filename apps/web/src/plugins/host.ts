@@ -3,7 +3,16 @@ import { getTabAudioBuffer } from '../audio/tabAudioStore';
 import { mixAudioBufferToMono } from '../audio/vadCache';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import type { AudioAnalysisSummary, NativeFileFilter, TextGrid } from '../bridge/types';
-import type { CorpusFilterState, CorpusItemRecord, CorpusProjectState } from '../corpus/types';
+import {
+  CORPUS_PROJECT_FILENAME,
+  DEFAULT_CORPUS_TIER_TEMPLATE,
+  type CorpusFilterState,
+  type CorpusItemRecord,
+  type CorpusProjectFile,
+  type CorpusProjectItemPersisted,
+  type CorpusProjectState,
+  type CorpusTierTemplateItem
+} from '../corpus/types';
 import { getCorpusAdapter } from '../corpus/workspaceAdapter';
 import { cloneTier, type MutationContext } from '../store/historyModel';
 import { useEditorStore, type ToastAction } from '../store/useEditorStore';
@@ -66,6 +75,8 @@ import type {
   PluginAnalyzePcmOptions,
   PluginAudioMeta,
   PluginContext,
+  PluginCreateCorpusProjectInput,
+  PluginCreateCorpusProjectResult,
   PluginDocumentSnapshot,
   PluginF0RangeInfo,
   PluginHostBridgeHooks,
@@ -520,6 +531,7 @@ function cloneAndFreezeManifest(manifest: PluginManifest): PluginManifest {
 
 let nextJobSeq = 1;
 let nextSidebarFocusSeq = 1;
+let nextPluginCorpusSeq = 1;
 let initPromise: Promise<void> | null = null;
 
 function capFinishedJobs(jobs: PluginJob[]): PluginJob[] {
@@ -1186,6 +1198,195 @@ function createScopedPluginContext(pluginId: string, manifest: PluginManifest): 
           };
         } finally {
           pendingCorpusAddStems.delete(pendingKey);
+        }
+      },
+
+      async createProject(
+        input: PluginCreateCorpusProjectInput
+      ): Promise<PluginCreateCorpusProjectResult> {
+        assertPermission('corpus:write');
+        if (!input || typeof input !== 'object') {
+          return { ok: false, error: '无效的语料库项目参数' };
+        }
+        if (!Array.isArray(input.items) || input.items.length === 0) {
+          return { ok: false, error: '语料库项目至少需要包含 1 条词条' };
+        }
+        if (!pluginHostBridgeHooks.createCorpusProject) {
+          return { ok: false, error: '宿主语料库创建管线尚未就绪' };
+        }
+
+        const projectName =
+          (typeof input.name === 'string' ? input.name.trim() : '') || '新建语料库项目';
+        const firstTg = input.items.find(
+          (it) => it && it.textGrid && Array.isArray(it.textGrid.tiers) && it.textGrid.tiers.length > 0
+        )?.textGrid;
+        const tierTemplate: CorpusTierTemplateItem[] = firstTg
+          ? firstTg.tiers.map((tier, idx) => ({
+              name: tier.name?.trim() || `层 ${idx + 1}`,
+              kind: tier.kind === 'textTier' ? 'textTier' : 'intervalTier'
+            }))
+          : DEFAULT_CORPUS_TIER_TEMPLATE.map((t) => ({ ...t }));
+        const targetTierIndex =
+          tierTemplate.length > 1 && tierTemplate[1].kind === 'intervalTier'
+            ? 1
+            : Math.max(
+                0,
+                tierTemplate.findIndex((t) => t.kind === 'intervalTier')
+              );
+
+        const bridge = getPlatformBridge();
+        const files: Array<{ relPath: string; bytes: Uint8Array }> = [];
+        const persistedItems: Record<string, CorpusProjectItemPersisted> = {};
+        const usedItemIds = new Set<string>();
+        const orderedItemIds: string[] = [];
+        const now = Date.now();
+
+        for (let i = 0; i < input.items.length; i++) {
+          const item = input.items[i];
+          if (!item || typeof item !== 'object') {
+            return { ok: false, error: `第 ${i + 1} 条词条对象无效` };
+          }
+          const rawStem = typeof item.stem === 'string' ? item.stem : '';
+          const sanitized = sanitizeFlatFilename(rawStem);
+          if (!sanitized) {
+            return {
+              ok: false,
+              error: `第 ${i + 1} 条词条名 (stem) 无效：不允许为空或包含路径非法字符`
+            };
+          }
+          const baseStem = sanitized
+            .replace(/\.(?:wav|mp3|flac|ogg|m4a|aac|opus|textgrid)$/i, '')
+            .trim();
+          if (
+            !baseStem ||
+            baseStem.endsWith('.') ||
+            /[\u0000-\u001f\u007f-\u009f]/.test(baseStem)
+          ) {
+            return { ok: false, error: `第 ${i + 1} 条词条名 (stem) 无效` };
+          }
+
+          let cleanStem = baseStem;
+          let itemId = cleanStem.normalize('NFC').toLowerCase();
+          if (usedItemIds.has(itemId)) {
+            let suffix = 2;
+            while (usedItemIds.has(`${baseStem}_${suffix}`.normalize('NFC').toLowerCase())) {
+              suffix += 1;
+            }
+            cleanStem = `${baseStem}_${suffix}`;
+            itemId = cleanStem.normalize('NFC').toLowerCase();
+          }
+          usedItemIds.add(itemId);
+
+          const hasAudioInput = item.audioBytes !== undefined || item.pcm !== undefined;
+          let audioRelPath = '';
+          let estimatedDuration: number | null = null;
+          if (hasAudioInput) {
+            const resolved = resolveEncodedAudioBytes({
+              bytes: item.audioBytes,
+              pcm: item.pcm,
+              sampleRate: item.sampleRate
+            });
+            if ('error' in resolved) {
+              return { ok: false, error: `第 ${i + 1} 条词条（${cleanStem}）${resolved.error}` };
+            }
+            audioRelPath = `${cleanStem}.wav`;
+            files.push({ relPath: audioRelPath, bytes: resolved.bytes });
+            estimatedDuration = resolved.estimatedDuration;
+          }
+
+          const tgRelPath = `${cleanStem}.TextGrid`;
+          let ipaPreview = '';
+          if (item.textGrid !== undefined) {
+            try {
+              assertValidTextGridInvariants(item.textGrid);
+            } catch (err) {
+              return {
+                ok: false,
+                error: `第 ${i + 1} 条词条（${cleanStem}）TextGrid 无效：${err instanceof Error ? err.message : String(err)}`
+              };
+            }
+            try {
+              const tgBytes = await bridge.serializeTextGrid(item.textGrid, 'longText');
+              files.push({ relPath: tgRelPath, bytes: tgBytes });
+            } catch (err) {
+              return {
+                ok: false,
+                error: `第 ${i + 1} 条词条（${cleanStem}）TextGrid 序列化失败：${err instanceof Error ? err.message : String(err)}`
+              };
+            }
+            ipaPreview = extractTextGridPreview(item.textGrid, targetTierIndex);
+            if (
+              estimatedDuration == null &&
+              Number.isFinite(item.textGrid.xmax - item.textGrid.xmin) &&
+              item.textGrid.xmax > item.textGrid.xmin
+            ) {
+              estimatedDuration = item.textGrid.xmax - item.textGrid.xmin;
+            }
+          } else if (!hasAudioInput) {
+            return {
+              ok: false,
+              error: `第 ${i + 1} 条词条（${cleanStem}）缺少有效音频或 TextGrid 数据`
+            };
+          }
+
+          const label = (typeof item.label === 'string' ? item.label.trim() : '') || cleanStem;
+          const group = typeof item.group === 'string' ? item.group.trim() : '';
+          persistedItems[itemId] = {
+            audioRelPath,
+            tgRelPath,
+            status: 'todo',
+            duration: estimatedDuration,
+            label,
+            ...(ipaPreview ? { ipaPreview } : {}),
+            ...(group ? { note: group, meta: { group } } : {}),
+            updatedAt: now
+          };
+          orderedItemIds.push(itemId);
+        }
+
+        const rawIdx =
+          typeof input.activateIndex === 'number' && Number.isFinite(input.activateIndex)
+            ? Math.trunc(input.activateIndex)
+            : 0;
+        const clampedIdx = Math.max(0, Math.min(orderedItemIds.length - 1, rawIdx));
+        const preferredItemId = orderedItemIds[clampedIdx] ?? orderedItemIds[0] ?? null;
+
+        const projectFileJson: CorpusProjectFile = {
+          schemaVersion: 1,
+          projectName,
+          updatedAt: new Date(now).toISOString(),
+          defaultSaveFormat: 'longText',
+          tierTemplate,
+          activeItemId: preferredItemId,
+          options: {
+            autoPlay: false,
+            autoVad: false,
+            targetTierIndex
+          },
+          items: persistedItems
+        };
+        files.push({
+          relPath: CORPUS_PROJECT_FILENAME,
+          bytes: new TextEncoder().encode(`${JSON.stringify(projectFileJson, null, 2)}\n`)
+        });
+
+        const rootKey = `plugin:${pluginId}:${Date.now().toString(36)}_${nextPluginCorpusSeq++}`;
+        const openSidebar = input.openSidebar !== false;
+
+        try {
+          return await pluginHostBridgeHooks.createCorpusProject({
+            rootKey,
+            projectName,
+            files,
+            preferredItemId,
+            openSidebar,
+            count: orderedItemIds.length
+          });
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : String(err)
+          };
         }
       }
     },

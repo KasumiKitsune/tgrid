@@ -186,7 +186,12 @@ export function buildWebCorpusRootKey(
 }
 
 export function shouldSkipRecovery(projectKey: string): boolean {
-  return !projectKey || projectKey.startsWith('sample:') || projectKey === PROBE_PROJECT_KEY;
+  return (
+    !projectKey ||
+    projectKey.startsWith('sample:') ||
+    projectKey.startsWith('plugin:') ||
+    projectKey === PROBE_PROJECT_KEY
+  );
 }
 
 export function makeRecoveryItemKey(projectKey: string, itemId: string): string {
