@@ -206,6 +206,12 @@
         }
       });
       measureActive(btn, Boolean(immediate));
+      if (!immediate && btn && typeof btn.scrollIntoView === 'function') {
+        var scroller = wrap.closest('.code-tabs-scroll, .seg-scroll-wrap, .persona-switcher-wrap');
+        if (scroller && scroller.scrollWidth > scroller.clientWidth + 2) {
+          btn.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', inline: 'nearest', block: 'nearest' });
+        }
+      }
       if (emit && onChange) onChange(btn, nextIdx, prevIdx);
     }
 
@@ -232,6 +238,28 @@
 
     return { activate: activate, measure: measureActive };
   }
+
+  /* Sync subtle right fade mask on horizontally scrollable tab/control bars */
+  function initScrollFade(selector) {
+    var nodes = Array.prototype.slice.call(document.querySelectorAll(selector));
+    if (!nodes.length) return;
+    function syncAll() {
+      nodes.forEach(function (el) {
+        var canRight = el.scrollWidth - el.clientWidth - el.scrollLeft > 4;
+        el.classList.toggle('is-scrollable', canRight);
+      });
+    }
+    nodes.forEach(function (el) {
+      el.addEventListener('scroll', syncAll, { passive: true });
+    });
+    window.addEventListener('resize', syncAll, { passive: true });
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(syncAll);
+    }
+    syncAll();
+  }
+
+  initScrollFade('.code-tabs-scroll, .seg-scroll-wrap, .persona-switcher-wrap');
 
   /* ============================================================
      3. HERO SWISS ACOUSTIC-TO-IPA LIVE SPECIMEN ANIMATION
@@ -803,6 +831,8 @@
 
     if (personaTitle) personaTitle.textContent = p.title;
     if (personaIdEl) personaIdEl.textContent = p.id;
+    var audVoiceBadge = document.getElementById('auditionVoiceBadge');
+    if (audVoiceBadge) audVoiceBadge.textContent = 'voice: ' + p.id;
     if (personaDesc) personaDesc.textContent = p.desc;
 
     var avgVt = (p.formants[0] + p.formants[1] + p.formants[2] + p.formants[3]) / 4;
@@ -1049,7 +1079,7 @@
       var container = targetId ? document.getElementById(targetId) : null;
       var activePanel = container ? container.querySelector('.code-panel.is-active') : null;
       var codeText = activePanel ? activePanel.textContent || '' : '';
-      copyTextWithFeedback(codeText.trim(), btn, '复制代码');
+      copyTextWithFeedback(codeText.trim(), btn, '复制');
     });
   });
 

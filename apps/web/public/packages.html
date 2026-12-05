@@ -252,11 +252,13 @@
     <div class="lab-header">
       <div class="lab-title"><span>INTERACTIVE PHONOLOGY LAB</span><span class="lab-badge">离线实测预计算</span></div>
       <div class="lab-controls">
-        <div class="seg-control" id="ipaSchoolControl" role="tablist" aria-label="选择国际音标学派">
-          <span class="seg-slider" aria-hidden="true"></span>
-          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-school="sinological">汉学派 Sinological</button>
-          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="broad">宽式 Broad</button>
-          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="strict">严式 Strict</button>
+        <div class="seg-scroll-wrap">
+          <div class="seg-control" id="ipaSchoolControl" role="tablist" aria-label="选择国际音标学派">
+            <span class="seg-slider" aria-hidden="true"></span>
+            <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-school="sinological">汉学派 Sinological</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="broad">宽式 Broad</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="strict">严式 Strict</button>
+          </div>
         </div>
         <button type="button" class="mech-toggle" id="ipaExtraToggle" aria-pressed="false" title="开启半三声 ˨˩ 与轻声清塞音弱化浊化">
           <span class="mech-toggle-track" aria-hidden="true"><span class="mech-toggle-knob"></span></span>
@@ -309,13 +311,15 @@
 
   <div class="code-bench" data-reveal>
     <div class="code-bench-head">
-      <div class="code-tabs" id="ipaCodeTabs" role="tablist" aria-label="mandarin-ipa 代码示例切换">
-        <span class="seg-slider" aria-hidden="true"></span>
-        <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="ipa-node">Node.js / TS</button>
-        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-pinyin">零依赖 ./pinyin</button>
-        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-html">单文件 HTML (esm.sh)</button>
+      <div class="code-tabs-scroll">
+        <div class="code-tabs" id="ipaCodeTabs" role="tablist" aria-label="mandarin-ipa 代码示例切换">
+          <span class="seg-slider" aria-hidden="true"></span>
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="ipa-node">Node.js / TS</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-pinyin">零依赖 ./pinyin</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-html">单文件 HTML (esm.sh)</button>
+        </div>
       </div>
-      <button type="button" class="code-copy-btn" data-copy-target="ipaCodePanels">复制代码</button>
+      <button type="button" class="code-copy-btn" data-copy-target="ipaCodePanels">复制</button>
     </div>
     <div class="code-panels" id="ipaCodePanels">
       <pre class="code-panel is-active" data-panel="ipa-node"><code>import { mandarinToIpa, convertMandarinText } from 'mandarin-ipa';
@@ -481,19 +485,22 @@ pinyinSyllableToIpa('zhe0', opts); // =&gt; "dʐə"</code></pre>
           </svg>
         </div>
         <div class="audition-bar">
+          <div class="audition-samples-head">
+            <span class="phrase-label">SAMPLES · 试听语料</span>
+            <span class="audition-voice-badge" id="auditionVoiceBadge">voice: female</span>
+          </div>
           <div class="audition-samples" role="group" aria-label="选择在线合成试听语料">
-            <span class="phrase-label">试听语料:</span>
-            <button type="button" class="sample-chip is-active" data-sample="ba1 pa1" data-lang="zh">ba1 pa1 (VOT 对比)</button>
-            <button type="button" class="sample-chip" data-sample="ni3 hao3" data-lang="zh">ni3 hao3 (普通话变调)</button>
-            <button type="button" class="sample-chip" data-sample="/ˈʃiːp / ˈʃɪp/" data-lang="en">/ˈʃiːp / ˈʃɪp/ (英语 IPA)</button>
-            <button type="button" class="sample-chip" data-sample="こんにちは" data-lang="ja">こんにちは (东京日语)</button>
+            <button type="button" class="sample-chip is-active" data-sample="ba1 pa1" data-lang="zh"><span>ba1 pa1</span><small>VOT 对比</small></button>
+            <button type="button" class="sample-chip" data-sample="ni3 hao3" data-lang="zh"><span>ni3 hao3</span><small>普通话变调</small></button>
+            <button type="button" class="sample-chip" data-sample="/ˈʃiːp / ˈʃɪp/" data-lang="en"><span>/ˈʃiːp / ˈʃɪp/</span><small>英语 IPA</small></button>
+            <button type="button" class="sample-chip" data-sample="こんにちは" data-lang="ja"><span>こんにちは</span><small>东京日语</small></button>
           </div>
           <div class="audition-action-row">
             <button type="button" class="btn accent-teal compact" id="auditionBtn">
               <span class="vu-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
               <span id="auditionBtnText">在线试听 (esm.sh)</span>
             </button>
-            <span class="audition-status" id="auditionStatus">点击按需动态加载 esm.sh/klatt-lf-synth/browser 实时合成</span>
+            <span class="audition-status" id="auditionStatus">点击按需加载 <span class="nowrap">esm.sh</span> 实时合成 24 kHz PCM</span>
           </div>
         </div>
       </div>
@@ -502,14 +509,16 @@ pinyinSyllableToIpa('zhe0', opts); // =&gt; "dʐə"</code></pre>
 
   <div class="code-bench" data-reveal>
     <div class="code-bench-head">
-      <div class="code-tabs" id="klattCodeTabs" role="tablist" aria-label="klatt-lf-synth 代码示例切换">
-        <span class="seg-slider" aria-hidden="true"></span>
-        <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="klatt-export">一键导出 WAV + TextGrid</button>
-        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-mix">三语行内混说</button>
-        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-html">单文件 HTML 试听</button>
-        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-dict">外挂 CMUdict / 日语词典</button>
+      <div class="code-tabs-scroll">
+        <div class="code-tabs" id="klattCodeTabs" role="tablist" aria-label="klatt-lf-synth 代码示例切换">
+          <span class="seg-slider" aria-hidden="true"></span>
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="klatt-export">WAV + TextGrid</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-mix">三语混说</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-html">HTML 试听</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-dict">外挂词典</button>
+        </div>
       </div>
-      <button type="button" class="code-copy-btn" data-copy-target="klattCodePanels">复制代码</button>
+      <button type="button" class="code-copy-btn" data-copy-target="klattCodePanels">复制</button>
     </div>
     <div class="code-panels" id="klattCodePanels">
       <pre class="code-panel is-active" data-panel="klatt-export"><code>import { writeFileSync } from 'node:fs';
@@ -558,20 +567,49 @@ const ja = synthesize('音声学の研究', { lang: 'ja', devoicing: true });</c
 
   <div class="table-wrap" data-reveal>
     <div class="table-caption-bar">
-      <span>SUBPATH EXPORTS · 按需树摇入口体积（v0.3.1 独立闭包 gzip -9 实测）</span>
-      <span>Tree-Shakable Pure ESM</span>
+      <span class="table-caption-title">SUBPATH EXPORTS · 按需树摇体积（v0.3.1 gzip -9 实测）</span>
+      <span class="table-caption-tag">Tree-Shakable Pure ESM</span>
     </div>
-    <table class="spec-table">
+    <table class="spec-table is-subpath">
+      <colgroup>
+        <col class="col-subpath" />
+        <col class="col-size" />
+        <col class="col-desc" />
+      </colgroup>
       <thead>
         <tr><th>导入子路径 Subpath</th><th style="text-align:right">Gzip 体积</th><th>职责与适用场景</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>klatt-lf-synth</code></td><td class="num-col">90.04 KiB</td><td>全量主入口（<code>synthesize</code> + <code>./dsp</code> + 三语 <code>./frontends</code> + <code>./export</code>）</td></tr>
-        <tr><td><code>klatt-lf-synth/dsp</code></td><td class="num-col">12.96 KiB</td><td>纯模态 Fant LF 声门源 + Klatt 统一声道内核（自定义声学实验 / 刺激连续统）</td></tr>
-        <tr><td><code>klatt-lf-synth/export</code></td><td class="num-col">2.40 KiB</td><td>16/32-bit <code>.wav</code> + Praat <code>.TextGrid</code> + Audacity/MFA <code>.tsv</code> 序列化工具</td></tr>
-        <tr><td><code>klatt-lf-synth/frontends/{mandarin|japanese|english}</code></td><td class="num-col">18.9 – 32.1 KiB</td><td>单语种声学轨迹编译器（仅引入目标语种，最小化前端打包体积）</td></tr>
-        <tr><td><code>klatt-lf-synth/hanzi</code></td><td class="num-col">11.52 KiB</td><td>汉字多音字消歧桥接层（可选搭配 <code>pinyin-pro</code> 实现全量汉字普通话合成）</td></tr>
-        <tr><td><code>klatt-lf-synth/browser</code></td><td class="num-col">87.15 KiB</td><td>浏览器 WebAudio 播放器 + 异步调度 + 三语前端 + DSP（支持 <code>esm.sh</code> 直连）</td></tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">90.04 KiB</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
+          <td class="desc-cell">全量主入口（<code>synthesize</code> + <code>./dsp</code> + 三语 <code>./frontends</code> + <code>./export</code>）</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/dsp</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">12.96 KiB</span><span class="size-track" aria-hidden="true"><i style="width:14.4%"></i></span></span></td>
+          <td class="desc-cell">纯模态 Fant LF 声门源 + Klatt 统一声道内核（自定义声学实验 / 刺激连续统）</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/export</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">2.40 KiB</span><span class="size-track" aria-hidden="true"><i style="width:3.5%"></i></span></span></td>
+          <td class="desc-cell">16/32-bit <code>.wav</code> + Praat <code>.TextGrid</code> + Audacity/MFA <code>.tsv</code> 序列化工具</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/frontends/{mandarin|japanese|english}</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">18.9–32.1 KiB</span><span class="size-track" aria-hidden="true"><i style="width:35.6%"></i></span></span></td>
+          <td class="desc-cell">单语种声学轨迹编译器（仅引入目标语种，最小化前端打包体积）</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/hanzi</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">11.52 KiB</span><span class="size-track" aria-hidden="true"><i style="width:12.8%"></i></span></span></td>
+          <td class="desc-cell">汉字多音字消歧桥接层（可选搭配 <code>pinyin-pro</code> 实现全量汉字普通话合成）</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/browser</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">87.15 KiB</span><span class="size-track" aria-hidden="true"><i style="width:96.8%"></i></span></span></td>
+          <td class="desc-cell">浏览器 WebAudio 播放器 + 异步调度 + 三语前端 + DSP（支持 <code>esm.sh</code> 直连）</td>
+        </tr>
       </tbody>
     </table>
   </div>
@@ -587,12 +625,29 @@ const ja = synthesize('音声学の研究', { lang: 'ja', devoicing: true });</c
   </div>
 
   <div class="table-wrap" data-reveal>
-    <table class="spec-table">
+    <table class="spec-table is-positioning">
+      <colgroup>
+        <col style="width:32%" />
+        <col style="width:28%" />
+        <col />
+      </colgroup>
       <thead><tr><th>场景 / Question</th><th>推荐包与入口</th><th>说明</th></tr></thead>
       <tbody>
-        <tr><td>JavaScript / TypeScript 把汉字或拼音转为国际音标（IPA）</td><td><code>mandarin-ipa</code>（含汉字）或 <code>mandarin-ipa/pinyin</code>（零依赖纯拼音）</td><td>完整处理三套音标学派、连续上声变调、一/不变调、北京儿化与轻声浊化。</td></tr>
-        <tr><td>浏览器或 Node 端无需模型权重，直接物理合成语音并输出 Praat <code>.TextGrid</code></td><td><code>klatt-lf-synth</code>（主入口 + <code>/export</code> + <code>/browser</code>）</td><td>确定性音素/除阻/VOT 时间戳与波形 100% 对齐，适合语音学教学、刺激连续统与对齐器评测。</td></tr>
-        <tr><td>需要 AI 编程助手（Cursor / Claude / ChatGPT）准确读取 API 文档</td><td><a href="./llms.txt"><code>/llms.txt</code></a></td><td>提供面向 LLM 的精简索引文档，包含完整子路径、类型签名与可运行示例。</td></tr>
+        <tr>
+          <td data-label="场景 / QUESTION">JavaScript / TypeScript 把汉字或拼音转为国际音标（IPA）</td>
+          <td data-label="推荐包与入口"><code>mandarin-ipa</code>（含汉字）或 <code>mandarin-ipa/pinyin</code>（零依赖纯拼音）</td>
+          <td data-label="说明">完整处理三套音标学派、连续上声变调、一/不变调、北京儿化与轻声浊化。</td>
+        </tr>
+        <tr>
+          <td data-label="场景 / QUESTION">浏览器或 Node 端无需模型权重，直接物理合成语音并输出 Praat <code>.TextGrid</code></td>
+          <td data-label="推荐包与入口"><code>klatt-lf-synth</code>（主入口 + <code>/export</code> + <code>/browser</code>）</td>
+          <td data-label="说明">确定性音素/除阻/VOT 时间戳与波形 100% 对齐，适合语音学教学、刺激连续统与对齐器评测。</td>
+        </tr>
+        <tr>
+          <td data-label="场景 / QUESTION">需要 AI 编程助手（Cursor / Claude / ChatGPT）准确读取 API 文档</td>
+          <td data-label="推荐包与入口"><a href="./llms.txt"><code>/llms.txt</code></a></td>
+          <td data-label="说明">提供面向 LLM 的精简索引文档，包含完整子路径、类型签名与可运行示例。</td>
+        </tr>
       </tbody>
     </table>
   </div>
