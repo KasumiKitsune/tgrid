@@ -5,6 +5,17 @@ import { MANDARIN_NEUTRAL_TONE_WORDS } from './builtinHanzi.js';
 import type { DecomposedFinal, HanziResolverFn, MandarinInputLike, MandarinNumberSyllable, MandarinParseOptions, ParsedPinyinToken } from './types.js';
 export { MANDARIN_NEUTRAL_TONE_WORDS };
 export declare function formatMarkedPinyin(base: string, tone: number): string;
+export declare const MANDARIN_BRIDGE_FUNC_HANZI: ReadonlySet<string>;
+export declare const MANDARIN_MODAL_PARTICLE_HANZI: ReadonlySet<string>;
+export interface MandarinProsodicSyntaxInfo {
+    readonly sylIdxInPhrase: number;
+    readonly phraseSylCount: number;
+    readonly senseBoundaryStrength: 0 | 1 | 2;
+    readonly isVerbBridgeBeforeBoundary: boolean;
+    readonly isLightBridgeFunc: boolean;
+    readonly isFinalModalParticle: boolean;
+}
+export declare function classifyMandarinProsodicSyntax(tokens: readonly ParsedPinyinToken[]): Map<ParsedPinyinToken, MandarinProsodicSyntaxInfo>;
 export declare function convertArabicNumberToMandarin(numStr: string, options?: {
     isYear?: boolean;
 }): MandarinNumberSyllable[];

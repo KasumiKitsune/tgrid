@@ -1,6 +1,7 @@
 /**
  * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & Streaming-Block
- * 4x Oversampled Fant LF Glottal Source with Silent-Span Fast-Path
+ * 4x Oversampled GCI-Phase-Locked Hybrid Fant LF + Mucosal Residual Glottal Source
+ * with C^infinity Physiological 1/f Laryngeal Micro-Flutter
  */
 import type { GlottalSourceOutput, GlottalSourceParams } from './types.js';
 export declare function createPrng(seed?: number): () => number;
@@ -34,4 +35,4 @@ export interface LfCycleParams {
 }
 export declare function solveLfCycleParams(rd: number): LfCycleParams;
 export declare function designLowpassSincFIR(taps: number, cutoffNorm: number): Float64Array;
-export declare function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, oversample, seed, }: GlottalSourceParams): GlottalSourceOutput;
+export declare function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, oversample, seed, voicePrint, isSinging, }: GlottalSourceParams): GlottalSourceOutput;

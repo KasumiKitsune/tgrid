@@ -203,6 +203,32 @@ export function compileIpaFromTokens(tokens, overrides = {}) {
     let cursor = leadSil;
     const planned = [];
     const schedule = [];
+    // Pre-compute phrase syllable counts & positions for multi-syllable (phraseSylCount >= 3) rhythm elasticity
+    const phrasePosByTokenIdx = new Map();
+    {
+        let runIndices = [];
+        const flushRun = (endsWithQuestion) => {
+            const cnt = runIndices.length;
+            for (let k = 0; k < cnt; k++) {
+                phrasePosByTokenIdx.set(runIndices[k], {
+                    phraseSylCount: cnt,
+                    sylIdxInPhrase: k,
+                    endsWithQuestion,
+                });
+            }
+            runIndices = [];
+        };
+        for (let i = 0; i < tokens.length; i++) {
+            const tk = tokens[i];
+            if (tk.kind === 'pause') {
+                flushRun(tk.boundary === 'question');
+            }
+            else {
+                runIndices.push(i);
+            }
+        }
+        flushRun(false);
+    }
     for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
         const tok = tokens[tIdx];
         if (tok.kind === 'pause') {
@@ -389,6 +415,27 @@ export function compileIpaFromTokens(tokens, overrides = {}) {
         }
         if (isPhraseFinal) {
             rawVocalicSec *= isChecked ? 1.06 : isNeutral ? 1.05 : 1.18; // Phrase-final 1.18x
+        }
+        else {
+            const pMeta = phrasePosByTokenIdx.get(tIdx);
+            if (pMeta &&
+                pMeta.phraseSylCount >= 3 &&
+                tok.stress === 0 &&
+                !isChecked &&
+                !isNeutral) {
+                // Disyllabic foot micro-elasticity (±8%) on unstressed non-final syllables in 3+ syllable phrases
+                const idxInPhr = pMeta.sylIdxInPhrase;
+                const nPhr = pMeta.phraseSylCount;
+                const isPenultimateWeak = idxInPhr === nPhr - 2 && nPhr >= 4;
+                const footElasticMul = isPenultimateWeak
+                    ? 0.92
+                    : idxInPhr === 0
+                        ? 1.05
+                        : idxInPhr % 2 === 1
+                            ? 1.07
+                            : 0.93;
+                rawVocalicSec *= footElasticMul;
+            }
         }
         const minVocalicSec = isChecked ? 0.036 : isNeutral ? 0.040 : 0.046;
         const totalVocalicDur = Math.max(minVocalicSec, rawVocalicSec * vowelSpeedMul);
@@ -1556,7 +1603,15 @@ export function compileIpaFromTokens(tokens, overrides = {}) {
             const f0Inst = clamp(pr.f0Hz * Math.pow(2.0, cf0St / 12.0), 48.0, 960.0);
             const vs = sampleBaseVocalicAt(tt);
             // Smooth amplitude envelope across onset rise, steady body, and coda/phrase exit
-            let envAv = 0.84 * pr.ampMul;
+            const pMetaVoc = phrasePosByTokenIdx.get(pSyl.tokenIndex);
+            const intraExhaleMul = pMetaVoc &&
+                pMetaVoc.phraseSylCount >= 3 &&
+                pSyl.isPhraseFinal &&
+                !pMetaVoc.endsWithQuestion &&
+                u > 0.35
+                ? 1.0 - 0.10 * cosSmooth((u - 0.35) / 0.65)
+                : 1.0;
+            let envAv = 0.84 * pr.ampMul * intraExhaleMul;
             if (dtFromOnset < 0.016 && (!lastOnsetSpec || !lastOnsetSpec.voiced)) {
                 envAv *= 0.42 + 0.58 * cosSmooth(dtFromOnset / 0.016);
             }

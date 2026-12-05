@@ -1042,6 +1042,18 @@ export const ENGLISH_LEXICON = nullProtoStringMap({
     obvious: 'AA1 B V IY0 AX0 S',
     previous: 'P R IY1 V IY0 AX0 S',
     true: 'T R UW1',
+    blue: 'B L UW1',
+    clue: 'K L UW1',
+    glue: 'G L UW1',
+    due: 'D UW1',
+    cue: 'K Y UW1',
+    hue: 'HH Y UW1',
+    statue: 'S T AE1 CH UW0',
+    rescue: 'R EH1 S K Y UW0',
+    argue: 'AA1 R G Y UW0',
+    continue: 'K AX0 N T IH1 N Y UW0',
+    avenue: 'AE1 V AX0 N UW2',
+    vague: 'V EY1 G',
     truly: 'T R UW1 L IY0',
     believe: 'B IH0 L IY1 V',
     receive: 'R IH0 S IY1 V',
@@ -1049,7 +1061,6 @@ export const ENGLISH_LEXICON = nullProtoStringMap({
     understand: 'AH2 N D AXR0 S T AE1 N D',
     remember: 'R IH0 M EH1 M B AXR0',
     consider: 'K AH0 N S IH1 D AXR0',
-    continue: 'K AH0 N T IH1 N Y UW0',
     become: 'B IH0 K AH1 M',
     became: 'B IH0 K EY1 M',
     bring: 'B R IH1 NG',
@@ -1465,6 +1476,8 @@ const DIGRAPHS = [
     { pat: 'ee', phones: ['IY1'] },
     { pat: 'ea', phones: ['IY1'] },
     { pat: 'oo', phones: ['UW1'] },
+    { pat: 'ew', phones: ['UW1'] },
+    { pat: 'ue', phones: ['UW1'], allowSilentEOverlap: true },
     { pat: 'ai', phones: ['EY1'] },
     { pat: 'ay', phones: ['EY1'] },
     { pat: 'oa', phones: ['OW1'] },
@@ -1797,6 +1810,8 @@ export function fallbackEnglishWordToArpabet(rawWord, depth = 0) {
         !cleanW.endsWith('ee') &&
         !cleanW.endsWith('ie') &&
         !cleanW.endsWith('ye') &&
+        !(cleanW.endsWith('ue') && !/[aeiouy][gq]ue$/.test(cleanW)) &&
+        !cleanW.endsWith('oe') &&
         /[aeiouy]/.test(cleanW.slice(0, -1));
     const hasMagicE = !hasSyllabicLe &&
         !hasAngeEnding &&

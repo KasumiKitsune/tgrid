@@ -13,11 +13,27 @@
 
 import {
   DEFAULT_PRINCIPLES,
+  STUDIO_VOICE_PRINTS,
+  extractVoicePrint,
+  resolveVoicePrint,
+  adaptVoicePrintCompileOverrides,
   synthesizeFromPlan,
+  type ExtractVoicePrintOptions,
   type SynthesisCurves,
   type SynthesisPlan,
   type SynthesizePlanOptions,
+  type VoicePrint,
+  type VoiceSliceInput,
 } from './dsp.js';
+
+export {
+  STUDIO_VOICE_PRINTS,
+  extractVoicePrint,
+  resolveVoicePrint,
+  type ExtractVoicePrintOptions,
+  type VoicePrint,
+  type VoiceSliceInput,
+};
 import {
   compileMultilingualUtterance,
   type MultilingualCompileInput,
@@ -361,17 +377,31 @@ function runMainThreadAsync(
   overrides: MultilingualCompileOverrides,
   options: Required<Pick<SynthesizePlanOptions, 'sampleRate' | 'oversample'>> & {
     principles: typeof DEFAULT_PRINCIPLES;
+    voicePrint?: VoicePrint | false | null;
+    voiceSlice?: VoiceSliceInput | null;
+    isSinging?: boolean;
     maxDurationSec?: number;
   }
 ): Promise<AsyncSynthesisResult> {
   return new Promise<AsyncSynthesisResult>((resolve, reject) => {
     setTimeout(() => {
       try {
-        const compiled = compileMultilingualUtterance(input, overrides);
+        const customVpSource = options.voicePrint !== undefined ? options.voicePrint : options.voiceSlice;
+        const adapted = adaptVoicePrintCompileOverrides(overrides, customVpSource);
+        const effOverrides: MultilingualCompileOverrides = {
+          ...overrides,
+          ...(adapted.voice !== undefined ? { voice: adapted.voice } : {}),
+          ...(adapted.f0Scale !== undefined ? { f0Scale: adapted.f0Scale } : {}),
+          ...(adapted.vtScale !== undefined ? { vtScale: adapted.vtScale } : {}),
+        };
+        const compiled = compileMultilingualUtterance(input, effOverrides);
         const synth = synthesizeFromPlan(compiled.plan, {
           sampleRate: options.sampleRate ?? 24000,
           oversample: options.oversample ?? 4,
           principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+          voicePrint: adapted.resolvedVoicePrint !== undefined ? adapted.resolvedVoicePrint : options.voicePrint,
+          voiceSlice: adapted.resolvedVoicePrint !== undefined ? undefined : options.voiceSlice,
+          isSinging: options.isSinging,
           maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
         });
         resolve({
@@ -400,6 +430,9 @@ export function synthesizeAsync(
     sampleRate: options.sampleRate ?? 24000,
     oversample: options.oversample ?? 4,
     principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+    voicePrint: options.voicePrint,
+    voiceSlice: options.voiceSlice,
+    isSinging: options.isSinging,
     maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
   };
 
@@ -443,11 +476,23 @@ export function synthesizeIpaAsync(
   return new Promise<AsyncIpaSynthesisResult>((resolve, reject) => {
     setTimeout(() => {
       try {
-        const compiled = compileIpaUtterance(input, optionsOrOverrides);
+        const customVpSource =
+          mergedPlanOpts.voicePrint !== undefined ? mergedPlanOpts.voicePrint : mergedPlanOpts.voiceSlice;
+        const adapted = adaptVoicePrintCompileOverrides(optionsOrOverrides, customVpSource);
+        const effIpaOpts: IpaCompileOverrides = {
+          ...optionsOrOverrides,
+          ...(adapted.voice !== undefined ? { voice: adapted.voice } : {}),
+          ...(optionsOrOverrides.f0 === undefined && adapted.f0Hz !== undefined ? { f0: adapted.f0Hz } : {}),
+          ...(adapted.vtScale !== undefined ? { vtScale: adapted.vtScale } : {}),
+        };
+        const compiled = compileIpaUtterance(input, effIpaOpts);
         const rendered = synthesizeFromPlan(compiled.plan, {
           sampleRate: mergedPlanOpts.sampleRate ?? 24000,
           oversample: mergedPlanOpts.oversample,
           principles: mergedPlanOpts.principles,
+          voicePrint: adapted.resolvedVoicePrint !== undefined ? adapted.resolvedVoicePrint : mergedPlanOpts.voicePrint,
+          voiceSlice: adapted.resolvedVoicePrint !== undefined ? undefined : mergedPlanOpts.voiceSlice,
+          isSinging: mergedPlanOpts.isSinging,
           maxDurationSec: mergedPlanOpts.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
         });
         resolve({
@@ -498,6 +543,9 @@ export function singAsync(
           sampleRate: options.sampleRate ?? 24000,
           oversample: options.oversample,
           principles: options.principles,
+          voicePrint: options.voicePrint,
+          voiceSlice: options.voiceSlice,
+          isSinging: options.isSinging ?? true,
           maxDurationSec: options.maxDurationSec ?? MAX_SING_DURATION_SEC,
         });
         resolve({

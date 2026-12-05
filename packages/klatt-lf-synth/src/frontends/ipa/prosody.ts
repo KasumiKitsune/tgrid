@@ -180,20 +180,40 @@ function computeDeclinationSt(
   return -totalDrop * (Math.log(1.0 + 2.2 * u) / Math.log(3.2));
 }
 
+function evalIpaBreathGroupArch(
+  uPhr: number,
+  endsWithQuestion: boolean,
+  isContinuationPhrase: boolean
+): number {
+  const cu = clamp(uPhr, 0.0, 1.0);
+  const peakU = 0.36;
+  const startVal = 0.96;
+  const peakVal = 1.075;
+  const endVal = endsWithQuestion ? 1.00 : isContinuationPhrase ? 0.93 : 0.885;
+  if (cu <= peakU) {
+    const w = 0.5 - 0.5 * Math.cos(Math.PI * (cu / peakU));
+    return startVal + (peakVal - startVal) * w;
+  }
+  const w = 0.5 - 0.5 * Math.cos(Math.PI * ((cu - peakU) / (1.0 - peakU)));
+  return peakVal + (endVal - peakVal) * w;
+}
+
 function computeCovariationSample(
   t: number,
   semitones: number,
   f0Ref: number,
   isNeutral: boolean,
   phraseTailFactor: number,
-  isPrimaryStressAccent: boolean = false
+  isPrimaryStressAccent: boolean = false,
+  effortTiltBiasDb: number = 0.0,
+  effortRdBias: number = 0.0
 ): IpaProsodySample {
   const f0Hz = f0Ref * Math.pow(2.0, semitones / 12.0);
 
   // Fant LF Rd covariation: tenser/lower Rd on high tones, laxer/higher Rd on low/neutral/final
   const rdFromPitch = semitones >= 0.0 ? -0.048 * semitones : -0.055 * semitones;
   const rdDelta = clamp(
-    rdFromPitch + (isNeutral ? 0.18 : 0.0) + phraseTailFactor * 0.12,
+    rdFromPitch + (isNeutral ? 0.18 : 0.0) + phraseTailFactor * 0.12 + effortRdBias,
     -0.35,
     0.55
   );
@@ -208,7 +228,7 @@ function computeCovariationSample(
       : 3.6 * clamp(-semitones / 6.0, 0.0, 1.0);
   const tiltTailGain = isPrimaryStressAccent ? 0.55 : 1.6;
   const tiltDb = clamp(
-    tiltFromPitch + (isNeutral ? 1.4 : 0.0) + phraseTailFactor * tiltTailGain,
+    tiltFromPitch + (isNeutral ? 1.4 : 0.0) + phraseTailFactor * tiltTailGain + effortTiltBiasDb,
     -2.4,
     5.2
   );
@@ -568,6 +588,34 @@ export function buildIpaProsodyPlan(
         }
       }
 
+      const phraseSylCount = phrase.entries.length;
+      if (phraseSylCount >= 3) {
+        const uSylCenter = idx / Math.max(1, phraseSylCount - 1);
+        const sylArch = evalIpaBreathGroupArch(
+          uSylCenter,
+          phrase.endsWithQuestion,
+          isContinuationPhrase
+        );
+        // Post-downstep tail softening in non-tonal pitch-accent runs (e.g. /saꜜkɯɾa/)
+        const postAccentDropMul =
+          !phrase.hasLexicalTone && anyDownstepInPhrase && registerOffsetSt < -0.5 ? 0.92 : 1.0;
+        // Relax utterance-final unmarked Romance baseline so 3+ syl declarative phrases exhale smoothly into 0.88..0.92
+        const finalExhaleUnmarkedMul =
+          !phrase.hasLexicalTone &&
+          !anyDownstepInPhrase &&
+          !anyStressInPhrase &&
+          isPhraseFinal &&
+          !phrase.endsWithQuestion &&
+          !isContinuationPhrase
+            ? 0.945
+            : 1.0;
+        amplitudeMul = clamp(
+          amplitudeMul * sylArch * postAccentDropMul * finalExhaleUnmarkedMul,
+          0.68,
+          1.22
+        );
+      }
+
       // Initialize phrase-initial qTA state smoothly at initial target with zero velocity
       if (qtaState === null) {
         qtaState = { y: stages[0]!.t0Target, v: 0.0 };
@@ -610,13 +658,33 @@ export function buildIpaProsodyPlan(
             ? clamp((uSyl - 0.35) / 0.65, 0.0, 1.0) * (isContinuationPhrase ? 0.35 : 1.0)
             : 0.0;
 
+        let effortTiltBiasDb = 0.0;
+        let effortRdBias = 0.0;
+        if (phraseSylCount >= 3) {
+          const uPhrInst = clamp((idx + uSyl) / phraseSylCount, 0.0, 1.0);
+          const instArch = evalIpaBreathGroupArch(
+            uPhrInst,
+            phrase.endsWithQuestion,
+            isContinuationPhrase
+          );
+          const effortDb = 20.0 * Math.log10(Math.max(0.70, instArch));
+          const exhaleTail =
+            !phrase.endsWithQuestion && !isContinuationPhrase && uPhrInst > 0.70
+              ? 0.5 - 0.5 * Math.cos(Math.PI * ((uPhrInst - 0.70) / 0.30))
+              : 0.0;
+          effortTiltBiasDb = clamp(-0.52 * effortDb + 0.85 * exhaleTail, -0.55, 1.35);
+          effortRdBias = clamp(-0.020 * effortDb + 0.045 * exhaleTail, -0.025, 0.055);
+        }
+
         const samp = computeCovariationSample(
           t,
           stState.y,
           f0Ref,
           isNeutral,
           phraseTailFactor,
-          isPrimaryStressAccent
+          isPrimaryStressAccent,
+          effortTiltBiasDb,
+          effortRdBias
         );
         samples.push(samp);
         f0Sum += samp.f0Hz;

@@ -96,6 +96,7 @@ function buildFujisakiPhraseModels(tokens) {
         const baseFloorSt = isSentence ? -3.45 : -3.15;
         const phraseAmpSt = isSentence ? 1.85 : totalMoras >= 4 ? 1.25 : 0.65;
         const commands = [];
+        const apMeta = new Map();
         let apMoraStart = 0;
         for (let apIdx = 0; apIdx < aps.length; apIdx++) {
             const ap = aps[apIdx];
@@ -111,6 +112,19 @@ function buildFujisakiPhraseModels(tokens) {
             const hasStar = flatPitches.includes('H*');
             const starIdx = flatPitches.indexOf('H*');
             const firstHighIdx = flatPitches.findIndex((p) => p === 'H' || p === 'H*');
+            const metaItem = {
+                apIdx,
+                apCount: aps.length,
+                apStartMora: apMoraStart,
+                apMoras,
+                hasStar,
+                starMoraInAp: starIdx,
+                firstHighMoraInAp: firstHighIdx,
+                dsLevel,
+            };
+            for (const sy of ap) {
+                apMeta.set(sy, metaItem);
+            }
             if (firstHighIdx >= 0) {
                 // Accent command onset:
                 // Atamadaka (firstHighIdx === 0) starts early so mora 1 is at full peak;
@@ -154,12 +168,88 @@ function buildFujisakiPhraseModels(tokens) {
             betaMora,
             commands,
             sylStartMora,
+            apMeta,
         };
         for (const sy of phr) {
             map.set(sy, model);
         }
     }
     return map;
+}
+function evalJapaneseSubglottalEnvelope(sy, u, phraseModel) {
+    if (!phraseModel || phraseModel.totalMoras < 3) {
+        return { gainMul: 1.0, tiltAddDb: 0.0, rdAdd: 0.0, isPostNuclearTail: false };
+    }
+    const cu = clamp(u, 0.0, 1.0);
+    const vowelMoras = sy.long ? 2 : 1;
+    const gemOffset = sy.geminate ? 1.0 : 0.0;
+    const localMora = gemOffset + cu * vowelMoras;
+    const mStart = phraseModel.sylStartMora.get(sy) ?? 0;
+    const m = mStart + localMora;
+    const uPhr = clamp(m / Math.max(1, phraseModel.totalMoras), 0.0, 1.0);
+    // Breath-group subglottal pressure arch across multi-mora connected phrase
+    let phraseArch = 1.0;
+    if (!sy.isQuestionFinal) {
+        const peakU = 0.34;
+        const startVal = phraseModel.totalMoras >= 5 ? 0.965 : 0.985;
+        const peakVal = phraseModel.totalMoras >= 5 ? 1.045 : 1.025;
+        const endVal = phraseModel.isSentence ? 0.90 : 0.945;
+        if (uPhr <= peakU) {
+            phraseArch = startVal + (peakVal - startVal) * cosSmooth(uPhr / peakU);
+        }
+        else {
+            phraseArch = peakVal + (endVal - peakVal) * cosSmooth((uPhr - peakU) / (1.0 - peakU));
+        }
+    }
+    const vowelPitches = sy.geminate ? sy.moraPitches.slice(1) : sy.moraPitches;
+    const lastPitch = vowelPitches[vowelPitches.length - 1] ?? 'L';
+    const curVowelMoraIdx = vowelPitches.length > 1 && cu >= 0.5 ? 1 : 0;
+    const curPitch = vowelPitches[curVowelMoraIdx] ?? lastPitch;
+    const meta = phraseModel.apMeta.get(sy);
+    let apDb = 0.0;
+    let tiltAddDb = 0.0;
+    let rdAdd = 0.0;
+    let isPostNuclearTail = false;
+    if (meta) {
+        const mInAp = m - meta.apStartMora;
+        if (meta.hasStar && meta.starMoraInAp >= 0) {
+            if (curPitch === 'H*' || mInAp <= meta.starMoraInAp + 0.48) {
+                // Cohesive bright glottal support along rising/high span up to accent nucleus (`ꜜ`)
+                apDb = curPitch === 'H*' ? 0.38 : curPitch === 'H' ? 0.24 : -0.10;
+                tiltAddDb = curPitch === 'H*' ? -0.22 : curPitch === 'H' ? -0.14 : 0.0;
+                rdAdd = -0.008;
+            }
+            else if (curPitch === 'L') {
+                // Post-nuclear unaccented L tail after `ꜜ`: gentle -1.35 ~ -1.70 dB drop & +1.15 dB warm tilt
+                isPostNuclearTail = true;
+                const postFrac = clamp((mInAp - meta.starMoraInAp - 0.32) / 1.15, 0.35, 1.0);
+                apDb = -(1.25 + 0.38 * postFrac);
+                tiltAddDb = 1.15 * (0.65 + 0.35 * postFrac);
+                rdAdd = 0.014 * postFrac;
+            }
+        }
+        else {
+            // Unaccented Heiban AP: soft initial L rise into cohesive H plateau + subtle catathesis softening
+            const dsSoftDb = meta.dsLevel >= 1 ? -0.45 * Math.min(2.0, meta.dsLevel) : 0.0;
+            if (curPitch === 'L' && mInAp < 0.95) {
+                apDb = -0.22 + dsSoftDb;
+                tiltAddDb = 0.20;
+            }
+            else {
+                const plateauRelax = clamp((mInAp - 1.2) / Math.max(1.5, meta.apMoras), 0.0, 1.0);
+                apDb = 0.22 - 0.34 * plateauRelax + dsSoftDb;
+                tiltAddDb = -0.12 + 0.28 * plateauRelax;
+            }
+        }
+    }
+    // Effort-coupled tail warmth on sentence-final exhalation
+    if (!sy.isQuestionFinal && phraseModel.isSentence && uPhr > 0.72) {
+        const tailU = cosSmooth((uPhr - 0.72) / 0.28);
+        tiltAddDb += 0.55 * tailU;
+        rdAdd += 0.010 * tailU;
+    }
+    const gainMul = clamp(phraseArch * dbToGain(apDb), 0.78, 1.07);
+    return { gainMul, tiltAddDb, rdAdd, isPostNuclearTail };
 }
 function evalJapanesePitchSt(sy, u, prevEndSt, phraseModel) {
     const cu = clamp(u, 0.0, 1.0);
@@ -220,30 +310,33 @@ function evalJapanesePitchSt(sy, u, prevEndSt, phraseModel) {
     //    - Fujisaki Accent Nucleus (`H*`): crisp harmonic brightening (-1.5 ~ -2.2 dB)
     //    - Catathesis Downstep (`downstepLevel >= 1`) & post-nuclear / phrase-final tail:
     //      warm, gentle positive spectral-tilt damping (+2.5 ~ +5.0 dB)
+    const subgEnv = evalJapaneseSubglottalEnvelope(sy, cu, phraseModel);
+    rdMod = clamp(rdMod + subgEnv.rdAdd, -0.04, 0.04);
     const ds = sy.downstepLevel ?? 0;
-    const isPostNuclearLowInWord = sy.wordAccent > 0 &&
-        curPitch === 'L' &&
-        (!sy.isApInitial || (sy.accentedMoraOffset >= 0 && (sy.geminate ? curVowelMoraIdx + 1 : curVowelMoraIdx) > sy.accentedMoraOffset));
+    const isPostNuclearLowInWord = subgEnv.isPostNuclearTail ||
+        (sy.wordAccent > 0 &&
+            curPitch === 'L' &&
+            (!sy.isApInitial || (sy.accentedMoraOffset >= 0 && (sy.geminate ? curVowelMoraIdx + 1 : curVowelMoraIdx) > sy.accentedMoraOffset)));
     let tiltDb;
     if (curPitch === 'H*') {
         const arch = 0.82 + 0.18 * Math.sin(Math.PI * cu);
         const basePeak = ds >= 1.0 ? -1.68 : -2.02;
-        tiltDb = basePeak * arch;
+        tiltDb = basePeak * arch + subgEnv.tiltAddDb;
     }
     else if (curPitch === 'H') {
         if (ds >= 1.0) {
-            tiltDb = 2.65 + 0.55 * Math.min(2.0, ds - 1.0);
+            tiltDb = 2.65 + 0.55 * Math.min(2.0, ds - 1.0) + subgEnv.tiltAddDb * 0.4;
         }
         else {
-            tiltDb = -0.68;
+            tiltDb = -0.68 + subgEnv.tiltAddDb;
         }
     }
     else {
         if (ds >= 1.0 || isPostNuclearLowInWord) {
-            tiltDb = 2.75 + 0.65 * Math.min(2.0, ds) + (isPostNuclearLowInWord ? 0.35 : 0.0);
+            tiltDb = 2.15 + 0.60 * Math.min(2.0, ds) + (isPostNuclearLowInWord ? 0.45 : 0.0) + subgEnv.tiltAddDb * 0.65;
         }
         else {
-            tiltDb = 0.75 * (1.0 - 0.50 * cu);
+            tiltDb = 0.75 * (1.0 - 0.50 * cu) + subgEnv.tiltAddDb;
         }
     }
     if (sy.isQuestionFinal) {
@@ -650,7 +743,8 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                     nextTok.cons === 'dz' ||
                     nextTok.cons === 'dʑ'));
             const nextAfterNForm = nextTok ? getSyllableInitialTargetFormants(nextTok) : nasForm;
-            const coreNasAv = nasInfo.phoneLabel === 'ɰ̃' ? 0.60 : 0.70;
+            const nasSubg = evalJapaneseSubglottalEnvelope(tok, 0.5, phrModel);
+            const coreNasAv = (nasInfo.phoneLabel === 'ɰ̃' ? 0.60 : 0.70) * nasSubg.gainMul;
             if (prevEndedVoiced) {
                 const entryAv = clamp(0.38 * (prevEndAv > 0.2 ? prevEndAv : 0.64) + 0.62 * coreNasAv, 0.52, 0.70);
                 pushKnot(tStart + Math.min(0.008, nDur * 0.20), {
@@ -855,7 +949,9 @@ export function compileJapaneseUtterance(input, overrides = {}) {
         const tcOnset = evalJapanesePitchSt(tok, 0.0, prevEndSt, phrModel);
         const f0Onset = f0FromSt(tcOnset.st);
         const hasAccentStar = tok.moraPitches.includes('H*');
-        const avPeak = hasAccentStar ? 0.95 : tok.isPhraseFinal ? 0.88 : 0.91;
+        const sylSubgMid = evalJapaneseSubglottalEnvelope(tok, 0.45, phrModel);
+        const rawJaAvPeak = hasAccentStar ? 0.95 : tok.isPhraseFinal ? 0.88 : 0.91;
+        const avPeak = clamp(rawJaAvPeak * sylSubgMid.gainMul, 0.70, 1.02);
         const medialConsScale = !tok.isPhraseInitial && phraseMoras >= 4 && !tok.geminate ? 0.86 : 1.0;
         const postDevoicedClScale = prevWasDevoiced && !tok.geminate ? 0.66 : 1.0;
         let tSylStart = cursor;
@@ -2411,7 +2507,13 @@ export function compileJapaneseUtterance(input, overrides = {}) {
                             (tok.isPhraseFinal ? 0.30 : needsCleanEnd ? 0.17 : 0.08) *
                                 Math.pow((frac - relaxStart) / (1.0 - relaxStart), 1.38)
                         : 1.0;
-                const avK = avOverride !== null ? avOverride : avPeak * rise * relax;
+                const subgK = evalJapaneseSubglottalEnvelope(tok, frac, phrModel);
+                const instSubgRatio = sylSubgMid.gainMul > 1e-4 ? subgK.gainMul / sylSubgMid.gainMul : 1.0;
+                const avK = avOverride !== null
+                    ? avOverride > 0.0
+                        ? avOverride * clamp(instSubgRatio, 0.88, 1.12)
+                        : 0.0
+                    : avPeak * instSubgRatio * rise * relax;
                 const bw1Hint = bwRelaxFrac > 0.01
                     ? bwBase[0] + bwRelaxFrac * (openGlotBw1Mid * 0.84 - bwBase[0])
                     : undefined;

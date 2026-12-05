@@ -6,6 +6,7 @@
  */
 
 import {
+  adaptVoicePrintCompileOverrides,
   synthesizeFromPlan,
   type SynthesisOutput,
   type SynthesizePlanOptions,
@@ -113,11 +114,22 @@ export function synthesizeIpa(
   input: IpaInputLike,
   options: SynthesizeIpaOptions = {}
 ): SynthesizeIpaResult {
-  const compiled = compileIpaUtterance(input, options);
+  const customVpSource = options.voicePrint !== undefined ? options.voicePrint : options.voiceSlice;
+  const adapted = adaptVoicePrintCompileOverrides(options, customVpSource);
+  const compileOpts: IpaCompileOverrides = {
+    ...options,
+    ...(adapted.voice !== undefined ? { voice: adapted.voice } : {}),
+    ...(options.f0 === undefined && adapted.f0Hz !== undefined ? { f0: adapted.f0Hz } : {}),
+    ...(adapted.vtScale !== undefined ? { vtScale: adapted.vtScale } : {}),
+  };
+  const compiled = compileIpaUtterance(input, compileOpts);
   const rendered = synthesizeFromPlan(compiled.plan, {
     sampleRate: options.sampleRate,
     oversample: options.oversample,
     principles: options.principles,
+    voicePrint: adapted.resolvedVoicePrint !== undefined ? adapted.resolvedVoicePrint : options.voicePrint,
+    voiceSlice: adapted.resolvedVoicePrint !== undefined ? undefined : options.voiceSlice,
+    isSinging: options.isSinging,
     maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
   });
   return {

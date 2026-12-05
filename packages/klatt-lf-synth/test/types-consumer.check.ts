@@ -1,8 +1,8 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.5.0`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.5.1`
  *
  * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
- * module resolution, and `verbatimModuleSyntax: true` across all 15 public subpaths.
+ * module resolution, and `verbatimModuleSyntax: true` across all 19 public subpaths.
  */
 
 import {
@@ -499,3 +499,36 @@ void ipaComp;
 void ipaSynth;
 void ipaWav;
 void resolveIpaVowelTarget;
+
+// v0.5.1 Realtime Acoustic VoicePrint & Slice Cloning consumer type check
+import {
+  STUDIO_VOICE_PRINTS,
+  VOICE_PRINT_BASE_SR,
+  VOICE_PRINT_RESIDUAL_LEN,
+  VOICE_PRINT_FIR_TAPS,
+  VOICE_PRINT_GCI_PHASE,
+  extractVoicePrint,
+  resolveVoicePrint,
+  adaptCavityFirToSampleRate,
+  adaptVoicePrintCompileOverrides,
+  type AdaptedVoicePrintCompileParams,
+  type VoicePrint,
+  type VoiceSliceInput,
+  type ExtractVoicePrintOptions,
+} from 'klatt-lf-synth/voiceprint';
+
+const vpSlice: VoiceSliceInput = { pcm: new Float32Array(24000), sampleRate: 24000 };
+const vpOpts: ExtractVoicePrintOptions = { id: 'custom', residualMix: 0.16, cavityMix: 1.0, flutterCents: 3.8 };
+const customVp: VoicePrint = extractVoicePrint(vpSlice.pcm, vpSlice.sampleRate, vpOpts);
+const resolvedVp: VoicePrint | null = resolveVoicePrint('female_warm', vpSlice);
+const adaptedFir: Float32Array = adaptCavityFirToSampleRate(STUDIO_VOICE_PRINTS.female.cavityFir64, VOICE_PRINT_BASE_SR, 48000);
+const clonedSpeech = synthesize('春风拂过江南水乡', { voice: 'female', voiceSlice: vpSlice, voicePrint: customVp });
+void VOICE_PRINT_RESIDUAL_LEN;
+void VOICE_PRINT_FIR_TAPS;
+void VOICE_PRINT_GCI_PHASE;
+void resolvedVp;
+void adaptedFir;
+void clonedSpeech;
+
+const adaptedParams: AdaptedVoicePrintCompileParams = adaptVoicePrintCompileOverrides({}, vpSlice);
+void adaptedParams;

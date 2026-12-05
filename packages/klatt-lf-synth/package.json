@@ -1,6 +1,6 @@
 {
   "name": "klatt-lf-synth",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Zero-dependency physical vocal-tract speech & singing synthesizer combining a 4x-oversampled Fant LF glottal source, normal-form complex-pole Klatt cascade/parallel resonators, P-Center/Saitou singing synthesis, Universal Tonal IPA (Chao 1-5 & X-SAMPA) direct synthesis, and millisecond-accurate ground-truth frontends for Mandarin, Japanese, and English.",
   "keywords": [
     "speech-synthesis",
@@ -59,6 +59,11 @@
       "types": "./dist/dsp.d.ts",
       "import": "./dist/dsp.js",
       "default": "./dist/dsp.js"
+    },
+    "./voiceprint": {
+      "types": "./dist/voiceprint.d.ts",
+      "import": "./dist/voiceprint.js",
+      "default": "./dist/voiceprint.js"
     },
     "./ipa": {
       "types": "./dist/ipa.d.ts",

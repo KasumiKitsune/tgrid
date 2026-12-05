@@ -12,5 +12,16 @@
  *    warm +2.5..+5.5 dB damping on unstressed schwa & declarative L-L% tails)
  */
 import type { EnglishPitchSample, ParsedEnglishToken } from './types.js';
+export interface EnglishSubglottalSample {
+    readonly gainMul: number;
+    readonly durMul: number;
+    readonly tiltDeltaDb: number;
+    readonly rdDelta: number;
+}
 export declare function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void;
 export declare function evalEnglishPitchContour(syl: ParsedEnglishToken, u: number, prevEndSt: number | null): EnglishPitchSample;
+/**
+ * Breath-Group Subglottal Pressure Arch + Function-Word Prosodic Embedding
+ * for connected multi-word English clauses (`phraseWordCount >= 4`).
+ */
+export declare function evalEnglishSubglottalArch(syl: ParsedEnglishToken, u: number): EnglishSubglottalSample;

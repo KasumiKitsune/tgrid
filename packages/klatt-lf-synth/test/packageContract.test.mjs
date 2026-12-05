@@ -15,7 +15,7 @@ function walkFiles(dir, out = []) {
   return out;
 }
 
-test('v0.5.0 package.json exports, .js/.d.ts symbol parity across 18 subpaths, /presets decoupling, and zero host residue', async () => {
+test('v0.5.1 package.json exports, .js/.d.ts symbol parity across 19 subpaths, /presets decoupling, and zero host residue', async () => {
   assert.equal(existsSync(path.join(pkgRoot, 'node_modules')), false, 'Package directory must not contain node_modules');
   assert.equal(existsSync(path.join(pkgRoot, 'LICENSE')), true, 'LICENSE must exist');
   assert.equal(existsSync(path.join(pkgRoot, 'README.md')), true, 'README.md must exist');
@@ -29,7 +29,7 @@ test('v0.5.0 package.json exports, .js/.d.ts symbol parity across 18 subpaths, /
 
   const pkgJson = JSON.parse(readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   assert.equal(pkgJson.name, 'klatt-lf-synth');
-  assert.equal(pkgJson.version, '0.5.0');
+  assert.equal(pkgJson.version, '0.5.1');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.sideEffects, false);
   assert.equal(pkgJson.peerDependencies?.['pinyin-pro'], '^3.0.0');
@@ -40,6 +40,7 @@ test('v0.5.0 package.json exports, .js/.d.ts symbol parity across 18 subpaths, /
   const subpaths = [
     ['klatt-lf-synth', 'dist/index.d.ts'],
     ['klatt-lf-synth/dsp', 'dist/dsp.d.ts'],
+    ['klatt-lf-synth/voiceprint', 'dist/voiceprint.d.ts'],
     ['klatt-lf-synth/ipa', 'dist/ipa.d.ts'],
     ['klatt-lf-synth/frontends', 'dist/frontends.d.ts'],
     ['klatt-lf-synth/frontends/mandarin', 'dist/frontends/mandarin.d.ts'],
@@ -58,11 +59,11 @@ test('v0.5.0 package.json exports, .js/.d.ts symbol parity across 18 subpaths, /
     ['klatt-lf-synth/browser', 'dist/browser.d.ts'],
   ];
 
-  assert.equal(subpaths.length, 18, 'Expected all 18 JS entry subpaths to be tested');
+  assert.equal(subpaths.length, 19, 'Expected all 19 JS entry subpaths to be tested');
   assert.equal(
     Object.keys(pkgJson.exports).length,
-    19,
-    'Expected 18 JS subpaths + ./package.json in package.json#exports'
+    20,
+    'Expected 19 JS subpaths + ./package.json in package.json#exports'
   );
 
   for (const [spec, dtsRel] of subpaths) {

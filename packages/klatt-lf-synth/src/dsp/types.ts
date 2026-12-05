@@ -28,6 +28,67 @@ export interface VoiceProfile {
   readonly larynxCoupling: number;
 }
 
+/**
+ * Acoustic voiceprint extracted via realtime (<12 ms) LPC inverse filtering + real-cepstrum
+ * minimum-phase anatomical cavity liftering from a reference human speech slice.
+ */
+export interface VoicePrint {
+  readonly id: string;
+  /** Reference sample rate of `cavityFir64` (standard: `24000` Hz). */
+  readonly sampleRate: number;
+  /** Estimated modal median fundamental frequency (Hz) of the speaker. */
+  readonly f0MedianHz: number;
+  /**
+   * 256-point single-cycle mucosal closure micro-texture wavetable:
+   * zero-mean, unit-RMS, GCI negative peak strictly locked at `u_gci = 0.60`,
+   * containing only harmonics `H_3..H_{28}` (zero DC and zero `H_1/H_2`).
+   */
+  readonly glottalResidual256: Float32Array;
+  /**
+   * 64-tap causal minimum-phase anatomical cavity micro-resonance + studio lip-radiation air FIR:
+   * `h[0]` is the zero-latency main impulse, unity linear gain (`1.000`, `0 dB`) across `150-1200 Hz`,
+   * speaker-specific micro-peaks/valleys (`+-2.4 dB`) and studio air shelf across `1.2-9.5 kHz`.
+   */
+  readonly cavityFir64: Float32Array;
+  /** Harmonic glottal residual blend weight (typical `0.13 - 0.17`, default `0.15`). */
+  readonly residualMix: number;
+  /** Dry/wet causal cavity FIR blend (`0..1`, `h_eff = (1 - m) * delta + m * h`, default `1.0`). */
+  readonly cavityMix: number;
+  /** Physiological 1/f laryngeal micro-flutter depth in cents (default `3.8` cents in speech). */
+  readonly flutterCents: number;
+}
+
+/**
+ * Raw mono PCM speech slice input for on-the-fly acoustic voiceprint inversion.
+ */
+export interface VoiceSliceInput {
+  pcm: Float32Array | Float64Array;
+  sampleRate: number;
+}
+
+/**
+ * Options for `extractVoicePrint()`.
+ */
+export interface ExtractVoicePrintOptions {
+  id?: string;
+  /** Target FIR design sample rate in Hz (default: `24000`). */
+  targetSampleRate?: number;
+  /** Minimum F0 search bound in Hz (default: `65`). */
+  f0MinHz?: number;
+  /** Maximum F0 search bound in Hz (default: `460`). */
+  f0MaxHz?: number;
+  /** Glottal residual harmonic mix factor (default: `0.15`). */
+  residualMix?: number;
+  /** Cavity FIR wet mix `0..1` (default: `1.0`). */
+  cavityMix?: number;
+  /** Physiological laryngeal micro-flutter depth in cents (default: `3.8`). */
+  flutterCents?: number;
+  /** Studio lip-radiation high-frequency air compensation shelf in dB (default: `2.65`). */
+  airShelfDb?: number;
+  /** Whether to memoize extraction results in a WeakMap keyed by the `pcm` TypedArray (default: `true`). */
+  useCache?: boolean;
+}
+
 export interface PhoneticsPrinciples {
   openPhaseBreath: boolean;
   fastLandmarks: boolean;
@@ -35,6 +96,8 @@ export interface PhoneticsPrinciples {
   unvoicedPostMix: boolean;
   eddyFlutter: boolean;
   allPassPhase: boolean;
+  /** Enable GCI-locked glottal residual + 64-tap causal studio voiceprint FIR (default: `true`). */
+  studioVoicePrint?: boolean;
 }
 
 export interface SynthesisKnot {
@@ -80,6 +143,12 @@ export interface SynthesisPlan {
   pitchSmoothSec?: number;
   /** Optional flag to bypass automatic speech larynx-height formant shift when singing F1-F0 tuning is pre-applied. */
   disableLarynxCoupling?: boolean;
+  /** Optional custom VoicePrint, or `false` to bypass studio voiceprint processing. */
+  voicePrint?: VoicePrint | false | null;
+  /** Optional real speech slice `{ pcm, sampleRate }` for realtime voiceprint inversion. */
+  voiceSlice?: VoiceSliceInput | null;
+  /** Optional singing mode flag (stabilizes laryngeal micro-flutter to `<= 1.2` cents). */
+  isSinging?: boolean;
 }
 
 export interface SynthesisCurves {
@@ -102,6 +171,12 @@ export interface SynthesizePlanOptions {
   oversample?: number;
   principles?: Partial<PhoneticsPrinciples>;
   maxDurationSec?: number;
+  /** Optional custom VoicePrint, or `false` to bypass studio voiceprint processing. */
+  voicePrint?: VoicePrint | false | null;
+  /** Optional real speech slice `{ pcm, sampleRate }` for realtime voiceprint inversion. */
+  voiceSlice?: VoiceSliceInput | null;
+  /** Optional singing mode flag (stabilizes laryngeal micro-flutter to `<= 1.2` cents). */
+  isSinging?: boolean;
 }
 
 export type NumericSignal = Float64Array | Float32Array | number[];
@@ -125,6 +200,8 @@ export interface GlottalSourceParams {
   sr: number;
   oversample: number;
   seed: number;
+  voicePrint?: VoicePrint | null;
+  isSinging?: boolean;
 }
 
 export interface GlottalSourceOutput {
@@ -211,4 +288,6 @@ export interface MasteringChainParams {
   consonants: ReadonlyArray<Record<string, unknown>>;
   principles: PhoneticsPrinciples;
   tractTracks?: ParallelTractTracks;
+  voicePrint?: VoicePrint | null;
+  isSinging?: boolean;
 }

@@ -25,6 +25,18 @@ interface InternalSylProsody {
   readonly anacrusisIdx: number;
   readonly valleyCount: number;
   readonly valleyIdx: number;
+  readonly phraseWordCount: number;
+  readonly sylIdxInPhrase: number;
+  readonly phraseSylCount: number;
+  readonly isMedialWeakPrep: boolean;
+  readonly isMedialFuncWord: boolean;
+}
+
+export interface EnglishSubglottalSample {
+  readonly gainMul: number;
+  readonly durMul: number;
+  readonly tiltDeltaDb: number;
+  readonly rdDelta: number;
 }
 
 const VOICELESS_CODA_SET: ReadonlySet<string> = new Set([
@@ -33,6 +45,14 @@ const VOICELESS_CODA_SET: ReadonlySet<string> = new Set([
 
 const INITIAL_AUX_WORDS: ReadonlySet<string> = new Set([
   'are', 'am', 'is', 'was', 'were', 'do', 'does', 'did', 'can', 'could', 'will', 'would', 'should', 'have', 'has', 'had',
+]);
+
+const WEAK_BRIDGE_PREPOSITIONS: ReadonlySet<string> = new Set([
+  'across', 'over', 'under', 'into', 'onto', 'upon', 'around', 'between', 'through', 'without', 'within', 'along', 'among', 'behind', 'beyond',
+]);
+
+const WEAK_FUNCTION_WORDS: ReadonlySet<string> = new Set([
+  'a', 'an', 'the', 'to', 'of', 'in', 'on', 'at', 'for', 'from', 'with', 'by', 'as', 'and', 'or', 'but', 'that', 'than',
 ]);
 
 const PROSODY_META = new WeakMap<ParsedEnglishToken, InternalSylProsody>();
@@ -83,6 +103,15 @@ export function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void {
 
     const clauseIsYesNo = grp.some((t) => Boolean(t.inQuestionPhrase));
     const clauseIsWh = !clauseIsYesNo && grp.some((t) => Boolean(t.isWhQuestion));
+
+    let phraseWordCount = 0;
+    const wordIdxBySyl: number[] = new Array(L).fill(0);
+    for (let i = 0; i < L; i++) {
+      if (i === 0 || grp[i].wordInitial) {
+        phraseWordCount++;
+      }
+      wordIdxBySyl[i] = phraseWordCount - 1;
+    }
 
     let nuclearIdx = -1;
     for (let i = L - 1; i >= 0; i--) {
@@ -140,6 +169,28 @@ export function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void {
         valleyIdx = Math.max(0, i - prevAcc - 1);
       }
 
+      const cleanW = String(s.word || '')
+        .toLowerCase()
+        .replace(/^[^a-z']+|[^a-z']+$/g, '');
+      const wIdx = wordIdxBySyl[i] ?? 0;
+      const isMedialWord = phraseWordCount >= 4 && wIdx > 0 && wIdx < phraseWordCount - 1;
+      const hasContentStressBefore =
+        isMedialWord && grp.slice(0, i).some(( prev ) => (prev.stress ?? 0) === 1 && !WEAK_BRIDGE_PREPOSITIONS.has(String(prev.word || '').toLowerCase().replace(/^[^a-z']+|[^a-z']+$/g, '')));
+      const hasContentStressAfter =
+        isMedialWord && i < nuclearIdx;
+      const isMedialWeakPrep =
+        isMedialWord &&
+        !s.isNuclear &&
+        hasContentStressBefore &&
+        hasContentStressAfter &&
+        WEAK_BRIDGE_PREPOSITIONS.has(cleanW);
+      const isMedialFuncWord =
+        phraseWordCount >= 4 &&
+        !s.isNuclear &&
+        !s.isPhraseFinal &&
+        (s.stress ?? 0) === 0 &&
+        (WEAK_FUNCTION_WORDS.has(cleanW) || WEAK_BRIDGE_PREPOSITIONS.has(cleanW));
+
       PROSODY_META.set(s, {
         isMajorBoundary,
         clauseIsYesNo,
@@ -151,6 +202,11 @@ export function annotateEnglishProsody(tokens: ParsedEnglishToken[]): void {
         anacrusisIdx: i < firstAccentIdx ? i : 0,
         valleyCount,
         valleyIdx,
+        phraseWordCount,
+        sylIdxInPhrase: i,
+        phraseSylCount: L,
+        isMedialWeakPrep,
+        isMedialFuncWord,
       });
     }
   }
@@ -348,7 +404,7 @@ export function evalEnglishPitchContour(
   // -------------------------------------------------------------------------
   // 3. Pre-Nuclear Accents (L+H* / H* Arched Stepping Head) & Sagging Valleys
   // -------------------------------------------------------------------------
-  else if (syl.stress === 1) {
+  else if (syl.stress === 1 && !meta?.isMedialWeakPrep) {
     const isInitialWhFocus = clauseIsWh && accentRank === 0;
     const headBase = isInitialWhFocus
       ? 2.72
@@ -359,6 +415,12 @@ export function evalEnglishPitchContour(
     rdMod = isInitialWhFocus ? -0.04 : -0.02;
     const peakTilt = isInitialWhFocus ? -2.68 : accentRank === 0 ? -2.38 : -2.08;
     tiltDb = evalSkewedArch(cu, peakTilt + 0.28, peakTilt, peakTilt + 0.34, 0.38);
+  } else if (meta?.isMedialWeakPrep && (syl.stress ?? 0) >= 1) {
+    // Prosodically subordinated medial disyllabic preposition (e.g. "across" in "shines across the clear blue water")
+    const bridgeBase = Math.max(-0.18, 0.36 - 0.12 * accentRank);
+    st = evalSkewedArch(cu, bridgeBase - 0.16, bridgeBase + 0.14, bridgeBase - 0.22, 0.36);
+    rdMod = 0.015;
+    tiltDb = smoothCosineInterp(1.55, 2.15, cu);
   } else if (syl.stress === 2) {
     if (syl.isPhraseInitial && accentRank === 0 && INITIAL_AUX_WORDS.has(cleanWord)) {
       // Gentle low-mid lead-in when an inverted auxiliary starts an unpunctuated clause ("Are you ready")
@@ -412,6 +474,75 @@ export function evalEnglishPitchContour(
     outSt = outSt * (1.0 - wCarry) + prevEndSt * wCarry;
   }
 
-  const outTiltDb = Math.max(-2.8, Math.min(5.5, tiltDb));
-  return { st: outSt, rdMod, creak, tiltDb: outTiltDb };
+  const subg = evalEnglishSubglottalArch(syl, cu);
+  const outTiltDb = Math.max(-2.8, Math.min(5.5, tiltDb + subg.tiltDeltaDb));
+  const outRdMod = Math.max(-0.05, Math.min(0.05, rdMod + subg.rdDelta * 0.35));
+  return { st: outSt, rdMod: outRdMod, creak, tiltDb: outTiltDb };
+}
+
+/**
+ * Breath-Group Subglottal Pressure Arch + Function-Word Prosodic Embedding
+ * for connected multi-word English clauses (`phraseWordCount >= 4`).
+ */
+export function evalEnglishSubglottalArch(
+  syl: ParsedEnglishToken,
+  u: number
+): EnglishSubglottalSample {
+  const meta = PROSODY_META.get(syl);
+  if (!meta || meta.phraseWordCount < 4) {
+    return { gainMul: 1.0, durMul: 1.0, tiltDeltaDb: 0.0, rdDelta: 0.0 };
+  }
+
+  const cu = Math.max(0.0, Math.min(1.0, u));
+  const uPhr = Math.max(
+    0.0,
+    Math.min(1.0, (meta.sylIdxInPhrase + cu) / Math.max(1, meta.phraseSylCount))
+  );
+  const endTarget = meta.clauseIsYesNo
+    ? 0.99
+    : meta.isMajorBoundary
+      ? 0.84
+      : 0.90;
+  const breathArch = evalSkewedArch(uPhr, 0.95, 1.06, endTarget, 0.34);
+
+  let roleGain = 1.0;
+  let durMul = 1.0;
+  let roleTiltBias = 0.0;
+
+  if (meta.isMedialWeakPrep) {
+    // Silky embedding of medial multi-syllable prepositions ("across", "into", "around")
+    roleGain = (syl.stress ?? 0) >= 1 ? 0.79 : 0.90;
+    durMul = (syl.stress ?? 0) >= 1 ? 0.76 : 0.88;
+    roleTiltBias = (syl.stress ?? 0) >= 1 ? 0.95 : 0.45;
+  } else if (meta.isMedialFuncWord) {
+    // Unstressed medial articles/prepositions ("the", "to", "of", "in", "for")
+    // Keep subtle amplitude tuck so every unstressed vowel remains > -28 dBFS and crisp
+    roleGain = 0.955;
+    durMul = 0.91;
+    roleTiltBias = 0.38;
+  } else if ((syl.stress ?? 0) === 1 || syl.isNuclear) {
+    // Pitch-accented content words receive rich subglottal support & harmonic brightness
+    const focalBoost = syl.isNuclear && uPhr < 0.72 ? 1.045 : 1.032;
+    roleGain = focalBoost;
+    durMul = syl.isNuclear ? 1.03 : 1.02;
+    roleTiltBias = -0.32;
+  }
+
+  const gainMul = Math.max(0.74, Math.min(1.10, breathArch * roleGain));
+  const effortDb = 20.0 * Math.log10(Math.max(0.65, gainMul));
+  const tailExhale =
+    !meta.clauseIsYesNo && meta.isMajorBoundary && uPhr > 0.70
+      ? smoothCosineInterp(0.0, 1.0, (uPhr - 0.70) / 0.30)
+      : 0.0;
+
+  const tiltDeltaDb = Math.max(
+    -0.65,
+    Math.min(1.75, -0.48 * effortDb + 0.92 * tailExhale + roleTiltBias)
+  );
+  const rdDelta = Math.max(
+    -0.03,
+    Math.min(0.06, -0.016 * effortDb + 0.045 * tailExhale + (meta.isMedialWeakPrep ? 0.02 : 0.0))
+  );
+
+  return { gainMul, durMul, tiltDeltaDb, rdDelta };
 }

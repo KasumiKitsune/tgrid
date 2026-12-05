@@ -112,6 +112,9 @@ export function sing(input: SingingScoreInput, options: SingOptions = {}): SingR
     sampleRate: options.sampleRate ?? 24000,
     oversample: options.oversample,
     principles: options.principles,
+    voicePrint: options.voicePrint,
+    voiceSlice: options.voiceSlice,
+    isSinging: options.isSinging ?? true,
     maxDurationSec: options.maxDurationSec ?? MAX_SING_DURATION_SEC,
   });
 

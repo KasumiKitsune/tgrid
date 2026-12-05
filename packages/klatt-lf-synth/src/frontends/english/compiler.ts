@@ -23,7 +23,7 @@ import {
   clamp,
 } from './acousticTables.js';
 import { isAspiratedOnsetStop, parseEnglishSequence } from './parser.js';
-import { annotateEnglishProsody, evalEnglishPitchContour } from './prosody.js';
+import { annotateEnglishProsody, evalEnglishPitchContour, evalEnglishSubglottalArch } from './prosody.js';
 import type {
   CompileEnglishResult,
   EnglishCompileOverrides,
@@ -626,6 +626,8 @@ export function compileEnglishUtterance(
       } else if (isConnected) {
         vowelSec *= isUnstressed ? 0.84 : 0.90;
       }
+      const subgMid = evalEnglishSubglottalArch(syl, 0.5);
+      vowelSec *= subgMid.durMul;
     }
 
     if (isLiquidSandwich) {
@@ -1952,8 +1954,9 @@ export function compileEnglishUtterance(
     }
     const totalVoicedRhyme = vowelDur + estSonorantCodaDur;
 
-    // Stress-timed glottal excitation dynamic contrast (clean & intelligible unstressed syllables)
-    const avPeak = isPrimary
+    // Stress-timed glottal excitation dynamic contrast + Breath-Group Subglottal Arch
+    const subgSylMid = evalEnglishSubglottalArch(syl, 0.45);
+    const rawAvPeak = isPrimary
       ? isNonFinalStressedAre
         ? 0.86
         : syl.isNuclear
@@ -1968,6 +1971,7 @@ export function compileEnglishUtterance(
           : vDef.reduced
             ? (syl.isPhraseFinal ? 0.56 : 0.52)
             : (syl.isPhraseFinal ? 0.61 : 0.57);
+    const avPeak = clamp(rawAvPeak * subgSylMid.gainMul, 0.44, 1.08);
 
     const onsetWasNasal = Boolean(lastOnsetSpec && lastOnsetSpec.kind === 'nasal');
     const firstCodaIsNasal = Boolean(codaSpecs[0] && codaSpecs[0].kind === 'nasal');
@@ -2001,6 +2005,8 @@ export function compileEnglishUtterance(
       const tK = tVowelStart + frac * vowelDur;
       const uRhyme = clamp((tK - tVowelStart) / Math.max(1e-4, totalVoicedRhyme), 0.0, 1.0);
       const pc = evalEnglishPitchContour(syl, uRhyme, prevEndSt);
+      const subgK = evalEnglishSubglottalArch(syl, uRhyme);
+      const instSubgRatio = subgSylMid.gainMul > 1e-4 ? subgK.gainMul / subgSylMid.gainMul : 1.0;
       const tiltK = pc.tiltDb ?? 0.0;
 
       const dtOn = tK - tVowelStart;
@@ -2037,7 +2043,7 @@ export function compileEnglishUtterance(
         frac > 0.42
           ? 1.0 - (hasAnyCoda ? 0.08 : 0.18) * Math.pow((frac - 0.42) / 0.58, 1.35)
           : 1.0;
-      let avK = avPeak * rise * relax;
+      let avK = avPeak * instSubgRatio * rise * relax;
       let ahK =
         breathyVowelOnsetFromH && dtOn < 0.009
           ? 0.06 * Math.pow(1.0 - dtOn / 0.009, 1.5)
@@ -2086,7 +2092,7 @@ export function compileEnglishUtterance(
           : k === 0 && !prevEndedVoiced && onsetLen > 0
             ? 0.11
             : 0.0;
-      const rdK = baseRd + pc.rdMod + f0EffortRd + hBreathRd + (isUnstressed ? 0.03 : 0.0);
+      const rdK = baseRd + pc.rdMod + subgK.rdDelta * 0.45 + f0EffortRd + hBreathRd + (isUnstressed ? 0.03 : 0.0);
 
       pushKnot(tK, {
         f0: f0K,

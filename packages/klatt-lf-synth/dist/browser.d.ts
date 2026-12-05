@@ -10,7 +10,8 @@
  *    Supports Mandarin ('zh', default), Japanese ('ja'), English ('en'), and universal
  *    tonal IPA ('ipa') via `overrides.lang` / `options.lang` (or `'auto'` detection).
  */
-import { type SynthesisCurves, type SynthesisPlan, type SynthesizePlanOptions } from './dsp.js';
+import { STUDIO_VOICE_PRINTS, extractVoicePrint, resolveVoicePrint, type ExtractVoicePrintOptions, type SynthesisCurves, type SynthesisPlan, type SynthesizePlanOptions, type VoicePrint, type VoiceSliceInput } from './dsp.js';
+export { STUDIO_VOICE_PRINTS, extractVoicePrint, resolveVoicePrint, type ExtractVoicePrintOptions, type VoicePrint, type VoiceSliceInput, };
 import { type MultilingualCompileInput, type MultilingualCompileOverrides, type MultilingualGroundTruth, type PhoneticsLanguage } from './frontends.js';
 import type { ParsedEnglishToken } from './frontends/english.js';
 import { type IpaCompileOverrides, type IpaInputFormat, type IpaInputLike, type ParsedIpaToken } from './frontends/ipa.js';

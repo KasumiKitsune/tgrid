@@ -18,10 +18,26 @@ export {
   resolveVoiceGender,
 } from './dsp/voices.js';
 
+export {
+  STUDIO_VOICE_PRINTS,
+  VOICE_PRINT_BASE_SR,
+  VOICE_PRINT_RESIDUAL_LEN,
+  VOICE_PRINT_FIR_TAPS,
+  VOICE_PRINT_GCI_PHASE,
+  extractVoicePrint,
+  resolveVoicePrint,
+  adaptCavityFirToSampleRate,
+  adaptVoicePrintCompileOverrides,
+  type AdaptedVoicePrintCompileParams,
+} from './dsp/voicePrint.js';
+
 export type {
   VoiceGender,
   PhoneticsVoice,
   VoiceProfile,
+  VoicePrint,
+  VoiceSliceInput,
+  ExtractVoicePrintOptions,
   PhoneticsPrinciples,
   SynthesisKnot,
   StopClosureInterval,

@@ -176,6 +176,81 @@ function resolvePunctPauseSec(punct) {
 const NON_ERHUA_DISYLLABLES = new Set([
     '女儿', '婴儿', '幼儿', '孤儿', '胎儿', '少儿', '健儿', '宠儿', '男儿', '产儿', '患儿', '弃儿', '生儿', '血儿', '儿女', '儿子', '儿童',
 ]);
+export const MANDARIN_BRIDGE_FUNC_HANZI = new Set([
+    '的', '了', '着', '过', '在', '和', '与', '把', '被', '给', '向', '往', '于',
+]);
+export const MANDARIN_MODAL_PARTICLE_HANZI = new Set([
+    '呀', '啊', '吧', '呢', '吗', '啦', '嘛',
+]);
+const RESULTATIVE_VERBS_BEFORE_GUO = new Set([
+    '拂', '吹', '走', '穿', '跨', '越', '掠', '飞', '流', '飘', '路', '度', '迈', '划', '擦', '漫', '淌', '闪',
+]);
+const OVERRIDDEN_SYLLABLE_TOKENS = new WeakSet();
+export function classifyMandarinProsodicSyntax(tokens) {
+    const map = new Map();
+    const groups = [];
+    let cur = [];
+    for (const tk of tokens) {
+        if (tk.kind === 'pause') {
+            if (cur.length > 0)
+                groups.push(cur);
+            cur = [];
+        }
+        else {
+            cur.push(tk);
+        }
+    }
+    if (cur.length > 0)
+        groups.push(cur);
+    for (const grp of groups) {
+        const L = grp.length;
+        const boundaryStrengths = new Array(L).fill(0);
+        if (L >= 6) {
+            for (let i = 0; i < L; i++) {
+                const tok = grp[i];
+                const nextTok = i + 1 < L ? grp[i + 1] : null;
+                const rem = L - 1 - i;
+                const nextIsClitic = Boolean(nextTok && nextTok.surfaceTone === 5);
+                if (tok.footRole === 'foot_fin' &&
+                    (i + 1) % 4 === 0 &&
+                    rem >= 2 &&
+                    !nextIsClitic) {
+                    if (L >= 8 && i === 3 && nextTok?.footRole === 'foot_ini') {
+                        boundaryStrengths[i] = 2;
+                    }
+                    else {
+                        boundaryStrengths[i] = 1;
+                    }
+                }
+            }
+        }
+        for (let i = 0; i < L; i++) {
+            const tok = grp[i];
+            const hz = tok.hanzi ?? '';
+            const sb = boundaryStrengths[i];
+            const isVerbBridgeBeforeBoundary = L >= 6 && i + 1 < L && boundaryStrengths[i + 1] >= 1 && tok.surfaceTone !== 5;
+            const isLightBridgeFunc = L >= 4 &&
+                i > 0 &&
+                i < L - 1 &&
+                sb === 0 &&
+                hz.length > 0 &&
+                MANDARIN_BRIDGE_FUNC_HANZI.has(hz);
+            const isFinalModalParticle = L >= 2 &&
+                i === L - 1 &&
+                hz.length > 0 &&
+                MANDARIN_MODAL_PARTICLE_HANZI.has(hz);
+            map.set(tok, {
+                sylIdxInPhrase: i,
+                phraseSylCount: L,
+                senseBoundaryStrength: sb,
+                isVerbBridgeBeforeBoundary,
+                isLightBridgeFunc,
+                isFinalModalParticle,
+            });
+        }
+    }
+    return map;
+}
 /**
  * Coalesce Mandarin rhotacized suffix `儿` (`dian3 + er2/er5 -> dian3r`, `hua1 + er2/er5 -> hua1r`)
  * into a single erhua syllable while preserving lexical non-erhua words like `女儿 (nǚ ér)`.
@@ -214,7 +289,7 @@ function coalesceErhuaTokens(tokens) {
     }
     return out;
 }
-function finalizeClauseBoundaries(tokens, rawContextText = '') {
+function finalizeClauseBoundaries(tokens, rawContextText = '', lexicalNeutralTone = true) {
     const rawPunctRuns = rawContextText ? rawContextText.match(PUNCT_RUN_RE) ?? [] : [];
     // Strip leading punctuation runs that preceded the first syllable
     const leadMatch = rawContextText.match(/^\s*[\/,，、;；:：|。\.?!？！\n]+/);
@@ -250,7 +325,34 @@ function finalizeClauseBoundaries(tokens, rawContextText = '') {
             }
         }
     }
-    return coalesceErhuaTokens(tokens);
+    const merged = coalesceErhuaTokens(tokens);
+    if (lexicalNeutralTone) {
+        let grpStart = 0;
+        for (let i = 0; i <= merged.length; i++) {
+            const isEnd = i === merged.length || merged[i].kind === 'pause';
+            if (isEnd) {
+                const spanLen = i - grpStart;
+                if (spanLen >= 2) {
+                    const lastTok = merged[i - 1];
+                    if (lastTok.kind === 'syllable' &&
+                        lastTok.hanzi &&
+                        MANDARIN_MODAL_PARTICLE_HANZI.has(lastTok.hanzi) &&
+                        !OVERRIDDEN_SYLLABLE_TOKENS.has(lastTok) &&
+                        lastTok.tone !== 5) {
+                        const stem = (lastTok.pinyin ?? '').replace(/[0-5]$/, '');
+                        if (stem) {
+                            lastTok.tone = 5;
+                            lastTok.surfaceTone = 5;
+                            lastTok.pinyin = `${stem}5`;
+                            lastTok.marked = formatMarkedPinyin(stem, 5);
+                        }
+                    }
+                }
+                grpStart = i + 1;
+            }
+        }
+    }
+    return merged;
 }
 const ZH_DIGIT_TABLE = Object.freeze([
     ['零', 'ling2'],
@@ -449,7 +551,14 @@ function fallbackResolveHanziToTokens(rawStr, lexicalNeutralTone = true) {
                     continue;
                 }
                 const c = runChars[pos];
-                if (Object.hasOwn(charMap, c)) {
+                if (lexicalNeutralTone &&
+                    c === '过' &&
+                    pos > 0 &&
+                    RESULTATIVE_VERBS_BEFORE_GUO.has(runChars[pos - 1])) {
+                    pinyins[pos] = 'guo4';
+                    locked[pos] = true;
+                }
+                else if (Object.hasOwn(charMap, c)) {
                     pinyins[pos] = charMap[c];
                 }
                 else {
@@ -492,7 +601,7 @@ function fallbackResolveHanziToTokens(rawStr, lexicalNeutralTone = true) {
         }
         i++;
     }
-    return finalizeClauseBoundaries(tokens, s);
+    return finalizeClauseBoundaries(tokens, s, lexicalNeutralTone);
 }
 function resolveCitationPinyinNum(item) {
     const cur = String(item.pinyinNum || '').trim();
@@ -542,11 +651,14 @@ function buildTokensFromResolvedItems(items, lexicalNeutralTone = true, rawConte
                 if ((it.kind === 'hanzi' || it.kind === 'number') && k === 0 && it.char) {
                     parsed.hanzi = it.char;
                 }
+                if (it.overridden) {
+                    OVERRIDDEN_SYLLABLE_TOKENS.add(parsed);
+                }
                 tokens.push(parsed);
             }
         }
     }
-    return finalizeClauseBoundaries(tokens, rawContextText);
+    return finalizeClauseBoundaries(tokens, rawContextText, lexicalNeutralTone);
 }
 export function parsePinyinSequence(input, options = {}) {
     const lexicalNeutralTone = options.lexicalNeutralTone !== false;
@@ -620,7 +732,6 @@ export function parsePinyinSequence(input, options = {}) {
             }
         }
     }
-    finalizeClauseBoundaries(tokens, rawContextText || rawStr);
     // Only bind hanziChars from input.text when syllable count matches 1-to-1 (prevents misaligned subtitles!)
     if (hanziChars.length > 0) {
         const sylTokens = tokens.filter((t) => t.kind === 'syllable');
@@ -632,6 +743,7 @@ export function parsePinyinSequence(input, options = {}) {
             }
         }
     }
+    finalizeClauseBoundaries(tokens, rawContextText || rawStr, lexicalNeutralTone);
     return tokens;
 }
 // ---------------------------------------------------------------------------

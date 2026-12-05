@@ -3,7 +3,7 @@
  */
 import { resolveVoiceProfile, } from '../../dsp.js';
 import { blendFormants, clamp, CONSONANT_SPECS_FEMALE, VOWEL_FORMANTS, } from './acousticTables.js';
-import { decomposeFinal, getVowelPhoneIpa, parsePinyinSequence, selectInitialCode, } from './parser.js';
+import { classifyMandarinProsodicSyntax, decomposeFinal, getVowelPhoneIpa, parsePinyinSequence, selectInitialCode, } from './parser.js';
 import { applyToneSandhi, evalToneContour } from './toneContour.js';
 const cosSmooth = (u) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0.0, 1.0));
 const dbToGain = (db) => Math.pow(10.0, db / 20.0);
@@ -18,13 +18,92 @@ const smoothMaxHz = (a, b, k = 0.08) => {
         return m;
     return m + Math.log(1.0 + Math.exp(-k * d)) / k;
 };
-const isInterrogativeDownstep = (rawDownstep) => {
+const hasPackedFlag = (rawDownstep, flag) => {
     if (typeof rawDownstep !== 'number' || !Number.isFinite(rawDownstep) || rawDownstep < 64) {
         return false;
     }
-    return Boolean(Math.round(rawDownstep) & 512);
+    return Boolean(Math.round(rawDownstep) & flag);
 };
-function computeMandarinVowelTiltDb(surfaceTone, uRhyme, st, footRole, isConnectedPhrase, hasNextInPhrase, inQuestion) {
+const isInterrogativeDownstep = (rawDownstep) => hasPackedFlag(rawDownstep, 512);
+const isCommaContDownstep = (rawDownstep) => hasPackedFlag(rawDownstep, 2048);
+const isWeakFuncDownstep = (rawDownstep) => hasPackedFlag(rawDownstep, 256);
+const isToneDrillDownstep = (rawDownstep) => hasPackedFlag(rawDownstep, 8192);
+/**
+ * Route 3 Breath-Group Subglottal Pressure Arch P_sub(u_phrase):
+ *  - Builds smoothly from 0.95 over the initial ~15%
+ *  - Peaks at 1.06 in the early-mid focal zone (~32% of breath group)
+ *  - Gently exhales down to 0.84 (declarative) or 0.86 (comma) over the final segment,
+ *    while sustaining 0.99 respiratory support on interrogative rises.
+ */
+function evalMandarinSubglottalArch(uPhrase, inQuestion, isCommaCont) {
+    const u = clamp(uPhrase, 0.0, 1.0);
+    const peakU = 0.30;
+    const startVal = 0.94;
+    const peakVal = 1.07;
+    const endVal = inQuestion ? 0.99 : isCommaCont ? 0.84 : 0.82;
+    if (u <= peakU) {
+        return startVal + (peakVal - startVal) * cosSmooth(u / peakU);
+    }
+    return peakVal + (endVal - peakVal) * cosSmooth((u - peakU) / (1.0 - peakU));
+}
+function evalMandarinSyllableBaseAv(tok, synInfo) {
+    const surfTone = tok.surfaceTone ?? tok.tone ?? 5;
+    const effTone = surfTone === 40 ? 4 : surfTone;
+    const phraseLen = tok.phraseLen ?? 1;
+    const inQuestion = isInterrogativeDownstep(tok.downstepLevel);
+    const isConn = phraseLen >= 3 && !isToneDrillDownstep(tok.downstepLevel);
+    if (effTone === 5) {
+        if (synInfo?.isFinalModalParticle && phraseLen <= 5) {
+            return 0.64;
+        }
+        return tok.isPhraseFinal ? 0.66 : 0.70;
+    }
+    if (!isConn) {
+        return tok.isPhraseFinal
+            ? 0.90
+            : tok.footRole === 'foot_ini'
+                ? 0.95
+                : tok.footRole === 'foot_fin'
+                    ? 0.91
+                    : 0.88;
+    }
+    if (synInfo?.isLightBridgeFunc) {
+        return 0.53; // ~ -4.4 dB inward tuck on non-initial/non-final function bridges
+    }
+    if (tok.footRole === 'weak_ini' || isWeakFuncDownstep(tok.downstepLevel)) {
+        return 0.77;
+    }
+    if (tok.footRole === 'foot_mono') {
+        return 0.81;
+    }
+    if (synInfo?.isVerbBridgeBeforeBoundary && effTone !== 1) {
+        return 0.79; // Agile lightened verb bridge (`拂` in `春风拂过`, `来` in `欢迎来到`)
+    }
+    if ((synInfo?.senseBoundaryStrength ?? 0) >= 1) {
+        return 0.84;
+    }
+    if (tok.isPhraseFinal) {
+        return inQuestion ? 0.94 : phraseLen >= 4 ? 0.77 : 0.85;
+    }
+    const isPenultimateWeak = phraseLen >= 6 &&
+        (synInfo?.sylIdxInPhrase ?? 0) === phraseLen - 2 &&
+        effTone !== 1 &&
+        effTone !== 4;
+    if (isPenultimateWeak) {
+        return 0.74;
+    }
+    if (tok.footRole === 'foot_ini') {
+        if (tok.isPhraseInitial && phraseLen >= 6) {
+            return effTone === 1 || effTone === 4 ? 0.92 : 0.84;
+        }
+        return effTone === 1 || effTone === 4 ? 1.02 : 0.84;
+    }
+    if (tok.footRole === 'foot_fin') {
+        return effTone === 1 || effTone === 4 ? 0.97 : 0.85;
+    }
+    return 0.85;
+}
+function computeMandarinVowelTiltDb(surfaceTone, uRhyme, st, footRole, isConnectedPhrase, hasNextInPhrase, inQuestion, effortTiltOffsetDb = 0.0) {
     const effTone = surfaceTone === 40 ? 4 : surfaceTone;
     const isProminent = footRole === 'foot_ini' ||
         footRole === 'mono' ||
@@ -33,7 +112,10 @@ function computeMandarinVowelTiltDb(surfaceTone, uRhyme, st, footRole, isConnect
         if (inQuestion && st > 1.0) {
             return clamp(1.8 - 0.5 * clamp((st - 1.0) / 2.0, 0.0, 1.0), 0.8, 2.2);
         }
-        const baseSoft = 3.25 + 1.35 * uRhyme + (!hasNextInPhrase ? 0.65 * uRhyme : 0.0);
+        const baseSoft = 3.25 +
+            1.35 * uRhyme +
+            (!hasNextInPhrase ? 0.65 * uRhyme : 0.0) +
+            Math.max(0.0, effortTiltOffsetDb * 0.35);
         return clamp(baseSoft, 3.0, 5.8);
     }
     let tiltDb = 0.0;
@@ -61,10 +143,13 @@ function computeMandarinVowelTiltDb(surfaceTone, uRhyme, st, footRole, isConnect
     if (inQuestion && st > 2.2) {
         tiltDb -= 0.45 * clamp((st - 2.2) / 2.2, 0.0, 1.0);
     }
-    // Phrase-final declarative sighing damping over final 24%
-    if (!hasNextInPhrase && !inQuestion && uRhyme > 0.76) {
-        const uTail = (uRhyme - 0.76) / 0.24;
-        const targetSigh = 3.8 + 1.4 * uTail;
+    // Real-time inverse effort <-> spectral tilt coupling:
+    // Brighter (-0.8 dB) on high-effort focal peaks, warmer (+1.2..+1.8 dB) on weak bridges & phrase exhalation
+    tiltDb += effortTiltOffsetDb;
+    // Phrase-final declarative sighing damping over final 26%
+    if (!hasNextInPhrase && !inQuestion && uRhyme > 0.74) {
+        const uTail = (uRhyme - 0.74) / 0.26;
+        const targetSigh = 3.9 + 1.4 * uTail;
         const wSigh = cosSmooth(uTail);
         tiltDb = tiltDb * (1.0 - wSigh) + targetSigh * wSigh;
     }
@@ -125,6 +210,7 @@ export function compileMandarinUtterance(input, overrides = {}) {
         throw new Error('无法解析普通话输入：未找到有效汉字或带调拼音，请检查输入（如“你好世界”或“ni3 hao3”）。');
     }
     applyToneSandhi(tokens, toneSandhi, lexicalNeutralTone);
+    const syntaxProsodyMap = classifyMandarinProsodicSyntax(tokens);
     let seed = overrides.seed ?? 20260417;
     if (overrides.seed === undefined) {
         const sigStr = tokens.map((t) => (t.kind === 'syllable' ? (t.pinyin ?? '') : '|')).join(' ');
@@ -217,7 +303,20 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 sRawLocus[3],
             ]
             : sRawLocus;
-        const sTilt = computeMandarinVowelTiltDb(sSurfTone, 0.0, sTc.st, sylTok.footRole, (sylTok.phraseLen ?? 1) >= 3, true, isInterrogativeDownstep(sylTok.downstepLevel));
+        const sSynInfo = syntaxProsodyMap.get(sylTok);
+        const sPhrLen = sylTok.phraseLen ?? 1;
+        const sIsConn = sPhrLen >= 3 && !isToneDrillDownstep(sylTok.downstepLevel);
+        const sInQ = isInterrogativeDownstep(sylTok.downstepLevel);
+        const sIsComma = isCommaContDownstep(sylTok.downstepLevel);
+        let sEffortTilt = 0.0;
+        if (sIsConn && sSurfTone !== 5) {
+            const sU0 = sPhrLen > 1 ? (sSynInfo?.sylIdxInPhrase ?? 0) / sPhrLen : 0.0;
+            const sArch0 = evalMandarinSubglottalArch(sU0, sInQ, sIsComma);
+            const sAv0 = clamp(evalMandarinSyllableBaseAv(sylTok, sSynInfo) * sArch0, 0.68, 1.04);
+            const sEffortDb = 20.0 * Math.log10(Math.max(0.55, sAv0 / 0.90));
+            sEffortTilt = clamp(-0.68 * sEffortDb, -0.85, 1.45);
+        }
+        const sTilt = computeMandarinVowelTiltDb(sSurfTone, 0.0, sTc.st, sylTok.footRole, sIsConn, (sSynInfo ? sSynInfo.sylIdxInPhrase < sSynInfo.phraseSylCount - 1 : !sylTok.isPhraseFinal), sInQ, sEffortTilt);
         return {
             f0: sF0,
             rd: sSpec.onsetRd,
@@ -287,7 +386,11 @@ export function compileMandarinUtterance(input, overrides = {}) {
     for (let tokIdx = 0; tokIdx < tokens.length; tokIdx++) {
         const tok = tokens[tokIdx];
         if (tok.kind === 'pause') {
-            const pauseDur = (tok.durationSec ?? 0.13) / speed;
+            const prevSylBeforePause = tokIdx > 0 && tokens[tokIdx - 1]?.kind === 'syllable' ? tokens[tokIdx - 1] : null;
+            const prevClauseLen = prevSylBeforePause?.phraseLen ?? 0;
+            const basePauseSec = tok.durationSec ?? 0.13;
+            const longClauseBreathMul = prevClauseLen >= 8 && basePauseSec <= 0.29 ? 1.46 : 1.0;
+            const pauseDur = (basePauseSec * longClauseBreathMul) / speed;
             const tPauseStart = cursor;
             const tPauseEnd = cursor + pauseDur;
             let nextAfterPause = null;
@@ -377,6 +480,10 @@ export function compileMandarinUtterance(input, overrides = {}) {
         const nextLocusForm = nextSpec && nextSpec.locus
             ? scaleLocusTuple(nextSpec.locus)
             : nextFirstVowelForm;
+        const synInfo = syntaxProsodyMap.get(tok);
+        const sylIdxInPhrase = synInfo?.sylIdxInPhrase ?? 0;
+        const isToneDrill = isToneDrillDownstep(tokDownstep);
+        const tokIsCommaCont = isCommaContDownstep(tokDownstep);
         const isConnectedPhrase = tokPhraseLen >= 3;
         const isNeutral = tokSurfaceTone === 5;
         const nextIsClitic = Boolean(hasNextInPhrase && nextTok && nextTok.surfaceTone === 5);
@@ -405,7 +512,11 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 rhymeBase = tokIsPhraseFinal ? 0.138 : 0.128;
             }
             else {
-                rhymeBase = tokIsPhraseFinal ? 0.122 : 0.106;
+                rhymeBase = tokIsPhraseFinal
+                    ? synInfo?.isFinalModalParticle && tokPhraseLen <= 5
+                        ? 0.114
+                        : 0.120
+                    : 0.104;
             }
         }
         else if (!isConnectedPhrase) {
@@ -425,22 +536,67 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 rhymeBase = nonFinalCitTotal;
             }
         }
+        else if (isToneDrill) {
+            rhymeBase = nonFinalCitTotal * (tokIsPhraseFinal ? 1.12 : 0.80);
+        }
         else {
             let prosodicMul;
+            const sb = synInfo?.senseBoundaryStrength ?? 0;
+            const nextSyn = nextTok && nextTok.kind === 'syllable' ? syntaxProsodyMap.get(nextTok) : undefined;
+            const nextSb = nextSyn?.senseBoundaryStrength ?? 0;
+            const isPenultimateFootIni = tokPhraseLen >= 6 && sylIdxInPhrase === tokPhraseLen - 2 && tok.footRole === 'foot_ini';
             if (tokIsPhraseFinal) {
-                prosodicMul = tokSurfaceTone === 3 ? 1.14 : 1.11;
+                prosodicMul =
+                    tokPhraseLen >= 8
+                        ? tokSurfaceTone === 3
+                            ? 1.29
+                            : 1.26
+                        : tokPhraseLen >= 6
+                            ? tokSurfaceTone === 3
+                                ? 1.20
+                                : 1.17
+                            : tokSurfaceTone === 3
+                                ? 1.14
+                                : 1.11;
+            }
+            else if (sb === 2) {
+                // 4-char sense-group (Prosodic Phrase PP) pre-boundary lengthening (~1.02-1.12x)
+                prosodicMul = tokSurfaceTone === 4 ? 1.11 : 1.02;
+            }
+            else if (sb === 1) {
+                prosodicMul = tokPhraseLen >= 8 ? 0.96 : 0.85;
+            }
+            else if (synInfo?.isLightBridgeFunc) {
+                // Non-initial/non-final grammatical function bridge (`在/和/与/把/被/给/向/往/于/过`)
+                prosodicMul = 0.55;
             }
             else if (tok.footRole === 'foot_fin') {
-                prosodicMul = tokPhraseLen >= 7 ? 0.77 : 0.80;
+                prosodicMul = tokPhraseLen >= 8 ? 0.88 : tokPhraseLen >= 7 ? 0.83 : 0.82;
             }
             else if (nextIsClitic) {
-                prosodicMul = tokPhraseLen >= 7 ? 0.75 : 0.78;
+                prosodicMul = tokPhraseLen >= 7 ? 0.74 : 0.78;
             }
             else if (tok.footRole === 'foot_ini') {
-                prosodicMul = tokPhraseLen >= 7 ? 0.73 : 0.76;
+                if (tokIsPhraseInitial) {
+                    prosodicMul = tokPhraseLen >= 8 ? 0.68 : tokPhraseLen >= 7 ? 0.72 : 0.76;
+                }
+                else if (synInfo?.isVerbBridgeBeforeBoundary) {
+                    // 3rd-char verb bridge / pre-PP-boundary weak onset (`拂` in `春风拂过`, `天`2 in `今天天气`, `来` in `欢迎来到`)
+                    prosodicMul = nextSb === 2 ? 0.59 : tokSurfaceTone === 1 ? 0.705 : 0.65;
+                }
+                else if (isPenultimateFootIni) {
+                    prosodicMul = tokPhraseLen >= 8 ? 0.58 : 0.63;
+                }
+                else if (tokPhraseLen >= 6) {
+                    prosodicMul = tokSurfaceTone === 1 || tokSurfaceTone === 4 ? 0.67 : 0.63;
+                }
+                else {
+                    prosodicMul = 0.75;
+                }
             }
             else {
-                prosodicMul = tokPhraseLen >= 7 ? 0.71 : 0.74;
+                // `weak_ini` / `foot_mono` / `medial` weak prosodic slots
+                prosodicMul = tokPhraseLen >= 6 ? 0.62 : 0.72;
             }
             rhymeBase = nonFinalCitTotal * prosodicMul;
         }
@@ -450,17 +606,34 @@ export function compileMandarinUtterance(input, overrides = {}) {
         const rhymeDur = speed <= 1.0
             ? nominalRhymeDur
             : Math.max(isNeutral ? 0.044 : 0.062, rhymeBase / Math.pow(speed, 0.94));
-        // Singing-grade power-law consonant agility compression for speed > 1.0 (0.35x floor)
+        const prevTokInPhrase = tokIdx > 0 && tokens[tokIdx - 1]?.kind === 'syllable' ? tokens[tokIdx - 1] : null;
+        const prevWasMajorSenseBoundary = prevTokInPhrase !== null &&
+            (syntaxProsodyMap.get(prevTokInPhrase)?.senseBoundaryStrength ?? 0) === 2;
+        const nextSynForCons = nextTok && nextTok.kind === 'syllable' ? syntaxProsodyMap.get(nextTok) : undefined;
+        const nextIsMajorSenseBoundary = (nextSynForCons?.senseBoundaryStrength ?? 0) === 2;
+        // Singing-grade power-law consonant agility compression + domain-initial PP strengthening
         const consDurMul = isNeutral
             ? 0.58
             : isConnectedPhrase
                 ? tokIsPhraseInitial
                     ? 0.84
-                    : tokIsPhraseFinal
-                        ? 0.82
-                        : tok.footRole === 'foot_ini'
-                            ? 0.76
-                            : 0.70
+                    : prevWasMajorSenseBoundary
+                        ? 1.12
+                        : tokIsPhraseFinal
+                            ? 0.84
+                            : synInfo?.isLightBridgeFunc
+                                ? 0.60
+                                : (synInfo?.senseBoundaryStrength ?? 0) === 2
+                                    ? 0.78
+                                    : tok.footRole === 'foot_ini'
+                                        ? nextIsMajorSenseBoundary
+                                            ? 0.58
+                                            : tokPhraseLen >= 6 && sylIdxInPhrase === tokPhraseLen - 2
+                                                ? 0.58
+                                                : tokPhraseLen >= 6 && tokSurfaceTone !== 1 && tokSurfaceTone !== 4
+                                                    ? 0.62
+                                                    : 0.77
+                                        : 0.66
                 : 1.0;
         let consSpeedScale = 1.0;
         if (speed > 1.0) {
@@ -504,7 +677,33 @@ export function compileMandarinUtterance(input, overrides = {}) {
         const toneStart = evalToneContour(tokSurfaceTone, 0.0, prevTone, tokPhrasePos, tokDownstep, tokIsPhraseFinal, prevEndSt, tokPhraseLen);
         const f0Start = f0FromSt(toneStart.st);
         const prevEndF0 = prevEndSt !== null ? f0FromSt(prevEndSt) : f0Start;
-        const onsetTiltTarget = computeMandarinVowelTiltDb(tokSurfaceTone, 0.0, toneStart.st, tok.footRole, isConnectedPhrase, hasNextInPhrase, tokInQuestion);
+        const baseRoleAv = evalMandarinSyllableBaseAv(tok, synInfo);
+        const evalSylSubglottalAt = (uRh) => {
+            if (!isConnectedPhrase || isToneDrill) {
+                return { avPeak: baseRoleAv, effortTiltDb: 0.0, breathTailU: 0.0 };
+            }
+            const uPhr = tokPhraseLen > 1 ? clamp((sylIdxInPhrase + uRh) / tokPhraseLen, 0.0, 1.0) : 0.5;
+            const arch = evalMandarinSubglottalArch(uPhr, tokInQuestion, tokIsCommaCont);
+            if (isNeutral) {
+                const neuAv = clamp(baseRoleAv * (0.94 + 0.08 * arch), 0.64, 0.73);
+                const tailU = !tokInQuestion && uPhr > 0.70 ? cosSmooth((uPhr - 0.70) / 0.30) : 0.0;
+                return { avPeak: neuAv, effortTiltDb: 0.85 * tailU, breathTailU: tailU };
+            }
+            const effT = tokSurfaceTone === 40 ? 4 : tokSurfaceTone;
+            const t4Crest = effT === 4 ? 1.0 + 0.06 * Math.exp(-Math.pow((uRh - 0.14) / 0.22, 2.0)) : 1.0;
+            const instAv = clamp(baseRoleAv * arch * t4Crest, 0.48, 1.06);
+            const effortDb = 20.0 * Math.log10(Math.max(0.55, instAv / 0.90));
+            const rawTailU = !tokInQuestion && uPhr > 0.70 ? cosSmooth((uPhr - 0.70) / 0.30) : 0.0;
+            const highCrestGate = effT === 4 ? clamp((uRh - 0.26) / 0.54, 0.0, 1.0) : 1.0;
+            const tailU = rawTailU * highCrestGate;
+            const rawEffortTilt = -0.72 * effortDb + 0.85 * tailU;
+            const effortTilt = rawEffortTilt > 0.0
+                ? clamp(rawEffortTilt * highCrestGate, -0.90, 1.95)
+                : clamp(rawEffortTilt, -0.90, 1.95);
+            return { avPeak: instAv, effortTiltDb: effortTilt, breathTailU: tailU };
+        };
+        const onsetSubglottal = evalSylSubglottalAt(0.0);
+        const onsetTiltTarget = computeMandarinVowelTiltDb(tokSurfaceTone, 0.0, toneStart.st, tok.footRole, isConnectedPhrase && !isToneDrill, hasNextInPhrase, tokInQuestion, onsetSubglottal.effortTiltDb);
         let tSylAudibleStart = cursor;
         let tVoicingOnset = cursor;
         let onsetF0Boost = 1.0;
@@ -1645,6 +1844,34 @@ export function compileMandarinUtterance(input, overrides = {}) {
             : null;
         const isHighFrontN = coda === 'n' && (tokFinal === 'in' || tokFinal === 'vn');
         const schwaLiftF1 = isHighFrontN ? (gender === 'male' ? 48.0 : 56.0) * invVt * pF1 : 0.0;
+        // Lindblom conversational hypo-articulation on fast non-focal weak/bridge syllables in connected clauses
+        const isFastConversationalBridge = tokPhraseLen >= 5 &&
+            !isToneDrill &&
+            !tokIsPhraseInitial &&
+            !tokIsPhraseFinal &&
+            (synInfo?.senseBoundaryStrength ?? 0) === 0;
+        const hypoFormantPull = isFastConversationalBridge
+            ? synInfo?.isLightBridgeFunc || isNeutral
+                ? 0.16
+                : synInfo?.isVerbBridgeBeforeBoundary
+                    ? 0.12
+                    : rhymeBase < 0.130
+                        ? 0.09
+                        : 0.0
+            : 0.0;
+        const hypoPitchPull = isFastConversationalBridge
+            ? synInfo?.isLightBridgeFunc
+                ? 0.22
+                : synInfo?.isVerbBridgeBeforeBoundary
+                    ? 0.14
+                    : 0.0
+            : 0.0;
+        const neutralSchwaForm = [
+            510.0 * locusBaseScale * pF1,
+            1480.0 * locusBaseScale * pF2,
+            2580.0 * locusBaseScale * pF3,
+            3680.0 * locusBaseScale * pF4,
+        ];
         const sampleBaseVowelAt = (t) => {
             if (segIntervals.length === 1)
                 return getVowelFormants(segIntervals[0].v);
@@ -1703,33 +1930,38 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 const wAntic = (nextIsGlideOrHighZero ? 0.38 : 0.28) * cosSmooth(u);
                 f = blendFormants(f, nextLocusForm, wAntic);
             }
+            if (hypoFormantPull > 0.0) {
+                f = [
+                    f[0] * (1.0 - hypoFormantPull) + neutralSchwaForm[0] * hypoFormantPull,
+                    f[1] * (1.0 - hypoFormantPull) + neutralSchwaForm[1] * hypoFormantPull,
+                    f[2] * (1.0 - hypoFormantPull) + neutralSchwaForm[2] * hypoFormantPull,
+                    f[3],
+                ];
+            }
             return f;
         };
-        const avPeak = isNeutral
-            ? tokIsPhraseFinal
-                ? 0.66
-                : 0.70
-            : tokIsPhraseFinal
-                ? 0.90
-                : tok.footRole === 'foot_ini'
-                    ? 0.95
-                    : tok.footRole === 'foot_fin'
-                        ? 0.91
-                        : 0.88;
+        const avPeak = evalSylSubglottalAt(0.45).avPeak;
         const isNasalInitial = spec.type === 'nasal';
         const iniNasZero = isNasalInitial ? (spec.nasZeroHz ?? 1480) * consFreqScale : nasZeroN;
-        const needsCleanEnd = !hasNextInPhrase || nextStartsVoiceless;
+        const hasSenseGroupCaesura = hasNextInPhrase &&
+            (synInfo?.senseBoundaryStrength ?? 0) === 2 &&
+            nextStartsVoiceless;
+        const needsCleanEnd = !hasNextInPhrase || nextStartsVoiceless || hasSenseGroupCaesura;
         const vowelEndRhymeFrac = vowelDur / Math.max(1e-4, rhymeDur);
         const numVKnots = 8;
         for (let k = 0; k <= numVKnots; k++) {
             const frac = k / numVKnots;
             const tK = tVoicingOnset + frac * vowelDur;
             const uRhyme = clamp((tK - tVoicingOnset) / Math.max(1e-4, rhymeDur), 0, 1);
+            const subK = evalSylSubglottalAt(uRhyme);
+            const avPeakK = subK.avPeak;
             const tc = evalToneContour(tokSurfaceTone, uRhyme, prevTone, tokPhrasePos, tokDownstep, tokIsPhraseFinal, prevEndSt, tokPhraseLen);
             const effRdMod = isNeutral ? 0.06 : clamp(tc.rdMod * 0.62, -0.06, 0.20);
             const dtOnset = tK - tVoicingOnset;
             const microBoost = dtOnset < 0.022 ? 1.0 + (onsetF0Boost - 1.0) * (1.0 - dtOnset / 0.022) : 1.0;
-            const f0K = f0FromSt(tc.st) * microBoost;
+            const anchorSt = prevEndSt !== null ? 0.65 * prevEndSt : 0.0;
+            const effSt = hypoPitchPull > 0.0 ? tc.st * (1.0 - hypoPitchPull) + anchorSt * hypoPitchPull : tc.st;
+            const f0K = f0FromSt(effSt) * microBoost;
             const carryNasSpan = coda ? 0.015 : isNeutral ? 0.020 : 0.028;
             const carryNas = isNasalInitial && dtOnset < carryNasSpan
                 ? (coda ? 0.075 : 0.56) * Math.pow(1.0 - dtOnset / carryNasSpan, 1.8)
@@ -1749,13 +1981,16 @@ export function compileMandarinUtterance(input, overrides = {}) {
             const rise = 1.0 -
                 (isSeamlessVoicedStart ? 0.14 : isNasalInitial ? 0.22 : 0.34) *
                     Math.exp(-frac / (isSeamlessVoicedStart ? 0.16 : 0.14));
+            const senseBoundaryRelax = (synInfo?.senseBoundaryStrength ?? 0) >= 2 && frac > 0.55
+                ? 1.0 - 0.08 * cosSmooth((frac - 0.55) / 0.45)
+                : 1.0;
             const relax = frac > 0.36
                 ? 1.0 - (coda ? 0.10 : 0.22) * Math.pow((frac - 0.36) / 0.64, 1.35)
                 : 1.0;
             const toneTailDrop = tokSurfaceTone === 4 ? 1.0 - 0.15 * Math.pow(frac, 1.55) : 1.0;
-            let avK = avPeak * rise * relax * toneTailDrop;
+            let avK = avPeakK * rise * relax * toneTailDrop * senseBoundaryRelax;
             let ahK = 0.0;
-            let tiltK = computeMandarinVowelTiltDb(tokSurfaceTone, uRhyme, tc.st, tok.footRole, isConnectedPhrase, hasNextInPhrase, tokInQuestion);
+            let tiltK = computeMandarinVowelTiltDb(tokSurfaceTone, uRhyme, tc.st, tok.footRole, isConnectedPhrase && !isToneDrill, hasNextInPhrase, tokInQuestion, subK.effortTiltDb);
             if (k === 0) {
                 if (spec.type === 'glide') {
                     avK = clamp(avPeak * 0.86, 0.66, 0.82);
@@ -1844,11 +2079,20 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 }
             }
             const f0EffortRd = -0.05 * ((tc.st || 0.0) / 3.0);
+            const protectGlideBoundaryRd = (k === 0 && (spec.type === 'glide' || (prevEndedVoiced && isHighZeroFinal))) ||
+                (k === numVKnots && !coda && nextIsGlideOrHighZero);
+            const subglottalRelaxRd = protectGlideBoundaryRd
+                ? 0.0
+                : 0.055 * subK.breathTailU +
+                    ((synInfo?.senseBoundaryStrength ?? 0) >= 2 && frac > 0.55
+                        ? 0.025 * cosSmooth((frac - 0.55) / 0.45)
+                        : 0.0);
             const rdK = k === 0 && isVoicelessOnsetType(spec.type)
                 ? Math.max(spec.onsetRd, baseRd + 0.11)
                 : baseRd +
                     effRdMod +
                     f0EffortRd +
+                    subglottalRelaxRd +
                     (needsCleanEnd && frac > 0.75 ? 0.06 * ((frac - 0.75) / 0.25) : 0.0) +
                     (k === numVKnots && !hasNextInPhrase ? 0.18 : 0.0);
             const formK = wNasK < 0.45
@@ -1930,11 +2174,19 @@ export function compileMandarinUtterance(input, overrides = {}) {
             const codaEndWNas = coda === 'ng' ? 0.74 : 0.70;
             const tCodaMid = tVowelEnd + codaDur * 0.36;
             const tCodaLate = tRhymeEnd - Math.min(0.011, codaDur * 0.28);
-            const codaMidTilt = isNeutral ? 3.8 : 1.4;
+            const codaSubMid = evalSylSubglottalAt(0.82);
+            const codaSubEnd = evalSylSubglottalAt(0.98);
+            const avPeakCodaMid = codaSubMid.avPeak;
+            const avPeakCodaEnd = codaSubEnd.avPeak;
+            const codaMidTilt = isNeutral
+                ? 3.8
+                : clamp(1.4 + codaSubMid.effortTiltDb * 0.85, 0.5, 4.2);
             pushKnot(tCodaMid, {
                 f0: f0FromSt(tcMid.st),
-                av: nextIsGlideOrHighZero ? clamp(avPeak * 0.80, 0.68, 0.80) : avPeak * 0.72,
-                rd: baseRd + midRdMod + 0.05,
+                av: nextIsGlideOrHighZero
+                    ? clamp(avPeakCodaMid * 0.80, 0.68, 0.80)
+                    : avPeakCodaMid * 0.72,
+                rd: baseRd + midRdMod + 0.05 + (nextIsGlideOrHighZero ? 0.0 : 0.045 * codaSubMid.breathTailU),
                 tiltDb: codaMidTilt,
                 wNas: codaMidWNas,
                 nasZeroHz: nasZ,
@@ -1951,9 +2203,9 @@ export function compileMandarinUtterance(input, overrides = {}) {
                     : codaForm;
                 pushKnot(tCodaLate, {
                     f0: f0FromSt(tcEnd.st),
-                    av: avPeak * (hasNextInPhrase ? 0.42 : 0.34),
-                    rd: baseRd + endRdMod + 0.14,
-                    tiltDb: hasNextInPhrase ? 2.4 : 4.2,
+                    av: avPeakCodaEnd * (hasNextInPhrase ? 0.42 : 0.34),
+                    rd: baseRd + endRdMod + 0.14 + 0.04 * codaSubEnd.breathTailU,
+                    tiltDb: hasNextInPhrase ? clamp(2.4 + codaSubEnd.effortTiltDb * 0.7, 1.8, 4.0) : 4.5,
                     wNas: codaEndWNas,
                     nasZeroHz: nasZ,
                     allowNasalBias: true,
@@ -2048,10 +2300,42 @@ export function compileMandarinUtterance(input, overrides = {}) {
                 formants: prevFormants,
             });
         }
-        cursor = tRhymeEnd;
-        prevTone = tokSurfaceTone;
-        prevEndedVoiced = true;
-        prevHadNasalCoda = Boolean(coda);
+        if (hasSenseGroupCaesura && nextTok && nextTok.kind === 'syllable') {
+            const caesuraDur = 0.056 / speed;
+            const tCaesuraEnd = tRhymeEnd + caesuraDur;
+            const nextPrep = resolveSyllableSilentPrep(nextTok, tokSurfaceTone);
+            pushKnot(tRhymeEnd + Math.min(0.008, caesuraDur * 0.22), {
+                f0: prevEndSt !== null ? f0FromSt(prevEndSt) * 0.98 : f0Ref * 0.92,
+                av: 0.0,
+                ah: 0.0,
+                rd: 1.34,
+                tiltDb: 4.6,
+                wNas: 0.0,
+                formants: prevFormants,
+            });
+            pushKnot(Math.max(tRhymeEnd + 0.012, tCaesuraEnd - 0.004), {
+                f0: nextPrep.f0,
+                av: 0.0,
+                ah: 0.0,
+                rd: nextPrep.rd,
+                tiltDb: nextPrep.tiltDb,
+                wNas: 0.0,
+                formants: nextPrep.formants,
+            });
+            addPhone(tRhymeEnd, tCaesuraEnd, '', 'silence');
+            cursor = tCaesuraEnd;
+            prevTone = tokSurfaceTone;
+            prevEndedVoiced = false;
+            prevHadNasalCoda = false;
+            prevEndAv = 0.0;
+            prevFormants = [...nextPrep.formants];
+        }
+        else {
+            cursor = tRhymeEnd;
+            prevTone = tokSurfaceTone;
+            prevEndedVoiced = true;
+            prevHadNasalCoda = Boolean(coda);
+        }
     }
     const totalDuration = cursor + tailSil;
     pushKnot(totalDuration, {

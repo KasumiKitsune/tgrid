@@ -9,6 +9,7 @@
  */
 
 import {
+  adaptVoicePrintCompileOverrides,
   synthesizeFromPlan,
   type SynthesisOutput,
   type SynthesizePlanOptions,
@@ -73,15 +74,23 @@ export function synthesize(
   input: MultilingualCompileInput,
   options: SynthesizeOptions = {}
 ): SynthesizeResult {
+  const customVpSource = options.voicePrint !== undefined ? options.voicePrint : options.voiceSlice;
+  const adapted = adaptVoicePrintCompileOverrides(options, customVpSource);
   const compileOverrides: MultilingualCompileOverrides = {
     ...options,
     lang: options.lang ?? 'auto',
+    ...(adapted.voice !== undefined ? { voice: adapted.voice } : {}),
+    ...(adapted.f0Scale !== undefined ? { f0Scale: adapted.f0Scale } : {}),
+    ...(adapted.vtScale !== undefined ? { vtScale: adapted.vtScale } : {}),
   };
   const compiled = compileMultilingualUtterance(input, compileOverrides);
   const rendered = synthesizeFromPlan(compiled.plan, {
     sampleRate: options.sampleRate,
     oversample: options.oversample,
     principles: options.principles,
+    voicePrint: adapted.resolvedVoicePrint !== undefined ? adapted.resolvedVoicePrint : options.voicePrint,
+    voiceSlice: adapted.resolvedVoicePrint !== undefined ? undefined : options.voiceSlice,
+    isSinging: options.isSinging,
     maxDurationSec: options.maxDurationSec ?? MAX_SPEECH_DURATION_SEC,
   });
   return {

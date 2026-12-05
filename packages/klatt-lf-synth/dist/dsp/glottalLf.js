@@ -1,6 +1,7 @@
 /**
  * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & Streaming-Block
- * 4x Oversampled Fant LF Glottal Source with Silent-Span Fast-Path
+ * 4x Oversampled GCI-Phase-Locked Hybrid Fant LF + Mucosal Residual Glottal Source
+ * with C^infinity Physiological 1/f Laryngeal Micro-Flutter
  */
 import { TWO_PI, biquadCoeffsLPF, clamp } from './resonators.js';
 // ---------------------------------------------------------------------------
@@ -126,6 +127,9 @@ const LF_RD_MIN = 0.5;
 const LF_RD_MAX = 2.5;
 const LF_RD_STEPS = 64;
 const LF_PHASE_N = 2048;
+const CENTS_TO_RATIO = Math.LN2 / 1200.0;
+// Unit-RMS glottalResidual256 -> LF wavetable RMS (~0.25) reference scale
+const LF_RESIDUAL_RMS_REF = 0.155;
 let CACHED_LF_LUT = null;
 function getLfLut() {
     if (CACHED_LF_LUT)
@@ -134,6 +138,7 @@ function getLfLut() {
     const stride = LF_PHASE_N + 1;
     const wave = new Float64Array(rows * stride);
     const open = new Float64Array(rows * stride);
+    const teArr = new Float64Array(rows);
     const eTmp = new Float64Array(LF_PHASE_N);
     const wTmp = new Float64Array(LF_PHASE_N);
     const rawRow = new Float64Array(LF_PHASE_N);
@@ -147,6 +152,7 @@ function getLfLut() {
         const rd = LF_RD_MIN + (r * (LF_RD_MAX - LF_RD_MIN)) / LF_RD_STEPS;
         const lf = solveLfCycleParams(rd);
         const { te, eps, alpha, wg, sinWgTe, expNegU } = lf;
+        teArr[r] = te;
         const openNorm = -1.0 / (Math.exp(alpha * te) * sinWgTe);
         const retDenom = Math.max(1e-12, 1.0 - expNegU);
         const invTe = 1.0 / te;
@@ -209,7 +215,7 @@ function getLfLut() {
         wave[rowOff + LF_PHASE_N] = wave[rowOff];
         open[rowOff + LF_PHASE_N] = open[rowOff];
     }
-    CACHED_LF_LUT = { wave, open, stride };
+    CACHED_LF_LUT = { wave, open, te: teArr, stride };
     return CACHED_LF_LUT;
 }
 export function designLowpassSincFIR(taps, cutoffNorm) {
@@ -233,16 +239,16 @@ export function designLowpassSincFIR(taps, cutoffNorm) {
     return h;
 }
 /**
- * Fixed-block streaming 4x-oversampled Fant LF glottal source (`GLOTTAL_BLOCK_BASE = 4096`):
- *  - Eliminates full-song `n * oversample` `Float64Array` allocations (~582 MB at 252s @ 24kHz,
- *    ~1.07 GB at 44.1kHz), replacing them with a single reusable `< 260 KB` overlap-save chunk
- *    buffer and online double-precision scalar state accumulators.
- *  - Inline baseband box-car decimation for `openEnv` and `glottalMod50` (zero oversampled buffer).
- *  - Silent-Span Fast-Path: skips LUT/transcendental evaluation, Box-Muller PRNG, and 65-tap FIR
- *    convolution across pure silent spans (`av <= 1e-6`, `!activeVoicing`, zero FIR history).
+ * Fixed-block streaming 4x-oversampled Fant LF + GCI-locked mucosal residual glottal source (`GLOTTAL_BLOCK_BASE = 4096`):
+ *  - Piecewise linear phase warping locks `glottalResidual256` (`u_gci = 0.60`, `H_3..H_{28}` only)
+ *    onto the dynamic Fant LF closure instant `te(Rd) in [0.44, 0.84]` with zero double-pulse ghosting.
+ *  - Continuous C^infinity 1/f physiological laryngeal micro-flutter (`1.15 Hz` drift + `4.1 Hz + 6.9 Hz + 11.3 Hz`
+ *    incommensurate cricothyroid tremor, `~3.8` cents in speech, `<= 1.2` cents in singing) via zero-trig
+ *    block-reanchored complex phasors.
+ *  - Silent-Span Fast-Path: skips LUT evaluation, PRNG, and 65-tap FIR decimation across pure silent spans.
  */
 const GLOTTAL_BLOCK_BASE = 4096;
-export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, oversample, seed, }) {
+export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr, oversample, seed, voicePrint, isSinging, }) {
     const n = f0Arr.length;
     const glottal = new Float64Array(n);
     const openEnv = new Float64Array(n);
@@ -258,9 +264,62 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
     const invSrOS = 1.0 / srOS;
     const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 1180.0) : 180.0;
     const glottalSmoothAlpha = 1.0 - Math.exp((-TWO_PI * 255.0) / srOS);
-    const { wave: lfWave, open: lfOpen, stride: lfStride } = getLfLut();
+    const { wave: lfWave, open: lfOpen, te: lfTe, stride: lfStride } = getLfLut();
+    const resTable = voicePrint &&
+        voicePrint.glottalResidual256 &&
+        voicePrint.glottalResidual256.length === 256 &&
+        voicePrint.residualMix > 1e-5
+        ? voicePrint.glottalResidual256
+        : null;
+    const baseResMix = resTable ? clamp(voicePrint.residualMix, 0.0, 0.45) * LF_RESIDUAL_RMS_REF : 0.0;
+    const rdStepScale = (LF_RD_MAX - LF_RD_MIN) / LF_RD_STEPS;
     const rand = createPrng(seed ^ 0x9e3779b9);
-    const flutterTimeOffset = rand() * 120.0;
+    // Deterministic random initial phases for 1/f physiological laryngeal micro-flutter
+    const flPhi0 = rand() * TWO_PI;
+    const flPhi1 = rand() * TWO_PI;
+    const flPhi2 = rand() * TWO_PI;
+    const flPhi3 = rand() * TWO_PI;
+    const rawFlutterCents = voicePrint && Number.isFinite(voicePrint.flutterCents) ? voicePrint.flutterCents : 3.8;
+    const targetFlutterCents = isSinging
+        ? clamp(Math.min(1.15, rawFlutterCents), 0.0, 1.2)
+        : clamp(rawFlutterCents, 0.0, 8.0);
+    const flutterAmpRatio = targetFlutterCents * CENTS_TO_RATIO;
+    // Incommensurate 1/f laryngeal micro-flutter frequencies (Hz) & complex stepphasors
+    const F_FL0 = 1.15;
+    const F_FL1 = 4.1;
+    const F_FL2 = 6.9;
+    const F_FL3 = 11.3;
+    const cosD0 = Math.cos(TWO_PI * F_FL0 * invSr);
+    const sinD0 = Math.sin(TWO_PI * F_FL0 * invSr);
+    const cosD1 = Math.cos(TWO_PI * F_FL1 * invSr);
+    const sinD1 = Math.sin(TWO_PI * F_FL1 * invSr);
+    const cosD2 = Math.cos(TWO_PI * F_FL2 * invSr);
+    const sinD2 = Math.sin(TWO_PI * F_FL2 * invSr);
+    const cosD3 = Math.cos(TWO_PI * F_FL3 * invSr);
+    const sinD3 = Math.sin(TWO_PI * F_FL3 * invSr);
+    let flRe0 = Math.cos(flPhi0);
+    let flIm0 = Math.sin(flPhi0);
+    let flRe1 = Math.cos(flPhi1);
+    let flIm1 = Math.sin(flPhi1);
+    let flRe2 = Math.cos(flPhi2);
+    let flIm2 = Math.sin(flPhi2);
+    let flRe3 = Math.cos(flPhi3);
+    let flIm3 = Math.sin(flPhi3);
+    const anchorFlutterPhasors = (sampleIdx) => {
+        const t = sampleIdx * invSr;
+        const a0 = flPhi0 + TWO_PI * F_FL0 * t;
+        const a1 = flPhi1 + TWO_PI * F_FL1 * t;
+        const a2 = flPhi2 + TWO_PI * F_FL2 * t;
+        const a3 = flPhi3 + TWO_PI * F_FL3 * t;
+        flRe0 = Math.cos(a0);
+        flIm0 = Math.sin(a0);
+        flRe1 = Math.cos(a1);
+        flIm1 = Math.sin(a1);
+        flRe2 = Math.cos(a2);
+        flIm2 = Math.sin(a2);
+        flRe3 = Math.cos(a3);
+        flIm3 = Math.sin(a3);
+    };
     // Online scalar ultra-slow (<1.6 Hz) physiological Rd contour drift (zero full-song array)
     const rdDriftRand = createPrng(seed ^ 0x7f4a7c15);
     const rdLpC = biquadCoeffsLPF(1.6, sr);
@@ -286,24 +345,20 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
     let smoothRdF = 24.0;
     let curAmpScale = 0.0;
     let smoothAmpScale = 0.0;
-    let curFreqMul = 1.0;
+    let curCyclePitchMul = 1.0;
     const startNewCycle = (baseIdx) => {
         const av = avArr[baseIdx];
         const rdBase = rdArr[baseIdx];
         const creak = creakArr ? clamp(creakArr[baseIdx], 0.0, 1.0) : 0.0;
-        // Silky physiological micro-shimmer (~0.14%) & micro-jitter (~0.025%)
+        // Silky physiological micro-shimmer (~0.14%) & micro-jitter (~0.022%)
         const rGauss = (rand() + rand() + rand() - 1.5) * 0.88;
         shimmerState = 0.88 * shimmerState + 0.12 * rGauss;
         const shimmer = clamp(0.0014 * shimmerState, -0.0045, 0.0045);
         const jGauss = (rand() + rand() - 1.0) * 0.9;
         jitterState = 0.88 * jitterState + 0.12 * jGauss;
-        const microJitter = clamp(0.00025 * jitterState, -0.0008, 0.0008);
+        const microJitter = clamp(0.00022 * jitterState, -0.00075, 0.00075);
         const rdSlowDrift = clamp(rdDriftCur * rdDriftScale, -0.005, 0.005);
-        // Klatt 1990 3-sine quasi-periodic physiological flutter (12.7 Hz + 7.1 Hz + 4.7 Hz)
-        const tFl = baseIdx * invSr + flutterTimeOffset;
-        const wFl = TWO_PI * tFl;
-        const klattFlutter = 0.00024 * (Math.sin(12.7 * wFl) + Math.sin(7.1 * wFl) + Math.sin(4.7 * wFl));
-        let freqMul = 1.0 + klattFlutter + microJitter;
+        let cyclePitchMul = 1.0 + microJitter;
         let ampCreak = 1.0;
         const effortFirm = av > 0.82 ? -0.036 * clamp((av - 0.82) / 0.15, 0.0, 1.0) : 0.0;
         const decrescendo = clamp((avSlowCur - av - 0.012) / 0.13, 0.0, 1.0);
@@ -325,14 +380,14 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
         }
         if (creak > 0.05) {
             const alt = cycleIdx & 1 ? 1.0 : -1.0;
-            freqMul *= 1.0 + alt * 0.095 * creak + (rand() - 0.5) * 0.032 * creak;
+            cyclePitchMul *= 1.0 + alt * 0.095 * creak + (rand() - 0.5) * 0.032 * creak;
             ampCreak = 1.0 - (cycleIdx & 1 ? 0.165 * creak : 0.0);
             rdEff = clamp(rdEff - 0.11 * creak, 0.66, 2.45);
         }
         rdEff = clamp(rdEff, LF_RD_MIN, LF_RD_MAX);
         curRdF = ((rdEff - LF_RD_MIN) / (LF_RD_MAX - LF_RD_MIN)) * LF_RD_STEPS;
-        curFreqMul = freqMul;
-        const f0Approx = clamp(f0Arr[baseIdx] * freqMul, 48.0, 1180.0);
+        curCyclePitchMul = cyclePitchMul;
+        const f0Approx = clamp(f0Arr[baseIdx] * cyclePitchMul, 48.0, 1180.0);
         curAmpScale =
             ampCreak *
                 (1.0 + shimmer) *
@@ -352,6 +407,22 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
                 chunkOS[chunkOffset + sub] = 0.0;
             }
             return true;
+        }
+        // Advance C^infinity 1/f physiological laryngeal micro-flutter phasors
+        const rawFlutterWave = 0.42 * flIm0 + 0.36 * flIm1 + 0.15 * flIm2 + 0.07 * flIm3;
+        {
+            const nR0 = flRe0 * cosD0 - flIm0 * sinD0;
+            flIm0 = flRe0 * sinD0 + flIm0 * cosD0;
+            flRe0 = nR0;
+            const nR1 = flRe1 * cosD1 - flIm1 * sinD1;
+            flIm1 = flRe1 * sinD1 + flIm1 * cosD1;
+            flRe1 = nR1;
+            const nR2 = flRe2 * cosD2 - flIm2 * sinD2;
+            flIm2 = flRe2 * sinD2 + flIm2 * cosD2;
+            flRe2 = nR2;
+            const nR3 = flRe3 * cosD3 - flIm3 * sinD3;
+            flIm3 = flRe3 * sinD3 + flIm3 * cosD3;
+            flRe3 = nR3;
         }
         const av = avArr[baseIdx];
         if (av <= 1e-6 && Math.abs(avSlowZ1) < 1e-12 && Math.abs(avSlowZ2) < 1e-12) {
@@ -404,6 +475,18 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
         rdDriftZ1 = rdLpC.b1 * gNoise - rdLpC.a1 * yRd + rdDriftZ2;
         rdDriftZ2 = rdLpC.b2 * gNoise - rdLpC.a2 * yRd;
         rdDriftCur = yRd;
+        const f0Base = f0Arr[baseIdx];
+        const flutterBloom = clamp(0.32 + voicedDurSec * 10.5, 0.32, 1.0);
+        const flutterMul = 1.0 + flutterAmpRatio * flutterBloom * rawFlutterWave;
+        let baseResGate = 0.0;
+        if (resTable !== null && av > 0.12) {
+            const uAv = clamp((av - 0.12) / 0.24, 0.0, 1.0);
+            const avSmoothGate = uAv * uAv * (3.0 - 2.0 * uAv);
+            const onsetBloom = clamp(0.35 + voicedDurSec * 22.0, 0.35, 1.0);
+            const f0PresenceScale = clamp(0.66 + 0.38 * ((f0Base - 105.0) / 105.0), 0.66, 1.06);
+            const f0HeadGate = f0Base > 320.0 ? clamp(1.0 - (f0Base - 320.0) / 560.0, 0.30, 1.0) : 1.0;
+            baseResGate = baseResMix * f0PresenceScale * avSmoothGate * onsetBloom * f0HeadGate;
+        }
         let envSum = 0.0;
         let modSum = 0.0;
         let allZero = true;
@@ -435,7 +518,22 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
             const off1 = off0 + lfStride;
             const w0 = lfWave[off0] + kFrac * (lfWave[off0 + 1] - lfWave[off0]);
             const w1 = lfWave[off1] + kFrac * (lfWave[off1 + 1] - lfWave[off1]);
-            const sampleVal = (w0 + rFrac * (w1 - w0)) * av * smoothAmpScale;
+            let glotWave = w0 + rFrac * (w1 - w0);
+            // GCI piecewise phase-warped mucosal micro-residual injection (H3..H28 only, u_gci = 0.60)
+            if (baseResGate > 0.0 && resTable !== null) {
+                const te = lfTe[rIdx] + rFrac * (lfTe[rIdx + 1] - lfTe[rIdx]);
+                const uw = phase < te
+                    ? 0.6 * (phase / te)
+                    : 0.6 + 0.4 * ((phase - te) / (1.0 - te));
+                const rPos = uw * 256.0;
+                const rI0 = rPos & 255;
+                const rF = rPos - (rPos | 0);
+                const resVal = resTable[rI0] + rF * (resTable[(rI0 + 1) & 255] - resTable[rI0]);
+                const rdInst = LF_RD_MIN + smoothRdF * rdStepScale;
+                const rdGate = clamp(1.25 - 0.55 * (rdInst - 1.0), 0.25, 1.15);
+                glotWave += baseResGate * rdGate * resVal;
+            }
+            const sampleVal = glotWave * av * smoothAmpScale;
             const o0 = lfOpen[off0] + kFrac * (lfOpen[off0 + 1] - lfOpen[off0]);
             const o1 = lfOpen[off1] + kFrac * (lfOpen[off1 + 1] - lfOpen[off1]);
             const openVal = o0 + rFrac * (o1 - o0);
@@ -450,7 +548,7 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
             else {
                 voicedDurSec = Math.max(0.0, voicedDurSec - 2.0 * invSrOS);
             }
-            const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 1180.0);
+            const f0Inst = clamp(f0Base * curCyclePitchMul * flutterMul, 48.0, 1180.0);
             phase += f0Inst * invSrOS;
             if (phase >= 1.0) {
                 phase -= 1.0;
@@ -468,6 +566,7 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
         glottalMod50[baseIdx] = modSum * invOs;
         return allZero;
     };
+    anchorFlutterPhasors(0);
     let historyHasNonZero = false;
     for (let m = 0; m < leadBase; m++) {
         if (!generateBasebandStep(m, half + m * os)) {
@@ -508,6 +607,8 @@ export function generateGlottalSource({ f0Arr, avArr, rdArr, creakArr, f0Ref, sr
                 continue;
             }
         }
+        // Re-anchor analytic flutter phasors at exact sample `genStart` (zero cumulative FP drift & skip-safe)
+        anchorFlutterPhasors(genStart);
         let blockHasNonZero = historyHasNonZero;
         for (let m = 0; m < bLen; m++) {
             const isZero = generateBasebandStep(genStart + m, histLenOS + m * os);

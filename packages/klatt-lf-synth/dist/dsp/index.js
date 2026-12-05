@@ -1,13 +1,15 @@
 /**
- * klatt-lf-synth — Unified Klatt-LF Source-Tract Physical DSP Synthesis Kernel (v0.4.1)
+ * klatt-lf-synth — Unified Klatt-LF Source-Tract Physical DSP Synthesis Kernel (v0.5.1 Route 2)
  *
  * Absorbs `chdh/klatt-syn` / `klsyn88` physical purity & same-mouth continuity onto
- * streaming-block 4x-oversampled Fant LF biomechanics:
+ * streaming-block 4x-oversampled Fant LF biomechanics + GCI-locked mucosal residual &
+ * 64-tap zero-latency minimum-phase anatomical cavity micro-resonance FIR:
  *  1. Pitch-synchronous parameter latching (`periodBoundary`) across tilt, pole-zero,
  *     cascade (`F1..F6`), and parallel (`-F2..F6`) resonators with `klsyn88` / Fujisaki
  *     downward-jump energy conservation and silent-span fast-paths (`< 1e-11`).
- *  2. Zero post-cascade fixed biquad PeakEQ coloration, zero parallel comb branches,
- *     zero early-reflection comb echoes, and zero `12.7 ms` consonant slapback delay.
+ *  2. GCI-phase-locked `H_3..H_{28}` glottal mucosal micro-residual wavetable (`u_gci = 0.60`),
+ *     64-tap causal minimum-phase anatomical cavity micro-resonance + studio air FIR,
+ *     and C^infinity 1/f physiological laryngeal micro-flutter.
  *  3. Exact Klatt `LpFilter1(3000 Hz)` unity-DC dynamic spectral tilt + sample-rate-invariant
  *     `LpNoiseSource` aerodynamic turbulence + 50% glottal-cycle modulation (`glottalMod50`)
  *     + Fant (1997) smooth open-glottis `B1/B2` tracheal damping.
@@ -18,8 +20,9 @@ import { LpNoiseSource, createPrng, generateGlottalSource } from './glottalLf.js
 import { buildClosureMask, runMasteringChain } from './mastering.js';
 import { TWO_PI, biquadCoeffsHPF, biquadCoeffsLPF, clamp, runBandpass, runBiquad, runKlattTiltFilter, runNormalFormResonator, runPoleZeroBranch, runWeightedPoleZeroInPlace, } from './resonators.js';
 import { boxBlurPass, buildLandmarkMask } from './trajectory.js';
+import { STUDIO_VOICE_PRINTS, VOICE_PRINT_BASE_SR, VOICE_PRINT_FIR_TAPS, VOICE_PRINT_GCI_PHASE, VOICE_PRINT_RESIDUAL_LEN, adaptCavityFirToSampleRate, adaptVoicePrintCompileOverrides, extractVoicePrint, resolveVoicePrint, } from './voicePrint.js';
 import { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceGender, resolveVoiceProfile, } from './voices.js';
-export { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceProfile, resolveVoiceGender, };
+export { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceProfile, resolveVoiceGender, STUDIO_VOICE_PRINTS, VOICE_PRINT_BASE_SR, VOICE_PRINT_RESIDUAL_LEN, VOICE_PRINT_FIR_TAPS, VOICE_PRINT_GCI_PHASE, extractVoicePrint, resolveVoicePrint, adaptCavityFirToSampleRate, adaptVoicePrintCompileOverrides, };
 export { runNormalFormResonator, runPoleZeroBranch, runKlattTiltFilter };
 export const DEFAULT_PRINCIPLES = Object.freeze({
     openPhaseBreath: true,
@@ -175,6 +178,33 @@ export function synthesizeFromPlan(plan, options = {}) {
     const allowSilentFastPath = !(noiseFloorLinear > 0.0);
     const profile = resolveVoiceProfile(plan.voice);
     const voice = profile.gender;
+    let activeVoicePrint = null;
+    if (options.voicePrint === false) {
+        activeVoicePrint = null;
+    }
+    else if (options.voicePrint) {
+        activeVoicePrint = options.voicePrint;
+    }
+    else if (options.voiceSlice) {
+        activeVoicePrint = resolveVoicePrint(profile.id, options.voiceSlice);
+    }
+    else if (plan.voicePrint === false) {
+        activeVoicePrint = null;
+    }
+    else if (plan.voicePrint) {
+        activeVoicePrint = plan.voicePrint;
+    }
+    else if (plan.voiceSlice) {
+        activeVoicePrint = resolveVoicePrint(profile.id, plan.voiceSlice);
+    }
+    else if (principles.studioVoicePrint !== false) {
+        activeVoicePrint = STUDIO_VOICE_PRINTS[profile.id];
+    }
+    const isSinging = typeof options.isSinging === 'boolean'
+        ? options.isSinging
+        : typeof plan.isSinging === 'boolean'
+            ? plan.isSinging
+            : Boolean(plan.disableLarynxCoupling);
     const vtScale = clamp(Number(plan.vtScale) || 1.0, 0.75, 1.3);
     const invVt = 1.0 / vtScale;
     const hfScale = clamp(profile.highFormantScale, 0.85, 1.18);
@@ -424,7 +454,7 @@ export function synthesizeFromPlan(plan, options = {}) {
         bw5Arr[i] = bw5Base + 0.52 * deltaB1Ah;
         bw6Arr[i] = bw6Base + 0.62 * deltaB1Ah;
     }
-    // 3. Streaming-Block 4x Oversampled Continuous-Phase Fant LF Glottal Source
+    // 3. Streaming-Block 4x Oversampled GCI-Locked Hybrid Fant LF Glottal Source
     const { glottal: glottalOrMurmur, openEnv, periodBoundary, glottalMod50, } = generateGlottalSource({
         f0Arr,
         avArr,
@@ -434,6 +464,8 @@ export function synthesizeFromPlan(plan, options = {}) {
         sr,
         oversample,
         seed,
+        voicePrint: activeVoicePrint,
+        isSinging,
     });
     creakArr = null;
     // 4. Physical Glottal Source Shaping
@@ -504,11 +536,8 @@ export function synthesizeFromPlan(plan, options = {}) {
     }
     const srcRefRms = vtActCnt > 0 ? Math.sqrt(vtActSq / vtActCnt) : glotRefRms * 1.8;
     const breathBand = scratchA;
-    const openBreathGain = principles.openPhaseBreath
-        ? voice === 'male'
-            ? 0.0056
-            : 0.0063
-        : 0.0009;
+    const breathAirTrim = activeVoicePrint ? 0.82 : 1.0;
+    const openBreathGain = (principles.openPhaseBreath ? (voice === 'male' ? 0.0056 : 0.0063) : 0.0009) * breathAirTrim;
     let brNorm = 0.0;
     {
         const brRand = createPrng(seed ^ 0x510e527f);
@@ -696,11 +725,12 @@ export function synthesizeFromPlan(plan, options = {}) {
     if (f6Base < 0.442 * sr) {
         runNormalFormResonator(sig, f6Arr, bw6Arr, sr, sig, null, null, 0.0, periodBoundary);
     }
+    // Relaxed piriform sinus antiresonance zero damping (390 / 430 Hz) to preserve natural 4.5-5 kHz overtone sheen
     if (principles.piriformNotch) {
         const pirZeroF = (voice === 'male' ? 4360.0 : 4860.0) * highInvVt;
         if (pirZeroF < 0.425 * sr) {
             const pirPoleF = pirZeroF * 0.90;
-            runPoleZeroBranch(sig, pirPoleF, voice === 'male' ? 340.0 : 380.0, pirZeroF, voice === 'male' ? 280.0 : 310.0, sr, sig, sig, periodBoundary);
+            runPoleZeroBranch(sig, pirPoleF, voice === 'male' ? 340.0 : 380.0, pirZeroF, voice === 'male' ? 390.0 : 430.0, sr, sig, sig, periodBoundary);
         }
     }
     // 6. Transglottal Neck-Wall Murmur & Smooth dB-Domain Oral Stop-Closure Attenuation (-48 dB)
@@ -727,7 +757,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     murmurBP = null;
     wNasArr = null;
     wLatArr = null;
-    // 7. Zero-Coloration Klatt Output Reconstruction & Static Utterance RMS Normalization
+    // 7. Zero-Latency 64-Tap Causal Cavity FIR, Klatt Output Reconstruction & Static Utterance RMS Normalization
     const out = runMasteringChain({
         voicedBody: sig,
         closureMask: rawClosureMask,
@@ -743,6 +773,8 @@ export function synthesizeFromPlan(plan, options = {}) {
         stopClosures: plan.stopClosures || [],
         consonants: plan.consonants || [],
         principles,
+        voicePrint: activeVoicePrint,
+        isSinging,
         tractTracks: {
             f2Arr,
             f3Arr,
