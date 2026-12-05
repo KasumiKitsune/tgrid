@@ -230,11 +230,30 @@ fn is_windows_verbatim_disk_str(s: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    debug_assert!(prefix.is_ascii());
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    debug_assert!(suffix.is_ascii());
+    let tail_start = s.len().checked_sub(suffix.len())?;
+    if s.as_bytes()[tail_start..].eq_ignore_ascii_case(suffix.as_bytes()) {
+        Some(&s[..tail_start])
+    } else {
+        None
+    }
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 fn strip_windows_verbatim_str(s: &str) -> Option<String> {
     let rest = s.strip_prefix(r"\\?\")?;
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
-        let tail = &rest[4..];
+    if let Some(tail) = strip_ascii_prefix_ignore_case(rest, r"UNC\") {
         if !tail.is_empty() {
             return Some(format!(r"\\{tail}"));
         }
@@ -286,8 +305,8 @@ fn extract_raw_unc_share_key(trimmed: &str) -> Result<Option<String>, String> {
     }
 
     let unc_body = if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
-            Some(&rest[4..])
+        if let Some(tail) = strip_ascii_prefix_ignore_case(rest, r"UNC\") {
+            Some(tail)
         } else {
             return Err("出于安全限制，不允许访问非磁盘设备或卷路径".to_string());
         }
@@ -672,11 +691,7 @@ fn extract_stem_for_authorized_file(file_path: &Path) -> Option<String> {
     if fname.is_empty() {
         return None;
     }
-    if fname.len() > STYLE_SIDECAR_SUFFIX.len()
-        && fname[fname.len() - STYLE_SIDECAR_SUFFIX.len()..]
-            .eq_ignore_ascii_case(STYLE_SIDECAR_SUFFIX)
-    {
-        let stem = &fname[..fname.len() - STYLE_SIDECAR_SUFFIX.len()];
+    if let Some(stem) = strip_ascii_suffix_ignore_case(fname.as_ref(), STYLE_SIDECAR_SUFFIX) {
         if !stem.is_empty() {
             return Some(stem.to_lowercase());
         }
@@ -694,11 +709,7 @@ fn extract_valid_companion_stem(fname: &str) -> Option<String> {
     if fname.is_empty() {
         return None;
     }
-    if fname.len() > STYLE_SIDECAR_SUFFIX.len()
-        && fname[fname.len() - STYLE_SIDECAR_SUFFIX.len()..]
-            .eq_ignore_ascii_case(STYLE_SIDECAR_SUFFIX)
-    {
-        let stem = &fname[..fname.len() - STYLE_SIDECAR_SUFFIX.len()];
+    if let Some(stem) = strip_ascii_suffix_ignore_case(fname, STYLE_SIDECAR_SUFFIX) {
         return (!stem.is_empty()).then(|| stem.to_lowercase());
     }
 
@@ -3926,5 +3937,45 @@ mod tests {
         assert_eq!(loaded.source_code, "export const v = 2;");
         assert_eq!(loaded.css_text.as_deref(), Some(".a{color:red}"));
         assert_eq!(loaded.icon_svg.as_deref(), Some("<svg></svg>"));
+    }
+
+    #[test]
+    fn multibyte_utf8_filenames_and_verbatim_paths_never_panic() {
+        // Exact crash reproducer: "示例.textgrid" is 15 bytes (15 - 13 = 2 inside '示')
+        assert_eq!(
+            extract_stem_for_authorized_file(Path::new("示例.textgrid")).as_deref(),
+            Some("示例")
+        );
+        assert_eq!(
+            extract_valid_companion_stem("示例.textgrid").as_deref(),
+            Some("示例")
+        );
+        assert_eq!(
+            extract_stem_for_authorized_file(Path::new("普通话1.wav")).as_deref(),
+            Some("普通话1")
+        );
+        assert_eq!(
+            extract_valid_companion_stem("普通话1.wav").as_deref(),
+            Some("普通话1")
+        );
+        assert_eq!(
+            extract_stem_for_authorized_file(Path::new("🎙示例.TextGrid")).as_deref(),
+            Some("🎙示例")
+        );
+        assert_eq!(
+            extract_valid_companion_stem("示例.tgstyle.json").as_deref(),
+            Some("示例")
+        );
+        assert_eq!(
+            extract_valid_companion_stem("示例.TGSTYLE.JSON").as_deref(),
+            Some("示例")
+        );
+        assert_eq!(extract_valid_companion_stem(".tgstyle.json"), None);
+        assert_eq!(strip_windows_verbatim_str(r"\\?\示例\a.wav"), None);
+        assert!(extract_raw_unc_share_key(r"\\?\示例\a.wav").is_err());
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\unc\server\share\示例.textgrid").as_deref(),
+            Some(r"\\server\share\示例.textgrid")
+        );
     }
 }
