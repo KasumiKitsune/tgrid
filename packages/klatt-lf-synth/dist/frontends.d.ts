@@ -9,9 +9,9 @@ import { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceProfile
 import { compileMandarinUtterance, parsePinyinSequence, convertArabicNumberToMandarin, registerHanziResolver, clearHanziResolver, getHanziResolver, MANDARIN_NEUTRAL_TONE_WORDS, VOWEL_FORMANTS as MANDARIN_VOWEL_FORMANTS, CONSONANT_SPECS_FEMALE as MANDARIN_CONSONANT_SPECS_FEMALE, type CompileMandarinResult, type GroundTruthEvent, type GroundTruthPhone, type GroundTruthSyllable, type HanziResolverFn, type MandarinCompileOverrides, type MandarinGroundTruth, type MandarinInputLike, type ParsedPinyinToken, type PhoneticsVoice, type TargetGuide, type TargetGuideSegment } from './frontends/mandarin.js';
 import { compileJapaneseUtterance, parseJapaneseSequence, registerJapaneseLexicon, clearJapaneseLexicon, getJapaneseLexicon, JAPANESE_VOWEL_FORMANTS, JAPANESE_CONSONANT_SPECS_FEMALE, type CompileJapaneseResult, type JapaneseCompileOverrides, type JapaneseGroundTruth, type JapaneseLexiconResolver, type JapaneseLexiconResult, type ParsedJapaneseToken } from './frontends/japanese.js';
 import { compileEnglishUtterance, parseEnglishSequence, registerEnglishG2P, clearEnglishG2P, getEnglishG2P, ENGLISH_LEXICON, ENGLISH_VOWEL_FORMANTS, ENGLISH_CONSONANT_SPECS, type CompileEnglishResult, type EnglishCompileOverrides, type EnglishG2PResolver, type EnglishG2PResult, type EnglishGroundTruth, type EnglishInputLike, type ParsedEnglishToken } from './frontends/english.js';
-export type { MandarinPresetGroup, MandarinPresetItem, PracticeQuizItem, MandarinPracticeQuizItem, } from './presets/mandarin.js';
-export type { JapanesePresetGroup, JapanesePresetItem, JapanesePracticeQuizItem, } from './presets/japanese.js';
-export type { EnglishPresetGroup, EnglishPresetItem, EnglishPracticeQuizItem, } from './presets/english.js';
+export type { MandarinPresetGroup, MandarinPresetItem, } from './presets/mandarin.js';
+export type { JapanesePresetGroup, JapanesePresetItem, } from './presets/japanese.js';
+export type { EnglishPresetGroup, EnglishPresetItem, } from './presets/english.js';
 export type PhoneticsLanguage = 'zh' | 'ja' | 'en';
 export type MultilingualGroundTruth = MandarinGroundTruth | JapaneseGroundTruth | EnglishGroundTruth;
 export interface MultilingualCompileOverrides extends MandarinCompileOverrides, JapaneseCompileOverrides, EnglishCompileOverrides {

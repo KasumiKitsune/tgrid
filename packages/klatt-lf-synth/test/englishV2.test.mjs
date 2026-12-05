@@ -33,8 +33,6 @@ const {
 const {
   ENGLISH_PRESETS,
   PRESETS,
-  ENGLISH_PRACTICE_BANK,
-  PRACTICE_BANK,
 } = presetsMod;
 
 /**
@@ -150,7 +148,8 @@ describe('S4 English v0.2.0 — Modular TypeScript Frontend, Presets Extraction 
 
     // presets/english integrity
     assert.equal(PRESETS, ENGLISH_PRESETS);
-    assert.equal(PRACTICE_BANK, ENGLISH_PRACTICE_BANK);
+    assert.equal('PRACTICE_BANK' in presetsMod, false);
+    assert.equal('ENGLISH_PRACTICE_BANK' in presetsMod, false);
     assert.equal(ENGLISH_PRESETS.length, 6);
     for (const grp of ENGLISH_PRESETS) {
       assert.ok(grp.group.length > 0 && (grp.description?.length ?? 0) > 0);
@@ -161,15 +160,6 @@ describe('S4 English v0.2.0 — Modular TypeScript Frontend, Presets Extraction 
         const synth = synthesizeFromPlan(comp.plan, { sampleRate: 24000 });
         const { peak } = computeStats(synth.pcm);
         assert.ok(peak >= 0.2 && peak <= 0.99, `preset:${item.id} peak=${peak}`);
-      }
-    }
-
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      assert.equal(ENGLISH_PRACTICE_BANK[lvl].length, 4);
-      for (const quiz of ENGLISH_PRACTICE_BANK[lvl]) {
-        assert.equal(quiz.level, lvl);
-        const comp = compileEnglishUtterance(quiz, quiz.overrides);
-        assertStrictGroundTruth(comp.groundTruth, comp.plan.duration, `quiz:${quiz.id}`);
       }
     }
   });

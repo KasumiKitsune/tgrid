@@ -11,5 +11,4 @@ export * from './japanese/index.js';
 export type {
   JapanesePresetItem,
   JapanesePresetGroup,
-  JapanesePracticeQuizItem,
 } from '../presets/japanese.js';

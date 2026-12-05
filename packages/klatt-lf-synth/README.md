@@ -1,7 +1,7 @@
 # klatt-lf-synth
 
-**Zero-dependency physical vocal-tract speech synthesis & millisecond-accurate Ground-Truth phonetic timeline engine (Mandarin · Japanese · English)**  
-**零依赖物理声道语音合成与毫秒级真值音素边界引擎（普通话 · 日语 · 英语）**
+**Zero-dependency physical vocal-tract speech & singing synthesizer with millisecond-accurate Ground-Truth phonetic timelines (Mandarin · Japanese · English)**  
+**零依赖物理声道语音与歌唱合成器及毫秒级真值音素边界引擎（普通话 · 日语 · 英语）**
 
 [![npm version](https://img.shields.io/npm/v/klatt-lf-synth.svg)](https://www.npmjs.com/package/klatt-lf-synth)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
@@ -12,19 +12,148 @@
 
 ## English
 
-`klatt-lf-synth` is a standalone, pure TypeScript/ESM acoustic-articulatory formant speech synthesizer paired with deterministic, millisecond-accurate **Ground-Truth phonetic boundary compilers** for **Mandarin Chinese (`zh`)**, **Japanese (`ja`)**, and **American English (`en`)**.
+`klatt-lf-synth` is a standalone, pure TypeScript/ESM **physical vocal-tract speech and singing synthesizer** paired with deterministic, millisecond-accurate **Ground-Truth phonetic & musical boundary compilers** for **Mandarin Chinese (`zh`)**, **Japanese (`ja`)**, and **American English (`en`)**.
 
-Unlike black-box neural TTS models whose internal frame alignments must be estimated post-hoc, `klatt-lf-synth` compiles every utterance into explicit biomechanical control knots and exact acoustic landmark timestamps (`0 .. duration` with zero gaps) before synthesizing audio through a 4x-oversampled Fant LF glottal source and normal-form complex-pole Klatt vocal tract. Every stop closure, burst/release, voice onset time (VOT), nasal/lateral pole-zero coupling, tap, and devoiced vowel in the output waveform aligns deterministically with its returned `groundTruth` phone and syllable intervals—and exports directly to **16/32-bit `.wav`**, **Praat `.TextGrid`**, and **`.tsv`** files.
+Unlike black-box neural TTS/SVS models whose internal frame alignments must be estimated post-hoc, `klatt-lf-synth` compiles every spoken utterance or musical vocal score into explicit biomechanical control knots and exact acoustic landmark timestamps (`0 .. duration` with zero gaps) before synthesizing audio through a 4x-oversampled Fant LF glottal source and normal-form complex-pole Klatt vocal tract. Every vowel beat onset (P-Center), stop closure, burst/release, voice onset time (VOT), nasal/lateral pole-zero coupling, tap, melisma tie, and inhalation breath in the output waveform aligns deterministically with its returned `groundTruth` phone and syllable/note intervals—and exports directly to **16/32-bit `.wav`**, **Praat `.TextGrid`**, and **`.tsv`** files.
+
+### Architecture Overview (Dual-Track Prosody over Shared Physical Tract)
+
+```text
+                 ┌──────────────────────────────────────────────────┐
+                 │  Shared Trilingual Lexical & Acoustic Tables     │
+                 │  Mandarin · Japanese · American English (0 deps) │
+                 └───────────────┬──────────────────┬───────────────┘
+                                 │                  │
+        Speech Track (`./frontends`)              Singing Track (`./singing`)
+  ┌──────────────────────────────┴───┐      ┌───────┴──────────────────────────────┐
+  │ • Mandarin PENTA & Tone Sandhi   │      │ • Scientific Pitch / MIDI / Jianpu   │
+  │ • Japanese Fujisaki Accent      │      │ • P-Center Consonant Pre-Utterance   │
+  │ • English Pierrehumbert Prosody  │      │ • Saitou 2nd-Order F0 & Vibrato      │
+  │ • Inline Code-Switching          │      │ • High-Pitch F1–F0 Open-Jaw Tuning   │
+  └──────────────────────────────┬───┘      └───────┬──────────────────────────────┘
+                                 │                  │
+                                 ▼                  ▼
+                 ┌──────────────────────────────────────────────────┐
+                 │  Unified SynthesisPlan + Gapless GroundTruth     │
+                 └────────────────────────┬─────────────────────────┘
+                                          ▼
+                 ┌──────────────────────────────────────────────────┐
+                 │  Physical Klatt-LF Vocal Tract Kernel (`./dsp`)  │
+                 │  4x Fant LF Source · Cascade/Parallel Resonators │
+                 └────────────────────────┬─────────────────────────┘
+                                          ▼
+                 ┌──────────────────────────────────────────────────┐
+                 │  Float32 PCM · WAV · Praat .TextGrid · .tsv      │
+                 └──────────────────────────────────────────────────┘
+```
+
+### What's New in v0.4.0 (Trilingual Physical Singing Voice Synthesis & Score Presets)
+
+- **Physical Trilingual Singing Synthesizer (`klatt-lf-synth/singing`)**:
+  - **P-Center Vowel-On-Beat Alignment**: Anchors every musical beat (`beatTime`) to the primary vowel onset while stacking initial consonants and 2–3 phoneme English clusters (`tw-, st-, sk-, str-`) into the pre-utterance lead window (`<= 42%` of the preceding interval).
+  - **Saitou Second-Order Damped $F_0$ & Progressive AM-FM Vibrato**: Models natural preparatory pitch counter-deflection, gentle note-entry overshoot, expressive portamento glides, delayed raised-cosine vibrato emergence with coupled glottal amplitude modulation, and zero-phase smooth crescendo/decrescendo dynamics contours (`buildSmoothDynamicsContour`).
+  - **Open-Jaw $F_1\text{–}F_0$ Resonance Tuning vs. Constricted-Consonant Low-$F_1$ Law**: Tracks female high notes ($F_1 \ge F_0 + 38\text{ Hz}$) and male tenor notes above `258 Hz` ($F_1 \ge F_0 + 34\text{ Hz}$) with coupled open-jaw $F_2$ relaxation on vowels, while preserving pure close vowels (`/i, u/`) in male chest register (`G2–A3`) and strictly locking constricted consonants (`m, n, ng, l, r, b, d, g, v, z, [ɾ], ん`) to anatomical low $F_1$ (`200–358 Hz`). Models male passaggio (`D4–G4`) registration between firm chest-mix (`Rd ~ 0.85–1.14`) and soft head/M2 phonation (`Rd ~ 1.26–1.56`).
+  - **85%–92% Steady Vowel Core & Melisma Coda Deferral**: Caps Mandarin glides (`<= 52 ms`) and sustains pure non-retroflex primary vowel nuclei across 82%–92% of diphthongs (`/aɪ, eɪ, oʊ, aʊ, ɔɪ/`), rhotic nuclei (`star, are`), and Mandarin Erhua (`花儿, 鸟儿`), deferring offglides, `[ɚ]` retroflexion, and nasal/stop codas (`-n, -ng, -t, -d, -k`) to the final `50–105 ms` of the last tied note.
+  - **Language-Specific Singing Phonology**: Zero-dependency cross-melisma Mandarin polyphone disambiguation (`长 - 亭 -> cháng tíng` vs. `长大 -> zhǎng dà`, 900+ poetic characters) and `toneMode: 'ornamental'` (*yī zì xíng qiāng* classical grace inflections); Japanese pitched moraic nasal `ん` with place assimilation (`れんげ -> [ŋ]`), Sokuon `っ`, and `~21 ms` alveolar tap `[ɾ]`; English `+` multi-syllable word splitting, post-`/s/` stop de-aspiration, and cross-beat liaison resyllabification (`up above`, `like a`, `diamond in`).
+- **Curated Trilingual Singing Score Preset Library (`klatt-lf-synth/presets/singing`)**:
+  - 11 public-domain folk, classical poetry, shōka, and ballad scores across Mandarin (5), Japanese (3), and English (3), covering all **6 vocal-tract & register profiles** (`female`, `female_warm`, `female_bright`, `male`, `male_bright`, `male_deep`) in a **zero-import `5.99 KiB` gzipped** pure-data module.
+- **Browser Async Singing Helper (`klatt-lf-synth/browser`)**:
+  - Adds non-blocking `singAsync` alongside `synthesizeAsync` and WebAudio playback (`playPcm`, `stop`).
+
+### Singing Voice Synthesis Guide (`klatt-lf-synth/singing`)
+
+#### 1. Singing Score Quick Start (`sing`, `singToWav`, `parseSingingDsl`, `compileSingingScore`)
+
+```ts
+import { writeFileSync } from 'node:fs';
+import {
+  sing,
+  singToWav,
+  parseSingingDsl,
+  compileSingingScore,
+} from 'klatt-lf-synth/singing';
+
+// 1) Synthesize directly from compact Score DSL (English "+" multi-syllable & cross-beat liaison)
+const { wav, textGrid, tsv, groundTruth } = singToWav(
+  `
+  @bpm 96 @lang en @voice female @style pop
+  C4/1 Twinkle  C4/1 +  G4/1 twinkle  G4/1 +  A4/1 little  A4/1 +  G4/2 star  0/0.5 br
+  G4/1 up  G4/1 above  F4/1 +  F4/1 the  E4/1 world  E4/1 so  D4/2 high
+  `,
+  { sampleRate: 24000, bitDepth: 16 }
+);
+
+writeFileSync('twinkle.wav', wav);
+writeFileSync('twinkle.TextGrid', textGrid, 'utf8');
+writeFileSync('twinkle.tsv', tsv, 'utf8');
+console.log(`Rendered ${groundTruth.syllables.length} score intervals (${groundTruth.duration.toFixed(2)}s)`);
+
+// 2) Inspect parsed VocalScore or pre-compile SynthesisPlan + GroundTruth without rendering PCM
+const score = parseSingingDsl(`
+  @bpm 86 @lang zh @voice female @style ballad @tonemode ornamental @key D4
+  3/1 好  3/0.5 一  5/0.5 朵  6/0.5 美  1'/0.5 丽  1'/0.5 的  6/0.5 -  |  5/1 茉  5/0.5 莉  6/0.5 -  5/2 花
+`);
+const compiled = compileSingingScore(score);
+const audio = sing(score, { sampleRate: 24000 });
+console.log(compiled.meta.pitchedNoteCount, audio.pcm.length);
+```
+
+#### 2. Built-In Trilingual Singing Presets & Browser WebAudio Playback
+
+```ts
+import { getSingingPresets, getSingingPresetById } from 'klatt-lf-synth/presets/singing';
+import { singAsync, playPcm } from 'klatt-lf-synth/browser';
+
+// Browse presets by language ('zh' | 'ja' | 'en' | 'all')
+const zhSongs = getSingingPresets('zh');
+const songbie = getSingingPresetById('zh_songbie')!;
+
+// Render asynchronously in the browser and play via WebAudio
+const result = await singAsync(songbie.dsl, {
+  voice: songbie.voice,
+  toneMode: songbie.toneMode,
+  sampleRate: 24000,
+});
+await playPcm(result.pcm, result.sampleRate);
+```
+
+#### 3. Singing Score DSL Quick Reference
+
+##### Header Directives
+
+| Directive | Values / Example | Description |
+| :--- | :--- | :--- |
+| `@bpm` | `@bpm 88` (`20..320`) | Musical tempo in beats per minute (default: `92`). |
+| `@lang` | `zh` \| `ja` \| `en` \| `auto` | Lyric language or automatic script/lexicon detection (default: `auto`). |
+| `@voice` | `female` \| `female_warm` \| `female_bright` \| `male` \| `male_bright` \| `male_deep` | Physiological vocal-tract & register profile across soprano/mezzo/baritone/tenor/bass ranges. |
+| `@style` | `pop` \| `ballad` \| `classical` | Vocal-tract resonance, dynamics, and vibrato depth preset. |
+| `@key` | `@key C4`, `@key F4`, `@key Eb3` | Tonic reference pitch (`1 = Do`) for Jianpu numbered scale degrees (`1..7`). |
+| `@tonemode` | `neutral` \| `ornamental` | Mandarin tone-melody mode (`neutral` pure melody vs. `ornamental` *yī zì xíng qiāng* grace scoop). |
+| `@transpose` | `@transpose -12`, `@transpose 3` | Global semitone shift applied to all pitched notes in the score. |
+| `@f1tracking` | `true` \| `false` | Toggle high-pitch open-jaw $F_1\text{–}F_0$ resonance tracking (default: `true`). |
+
+##### Note, Pitch & Lyric Tokens
+
+| Syntax | Example | Meaning |
+| :--- | :--- | :--- |
+| `Pitch/Beats Lyric` | `G4/1.5 star` or `F#4/1=star` | Scientific pitch (`C3`, `Eb4`, `F#4`, `D5`) + beat duration + lyric token. |
+| Jianpu `1..7` + `'` / `,` | `5,/1 红  1'/0.5 丽  #4/1 风` | Scale degree relative to `@key` (`'` octave up, `,` octave down, `b` flat, `#`/`♯` sharp). |
+| `+` | `C4/1 Twinkle  C4/1 +` | Assigns the next syllable of a multi-syllable English word (`Amazing + +`). |
+| `-` / `~` / `ー` | `5/1 莉  6/0.5 -` | Melisma / tie continuation sustaining the preceding vowel nucleus and deferring codas. |
+| Portamento & Expression | `D4/1~ 花`, `A4/1.5^ 月`, `G4/1[dyn=0.8,sigh] 天` | `~` slower portamento glide; `^` / `[sigh]` classical breathy sigh release; `*` / `!` per-note ornament toggle; `[dyn=0.08..1.0]` dynamics. |
+| Rest & Breath | `0/0.5 br`, `R/1 breath`, `0/0.5 换气` | Silence (`0`, `R`, `rest`) or natural voiceless inhalation breath (`br`, `breath`, `换气`, `^`). |
+| Inline `/IPA/` | `C3/1 /ˈkweɪn/  C4/2 /blaɪnd/` | Explicit IPA syllable override for custom names, Scots/archaic words, or vocalises. |
+| Barline `\|` & `//` | `C4/1 do \| D4/1 re // phrase 1` | Optional visual barline separator `\|` and `//` or `#` line comments. |
 
 ### Highlights in v0.3.1 (Unified Klatt-LF Source-Tract Continuity & Zero-Coloration Upgrade)
 
 - **Unified `klatt-syn` / `klsyn88` Source-Tract DSP Kernel (`./dsp`)**: Pitch-synchronous parameter latching (`periodBoundary`), zero post-cascade fixed-EQ / comb-reflection coloration, unity-DC `LpFilter1(3000 Hz)` dynamic spectral tilt, sample-rate-invariant `LpNoiseSource` aerodynamic turbulence with 50% glottal-cycle modulation, Fant (1997) open-glottis `B1/B2` tracheal damping, live coarticulated parallel formant bank (`-F2..F6 + AB`) for consonants, smooth `-48 dB` oral stop-closure attenuation, and static whole-utterance active-voiced RMS normalization.
 - **Trilingual Coarticulation Continuity & dB-Domain Crossfades (`./frontends`)**: Continuous tongue formant trajectories across voiceless closures and fricatives (eliminating backward splices at `tVoicingOnset`), multi-knot linear-in-dB (`10–20 ms`) `ah/af <-> av` crossfades with soft `Rd` relaxation, and uninterrupted voiced sonorant liaisons.
 
-### Highlights in v0.3.0 (Acoustic, Prosodic, 6-Persona & Code-Switching Overhaul)
+### Highlights in v0.3.0 (Acoustic, Prosodic, Vocal-Tract Register & Code-Switching Overhaul)
 
-- **6 Biomechanical Human Voice Personas & Anti-Vocoder Coupling (`./dsp`)**:
-  - Built-in anatomical personas (`female`, `female_warm`, `female_bright`, `male`, `male_bright`, `male_deep`) with non-uniform formant/bandwidth geometry, subglottal chest coupling, dynamic larynx-height $F_0 \leftrightarrow \text{VT}$ tracking, effort-coupled spectral tilt, and pure modal phonation (`HNR > 37 dB` broadband, zero breathy/creaky rasp).
+- **6 Physiological Vocal-Tract Profiles & Anti-Vocoder Coupling (`./dsp`)**:
+  - Built-in physiological vocal-tract profiles (`female`, `female_warm`, `female_bright`, `male`, `male_bright`, `male_deep`) with non-uniform formant/bandwidth geometry, subglottal chest coupling, dynamic larynx-height $F_0 \leftrightarrow \text{VT}$ tracking, effort-coupled spectral tilt, and pure modal phonation (`HNR > 37 dB` broadband, zero breathy/creaky rasp).
 - **Mandarin PENTA Prosody, Half-T4 Sandhi, Erhua & Crisp Affricates (`./frontends/mandarin`)**:
   - Xu Yi PENTA cross-syllable pitch carryover, `T4 + T4 -> 53 + 51` half-fall sandhi, connected-speech pure low-falling `T3` (`21`), lexical Erhua coalescence (`一点儿 -> yì diǎnr`), continuous voiced zero-initial glides (`[j, w, ɥ]`), pure `-ing -> [iŋ]` & `-ian -> [iɛn]` trajectories, unrounded retroflex `[ʐ]`, and silent-closure + transient-burst affricates (`z, c, zh, ch, j, q`).
 - **Native Inline Trilingual Code-Switching (`./frontends`)**:
@@ -47,27 +176,31 @@ npm install klatt-lf-synth
 npm install pinyin-pro
 ```
 
-### Subpath Exports
+### Subpath Exports & Self-Contained Bundle Sizes (v0.4.0)
 
-| Subpath | Runtime Env | Dependencies | Description |
-| :--- | :--- | :--- | :--- |
-| `klatt-lf-synth` | 638.28 KiB | 271.28 KiB | **90.04 KiB** | 全量主入口（`synthesize` + `./dsp` + 三语 `./frontends` + `./export`） |
-| `klatt-lf-synth/dsp` | 88.95 KiB | 31.67 KiB | **12.96 KiB** | 纯模态 Fant LF 声门源 + Klatt 去闷罐物理声道内核 |
-| `klatt-lf-synth/export` | 14.67 KiB | 6.13 KiB | **2.40 KiB** | 16/32-bit WAV + Praat `.TextGrid` + `.tsv` 导出工具 |
-| `klatt-lf-synth/frontends` | 532.67 KiB | 232.34 KiB | **74.64 KiB** | 三语完整前端（含英语 1,099 词表与扩展钩子，不含教学题库） |
-| `klatt-lf-synth/frontends/mandarin` | 136.65 KiB | 59.63 KiB | **18.88 KiB** | 仅普通话声学轨迹编译器 |
-| `klatt-lf-synth/frontends/japanese` | 159.49 KiB | 74.32 KiB | **22.11 KiB** | 仅日语声学与 Fujisaki 音调轨迹编译器 |
-| `klatt-lf-synth/frontends/english` | 228.59 KiB | 93.16 KiB | **32.08 KiB** | 仅英语声学、Pierrehumbert 语调与 1,099 词编译器 |
-| `klatt-lf-synth/presets` | 204.98 KiB | 136.08 KiB | **39.76 KiB** | 可选三语教学预设与练习题库聚合包 |
-| `klatt-lf-synth/presets/mandarin` | 21.98 KiB | 24.64 KiB | **5.83 KiB** | 仅普通话预设与 42 道分级切分题 |
-| `klatt-lf-synth/presets/japanese` | 14.62 KiB | 14.91 KiB | **3.70 KiB** | 仅日语预设与分级切分题 |
-| `klatt-lf-synth/presets/english` | 9.91 KiB | 10.92 KiB | **3.10 KiB** | 仅英语预设与分级切分题 |
-| `klatt-lf-synth/hanzi` | 79.07 KiB | 38.51 KiB | **11.52 KiB** | 汉字多音字消歧桥接层（不含 `pinyin-pro` 词典） |
-| `klatt-lf-synth/browser` | 619.09 KiB | 262.82 KiB | **87.15 KiB** | WebAudio 播放器 + 异步调度 + 三语前端 + DSP |
+Measured by bundling each entry's complete internal ESM closure via Rollup (`pinyin-pro` kept external), minifying with `esbuild`, and compressing with `gzip -9`:
 
-### Quick Start
+| Subpath | Raw Bundle | Minified | Gzip (`-9`) | Description |
+| :--- | ---: | ---: | ---: | :--- |
+| `klatt-lf-synth` | 1081.61 KiB | 439.00 KiB | **146.77 KiB** | Universal main entry (`synthesize`, `sing`, `./dsp`, `./frontends`, `./singing`, `./export`) |
+| `klatt-lf-synth/dsp` | 104.04 KiB | 37.42 KiB | **14.99 KiB** | 4x-oversampled Fant LF glottal source + normal-form Klatt vocal-tract DSP kernel |
+| `klatt-lf-synth/singing` | 666.23 KiB | 300.69 KiB | **98.29 KiB** | Trilingual physical singing synthesizer (P-Center, Saitou F0, vibrato, F1–F0 tracking, DSL) |
+| `klatt-lf-synth/export` | 14.86 KiB | 6.18 KiB | **2.43 KiB** | 16/32-bit RIFF `.wav`, Praat `.TextGrid`, and `.tsv` ground-truth alignment exporters |
+| `klatt-lf-synth/frontends` | 681.84 KiB | 287.90 KiB | **92.08 KiB** | Complete Mandarin, Japanese & English speech trajectory compilers (1,099-word lexicon) |
+| `klatt-lf-synth/frontends/mandarin` | 197.51 KiB | 79.66 KiB | **25.27 KiB** | Mandarin PENTA prosody, sandhi, Erhua & acoustic trajectory compiler only |
+| `klatt-lf-synth/frontends/japanese` | 195.59 KiB | 88.51 KiB | **25.94 KiB** | Japanese mora acoustics, devoicing & continuous Fujisaki pitch-accent compiler only |
+| `klatt-lf-synth/frontends/english` | 267.84 KiB | 109.47 KiB | **37.31 KiB** | American English allophones, Pierrehumbert intonation & 1,099-word lexicon compiler only |
+| `klatt-lf-synth/presets` | 222.03 KiB | 133.94 KiB | **43.37 KiB** | Opt-in acoustic contrast examples & 11 trilingual public-domain singing scores |
+| `klatt-lf-synth/presets/mandarin` | 3.27 KiB | 3.47 KiB | **1.22 KiB** | Mandarin minimal-pair acoustic contrast examples only (zero imports) |
+| `klatt-lf-synth/presets/japanese` | 8.08 KiB | 7.60 KiB | **2.14 KiB** | Japanese minimal-pair acoustic contrast examples only (zero imports) |
+| `klatt-lf-synth/presets/english` | 4.72 KiB | 5.35 KiB | **1.77 KiB** | English minimal-pair acoustic contrast examples only (zero imports) |
+| `klatt-lf-synth/presets/singing` | 17.56 KiB | 17.11 KiB | **5.99 KiB** | Zero-import trilingual public-domain singing score presets (11 songs across 6 vocal-tract profiles) |
+| `klatt-lf-synth/hanzi` | 87.63 KiB | 43.11 KiB | **13.14 KiB** | CJK Hanzi polyphone disambiguation bridge (`pinyin-pro` kept external) |
+| `klatt-lf-synth/browser` | 1061.70 KiB | 429.48 KiB | **143.53 KiB** | WebAudio audition player + async speech/singing synthesis scheduler |
 
-#### 1. Two-Line Synthesis + Praat `.TextGrid` & Lossless `.wav` Export
+### Speech Synthesis Quick Start
+
+#### 1. Two-Line Speech Synthesis + Praat `.TextGrid` & Lossless `.wav` Export
 
 ```ts
 import { writeFileSync } from 'node:fs';
@@ -108,7 +241,86 @@ const jaAudio = synthesize('音声学の研究', { lang: 'ja', devoicing: true }
 
 ## 中文说明
 
-`klatt-lf-synth` 是一个**零运行时依赖**、**100% 纯 TypeScript 模块化构建**的物理声道共振峰语音合成器与**毫秒级真值音素边界（Ground-Truth Alignment）引擎**，原生支持**普通话（`zh`）**、**日语（`ja`）**与**美式英语（`en`）**。
+`klatt-lf-synth` 是一个**零运行时依赖**、**100% 纯 TypeScript 模块化构建**的**物理声道语音与歌唱合成器**及**毫秒级真值音素/音符边界（Ground-Truth Alignment）引擎**，原生支持**普通话（`zh`）**、**日语（`ja`）**与**美式英语（`en`）**。
+
+本库采用**“共享底层词法与物理声道，中层说话/歌唱双轨分叉”**架构：`./frontends` 说话韵律管线与 `./singing` 歌唱乐谱管线完全解耦互不干扰，共同输出无间隙 `SynthesisPlan` 控制结与毫秒级 `groundTruth` 真值标注，并交由统一的 4x 过采样 Fant LF 声门源与正规形 Klatt 级联/并联物理声道（`./dsp`）渲染成高保真波形，一键导出 **16/32-bit `.wav`**、**Praat `.TextGrid`** 与 **`.tsv`**。
+
+### v0.4.0 更新亮点（三语物理歌唱合成引擎与内置曲谱预设库）
+
+- **三语物理歌唱合成子模块（`klatt-lf-synth/singing`）**：
+  - **P-Center 元音踩拍与复辅音簇拍前堆叠**：音符拍点 `beatTime` 严格锚定主元音起振点；词首单辅音及英语 2–3 音素复辅音簇（`tw-, st-, sk-, str-`）自动排布在拍前预发声窗口（借时上限不超过前音符的 `42%`）。
+  - **Saitou 二阶阻尼 $F_0$ 动力学与渐进 AM-FM 耦合颤音**：内置音符切换预备反跳（Preparation）、入拍微过冲（Overshoot）、圆滑揉弦滑音（Portamento）、长音延迟余弦淡入的声门幅度-基频耦合颤音，以及零相位双向平滑渐强渐弱包络（`buildSmoothDynamicsContour`）。
+  - **高音开颌 $F_1\text{–}F_0$ 追踪 vs 闭口辅音低 $F_1$ 分离定律与男声换声区校准**：女高音（$F_1 \ge F_0 + 38\text{ Hz}$）及男高音 `> 258 Hz`（$F_1 \ge F_0 + 34\text{ Hz}$）开口元音自动执行平滑开颌共鸣抬升与极端 $F_2$ 内收，同时在男声低胸声区（`G2–A3`）完整保护闭元音 `/i, u/` 纯度；所有成阻/闭口辅音（`m, n, ng, l, r, b, d, g, v, z, [ɾ], ん`）严格关闭 `f1Tracking`，维持 `200–358 Hz` 解剖学低 $F_1$；男声 `D4–G4` 换声区支持强唱紧实胸混（`Rd ~ 0.85–1.14`）与弱唱柔和头声/假声（`Rd ~ 1.26–1.56`）平滑过渡。
+  - **亚音节 85%–92% 稳态元音核与连音归韵延迟**：中文介音压缩至 `<= 52 ms`，中英双元音（`ai/ao`、`/aɪ, eɪ, oʊ, aʊ, ɔɪ/`）、英语卷舌核（`star/are`）及中文儿化韵（`花儿/鸟儿`）前 82%–92%（以及 `-` 拖腔中间音符 100%）锁定纯非卷舌主元音，仅在最末音符收尾 `50–105 ms` 执行归韵、卷舌 `[ɚ]` 或鼻/塞韵尾收束。
+  - **三语专属歌唱音系规则**：中文支持零外部依赖跨连音多音字整句消歧（如 `长 - 亭 -> cháng tíng` vs `长大 -> zhǎng dà`，内置 900+ 古风/民歌字词表）、歌唱儿化拆分与 `toneMode: 'ornamental'` 古风**依字行腔**润腔；日语支持带音高拨音 `ん` 逆向发音部位同化（`れんげ -> [ŋ]`）、促音 `っ` 拍点闭塞、长音 `ー` 与 `~21 ms` 舌尖闪音 `[ɾ]`；英语支持 `+` 多音节自动分音节续接、`/s/+清塞音` 去送气、跨拍连读重音节化（`up above`, `like a`, `diamond in`）及内联 `/IPA/` 音节。
+- **零导入三语公有领域歌唱曲谱预设库（`klatt-lf-synth/presets/singing`）**：
+  - 精选 11 首公有领域民歌、宋词雅乐、日本唱歌与英语传统民谣（中文 5 首：《茉莉花》《水调歌头·明月几时有》《送别》《沧海一声笑》《花儿漫山开》；日语 3 首：《さくらさくら》《故郷》《春の小川》；英语 3 首：*Twinkle, Twinkle, Little Star*、*Amazing Grace*、*Auld Lang Syne*），完整覆盖全部 **6 组声道参数预设**，纯数据零运行时导入，Gzip 体积仅 **`5.99 KiB`**。
+- **浏览器端异步歌唱合成（`klatt-lf-synth/browser`）**：
+  - 新增 `singAsync` 非阻塞异步歌唱合成接口，与 `playPcm` / `stop` WebAudio 播放器无缝配合。
+
+### 三语物理歌唱合成指南（`klatt-lf-synth/singing`）
+
+#### 1. 快速上手示例（乐谱 DSL 合成、内置预设与浏览器播放）
+
+```ts
+import { writeFileSync } from 'node:fs';
+import { sing, singToWav, compileSingingScore, parseSingingDsl } from 'klatt-lf-synth/singing';
+import { getSingingPresets, getSingingPresetById } from 'klatt-lf-synth/presets/singing';
+import { singAsync, playPcm } from 'klatt-lf-synth/browser';
+
+// 1) 使用简谱 @key 模式与儿化韵/多音字直接合成 WAV + Praat TextGrid + TSV
+const { wav, textGrid, tsv } = singToWav(
+  `
+  @bpm 108 @lang zh @voice female_bright @style pop @tonemode ornamental @key F4
+  5,/1 红  1/1.5 花儿  2/0.5 -  3/1 开  |  2/1 满  1/2.5 山  0/0.5 换气
+  5/1 鸟儿  6/1 唱  5/1 着  3/1 -  |  2/3.5 歌
+  `,
+  { sampleRate: 24000 }
+);
+writeFileSync('huaer.wav', wav);
+writeFileSync('huaer.TextGrid', textGrid, 'utf8');
+writeFileSync('huaer.tsv', tsv, 'utf8');
+
+// 2) 读取内置三语歌唱曲谱预设并编译/合成
+const allPresets = getSingingPresets(); // 11 首三语曲目（或传 'zh' | 'ja' | 'en'）
+const shuidiao = getSingingPresetById('zh_shuidiao_guofeng')!;
+const parsed = parseSingingDsl(shuidiao.dsl);
+const compiled = compileSingingScore(parsed);
+const rendered = sing(shuidiao.dsl, { sampleRate: 24000, toneMode: shuidiao.toneMode });
+console.log(allPresets.length, compiled.meta.voice, rendered.duration);
+
+// 3) 浏览器环境异步渲染并通过 WebAudio 播放
+const webAudioRes = await singAsync(shuidiao.dsl, { toneMode: shuidiao.toneMode });
+await playPcm(webAudioRes.pcm, webAudioRes.sampleRate);
+```
+
+#### 2. Singing Score DSL 完整语法速查表
+
+##### 头部指令（Header Directives）
+
+| 指令 | 取值与示例 | 说明 |
+| :--- | :--- | :--- |
+| `@bpm` | `@bpm 86`（`20..320`） | 乐曲速度（每分钟拍数，默认 `92`）。 |
+| `@lang` | `zh` \| `ja` \| `en` \| `auto` | 歌词语言，默认 `auto` 自动根据文字脚本与词典识别。 |
+| `@voice` | `female` \| `female_warm` \| `female_bright` \| `male` \| `male_bright` \| `male_deep` | 选择 6 组声道与声部参数预设（覆盖女高/女中/男高/男中/男低音域）。 |
+| `@style` | `pop` \| `ballad` \| `classical` | 演唱声学风格预设（控制声道开阔度、动态范围与颤音深度）。 |
+| `@key` | `@key D4`, `@key F4`, `@key Eb3` | 简谱调号基准音（指定简谱 `1` 对应的科学音名高度，默认 `C4`）。 |
+| `@tonemode` | `neutral` \| `ornamental` | 中文声调与旋律融合模式：`neutral` 为纯旋律音高，`ornamental` 启用古风/民歌**依字行腔**字头润腔。 |
+| `@transpose` | `@transpose -12`, `@transpose 2` | 全局半音移调偏移量（如 `-12` 整体降低八度）。 |
+| `@f1tracking` | `true` \| `false` | 开关高音区开口元音 $F_1\text{–}F_0$ 共鸣追踪（默认 `true`）。 |
+
+##### 音符、音高与歌词记法（Note & Lyric Syntax）
+
+| 语法形式 | 示例 | 声学与音乐含义 |
+| :--- | :--- | :--- |
+| `Pitch/Beats Lyric` | `A4/1 さ  F#4/2 ら` 或 `G4/2=star` | 科学音名（`G2`、`Eb4`、`F#4`、`C5`）或 MIDI 数字 + 拍数 + 歌词单元。 |
+| 简谱 `1..7` 高低八度 | `5,/1 红  1'/0.5 丽  #4/1 风` | 相对 `@key` 的简谱音级：`'` 升八度，`,` 降八度，`b` 降半音，`#`/`♯` 升半音。 |
+| `+` 多音节续接 | `G3/1 Amazing  C4/2 +  E4/0.5 +` | 英语多音节词自动分音节续接符，将词典音节依次分配给后续音符。 |
+| `-` / `~` / `ー` 连音 | `5/1 长  3/0.5 -  5/0.5 亭` | 一字多音拖腔/延音线，持续前接主元音核并将韵尾/复元音收尾自动推迟至连音链末尾。 |
+| 表现力与润腔修饰 | `D4/1~ 花`、`A4/1.5^ 月`、`G4/1[dyn=0.8,sigh] 天` | `~` 慢速圆滑滑音；`^` / `[sigh]` 古风句尾气声叹息收韵；`*` / `!` 单音符润腔开关；`[dyn=0.08..1.0]` 音符力度。 |
+| 休止与换气 | `0/0.5 换气`、`R/1 br`、`0/0.5 breath` | `0` / `R` / `rest` 表示休止；歌词标记 `换气` / `吸气` / `br` / `breath` / `^` 合成自然清吸气声。 |
+| 内联 `/IPA/` | `C3/1 /ˈkweɪn/  C4/2 /blaɪnd/` | 显式指定单音节国际音标，适用于古英语/苏格兰民谣词汇、专有名词或练声曲。 |
+| 小节线 `\|` 与注释 | `1/1 う \| 2/1 お // 第一乐句` | `\|` 为可选视觉小节分隔符（不影响时值），`//` 或 `#` 为行尾注释。 |
 
 ### v0.3.1 统一 Klatt-LF 物理声道连续性与零染色内核升级
 
@@ -125,25 +337,27 @@ const jaAudio = synthesize('音声学の研究', { lang: 'ja', devoicing: true }
 3. **东京标准日语弹音、无声化与连续 Fujisaki 音调曲线（`./frontends/japanese`）**：
    - 修正 `ら行` 为约 `21 ms` 敏捷舌尖齿龈弹音 `[ɾ]`（彻底消除 `sakuda` 塞音爆破感），提亮龈腭音 `[ɕ, tɕ, dʑ]` 与 `[ts]` 偶极擦音谱重心，消除高元音无声化 `[i̥, ɯ̥]` 断层并实现句末 `です / ます` 柔和气声渐弱收尾；实现二阶临界阻尼 **Fujisaki 连续基频模型**与文节助词韵律依附（`が/は/を/に/へ/で/と/も/の` 自动继承前接词音调核并转写助词 `は -> wa`、`へ -> e`）。
 
-### 精确打包体积（v0.3.0 Self-Contained Closures）
+### 子路径导出与自包含打包体积（v0.4.0 Self-Contained Closures）
 
-以下为使用 Rollup 打包各子路径完整内部闭包（`pinyin-pro` 保持 external）后，经 esbuild minify 与 `gzip -9` 实测的真实体积：
+以下为使用 Rollup 打包全部 15 个 JS 子路径完整内部闭包（`pinyin-pro` 保持 external）后，经 `esbuild` minify 与 `gzip -9` 实测的精确体积：
 
 | 导入入口 | Raw 闭包 | Minified | Gzip (`-9`) | 说明 |
 | :--- | ---: | ---: | ---: | :--- |
-| `klatt-lf-synth` | 621.91 KiB | 267.04 KiB | **88.57 KiB** | 全量主入口（`synthesize` + `./dsp` + 三语 `./frontends` + `./export`） |
-| `klatt-lf-synth/dsp` | 87.87 KiB | 31.38 KiB | **12.82 KiB** | 纯 Fant LF 去蜂鸣声门源 + Klatt 去闷罐物理声道内核 |
-| `klatt-lf-synth/export` | 14.67 KiB | 6.13 KiB | **2.40 KiB** | 16/32-bit WAV + Praat `.TextGrid` + `.tsv` 导出工具 |
-| `klatt-lf-synth/frontends` | 517.38 KiB | 228.41 KiB | **73.35 KiB** | 三语完整前端（含英语 1,099 词表与扩展钩子，不含教学题库） |
-| `klatt-lf-synth/frontends/mandarin` | 136.65 KiB | 59.63 KiB | **18.88 KiB** | 仅普通话声学轨迹编译器 |
-| `klatt-lf-synth/frontends/japanese` | 154.45 KiB | 73.31 KiB | **21.87 KiB** | 仅日语声学与 Fujisaki 音调轨迹编译器 |
-| `klatt-lf-synth/frontends/english` | 218.37 KiB | 90.52 KiB | **31.10 KiB** | 仅英语声学、Pierrehumbert 语调与 1,099 词编译器 |
-| `klatt-lf-synth/presets` | 202.65 KiB | 135.29 KiB | **39.51 KiB** | 可选三语教学预设与练习题库聚合包 |
-| `klatt-lf-synth/presets/mandarin` | 21.98 KiB | 24.64 KiB | **5.83 KiB** | 仅普通话预设与 42 道分级切分题 |
-| `klatt-lf-synth/presets/japanese` | 14.62 KiB | 14.91 KiB | **3.70 KiB** | 仅日语预设与分级切分题 |
-| `klatt-lf-synth/presets/english` | 9.91 KiB | 10.92 KiB | **3.10 KiB** | 仅英语预设与分级切分题 |
-| `klatt-lf-synth/hanzi` | 79.07 KiB | 38.51 KiB | **11.52 KiB** | 汉字多音字消歧桥接层（不含 `pinyin-pro` 词典） |
-| `klatt-lf-synth/browser` | 602.72 KiB | 258.58 KiB | **85.73 KiB** | WebAudio 播放器 + 异步调度 + 三语前端 + DSP |
+| `klatt-lf-synth` | 1081.61 KiB | 439.00 KiB | **146.77 KiB** | 全量主入口（`synthesize` + `sing` + `./dsp` + 三语 `./frontends` + `./singing` + `./export`） |
+| `klatt-lf-synth/dsp` | 104.04 KiB | 37.42 KiB | **14.99 KiB** | 4x 过采样 Fant LF 声门源 + 正规形 Klatt 零染色物理声道内核 |
+| `klatt-lf-synth/singing` | 666.23 KiB | 300.69 KiB | **98.29 KiB** | 三语物理歌唱合成引擎（P-Center 踩拍、Saitou 二阶 F0、颤音、开颌追踪、简谱/音名 DSL） |
+| `klatt-lf-synth/export` | 14.86 KiB | 6.18 KiB | **2.43 KiB** | 16/32-bit WAV + Praat `.TextGrid` + `.tsv` 真值对齐导出工具 |
+| `klatt-lf-synth/frontends` | 681.84 KiB | 287.90 KiB | **92.08 KiB** | 三语完整说话前端（含英语 1,099 词表与词典扩展钩子，不含示例预设） |
+| `klatt-lf-synth/frontends/mandarin` | 197.51 KiB | 79.66 KiB | **25.27 KiB** | 仅普通话 PENTA 韵律、变调、儿化与声学轨迹编译器 |
+| `klatt-lf-synth/frontends/japanese` | 195.59 KiB | 88.51 KiB | **25.94 KiB** | 仅日语拍音声学、无声化与连续 Fujisaki 音调轨迹编译器 |
+| `klatt-lf-synth/frontends/english` | 267.84 KiB | 109.47 KiB | **37.31 KiB** | 仅美式英语音位变体、Pierrehumbert 语调与 1,099 词编译器 |
+| `klatt-lf-synth/presets` | 222.03 KiB | 133.94 KiB | **43.37 KiB** | 可选三语声学对立示例与 11 首歌唱曲谱预设聚合入口 |
+| `klatt-lf-synth/presets/mandarin` | 3.27 KiB | 3.47 KiB | **1.22 KiB** | 普通话最小对立声学示例（纯数据零导入） |
+| `klatt-lf-synth/presets/japanese` | 8.08 KiB | 7.60 KiB | **2.14 KiB** | 日语最小对立声学示例（纯数据零导入） |
+| `klatt-lf-synth/presets/english` | 4.72 KiB | 5.35 KiB | **1.77 KiB** | 英语最小对立声学示例（纯数据零导入） |
+| `klatt-lf-synth/presets/singing` | 17.56 KiB | 17.11 KiB | **5.99 KiB** | 零运行时导入的三语公有领域歌唱曲谱预设库（11 首曲目覆盖全部 6 组声道参数预设） |
+| `klatt-lf-synth/hanzi` | 87.63 KiB | 43.11 KiB | **13.14 KiB** | 汉字多音字消歧桥接层（`pinyin-pro` 词典保持 external） |
+| `klatt-lf-synth/browser` | 1061.70 KiB | 429.48 KiB | **143.53 KiB** | WebAudio 试听播放器 + 异步语音/歌唱合成调度器 |
 
 ### 开发与校验命令
 

@@ -35,11 +35,24 @@ export {
 } from 'klatt-lf-synth/frontends/mandarin';
 export {
   MANDARIN_PRESETS,
-  PRACTICE_BANK,
   type MandarinPresetGroup,
-  type MandarinPresetItem,
-  type PracticeQuizItem
+  type MandarinPresetItem
 } from 'klatt-lf-synth/presets/mandarin';
+export {
+  ENGLISH_PRACTICE_BANK,
+  JAPANESE_PRACTICE_BANK,
+  MANDARIN_PRACTICE_BANK,
+  PRACTICE_BANK,
+  PRACTICE_BANKS_BY_LANG,
+  getLanguagePracticeBank,
+  type EnglishPracticeQuizItem,
+  type JapanesePracticeQuizItem,
+  type MandarinPracticeQuizItem,
+  type MultilingualPracticeQuizItem,
+  type PracticeBankLevels,
+  type PracticeBanksByLang,
+  type PracticeQuizItem
+} from './practiceBank.js';
 export {
   containsHanzi,
   installHanziResolver,

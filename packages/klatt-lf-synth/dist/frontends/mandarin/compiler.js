@@ -42,7 +42,7 @@ export function compileMandarinUtterance(input, overrides = {}) {
     const vowelTable = VOWEL_FORMANTS[gender];
     const nasZeroN = (gender === 'male' ? 1320.0 : 1540.0) * invVt * pF2;
     const nasZeroNg = (gender === 'male' ? 620.0 : 720.0) * invVt * pF1;
-    // Align upper vocal-tract F5/F6/piriform scaling in synthesizeFromPlan for extended personas
+    // Align upper vocal-tract F5/F6/piriform scaling in synthesizeFromPlan for voice profiles
     // while keeping default 'female' and 'male' plan.vtScale 100% identical to vtScale.
     const planVtScale = voice === 'female' || voice === 'male'
         ? vtScale

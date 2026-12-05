@@ -8,7 +8,6 @@
 export type {
   EnglishPresetItem,
   EnglishPresetGroup,
-  EnglishPracticeQuizItem,
 } from '../presets/english.js';
 
 export type {

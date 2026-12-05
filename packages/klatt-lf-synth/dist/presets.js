@@ -1,11 +1,15 @@
 /**
- * klatt-lf-synth — Opt-In Teaching Presets & Segmentation Practice Quiz Banks (`/presets`)
+ * klatt-lf-synth — Opt-In Acoustic Contrast Examples & Singing Score Presets (`/presets`)
  *
- * Keeps curated minimal-pair demonstrations and L1/L2/L3 practice quizzes cleanly
- * decoupled from the core DSP & frontend trajectory bundles.
+ * Keeps curated minimal-pair acoustic demonstrations and public-domain singing scores
+ * cleanly decoupled from the core DSP & frontend trajectory bundles.
  */
 import { parsePinyinSequence } from './frontends/mandarin/parser.js';
 import { parseEnglishSequence } from './frontends/english/parser.js';
+import { MANDARIN_PRESETS, } from './presets/mandarin.js';
+import { JAPANESE_PRESETS, } from './presets/japanese.js';
+import { ENGLISH_PRESETS, } from './presets/english.js';
+import { MANDARIN_SINGING_PRESETS, JAPANESE_SINGING_PRESETS, ENGLISH_SINGING_PRESETS, SINGING_PRESETS, SINGING_PRESETS_BY_LANG, SINGING_PRESET_GROUPS, getSingingPresets, getSingingPresetById, } from './presets/singing.js';
 const PRESET_LANG_ALIASES = {
     zh: 'zh',
     'zh-cn': 'zh',
@@ -31,9 +35,6 @@ function normalizeLanguageCode(lang) {
     const key = lang.trim().toLowerCase();
     return Object.hasOwn(PRESET_LANG_ALIASES, key) ? PRESET_LANG_ALIASES[key] : null;
 }
-import { MANDARIN_PRESETS, PRACTICE_BANK, MANDARIN_PRACTICE_BANK, } from './presets/mandarin.js';
-import { JAPANESE_PRESETS, JAPANESE_PRACTICE_BANK, } from './presets/japanese.js';
-import { ENGLISH_PRESETS, ENGLISH_PRACTICE_BANK, } from './presets/english.js';
 function normalizePresetGroups(groups) {
     return Object.freeze((groups || []).map((grp) => Object.freeze({
         group: String(grp.group || ''),
@@ -48,21 +49,18 @@ export const LANGUAGE_PRESETS = Object.freeze(Object.assign(Object.create(null),
         name: '普通话',
         shortLabel: '普通话',
         presets: normalizePresetGroups(MANDARIN_PRESETS),
-        practiceBank: MANDARIN_PRACTICE_BANK,
     }),
     ja: Object.freeze({
         lang: 'ja',
         name: '日语',
         shortLabel: '日语',
         presets: normalizePresetGroups(JAPANESE_PRESETS),
-        practiceBank: JAPANESE_PRACTICE_BANK,
     }),
     en: Object.freeze({
         lang: 'en',
         name: '英语',
         shortLabel: '英语',
         presets: normalizePresetGroups(ENGLISH_PRESETS),
-        practiceBank: ENGLISH_PRACTICE_BANK,
     }),
 }));
 export function getLanguagePresets(lang = 'zh') {
@@ -168,4 +166,4 @@ export function extractPresetDisplaySub(item, lang = null) {
     }
     return '';
 }
-export { MANDARIN_PRESETS, PRACTICE_BANK, MANDARIN_PRACTICE_BANK, JAPANESE_PRESETS, JAPANESE_PRACTICE_BANK, ENGLISH_PRESETS, ENGLISH_PRACTICE_BANK, };
+export { MANDARIN_PRESETS, JAPANESE_PRESETS, ENGLISH_PRESETS, MANDARIN_SINGING_PRESETS, JAPANESE_SINGING_PRESETS, ENGLISH_SINGING_PRESETS, SINGING_PRESETS, SINGING_PRESETS_BY_LANG, SINGING_PRESET_GROUPS, getSingingPresets, getSingingPresetById, };

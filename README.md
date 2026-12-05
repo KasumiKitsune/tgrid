@@ -102,7 +102,7 @@
         <strong><a href="https://www.npmjs.com/package/klatt-lf-synth"><code>klatt-lf-synth</code></a></strong>&nbsp;
         <a href="https://www.npmjs.com/package/klatt-lf-synth"><img src="https://img.shields.io/npm/v/klatt-lf-synth.svg" alt="klatt-lf-synth npm version" align="absmiddle" /></a>
       </p>
-      <p><strong>零运行时依赖</strong>物理声道语音合成与毫秒级真值边界引擎（4× 过采样 Fant LF 声门源 + 统一 Klatt 声道滤波器）。内置 6 组人声音色与中/日/英三语行内混说，支持一键导出 16/32-bit <code>.wav</code>、标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
+      <p><strong>零运行时依赖</strong>物理声道语音与歌唱合成及毫秒级真值边界引擎（4× 过采样 Fant LF 声门源 + 统一 Klatt 声道滤波器 + <code>/singing</code> 物理歌唱引擎）。内置 6 组人声音色、中/日/英三语混说与简谱/音名歌唱合成，支持一键导出 16/32-bit <code>.wav</code>、标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
       <pre><code>npm install klatt-lf-synth</code></pre>
       <p><sub><a href="packages/klatt-lf-synth/README.md">包文档</a> · <a href="https://www.npmjs.com/package/klatt-lf-synth">npm 主页</a> · <a href="https://kasumikitsune.github.io/tgrid/packages.html#klatt-lf-synth">在线说明</a></sub></p>
     </td>
@@ -156,7 +156,7 @@ tgrid/
 │   ├── tg-dsp/               # WAV 解码、FFT/STFT 语谱图、F0 基频、LPC 共振峰与多会话缓存
 │   └── tg-wasm/              # WebAssembly 绑定
 ├── packages/
-│   ├── klatt-lf-synth/       # klatt-lf-synth 独立零依赖物理声道语音合成与 TextGrid 真值导出库（npm）
+│   ├── klatt-lf-synth/       # klatt-lf-synth 独立零依赖物理声道语音与歌唱合成及 TextGrid 真值导出库（npm）
 │   ├── mandarin-ipa/         # mandarin-ipa 独立普通话汉字/拼音转国际音标（IPA）引擎（npm）
 │   └── tgrid-icons/          # @tgrid/icons 独立微动效 SVG 图标库与硬件光标资源
 ├── apps/
@@ -218,7 +218,7 @@ npm run build:desktop-exe
 
 - **Standalone npm Packages (MIT, TypeScript/ESM)**:
   - **[`mandarin-ipa`](https://www.npmjs.com/package/mandarin-ipa)**: Mandarin Chinese Hanzi & Pinyin to IPA converter (Sinological, Broad & Strict schools, prosodic T3/`一`/`不` sandhi, word-aware Beijing erhua, neutral-tone lenition; zero-dep `mandarin-ipa/pinyin` subpath).
-  - **[`klatt-lf-synth`](https://www.npmjs.com/package/klatt-lf-synth)**: Zero-dependency physical vocal-tract speech synthesizer (Fant LF glottal source + Klatt resonators) with 6 voice personas, native trilingual code-switching (`zh`/`ja`/`en`), and deterministic `.wav` + Praat `.TextGrid` + `.tsv` ground-truth export.
+  - **[`klatt-lf-synth`](https://www.npmjs.com/package/klatt-lf-synth)**: Zero-dependency physical vocal-tract speech & singing synthesizer (Fant LF glottal source + Klatt resonators + P-Center/Saitou singing engine) with 6 voice personas, native trilingual code-switching (`zh`/`ja`/`en`), and deterministic `.wav` + Praat `.TextGrid` + `.tsv` ground-truth export.
 - **Desktop Installers (Windows x64 / ARM64 & macOS Apple Silicon / Intel)**: [GitHub Releases](https://github.com/KasumiKitsune/tgrid/releases/latest)
 - **Web App, Docs & LLM Index**: [Open T·Grid](https://kasumikitsune.github.io/tgrid/) · [User Guide](https://kasumikitsune.github.io/tgrid/guide.html) · [Acoustic Models](https://kasumikitsune.github.io/tgrid/models.html) · [npm Packages](https://kasumikitsune.github.io/tgrid/packages.html) · [llms.txt](https://kasumikitsune.github.io/tgrid/llms.txt)
 - **Plugin Authoring Guide**: [docs/PLUGIN_AUTHORING_GUIDE.md](docs/PLUGIN_AUTHORING_GUIDE.md)

@@ -14,7 +14,6 @@ import type {
 export type {
   JapanesePresetItem,
   JapanesePresetGroup,
-  JapanesePracticeQuizItem,
 } from '../../presets/japanese.js';
 
 export type FormantQuad = readonly [number, number, number, number];

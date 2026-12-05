@@ -31,6 +31,7 @@ import {
 export * from './dsp.js';
 export * from './frontends.js';
 export * from './export.js';
+export * from './singing.js';
 
 export interface SynthesizeOptions
   extends MultilingualCompileOverrides,

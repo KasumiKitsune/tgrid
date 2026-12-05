@@ -5,9 +5,9 @@
  *  - Lightweight WebAudio audition manager: playPcm, stop, isPlaying,
  *    activateAudioRuntime, disposeAudioRuntime, getPlayGeneration
  *  - Click-free 4 ms linear fade-out on stop and monotonic playGen / disposed guards
- *  - Async synthesis scheduler: synthesizeAsync(input, overrides, options)
+ *  - Async speech & singing schedulers: synthesizeAsync, synthesizeMultilingualAsync, singAsync
  *    Supports Mandarin ('zh', default), Japanese ('ja'), and English ('en')
- *    via `overrides.lang` (or `'auto'` script detection).
+ *    via `overrides.lang` / `options.lang` (or `'auto'` script detection).
  */
 
 import {
@@ -27,6 +27,13 @@ import {
 import type { ParsedEnglishToken } from './frontends/english.js';
 import type { ParsedJapaneseToken } from './frontends/japanese.js';
 import type { ParsedPinyinToken, PhoneticsVoice } from './frontends/mandarin.js';
+import {
+  MAX_SING_DURATION_SEC,
+  compileSingingScore,
+  type SingOptions,
+  type SingResult,
+  type SingingScoreInput,
+} from './singing.js';
 
 export interface AsyncSynthesisResult {
   pcm: Float32Array;
@@ -48,6 +55,8 @@ export interface AsyncSynthesisResult {
     moraCount?: number;
   };
 }
+
+export type AsyncSingResult = SingResult;
 
 interface AudioContextHost {
   AudioContext?: typeof AudioContext;
@@ -325,7 +334,7 @@ export async function playPcm(
 }
 
 // ---------------------------------------------------------------------------
-// 2. Main-Thread Async Synthesis Scheduler (Multilingual zh / ja / en)
+// 2. Main-Thread Async Synthesis Scheduler (Multilingual Speech & Singing)
 // ---------------------------------------------------------------------------
 
 function runMainThreadAsync(
@@ -373,7 +382,7 @@ export function synthesizeAsync(
   };
 
   // Schedule via macrotask yield (~15-60ms pure JS) to avoid Worker serialization
-  // stalls in constrained WebViews while preserving main-thread responsiveness.
+  // stalls in constrained browser runtimes while preserving main-thread responsiveness.
   return runMainThreadAsync(input, overrides, safeOptions);
 }
 
@@ -387,6 +396,53 @@ export function synthesizeMultilingualAsync(
   options: SynthesizePlanOptions = {}
 ): Promise<AsyncSynthesisResult> {
   return synthesizeAsync(input, { ...overrides, lang }, options);
+}
+
+/**
+ * Compile and synthesize a singing score asynchronously (`zh`, `ja`, `en`, or `'auto'`)
+ * using a zero-Worker macrotask yield identical in PCM output to synchronous `sing()`.
+ */
+export function singAsync(
+  score: SingingScoreInput,
+  options: SingOptions = {}
+): Promise<SingResult> {
+  return new Promise<SingResult>((resolve, reject) => {
+    setTimeout(() => {
+      try {
+        const overrides: Record<string, unknown> = {};
+        for (const key of [
+          'voice',
+          'style',
+          'bpm',
+          'lang',
+          'f1Tracking',
+          'transposeSemitones',
+          'toneMode',
+          'vtScale',
+          'rdBias',
+          'noiseFloorDb',
+          'seed',
+        ] as const) {
+          if (options[key] !== undefined) {
+            overrides[key] = options[key];
+          }
+        }
+        const compiled = compileSingingScore(score, overrides);
+        const rendered = synthesizeFromPlan(compiled.plan, {
+          sampleRate: options.sampleRate ?? 24000,
+          oversample: options.oversample,
+          principles: options.principles,
+          maxDurationSec: options.maxDurationSec ?? MAX_SING_DURATION_SEC,
+        });
+        resolve({
+          ...compiled,
+          ...rendered,
+        });
+      } catch (err) {
+        reject(err);
+      }
+    }, 0);
+  });
 }
 
 /**

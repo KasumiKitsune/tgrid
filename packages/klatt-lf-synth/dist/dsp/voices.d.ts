@@ -1,10 +1,10 @@
 /**
- * klatt-lf-synth — Multi-Persona Anatomical Voice Timbre Profiles
+ * klatt-lf-synth — Vocal-Tract & Glottal Register Profiles
  *
- * Defines 6 physically grounded human speaker personas using non-uniform
- * Fant pharyngeal/oral cavity formant scaling, individual larynx/piriform
- * geometry, soft-tissue bandwidth damping, chest body weight, harmonic presence,
- * and modal glottal Rd return-phase characteristics (zero noise-based breathiness).
+ * Defines 6 physiological vocal-tract and glottal source configurations (`VoiceProfile`)
+ * parameterized by non-uniform Fant pharyngeal/oral cavity formant scaling, larynx/piriform
+ * geometry, soft-tissue bandwidth damping, subglottal chest coupling, harmonic spectral tilt,
+ * and modal glottal `Rd` return-phase compliance (zero noise-based breathiness).
  *
  * Parameter Ownership & Non-Duplication Contract:
  *  1. Frontend Knot-Compilation Parameters (`f0Scale`, `f0SpanMul`, `formantScale`,

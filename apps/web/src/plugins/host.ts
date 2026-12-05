@@ -14,12 +14,15 @@ import {
   deactivateLocalPluginRuntime,
   deepFreeze,
   getLoadedLocalPluginInstance,
+  isArchiveOrSingleFilePath,
   parseLocalPluginFileList,
   parseLocalPluginZip,
   pickLocalPluginFileNative,
   pickLocalPluginFolderNative,
   reloadLocalPluginBundleFromOrigin,
+  removeLocalPluginManagedDir,
   resolveLocalPluginTrustState,
+  syncLocalPluginToManagedDir,
   type ParsedLocalPluginBundle
 } from './localLoader';
 import {
@@ -1805,6 +1808,7 @@ function buildRuntimeEntryForLocal(
     trustState: record.trustState,
     ...(record.loadError ? { loadError: record.loadError } : {}),
     ...(record.originPath ? { originPath: record.originPath } : {}),
+    ...(record.installPath ? { installPath: record.installPath } : {}),
     installedAt: record.installedAt
   };
 }
@@ -1885,12 +1889,32 @@ async function installParsedLocalBundle(
   const { trustState, trustedPermissions } = resolveLocalPluginTrustState(existing, bundle.manifest);
   const now = Date.now();
 
+  const resolvedOrigin =
+    bundle.fromManagedDir
+      ? existing?.originPath && !isArchiveOrSingleFilePath(existing.originPath)
+        ? existing.originPath
+        : bundle.originPath
+      : bundle.originPath ?? existing?.originPath;
+
+  const syncedInstallPath = bundle.fromManagedDir
+    ? bundle.originPath ?? existing?.installPath
+    : (await syncLocalPluginToManagedDir(
+        {
+          id,
+          manifest: bundle.manifest,
+          sourceCode: bundle.sourceCode,
+          cssText: bundle.cssText
+        },
+        true
+      )) ?? existing?.installPath;
+
   const record: LocalPluginRecord = {
     id,
     manifest: bundle.manifest,
     sourceCode: bundle.sourceCode,
     cssText: bundle.cssText,
-    originPath: bundle.originPath ?? existing?.originPath,
+    originPath: resolvedOrigin,
+    ...(syncedInstallPath ? { installPath: syncedInstallPath } : {}),
     trustState,
     trustedPermissions,
     loadError: undefined,
@@ -2022,7 +2046,15 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
           void deleteLocalPluginRecord(rec.id).catch(() => {});
           continue;
         }
-        localRecordRegistry.set(rec.id, rec);
+        let nextRec = rec;
+        if (isTauriRuntime()) {
+          const syncedDir = await syncLocalPluginToManagedDir(rec, false);
+          if (syncedDir && syncedDir !== rec.installPath) {
+            nextRec = { ...rec, installPath: syncedDir };
+            void saveLocalPluginRecord(nextRec).catch(() => {});
+          }
+        }
+        localRecordRegistry.set(nextRec.id, nextRec);
       }
 
       const initialEnabled = new Set<string>(savedPrefs.enabledIds);
@@ -2239,7 +2271,15 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
         void deleteLocalPluginRecord(rec.id).catch(() => {});
         continue;
       }
-      storedMap.set(rec.id, rec);
+      let nextRec = rec;
+      if (isTauriRuntime()) {
+        const syncedDir = await syncLocalPluginToManagedDir(rec, false);
+        if (syncedDir && syncedDir !== rec.installPath) {
+          nextRec = { ...rec, installPath: syncedDir };
+          void saveLocalPluginRecord(nextRec).catch(() => {});
+        }
+      }
+      storedMap.set(nextRec.id, nextRec);
     }
 
     if (hasSaved && savedPrefs.knownRibbonPluginIds) {
@@ -2831,6 +2871,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
       PluginComponentRegistry.unregisterPanelComponent(pluginId);
       PluginComponentRegistry.unregisterRibbonComponent(pluginId);
       await deleteLocalPluginRecord(pluginId);
+      await removeLocalPluginManagedDir(pluginId);
       await deleteAllPluginBlobs(pluginId);
       clearPluginSettings(pluginId);
 

@@ -24,6 +24,7 @@ import type {
   IpaConvertResult,
   IpaSymbolInfo,
   LinearSeg,
+  ManagedPluginDirPayload,
   ModelProfileMeta,
   NativeFileFilter,
   NativeFileStat,
@@ -33,6 +34,7 @@ import type {
   PraatMatch,
   SliceOptions,
   SpectrogramRgbaResult,
+  SyncManagedPluginDirInput,
   TextGrid,
   TextGridFormat,
   TierDiagnostics,
@@ -793,6 +795,37 @@ export class TauriBridge implements PlatformBridge {
   async revealInExplorer(path: string): Promise<boolean> {
     if (!hasTauriInternals()) return false;
     await invoke('reveal_in_explorer', { path });
+    return true;
+  }
+
+  async syncManagedPluginDir(input: SyncManagedPluginDirInput): Promise<string | null> {
+    if (!hasTauriInternals()) return null;
+    return invoke<string>('sync_managed_plugin_dir', {
+      pluginId: input.pluginId,
+      manifestJson: input.manifestJson,
+      sourceCode: input.sourceCode,
+      cssText: input.cssText ?? null,
+      iconSvg: input.iconSvg ?? null,
+      overwrite: input.overwrite
+    });
+  }
+
+  async readManagedPluginDir(pluginId: string): Promise<ManagedPluginDirPayload | null> {
+    if (!hasTauriInternals()) return null;
+    const res = await invoke<ManagedPluginDirPayload | null>('read_managed_plugin_dir', {
+      pluginId
+    });
+    return res ?? null;
+  }
+
+  async removeManagedPluginDir(pluginId: string): Promise<void> {
+    if (!hasTauriInternals()) return;
+    await invoke('remove_managed_plugin_dir', { pluginId });
+  }
+
+  async revealManagedPluginDir(pluginId: string): Promise<boolean> {
+    if (!hasTauriInternals()) return false;
+    await invoke('reveal_managed_plugin_dir', { pluginId });
     return true;
   }
 

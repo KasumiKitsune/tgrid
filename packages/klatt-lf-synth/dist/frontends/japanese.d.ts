@@ -6,4 +6,4 @@
  * re-exported here as zero-cost type exports.
  */
 export * from './japanese/index.js';
-export type { JapanesePresetItem, JapanesePresetGroup, JapanesePracticeQuizItem, } from '../presets/japanese.js';
+export type { JapanesePresetItem, JapanesePresetGroup, } from '../presets/japanese.js';

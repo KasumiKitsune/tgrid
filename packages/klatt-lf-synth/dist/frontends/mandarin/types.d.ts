@@ -1,5 +1,5 @@
 import type { PhoneticsVoice, SynthesisPlan } from '../../dsp.js';
-export type { MandarinPresetItem, MandarinPresetGroup, PracticeQuizItem, MandarinPracticeQuizItem, } from '../../presets/mandarin.js';
+export type { MandarinPresetItem, MandarinPresetGroup, } from '../../presets/mandarin.js';
 export type { PhoneticsVoice };
 export type FormantTuple = readonly [number, number, number, number];
 export type MutableFormantTuple = [number, number, number, number];

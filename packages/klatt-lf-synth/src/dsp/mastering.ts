@@ -256,7 +256,7 @@ export function runMasteringChain(
   const n = voicedBody.length;
   const f0Scale = clamp(profile?.f0Scale ?? 1.0, 0.76, 1.25);
 
-  // Step 1: Persona-scaled sub-bass DC & rumble protection HPF (preserves deep H1 chest warmth)
+  // Step 1: Profile-scaled sub-bass DC & rumble protection HPF (preserves deep H1 chest warmth)
   const hpfCutoff = (voice === 'male' ? 55.0 : 88.0) * Math.min(1.05, f0Scale);
   runBiquad(voicedBody, biquadCoeffsHPF(hpfCutoff, sr), voicedBody);
 

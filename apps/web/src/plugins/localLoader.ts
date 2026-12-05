@@ -26,6 +26,108 @@ export interface ParsedLocalPluginBundle {
   sourceCode: string;
   cssText?: string;
   originPath?: string;
+  /** True when reloaded directly from the managed install directory so we do not clobber user files there. */
+  fromManagedDir?: boolean;
+}
+
+export function isArchiveOrSingleFilePath(path?: string): boolean {
+  if (!path) return false;
+  return /\.(?:tgplugin|zip|m?js)$/i.test(path.trim());
+}
+
+export function buildManagedPluginManifestJson(
+  manifest: PluginManifest,
+  hasCss: boolean,
+  hasIconSvg: boolean
+): string {
+  const out: Record<string, unknown> = {
+    id: manifest.id,
+    version: manifest.version,
+    name: manifest.name,
+    shortTitle: manifest.shortTitle,
+    description: manifest.description,
+    ...(manifest.author ? { author: manifest.author } : {}),
+    ...(manifest.badgeChar ? { badgeChar: manifest.badgeChar } : {}),
+    ...(manifest.icon ? { icon: manifest.icon } : {}),
+    ...(hasIconSvg ? { iconFile: 'icon.svg' } : {}),
+    main: 'main.js',
+    ...(hasCss ? { style: 'style.css' } : {}),
+    platforms: [...manifest.platforms],
+    permissions: [...manifest.permissions],
+    ...(manifest.settingsSchema ? { settingsSchema: manifest.settingsSchema } : {}),
+    ...(manifest.contributes ? { contributes: manifest.contributes } : {})
+  };
+  return `${JSON.stringify(out, null, 2)}\n`;
+}
+
+export async function syncLocalPluginToManagedDir(
+  record: Pick<LocalPluginRecord, 'id' | 'manifest' | 'sourceCode' | 'cssText'>,
+  overwrite: boolean
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const bridge = getPlatformBridge();
+  if (typeof bridge.syncManagedPluginDir !== 'function') return null;
+  const hasCss = Boolean(record.cssText && record.cssText.length > 0);
+  const iconSvg =
+    typeof record.manifest.iconSvg === 'string' && /<svg\b/i.test(record.manifest.iconSvg)
+      ? record.manifest.iconSvg.trim()
+      : undefined;
+  const manifestJson = buildManagedPluginManifestJson(record.manifest, hasCss, Boolean(iconSvg));
+  try {
+    return await bridge.syncManagedPluginDir({
+      pluginId: record.id,
+      manifestJson,
+      sourceCode: record.sourceCode,
+      cssText: hasCss ? record.cssText : undefined,
+      iconSvg,
+      overwrite
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function readLocalPluginFromManagedDir(
+  pluginId: string
+): Promise<ParsedLocalPluginBundle | null> {
+  if (!isTauriRuntime()) return null;
+  const bridge = getPlatformBridge();
+  if (typeof bridge.readManagedPluginDir !== 'function') return null;
+  const payload = await bridge.readManagedPluginDir(pluginId);
+  if (!payload) return null;
+
+  let rawManifest: unknown;
+  try {
+    rawManifest = JSON.parse(payload.manifestJson);
+  } catch (err) {
+    throw new Error(
+      `manifest.json JSON 解析失败：${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  let manifest = validatePluginManifest(rawManifest, 'local');
+  if (!manifest.iconSvg && payload.iconSvg && /<svg\b/i.test(payload.iconSvg)) {
+    manifest = deepFreeze({ ...manifest, iconSvg: payload.iconSvg.trim() });
+  }
+
+  return {
+    manifest,
+    sourceCode: payload.sourceCode,
+    cssText: payload.cssText ?? undefined,
+    originPath: payload.dirPath,
+    fromManagedDir: true
+  };
+}
+
+export async function removeLocalPluginManagedDir(pluginId: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const bridge = getPlatformBridge();
+  if (typeof bridge.removeManagedPluginDir !== 'function') return;
+  try {
+    await bridge.removeManagedPluginDir(pluginId);
+  } catch {
+    // Ignore cleanup errors on uninstall
+  }
 }
 
 export interface LocalRuntimeActivationResult {
@@ -1106,16 +1208,33 @@ export async function pickLocalPluginFolderNative(): Promise<ParsedLocalPluginBu
 }
 
 /**
- * Desktop helper: reloads a local plugin directly from its original disk path when available.
+ * Desktop helper: reloads a local plugin from its real installed directory or linked dev folder.
  */
 export async function reloadLocalPluginBundleFromOrigin(
   record: LocalPluginRecord
 ): Promise<ParsedLocalPluginBundle | null> {
-  if (!isTauriRuntime() || !record.originPath) return null;
+  if (!isTauriRuntime()) return null;
   const bridge = getPlatformBridge();
   const origin = record.originPath;
-  const lower = origin.toLowerCase();
 
+  // Linked unpacked development folder: prefer live folder if it still exists
+  if (origin && !isArchiveOrSingleFilePath(origin)) {
+    try {
+      return await readLocalPluginFromNativeDir(origin);
+    } catch {
+      // Fall through to managed install dir if the original folder was moved/removed
+    }
+  }
+
+  // Archive / single-file installs (or missing linked folder): prefer the real managed install dir
+  const fromManaged = await readLocalPluginFromManagedDir(record.id);
+  if (fromManaged) {
+    return fromManaged;
+  }
+
+  // Legacy fallback if managed dir is unavailable
+  if (!origin) return null;
+  const lower = origin.toLowerCase();
   if (lower.endsWith('.tgplugin') || lower.endsWith('.zip')) {
     const bytes = await bridge.readNativeFileIfExists(origin);
     if (!bytes) return null;
@@ -1126,7 +1245,7 @@ export async function reloadLocalPluginBundleFromOrigin(
     if (!bytes) return null;
     return parseLocalPluginSingleJs(textDecoder.decode(bytes), origin.split(/[\\/]/).pop(), origin);
   }
-  return readLocalPluginFromNativeDir(origin);
+  return null;
 }
 
 // ============================================================================

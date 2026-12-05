@@ -27,7 +27,7 @@ import {
   runNormalFormResonator,
   runPoleZeroBranch,
 } from './resonators.js';
-import { buildLandmarkMask, makeDualScaleTrack } from './trajectory.js';
+import { buildLandmarkMask, gaussianSmooth3Pass, makeDualScaleTrack, pchipEval } from './trajectory.js';
 import type {
   PhoneticsPrinciples,
   SynthesisCurves,
@@ -98,11 +98,16 @@ export function synthesizeFromPlan(
     ...(options.principles || {}),
   };
 
+  const rawMaxDur = Number(options.maxDurationSec);
+  const maxDur =
+    Number.isFinite(rawMaxDur) && rawMaxDur > 0.05
+      ? clamp(rawMaxDur, 0.1, 300.0)
+      : MAX_SYNTH_DURATION_SEC;
   const rawDuration = Number(plan.duration);
   const duration = clamp(
     Number.isFinite(rawDuration) ? rawDuration : 0.5,
     0.05,
-    MAX_SYNTH_DURATION_SEC
+    maxDur
   );
   const n = Math.max(64, Math.round(duration * sr));
 
@@ -119,7 +124,7 @@ export function synthesizeFromPlan(
   const rawF0Ref = Number(plan.f0Ref);
   const defaultF0Ref = (voice === 'male' ? 128.0 : 220.0) * profile.f0Scale;
   const f0Ref =
-    Number.isFinite(rawF0Ref) && rawF0Ref > 0 ? clamp(rawF0Ref, 48.0, 620.0) : defaultF0Ref;
+    Number.isFinite(rawF0Ref) && rawF0Ref > 0 ? clamp(rawF0Ref, 48.0, 1180.0) : defaultF0Ref;
   const seed = (plan.seed ?? 202604) | 0;
 
   const defModalRd = clamp((voice === 'male' ? 0.88 : 0.95) + profile.rdOffset, 0.5, 2.5);
@@ -222,7 +227,15 @@ export function synthesizeFromPlan(
     ? buildLandmarkMask(plan.landmarks, n, sr, 0.0085)
     : null;
 
-  const f0Arr = makeDualScaleTrack(ts, kF0, n, sr, lmMask, false, scratchA, scratchB, 'pitch');
+  const f0Arr =
+    typeof plan.pitchSmoothSec === 'number' && Number.isFinite(plan.pitchSmoothSec)
+      ? gaussianSmooth3Pass(
+          pchipEval(ts, kF0, n, sr),
+          clamp(plan.pitchSmoothSec, 0.0008, 0.05) * sr,
+          scratchA,
+          scratchB
+        )
+      : makeDualScaleTrack(ts, kF0, n, sr, lmMask, false, scratchA, scratchB, 'pitch');
   const avArr = makeDualScaleTrack(
     ts,
     kAV,
@@ -402,13 +415,13 @@ export function synthesizeFromPlan(
   );
 
   // 2b. Biomechanical Larynx-Height F0 <-> Vocal-Tract Coupling
-  if (larynxCoupling > 1e-5) {
+  if (larynxCoupling > 1e-5 && !plan.disableLarynxCoupling) {
     const dOctRaw = scratchA;
     const invLn2 = 1.0 / Math.LN2;
     for (let i = 0; i < n; i++) {
       const avGate = clamp((avArr[i] - 0.04) / 0.18, 0.0, 1.0);
       if (avGate > 0.0) {
-        const f0Safe = clamp(f0Arr[i], 48.0, 620.0);
+        const f0Safe = clamp(f0Arr[i], 48.0, 1180.0);
         const dOct = clamp(Math.log(f0Safe / f0Ref) * invLn2, -0.6, 0.6);
         dOctRaw[i] = dOct * avGate;
       } else {

@@ -206,6 +206,8 @@ export interface LocalPluginRecord {
   sourceCode: string;
   cssText?: string;
   originPath?: string;
+  /** Real installed directory path on Desktop (<app_data_dir>/plugins/<id>). */
+  installPath?: string;
   trustState: LocalPluginTrustState;
   /** Permissions granted when the user last trusted this plugin. */
   trustedPermissions?: PluginPermission[];
@@ -545,5 +547,7 @@ export interface PluginRuntimeEntry {
   trustState: LocalPluginTrustState;
   loadError?: string;
   originPath?: string;
+  /** Real installed directory path on Desktop (<app_data_dir>/plugins/<id>). */
+  installPath?: string;
   installedAt?: number;
 }

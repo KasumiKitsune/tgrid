@@ -3,8 +3,6 @@ import type { PhoneticsVoice, SynthesisPlan } from '../../dsp.js';
 export type {
   MandarinPresetItem,
   MandarinPresetGroup,
-  PracticeQuizItem,
-  MandarinPracticeQuizItem,
 } from '../../presets/mandarin.js';
 
 export type { PhoneticsVoice };

@@ -1,10 +1,10 @@
 /**
- * klatt-lf-synth — Multi-Persona Anatomical Voice Timbre Profiles
+ * klatt-lf-synth — Vocal-Tract & Glottal Register Profiles
  *
- * Defines 6 physically grounded human speaker personas using non-uniform
- * Fant pharyngeal/oral cavity formant scaling, individual larynx/piriform
- * geometry, soft-tissue bandwidth damping, chest body weight, harmonic presence,
- * and modal glottal Rd return-phase characteristics (zero noise-based breathiness).
+ * Defines 6 physiological vocal-tract and glottal source configurations (`VoiceProfile`)
+ * parameterized by non-uniform Fant pharyngeal/oral cavity formant scaling, larynx/piriform
+ * geometry, soft-tissue bandwidth damping, subglottal chest coupling, harmonic spectral tilt,
+ * and modal glottal `Rd` return-phase compliance (zero noise-based breathiness).
  *
  * Parameter Ownership & Non-Duplication Contract:
  *  1. Frontend Knot-Compilation Parameters (`f0Scale`, `f0SpanMul`, `formantScale`,
@@ -30,12 +30,12 @@ export const SUPPORTED_VOICES = Object.freeze([
     'male_deep',
 ]);
 export const VOICE_PROFILES = Object.freeze({
-    // Anchored to Kore: clear, transparent, poised studio mezzo-soprano
+    // Reference adult female vocal tract (balanced mezzo-soprano register)
     female: Object.freeze({
         id: 'female',
         gender: 'female',
-        labelZh: '清亮女声',
-        labelEn: 'Clear Female',
+        labelZh: '标准女声',
+        labelEn: 'Female Reference',
         f0Scale: 1.0,
         f0SpanMul: 1.0,
         formantScale: Object.freeze([1.0, 1.0, 1.0, 1.0]),
@@ -46,12 +46,12 @@ export const VOICE_PROFILES = Object.freeze({
         presenceDbOffset: 0.0,
         larynxCoupling: 0.019,
     }),
-    // Anchored to Aoede: elongated pharyngeal cavity (lower F2/F3), rich H1 chest warmth, velvety return phase
+    // Longer pharyngeal cavity (lower F2/F3), stronger H1 chest coupling, softer glottal return phase (mezzo)
     female_warm: Object.freeze({
         id: 'female_warm',
         gender: 'female',
-        labelZh: '温润女声',
-        labelEn: 'Warm Velvet Female',
+        labelZh: '低共振女声（女中音）',
+        labelEn: 'Female Mezzo (Longer Tract)',
         f0Scale: 0.885,
         f0SpanMul: 0.94,
         formantScale: Object.freeze([0.952, 0.93, 0.952, 0.948]),
@@ -62,12 +62,12 @@ export const VOICE_PROFILES = Object.freeze({
         presenceDbOffset: -0.95,
         larynxCoupling: 0.017,
     }),
-    // Anchored to Zephyr: shorter vocal tract, agile pitch & larynx coupling, crisp sparkling harmonics
+    // Shorter vocal tract, higher F0 & upper formant locus, firmer glottal closure (soprano)
     female_bright: Object.freeze({
         id: 'female_bright',
         gender: 'female',
-        labelZh: '灵动少女',
-        labelEn: 'Bright Youth Female',
+        labelZh: '高共振女声（女高音）',
+        labelEn: 'Female Soprano (Shorter Tract)',
         f0Scale: 1.13,
         f0SpanMul: 1.08,
         formantScale: Object.freeze([1.06, 1.072, 1.055, 1.058]),
@@ -78,12 +78,12 @@ export const VOICE_PROFILES = Object.freeze({
         presenceDbOffset: 1.15,
         larynxCoupling: 0.023,
     }),
-    // Anchored to Orus: warm, steady, grounded natural baritone
+    // Reference adult male vocal tract (baritone register)
     male: Object.freeze({
         id: 'male',
         gender: 'male',
-        labelZh: '温厚男声',
-        labelEn: 'Warm Baritone Male',
+        labelZh: '标准男声',
+        labelEn: 'Male Reference (Baritone)',
         f0Scale: 1.0,
         f0SpanMul: 1.0,
         formantScale: Object.freeze([1.0, 1.0, 1.0, 1.0]),
@@ -94,12 +94,12 @@ export const VOICE_PROFILES = Object.freeze({
         presenceDbOffset: 0.0,
         larynxCoupling: 0.017,
     }),
-    // Anchored to Puck: clean, upbeat, articulate young tenor
+    // Shorter male vocal tract, higher F0 reference, firmer upper-harmonic projection (tenor)
     male_bright: Object.freeze({
         id: 'male_bright',
         gender: 'male',
-        labelZh: '清爽青年',
-        labelEn: 'Clear Tenor Male',
+        labelZh: '高音域男声（男高音）',
+        labelEn: 'Male Tenor (Shorter Tract)',
         f0Scale: 1.17,
         f0SpanMul: 1.07,
         formantScale: Object.freeze([1.062, 1.058, 1.048, 1.045]),
@@ -110,12 +110,12 @@ export const VOICE_PROFILES = Object.freeze({
         presenceDbOffset: 1.15,
         larynxCoupling: 0.021,
     }),
-    // Anchored to Charon: long pharynx + deep chest resonance + firm overtone clarity ("厚而不闷")
+    // Longer pharynx + deep subglottal chest resonance + firm glottal adduction (bass-baritone)
     male_deep: Object.freeze({
         id: 'male_deep',
         gender: 'male',
-        labelZh: '磁性男低',
-        labelEn: 'Deep Narrator Male',
+        labelZh: '低音域男声（男低音）',
+        labelEn: 'Male Bass-Baritone (Longer Tract)',
         f0Scale: 0.83,
         f0SpanMul: 0.95,
         formantScale: Object.freeze([0.928, 0.946, 0.93, 0.936]),

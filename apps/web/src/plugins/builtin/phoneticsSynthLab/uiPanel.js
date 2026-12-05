@@ -49,6 +49,7 @@ import {
   bindUtteranceControls,
   synthesizeUtteranceAsync,
 } from './labModal.js';
+import { getLanguagePracticeBank } from './practiceBank.js';
 
 installHanziResolver();
 
@@ -956,8 +957,7 @@ export function createPluginController() {
     if (state.busyQuiz) return;
     const lang = normalizeLang(state.lang);
     const meta = LANG_UI_META[lang];
-    const presetPack = getLanguagePresets(lang);
-    const bankRoot = presetPack?.practiceBank || {};
+    const bankRoot = getLanguagePracticeBank(lang) || {};
     const levelKey = bankRoot[state.level] ? state.level : 'L1';
     const bank = bankRoot[levelKey];
     if (!bank || bank.length === 0) return;
@@ -1957,8 +1957,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
 
     const activeLang = normalizeLang(s.lang);
     const activeMeta = LANG_UI_META[activeLang];
-    const activePresetPack = getLanguagePresets(activeLang);
-    const activeBankRoot = activePresetPack?.practiceBank || {};
+    const activeBankRoot = getLanguagePracticeBank(activeLang) || {};
     const targetGuide = session ? resolveTargetGuide(session.groundTruth) : null;
     const bankCount = (activeBankRoot[s.level] || activeBankRoot.L1 || []).length;
     const activeLevelLabel = levelLabels[s.level] || '入门';

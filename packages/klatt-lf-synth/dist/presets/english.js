@@ -1,8 +1,8 @@
 /**
- * klatt-lf-synth — English Phonetics Teaching Presets & Tiered Practice Bank
+ * klatt-lf-synth — English Acoustic Contrast Examples (`klatt-lf-synth/presets/english`)
  *
  * Extracted into an independent `presets/english` subpath module so core
- * speech synthesis consumers do not bundle host teaching/quiz copy unless needed.
+ * speech synthesis consumers do not bundle acoustic contrast example metadata unless needed.
  */
 export const ENGLISH_PRESETS = Object.freeze([
     {
@@ -63,116 +63,3 @@ export const ENGLISH_PRESETS = Object.freeze([
     },
 ]);
 export const PRESETS = ENGLISH_PRESETS;
-export const ENGLISH_PRACTICE_BANK = Object.freeze({
-    L1: Object.freeze([
-        {
-            id: 'en-l1-sheep-ship',
-            level: 'L1',
-            title: '入门 1：松紧高前元音 sheep / ship',
-            text: 'sheep / ship',
-            ipa: '/ˈʃiːp / ˈʃɪp/',
-            focusHint: '定位龈后擦音 ʃ 的高频杂音结束点，对比紧长元音 iː 与松短元音 ɪ 的共振峰高度与时长。',
-            overrides: { voice: 'female', speed: 0.94 },
-        },
-        {
-            id: 'en-l1-pat-bat',
-            level: 'L1',
-            title: '入门 2：送气清塞音与浊塞音 pat / bat',
-            text: 'pat / bat',
-            ipa: '/ˈpʰæt / ˈbæt/',
-            focusHint: '观察 pat 除阻后的长送气段（pʰ），对比 bat 闭塞期的低频浊音声杠与短促释放。',
-            overrides: { voice: 'male', speed: 0.94 },
-        },
-        {
-            id: 'en-l1-light-right',
-            level: 'L1',
-            title: '入门 3：边音与美式近音 light / right',
-            text: 'light / right',
-            ipa: '/ˈlaɪt / ˈɹaɪt/',
-            focusHint: '观察 light 词首 l 的舌尖释放突变，对比 right 词首 ɹ 极低的第三共振峰（F3）平滑上滑进入双元音 aɪ。',
-            overrides: { voice: 'female', speed: 0.95 },
-        },
-        {
-            id: 'en-l1-beat-bead',
-            level: 'L1',
-            title: '入门 4：词尾清浊与前元音时长 beat / bead',
-            text: 'beat / bead',
-            ipa: '/ˈbiːt / ˈbiːd/',
-            focusHint: '重点测量清塞音尾 t 前被剪切的较短 iː，对比浊塞音尾 d 前明显延长的饱满 iː。',
-            overrides: { voice: 'female', speed: 0.95 },
-        },
-    ]),
-    L2: Object.freeze([
-        {
-            id: 'en-l2-think-sink',
-            level: 'L2',
-            title: '进阶 1：齿间擦音与鼻塞复韵尾 think / sink',
-            text: 'think / sink',
-            ipa: '/ˈθɪŋk / ˈsɪŋk/',
-            focusHint: '对比 θ 低幅平坦的弥散摩擦与 s 7800Hz+ 强咝音，并切分后鼻音 ŋ 到软腭清塞音 k 的闭塞除阻。',
-            overrides: { voice: 'female', speed: 0.98 },
-        },
-        {
-            id: 'en-l2-pie-spy',
-            level: 'L2',
-            title: '进阶 2：/s/ 后复辅音去送气 pie / spy',
-            text: 'pie / spy',
-            ipa: '/ˈpʰaɪ / ˈspaɪ/',
-            focusHint: '对比词首 pʰ 约 68 ms 的强送气段，以及 spy 中 s 闭塞后仅约 16 ms 的不送气短除阻 p。',
-            overrides: { voice: 'male', speed: 0.98 },
-        },
-        {
-            id: 'en-l2-banana-today',
-            level: 'L2',
-            title: '进阶 3：多音节重音与央元音弱读 banana / today',
-            text: 'banana / today',
-            ipa: '/bəˈnænə / təˈdeɪ/',
-            focusHint: '观察非重读音节 ə 的超短时长与低能量，对比主重音音节 næ 与 deɪ 的饱满共振峰与基频拱峰。',
-            overrides: { voice: 'female', speed: 1.0 },
-        },
-        {
-            id: 'en-l2-feel-milk',
-            level: 'L2',
-            title: '进阶 4：词尾软腭化暗边音 feel / milk',
-            text: 'feel / milk',
-            ipa: '/ˈfiːɫ / ˈmɪɫk/',
-            focusHint: '追踪前元音向词尾暗边音 ɫ 过渡时第二共振峰 F2 向 950 Hz 大幅下沉的软腭化轨迹。',
-            overrides: { voice: 'male', speed: 0.98 },
-        },
-    ]),
-    L3: Object.freeze([
-        {
-            id: 'en-l3-hello-world',
-            level: 'L3',
-            title: '综合 1：经典日常问候语流',
-            text: 'Hello world, nice to meet you',
-            focusHint: '在连续语流中切分喉擦音 h、卷舌长元音 ɜ˞ + ɫd 韵尾，以及弱读功能词 tə 的自然过渡。',
-            overrides: { voice: 'female', speed: 1.02, noiseFloorDb: -52 },
-        },
-        {
-            id: 'en-l3-think-light-right',
-            level: 'L3',
-            title: '综合 2：齿间音与流音全明星短句',
-            text: 'Think about this light and right voice',
-            focusHint: '综合检验 θ/ð 清浊齿间擦音、ə 弱读连读、l/ɹ 流音 F3 对立以及双元音 ɔɪ 的切分精度。',
-            overrides: { voice: 'male', speed: 1.02, noiseFloorDb: -50 },
-        },
-        {
-            id: 'en-l3-photo-shift',
-            level: 'L3',
-            title: '综合 3：多音节重音移位对比',
-            text: 'photograph / photography',
-            focusHint: '对比 photograph 首音节重读与 photography 第二音节强送气 tʰɑː 重读导致的整词节奏重组。',
-            overrides: { voice: 'female', speed: 1.0, noiseFloorDb: -52 },
-        },
-        {
-            id: 'en-l3-phonetics-practice',
-            level: 'L3',
-            title: '综合 4：语音合成专业术语语流',
-            text: 'English phonetics synthesis practice',
-            focusHint: '挑战多音节学术词汇中的复辅音 pʰɹ/ŋɡl、齿间擦音 θ 与交替重音等时律动切分。',
-            overrides: { voice: 'female', speed: 1.02, noiseFloorDb: -50 },
-        },
-    ]),
-});
-export const PRACTICE_BANK = ENGLISH_PRACTICE_BANK;

@@ -4,7 +4,7 @@
 import type { SynthesisPlan } from '../../dsp.js';
 import type { GroundTruthEvent, GroundTruthPhone, GroundTruthSyllable, PhoneticsVoice, TargetGuide, TargetGuideSegment } from '../mandarin.js';
 export type { PhoneticsVoice, GroundTruthSyllable, GroundTruthPhone, GroundTruthEvent, TargetGuide, TargetGuideSegment, };
-export type { EnglishPresetItem, EnglishPresetGroup, EnglishPracticeQuizItem, } from '../../presets/english.js';
+export type { EnglishPresetItem, EnglishPresetGroup, } from '../../presets/english.js';
 export type EnglishG2PResult = string | readonly string[];
 export type EnglishG2PResolver = (word: string) => EnglishG2PResult | null | undefined;
 export type EnglishInputLike = string | {

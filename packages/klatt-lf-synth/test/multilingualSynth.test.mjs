@@ -18,11 +18,8 @@ import {
   getLanguagePresets,
   extractPresetInput,
   extractPresetDisplaySub,
-  MANDARIN_PRACTICE_BANK,
   JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
   ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
 } from 'klatt-lf-synth/presets';
 import { compileUtterance as compileMandarinDirect } from 'klatt-lf-synth/frontends/mandarin';
 import { compileUtterance as compileJapaneseDirect } from 'klatt-lf-synth/frontends/japanese';
@@ -203,9 +200,7 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
           assert.ok(sub.length > 0, `${lang}/${item.id}: extractPresetDisplaySub must be non-empty`);
         }
       }
-      assert.ok(presetPack.practiceBank?.L1?.length >= 4);
-      assert.ok(presetPack.practiceBank?.L2?.length >= 4);
-      assert.ok(presetPack.practiceBank?.L3?.length >= 4);
+      assert.equal('practiceBank' in presetPack, false, 'Practice quiz bank must be removed');
     }
 
     // Fallback when unknown/ko language requested defaults safely to zh
@@ -312,7 +307,7 @@ describe('Japanese Phonetics — Devoicing, Pitch Accent, Mora Timing & Ground-T
     );
   });
 
-  it('validates all JAPANESE_PRESETS and JAPANESE_PRACTICE_BANK entries compile and synthesize cleanly', () => {
+  it('validates all JAPANESE_PRESETS entries compile and synthesize cleanly', () => {
     for (const grp of JAPANESE_PRESETS) {
       for (const item of grp.items) {
         const inputStr = extractPresetInput(item, 'ja');
@@ -321,13 +316,6 @@ describe('Japanese Phonetics — Devoicing, Pitch Accent, Mora Timing & Ground-T
         const res = synthesizeFromPlan(plan, { sampleRate: 24000 });
         const { peak } = computeStats(res.pcm);
         assert.ok(peak >= 0.2 && peak <= 0.99, `ja-preset:${item.id} peak=${peak}`);
-      }
-    }
-
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      for (const ex of JAPANESE_PRACTICE_BANK[lvl]) {
-        const { plan, groundTruth } = compileMultilingualUtterance(ex, { ...(ex.overrides || {}), lang: 'ja' });
-        assertStrictGroundTruth(groundTruth, plan.duration, `ja-practice:${ex.id}`);
       }
     }
   });
@@ -364,7 +352,7 @@ describe('English Phonetics — Minimal Pairs, Pre-fortis Clipping, Liquids & Gr
     assert.ok(patBat.groundTruth.phones.some((p) => p.role === 'aspiration' && p.text === 'pʰ'));
   });
 
-  it('validates all ENGLISH_PRESETS, ENGLISH_PRACTICE_BANK, and MANDARIN_PRACTICE_BANK entries compile cleanly', () => {
+  it('validates all ENGLISH_PRESETS entries compile cleanly', () => {
     for (const grp of ENGLISH_PRESETS) {
       for (const item of grp.items) {
         const inputStr = extractPresetInput(item, 'en');
@@ -373,26 +361,6 @@ describe('English Phonetics — Minimal Pairs, Pre-fortis Clipping, Liquids & Gr
         const res = synthesizeFromPlan(plan, { sampleRate: 24000 });
         const { peak } = computeStats(res.pcm);
         assert.ok(peak >= 0.2 && peak <= 0.99, `en-preset:${item.id} peak=${peak}`);
-      }
-    }
-
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      for (const ex of ENGLISH_PRACTICE_BANK[lvl]) {
-        const { plan, groundTruth } = compileMultilingualUtterance(ex, { ...(ex.overrides || {}), lang: 'en' });
-        assertStrictGroundTruth(groundTruth, plan.duration, `en-practice:${ex.id}`);
-      }
-    }
-
-    // Confirm all 42 Mandarin practice items remain preserved and consistent
-    const zhTotal =
-      MANDARIN_PRACTICE_BANK.L1.length +
-      MANDARIN_PRACTICE_BANK.L2.length +
-      MANDARIN_PRACTICE_BANK.L3.length;
-    assert.equal(zhTotal, 42);
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      for (const ex of MANDARIN_PRACTICE_BANK[lvl]) {
-        const { plan, groundTruth } = compileMandarinUtterance(ex, ex.overrides);
-        assertStrictGroundTruth(groundTruth, plan.duration, `zh-practice:${ex.id}`);
       }
     }
   });

@@ -45,8 +45,6 @@ const {
 const {
   MANDARIN_PRESETS,
   PRESETS,
-  PRACTICE_BANK,
-  MANDARIN_PRACTICE_BANK,
 } = presetsMod;
 
 const {
@@ -177,7 +175,7 @@ describe('klatt-lf-synth v0.2.0 S2 — Modular TypeScript Mandarin Frontend, Pre
 
     // Confirm type re-exports exist in frontends/mandarin.d.ts
     const mandarinDts = readFileSync(path.join(outBase, 'frontends/mandarin.d.ts'), 'utf8');
-    for (const tName of ['MandarinPresetItem', 'MandarinPresetGroup', 'PracticeQuizItem']) {
+    for (const tName of ['MandarinPresetItem', 'MandarinPresetGroup']) {
       assert.ok(mandarinDts.includes(tName), `Type re-export ${tName} missing in frontends/mandarin.d.ts`);
     }
   });
@@ -320,9 +318,10 @@ describe('klatt-lf-synth v0.2.0 S2 — Modular TypeScript Mandarin Frontend, Pre
     assert.equal(parsePinyinSequence('dong1 xi1', { lexicalNeutralTone: false }).length, 2);
   });
 
-  it('validates src/presets/mandarin completeness (5 groups / 16 presets + 42 L1/L2/L3 practice items)', () => {
+  it('validates src/presets/mandarin completeness (5 groups / 16 presets, zero practice quiz bank)', () => {
     assert.equal(PRESETS, MANDARIN_PRESETS);
-    assert.equal(MANDARIN_PRACTICE_BANK, PRACTICE_BANK);
+    assert.equal('PRACTICE_BANK' in presetsMod, false);
+    assert.equal('MANDARIN_PRACTICE_BANK' in presetsMod, false);
     assert.equal(MANDARIN_PRESETS.length, 5);
 
     let presetCount = 0;
@@ -336,18 +335,6 @@ describe('klatt-lf-synth v0.2.0 S2 — Modular TypeScript Mandarin Frontend, Pre
       }
     }
     assert.equal(presetCount, 16);
-
-    assert.equal(PRACTICE_BANK.L1.length, 14);
-    assert.equal(PRACTICE_BANK.L2.length, 14);
-    assert.equal(PRACTICE_BANK.L3.length, 14);
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      for (const quiz of PRACTICE_BANK[lvl]) {
-        assert.equal(quiz.level, lvl);
-        assert.ok(quiz.focusHint.length > 5);
-        const comp = compileMandarinUtterance(quiz, quiz.overrides);
-        assertMonotonicGaplessGroundTruth(comp.groundTruth, comp.plan.duration, `quiz:${quiz.id}`);
-      }
-    }
   });
 
   it('verifies /hanzi polyphone disambiguation, overrides, registerPinyinEngine injection & async dual-mode API', async () => {

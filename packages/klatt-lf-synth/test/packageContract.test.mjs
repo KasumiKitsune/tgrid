@@ -15,25 +15,26 @@ function walkFiles(dir, out = []) {
   return out;
 }
 
-test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling, and zero host residue', async () => {
+test('v0.4.0 package.json exports, .js/.d.ts symbol parity across 15 subpaths, /presets decoupling, and zero host residue', async () => {
   assert.equal(existsSync(path.join(pkgRoot, 'node_modules')), false, 'Package directory must not contain node_modules');
   assert.equal(existsSync(path.join(pkgRoot, 'LICENSE')), true, 'LICENSE must exist');
   assert.equal(existsSync(path.join(pkgRoot, 'README.md')), true, 'README.md must exist');
 
   // Verify 100% single-source TypeScript in src/ (zero hand-written .d.ts or legacy .js in src/)
   const srcFiles = walkFiles(path.join(pkgRoot, 'src'));
-  assert.ok(srcFiles.length >= 35, 'Expected modular TypeScript source tree');
+  assert.ok(srcFiles.length >= 36, 'Expected modular TypeScript source tree including presets/singing.ts');
   for (const f of srcFiles) {
     assert.ok(f.endsWith('.ts') && !f.endsWith('.d.ts'), `Unexpected non-source file in src/: ${f}`);
   }
 
   const pkgJson = JSON.parse(readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   assert.equal(pkgJson.name, 'klatt-lf-synth');
-  assert.equal(pkgJson.version, '0.3.1');
+  assert.equal(pkgJson.version, '0.4.0');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.sideEffects, false);
   assert.equal(pkgJson.peerDependencies?.['pinyin-pro'], '^3.0.0');
   assert.equal(pkgJson.peerDependenciesMeta?.['pinyin-pro']?.optional, true);
+  assert.ok(pkgJson.exports['./presets/singing'], 'package.json exports must include ./presets/singing');
 
   /** @type {Array<[string, string]>} */
   const subpaths = [
@@ -43,21 +44,38 @@ test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling,
     ['klatt-lf-synth/frontends/mandarin', 'dist/frontends/mandarin.d.ts'],
     ['klatt-lf-synth/frontends/japanese', 'dist/frontends/japanese.d.ts'],
     ['klatt-lf-synth/frontends/english', 'dist/frontends/english.d.ts'],
+    ['klatt-lf-synth/singing', 'dist/singing.d.ts'],
     ['klatt-lf-synth/export', 'dist/export.d.ts'],
     ['klatt-lf-synth/presets', 'dist/presets.d.ts'],
     ['klatt-lf-synth/presets/mandarin', 'dist/presets/mandarin.d.ts'],
     ['klatt-lf-synth/presets/japanese', 'dist/presets/japanese.d.ts'],
     ['klatt-lf-synth/presets/english', 'dist/presets/english.d.ts'],
+    ['klatt-lf-synth/presets/singing', 'dist/presets/singing.d.ts'],
     ['klatt-lf-synth/hanzi', 'dist/hanzi.d.ts'],
     ['klatt-lf-synth/browser', 'dist/browser.d.ts'],
   ];
+
+  assert.equal(subpaths.length, 15, 'Expected all 15 JS entry subpaths to be tested');
+  assert.equal(
+    Object.keys(pkgJson.exports).length,
+    16,
+    'Expected 15 JS subpaths + ./package.json in package.json#exports'
+  );
 
   for (const [spec, dtsRel] of subpaths) {
     const mod = await import(spec);
     const runtimeKeys = Object.keys(mod).sort();
     assert.ok(runtimeKeys.length > 0, `${spec} must export runtime symbols`);
 
-    if (!['klatt-lf-synth', 'klatt-lf-synth/dsp', 'klatt-lf-synth/frontends/mandarin', 'klatt-lf-synth/frontends/japanese', 'klatt-lf-synth/frontends/english'].includes(spec)) {
+    if (
+      ![
+        'klatt-lf-synth',
+        'klatt-lf-synth/dsp',
+        'klatt-lf-synth/frontends/mandarin',
+        'klatt-lf-synth/frontends/japanese',
+        'klatt-lf-synth/frontends/english',
+      ].includes(spec)
+    ) {
       const dtsText = readFileSync(path.join(pkgRoot, dtsRel), 'utf8');
       for (const key of runtimeKeys) {
         assert.ok(
@@ -68,8 +86,8 @@ test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling,
     }
   }
 
-  // Verify presets & practice banks are completely decoupled from /frontends runtime modules
-  const forbiddenInFrontends = [
+  // Verify presets, practice banks, and singing score presets are completely decoupled from /frontends* and /singing
+  const forbiddenPresetSymbols = [
     'PRESETS',
     'PRACTICE_BANK',
     'MANDARIN_PRESETS',
@@ -78,21 +96,38 @@ test('v0.2.0 package.json exports, .js/.d.ts symbol parity, /presets decoupling,
     'JAPANESE_PRACTICE_BANK',
     'ENGLISH_PRESETS',
     'ENGLISH_PRACTICE_BANK',
+    'MANDARIN_SINGING_PRESETS',
+    'JAPANESE_SINGING_PRESETS',
+    'ENGLISH_SINGING_PRESETS',
+    'SINGING_PRESETS',
+    'SINGING_PRESETS_BY_LANG',
+    'SINGING_PRESET_GROUPS',
     'getLanguagePresets',
+    'getSingingPresets',
+    'getSingingPresetById',
     'extractPresetInput',
     'extractPresetDisplaySub',
   ];
-  for (const feSpec of [
+  for (const coreSpec of [
     'klatt-lf-synth/frontends',
     'klatt-lf-synth/frontends/mandarin',
     'klatt-lf-synth/frontends/japanese',
     'klatt-lf-synth/frontends/english',
+    'klatt-lf-synth/singing',
   ]) {
-    const feMod = await import(feSpec);
-    for (const sym of forbiddenInFrontends) {
-      assert.equal(sym in feMod, false, `${feSpec} must not bundle preset/quiz symbol "${sym}"`);
+    const coreMod = await import(coreSpec);
+    for (const sym of forbiddenPresetSymbols) {
+      assert.equal(sym in coreMod, false, `${coreSpec} must not bundle preset/quiz symbol "${sym}"`);
     }
   }
+
+  // Verify dist/presets/singing.js stays a pure zero-import data module
+  const singingPresetsJs = readFileSync(path.join(pkgRoot, 'dist/presets/singing.js'), 'utf8');
+  assert.equal(
+    /^\s*import\s/m.test(singingPresetsJs),
+    false,
+    'dist/presets/singing.js must not have runtime imports'
+  );
 
   // Ensure zero host editor / UI plugin residue in all shipped dist .js artifacts
   const distJsFiles = walkFiles(path.join(pkgRoot, 'dist')).filter((f) => f.endsWith('.js'));

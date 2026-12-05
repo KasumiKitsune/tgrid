@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -2923,6 +2924,267 @@ fn reveal_in_explorer(app: tauri::AppHandle, path: String) -> Result<(), String>
         .map_err(|e| format!("无法打开文件夹: {e}"))
 }
 
+// ============================================================================
+// Managed Local Plugin Directory (<app_data_dir>/plugins/<plugin_id>/)
+// ============================================================================
+
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagedPluginDirPayload {
+    dir_path: String,
+    manifest_json: String,
+    source_code: String,
+    css_text: Option<String>,
+    icon_svg: Option<String>,
+}
+
+fn validate_managed_plugin_id(plugin_id: &str) -> Result<&str, String> {
+    let trimmed = plugin_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("插件 ID 长度无效".to_string());
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("插件 ID 必须以英文字母或数字开头".to_string());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+    {
+        return Err("插件 ID 包含非法字符".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err("插件 ID 不能包含连续点号".to_string());
+    }
+    Ok(trimmed)
+}
+
+fn resolve_managed_plugin_dir(
+    app: &tauri::AppHandle,
+    plugin_id: &str,
+) -> Result<PathBuf, String> {
+    let clean_id = validate_managed_plugin_id(plugin_id)?;
+    let app_data = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+    Ok(app_data.join("plugins").join(clean_id))
+}
+
+fn read_managed_relative_text(dir: &Path, rel: &str) -> Result<Option<String>, String> {
+    let cleaned = rel.trim().trim_start_matches("./").replace('\\', "/");
+    if cleaned.is_empty()
+        || cleaned.starts_with('/')
+        || cleaned.contains('\0')
+        || is_ascii_drive_prefix(&cleaned)
+    {
+        return Ok(None);
+    }
+    let mut candidate = dir.to_path_buf();
+    for seg in cleaned.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Ok(None);
+        }
+        candidate.push(seg);
+    }
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let canonical_dir = fs::canonicalize(dir).map_err(|e| format!("读取插件目录失败: {e}"))?;
+    let canonical_file =
+        fs::canonicalize(&candidate).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    if !canonical_file.starts_with(&canonical_dir) {
+        return Err("插件文件路径越界，已拒绝读取".to_string());
+    }
+    let text = fs::read_to_string(&canonical_file)
+        .map_err(|e| format!("读取插件文件失败 ({cleaned}): {e}"))?;
+    Ok(Some(text))
+}
+
+fn sync_managed_plugin_dir_impl(
+    dir: &Path,
+    manifest_json: &str,
+    source_code: &str,
+    css_text: Option<&str>,
+    icon_svg: Option<&str>,
+    overwrite: bool,
+) -> Result<String, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建插件安装目录失败: {e}"))?;
+    let manifest_path = dir.join("manifest.json");
+    if overwrite || !manifest_path.exists() {
+        fs::write(&manifest_path, manifest_json.as_bytes())
+            .map_err(|e| format!("写入 manifest.json 失败: {e}"))?;
+        fs::write(dir.join("main.js"), source_code.as_bytes())
+            .map_err(|e| format!("写入 main.js 失败: {e}"))?;
+
+        let css_path = dir.join("style.css");
+        match css_text {
+            Some(css) if !css.is_empty() => {
+                fs::write(&css_path, css.as_bytes())
+                    .map_err(|e| format!("写入 style.css 失败: {e}"))?;
+            }
+            _ => {
+                if overwrite && css_path.exists() {
+                    let _ = fs::remove_file(&css_path);
+                }
+            }
+        }
+
+        let icon_path = dir.join("icon.svg");
+        match icon_svg {
+            Some(svg) if !svg.trim().is_empty() => {
+                fs::write(&icon_path, svg.as_bytes())
+                    .map_err(|e| format!("写入 icon.svg 失败: {e}"))?;
+            }
+            _ => {
+                if overwrite && icon_path.exists() {
+                    let _ = fs::remove_file(&icon_path);
+                }
+            }
+        }
+    }
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    Ok(strip_windows_verbatim(&canonical)
+        .to_string_lossy()
+        .to_string())
+}
+
+fn read_managed_plugin_dir_impl(dir: &Path) -> Result<Option<ManagedPluginDirPayload>, String> {
+    let manifest_path = dir.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let manifest_json = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("读取 manifest.json 失败: {e}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&manifest_json)
+        .map_err(|e| format!("manifest.json 解析失败: {e}"))?;
+
+    let mut js_candidates: Vec<String> = Vec::new();
+    if let Some(custom_main) = parsed.get("main").and_then(|v| v.as_str()) {
+        js_candidates.push(custom_main.to_string());
+    }
+    js_candidates.push("main.js".to_string());
+    js_candidates.push("index.js".to_string());
+
+    let mut source_code: Option<String> = None;
+    for rel in &js_candidates {
+        if let Some(code) = read_managed_relative_text(dir, rel)? {
+            source_code = Some(code);
+            break;
+        }
+    }
+    let source_code = source_code.ok_or_else(|| {
+        format!(
+            "插件目录中未找到入口脚本 ({})",
+            js_candidates.join(" / ")
+        )
+    })?;
+
+    let mut css_candidates: Vec<String> = Vec::new();
+    if let Some(custom_style) = parsed.get("style").and_then(|v| v.as_str()) {
+        css_candidates.push(custom_style.to_string());
+    }
+    css_candidates.push("style.css".to_string());
+    css_candidates.push("styles.css".to_string());
+
+    let mut css_text: Option<String> = None;
+    for rel in &css_candidates {
+        if let Some(css) = read_managed_relative_text(dir, rel)? {
+            css_text = Some(css);
+            break;
+        }
+    }
+
+    let mut icon_candidates: Vec<String> = Vec::new();
+    if let Some(custom_icon) = parsed.get("iconFile").and_then(|v| v.as_str()) {
+        icon_candidates.push(custom_icon.to_string());
+    } else if let Some(icon_field) = parsed.get("icon").and_then(|v| v.as_str()) {
+        if icon_field.trim().to_ascii_lowercase().ends_with(".svg") {
+            icon_candidates.push(icon_field.to_string());
+        }
+    }
+    icon_candidates.push("icon.svg".to_string());
+
+    let mut icon_svg: Option<String> = None;
+    for rel in &icon_candidates {
+        if let Some(svg) = read_managed_relative_text(dir, rel)? {
+            icon_svg = Some(svg);
+            break;
+        }
+    }
+
+    let canonical = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_path = strip_windows_verbatim(&canonical)
+        .to_string_lossy()
+        .to_string();
+
+    Ok(Some(ManagedPluginDirPayload {
+        dir_path,
+        manifest_json,
+        source_code,
+        css_text,
+        icon_svg,
+    }))
+}
+
+#[tauri::command]
+fn sync_managed_plugin_dir(
+    app: tauri::AppHandle,
+    plugin_id: String,
+    manifest_json: String,
+    source_code: String,
+    css_text: Option<String>,
+    icon_svg: Option<String>,
+    overwrite: bool,
+) -> Result<String, String> {
+    let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
+    sync_managed_plugin_dir_impl(
+        &dir,
+        &manifest_json,
+        &source_code,
+        css_text.as_deref(),
+        icon_svg.as_deref(),
+        overwrite,
+    )
+}
+
+#[tauri::command]
+fn read_managed_plugin_dir(
+    app: tauri::AppHandle,
+    plugin_id: String,
+) -> Result<Option<ManagedPluginDirPayload>, String> {
+    let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
+    read_managed_plugin_dir_impl(&dir)
+}
+
+#[tauri::command]
+fn remove_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
+    let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
+    if dir.exists() {
+        fs::remove_dir_all(&dir).map_err(|e| format!("删除插件安装目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
+    let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
+    if !dir.exists() {
+        return Err("插件安装目录不存在".to_string());
+    }
+    let manifest_path = dir.join("manifest.json");
+    let target = if manifest_path.is_file() {
+        manifest_path
+    } else {
+        dir
+    };
+    let canonical = fs::canonicalize(&target).unwrap_or(target);
+    let clean = strip_windows_verbatim(&canonical);
+    app.opener()
+        .reveal_item_in_dir(&clean)
+        .map_err(|e| format!("无法打开插件安装目录: {e}"))
+}
+
 fn validate_external_url(url: &str) -> Result<&str, String> {
     let trimmed = url.trim();
     let rest = trimmed
@@ -3182,6 +3444,10 @@ pub fn run() {
             write_local_file_atomic,
             find_companion_audio,
             reveal_in_explorer,
+            sync_managed_plugin_dir,
+            read_managed_plugin_dir,
+            remove_managed_plugin_dir,
+            reveal_managed_plugin_dir,
             open_external_url,
             get_launch_file_arg,
             read_clipboard_text,
@@ -3616,5 +3882,49 @@ mod tests {
             serde_json::from_str(r#"{"sampleRate":22049.8,"offset":0.5}"#).unwrap();
         assert_eq!(float_meta_2.sample_rate, 22050);
         assert!(serde_json::from_str::<SummarizeAudioMeta>(r#"{"sampleRate":-100}"#).is_err());
+    }
+
+    #[test]
+    fn managed_plugin_dir_validates_id_and_roundtrips_files() {
+        assert_eq!(
+            validate_managed_plugin_id("tgrid.wordlist-recorder").unwrap(),
+            "tgrid.wordlist-recorder"
+        );
+        for bad in ["", "../escape", "foo/bar", r"foo\bar", ".hidden", "a..b"] {
+            assert!(
+                validate_managed_plugin_id(bad).is_err(),
+                "expected invalid plugin id: {bad}"
+            );
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let plugin_dir = tmp.path().join("plugins").join("tgrid.wordlist-recorder");
+        let manifest_v1 = r#"{"id":"tgrid.wordlist-recorder","version":"2.0.0","main":"main.js","style":"style.css","iconFile":"icon.svg"}"#;
+        let synced = sync_managed_plugin_dir_impl(
+            &plugin_dir,
+            manifest_v1,
+            "export const v = 1;",
+            Some(".a{color:red}"),
+            Some("<svg></svg>"),
+            true,
+        )
+        .unwrap();
+        assert!(Path::new(&synced).exists());
+
+        // overwrite=false must preserve local user edits on disk
+        fs::write(plugin_dir.join("main.js"), "export const v = 2;").unwrap();
+        sync_managed_plugin_dir_impl(
+            &plugin_dir,
+            manifest_v1,
+            "export const v = 1;",
+            Some(".a{color:red}"),
+            Some("<svg></svg>"),
+            false,
+        )
+        .unwrap();
+        let loaded = read_managed_plugin_dir_impl(&plugin_dir).unwrap().unwrap();
+        assert_eq!(loaded.source_code, "export const v = 2;");
+        assert_eq!(loaded.css_text.as_deref(), Some(".a{color:red}"));
+        assert_eq!(loaded.icon_svg.as_deref(), Some("<svg></svg>"));
     }
 }

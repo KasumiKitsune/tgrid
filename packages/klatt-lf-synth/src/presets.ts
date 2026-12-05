@@ -1,13 +1,42 @@
 /**
- * klatt-lf-synth — Opt-In Teaching Presets & Segmentation Practice Quiz Banks (`/presets`)
+ * klatt-lf-synth — Opt-In Acoustic Contrast Examples & Singing Score Presets (`/presets`)
  *
- * Keeps curated minimal-pair demonstrations and L1/L2/L3 practice quizzes cleanly
- * decoupled from the core DSP & frontend trajectory bundles.
+ * Keeps curated minimal-pair acoustic demonstrations and public-domain singing scores
+ * cleanly decoupled from the core DSP & frontend trajectory bundles.
  */
 
 import type { PhoneticsLanguage } from './frontends.js';
 import { parsePinyinSequence } from './frontends/mandarin/parser.js';
 import { parseEnglishSequence } from './frontends/english/parser.js';
+import {
+  MANDARIN_PRESETS,
+  type MandarinPresetGroup,
+  type MandarinPresetItem,
+} from './presets/mandarin.js';
+import {
+  JAPANESE_PRESETS,
+  type JapanesePresetGroup,
+  type JapanesePresetItem,
+} from './presets/japanese.js';
+import {
+  ENGLISH_PRESETS,
+  type EnglishPresetGroup,
+  type EnglishPresetItem,
+} from './presets/english.js';
+import {
+  MANDARIN_SINGING_PRESETS,
+  JAPANESE_SINGING_PRESETS,
+  ENGLISH_SINGING_PRESETS,
+  SINGING_PRESETS,
+  SINGING_PRESETS_BY_LANG,
+  SINGING_PRESET_GROUPS,
+  getSingingPresets,
+  getSingingPresetById,
+  type SingingPresetCategory,
+  type SingingPresetItem,
+  type SingingPresetGroup,
+  type SingingPresetsByLang,
+} from './presets/singing.js';
 
 const PRESET_LANG_ALIASES: Readonly<Record<string, PhoneticsLanguage>> = {
   zh: 'zh',
@@ -34,29 +63,6 @@ function normalizeLanguageCode(lang?: string | null): PhoneticsLanguage | null {
   const key = lang.trim().toLowerCase();
   return Object.hasOwn(PRESET_LANG_ALIASES, key) ? PRESET_LANG_ALIASES[key]! : null;
 }
-import {
-  MANDARIN_PRESETS,
-  PRACTICE_BANK,
-  MANDARIN_PRACTICE_BANK,
-  type MandarinPresetGroup,
-  type MandarinPresetItem,
-  type PracticeQuizItem,
-  type MandarinPracticeQuizItem,
-} from './presets/mandarin.js';
-import {
-  JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
-  type JapanesePresetGroup,
-  type JapanesePresetItem,
-  type JapanesePracticeQuizItem,
-} from './presets/japanese.js';
-import {
-  ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
-  type EnglishPresetGroup,
-  type EnglishPresetItem,
-  type EnglishPracticeQuizItem,
-} from './presets/english.js';
 
 export type MultilingualPresetItem = MandarinPresetItem | JapanesePresetItem | EnglishPresetItem;
 
@@ -67,32 +73,17 @@ export interface NormalizedPresetGroup<TItem = MultilingualPresetItem> {
   readonly items: readonly TItem[];
 }
 
-export type MultilingualPracticeQuizItem =
-  | PracticeQuizItem
-  | JapanesePracticeQuizItem
-  | EnglishPracticeQuizItem;
-
-export interface PracticeBankLevels<TQuiz = MultilingualPracticeQuizItem> {
-  readonly L1: readonly TQuiz[];
-  readonly L2: readonly TQuiz[];
-  readonly L3: readonly TQuiz[];
-}
-
-export interface LanguagePresetPack<
-  TPreset = MultilingualPresetItem,
-  TQuiz = MultilingualPracticeQuizItem,
-> {
+export interface LanguagePresetPack<TPreset = MultilingualPresetItem> {
   readonly lang: PhoneticsLanguage;
   readonly name: string;
   readonly shortLabel: string;
   readonly presets: readonly NormalizedPresetGroup<TPreset>[];
-  readonly practiceBank: PracticeBankLevels<TQuiz>;
 }
 
 export interface LanguagePresetMap {
-  readonly zh: LanguagePresetPack<MandarinPresetItem, PracticeQuizItem>;
-  readonly ja: LanguagePresetPack<JapanesePresetItem, JapanesePracticeQuizItem>;
-  readonly en: LanguagePresetPack<EnglishPresetItem, EnglishPracticeQuizItem>;
+  readonly zh: LanguagePresetPack<MandarinPresetItem>;
+  readonly ja: LanguagePresetPack<JapanesePresetItem>;
+  readonly en: LanguagePresetPack<EnglishPresetItem>;
 }
 
 function normalizePresetGroups<T extends object>(
@@ -117,21 +108,18 @@ export const LANGUAGE_PRESETS: LanguagePresetMap = Object.freeze(
       name: '普通话',
       shortLabel: '普通话',
       presets: normalizePresetGroups(MANDARIN_PRESETS),
-      practiceBank: MANDARIN_PRACTICE_BANK,
     }),
     ja: Object.freeze({
       lang: 'ja' as const,
       name: '日语',
       shortLabel: '日语',
       presets: normalizePresetGroups(JAPANESE_PRESETS),
-      practiceBank: JAPANESE_PRACTICE_BANK,
     }),
     en: Object.freeze({
       lang: 'en' as const,
       name: '英语',
       shortLabel: '英语',
       presets: normalizePresetGroups(ENGLISH_PRESETS),
-      practiceBank: ENGLISH_PRACTICE_BANK,
     }),
   })
 );
@@ -264,23 +252,27 @@ export function extractPresetDisplaySub(
 
 export {
   MANDARIN_PRESETS,
-  PRACTICE_BANK,
-  MANDARIN_PRACTICE_BANK,
   JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
   ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
+  MANDARIN_SINGING_PRESETS,
+  JAPANESE_SINGING_PRESETS,
+  ENGLISH_SINGING_PRESETS,
+  SINGING_PRESETS,
+  SINGING_PRESETS_BY_LANG,
+  SINGING_PRESET_GROUPS,
+  getSingingPresets,
+  getSingingPresetById,
 };
 
 export type {
   MandarinPresetGroup,
   MandarinPresetItem,
-  PracticeQuizItem,
-  MandarinPracticeQuizItem,
   JapanesePresetGroup,
   JapanesePresetItem,
-  JapanesePracticeQuizItem,
   EnglishPresetGroup,
   EnglishPresetItem,
-  EnglishPracticeQuizItem,
+  SingingPresetCategory,
+  SingingPresetItem,
+  SingingPresetGroup,
+  SingingPresetsByLang,
 };

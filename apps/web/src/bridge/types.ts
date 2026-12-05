@@ -358,6 +358,23 @@ export interface DroppedPathInfo {
   exists: boolean;
 }
 
+export interface SyncManagedPluginDirInput {
+  pluginId: string;
+  manifestJson: string;
+  sourceCode: string;
+  cssText?: string;
+  iconSvg?: string;
+  overwrite: boolean;
+}
+
+export interface ManagedPluginDirPayload {
+  dirPath: string;
+  manifestJson: string;
+  sourceCode: string;
+  cssText?: string;
+  iconSvg?: string;
+}
+
 export interface CorpusScannedAudioFile {
   relPath: string;
   stem: string;
@@ -520,6 +537,10 @@ export interface PlatformBridge {
   scanCorpusDir(dir: string): Promise<CorpusDirScanResult | null>;
   findCompanionAudio(tgPath: string): Promise<string | null>;
   revealInExplorer(path: string): Promise<boolean>;
+  syncManagedPluginDir?(input: SyncManagedPluginDirInput): Promise<string | null>;
+  readManagedPluginDir?(pluginId: string): Promise<ManagedPluginDirPayload | null>;
+  removeManagedPluginDir?(pluginId: string): Promise<void>;
+  revealManagedPluginDir?(pluginId: string): Promise<boolean>;
   openExternalUrl(url: string): Promise<void>;
   getLaunchFileArg(): Promise<string | null>;
 

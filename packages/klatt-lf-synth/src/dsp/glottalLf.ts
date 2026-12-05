@@ -287,7 +287,7 @@ export function generateGlottalSource({
   const invSr = 1.0 / sr;
   const invSrOS = 1.0 / srOS;
   const nOS = n * os;
-  const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 620.0) : 180.0;
+  const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 1180.0) : 180.0;
   const glottalSmoothAlpha = 1.0 - Math.exp((-TWO_PI * 255.0) / srOS);
 
   const glottalOS = new Float64Array(nOS);
@@ -385,7 +385,7 @@ export function generateGlottalSource({
     curRdF = ((rdEff - LF_RD_MIN) / (LF_RD_MAX - LF_RD_MIN)) * LF_RD_STEPS;
     curFreqMul = freqMul;
 
-    const f0Approx = clamp(f0Arr[baseIdx] * freqMul, 48.0, 620.0);
+    const f0Approx = clamp(f0Arr[baseIdx] * freqMul, 48.0, 1180.0);
     curAmpScale =
       ampCreak *
       (1.0 + shimmer) *
@@ -444,7 +444,7 @@ export function generateGlottalSource({
       voicedDurSec = Math.max(0.0, voicedDurSec - 2.0 * invSrOS);
     }
 
-    const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 620.0);
+    const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 1180.0);
     phase += f0Inst * invSrOS;
 
     if (phase >= 1.0) {

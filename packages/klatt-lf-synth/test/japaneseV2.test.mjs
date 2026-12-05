@@ -32,8 +32,6 @@ const {
 const {
   JAPANESE_PRESETS,
   PRESETS,
-  JAPANESE_PRACTICE_BANK,
-  PRACTICE_BANK,
 } = jaPresetsMod;
 
 /**
@@ -142,7 +140,7 @@ describe('Japanese v0.2.0 Modular TS Frontend, Presets Decoupling & Pluggable Le
     clearJapaneseLexicon();
   });
 
-  it('decouples JAPANESE_PRESETS & JAPANESE_PRACTICE_BANK into src/presets/japanese.ts and keeps core lean', () => {
+  it('decouples JAPANESE_PRESETS into src/presets/japanese.ts with zero practice quiz bank and keeps core lean', () => {
     assert.equal(compileUtterance, compileJapaneseUtterance);
     assert.equal(VOWEL_FORMANTS, JAPANESE_VOWEL_FORMANTS);
     assert.equal(JAPANESE_CONSONANT_SPECS_FEMALE, CONSONANT_SPECS_FEMALE);
@@ -155,9 +153,9 @@ describe('Japanese v0.2.0 Modular TS Frontend, Presets Decoupling & Pluggable Le
 
     // Presets module completeness & immutability
     assert.equal(PRESETS, JAPANESE_PRESETS);
-    assert.equal(PRACTICE_BANK, JAPANESE_PRACTICE_BANK);
+    assert.equal('PRACTICE_BANK' in jaPresetsMod, false);
+    assert.equal('JAPANESE_PRACTICE_BANK' in jaPresetsMod, false);
     assert.equal(Object.isFrozen(JAPANESE_PRESETS), true);
-    assert.equal(Object.isFrozen(JAPANESE_PRACTICE_BANK), true);
     assert.equal(JAPANESE_PRESETS.length, 6);
 
     let totalPresetItems = 0;
@@ -175,16 +173,6 @@ describe('Japanese v0.2.0 Modular TS Frontend, Presets Decoupling & Pluggable Le
       }
     }
     assert.equal(totalPresetItems, 20);
-
-    for (const lvl of /** @type {const} */ (['L1', 'L2', 'L3'])) {
-      assert.equal(JAPANESE_PRACTICE_BANK[lvl].length, 4, `Expected 4 items in ${lvl}`);
-      for (const quiz of JAPANESE_PRACTICE_BANK[lvl]) {
-        assert.equal(quiz.level, lvl);
-        assert.ok(quiz.focusHint.length > 5);
-        const compiled = compileJapaneseUtterance(quiz, quiz.overrides);
-        assertStrictGroundTruth(compiled.groundTruth, compiled.plan.duration, `quiz:${quiz.id}`);
-      }
-    }
   });
 
   it('segments Hiragana, Katakana, Hepburn & Kunrei Romaji, Yōon, Sokuon, and Chōon into accurate moras', () => {

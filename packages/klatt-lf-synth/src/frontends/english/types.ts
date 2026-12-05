@@ -24,7 +24,6 @@ export type {
 export type {
   EnglishPresetItem,
   EnglishPresetGroup,
-  EnglishPracticeQuizItem,
 } from '../../presets/english.js';
 
 export type EnglishG2PResult = string | readonly string[];

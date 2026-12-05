@@ -75,6 +75,10 @@ export interface SynthesisPlan {
   landmarks: number[];
   stopClosures: Array<{ start: number; end: number }>;
   consonants: Array<Record<string, unknown>>;
+  /** Optional custom Gaussian smoothing sigma (seconds) for F0 knots (e.g. 0.0032 for dense singing curves). */
+  pitchSmoothSec?: number;
+  /** Optional flag to bypass automatic speech larynx-height formant shift when singing F1-F0 tuning is pre-applied. */
+  disableLarynxCoupling?: boolean;
 }
 
 export interface SynthesisCurves {
@@ -96,6 +100,7 @@ export interface SynthesizePlanOptions {
   sampleRate?: number;
   oversample?: number;
   principles?: Partial<PhoneticsPrinciples>;
+  maxDurationSec?: number;
 }
 
 export type NumericSignal = Float64Array | Float32Array | number[];

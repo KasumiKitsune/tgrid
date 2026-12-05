@@ -11,7 +11,6 @@ export type {
   TargetGuideSegment,
   EnglishPresetItem,
   EnglishPresetGroup,
-  EnglishPracticeQuizItem,
   EnglishG2PResult,
   EnglishG2PResolver,
   EnglishInputLike,

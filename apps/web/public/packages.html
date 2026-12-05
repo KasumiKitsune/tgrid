@@ -51,15 +51,15 @@
       {
         "@type": "SoftwareSourceCode",
         "name": "klatt-lf-synth",
-        "version": "0.3.1",
-        "description": "Zero-dependency physical vocal-tract formant speech synthesizer combining a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 human voice personas, native Mandarin/Japanese/English code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
+        "version": "0.4.0",
+        "description": "Zero-dependency physical vocal-tract speech and singing synthesizer combining a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, P-Center/Saitou singing synthesis, 6 human voice personas, native Mandarin/Japanese/English code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
         "codeRepository": "https://github.com/KasumiKitsune/tgrid/tree/main/packages/klatt-lf-synth",
         "url": "https://www.npmjs.com/package/klatt-lf-synth",
         "programmingLanguage": ["TypeScript", "JavaScript"],
         "runtimePlatform": ["Node.js >= 18", "Web Browser (ESM / WebAudio)"],
         "license": "https://opensource.org/licenses/MIT",
         "author": { "@type": "Person", "name": "KasumiKitsune", "url": "https://github.com/KasumiKitsune" },
-        "keywords": ["klatt", "fant-lf", "formant-synthesis", "speech-synthesis", "phonetics", "textgrid", "praat", "webaudio", "ground-truth", "zero-dependency"]
+        "keywords": ["klatt", "fant-lf", "formant-synthesis", "speech-synthesis", "singing-synthesis", "jianpu", "phonetics", "textgrid", "praat", "webaudio", "ground-truth", "zero-dependency"]
       }
     ]
   }
@@ -124,7 +124,7 @@
         </span>
         <span class="hero-stage">
           <span class="hero-row hero-row-1" data-coord="mandarin-ipa · v0.2.0"><span class="hero-display">普通话汉字转 IPA</span></span>
-          <span class="hero-row hero-row-2" data-coord="klatt-lf-synth · v0.3.1"><span class="hero-display">物理声道语音合成</span></span>
+          <span class="hero-row hero-row-2" data-coord="klatt-lf-synth · v0.4.0"><span class="hero-display">物理声道语音合成</span></span>
         </span>
       </h1>
       <p class="hero-desc">
@@ -145,8 +145,8 @@
           <span class="telemetry-meta">MIT · 双入口 · ./pinyin 零依赖 (~19.2 KB gz)</span>
         </a>
         <a class="telemetry-card" href="#klatt-lf-synth">
-          <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.3.1</span></div>
-          <span class="telemetry-meta">MIT · 0 Deps · 6 音色 · WAV + TextGrid</span>
+          <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.4.0</span></div>
+          <span class="telemetry-meta">MIT · 0 Deps · 说话 + 歌唱 · WAV + TextGrid</span>
         </a>
       </div>
     </div>
@@ -363,8 +363,8 @@ pinyinSyllableToIpa('zhe0', opts); // =&gt; "dʐə"</code></pre>
   <div class="section-head" data-reveal>
     <div>
       <div class="section-kicker is-teal"><span class="section-kicker-bar" aria-hidden="true"></span><span>02 / KLATT-LF-SYNTH</span></div>
-      <h2 class="section-title"><span class="pkg-mono">klatt-lf-synth</span><span class="pkg-sub">零依赖物理声道语音合成与毫秒级真值边界引擎</span></h2>
-      <p class="section-lead">4× 过采样 Fant LF 声门源 + 统一 Klatt 级联/并联物理声道（v0.3.1 零后置染色内核）。无需模型权重即可确定性合成普通话、日语、美式英语与三语混说，并同步导出 16/32-bit <code>.wav</code>、Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
+      <h2 class="section-title"><span class="pkg-mono">klatt-lf-synth</span><span class="pkg-sub">零依赖物理声道语音与歌唱合成及毫秒级真值边界引擎</span></h2>
+      <p class="section-lead">4× 过采样 Fant LF 声门源 + 统一 Klatt 级联/并联物理声道（v0.4.0 新增 <code>/singing</code> 三语物理歌唱合成与 11 首公有领域曲谱预设）。无需模型权重即可确定性合成普通话、日语、美式英语说话与歌唱波形，并同步导出 16/32-bit <code>.wav</code>、Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
     </div>
     <div class="section-head-actions">
       <a class="btn accent-teal compact" href="https://www.npmjs.com/package/klatt-lf-synth" target="_blank" rel="noopener noreferrer">npm 主页</a>
@@ -379,24 +379,24 @@ pinyinSyllableToIpa('zhe0', opts); // =&gt; "dʐə"</code></pre>
       <button type="button" class="install-copy" data-copy="npm install klatt-lf-synth">复制</button>
     </div>
     <div class="chip-strip">
-      <span class="spec-chip is-teal">v0.3.1 · MIT</span>
+      <span class="spec-chip is-teal">v0.4.0 · MIT</span>
       <span class="spec-chip is-green">0 Runtime Deps</span>
       <span class="spec-chip">6 Human Personas</span>
-      <span class="spec-chip">zh · ja · en Code-Switch</span>
+      <span class="spec-chip">Speech + Singing DSL</span>
       <span class="spec-chip">WAV + TextGrid + TSV</span>
     </div>
   </div>
 
   <div class="feature-strip" data-reveal>
     <div class="feature-cell">
-      <div class="feature-idx">02.1 · UNIFIED KLATT-LF DSP (v0.3.1)</div>
+      <div class="feature-idx">02.1 · UNIFIED KLATT-LF DSP</div>
       <h3>零染色物理声道与 6 组人声音色</h3>
       <p>基音周期同步锁存与零后置固定 EQ 染色，结合 Fant (1997) 开声门阻尼、动态喉高 <code>F0 ↔ VT</code> 耦合与纯常态发声（<code>HNR &gt; 37 dB</code>），提供 6 组解剖学男女音色。</p>
     </div>
     <div class="feature-cell">
-      <div class="feature-idx">02.2 · TRILINGUAL CODE-SWITCHING</div>
-      <h3>中 / 日 / 英三语原生单人混说</h3>
-      <p>支持普通话 PENTA 韵律与儿化、美式英语 Pierrehumbert 语调与 1,099 词表（含 IPA/ARPAbet 直传）、东京日语连续 Fujisaki 基频与高元音清化，跨语种无缝衔接。</p>
+      <div class="feature-idx">02.2 · TRILINGUAL SPEECH &amp; SINGING</div>
+      <h3>中 / 日 / 英三语说话混说与物理歌唱</h3>
+      <p>说话前端支持普通话 PENTA、英语 1,099 词表与日语 Fujisaki；新增 <code>/singing</code> 支持音名/简谱 DSL、P-Center 踩拍、Saitou F0 颤音与高音开颌 <code>F1–F0</code> 追踪。</p>
     </div>
     <div class="feature-cell">
       <div class="feature-idx">02.3 · DETERMINISTIC GROUND TRUTH</div>
@@ -567,7 +567,7 @@ const ja = synthesize('音声学の研究', { lang: 'ja', devoicing: true });</c
 
   <div class="table-wrap" data-reveal>
     <div class="table-caption-bar">
-      <span class="table-caption-title">SUBPATH EXPORTS · 按需树摇体积（v0.3.1 gzip -9 实测）</span>
+      <span class="table-caption-title">SUBPATH EXPORTS · 按需树摇体积（v0.4.0 gzip -9 实测）</span>
       <span class="table-caption-tag">Tree-Shakable Pure ESM</span>
     </div>
     <table class="spec-table is-subpath">
@@ -582,33 +582,43 @@ const ja = synthesize('音声学の研究', { lang: 'ja', devoicing: true });</c
       <tbody>
         <tr>
           <td class="subpath-cell"><code>klatt-lf-synth</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">90.04 KiB</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
-          <td class="desc-cell">全量主入口（<code>synthesize</code> + <code>./dsp</code> + 三语 <code>./frontends</code> + <code>./export</code>）</td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">146.77 KiB</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
+          <td class="desc-cell">全量主入口（<code>synthesize</code> + <code>sing</code> + <code>./dsp</code> + 三语 <code>./frontends</code> + <code>./singing</code> + <code>./export</code>）</td>
         </tr>
         <tr>
           <td class="subpath-cell"><code>klatt-lf-synth/dsp</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">12.96 KiB</span><span class="size-track" aria-hidden="true"><i style="width:14.4%"></i></span></span></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">14.99 KiB</span><span class="size-track" aria-hidden="true"><i style="width:10.2%"></i></span></span></td>
           <td class="desc-cell">纯模态 Fant LF 声门源 + Klatt 统一声道内核（自定义声学实验 / 刺激连续统）</td>
         </tr>
         <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/singing</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">98.29 KiB</span><span class="size-track" aria-hidden="true"><i style="width:67.0%"></i></span></span></td>
+          <td class="desc-cell">三语物理歌唱合成引擎（P-Center 踩拍、Saitou 二阶 F0、颤音、开颌追踪、简谱/音名 DSL）</td>
+        </tr>
+        <tr>
           <td class="subpath-cell"><code>klatt-lf-synth/export</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">2.40 KiB</span><span class="size-track" aria-hidden="true"><i style="width:3.5%"></i></span></span></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">2.43 KiB</span><span class="size-track" aria-hidden="true"><i style="width:3.5%"></i></span></span></td>
           <td class="desc-cell">16/32-bit <code>.wav</code> + Praat <code>.TextGrid</code> + Audacity/MFA <code>.tsv</code> 序列化工具</td>
         </tr>
         <tr>
           <td class="subpath-cell"><code>klatt-lf-synth/frontends/{mandarin|japanese|english}</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">18.9–32.1 KiB</span><span class="size-track" aria-hidden="true"><i style="width:35.6%"></i></span></span></td>
-          <td class="desc-cell">单语种声学轨迹编译器（仅引入目标语种，最小化前端打包体积）</td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">25.3–37.3 KiB</span><span class="size-track" aria-hidden="true"><i style="width:25.4%"></i></span></span></td>
+          <td class="desc-cell">单语种说话轨迹编译器（仅引入目标语种，最小化前端打包体积）</td>
+        </tr>
+        <tr>
+          <td class="subpath-cell"><code>klatt-lf-synth/presets/singing</code></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">5.99 KiB</span><span class="size-track" aria-hidden="true"><i style="width:4.1%"></i></span></span></td>
+          <td class="desc-cell">零运行时导入的三语公有领域歌唱曲谱预设库（11 首曲目覆盖全部 6 组声道预设）</td>
         </tr>
         <tr>
           <td class="subpath-cell"><code>klatt-lf-synth/hanzi</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">11.52 KiB</span><span class="size-track" aria-hidden="true"><i style="width:12.8%"></i></span></span></td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">13.14 KiB</span><span class="size-track" aria-hidden="true"><i style="width:9.0%"></i></span></span></td>
           <td class="desc-cell">汉字多音字消歧桥接层（可选搭配 <code>pinyin-pro</code> 实现全量汉字普通话合成）</td>
         </tr>
         <tr>
           <td class="subpath-cell"><code>klatt-lf-synth/browser</code></td>
-          <td class="num-col"><span class="size-meter"><span class="size-num">87.15 KiB</span><span class="size-track" aria-hidden="true"><i style="width:96.8%"></i></span></span></td>
-          <td class="desc-cell">浏览器 WebAudio 播放器 + 异步调度 + 三语前端 + DSP（支持 <code>esm.sh</code> 直连）</td>
+          <td class="num-col"><span class="size-meter"><span class="size-num">143.53 KiB</span><span class="size-track" aria-hidden="true"><i style="width:97.8%"></i></span></span></td>
+          <td class="desc-cell">浏览器 WebAudio 播放器 + 异步语音/歌唱调度 + DSP（支持 <code>esm.sh</code> 直连）</td>
         </tr>
       </tbody>
     </table>

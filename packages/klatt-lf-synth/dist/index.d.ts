@@ -13,6 +13,7 @@ import { type TextGridExportOptions, type TsvExportOptions, type WavEncodeOption
 export * from './dsp.js';
 export * from './frontends.js';
 export * from './export.js';
+export * from './singing.js';
 export interface SynthesizeOptions extends MultilingualCompileOverrides, SynthesizePlanOptions {
 }
 export interface SynthesizeResult extends SynthesisOutput, CompileMultilingualResult {

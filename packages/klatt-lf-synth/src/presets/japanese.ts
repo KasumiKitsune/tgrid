@@ -1,12 +1,10 @@
 /**
- * klatt-lf-synth — Curated Japanese Teaching Presets & Tiered Practice Bank
+ * klatt-lf-synth — Japanese Acoustic Contrast Examples (`klatt-lf-synth/presets/japanese`)
  *
  * Extracted from the core Japanese phonetics frontend so library consumers
  * importing `klatt-lf-synth/frontends/japanese` do not bundle pedagogical copy
  * unless explicitly importing `klatt-lf-synth/presets/japanese`.
  */
-
-import type { JapaneseCompileOverrides } from '../frontends/japanese/types.js';
 
 export interface JapanesePresetItem {
   id: string;
@@ -20,17 +18,6 @@ export interface JapanesePresetGroup {
   group: string;
   description?: string;
   items: readonly JapanesePresetItem[];
-}
-
-export interface JapanesePracticeQuizItem {
-  id: string;
-  level: 'L1' | 'L2' | 'L3';
-  title: string;
-  text: string;
-  kana: string;
-  romaji: string;
-  focusHint: string;
-  overrides?: JapaneseCompileOverrides;
 }
 
 export const JAPANESE_PRESETS: readonly JapanesePresetGroup[] = Object.freeze([
@@ -213,138 +200,3 @@ export const JAPANESE_PRESETS: readonly JapanesePresetGroup[] = Object.freeze([
 ]);
 
 export const PRESETS: typeof JAPANESE_PRESETS = JAPANESE_PRESETS;
-
-export const JAPANESE_PRACTICE_BANK: Readonly<{
-  L1: readonly JapanesePracticeQuizItem[];
-  L2: readonly JapanesePracticeQuizItem[];
-  L3: readonly JapanesePracticeQuizItem[];
-}> = Object.freeze({
-  L1: Object.freeze([
-    Object.freeze({
-      id: 'ja-l1-kaki-gaki',
-      level: 'L1',
-      title: '入门 1：清浊塞音与浊声杠 かき・がき',
-      text: 'かき がき',
-      kana: 'かき= / がき=',
-      romaji: 'kaki= / gaki=',
-      focusHint: '对比清塞音 k 的无声闭塞+中短送气除阻，与浊塞音 g 闭塞期明显的低频浊声杠（Voice Bar）。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 0.94 }),
-    }),
-    Object.freeze({
-      id: 'ja-l1-kite-kitte',
-      level: 'L1',
-      title: '入门 2：单辅音与促音拍长 きて・きって',
-      text: 'きて きって',
-      kana: "き'て / きって",
-      romaji: "ki'te / kitte",
-      focusHint: '观察促音「っ」前元音的干脆截断与约 2 倍时长的静默闭塞段，切分时静默闭塞留空。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 0.95 }),
-    }),
-    Object.freeze({
-      id: 'ja-l1-ame-accent',
-      level: 'L1',
-      title: "入门 3：东京高低音调 あ'め・あめ",
-      text: '雨 飴',
-      kana: "あ'め / あめ=",
-      romaji: "a'me / ame=",
-      focusHint: '追踪头高型「雨 (HL)」的基频骤降与平板型「飴 (LH)」的句首上升（初头低下），切出元音与鼻声母 m。',
-      overrides: Object.freeze({ voice: 'male' as const, speed: 0.94 }),
-    }),
-    Object.freeze({
-      id: 'ja-l1-rariru',
-      level: 'L1',
-      title: '入门 4：舌尖闪音 らりる',
-      text: 'らりる',
-      kana: 'らりる',
-      romaji: 'rariru',
-      focusHint: '精准定位约 24 ms 的极短促舌尖闪音 [ɾ] 能量下陷槽，以及「る」中不圆唇元音 [ɯ] 的高 F2。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 0.94 }),
-    }),
-  ]),
-  L2: Object.freeze([
-    Object.freeze({
-      id: 'ja-l2-obasan-obaasan',
-      level: 'L2',
-      title: '进阶 1：短元音与长元音拍长 おばさん・おばあさん',
-      text: 'おばさん おばあさん',
-      kana: "おばさん= / おば'あさん",
-      romaji: "obasan= / oba'asan",
-      focusHint: '对比单拍 [a] 与双拍长元音 [aː] 的稳态时长比，并切出词尾柔和鼻化拨音 [ɰ̃]。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 0.98 }),
-    }),
-    Object.freeze({
-      id: 'ja-l2-sanpo-tenki',
-      level: 'L2',
-      title: '进阶 2：拨音同部位同化 さんぽ・てんき',
-      text: '散歩 天気',
-      kana: "さんぽ= て'んき",
-      romaji: "sanpo= te'nki",
-      focusHint: '观察拨音「ん」在双唇音 p 前同化为低反共振 [m]，在软腭音 k 前同化为 [ŋ] 的频谱差异。',
-      overrides: Object.freeze({ voice: 'male' as const, speed: 0.98 }),
-    }),
-    Object.freeze({
-      id: 'ja-l2-fuyu-haru',
-      level: 'L2',
-      title: '进阶 3：双唇擦音与闪音 ふゆ・はる',
-      text: '冬 春',
-      kana: "ふゆ' は'る",
-      romaji: "fuyu' ha'ru",
-      focusHint: '区分柔和宽带双唇擦音 ふ [ɸ] 与声门擦音 は [h]，以及半元音 [j] 和闪音 [ɾ] 的平滑过渡。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 0.98 }),
-    }),
-    Object.freeze({
-      id: 'ja-l2-suki-desu',
-      level: 'L2',
-      title: '进阶 4：高元音清化 すき・です',
-      text: '好きです',
-      kana: "すき' で'す",
-      romaji: "suki' de'su",
-      focusHint: '注意清辅音间「す [sɯ̥]」与词尾「す [sɯ̥]」无基频周期竖纹但保留清晰共振峰气声的清化元音段。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 1.0, devoicing: true }),
-    }),
-  ]),
-  L3: Object.freeze([
-    Object.freeze({
-      id: 'ja-l3-konnichiwa',
-      level: 'L3',
-      title: '综合 1：日常问候自然句 こんにちは、いい天気ですね',
-      text: 'こんにちは、いい天気ですね',
-      kana: "こんにち'は、い'い て'んきですね",
-      romaji: "konnichi'wa, i'i te'nki desu ne",
-      focusHint: '综合切分拨音同化、龈腭塞擦音 [tɕ]、双拍长音 [iː]、清化元音 [ɯ̥] 及句末助词「ね」的自然语调。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 1.02, noiseFloorDb: -50 }),
-    }),
-    Object.freeze({
-      id: 'ja-l3-arigatou',
-      level: 'L3',
-      title: '综合 2：致谢敬语语流 ありがとうございます',
-      text: 'ありがとうございます',
-      kana: "ありがと'う ございま'す",
-      romaji: "arigato'u gozaima'su",
-      focusHint: '在男声自然语流中定位闪音 [ɾ]、词中柔和浊塞音 [g]、双拍长音 [oː]、浊塞擦音 [dz] 与词尾清化 [ɯ̥]。',
-      overrides: Object.freeze({ voice: 'male' as const, speed: 1.02, noiseFloorDb: -50 }),
-    }),
-    Object.freeze({
-      id: 'ja-l3-sakura',
-      level: 'L3',
-      title: '综合 3：春日叙事长句 さくらがきれいにさきました',
-      text: 'さくらがきれいにさきました',
-      kana: "さくら=が き'れいに さきま'した",
-      romaji: "sakura=ga ki'reini sakima'shita",
-      focusHint: '体会「さくらが(LHHH) → きれいに(H*LLL) → さきました(LHH*LL)」的连读降阶（Catathesis）与「し」清化。',
-      overrides: Object.freeze({ voice: 'female' as const, speed: 1.03, noiseFloorDb: -49 }),
-    }),
-    Object.freeze({
-      id: 'ja-l3-tokyo-shinkansen',
-      level: 'L3',
-      title: '综合 4：出行长句 とうきょうからしんかんせんでいきます',
-      text: '東京から新幹線で行きます',
-      kana: "とうきょう=から しんか'んせんで いきま'す",
-      romaji: "toukyou=kara shinka'nsende ikima'su",
-      focusHint: '高密度综合挑战：包含拗音长音 [kʲoː]、两处不同部位拨音（[ŋ] 与 [n]）、闪音及句末清化。',
-      overrides: Object.freeze({ voice: 'male' as const, speed: 1.04, noiseFloorDb: -49 }),
-    }),
-  ]),
-});
-
-export const PRACTICE_BANK: typeof JAPANESE_PRACTICE_BANK = JAPANESE_PRACTICE_BANK;

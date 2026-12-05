@@ -13,6 +13,7 @@ import { encodeWav, groundTruthToTextGrid, groundTruthToTsv, } from './export.js
 export * from './dsp.js';
 export * from './frontends.js';
 export * from './export.js';
+export * from './singing.js';
 /**
  * Compile and synthesize speech from Pinyin, Kana/Romaji, IPA, ARPAbet, or lexicon text
  * in a single synchronous zero-dependency call. Defaults to `lang: 'auto'` script detection

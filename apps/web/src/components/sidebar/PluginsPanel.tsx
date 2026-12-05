@@ -4,6 +4,7 @@ import {
   MAX_PINNED_PLUGINS,
   PLUGIN_PERMISSION_LABELS,
   getPluginSetting,
+  isArchiveOrSingleFilePath,
   pluginHost,
   setPluginSetting,
   usePluginStore,
@@ -48,6 +49,19 @@ function getPermissionInfo(perm: PluginPermission): {
       description: perm
     }
   );
+}
+
+function resolvePluginDisplayPath(entry: PluginRuntimeEntry): string {
+  if (entry.source === 'builtin') {
+    return `builtin://${entry.id}`;
+  }
+  if (entry.originPath && !isArchiveOrSingleFilePath(entry.originPath)) {
+    return entry.originPath;
+  }
+  if (entry.installPath) {
+    return entry.installPath;
+  }
+  return `浏览器本地存储 (IndexedDB · ${entry.id})`;
 }
 
 // ============================================================================
@@ -501,11 +515,9 @@ const LocalPluginMountHost: React.FC<LocalPluginMountHostProps> = ({
           <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
             {entry.manifest.description || '该本地插件已启用，未提供自定义侧边栏界面。'}
           </div>
-          {entry.originPath && (
-            <div className="hub-meta-line">
-              <span>{entry.originPath}</span>
-            </div>
-          )}
+          <div className="hub-meta-line">
+            <span>{resolvePluginDisplayPath(entry)}</span>
+          </div>
         </div>
       </div>
     );
@@ -767,13 +779,28 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
     [confirmTrustId, expandedId, showToast, uninstallLocalPlugin]
   );
 
-  const handleRevealOrigin = useCallback(
-    async (originPath: string) => {
-      try {
-        await getPlatformBridge().revealInExplorer(originPath);
-      } catch {
-        showToast('无法打开插件所在路径', true);
+  const handleRevealLocation = useCallback(
+    async (entry: PluginRuntimeEntry) => {
+      const bridge = getPlatformBridge();
+      const linkedDir =
+        entry.originPath && !isArchiveOrSingleFilePath(entry.originPath) ? entry.originPath : null;
+      if (linkedDir) {
+        try {
+          const ok = await bridge.revealInExplorer(linkedDir);
+          if (ok) return;
+        } catch {
+          // Linked dev folder may have been moved/deleted; fall back to managed install dir
+        }
       }
+      if (typeof bridge.revealManagedPluginDir === 'function') {
+        try {
+          const ok = await bridge.revealManagedPluginDir(entry.id);
+          if (ok) return;
+        } catch {
+          // Fall through to toast
+        }
+      }
+      showToast('无法打开插件所在路径', true);
     },
     [showToast]
   );
@@ -823,8 +850,8 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                   <span>ID：{activeEntry.id}</span>
                   {activeEntry.manifest.author && <span>作者：{activeEntry.manifest.author}</span>}
                   <span>
-                    来源：
-                    {activeEntry.originPath || `builtin://${activeEntry.id}`}
+                    位置：
+                    {resolvePluginDisplayPath(activeEntry)}
                   </span>
                 </div>
                 <div className="hub-perm-list">
@@ -1331,7 +1358,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             <div className="hub-meta-line">
               <span>v{m.version}</span>
               {m.author && <span>{m.author}</span>}
-              <span>{entry.originPath || `builtin://${entry.id}`}</span>
+              <span>{resolvePluginDisplayPath(entry)}</span>
             </div>
 
             <div className="hub-perm-list">
@@ -1387,10 +1414,10 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                   <button type="button" onClick={() => void handleReloadSingle(entry)}>
                     热重载
                   </button>
-                  {capabilities.hasNativeFs && entry.originPath && (
+                  {capabilities.hasNativeFs && (entry.installPath || entry.originPath) && (
                     <button
                       type="button"
-                      onClick={() => void handleRevealOrigin(entry.originPath!)}
+                      onClick={() => void handleRevealLocation(entry)}
                     >
                       打开位置
                     </button>

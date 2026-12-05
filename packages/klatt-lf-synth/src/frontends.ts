@@ -78,18 +78,14 @@ import {
 export type {
   MandarinPresetGroup,
   MandarinPresetItem,
-  PracticeQuizItem,
-  MandarinPracticeQuizItem,
 } from './presets/mandarin.js';
 export type {
   JapanesePresetGroup,
   JapanesePresetItem,
-  JapanesePracticeQuizItem,
 } from './presets/japanese.js';
 export type {
   EnglishPresetGroup,
   EnglishPresetItem,
-  EnglishPracticeQuizItem,
 } from './presets/english.js';
 
 export type PhoneticsLanguage = 'zh' | 'ja' | 'en';

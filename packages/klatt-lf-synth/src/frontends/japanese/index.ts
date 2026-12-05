@@ -23,7 +23,6 @@ export type {
 export type {
   JapanesePresetItem,
   JapanesePresetGroup,
-  JapanesePracticeQuizItem,
 } from '../../presets/japanese.js';
 
 export {

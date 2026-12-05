@@ -912,6 +912,23 @@ export class WebWasmBridge implements PlatformBridge {
     return false;
   }
 
+  async syncManagedPluginDir(): Promise<string | null> {
+    return null;
+  }
+
+  async readManagedPluginDir(): Promise<null> {
+    return null;
+  }
+
+  async removeManagedPluginDir(): Promise<void> {
+    // No-op on Web/WASM
+  }
+
+  async revealManagedPluginDir(): Promise<boolean> {
+    warnDesktopOnly('revealManagedPluginDir');
+    return false;
+  }
+
   async openExternalUrl(url: string): Promise<void> {
     if (typeof url !== 'string' || !url.trim()) {
       throw new Error('openExternalUrl: URL 不能为空');

@@ -32,8 +32,6 @@ export type {
 export type {
   MandarinPresetItem,
   MandarinPresetGroup,
-  PracticeQuizItem,
-  MandarinPracticeQuizItem,
 } from '../../presets/mandarin.js';
 
 export {

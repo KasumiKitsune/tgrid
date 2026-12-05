@@ -17,12 +17,15 @@ import {
   getLanguagePresets,
   extractPresetInput,
   extractPresetDisplaySub,
-  MANDARIN_PRACTICE_BANK,
   JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
   ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
 } from 'klatt-lf-synth/presets';
+import {
+  MANDARIN_PRACTICE_BANK,
+  JAPANESE_PRACTICE_BANK,
+  ENGLISH_PRACTICE_BANK,
+  getLanguagePracticeBank,
+} from '../src/plugins/builtin/phoneticsSynthLab/practiceBank.js';
 import { installHanziResolver } from 'klatt-lf-synth/hanzi';
 import {
   synthesizeAsync,
@@ -201,9 +204,10 @@ describe('Multilingual Speech Synthesis Registry & Contract (zh / ja / en, NO ko
           assert.ok(sub.length > 0, `${lang}/${item.id}: extractPresetDisplaySub must be non-empty`);
         }
       }
-      assert.ok(presetPack.practiceBank?.L1?.length >= 4);
-      assert.ok(presetPack.practiceBank?.L2?.length >= 4);
-      assert.ok(presetPack.practiceBank?.L3?.length >= 4);
+      const practiceBank = getLanguagePracticeBank(lang);
+      assert.ok(practiceBank?.L1?.length >= 4);
+      assert.ok(practiceBank?.L2?.length >= 4);
+      assert.ok(practiceBank?.L3?.length >= 4);
     }
 
     // Fallback when unknown/ko language requested defaults safely to zh

@@ -5,15 +5,16 @@
  *  - Lightweight WebAudio audition manager: playPcm, stop, isPlaying,
  *    activateAudioRuntime, disposeAudioRuntime, getPlayGeneration
  *  - Click-free 4 ms linear fade-out on stop and monotonic playGen / disposed guards
- *  - Async synthesis scheduler: synthesizeAsync(input, overrides, options)
+ *  - Async speech & singing schedulers: synthesizeAsync, synthesizeMultilingualAsync, singAsync
  *    Supports Mandarin ('zh', default), Japanese ('ja'), and English ('en')
- *    via `overrides.lang` (or `'auto'` script detection).
+ *    via `overrides.lang` / `options.lang` (or `'auto'` script detection).
  */
 import { type SynthesisCurves, type SynthesisPlan, type SynthesizePlanOptions } from './dsp.js';
 import { type MultilingualCompileInput, type MultilingualCompileOverrides, type MultilingualGroundTruth, type PhoneticsLanguage } from './frontends.js';
 import type { ParsedEnglishToken } from './frontends/english.js';
 import type { ParsedJapaneseToken } from './frontends/japanese.js';
 import type { ParsedPinyinToken, PhoneticsVoice } from './frontends/mandarin.js';
+import { type SingOptions, type SingResult, type SingingScoreInput } from './singing.js';
 export interface AsyncSynthesisResult {
     pcm: Float32Array;
     sampleRate: number;
@@ -34,6 +35,7 @@ export interface AsyncSynthesisResult {
         moraCount?: number;
     };
 }
+export type AsyncSingResult = SingResult;
 export declare function isPlaying(): boolean;
 export declare function getPlayGeneration(): number;
 export declare function activateAudioRuntime(): void;
@@ -52,6 +54,11 @@ export declare function synthesizeAsync(input: MultilingualCompileInput, overrid
  * Explicit language-first async synthesis helper.
  */
 export declare function synthesizeMultilingualAsync(lang: PhoneticsLanguage | 'auto' | string, input: MultilingualCompileInput, overrides?: MultilingualCompileOverrides, options?: SynthesizePlanOptions): Promise<AsyncSynthesisResult>;
+/**
+ * Compile and synthesize a singing score asynchronously (`zh`, `ja`, `en`, or `'auto'`)
+ * using a zero-Worker macrotask yield identical in PCM output to synchronous `sing()`.
+ */
+export declare function singAsync(score: SingingScoreInput, options?: SingOptions): Promise<SingResult>;
 /**
  * Release active playback nodes and close the shared AudioContext.
  * Marks runtime as disposed so in-flight async calls cannot spawn a stray AudioContext.

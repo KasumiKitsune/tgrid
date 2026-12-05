@@ -3,7 +3,7 @@
  */
 import type { SynthesisPlan } from '../../dsp.js';
 import type { GroundTruthEvent, GroundTruthPhone, GroundTruthSyllable, PhoneticsVoice, TargetGuide } from '../mandarin.js';
-export type { JapanesePresetItem, JapanesePresetGroup, JapanesePracticeQuizItem, } from '../../presets/japanese.js';
+export type { JapanesePresetItem, JapanesePresetGroup, } from '../../presets/japanese.js';
 export type FormantQuad = readonly [number, number, number, number];
 export type JapanesePitchLabel = 'L' | 'H' | 'H*';
 export type JapaneseLexiconResult = string | {

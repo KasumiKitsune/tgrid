@@ -17,7 +17,7 @@
 import { LpNoiseSource, generateGaussianNoise, generateGlottalSource } from './glottalLf.js';
 import { buildClosureMask, runMasteringChain } from './mastering.js';
 import { TWO_PI, biquadCoeffsLPF, clamp, runBandpass, runBiquad, runKlattTiltFilter, runNormalFormResonator, runPoleZeroBranch, } from './resonators.js';
-import { buildLandmarkMask, makeDualScaleTrack } from './trajectory.js';
+import { buildLandmarkMask, gaussianSmooth3Pass, makeDualScaleTrack, pchipEval } from './trajectory.js';
 import { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceGender, resolveVoiceProfile, } from './voices.js';
 export { SUPPORTED_VOICES, VOICE_PROFILES, isSupportedVoice, resolveVoiceProfile, resolveVoiceGender, };
 export { runNormalFormResonator, runPoleZeroBranch, runKlattTiltFilter };
@@ -39,8 +39,12 @@ export function synthesizeFromPlan(plan, options = {}) {
         ...DEFAULT_PRINCIPLES,
         ...(options.principles || {}),
     };
+    const rawMaxDur = Number(options.maxDurationSec);
+    const maxDur = Number.isFinite(rawMaxDur) && rawMaxDur > 0.05
+        ? clamp(rawMaxDur, 0.1, 300.0)
+        : MAX_SYNTH_DURATION_SEC;
     const rawDuration = Number(plan.duration);
-    const duration = clamp(Number.isFinite(rawDuration) ? rawDuration : 0.5, 0.05, MAX_SYNTH_DURATION_SEC);
+    const duration = clamp(Number.isFinite(rawDuration) ? rawDuration : 0.5, 0.05, maxDur);
     const n = Math.max(64, Math.round(duration * sr));
     const profile = resolveVoiceProfile(plan.voice);
     const voice = profile.gender;
@@ -53,7 +57,7 @@ export function synthesizeFromPlan(plan, options = {}) {
     const larynxCoupling = clamp(profile.larynxCoupling, 0.0, 0.035);
     const rawF0Ref = Number(plan.f0Ref);
     const defaultF0Ref = (voice === 'male' ? 128.0 : 220.0) * profile.f0Scale;
-    const f0Ref = Number.isFinite(rawF0Ref) && rawF0Ref > 0 ? clamp(rawF0Ref, 48.0, 620.0) : defaultF0Ref;
+    const f0Ref = Number.isFinite(rawF0Ref) && rawF0Ref > 0 ? clamp(rawF0Ref, 48.0, 1180.0) : defaultF0Ref;
     const seed = (plan.seed ?? 202604) | 0;
     const defModalRd = clamp((voice === 'male' ? 0.88 : 0.95) + profile.rdOffset, 0.5, 2.5);
     const defF1 = (voice === 'male' ? 450.0 : 500.0) * profile.formantScale[0] * invVt;
@@ -147,7 +151,9 @@ export function synthesizeFromPlan(plan, options = {}) {
     const lmFormantMask = principles.fastLandmarks
         ? buildLandmarkMask(plan.landmarks, n, sr, 0.0085)
         : null;
-    const f0Arr = makeDualScaleTrack(ts, kF0, n, sr, lmMask, false, scratchA, scratchB, 'pitch');
+    const f0Arr = typeof plan.pitchSmoothSec === 'number' && Number.isFinite(plan.pitchSmoothSec)
+        ? gaussianSmooth3Pass(pchipEval(ts, kF0, n, sr), clamp(plan.pitchSmoothSec, 0.0008, 0.05) * sr, scratchA, scratchB)
+        : makeDualScaleTrack(ts, kF0, n, sr, lmMask, false, scratchA, scratchB, 'pitch');
     const avArr = makeDualScaleTrack(ts, kAV, n, sr, lmMask, principles.fastLandmarks, scratchA, scratchB, 'source');
     const rdArr = makeDualScaleTrack(ts, kRd, n, sr, lmMask, principles.fastLandmarks, scratchA, scratchB, 'source');
     const ahArr = makeDualScaleTrack(ts, kAH, n, sr, lmMask, principles.fastLandmarks, scratchA, scratchB, 'fast');
@@ -165,13 +171,13 @@ export function synthesizeFromPlan(plan, options = {}) {
     const bw3Arr = makeDualScaleTrack(ts, kBW3, n, sr, lmFormantMask, principles.fastLandmarks, scratchA, scratchB, 'formant');
     const bw4Arr = makeDualScaleTrack(ts, kBW4, n, sr, lmFormantMask, principles.fastLandmarks, scratchA, scratchB, 'formant');
     // 2b. Biomechanical Larynx-Height F0 <-> Vocal-Tract Coupling
-    if (larynxCoupling > 1e-5) {
+    if (larynxCoupling > 1e-5 && !plan.disableLarynxCoupling) {
         const dOctRaw = scratchA;
         const invLn2 = 1.0 / Math.LN2;
         for (let i = 0; i < n; i++) {
             const avGate = clamp((avArr[i] - 0.04) / 0.18, 0.0, 1.0);
             if (avGate > 0.0) {
-                const f0Safe = clamp(f0Arr[i], 48.0, 620.0);
+                const f0Safe = clamp(f0Arr[i], 48.0, 1180.0);
                 const dOct = clamp(Math.log(f0Safe / f0Ref) * invLn2, -0.6, 0.6);
                 dOctRaw[i] = dOct * avGate;
             }

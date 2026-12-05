@@ -1,8 +1,8 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.3.0`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.4.0`
  *
  * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
- * module resolution, and `verbatimModuleSyntax: true` across all 13 public subpaths.
+ * module resolution, and `verbatimModuleSyntax: true` across all 15 public subpaths.
  */
 
 import {
@@ -17,6 +17,8 @@ import {
   synthesizeToWav,
   synthesizeFromPlan,
   compileMultilingualUtterance,
+  sing as singFromRoot,
+  singToWav as singToWavFromRoot,
   encodeWav,
   groundTruthToTextGrid,
   groundTruthToTsv,
@@ -45,6 +47,28 @@ import {
   type VoiceGender as DspVoiceGender,
   type VoiceProfile as DspVoiceProfile,
 } from 'klatt-lf-synth/dsp';
+
+import {
+  sing,
+  singToWav,
+  compileSingingScore,
+  parseSingingDsl,
+  detectSingingLanguage,
+  resolveEnglishNoteLyrics,
+  resolveMandarinSingingLyrics,
+  computeErhuaSingingSplit,
+  buildSmoothDynamicsContour,
+  buildSingingPitchContour,
+  type SingingLanguage,
+  type SingingStyle,
+  type MandarinSingingToneMode,
+  type SingingNote,
+  type VocalScore,
+  type SingResult,
+  type SingToWavResult,
+  type PitchSampleAtTime,
+  type CompiledPitchContour,
+} from 'klatt-lf-synth/singing';
 
 import {
   encodeWav as encodeWavSub,
@@ -118,16 +142,31 @@ import {
   extractPresetInput,
   extractPresetDisplaySub,
   MANDARIN_PRESETS,
-  MANDARIN_PRACTICE_BANK,
   JAPANESE_PRESETS,
-  JAPANESE_PRACTICE_BANK,
   ENGLISH_PRESETS,
-  ENGLISH_PRACTICE_BANK,
+  SINGING_PRESETS as AGG_SINGING_PRESETS,
+  getSingingPresets as getSingingPresetsFromAgg,
+  getSingingPresetById as getSingingPresetByIdFromAgg,
+  type SingingPresetItem as AggSingingPresetItem,
 } from 'klatt-lf-synth/presets';
 
-import { PRESETS as ZH_PRESETS_SUB, PRACTICE_BANK as ZH_BANK_SUB } from 'klatt-lf-synth/presets/mandarin';
-import { PRESETS as JA_PRESETS_SUB, PRACTICE_BANK as JA_BANK_SUB } from 'klatt-lf-synth/presets/japanese';
-import { PRESETS as EN_PRESETS_SUB, PRACTICE_BANK as EN_BANK_SUB } from 'klatt-lf-synth/presets/english';
+import { PRESETS as ZH_PRESETS_SUB } from 'klatt-lf-synth/presets/mandarin';
+import { PRESETS as JA_PRESETS_SUB } from 'klatt-lf-synth/presets/japanese';
+import { PRESETS as EN_PRESETS_SUB } from 'klatt-lf-synth/presets/english';
+import {
+  SINGING_PRESETS,
+  SINGING_PRESETS_BY_LANG,
+  SINGING_PRESET_GROUPS,
+  MANDARIN_SINGING_PRESETS,
+  JAPANESE_SINGING_PRESETS,
+  ENGLISH_SINGING_PRESETS,
+  getSingingPresets,
+  getSingingPresetById,
+  type SingingPresetCategory,
+  type SingingPresetItem,
+  type SingingPresetGroup,
+  type SingingPresetsByLang,
+} from 'klatt-lf-synth/presets/singing';
 
 import {
   containsHanzi,
@@ -149,8 +188,10 @@ import {
   playPcm,
   synthesizeAsync,
   synthesizeMultilingualAsync,
+  singAsync,
   disposeAudioRuntime,
   type AsyncSynthesisResult,
+  type AsyncSingResult,
 } from 'klatt-lf-synth/browser';
 
 export async function verifyPublicApiTypes(): Promise<void> {
@@ -162,7 +203,7 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void maxDur;
   void langs;
 
-  // 6 human voice personas & profile registry across root, /dsp, and /frontends
+  // 6 human voice voice profiles & profile registry across root, /dsp, and /frontends
   const allVoices: readonly PhoneticsVoice[] = [
     'female',
     'female_warm',
@@ -286,26 +327,37 @@ export async function verifyPublicApiTypes(): Promise<void> {
   void ENGLISH_VOWEL_FORMANTS;
   void EN_FORMANTS_SUB;
 
-  // Opt-in presets & practice banks (/presets)
+  // Opt-in presets, practice banks & trilingual singing score presets (/presets & /presets/singing)
   const zhPresetPack = getLanguagePresets('zh');
   const presetInput: string = extractPresetInput(ENGLISH_PRESETS[0]!.items[0], 'en');
   const presetSub: string = extractPresetDisplaySub(ENGLISH_PRESETS[0]!.items[0], 'en');
+  const zhSongs: readonly SingingPresetItem[] = getSingingPresets('zh');
+  const molihua: SingingPresetItem | undefined = getSingingPresetById('zh_molihua');
+  const molihuaAgg: AggSingingPresetItem | undefined = getSingingPresetByIdFromAgg('zh_molihua');
+  const cat: SingingPresetCategory = zhSongs[0]!.category;
+  const groups: readonly SingingPresetGroup[] = SINGING_PRESET_GROUPS;
+  const byLang: SingingPresetsByLang = SINGING_PRESETS_BY_LANG;
   void LANGUAGE_PRESETS;
   void zhPresetPack;
   void presetInput;
   void presetSub;
   void MANDARIN_PRESETS;
-  void MANDARIN_PRACTICE_BANK;
   void JAPANESE_PRESETS;
-  void JAPANESE_PRACTICE_BANK;
   void ENGLISH_PRESETS;
-  void ENGLISH_PRACTICE_BANK;
   void ZH_PRESETS_SUB;
-  void ZH_BANK_SUB;
   void JA_PRESETS_SUB;
-  void JA_BANK_SUB;
   void EN_PRESETS_SUB;
-  void EN_BANK_SUB;
+  void SINGING_PRESETS;
+  void MANDARIN_SINGING_PRESETS;
+  void JAPANESE_SINGING_PRESETS;
+  void ENGLISH_SINGING_PRESETS;
+  void AGG_SINGING_PRESETS;
+  void getSingingPresetsFromAgg;
+  void molihua;
+  void molihuaAgg;
+  void cat;
+  void groups;
+  void byLang;
 
   // Registry helpers & narrowed language frontend overloads
   const code: PhoneticsLanguage | null = normalizeLanguageCode('en-US');
@@ -333,19 +385,68 @@ export async function verifyPublicApiTypes(): Promise<void> {
   runPoleZeroBranch(buf, 480, 90, 900, 120, 24000, new Float64Array(64), buf);
   void curves;
 
-  // Browser WebAudio runtime
+  // Browser WebAudio runtime + async speech & singing schedulers
   activateAudioRuntime();
   const playing: boolean = isPlaying();
   const gen: number = getPlayGeneration();
   const asyncOut: AsyncSynthesisResult = await synthesizeAsync('ba1', { lang: 'zh', voice: 'female_warm' }, { sampleRate: 24000 });
   const multiAsyncOut: AsyncSynthesisResult = await synthesizeMultilingualAsync('en', 'sheep', { voice: 'male_deep' });
+  const asyncSingOut: AsyncSingResult = await singAsync('@bpm 88 @lang zh @tonemode ornamental G4/1 茉 A4/1^ 花', {
+    voice: 'female_warm',
+    sampleRate: 24000,
+  });
   const played: boolean = await playPcm(asyncOut.pcm, asyncOut.sampleRate, (_p: boolean) => {});
   stop();
   disposeAudioRuntime();
   void playing;
   void gen;
   void multiAsyncOut;
+  void asyncSingOut;
   void played;
+
+  // Singing synthesis API (zh / ja / en, ornamental phrasing & root re-exports)
+  const enLang: SingingLanguage = detectSingingLanguage([{ lyric: 'twinkle' }, { lyric: '+' }, { lyric: 'star' }]);
+  const enResolved = resolveEnglishNoteLyrics(
+    [{ pitch: 'C4', lyric: 'twinkle' }, { pitch: 'C4', lyric: '+' }],
+    [60, 60]
+  );
+  const styleVal: SingingStyle = 'classical';
+  const toneModeVal: MandarinSingingToneMode = 'ornamental';
+  const expressiveNote: SingingNote = {
+    pitch: 'G4',
+    beats: 1.5,
+    lyric: '月',
+    ornament: true,
+    sigh: true,
+  };
+  const scoreObj: VocalScore = parseSingingDsl('@bpm 90 @lang zh @tonemode ornamental G4/1 茉 A4/1^ 莉');
+  const enScoreObj: VocalScore = parseSingingDsl('@bpm 96 @lang en C4/1 Twinkle C4/1 + G4/2 star');
+  const singComp = compileSingingScore({ ...scoreObj, style: styleVal, toneMode: toneModeVal, notes: [expressiveNote] });
+  const enSingComp = compileSingingScore(enScoreObj);
+  const singOut: SingResult = sing(scoreObj, { voice: 'female', sampleRate: 24000 });
+  const singWav: SingToWavResult = singToWav('@bpm 88 @lang ja A4/1 さ A4/1 く B4/2 ら');
+  const rootSingOut: SingResult = singFromRoot(scoreObj);
+  const rootSingWav: SingToWavResult = singToWavFromRoot(enScoreObj);
+  const contour: CompiledPitchContour = buildSingingPitchContour(
+    [{ beatTime: 0, endTime: 0.6, midi: 67, isMelisma: false, portamento: false, legato: true, onsetCategory: 'voiced', lexicalTone: 2 }],
+    0.6,
+    'classical',
+    true,
+    'ornamental'
+  );
+  const sample0: PitchSampleAtTime = contour.sampleAt(0.1);
+  void enLang;
+  void enResolved;
+  void singComp;
+  void enSingComp;
+  void singOut;
+  void singWav;
+  void rootSingOut;
+  void rootSingWav;
+  void sample0;
+  void resolveMandarinSingingLyrics(['长', '-', '亭']);
+  void computeErhuaSingingSplit(0.6);
+  void buildSmoothDynamicsContour;
 
   // Negative type checks ensuring invalid voice, bitDepth, or decoupled presets fail typecheck
   // @ts-expect-error invalid voice literal must fail typecheck
@@ -360,6 +461,6 @@ export async function verifyPublicApiTypes(): Promise<void> {
   // @ts-expect-error invalid WAV bitDepth literal must fail typecheck
   encodeWav(sRes.pcm, { bitDepth: 24 });
 
-  // @ts-expect-error presets are decoupled from /frontends descriptor in v0.2.0
+  // @ts-expect-error presets are decoupled from /frontends descriptor in v0.2.0+
   void enFe.presets;
 }
