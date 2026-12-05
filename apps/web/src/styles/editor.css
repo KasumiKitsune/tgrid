@@ -6035,8 +6035,9 @@ a.about-link-btn:focus-visible {
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: 3px 0;
+  padding: 4px 0;
   font-size: 12px;
+  min-width: 0;
   border-bottom: 1px dotted rgba(211, 207, 197, 0.7);
 }
 
@@ -6048,9 +6049,10 @@ a.about-link-btn:focus-visible {
   display: inline-flex;
   align-items: flex-start;
   gap: 6px;
+  flex: 1 1 130px;
+  min-width: 110px;
   color: var(--ink);
-  min-width: 0;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .shortcuts-icon {
@@ -6059,7 +6061,7 @@ a.about-link-btn:focus-visible {
   justify-content: center;
   width: 14px;
   height: 14px;
-  margin-top: 1px;
+  margin-top: 2px;
   flex-shrink: 0;
   color: var(--ink-muted);
   transition: color 120ms var(--ease);
@@ -6083,7 +6085,8 @@ a.about-link-btn:focus-visible {
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 3px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 56%;
 }
 
 kbd,
