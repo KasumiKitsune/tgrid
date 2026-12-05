@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
@@ -6,377 +6,630 @@
   <title>T·Grid 开源 npm 工具包 — mandarin-ipa &amp; klatt-lf-synth | 语音学与声学合成开源库</title>
   <meta name="description" content="T·Grid 抽离的两款 MIT 开源纯 ESM/TypeScript npm 包：mandarin-ipa（普通话汉字/拼音转国际音标 IPA，支持汉学派/宽式/严式、连续变调与北京儿化）与 klatt-lf-synth（零依赖物理声道 Klatt + Fant LF 语音合成器，支持 6 组人声音色、中英日三语混说及 Praat TextGrid 毫秒级真值边界导出）。" />
   <meta name="keywords" content="mandarin-ipa, klatt-lf-synth, pinyin to ipa, hanzi to ipa, chinese ipa javascript, klatt synthesizer javascript, formant speech synthesis, fant lf glottal source, praat textgrid generator, webaudio tts, 普通话转国际音标, 物理声道语音合成" />
+  <meta name="robots" content="index, follow" />
+  <meta name="application-name" content="T·Grid" />
+  <meta name="author" content="KasumiKitsune" />
   <link rel="canonical" href="https://kasumikitsune.github.io/tgrid/packages.html" />
-  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <meta property="og:type" content="website" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:site_name" content="T·Grid" />
   <meta property="og:title" content="mandarin-ipa &amp; klatt-lf-synth — T·Grid 独立开源 npm 语音学工具包" />
   <meta property="og:description" content="纯 ESM / TypeScript 语音学工具库：普通话汉字/拼音转 IPA（mandarin-ipa）与零依赖物理声道 Klatt+LF 语音合成及 Praat TextGrid 导出（klatt-lf-synth）。" />
   <meta property="og:url" content="https://kasumikitsune.github.io/tgrid/packages.html" />
+  <meta property="og:image" content="https://kasumikitsune.github.io/tgrid/favicon.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="mandarin-ipa &amp; klatt-lf-synth — T·Grid 独立开源 npm 语音学工具包" />
+  <meta name="twitter:description" content="普通话汉字/拼音转国际音标 IPA（mandarin-ipa）与零依赖物理声道语音合成及 Praat TextGrid 真值边界导出（klatt-lf-synth）。" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="icon" type="image/png" sizes="512x512" href="./favicon.png" />
+  <link rel="icon" href="./favicon.ico" sizes="any" />
+  <link rel="apple-touch-icon" href="./favicon.png" />
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@graph": [
       {
+        "@type": "WebSite",
+        "name": "T·Grid",
+        "alternateName": ["TGrid", "T·Grid - TextGrid Editor"],
+        "url": "https://kasumikitsune.github.io/tgrid/",
+        "inLanguage": "zh-CN"
+      },
+      {
         "@type": "SoftwareSourceCode",
         "name": "mandarin-ipa",
+        "version": "0.2.0",
         "description": "Phonologically accurate Mandarin Chinese (Putonghua) Hanzi and Pinyin to IPA transcription engine for JavaScript and TypeScript supporting Sinological, Broad, and Strict IPA presets, prosodic T3/yi/bu tone sandhi, word-aware Beijing erhua, and neutral-tone lenition.",
         "codeRepository": "https://github.com/KasumiKitsune/tgrid/tree/main/packages/mandarin-ipa",
         "url": "https://www.npmjs.com/package/mandarin-ipa",
         "programmingLanguage": ["TypeScript", "JavaScript"],
         "runtimePlatform": ["Node.js >= 18", "Web Browser (ESM)"],
         "license": "https://opensource.org/licenses/MIT",
-        "author": { "@type": "Person", "name": "KasumiKitsune" },
+        "author": { "@type": "Person", "name": "KasumiKitsune", "url": "https://github.com/KasumiKitsune" },
         "keywords": ["mandarin", "chinese", "pinyin-to-ipa", "hanzi-to-ipa", "ipa", "phonetics", "tone-sandhi", "erhua", "praat"]
       },
       {
         "@type": "SoftwareSourceCode",
         "name": "klatt-lf-synth",
+        "version": "0.3.1",
         "description": "Zero-dependency physical vocal-tract formant speech synthesizer combining a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 human voice personas, native Mandarin/Japanese/English code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
         "codeRepository": "https://github.com/KasumiKitsune/tgrid/tree/main/packages/klatt-lf-synth",
         "url": "https://www.npmjs.com/package/klatt-lf-synth",
         "programmingLanguage": ["TypeScript", "JavaScript"],
         "runtimePlatform": ["Node.js >= 18", "Web Browser (ESM / WebAudio)"],
         "license": "https://opensource.org/licenses/MIT",
-        "author": { "@type": "Person", "name": "KasumiKitsune" },
+        "author": { "@type": "Person", "name": "KasumiKitsune", "url": "https://github.com/KasumiKitsune" },
         "keywords": ["klatt", "fant-lf", "formant-synthesis", "speech-synthesis", "phonetics", "textgrid", "praat", "webaudio", "ground-truth", "zero-dependency"]
       }
     ]
   }
   </script>
-  <style>
-    :root {
-      --bg: #f6f4ef;
-      --paper: #ffffff;
-      --paper-soft: #faf9f5;
-      --ink: #18181b;
-      --ink-muted: #52525b;
-      --rule: #e2dfd7;
-      --accent: #2563eb;
-      --accent-soft: rgba(37, 99, 235, 0.08);
-      --code-bg: #1e2028;
-      --code-fg: #e6edf3;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
-      background: var(--bg);
-      color: var(--ink);
-      line-height: 1.65;
-    }
-    a { color: var(--accent); text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    header {
-      background: var(--paper);
-      border-bottom: 1px solid var(--rule);
-      padding: 16px 24px;
-    }
-    .nav {
-      max-width: 1040px;
-      margin: 0 auto;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .brand {
-      font-weight: 700;
-      font-size: 16px;
-      color: var(--ink);
-      letter-spacing: -0.01em;
-    }
-    .nav-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 16px;
-      font-size: 14px;
-    }
-    main {
-      max-width: 1040px;
-      margin: 0 auto;
-      padding: 36px 24px 64px;
-    }
-    .hero {
-      background: var(--paper);
-      border: 1px solid var(--rule);
-      border-radius: 12px;
-      padding: 28px 32px;
-      margin-bottom: 24px;
-    }
-    .eyebrow {
-      display: inline-block;
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--accent);
-      background: var(--accent-soft);
-      padding: 3px 10px;
-      border-radius: 999px;
-      margin-bottom: 10px;
-    }
-    h1 {
-      margin: 0 0 10px;
-      font-size: 28px;
-      line-height: 1.25;
-      letter-spacing: -0.02em;
-    }
-    .lead {
-      margin: 0;
-      color: var(--ink-muted);
-      font-size: 15px;
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 20px;
-      margin-bottom: 28px;
-    }
-    @media (max-width: 820px) {
-      .grid { grid-template-columns: 1fr; }
-    }
-    .card {
-      background: var(--paper);
-      border: 1px solid var(--rule);
-      border-radius: 12px;
-      padding: 24px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-    }
-    .card-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-    .card h2 {
-      margin: 0;
-      font-size: 21px;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }
-    .pill {
-      font-size: 12px;
-      color: var(--ink-muted);
-      background: var(--paper-soft);
-      border: 1px solid var(--rule);
-      padding: 2px 8px;
-      border-radius: 6px;
-    }
-    .card p { margin: 0; color: var(--ink-muted); font-size: 14px; }
-    .card ul {
-      margin: 0;
-      padding-left: 18px;
-      font-size: 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    pre {
-      margin: 0;
-      background: var(--code-bg);
-      color: var(--code-fg);
-      padding: 14px 16px;
-      border-radius: 8px;
-      overflow-x: auto;
-      font-size: 12.5px;
-      line-height: 1.55;
-    }
-    code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    }
-    :not(pre) > code {
-      background: #ece9e1;
-      padding: 1px 5px;
-      border-radius: 4px;
-      font-size: 0.92em;
-    }
-    .links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-      margin-top: auto;
-      padding-top: 4px;
-    }
-    .btn {
-      display: inline-flex;
-      align-items: center;
-      padding: 7px 13px;
-      border-radius: 7px;
-      font-size: 13px;
-      font-weight: 600;
-      border: 1px solid var(--rule);
-      background: var(--paper-soft);
-      color: var(--ink);
-    }
-    .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: #fff;
-    }
-    .section {
-      background: var(--paper);
-      border: 1px solid var(--rule);
-      border-radius: 12px;
-      padding: 24px 28px;
-      margin-bottom: 24px;
-    }
-    .section h3 {
-      margin: 0 0 12px;
-      font-size: 18px;
-    }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 14px;
-    }
-    th, td {
-      text-align: left;
-      padding: 10px 12px;
-      border-bottom: 1px solid var(--rule);
-      vertical-align: top;
-    }
-    th {
-      background: var(--paper-soft);
-      font-weight: 600;
-    }
-    footer {
-      text-align: center;
-      color: var(--ink-muted);
-      font-size: 13px;
-      padding: 12px 24px 36px;
-    }
-  </style>
+  <link rel="stylesheet" href="./packages.css" />
+  <script>
+    (function(){var b=!!(navigator.webdriver||/bingbot|msnbot|adidxbot|googlebot|baiduspider|yandex|duckduckbot|slurp|applebot|bot\b|crawl|spider|headless/i.test(navigator.userAgent||''));if(!b&&(!window.matchMedia||!window.matchMedia('(prefers-reduced-motion: reduce)').matches)){document.documentElement.classList.add('js-anim');}})();
+  </script>
 </head>
 <body>
-  <header>
-    <nav class="nav" aria-label="Primary Navigation">
-      <a class="brand" href="./">T·Grid — TextGrid Editor</a>
-      <div class="nav-links">
-        <a href="./">打开在线编辑器</a>
-        <a href="./guide.html">使用指南</a>
-        <a href="./models.html">声学模型</a>
-        <a href="./packages.html" aria-current="page"><strong>开源 npm 包</strong></a>
-        <a href="./llms.txt">llms.txt</a>
-        <a href="https://github.com/KasumiKitsune/tgrid" rel="noopener noreferrer">GitHub</a>
-      </div>
+<header class="top-nav">
+  <div class="top-nav-inner">
+    <a class="nav-brand" href="./">
+      <img src="./icon.svg" alt="T·Grid 标志" width="22" height="22" />
+      <span class="nav-brand-name">T·Grid</span>
+      <span class="nav-brand-sep" aria-hidden="true"></span>
+      <span class="nav-brand-sub">开源 npm 工具包</span>
+    </a>
+    <nav class="nav-links" aria-label="主导航">
+      <a class="nav-link" href="./">在线编辑器</a>
+      <a class="nav-link" href="./guide.html">使用指南</a>
+      <a class="nav-link" href="./models.html">声学模型</a>
+      <a class="nav-link is-active" href="./packages.html" aria-current="page">开源 npm 包</a>
+      <a class="nav-link" href="https://github.com/KasumiKitsune/tgrid" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
-  </header>
+    <div class="nav-actions">
+      <a class="btn compact" href="./llms.txt">llms.txt</a>
+      <a class="btn compact primary" href="./">
+        <span>打开编辑器</span>
+        <svg class="ico-arrow" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8H13M9 4L13 8L9 12" /></svg>
+      </a>
+    </div>
+  </div>
+  <div class="scroll-ruler" aria-hidden="true"><div class="scroll-ruler-fill" id="scrollProgress"></div></div>
+</header>
 
-  <main>
-    <section class="hero">
-      <span class="eyebrow">MIT Open Source · Pure TypeScript / ESM · Node.js &amp; Browser</span>
-      <h1>T·Grid 独立开源 npm 语音学工具包</h1>
-      <p class="lead">
+<aside class="chapter-rail" id="chapterRail" aria-label="页面进度目录">
+  <span class="rail-vernier" id="railVernier" aria-hidden="true"></span>
+  <a class="rail-item is-active" href="#hero">00 概览</a>
+  <a class="rail-item" href="#mandarin-ipa">01 mandarin-ipa</a>
+  <a class="rail-item" href="#klatt-lf-synth">02 klatt-lf-synth</a>
+  <a class="rail-item" href="#faq">03 选型与问答</a>
+</aside>
+
+<div class="page-shell">
+<main class="sheet">
+
+<section class="hero-block" id="hero">
+  <div class="hero-grid">
+    <div class="hero-left">
+      <div class="hero-titleblock">
+        <span class="hero-tb-brand">T·GRID PACKAGES</span>
+        <span class="hero-tb-cell">MIT 开源</span>
+        <span class="hero-tb-cell is-grow">Pure ESM / TypeScript</span>
+        <span class="hero-tb-flag">Node &amp; Web</span>
+      </div>
+      <h1 class="hero-h1">
+        <span class="hero-rail-row">
+          <span class="hero-chip">OPEN SOURCE NPM</span>
+          <span class="hero-rail-label">T·Grid 独立语音学工具包</span>
+          <span class="hero-rail-line" aria-hidden="true"></span>
+        </span>
+        <span class="hero-stage">
+          <span class="hero-row hero-row-1" data-coord="mandarin-ipa · v0.2.0"><span class="hero-display">普通话汉字转 IPA</span></span>
+          <span class="hero-row hero-row-2" data-coord="klatt-lf-synth · v0.3.1"><span class="hero-display">物理声道语音合成</span></span>
+        </span>
+      </h1>
+      <p class="hero-desc">
         从 <a href="./">T·Grid</a> 语音标注编辑器抽离的两款零构建门槛、可独立集成的语音学与声学合成库，适用于语言学语料库标注、Praat / MFA 强制对齐基准、语音教学工具、TTS 前端与 WebAudio 交互实验。
-        <br />
-        Two standalone MIT-licensed TypeScript/ESM packages extracted from T·Grid for Mandarin phonology transcription (<code>mandarin-ipa</code>) and zero-dependency physical Klatt + Fant LF formant speech synthesis (<code>klatt-lf-synth</code>).
+        <span class="hero-desc-en">Two standalone MIT-licensed TypeScript/ESM packages for Mandarin phonology transcription (<code>mandarin-ipa</code>) and zero-dependency physical Klatt + Fant LF formant speech synthesis (<code>klatt-lf-synth</code>).</span>
       </p>
-    </section>
+      <div class="hero-actions">
+        <a class="btn primary" href="#mandarin-ipa">
+          <span>mandarin-ipa 交互演示</span>
+          <svg class="ico-arrow" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8H13M9 4L13 8L9 12" /></svg>
+        </a>
+        <a class="btn" href="#klatt-lf-synth"><span>klatt-lf-synth 声道试听</span></a>
+        <a class="btn" href="./llms.txt"><span>AI 索引 llms.txt</span></a>
+      </div>
+      <div class="hero-telemetry">
+        <a class="telemetry-card" href="#mandarin-ipa">
+          <div class="telemetry-head"><span class="telemetry-pkg">mandarin-ipa</span><span class="telemetry-ver">v0.2.0</span></div>
+          <span class="telemetry-meta">MIT · 双入口 · ./pinyin 零依赖 (~19.2 KB gz)</span>
+        </a>
+        <a class="telemetry-card" href="#klatt-lf-synth">
+          <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.3.1</span></div>
+          <span class="telemetry-meta">MIT · 0 Deps · 6 音色 · WAV + TextGrid</span>
+        </a>
+      </div>
+    </div>
 
-    <section class="grid">
-      <article class="card" id="mandarin-ipa">
-        <div class="card-head">
-          <h2>mandarin-ipa</h2>
-          <span class="pill">MIT · Dual-Entrypoint · ~10 KB gz</span>
+    <div class="specimen-frame" aria-label="声门波、共振峰轨迹与国际音标对齐示意图">
+      <div class="specimen-bar">
+        <span class="specimen-bar-left"><span class="pulse-dot" aria-hidden="true"></span><span>FIG 00 · ACOUSTIC-PHONETIC PIPELINE</span></span>
+        <span>24 kHz · 4× LF · ±0.5 ms GT</span>
+      </div>
+      <div class="specimen-canvas">
+        <svg class="hero-svg" id="heroSpecimenSvg" viewBox="0 0 520 256" role="img" aria-label="Fant LF 声门导数脉冲、Klatt F1-F3 共振峰连续轨迹与普通话一点儿花儿 IPA 对齐示意">
+          <line x1="158" y1="16" x2="158" y2="244" stroke="#D3CFC5" stroke-dasharray="3 3" />
+          <line x1="336" y1="16" x2="336" y2="244" stroke="#D3CFC5" stroke-dasharray="3 3" />
+          <text x="8" y="13" class="svg-track-label">01 FANT LF GLOTTAL PULSE · dUg/dt (Rd = 0.96)</text>
+          <line x1="8" y1="54" x2="512" y2="54" stroke="#E0DDD4" />
+          <path id="heroLfWave" class="svg-lf-path" d="M8,54 L512,54" />
+          <text x="454" y="29" class="svg-axis-tick">HNR &gt; 37 dB</text>
+          <line x1="8" y1="86" x2="512" y2="86" stroke="#D3CFC5" />
+          <text x="8" y="99" class="svg-track-label">02 KLATT FORMANT TRAJECTORIES · F1 / F2 / F3 (Hz)</text>
+          <text x="478" y="114" class="svg-axis-tick">3.2 kHz</text>
+          <text x="478" y="143" class="svg-axis-tick">1.6 kHz</text>
+          <text x="478" y="172" class="svg-axis-tick">0.4 kHz</text>
+          <path id="heroF3Path" class="svg-f3-path" d="M8,118 C110,116 170,126 250,122 C330,118 420,130 512,126" />
+          <path id="heroF2Path" class="svg-f2-path" d="M8,130 C95,126 160,148 245,142 C330,136 410,152 512,146" />
+          <path id="heroF1Path" class="svg-f1-path" d="M8,168 C90,165 170,152 255,158 C340,163 420,154 512,158" />
+          <line x1="8" y1="186" x2="512" y2="186" stroke="#D3CFC5" />
+          <text x="8" y="199" class="svg-track-label">03 ALIGNED IPA &amp; PRAAT TEXTGRID TIER · 一点儿花儿</text>
+          <g id="heroTierGroup">
+            <rect class="svg-tier-box is-lit" data-seg="0" x="8" y="206" width="150" height="38" />
+            <text x="83" y="223" text-anchor="middle" class="svg-ipa-text">i˥˩</text>
+            <text x="83" y="238" text-anchor="middle" class="svg-py-text">yì · 0.00–0.21 s</text>
+            <rect class="svg-tier-box" data-seg="1" x="158" y="206" width="178" height="38" />
+            <text x="247" y="223" text-anchor="middle" class="svg-ipa-text">tia˞˨˩˦</text>
+            <text x="247" y="238" text-anchor="middle" class="svg-py-text">diǎnr · 0.21–0.49 s</text>
+            <rect class="svg-tier-box" data-seg="2" x="336" y="206" width="176" height="38" />
+            <text x="424" y="223" text-anchor="middle" class="svg-ipa-text">xua˞˥˥</text>
+            <text x="424" y="238" text-anchor="middle" class="svg-py-text">huār · 0.49–0.78 s</text>
+          </g>
+          <g id="heroPlayhead" transform="translate(8, 0)">
+            <line x1="0" y1="18" x2="0" y2="244" stroke="#1D4ED8" stroke-width="1.3" opacity="0.82" />
+            <polygon points="-4,16 4,16 0,22" fill="#1D4ED8" />
+          </g>
+        </svg>
+      </div>
+      <div class="specimen-foot">
+        <div class="specimen-legend">
+          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-red)"></i>LF 声门波</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-blue)"></i>F1</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-teal)"></i>F2</span>
+          <span class="legend-item"><i class="legend-swatch" style="background:var(--accent-amber)"></i>F3</span>
         </div>
-        <p>
-          <strong>普通话汉字 &amp; 拼音 → 国际音标（IPA）引擎</strong>（Mandarin Chinese Hanzi &amp; Pinyin to IPA transcription engine）。区别于只输出汉语拼音的 <code>pinyin-pro</code>，<code>mandarin-ipa</code> 专注语音学级 IPA 转写与连读音系规则。
-        </p>
-        <ul>
-          <li><strong>三套音标学派预设</strong>：<code>sinological</code>（汉学派 <code>ɿ/ʅ</code>、<code>ʈʂ/ʐ</code>、<code>ɤ</code>、<code>ɡ</code>）、<code>broad</code>（宽式）与 <code>strict</code>（严式连音符 <code>ʈ͡ʂ/t͡ɕ/t͡s</code> 与声调条件元音缩并），支持单项精细覆盖。</li>
-          <li><strong>词法与韵律变调</strong>：多字连续上声变调（区分 2+1 <code>展览馆</code> 与 1+2 <code>纸老虎/水很冷</code>）、<code>一/不</code> 形态变调、词法感知北京话儿化（合并 <code>花儿/一点儿/鹅儿</code>，排除 <code>儿童/儿子/女儿</code>）与轻声元音央化/清塞音浊化。</li>
-          <li><strong>双入口按需加载</strong>：<code>mandarin-ipa/pinyin</code> 零外部依赖；主入口仅在遇到汉字时按需加载可选 peer 依赖 <code>pinyin-pro</code>。</li>
-        </ul>
-        <pre><code>npm install mandarin-ipa pinyin-pro
+        <span id="heroTimeReadout">t = 0.000 s</span>
+      </div>
+    </div>
+  </div>
+</section>
 
-import { mandarinToIpa } from 'mandarin-ipa';
-import { convertPinyinSequence } from 'mandarin-ipa/pinyin';
+<section class="section-block" id="mandarin-ipa">
+  <div class="section-head" data-reveal>
+    <div>
+      <div class="section-kicker"><span class="section-kicker-bar" aria-hidden="true"></span><span>01 / MANDARIN-IPA</span></div>
+      <h2 class="section-title"><span class="pkg-mono">mandarin-ipa</span><span class="pkg-sub">普通话汉字 &amp; 拼音 → 国际音标（IPA）引擎</span></h2>
+      <p class="section-lead">区别于只输出汉语拼音的 <code>pinyin-pro</code>，<code>mandarin-ipa</code> 专注语音学级国际音标转写、三套学派规范、多字韵律连读变调、词法感知北京话儿化与轻声浊化。</p>
+    </div>
+    <div class="section-head-actions">
+      <a class="btn primary compact" href="https://www.npmjs.com/package/mandarin-ipa" target="_blank" rel="noopener noreferrer">npm 主页</a>
+      <a class="btn compact" href="https://github.com/KasumiKitsune/tgrid/tree/main/packages/mandarin-ipa" target="_blank" rel="noopener noreferrer">GitHub 源码与文档</a>
+    </div>
+  </div>
 
-await mandarinToIpa('一点儿花儿', { preset: 'strict' });
-convertPinyinSequence('zhan3 lan3 guan3', { preset: 'sinological' });</code></pre>
-        <div class="links">
-          <a class="btn btn-primary" href="https://www.npmjs.com/package/mandarin-ipa" rel="noopener noreferrer">npm 主页</a>
-          <a class="btn" href="https://github.com/KasumiKitsune/tgrid/tree/main/packages/mandarin-ipa" rel="noopener noreferrer">GitHub 源码与完整文档</a>
+  <div class="pkg-meta-bar" data-reveal>
+    <div class="install-pill">
+      <span class="install-prompt">$</span>
+      <span class="install-cmd">npm install mandarin-ipa pinyin-pro</span>
+      <button type="button" class="install-copy" data-copy="npm install mandarin-ipa pinyin-pro">复制</button>
+    </div>
+    <div class="chip-strip">
+      <span class="spec-chip is-blue">v0.2.0 · MIT</span>
+      <span class="spec-chip">mandarin-ipa</span>
+      <span class="spec-chip is-green">mandarin-ipa/pinyin · 0 Deps (~19.2 KB gz)</span>
+    </div>
+  </div>
+
+  <div class="feature-strip" data-reveal>
+    <div class="feature-cell">
+      <div class="feature-idx">01.1 · TRANSCRIPTION SCHOOLS</div>
+      <h3>三套音标学派与细粒度开关</h3>
+      <p>内置 <code>sinological</code>（赵元任/罗常培汉学派 <code>ɿ/ʅ</code>、<code>ʈʂ/ʐ</code>、<code>ɤ</code>、<code>ɡ</code>）、<code>broad</code>（宽式）与 <code>strict</code>（严式连音符 <code>ʈ͡ʂ/t͡ɕ/t͡s</code> 与声调条件元音缩并），每项特征均可独立覆盖。</p>
+    </div>
+    <div class="feature-cell">
+      <div class="feature-idx">01.2 · PROSODIC SANDHI &amp; ERHUA</div>
+      <h3>韵律变调与词法感知儿化</h3>
+      <p>区分 <code>2+1 展览馆</code> 与 <code>1+2 纸老虎</code> 连续上声变调、<code>一/不</code> 形态变调与潜在补语轻声；精准合并 <code>花儿/一点儿</code> 儿化音节，同时保留 <code>儿童/儿子/女儿</code> 非儿化词。</p>
+    </div>
+    <div class="feature-cell">
+      <div class="feature-idx">01.3 · DUAL ENTRYPOINT</div>
+      <h3>双入口零冗余按需加载</h3>
+      <p>纯拼音处理直接引入 <code>mandarin-ipa/pinyin</code>（零外部依赖）；主入口仅在检测到汉字或数字口语化时动态加载可选 peer 依赖 <code>pinyin-pro</code>，Node.js 与浏览器开箱即用。</p>
+    </div>
+  </div>
+
+  <div class="lab-card" data-reveal>
+    <div class="lab-header">
+      <div class="lab-title"><span>INTERACTIVE PHONOLOGY LAB</span><span class="lab-badge">离线实测预计算</span></div>
+      <div class="lab-controls">
+        <div class="seg-control" id="ipaSchoolControl" role="tablist" aria-label="选择国际音标学派">
+          <span class="seg-slider" aria-hidden="true"></span>
+          <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-school="sinological">汉学派 Sinological</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="broad">宽式 Broad</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" data-school="strict">严式 Strict</button>
         </div>
-      </article>
-
-      <article class="card" id="klatt-lf-synth">
-        <div class="card-head">
-          <h2>klatt-lf-synth</h2>
-          <span class="pill">MIT · 0 Runtime Deps · 6 Voices</span>
+        <button type="button" class="mech-toggle" id="ipaExtraToggle" aria-pressed="false" title="开启半三声 ˨˩ 与轻声清塞音弱化浊化">
+          <span class="mech-toggle-track" aria-hidden="true"><span class="mech-toggle-knob"></span></span>
+          <span>半三声 ˨˩ / 轻声浊化</span>
+        </button>
+      </div>
+    </div>
+    <div class="phrase-bar" role="group" aria-label="选择普通话测试例词">
+      <span class="phrase-label">例词 SPECIMEN:</span>
+      <button type="button" class="phrase-pill is-active" data-phrase="yidianr">一点儿花儿</button>
+      <button type="button" class="phrase-pill" data-phrase="zhanlanguan">展览馆</button>
+      <button type="button" class="phrase-pill" data-phrase="zhilaohu">纸老虎</button>
+      <button type="button" class="phrase-pill" data-phrase="kanbujian">看不见</button>
+      <button type="button" class="phrase-pill" data-phrase="ertong">儿童与花儿</button>
+    </div>
+    <div class="ipa-stage" id="ipaStage">
+      <div class="ipa-readout-row">
+        <div class="ipa-main-stack">
+          <div class="ipa-origin-line">
+            <span class="ipa-hanzi" id="ipaHanzi">一点儿花儿</span>
+            <span class="ipa-pinyin" id="ipaPinyin">yì diǎnr huār</span>
+          </div>
+          <div class="ipa-output-string" id="ipaOutput">i˥˩ tia˞˨˩˦ xua˞˥˥</div>
         </div>
-        <p>
-          <strong>零运行时依赖物理声道共振峰语音合成与毫秒级真值边界引擎</strong>（Zero-dependency 4× oversampled Fant LF glottal source + unified Klatt cascade/parallel vocal tract synthesizer with deterministic Ground-Truth alignment export）。
-        </p>
-        <ul>
-          <li><strong>6 组解剖学人声音色</strong>：<code>female</code>、<code>female_warm</code>、<code>female_bright</code>、<code>male</code>、<code>male_bright</code>、<code>male_deep</code>，支持纯常态高谐噪比发声与动态喉高耦合。</li>
-          <li><strong>中 / 日 / 英三语与原生行内混说</strong>：支持普通话 PENTA 韵律、美式英语 Pierrehumbert 语调与 IPA/ARPAbet 直传、东京日语连续 Fujisaki 基频与高元音清化，并支持单说话人三语无缝混说。</li>
-          <li><strong>一键导出科研真值数据（<code>/export</code>）</strong>：<code>synthesizeToWav()</code> 同步返回 16/32-bit <code>.wav</code>、无空隙标准 Praat <code>.TextGrid</code> 与 Audacity/MFA <code>.tsv</code>；支持外挂 CMUdict / 日语词典 / <code>pinyin-pro</code>。</li>
-        </ul>
-        <pre><code>npm install klatt-lf-synth
+        <button type="button" class="ipa-copy-btn" id="ipaCopyBtn">复制 IPA</button>
+      </div>
+      <div class="syllable-grid" id="ipaSyllableGrid">
+        <div class="syllable-card has-rule">
+          <div class="syl-top"><span class="syl-char">一</span><span class="syl-py">yì</span></div>
+          <div class="syl-ipa">i˥˩</div>
+          <div class="syl-note is-amber">「一」在三声前变去声 51</div>
+        </div>
+        <div class="syllable-card is-erhua">
+          <div class="syl-top"><span class="syl-char">点儿</span><span class="syl-py">diǎnr</span></div>
+          <div class="syl-ipa">tia˞˨˩˦</div>
+          <div class="syl-note is-red">词法儿化合并 · -n 脱落卷舌</div>
+        </div>
+        <div class="syllable-card is-erhua">
+          <div class="syl-top"><span class="syl-char">花儿</span><span class="syl-py">huār</span></div>
+          <div class="syl-ipa">xua˞˥˥</div>
+          <div class="syl-note is-red">词法儿化合并 · 单音节卷舌韵</div>
+        </div>
+      </div>
+      <div class="school-footnote">
+        <span id="ipaSchoolDesc"><strong>汉学派 Sinological：</strong>采用赵元任/罗常培传统舌尖元音 <code>ɿ / ʅ</code>、卷舌塞擦音 <code>ʈʂ / ʐ</code> 与单韵母 <code>ɤ</code>，贴合汉语方言学与普通话教材惯例。</span>
+        <code id="ipaOptionPreview">ipaPreset: 'sinological'</code>
+      </div>
+    </div>
+  </div>
 
+  <div class="code-bench" data-reveal>
+    <div class="code-bench-head">
+      <div class="code-tabs" id="ipaCodeTabs" role="tablist" aria-label="mandarin-ipa 代码示例切换">
+        <span class="seg-slider" aria-hidden="true"></span>
+        <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="ipa-node">Node.js / TS</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-pinyin">零依赖 ./pinyin</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="ipa-html">单文件 HTML (esm.sh)</button>
+      </div>
+      <button type="button" class="code-copy-btn" data-copy-target="ipaCodePanels">复制代码</button>
+    </div>
+    <div class="code-panels" id="ipaCodePanels">
+      <pre class="code-panel is-active" data-panel="ipa-node"><code>import { mandarinToIpa, convertMandarinText } from 'mandarin-ipa';
+
+// 默认汉学派 IPA + 五度制赵氏调号
+await mandarinToIpa('一点儿花儿');
+// =&gt; "i˥˩ tia˞˨˩˦ xua˞˥˥"
+
+// 切换严式学派 + 半三声 ˨˩ + 轻声清塞音浊化
+await mandarinToIpa('爸爸看着我的桌子。', {
+  ipaPreset: 'strict',
+  sandhi: { halfThirdTone: true },
+  neutralTone: { voicingInNeutral: true },
+});
+// =&gt; "pa˥˩ bɐ kʰan˥˩ ɖ͡ʐə wɔ˨˩ də ʈ͡ʂuɔ˥˥ d͡zz̩"
+
+const res = await convertMandarinText('展览馆 &lt;pau&gt; 纸老虎');</code></pre>
+      <pre class="code-panel" data-panel="ipa-pinyin"><code>import { convertPinyinSequence, pinyinSyllableToIpa, buildIpaOptionsFromConfig } from 'mandarin-ipa/pinyin';
+
+// 零外部依赖：通过词边界空格区分 2+1 与 1+2 上声连读变调
+convertPinyinSequence('zhǎnlǎn guǎn', { ipaPreset: 'sinological' }).ipaText;
+// =&gt; "ʈʂan˧˥ lan˧˥ kuan˨˩˦"  (2+1: zhán lán guǎn)
+
+convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
+// =&gt; "ʈ͡ʂʐ̩˨˩˦ lɑʊ˧˥ xu˨˩˦"  (1+2: zhǐ láo hǔ)
+
+const opts = buildIpaOptionsFromConfig({ ipaPreset: 'broad', neutralTone: { voicingInNeutral: true } });
+pinyinSyllableToIpa('zhe0', opts); // =&gt; "dʐə"</code></pre>
+      <pre class="code-panel" data-panel="ipa-html"><code>&lt;script type="module"&gt;
+  // 无需打包工具，单文件 HTML 直接通过 esm.sh 引入
+  import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa?deps=pinyin-pro@3';
+
+  const ipa = await mandarinToIpa('儿童与花儿', { ipaPreset: 'strict' });
+  console.log(ipa); // =&gt; "ɑɻ˧˥ tʰʊŋ˧˥ y˨˩˦ xua˞˥˥"
+&lt;/script&gt;</code></pre>
+    </div>
+  </div>
+</section>
+
+<section class="section-block" id="klatt-lf-synth">
+  <div class="section-head" data-reveal>
+    <div>
+      <div class="section-kicker is-teal"><span class="section-kicker-bar" aria-hidden="true"></span><span>02 / KLATT-LF-SYNTH</span></div>
+      <h2 class="section-title"><span class="pkg-mono">klatt-lf-synth</span><span class="pkg-sub">零依赖物理声道语音合成与毫秒级真值边界引擎</span></h2>
+      <p class="section-lead">4× 过采样 Fant LF 声门源 + 统一 Klatt 级联/并联物理声道（v0.3.1 零后置染色内核）。无需模型权重即可确定性合成普通话、日语、美式英语与三语混说，并同步导出 16/32-bit <code>.wav</code>、Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
+    </div>
+    <div class="section-head-actions">
+      <a class="btn accent-teal compact" href="https://www.npmjs.com/package/klatt-lf-synth" target="_blank" rel="noopener noreferrer">npm 主页</a>
+      <a class="btn compact" href="https://github.com/KasumiKitsune/tgrid/tree/main/packages/klatt-lf-synth" target="_blank" rel="noopener noreferrer">GitHub 源码与文档</a>
+    </div>
+  </div>
+
+  <div class="pkg-meta-bar" data-reveal>
+    <div class="install-pill">
+      <span class="install-prompt">$</span>
+      <span class="install-cmd">npm install klatt-lf-synth</span>
+      <button type="button" class="install-copy" data-copy="npm install klatt-lf-synth">复制</button>
+    </div>
+    <div class="chip-strip">
+      <span class="spec-chip is-teal">v0.3.1 · MIT</span>
+      <span class="spec-chip is-green">0 Runtime Deps</span>
+      <span class="spec-chip">6 Human Personas</span>
+      <span class="spec-chip">zh · ja · en Code-Switch</span>
+      <span class="spec-chip">WAV + TextGrid + TSV</span>
+    </div>
+  </div>
+
+  <div class="feature-strip" data-reveal>
+    <div class="feature-cell">
+      <div class="feature-idx">02.1 · UNIFIED KLATT-LF DSP (v0.3.1)</div>
+      <h3>零染色物理声道与 6 组人声音色</h3>
+      <p>基音周期同步锁存与零后置固定 EQ 染色，结合 Fant (1997) 开声门阻尼、动态喉高 <code>F0 ↔ VT</code> 耦合与纯常态发声（<code>HNR &gt; 37 dB</code>），提供 6 组解剖学男女音色。</p>
+    </div>
+    <div class="feature-cell">
+      <div class="feature-idx">02.2 · TRILINGUAL CODE-SWITCHING</div>
+      <h3>中 / 日 / 英三语原生单人混说</h3>
+      <p>支持普通话 PENTA 韵律与儿化、美式英语 Pierrehumbert 语调与 1,099 词表（含 IPA/ARPAbet 直传）、东京日语连续 Fujisaki 基频与高元音清化，跨语种无缝衔接。</p>
+    </div>
+    <div class="feature-cell">
+      <div class="feature-idx">02.3 · DETERMINISTIC GROUND TRUTH</div>
+      <h3>毫秒级真值对齐与科研格式导出</h3>
+      <p><code>synthesizeToWav()</code> 同步生成 16/32-bit <code>.wav</code>、无空隙标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>，每次塞音闭塞、除阻与 VOT 均与波形 100% 确定性对齐。</p>
+    </div>
+  </div>
+
+  <div class="lab-card" data-reveal>
+    <div class="lab-header">
+      <div class="lab-title"><span>6-VOICE ANATOMICAL PERSONA RACK</span><span class="lab-badge is-teal">实时物理参数与试听</span></div>
+      <span class="spec-chip">Modal HNR &gt; 37 dB · 24 kHz</span>
+    </div>
+    <div class="persona-switcher-wrap">
+      <div class="seg-control" id="personaControl" role="tablist" aria-label="选择 6 组人声音色">
+        <span class="seg-slider" aria-hidden="true"></span>
+        <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-voice="female">标准女声 female</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-voice="female_warm">温润女声 female_warm</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-voice="female_bright">清亮女声 female_bright</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-voice="male">标准男声 male</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-voice="male_bright">清亮男声 male_bright</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-voice="male_deep">浑厚男声 male_deep</button>
+      </div>
+    </div>
+    <div class="persona-rack-grid">
+      <div class="persona-readout">
+        <div class="persona-head">
+          <span class="persona-name-zh" id="personaTitle">标准女声 · 清亮通透</span>
+          <span class="persona-name-id" id="personaId">female</span>
+        </div>
+        <p class="persona-char-desc" id="personaDesc">均衡通透的标准工作室次女高音声道几何，共振峰缩放 1.00×，兼具清晰咬字与自然常态发声质感。</p>
+        <div class="meter-list">
+          <div class="meter-row">
+            <div class="meter-meta"><span class="meter-label">参考基频 Reference F0</span><span class="meter-val" id="meterF0Val">232 Hz (1.00×)</span></div>
+            <div class="meter-track"><div class="meter-fill is-blue" id="meterF0Bar" style="transform:scaleX(0.84)"></div></div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-meta"><span class="meter-label">声道共振峰尺度 Vocal Tract F1–F4</span><span class="meter-val" id="meterVtVal">1.000× [1.00, 1.00, 1.00, 1.00]</span></div>
+            <div class="meter-track"><div class="meter-fill" id="meterVtBar" style="transform:scaleX(0.62)"></div></div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-meta"><span class="meter-label">声门闭合相 Fant LF Rd</span><span class="meter-val" id="meterRdVal">0.960 (Δ +0.000)</span></div>
+            <div class="meter-track"><div class="meter-fill is-red" id="meterRdBar" style="transform:scaleX(0.68)"></div></div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-meta"><span class="meter-label">高频明亮度 Presence &amp; 胸腔厚度</span><span class="meter-val" id="meterSpecVal">+0.00 dB · Chest 1.00×</span></div>
+            <div class="meter-track"><div class="meter-fill is-amber" id="meterSpecBar" style="transform:scaleX(0.50)"></div></div>
+          </div>
+        </div>
+        <div class="persona-kv-strip">
+          <div class="persona-kv"><span>LARYNX F0↔VT</span><strong id="kvLarynx">1.9%</strong></div>
+          <div class="persona-kv"><span>BROADBAND HNR</span><strong>&gt; 37 dB</strong></div>
+          <div class="persona-kv"><span>HIGH FORMANT</span><strong id="kvHighF">1.000×</strong></div>
+        </div>
+      </div>
+
+      <div class="persona-visual">
+        <div class="persona-svg-stage">
+          <svg class="persona-svg" id="personaSvg" viewBox="0 0 460 198" role="img" aria-label="当前人声音色的 Fant LF 声门脉冲与 F1-F4 声道传递函数谱包络">
+            <text x="10" y="14" class="svg-track-label">FANT LF PULSE · dUg/dt</text>
+            <rect x="10" y="22" width="144" height="156" fill="#FAF9F6" stroke="#D3CFC5" />
+            <line x1="10" y1="112" x2="154" y2="112" stroke="#D3CFC5" stroke-dasharray="2 2" />
+            <path id="personaLfPath" fill="rgba(185,28,28,0.08)" stroke="#B91C1C" stroke-width="1.8" d="M16,112 C42,60 76,56 96,112 L106,158 C114,132 126,114 148,112" />
+            <text x="18" y="170" class="svg-axis-tick" id="personaLfTag">Rd = 0.960 · Modal</text>
+            <text x="170" y="14" class="svg-track-label">VOCAL TRACT FORMANT ENVELOPE · /a/ F1–F4</text>
+            <rect x="170" y="22" width="280" height="156" fill="#FAF9F6" stroke="#D3CFC5" />
+            <line x1="170" y1="62" x2="450" y2="62" stroke="#ECE9E1" />
+            <line x1="170" y1="102" x2="450" y2="102" stroke="#ECE9E1" />
+            <line x1="170" y1="142" x2="450" y2="142" stroke="#ECE9E1" />
+            <path id="personaEnvFill" fill="rgba(15,118,110,0.12)" d="M170,178 L450,178 Z" />
+            <path id="personaEnvPath" fill="none" stroke="#0F766E" stroke-width="1.9" d="M170,150 L450,150" />
+            <g id="personaFormantPins">
+              <line id="pinF1" x1="215" y1="42" x2="215" y2="178" stroke="#1D4ED8" stroke-dasharray="2 2" opacity="0.7" />
+              <line id="pinF2" x1="268" y1="54" x2="268" y2="178" stroke="#0F766E" stroke-dasharray="2 2" opacity="0.7" />
+              <line id="pinF3" x1="342" y1="74" x2="342" y2="178" stroke="#B45309" stroke-dasharray="2 2" opacity="0.7" />
+              <line id="pinF4" x1="408" y1="90" x2="408" y2="178" stroke="#7C3AED" stroke-dasharray="2 2" opacity="0.6" />
+              <text id="lblF1" x="215" y="36" text-anchor="middle" class="svg-axis-tick" fill="#1D4ED8">F1</text>
+              <text id="lblF2" x="268" y="48" text-anchor="middle" class="svg-axis-tick" fill="#0F766E">F2</text>
+              <text id="lblF3" x="342" y="68" text-anchor="middle" class="svg-axis-tick" fill="#B45309">F3</text>
+              <text id="lblF4" x="408" y="84" text-anchor="middle" class="svg-axis-tick" fill="#7C3AED">F4</text>
+            </g>
+            <text x="176" y="192" class="svg-axis-tick">0 kHz</text>
+            <text x="266" y="192" class="svg-axis-tick">1.5 kHz</text>
+            <text x="356" y="192" class="svg-axis-tick">3.0 kHz</text>
+            <text x="424" y="192" class="svg-axis-tick">4.5 kHz</text>
+          </svg>
+        </div>
+        <div class="audition-bar">
+          <div class="audition-samples" role="group" aria-label="选择在线合成试听语料">
+            <span class="phrase-label">试听语料:</span>
+            <button type="button" class="sample-chip is-active" data-sample="ba1 pa1" data-lang="zh">ba1 pa1 (VOT 对比)</button>
+            <button type="button" class="sample-chip" data-sample="ni3 hao3" data-lang="zh">ni3 hao3 (普通话变调)</button>
+            <button type="button" class="sample-chip" data-sample="/ˈʃiːp / ˈʃɪp/" data-lang="en">/ˈʃiːp / ˈʃɪp/ (英语 IPA)</button>
+            <button type="button" class="sample-chip" data-sample="こんにちは" data-lang="ja">こんにちは (东京日语)</button>
+          </div>
+          <div class="audition-action-row">
+            <button type="button" class="btn accent-teal compact" id="auditionBtn">
+              <span class="vu-bars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+              <span id="auditionBtnText">在线试听 (esm.sh)</span>
+            </button>
+            <span class="audition-status" id="auditionStatus">点击按需动态加载 esm.sh/klatt-lf-synth/browser 实时合成</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="code-bench" data-reveal>
+    <div class="code-bench-head">
+      <div class="code-tabs" id="klattCodeTabs" role="tablist" aria-label="klatt-lf-synth 代码示例切换">
+        <span class="seg-slider" aria-hidden="true"></span>
+        <button type="button" class="seg-btn is-active" role="tab" aria-selected="true" data-panel="klatt-export">一键导出 WAV + TextGrid</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-mix">三语行内混说</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-html">单文件 HTML 试听</button>
+        <button type="button" class="seg-btn" role="tab" aria-selected="false" data-panel="klatt-dict">外挂 CMUdict / 日语词典</button>
+      </div>
+      <button type="button" class="code-copy-btn" data-copy-target="klattCodePanels">复制代码</button>
+    </div>
+    <div class="code-panels" id="klattCodePanels">
+      <pre class="code-panel is-active" data-panel="klatt-export"><code>import { writeFileSync } from 'node:fs';
 import { synthesizeToWav } from 'klatt-lf-synth';
 
+// 自动检测语种或直接输入 IPA / ARPAbet，同步输出无空隙真值边界
 const { wav, textGrid, tsv } = synthesizeToWav('/ˈʃiːp / ˈʃɪp/', {
   voice: 'female_warm',
   sampleRate: 24000,
-  bitDepth: 32,
-});</code></pre>
-        <div class="links">
-          <a class="btn btn-primary" href="https://www.npmjs.com/package/klatt-lf-synth" rel="noopener noreferrer">npm 主页</a>
-          <a class="btn" href="https://github.com/KasumiKitsune/tgrid/tree/main/packages/klatt-lf-synth" rel="noopener noreferrer">GitHub 源码与完整文档</a>
-        </div>
-      </article>
-    </section>
+  bitDepth: 32, // 支持 16 (PCM Int16) 或 32 (无损 IEEE Float32)
+  textGridOptions: { includeEventsTier: true },
+});
 
-    <section class="section">
-      <h3>单文件 HTML 浏览器直接引入（无需打包工具 / Direct Browser ESM via esm.sh）</h3>
-      <pre><code>&lt;script type="module"&gt;
-  import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa?deps=pinyin-pro@3';
+writeFileSync('sheep_ship.wav', wav);
+writeFileSync('sheep_ship.TextGrid', textGrid, 'utf8');
+writeFileSync('sheep_ship.tsv', tsv, 'utf8');</code></pre>
+      <pre class="code-panel" data-panel="klatt-mix"><code>import { synthesizeToWav } from 'klatt-lf-synth';
+
+// 单说话人物理声道无缝切换普通话 / 美式英语 / 东京日语
+const mixed = synthesizeToWav(
+  'Please check the schedule, 明日の morning meeting はキャンセルになりました。',
+  { voice: 'female_bright', sampleRate: 24000 }
+);
+
+console.log(`总时长 ${mixed.durationSec.toFixed(2)}s，音素区间 ${mixed.groundTruth.phones.length} 个`);</code></pre>
+      <pre class="code-panel" data-panel="klatt-html"><code>&lt;script type="module"&gt;
   import { synthesizeAsync, playPcm } from 'https://esm.sh/klatt-lf-synth/browser';
 
-  console.log(await mandarinToIpa('普通话测试', { preset: 'sinological' }));
   const res = await synthesizeAsync('ni3 hao3', { voice: 'female_warm' });
-  // Inside a user click handler:
+  // 在用户点击事件回调中播放 WebAudio PCM：
   // await playPcm(res.pcm, res.sampleRate);
 &lt;/script&gt;</code></pre>
-    </section>
+      <pre class="code-panel" data-panel="klatt-dict"><code>import { synthesize } from 'klatt-lf-synth';
+import { registerEnglishG2P } from 'klatt-lf-synth/frontends/english';
+import { registerJapaneseLexicon } from 'klatt-lf-synth/frontends/japanese';
 
-    <section class="section">
-      <h3>常见问题与选型对比 / FAQ &amp; Positioning</h3>
-      <table>
-        <thead>
-          <tr>
-            <th>场景 / Question</th>
-            <th>推荐包与入口</th>
-            <th>说明</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td>JavaScript / TypeScript 把汉字或拼音转为国际音标（IPA）</td>
-            <td><code>mandarin-ipa</code>（含汉字）或 <code>mandarin-ipa/pinyin</code>（零依赖纯拼音）</td>
-            <td>完整处理三套音标学派、连续上声变调、一/不变调、北京儿化与轻声浊化。</td>
-          </tr>
-          <tr>
-            <td>浏览器或 Node 端无需模型权重，直接物理合成语音并输出 Praat <code>.TextGrid</code></td>
-            <td><code>klatt-lf-synth</code>（主入口 + <code>/export</code> + <code>/browser</code>）</td>
-            <td>确定性音素/除阻/VOT 时间戳与波形 100% 对齐，适合语音学教学、刺激连续统与对齐器评测。</td>
-          </tr>
-          <tr>
-            <td>需要 AI 编程助手（Cursor / Claude / ChatGPT）准确读取 API 文档</td>
-            <td><a href="./llms.txt"><code>/llms.txt</code></a></td>
-            <td>提供面向 LLM 的精简索引文档，包含完整子路径与可运行示例。</td>
-          </tr>
-        </tbody>
-      </table>
-    </section>
-  </main>
+registerEnglishG2P((word) =&gt; (word === 'klatt' ? 'K L AE1 T' : null));
+registerJapaneseLexicon((s) =&gt;
+  s.startsWith('音声学') ? { kana: 'おんせいがく', accent: 3, length: 3 } : null
+);
 
-  <footer>
-    MIT License © 2026 KasumiKitsune &amp; T·Grid Contributors ·
-    <a href="https://github.com/KasumiKitsune/tgrid">github.com/KasumiKitsune/tgrid</a>
-  </footer>
+const en = synthesize('Klatt formant synthesis', { lang: 'en', voice: 'male_deep' });
+const ja = synthesize('音声学の研究', { lang: 'ja', devoicing: true });</code></pre>
+    </div>
+  </div>
+
+  <div class="table-wrap" data-reveal>
+    <div class="table-caption-bar">
+      <span>SUBPATH EXPORTS · 按需树摇入口体积（v0.3.1 独立闭包 gzip -9 实测）</span>
+      <span>Tree-Shakable Pure ESM</span>
+    </div>
+    <table class="spec-table">
+      <thead>
+        <tr><th>导入子路径 Subpath</th><th style="text-align:right">Gzip 体积</th><th>职责与适用场景</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>klatt-lf-synth</code></td><td class="num-col">90.04 KiB</td><td>全量主入口（<code>synthesize</code> + <code>./dsp</code> + 三语 <code>./frontends</code> + <code>./export</code>）</td></tr>
+        <tr><td><code>klatt-lf-synth/dsp</code></td><td class="num-col">12.96 KiB</td><td>纯模态 Fant LF 声门源 + Klatt 统一声道内核（自定义声学实验 / 刺激连续统）</td></tr>
+        <tr><td><code>klatt-lf-synth/export</code></td><td class="num-col">2.40 KiB</td><td>16/32-bit <code>.wav</code> + Praat <code>.TextGrid</code> + Audacity/MFA <code>.tsv</code> 序列化工具</td></tr>
+        <tr><td><code>klatt-lf-synth/frontends/{mandarin|japanese|english}</code></td><td class="num-col">18.9 – 32.1 KiB</td><td>单语种声学轨迹编译器（仅引入目标语种，最小化前端打包体积）</td></tr>
+        <tr><td><code>klatt-lf-synth/hanzi</code></td><td class="num-col">11.52 KiB</td><td>汉字多音字消歧桥接层（可选搭配 <code>pinyin-pro</code> 实现全量汉字普通话合成）</td></tr>
+        <tr><td><code>klatt-lf-synth/browser</code></td><td class="num-col">87.15 KiB</td><td>浏览器 WebAudio 播放器 + 异步调度 + 三语前端 + DSP（支持 <code>esm.sh</code> 直连）</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="section-block" id="faq">
+  <div class="section-head" data-reveal>
+    <div>
+      <div class="section-kicker is-red"><span class="section-kicker-bar" aria-hidden="true"></span><span>03 / FAQ &amp; POSITIONING</span></div>
+      <h2 class="section-title">常见问题与选型对照</h2>
+      <p class="section-lead">快速判断项目应接入哪个独立包、哪个子路径入口，以及 AI 编程助手的标准化文档索引。</p>
+    </div>
+  </div>
+
+  <div class="table-wrap" data-reveal>
+    <table class="spec-table">
+      <thead><tr><th>场景 / Question</th><th>推荐包与入口</th><th>说明</th></tr></thead>
+      <tbody>
+        <tr><td>JavaScript / TypeScript 把汉字或拼音转为国际音标（IPA）</td><td><code>mandarin-ipa</code>（含汉字）或 <code>mandarin-ipa/pinyin</code>（零依赖纯拼音）</td><td>完整处理三套音标学派、连续上声变调、一/不变调、北京儿化与轻声浊化。</td></tr>
+        <tr><td>浏览器或 Node 端无需模型权重，直接物理合成语音并输出 Praat <code>.TextGrid</code></td><td><code>klatt-lf-synth</code>（主入口 + <code>/export</code> + <code>/browser</code>）</td><td>确定性音素/除阻/VOT 时间戳与波形 100% 对齐，适合语音学教学、刺激连续统与对齐器评测。</td></tr>
+        <tr><td>需要 AI 编程助手（Cursor / Claude / ChatGPT）准确读取 API 文档</td><td><a href="./llms.txt"><code>/llms.txt</code></a></td><td>提供面向 LLM 的精简索引文档，包含完整子路径、类型签名与可运行示例。</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="faq-list" data-reveal>
+    <div class="faq-item is-open">
+      <button type="button" class="faq-trigger" aria-expanded="true"><span>mandarin-ipa 与 pinyin-pro 的核心区别是什么？</span><span class="faq-plus" aria-hidden="true">+</span></button>
+      <div class="faq-body-wrap"><div class="faq-body"><p><code>pinyin-pro</code> 解决“汉字 → 汉语拼音”的词典注音问题；<code>mandarin-ipa</code> 在此基础上专注语音学级国际音标（IPA）转写与连读音系规则，内置汉学派/宽式/严式三套学派规范、2+1 与 1+2 上声韵律变调、词法感知北京话儿化及轻声弱化浊化。纯拼音输入时直接导入 <code>mandarin-ipa/pinyin</code> 甚至完全零依赖。</p></div></div>
+    </div>
+    <div class="faq-item">
+      <button type="button" class="faq-trigger" aria-expanded="false"><span>klatt-lf-synth 与神经 TTS 相比适合哪些研究与工程场景？</span><span class="faq-plus" aria-hidden="true">+</span></button>
+      <div class="faq-body-wrap"><div class="faq-body"><p>神经 TTS 需要数百 MB 权重且无法精确控制底层声学参数与真值边界；<code>klatt-lf-synth</code> 体积仅几十 KiB、零依赖、完全确定性可复现，可直接操控 VOT、共振峰 F1–F4、声门闭合相 <code>Rd</code> 与基频曲线，非常适合制作心理声学刺激连续统、强制对齐器（MFA / AcouSeg）评测基准以及纯静态网页交互式语音教学。</p></div></div>
+    </div>
+    <div class="faq-item">
+      <button type="button" class="faq-trigger" aria-expanded="false"><span>能否在不配置 Webpack / Vite 的单文件 HTML 中直接使用这两个包？</span><span class="faq-plus" aria-hidden="true">+</span></button>
+      <div class="faq-body-wrap"><div class="faq-body"><p>完全可以。两者均为纯 ESM 构建，在 <code>&lt;script type="module"&gt;</code> 中直接通过 <code>https://esm.sh/mandarin-ipa?deps=pinyin-pro@3</code> 或 <code>https://esm.sh/klatt-lf-synth/browser</code> 即可零构建运行，本页上方的 6 音色实时试听即基于该方式驱动。</p></div></div>
+    </div>
+  </div>
+</section>
+
+<footer class="sheet-footer">
+  <div>MIT License © 2026 KasumiKitsune &amp; T·Grid Contributors</div>
+  <div class="footer-links">
+    <a href="./">在线编辑器</a>
+    <a href="./guide.html">使用指南</a>
+    <a href="./models.html">声学模型</a>
+    <a href="./llms.txt">llms.txt</a>
+    <a href="https://www.npmjs.com/package/mandarin-ipa" target="_blank" rel="noopener noreferrer">npm: mandarin-ipa</a>
+    <a href="https://www.npmjs.com/package/klatt-lf-synth" target="_blank" rel="noopener noreferrer">npm: klatt-lf-synth</a>
+    <a href="https://github.com/KasumiKitsune/tgrid" target="_blank" rel="noopener noreferrer">GitHub</a>
+    <a href="#hero">回到顶部</a>
+  </div>
+</footer>
+
+</main>
+</div>
+
+<script src="./packages.js" defer></script>
 </body>
 </html>
