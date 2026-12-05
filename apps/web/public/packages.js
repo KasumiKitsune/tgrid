@@ -934,36 +934,52 @@
 
       var loadPromise = klattBrowserMod
         ? Promise.resolve(klattBrowserMod)
-        : import('https://esm.sh/klatt-lf-synth/browser').then(function (mod) {
-            klattBrowserMod = mod;
-            return mod;
-          });
+        : import('https://esm.sh/klatt-lf-synth/browser')
+            .catch(function () {
+              return import('https://cdn.jsdelivr.net/npm/klatt-lf-synth/dist/browser.js/+esm');
+            })
+            .then(function (mod) {
+              klattBrowserMod = mod;
+              return mod;
+            });
 
       loadPromise
         .then(function (mod) {
           if (!mod || typeof mod.synthesizeAsync !== 'function' || typeof mod.playPcm !== 'function') {
             throw new Error('模块接口不兼容');
           }
-          return mod.synthesizeAsync(curSampleText, {
-            lang: curSampleLang,
-            voice: curVoiceId,
-            sampleRate: 24000
-          }).then(function (res) {
-            if (auditionStatus) {
-              auditionStatus.className = 'audition-status is-ok';
-              auditionStatus.textContent =
-                '播放中 · ' +
-                curVoiceId +
-                ' · ' +
-                res.sampleRate +
-                ' Hz · ' +
-                res.durationSec.toFixed(2) +
-                ' s（' +
-                res.groundTruth.phones.length +
-                ' 音素区间）';
-            }
-            return mod.playPcm(res.pcm, res.sampleRate);
-          });
+          return mod
+            .synthesizeAsync(
+              curSampleText,
+              { lang: curSampleLang, voice: curVoiceId },
+              { sampleRate: 24000 }
+            )
+            .then(function (res) {
+              var dur =
+                typeof res.duration === 'number'
+                  ? res.duration
+                  : res.pcm && res.sampleRate
+                    ? res.pcm.length / res.sampleRate
+                    : 0;
+              var phoneCount =
+                res.groundTruth && Array.isArray(res.groundTruth.phones)
+                  ? res.groundTruth.phones.length
+                  : 0;
+              if (auditionStatus) {
+                auditionStatus.className = 'audition-status is-ok';
+                auditionStatus.textContent =
+                  '播放中 · ' +
+                  curVoiceId +
+                  ' · ' +
+                  res.sampleRate +
+                  ' Hz · ' +
+                  dur.toFixed(2) +
+                  ' s（' +
+                  phoneCount +
+                  ' 音素区间）';
+              }
+              return mod.playPcm(res.pcm, res.sampleRate);
+            });
         })
         .then(function () {
           if (auditionStatus) {
@@ -971,11 +987,14 @@
             auditionStatus.textContent = '试听完成 · 可切换任意音色或语料再次合成播放';
           }
         })
-        .catch(function () {
+        .catch(function (err) {
           if (auditionStatus) {
             auditionStatus.className = 'audition-status is-error';
-            auditionStatus.textContent =
-              '当前处于离线或网络受限环境，无法连接 esm.sh；请在本地安装 npm install klatt-lf-synth 体验完整合成。';
+            var msg = err && err.message ? String(err.message) : '';
+            auditionStatus.textContent = klattBrowserMod
+              ? '合成或播放失败：' + (msg || '请检查浏览器音频权限')
+              : '无法加载 CDN（esm.sh / jsDelivr）：' +
+                (msg || '请检查网络或本地执行 npm install klatt-lf-synth');
           }
         })
         .finally(function () {

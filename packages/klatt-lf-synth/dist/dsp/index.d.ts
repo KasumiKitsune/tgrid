@@ -1,11 +1,11 @@
 /**
- * klatt-lf-synth — Unified Klatt-LF Source-Tract Physical DSP Synthesis Kernel (v0.3.1)
+ * klatt-lf-synth — Unified Klatt-LF Source-Tract Physical DSP Synthesis Kernel (v0.4.1)
  *
  * Absorbs `chdh/klatt-syn` / `klsyn88` physical purity & same-mouth continuity onto
- * 4x-oversampled Fant LF biomechanics:
+ * streaming-block 4x-oversampled Fant LF biomechanics:
  *  1. Pitch-synchronous parameter latching (`periodBoundary`) across tilt, pole-zero,
  *     cascade (`F1..F6`), and parallel (`-F2..F6`) resonators with `klsyn88` / Fujisaki
- *     downward-jump energy conservation.
+ *     downward-jump energy conservation and silent-span fast-paths (`< 1e-11`).
  *  2. Zero post-cascade fixed biquad PeakEQ coloration, zero parallel comb branches,
  *     zero early-reflection comb echoes, and zero `12.7 ms` consonant slapback delay.
  *  3. Exact Klatt `LpFilter1(3000 Hz)` unity-DC dynamic spectral tilt + sample-rate-invariant

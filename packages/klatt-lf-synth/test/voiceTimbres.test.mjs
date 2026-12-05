@@ -351,7 +351,7 @@ function computeSpectralProfile(pcm, sr) {
 }
 
 /**
- * Compile a trilingual utterance for any of the 6 `PhoneticsVoice` personas without double-scaling:
+ * Compile a trilingual utterance for any of the 6 `PhoneticsVoice` profiles without double-scaling:
  *  - If the frontend already compiles all 6 voices natively (`plan.voice === voiceId` and `f0Ref`
  *    reflects `profile.f0Scale`), returns `direct` untouched.
  *  - Otherwise (when running against a base male/female frontend), applies the exact single-pass
@@ -414,7 +414,7 @@ function medianPositive(arr) {
   return pos.length % 2 !== 0 ? pos[mid] : 0.5 * (pos[mid - 1] + pos[mid]);
 }
 
-test('VOICE_PROFILES exposes 6 frozen anatomical personas with valid biomechanical bounds', () => {
+test('VOICE_PROFILES exposes 6 frozen anatomical vocal-tract profiles with valid biomechanical bounds', () => {
   assert.deepEqual(SUPPORTED_VOICES, [
     'female',
     'female_warm',

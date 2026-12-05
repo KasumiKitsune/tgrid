@@ -104,6 +104,12 @@ export function runBiquad(
   let z2 = 0.0;
   for (let i = 0; i < n; i++) {
     const x = input[i];
+    if (x === 0.0 && Math.abs(z1) < 1e-15 && Math.abs(z2) < 1e-15) {
+      z1 = 0.0;
+      z2 = 0.0;
+      y[i] = 0.0;
+      continue;
+    }
     const yi = b0 * x + z1;
     z1 = b1 * x - a1 * yi + z2;
     z2 = b2 * x - a2 * yi;
@@ -148,6 +154,7 @@ export function runKlattTiltFilter(
 ): Float64Array {
   const n = input.length;
   const y = out || new Float64Array(n);
+  if (n === 0) return y;
   const fRef = Math.min(3000.0, 0.44 * sr);
   const cosW = Math.cos((TWO_PI * fRef) / sr);
   const isConst = typeof tiltDbArr === 'number';
@@ -164,11 +171,25 @@ export function runKlattTiltFilter(
 
   let [a, b] = computeAB(isConst ? tiltDbArr : tiltDbArr[0]);
   let y1 = 0.0;
+  let dirtyIdx = -1;
+
   for (let i = 0; i < n; i++) {
-    if (!isConst && i > 0 && (!periodBoundary || periodBoundary[i] !== 0)) {
-      [a, b] = computeAB(tiltDbArr[i]);
+    const x = input[i];
+    const isBoundary = !isConst && i > 0 && (!periodBoundary || periodBoundary[i] !== 0);
+    if (x === 0.0 && Math.abs(y1) < 1e-11) {
+      y1 = 0.0;
+      y[i] = 0.0;
+      if (isBoundary) dirtyIdx = i;
+      continue;
     }
-    y1 = a * input[i] + b * y1;
+    if (isBoundary) {
+      [a, b] = computeAB(tiltDbArr[i]);
+      dirtyIdx = -1;
+    } else if (!isConst && dirtyIdx >= 0) {
+      [a, b] = computeAB(tiltDbArr[dirtyIdx]);
+      dirtyIdx = -1;
+    }
+    y1 = a * x + b * y1;
     y[i] = y1;
   }
   return y;
@@ -236,36 +257,55 @@ export function runNormalFormResonator(
     let pi = r * sw;
     let aCur = 1.0 - 2.0 * pr + r * r;
     let g = aCur / (pi + 1e-12);
+    let dirtyIdx = -1;
+
+    const updateCoeffsAt = (idx: number): void => {
+      const fNext = clamp(fIsNum ? fArr : fArr[idx], 110.0, maxF);
+      minBw = computeMinFleshBandwidth(fNext, nyqGuardStart, nyqGuardSpan);
+      const bwNext = clamp(bwIsNum ? bwArr : bwArr[idx], minBw, 2800.0);
+      const rNext = Math.exp(-piOverSr * bwNext);
+      const wNext = twoPiOverSr * fNext;
+      const cwNext = Math.cos(wNext);
+      const swNext = Math.sin(wNext);
+      const prNext = rNext * cwNext;
+      const piNext = rNext * swNext;
+      const aNext = 1.0 - 2.0 * prNext + rNext * rNext;
+
+      if (fNext < fCur * 0.94 && aCur > 1e-12 && (zr !== 0.0 || zi !== 0.0)) {
+        const eScale = clamp(Math.sqrt((aNext / aCur) / (0.94 * 0.94)), 0.4, 1.0);
+        zr *= eScale;
+        zi *= eScale;
+      }
+
+      fCur = fNext;
+      bwCur = bwNext;
+      r = rNext;
+      cw = cwNext;
+      sw = swNext;
+      pr = prNext;
+      pi = piNext;
+      aCur = aNext;
+      g = aCur / (pi + 1e-12);
+    };
 
     for (let i = 0; i < n; i++) {
-      if (i > 0 && periodBoundary[i] !== 0 && (!fIsNum || !bwIsNum)) {
-        const fNext = clamp(fIsNum ? fArr : fArr[i], 110.0, maxF);
-        minBw = computeMinFleshBandwidth(fNext, nyqGuardStart, nyqGuardSpan);
-        const bwNext = clamp(bwIsNum ? bwArr : bwArr[i], minBw, 2800.0);
-        const rNext = Math.exp(-piOverSr * bwNext);
-        const wNext = twoPiOverSr * fNext;
-        const cwNext = Math.cos(wNext);
-        const swNext = Math.sin(wNext);
-        const prNext = rNext * cwNext;
-        const piNext = rNext * swNext;
-        const aNext = 1.0 - 2.0 * prNext + rNext * rNext;
+      const xi = x[i];
+      const isUpd = i > 0 && periodBoundary[i] !== 0 && (!fIsNum || !bwIsNum);
 
-        // klsyn88 / Fujisaki energy-conserving state compensation on downward formant shift
-        if (fNext < fCur * 0.94 && aCur > 1e-12) {
-          const eScale = clamp(Math.sqrt((aNext / aCur) / (0.94 * 0.94)), 0.4, 1.0);
-          zr *= eScale;
-          zi *= eScale;
-        }
+      if (xi === 0.0 && zr * zr + zi * zi < 1e-22) {
+        zr = 0.0;
+        zi = 0.0;
+        out[i] = 0.0;
+        if (isUpd) dirtyIdx = i;
+        continue;
+      }
 
-        fCur = fNext;
-        bwCur = bwNext;
-        r = rNext;
-        cw = cwNext;
-        sw = swNext;
-        pr = prNext;
-        pi = piNext;
-        aCur = aNext;
-        g = aCur / (pi + 1e-12);
+      if (isUpd) {
+        updateCoeffsAt(i);
+        dirtyIdx = -1;
+      } else if (dirtyIdx >= 0) {
+        updateCoeffsAt(dirtyIdx);
+        dirtyIdx = -1;
       }
 
       if (useOpenMod && avArr[i] > 0.05) {
@@ -274,13 +314,13 @@ export function runNormalFormResonator(
         const prEff = rEff * cw;
         const piEff = rEff * sw;
         const gEff = (1.0 - 2.0 * prEff + rEff * rEff) / (piEff + 1e-12);
-        const nextZr = prEff * zr - piEff * zi + gEff * x[i];
+        const nextZr = prEff * zr - piEff * zi + gEff * xi;
         const nextZi = piEff * zr + prEff * zi;
         zr = nextZr;
         zi = nextZi;
         out[i] = zi;
       } else {
-        const nextZr = pr * zr - pi * zi + g * x[i];
+        const nextZr = pr * zr - pi * zi + g * xi;
         const nextZi = pi * zr + pr * zi;
         zr = nextZr;
         zi = nextZi;
@@ -291,7 +331,6 @@ export function runNormalFormResonator(
     return out;
   }
 
-  // Standard 1 ms hop-interpolated mode (for standalone calls without periodBoundary)
   const hop = Math.max(1, Math.round(sr * 0.001));
   let fPrev = clamp(fIsNum ? fArr : fArr[0], 110.0, maxF);
   const minBw0 = computeMinFleshBandwidth(fPrev, nyqGuardStart, nyqGuardSpan);
@@ -333,11 +372,12 @@ export function runNormalFormResonator(
 
     if (!useOpenMod) {
       for (let i = segStart; i < segEnd; i++) {
+        const xi = x[i];
         const pr = r * cw;
         const pi = r * sw;
         const poleModSq = pr * pr + pi * pi;
         const g = (1.0 - 2.0 * pr + poleModSq) / (pi + 1e-12);
-        const nextZr = pr * zr - pi * zi + g * x[i];
+        const nextZr = pr * zr - pi * zi + g * xi;
         const nextZi = pi * zr + pr * zi;
         zr = nextZr;
         zi = nextZi;
@@ -348,6 +388,7 @@ export function runNormalFormResonator(
       }
     } else {
       for (let i = segStart; i < segEnd; i++) {
+        const xi = x[i];
         let rEff = r;
         if (avArr[i] > 0.05) {
           const dm = clamp(cOpenConst * openEnv[i], 0.0, 0.45);
@@ -357,7 +398,7 @@ export function runNormalFormResonator(
         const pi = rEff * sw;
         const poleModSq = pr * pr + pi * pi;
         const g = (1.0 - 2.0 * pr + poleModSq) / (pi + 1e-12);
-        const nextZr = pr * zr - pi * zi + g * x[i];
+        const nextZr = pr * zr - pi * zi + g * xi;
         const nextZi = pi * zr + pr * zi;
         zr = nextZr;
         zi = nextZi;
@@ -378,12 +419,6 @@ export function runNormalFormResonator(
   return out;
 }
 
-/**
- * Klatt Exact-Cancellation Pole-Zero Branch (`FNP` + `FNZ`):
- * Uses matched Direct-Form II $z^{-1}$ pole and zero sections so when `fp === fz` and `bwp === bwz`
- * (`wNas === 0` or `wLat === 0`), $H(z) \equiv 1$ identically (`maxErr < 1e-12`), while bounding
- * combined Nyquist gain to `<= +6 dB` (`MAX_NYQ_GAIN = 2.0`).
- */
 export function runPoleZeroBranch(
   x: NumericSignal,
   fpArr: number | NumericSignal,
@@ -438,27 +473,44 @@ export function runPoleZeroBranch(
   let cur = calcCoeffs(0);
   let u1 = 0.0;
   let u2 = 0.0;
+  let dirtyIdx = -1;
   const allConst = fpIsNum && bwpIsNum && fzIsNum && bwzIsNum;
   const hop = Math.max(1, Math.round(sr * 0.001));
+  const writeUBuf = uBuf !== out && uBuf.length === n;
 
   for (let i = 0; i < n; i++) {
+    const xi = x[i];
+    let shouldUpdate = false;
     if (!allConst && i > 0) {
-      const shouldUpdate =
+      shouldUpdate =
         periodBoundary !== null && periodBoundary.length === n
           ? periodBoundary[i] !== 0
           : i % hop === 0;
-      if (shouldUpdate) {
-        const next = calcCoeffs(i);
-        if (next.fp < cur.fp * 0.94 && cur.ap > 1e-12) {
-          const eScale = clamp(Math.sqrt((next.ap / cur.ap) / (0.94 * 0.94)), 0.4, 1.0);
-          u1 *= eScale;
-          u2 *= eScale;
-        }
-        cur = next;
-      }
     }
-    const u0 = cur.ap * x[i] + cur.cp * u1 + cur.bp * u2;
-    uBuf[i] = u0;
+
+    if (xi === 0.0 && Math.abs(u1) < 1e-11 && Math.abs(u2) < 1e-11) {
+      u1 = 0.0;
+      u2 = 0.0;
+      if (writeUBuf) uBuf[i] = 0.0;
+      out[i] = 0.0;
+      if (shouldUpdate) dirtyIdx = i;
+      continue;
+    }
+
+    if (shouldUpdate || dirtyIdx >= 0) {
+      const updIdx = shouldUpdate ? i : dirtyIdx;
+      const next = calcCoeffs(updIdx);
+      if (next.fp < cur.fp * 0.94 && cur.ap > 1e-12 && (u1 !== 0.0 || u2 !== 0.0)) {
+        const eScale = clamp(Math.sqrt((next.ap / cur.ap) / (0.94 * 0.94)), 0.4, 1.0);
+        u1 *= eScale;
+        u2 *= eScale;
+      }
+      cur = next;
+      dirtyIdx = -1;
+    }
+
+    const u0 = cur.ap * xi + cur.cp * u1 + cur.bp * u2;
+    if (writeUBuf) uBuf[i] = u0;
     out[i] = (u0 + cur.c1 * u1 + cur.c2 * u2) / cur.norm;
     u2 = u1;
     u1 = u0;
@@ -467,12 +519,99 @@ export function runPoleZeroBranch(
   return out;
 }
 
-/**
- * Klatt `chdh/klatt-syn` Peak-Normalized Parallel Formant Resonator:
- * Applies `diffGain = sqrt(2 - 2 * cos(w))` compensation when driven by first-differenced
- * frication so parallel formants (`-F2, +F3, -F4, +F5, -F6`) track live speaker vocal-tract
- * formants with uniform peak gain and smooth phase continuity.
- */
+export function runWeightedPoleZeroInPlace(
+  sig: Float64Array,
+  weightArr: Float64Array,
+  anchorF: number,
+  anchorBW: number,
+  poleF: number,
+  poleBW: number,
+  zeroFArrOrConst: number | Float64Array,
+  zeroBW: number,
+  attenMul: number,
+  sr: number,
+  periodBoundary: Uint8Array | null
+): void {
+  const n = sig.length;
+  if (n === 0) return;
+  const maxF = 0.45 * sr;
+  const nyqGuardStart = 0.38 * sr;
+  const nyqGuardSpan = Math.max(1.0, maxF - nyqGuardStart);
+  const piOverSr = Math.PI / sr;
+  const twoPiOverSr = TWO_PI / sr;
+  const MAX_NYQ_GAIN = 2.0;
+  const zeroFIsNum = typeof zeroFArrOrConst === 'number';
+  const hop = Math.max(1, Math.round(sr * 0.001));
+
+  const calcCoeffs = (idx: number) => {
+    const w = weightArr[idx];
+    const zTarget = zeroFIsNum ? zeroFArrOrConst : zeroFArrOrConst[idx];
+    const fp = clamp(anchorF + w * (poleF - anchorF), 110.0, maxF);
+    const minBwp = computeMinFleshBandwidth(fp, nyqGuardStart, nyqGuardSpan);
+    const bwp = clamp(anchorBW + w * (poleBW - anchorBW), minBwp, 2800.0);
+    const fz = clamp(anchorF + w * (zTarget - anchorF), 110.0, maxF);
+    const minBwz = computeMinFleshBandwidth(fz, nyqGuardStart, nyqGuardSpan);
+    const bwz = clamp(anchorBW + w * (zeroBW - anchorBW), minBwz, 2800.0);
+
+    const rp = Math.exp(-piOverSr * bwp);
+    const cp = 2.0 * rp * Math.cos(twoPiOverSr * fp);
+    const bp = -rp * rp;
+    const ap = Math.max(1e-9, 1.0 - cp - bp);
+    const nyqPoleDen = Math.max(1e-6, 1.0 + cp - bp);
+    const poleNyqMag = ap / nyqPoleDen;
+
+    const rz = Math.exp(-piOverSr * bwz);
+    const c1 = -2.0 * rz * Math.cos(twoPiOverSr * fz);
+    const c2 = rz * rz;
+    const dcZeroMag = 1.0 + c1 + c2;
+    const nyqZeroMag = Math.max(1e-6, 1.0 - c1 + c2);
+    const minSafeNorm = (poleNyqMag * nyqZeroMag) / MAX_NYQ_GAIN;
+    const norm = Math.max(dcZeroMag, minSafeNorm, 1e-6);
+
+    return { fp, ap, cp, bp, c1, c2, norm };
+  };
+
+  let cur = calcCoeffs(0);
+  let u1 = 0.0;
+  let u2 = 0.0;
+  let dirtyIdx = -1;
+
+  for (let i = 0; i < n; i++) {
+    const xi = sig[i];
+    const shouldUpdate =
+      i > 0 &&
+      (periodBoundary !== null && periodBoundary.length === n
+        ? periodBoundary[i] !== 0
+        : i % hop === 0);
+
+    if (xi === 0.0 && Math.abs(u1) < 1e-11 && Math.abs(u2) < 1e-11) {
+      u1 = 0.0;
+      u2 = 0.0;
+      sig[i] = 0.0;
+      if (shouldUpdate) dirtyIdx = i;
+      continue;
+    }
+
+    if (shouldUpdate || dirtyIdx >= 0) {
+      const updIdx = shouldUpdate ? i : dirtyIdx;
+      const next = calcCoeffs(updIdx);
+      if (next.fp < cur.fp * 0.94 && cur.ap > 1e-12 && (u1 !== 0.0 || u2 !== 0.0)) {
+        const eScale = clamp(Math.sqrt((next.ap / cur.ap) / (0.94 * 0.94)), 0.4, 1.0);
+        u1 *= eScale;
+        u2 *= eScale;
+      }
+      cur = next;
+      dirtyIdx = -1;
+    }
+
+    const u0 = cur.ap * xi + cur.cp * u1 + cur.bp * u2;
+    const y0 = (u0 + cur.c1 * u1 + cur.c2 * u2) / cur.norm;
+    u2 = u1;
+    u1 = u0;
+    sig[i] = y0 * (1.0 - attenMul * weightArr[i]);
+  }
+}
+
 export function runKlattParallelResonator(
   xDiff: NumericSignal,
   fArr: number | NumericSignal,
@@ -498,8 +637,6 @@ export function runKlattParallelResonator(
     const w = twoPiOverSr * f;
     const c = 2.0 * r * Math.cos(w);
     const b = -r * r;
-    // Peak gain of 1 / (1 - c z^-1 - b z^-2) is ~ 1 / ((1 - r) * sin(w));
-    // divide by diffGain = sqrt(2 - 2*cos(w)) = 2*sin(w/2) as in chdh/klatt-syn
     const diffGain = Math.max(0.08, Math.sqrt(Math.max(1e-6, 2.0 - 2.0 * Math.cos(w))));
     const peakNorm = (1.0 - r) * Math.max(0.14, Math.sin(w));
     const a = (sign * peakNorm) / diffGain;
@@ -509,17 +646,31 @@ export function runKlattParallelResonator(
   let cur = calc(0);
   let y1 = 0.0;
   let y2 = 0.0;
+  let dirtyIdx = -1;
   const isConst = fIsNum && bwIsNum;
 
   for (let i = 0; i < n; i++) {
-    if (!isConst && i > 0) {
-      const upd =
-        periodBoundary !== null && periodBoundary.length === n
-          ? periodBoundary[i] !== 0
-          : i % hop === 0;
-      if (upd) cur = calc(i);
+    const xi = xDiff[i];
+    const upd =
+      !isConst &&
+      i > 0 &&
+      (periodBoundary !== null && periodBoundary.length === n
+        ? periodBoundary[i] !== 0
+        : i % hop === 0);
+
+    if (xi === 0.0 && Math.abs(y1) < 1e-11 && Math.abs(y2) < 1e-11) {
+      y1 = 0.0;
+      y2 = 0.0;
+      out[i] = 0.0;
+      if (upd) dirtyIdx = i;
+      continue;
     }
-    const y0 = cur.a * xDiff[i] + cur.c * y1 + cur.b * y2;
+
+    if (upd || dirtyIdx >= 0) {
+      cur = calc(upd ? i : dirtyIdx);
+      dirtyIdx = -1;
+    }
+    const y0 = cur.a * xi + cur.c * y1 + cur.b * y2;
     y2 = y1;
     y1 = y0;
     out[i] = y0;

@@ -345,7 +345,7 @@ describe('Mandarin Segmental Naturalness, Prosodic Elasticity & 6-Voice Persona 
     }
   });
 
-  it('wires all 6 human personas via resolveVoiceProfile with non-uniform formant/bandwidth scaling and 100% female/male compatibility', () => {
+  it('wires all 6 vocal-tract profiles via resolveVoiceProfile with non-uniform formant/bandwidth scaling and 100% female/male compatibility', () => {
     installHanziResolver();
     assert.equal(SUPPORTED_VOICES.length, 6);
     assert.equal(resolveVoiceProfile(undefined).id, 'female');
@@ -416,7 +416,7 @@ describe('Mandarin Segmental Naturalness, Prosodic Elasticity & 6-Voice Persona 
     assert.ok((kMaleDeep.f2 ?? 0) < (kMale.f2 ?? 0) && (kMale.f2 ?? 0) < (kMaleBright.f2 ?? 0));
     assert.ok((kMaleDeep.bw2 ?? 0) > (kMale.bw2 ?? 0) && (kMale.bw2 ?? 0) > (kMaleBright.bw2 ?? 0));
 
-    // Verify synthesized curves preserve F2 ordering across all 6 personas
+    // Verify synthesized curves preserve F2 ordering across all 6 vocal-tract profiles
     const f2Mean = (v) => meanCurve(synthByVoice[v].curves, 'f2', haoVowel.xmin + 0.02, haoVowel.xmax - 0.02);
     assert.ok(f2Mean('male_deep') < f2Mean('male') && f2Mean('male') < f2Mean('male_bright'));
     assert.ok(f2Mean('female_warm') < f2Mean('female') && f2Mean('female') < f2Mean('female_bright'));

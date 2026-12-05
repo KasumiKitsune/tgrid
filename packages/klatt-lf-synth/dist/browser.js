@@ -272,6 +272,7 @@ function runMainThreadAsync(input, overrides, options) {
                     sampleRate: options.sampleRate ?? 24000,
                     oversample: options.oversample ?? 4,
                     principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+                    maxDurationSec: options.maxDurationSec,
                 });
                 resolve({
                     ...synth,
@@ -295,6 +296,7 @@ export function synthesizeAsync(input, overrides = {}, options = {}) {
         sampleRate: options.sampleRate ?? 24000,
         oversample: options.oversample ?? 4,
         principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+        maxDurationSec: options.maxDurationSec,
     };
     // Schedule via macrotask yield (~15-60ms pure JS) to avoid Worker serialization
     // stalls in constrained browser runtimes while preserving main-thread responsiveness.
@@ -327,6 +329,9 @@ export function singAsync(score, options = {}) {
                     'rdBias',
                     'noiseFloorDb',
                     'seed',
+                    'leadSilenceSec',
+                    'tailSilenceSec',
+                    'autoDynamics',
                 ]) {
                     if (options[key] !== undefined) {
                         overrides[key] = options[key];

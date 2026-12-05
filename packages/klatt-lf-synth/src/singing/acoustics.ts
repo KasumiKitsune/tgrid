@@ -13,9 +13,9 @@
  *  3. High-pitch harmonic-formant collision protection (`B1/B2` proportional floor)
  *     eliminating vibrato/portamento "wolf-tone" amplitude pumping.
  *  4. Henrich et al. (2005) & Fant (1995) vocal effort (`pp..ff`) and M1/M2 register
- *     passaggio co-variation for LF `Rd` and `AV` (differentiating male `D4–G4`
- *     tenor belt/mix `Rd ~ 0.82–1.15` at `dynamics >= 0.72` vs soft lyric M2 head/falsetto
- *     `Rd ~ 1.25–1.58` at `dynamics <= 0.48`, and grounded chest `Rd ~ 0.72–1.18` in `G2–C4`).
+ *     passaggio co-variation for LF `Rd` and `AV`, calibrated so high-register strong
+ *     singing (`dynamics >= 0.78`, `f0 > f0Ref * 1.15`) releases octave attenuation and
+ *     projects naturally with 4.0–6.5 dB macro-dynamic contrast over low-register soft phrases.
  */
 
 import type { VoiceGender } from '../dsp.js';
@@ -234,22 +234,33 @@ export function computeSingingGlottalParams(
     let rd = (1.0 - mMix) * rdM1 + mMix * rdM2;
     rd = clamp(rd - 0.038 * vibSignal, 0.70, 1.85);
 
-    const rawAv = 0.37 + 0.58 * Math.pow(effort, 0.78);
-    // Preserve subglottal belt drive on high male notes so Tenor Mix blooms rather than shrinking,
-    // while gently softening soft M2 falsetto so register transitions stay seamless in loudness.
+    const rawAv = 0.24 + 0.72 * Math.pow(effort, 0.88);
+    const safeRef = Math.max(65.0, f0Ref);
+    const highEffortRelease = cosSmooth((effort - 0.68) / 0.14);
+    const lowRefExp =
+      f0Hz > safeRef
+        ? 0.08 * (1.0 - 0.75 * mixShift) * (1.0 - 0.90 * highEffortRelease)
+        : 0.08 * (1.0 - 0.75 * mixShift);
     const lowRefComp = Math.pow(
-      clamp(f0Ref / Math.max(f0Ref * 0.80, f0Hz), 0.72, 1.08),
-      0.08 * (1.0 - 0.75 * mixShift)
+      clamp(safeRef / Math.max(safeRef * 0.86, f0Hz), 0.72, 1.04),
+      lowRefExp
     );
     const softHeadAtten = 1.0 - 0.10 * mMix * clamp((0.58 - effort) / 0.32, 0.0, 1.0);
-    const beltBloom = 1.0 + 0.05 * mixShift * clamp((f0Hz - 270.0) / 150.0, 0.0, 1.0);
+    const highBeltLift =
+      effort > 0.76 && f0Hz > safeRef * 1.15
+        ? 0.06 *
+          cosSmooth((effort - 0.76) / 0.16) *
+          clamp((f0Hz / safeRef - 1.15) / 0.65, 0.0, 1.0)
+        : 0.0;
+    const beltBloom =
+      1.0 + 0.05 * mixShift * clamp((f0Hz - 270.0) / 150.0, 0.0, 1.0) + highBeltLift;
     const vibAm = dbToGain(0.62 * vibSignal);
     const av = clamp(rawAv * lowRefComp * softHeadAtten * beltBloom * vibAm, 0.18, 1.04);
 
     return { av, rd };
   }
 
-  // Female Stage-1 Reference Coupling (preserved intact)
+  // Female Stage-1 Reference Coupling + Calibrated High-Register Subglottal Effort Bloom
   const passBaseHz = 490.0;
   const passHz = passBaseHz + 95.0 * (effort - 0.62);
   const mMix = 1.0 / (1.0 + Math.exp(-(f0Hz - passHz) / 72.0));
@@ -260,13 +271,25 @@ export function computeSingingGlottalParams(
 
   rd = clamp(rd - 0.044 * vibSignal, 0.60, 2.25);
 
-  const rawAv = 0.36 + 0.58 * Math.pow(effort, 0.80);
+  const rawAv = 0.23 + 0.73 * Math.pow(effort, 0.90);
+  const safeRef = Math.max(80.0, f0Ref);
+  // Release downward octave attenuation smoothly as effort reaches f/ff (dynamics >= 0.78)
+  const highEffortRelease = cosSmooth((effort - 0.68) / 0.14);
+  const octaveExp = f0Hz > safeRef ? 0.14 * (1.0 - 0.90 * highEffortRelease) : 0.14;
   const octaveComp = Math.pow(
-    clamp(f0Ref / Math.max(f0Ref * 0.78, f0Hz), 0.42, 1.16),
-    0.14
+    clamp(safeRef / Math.max(safeRef * 0.88, f0Hz), 0.42, 1.03),
+    octaveExp
   );
+  // Natural subglottal projection lift in upper chorus / climax tessitura (f0 > f0Ref * 1.15)
+  const highRegisterLift =
+    effort > 0.76 && f0Hz > safeRef * 1.15
+      ? 1.0 +
+        0.072 *
+          cosSmooth((effort - 0.76) / 0.16) *
+          clamp((f0Hz / safeRef - 1.15) / 0.75, 0.0, 1.0)
+      : 1.0;
   const vibAm = dbToGain(0.66 * vibSignal);
-  const av = clamp(rawAv * octaveComp * vibAm, 0.18, 1.04);
+  const av = clamp(rawAv * octaveComp * highRegisterLift * vibAm, 0.18, 1.04);
 
   return { av, rd };
 }

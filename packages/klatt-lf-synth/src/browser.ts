@@ -342,6 +342,7 @@ function runMainThreadAsync(
   overrides: MultilingualCompileOverrides,
   options: Required<Pick<SynthesizePlanOptions, 'sampleRate' | 'oversample'>> & {
     principles: typeof DEFAULT_PRINCIPLES;
+    maxDurationSec?: number;
   }
 ): Promise<AsyncSynthesisResult> {
   return new Promise<AsyncSynthesisResult>((resolve, reject) => {
@@ -352,6 +353,7 @@ function runMainThreadAsync(
           sampleRate: options.sampleRate ?? 24000,
           oversample: options.oversample ?? 4,
           principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+          maxDurationSec: options.maxDurationSec,
         });
         resolve({
           ...synth,
@@ -379,6 +381,7 @@ export function synthesizeAsync(
     sampleRate: options.sampleRate ?? 24000,
     oversample: options.oversample ?? 4,
     principles: { ...DEFAULT_PRINCIPLES, ...(options.principles || {}) },
+    maxDurationSec: options.maxDurationSec,
   };
 
   // Schedule via macrotask yield (~15-60ms pure JS) to avoid Worker serialization
@@ -422,6 +425,9 @@ export function singAsync(
           'rdBias',
           'noiseFloorDb',
           'seed',
+          'leadSilenceSec',
+          'tailSilenceSec',
+    'autoDynamics',
         ] as const) {
           if (options[key] !== undefined) {
             overrides[key] = options[key];

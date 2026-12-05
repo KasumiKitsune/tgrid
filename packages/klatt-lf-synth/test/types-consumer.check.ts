@@ -1,5 +1,5 @@
 /**
- * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.4.0`
+ * Consumer Type-Check Verification Suite for `klatt-lf-synth@0.4.1`
  *
  * Verified via `tsc -p tsconfig.check.json --noEmit` with strict mode, NodeNext
  * module resolution, and `verbatimModuleSyntax: true` across all 15 public subpaths.
@@ -464,3 +464,10 @@ export async function verifyPublicApiTypes(): Promise<void> {
   // @ts-expect-error presets are decoupled from /frontends descriptor in v0.2.0+
   void enFe.presets;
 }
+
+// v0.4.1 zero-offset alignment & Japanese single-note moraic split type check
+const _v041Aligned = sing(
+  '@bpm 154\n@lang ja\n@leadsilence 0\n@tailsilence 0.16\nD4/0.5:せん F4/0.5:ぼん G4/0.75:ざ G4/0.75:く A4/2:ら',
+  { leadSilenceSec: 0, tailSilenceSec: 0.16, autoDynamics: true, voice: 'female_bright', style: 'pop' }
+);
+void _v041Aligned;

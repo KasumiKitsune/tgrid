@@ -17,7 +17,7 @@ export declare function parsePitchToMidi(pitch: string | number | null | undefin
  *
  * Supported syntax:
  * ```text
- * @bpm 88 @lang zh @voice female @style pop @tonemode ornamental @key Eb4 @transpose 0
+ * @bpm 88 @lang zh @voice female @style pop @tonemode ornamental @key Eb4 @transpose 0 @leadsilence 0 @autodynamics on
  * 3/1 好  3/0.5 一  5/0.5 朵  6/0.5 美  1'/0.5 丽  1'/0.5 的  6/0.5 茉  5/1 莉  5/0.5 -  6/0.5 -  5/1 花
  * 0/0.5 换气
  * ```

@@ -15,7 +15,7 @@ function walkFiles(dir, out = []) {
   return out;
 }
 
-test('v0.4.0 package.json exports, .js/.d.ts symbol parity across 15 subpaths, /presets decoupling, and zero host residue', async () => {
+test('v0.4.1 package.json exports, .js/.d.ts symbol parity across 15 subpaths, /presets decoupling, and zero host residue', async () => {
   assert.equal(existsSync(path.join(pkgRoot, 'node_modules')), false, 'Package directory must not contain node_modules');
   assert.equal(existsSync(path.join(pkgRoot, 'LICENSE')), true, 'LICENSE must exist');
   assert.equal(existsSync(path.join(pkgRoot, 'README.md')), true, 'README.md must exist');
@@ -29,7 +29,7 @@ test('v0.4.0 package.json exports, .js/.d.ts symbol parity across 15 subpaths, /
 
   const pkgJson = JSON.parse(readFileSync(path.join(pkgRoot, 'package.json'), 'utf8'));
   assert.equal(pkgJson.name, 'klatt-lf-synth');
-  assert.equal(pkgJson.version, '0.4.0');
+  assert.equal(pkgJson.version, '0.4.1');
   assert.equal(pkgJson.type, 'module');
   assert.equal(pkgJson.sideEffects, false);
   assert.equal(pkgJson.peerDependencies?.['pinyin-pro'], '^3.0.0');

@@ -330,7 +330,7 @@ describe('Diagnostic Sample Audit Regression Suite (CN1..3, JP1..3, EN1..3, MIX1
     );
   });
 
-  it('verifies native inline code-switching on MIX1 & MIX2 across all 6 voice personas', () => {
+  it('verifies native inline code-switching on MIX1 & MIX2 across all 6 vocal-tract profiles', () => {
     for (const voice of SUPPORTED_VOICES) {
       const mix1 = synthesize(BENCHMARK_PROBES.MIX1, { voice, sampleRate: 24000 });
       const mix2 = synthesize(BENCHMARK_PROBES.MIX2, { voice, sampleRate: 24000 });

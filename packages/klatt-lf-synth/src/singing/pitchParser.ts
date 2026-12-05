@@ -153,7 +153,7 @@ function parseBracketNoteAttrs(attrText: string): ParsedInlineBracketAttrs {
  *
  * Supported syntax:
  * ```text
- * @bpm 88 @lang zh @voice female @style pop @tonemode ornamental @key Eb4 @transpose 0
+ * @bpm 88 @lang zh @voice female @style pop @tonemode ornamental @key Eb4 @transpose 0 @leadsilence 0 @autodynamics on
  * 3/1 好  3/0.5 一  5/0.5 朵  6/0.5 美  1'/0.5 丽  1'/0.5 的  6/0.5 茉  5/1 莉  5/0.5 -  6/0.5 -  5/1 花
  * 0/0.5 换气
  * ```
@@ -175,8 +175,11 @@ export function parseSingingDsl(dsl: string): VocalScore {
   let style: SingingStyle = 'pop';
   let toneMode: MandarinSingingToneMode = 'neutral';
   let f1Tracking = true;
+  let autoDynamics: boolean | undefined;
   let transposeSemitones = 0;
   let keyBaseMidi = 60; // C4 default for Jianpu
+  let leadSilenceSec: number | undefined;
+  let tailSilenceSec: number | undefined;
 
   const tokens: string[] = [];
   for (const line of cleanedLines) {
@@ -248,6 +251,43 @@ export function parseSingingDsl(dsl: string): VocalScore {
       if (directive === 'f1track' || directive === 'f1tracking') {
         const vLow = val.toLowerCase();
         f1Tracking = !(vLow === 'false' || vLow === 'off' || vLow === '0');
+        i += 2;
+        continue;
+      }
+      if (
+        (directive === 'autodynamics' ||
+          directive === 'auto-dynamics' ||
+          directive === 'autodyn') &&
+        val !== ''
+      ) {
+        const vLow = val.toLowerCase();
+        autoDynamics = !(vLow === 'false' || vLow === 'off' || vLow === '0' || vLow === 'no');
+        i += 2;
+        continue;
+      }
+      if (
+        (directive === 'leadsilence' ||
+          directive === 'lead-silence' ||
+          directive === 'leadsilencesec') &&
+        val !== ''
+      ) {
+        const ls = Number(val);
+        if (Number.isFinite(ls) && ls >= 0 && ls <= 10) {
+          leadSilenceSec = ls;
+        }
+        i += 2;
+        continue;
+      }
+      if (
+        (directive === 'tailsilence' ||
+          directive === 'tail-silence' ||
+          directive === 'tailsilencesec') &&
+        val !== ''
+      ) {
+        const ts = Number(val);
+        if (Number.isFinite(ts) && ts >= 0 && ts <= 10) {
+          tailSilenceSec = ts;
+        }
         i += 2;
         continue;
       }
@@ -392,7 +432,7 @@ export function parseSingingDsl(dsl: string): VocalScore {
     i++;
   }
 
-  return {
+  const outScore: VocalScore = {
     bpm,
     lang,
     voice,
@@ -402,4 +442,8 @@ export function parseSingingDsl(dsl: string): VocalScore {
     transposeSemitones,
     notes,
   };
+  if (autoDynamics !== undefined) outScore.autoDynamics = autoDynamics;
+  if (leadSilenceSec !== undefined) outScore.leadSilenceSec = leadSilenceSec;
+  if (tailSilenceSec !== undefined) outScore.tailSilenceSec = tailSilenceSec;
+  return outScore;
 }

@@ -78,7 +78,7 @@ test('klatt-lf-synth/presets/singing metadata, immutability, lookup helpers, and
   assert.equal(getSingingPresetById('non_existent_id'), undefined);
   assert.equal(getSingingPresetById(''), undefined);
 
-  // Must cover all 6 built-in biomechanical voice personas, 3 styles, and 4 categories
+  // Must cover all 6 built-in biomechanical vocal-tract profiles, 3 styles, and 4 categories
   assert.deepEqual(
     [...voices].sort(),
     ['female', 'female_bright', 'female_warm', 'male', 'male_bright', 'male_deep']

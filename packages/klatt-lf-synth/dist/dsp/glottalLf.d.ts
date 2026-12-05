@@ -1,5 +1,6 @@
 /**
- * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & 4x Oversampled Fant LF Glottal Source
+ * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & Streaming-Block
+ * 4x Oversampled Fant LF Glottal Source with Silent-Span Fast-Path
  */
 import type { GlottalSourceOutput, GlottalSourceParams } from './types.js';
 export declare function createPrng(seed?: number): () => number;
@@ -16,6 +17,7 @@ export declare class LpNoiseSource {
     private y1;
     constructor(sr: number, seed?: number);
     next(): number;
+    resetState(): void;
     fill(out: Float64Array): Float64Array;
 }
 export interface LfCycleParams {

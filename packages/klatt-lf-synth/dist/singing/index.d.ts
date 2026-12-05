@@ -9,6 +9,6 @@ export { detectSingingLanguage, resolveEnglishNoteLyrics, applyEnglishCrossBeatL
 export { SINGING_POLYPHONE_PHRASES, SINGING_HANZI_PINYIN, computeErhuaSingingSplit, decomposeMandarinSingingSyllable, resolveMandarinSingingLyrics, type MandarinSingingSyllableDecomp, type ResolvedMandarinSingingNote, type ErhuaSingingDurationSplit, } from './mandarinSinging.js';
 export { buildSmoothDynamicsContour, buildSingingPitchContour, type OnsetPitchCategory, type PitchModelNoteSpec, type PitchSampleAtTime, type CompiledPitchContour, } from './pitchModel.js';
 export { compileSingingScore } from './compiler.js';
-export declare const MAX_SING_DURATION_SEC = 120;
+export declare const MAX_SING_DURATION_SEC = 600;
 export declare function sing(input: SingingScoreInput, options?: SingOptions): SingResult;
 export declare function singToWav(input: SingingScoreInput, options?: SingToWavOptions): SingToWavResult;

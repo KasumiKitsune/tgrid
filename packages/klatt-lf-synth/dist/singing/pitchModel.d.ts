@@ -4,13 +4,16 @@
  * Implements:
  *  1. Unified 2nd-order spring-damper pitch trajectory in log-F0 (cents) combining
  *     Fujisaki S-curve legato transitions with Saitou, Unoki & Akagi (2005)
- *     Preparation (reverse pre-jump dip) and Overshoot (adaptive damping ratio so
- *     both 2nd-steps and octave leaps settle within +10..+26 cents).
- *  2. Anticipatory pitch command lead (`38–65 ms` before musical beat) so F0 reaches
- *     the target pitch corridor right as the vowel onset (P-Center) blooms on the beat.
+ *     Preparation (reverse pre-jump dip, gated by both preceding and target note durations)
+ *     and Overshoot (adaptive damping ratio on sustained notes + inverse-duration stiffness
+ *     and near-critical damping protection across `< 260 ms` eighth/sixteenth subdivisions).
+ *  2. Post-rest / post-breath pre-utterance F0 anchoring: shifts silent pitch-state reset
+ *     into the preceding rest/breath gap (`<= 160 ms` before `beatTime`, or `t = 0` for the
+ *     initial note) so voiced pre-utterance consonants never slide from stale pre-rest F0.
  *  3. Same-pitch re-articulation micro-contours (Houde & Hillenbrand soft glottal dip
- *     on repeated vowels, aerodynamic +16 cent voiceless onset perturbation, -14 cent
- *     voiced sonorant scoop) eliminating "stuck single note" machine artifacts.
+ *     on repeated vowels, physiological high-register / upward-leap ceiling on voiceless onset
+ *     perturbation, -14 cent voiced sonorant scoop) eliminating "stuck single note" artifacts
+ *     and high-soprano (`D5–E5`) systematic sharp bias.
  *  4. Classical/Folk Mandarin `toneMode: 'ornamental'` ("依字行腔" & "倒字" compensation):
  *     - Melisma-span total duration awareness (`syllableSpanDur >= 0.20s`, head `noteDur >= 0.14s`,
  *       never re-triggered on tied `-` melisma notes).
@@ -55,10 +58,5 @@ export interface CompiledPitchContour {
     rdDeltaArr: Float64Array;
     sampleAt(t: number): PitchSampleAtTime;
 }
-/**
- * Build a C^1-smooth subglottal dynamics trajectory across the score, eliminating
- * stair-step amplitude/register jumps across adjacent notes with differing `dynamics`
- * (e.g. `0.45 -> 0.85` crescendo) and adding subtle *messa di voce* breath arches on long spans.
- */
 export declare function buildSmoothDynamicsContour(notes: readonly PitchModelNoteSpec[], totalDuration: number, dt?: number): Float64Array;
 export declare function buildSingingPitchContour(notes: readonly PitchModelNoteSpec[], totalDuration: number, style: SingingStyle, globalVibrato: boolean | Partial<VibratoConfig> | undefined, toneMode: MandarinSingingToneMode, seed?: number, gender?: VoiceGender): CompiledPitchContour;

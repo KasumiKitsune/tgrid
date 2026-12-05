@@ -4,13 +4,16 @@
  * Implements:
  *  1. Unified 2nd-order spring-damper pitch trajectory in log-F0 (cents) combining
  *     Fujisaki S-curve legato transitions with Saitou, Unoki & Akagi (2005)
- *     Preparation (reverse pre-jump dip) and Overshoot (adaptive damping ratio so
- *     both 2nd-steps and octave leaps settle within +10..+26 cents).
- *  2. Anticipatory pitch command lead (`38–65 ms` before musical beat) so F0 reaches
- *     the target pitch corridor right as the vowel onset (P-Center) blooms on the beat.
+ *     Preparation (reverse pre-jump dip, gated by both preceding and target note durations)
+ *     and Overshoot (adaptive damping ratio on sustained notes + inverse-duration stiffness
+ *     and near-critical damping protection across `< 260 ms` eighth/sixteenth subdivisions).
+ *  2. Post-rest / post-breath pre-utterance F0 anchoring: shifts silent pitch-state reset
+ *     into the preceding rest/breath gap (`<= 160 ms` before `beatTime`, or `t = 0` for the
+ *     initial note) so voiced pre-utterance consonants never slide from stale pre-rest F0.
  *  3. Same-pitch re-articulation micro-contours (Houde & Hillenbrand soft glottal dip
- *     on repeated vowels, aerodynamic +16 cent voiceless onset perturbation, -14 cent
- *     voiced sonorant scoop) eliminating "stuck single note" machine artifacts.
+ *     on repeated vowels, physiological high-register / upward-leap ceiling on voiceless onset
+ *     perturbation, -14 cent voiced sonorant scoop) eliminating "stuck single note" artifacts
+ *     and high-soprano (`D5–E5`) systematic sharp bias.
  *  4. Classical/Folk Mandarin `toneMode: 'ornamental'` ("依字行腔" & "倒字" compensation):
  *     - Melisma-span total duration awareness (`syllableSpanDur >= 0.20s`, head `noteDur >= 0.14s`,
  *       never re-triggered on tied `-` melisma notes).
@@ -82,9 +85,6 @@ function resolveVibratoConfig(style, gender, globalCfg, noteCfg) {
         fadeOutSec: clamp(merged.fadeOutSec, 0.03, 0.4),
     };
 }
-/**
- * Compute per-note syllable/melisma span metadata (`syllableSpanDur`, `spanEndsAtRest`, `nextSyllableMidi`).
- */
 function buildSyllableSpanMetadata(notes) {
     const out = new Array(notes.length).fill(null);
     let i = 0;
@@ -121,11 +121,6 @@ function buildSyllableSpanMetadata(notes) {
     }
     return out;
 }
-/**
- * Build a C^1-smooth subglottal dynamics trajectory across the score, eliminating
- * stair-step amplitude/register jumps across adjacent notes with differing `dynamics`
- * (e.g. `0.45 -> 0.85` crescendo) and adding subtle *messa di voce* breath arches on long spans.
- */
 export function buildSmoothDynamicsContour(notes, totalDuration, dt = 0.002) {
     const n = Math.max(8, Math.ceil(totalDuration / dt) + 2);
     const targetArr = new Float64Array(n);
@@ -136,7 +131,6 @@ export function buildSmoothDynamicsContour(notes, totalDuration, dt = 0.002) {
     }
     const firstDyn = pitchedIndices.length > 0 ? clamp(notes[pitchedIndices[0]].dynamics ?? 0.72, 0.08, 1.0) : 0.72;
     targetArr.fill(firstDyn);
-    // Fill baseline per-note dynamics across [beatTime, endTime] (holding across short rests for smooth onset)
     let heldDyn = firstDyn;
     let noteCursor = 0;
     for (let k = 0; k < n; k++) {
@@ -156,7 +150,6 @@ export function buildSmoothDynamicsContour(notes, totalDuration, dt = 0.002) {
         }
         targetArr[k] = heldDyn;
     }
-    // Apply wide raised-cosine crescendo/decrescendo ramps across connected pitched notes
     for (let i = 1; i < notes.length; i++) {
         const prev = notes[i - 1];
         const cur = notes[i];
@@ -186,7 +179,6 @@ export function buildSmoothDynamicsContour(notes, totalDuration, dt = 0.002) {
             targetArr[k] = d0 + (d1 - d0) * cosWindow(u);
         }
     }
-    // Coalesce sustained syllable/melisma spans for gentle *messa di voce* respiratory micro-swell
     const breathSpans = [];
     for (let i = 0; i < notes.length; i++) {
         const nt = notes[i];
@@ -220,7 +212,6 @@ export function buildSmoothDynamicsContour(notes, totalDuration, dt = 0.002) {
             targetArr[k] = clamp(targetArr[k] + arch + phraseTailSoften, 0.08, 1.0);
         }
     }
-    // Zero-phase forward-backward 1st-order respiratory smoothing (tau = 28 ms)
     const out = new Float64Array(n);
     const alpha = 1.0 - Math.exp(-dt / 0.028);
     let s = targetArr[0];
@@ -242,21 +233,21 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
     const vibArr = new Float64Array(n);
     const rdDeltaArr = new Float64Array(n);
     const dynamicsArr = buildSmoothDynamicsContour(notes, totalDuration, dt);
-    // Find first pitched note to anchor initial cents
     const firstPitched = notes.find((nt) => nt.midi !== null);
     const defaultCents = firstPitched && firstPitched.midi !== null ? midiToCents(firstPitched.midi) : 0.0;
     const spanMetaList = buildSyllableSpanMetadata(notes);
-    // 1. Build pitch transition & ornamental inflection command schedule
     const cmds = [];
     let prevMidi = null;
+    let prevPitchedEndTime = null;
     let prevWasRest = true;
     let prevNoteDur = 0.5;
     let prevWasOrnamental = false;
     for (let i = 0; i < notes.length; i++) {
         const nt = notes[i];
-        const noteDur = Math.max(0.04, nt.endTime - nt.beatTime);
+        const rawRestSpan = nt.endTime - nt.beatTime;
+        const noteDur = Math.max(0.04, rawRestSpan);
         if (nt.midi === null) {
-            if (noteDur >= 0.065) {
+            if (rawRestSpan >= 0.035) {
                 prevWasRest = true;
             }
             prevNoteDur = noteDur;
@@ -265,7 +256,7 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
         }
         const span = spanMetaList[i];
         const targetCents = midiToCents(nt.midi);
-        const prevCents = prevMidi !== null ? midiToCents(prevMidi) : targetCents;
+        const prevCents = prevMidi !== null && !prevWasRest ? midiToCents(prevMidi) : targetCents;
         const deltaCents = prevWasRest ? 0.0 : targetCents - prevCents;
         const absJump = Math.abs(deltaCents);
         const samePitchRepeat = !prevWasRest && absJump < 8.0 && !nt.isMelisma;
@@ -276,11 +267,18 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 : toneMode === 'ornamental';
         const explicitSigh = nt.sigh !== undefined ? nt.sigh : span.headSigh;
         const protectCorePillar = toneMode === 'ornamental' || wantOrnament || prevWasOrnamental;
-        // Anticipatory pitch command lead before beat (protects preceding note's [35%..78%] core pillar in ornamental mode)
         const rawLead = nt.portamento ? 0.066 : style === 'ballad' ? 0.046 : 0.038;
         const maxPrevRatio = protectCorePillar ? 0.16 : 0.34;
-        let leadSec = prevWasRest ? 0.0 : Math.min(rawLead, prevNoteDur * maxPrevRatio);
-        // Base 2nd-order natural frequency & adaptive damping ratio
+        let shortPrevLeadCap = Infinity;
+        if (prevNoteDur < 0.22) {
+            const uPrev = prevNoteDur <= 0.12 ? 0.0 : cosWindow((prevNoteDur - 0.12) / 0.10);
+            const effMaxPrevRatio = 0.14 + (maxPrevRatio - 0.14) * uPrev;
+            const effAbsLeadCap = 0.014 + (rawLead - 0.014) * uPrev;
+            shortPrevLeadCap = Math.min(effAbsLeadCap, prevNoteDur * effMaxPrevRatio);
+        }
+        let leadSec = prevWasRest
+            ? 0.0
+            : Math.min(rawLead, prevNoteDur * maxPrevRatio, shortPrevLeadCap);
         let omega = nt.portamento
             ? 20.5
             : style === 'ballad'
@@ -291,21 +289,30 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             : style === 'ballad'
                 ? 0.78
                 : clamp(0.63 + 0.00028 * Math.max(0.0, absJump - 220.0), 0.63, 0.85);
-        // Saitou Preparation (reverse anticipation dip before >=1.5-semitone leaps)
+        // High-register cricothyroid tension damping (`midi >= 70 .. 76`) on upward approaches
+        const uHighMidi = cosWindow(clamp((nt.midi - 70.0) / 6.0, 0.0, 1.0));
+        if (!prevWasRest && !nt.portamento && deltaCents > 0.0 && uHighMidi > 0.0) {
+            zeta = clamp(zeta + 0.11 * uHighMidi, 0.63, 0.92);
+        }
         let prepAmpCents = 0.0;
         let prepDurAllowed = protectCorePillar
             ? Math.min(0.048, prevNoteDur * 0.05)
             : Math.min(0.095, prevNoteDur * 0.38);
         const minPrevForPrep = protectCorePillar ? 0.36 : 0.24;
-        if (!prevWasRest && !nt.portamento && absJump >= 140.0 && prevNoteDur >= minPrevForPrep) {
-            prepAmpCents = -Math.sign(deltaCents) * Math.min(protectCorePillar ? 14.0 : 20.0, 0.075 * absJump);
+        const targetPrepScale = noteDur < 0.16 ? 0.0 : noteDur < 0.24 ? (noteDur - 0.16) / 0.08 : 1.0;
+        if (!prevWasRest &&
+            !nt.portamento &&
+            absJump >= 140.0 &&
+            prevNoteDur >= minPrevForPrep &&
+            targetPrepScale > 0.0) {
+            prepAmpCents =
+                -Math.sign(deltaCents) *
+                    Math.min(protectCorePillar ? 14.0 : 20.0, 0.075 * absJump) *
+                    targetPrepScale;
         }
         else {
             prepDurAllowed = 0.0;
         }
-        // Mandarin "依字行腔" (toneMode === 'ornamental' or per-note ornament: true)
-        // Engages on syllable head when syllableSpanDur >= 0.20s and head noteDur >= 0.14s;
-        // NEVER re-triggers on subsequent tied `isMelisma` notes!
         let ornKind = 'none';
         let ornCents = 0.0;
         let ornDur = 0.0;
@@ -323,7 +330,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             noteDur >= 0.14;
         if (canOrnamentOnset) {
             if (lexTone === 1) {
-                // T1 (55 阴平 — 平起稳立): zero lower scoop, crisp level damping (+0.06 zeta)
                 ornKind = 't1';
                 ornCents = 0.0;
                 ornDur = Math.min(0.040, noteDur * 0.24);
@@ -337,19 +343,15 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 onsetRdDur = ornDur;
             }
             else if (lexTone === 2) {
-                // T2 (35 阳平 — 低起挑腔): lower grace scoop recovering smoothly via raised cosine
                 ornKind = 't2';
                 ornDur = Math.min(0.082, span.syllableSpanDur * 0.24, noteDur * 0.28);
                 if (!prevWasRest && deltaCents <= -100.0) {
-                    // Melodic step/leap DOWN into rising T2 ("倒字"): deep lower scoop -60..-68 cents
                     ornCents = -clamp(60.0 + 0.025 * Math.min(320.0, -deltaCents - 100.0), 60.0, 68.0);
                 }
                 else if (Math.abs(deltaCents) < 50.0) {
-                    // Repeated pitch or phrase-initial flat entry ("倒字"): clear lower scoop -58..-62 cents
                     ornCents = prevWasRest ? -58.0 : -62.0;
                 }
                 else if (!prevWasRest && deltaCents >= 200.0) {
-                    // Large upward melodic leap already embodies rising gesture: restrain to -26..-32 cents
                     ornCents = -clamp(32.0 - 0.015 * Math.min(400.0, deltaCents - 200.0), 26.0, 32.0);
                 }
                 else {
@@ -357,8 +359,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
                 silenceInitOffsetCents = 0.0;
                 onsetMicroScale = 0.15;
-                // When melody descends into T2, complete downward laryngeal pivot crisply before beatTime
-                // so vowel onset genuinely scoops UP from below target rather than falling from above.
                 if (!prevWasRest && !nt.portamento && deltaCents < -20.0) {
                     leadSec = Math.min(0.056, prevNoteDur * 0.19);
                     omega = clamp(50.0 + 0.018 * absJump, 50.0, 68.0);
@@ -373,11 +373,9 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
             }
             else if (lexTone === 3) {
-                // T3 (214 上声 — 微抑含蓄): soft gentle dipping-and-returning inflection + warm Rd (+0.06)
                 ornKind = 't3';
                 ornDur = Math.min(0.095, span.syllableSpanDur * 0.28, noteDur * 0.28);
                 if (!prevWasRest && deltaCents >= 100.0) {
-                    // Upward melodic leap into low T3 ("倒字"): deeper -50 cents dip
                     ornCents = -50.0;
                 }
                 else if (Math.abs(deltaCents) < 100.0) {
@@ -400,15 +398,12 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
             }
             else if (lexTone === 4) {
-                // T4 (51 去声 — 高起顿挫): crisp upper appoggiatura crown +50..+74 cents & firm attack Rd (-0.06)
                 ornKind = 't4';
                 ornDur = Math.min(0.076, span.syllableSpanDur * 0.23, noteDur * 0.28);
                 if (!prevWasRest && deltaCents >= 100.0) {
-                    // Upward melodic leap into falling T4 ("倒字" easily misheard as T2): decisive +72 cents crown
                     ornCents = 72.0;
                 }
                 else if (Math.abs(deltaCents) < 50.0) {
-                    // Same-pitch repeat or phrase start: +68 cents crown
                     ornCents = 68.0;
                 }
                 else if (!prevWasRest && deltaCents <= -200.0) {
@@ -421,8 +416,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 onsetMicroScale = 0.15;
                 onsetRdDelta = -0.06;
                 onsetRdDur = Math.min(0.045, ornDur);
-                // When melody leaps UP into T4, pivot briskly up to the upper crown by beatTime
-                // so vowel onset strikes cleanly ABOVE target and falls decisively onto the pitch pillar.
                 if (!prevWasRest && !nt.portamento && deltaCents > 20.0) {
                     leadSec = Math.min(0.056, prevNoteDur * 0.19);
                     omega = clamp(52.0 + 0.018 * absJump, 52.0, 70.0);
@@ -437,7 +430,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
             }
             else if (lexTone === 5 || lexTone === 0) {
-                // T5 (0/5 轻声 — 轻起柔触): zero exaggerated pitch slide, airy gentle glottis (+0.08 Rd)
                 ornKind = 't5';
                 ornCents = 0.0;
                 ornDur = Math.min(0.045, noteDur * 0.25);
@@ -451,12 +443,42 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             }
         }
         else if (wantOrnament && !nt.portamento && absJump >= 180.0) {
-            // Melisma or short note in ornamental score: ensure crisp core settling by 35% of note
             omega = Math.max(omega, 38.0);
             zeta = Math.max(zeta, 0.84);
         }
-        // Syllable-tail ornaments (applied strictly on the final note of the syllable/melisma span
-        // in the last <=20% of the note so [35%..78%] core pillar stays 100% locked!)
+        if (!prevWasRest && prevNoteDur < 0.22) {
+            leadSec = Math.min(leadSec, shortPrevLeadCap);
+        }
+        const shortCeilingSec = canOrnamentOnset ? 0.22 : 0.26;
+        if (!nt.portamento && noteDur < shortCeilingSec) {
+            const dClamped = clamp(noteDur, 0.075, shortCeilingSec);
+            const uShort = clamp((shortCeilingSec - dClamped) / (shortCeilingSec - 0.075), 0.0, 1.0);
+            const invDurDelta16 = Math.max(0.0, 1.0 / dClamped - 1.0 / 0.22);
+            const eighthBell = !canOrnamentOnset && dClamped > 0.12 && dClamped < shortCeilingSec
+                ? Math.sin(Math.PI * ((shortCeilingSec - dClamped) / (shortCeilingSec - 0.12)))
+                : 0.0;
+            const leapScale = 0.65 + 0.35 * clamp((absJump - 180.0) / 300.0, 0.0, 1.0);
+            const shortBaseOmega = omega + (34.5 - omega) * cosWindow(uShort);
+            const shortOmega = shortBaseOmega + 18.0 * invDurDelta16 + 20.0 * eighthBell * leapScale;
+            omega = Math.max(omega, shortOmega);
+            const uZetaDur = cosWindow(clamp((shortCeilingSec - dClamped) / (shortCeilingSec - 0.145), 0.0, 1.0));
+            const uZetaLeap = clamp((absJump - 200.0) / 200.0, 0.0, 1.0) *
+                cosWindow(clamp((shortCeilingSec - dClamped) / 0.085, 0.0, 1.0));
+            const uZeta = Math.max(uZetaDur, uZetaLeap);
+            const targetShortZeta = 0.89 + 0.02 * clamp((0.12 - dClamped) / 0.045, 0.0, 1.0);
+            zeta = zeta + Math.max(0.0, targetShortZeta - zeta) * uZeta;
+            if (!canOrnamentOnset) {
+                const microAtten = 1.0 - 0.45 * uShort;
+                silenceInitOffsetCents *= microAtten;
+                onsetMicroScale *= microAtten;
+            }
+        }
+        const highVoicelessScale = 1.0 - 0.68 * uHighMidi;
+        const upJumpVoicelessScale = !prevWasRest && deltaCents > 40.0
+            ? 1.0 - 0.55 * cosWindow(clamp((deltaCents - 40.0) / 320.0, 0.0, 1.0))
+            : 1.0;
+        const voicelessOnsetCents = 15.0 * highVoicelessScale * upJumpVoicelessScale * onsetMicroScale;
+        const voicelessDecayTau = 0.014 - 0.0035 * uHighMidi;
         let tailKind = 'none';
         let tailCents = 0.0;
         let tailDur = 0.0;
@@ -468,7 +490,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 span.spanEndsAtRest &&
                 span.syllableSpanDur >= 0.42;
             if (noteDur >= 0.16 && (explicitSigh === true || autoT4PhraseSigh)) {
-                // Phrase-final sigh ("句尾古风叹息落尾"): final <=65 ms gentle drop (-26..-38 cents) + breathy Rd (+0.14)
                 tailKind = 'sigh';
                 tailDur = Math.min(0.065, noteDur * 0.20);
                 tailCents = explicitSigh === true ? -34.0 : -32.0;
@@ -478,7 +499,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 span.headLexicalTone === 2 &&
                 span.syllableSpanDur >= 0.50 &&
                 noteDur >= 0.28) {
-                // T2 phrase-tail / long-note subtle rising lilt ("微扬收韵" +12..+18 cents when not leaping down)
                 const nextSylDelta = span.nextSyllableMidi !== null ? midiToCents(span.nextSyllableMidi) - targetCents : 0.0;
                 if (span.spanEndsAtRest || nextSylDelta > -150.0) {
                     tailKind = 't2_lift';
@@ -487,7 +507,25 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
             }
         }
-        const switchTime = Math.max(0.0, nt.beatTime - leadSec);
+        let switchTime;
+        if (prevWasRest) {
+            if (prevPitchedEndTime === null) {
+                switchTime = 0.0;
+                const preLead = nt.beatTime - switchTime;
+                if (preLead < 0.14) {
+                    silenceInitOffsetCents *= clamp((preLead - 0.09) / 0.05, 0.0, 1.0);
+                }
+            }
+            else {
+                const restGap = Math.max(0.0, nt.beatTime - prevPitchedEndTime);
+                const preResetLead = Math.min(0.16, Math.max(0.0, restGap - 0.015));
+                switchTime = Math.max(prevPitchedEndTime + Math.min(0.015, restGap * 0.25), nt.beatTime - preResetLead);
+                silenceInitOffsetCents = 0.0;
+            }
+        }
+        else {
+            switchTime = Math.max(0.0, nt.beatTime - leadSec);
+        }
         const prepEnd = switchTime;
         const prepStart = prepDurAllowed > 0.0 ? Math.max(0.0, switchTime - prepDurAllowed) : switchTime;
         cmds.push({
@@ -509,6 +547,8 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             isMelisma: nt.isMelisma,
             samePitchRepeat,
             onsetMicroScale,
+            voicelessOnsetCents,
+            voicelessDecayTau,
             ornKind,
             ornCents,
             ornDur,
@@ -521,6 +561,7 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             tailEndsAtRest: span.spanEndsAtRest,
         });
         prevMidi = nt.midi;
+        prevPitchedEndTime = nt.endTime;
         prevWasRest = false;
         prevNoteDur = noteDur;
         prevWasOrnamental = wantOrnament;
@@ -555,6 +596,7 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
     const rand = createPrng(seed ^ 0x51a70f0);
     let rateWalk = 0.0;
     let fineDrift = 0.0;
+    let smoothDriftScale = 1.0;
     // 4. Integrate continuous 2nd-order ODE + ornamental contours + vibrato across [0, totalDuration]
     let p = cmds.length > 0
         ? cmds[0].targetCents + cmds[0].silenceInitOffsetCents
@@ -584,7 +626,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             : defaultCents;
         const omega = curCmd ? curCmd.omega : 32.0;
         const zeta = curCmd ? curCmd.zeta : 0.75;
-        // Pre-beat laryngeal aim toward ornament entry across opposing "倒字" leaps
         if (curCmd &&
             curCmd.preAimCents !== 0.0 &&
             t >= curCmd.switchTime &&
@@ -593,7 +634,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             const uAim = clamp((t - curCmd.switchTime) / leadSpan, 0.0, 1.0);
             targetP += curCmd.preAimCents * Math.sin(Math.PI * uAim);
         }
-        // Apply Saitou reverse preparation pulse immediately prior to next command switch
         const nextCmd = cmdIdx + 1 < cmds.length ? cmds[cmdIdx + 1] : null;
         if (nextCmd &&
             nextCmd.prepAmpCents !== 0.0 &&
@@ -607,29 +647,28 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
             v += acc * subDt;
             p += v * subDt;
         }
-        // Local articulation micro-contours & Mandarin "依字行腔" ornaments
         let microCents = 0.0;
         let rdDelta = 0.0;
         for (let c = Math.max(0, cmdIdx - 1); c <= Math.min(cmds.length - 1, cmdIdx + 1); c++) {
             const cm = cmds[c];
             const dtBeat = t - cm.beatTime;
             const mScale = cm.onsetMicroScale;
-            // Same-pitch vowel re-articulation dip (scaled down when explicit tone ornament shapes onset)
             if (cm.samePitchRepeat && cm.onsetCategory === 'zero' && Math.abs(dtBeat) < 0.048) {
                 const g = Math.exp(-(dtBeat * dtBeat) / (2.0 * 0.015 * 0.015));
                 microCents -= 26.0 * g * mScale;
             }
-            else if (!cm.isMelisma && dtBeat >= -0.005 && dtBeat <= 0.036) {
+            else if (!cm.isMelisma && dtBeat >= -0.004 && dtBeat <= 0.036) {
                 if (cm.onsetCategory === 'voiceless') {
-                    const decay = Math.exp(-Math.max(0.0, dtBeat) / 0.014);
-                    microCents += 16.0 * decay * mScale;
+                    const atk = dtBeat < 0.003 ? cosWindow((dtBeat + 0.004) / 0.007) : 1.0;
+                    const decay = Math.exp(-Math.max(0.0, dtBeat - 0.003) / cm.voicelessDecayTau);
+                    microCents += cm.voicelessOnsetCents * atk * decay;
                 }
                 else if (cm.onsetCategory === 'voiced') {
+                    const atk = dtBeat < 0.0 ? cosWindow((dtBeat + 0.004) / 0.004) : 1.0;
                     const decay = Math.exp(-Math.max(0.0, dtBeat) / 0.015);
-                    microCents -= 14.0 * decay * mScale;
+                    microCents -= 14.0 * atk * decay * mScale;
                 }
             }
-            // Syllable-onset Mandarin lexical-tone ornaments (strictly confined to dtBeat <= ornDur <= 28% of note)
             if (cm.ornKind === 't1') {
                 if (dtBeat >= -0.004 && dtBeat <= cm.onsetRdDur) {
                     const uRd = clamp((dtBeat + 0.004) / (cm.onsetRdDur + 0.004), 0.0, 1.0);
@@ -675,7 +714,6 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                     rdDelta += cm.onsetRdDelta * uIn * (1.0 - 0.35 * uBody);
                 }
             }
-            // Syllable-tail inflections (strictly confined to final <=20% of note, after 78% core pillar!)
             if (cm.tailKind !== 'none' && cm.tailDur > 0.005) {
                 const tTailStart = cm.endTime - cm.tailDur;
                 if (t >= tTailStart && t <= cm.endTime + 0.006) {
@@ -694,10 +732,19 @@ export function buildSingingPitchContour(notes, totalDuration, style, globalVibr
                 }
             }
         }
-        // Ultra-subtle physiological slow drift (~±2.8 cents, prevents dead quartz-locked flatness)
         fineDrift = 0.985 * fineDrift + 0.015 * ((rand() + rand() - 1.0) * 18.0);
-        microCents += clamp(fineDrift, -4.0, 4.0);
-        // Delayed progressive vibrato with smooth fade-in, pre-transition fade-out & effort scaling
+        let targetDriftScale = 1.0;
+        if (curCmd && curCmd.noteDur < 0.25) {
+            const uCurShort = clamp((0.25 - curCmd.noteDur) / (0.25 - 0.075), 0.0, 1.0);
+            targetDriftScale = Math.min(targetDriftScale, 1.0 - 0.92 * cosWindow(uCurShort));
+        }
+        if (nextCmd && nextCmd.noteDur < 0.22 && t >= nextCmd.switchTime - 0.26 && t <= nextCmd.switchTime) {
+            const uNextShort = clamp((0.22 - nextCmd.noteDur) / (0.22 - 0.075), 0.0, 1.0);
+            const wPre = cosWindow((t - (nextCmd.switchTime - 0.26)) / 0.26);
+            targetDriftScale = Math.min(targetDriftScale, 1.0 - 0.92 * cosWindow(uNextShort) * wPre);
+        }
+        smoothDriftScale += (targetDriftScale - smoothDriftScale) * 0.16;
+        microCents += clamp(fineDrift, -4.0, 4.0) * smoothDriftScale;
         while (spanIdx + 1 < vibSpans.length && t >= vibSpans[spanIdx].endTime) {
             spanIdx++;
         }

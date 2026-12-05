@@ -48,7 +48,9 @@ export interface SingingNote {
   /**
    * Lyric unit for this note:
    *  - Mandarin: single Hanzi ('茉', '春') or Pinyin ('mo4', 'chun1', 'hua')
-   *  - Japanese: single Mora Kana ('さ', 'きゃ', 'ん', 'っ', 'ー') or Romaji ('sa', 'kya', 'n')
+   *  - Japanese: single Mora Kana ('さ', 'きゃ', 'ん', 'っ', 'ー'), compound trailing Moras
+   *    ('せん', 'ぼん', 'こっ', 'わんっ', 'シー', 'シーン'), two-mora vowel/CV compounds
+   *    ('だい', 'かい', 'アイ', 'せい', 'エム', 'ここ'), or Romaji ('sa', 'kya', 'sen', 'dai')
    *  - English: single word ('star', 'sky'), syllable ('twin', 'kle'), multi-syllable word
    *    paired with '+' on subsequent notes ('twinkle', '+'), '/IPA/', or ARPAbet ('S K AY1')
    *  - Syllable continuation: '+' (assigns next syllable of a multi-syllable English word)
@@ -78,7 +80,7 @@ export interface SingingNote {
   sigh?: boolean;
   /** Per-note vibrato override (`false` disables vibrato on this note). */
   vibrato?: boolean | Partial<VibratoConfig>;
-  /** Pre-utterance consonant speed factor (1.0 = natural, >1.0 = tighter/shorter consonant). */
+  /** Pre-utterance consonant speed factor (1.0 = natural, >1.0 = tighter/shorter consonant up to ~2.8x). */
   consonantVelocity?: number;
 }
 
@@ -95,6 +97,8 @@ export interface VocalScore {
   toneMode?: MandarinSingingToneMode;
   /** Enable Cantor Digitalis / Sundberg high-pitch F1 >= F0 + 52 Hz open-jaw resonance tuning (default: true). */
   f1Tracking?: boolean;
+  /** Enable automatic tessitura & phrase breath-arch dynamics for notes omitting explicit `dynamics` (default: true). */
+  autoDynamics?: boolean;
   /** Semitone shift applied to all pitched notes (e.g. -12 for male octave shift). */
   transposeSemitones?: number;
   /** Global default vibrato settings across sustained notes. */
@@ -107,6 +111,10 @@ export interface VocalScore {
   noiseFloorDb?: number | null;
   /** Deterministic PRNG seed. */
   seed?: number;
+  /** Leading silence before Beat 0 in seconds (default: 0.145; set to 0 for zero-offset beat alignment). */
+  leadSilenceSec?: number;
+  /** Trailing silence after the final beat in seconds (default: 0.22). */
+  tailSilenceSec?: number;
   /** Ordered sequence of musical notes and rests. */
   notes: readonly SingingNote[];
 }
@@ -169,12 +177,15 @@ export interface SingOptions extends SynthesizePlanOptions {
   bpm?: number;
   lang?: SingingLanguage | 'auto';
   f1Tracking?: boolean;
+  autoDynamics?: boolean;
   transposeSemitones?: number;
   toneMode?: MandarinSingingToneMode;
   vtScale?: number;
   rdBias?: number;
   noiseFloorDb?: number | null;
   seed?: number;
+  leadSilenceSec?: number;
+  tailSilenceSec?: number;
 }
 
 export interface SingResult extends SynthesisOutput, CompileSingingResult {}

@@ -10,7 +10,7 @@ export { detectSingingLanguage, resolveEnglishNoteLyrics, applyEnglishCrossBeatL
 export { SINGING_POLYPHONE_PHRASES, SINGING_HANZI_PINYIN, computeErhuaSingingSplit, decomposeMandarinSingingSyllable, resolveMandarinSingingLyrics, } from './mandarinSinging.js';
 export { buildSmoothDynamicsContour, buildSingingPitchContour, } from './pitchModel.js';
 export { compileSingingScore } from './compiler.js';
-export const MAX_SING_DURATION_SEC = 120.0;
+export const MAX_SING_DURATION_SEC = 600.0;
 export function sing(input, options = {}) {
     const overrides = {};
     for (const key of [
@@ -25,6 +25,9 @@ export function sing(input, options = {}) {
         'rdBias',
         'noiseFloorDb',
         'seed',
+        'leadSilenceSec',
+        'tailSilenceSec',
+        'autoDynamics',
     ]) {
         if (options[key] !== undefined) {
             overrides[key] = options[key];

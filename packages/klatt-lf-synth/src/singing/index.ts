@@ -82,7 +82,7 @@ export {
 
 export { compileSingingScore } from './compiler.js';
 
-export const MAX_SING_DURATION_SEC = 120.0;
+export const MAX_SING_DURATION_SEC = 600.0;
 
 export function sing(input: SingingScoreInput, options: SingOptions = {}): SingResult {
   const overrides: Record<string, unknown> = {};
@@ -98,6 +98,9 @@ export function sing(input: SingingScoreInput, options: SingOptions = {}): SingR
     'rdBias',
     'noiseFloorDb',
     'seed',
+    'leadSilenceSec',
+    'tailSilenceSec',
+    'autoDynamics',
   ] as const) {
     if (options[key] !== undefined) {
       overrides[key] = options[key];

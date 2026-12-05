@@ -13,9 +13,9 @@
  *  3. High-pitch harmonic-formant collision protection (`B1/B2` proportional floor)
  *     eliminating vibrato/portamento "wolf-tone" amplitude pumping.
  *  4. Henrich et al. (2005) & Fant (1995) vocal effort (`pp..ff`) and M1/M2 register
- *     passaggio co-variation for LF `Rd` and `AV` (differentiating male `D4–G4`
- *     tenor belt/mix `Rd ~ 0.82–1.15` at `dynamics >= 0.72` vs soft lyric M2 head/falsetto
- *     `Rd ~ 1.25–1.58` at `dynamics <= 0.48`, and grounded chest `Rd ~ 0.72–1.18` in `G2–C4`).
+ *     passaggio co-variation for LF `Rd` and `AV`, calibrated so high-register strong
+ *     singing (`dynamics >= 0.78`, `f0 > f0Ref * 1.15`) releases octave attenuation and
+ *     projects naturally with 4.0–6.5 dB macro-dynamic contrast over low-register soft phrases.
  */
 import type { VoiceGender } from '../dsp.js';
 import type { SingingStyle } from './types.js';

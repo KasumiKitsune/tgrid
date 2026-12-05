@@ -18,17 +18,6 @@ export declare function runKlattTiltFilter(input: NumericSignal, tiltDbArr: numb
  */
 export declare function runKlattOutputLpFilter(input: NumericSignal, sr: number, out?: Float64Array | null): Float64Array;
 export declare function runNormalFormResonator(x: NumericSignal, fArr: number | NumericSignal, bwArr: number | NumericSignal, sr: number, out: Float64Array, openEnv?: Float64Array | null, avArr?: Float64Array | null, deltaBwOpen?: number, periodBoundary?: Uint8Array | null): Float64Array;
-/**
- * Klatt Exact-Cancellation Pole-Zero Branch (`FNP` + `FNZ`):
- * Uses matched Direct-Form II $z^{-1}$ pole and zero sections so when `fp === fz` and `bwp === bwz`
- * (`wNas === 0` or `wLat === 0`), $H(z) \equiv 1$ identically (`maxErr < 1e-12`), while bounding
- * combined Nyquist gain to `<= +6 dB` (`MAX_NYQ_GAIN = 2.0`).
- */
 export declare function runPoleZeroBranch(x: NumericSignal, fpArr: number | NumericSignal, bwpArr: number | NumericSignal, fzArr: number | NumericSignal, bwzArr: number | NumericSignal, sr: number, uBuf: Float64Array, out: Float64Array, periodBoundary?: Uint8Array | null): Float64Array;
-/**
- * Klatt `chdh/klatt-syn` Peak-Normalized Parallel Formant Resonator:
- * Applies `diffGain = sqrt(2 - 2 * cos(w))` compensation when driven by first-differenced
- * frication so parallel formants (`-F2, +F3, -F4, +F5, -F6`) track live speaker vocal-tract
- * formants with uniform peak gain and smooth phase continuity.
- */
+export declare function runWeightedPoleZeroInPlace(sig: Float64Array, weightArr: Float64Array, anchorF: number, anchorBW: number, poleF: number, poleBW: number, zeroFArrOrConst: number | Float64Array, zeroBW: number, attenMul: number, sr: number, periodBoundary: Uint8Array | null): void;
 export declare function runKlattParallelResonator(xDiff: NumericSignal, fArr: number | NumericSignal, bwArr: number | NumericSignal, sr: number, out: Float64Array, periodBoundary?: Uint8Array | null, sign?: number): Float64Array;

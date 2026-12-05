@@ -1,8 +1,9 @@
 /**
- * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & 4x Oversampled Fant LF Glottal Source
+ * klatt-lf-synth — Deterministic PRNG, Klatt `LpNoiseSource`, & Streaming-Block
+ * 4x Oversampled Fant LF Glottal Source with Silent-Span Fast-Path
  */
 
-import { TWO_PI, biquadCoeffsLPF, clamp, runBiquad } from './resonators.js';
+import { TWO_PI, biquadCoeffsLPF, clamp } from './resonators.js';
 import type { GlottalSourceOutput, GlottalSourceParams } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -67,6 +68,10 @@ export class LpNoiseSource {
     const y = this.dcComp * u + this.b * this.y1;
     this.y1 = y;
     return y;
+  }
+
+  resetState(): void {
+    this.y1 = 0.0;
   }
 
   fill(out: Float64Array): Float64Array {
@@ -271,6 +276,17 @@ export function designLowpassSincFIR(taps: number, cutoffNorm: number): Float64A
   return h;
 }
 
+/**
+ * Fixed-block streaming 4x-oversampled Fant LF glottal source (`GLOTTAL_BLOCK_BASE = 4096`):
+ *  - Eliminates full-song `n * oversample` `Float64Array` allocations (~582 MB at 252s @ 24kHz,
+ *    ~1.07 GB at 44.1kHz), replacing them with a single reusable `< 260 KB` overlap-save chunk
+ *    buffer and online double-precision scalar state accumulators.
+ *  - Inline baseband box-car decimation for `openEnv` and `glottalMod50` (zero oversampled buffer).
+ *  - Silent-Span Fast-Path: skips LUT/transcendental evaluation, Box-Muller PRNG, and 65-tap FIR
+ *    convolution across pure silent spans (`av <= 1e-6`, `!activeVoicing`, zero FIR history).
+ */
+const GLOTTAL_BLOCK_BASE = 4096;
+
 export function generateGlottalSource({
   f0Arr,
   avArr,
@@ -282,33 +298,43 @@ export function generateGlottalSource({
   seed,
 }: GlottalSourceParams): GlottalSourceOutput {
   const n = f0Arr.length;
+  const glottal = new Float64Array(n);
+  const openEnv = new Float64Array(n);
+  const glottalMod50 = new Float64Array(n);
+  const periodBoundary = new Uint8Array(n);
+  if (n === 0) {
+    return { glottal, openEnv, periodBoundary, glottalMod50 };
+  }
+
   const os = Math.max(2, oversample | 0);
+  const invOs = 1.0 / os;
   const srOS = sr * os;
   const invSr = 1.0 / sr;
   const invSrOS = 1.0 / srOS;
-  const nOS = n * os;
   const safeF0Ref = Number.isFinite(f0Ref) && f0Ref > 0 ? clamp(f0Ref, 48.0, 1180.0) : 180.0;
   const glottalSmoothAlpha = 1.0 - Math.exp((-TWO_PI * 255.0) / srOS);
 
-  const glottalOS = new Float64Array(nOS);
-  const openEnvOS = new Float64Array(nOS);
-  const mod50OS = new Float64Array(nOS);
-  mod50OS.fill(1.0);
-  const periodBoundary = new Uint8Array(n);
   const { wave: lfWave, open: lfOpen, stride: lfStride } = getLfLut();
 
   const rand = createPrng(seed ^ 0x9e3779b9);
   const flutterTimeOffset = rand() * 120.0;
 
-  // Ultra-slow (<1.6 Hz) physiological Rd contour drift — zero cycle-to-cycle roughness
-  const rdDriftNoise = generateGaussianNoise(n, seed ^ 0x7f4a7c15);
-  const rdDriftLP = runBiquad(rdDriftNoise, biquadCoeffsLPF(1.6, sr), rdDriftNoise);
-  let rdSumSq = 0.0;
-  for (let i = 0; i < n; i++) rdSumSq += rdDriftLP[i] * rdDriftLP[i];
-  const rdDriftScale = rdSumSq > 1e-12 ? 0.002 / Math.sqrt(rdSumSq / n) : 0.0;
+  // Online scalar ultra-slow (<1.6 Hz) physiological Rd contour drift (zero full-song array)
+  const rdDriftRand = createPrng(seed ^ 0x7f4a7c15);
+  const rdLpC = biquadCoeffsLPF(1.6, sr);
+  const rdAnalyticalRms = Math.sqrt((Math.PI * 1.6) / (Math.SQRT2 * sr));
+  const rdDriftScale = rdAnalyticalRms > 1e-12 ? 0.002 / rdAnalyticalRms : 0.0;
+  let rdDriftZ1 = 0.0;
+  let rdDriftZ2 = 0.0;
+  let rdDriftCur = 0.0;
+  let rdHasCachedSpare = false;
+  let rdSpareGauss = 0.0;
 
-  // Subglottal pressure slow envelope (~65 ms) for natural phrase-tail spectral tilt softening
-  const avSlow = runBiquad(avArr, biquadCoeffsLPF(2.5, sr), new Float64Array(n));
+  // Online scalar subglottal pressure slow envelope (~65 ms, 2.5 Hz LPF)
+  const avLpC = biquadCoeffsLPF(2.5, sr);
+  let avSlowZ1 = 0.0;
+  let avSlowZ2 = 0.0;
+  let avSlowCur = 0.0;
 
   let cycleIdx = 0;
   let shimmerState = 0.0;
@@ -337,7 +363,7 @@ export function generateGlottalSource({
     jitterState = 0.88 * jitterState + 0.12 * jGauss;
     const microJitter = clamp(0.00025 * jitterState, -0.0008, 0.0008);
 
-    const rdSlowDrift = clamp(rdDriftLP[baseIdx] * rdDriftScale, -0.005, 0.005);
+    const rdSlowDrift = clamp(rdDriftCur * rdDriftScale, -0.005, 0.005);
 
     // Klatt 1990 3-sine quasi-periodic physiological flutter (12.7 Hz + 7.1 Hz + 4.7 Hz)
     const tFl = baseIdx * invSr + flutterTimeOffset;
@@ -350,7 +376,7 @@ export function generateGlottalSource({
 
     const effortFirm =
       av > 0.82 ? -0.036 * clamp((av - 0.82) / 0.15, 0.0, 1.0) : 0.0;
-    const decrescendo = clamp((avSlow[baseIdx] - av - 0.012) / 0.13, 0.0, 1.0);
+    const decrescendo = clamp((avSlowCur - av - 0.012) / 0.13, 0.0, 1.0);
     const tailSoften =
       av < 0.82
         ? 0.038 * decrescendo + 0.016 * clamp((0.75 - av) / 0.28, 0.0, 1.0) * decrescendo
@@ -394,103 +420,219 @@ export function generateGlottalSource({
     cycleIdx++;
   };
 
-  for (let p = 0; p < nOS; p++) {
-    const baseIdx = Math.min(n - 1, (p / os) | 0);
-    const av = avArr[baseIdx];
-
-    if (!activeVoicing) {
-      if (av < 1e-4) {
-        periodBoundary[baseIdx] = 1;
-        voicedDurSec = 0.0;
-        continue;
-      }
-      activeVoicing = true;
-      phase = 0.0;
-      voicedDurSec = 0.0;
-      periodBoundary[baseIdx] = 1;
-      startNewCycle(baseIdx);
-      smoothRdF = curRdF;
-      smoothAmpScale = curAmpScale;
-    }
-
-    smoothRdF += glottalSmoothAlpha * (curRdF - smoothRdF);
-    smoothAmpScale += glottalSmoothAlpha * (curAmpScale - smoothAmpScale);
-
-    const rIdx = Math.min(LF_RD_STEPS - 1, Math.max(0, smoothRdF | 0));
-    const rFrac = smoothRdF - rIdx;
-    const phScaled = phase * LF_PHASE_N;
-    const kIdx = phScaled | 0;
-    const kFrac = phScaled - kIdx;
-
-    const off0 = rIdx * lfStride + kIdx;
-    const off1 = off0 + lfStride;
-
-    const w0 = lfWave[off0] + kFrac * (lfWave[off0 + 1] - lfWave[off0]);
-    const w1 = lfWave[off1] + kFrac * (lfWave[off1 + 1] - lfWave[off1]);
-    const sampleVal = (w0 + rFrac * (w1 - w0)) * av * smoothAmpScale;
-
-    const o0 = lfOpen[off0] + kFrac * (lfOpen[off0 + 1] - lfOpen[off0]);
-    const o1 = lfOpen[off1] + kFrac * (lfOpen[off1 + 1] - lfOpen[off1]);
-    const openVal = o0 + rFrac * (o1 - o0);
-
-    glottalOS[p] = sampleVal;
-    openEnvOS[p] = openVal;
-    // Klatt `Mod = 0.5`: attenuate aspiration/frication by 50% in the closed half-cycle when voiced
-    mod50OS[p] = av > 0.08 && phase >= 0.5 ? 0.5 : 1.0;
-
-    if (av > 0.15) {
-      voicedDurSec += invSrOS;
-    } else {
-      voicedDurSec = Math.max(0.0, voicedDurSec - 2.0 * invSrOS);
-    }
-
-    const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 1180.0);
-    phase += f0Inst * invSrOS;
-
-    if (phase >= 1.0) {
-      phase -= 1.0;
-      periodBoundary[baseIdx] = 1;
-      if (av < 1e-4) {
-        activeVoicing = false;
-        phase = 0.0;
-      } else {
-        startNewCycle(baseIdx);
-      }
-    }
-  }
-  if (n > 0) periodBoundary[0] = 1;
-
   const firTaps = os * 16 + 1;
   const fir = designLowpassSincFIR(firTaps, 0.472 / os);
-  const half = (firTaps - 1) >> 1;
+  const half = (firTaps - 1) >> 1; // exact multiple of `os`: half === 8 * os
+  const leadBase = (half / os) | 0; // 8 baseband samples lookahead for symmetric linear-phase FIR
+  const histLenOS = 2 * half;
+  const chunkOS = new Float64Array(histLenOS + GLOTTAL_BLOCK_BASE * os);
 
-  const glottal = new Float64Array(n);
-  const openEnv = new Float64Array(n);
-  const glottalMod50 = new Float64Array(n);
-  const invOs = 1.0 / os;
-
-  for (let i = 0; i < n; i++) {
-    const center = i * os;
-    let acc = 0.0;
-    let jStart = 0;
-    let jEnd = firTaps;
-    const base = center - half;
-    if (base < 0) jStart = -base;
-    if (base + firTaps > nOS) jEnd = nOS - base;
-    for (let j = jStart; j < jEnd; j++) {
-      acc += glottalOS[base + j] * fir[j];
+  const generateBasebandStep = (baseIdx: number, chunkOffset: number): boolean => {
+    if (baseIdx >= n) {
+      for (let sub = 0; sub < os; sub++) {
+        chunkOS[chunkOffset + sub] = 0.0;
+      }
+      return true;
     }
-    glottal[i] = acc;
+
+    const av = avArr[baseIdx];
+
+    if (av <= 1e-6 && Math.abs(avSlowZ1) < 1e-12 && Math.abs(avSlowZ2) < 1e-12) {
+      avSlowCur = 0.0;
+      avSlowZ1 = 0.0;
+      avSlowZ2 = 0.0;
+    } else {
+      const yAv = avLpC.b0 * av + avSlowZ1;
+      avSlowZ1 = avLpC.b1 * av - avLpC.a1 * yAv + avSlowZ2;
+      avSlowZ2 = avLpC.b2 * av - avLpC.a2 * yAv;
+      avSlowCur = yAv;
+    }
+
+    if (!activeVoicing && av < 1e-4) {
+      if (av <= 1e-6 && Math.abs(rdDriftZ1) < 1e-12 && Math.abs(rdDriftZ2) < 1e-12) {
+        rdDriftCur = 0.0;
+        rdDriftZ1 = 0.0;
+        rdDriftZ2 = 0.0;
+      } else {
+        const yRd = rdDriftZ1;
+        rdDriftZ1 = -rdLpC.a1 * yRd + rdDriftZ2;
+        rdDriftZ2 = -rdLpC.a2 * yRd;
+        rdDriftCur = yRd;
+      }
+      periodBoundary[baseIdx] = 1;
+      openEnv[baseIdx] = 0.0;
+      glottalMod50[baseIdx] = 1.0;
+      voicedDurSec = 0.0;
+      for (let sub = 0; sub < os; sub++) {
+        chunkOS[chunkOffset + sub] = 0.0;
+      }
+      return true;
+    }
+
+    let gNoise: number;
+    if (rdHasCachedSpare) {
+      gNoise = rdSpareGauss;
+      rdHasCachedSpare = false;
+    } else {
+      const u1 = Math.max(1e-12, rdDriftRand());
+      const u2 = rdDriftRand();
+      const mag = Math.sqrt(-2.0 * Math.log(u1));
+      const ang = TWO_PI * u2;
+      gNoise = mag * Math.cos(ang);
+      rdSpareGauss = mag * Math.sin(ang);
+      rdHasCachedSpare = true;
+    }
+    const yRd = rdLpC.b0 * gNoise + rdDriftZ1;
+    rdDriftZ1 = rdLpC.b1 * gNoise - rdLpC.a1 * yRd + rdDriftZ2;
+    rdDriftZ2 = rdLpC.b2 * gNoise - rdLpC.a2 * yRd;
+    rdDriftCur = yRd;
 
     let envSum = 0.0;
     let modSum = 0.0;
-    for (let k = 0; k < os; k++) {
-      envSum += openEnvOS[center + k];
-      modSum += mod50OS[center + k];
+    let allZero = true;
+
+    for (let sub = 0; sub < os; sub++) {
+      if (!activeVoicing) {
+        if (av < 1e-4) {
+          periodBoundary[baseIdx] = 1;
+          voicedDurSec = 0.0;
+          chunkOS[chunkOffset + sub] = 0.0;
+          modSum += 1.0;
+          continue;
+        }
+        activeVoicing = true;
+        phase = 0.0;
+        voicedDurSec = 0.0;
+        periodBoundary[baseIdx] = 1;
+        startNewCycle(baseIdx);
+        smoothRdF = curRdF;
+        smoothAmpScale = curAmpScale;
+      }
+
+      smoothRdF += glottalSmoothAlpha * (curRdF - smoothRdF);
+      smoothAmpScale += glottalSmoothAlpha * (curAmpScale - smoothAmpScale);
+
+      const rIdx = Math.min(LF_RD_STEPS - 1, Math.max(0, smoothRdF | 0));
+      const rFrac = smoothRdF - rIdx;
+      const phScaled = phase * LF_PHASE_N;
+      const kIdx = phScaled | 0;
+      const kFrac = phScaled - kIdx;
+
+      const off0 = rIdx * lfStride + kIdx;
+      const off1 = off0 + lfStride;
+
+      const w0 = lfWave[off0] + kFrac * (lfWave[off0 + 1] - lfWave[off0]);
+      const w1 = lfWave[off1] + kFrac * (lfWave[off1 + 1] - lfWave[off1]);
+      const sampleVal = (w0 + rFrac * (w1 - w0)) * av * smoothAmpScale;
+
+      const o0 = lfOpen[off0] + kFrac * (lfOpen[off0 + 1] - lfOpen[off0]);
+      const o1 = lfOpen[off1] + kFrac * (lfOpen[off1 + 1] - lfOpen[off1]);
+      const openVal = o0 + rFrac * (o1 - o0);
+
+      chunkOS[chunkOffset + sub] = sampleVal;
+      if (sampleVal !== 0.0) allZero = false;
+      envSum += openVal;
+      modSum += av > 0.08 && phase >= 0.5 ? 0.5 : 1.0;
+
+      if (av > 0.15) {
+        voicedDurSec += invSrOS;
+      } else {
+        voicedDurSec = Math.max(0.0, voicedDurSec - 2.0 * invSrOS);
+      }
+
+      const f0Inst = clamp(f0Arr[baseIdx] * curFreqMul, 48.0, 1180.0);
+      phase += f0Inst * invSrOS;
+
+      if (phase >= 1.0) {
+        phase -= 1.0;
+        periodBoundary[baseIdx] = 1;
+        if (av < 1e-4) {
+          activeVoicing = false;
+          phase = 0.0;
+        } else {
+          startNewCycle(baseIdx);
+        }
+      }
     }
-    openEnv[i] = envSum * invOs;
-    glottalMod50[i] = modSum * invOs;
+
+    openEnv[baseIdx] = envSum * invOs;
+    glottalMod50[baseIdx] = modSum * invOs;
+    return allZero;
+  };
+
+  let historyHasNonZero = false;
+  for (let m = 0; m < leadBase; m++) {
+    if (!generateBasebandStep(m, half + m * os)) {
+      historyHasNonZero = true;
+    }
   }
 
+  for (let bStart = 0; bStart < n; bStart += GLOTTAL_BLOCK_BASE) {
+    const bLen = Math.min(GLOTTAL_BLOCK_BASE, n - bStart);
+    const genStart = bStart + leadBase;
+    const genEndExcl = genStart + bLen;
+    const clampedGenStart = Math.min(n, genStart);
+    const clampedGenEnd = Math.min(n, genEndExcl);
+
+    if (
+      !activeVoicing &&
+      !historyHasNonZero &&
+      Math.abs(avSlowZ1) < 1e-12 &&
+      Math.abs(avSlowZ2) < 1e-12 &&
+      Math.abs(rdDriftZ1) < 1e-12 &&
+      Math.abs(rdDriftZ2) < 1e-12
+    ) {
+      let blockAllSilent = true;
+      for (let idx = clampedGenStart; idx < clampedGenEnd; idx++) {
+        if (avArr[idx] > 1e-6) {
+          blockAllSilent = false;
+          break;
+        }
+      }
+      if (blockAllSilent) {
+        avSlowCur = 0.0;
+        avSlowZ1 = 0.0;
+        avSlowZ2 = 0.0;
+        rdDriftCur = 0.0;
+        rdDriftZ1 = 0.0;
+        rdDriftZ2 = 0.0;
+        voicedDurSec = 0.0;
+        if (clampedGenEnd > clampedGenStart) {
+          periodBoundary.fill(1, clampedGenStart, clampedGenEnd);
+          glottalMod50.fill(1.0, clampedGenStart, clampedGenEnd);
+        }
+        continue;
+      }
+    }
+
+    let blockHasNonZero = historyHasNonZero;
+    for (let m = 0; m < bLen; m++) {
+      const isZero = generateBasebandStep(genStart + m, histLenOS + m * os);
+      if (!isZero) blockHasNonZero = true;
+    }
+
+    if (blockHasNonZero) {
+      for (let loc = 0; loc < bLen; loc++) {
+        const off = loc * os;
+        let acc = 0.0;
+        for (let j = 0; j < firTaps; j++) {
+          acc += chunkOS[off + j] * fir[j];
+        }
+        glottal[bStart + loc] = acc;
+      }
+    }
+
+    const tailSrc = bLen * os;
+    chunkOS.copyWithin(0, tailSrc, tailSrc + histLenOS);
+    historyHasNonZero = false;
+    for (let k = 0; k < histLenOS; k++) {
+      if (chunkOS[k] !== 0.0) {
+        historyHasNonZero = true;
+        break;
+      }
+    }
+  }
+
+  periodBoundary[0] = 1;
   return { glottal, openEnv, periodBoundary, glottalMod50 };
 }

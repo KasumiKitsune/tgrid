@@ -33,6 +33,30 @@ function buildKlattTurbulenceExcitation(workLen, sr, seed) {
     return raw;
 }
 /**
+ * Generates a localized 14–38 Hz bandpass eddy-flutter envelope of length `len` for consonant `cIdx`,
+ * avoiding a full-song `Float64Array(n)` (~48.5 MB at 252s @ 24kHz) allocation and silent-span Box-Muller work.
+ */
+function buildLocalEddyFlutter(len, sr, seed, cIdx) {
+    const warm = Math.max(64, Math.round(0.08 * sr));
+    const statLen = Math.max(len + warm, Math.round(0.14 * sr));
+    const localSeed = ((seed ^ 0x3c6ef372) + Math.imul(cIdx + 1, 0x9e3779b1)) | 0;
+    const rawF = generateGaussianNoise(statLen, localSeed);
+    const bp = runBandpass(rawF, 14.0, 38.0, sr, rawF);
+    const measureStart = Math.min(warm, statLen >> 2);
+    const measureSpan = Math.max(1, statLen - measureStart);
+    let sq = 0.0;
+    for (let i = measureStart; i < statLen; i++) {
+        sq += bp[i] * bp[i];
+    }
+    const scale = sq > 1e-12 ? 0.048 / Math.sqrt(sq / measureSpan) : 0.0;
+    const out = new Float64Array(len);
+    const baseOff = statLen - len;
+    for (let k = 0; k < len; k++) {
+        out[k] = clamp(1.0 + bp[baseOff + k] * scale, 0.84, 1.16);
+    }
+    return out;
+}
+/**
  * Synthesizes the live coarticulated Klatt parallel vocal-tract resonance response
  * (`-F2, +F3, -F4, +F5, -F6`) over `[iStart - pad .. iStart + len)` locked directly to
  * the speaker's instantaneous `f2Arr..f6Arr` & `bw2Arr..bw6Arr` trajectories.
@@ -105,18 +129,6 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
     const out = new Float64Array(n);
     if (!consonants || consonants.length === 0 || refRms <= 1e-8)
         return out;
-    let flutter = null;
-    if (eddyFlutter) {
-        const rawF = generateGaussianNoise(n, seed ^ 0x3c6ef372);
-        flutter = runBandpass(rawF, 14.0, 38.0, sr, rawF);
-        let sq = 0.0;
-        for (let i = 0; i < n; i++)
-            sq += flutter[i] * flutter[i];
-        const scale = sq > 1e-12 ? 0.048 / Math.sqrt(sq / n) : 0.0;
-        for (let i = 0; i < n; i++) {
-            flutter[i] = clamp(1.0 + flutter[i] * scale, 0.84, 1.16);
-        }
-    }
     for (let cIdx = 0; cIdx < consonants.length; cIdx++) {
         const c = consonants[cIdx];
         const kind = c.kind || 'fricative';
@@ -126,6 +138,7 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
         const len = iEnd - iStart;
         if (len < 6)
             continue;
+        const localFlutter = eddyFlutter ? buildLocalEddyFlutter(len, sr, seed, cIdx) : null;
         const pad = kind === 'burst'
             ? Math.min(48, Math.round(0.0015 * sr))
             : Math.min(128, Math.round(0.004 * sr));
@@ -333,7 +346,7 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
             const gain = (ampRel * 0.94 * hfPlaceLift * diffuseLift * refRms) / envRms;
             for (let k = 0; k < len; k++) {
                 const idx = iStart + k;
-                const fl = flutter ? flutter[idx] : 1.0;
+                const fl = localFlutter ? localFlutter[k] : 1.0;
                 const oe = openEnv ? openEnv[idx] : 0.0;
                 const klattMod = tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
                 const vm = voiceMod > 0.0 && openEnv
@@ -432,7 +445,7 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
                 else if (len - 1 - k < tailFade) {
                     w = 0.5 - 0.5 * Math.cos((Math.PI * (len - 1 - k)) / tailFade);
                 }
-                const fl = flutter ? flutter[iStart + k] : 1.0;
+                const fl = localFlutter ? localFlutter[k] : 1.0;
                 out[iStart + k] += shaped[k] * burstGain * w * fl;
             }
             continue;
@@ -467,7 +480,7 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
                     env *= 0.5 - 0.5 * Math.cos((Math.PI * (len - 1 - k)) / tailN);
                 }
                 const idx = iStart + k;
-                const fl = flutter ? flutter[idx] : 1.0;
+                const fl = localFlutter ? localFlutter[k] : 1.0;
                 const klattMod = tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
                 const vm = voiceMod > 0.0 && openEnv
                     ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[idx]
@@ -489,7 +502,7 @@ export function synthesizeConsonantTrack(consonants, n, sr, refRms, eddyFlutter,
                 const uMid = k / Math.max(1, len - 1);
                 env *= 0.9 + 0.14 * Math.sin(Math.PI * uMid);
                 const idx = iStart + k;
-                const fl = flutter ? flutter[idx] : 1.0;
+                const fl = localFlutter ? localFlutter[k] : 1.0;
                 const klattMod = tract !== null && voiceMod <= 0.0 ? 0.5 + 0.5 * tract.glottalMod50[idx] : 1.0;
                 const vm = voiceMod > 0.0 && openEnv
                     ? 1.0 - voiceMod + voiceMod * 1.38 * openEnv[idx]
