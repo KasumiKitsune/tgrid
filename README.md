@@ -11,7 +11,7 @@
     <a href="https://github.com/KasumiKitsune/tgrid/releases/latest" title="前往 Releases 下载 macOS Intel (x86_64) DMG"><img src="docs/pictures/btn-download-mac-intel.svg" alt="macOS (Intel 旧款)" height="42" /></a>
   </p>
   <p>
-    <sub>也可直接通过浏览器打开 <a href="https://kasumikitsune.github.io/tgrid/">在线版</a> 或查阅 <a href="https://kasumikitsune.github.io/tgrid/guide.html">使用指南</a>（本地运行，无需上传语料）</sub>
+    <sub>也可直接通过浏览器打开 <a href="https://kasumikitsune.github.io/tgrid/">在线版</a>、查阅 <a href="https://kasumikitsune.github.io/tgrid/guide.html">使用指南</a>、<a href="https://kasumikitsune.github.io/tgrid/models.html">声学模型评测</a> 或查看独立开源 <a href="https://kasumikitsune.github.io/tgrid/packages.html">npm 工具包</a>（本地运行，无需上传语料）</sub>
   </p>
 
   <p>
@@ -82,6 +82,35 @@
 
 ---
 
+## 独立开源 npm 包（可脱离 T·Grid 单独集成）
+
+从 T·Grid 核心引擎抽离出的两个纯 ESM / TypeScript 开源语音学工具库（MIT 协议，支持 Node.js ≥ 18 与浏览器直接调用，亦支持 `esm.sh` 单文件 HTML 引入）：
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p>
+        <strong><a href="https://www.npmjs.com/package/mandarin-ipa"><code>mandarin-ipa</code></a></strong>&nbsp;
+        <a href="https://www.npmjs.com/package/mandarin-ipa"><img src="https://img.shields.io/npm/v/mandarin-ipa.svg" alt="mandarin-ipa npm version" align="absmiddle" /></a>
+      </p>
+      <p>普通话<strong>汉字 / 拼音 → 国际音标（IPA）</strong>引擎。支持汉学派、宽式、严式三套学派音标，内置词法感知的连续上声变调、<code>一/不</code>变调、北京话儿化音系与轻声弱化/清塞音浊化；<code>mandarin-ipa/pinyin</code> 子入口零外部依赖（~10 KB gzip）。</p>
+      <pre><code>npm install mandarin-ipa pinyin-pro</code></pre>
+      <p><sub><a href="packages/mandarin-ipa/README.md">包文档</a> · <a href="https://www.npmjs.com/package/mandarin-ipa">npm 主页</a> · <a href="https://kasumikitsune.github.io/tgrid/packages.html#mandarin-ipa">在线说明</a></sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <p>
+        <strong><a href="https://www.npmjs.com/package/klatt-lf-synth"><code>klatt-lf-synth</code></a></strong>&nbsp;
+        <a href="https://www.npmjs.com/package/klatt-lf-synth"><img src="https://img.shields.io/npm/v/klatt-lf-synth.svg" alt="klatt-lf-synth npm version" align="absmiddle" /></a>
+      </p>
+      <p><strong>零运行时依赖</strong>物理声道语音合成与毫秒级真值边界引擎（4× 过采样 Fant LF 声门源 + 统一 Klatt 声道滤波器）。内置 6 组人声音色与中/日/英三语行内混说，支持一键导出 16/32-bit <code>.wav</code>、标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
+      <pre><code>npm install klatt-lf-synth</code></pre>
+      <p><sub><a href="packages/klatt-lf-synth/README.md">包文档</a> · <a href="https://www.npmjs.com/package/klatt-lf-synth">npm 主页</a> · <a href="https://kasumikitsune.github.io/tgrid/packages.html#klatt-lf-synth">在线说明</a></sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 使用指南与文档
 
 | 文档 | 说明 |
@@ -127,6 +156,8 @@ tgrid/
 │   ├── tg-dsp/               # WAV 解码、FFT/STFT 语谱图、F0 基频、LPC 共振峰与多会话缓存
 │   └── tg-wasm/              # WebAssembly 绑定
 ├── packages/
+│   ├── klatt-lf-synth/       # klatt-lf-synth 独立零依赖物理声道语音合成与 TextGrid 真值导出库（npm）
+│   ├── mandarin-ipa/         # mandarin-ipa 独立普通话汉字/拼音转国际音标（IPA）引擎（npm）
 │   └── tgrid-icons/          # @tgrid/icons 独立微动效 SVG 图标库与硬件光标资源
 ├── apps/
 │   ├── web/                  # React 19 + TypeScript + Vite 界面
@@ -185,8 +216,11 @@ npm run build:desktop-exe
 - **Dialect Adaptation & Plugins**: Built-in **Dialect Model Adaptation** plugin to fine-tune segmentation and VAD models from verified annotations, extensible local plugins, and unified configuration/model backup.
 - **Publication Figures & Posters**: Journal-ready presets exporting pure vector SVG, split-layer packages, high-resolution PNG, and 5 voiceprint poster templates.
 
+- **Standalone npm Packages (MIT, TypeScript/ESM)**:
+  - **[`mandarin-ipa`](https://www.npmjs.com/package/mandarin-ipa)**: Mandarin Chinese Hanzi & Pinyin to IPA converter (Sinological, Broad & Strict schools, prosodic T3/`一`/`不` sandhi, word-aware Beijing erhua, neutral-tone lenition; zero-dep `mandarin-ipa/pinyin` subpath).
+  - **[`klatt-lf-synth`](https://www.npmjs.com/package/klatt-lf-synth)**: Zero-dependency physical vocal-tract speech synthesizer (Fant LF glottal source + Klatt resonators) with 6 voice personas, native trilingual code-switching (`zh`/`ja`/`en`), and deterministic `.wav` + Praat `.TextGrid` + `.tsv` ground-truth export.
 - **Desktop Installers (Windows x64 / ARM64 & macOS Apple Silicon / Intel)**: [GitHub Releases](https://github.com/KasumiKitsune/tgrid/releases/latest)
-- **Web App & User Guide**: [Open T·Grid](https://kasumikitsune.github.io/tgrid/) · [User Guide](https://kasumikitsune.github.io/tgrid/guide.html)
+- **Web App, Docs & LLM Index**: [Open T·Grid](https://kasumikitsune.github.io/tgrid/) · [User Guide](https://kasumikitsune.github.io/tgrid/guide.html) · [Acoustic Models](https://kasumikitsune.github.io/tgrid/models.html) · [npm Packages](https://kasumikitsune.github.io/tgrid/packages.html) · [llms.txt](https://kasumikitsune.github.io/tgrid/llms.txt)
 - **Plugin Authoring Guide**: [docs/PLUGIN_AUTHORING_GUIDE.md](docs/PLUGIN_AUTHORING_GUIDE.md)
 - **Open Specifications**: Dual-Scale Wrapped Score ([Lite Spec](docs/TEXTGRID_VISUALIZATION_SPEC_LITE.md) / [Full Engineering Spec](docs/TEXTGRID_VISUALIZATION_AND_EDITOR_SPEC.md)), [Praat TextGrid & Collection Format Spec](docs/PRAAT_TEXTGRID_AND_COLLECTION_SPEC.md), [TGrid-AcouSeg 2.0 Spec](docs/ACOUSEG_MODEL_SPEC.md), and [TGrid-VAD 1.0 Spec](docs/VAD_MODEL_SPEC.md)
 
