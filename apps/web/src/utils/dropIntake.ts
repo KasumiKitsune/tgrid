@@ -6,6 +6,8 @@ export const BULK_DROP_DIRECTORY_THRESHOLD = 2;
 export const BULK_DROP_TOTAL_ENTRIES_THRESHOLD = 8;
 export const BULK_DROP_MAX_INDIVIDUAL_TABS = 20;
 export const WEBKIT_DIR_SCAN_MAX_ENTRIES = 2500;
+export const PRAAT_SNIFF_PREFIX_BYTES = 4096;
+export const PRAAT_SNIFF_MAX_BYTES = 20 * 1024 * 1024;
 
 const AUDIO_PRIORITY_LIST = ['wav', 'flac', 'mp3', 'm4a', 'ogg', 'aac', 'opus', 'webm'] as const;
 const AUDIO_PRIORITY_MAP = new Map<string, number>(
@@ -39,6 +41,10 @@ export interface DropInputEntry {
   dirHandle?: DropDirectoryHandleLike | null;
   /** Web 端降级 webkitGetAsEntry 读取到的一级文件列表 */
   dirFiles?: File[] | null;
+  /** 内容嗅探得到的格式分类（用于扩展名缺失或非标准扩展名的 Praat 文件） */
+  sniffedKind?: 'textgrid' | null;
+  /** 可选的文件头部字节样本，用于在同步 analyzeDropIntake 中对未知扩展名文件进行内容嗅探 */
+  prefixBytes?: Uint8Array | null;
 }
 
 export interface DropDirectoryCandidate {
@@ -158,6 +164,220 @@ export function classifyExtension(
   if (AUDIO_EXTENSIONS.has(ext)) return 'audio';
   if (DOC_EXTENSIONS.has(ext)) return 'doc';
   return 'unsupported';
+}
+
+function looksLikeUtf16Prefix(prefix: Uint8Array): 'be' | 'le' | null {
+  if (prefix.byteLength >= 2) {
+    if (prefix[0] === 0xfe && prefix[1] === 0xff) return 'be';
+    if (prefix[0] === 0xff && prefix[1] === 0xfe) return 'le';
+  }
+  const len = Math.min(prefix.byteLength, 256);
+  const totalPairs = Math.floor(len / 2);
+  if (totalPairs < 4) return null;
+  let beAscii = 0;
+  let leAscii = 0;
+  for (let i = 0; i + 1 < len; i += 2) {
+    const b0 = prefix[i];
+    const b1 = prefix[i + 1];
+    if (b0 === 0 && b1 !== 0 && b1 < 0x80) beAscii++;
+    else if (b1 === 0 && b0 !== 0 && b0 < 0x80) leAscii++;
+  }
+  const dom = Math.max(beAscii, leAscii);
+  const opp = Math.min(beAscii, leAscii);
+  if (dom >= 4 && dom * 10 >= totalPairs * 3 && (opp === 0 || (opp * 20 <= totalPairs && opp * 6 <= dom))) {
+    return beAscii >= leAscii ? 'be' : 'le';
+  }
+  return null;
+}
+
+function startsWithMagic(bytes: Uint8Array, magic: readonly number[]): boolean {
+  if (bytes.byteLength < magic.length) return false;
+  for (let i = 0; i < magic.length; i++) {
+    if (bytes[i] !== magic[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Inspects up to the first 4096 bytes of a file to determine whether it looks like
+ * a Praat TextGrid / Collection / Tier document (binary, text, UTF-16, Markdown-fenced,
+ * HTML-entity-escaped, or headerless with Praat structural anchors).
+ */
+export function sniffPraatTextPrefix(bytes: Uint8Array): boolean {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 8) {
+    return false;
+  }
+
+  const prefix = bytes.subarray(0, Math.min(bytes.byteLength, PRAAT_SNIFF_PREFIX_BYTES));
+
+  // Praat binary header: "ooBinaryFile"
+  if (
+    startsWithMagic(prefix, [0x6f, 0x6f, 0x42, 0x69, 0x6e, 0x61, 0x72, 0x79, 0x46, 0x69, 0x6c, 0x65])
+  ) {
+    return true;
+  }
+
+  // Reject well-known non-Praat binary signatures
+  if (
+    startsWithMagic(prefix, [0x89, 0x50, 0x4e, 0x47]) || // PNG
+    startsWithMagic(prefix, [0x25, 0x50, 0x44, 0x46, 0x2d]) || // %PDF-
+    startsWithMagic(prefix, [0x50, 0x4b, 0x03, 0x04]) || // ZIP
+    startsWithMagic(prefix, [0x50, 0x4b, 0x05, 0x06]) || // ZIP empty
+    startsWithMagic(prefix, [0x1f, 0x8b]) || // GZIP
+    startsWithMagic(prefix, [0xff, 0xd8, 0xff]) || // JPEG
+    startsWithMagic(prefix, [0x52, 0x49, 0x46, 0x46]) || // RIFF/WAV
+    startsWithMagic(prefix, [0x66, 0x4c, 0x61, 0x43]) || // fLaC
+    startsWithMagic(prefix, [0x4f, 0x67, 0x67, 0x53]) || // OggS
+    startsWithMagic(prefix, [0x7f, 0x45, 0x4c, 0x46]) || // ELF
+    startsWithMagic(prefix, [0x00, 0x61, 0x73, 0x6d]) // WASM
+  ) {
+    return false;
+  }
+
+  let text: string;
+  const utf16Kind = looksLikeUtf16Prefix(prefix);
+  if (utf16Kind) {
+    const hasBom =
+      (prefix[0] === 0xfe && prefix[1] === 0xff) || (prefix[0] === 0xff && prefix[1] === 0xfe);
+    const slice = hasBom ? prefix.subarray(2) : prefix;
+    const evenLen = slice.byteLength - (slice.byteLength % 2);
+    text = new TextDecoder(utf16Kind === 'be' ? 'utf-16be' : 'utf-16le', { fatal: false }).decode(
+      slice.subarray(0, evenLen)
+    );
+  } else {
+    let badCtrl = 0;
+    for (let i = 0; i < prefix.byteLength; i++) {
+      const b = prefix[i];
+      if (b === 0x00 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c && b !== 0x0b)) {
+        badCtrl++;
+      }
+    }
+    if (badCtrl > Math.max(2, Math.floor(prefix.byteLength * 0.05))) {
+      return false;
+    }
+    const slice =
+      prefix.byteLength >= 3 && prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf
+        ? prefix.subarray(3)
+        : prefix;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(slice);
+    } catch {
+      text = new TextDecoder('windows-1252', { fatal: false }).decode(slice);
+    }
+  }
+
+  // Reject JSON payloads even if strings happen to mention Praat keywords
+  if (/^\s*[\[{]\s*"/.test(text)) {
+    return false;
+  }
+
+  const hasChronological = /Praat\s+chronological/i.test(text);
+  if (hasChronological) return true;
+
+  const hasOoTextFile = /\booTextFile\b/.test(text);
+  const hasFileType = /\bFile\s+type\s*[=＝]/i.test(text);
+  const hasObjectClass =
+    /\bObject\s+class\s*[=＝]\s*(?:"|&quot;|“)?[^\n"]*(?:TextGrid|Collection|IntervalTier|TextTier)/i.test(
+      text
+    );
+  const hasTierClass = /\b(?:IntervalTier|TextTier)\b/.test(text);
+  const hasTiersExists = /\btiers[?？]\s*(?:<exists>|&lt;exists&gt;)/i.test(text);
+  const hasXmin = /\bxmin\s*[=＝]/i.test(text);
+  const hasXmax = /\bxmax\s*[=＝]/i.test(text);
+  const hasItemAnchor = /\b(?:item|intervals|points)\s*\[\s*\d*\s*\]\s*[:：]/i.test(text);
+
+  if (
+    hasOoTextFile &&
+    (hasFileType ||
+      hasObjectClass ||
+      hasTierClass ||
+      hasTiersExists ||
+      hasXmin ||
+      hasXmax ||
+      /\b(?:TextGrid|Collection)\b/.test(text))
+  ) {
+    return true;
+  }
+  if (hasObjectClass && (hasXmin || hasXmax || hasTiersExists || hasTierClass)) {
+    return true;
+  }
+  if (hasTiersExists && (hasXmin || hasXmax || hasTierClass || hasItemAnchor)) {
+    return true;
+  }
+  if (hasTierClass && (hasXmin || hasXmax || hasItemAnchor)) {
+    return true;
+  }
+  if (hasItemAnchor && hasXmin && hasXmax) {
+    return true;
+  }
+  return false;
+}
+
+function isEligibleForPraatSniff(entry: DropInputEntry): boolean {
+  if (entry.isDir) return false;
+  const normalized = entry.name.normalize('NFC');
+  const base = (normalized.split(/[\\/]/).pop() || normalized).trim();
+  if (!base || base.startsWith('.') || IGNORED_SYSTEM_NAMES.has(base.toLowerCase())) {
+    return false;
+  }
+  if (entry.size > PRAAT_SNIFF_MAX_BYTES) {
+    return false;
+  }
+  if (isCorpusCompanionFileName(entry.name)) {
+    return false;
+  }
+  return classifyExtension(entry.name) === 'unsupported';
+}
+
+function isSniffedPraatEntry(entry: DropInputEntry): boolean {
+  if (!isEligibleForPraatSniff(entry)) return false;
+  if (entry.sniffedKind === 'textgrid') return true;
+  if (entry.prefixBytes instanceof Uint8Array && entry.prefixBytes.byteLength > 0) {
+    return sniffPraatTextPrefix(entry.prefixBytes);
+  }
+  return false;
+}
+
+/**
+ * Asynchronously sniffs unrecognized or extensionless drop entries (<= 20 MB)
+ * by reading up to the first 4 KB from `File` or an optional native prefix reader.
+ */
+export async function sniffUnknownDropEntries(
+  entries: DropInputEntry[],
+  readPrefix?: (entry: DropInputEntry) => Promise<Uint8Array | null>
+): Promise<DropInputEntry[]> {
+  let changed = false;
+  const result: DropInputEntry[] = [];
+  for (const entry of entries) {
+    if (!isEligibleForPraatSniff(entry) || entry.sniffedKind === 'textgrid') {
+      result.push(entry);
+      continue;
+    }
+    let prefix: Uint8Array | null = null;
+    if (entry.prefixBytes instanceof Uint8Array && entry.prefixBytes.byteLength > 0) {
+      prefix = entry.prefixBytes;
+    } else if (entry.file && typeof entry.file.slice === 'function' && entry.file.size <= PRAAT_SNIFF_MAX_BYTES) {
+      try {
+        const buf = await entry.file.slice(0, PRAAT_SNIFF_PREFIX_BYTES).arrayBuffer();
+        prefix = new Uint8Array(buf);
+      } catch {
+        prefix = null;
+      }
+    } else if (readPrefix) {
+      try {
+        prefix = await readPrefix(entry);
+      } catch {
+        prefix = null;
+      }
+    }
+    if (prefix && sniffPraatTextPrefix(prefix)) {
+      changed = true;
+      result.push({ ...entry, sniffedKind: 'textgrid' });
+    } else {
+      result.push(entry);
+    }
+  }
+  return changed ? result : entries;
 }
 
 export function isCorpusCompanionFileName(filename: string): boolean {
@@ -469,7 +689,7 @@ export async function extractWebDropEntries(dataTransfer: DataTransfer): Promise
     }
   }
 
-  return entries;
+  return sniffUnknownDropEntries(entries);
 }
 
 export function pairPriorityForAudio(filename: string): number {
@@ -488,7 +708,7 @@ function pairPriorityForDoc(filename: string): number {
 function isCorpusCoreItemEntry(entry: DropInputEntry): boolean {
   const { stem, ext } = splitFileStemAndExt(entry.name);
   if (!stem || entry.name.normalize('NFC').trim().startsWith('.')) return false;
-  return ext === 'textgrid' || AUDIO_EXTENSIONS.has(ext);
+  return ext === 'textgrid' || isSniffedPraatEntry(entry) || AUDIO_EXTENSIONS.has(ext);
 }
 
 function makeGroupKey(entry: DropInputEntry): string {
@@ -607,6 +827,8 @@ export function analyzeDropIntake(
       styleEntries.push(entry);
     } else if (kind === 'svg') {
       svgEntries.push(entry);
+    } else if (isSniffedPraatEntry(entry)) {
+      docEntries.push(entry);
     } else {
       unsupported.push({
         id: entry.id,

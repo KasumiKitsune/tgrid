@@ -249,11 +249,50 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   border-bottom: 1px solid var(--rule);
 }
 
+.corpus-search-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+}
+
 .corpus-search-box {
   position: relative;
   display: flex;
   align-items: center;
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.corpus-batch-repair-btn {
+  flex-shrink: 0;
+  height: 26px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11px;
+  white-space: nowrap;
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+  color: var(--ink-muted);
+  transform: none;
+}
+
+.corpus-batch-repair-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--rule-hover);
+  color: var(--ink);
+}
+
+.corpus-batch-repair-btn.has-issues {
+  color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+  border-color: #F59E0B;
+}
+
+.corpus-batch-repair-btn.has-issues:hover:not(:disabled) {
+  color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber);
 }
 
 .corpus-search-icon {
@@ -579,6 +618,19 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   color: var(--accent-red);
   background: var(--accent-red-soft);
   border: 1px solid var(--accent-red);
+}
+
+.corpus-item-badge {
+  font-size: 10px;
+  padding: 0 4px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.corpus-item-badge.is-repair {
+  color: var(--accent-amber);
+  background: var(--accent-amber-soft);
+  border: 1px solid #F59E0B;
 }
 
 .corpus-list-empty {

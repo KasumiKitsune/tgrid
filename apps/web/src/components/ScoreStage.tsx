@@ -39,6 +39,9 @@ import {
 import { buildStyleLegendItems } from '../style/resolveStyle';
 import { svgEl } from '../layout/legendCore';
 import {
+  buildPlayheadGeometry,
+  fastElasticXInBand,
+  findBandIndexForTime,
   renderInteractiveOverlay,
   renderScoreSvg,
   renderTimePolyline,
@@ -208,7 +211,17 @@ interface ContextMenuItem {
 }
 
 const UNCERTAIN_CUT_THRESHOLD = 0.42;
-const MAX_SPEC_CACHE_ENTRIES = 48;
+const MAX_SPEC_CACHE_ENTRIES = 384;
+
+const PLAYHEAD_SVG_STATIC_STYLE: React.CSSProperties = {
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  pointerEvents: 'none',
+  zIndex: 15,
+  overflow: 'visible',
+  willChange: 'transform'
+};
 
 interface SmartSplitBarState {
   sessionId: number;
@@ -1113,8 +1126,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const setPlayRange = useEditorStore((s) => s.setPlayRange);
     const currentTimeRef = useRef<number>(useEditorStore.getState().currentTime);
     const setPlaybackTime = useEditorStore((s) => s.setPlaybackTime);
-    const showPlayhead = useEditorStore((s) => s.showPlayhead);
-    const playing = useEditorStore((s) => s.playing);
+    const showPlayheadRef = useRef<boolean>(useEditorStore.getState().showPlayhead);
+    const playingRef = useRef<boolean>(useEditorStore.getState().playing);
     const loop = useEditorStore((s) => s.loop);
     const setLoop = useEditorStore((s) => s.setLoop);
     const followPlayhead = useEditorStore((s) => s.followPlayhead);
@@ -1218,9 +1231,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const stageRef = useRef<HTMLElement>(null);
     const sheetRef = useRef<HTMLDivElement>(null);
     const svgRef = useRef<SVGSVGElement>(null);
+    const playheadSvgRef = useRef<SVGSVGElement>(null);
+    const playheadPathRef = useRef<SVGPathElement>(null);
+    const playheadCapRef = useRef<SVGPolygonElement>(null);
+    const lastPlayheadBandIdxRef = useRef<number>(-1);
+    const lastPlayheadBandKeyRef = useRef<string>('');
+    const playheadVisibleRef = useRef<boolean | null>(null);
     const inlineRef = useRef<HTMLTextAreaElement>(null);
     const floatingBarRef = useRef<HTMLDivElement>(null);
     const specCacheRef = useRef<Map<string, string>>(new Map());
+    const specUrlsRef = useRef<Map<number, string>>(new Map());
+    const specImgMapRef = useRef<Map<number, Element>>(new Map());
     const lastNavTimeRef = useRef<number>(0);
     const zKeyDownRef = useRef(false);
     const altKeyDownRef = useRef(false);
@@ -1253,6 +1274,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const onTogglePlayRef = useRef(onTogglePlay);
     onTogglePlayRef.current = onTogglePlay;
     const lastAutoScrollMsRef = useRef(0);
+    const lastAutoFollowCheckMsRef = useRef(0);
+    const lastAutoFollowBandIdxRef = useRef(-1);
     const lastPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
     const hoverSnapRef = useRef<{
       bandIdx: number;
@@ -1309,7 +1332,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const [stageW, setStageW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1200));
     const [stageH, setStageH] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 800));
     const [trigraphTick, setTrigraphTick] = useState(0);
-    const [specUrls, setSpecUrls] = useState<Map<number, string>>(() => new Map());
     const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
     const [scrubPreviewing, setScrubPreviewing] = useState(false);
     const [intervalDragPreview, setIntervalDragPreview] = useState<IntervalDragPreviewState | null>(null);
@@ -3173,73 +3195,106 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         isVisible: boolean,
         curPlayRange: { start: number; end: number } | null
       ) => {
-        const svg = svgRef.current;
+        const phSvg = playheadSvgRef.current;
+        const phPath = playheadPathRef.current;
+        const phCap = playheadCapRef.current;
         const curLayout = layoutRef.current;
-        if (!svg) return;
-        const interG = svg.querySelector('#interactive-layer');
-        if (!interG) return;
-        let phLayer = interG.querySelector('#playhead-live-layer');
-        if (!phLayer) {
-          phLayer = svgEl('g', { id: 'playhead-live-layer' }, interG);
+        if (!phSvg || !phPath || !phCap) return;
+
+        const hidePlayhead = () => {
+          if (playheadVisibleRef.current !== false) {
+            phSvg.style.display = 'none';
+            playheadVisibleRef.current = false;
+          }
+        };
+
+        if (!isVisible || !Number.isFinite(t) || curLayout.bands.length === 0) {
+          hidePlayhead();
+          return;
         }
-        while (phLayer.firstChild) phLayer.removeChild(phLayer.firstChild);
-        if (!isVisible || !Number.isFinite(t) || curLayout.bands.length === 0) return;
 
         const isRangeEndEdge = Boolean(
           curPlayRange &&
             curPlayRange.end > curPlayRange.start &&
             Math.abs(t - curPlayRange.end) < 1e-9
         );
-        const lastBandIdx = curLayout.bands.length - 1;
-        for (let bi = 0; bi < curLayout.bands.length; bi++) {
-          const band = curLayout.bands[bi];
-          const inBand = isRangeEndEdge
-            ? (bi === 0 ? t >= band.startT : t > band.startT) && t <= band.endT
-            : t >= band.startT && (bi === lastBandIdx ? t <= band.endT : t < band.endT);
-          if (!inBand && !(curLayout.bands.length === 1 && t === band.startT)) continue;
-          const lx = band.linearXForTime(t);
-          renderTimePolyline(phLayer, band, t, band.linearY - 2, band.tiersBottomY + 2, {
-            stroke: '#B91C1C',
-            strokeWidth: 1.6,
-            hideTicks: curLayout.hideTicks
-          });
-          svgEl(
-            'polygon',
-            {
-              points: `${lx - 4},${band.linearY - 5} ${lx + 4},${band.linearY - 5} ${lx},${band.linearY}`,
-              fill: '#B91C1C'
-            },
-            phLayer
-          );
+        const bi = findBandIndexForTime(
+          curLayout.bands,
+          t,
+          isRangeEndEdge,
+          lastPlayheadBandIdxRef.current
+        );
+        if (bi < 0) {
+          hidePlayhead();
+          return;
+        }
+        lastPlayheadBandIdxRef.current = bi;
+        const band = curLayout.bands[bi];
+
+        const bandTop = Math.floor(band.linearY - 6);
+        const bandH = Math.max(1, Math.ceil(band.tiersBottomY + 6 - bandTop));
+        const bandKey = `${bi}|${bandTop}|${bandH}|${curLayout.width}`;
+        if (bandKey !== lastPlayheadBandKeyRef.current) {
+          lastPlayheadBandKeyRef.current = bandKey;
+          phSvg.setAttribute('width', String(curLayout.width));
+          phSvg.setAttribute('height', String(bandH));
+          phSvg.setAttribute('viewBox', `0 ${bandTop} ${curLayout.width} ${bandH}`);
+          phSvg.style.transform = `translate3d(0, ${bandTop}px, 0)`;
+        }
+
+        const geom = buildPlayheadGeometry(band, t, curLayout.hideTicks);
+        phPath.setAttribute('d', geom.pathD);
+        phCap.setAttribute('points', geom.capPoints);
+
+        if (playheadVisibleRef.current !== true) {
+          phSvg.style.display = 'block';
+          playheadVisibleRef.current = true;
         }
       },
       []
     );
 
     const maybeAutoFollowPlayhead = useCallback(
-      (t: number, isPlaying: boolean, shouldFollow: boolean) => {
+      (t: number, isPlaying: boolean, shouldFollow: boolean, force = false) => {
         if (!isPlaying || !shouldFollow || !Number.isFinite(t)) return;
         const now = performance.now();
-        if (now - lastAutoScrollMsRef.current < 240) return;
+        if (!force && now - lastAutoScrollMsRef.current < 240) return;
 
         const curLayout = layoutRef.current;
         const stageEl = stageRef.current;
         const sheetEl = sheetRef.current;
         if (!stageEl || !sheetEl || curLayout.bands.length === 0) return;
 
-        const lastBandIdx = curLayout.bands.length - 1;
-        const band =
-          curLayout.bands.find(
-            (b, idx) =>
-              t >= b.startT && (idx === lastBandIdx ? t <= b.endT : t < b.endT)
-          ) ?? (curLayout.bands.length === 1 ? curLayout.bands[0] : undefined);
-        if (!band) return;
+        const bi = findBandIndexForTime(
+          curLayout.bands,
+          t,
+          false,
+          lastAutoFollowBandIdxRef.current
+        );
+        if (bi < 0) return;
 
-        const zStage = getElementRectScale(stageEl);
-        const zSheet = getElementRectScale(sheetEl);
+        // Throttle DOM geometry reads (getBoundingClientRect) so visible steady-state playback
+        // NEVER forces a synchronous reflow on every 60fps rAF tick; still respond immediately on band wrap.
+        const bandChanged = bi !== lastAutoFollowBandIdxRef.current;
+        if (!force && !bandChanged && now - lastAutoFollowCheckMsRef.current < 120) {
+          return;
+        }
+        lastAutoFollowCheckMsRef.current = now;
+        lastAutoFollowBandIdxRef.current = bi;
+
+        const band = curLayout.bands[bi];
         const stageRect = stageEl.getBoundingClientRect();
         const sheetRect = sheetEl.getBoundingClientRect();
-        const x = elasticXInBand(band, t);
+        const fallbackZoom = getViewportZoom();
+        const zStage =
+          stageEl.offsetWidth > 0 && stageRect.width > 0
+            ? stageRect.width / stageEl.offsetWidth
+            : fallbackZoom;
+        const zSheet =
+          sheetEl.offsetWidth > 0 && sheetRect.width > 0
+            ? sheetRect.width / sheetEl.offsetWidth
+            : fallbackZoom;
+        const x = fastElasticXInBand(band, t);
         const pxInStage = (sheetRect.left + x * zSheet - stageRect.left) / zStage;
         const bandTopInStage = (sheetRect.top + band.linearY * zSheet - stageRect.top) / zStage;
         const bandBotInStage = (sheetRect.top + band.tiersBottomY * zSheet - stageRect.top) / zStage;
@@ -3295,13 +3350,17 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       []
     );
 
-    // Lightweight 60fps store subscription: updates playhead SVG DOM & auto-follow directly without React re-renders
+    // Lightweight 60fps store subscription: updates isolated playhead overlay & auto-follow with ZERO React re-renders
     useEffect(() => {
       const init = useEditorStore.getState();
       currentTimeRef.current = init.currentTime;
+      showPlayheadRef.current = init.showPlayhead;
+      playingRef.current = init.playing;
       syncPlayheadDom(init.currentTime, init.showPlayhead, init.playRange);
       const unsub = useEditorStore.subscribe((state, prevState) => {
         currentTimeRef.current = state.currentTime;
+        showPlayheadRef.current = state.showPlayhead;
+        playingRef.current = state.playing;
         if (
           state.currentTime !== prevState.currentTime ||
           state.showPlayhead !== prevState.showPlayhead ||
@@ -3309,17 +3368,21 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         ) {
           syncPlayheadDom(state.currentTime, state.showPlayhead, state.playRange);
         }
-        if (state.currentTime !== prevState.currentTime) {
-          maybeAutoFollowPlayhead(state.currentTime, state.playing, state.followPlayhead);
+        if (state.playing && !prevState.playing) {
+          maybeAutoFollowPlayhead(state.currentTime, true, state.followPlayhead, true);
+        } else if (state.currentTime !== prevState.currentTime && state.playing) {
+          maybeAutoFollowPlayhead(state.currentTime, true, state.followPlayhead, false);
         }
       });
       return unsub;
     }, [syncPlayheadDom, maybeAutoFollowPlayhead]);
 
-    // Trigger auto-follow check if playing/followPlayhead/layout/canvasScale toggles mid-playback
+    // Trigger auto-follow check if followPlayhead/layout/canvasScale toggles mid-playback
     useEffect(() => {
-      maybeAutoFollowPlayhead(currentTimeRef.current, playing, followPlayhead);
-    }, [playing, followPlayhead, layout, canvasScale, maybeAutoFollowPlayhead]);
+      if (playingRef.current) {
+        maybeAutoFollowPlayhead(currentTimeRef.current, true, followPlayhead, true);
+      }
+    }, [followPlayhead, layout, canvasScale, maybeAutoFollowPlayhead]);
 
     // P1-4: Preserve visual screen anchor after boundary/point drag commit triggers elastic layout reflow
     useLayoutEffect(() => {
@@ -3368,84 +3431,34 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       setLayoutStore(layout);
     }, [layout, setLayoutStore]);
 
-    // Render band spectrograms via Rust tg-dsp whenever layout/audio/maxFreq changes
-    useEffect(() => {
-      if (!analysis || !showSpectrogram || !audioName) {
-        setSpecUrls(new Map());
-        return;
-      }
-      let cancelled = false;
-      const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
-      const bridge = getPlatformBridge();
+    const f0RangeOverride = useMemo(
+      () => resolveF0RangeOverride(f0RangeMode, f0RangeCustom),
+      [f0RangeMode, f0RangeCustom]
+    );
 
-      (async () => {
-        const nextMap = new Map<number, string>();
+    // Render full SVG whenever structural layout changes (decoupled from async spectrogram arrival!)
+    useEffect(() => {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const st = useEditorStore.getState();
+
+      // Synchronously hydrate any already-cached band spectrograms to avoid blank flashes on structural edits
+      const initialSpecUrls = new Map<number, string>();
+      if (analysis && showSpectrogram && audioName) {
+        const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
         for (const band of layout.bands) {
-          if (cancelled) return;
           if (band.specH <= 0) continue;
           const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
           const bandDpr = Math.min(dpr, maxBandDpr);
           const bandDprKey = bandDpr.toFixed(2);
           const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
           const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
-          let url = specCacheRef.current.get(key);
-          if (url) {
-            // Refresh LRU order on cache hit
-            specCacheRef.current.delete(key);
-            specCacheRef.current.set(key, url);
-          } else {
-            const segs = band.linearSegs.map((s) => ({
-              x0: s.x0,
-              x1: s.x1,
-              t0: s.t0,
-              t1: s.t1,
-              collapsed: s.collapsed
-            }));
-            const rgbaRes = await bridge.renderSpectrogramRgba(
-              analysis.sessionId,
-              segs,
-              band.originX,
-              band.bandContentW,
-              band.specH,
-              maxFreq,
-              bandDpr,
-              52,
-              'warm'
-            );
-            if (cancelled) return;
-            url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
-            if (url) {
-              if (specCacheRef.current.has(key)) {
-                specCacheRef.current.delete(key);
-              }
-              specCacheRef.current.set(key, url);
-              while (specCacheRef.current.size > MAX_SPEC_CACHE_ENTRIES) {
-                const oldestKey = specCacheRef.current.keys().next().value;
-                if (oldestKey === undefined) break;
-                specCacheRef.current.delete(oldestKey);
-              }
-            }
-          }
-          if (url) nextMap.set(band.bandIndex, url);
+          const cached = specCacheRef.current.get(key);
+          if (cached) initialSpecUrls.set(band.bandIndex, cached);
         }
-        if (!cancelled) setSpecUrls(nextMap);
-      })();
+      }
+      specUrlsRef.current = initialSpecUrls;
 
-      return () => {
-        cancelled = true;
-      };
-    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, canvasScale]);
-
-    const f0RangeOverride = useMemo(
-      () => resolveF0RangeOverride(f0RangeMode, f0RangeCustom),
-      [f0RangeMode, f0RangeCustom]
-    );
-
-    // Render full SVG whenever structural layout or spectrograms change
-    useEffect(() => {
-      const svg = svgRef.current;
-      if (!svg) return;
-      const st = useEditorStore.getState();
       renderScoreSvg(svg, {
         tg,
         layout,
@@ -3463,11 +3476,21 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         showPlayhead: false,
         dragPreview,
         intervalDragPreview,
-        screenSpecUrls: specUrls,
+        screenSpecUrls: initialSpecUrls,
         styleDoc,
         showStyleLegendPreview: styleDoc.showLegendInExport,
         vadOverlay
       });
+
+      const nextImgMap = new Map<number, Element>();
+      svg.querySelectorAll('image[data-spec-band]').forEach((imgEl) => {
+        const bi = Number(imgEl.getAttribute('data-spec-band'));
+        if (Number.isInteger(bi)) nextImgMap.set(bi, imgEl);
+      });
+      specImgMapRef.current = nextImgMap;
+
+      // Force playhead overlay geometry refresh after layout changes
+      lastPlayheadBandKeyRef.current = '';
       syncPlayheadDom(currentTimeRef.current, st.showPlayhead, st.playRange);
     }, [
       tg,
@@ -3479,12 +3502,125 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       maxFreq,
       f0RangeOverride,
       mode,
-      specUrls,
       styleDoc,
+      showSpectrogram,
+      canvasScale,
       syncPlayheadDom
     ]);
 
-    // Fast overlay-only updates for selection, playRange, VAD, and boundary/interval drag (decoupled from 60fps currentTime)
+    // Progressively render band spectrograms via Rust tg-dsp, prioritizing visible viewport bands first
+    // and patching <image data-spec-band="..."> href in-place with ZERO full-SVG rebuilds!
+    useEffect(() => {
+      if (!analysis || !showSpectrogram || !audioName) {
+        specUrlsRef.current = new Map();
+        for (const imgEl of specImgMapRef.current.values()) {
+          imgEl.setAttribute('visibility', 'hidden');
+          imgEl.removeAttribute('href');
+        }
+        return;
+      }
+      let cancelled = false;
+      const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
+      const bridge = getPlatformBridge();
+      const cacheLimit = Math.min(512, Math.max(MAX_SPEC_CACHE_ENTRIES, layout.bands.length * 2));
+
+      const patchBandImage = (bandIndex: number, url: string) => {
+        specUrlsRef.current.set(bandIndex, url);
+        const imgEl = specImgMapRef.current.get(bandIndex);
+        if (imgEl) {
+          imgEl.setAttribute('href', url);
+          imgEl.removeAttribute('visibility');
+        }
+      };
+
+      const missing: Array<{ band: BandLayout; key: string; bandDpr: number }> = [];
+      for (const band of layout.bands) {
+        if (band.specH <= 0) continue;
+        const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
+        const bandDpr = Math.min(dpr, maxBandDpr);
+        const bandDprKey = bandDpr.toFixed(2);
+        const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
+        const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
+        const cached = specCacheRef.current.get(key);
+        if (cached) {
+          // Refresh LRU order on cache hit & patch DOM synchronously if needed
+          specCacheRef.current.delete(key);
+          specCacheRef.current.set(key, cached);
+          patchBandImage(band.bandIndex, cached);
+        } else {
+          missing.push({ band, key, bandDpr });
+        }
+      }
+
+      if (missing.length === 0) return;
+
+      // Prioritize bands nearest to the current viewport scroll center so visible audio renders immediately
+      const stageEl = stageRef.current;
+      const sheetEl = sheetRef.current;
+      let viewportCenterY = 0;
+      if (stageEl && sheetEl) {
+        const zStage = getElementRectScale(stageEl);
+        const zSheet = getElementRectScale(sheetEl);
+        const ratio = zSheet > 0 ? zStage / zSheet : 1;
+        viewportCenterY = (stageEl.scrollTop + stageEl.clientHeight * 0.5) * ratio;
+      }
+      missing.sort((a, b) => {
+        const ay = (a.band.specY + a.band.specH * 0.5) - viewportCenterY;
+        const by = (b.band.specY + b.band.specH * 0.5) - viewportCenterY;
+        return Math.abs(ay) - Math.abs(by);
+      });
+
+      (async () => {
+        for (let i = 0; i < missing.length; i++) {
+          if (cancelled) return;
+          const { band, key, bandDpr } = missing[i];
+          const segs = band.linearSegs.map((s) => ({
+            x0: s.x0,
+            x1: s.x1,
+            t0: s.t0,
+            t1: s.t1,
+            collapsed: s.collapsed
+          }));
+          const rgbaRes = await bridge.renderSpectrogramRgba(
+            analysis.sessionId,
+            segs,
+            band.originX,
+            band.bandContentW,
+            band.specH,
+            maxFreq,
+            bandDpr,
+            52,
+            'warm'
+          );
+          if (cancelled) return;
+          const url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
+          if (url) {
+            if (specCacheRef.current.has(key)) {
+              specCacheRef.current.delete(key);
+            }
+            specCacheRef.current.set(key, url);
+            while (specCacheRef.current.size > cacheLimit) {
+              const oldestKey = specCacheRef.current.keys().next().value;
+              if (oldestKey === undefined) break;
+              specCacheRef.current.delete(oldestKey);
+            }
+            patchBandImage(band.bandIndex, url);
+          }
+          // Yield to UI / 60fps playhead frames between off-screen spectrogram bands
+          if (i + 1 < missing.length) {
+            await new Promise<void>((resolve) =>
+              window.setTimeout(resolve, playingRef.current ? 16 : 0)
+            );
+          }
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+      };
+    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, canvasScale]);
+
+    // Fast overlay-only updates for selection, playRange, VAD, and boundary/interval drag (decoupled from 60fps playhead)
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
@@ -3502,7 +3638,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         hasAudio: Boolean(audioName && audioBuffer),
         vadOverlay
       });
-      syncPlayheadDom(currentTimeRef.current, showPlayhead, playRange);
+      syncPlayheadDom(currentTimeRef.current, showPlayheadRef.current, playRange);
     }, [
       layout,
       tg,
@@ -3510,7 +3646,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       selection,
       multiSelection,
       playRange,
-      showPlayhead,
       dragPreview,
       intervalDragPreview,
       audioName,
@@ -3545,7 +3680,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       return () => {
         nodesToCloak.forEach((n) => n.classList.remove('editing-cloak'));
       };
-    }, [inlineTarget, tg, layout, specUrls, mode, styleDoc]);
+    }, [inlineTarget, tg, layout, mode, styleDoc]);
 
     // Auto-resize inline <textarea> height cleanly as multi-line content grows
     useLayoutEffect(() => {
@@ -5448,7 +5583,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             fullBounds.min,
             Math.min(fullBounds.max, Number((base + (isSeekBack ? -0.1 : 0.1)).toFixed(6)))
           );
-          if (playing) {
+          if (playingRef.current) {
             const seekSpan = resolveSeekPlaybackSpan({
               nextT,
               tgXmin: tg.xmin,
@@ -5805,7 +5940,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
             const liveCurT = currentTimeRef.current;
             const idx = addPointAt(ti, Number.isFinite(liveCurT) ? liveCurT : tg.xmin);
-            if (idx !== null && !playing) {
+            if (idx !== null && !playingRef.current) {
               pendingInlineOpenRef.current = { kind: 'point', tierIndex: ti, itemIndex: idx };
             }
             return;
@@ -5956,7 +6091,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               fullBounds.min,
               Math.min(fullBounds.max, Number((base + (isFineBack ? -0.01 : 0.01)).toFixed(6)))
             );
-            if (playing) {
+            if (playingRef.current) {
               const seekSpan = resolveSeekPlaybackSpan({
                 nextT,
                 tgXmin: tg.xmin,
@@ -6558,7 +6693,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       hiddenTierIndices,
       playRange,
       viewDomain,
-      playing,
       loop,
       rate,
       audioOffset,
@@ -7345,7 +7479,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             excludeOwnBoundaryTime: origTime,
             playRange,
             currentTime: currentTimeRef.current,
-            showPlayhead,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: altKeyDownRef.current,
             stickyTime,
             hiddenTierIndices,
@@ -7638,7 +7772,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             excludeOwnBoundaryTime: origEdgeT,
             playRange,
             currentTime: currentTimeRef.current,
-            showPlayhead,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: altKeyDownRef.current,
             stickyTime,
             hiddenTierIndices,
@@ -8245,7 +8379,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               slotEdges: blockSlotEdges,
               playRange,
               currentTime: currentTimeRef.current,
-              showPlayhead,
+              showPlayhead: showPlayheadRef.current,
               bypassAlt: altKeyDownRef.current,
               stickyStartTime,
               stickyEndTime,
@@ -8756,7 +8890,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               excludePoint: { tierIndex: ti, time: origPt.number },
               playRange,
               currentTime: currentTimeRef.current,
-              showPlayhead,
+              showPlayhead: showPlayheadRef.current,
               bypassAlt: altKeyDownRef.current,
               stickyTime,
               hiddenTierIndices,
@@ -8964,7 +9098,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               activeTierIndex: ti,
               playRange,
               currentTime: currentTimeRef.current,
-              showPlayhead,
+              showPlayhead: showPlayheadRef.current,
               bypassAlt: e.altKey,
               hiddenTierIndices
             });
@@ -9147,7 +9281,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               slotEdges: [iv.xmin, iv.xmax],
               playRange,
               currentTime: currentTimeRef.current,
-              showPlayhead,
+              showPlayhead: showPlayheadRef.current,
               bypassAlt: e.altKey,
               hiddenTierIndices
             });
@@ -9245,7 +9379,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 slotEdges: [iv.xmin, iv.xmax],
                 playRange,
                 currentTime: currentTimeRef.current,
-                showPlayhead,
+                showPlayhead: showPlayheadRef.current,
                 bypassAlt: altKeyDownRef.current,
                 stickyTime: stickyEndTime,
                 hiddenTierIndices,
@@ -9577,7 +9711,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               slotEdges,
               playRange,
               currentTime: currentTimeRef.current,
-              showPlayhead,
+              showPlayhead: showPlayheadRef.current,
               bypassAlt: altKeyDownRef.current,
               stickyStartTime,
               stickyEndTime,
@@ -9848,7 +9982,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             activeTierIndex: ti,
             playRange,
             currentTime: currentTimeRef.current,
-            showPlayhead,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: e.altKey,
             hiddenTierIndices
           });
@@ -9947,7 +10081,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           maxAllowed: tg.xmax,
           allowEndpoints: true,
           currentTime: currentTimeRef.current,
-          showPlayhead,
+          showPlayhead: showPlayheadRef.current,
           bypassAlt: e.altKey,
           hiddenTierIndices
         });
@@ -9984,7 +10118,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             maxAllowed: tg.xmax,
             allowEndpoints: true,
             currentTime: currentTimeRef.current,
-            showPlayhead,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: ev.altKey,
             stickyTime: stickyEndTime,
             hiddenTierIndices
@@ -10309,7 +10443,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                       activeTierIndex: ti,
                       playRange,
                       currentTime: currentTimeRef.current,
-                      showPlayhead,
+                      showPlayhead: showPlayheadRef.current,
                       bypassAlt: false,
                       hiddenTierIndices
                     })
@@ -10745,7 +10879,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                   activeTierIndex: ti,
                   playRange,
                   currentTime: currentTimeRef.current,
-                  showPlayhead,
+                  showPlayhead: showPlayheadRef.current,
                   bypassAlt: false,
                   hiddenTierIndices
                 })
@@ -11778,6 +11912,23 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               onDoubleClick={handleSvgDoubleClick}
               onContextMenu={handleContextMenu}
             />
+
+            {/* GPU-isolated band-local playhead overlay: zero DOM mutations on #score-svg at 60fps */}
+            <svg
+              ref={playheadSvgRef}
+              className="playhead-live-svg"
+              aria-hidden="true"
+              style={PLAYHEAD_SVG_STATIC_STYLE}
+            >
+              <path
+                ref={playheadPathRef}
+                fill="none"
+                stroke="#B91C1C"
+                strokeWidth={1.6}
+                strokeLinecap="butt"
+              />
+              <polygon ref={playheadCapRef} fill="#B91C1C" />
+            </svg>
 
             {/* Post-split acoustic review overlay: aligned via exact band & tier coordinate mapping */}
             {smartSplitBar &&

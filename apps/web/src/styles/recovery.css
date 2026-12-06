@@ -1,0 +1,1309 @@
+/* ============================================================================
+   Parse Recovery & Open-and-Repair UI System
+   Swiss Archival Paper & Ink aesthetic: 0px radius, warm paper surfaces,
+   hairline borders, restrained semantic accents, tabular monospace telemetry.
+   ============================================================================ */
+
+:root {
+  --recovery-green: var(--accent-green, #15803D);
+  --recovery-green-soft: var(--accent-green-soft, #ECFDF3);
+  --recovery-green-border: #86EFAC;
+  --recovery-amber-border: #F59E0B;
+  --recovery-blue-border: #93C5FD;
+  --recovery-red-border: #FCA5A5;
+}
+
+/* ============================================================================
+   1. ParseRecoveryBanner — Word-Style Non-Blocking Stage Top Banner
+   ============================================================================ */
+.parse-recovery-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 12px 7px 11px;
+  background: var(--accent-amber-soft);
+  border-bottom: 1px solid var(--recovery-amber-border);
+  border-left: 3px solid var(--accent-amber);
+  color: var(--ink);
+  flex-shrink: 0;
+  z-index: 38;
+  user-select: none;
+}
+
+.parse-recovery-banner.is-blue {
+  background: var(--accent-blue-soft);
+  border-bottom-color: var(--recovery-blue-border);
+  border-left-color: var(--accent-blue);
+}
+
+.parse-recovery-banner.is-resolved {
+  background: var(--bg-subtle);
+  border-bottom-color: var(--rule);
+  border-left-color: var(--recovery-green);
+}
+
+.parse-recovery-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 300px;
+}
+
+.parse-recovery-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--accent-amber);
+  --tgi-stroke: var(--accent-amber);
+  --tgi-stroke-muted: var(--accent-amber);
+  --tgi-stroke-hover: var(--accent-amber);
+}
+
+.parse-recovery-banner.is-blue .parse-recovery-icon {
+  color: var(--accent-blue);
+  --tgi-stroke: var(--accent-blue);
+  --tgi-stroke-muted: var(--accent-blue);
+  --tgi-stroke-hover: var(--accent-blue);
+}
+
+.parse-recovery-banner.is-resolved .parse-recovery-icon {
+  color: var(--recovery-green);
+  --tgi-stroke: var(--recovery-green);
+  --tgi-stroke-muted: var(--recovery-green);
+  --tgi-stroke-hover: var(--recovery-green);
+}
+
+.parse-recovery-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.parse-recovery-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.parse-recovery-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.parse-recovery-fname {
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.parse-recovery-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.parse-recovery-counts {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
+.parse-recovery-sep {
+  color: var(--ink-faint);
+}
+
+.parse-recovery-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.parse-recovery-dismiss {
+  width: 24px !important;
+  height: 24px !important;
+  padding: 0 !important;
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-muted);
+}
+
+.parse-recovery-dismiss:hover:not(:disabled) {
+  background: rgba(20, 20, 19, 0.08);
+  border-color: transparent;
+  color: var(--ink);
+}
+
+/* ============================================================================
+   2. Shared Recovery Chips, Badges & Architectural Checkboxes
+   ============================================================================ */
+.repair-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.repair-chip.is-mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.repair-chip.is-safe {
+  background: var(--recovery-green-soft);
+  border-color: var(--recovery-green-border);
+  color: var(--recovery-green);
+}
+
+.repair-chip.is-review {
+  background: var(--accent-amber-soft);
+  border-color: #FCD34D;
+  color: var(--accent-amber);
+}
+
+.repair-chip.is-lossy {
+  background: var(--accent-red-soft);
+  border-color: var(--recovery-red-border);
+  color: var(--accent-red);
+}
+
+.repair-chip.is-blue {
+  background: var(--accent-blue-soft);
+  border-color: var(--recovery-blue-border);
+  color: var(--accent-blue);
+}
+
+.repair-chip.is-encoding {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-sheet);
+  border-color: var(--rule-hover);
+  color: var(--ink);
+}
+
+.repair-chip.is-encoding-warn {
+  background: var(--accent-red-soft);
+  border-color: var(--accent-red);
+  color: var(--accent-red);
+  font-weight: 600;
+}
+
+/* Architectural Square Checkbox (100% aligned with .bulk-drop-checkbox) */
+.repair-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  margin: 0;
+  padding: 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  border: 1px solid var(--rule-hover);
+  background: var(--bg-sheet);
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease),
+    border-color 120ms var(--ease);
+}
+
+.repair-checkbox:hover:not(:disabled) {
+  border-color: var(--ink);
+}
+
+.repair-checkbox:focus-visible {
+  outline: 1.5px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.repair-checkbox:checked {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.repair-checkbox:checked::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 1px;
+  width: 4px;
+  height: 7px;
+  border-right: 1.5px solid #FAF9F6;
+  border-bottom: 1.5px solid #FAF9F6;
+  transform: rotate(40deg);
+}
+
+.repair-checkbox:disabled {
+  background: var(--bg-subtle);
+  border-color: var(--rule);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.repair-checkbox:disabled:checked {
+  background: var(--ink-faint);
+  border-color: var(--ink-faint);
+}
+
+/* ============================================================================
+   3. OpenRepairModal — Word-Style "Open & Optional Repair" Split Dialog
+   ============================================================================ */
+.modal-card.repair-modal-card {
+  width: min(860px, calc(var(--vw) - 24px));
+  height: min(680px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px));
+}
+
+.repair-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Top Telemetry Strip */
+.repair-telemetry-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 14px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+  flex-shrink: 0;
+}
+
+.repair-telemetry-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.repair-file-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.repair-file-name {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.repair-file-stats {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.repair-telemetry-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* Collapsible Strict-Error Technical Explanation */
+.repair-strict-details {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  background: var(--bg-bar);
+  border: 1px solid var(--rule);
+  padding: 5px 9px;
+}
+
+.repair-strict-details summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--ink-muted);
+  user-select: none;
+  outline: none;
+  transition: color 120ms var(--ease);
+}
+
+.repair-strict-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.repair-strict-details summary::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  flex-shrink: 0;
+  border-right: 1.5px solid var(--ink-muted);
+  border-bottom: 1.5px solid var(--ink-muted);
+  transform: rotate(-45deg);
+  transition: transform 140ms var(--ease), border-color 120ms var(--ease);
+}
+
+.repair-strict-details[open] summary::before {
+  transform: rotate(45deg);
+  border-color: var(--ink);
+}
+
+.repair-strict-details summary:hover {
+  color: var(--ink);
+}
+
+.repair-strict-error-pre {
+  margin: 6px 0 2px;
+  padding: 6px 8px;
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+  border-left: 2px solid var(--accent-amber);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 86px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+/* Interactive Encoding Re-Decode Bar */
+.repair-encoding-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 14px;
+  background: var(--bg-sheet);
+  border-bottom: 1px solid var(--rule);
+  flex-shrink: 0;
+}
+
+.repair-encoding-bar.has-replacements {
+  background: var(--accent-amber-soft);
+  border-bottom-color: var(--recovery-amber-border);
+}
+
+.repair-encoding-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.repair-encoding-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.repair-encoding-select {
+  min-width: 196px;
+}
+
+.repair-encoding-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.repair-reparse-indicator {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-blue);
+  font-weight: 500;
+}
+
+/* Split-Pane Main Workspace */
+.repair-split-body {
+  display: grid;
+  grid-template-columns: minmax(290px, 43%) minmax(0, 57%);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-bar);
+}
+
+/* Left Pane: Categorized Checkable Issues List */
+.repair-issues-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--rule);
+  background: var(--bg-bar);
+  overflow: hidden;
+}
+
+.repair-pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+  flex-shrink: 0;
+}
+
+.repair-pane-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.repair-pane-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+}
+
+.repair-issue-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.repair-issue-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 12px 9px 11px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--bg-bar);
+  cursor: pointer;
+  transition: background-color 110ms var(--ease);
+}
+
+.repair-issue-item:hover {
+  background: var(--bg-hover);
+}
+
+.repair-issue-item.is-selected {
+  background: var(--bg-sheet);
+}
+
+.repair-issue-item.is-selected::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--ink);
+}
+
+.repair-issue-item.is-selected.sev-reviewable::before {
+  background: var(--accent-amber);
+}
+
+.repair-issue-item.is-selected.sev-heuristicLossy::before {
+  background: var(--accent-red);
+}
+
+.repair-issue-item.is-unchecked {
+  opacity: 0.62;
+}
+
+.repair-issue-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.repair-issue-loc {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.repair-issue-summary {
+  padding-left: 19px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.repair-issue-strategy-row {
+  padding-left: 19px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 1px;
+}
+
+.repair-issue-strategy-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.repair-issue-strategy-select {
+  min-width: 138px;
+}
+
+.repair-empty-pane {
+  padding: 28px 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.5;
+}
+
+/* Right Pane: Source Diff & Tier Preview Inspector */
+.repair-inspector-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-sheet);
+  overflow-y: auto;
+}
+
+.repair-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px 13px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.repair-inspector-section:last-child {
+  border-bottom: none;
+}
+
+.repair-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.repair-inspector-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: 0.03em;
+}
+
+.repair-code-tag {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--rule);
+  color: var(--ink-muted);
+}
+
+.repair-detail-text {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink);
+  user-select: text;
+}
+
+/* Archival Diff Blocks (Before vs After) */
+.repair-diff-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.repair-diff-panel {
+  border: 1px solid var(--rule);
+  background: var(--bg-bar);
+  overflow: hidden;
+}
+
+.repair-diff-panel.is-before {
+  border-left: 3px solid var(--accent-red);
+  background: #FEF7F7;
+}
+
+.repair-diff-panel.is-after {
+  border-left: 3px solid var(--recovery-green);
+  background: #F3FAF6;
+}
+
+.repair-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid rgba(20, 20, 19, 0.08);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.repair-diff-panel.is-before .repair-diff-head {
+  color: var(--accent-red);
+}
+
+.repair-diff-panel.is-after .repair-diff-head {
+  color: var(--recovery-green);
+}
+
+.repair-diff-lines {
+  margin: 0;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-x: auto;
+  user-select: text;
+}
+
+.repair-diff-line {
+  display: flex;
+  align-items: flex-start;
+  padding: 0 8px 0 0;
+  min-width: max-content;
+}
+
+.repair-diff-lno {
+  width: 38px;
+  flex-shrink: 0;
+  text-align: right;
+  padding-right: 7px;
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+  border-right: 1px solid rgba(20, 20, 19, 0.08);
+}
+
+.repair-diff-gutter {
+  width: 18px;
+  flex-shrink: 0;
+  text-align: center;
+  font-weight: 600;
+  user-select: none;
+}
+
+.repair-diff-panel.is-before .repair-diff-gutter {
+  color: var(--accent-red);
+}
+
+.repair-diff-panel.is-after .repair-diff-gutter {
+  color: var(--recovery-green);
+}
+
+.repair-diff-code {
+  white-space: pre;
+  color: var(--ink);
+  font-family: var(--font-mono);
+}
+
+.repair-diff-none {
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--rule);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+/* Recovered Tier Summary Preview Table */
+.repair-tier-table-wrap {
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+  overflow-x: auto;
+}
+
+.repair-tier-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.repair-tier-table th {
+  text-align: left;
+  padding: 5px 8px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.repair-tier-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  vertical-align: top;
+}
+
+.repair-tier-table tr:last-child td {
+  border-bottom: none;
+}
+
+.repair-tier-idx,
+.repair-tier-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.repair-tier-name {
+  font-family: var(--font-ipa);
+  font-weight: 600;
+  white-space: nowrap;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.repair-tier-samples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  user-select: text;
+}
+
+.repair-sample-pill {
+  display: inline-block;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  line-height: 17px;
+  font-family: var(--font-ipa);
+  font-size: 11px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+}
+
+.repair-sample-pill.has-replacement {
+  background: var(--accent-red-soft);
+  border-color: var(--recovery-red-border);
+  color: var(--accent-red);
+}
+
+.repair-sample-empty {
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+
+/* Modal Footer */
+.repair-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-sheet);
+  border-top: 1px solid var(--rule);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.repair-foot-left,
+.repair-foot-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* ============================================================================
+   4. UnrecoverableFileModal — Tier 3 Unparseable File Diagnostics
+   ============================================================================ */
+.modal-card.unrecoverable-modal-card {
+  width: min(580px, calc(var(--vw) - 24px));
+  max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
+}
+
+.unrecoverable-reason-box {
+  padding: 9px 11px;
+  background: var(--accent-red-soft);
+  border: 1px solid var(--recovery-red-border);
+  border-left: 3px solid var(--accent-red);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: text;
+}
+
+.unrecoverable-reason-label {
+  font-weight: 600;
+  color: var(--accent-red);
+  margin-bottom: 3px;
+}
+
+.unrecoverable-hex-box {
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+  overflow: hidden;
+}
+
+.unrecoverable-hex-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 9px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.unrecoverable-hex-pre {
+  margin: 0;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink);
+  overflow-x: auto;
+  max-height: 164px;
+  overflow-y: auto;
+  user-select: text;
+}
+
+.unrecoverable-tips {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--ink-muted);
+}
+
+/* ============================================================================
+   5. RecoverySaveGuardModal — Mirror of UnsavedDialog Architecture
+   ============================================================================ */
+.modal-card.save-guard-modal-card {
+  width: min(520px, calc(var(--vw) - 24px));
+}
+
+.save-guard-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+}
+
+.save-guard-meta-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.save-guard-meta-key {
+  width: 68px;
+  flex-shrink: 0;
+  color: var(--ink-muted);
+}
+
+.save-guard-meta-val {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--ink);
+  word-break: break-all;
+  user-select: text;
+}
+
+.save-guard-meta-val.is-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.save-guard-callout {
+  padding: 7px 10px;
+  background: var(--accent-amber-soft);
+  border: 1px solid #FCD34D;
+  border-left: 3px solid var(--accent-amber);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink);
+}
+
+.save-guard-foot {
+  flex-wrap: wrap;
+}
+
+/* ============================================================================
+   6. CorpusBatchRepairModal — Batch Scan & Repair Workbench
+   ============================================================================ */
+.modal-card.batch-repair-modal-card {
+  width: min(860px, calc(var(--vw) - 24px));
+  height: min(680px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px));
+}
+
+.batch-repair-body {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Progress Bar (Matches .job-item-track / .insp-progress-track) */
+.batch-repair-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+  flex-shrink: 0;
+}
+
+.batch-repair-progress-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.batch-repair-progress-label {
+  color: var(--ink);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-repair-progress-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.batch-repair-track {
+  height: 4px;
+  width: 100%;
+  background: rgba(29, 78, 216, 0.14);
+  overflow: hidden;
+}
+
+.batch-repair-fill {
+  height: 100%;
+  background: var(--accent-blue);
+  transition: width 160ms var(--ease);
+}
+
+/* 5-Column Architectural Filter Strip (Mirrors .corpus-filter-grid) */
+.batch-repair-tabs {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  width: 100%;
+  flex-shrink: 0;
+}
+
+.batch-repair-tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 6px;
+  margin-left: -1px;
+  background: var(--bg-bar);
+  border: 1px solid var(--rule);
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  transform: none;
+}
+
+.batch-repair-tab:first-child {
+  margin-left: 0;
+}
+
+.batch-repair-tab:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--rule-hover);
+  color: var(--ink);
+  z-index: 2;
+}
+
+.batch-repair-tab.is-active {
+  background: var(--bg-sheet);
+  border-color: var(--ink);
+  color: var(--ink);
+  font-weight: 600;
+  z-index: 3;
+}
+
+.batch-repair-tab.is-active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--ink);
+}
+
+.batch-repair-tab.tone-safe.is-active::after {
+  background: var(--recovery-green);
+}
+
+.batch-repair-tab.tone-review.is-active::after {
+  background: var(--accent-amber);
+}
+
+.batch-repair-tab.tone-lossy.is-active::after,
+.batch-repair-tab.tone-unrec.is-active::after {
+  background: var(--accent-red);
+}
+
+.batch-repair-tab-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+}
+
+.batch-repair-tab.is-active .batch-repair-tab-count {
+  color: inherit;
+}
+
+/* Selection Bar */
+.batch-repair-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.batch-repair-sel-count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+/* Checkable File Table */
+.batch-repair-table-wrap {
+  flex: 1 1 auto;
+  min-height: 120px;
+  overflow: auto;
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+}
+
+.batch-repair-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.batch-repair-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  text-align: left;
+  padding: 6px 8px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.batch-repair-table tbody tr {
+  border-bottom: 1px solid var(--rule);
+  transition: background-color 100ms var(--ease);
+}
+
+.batch-repair-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+.batch-repair-table tbody tr:hover:not(.is-unrecoverable) {
+  background: var(--bg-hover);
+}
+
+.batch-repair-table tbody tr.is-unrecoverable {
+  background: #FAF8F5;
+  color: var(--ink-muted);
+}
+
+.batch-repair-table td {
+  padding: 6px 8px;
+  vertical-align: middle;
+}
+
+.batch-repair-col-check {
+  width: 30px;
+  text-align: center;
+}
+
+.batch-repair-relpath {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.batch-repair-summary-cell {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-muted);
+}
+
+.batch-repair-col-act {
+  width: 74px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+/* Backup Destination Notice & Done Banner */
+.batch-repair-backup-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--accent-blue);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.batch-repair-backup-notice code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink);
+  background: var(--bg-sheet);
+  padding: 1px 4px;
+  border: 1px solid var(--rule);
+  user-select: text;
+}
+
+.batch-repair-done-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 11px;
+  background: var(--recovery-green-soft);
+  border: 1px solid var(--recovery-green-border);
+  border-left: 3px solid var(--recovery-green);
+  flex-shrink: 0;
+}
+
+.batch-repair-done-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.batch-repair-done-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ============================================================================
+   7. Responsive & Compact Mode Adaptations
+   ============================================================================ */
+@media (max-width: 720px) {
+  .repair-split-body {
+    grid-template-columns: 1fr;
+    overflow-y: auto;
+  }
+
+  .repair-issues-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--rule);
+    max-height: 240px;
+  }
+
+  .repair-inspector-pane {
+    overflow-y: visible;
+  }
+
+  .batch-repair-tabs {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+html[data-ui-compact="1"] .parse-recovery-banner {
+  padding: 6px 10px;
+  gap: 6px 10px;
+}

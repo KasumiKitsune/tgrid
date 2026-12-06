@@ -50,6 +50,66 @@ export interface ParsedDocument {
   items: CollectionItem[];
 }
 
+export type ParseMode = 'strict' | 'compatible' | 'repaired';
+export type RepairSeverity = 'safeAuto' | 'reviewable' | 'heuristicLossy';
+export type RepairCategory = 'encoding' | 'hygiene' | 'syntax' | 'semantic' | 'container';
+
+export interface SourceSpan {
+  lineStart: number;
+  lineEnd: number;
+  colStart?: number | null;
+}
+
+export interface ParseRepairIssue {
+  id: string;
+  code: string;
+  category: RepairCategory;
+  severity: RepairSeverity;
+  summary: string;
+  detail: string;
+  span?: SourceSpan | null;
+  tierIndex?: number | null;
+  itemIndex?: number | null;
+  beforeSnippet?: string | null;
+  afterSnippet?: string | null;
+  applied: boolean;
+  configurableStrategies: string[];
+  selectedStrategy?: string | null;
+}
+
+export interface ParseOptions {
+  allowRecovery?: boolean;
+  forcedEncoding?: string | null;
+  disabledIssueIds?: string[];
+  strategyOverrides?: Record<string, string>;
+  includeSnippets?: boolean;
+}
+
+export interface ParseOutcome {
+  document: ParsedDocument;
+  mode: ParseMode;
+  detectedEncoding: string;
+  encodingConfidence: number;
+  hadEncodingReplacements: boolean;
+  strictError?: string | null;
+  issues: ParseRepairIssue[];
+  originalBytesHash: string;
+}
+
+export interface DocumentRecoveryState {
+  mode: Exclude<ParseMode, 'strict'>;
+  detectedEncoding: string;
+  encodingConfidence: number;
+  hadEncodingReplacements: boolean;
+  strictError?: string | null;
+  issues: ParseRepairIssue[];
+  originalBytesHash: string;
+  saveGuard: 'must-confirm-overwrite' | 'resolved';
+  readOnlyInspect: boolean;
+  rawBytesCacheKey?: string;
+  parseOptions?: ParseOptions;
+}
+
 export interface EngineInfo {
   name: string;
   version: string;
@@ -405,6 +465,11 @@ export interface PlatformBridge {
   init(): Promise<void>;
   getEngineInfo(): Promise<EngineInfo>;
   parsePraatFile(bytes: Uint8Array, filename: string): Promise<ParsedDocument>;
+  parsePraatFileWithRecovery(
+    bytes: Uint8Array,
+    filename?: string,
+    options?: ParseOptions
+  ): Promise<ParseOutcome>;
   parseTextGrid(bytes: Uint8Array): Promise<TextGrid>;
   serializeTextGrid(tg: TextGrid, format: TextGridFormat): Promise<Uint8Array>;
   serializeCollection(items: CollectionItem[], format: CollectionFormat): Promise<Uint8Array>;
@@ -533,6 +598,10 @@ export interface PlatformBridge {
   inspectDroppedPaths?(paths: string[]): Promise<DroppedPathInfo[] | null>;
   writeNativeFile(path: string, bytes: Uint8Array): Promise<boolean>;
   writeNativeFileAtomic(path: string, bytes: Uint8Array): Promise<boolean>;
+  backupAndWriteNativeFileAtomic?(
+    filePath: string,
+    bytes: Uint8Array
+  ): Promise<{ backupPath: string } | null>;
   openNativeDirectoryDialog(options?: { title?: string; defaultPath?: string }): Promise<string | null>;
   scanCorpusDir(dir: string): Promise<CorpusDirScanResult | null>;
   findCompanionAudio(tgPath: string): Promise<string | null>;

@@ -60,6 +60,11 @@ const SCHEDULE_LOOKAHEAD_SEC = 0.02;
 // Maximum source audio duration (seconds) stretched offline in one fallback chunk to prevent OOM
 export const MAX_FALLBACK_CHUNK_SEC = 12;
 
+// Maximum source audio duration (seconds) transferred to the WSOLA AudioWorklet in one chunk
+// so long recordings (10–60+ min) start instantaneously with bounded RAM on non-1.0× playback.
+export const MAX_WORKLET_CHUNK_SEC = 60;
+export const MAX_WORKLET_RESAMPLE_CHUNK_SEC = 20;
+
 const MIN_SAFE_SAMPLE_RATE = 8000;
 const MAX_SAFE_SAMPLE_RATE = 192000;
 const MAX_SAFE_CHANNELS = 32;
@@ -134,6 +139,8 @@ export class AudioPlayer {
   private audioAnchorCtxTime = 0;
   private audioScheduledAtCtxTime = 0;
   private workletSliceOriginSec = 0;
+  private workletChunkEndT = 0;
+  private workletIsChunked = false;
   private workletAnchors: WorkletTimelineAnchor[] = [];
   private workletGroupDelaySec = 0;
   private workletEndedAtCtxTime: number | null = null;
@@ -266,13 +273,15 @@ export class AudioPlayer {
     this.loop = nextLoop;
 
     // If loop was dynamically enabled during non-loop Worklet playback whose sliced buffer
-    // started after playLoopStartTime, smoothly reschedule so [playLoopStartTime, endT] is present.
+    // started after playLoopStartTime, smoothly reschedule so [playLoopStartTime, endT] is present
+    // (when the loop span fits in a single native-looping chunk; chunked playback handles looping in JS).
     if (
       nextLoop &&
       !prevLoop &&
       this.playing &&
       this.clockMode === 'worklet' &&
       this.workletNode &&
+      !this.workletIsChunked &&
       this.playLoopStartTime < this.workletSliceOriginSec - 1e-4
     ) {
       const cur = this.getCurrentPlaybackTime();
@@ -286,7 +295,7 @@ export class AudioPlayer {
       }
     }
 
-    if (this.workletNode) {
+    if (this.workletNode && !this.workletIsChunked) {
       try {
         this.workletNode.port.postMessage({ type: 'setLoop', loop: this.loop });
       } catch {
@@ -330,6 +339,9 @@ export class AudioPlayer {
       return Math.min(rawCtx, this.audioAnchorCtxTime);
     }
 
+    const reportedLat = this.getReportedLatency(ctx);
+    const maxTrustLag = Math.max(0.35, Math.min(0.8, reportedLat + 0.15));
+
     if (typeof ctx.getOutputTimestamp === 'function') {
       try {
         const ts = ctx.getOutputTimestamp();
@@ -342,13 +354,15 @@ export class AudioPlayer {
           ts.contextTime > 0 &&
           ts.performanceTime > 0
         ) {
-          // Bound high-res interpolation so a stalled hardware stream can never run away
+          // Only trust fresh hardware timestamps; stale performanceTime after suspend/resume
+          // on Windows WASAPI/WebView2 must NOT freeze the playhead behind ctx.currentTime.
           const perfDelta = (performance.now() - ts.performanceTime) / 1000;
-          const clampedDelta = Math.max(-0.05, Math.min(0.25, perfDelta));
-          const est = ts.contextTime + clampedDelta;
-          const lag = rawCtx - est;
-          if (Number.isFinite(est) && lag >= -0.05 && lag <= 2.5) {
-            return Math.min(rawCtx, Math.max(0, est));
+          if (perfDelta >= -0.05 && perfDelta <= 0.3) {
+            const est = ts.contextTime + Math.max(0, perfDelta);
+            const lag = rawCtx - est;
+            if (Number.isFinite(est) && lag >= -0.05 && lag <= maxTrustLag) {
+              return Math.min(rawCtx, Math.max(0, est));
+            }
           }
         }
       } catch {
@@ -356,7 +370,7 @@ export class AudioPlayer {
       }
     }
 
-    return Math.max(0, rawCtx - this.getReportedLatency(ctx));
+    return Math.max(0, rawCtx - Math.min(0.5, reportedLat));
   }
 
   private evaluateWorkletPlaybackTime(audibleCtx: number): { time: number; allowReset: boolean } {
@@ -388,7 +402,7 @@ export class AudioPlayer {
     const elapsed = Math.max(0, effectiveAudible - anchor.ctxTime) * anchor.rate;
     const raw = anchor.mediaTime + elapsed;
 
-    if (this.loop && this.playEndTime > this.playLoopStartTime) {
+    if (this.loop && !this.workletIsChunked && this.playEndTime > this.playLoopStartTime) {
       if (raw >= this.playEndTime) {
         const span = this.playEndTime - this.playLoopStartTime;
         const wrapped = this.playLoopStartTime + ((raw - this.playEndTime) % span);
@@ -397,7 +411,8 @@ export class AudioPlayer {
       return { time: raw, allowReset: switchedToLoopAnchor };
     }
 
-    return { time: Math.min(this.playEndTime, raw), allowReset: false };
+    const activeEndT = this.workletIsChunked ? this.workletChunkEndT : this.playEndTime;
+    return { time: Math.min(activeEndT, raw), allowReset: false };
   }
 
   getCurrentPlaybackTime(): number {
@@ -656,10 +671,12 @@ export class AudioPlayer {
     }
   }
 
-  private teardownActiveNodes(): void {
-    this.playToken++;
-    this.clockMode = 'pending';
-    this.cleanupSourceOnly();
+  private cleanupWorkletOnly(): void {
+    this.activeTickFn = null;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     if (this.workletNode) {
       const node = this.workletNode;
       this.workletNode = null;
@@ -676,9 +693,18 @@ export class AudioPlayer {
       }
     }
     this.workletSliceOriginSec = 0;
+    this.workletChunkEndT = 0;
+    this.workletIsChunked = false;
     this.workletAnchors = [];
     this.workletEndedAtCtxTime = null;
     this.workletActiveAnchorRef = null;
+  }
+
+  private teardownActiveNodes(): void {
+    this.playToken++;
+    this.clockMode = 'pending';
+    this.cleanupSourceOnly();
+    this.cleanupWorkletOnly();
   }
 
   private startContextDrivenTick(ctx: AudioContext, tick: () => void): void {
@@ -904,14 +930,16 @@ export class AudioPlayer {
 
   /**
    * Real-time streaming pitch-preserving WSOLA via inline Blob-URL AudioWorkletNode.
-   * Supports seamless audio-thread looping to loopStartFrame and live rate switching.
+   * Supports seamless audio-thread looping to loopStartFrame, bounded chunking for long audio,
+   * and live rate switching.
    */
   private scheduleWsolaWorkletPlayback(
     ctx: AudioContext,
     token: number,
     startT: number,
     endT: number,
-    loopStartT: number
+    loopStartT: number,
+    isContinuation = false
   ): void {
     if (token !== this.playToken || !this.playing || !this.buffer) return;
     if (getCtxState(ctx) === 'closed') {
@@ -933,19 +961,27 @@ export class AudioPlayer {
         outputChannelCount: [nCh]
       });
     } catch {
-      this.scheduleWsolaFallbackPlayback(ctx, token, startT, endT, loopStartT);
+      this.scheduleWsolaFallbackPlayback(ctx, token, startT, endT, loopStartT, isContinuation);
       return;
     }
 
+    const needsResample = Math.abs(bufSr - targetSr) >= 1;
+    const maxChunkSec = needsResample ? MAX_WORKLET_RESAMPLE_CHUNK_SEC : MAX_WORKLET_CHUNK_SEC;
+    const fullRequiredSpan = this.loop
+      ? endT - Math.min(startT, loopStartT)
+      : endT - startT;
+    const isChunked = fullRequiredSpan > maxChunkSec + 1e-6;
+    const chunkEndT = isChunked ? Math.min(endT, startT + maxChunkSec) : endT;
+    const workletLoop = !isChunked && this.loop;
+
     const marginBuf = Math.ceil(((params.winSize + params.searchRadius) / targetSr) * bufSr) + 16;
-    const minNeededT = this.loop ? Math.min(startT, loopStartT) : startT;
+    const minNeededT = workletLoop ? Math.min(startT, loopStartT) : startT;
     const rawMinBuf = Math.floor((minNeededT - this.offset) * bufSr);
-    const rawMaxBuf = Math.ceil((endT - this.offset) * bufSr);
+    const rawMaxBuf = Math.ceil((chunkEndT - this.offset) * bufSr);
     const sliceStartBuf = Math.max(0, Math.min(buf.length, rawMinBuf - marginBuf));
     const sliceEndBuf = Math.max(sliceStartBuf, Math.min(buf.length, rawMaxBuf + marginBuf));
     const sliceOriginSec = this.offset + sliceStartBuf / bufSr;
 
-    const needsResample = Math.abs(bufSr - targetSr) >= 1;
     const channels: Float32Array[] = [];
     const transferables: Transferable[] = [];
     for (let c = 0; c < nCh; c++) {
@@ -962,16 +998,18 @@ export class AudioPlayer {
     }
 
     const startFrame = Math.round((startT - sliceOriginSec) * targetSr);
-    const endFrame = Math.round((endT - sliceOriginSec) * targetSr);
-    const loopStartFrame = Math.round((loopStartT - sliceOriginSec) * targetSr);
+    const endFrame = Math.round((chunkEndT - sliceOriginSec) * targetSr);
+    const loopStartFrame = Math.round(((workletLoop ? loopStartT : startT) - sliceOriginSec) * targetSr);
 
     const nowCtx = ctx.currentTime;
-    const anchorCtx = nowCtx + SCHEDULE_LOOKAHEAD_SEC;
+    const anchorCtx = nowCtx + (isContinuation ? 0 : SCHEDULE_LOOKAHEAD_SEC);
 
     node.connect(this.gainNode!);
     this.workletNode = node;
     this.clockMode = 'worklet';
     this.workletSliceOriginSec = sliceOriginSec;
+    this.workletChunkEndT = chunkEndT;
+    this.workletIsChunked = isChunked;
     this.audioAnchorCtxTime = anchorCtx;
     this.audioScheduledAtCtxTime = nowCtx;
     this.workletGroupDelaySec = 128 / targetSr;
@@ -1042,12 +1080,29 @@ export class AudioPlayer {
         endFrame,
         loopStartFrame,
         sliceOriginSec,
-        loop: this.loop,
+        loop: workletLoop,
         rate: this.rate,
         targetStartCtxTime: anchorCtx
       },
       transferables
     );
+
+    const finishOrChainChunk = () => {
+      if (isChunked && chunkEndT < endT - 1e-6) {
+        this.cleanupWorkletOnly();
+        this.lastReportedTime = chunkEndT;
+        this.callbacks.onTimeUpdate(chunkEndT, true);
+        this.scheduleWsolaWorkletPlayback(ctx, token, chunkEndT, endT, loopStartT, true);
+        return;
+      }
+      if (this.loop) {
+        this.startInternal(loopStartT, endT, loopStartT, true);
+        return;
+      }
+      this.lastReportedTime = endT;
+      this.callbacks.onTimeUpdate(endT, true);
+      this.stop(false);
+    };
 
     const tick = () => {
       this.rafId = null;
@@ -1071,9 +1126,7 @@ export class AudioPlayer {
         const safetyEndCtx =
           this.workletEndedAtCtxTime + Math.min(2.5, this.getReportedLatency(ctx) + 0.35);
         if (audibleCtx >= endAudibleTarget || rawCtx >= safetyEndCtx) {
-          this.lastReportedTime = endT;
-          this.callbacks.onTimeUpdate(endT, true);
-          this.stop(false);
+          finishOrChainChunk();
           return;
         }
       }
@@ -1081,17 +1134,15 @@ export class AudioPlayer {
       const { time, allowReset } = this.evaluateWorkletPlaybackTime(audibleCtx);
       const cur = allowReset ? time : Math.max(this.lastReportedTime, time);
 
-      // Non-loop safety guard in case the Worklet ended message was delayed
-      if (!this.loop && this.workletAnchors.length > 0) {
+      // Non-loop / chunked-boundary safety guard in case the Worklet ended message was delayed
+      if ((!this.loop || isChunked) && this.workletAnchors.length > 0) {
         const lastAnchor = this.workletAnchors[this.workletAnchors.length - 1];
         const expectedEndCtx =
           lastAnchor.ctxTime +
-          Math.max(0, endT - lastAnchor.mediaTime) / Math.max(0.25, lastAnchor.rate);
+          Math.max(0, chunkEndT - lastAnchor.mediaTime) / Math.max(0.25, lastAnchor.rate);
         const safetyEndCtx = expectedEndCtx + Math.min(2.5, this.getReportedLatency(ctx) + 0.45);
-        if (rawCtx >= safetyEndCtx) {
-          this.lastReportedTime = endT;
-          this.callbacks.onTimeUpdate(endT, true);
-          this.stop(false);
+        if (rawCtx >= safetyEndCtx || (isChunked && chunkEndT < endT - 1e-6 && cur >= chunkEndT - 1e-6)) {
+          finishOrChainChunk();
           return;
         }
       }

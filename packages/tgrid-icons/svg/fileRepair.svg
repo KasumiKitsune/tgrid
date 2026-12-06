@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none">
+  <style>
+    .fr-root {
+      transform-origin: 8px 8px;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .fr-doc {
+      stroke: #374151;
+      stroke-width: 1.45;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: stroke 0.2s ease;
+    }
+    .fr-fold {
+      stroke: #4b5563;
+      stroke-width: 1.3;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      transition: stroke 0.2s ease;
+    }
+    .fr-line {
+      stroke: #6b7280;
+      stroke-width: 1.35;
+      stroke-linecap: round;
+      transition: stroke 0.2s ease;
+    }
+    .fr-wrench {
+      stroke: #374151;
+      stroke-width: 1.35;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      fill: rgba(37, 99, 235, 0);
+      transform-origin: 11.2px 11.2px;
+      transition:
+        transform 0.28s cubic-bezier(0.22, 1, 0.36, 1),
+        stroke 0.2s ease,
+        fill 0.2s ease;
+    }
+
+    svg { cursor: pointer; overflow: visible; }
+    svg:hover .fr-doc { stroke: #111827; }
+    svg:hover .fr-fold { stroke: #111827; }
+    svg:hover .fr-line { stroke: #374151; }
+    svg:hover .fr-wrench {
+      stroke: #2563eb;
+      fill: rgba(37, 99, 235, 0.14);
+      transform: rotate(-10deg);
+    }
+    svg:active .fr-root { transform: scale(0.91); }
+  </style>
+
+  <g class="fr-root">
+    <!-- 45° 切角文档外框（右下角留白供精密修复扳手叠层） -->
+    <path class="fr-doc" d="M6.4 14 H3.25 C2.56 14 2 13.44 2 12.75 V3.25 C2 2.56 2.56 2 3.25 2 H9.9 L12.75 4.85 V6.3" />
+    <path class="fr-fold" d="M9.9 2 V4.15 C9.9 4.54 10.21 4.85 10.6 4.85 H12.75" />
+    <!-- 文档内部 TextGrid 段落示意线 -->
+    <path class="fr-line" d="M4.5 6.2 H8.1 M4.5 8.9 H6.8" />
+    <!-- 右下精密修复扳手 -->
+    <path class="fr-wrench" d="M13.65 8.15 L12.45 9.35 L11.45 8.35 L12.65 7.15 A2.05 2.05 0 0 0 9.95 9.85 L8.1 11.7 A0.82 0.82 0 1 0 9.26 12.86 L11.11 11.01 A2.05 2.05 0 0 0 13.65 8.15 Z" />
+  </g>
+</svg>

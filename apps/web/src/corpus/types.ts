@@ -3,6 +3,7 @@ import type {
   CorpusDirScanResult,
   CorpusScannedAudioFile,
   CorpusScannedFileEntry,
+  DocumentRecoveryState,
   TextGridFormat,
   TierKind
 } from '../bridge/types.ts';
@@ -76,6 +77,8 @@ export interface CorpusItemRecord {
   missing?: boolean;
   /** 磁盘已有 TextGrid 但解析失败时的错误信息（进入只读告警状态防误覆盖） */
   parseError?: string;
+  /** 容错恢复打开时的瞬态恢复元数据（仅运行时存在，不持久化到项目文件） */
+  recoveryState?: DocumentRecoveryState | null;
   /** 加载时记录的磁盘原文件基线指纹（用于保存前冲突检测） */
   baseFingerprint?: CorpusFileFingerprint;
   /** 预留给字表导入的附加列信息 */

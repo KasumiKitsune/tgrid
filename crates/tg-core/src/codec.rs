@@ -8,7 +8,6 @@ const MAX_INITIAL_CAPACITY: usize = 4096;
 const MAX_COLLECTION_DEPTH: usize = 32;
 const MAX_SOUND_CHANNELS: usize = 4096;
 
-#[cfg(not(feature = "legacy-cjk-encoding"))]
 const WIN1252_HIGH: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
@@ -17,7 +16,7 @@ const WIN1252_HIGH: [char; 32] = [
 ];
 
 #[inline]
-fn is_praat_space(ch: char) -> bool {
+pub(crate) fn is_praat_space(ch: char) -> bool {
     matches!(
         ch as u32,
         0x09 | 0x0A
@@ -61,25 +60,17 @@ pub fn escape_praat_str(s: &str) -> String {
     out
 }
 
-fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Result<String, CoreError> {
-    if bytes.len() % 2 != 0 {
-        return Err(CoreError::Parse(
-            "Invalid UTF-16 input: odd byte length".into(),
-        ));
-    }
-    let count = bytes.len() / 2;
-    let mut units = Vec::with_capacity(count);
-    for chunk in bytes.chunks_exact(2) {
-        let pair = [chunk[0], chunk[1]];
-        let u = if big_endian {
-            u16::from_be_bytes(pair)
-        } else {
-            u16::from_le_bytes(pair)
-        };
-        units.push(u);
-    }
-    let decoded = String::from_utf16(&units)
-        .map_err(|_| CoreError::Parse("Invalid UTF-16 surrogate sequence".into()))?;
+#[derive(Debug, Clone)]
+pub(crate) struct DecodedTextInfo {
+    pub text: String,
+    pub encoding: String,
+    pub confidence: f32,
+    pub had_replacements: bool,
+    pub utf16_odd_tail: bool,
+    pub utf16_lone_surrogates: usize,
+}
+
+fn normalize_utf16_newlines(decoded: &str) -> String {
     // Normalize \r\u0085, \r\n, \r, \u0085, \u000C, \u2028, \u2029 -> \n
     let mut out = String::with_capacity(decoded.len());
     let mut chars = decoded.chars().peekable();
@@ -95,7 +86,53 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Result<String, CoreErro
             _ => out.push(c),
         }
     }
-    Ok(out)
+    out
+}
+
+fn decode_utf16_bytes_detailed(
+    bytes: &[u8],
+    big_endian: bool,
+    allow_lossy: bool,
+) -> Result<(String, bool, usize), CoreError> {
+    let odd_tail = bytes.len() % 2 != 0;
+    if odd_tail && !allow_lossy {
+        return Err(CoreError::Parse(
+            "Invalid UTF-16 input: odd byte length".into(),
+        ));
+    }
+    let usable = if odd_tail {
+        &bytes[..bytes.len() - 1]
+    } else {
+        bytes
+    };
+    let count = usable.len() / 2;
+    let mut units = Vec::with_capacity(count);
+    for chunk in usable.chunks_exact(2) {
+        let pair = [chunk[0], chunk[1]];
+        let u = if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        };
+        units.push(u);
+    }
+    if !allow_lossy {
+        let decoded = String::from_utf16(&units)
+            .map_err(|_| CoreError::Parse("Invalid UTF-16 surrogate sequence".into()))?;
+        return Ok((normalize_utf16_newlines(&decoded), false, 0));
+    }
+    let mut decoded = String::with_capacity(units.len());
+    let mut lone_surrogates = 0usize;
+    for res in char::decode_utf16(units) {
+        match res {
+            Ok(c) => decoded.push(c),
+            Err(_) => {
+                lone_surrogates += 1;
+                decoded.push('\u{FFFD}');
+            }
+        }
+    }
+    Ok((normalize_utf16_newlines(&decoded), odd_tail, lone_surrogates))
 }
 
 fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
@@ -137,8 +174,7 @@ fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
     classify_window(256).or_else(|| classify_window(1024))
 }
 
-#[cfg(not(feature = "legacy-cjk-encoding"))]
-fn decode_legacy_8bit(bytes: &[u8]) -> String {
+fn decode_win1252_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if (0x80..=0x9F).contains(&b) {
@@ -150,13 +186,29 @@ fn decode_legacy_8bit(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(not(feature = "legacy-cjk-encoding"))]
+fn decode_legacy_8bit_detailed(bytes: &[u8]) -> (String, String, f32, bool) {
+    (
+        decode_win1252_bytes(bytes),
+        "windows-1252".to_string(),
+        0.6,
+        false,
+    )
+}
+
 #[cfg(feature = "legacy-cjk-encoding")]
-fn decode_legacy_8bit(bytes: &[u8]) -> String {
+fn decode_legacy_8bit_detailed(bytes: &[u8]) -> (String, String, f32, bool) {
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(bytes, true);
-    let encoding = detector.guess(None, false);
-    let (decoded, _) = encoding.decode_without_bom_handling(bytes);
-    decoded.into_owned()
+    let guessed = detector.guess(None, false);
+    let (enc, label) = if guessed == encoding_rs::GBK {
+        (encoding_rs::GB18030, "gb18030".to_string())
+    } else {
+        (guessed, guessed.name().to_ascii_lowercase())
+    };
+    let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
+    let conf = if had_errors { 0.6 } else { 0.85 };
+    (decoded.into_owned(), label, conf, had_errors)
 }
 
 fn normalize_crlf(s: &str) -> String {
@@ -175,26 +227,189 @@ fn normalize_crlf(s: &str) -> String {
     out
 }
 
-pub fn decode_praat_text_bytes(bytes: &[u8]) -> Result<String, CoreError> {
+pub(crate) fn decode_text_with_info(
+    bytes: &[u8],
+    forced_encoding: Option<&str>,
+    allow_lossy_utf16: bool,
+) -> Result<DecodedTextInfo, CoreError> {
+    if let Some(raw_enc) = forced_encoding.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm = raw_enc.to_ascii_lowercase();
+        match norm.as_str() {
+            "utf-8" | "utf8" | "utf-8-bom" => {
+                let slice = if bytes.len() >= 3
+                    && bytes[0] == 0xEF
+                    && bytes[1] == 0xBB
+                    && bytes[2] == 0xBF
+                {
+                    &bytes[3..]
+                } else {
+                    bytes
+                };
+                let (text, had_repl) = match std::str::from_utf8(slice) {
+                    Ok(s) => (s.to_string(), false),
+                    Err(_) => (String::from_utf8_lossy(slice).into_owned(), true),
+                };
+                return Ok(DecodedTextInfo {
+                    text: normalize_crlf(&text),
+                    encoding: "utf-8".to_string(),
+                    confidence: 1.0,
+                    had_replacements: had_repl,
+                    utf16_odd_tail: false,
+                    utf16_lone_surrogates: 0,
+                });
+            }
+            "utf-16le" | "utf16le" | "utf-16-le" => {
+                let slice = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                    &bytes[2..]
+                } else {
+                    bytes
+                };
+                let (text, odd_tail, lone) =
+                    decode_utf16_bytes_detailed(slice, false, allow_lossy_utf16)?;
+                return Ok(DecodedTextInfo {
+                    text,
+                    encoding: "utf-16le".to_string(),
+                    confidence: 1.0,
+                    had_replacements: odd_tail || lone > 0,
+                    utf16_odd_tail: odd_tail,
+                    utf16_lone_surrogates: lone,
+                });
+            }
+            "utf-16be" | "utf16be" | "utf-16-be" => {
+                let slice = if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                    &bytes[2..]
+                } else {
+                    bytes
+                };
+                let (text, odd_tail, lone) =
+                    decode_utf16_bytes_detailed(slice, true, allow_lossy_utf16)?;
+                return Ok(DecodedTextInfo {
+                    text,
+                    encoding: "utf-16be".to_string(),
+                    confidence: 1.0,
+                    had_replacements: odd_tail || lone > 0,
+                    utf16_odd_tail: odd_tail,
+                    utf16_lone_surrogates: lone,
+                });
+            }
+            "windows-1252" | "win1252" | "latin1" | "iso-8859-1" => {
+                return Ok(DecodedTextInfo {
+                    text: normalize_crlf(&decode_win1252_bytes(bytes)),
+                    encoding: "windows-1252".to_string(),
+                    confidence: 1.0,
+                    had_replacements: false,
+                    utf16_odd_tail: false,
+                    utf16_lone_surrogates: 0,
+                });
+            }
+            "gb18030" | "gbk" | "gb2312" | "big5" | "shift_jis" | "shift-jis" | "sjis"
+            | "euc-kr" | "euckr" => {
+                #[cfg(feature = "legacy-cjk-encoding")]
+                {
+                    let (enc, label) = match norm.as_str() {
+                        "gb18030" | "gbk" | "gb2312" => (encoding_rs::GB18030, "gb18030"),
+                        "big5" => (encoding_rs::BIG5, "big5"),
+                        "shift_jis" | "shift-jis" | "sjis" => {
+                            (encoding_rs::SHIFT_JIS, "shift_jis")
+                        }
+                        "euc-kr" | "euckr" => (encoding_rs::EUC_KR, "euc-kr"),
+                        _ => unreachable!(),
+                    };
+                    let (decoded, had_errors) = enc.decode_without_bom_handling(bytes);
+                    return Ok(DecodedTextInfo {
+                        text: normalize_crlf(&decoded),
+                        encoding: label.to_string(),
+                        confidence: 1.0,
+                        had_replacements: had_errors,
+                        utf16_odd_tail: false,
+                        utf16_lone_surrogates: 0,
+                    });
+                }
+                #[cfg(not(feature = "legacy-cjk-encoding"))]
+                {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "Encoding '{raw_enc}' requires legacy-cjk-encoding support"
+                    )));
+                }
+            }
+            other => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "Unsupported forced encoding: {other}"
+                )));
+            }
+        }
+    }
+
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        return decode_utf16_bytes(&bytes[2..], true);
+        let (text, odd_tail, lone) =
+            decode_utf16_bytes_detailed(&bytes[2..], true, allow_lossy_utf16)?;
+        return Ok(DecodedTextInfo {
+            text,
+            encoding: "utf-16be".to_string(),
+            confidence: 1.0,
+            had_replacements: odd_tail || lone > 0,
+            utf16_odd_tail: odd_tail,
+            utf16_lone_surrogates: lone,
+        });
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-        return decode_utf16_bytes(&bytes[2..], false);
+        let (text, odd_tail, lone) =
+            decode_utf16_bytes_detailed(&bytes[2..], false, allow_lossy_utf16)?;
+        return Ok(DecodedTextInfo {
+            text,
+            encoding: "utf-16le".to_string(),
+            confidence: 1.0,
+            had_replacements: odd_tail || lone > 0,
+            utf16_odd_tail: odd_tail,
+            utf16_lone_surrogates: lone,
+        });
     }
     let has_utf8_bom =
         bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
     let slice = if has_utf8_bom { &bytes[3..] } else { bytes };
     if !has_utf8_bom {
         if let Some(big_endian) = detect_bomless_utf16(slice) {
-            return decode_utf16_bytes(slice, big_endian);
+            let (text, odd_tail, lone) =
+                decode_utf16_bytes_detailed(slice, big_endian, allow_lossy_utf16)?;
+            return Ok(DecodedTextInfo {
+                text,
+                encoding: if big_endian {
+                    "utf-16be".to_string()
+                } else {
+                    "utf-16le".to_string()
+                },
+                confidence: 0.95,
+                had_replacements: odd_tail || lone > 0,
+                utf16_odd_tail: odd_tail,
+                utf16_lone_surrogates: lone,
+            });
         }
     }
-    let text = match std::str::from_utf8(slice) {
-        Ok(s) => s.to_string(),
-        Err(_) => decode_legacy_8bit(slice),
-    };
-    Ok(normalize_crlf(&text))
+    match std::str::from_utf8(slice) {
+        Ok(s) => Ok(DecodedTextInfo {
+            text: normalize_crlf(s),
+            encoding: "utf-8".to_string(),
+            confidence: 1.0,
+            had_replacements: false,
+            utf16_odd_tail: false,
+            utf16_lone_surrogates: 0,
+        }),
+        Err(_) => {
+            let (decoded, enc_name, conf, had_repl) = decode_legacy_8bit_detailed(slice);
+            Ok(DecodedTextInfo {
+                text: normalize_crlf(&decoded),
+                encoding: enc_name,
+                confidence: conf,
+                had_replacements: had_repl,
+                utf16_odd_tail: false,
+                utf16_lone_surrogates: 0,
+            })
+        }
+    }
+}
+
+pub fn decode_praat_text_bytes(bytes: &[u8]) -> Result<String, CoreError> {
+    decode_text_with_info(bytes, None, false).map(|d| d.text)
 }
 
 /* ============================================================================
@@ -239,6 +454,14 @@ impl AbcioTextScanner {
 
     fn remaining_chars(&self) -> usize {
         self.chars.len().saturating_sub(self.pos)
+    }
+
+    fn remaining_text(&self) -> String {
+        if self.pos >= self.chars.len() {
+            String::new()
+        } else {
+            self.chars[self.pos..].iter().collect()
+        }
     }
 
     fn check_count(
@@ -477,7 +700,7 @@ impl AbcioTextScanner {
     }
 }
 
-fn is_nonfinite_keyword(word: &str) -> bool {
+pub(crate) fn is_nonfinite_keyword(word: &str) -> bool {
     word.eq_ignore_ascii_case("nan")
         || word.eq_ignore_ascii_case("inf")
         || word.eq_ignore_ascii_case("infinity")
@@ -603,7 +826,7 @@ fn is_valid_dec_float(token: &str) -> bool {
     i == n
 }
 
-fn melder_atof(token: &str) -> Result<f64, CoreError> {
+pub(crate) fn melder_atof(token: &str) -> Result<f64, CoreError> {
     if token.is_empty() {
         return Err(CoreError::Parse("Empty floating-point token".into()));
     }
@@ -650,21 +873,21 @@ fn melder_atof(token: &str) -> Result<f64, CoreError> {
  * BinaryReader / BinaryWriter (ooBinaryFile, Big-Endian)
  * ============================================================================ */
 
-struct BinaryReader<'a> {
+pub(crate) struct BinaryReader<'a> {
     bytes: &'a [u8],
-    pos: usize,
+    pub(crate) pos: usize,
 }
 
 impl<'a> BinaryReader<'a> {
-    fn new(bytes: &'a [u8], pos: usize) -> Self {
+    pub(crate) fn new(bytes: &'a [u8], pos: usize) -> Self {
         Self { bytes, pos }
     }
 
-    fn remaining_bytes(&self) -> usize {
+    pub(crate) fn remaining_bytes(&self) -> usize {
         self.bytes.len().saturating_sub(self.pos)
     }
 
-    fn check_count(
+    pub(crate) fn check_count(
         &self,
         count: i32,
         min_bytes_per_item: usize,
@@ -694,25 +917,25 @@ impl<'a> BinaryReader<'a> {
         Ok(())
     }
 
-    fn read_u8(&mut self) -> Result<u8, CoreError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, CoreError> {
         self.ensure(1)?;
         let v = self.bytes[self.pos];
         self.pos += 1;
         Ok(v)
     }
 
-    fn read_bool8(&mut self) -> Result<bool, CoreError> {
+    pub(crate) fn read_bool8(&mut self) -> Result<bool, CoreError> {
         Ok(self.read_u8()? != 0)
     }
 
-    fn read_u16(&mut self) -> Result<u16, CoreError> {
+    pub(crate) fn read_u16(&mut self) -> Result<u16, CoreError> {
         self.ensure(2)?;
         let v = u16::from_be_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
         self.pos += 2;
         Ok(v)
     }
 
-    fn read_i32(&mut self) -> Result<i32, CoreError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, CoreError> {
         self.ensure(4)?;
         let v = i32::from_be_bytes([
             self.bytes[self.pos],
@@ -724,7 +947,7 @@ impl<'a> BinaryReader<'a> {
         Ok(v)
     }
 
-    fn read_r32(&mut self) -> Result<f32, CoreError> {
+    pub(crate) fn read_r32(&mut self) -> Result<f32, CoreError> {
         self.ensure(4)?;
         let v = f32::from_be_bytes([
             self.bytes[self.pos],
@@ -741,12 +964,16 @@ impl<'a> BinaryReader<'a> {
         Ok(v)
     }
 
-    fn read_r64(&mut self) -> Result<f64, CoreError> {
+    pub(crate) fn read_r64_raw(&mut self) -> Result<f64, CoreError> {
         self.ensure(8)?;
         let mut arr = [0u8; 8];
         arr.copy_from_slice(&self.bytes[self.pos..self.pos + 8]);
         self.pos += 8;
-        let v = f64::from_be_bytes(arr);
+        Ok(f64::from_be_bytes(arr))
+    }
+
+    pub(crate) fn read_r64(&mut self) -> Result<f64, CoreError> {
+        let v = self.read_r64_raw()?;
         if !v.is_finite() {
             return Err(CoreError::Parse(
                 "Non-finite f64 value in binary stream".into(),
@@ -755,7 +982,7 @@ impl<'a> BinaryReader<'a> {
         Ok(v)
     }
 
-    fn read_w8(&mut self) -> Result<String, CoreError> {
+    pub(crate) fn read_w8(&mut self) -> Result<String, CoreError> {
         let len = self.read_u8()?;
         if len == 0xFF {
             let cp_count = self.read_u8()? as usize;
@@ -771,7 +998,7 @@ impl<'a> BinaryReader<'a> {
         Ok(s)
     }
 
-    fn read_w16(&mut self) -> Result<String, CoreError> {
+    pub(crate) fn read_w16(&mut self) -> Result<String, CoreError> {
         let prefix = self.read_u16()?;
         if prefix != 0xFFFF {
             let n = prefix as usize;
@@ -913,7 +1140,7 @@ impl BinaryWriter {
  * Object Readers (Text & Binary)
  * ============================================================================ */
 
-fn split_class_token(tok: &str) -> (&str, i32) {
+pub(crate) fn split_class_token(tok: &str) -> (&str, i32) {
     match tok.find(' ') {
         Some(sp) => {
             let ver = tok[sp + 1..].trim().parse::<i32>().unwrap_or(0);
@@ -936,7 +1163,7 @@ fn cmp_interval_key(a: &Interval, b: &Interval) -> std::cmp::Ordering {
 
 /// Insert interval in stable ascending `(xmin, xmax)` order without dropping intervals that share `xmin`
 /// (e.g. a zero-duration `[t, t]` immediately followed by `[t, xmax]`).
-fn insert_sorted_interval(list: &mut Vec<Interval>, item: Interval) {
+pub(crate) fn insert_sorted_interval(list: &mut Vec<Interval>, item: Interval) {
     if !item.xmin.is_finite() || !item.xmax.is_finite() {
         list.push(item);
         return;
@@ -945,7 +1172,7 @@ fn insert_sorted_interval(list: &mut Vec<Interval>, item: Interval) {
     list.insert(pos, item);
 }
 
-fn insert_sorted_unique<T, F>(list: &mut Vec<T>, item: T, key_fn: F)
+pub(crate) fn insert_sorted_unique<T, F>(list: &mut Vec<T>, item: T, key_fn: F)
 where
     F: Fn(&T) -> f64,
 {
@@ -1535,36 +1762,37 @@ fn read_object_binary(
  * Public Entry Points: Parse & Serialize
  * ============================================================================ */
 
-pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument, CoreError> {
-    if bytes.is_empty() {
-        return Err(CoreError::Parse("Empty input".into()));
-    }
+pub(crate) struct StrictParseResult {
+    pub document: ParsedDocument,
+    pub top_object_class: String,
+    pub trailing_text: String,
+    pub detected_encoding: String,
+    pub encoding_confidence: f32,
+    pub had_encoding_replacements: bool,
+}
 
-    if bytes.len() > 13 && &bytes[..12] == b"ooBinaryFile" {
-        let mut br = BinaryReader::new(bytes, 12);
-        let top_cls = br.read_w8()?;
-        let items = read_object_binary(&mut br, &top_cls, filename.to_string(), 0)?;
-        return Ok(ParsedDocument {
-            source_format: "binary".to_string(),
-            items,
-        });
-    }
-
-    let text = decode_praat_text_bytes(bytes)?;
+pub(crate) fn parse_praat_text_strict(
+    text: &str,
+    filename: &str,
+) -> Result<(ParsedDocument, String, String), CoreError> {
     if text
         .trim_start()
         .starts_with("\"Praat chronological TextGrid text file\"")
     {
-        let items = read_chronological_textgrid(&text, filename.to_string())?;
-        return Ok(ParsedDocument {
-            source_format: "chronological".to_string(),
-            items,
-        });
+        let items = read_chronological_textgrid(text, filename.to_string())?;
+        return Ok((
+            ParsedDocument {
+                source_format: "chronological".to_string(),
+                items,
+            },
+            "TextGrid".to_string(),
+            String::new(),
+        ));
     }
 
     let (line1, rest) = match text.find('\n') {
         Some(idx) => (&text[..idx], &text[idx + 1..]),
-        None => (text.as_str(), ""),
+        None => (text, ""),
     };
     if line1.contains("ooText2File") {
         return Err(CoreError::Parse(
@@ -1574,21 +1802,70 @@ pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument,
     if line1.contains("ooTextFile") {
         let mut sc = AbcioTextScanner::new(rest);
         let top_cls = sc.read_string()?;
+        let (cls_name, _) = split_class_token(&top_cls);
         let items = read_object_text(&mut sc, &top_cls, filename.to_string(), 0)?;
+        let trailing = sc.remaining_text();
         let fmt = if rest.contains("xmin =") || rest.contains("item [") {
             "longText"
         } else {
             "shortText"
         };
-        return Ok(ParsedDocument {
-            source_format: fmt.to_string(),
-            items,
-        });
+        return Ok((
+            ParsedDocument {
+                source_format: fmt.to_string(),
+                items,
+            },
+            cls_name.to_string(),
+            trailing,
+        ));
     }
 
     Err(CoreError::Parse(
         "Unrecognized Praat TextGrid or Collection file".into(),
     ))
+}
+
+pub(crate) fn parse_praat_strict_detailed(
+    bytes: &[u8],
+    filename: &str,
+) -> Result<StrictParseResult, CoreError> {
+    if bytes.is_empty() {
+        return Err(CoreError::Parse("Empty input".into()));
+    }
+
+    if bytes.len() > 13 && &bytes[..12] == b"ooBinaryFile" {
+        let mut br = BinaryReader::new(bytes, 12);
+        let top_cls = br.read_w8()?;
+        let (cls_name, _) = split_class_token(&top_cls);
+        let items = read_object_binary(&mut br, &top_cls, filename.to_string(), 0)?;
+        return Ok(StrictParseResult {
+            document: ParsedDocument {
+                source_format: "binary".to_string(),
+                items,
+            },
+            top_object_class: cls_name.to_string(),
+            trailing_text: String::new(),
+            detected_encoding: "binary".to_string(),
+            encoding_confidence: 1.0,
+            had_encoding_replacements: false,
+        });
+    }
+
+    let decoded = decode_text_with_info(bytes, None, false)?;
+    let (document, top_object_class, trailing_text) =
+        parse_praat_text_strict(&decoded.text, filename)?;
+    Ok(StrictParseResult {
+        document,
+        top_object_class,
+        trailing_text,
+        detected_encoding: decoded.encoding,
+        encoding_confidence: decoded.confidence,
+        had_encoding_replacements: decoded.had_replacements,
+    })
+}
+
+pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument, CoreError> {
+    parse_praat_strict_detailed(bytes, filename).map(|r| r.document)
 }
 
 pub fn parse_textgrid_bytes(bytes: &[u8]) -> Result<TextGrid, CoreError> {

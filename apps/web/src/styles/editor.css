@@ -1,6 +1,7 @@
 @import './corpus.css';
 @import './ribbon.css';
 @import './preferences.css';
+@import './recovery.css';
 
 #app {
   display: flex;

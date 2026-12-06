@@ -24,7 +24,12 @@ import {
   wsolaTimeStretch,
   wsolaTimeStretchMono
 } from '../src/audio/wsola.ts';
-import { AudioPlayer, MAX_FALLBACK_CHUNK_SEC } from '../src/audio/AudioPlayer.ts';
+import {
+  AudioPlayer,
+  MAX_FALLBACK_CHUNK_SEC,
+  MAX_WORKLET_CHUNK_SEC,
+  MAX_WORKLET_RESAMPLE_CHUNK_SEC
+} from '../src/audio/AudioPlayer.ts';
 import {
   clearAllTabAudioBuffers,
   deleteTabAudioBuffer,
@@ -914,6 +919,226 @@ test('AudioPlayer Worklet mode slices from startT when loop=false and reschedule
     assert.equal(startPayloads[1].sliceOriginSec, 0);
     assert.equal(startPayloads[1].loop, true);
     assert.deepEqual(playingChanges, [true]);
+
+    player.dispose();
+  } finally {
+    globalThis.AudioContext = origAC;
+    globalThis.AudioWorkletNode = origAWN;
+    globalThis.Blob = origBlob;
+    globalThis.URL = origURL;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+  }
+});
+
+test('AudioPlayer rejects stale getOutputTimestamp() so playhead starts moving immediately without multi-second freeze', () => {
+  const origAC = globalThis.AudioContext;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+  const origPerf = globalThis.performance;
+
+  let fakeNowMs = 10_000;
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let activeCtx = null;
+
+  globalThis.performance = { ...origPerf, now: () => fakeNowMs };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+
+  // Simulate Windows WASAPI/WebView2 returning a stale output timestamp lagging 1.8s behind ctx.currentTime
+  globalThis.AudioContext = class StaleTimestampAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.sampleRate = 48000;
+      this.currentTime = 50.0;
+      this.baseLatency = 0.01;
+      this.outputLatency = 0.02;
+      this.destination = {};
+      activeCtx = this;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    getOutputTimestamp() {
+      // Stale hardware report from 1.8 seconds ago!
+      return {
+        contextTime: Math.max(0.1, this.currentTime - 1.8),
+        performanceTime: fakeNowMs - 1800
+      };
+    }
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        playbackRate: { value: 1 },
+        connect() {},
+        disconnect() {},
+        start() {},
+        stop() {}
+      };
+    }
+  };
+
+  const stepAudio = (deltaSec) => {
+    fakeNowMs += deltaSec * 1000;
+    activeCtx.currentTime += deltaSec;
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(fakeNowMs);
+  };
+
+  try {
+    const times = [];
+    const player = new AudioPlayer({
+      onTimeUpdate: (t) => times.push(t),
+      onPlayingChange() {}
+    });
+    const buf = createFakeAudioBuffer(1, 600 * 8000, 8000); // 10-minute audio
+    player.setBuffer(buf, 0);
+    player.setRate(1.0);
+    player.start(10.0, 600.0, 0.0);
+
+    // Advance only 100ms — previously a stale 1.8s getOutputTimestamp() froze playhead at 10.0s for ~1.8s!
+    stepAudio(0.1);
+    const after100ms = times[times.length - 1];
+    assert.ok(
+      after100ms > 10.03 && after100ms <= 10.11,
+      `expected immediate playhead movement after 100ms despite stale getOutputTimestamp(), got ${after100ms}`
+    );
+
+    stepAudio(0.25);
+    const after350ms = times[times.length - 1];
+    assert.ok(
+      after350ms > 10.28 && after350ms <= 10.36,
+      `expected smooth playhead advance after 350ms, got ${after350ms}`
+    );
+    player.dispose();
+  } finally {
+    globalThis.AudioContext = origAC;
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    globalThis.performance = origPerf;
+  }
+});
+
+test('AudioPlayer Worklet mode bounds chunk transfer on long audio (5 min) for instant startup & seamless chaining', async () => {
+  const origAC = globalThis.AudioContext;
+  const origAWN = globalThis.AudioWorkletNode;
+  const origBlob = globalThis.Blob;
+  const origURL = globalThis.URL;
+  const origRaf = globalThis.requestAnimationFrame;
+  const origCancelRaf = globalThis.cancelAnimationFrame;
+
+  const startPayloads = [];
+  const rafQueue = new Map();
+  let nextRafId = 1;
+  let activeCtx = null;
+
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    rafQueue.delete(id);
+  };
+  globalThis.Blob = class FakeBlob {
+    constructor(parts) {
+      this.parts = parts;
+    }
+  };
+  globalThis.URL = {
+    ...origURL,
+    createObjectURL: () => 'blob:mock-wsola-chunk',
+    revokeObjectURL: () => {}
+  };
+  globalThis.AudioWorkletNode = class MockAudioWorkletNode {
+    constructor() {
+      this.port = {
+        onmessage: null,
+        postMessage: (msg) => {
+          if (msg && msg.type === 'start') startPayloads.push(msg);
+        }
+      };
+    }
+    connect() {}
+    disconnect() {}
+  };
+  globalThis.AudioContext = class MockLongWorkletAudioContext {
+    constructor() {
+      this.state = 'running';
+      this.sampleRate = 16000;
+      this.currentTime = 0;
+      this.baseLatency = 0;
+      this.outputLatency = 0;
+      this.destination = {};
+      this.audioWorklet = {
+        addModule: async () => {}
+      };
+      activeCtx = this;
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    createGain() {
+      return { gain: { value: 1 }, connect() {}, disconnect() {} };
+    }
+  };
+
+  const stepAudio = (deltaSec) => {
+    activeCtx.currentTime += deltaSec;
+    const entries = [...rafQueue.entries()];
+    rafQueue.clear();
+    for (const [, cb] of entries) cb(activeCtx.currentTime * 1000);
+  };
+
+  try {
+    const playingChanges = [];
+    const player = new AudioPlayer({
+      onTimeUpdate() {},
+      onPlayingChange: (p) => playingChanges.push(p)
+    });
+
+    // 1. 300s (5-minute) buffer at mismatched 8kHz -> 16kHz ctx (requires resampling)
+    const buf8k = createFakeAudioBuffer(1, 300 * 8000, 8000);
+    player.setBuffer(buf8k, 0);
+    player.setRate(1.5);
+    player.setLoop(false);
+
+    player.start(0.0, 300.0, 0.0);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(startPayloads.length, 1);
+    const maxResampledFrames = (MAX_WORKLET_RESAMPLE_CHUNK_SEC + 1) * 16000;
+    assert.ok(
+      startPayloads[0].channels[0].length <= maxResampledFrames,
+      `expected resampled chunk <= ${maxResampledFrames} frames, got ${startPayloads[0].channels[0].length}`
+    );
+
+    // Advance past chunk #1 (20s media / 1.5x = 13.33s audio) -> seamlessly chains chunk #2 without playing flicker
+    stepAudio(14.0);
+    assert.equal(startPayloads.length, 2, 'should seamlessly chain chunk #2');
+    assert.ok(startPayloads[1].sliceOriginSec >= MAX_WORKLET_RESAMPLE_CHUNK_SEC - 1);
+    assert.deepEqual(playingChanges, [true]);
+
+    // 2. 300s buffer at native 16kHz -> bounded by MAX_WORKLET_CHUNK_SEC (60s)
+    startPayloads.length = 0;
+    const buf16k = createFakeAudioBuffer(1, 300 * 16000, 16000);
+    player.setBuffer(buf16k, 0);
+    player.setRate(1.25);
+    player.start(0.0, 300.0, 0.0);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(startPayloads.length, 1);
+    assert.ok(
+      startPayloads[0].channels[0].length <= (MAX_WORKLET_CHUNK_SEC + 1) * 16000,
+      `expected native SR chunk <= ${MAX_WORKLET_CHUNK_SEC + 1}s, got ${startPayloads[0].channels[0].length / 16000}s`
+    );
 
     player.dispose();
   } finally {

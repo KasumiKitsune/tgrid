@@ -60,6 +60,50 @@ export const ExternalLinkIcon: React.FC<{ size?: number; className?: string }> =
   />
 );
 
+export const FileRepairIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 14,
+  className
+}) => (
+  <TGridIcon
+    name="fileRepair"
+    size={size}
+    className={className ? `ui-icon ${className}` : 'ui-icon'}
+  />
+);
+
+export const ShieldBackupIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 14,
+  className
+}) => (
+  <TGridIcon
+    name="shieldBackup"
+    size={size}
+    className={className ? `ui-icon ${className}` : 'ui-icon'}
+  />
+);
+
+export const CodeDiffIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 14,
+  className
+}) => (
+  <TGridIcon
+    name="codeDiff"
+    size={size}
+    className={className ? `ui-icon ${className}` : 'ui-icon'}
+  />
+);
+
+export const EncodingCharsetIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 14,
+  className
+}) => (
+  <TGridIcon
+    name="encodingCharset"
+    size={size}
+    className={className ? `ui-icon ${className}` : 'ui-icon'}
+  />
+);
+
 export const UiIcon: React.FC<{ name: IconName; size?: number; className?: string }> = ({
   name,
   size = 14,

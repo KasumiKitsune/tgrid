@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { clampPlaybackRate } from '../audio/playbackRates';
 import type {
   AudioAnalysisSummary,
+  DocumentRecoveryState,
   Interval,
   SoundObject,
   TextGrid,
@@ -102,6 +103,7 @@ import {
   type MultiSyncAction
 } from '../utils/multiSelection';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
+import { deleteRecoveryRawBytes } from '../utils/recoveryRawCache';
 import { isValidPraatTrigraphAt } from '../layout/praatTrigraphCodes';
 import { decodeTrigraphGlossSync, primeTrigraphString } from '../layout/richText';
 import type {
@@ -649,9 +651,12 @@ export interface ActivateCorpusEntryPayload {
       | 'label'
       | 'missing'
       | 'parseError'
+      | 'recoveryState'
       | 'baseFingerprint'
     >
   >;
+  /** 词条恢复态（覆盖词条元数据中的 recoveryState） */
+  recoveryState?: DocumentRecoveryState | null;
   pendingAutoEditTarget?: PendingAutoEditTarget | null;
   /** 强制抛弃缓存历史并重建干净基线（如单条还原为磁盘原文件时） */
   resetHistory?: boolean;
@@ -706,6 +711,7 @@ export interface TabRecord {
   tierScaleOverrides: Record<string, TierScaleMode>;
   sourceFormat?: string;
   collectionSounds?: SoundObject[];
+  recoveryState?: DocumentRecoveryState | null;
   isBlankPlaceholder: boolean;
 }
 
@@ -724,6 +730,7 @@ export interface CreateTabOptions {
   filePath?: string | null;
   audioFilePath?: string | null;
   fileFormat?: TextGridFormat;
+  recoveryState?: DocumentRecoveryState | null;
   isBlankPlaceholder?: boolean;
   baselineKind?: BaselineKind;
   activate?: boolean;
@@ -760,6 +767,7 @@ export interface EditorState {
   filename: string;
   currentFilePath: string | null;
   currentFileFormat: TextGridFormat;
+  recoveryState: DocumentRecoveryState | null;
   isDirty: boolean;
   baselineKind: BaselineKind;
   history: HistoryTimeline;
@@ -878,6 +886,7 @@ export interface EditorState {
         | 'label'
         | 'missing'
         | 'parseError'
+        | 'recoveryState'
         | 'baseFingerprint'
       >
     >,
@@ -937,6 +946,8 @@ export interface EditorState {
   ) => void;
   setAudioLoadingForTab: (tabId: string, loading: boolean) => void;
   setCorpusSwitchingForTab: (tabId: string, switching: boolean) => void;
+  setTabRecoveryState: (tabId: string, recoveryState: DocumentRecoveryState | null) => void;
+  resolveTabSaveGuard: (tabId: string) => void;
 
   // Active document actions
   setDocument: (
@@ -954,6 +965,7 @@ export interface EditorState {
       baselineKind?: BaselineKind;
       styleDoc?: StyleDocument;
       collectionItemStyles?: Record<number, StyleDocument>;
+      recoveryState?: DocumentRecoveryState | null;
     }
   ) => void;
   markSaved: (meta?: {
@@ -1974,8 +1986,18 @@ function createTabRecord(opts?: CreateTabOptions, historyLimit = loadSavedHistor
     styleDoc,
     scaleMode,
     tierScaleOverrides,
+    recoveryState: opts?.recoveryState ?? null,
     isBlankPlaceholder: isBlank
   };
+}
+
+function releaseTabRecoveryCache(tab: TabRecord): void {
+  deleteRecoveryRawBytes(tab.recoveryState?.rawBytesCacheKey);
+  if (tab.kind === 'corpus' && tab.corpus) {
+    for (const item of tab.corpus.items) {
+      deleteRecoveryRawBytes(item.recoveryState?.rawBytesCacheKey);
+    }
+  }
 }
 
 function fieldsFromTab(tab: TabRecord) {
@@ -1991,6 +2013,7 @@ function fieldsFromTab(tab: TabRecord) {
     filename: tab.filename,
     currentFilePath: tab.currentFilePath,
     currentFileFormat: tab.currentFileFormat,
+    recoveryState: tab.recoveryState ?? null,
     isDirty: tab.isDirty,
     baselineKind: tab.baselineKind,
     history: tab.history,
@@ -2590,6 +2613,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     const removedSessionId = target.analysis?.sessionId ?? null;
     const removedCorpusProjectId = target.kind === 'corpus' ? (target.corpus?.projectId ?? null) : null;
     clearCorpusHistoryCacheForTab(tabId);
+    releaseTabRecoveryCache(target);
     const remaining = cur.tabs.filter((t) => t.id !== tabId);
 
     if (remaining.length === 0) {
@@ -2667,6 +2691,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         removedCorpusProjectIds.push(target.corpus.projectId);
       }
       clearCorpusHistoryCacheForTab(target.id);
+      releaseTabRecoveryCache(target);
     }
 
     const remaining = cur.tabs.filter((t) => !removeSet.has(t.id));
@@ -2944,6 +2969,11 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         ? { ...nextStyleDoc.layoutPrefs.tierScaleOverrides }
         : {};
 
+      const nextRecoveryState =
+        payload.recoveryState !== undefined
+          ? payload.recoveryState
+          : nextItemMap[payload.itemId]?.recoveryState ?? null;
+
       const nextTab: TabRecord = {
         ...target,
         tg: payload.tg,
@@ -2953,6 +2983,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         filename: payload.filename,
         currentFilePath: payload.currentFilePath,
         currentFileFormat: payload.currentFileFormat ?? target.corpus.defaultSaveFormat ?? 'longText',
+        recoveryState: nextRecoveryState,
         isDirty: isTimelineDirty(nextHistory),
         baselineKind: 'open',
         history: nextHistory,
@@ -3282,8 +3313,48 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       return { tabs: nextTabs };
     }),
 
+  setTabRecoveryState: (tabId, recoveryState) =>
+    set((s) => {
+      const target = s.tabs.find((t) => t.id === tabId);
+      if (!target) return s;
+      const prevKey = target.recoveryState?.rawBytesCacheKey;
+      const nextKey = recoveryState?.rawBytesCacheKey;
+      if (prevKey && prevKey !== nextKey) {
+        deleteRecoveryRawBytes(prevKey);
+      }
+      const nextTabs = s.tabs.map((t) => (t.id === tabId ? { ...t, recoveryState } : t));
+      if (tabId === s.activeTabId) {
+        return { tabs: nextTabs, recoveryState };
+      }
+      return { tabs: nextTabs };
+    }),
+
+  resolveTabSaveGuard: (tabId) =>
+    set((s) => {
+      const target = s.tabs.find((t) => t.id === tabId);
+      if (!target || !target.recoveryState) return s;
+      const nextRecovery: DocumentRecoveryState = {
+        ...target.recoveryState,
+        saveGuard: 'resolved',
+        readOnlyInspect: false
+      };
+      const nextTabs = s.tabs.map((t) =>
+        t.id === tabId ? { ...t, recoveryState: nextRecovery } : t
+      );
+      if (tabId === s.activeTabId) {
+        return { tabs: nextTabs, recoveryState: nextRecovery };
+      }
+      return { tabs: nextTabs };
+    }),
+
   setDocument: (tg, filename, collectionTgs = [], activeIdx = 0, meta) =>
     set((s) => {
+      const activeTab = s.tabs.find((t) => t.id === s.activeTabId);
+      const nextRecoveryState = meta?.recoveryState !== undefined ? (meta.recoveryState ?? null) : null;
+      const prevRawKey = activeTab?.recoveryState?.rawBytesCacheKey;
+      if (prevRawKey && prevRawKey !== nextRecoveryState?.rawBytesCacheKey) {
+        deleteRecoveryRawBytes(prevRawKey);
+      }
       const isBlank = meta?.isBlankPlaceholder ?? false;
       const baselineKind: BaselineKind = meta?.baselineKind ?? (isBlank ? 'blank' : 'open');
       const collectionItemStyles: Record<number, StyleDocument> = {};
@@ -3345,6 +3416,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         playRange: null,
         currentTime: Number.isFinite(tg.xmin) ? tg.xmin : 0,
         audioLoading: false,
+        recoveryState: nextRecoveryState,
         isBlankPlaceholder: isBlank
       };
       return {

@@ -29,6 +29,8 @@ import type {
   NativeFileFilter,
   NativeFileStat,
   NativeOpenedFile,
+  ParseOptions,
+  ParseOutcome,
   ParsedDocument,
   PlatformBridge,
   PraatMatch,
@@ -283,6 +285,18 @@ export class TauriBridge implements PlatformBridge {
   async parsePraatFile(bytes: Uint8Array, filename: string): Promise<ParsedDocument> {
     await this.ensureInit();
     return invoke<ParsedDocument>('parse_praat_bytes', packBinaryFrame({ filename }, bytes));
+  }
+
+  async parsePraatFileWithRecovery(
+    bytes: Uint8Array,
+    filename?: string,
+    options?: ParseOptions
+  ): Promise<ParseOutcome> {
+    await this.ensureInit();
+    return invoke<ParseOutcome>(
+      'parse_praat_bytes_with_recovery',
+      packBinaryFrame({ filename: filename ?? null, options: options ?? null }, bytes)
+    );
   }
 
   async parseTextGrid(bytes: Uint8Array): Promise<TextGrid> {
@@ -760,6 +774,19 @@ export class TauriBridge implements PlatformBridge {
     if (!hasTauriInternals()) return false;
     await invoke('write_local_file_atomic', packBinaryFrame({ path }, bytes));
     return true;
+  }
+
+  async backupAndWriteNativeFileAtomic(
+    filePath: string,
+    bytes: Uint8Array
+  ): Promise<{ backupPath: string } | null> {
+    if (!hasTauriInternals()) return null;
+    await this.ensureInit();
+    const backupPath = await invoke<string>(
+      'backup_and_write_local_file_atomic',
+      packBinaryFrame({ path: filePath }, bytes)
+    );
+    return { backupPath: backupPath ?? '' };
   }
 
   async openNativeDirectoryDialog(options?: {

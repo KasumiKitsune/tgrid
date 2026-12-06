@@ -1,4 +1,4 @@
-import type { AudioAnalysisSummary, ContourPath, FormantPoint, PitchPoint, TextGrid } from '../bridge/types';
+import type { AudioAnalysisSummary, ContourPath, FormantPoint, PitchPoint, TextGrid } from '../bridge/types.ts';
 import {
   IPA_FONT_STACK,
   MONO_FONT_STACK,
@@ -12,7 +12,7 @@ import {
   splitGraphemes,
   stripInvalidXmlChars,
   type RichTextLayout
-} from '../layout/richText';
+} from '../layout/richText.ts';
 import {
   BW_PALETTE,
   SVG_NS,
@@ -22,7 +22,7 @@ import {
   svgEl,
   type F0ScaleMode,
   type ScorePalette
-} from '../layout/legendCore';
+} from '../layout/legendCore.ts';
 import {
   TIME_EPS,
   elasticXInBand,
@@ -31,9 +31,9 @@ import {
   type BandLayout,
   type ScoreLayout,
   type TierScaleMode
-} from '../layout/computeLayout';
-import type { F0RangeBounds } from '../utils/f0Range';
-import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes';
+} from '../layout/computeLayout.ts';
+import type { F0RangeBounds } from '../utils/f0Range.ts';
+import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes.ts';
 import {
   buildStyleLegendItems,
   buildSvgPatternDefs,
@@ -45,8 +45,8 @@ import {
   resolveTierStyle,
   type ResolveStyleOptions,
   type StyleColorMode
-} from '../style/resolveStyle';
-import { buildSvgProjectMetadataXml } from '../style/styleCodec';
+} from '../style/resolveStyle.ts';
+import { buildSvgProjectMetadataXml } from '../style/styleCodec.ts';
 import type {
   LineDash,
   PointShape,
@@ -54,8 +54,8 @@ import type {
   StyleDocument,
   StyleLegendItem,
   SvgPatternSpec
-} from '../style/types';
-import { renderVadPreviewOverlayAllBands, type VadOverlayState } from './renderVadOverlay';
+} from '../style/types.ts';
+import { renderVadPreviewOverlayAllBands, type VadOverlayState } from './renderVadOverlay.ts';
 
 export type EditorSelection =
   | { kind: 'interval'; tierIndex: number; itemIndex: number; bandIndex?: number }
@@ -634,6 +634,151 @@ function renderRichTextSVG(
   }
 }
 
+interface WaveformPeakLevel {
+  blockSize: number;
+  mins: Float32Array;
+  maxs: Float32Array;
+}
+
+export interface WaveformPeakPyramid {
+  length: number;
+  levels: WaveformPeakLevel[];
+}
+
+const WAVEFORM_PYRAMID_BLOCK_SIZES = [256, 4096, 65536, 1048576] as const;
+const waveformPeakCache = new WeakMap<AudioBuffer, WaveformPeakPyramid>();
+
+/**
+ * Lazily builds & caches a multi-resolution min/max peak pyramid per AudioBuffer
+ * so waveform path generation runs in O(pixels) with exact true peaks even on 60+ min files.
+ */
+export function getWaveformPeakPyramid(audioBuffer: AudioBuffer): WaveformPeakPyramid {
+  const cached = waveformPeakCache.get(audioBuffer);
+  if (cached && cached.length === audioBuffer.length) return cached;
+
+  const ch0 = audioBuffer.getChannelData(0);
+  const len = ch0.length;
+  const levels: WaveformPeakLevel[] = [];
+
+  if (len >= WAVEFORM_PYRAMID_BLOCK_SIZES[0] * 2) {
+    // Level 0: single sequential pass over ch0 (256 samples/block)
+    const bs0 = WAVEFORM_PYRAMID_BLOCK_SIZES[0];
+    const count0 = Math.ceil(len / bs0);
+    const mins0 = new Float32Array(count0);
+    const maxs0 = new Float32Array(count0);
+    for (let b = 0; b < count0; b++) {
+      const start = b * bs0;
+      const end = Math.min(len, start + bs0);
+      let minV = 0;
+      let maxV = 0;
+      for (let i = start; i < end; i++) {
+        const v = ch0[i];
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+      mins0[b] = minV;
+      maxs0[b] = maxV;
+    }
+    levels.push({ blockSize: bs0, mins: mins0, maxs: maxs0 });
+
+    // Coarser levels (16x decimation per level) built directly from previous level
+    for (let li = 1; li < WAVEFORM_PYRAMID_BLOCK_SIZES.length; li++) {
+      const bs = WAVEFORM_PYRAMID_BLOCK_SIZES[li];
+      if (len < bs * 2) break;
+      const prev = levels[li - 1];
+      const factor = bs / prev.blockSize;
+      const prevCount = prev.mins.length;
+      const count = Math.ceil(prevCount / factor);
+      const mins = new Float32Array(count);
+      const maxs = new Float32Array(count);
+      for (let b = 0; b < count; b++) {
+        const pStart = b * factor;
+        const pEnd = Math.min(prevCount, pStart + factor);
+        let minV = 0;
+        let maxV = 0;
+        for (let p = pStart; p < pEnd; p++) {
+          const mn = prev.mins[p];
+          const mx = prev.maxs[p];
+          if (mn < minV) minV = mn;
+          if (mx > maxV) maxV = mx;
+        }
+        mins[b] = minV;
+        maxs[b] = maxV;
+      }
+      levels.push({ blockSize: bs, mins, maxs });
+    }
+  }
+
+  const pyramid: WaveformPeakPyramid = { length: len, levels };
+  waveformPeakCache.set(audioBuffer, pyramid);
+  return pyramid;
+}
+
+const peakScratch: [number, number] = [0, 0];
+
+function accumulateExactMinMax(
+  ch0: Float32Array,
+  levels: readonly WaveformPeakLevel[],
+  levelIdx: number,
+  s0: number,
+  s1: number,
+  out: [number, number]
+): void {
+  if (s0 > s1) return;
+  if (levelIdx < 0 || s1 - s0 + 1 < levels[levelIdx].blockSize) {
+    if (levelIdx > 0) {
+      accumulateExactMinMax(ch0, levels, levelIdx - 1, s0, s1, out);
+      return;
+    }
+    let minV = out[0];
+    let maxV = out[1];
+    for (let s = s0; s <= s1; s++) {
+      const v = ch0[s];
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    out[0] = minV;
+    out[1] = maxV;
+    return;
+  }
+
+  const lv = levels[levelIdx];
+  const bs = lv.blockSize;
+  const firstFull = Math.ceil(s0 / bs);
+  const lastFullExcl = Math.floor((s1 + 1) / bs);
+
+  if (firstFull >= lastFullExcl) {
+    accumulateExactMinMax(ch0, levels, levelIdx - 1, s0, s1, out);
+    return;
+  }
+
+  // Head partial block
+  const headEnd = firstFull * bs - 1;
+  if (s0 <= headEnd) {
+    accumulateExactMinMax(ch0, levels, levelIdx - 1, s0, headEnd, out);
+  }
+
+  // Aligned interior blocks at this pyramid level
+  let minV = out[0];
+  let maxV = out[1];
+  const mins = lv.mins;
+  const maxs = lv.maxs;
+  for (let b = firstFull; b < lastFullExcl; b++) {
+    const mn = mins[b];
+    const mx = maxs[b];
+    if (mn < minV) minV = mn;
+    if (mx > maxV) maxV = mx;
+  }
+  out[0] = minV;
+  out[1] = maxV;
+
+  // Tail partial block
+  const tailStart = lastFullExcl * bs;
+  if (tailStart <= s1) {
+    accumulateExactMinMax(ch0, levels, levelIdx - 1, tailStart, s1, out);
+  }
+}
+
 export function buildWaveformPolygonPath(
   audioBuffer: AudioBuffer | null,
   soundOffset: number,
@@ -645,9 +790,14 @@ export function buildWaveformPolygonPath(
   const sr = audioBuffer.sampleRate;
   const ch0 = audioBuffer.getChannelData(0);
   const totalSamples = ch0.length;
+  const pyramid = getWaveformPeakPyramid(audioBuffer);
+  const levels = pyramid.levels;
+  const topLevelIdx = levels.length - 1;
   const midY = y + h / 2;
+  const midYStr = midY.toFixed(1);
   const amp = h / 2 - 2.5;
-  let d = '';
+  const parts: string[] = [];
+
   for (const seg of segs) {
     if (seg.collapsed) continue;
     const pxW = Math.floor(seg.x1 - seg.x0);
@@ -662,30 +812,238 @@ export function buildWaveformPolygonPath(
       const t1 = seg.t0 + ((px + step) / pxW) * dt - soundOffset;
       let s0 = Math.floor(t0 * sr);
       let s1 = Math.ceil(t1 * sr);
+      const xStr = (seg.x0 + px).toFixed(1);
       if (s1 <= 0 || s0 >= totalSamples) {
-        upper.push(`${(seg.x0 + px).toFixed(1)},${midY.toFixed(1)}`);
-        lower.push(`${(seg.x0 + px).toFixed(1)},${midY.toFixed(1)}`);
+        upper.push(`${xStr},${midYStr}`);
+        lower.push(`${xStr},${midYStr}`);
         continue;
       }
       s0 = Math.max(0, s0);
       s1 = Math.min(totalSamples - 1, Math.max(s0, s1));
-      let minV = 0;
-      let maxV = 0;
-      const stride = Math.max(1, Math.floor((s1 - s0) / 48));
-      for (let s = s0; s <= s1; s += stride) {
-        const v = ch0[s];
-        if (v < minV) minV = v;
-        if (v > maxV) maxV = v;
+      peakScratch[0] = 0;
+      peakScratch[1] = 0;
+      if (topLevelIdx >= 0 && s1 - s0 >= WAVEFORM_PYRAMID_BLOCK_SIZES[0]) {
+        accumulateExactMinMax(ch0, levels, topLevelIdx, s0, s1, peakScratch);
+      } else {
+        let minV = 0;
+        let maxV = 0;
+        for (let s = s0; s <= s1; s++) {
+          const v = ch0[s];
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+        peakScratch[0] = minV;
+        peakScratch[1] = maxV;
       }
-      const xStr = (seg.x0 + px).toFixed(1);
-      upper.push(`${xStr},${(midY - maxV * amp).toFixed(1)}`);
-      lower.push(`${xStr},${(midY - minV * amp).toFixed(1)}`);
+      upper.push(`${xStr},${(midY - peakScratch[1] * amp).toFixed(1)}`);
+      lower.push(`${xStr},${(midY - peakScratch[0] * amp).toFixed(1)}`);
     }
     if (upper.length > 1) {
-      d += `M ${upper[0]} L ${upper.slice(1).join(' L ')} L ${lower.reverse().join(' L ')} Z `;
+      parts.push(`M ${upper[0]} L ${upper.slice(1).join(' L ')} L ${lower.reverse().join(' L ')} Z `);
     }
   }
-  return d;
+  return parts.join('');
+}
+
+/**
+ * O(log S) binary-search linear X lookup inside a band.
+ */
+export function fastLinearXInBand(band: BandLayout, t: number): number {
+  const segs = band.linearSegs;
+  const n = segs.length;
+  if (n === 0) return band.originX;
+  if (t <= segs[0].t0) return segs[0].x0;
+  const last = segs[n - 1];
+  if (t >= last.t1) return last.x1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const seg = segs[mid];
+    if (t < seg.t0) {
+      hi = mid - 1;
+    } else if (t > seg.t1) {
+      lo = mid + 1;
+    } else {
+      const dt = seg.t1 - seg.t0;
+      return dt <= 0 ? seg.x0 : seg.x0 + ((t - seg.t0) / dt) * (seg.x1 - seg.x0);
+    }
+  }
+  const idx = Math.max(0, Math.min(n - 1, hi));
+  const seg = segs[idx];
+  const dt = seg.t1 - seg.t0;
+  return dt <= 0 ? seg.x0 : seg.x0 + ((t - seg.t0) / dt) * (seg.x1 - seg.x0);
+}
+
+/**
+ * O(log C) binary-search elastic X lookup inside a band.
+ */
+export function fastElasticXInBand(band: BandLayout, t: number): number {
+  const cols = band.spineCols;
+  const n = cols.length;
+  if (n === 0) return band.originX;
+  if (t <= cols[0].t) return cols[0].x;
+  const last = cols[n - 1];
+  if (t >= last.t) return last.x;
+  let lo = 0;
+  let hi = n - 2;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const t0 = cols[mid].t;
+    const t1 = cols[mid + 1].t;
+    if (t < t0) {
+      hi = mid - 1;
+    } else if (t > t1) {
+      lo = mid + 1;
+    } else {
+      const dt = t1 - t0;
+      return dt <= 0 ? cols[mid].x : cols[mid].x + ((t - t0) / dt) * (cols[mid + 1].x - cols[mid].x);
+    }
+  }
+  return last.x;
+}
+
+/**
+ * O(1) hint-accelerated + O(log B) binary-search band lookup for playhead rendering and auto-follow.
+ * Matches exact boundary rules of multi-band playback (including range-end edge ownership).
+ */
+export function findBandIndexForTime(
+  bands: readonly BandLayout[],
+  t: number,
+  isRangeEndEdge = false,
+  hintIndex = -1
+): number {
+  const n = bands.length;
+  if (n === 0 || !Number.isFinite(t)) return -1;
+  const lastBandIdx = n - 1;
+
+  const matchesBand = (bi: number): boolean => {
+    const band = bands[bi];
+    const inBand = isRangeEndEdge
+      ? (bi === 0 ? t >= band.startT : t > band.startT) && t <= band.endT
+      : t >= band.startT && (bi === lastBandIdx ? t <= band.endT : t < band.endT);
+    return inBand || (n === 1 && t === band.startT);
+  };
+
+  // O(1) fast path for sequential 60fps playback (current band or immediate next band)
+  if (hintIndex >= 0 && hintIndex < n) {
+    if (matchesBand(hintIndex)) return hintIndex;
+    if (hintIndex + 1 < n && matchesBand(hintIndex + 1)) return hintIndex + 1;
+  }
+
+  // O(log B) binary search over non-overlapping monotonically ordered bands
+  let lo = 0;
+  let hi = lastBandIdx;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const b = bands[mid];
+    if (isRangeEndEdge) {
+      if (t < b.startT || (mid > 0 && t <= b.startT)) {
+        hi = mid - 1;
+      } else if (t > b.endT) {
+        lo = mid + 1;
+      } else {
+        return mid;
+      }
+    } else {
+      if (t < b.startT) {
+        hi = mid - 1;
+      } else if (mid < lastBandIdx ? t >= b.endT : t > b.endT) {
+        lo = mid + 1;
+      } else {
+        return mid;
+      }
+    }
+  }
+
+  if (n === 1 && t === bands[0].startT) return 0;
+  return -1;
+}
+
+export interface PlayheadGeometry {
+  pathD: string;
+  capPoints: string;
+  lx: number;
+  ex: number;
+}
+
+/**
+ * Pure zero-DOM playhead geometry builder that mirrors `renderTimePolyline` across all
+ * linear/elastic/transition-neck/tick-spine slices into a single SVG `<path d>` + cap `<polygon>`.
+ */
+export function buildPlayheadGeometry(
+  band: BandLayout,
+  t: number,
+  hideTicks: boolean
+): PlayheadGeometry {
+  const topY = band.linearY - 2;
+  const botY = band.tiersBottomY + 2;
+  const lx = fastLinearXInBand(band, t);
+  const ex = fastElasticXInBand(band, t);
+  const skipTicks = !hideTicks;
+  const segs: string[] = [];
+
+  const pushSeg = (x1: number, y1: number, x2: number, y2: number) => {
+    if (Math.abs(y2 - y1) <= 1e-6 && Math.abs(x2 - x1) <= 1e-6) return;
+    segs.push(`M${x1.toFixed(2)},${y1.toFixed(2)}L${x2.toFixed(2)},${y2.toFixed(2)}`);
+  };
+
+  if (topY < band.linearY) {
+    pushSeg(lx, topY, lx, Math.min(botY, band.linearY));
+  }
+
+  for (const slice of band.coordSlices) {
+    const sy0 = Math.max(topY, slice.y0);
+    const sy1 = Math.min(botY, slice.y1);
+    if (sy1 <= sy0 + 1e-6) continue;
+
+    if (slice.kind === 'linear') {
+      pushSeg(lx, sy0, lx, sy1);
+    } else if (slice.kind === 'elastic') {
+      pushSeg(ex, sy0, ex, sy1);
+    } else if (slice.kind === 'neck-l2e' || slice.kind === 'neck-e2l') {
+      const span = Math.max(1e-6, slice.y1 - slice.y0);
+      const u0 = (sy0 - slice.y0) / span;
+      const u1 = (sy1 - slice.y0) / span;
+      const topX = slice.kind === 'neck-l2e' ? lx : ex;
+      const botX = slice.kind === 'neck-l2e' ? ex : lx;
+      pushSeg(topX + (botX - topX) * u0, sy0, topX + (botX - topX) * u1, sy1);
+    } else if (slice.kind === 'tick-spine') {
+      const spineX = band.effectiveScaleMode === 'linear' ? lx : ex;
+      if (skipTicks && slice.y1 - slice.y0 > 8) {
+        const topDockEnd = Math.min(sy1, slice.y0 + 3);
+        if (topDockEnd > sy0) pushSeg(spineX, sy0, spineX, topDockEnd);
+        const botDockStart = Math.max(sy0, slice.y1 - 3);
+        if (sy1 > botDockStart) pushSeg(spineX, botDockStart, spineX, sy1);
+      } else {
+        pushSeg(spineX, sy0, spineX, sy1);
+      }
+    }
+  }
+
+  if (botY > band.tiersBottomY) {
+    const lastSlice = band.coordSlices[band.coordSlices.length - 1];
+    const botX = !lastSlice || lastSlice.kind === 'linear' ? lx : ex;
+    pushSeg(botX, Math.max(topY, band.tiersBottomY), botX, botY);
+  }
+
+  const lxFixed = lx.toFixed(2);
+  const capPoints = `${(lx - 4).toFixed(2)},${(band.linearY - 5).toFixed(2)} ${(lx + 4).toFixed(2)},${(band.linearY - 5).toFixed(2)} ${lxFixed},${band.linearY.toFixed(2)}`;
+  return { pathD: segs.join(''), capPoints, lx, ex };
+}
+
+function lowerBoundTrackByTime<T extends { t: number }>(
+  track: readonly T[],
+  targetT: number
+): number {
+  let lo = 0;
+  let hi = track.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (track[mid].t < targetT) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 export interface TimePolylineStyle {
@@ -722,8 +1080,8 @@ export function renderTimePolyline(
   const botY = Math.max(yFrom, yTo);
   if (botY <= topY + 1e-6) return;
 
-  const lx = band.linearXForTime(t);
-  const ex = elasticXInBand(band, t);
+  const lx = fastLinearXInBand(band, t);
+  const ex = fastElasticXInBand(band, t);
   const acousticBotY = band.linearY + band.linearH;
   const skipTicks = style.skipTickSpine !== false && !style.hideTicks;
 
@@ -1402,14 +1760,10 @@ export function renderInteractiveOverlay(
         input.playRange.end > input.playRange.start &&
         Math.abs(t - input.playRange.end) < 1e-9
     );
-    const lastBandIdx = layout.bands.length - 1;
-    for (let bi = 0; bi < layout.bands.length; bi++) {
+    const bi = findBandIndexForTime(layout.bands, t, isRangeEndEdge);
+    if (bi >= 0) {
       const band = layout.bands[bi];
-      const inBand = isRangeEndEdge
-        ? (bi === 0 ? t >= band.startT : t > band.startT) && t <= band.endT
-        : t >= band.startT && (bi === lastBandIdx ? t <= band.endT : t < band.endT);
-      if (!inBand && !(layout.bands.length === 1 && t === band.startT)) continue;
-      const lx = band.linearXForTime(t);
+      const lx = fastLinearXInBand(band, t);
       renderTimePolyline(layerG, band, t, band.linearY - 2, band.tiersBottomY + 2, {
         stroke: '#B91C1C',
         strokeWidth: 1.6,
@@ -2312,7 +2666,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
   for (const band of layout.bands) {
     const bNum = band.bandIndex + 1;
     const bG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}` } : {}) : { 'data-band': band.bandIndex }, graphicRoot);
-    const lxs = band.spineCols.map((c) => band.linearXForTime(c.t));
+    const lxs = band.spineCols.map((c) => fastLinearXInBand(band, c.t));
     const avgLinGap =
       band.spineCols.length > 1 ? band.bandContentW / (band.spineCols.length - 1) : band.bandContentW;
     const minLinGapAt = (i: number) =>
@@ -2387,18 +2741,17 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           }
         } else {
           const dataUrl = input.screenSpecUrls?.get(band.bandIndex);
-          if (dataUrl) {
-            svgEl('image', {
-              class: 'spec-img',
-              href: dataUrl,
-              x: band.originX,
-              y: band.specY,
-              width: band.bandContentW,
-              height: band.specH,
-              preserveAspectRatio: 'none',
-              'data-legend-keys': 'spectrogram'
-            }, specContent);
-          }
+          svgEl('image', {
+            class: 'spec-img',
+            'data-spec-band': band.bandIndex,
+            ...(dataUrl ? { href: dataUrl } : { visibility: 'hidden' }),
+            x: band.originX,
+            y: band.specY,
+            width: band.bandContentW,
+            height: band.specH,
+            preserveAspectRatio: 'none',
+            'data-legend-keys': 'spectrogram'
+          }, specContent);
         }
 
         // 1 kHz edge notches
@@ -2408,7 +2761,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           svgEl('line', { x1: band.originX + band.bandContentW - 4, y1: fy, x2: band.originX + band.bandContentW, y2: fy, stroke: pal.faint, 'stroke-width': sw(0.8) }, specContent);
         }
 
-        // LPC Formants (with optional bandwidth confidence filtering)
+        // LPC Formants (O(log F + F_band) slice + batched path in screen mode to prevent 100k+ DOM node explosion)
         if (!isExp || formantOpacity > 0.001) {
           const formG = svgEl(
             'g',
@@ -2418,60 +2771,132 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             specContent
           );
           const dotR = (pal.isBw ? 1.45 : 1.35) * sScale;
-          for (const frame of analysis.formantTrack) {
-            if (frame.t < band.startT || frame.t > band.endT) continue;
-            const seg = band.linearSegs.find((s) => frame.t >= s.t0 && frame.t <= s.t1);
-            if (!seg || seg.collapsed) continue;
-            const fx = band.linearXForTime(frame.t);
-            const bandwidths = (frame as FormantPoint & { bandwidths?: number[] }).bandwidths;
-            for (let fi = 0; fi < frame.freqs.length; fi++) {
-              const freq = frame.freqs[fi];
-              if (!Number.isFinite(freq) || freq <= 0 || freq > maxFreq) continue;
-              if (formantMaxBandwidthHz !== undefined) {
-                if (
-                  bandwidths &&
-                  fi < bandwidths.length &&
-                  Number.isFinite(bandwidths[fi]) &&
-                  bandwidths[fi] > formantMaxBandwidthHz
-                ) {
-                  continue;
+          const fTrack = analysis.formantTrack;
+          const linSegs = band.linearSegs;
+          const fStart = lowerBoundTrackByTime(fTrack, band.startT);
+          let segCursor = 0;
+
+          if (isExp) {
+            for (let idx = fStart; idx < fTrack.length; idx++) {
+              const frame = fTrack[idx];
+              if (frame.t > band.endT) break;
+              while (segCursor < linSegs.length && linSegs[segCursor].t1 < frame.t) segCursor++;
+              const seg = segCursor < linSegs.length ? linSegs[segCursor] : undefined;
+              if (!seg || frame.t < seg.t0 || seg.collapsed) continue;
+              const segDt = seg.t1 - seg.t0;
+              const fx = segDt <= 0 ? seg.x0 : seg.x0 + ((frame.t - seg.t0) / segDt) * (seg.x1 - seg.x0);
+              const bandwidths = (frame as FormantPoint & { bandwidths?: number[] }).bandwidths;
+              for (let fi = 0; fi < frame.freqs.length; fi++) {
+                const freq = frame.freqs[fi];
+                if (!Number.isFinite(freq) || freq <= 0 || freq > maxFreq) continue;
+                if (formantMaxBandwidthHz !== undefined) {
+                  if (
+                    bandwidths &&
+                    fi < bandwidths.length &&
+                    Number.isFinite(bandwidths[fi]) &&
+                    bandwidths[fi] > formantMaxBandwidthHz
+                  ) {
+                    continue;
+                  }
+                  if (!bandwidths && freq < 90) continue;
                 }
-                if (!bandwidths && freq < 90) continue;
+                const fy = band.specY + band.specH * (1 - freq / maxFreq);
+                if (pal.isBw) {
+                  svgEl(
+                    'circle',
+                    {
+                      cx: fx,
+                      cy: fy,
+                      r: dotR,
+                      fill: pal.paper,
+                      stroke: pal.formant,
+                      'stroke-width': sw(0.85)
+                    },
+                    formG
+                  );
+                } else {
+                  svgEl(
+                    'circle',
+                    {
+                      cx: fx,
+                      cy: fy,
+                      r: dotR,
+                      fill: pal.formant,
+                      stroke: pal.paper,
+                      'stroke-width': sw(0.65),
+                      'paint-order': 'stroke'
+                    },
+                    formG
+                  );
+                }
               }
-              const fy = band.specY + band.specH * (1 - freq / maxFreq);
-              if (pal.isBw) {
-                svgEl(
-                  'circle',
-                  {
-                    cx: fx,
-                    cy: fy,
-                    r: dotR,
-                    fill: pal.paper,
-                    stroke: pal.formant,
-                    'stroke-width': sw(0.85)
-                  },
-                  formG
-                );
-              } else {
-                svgEl(
-                  'circle',
-                  {
-                    cx: fx,
-                    cy: fy,
-                    r: dotR,
-                    fill: pal.formant,
-                    stroke: pal.paper,
-                    'stroke-width': sw(0.65),
-                    'paint-order': 'stroke'
-                  },
-                  formG
-                );
+            }
+          } else {
+            // Interactive screen mode: collapse tens of thousands of formant <circle> nodes into 2 batched <path>s
+            const dotParts: string[] = [];
+            let lastFrameX = -Infinity;
+            for (let idx = fStart; idx < fTrack.length; idx++) {
+              const frame = fTrack[idx];
+              if (frame.t > band.endT) break;
+              while (segCursor < linSegs.length && linSegs[segCursor].t1 < frame.t) segCursor++;
+              const seg = segCursor < linSegs.length ? linSegs[segCursor] : undefined;
+              if (!seg || frame.t < seg.t0 || seg.collapsed) continue;
+              const segDt = seg.t1 - seg.t0;
+              const fx = segDt <= 0 ? seg.x0 : seg.x0 + ((frame.t - seg.t0) / segDt) * (seg.x1 - seg.x0);
+              // Thin redundant overlapping frames in ultra-dense long-audio bands
+              if (fx - lastFrameX < 1.1) continue;
+              lastFrameX = fx;
+              const fxStr = fx.toFixed(1);
+              const bandwidths = (frame as FormantPoint & { bandwidths?: number[] }).bandwidths;
+              for (let fi = 0; fi < frame.freqs.length; fi++) {
+                const freq = frame.freqs[fi];
+                if (!Number.isFinite(freq) || freq <= 0 || freq > maxFreq) continue;
+                if (formantMaxBandwidthHz !== undefined) {
+                  if (
+                    bandwidths &&
+                    fi < bandwidths.length &&
+                    Number.isFinite(bandwidths[fi]) &&
+                    bandwidths[fi] > formantMaxBandwidthHz
+                  ) {
+                    continue;
+                  }
+                  if (!bandwidths && freq < 90) continue;
+                }
+                const fy = band.specY + band.specH * (1 - freq / maxFreq);
+                dotParts.push(`M${fxStr},${fy.toFixed(1)}h0.01`);
               }
+            }
+            if (dotParts.length > 0) {
+              const dStr = dotParts.join('');
+              const outerW = Number((dotR * 2 + sw(pal.isBw ? 0.85 : 1.1)).toFixed(2));
+              const innerW = Number((dotR * 2).toFixed(2));
+              svgEl(
+                'path',
+                {
+                  d: dStr,
+                  fill: 'none',
+                  stroke: pal.isBw ? pal.formant : pal.paper,
+                  'stroke-width': outerW,
+                  'stroke-linecap': 'round'
+                },
+                formG
+              );
+              svgEl(
+                'path',
+                {
+                  d: dStr,
+                  fill: 'none',
+                  stroke: pal.isBw ? pal.paper : pal.formant,
+                  'stroke-width': innerW,
+                  'stroke-linecap': 'round'
+                },
+                formG
+              );
             }
           }
         }
 
-        // F0 Pitch contour (gap-aware, isolated-frame dots, non-clamping out-of-range, 4 scale modes)
+        // F0 Pitch contour (O(log P + P_band) binary-search slice, gap-aware, isolated-frame dots, 4 scale modes)
         if (!isExp || pitchOpacity > 0.001) {
           // Keep pitchHalo at 100% solid paper opacity so dark spectrogram energy never bleeds
           // through the halo; only soften the foreground F0 stroke itself (P1-1).
@@ -2505,10 +2930,15 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             }
           };
 
-          for (const p of analysis.pitchTrack) {
+          const pTrack = analysis.pitchTrack;
+          const linSegs = band.linearSegs;
+          const pStart = lowerBoundTrackByTime(pTrack, band.startT);
+          let segCursor = 0;
+
+          for (let idx = pStart; idx < pTrack.length; idx++) {
+            const p = pTrack[idx];
+            if (p.t > band.endT) break;
             if (
-              p.t < band.startT ||
-              p.t > band.endT ||
               p.f0 === null ||
               !Number.isFinite(p.f0) ||
               p.f0 < f0Floor ||
@@ -2519,8 +2949,10 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               prevSegIdx = -1;
               continue;
             }
-            const segIdx = band.linearSegs.findIndex((s) => p.t >= s.t0 && p.t <= s.t1);
-            if (segIdx < 0 || band.linearSegs[segIdx].collapsed) {
+            while (segCursor < linSegs.length && linSegs[segCursor].t1 < p.t) segCursor++;
+            const segIdx =
+              segCursor < linSegs.length && p.t >= linSegs[segCursor].t0 ? segCursor : -1;
+            if (segIdx < 0 || linSegs[segIdx].collapsed) {
               flushRun();
               prevT = -Infinity;
               prevSegIdx = -1;
@@ -2529,7 +2961,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             let crossedCollapsed = false;
             if (prevSegIdx >= 0 && segIdx > prevSegIdx + 1) {
               for (let si = prevSegIdx + 1; si < segIdx; si++) {
-                if (band.linearSegs[si].collapsed) {
+                if (linSegs[si].collapsed) {
                   crossedCollapsed = true;
                   break;
                 }
@@ -2538,27 +2970,38 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
             if (curRun.length > 0 && (crossedCollapsed || p.t - prevT > maxPitchGapSec)) {
               flushRun();
             }
-            const px = band.linearXForTime(p.t);
+            const seg = linSegs[segIdx];
+            const segDt = seg.t1 - seg.t0;
+            const px = segDt <= 0 ? seg.x0 : seg.x0 + ((p.t - seg.t0) / segDt) * (seg.x1 - seg.x0);
             const norm = mapF0ToNormalized(p.f0, f0Floor, f0Ceil, f0ScaleMode);
             const py = band.specY + band.specH - f0PadY - norm * f0PlotH;
+            if (!isExp && curRun.length >= 2) {
+              const lastPt = curRun[curRun.length - 1];
+              if (Math.abs(px - lastPt.x) < 0.5 && Math.abs(py - lastPt.y) < 0.6) {
+                prevT = p.t;
+                prevSegIdx = segIdx;
+                continue;
+              }
+            }
             curRun.push({ x: px, y: py });
             prevT = p.t;
             prevSegIdx = segIdx;
           }
           flushRun();
 
-          let pathD = '';
+          const pathParts: string[] = [];
           const singleDots: Array<{ x: number; y: number }> = [];
           for (const run of runs) {
             if (run.length === 1) {
               singleDots.push(run[0]);
             } else {
-              pathD += ` M${run[0].x.toFixed(1)},${run[0].y.toFixed(1)}`;
+              pathParts.push(` M${run[0].x.toFixed(1)},${run[0].y.toFixed(1)}`);
               for (let k = 1; k < run.length; k++) {
-                pathD += ` L${run[k].x.toFixed(1)},${run[k].y.toFixed(1)}`;
+                pathParts.push(` L${run[k].x.toFixed(1)},${run[k].y.toFixed(1)}`);
               }
             }
           }
+          const pathD = pathParts.join('');
 
           if (pathD) {
             svgEl(

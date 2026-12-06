@@ -6,8 +6,13 @@ mod ipa_data;
 pub mod model;
 pub mod nn;
 pub mod ops;
+pub mod recovery;
 pub mod zip;
 
+pub use model::{
+    ParseMode, ParseOptions, ParseOutcome, ParseRepairIssue, RepairCategory, RepairSeverity,
+    SourceSpan,
+};
 use model::{
     CollectionFormat, CollectionItem, ContourBox, ContourPath, EngineInfo, IpaCandidate,
     IpaConvertResult, IpaSymbolInfo, ParsedDocument, PraatMatch, SliceOptions, TextGrid,
@@ -35,6 +40,14 @@ pub fn engine_info(backend: &str) -> EngineInfo {
 
 pub fn parse_praat_bytes(bytes: &[u8], filename: &str) -> Result<ParsedDocument, CoreError> {
     codec::parse_praat_bytes(bytes, filename)
+}
+
+pub fn parse_praat_with_recovery(
+    bytes: &[u8],
+    filename: &str,
+    options: &ParseOptions,
+) -> Result<ParseOutcome, CoreError> {
+    recovery::parse_praat_with_recovery(bytes, filename, options)
 }
 
 pub fn parse_textgrid_bytes(bytes: &[u8]) -> Result<TextGrid, CoreError> {

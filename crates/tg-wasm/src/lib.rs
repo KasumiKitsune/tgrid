@@ -101,6 +101,21 @@ pub fn parse_praat_to_json(bytes: &[u8], filename: &str) -> Result<String, JsVal
 }
 
 #[wasm_bindgen]
+pub fn parse_praat_with_recovery_json(
+    bytes: &[u8],
+    filename: Option<String>,
+    options_json: Option<String>,
+) -> Result<String, JsValue> {
+    let fname = filename.unwrap_or_default();
+    let opts: tg_core::ParseOptions = match options_json.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => serde_json::from_str(s).map_err(to_js_err)?,
+        _ => tg_core::ParseOptions::default(),
+    };
+    let outcome = tg_core::parse_praat_with_recovery(bytes, &fname, &opts).map_err(to_js_err)?;
+    serde_json::to_string(&outcome).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
 pub fn parse_textgrid_to_json(bytes: &[u8]) -> Result<String, JsValue> {
     let tg = tg_core::parse_textgrid_bytes(bytes).map_err(to_js_err)?;
     serde_json::to_string(&tg).map_err(to_js_err)

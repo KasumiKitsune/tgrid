@@ -74,6 +74,8 @@ export interface CorpusSidebarProps {
   onExportModifiedZip?: () => void;
   /** 是否正在打包导出 */
   exportingZip?: boolean;
+  /** 打开语料库异常文件扫描与批量修复弹窗 */
+  onOpenBatchRepair?: () => void;
 }
 
 const ROW_HEIGHT = 38;
@@ -164,13 +166,16 @@ export function resolveCorpusItemCopyFileName(
 }
 
 /**
- * 判断词条是否允许在侧边栏直接切换为目标状态：存在 `parseError` 损坏保护时禁止直接标为已完成 (`done`)。
+ * 判断词条是否允许在侧边栏直接切换为目标状态：存在 `parseError` 损坏保护或待确认的兼容修复保护时禁止直接标为已完成 (`done`)。
  */
 export function canMarkCorpusItemStatus(
-  item: Pick<CorpusItemRecord, 'parseError'>,
+  item: Pick<CorpusItemRecord, 'parseError' | 'recoveryState'>,
   status: CorpusItemStatus
 ): boolean {
-  if (item.parseError && status === 'done') {
+  if (
+    status === 'done' &&
+    (item.parseError || item.recoveryState?.saveGuard === 'must-confirm-overwrite')
+  ) {
     return false;
   }
   return true;
@@ -201,7 +206,8 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
   onCopyItemText,
   canRevealItem = false,
   onExportModifiedZip,
-  exportingZip = false
+  exportingZip = false,
+  onOpenBatchRepair
 }) => {
   const { items, activeItemId, filter, sidebarOpen, sidebarWidth } = corpus;
 
@@ -249,6 +255,17 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
       c[items[i].status] += 1;
     }
     return c;
+  }, [items]);
+
+  const pendingRepairCount = useMemo(() => {
+    let n = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.parseError || it.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+        n += 1;
+      }
+    }
+    return n;
   }, [items]);
 
   const effectiveStatusFilter: 'all' | CorpusItemStatus = showStatusMarks ? filter.status : 'all';
@@ -588,41 +605,62 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
             </div>
 
             <div className="corpus-controls">
-              <div className="corpus-search-box">
-                <CorpusSearchIcon size={13} className="corpus-search-icon" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  className="corpus-search-input"
-                  placeholder="搜索文件名、字词或音标"
-                  aria-label="搜索词条"
-                  tabIndex={sidebarOpen ? 0 : -1}
-                  value={filter.query}
-                  onChange={(e) => onChangeFilter({ query: e.target.value })}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape') {
-                      e.stopPropagation();
-                      if (filter.query) {
-                        onChangeFilter({ query: '' });
-                      } else {
-                        searchInputRef.current?.blur();
+              <div className="corpus-search-row">
+                <div className="corpus-search-box">
+                  <CorpusSearchIcon size={13} className="corpus-search-icon" />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    className="corpus-search-input"
+                    placeholder="搜索文件名、字词或音标"
+                    aria-label="搜索词条"
+                    tabIndex={sidebarOpen ? 0 : -1}
+                    value={filter.query}
+                    onChange={(e) => onChangeFilter({ query: e.target.value })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.stopPropagation();
+                        if (filter.query) {
+                          onChangeFilter({ query: '' });
+                        } else {
+                          searchInputRef.current?.blur();
+                        }
                       }
-                    }
-                  }}
-                />
-                {filter.query && (
+                    }}
+                  />
+                  {filter.query && (
+                    <button
+                      type="button"
+                      className="corpus-search-clear"
+                      title="清空搜索"
+                      aria-label="清空搜索"
+                      tabIndex={sidebarOpen ? 0 : -1}
+                      onClick={() => {
+                        onChangeFilter({ query: '' });
+                        searchInputRef.current?.focus();
+                      }}
+                    >
+                      <CorpusCloseIcon size={10} />
+                    </button>
+                  )}
+                </div>
+                {onOpenBatchRepair && (
                   <button
                     type="button"
-                    className="corpus-search-clear"
-                    title="清空搜索"
-                    aria-label="清空搜索"
+                    className={`compact corpus-batch-repair-btn${
+                      pendingRepairCount > 0 ? ' has-issues' : ''
+                    }`}
+                    title={
+                      pendingRepairCount > 0
+                        ? `批量体检/修复（当前已检出 ${pendingRepairCount} 条异常标注）`
+                        : '扫描并批量修复语料库中的异常 TextGrid 文件'
+                    }
+                    aria-label="批量体检/修复"
                     tabIndex={sidebarOpen ? 0 : -1}
-                    onClick={() => {
-                      onChangeFilter({ query: '' });
-                      searchInputRef.current?.focus();
-                    }}
+                    onClick={onOpenBatchRepair}
                   >
-                    <CorpusCloseIcon size={10} />
+                    <UiIcon name="fileRepair" size={13} />
+                    <span>{pendingRepairCount > 0 ? `修复 (${pendingRepairCount})` : '批量体检/修复'}</span>
                   </button>
                 )}
               </div>
@@ -706,6 +744,11 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       const isCtxTarget = ctxMenu?.itemId === item.id;
                       const isItemUnsaved = unsavedSet.has(item.id);
                       const parseError = item.parseError;
+                      const needsRepair = Boolean(
+                        !parseError &&
+                          item.recoveryState &&
+                          item.recoveryState.saveGuard === 'must-confirm-overwrite'
+                      );
                       const durText = formatDurationShort(item.duration);
                       const displayTitle = item.label || item.id;
                       const primaryRelPath = item.audioRelPath || item.tgRelPath;
@@ -718,7 +761,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                           tabIndex={sidebarOpen ? 0 : -1}
                           className={`corpus-row is-${item.status} ${isActive ? 'is-active' : ''} ${isCtxTarget ? 'is-ctx-target' : ''} ${isItemUnsaved ? 'is-unsaved' : ''} ${!showStatusMarks ? 'no-status-mark' : ''} ${item.missing ? 'is-missing' : ''}`}
                           style={{ height: ROW_HEIGHT }}
-                          title={`${order}. ${displayTitle}${primaryRelPath ? ` (${primaryRelPath})` : ''}${isItemUnsaved ? ' [未保存]' : ''}${parseError ? ` [原文件损坏：${parseError}]` : ''}${item.ipaPreview ? ` — ${item.ipaPreview}` : ''}`}
+                          title={`${order}. ${displayTitle}${primaryRelPath ? ` (${primaryRelPath})` : ''}${isItemUnsaved ? ' [未保存]' : ''}${parseError ? ` [原文件损坏：${parseError}]` : needsRepair ? ' [兼容修复载入，待确认保存]' : ''}${item.ipaPreview ? ` — ${item.ipaPreview}` : ''}`}
                           onClick={() => onSelectItem(item.id)}
                           onContextMenu={(e) => handleRowContextMenu(e, item.id)}
                           onKeyDown={(e) => {
@@ -766,6 +809,13 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                             {parseError ? (
                               <span className="corpus-row-missing" title={parseError}>
                                 损坏
+                              </span>
+                            ) : needsRepair ? (
+                              <span
+                                className="corpus-item-badge is-repair"
+                                title={`已通过兼容修复载入（${item.recoveryState!.issues.length} 项），待确认保存`}
+                              >
+                                需修复
                               </span>
                             ) : item.missing ? (
                               <span className="corpus-row-missing">缺失</span>
@@ -1033,7 +1083,9 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       disabled={!allowed}
                       title={
                         !allowed
-                          ? '原标注文件解析损坏，请先重建或修复后再标记为已完成'
+                          ? ctxItem.parseError
+                            ? '原标注文件解析损坏，请先重建或修复后再标记为已完成'
+                            : '该词条为兼容修复载入，请先确认并保存修复后再标记为已完成'
                           : undefined
                       }
                       className={isCurrent ? 'corpus-ctx-selected' : ''}

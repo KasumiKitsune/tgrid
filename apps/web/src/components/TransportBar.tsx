@@ -30,7 +30,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const setFollowPlayhead = useEditorStore((s) => s.setFollowPlayhead);
   const rate = useEditorStore((s) => s.rate);
   const volume = useEditorStore((s) => s.volume);
-  const currentTime = useEditorStore((s) => s.currentTime);
   const playRange = useEditorStore((s) => s.playRange);
   const viewDomain = useEditorStore((s) => s.viewDomain);
   const setViewDomain = useEditorStore((s) => s.setViewDomain);
@@ -58,6 +57,10 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const rateWrapRef = useRef<HTMLDivElement>(null);
   const rateTriggerRef = useRef<HTMLButtonElement>(null);
   const volTrackRef = useRef<HTMLDivElement>(null);
+  const timeValRef = useRef<HTMLSpanElement>(null);
+  const lastFormattedTimeRef = useRef<string>('');
+  const tgXminRef = useRef<number>(Number.isFinite(tg?.xmin) ? tg.xmin : 0);
+  tgXminRef.current = Number.isFinite(tg?.xmin) ? tg.xmin : 0;
   const volDragCleanupRef = useRef<(() => void) | null>(null);
   const lastNonZeroVolRef = useRef<number>(volume > 0 ? volume : 0.9);
 
@@ -94,6 +97,25 @@ export const TransportBar: React.FC<TransportBarProps> = ({
       volDragCleanupRef.current?.();
     }
   }, [audioName]);
+
+  // Imperatively sync 60fps currentTime text node without re-rendering TransportBar
+  useEffect(() => {
+    const syncTimeText = (t: number) => {
+      const el = timeValRef.current;
+      if (!el) return;
+      const formatted = (Number.isFinite(t) ? t : tgXminRef.current).toFixed(3);
+      if (formatted !== lastFormattedTimeRef.current) {
+        lastFormattedTimeRef.current = formatted;
+        el.textContent = formatted;
+      }
+    };
+    syncTimeText(useEditorStore.getState().currentTime);
+    return useEditorStore.subscribe((state, prev) => {
+      if (state.currentTime !== prev.currentTime || state.tg !== prev.tg) {
+        syncTimeText(state.currentTime);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -329,7 +351,12 @@ export const TransportBar: React.FC<TransportBarProps> = ({
 
         <div className="sep" />
         <span className="time-readout">
-          {(Number.isFinite(currentTime) ? currentTime : tgXmin).toFixed(3)}{' '}
+          <span ref={timeValRef}>
+            {(Number.isFinite(useEditorStore.getState().currentTime)
+              ? useEditorStore.getState().currentTime
+              : tgXmin
+            ).toFixed(3)}
+          </span>{' '}
           <span className="dim">/ {totalDuration.toFixed(3)} s</span>
         </span>
 

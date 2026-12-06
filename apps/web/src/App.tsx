@@ -31,7 +31,16 @@ import {
   type VadPostprocessParams,
   type VadWriteTarget
 } from './audio/vad';
-import type { CollectionFormat, SoundObject, TierKind, VadPosteriorTrack } from './bridge/types';
+import type {
+  CollectionFormat,
+  DocumentRecoveryState,
+  ParseMode,
+  ParseOptions,
+  ParseOutcome,
+  SoundObject,
+  TierKind,
+  VadPosteriorTrack
+} from './bridge/types';
 import type { VadOverlayState, VadPreviewSegmentItem } from './render/renderVadOverlay';
 import {
   deleteTabAudioBuffer,
@@ -200,17 +209,30 @@ import { GlobalContextMenu } from './components/GlobalContextMenu';
 import { Toast } from './components/Toast';
 import {
   BULK_DROP_MAX_INDIVIDUAL_TABS,
+  PRAAT_SNIFF_PREFIX_BYTES,
   analyzeDropIntake,
   entriesFromDroppedPaths,
   entriesFromFiles,
   extractWebDropEntries,
   normalizeDropPathKey,
+  sniffUnknownDropEntries,
   splitFileStemAndExt,
   type DropDirectoryCandidate,
   type DropInputEntry,
   type DropIntakePlan,
   type DropOpenUnit
 } from './utils/dropIntake';
+import { getRecoveryRawBytes, putRecoveryRawBytes } from './utils/recoveryRawCache';
+import { scanTextGridQa } from './utils/qaDiagnostics';
+import { ParseRecoveryBanner } from './components/ParseRecoveryBanner';
+import { OpenRepairModal, UnrecoverableFileModal } from './components/OpenRepairModal';
+import { RecoverySaveGuardModal } from './components/RecoverySaveGuardModal';
+import {
+  CorpusBatchRepairModal,
+  type BatchRepairItemStatus,
+  type CorpusBatchRepairItem,
+  type CorpusBatchRepairProgress
+} from './components/CorpusBatchRepairModal';
 import {
   cloneStyleDocument,
   createDefaultStyleDocument,
@@ -506,6 +528,119 @@ interface CorpusConfirmModalState {
   confirmLabel: string;
   confirmTone?: 'primary' | 'danger';
   onConfirm: () => Promise<void> | void;
+}
+
+type OpenRepairDecision =
+  | { action: 'apply'; outcome: ParseOutcome; options: ParseOptions }
+  | { action: 'readonly'; outcome: ParseOutcome; options: ParseOptions }
+  | { action: 'cancel' };
+
+type RepairModalState =
+  | {
+      dialogMode: 'open';
+      filename: string;
+      rawBytes: Uint8Array;
+      outcome: ParseOutcome;
+      parseOptions: ParseOptions;
+      resolveDecision: (decision: OpenRepairDecision) => void;
+    }
+  | {
+      dialogMode: 'inspect';
+      filename: string;
+      rawBytes: Uint8Array | null;
+      outcome: ParseOutcome;
+      parseOptions: ParseOptions;
+      target:
+        | { kind: 'tab'; tabId: string }
+        | { kind: 'corpus-item'; tabId: string; itemId: string }
+        | { kind: 'batch-item'; tabId: string; itemId: string; batchItemId: string };
+    };
+
+interface UnrecoverableModalState {
+  filename: string;
+  fileSizeBytes?: number;
+  reason: string;
+  rawHeadBytes?: Uint8Array | null;
+}
+
+type SaveGuardAction = 'cancel' | 'copy' | 'backup-overwrite' | 'direct-overwrite';
+
+interface SaveGuardModalState {
+  kind: 'single' | 'corpus';
+  tabId: string;
+  itemId?: string;
+  filename: string;
+  filePath?: string | null;
+  recovery: DocumentRecoveryState;
+  canBackupOverwrite: boolean;
+  resolveAction: (action: SaveGuardAction) => void;
+}
+
+interface CorpusBatchRepairModalState {
+  open: boolean;
+  tabId: string;
+  projectId: string;
+  corpusName: string;
+  phase: 'idle' | 'scanning' | 'ready' | 'repairing' | 'done';
+  scanProgress?: CorpusBatchRepairProgress;
+  repairProgress?: CorpusBatchRepairProgress;
+  items: CorpusBatchRepairItem[];
+  backupDirLabel: string;
+}
+
+function hasLossyOrEncodingRisk(outcome: ParseOutcome): boolean {
+  if (outcome.hadEncodingReplacements) return true;
+  return outcome.issues.some((iss) => iss.severity === 'heuristicLossy');
+}
+
+function buildDocumentRecoveryState(
+  outcome: ParseOutcome,
+  opts?: {
+    rawBytesCacheKey?: string;
+    parseOptions?: ParseOptions;
+    readOnlyInspect?: boolean;
+    saveGuard?: 'must-confirm-overwrite' | 'resolved';
+  }
+): DocumentRecoveryState | null {
+  if (outcome.mode === 'strict' && outcome.issues.length === 0 && !outcome.hadEncodingReplacements) {
+    return null;
+  }
+  const recoveryMode: Exclude<ParseMode, 'strict'> =
+    outcome.mode === 'strict' ? 'compatible' : outcome.mode;
+  return {
+    mode: recoveryMode,
+    detectedEncoding: outcome.detectedEncoding,
+    encodingConfidence: outcome.encodingConfidence,
+    hadEncodingReplacements: outcome.hadEncodingReplacements,
+    strictError: outcome.strictError ?? null,
+    issues: outcome.issues,
+    originalBytesHash: outcome.originalBytesHash,
+    saveGuard: opts?.saveGuard ?? 'must-confirm-overwrite',
+    readOnlyInspect: Boolean(opts?.readOnlyInspect),
+    rawBytesCacheKey: opts?.rawBytesCacheKey || undefined,
+    parseOptions: opts?.parseOptions
+  };
+}
+
+function classifyBatchRepairStatus(outcome: ParseOutcome): BatchRepairItemStatus | null {
+  if (outcome.mode === 'strict' && outcome.issues.length === 0 && !outcome.hadEncodingReplacements) {
+    return null;
+  }
+  if (outcome.hadEncodingReplacements || outcome.issues.some((iss) => iss.severity === 'heuristicLossy')) {
+    return 'heuristicLossy';
+  }
+  if (outcome.issues.some((iss) => iss.severity === 'reviewable')) {
+    return 'reviewable';
+  }
+  return 'autoFixable';
+}
+
+function formatRepairTimestampCompact(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(
+    d.getMinutes()
+  )}${pad(d.getSeconds())}`;
 }
 
 function hasRecoveryMetaDelta(project: RecoveryProjectRecord | null | undefined): boolean {
@@ -853,6 +988,21 @@ export function App() {
   const [corpusConfirmModal, setCorpusConfirmModal] = useState<CorpusConfirmModalState | null>(null);
   const [corpusConfirmBusy, setCorpusConfirmBusy] = useState(false);
 
+  const [repairModal, setRepairModal] = useState<RepairModalState | null>(null);
+  const [repairModalReparsing, setRepairModalReparsing] = useState(false);
+  const [repairModalBusy, setRepairModalBusy] = useState(false);
+  const [unrecoverableModal, setUnrecoverableModal] = useState<UnrecoverableModalState | null>(null);
+  const [saveGuardModal, setSaveGuardModal] = useState<SaveGuardModalState | null>(null);
+  const [saveGuardBusy, setSaveGuardBusy] = useState(false);
+  const [batchRepairModal, setBatchRepairModal] = useState<CorpusBatchRepairModalState | null>(null);
+  const [dismissedRecoveryBannerKeys, setDismissedRecoveryBannerKeys] = useState<Set<string>>(
+    () => new Set()
+  );
+
+  const repairReparseSeqRef = useRef(0);
+  const batchRepairRunSeqRef = useRef(0);
+  const batchRawBytesRef = useRef<Map<string, Uint8Array>>(new Map());
+
   const smartSplitUseAcoustic = useEditorStore((s) => s.smartSplitUseAcoustic);
   const setSmartSplitUseAcoustic = useEditorStore((s) => s.setSmartSplitUseAcoustic);
   const corpusAutoSave = useEditorStore((s) => s.corpusAutoSave);
@@ -872,9 +1022,56 @@ export function App() {
   corpusConflictModalRef.current = corpusConflictModal;
   const corpusConfirmModalRef = useRef<CorpusConfirmModalState | null>(null);
   corpusConfirmModalRef.current = corpusConfirmModal;
+  const repairModalRef = useRef<RepairModalState | null>(null);
+  repairModalRef.current = repairModal;
+  const unrecoverableModalRef = useRef<UnrecoverableModalState | null>(null);
+  unrecoverableModalRef.current = unrecoverableModal;
+  const saveGuardModalRef = useRef<SaveGuardModalState | null>(null);
+  saveGuardModalRef.current = saveGuardModal;
+  const batchRepairModalRef = useRef<CorpusBatchRepairModalState | null>(null);
+  batchRepairModalRef.current = batchRepairModal;
+
+  const requestOpenRepairDecision = useCallback(
+    (
+      filename: string,
+      rawBytes: Uint8Array,
+      outcome: ParseOutcome,
+      parseOptions: ParseOptions
+    ): Promise<OpenRepairDecision> =>
+      new Promise((resolveDecision) => {
+        setRepairModalReparsing(false);
+        setRepairModalBusy(false);
+        setRepairModal({
+          dialogMode: 'open',
+          filename,
+          rawBytes,
+          outcome,
+          parseOptions,
+          resolveDecision
+        });
+      }),
+    []
+  );
+
+  const requestSaveGuardDecision = useCallback(
+    (
+      params: Omit<SaveGuardModalState, 'resolveAction'>
+    ): Promise<SaveGuardAction> =>
+      new Promise((resolveAction) => {
+        setSaveGuardBusy(false);
+        setSaveGuardModal({
+          ...params,
+          resolveAction
+        });
+      }),
+    []
+  );
 
   const tabs = useEditorStore((s) => s.tabs);
   const activeTabId = useEditorStore((s) => s.activeTabId);
+  const activeTg = useEditorStore((s) => s.tg);
+  const activeFilename = useEditorStore((s) => s.filename);
+  const activeRecoveryState = useEditorStore((s) => s.recoveryState);
   const isDirty = useEditorStore((s) => s.isDirty);
   const docVersion = useEditorStore((s) => s.docVersion);
   const showCorpusStatusMarks = useEditorStore((s) => s.showCorpusStatusMarks);
@@ -1580,6 +1777,32 @@ export function App() {
 
   const saveAllCorpusEntriesRef = useRef<(tabId?: string) => Promise<boolean>>(async () => false);
   const handleExportCorpusZipRef = useRef<(tabId?: string) => Promise<boolean>>(async () => false);
+  const saveTabAsNewFileRef = useRef<
+    (
+      tabId: string,
+      opts?: { defaultNameOverride?: string; resolveRecoveryGuard?: boolean }
+    ) => Promise<boolean>
+  >(async () => false);
+
+  const resolveCorpusItemRecoveryGuard = useCallback(
+    (tabId: string, itemId: string) => {
+      const curSt = useEditorStore.getState();
+      const curTab = curSt.tabs.find((t) => t.id === tabId);
+      if (!curTab || curTab.kind !== 'corpus' || !curTab.corpus) return;
+      const curItem = curTab.corpus.itemMap[itemId];
+      if (!curItem?.recoveryState) return;
+      const resolvedRecovery: DocumentRecoveryState = {
+        ...curItem.recoveryState,
+        saveGuard: 'resolved',
+        readOnlyInspect: false
+      };
+      curSt.updateCorpusItemMeta(itemId, { recoveryState: resolvedRecovery }, tabId);
+      if (curTab.corpus.activeItemId === itemId) {
+        curSt.resolveTabSaveGuard(tabId);
+      }
+    },
+    []
+  );
 
   const saveCurrentCorpusEntry = useCallback(
     async (
@@ -1621,8 +1844,11 @@ export function App() {
       const draft = corpusDraftManager.getDraft(corpus.projectId, itemId);
       const isActiveItem = itemId === corpus.activeItemId;
       const activeDirty = targetTabId === st.activeTabId ? st.isDirty : tab.isDirty;
+      const needsRecoverySaveGuard = Boolean(
+        item.recoveryState?.saveGuard === 'must-confirm-overwrite' && item.hasTextGrid
+      );
 
-      if (!draft && (!isActiveItem || !activeDirty)) {
+      if (!needsRecoverySaveGuard && !draft && (!isActiveItem || !activeDirty)) {
         const otherUnsaved = corpusDraftManager.getDirtyCount(corpus.projectId);
         const indexDirty = corpusDraftManager.isProjectIndexDirty(corpus.projectId);
         if (!opts?.silent) {
@@ -1649,6 +1875,170 @@ export function App() {
         ? draft.format
         : tab.currentFileFormat || corpus.defaultSaveFormat || 'longText';
 
+      if (needsRecoverySaveGuard && item.recoveryState) {
+        const adapter = getCorpusAdapter(corpus.projectId);
+        const nativePath = adapter?.resolveNativePath(item.tgRelPath) ?? null;
+        const guardAction = await requestSaveGuardDecision({
+          kind: 'corpus',
+          tabId: targetTabId,
+          itemId,
+          filename: item.tgRelPath,
+          filePath: nativePath,
+          recovery: item.recoveryState,
+          canBackupOverwrite: true
+        });
+        if (guardAction === 'cancel') {
+          return false;
+        }
+        if (guardAction === 'copy') {
+          const defaultCopyName = `${getBaseStem(item.tgRelPath)}_repaired.TextGrid`;
+          if (isActiveItem) {
+            return saveTabAsNewFileRef.current(targetTabId, {
+              defaultNameOverride: defaultCopyName,
+              resolveRecoveryGuard: true
+            });
+          }
+          try {
+            const bridge = getPlatformBridge();
+            const copyBytes = await bridge.serializeTextGrid(tgToSave, fmtToSave);
+            if (isDesktop) {
+              const savedPath = await bridge.saveNativeFileDialog(
+                defaultCopyName,
+                [{ name: 'Praat TextGrid 文件', extensions: ['TextGrid', 'textgrid'] }],
+                copyBytes,
+                { title: `另存修复副本：${item.tgRelPath}` }
+              );
+              if (!savedPath) return false;
+              resolveCorpusItemRecoveryGuard(targetTabId, itemId);
+              showToast(`已另存修复副本：${getPathBaseName(savedPath)}`, false, makeRevealAction(savedPath));
+              return true;
+            }
+            triggerBlobDownload(
+              new Blob([copyBytes as BlobPart], { type: 'application/octet-stream' }),
+              defaultCopyName
+            );
+            resolveCorpusItemRecoveryGuard(targetTabId, itemId);
+            showToast(`已导出修复副本：${defaultCopyName}`);
+            return true;
+          } catch (err) {
+            showToast(`另存修复副本失败：${String(err)}`, true);
+            return false;
+          }
+        }
+        if (guardAction === 'backup-overwrite') {
+          if (!adapter) return false;
+          const bridge = getPlatformBridge();
+          let backupDisplay = '';
+          try {
+            if (adapter.ensureWritePermission) {
+              const granted = await adapter.ensureWritePermission();
+              if (!granted) {
+                showToast('未获得文件夹写入权限', true);
+                return false;
+              }
+            }
+            const rawDiskBytes = await adapter.readFileIfExists(item.tgRelPath);
+            if (isDesktop && nativePath && typeof bridge.backupAndWriteNativeFileAtomic === 'function') {
+              const repairedBytes = await bridge.serializeTextGrid(tgToSave, fmtToSave);
+              const bakRes = await bridge.backupAndWriteNativeFileAtomic(nativePath, repairedBytes);
+              if (!bakRes) {
+                throw new Error('备份原件并写入失败');
+              }
+              backupDisplay = bakRes.backupPath
+                ? getPathBaseName(bakRes.backupPath)
+                : `${getPathBaseName(item.tgRelPath)}.bak`;
+              const newStat = await adapter.statFile(item.tgRelPath).catch(() => null);
+              const nextFp: CorpusFileFingerprint | null =
+                newStat && newStat.exists
+                  ? { size: newStat.size, modifiedMs: newStat.modifiedMs }
+                  : { size: repairedBytes.byteLength, modifiedMs: Date.now() };
+              setItemBaseInfo(corpus.projectId, itemId, nextFp, true);
+              corpusDraftManager.clearDraftIfUnchanged(
+                corpus.projectId,
+                itemId,
+                tgToSave,
+                draft?.updatedAt
+              );
+              if (isActiveItem) {
+                markTabSaved(targetTabId);
+              } else {
+                useEditorStore.getState().markCorpusEntryHistorySaved(itemId, targetTabId);
+              }
+              const resolvedRec: DocumentRecoveryState = {
+                ...item.recoveryState,
+                saveGuard: 'resolved',
+                readOnlyInspect: false
+              };
+              const metaPatch = {
+                hasTextGrid: true,
+                ipaPreview: extractIpaPreview(tgToSave, corpus.options.targetTierIndex),
+                updatedAt: Date.now(),
+                baseFingerprint: nextFp ?? undefined,
+                parseError: undefined,
+                recoveryState: resolvedRec
+              };
+              useEditorStore.getState().updateCorpusItemMeta(itemId, metaPatch, targetTabId);
+              if (isActiveItem) {
+                useEditorStore.getState().resolveTabSaveGuard(targetTabId);
+              }
+              const diskMap = corpusDiskItemsRef.current.get(corpus.projectId) ?? {};
+              diskMap[itemId] = { ...(diskMap[itemId] ?? item), ...metaPatch };
+              corpusDiskItemsRef.current.set(corpus.projectId, diskMap);
+              if (!shouldSkipRecovery(corpus.rootKey)) {
+                await deleteItemDraftRecovery(corpus.rootKey, itemId);
+              }
+              await persistDiskProjectIndex(targetTabId, {
+                commitAllMeta: corpusDraftManager.getDirtyCount(corpus.projectId) === 0
+              });
+              syncCorpusUnsavedToStore(targetTabId);
+              useEditorStore
+                .getState()
+                .setCorpusSaveState({ saveStatus: 'saved', lastSaveError: null }, targetTabId);
+              if (!opts?.silent) {
+                showToast(`已备份原件至 ${backupDisplay} 并保存修复结果`);
+              }
+              return true;
+            }
+
+            if (rawDiskBytes && rawDiskBytes.byteLength > 0) {
+              backupDisplay = `${getBaseStem(item.tgRelPath)}_orig_${formatConflictStamp()}.TextGrid.bak`;
+              await adapter.writeFile(backupDisplay, rawDiskBytes);
+            }
+          } catch (err) {
+            showToast(`备份原件并保存失败：${String(err)}`, true);
+            return false;
+          }
+
+          useEditorStore
+            .getState()
+            .setCorpusSaveState({ saveStatus: 'saving', lastSaveError: null }, targetTabId);
+          const bakOutcome = await writeCorpusItemToDisk(targetTabId, {
+            itemId,
+            tg: tgToSave,
+            format: fmtToSave,
+            tgRelPath: item.tgRelPath,
+            draftUpdatedAt: draft?.updatedAt,
+            statusOverride: draft?.statusOverride,
+            skipConflictCheck: true,
+            recordOriginalBackup: false,
+            writeProjectIndex: true
+          });
+          if (bakOutcome === 'saved') {
+            resolveCorpusItemRecoveryGuard(targetTabId, itemId);
+            if (!opts?.silent) {
+              showToast(
+                backupDisplay
+                  ? `已备份原件至 ${backupDisplay} 并保存修复结果`
+                  : `已保存修复结果：${item.tgRelPath}`
+              );
+            }
+            return true;
+          }
+          return false;
+        }
+        // guardAction === 'direct-overwrite': fall through to writeCorpusItemToDisk and resolve guard
+      }
+
       useEditorStore.getState().setCorpusSaveState({ saveStatus: 'saving', lastSaveError: null }, targetTabId);
       const outcome = await writeCorpusItemToDisk(targetTabId, {
         itemId,
@@ -1663,6 +2053,9 @@ export function App() {
       });
 
       if (outcome === 'saved') {
+        if (needsRecoverySaveGuard) {
+          resolveCorpusItemRecoveryGuard(targetTabId, itemId);
+        }
         if (!opts?.silent) {
           showToast(`已保存 ${item.tgRelPath}`);
         }
@@ -1700,7 +2093,20 @@ export function App() {
       }
       return false;
     },
-    [flushActiveEdits, showToast, stageCorpusItem, writeCorpusItemToDisk]
+    [
+      flushActiveEdits,
+      isDesktop,
+      makeRevealAction,
+      markTabSaved,
+      persistDiskProjectIndex,
+      requestSaveGuardDecision,
+      resolveCorpusItemRecoveryGuard,
+      setItemBaseInfo,
+      showToast,
+      stageCorpusItem,
+      syncCorpusUnsavedToStore,
+      writeCorpusItemToDisk
+    ]
   );
 
   const saveAllCorpusEntries = useCallback(
@@ -1728,14 +2134,24 @@ export function App() {
         return handleExportCorpusZipRef.current(targetTabId);
       }
 
-      const drafts = corpusDraftManager
+      const allNonErrorDrafts = corpusDraftManager
         .getProjectDrafts(projectId)
         .filter((d) => !corpus.itemMap[d.itemId]?.parseError);
+      const guardedDrafts = allNonErrorDrafts.filter(
+        (d) => corpus.itemMap[d.itemId]?.recoveryState?.saveGuard === 'must-confirm-overwrite'
+      );
+      const drafts = allNonErrorDrafts.filter(
+        (d) => corpus.itemMap[d.itemId]?.recoveryState?.saveGuard !== 'must-confirm-overwrite'
+      );
       const indexDirty = corpusDraftManager.isProjectIndexDirty(projectId);
 
       if (drafts.length === 0 && !indexDirty) {
         if (!opts?.silent) {
-          showToast('全部词条已与磁盘同步');
+          showToast(
+            guardedDrafts.length > 0
+              ? `另有 ${guardedDrafts.length} 条兼容修复词条需先单独确认保存或使用「批量体检/修复」`
+              : '全部词条已与磁盘同步'
+          );
         }
         return true;
       }
@@ -1969,7 +2385,13 @@ export function App() {
         tab.corpus?.activeItemId &&
         tab.corpus.itemMap[tab.corpus.activeItemId]?.parseError
     );
-    if (hasParseError) {
+    const hasReadOnlyInspect = Boolean(
+      tab?.kind === 'corpus' && tab.corpus?.activeItemId
+        ? tab.corpus.itemMap[tab.corpus.activeItemId]?.recoveryState?.readOnlyInspect ??
+            tab.recoveryState?.readOnlyInspect
+        : tab?.recoveryState?.readOnlyInspect
+    );
+    if (hasParseError || hasReadOnlyInspect) {
       if (st.mode !== 'read') {
         autoReadOnlyByParseErrorRef.current = true;
         st.setMode('read');
@@ -2039,8 +2461,16 @@ export function App() {
         const prevTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
         if (prevTab?.kind === 'corpus' && prevTab.corpus?.activeItemId) {
           const staged = stageCorpusItem(tabId, { flushRecoveryNow: true });
-          // 仅在用户主动开启自动保存且目录可写时，切词条才写回磁盘（覆写前留存 7 天原件备份）
-          if (staged && useEditorStore.getState().corpusAutoSave && prevTab.corpus.writable) {
+          // 仅在用户主动开启自动保存、目录可写且该词条不处于修复覆盖保护期时，切词条才写回磁盘（覆写前留存 7 天原件备份）
+          const prevItemRecoveryGuard =
+            prevTab.corpus.itemMap[prevTab.corpus.activeItemId]?.recoveryState?.saveGuard ===
+            'must-confirm-overwrite';
+          if (
+            staged &&
+            !prevItemRecoveryGuard &&
+            useEditorStore.getState().corpusAutoSave &&
+            prevTab.corpus.writable
+          ) {
             const outcome = await writeCorpusItemToDisk(tabId, {
               itemId: staged.itemId,
               tg: staged.tg,
@@ -2081,6 +2511,7 @@ export function App() {
       let fileFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
       let hasTextGrid = item.hasTextGrid;
       let parseError: string | undefined = undefined;
+      let itemRecoveryState: DocumentRecoveryState | null = item.recoveryState ?? null;
       let loadedFromDraft = false;
       let baseFp: CorpusFileFingerprint | null = getItemBaseInfo(projectId, itemId).fingerprint;
 
@@ -2095,6 +2526,7 @@ export function App() {
         baseFp = existingDraft.baseFingerprint;
         loadedFromDraft = true;
       } else {
+        itemRecoveryState = null;
         let diskStat = { exists: false, size: 0, modifiedMs: 0 };
         try {
           diskStat = await adapter.statFile(item.tgRelPath);
@@ -2123,24 +2555,47 @@ export function App() {
 
         if (tgBytes && tgBytes.length > 0) {
           try {
-            const parsed = await bridge.parsePraatFile(tgBytes, item.tgRelPath);
+            const initialOpts: ParseOptions = { allowRecovery: true, includeSnippets: true };
+            const outcome = await bridge.parsePraatFileWithRecovery(
+              tgBytes,
+              item.tgRelPath,
+              initialOpts
+            );
             if (corpusLoadSeqRef.current.get(tabId) !== seq) return;
-            const foundTg = parsed.items.find(
+            const foundTg = outcome.document.items.find(
               (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
             );
             if (foundTg) {
               tg = foundTg;
-              fileFormat = inferTextGridFormat(parsed.sourceFormat);
+              fileFormat = inferTextGridFormat(outcome.document.sourceFormat);
               hasTextGrid = true;
+              if (
+                outcome.mode !== 'strict' ||
+                outcome.issues.length > 0 ||
+                outcome.hadEncodingReplacements
+              ) {
+                const rawBytesCacheKey = putRecoveryRawBytes(tgBytes);
+                const hasLossy = hasLossyOrEncodingRisk(outcome);
+                itemRecoveryState = buildDocumentRecoveryState(outcome, {
+                  rawBytesCacheKey,
+                  parseOptions: initialOpts,
+                  readOnlyInspect: hasLossy,
+                  saveGuard: 'must-confirm-overwrite'
+                });
+              } else {
+                itemRecoveryState = null;
+              }
             } else {
               // 磁盘原文件非空但不含有效 TextGrid 对象：进入只读告警状态，严禁静默覆盖
               parseError = '原文件中未检测到有效的 TextGrid 对象';
               hasTextGrid = true;
+              itemRecoveryState = null;
             }
           } catch (err) {
             // 磁盘已有 .TextGrid 解析损坏：进入只读告警状态，严禁静默用空模板覆盖原文件
             parseError = String(err instanceof Error ? err.message : err);
             hasTextGrid = true;
+            itemRecoveryState = null;
           }
         } else if (!parseError) {
           hasTextGrid = false;
@@ -2260,11 +2715,13 @@ export function App() {
         audioSampleRate: audioEntry ? audioEntry.buffer.sampleRate : 0,
         analysis: audioEntry ? audioEntry.analysis : null,
         loadSeq: seq,
+        recoveryState: itemRecoveryState,
         itemPatch: {
           hasTextGrid,
           ipaPreview,
           duration: effectiveDuration > 0 ? effectiveDuration : item.duration,
           parseError,
+          recoveryState: itemRecoveryState,
           baseFingerprint: baseFp ?? undefined
         },
         pendingAutoEditTarget,
@@ -2279,10 +2736,21 @@ export function App() {
             useEditorStore.getState().setMode('read');
           }
           showToast(`原文件解析损坏，已开启只读保护以防覆盖：${item.tgRelPath}`, true);
-        } else if (autoReadOnlyByParseErrorRef.current) {
-          autoReadOnlyByParseErrorRef.current = false;
-          if (useEditorStore.getState().mode === 'read') {
-            useEditorStore.getState().setMode('edit');
+        } else if (itemRecoveryState?.readOnlyInspect) {
+          if (useEditorStore.getState().mode !== 'read') {
+            autoReadOnlyByParseErrorRef.current = true;
+            useEditorStore.getState().setMode('read');
+          }
+          showToast(`「${item.tgRelPath}」含有损挽救或编码替换，已以兼容只读模式打开`);
+        } else {
+          if (autoReadOnlyByParseErrorRef.current) {
+            autoReadOnlyByParseErrorRef.current = false;
+            if (useEditorStore.getState().mode === 'read') {
+              useEditorStore.getState().setMode('edit');
+            }
+          }
+          if (itemRecoveryState && itemRecoveryState.saveGuard === 'must-confirm-overwrite') {
+            showToast(`已以兼容模式打开「${item.tgRelPath}」，原文件未被修改`);
           }
         }
       }
@@ -2443,23 +2911,26 @@ export function App() {
           (!existingProject || existingProject.tierTemplate.length === 0) &&
           scan.textGridFiles.length > 0
         ) {
-          try {
-            const firstTgEntry = scan.textGridFiles[0];
-            const firstTgBytes = await adapter.readFileIfExists(firstTgEntry.relPath);
-            if (firstTgBytes) {
-              const parsed = await getPlatformBridge().parsePraatFile(
-                firstTgBytes,
-                firstTgEntry.relPath
+          const sampleLimit = Math.min(scan.textGridFiles.length, 5);
+          for (let i = 0; i < sampleLimit && !sniffedTemplate; i++) {
+            try {
+              const candEntry = scan.textGridFiles[i];
+              const candBytes = await adapter.readFileIfExists(candEntry.relPath);
+              if (!candBytes || candBytes.byteLength === 0) continue;
+              const outcome = await getPlatformBridge().parsePraatFileWithRecovery(
+                candBytes,
+                candEntry.relPath,
+                { allowRecovery: true, includeSnippets: false }
               );
-              const firstTg = parsed.items.find(
+              const firstTg = outcome.document.items.find(
                 (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
               );
-              if (firstTg) {
+              if (firstTg && firstTg.tiers.length > 0) {
                 sniffedTemplate = sniffTierTemplateFromTextGrid(firstTg);
               }
+            } catch {
+              // 尝试下一个标注文件，全部失败则回退默认层模板
             }
-          } catch {
-            // 回退默认层模板
           }
         }
 
@@ -2908,8 +3379,11 @@ export function App() {
 
       try {
         const bridge = getPlatformBridge();
-        const parsed = await bridge.parsePraatFile(snap.bytes, snap.tgRelPath);
-        const restoredTg = parsed.items.find(
+        const outcome = await bridge.parsePraatFileWithRecovery(snap.bytes, snap.tgRelPath, {
+          allowRecovery: true,
+          includeSnippets: false
+        });
+        const restoredTg = outcome.document.items.find(
           (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
         );
         if (!restoredTg) {
@@ -3338,6 +3812,13 @@ export function App() {
         showToast('当前词条原文件已损坏，请先通过上方横幅另存或重建', true);
         return;
       }
+      if (
+        status === 'done' &&
+        activeItem.recoveryState?.saveGuard === 'must-confirm-overwrite'
+      ) {
+        showToast('当前词条为兼容修复载入，请先确认并保存修复结果后再标记为已完成', true);
+        return;
+      }
 
       // Resolve next target BEFORE updating status so filtering by 'todo' advances smoothly
       const filtered = filterCorpusItems(corpus.items, corpus.filter, !st.showCorpusStatusMarks);
@@ -3361,7 +3842,14 @@ export function App() {
         markProjectIndexDirty: true
       });
 
-      if (useEditorStore.getState().corpusAutoSave && corpus.writable && staged) {
+      const itemUnderSaveGuard =
+        activeItem.recoveryState?.saveGuard === 'must-confirm-overwrite';
+      if (
+        !itemUnderSaveGuard &&
+        useEditorStore.getState().corpusAutoSave &&
+        corpus.writable &&
+        staged
+      ) {
         const outcome = await writeCorpusItemToDisk(tab.id, {
           itemId: staged.itemId,
           tg: staged.tg,
@@ -3413,6 +3901,13 @@ export function App() {
       const activeItemId = tab.corpus.activeItemId;
       const activeItem = corpus.itemMap[activeItemId];
       if (!activeItem || activeItem.parseError) return;
+      if (
+        status === 'done' &&
+        activeItem.recoveryState?.saveGuard === 'must-confirm-overwrite'
+      ) {
+        showToast('当前词条为兼容修复载入，请先确认并保存修复结果后再标记为已完成', true);
+        return;
+      }
 
       const staged = stageCorpusItem(tab.id, {
         forceStage: status === 'done' || status !== activeItem.status,
@@ -3421,7 +3916,14 @@ export function App() {
         markProjectIndexDirty: true
       });
 
-      if (useEditorStore.getState().corpusAutoSave && corpus.writable && staged) {
+      const itemUnderSaveGuard =
+        activeItem.recoveryState?.saveGuard === 'must-confirm-overwrite';
+      if (
+        !itemUnderSaveGuard &&
+        useEditorStore.getState().corpusAutoSave &&
+        corpus.writable &&
+        staged
+      ) {
         await writeCorpusItemToDisk(tab.id, {
           itemId: staged.itemId,
           tg: staged.tg,
@@ -3434,7 +3936,7 @@ export function App() {
         });
       }
     },
-    [flushActiveEdits, stageCorpusItem, syncCorpusUnsavedToStore, writeCorpusItemToDisk]
+    [flushActiveEdits, showToast, stageCorpusItem, syncCorpusUnsavedToStore, writeCorpusItemToDisk]
   );
 
   const handleCorpusSetItemStatus = useCallback(
@@ -3446,7 +3948,21 @@ export function App() {
         await handleCorpusSetStatus(status);
         return;
       }
-      if (!tab.corpus.itemMap[itemId]) return;
+      const targetItem = tab.corpus.itemMap[itemId];
+      if (!targetItem) return;
+      if (
+        status === 'done' &&
+        (targetItem.parseError ||
+          targetItem.recoveryState?.saveGuard === 'must-confirm-overwrite')
+      ) {
+        showToast(
+          targetItem.parseError
+            ? '原标注文件解析损坏，请先重建或修复后再标记为已完成'
+            : '该词条为兼容修复载入，请先确认并保存修复后再标记为已完成',
+          true
+        );
+        return;
+      }
       const now = Date.now();
       st.updateCorpusItemMeta(itemId, { status, updatedAt: now }, tab.id);
       const existingDraft = corpusDraftManager.getDraft(tab.corpus.projectId, itemId);
@@ -3472,6 +3988,7 @@ export function App() {
       handleCorpusSetStatus,
       persistDiskProjectIndex,
       persistRecoveryForProjectMeta,
+      showToast,
       syncCorpusUnsavedToStore
     ]
   );
@@ -3744,16 +4261,19 @@ export function App() {
           let parsedTg: TextGrid | null = null;
           let parsedFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
           try {
-            const parsed = await bridge.parsePraatFile(tgBytes, item.tgRelPath);
-            const foundTg = parsed.items.find(
+            const outcome = await bridge.parsePraatFileWithRecovery(tgBytes, item.tgRelPath, {
+              allowRecovery: true,
+              includeSnippets: false
+            });
+            const foundTg = outcome.document.items.find(
               (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
             );
-            if (!foundTg) {
+            if (!foundTg || hasLossyOrEncodingRisk(outcome)) {
               skippedErrorCount += 1;
               continue;
             }
             parsedTg = foundTg;
-            parsedFormat = inferTextGridFormat(parsed.sourceFormat);
+            parsedFormat = inferTextGridFormat(outcome.document.sourceFormat);
           } catch {
             skippedErrorCount += 1;
             continue;
@@ -4163,16 +4683,19 @@ export function App() {
           let parsedTg: TextGrid | null = null;
           let parsedFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
           try {
-            const parsed = await bridge.parsePraatFile(tgBytes, item.tgRelPath);
-            const foundTg = parsed.items.find(
+            const outcome = await bridge.parsePraatFileWithRecovery(tgBytes, item.tgRelPath, {
+              allowRecovery: true,
+              includeSnippets: false
+            });
+            const foundTg = outcome.document.items.find(
               (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
             );
-            if (!foundTg) {
+            if (!foundTg || hasLossyOrEncodingRisk(outcome)) {
               skippedErrorCount += 1;
               continue;
             }
             parsedTg = foundTg;
-            parsedFormat = inferTextGridFormat(parsed.sourceFormat);
+            parsedFormat = inferTextGridFormat(outcome.document.sourceFormat);
           } catch {
             skippedErrorCount += 1;
             continue;
@@ -4406,11 +4929,20 @@ export function App() {
       }, 800);
     }
 
-    if (corpusAutoSave && corpus.writable) {
+    const underRecoverySaveGuard =
+      curItem.recoveryState?.saveGuard === 'must-confirm-overwrite';
+    if (corpusAutoSave && corpus.writable && !underRecoverySaveGuard) {
       corpusAutoSaveTimerRef.current = window.setTimeout(() => {
         corpusAutoSaveTimerRef.current = null;
         const latestSt = useEditorStore.getState();
         if (!latestSt.corpusAutoSave) return;
+        const latestTab = latestSt.tabs.find((t) => t.id === tabId);
+        if (
+          latestTab?.kind === 'corpus' &&
+          latestTab.corpus?.itemMap[itemId]?.recoveryState?.saveGuard === 'must-confirm-overwrite'
+        ) {
+          return;
+        }
         const latestDraft = corpusDraftManager.getDraft(corpus.projectId, itemId);
         if (!latestDraft) return;
         void (async () => {
@@ -5228,7 +5760,36 @@ export function App() {
       const stem = getBaseStem(tab.filename);
 
       try {
-        if (isMultiObjectCollectionTab(tab)) {
+        const isMultiCol = isMultiObjectCollectionTab(tab);
+        const needsRecoveryGuard = Boolean(
+          isDesktop &&
+            tab.currentFilePath &&
+            tab.recoveryState?.saveGuard === 'must-confirm-overwrite'
+        );
+        let guardAction: SaveGuardAction | null = null;
+        if (needsRecoveryGuard && tab.recoveryState) {
+          guardAction = await requestSaveGuardDecision({
+            kind: 'single',
+            tabId,
+            filename: tab.filename,
+            filePath: tab.currentFilePath,
+            recovery: tab.recoveryState,
+            canBackupOverwrite: typeof bridge.backupAndWriteNativeFileAtomic === 'function'
+          });
+          if (guardAction === 'cancel') {
+            return false;
+          }
+          if (guardAction === 'copy') {
+            return saveTabAsNewFileRef.current(tabId, {
+              defaultNameOverride: isMultiCol
+                ? `${stem}_repaired.Collection`
+                : `${stem}_repaired.TextGrid`,
+              resolveRecoveryGuard: true
+            });
+          }
+        }
+
+        if (isMultiCol) {
           const colItems = buildCollectionItemsForSave(tab, st);
           const colFmt: CollectionFormat =
             tab.sourceFormat === 'collectionBinary' ? 'binary' : 'longText';
@@ -5237,12 +5798,40 @@ export function App() {
 
           if (isDesktop) {
             if (tab.currentFilePath) {
+              if (
+                guardAction === 'backup-overwrite' &&
+                typeof bridge.backupAndWriteNativeFileAtomic === 'function'
+              ) {
+                const bakRes = await bridge.backupAndWriteNativeFileAtomic(
+                  tab.currentFilePath,
+                  bytes
+                );
+                if (!bakRes) throw new Error('备份原件并写入失败');
+                await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc, { tab, st });
+                markTabSaved(tabId, {
+                  sourceFormat: nextSourceFmt,
+                  markAllCollectionItems: true
+                });
+                useEditorStore.getState().resolveTabSaveGuard(tabId);
+                const bakName = bakRes.backupPath
+                  ? getPathBaseName(bakRes.backupPath)
+                  : `${tab.filename}.bak`;
+                showToast(
+                  `已备份原件至 ${bakName} 并保存修复结果`,
+                  false,
+                  makeRevealAction(tab.currentFilePath)
+                );
+                return true;
+              }
               await bridge.writeNativeFile(tab.currentFilePath, bytes);
               await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc, { tab, st });
               markTabSaved(tabId, {
                 sourceFormat: nextSourceFmt,
                 markAllCollectionItems: true
               });
+              if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+                useEditorStore.getState().resolveTabSaveGuard(tabId);
+              }
               showToast(
                 `已保存集合：${tab.filename}（含 ${colItems.length} 个对象）`,
                 false,
@@ -5266,6 +5855,9 @@ export function App() {
               sourceFormat: nextSourceFmt,
               markAllCollectionItems: true
             });
+            if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+              useEditorStore.getState().resolveTabSaveGuard(tabId);
+            }
             showToast(
               `已保存集合：${savedName}（含 ${colItems.length} 个对象）`,
               false,
@@ -5284,6 +5876,9 @@ export function App() {
             sourceFormat: nextSourceFmt,
             markAllCollectionItems: true
           });
+          if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+            useEditorStore.getState().resolveTabSaveGuard(tabId);
+          }
           showToast(`已保存集合 ${defaultName}（含 ${colItems.length} 个对象）`);
           return true;
         }
@@ -5292,9 +5887,34 @@ export function App() {
         const bytes = await bridge.serializeTextGrid(activeTg, fmt);
         if (isDesktop) {
           if (tab.currentFilePath) {
+            if (
+              guardAction === 'backup-overwrite' &&
+              typeof bridge.backupAndWriteNativeFileAtomic === 'function'
+            ) {
+              const bakRes = await bridge.backupAndWriteNativeFileAtomic(
+                tab.currentFilePath,
+                bytes
+              );
+              if (!bakRes) throw new Error('备份原件并写入失败');
+              await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc);
+              markTabSaved(tabId);
+              useEditorStore.getState().resolveTabSaveGuard(tabId);
+              const bakName = bakRes.backupPath
+                ? getPathBaseName(bakRes.backupPath)
+                : `${tab.filename}.bak`;
+              showToast(
+                `已备份原件至 ${bakName} 并保存修复结果`,
+                false,
+                makeRevealAction(tab.currentFilePath)
+              );
+              return true;
+            }
             await bridge.writeNativeFile(tab.currentFilePath, bytes);
             await persistStyleSidecarForDesktop(tab.currentFilePath, activeStyleDoc);
             markTabSaved(tabId);
+            if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+              useEditorStore.getState().resolveTabSaveGuard(tabId);
+            }
             showToast(`已保存：${tab.filename}`, false, makeRevealAction(tab.currentFilePath));
             return true;
           }
@@ -5309,6 +5929,9 @@ export function App() {
           await persistStyleSidecarForDesktop(savedPath, activeStyleDoc);
           const savedName = getPathBaseName(savedPath);
           markTabSaved(tabId, { filePath: savedPath, filename: savedName, fileFormat: fmt });
+          if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+            useEditorStore.getState().resolveTabSaveGuard(tabId);
+          }
           showToast(`已保存：${savedName}`, false, makeRevealAction(savedPath));
           return true;
         }
@@ -5319,6 +5942,9 @@ export function App() {
           defaultName
         );
         markTabSaved(tabId);
+        if (tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+          useEditorStore.getState().resolveTabSaveGuard(tabId);
+        }
         showToast(`已保存 ${defaultName}`);
         return true;
       } catch (err) {
@@ -5332,13 +5958,17 @@ export function App() {
       makeRevealAction,
       markTabSaved,
       persistStyleSidecarForDesktop,
+      requestSaveGuardDecision,
       saveCurrentCorpusEntry,
       showToast
     ]
   );
 
   const saveTabAsNewFile = useCallback(
-    async (tabId: string): Promise<boolean> => {
+    async (
+      tabId: string,
+      opts?: { defaultNameOverride?: string; resolveRecoveryGuard?: boolean }
+    ): Promise<boolean> => {
       const st0 = useEditorStore.getState();
       if (tabId === st0.activeTabId) {
         flushActiveEdits();
@@ -5356,7 +5986,7 @@ export function App() {
       try {
         if (!isCorpus && isMultiObjectCollectionTab(tab)) {
           const stem = getBaseStem(tab.filename);
-          const defaultName = `${stem}.Collection`;
+          const defaultName = opts?.defaultNameOverride || `${stem}.Collection`;
           const colItems = buildCollectionItemsForSave(tab, st);
           const colFmt: CollectionFormat =
             tab.sourceFormat === 'collectionBinary' ? 'binary' : 'longText';
@@ -5379,6 +6009,9 @@ export function App() {
               sourceFormat: nextSourceFmt,
               markAllCollectionItems: true
             });
+            if (opts?.resolveRecoveryGuard || tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+              useEditorStore.getState().resolveTabSaveGuard(tabId);
+            }
             showToast(
               `已另存为集合：${savedName}（含 ${colItems.length} 个对象）`,
               false,
@@ -5395,6 +6028,9 @@ export function App() {
             sourceFormat: nextSourceFmt,
             markAllCollectionItems: true
           });
+          if (opts?.resolveRecoveryGuard || tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+            useEditorStore.getState().resolveTabSaveGuard(tabId);
+          }
           showToast(`已保存集合 ${defaultName}（含 ${colItems.length} 个对象）`);
           return true;
         }
@@ -5406,7 +6042,7 @@ export function App() {
           : tab.filename;
         const stem = getBaseStem(baseLabel);
         const fmt = tab.currentFileFormat;
-        const defaultName = `${stem}.TextGrid`;
+        const defaultName = opts?.defaultNameOverride || `${stem}.TextGrid`;
         const bytes = await bridge.serializeTextGrid(activeTg, fmt);
 
         if (isDesktop) {
@@ -5422,6 +6058,11 @@ export function App() {
           // 语料库模式下严禁改写标签页 filename/currentFilePath 或清除词条脏标记/草稿
           if (!isCorpus) {
             markTabSaved(tabId, { filePath: savedPath, filename: savedName, fileFormat: fmt });
+            if (opts?.resolveRecoveryGuard || tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+              useEditorStore.getState().resolveTabSaveGuard(tabId);
+            }
+          } else if (opts?.resolveRecoveryGuard && activeEntry) {
+            resolveCorpusItemRecoveryGuard(tabId, activeEntry.id);
           }
           showToast(`已另存为：${savedName}`, false, makeRevealAction(savedPath));
           return true;
@@ -5432,6 +6073,11 @@ export function App() {
         );
         if (!isCorpus) {
           markTabSaved(tabId);
+          if (opts?.resolveRecoveryGuard || tab.recoveryState?.saveGuard === 'must-confirm-overwrite') {
+            useEditorStore.getState().resolveTabSaveGuard(tabId);
+          }
+        } else if (opts?.resolveRecoveryGuard && activeEntry) {
+          resolveCorpusItemRecoveryGuard(tabId, activeEntry.id);
         }
         showToast(`已导出 ${defaultName}`);
         return true;
@@ -5446,9 +6092,11 @@ export function App() {
       makeRevealAction,
       markTabSaved,
       persistStyleSidecarForDesktop,
+      resolveCorpusItemRecoveryGuard,
       showToast
     ]
   );
+  saveTabAsNewFileRef.current = saveTabAsNewFile;
 
   const handleTabContextMenu = useCallback((tabId: string, e: React.MouseEvent) => {
     setTabCtxMenu({ kind: 'tab', tabId, x: e.clientX, y: e.clientY });
@@ -5781,7 +6429,12 @@ export function App() {
   const openFilePayloads = useCallback(
     async (
       files: IncomingFilePayload[],
-      opts?: { replaceActiveTab?: boolean; silent?: boolean; standaloneAudioInNewTab?: boolean }
+      opts?: {
+        replaceActiveTab?: boolean;
+        silent?: boolean;
+        standaloneAudioInNewTab?: boolean;
+        nonInteractive?: boolean;
+      }
     ): Promise<string[]> => {
       const bridge = getPlatformBridge();
       const svgFiles = files.filter((f) => SVG_EXT_RE.test(f.name));
@@ -5898,6 +6551,7 @@ export function App() {
 
       let replaceFirst = Boolean(opts?.replaceActiveTab);
       const silent = Boolean(opts?.silent);
+      const nonInteractive = Boolean(opts?.nonInteractive);
       const openedTabIds: string[] = [];
 
       for (const file of sortedDocFiles) {
@@ -5955,7 +6609,38 @@ export function App() {
         }
 
         try {
-          const doc = await bridge.parsePraatFile(file.bytes, file.name);
+          const initialOptions: ParseOptions = { allowRecovery: true, includeSnippets: true };
+          let outcome = await bridge.parsePraatFileWithRecovery(
+            file.bytes,
+            file.name,
+            initialOptions
+          );
+          let appliedOptions: ParseOptions = initialOptions;
+          let openInReadOnly = false;
+          let usedCompatibleFastPath = false;
+
+          if (hasLossyOrEncodingRisk(outcome)) {
+            if (nonInteractive) {
+              openInReadOnly = true;
+            } else {
+              const decision = await requestOpenRepairDecision(
+                file.name,
+                file.bytes,
+                outcome,
+                initialOptions
+              );
+              if (decision.action === 'cancel') {
+                continue;
+              }
+              outcome = decision.outcome;
+              appliedOptions = decision.options;
+              openInReadOnly = decision.action === 'readonly';
+            }
+          } else if (outcome.mode !== 'strict' || outcome.issues.length > 0) {
+            usedCompatibleFastPath = true;
+          }
+
+          const doc = outcome.document;
           const tgs: TextGrid[] = [];
           const sounds: SoundObject[] = [];
           for (const item of doc.items) {
@@ -6009,12 +6694,34 @@ export function App() {
               if (!silent) showToast(`已从 Praat 文件载入音频：${firstSound.name || file.name}`);
               continue;
             }
-            if (!silent) showToast('文件中未包含 TextGrid 对象', true);
+            if (!nonInteractive) {
+              setUnrecoverableModal({
+                filename: file.name,
+                fileSizeBytes: file.bytes.byteLength,
+                reason: '文件中未检测到有效的 TextGrid 或 Sound 对象',
+                rawHeadBytes: file.bytes.slice(0, 128)
+              });
+            } else if (!silent) {
+              showToast('文件中未包含 TextGrid 对象', true);
+            }
             continue;
           }
           for (const tgItem of tgs) {
             await prefetchTrigraphCache(tgItem, bridge);
           }
+          const needsRecoveryState =
+            outcome.mode !== 'strict' ||
+            outcome.issues.length > 0 ||
+            outcome.hadEncodingReplacements;
+          const rawBytesCacheKey = needsRecoveryState ? putRecoveryRawBytes(file.bytes) : undefined;
+          const recoveryState = needsRecoveryState
+            ? buildDocumentRecoveryState(outcome, {
+                rawBytesCacheKey,
+                parseOptions: appliedOptions,
+                readOnlyInspect: openInReadOnly,
+                saveGuard: 'must-confirm-overwrite'
+              })
+            : null;
           const fileFormat = inferTextGridFormat(doc.sourceFormat);
           const isCollection =
             doc.items.length > 1 ||
@@ -6048,7 +6755,8 @@ export function App() {
               sourceFormat: doc.sourceFormat,
               collectionSounds: sounds.length > 0 ? sounds : undefined,
               isBlankPlaceholder: false,
-              baselineKind: 'open'
+              baselineKind: 'open',
+              recoveryState
             });
             targetTabId = curActiveTab.id;
             syncParseErrorModeForTab(targetTabId);
@@ -6065,7 +6773,8 @@ export function App() {
               filePath: resolvedPath,
               fileFormat,
               isBlankPlaceholder: false,
-              baselineKind: 'open'
+              baselineKind: 'open',
+              recoveryState
             });
             syncParseErrorModeForTab(targetTabId);
             syncPlayerForTab(targetTabId);
@@ -6197,7 +6906,13 @@ export function App() {
             }
 
             if (!silent) {
-              if (sidecarReconcileNote) {
+              if (usedCompatibleFastPath) {
+                showToast(`已以兼容模式打开「${file.name}」，原文件未被修改`);
+              } else if (openInReadOnly) {
+                showToast(`已以兼容只读模式打开「${file.name}」，原文件未被修改`);
+              } else if (recoveryState) {
+                showToast(`已应用修复并打开「${file.name}」，原文件未被修改`);
+              } else if (sidecarReconcileNote) {
                 showToast(`已载入伴生样式（${sidecarReconcileNote}）`);
               } else if (autoPairedAudioName) {
                 showToast(
@@ -6217,7 +6932,17 @@ export function App() {
             }
           }
         } catch (err) {
-          if (!silent) showToast(`解析失败：${String(err)}`, true);
+          const reason = String(err instanceof Error ? err.message : err);
+          if (!nonInteractive) {
+            setUnrecoverableModal({
+              filename: file.name,
+              fileSizeBytes: file.bytes.byteLength,
+              reason,
+              rawHeadBytes: file.bytes.slice(0, 128)
+            });
+          } else if (!silent) {
+            showToast(`解析失败：${reason}`, true);
+          }
         }
       }
 
@@ -6377,6 +7102,7 @@ export function App() {
       isDesktop,
       loadAudioBytesForTab,
       releaseAudioSessionResources,
+      requestOpenRepairDecision,
       setAudioMetaForTab,
       setDocument,
       showToast,
@@ -6705,7 +7431,8 @@ export function App() {
 
   const openFiles = useCallback(
     async (files: FileList | File[]) => {
-      await processDropEntries(entriesFromFiles(files));
+      const entries = await sniffUnknownDropEntries(entriesFromFiles(files));
+      await processDropEntries(entries);
     },
     [processDropEntries]
   );
@@ -6755,7 +7482,8 @@ export function App() {
               isDir: false,
               size: item.bytes.byteLength,
               path: item.path,
-              parentDir
+              parentDir,
+              prefixBytes: item.bytes.subarray(0, PRAAT_SNIFF_PREFIX_BYTES)
             };
           });
           await processDropEntries(entries);
@@ -6833,7 +7561,8 @@ export function App() {
                   }
                   const ids = await openFilePayloads([opened], {
                     replaceActiveTab: restoredCount === 0 && Boolean(initialBlankId),
-                    silent: true
+                    silent: true,
+                    nonInteractive: true
                   });
                   if (ids.length > 0) {
                     restoredTabIds.push(ids[0]);
@@ -7209,7 +7938,16 @@ export function App() {
               if (typeof bridge.inspectDroppedPaths === 'function') {
                 const infos = await bridge.inspectDroppedPaths(paths);
                 if (infos) {
-                  const entries = entriesFromDroppedPaths(infos);
+                  const rawEntries = entriesFromDroppedPaths(infos);
+                  const entries = await sniffUnknownDropEntries(rawEntries, async (entry) => {
+                    if (!entry.path) return null;
+                    if (typeof bridge.readNativeFileIfExists === 'function') {
+                      const bytes = await bridge.readNativeFileIfExists(entry.path);
+                      return bytes ? bytes.subarray(0, PRAAT_SNIFF_PREFIX_BYTES) : null;
+                    }
+                    const opened = await bridge.readNativeFile(entry.path);
+                    return opened ? opened.bytes.subarray(0, PRAAT_SNIFF_PREFIX_BYTES) : null;
+                  });
                   await processDropEntries(entries);
                   return;
                 }
@@ -8768,6 +9506,804 @@ export function App() {
     ]
   );
 
+  const handleCopyDiagnosticText = useCallback(
+    async (text: string) => {
+      if (isDesktop) {
+        await getPlatformBridge().writeClipboardText(text);
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+    },
+    [isDesktop]
+  );
+
+  const handleRepairModalReparse = useCallback(
+    (nextOptions: ParseOptions) => {
+      const cur = repairModalRef.current;
+      if (!cur || !cur.rawBytes) return;
+      const seq = ++repairReparseSeqRef.current;
+      const rawBytes = cur.rawBytes;
+      const fname = cur.filename;
+      setRepairModalReparsing(true);
+      void (async () => {
+        try {
+          const nextOutcome = await getPlatformBridge().parsePraatFileWithRecovery(
+            rawBytes,
+            fname,
+            nextOptions
+          );
+          if (repairReparseSeqRef.current !== seq) return;
+          setRepairModal((prev) =>
+            prev && prev.filename === fname
+              ? { ...prev, outcome: nextOutcome, parseOptions: nextOptions }
+              : prev
+          );
+        } catch (err) {
+          if (repairReparseSeqRef.current !== seq) return;
+          showToast(
+            `按所选选项重新解析失败：${String(err instanceof Error ? err.message : err)}`,
+            true
+          );
+        } finally {
+          if (repairReparseSeqRef.current === seq) {
+            setRepairModalReparsing(false);
+          }
+        }
+      })();
+    },
+    [showToast]
+  );
+
+  const handleRepairModalCancel = useCallback(() => {
+    const cur = repairModalRef.current;
+    if (!cur) return;
+    repairReparseSeqRef.current += 1;
+    setRepairModalReparsing(false);
+    setRepairModalBusy(false);
+    setRepairModal(null);
+    if (cur.dialogMode === 'open') {
+      cur.resolveDecision({ action: 'cancel' });
+    }
+  }, []);
+
+  const handleRepairModalOpenReadOnly = useCallback((finalOptions: ParseOptions) => {
+    const cur = repairModalRef.current;
+    if (!cur || cur.dialogMode !== 'open') return;
+    repairReparseSeqRef.current += 1;
+    setRepairModalReparsing(false);
+    setRepairModalBusy(false);
+    setRepairModal(null);
+    cur.resolveDecision({
+      action: 'readonly',
+      outcome: cur.outcome,
+      options: finalOptions
+    });
+  }, []);
+
+  const handleRepairModalApply = useCallback(
+    async (finalOptions: ParseOptions) => {
+      const cur = repairModalRef.current;
+      if (!cur) return;
+      if (cur.dialogMode === 'open') {
+        repairReparseSeqRef.current += 1;
+        setRepairModalReparsing(false);
+        setRepairModalBusy(false);
+        setRepairModal(null);
+        cur.resolveDecision({
+          action: 'apply',
+          outcome: cur.outcome,
+          options: finalOptions
+        });
+        return;
+      }
+
+      setRepairModalBusy(true);
+      try {
+        const bridge = getPlatformBridge();
+        const outcome = cur.outcome;
+        const tgs: TextGrid[] = [];
+        const sounds: SoundObject[] = [];
+        for (const it of outcome.document.items) {
+          if (it.type === 'TextGrid') tgs.push(it);
+          else if (it.type === 'Sound') {
+            const { type: _ignoredType, ...snd } = it;
+            sounds.push(snd);
+          }
+        }
+        if (tgs.length === 0) {
+          showToast('当前修复选项下未包含有效 TextGrid 对象', true);
+          return;
+        }
+        for (const tgItem of tgs) {
+          await prefetchTrigraphCache(tgItem, bridge);
+        }
+
+        if (cur.target.kind === 'tab') {
+          const st = useEditorStore.getState();
+          const tab = st.tabs.find((t) => t.id === cur.target.tabId);
+          if (!tab) return;
+          const prevKey = tab.recoveryState?.rawBytesCacheKey;
+          const rawKey =
+            prevKey && getRecoveryRawBytes(prevKey)
+              ? prevKey
+              : cur.rawBytes
+                ? putRecoveryRawBytes(cur.rawBytes)
+                : undefined;
+          const nextRecovery = buildDocumentRecoveryState(outcome, {
+            rawBytesCacheKey: rawKey,
+            parseOptions: finalOptions,
+            readOnlyInspect: Boolean(tab.recoveryState?.readOnlyInspect),
+            saveGuard: 'must-confirm-overwrite'
+          });
+          const isCollection =
+            outcome.document.items.length > 1 ||
+            outcome.document.sourceFormat === 'collectionText' ||
+            outcome.document.sourceFormat === 'collectionBinary' ||
+            tab.filename.toLowerCase().endsWith('.collection');
+          if (st.activeTabId !== tab.id) {
+            handleSwitchTab(tab.id);
+          }
+          setDocument(tgs[0], tab.filename, isCollection ? tgs : [], 0, {
+            filePath: tab.currentFilePath,
+            fileFormat: inferTextGridFormat(outcome.document.sourceFormat),
+            sourceFormat: outcome.document.sourceFormat,
+            collectionSounds: sounds.length > 0 ? sounds : undefined,
+            isBlankPlaceholder: false,
+            baselineKind: 'open',
+            recoveryState: nextRecovery
+          });
+          setDismissedRecoveryBannerKeys((prev) => {
+            const next = new Set(prev);
+            next.delete(`${tab.id}::::${outcome.originalBytesHash}`);
+            return next;
+          });
+          setRepairModal(null);
+          showToast('已按新修复选项重新解析文档');
+        } else if (cur.target.kind === 'corpus-item') {
+          const { tabId, itemId } = cur.target;
+          const st = useEditorStore.getState();
+          const tab = st.tabs.find((t) => t.id === tabId);
+          if (!tab || tab.kind !== 'corpus' || !tab.corpus) return;
+          const item = tab.corpus.itemMap[itemId];
+          if (!item) return;
+          const prevKey = item.recoveryState?.rawBytesCacheKey;
+          const rawKey =
+            prevKey && getRecoveryRawBytes(prevKey)
+              ? prevKey
+              : cur.rawBytes
+                ? putRecoveryRawBytes(cur.rawBytes)
+                : undefined;
+          const nextRecovery = buildDocumentRecoveryState(outcome, {
+            rawBytesCacheKey: rawKey,
+            parseOptions: finalOptions,
+            readOnlyInspect: Boolean(item.recoveryState?.readOnlyInspect),
+            saveGuard: 'must-confirm-overwrite'
+          });
+          const rescuedTg = tgs[0];
+          const nextIpa = extractIpaPreview(rescuedTg, tab.corpus.options.targetTierIndex);
+          st.updateCorpusItemMeta(
+            itemId,
+            { recoveryState: nextRecovery, ipaPreview: nextIpa, parseError: undefined },
+            tabId
+          );
+          if (tab.corpus.activeItemId === itemId) {
+            st.setTabRecoveryState(tabId, nextRecovery);
+            if (st.activeTabId === tabId) {
+              const prevMode = st.mode;
+              if (prevMode === 'read') st.setMode('edit');
+              st.commitTgMutation(
+                (draft) => {
+                  draft.name = rescuedTg.name;
+                  draft.xmin = rescuedTg.xmin;
+                  draft.xmax = rescuedTg.xmax;
+                  draft.tiers = rescuedTg.tiers.map((t) => cloneTier(t));
+                },
+                null,
+                {
+                  type: 'normalize-tg',
+                  title: '更新修复选项',
+                  detail: item.tgRelPath,
+                  icon: 'tools'
+                }
+              );
+              if (prevMode === 'read' && nextRecovery?.readOnlyInspect) {
+                st.setMode('read');
+              }
+            }
+          }
+          setDismissedRecoveryBannerKeys((prev) => {
+            const next = new Set(prev);
+            next.delete(`${tabId}::${itemId}::${outcome.originalBytesHash}`);
+            return next;
+          });
+          setRepairModal(null);
+          showToast('已按新修复选项更新当前词条');
+        } else if (cur.target.kind === 'batch-item') {
+          const { batchItemId } = cur.target;
+          const nextStatus = classifyBatchRepairStatus(outcome) ?? 'autoFixable';
+          setBatchRepairModal((prev) => {
+            if (!prev) return prev;
+            return {
+              ...prev,
+              items: prev.items.map((it) =>
+                it.id === batchItemId
+                  ? {
+                      ...it,
+                      status: nextStatus,
+                      detectedEncoding: outcome.detectedEncoding,
+                      hadEncodingReplacements: outcome.hadEncodingReplacements,
+                      issues: outcome.issues,
+                      strictError: outcome.strictError ?? null,
+                      outcome
+                    }
+                  : it
+              )
+            };
+          });
+          setRepairModal(null);
+          showToast('已更新该文件的批量修复选项');
+        }
+      } catch (err) {
+        showToast(`更新修复选项失败：${String(err)}`, true);
+      } finally {
+        setRepairModalBusy(false);
+      }
+    },
+    [handleSwitchTab, setDocument, showToast]
+  );
+
+  const handleSaveRepairedCopy = useCallback(
+    async (tabId: string) => {
+      const st = useEditorStore.getState();
+      const tab = st.tabs.find((t) => t.id === tabId);
+      if (!tab) return false;
+      const isCorpus = tab.kind === 'corpus' && Boolean(tab.corpus);
+      if (!isCorpus && isMultiObjectCollectionTab(tab)) {
+        return saveTabAsNewFile(tabId, {
+          defaultNameOverride: `${getBaseStem(tab.filename)}_repaired.Collection`,
+          resolveRecoveryGuard: true
+        });
+      }
+      const activeEntry =
+        isCorpus && tab.corpus?.activeItemId ? tab.corpus.itemMap[tab.corpus.activeItemId] : null;
+      const baseLabel = activeEntry
+        ? getPathBaseName(activeEntry.tgRelPath || activeEntry.label || tab.filename)
+        : tab.filename;
+      return saveTabAsNewFile(tabId, {
+        defaultNameOverride: `${getBaseStem(baseLabel)}_repaired.TextGrid`,
+        resolveRecoveryGuard: true
+      });
+    },
+    [saveTabAsNewFile]
+  );
+
+  const handleOpenActiveRecoveryDetails = useCallback(async () => {
+    const st = useEditorStore.getState();
+    const tab = st.tabs.find((t) => t.id === st.activeTabId);
+    if (!tab) return;
+    const isCorpus = tab.kind === 'corpus' && Boolean(tab.corpus);
+    const activeItem =
+      isCorpus && tab.corpus?.activeItemId
+        ? tab.corpus.itemMap[tab.corpus.activeItemId] ?? null
+        : null;
+    const recovery = isCorpus
+      ? activeItem?.recoveryState ?? st.recoveryState
+      : tab.recoveryState ?? st.recoveryState;
+    if (!recovery) return;
+
+    const fname = isCorpus && activeItem ? activeItem.tgRelPath : tab.filename;
+    let rawBytes: Uint8Array | null = getRecoveryRawBytes(recovery.rawBytesCacheKey);
+
+    if (!rawBytes) {
+      try {
+        if (isCorpus && tab.corpus && activeItem) {
+          const adapter = getCorpusAdapter(tab.corpus.projectId);
+          rawBytes = (await adapter?.readFileIfExists(activeItem.tgRelPath)) ?? null;
+        } else if (isDesktop && tab.currentFilePath) {
+          const bridge = getPlatformBridge();
+          if (typeof bridge.readNativeFileIfExists === 'function') {
+            rawBytes = await bridge.readNativeFileIfExists(tab.currentFilePath);
+          } else {
+            const opened = await bridge.readNativeFile(tab.currentFilePath);
+            rawBytes = opened?.bytes ?? null;
+          }
+        }
+      } catch {
+        rawBytes = null;
+      }
+    }
+
+    const items: CollectionItem[] =
+      !isCorpus && st.collectionTgs.length > 0
+        ? [
+            ...st.collectionTgs.map((t) => ({ type: 'TextGrid' as const, ...t })),
+            ...(tab.collectionSounds ?? []).map((snd) => ({ type: 'Sound' as const, ...snd }))
+          ]
+        : [{ type: 'TextGrid' as const, ...st.tg }];
+
+    const inspectOutcome: ParseOutcome = {
+      document: {
+        sourceFormat: tab.sourceFormat || tab.currentFileFormat || 'longText',
+        items
+      },
+      mode: recovery.mode,
+      detectedEncoding: recovery.detectedEncoding,
+      encodingConfidence: recovery.encodingConfidence,
+      hadEncodingReplacements: recovery.hadEncodingReplacements,
+      strictError: recovery.strictError ?? null,
+      issues: recovery.issues,
+      originalBytesHash: recovery.originalBytesHash
+    };
+
+    const parseOptions: ParseOptions = recovery.parseOptions ?? {
+      allowRecovery: true,
+      includeSnippets: true
+    };
+
+    setRepairModalReparsing(false);
+    setRepairModalBusy(false);
+    setRepairModal({
+      dialogMode: 'inspect',
+      filename: fname,
+      rawBytes,
+      outcome: inspectOutcome,
+      parseOptions,
+      target:
+        isCorpus && activeItem
+          ? { kind: 'corpus-item', tabId: tab.id, itemId: activeItem.id }
+          : { kind: 'tab', tabId: tab.id }
+    });
+  }, [isDesktop]);
+
+  const handleSwitchRecoveredToEdit = useCallback(() => {
+    const st = useEditorStore.getState();
+    const tab = st.tabs.find((t) => t.id === st.activeTabId);
+    if (!tab) return;
+    if (tab.kind === 'corpus' && tab.corpus?.activeItemId) {
+      const item = tab.corpus.itemMap[tab.corpus.activeItemId];
+      const rec = item?.recoveryState ?? tab.recoveryState;
+      if (!rec) return;
+      const nextRec: DocumentRecoveryState = { ...rec, readOnlyInspect: false };
+      st.updateCorpusItemMeta(tab.corpus.activeItemId, { recoveryState: nextRec }, tab.id);
+      st.setTabRecoveryState(tab.id, nextRec);
+    } else if (tab.recoveryState) {
+      const nextRec: DocumentRecoveryState = { ...tab.recoveryState, readOnlyInspect: false };
+      st.setTabRecoveryState(tab.id, nextRec);
+    }
+    autoReadOnlyByParseErrorRef.current = false;
+    st.setMode('edit');
+    showToast('已转为编辑模式（磁盘原文件仍受保存保护）');
+  }, [showToast]);
+
+  const handleStartCorpusBatchScan = useCallback(
+    async (tabIdOverride?: string) => {
+      const st = useEditorStore.getState();
+      const targetTabId = tabIdOverride ?? st.activeTabId;
+      const tab = st.tabs.find((t) => t.id === targetTabId);
+      if (!tab || tab.kind !== 'corpus' || !tab.corpus) return;
+      const corpus = tab.corpus;
+      const adapter = getCorpusAdapter(corpus.projectId);
+      if (!adapter) return;
+
+      const runSeq = ++batchRepairRunSeqRef.current;
+      batchRawBytesRef.current.clear();
+
+      const candidates = corpus.items.filter((it) => it.hasTextGrid && Boolean(it.tgRelPath));
+      const backupDirLabel = !corpus.writable
+        ? '只读模式（原磁盘未改动，修复结果写入待导出包 .zip）'
+        : isDesktop && typeof getPlatformBridge().backupAndWriteNativeFileAtomic === 'function'
+          ? '同目录原件备份 (<原文件名>.bak)'
+          : '同目录原件备份 (<原文件名>_repair_<时间戳>.TextGrid.bak)';
+
+      setBatchRepairModal({
+        open: true,
+        tabId: targetTabId,
+        projectId: corpus.projectId,
+        corpusName: corpus.projectName,
+        phase: 'scanning',
+        scanProgress: { processed: 0, total: candidates.length },
+        items: [],
+        backupDirLabel
+      });
+
+      const bridge = getPlatformBridge();
+      const found: CorpusBatchRepairItem[] = [];
+
+      for (let i = 0; i < candidates.length; i++) {
+        if (batchRepairRunSeqRef.current !== runSeq) return;
+        const item = candidates[i];
+        setBatchRepairModal((prev) =>
+          prev && prev.projectId === corpus.projectId
+            ? {
+                ...prev,
+                scanProgress: {
+                  processed: i,
+                  total: candidates.length,
+                  currentFile: item.tgRelPath
+                }
+              }
+            : prev
+        );
+
+        let rawBytes: Uint8Array | null = null;
+        try {
+          rawBytes = await adapter.readFileIfExists(item.tgRelPath);
+        } catch (readErr) {
+          const errMsg = String(readErr instanceof Error ? readErr.message : readErr);
+          found.push({
+            id: item.id,
+            relPath: item.tgRelPath,
+            status: 'unrecoverable',
+            issues: [],
+            strictError: `读取文件失败：${errMsg}`,
+            outcome: null,
+            repairResult: 'pending'
+          });
+          continue;
+        }
+        if (batchRepairRunSeqRef.current !== runSeq) return;
+        if (!rawBytes || rawBytes.byteLength === 0) continue;
+
+        try {
+          const outcome = await bridge.parsePraatFileWithRecovery(rawBytes, item.tgRelPath, {
+            allowRecovery: true,
+            includeSnippets: true
+          });
+          if (batchRepairRunSeqRef.current !== runSeq) return;
+          const hasTg = outcome.document.items.some((it) => it.type === 'TextGrid');
+          if (!hasTg) {
+            batchRawBytesRef.current.set(item.id, rawBytes);
+            found.push({
+              id: item.id,
+              relPath: item.tgRelPath,
+              status: 'unrecoverable',
+              issues: [],
+              strictError: '未检测到有效的 TextGrid 对象',
+              outcome: null,
+              repairResult: 'pending'
+            });
+            useEditorStore
+              .getState()
+              .updateCorpusItemMeta(
+                item.id,
+                { parseError: '未检测到有效的 TextGrid 对象', recoveryState: null },
+                targetTabId
+              );
+            continue;
+          }
+
+          const status = classifyBatchRepairStatus(outcome);
+          if (status !== null) {
+            batchRawBytesRef.current.set(item.id, rawBytes);
+            found.push({
+              id: item.id,
+              relPath: item.tgRelPath,
+              status,
+              detectedEncoding: outcome.detectedEncoding,
+              hadEncodingReplacements: outcome.hadEncodingReplacements,
+              issues: outcome.issues,
+              strictError: outcome.strictError ?? null,
+              outcome,
+              repairResult: 'pending'
+            });
+            const existingRec =
+              useEditorStore
+                .getState()
+                .tabs.find((t) => t.id === targetTabId)
+                ?.corpus?.itemMap[item.id]?.recoveryState ?? null;
+            if (!existingRec || existingRec.saveGuard !== 'resolved') {
+              const recState = buildDocumentRecoveryState(outcome, {
+                rawBytesCacheKey: existingRec?.rawBytesCacheKey,
+                readOnlyInspect: status === 'heuristicLossy',
+                saveGuard: 'must-confirm-overwrite'
+              });
+              useEditorStore
+                .getState()
+                .updateCorpusItemMeta(
+                  item.id,
+                  { recoveryState: recState, parseError: undefined },
+                  targetTabId
+                );
+            }
+          }
+        } catch (err) {
+          if (batchRepairRunSeqRef.current !== runSeq) return;
+          const errMsg = String(err instanceof Error ? err.message : err);
+          batchRawBytesRef.current.set(item.id, rawBytes);
+          found.push({
+            id: item.id,
+            relPath: item.tgRelPath,
+            status: 'unrecoverable',
+            issues: [],
+            strictError: errMsg,
+            outcome: null,
+            repairResult: 'pending'
+          });
+          useEditorStore
+            .getState()
+            .updateCorpusItemMeta(
+              item.id,
+              { parseError: errMsg, recoveryState: null },
+              targetTabId
+            );
+        }
+      }
+
+      if (batchRepairRunSeqRef.current !== runSeq) return;
+      setBatchRepairModal((prev) =>
+        prev && prev.projectId === corpus.projectId
+          ? {
+              ...prev,
+              phase: 'ready',
+              scanProgress: { processed: candidates.length, total: candidates.length },
+              items: found
+            }
+          : prev
+      );
+    },
+    [isDesktop]
+  );
+
+  const handleInspectBatchRepairItem = useCallback(
+    async (batchItem: CorpusBatchRepairItem) => {
+      const modal = batchRepairModalRef.current;
+      if (!modal) return;
+      let rawBytes: Uint8Array | null = batchRawBytesRef.current.get(batchItem.id) ?? null;
+      if (!rawBytes) {
+        const adapter = getCorpusAdapter(modal.projectId);
+        try {
+          rawBytes = (await adapter?.readFileIfExists(batchItem.relPath)) ?? null;
+          if (rawBytes) batchRawBytesRef.current.set(batchItem.id, rawBytes);
+        } catch {
+          rawBytes = null;
+        }
+      }
+      if (batchItem.status === 'unrecoverable' || !batchItem.outcome) {
+        setUnrecoverableModal({
+          filename: batchItem.relPath,
+          fileSizeBytes: rawBytes?.byteLength,
+          reason: batchItem.strictError || '无法识别为有效的 Praat TextGrid / Collection 文件',
+          rawHeadBytes: rawBytes ? rawBytes.slice(0, 128) : null
+        });
+        return;
+      }
+      setRepairModalReparsing(false);
+      setRepairModalBusy(false);
+      setRepairModal({
+        dialogMode: 'inspect',
+        filename: batchItem.relPath,
+        rawBytes,
+        outcome: batchItem.outcome,
+        parseOptions: { allowRecovery: true, includeSnippets: true },
+        target: {
+          kind: 'batch-item',
+          tabId: modal.tabId,
+          itemId: batchItem.id,
+          batchItemId: batchItem.id
+        }
+      });
+    },
+    []
+  );
+
+  const handleRunCorpusBatchRepair = useCallback(
+    async (selectedIds: string[]) => {
+      const modal = batchRepairModalRef.current;
+      if (!modal || modal.phase === 'scanning' || modal.phase === 'repairing') return;
+      const selectedSet = new Set(selectedIds);
+      const targets = modal.items.filter(
+        (it) =>
+          selectedSet.has(it.id) &&
+          it.status !== 'unrecoverable' &&
+          it.outcome &&
+          it.repairResult !== 'repaired'
+      );
+      if (targets.length === 0) return;
+
+      const st0 = useEditorStore.getState();
+      const tab = st0.tabs.find((t) => t.id === modal.tabId);
+      if (!tab || tab.kind !== 'corpus' || !tab.corpus) return;
+      const corpus = tab.corpus;
+      const adapter = getCorpusAdapter(corpus.projectId);
+      if (!adapter) return;
+
+      if (corpus.writable && adapter.ensureWritePermission) {
+        const granted = await adapter.ensureWritePermission();
+        if (!granted) {
+          showToast('未获得文件夹写入权限，无法执行批量修复', true);
+          return;
+        }
+      }
+
+      const runSeq = ++batchRepairRunSeqRef.current;
+      const stamp = formatRepairTimestampCompact();
+      const bridge = getPlatformBridge();
+      const useNativeAtomicBackup =
+        corpus.writable &&
+        isDesktop &&
+        typeof bridge.backupAndWriteNativeFileAtomic === 'function';
+      const resolvedBackupLabel = !corpus.writable
+        ? '只读模式（原磁盘未改动，修复结果写入待导出包 .zip）'
+        : useNativeAtomicBackup
+          ? '同目录原件备份 (<原文件名>.bak)'
+          : `同目录原件备份 (<原文件名>_repair_${stamp}.TextGrid.bak)`;
+
+      setBatchRepairModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'repairing',
+              backupDirLabel: resolvedBackupLabel,
+              repairProgress: { processed: 0, total: targets.length, succeeded: 0, failed: 0 }
+            }
+          : prev
+      );
+
+      let succeeded = 0;
+      let failed = 0;
+      const repairedItemIds = new Set<string>();
+
+      for (let i = 0; i < targets.length; i++) {
+        if (batchRepairRunSeqRef.current !== runSeq) return;
+        const batchItem = targets[i];
+        setBatchRepairModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                repairProgress: {
+                  processed: i,
+                  total: targets.length,
+                  succeeded,
+                  failed,
+                  currentFile: batchItem.relPath
+                }
+              }
+            : prev
+        );
+
+        try {
+          const rescuedTg = batchItem.outcome!.document.items.find(
+            (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
+          );
+          if (!rescuedTg) {
+            throw new Error('未包含有效 TextGrid 对象');
+          }
+          const repairedBytes = await bridge.serializeTextGrid(rescuedTg, 'longText');
+          const nativePath = adapter.resolveNativePath(batchItem.relPath);
+          let backupPath: string | null = null;
+
+          if (useNativeAtomicBackup && nativePath) {
+            const bakRes = await bridge.backupAndWriteNativeFileAtomic!(nativePath, repairedBytes);
+            if (!bakRes) throw new Error('原子备份写入失败');
+            backupPath = bakRes.backupPath || `${batchItem.relPath}.bak`;
+          } else if (corpus.writable) {
+            const origBytes =
+              batchRawBytesRef.current.get(batchItem.id) ??
+              (await adapter.readFileIfExists(batchItem.relPath));
+            const backupRel = `${getBaseStem(batchItem.relPath)}_repair_${stamp}.TextGrid.bak`;
+            if (origBytes && origBytes.byteLength > 0) {
+              await adapter.writeFile(backupRel, origBytes);
+            }
+            await adapter.writeFile(batchItem.relPath, repairedBytes);
+            backupPath = backupRel;
+          } else {
+            await adapter.writeFile(batchItem.relPath, repairedBytes);
+            backupPath = '待导出包 (.zip)';
+          }
+
+          const newStat = await adapter.statFile(batchItem.relPath).catch(() => null);
+          const nextFp: CorpusFileFingerprint | null =
+            newStat && newStat.exists
+              ? { size: newStat.size, modifiedMs: newStat.modifiedMs }
+              : { size: repairedBytes.byteLength, modifiedMs: Date.now() };
+          setItemBaseInfo(corpus.projectId, batchItem.id, nextFp, true);
+          corpusDraftManager.deleteDraft(corpus.projectId, batchItem.id);
+          if (!shouldSkipRecovery(corpus.rootKey)) {
+            await deleteItemDraftRecovery(corpus.rootKey, batchItem.id);
+          }
+
+          const resolvedRec = buildDocumentRecoveryState(batchItem.outcome!, {
+            saveGuard: 'resolved',
+            readOnlyInspect: false
+          });
+          const nextIpa = extractIpaPreview(rescuedTg, corpus.options.targetTierIndex);
+          useEditorStore.getState().updateCorpusItemMeta(
+            batchItem.id,
+            {
+              hasTextGrid: true,
+              ipaPreview: nextIpa,
+              parseError: undefined,
+              recoveryState: resolvedRec,
+              baseFingerprint: nextFp ?? undefined,
+              updatedAt: Date.now()
+            },
+            modal.tabId
+          );
+
+          succeeded += 1;
+          repairedItemIds.add(batchItem.id);
+          setBatchRepairModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((it) =>
+                    it.id === batchItem.id
+                      ? { ...it, repairResult: 'repaired', repairError: null, backupPath }
+                      : it
+                  )
+                }
+              : prev
+          );
+        } catch (err) {
+          failed += 1;
+          const errMsg = String(err instanceof Error ? err.message : err);
+          setBatchRepairModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  items: prev.items.map((it) =>
+                    it.id === batchItem.id
+                      ? { ...it, repairResult: 'failed', repairError: errMsg }
+                      : it
+                  )
+                }
+              : prev
+          );
+        }
+      }
+
+      if (batchRepairRunSeqRef.current !== runSeq) return;
+      syncCorpusUnsavedToStore(modal.tabId);
+      if (corpus.writable) {
+        await persistDiskProjectIndex(modal.tabId, { commitAllMeta: false });
+      }
+
+      const latestTab = useEditorStore.getState().tabs.find((t) => t.id === modal.tabId);
+      const activeId = latestTab?.kind === 'corpus' ? latestTab.corpus?.activeItemId : null;
+      if (activeId && repairedItemIds.has(activeId)) {
+        await switchCorpusEntry(modal.tabId, activeId, {
+          skipFlushPrev: true,
+          resetHistory: true,
+          ignoreDraft: true,
+          autoPlayOverride: false
+        });
+      }
+
+      setBatchRepairModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              phase: 'done',
+              repairProgress: { processed: targets.length, total: targets.length, succeeded, failed }
+            }
+          : prev
+      );
+      showToast(
+        failed > 0
+          ? `批量修复完成：成功 ${succeeded} 个，失败 ${failed} 个`
+          : !corpus.writable
+            ? `已将 ${succeeded} 个修复文件写入待导出包，请点击「导出修改 (.zip)」保存`
+            : `批量修复完成：已安全备份原件并写入 ${succeeded} 个标准 Praat 文件`
+      );
+    },
+    [
+      isDesktop,
+      persistDiskProjectIndex,
+      setItemBaseInfo,
+      showToast,
+      switchCorpusEntry,
+      syncCorpusUnsavedToStore
+    ]
+  );
+
+  const handleCloseBatchRepairModal = useCallback(() => {
+    batchRepairRunSeqRef.current += 1;
+    batchRawBytesRef.current.clear();
+    setBatchRepairModal(null);
+  }, []);
+
   // Capture-phase browser shortcut blocker, declarative global shortcut dispatch, and Ctrl/Meta+wheel zoom guard
   useEffect(() => {
     const onKeyDownCapture = (e: KeyboardEvent) => {
@@ -8837,6 +10373,10 @@ export function App() {
             bulkDropPlanRef.current ||
             corpusConflictModalRef.current ||
             corpusConfirmModalRef.current ||
+            repairModalRef.current ||
+            unrecoverableModalRef.current ||
+            saveGuardModalRef.current ||
+            batchRepairModalRef.current?.open ||
             stNow.exportOpen ||
             stNow.posterOpen ||
             stNow.aboutOpen ||
@@ -9145,9 +10685,53 @@ export function App() {
   const activeItemBackupTime =
     activeItemObj && activeBackupMap ? activeBackupMap[activeItemObj.id] ?? null : null;
   const activeItemParseError = activeItemObj?.parseError ?? null;
+  const effectiveRecoveryState = activeCorpus
+    ? (activeItemObj?.recoveryState ?? activeRecoveryState)
+    : activeRecoveryState;
+  const recoveryFilename = activeCorpus && activeItemObj ? activeItemObj.tgRelPath : activeFilename;
+  const recoveryBannerKey = effectiveRecoveryState
+    ? `${activeTabId}::${activeCorpus?.activeItemId ?? ''}::${effectiveRecoveryState.originalBytesHash}`
+    : '';
+  const showParseRecoveryBanner = Boolean(
+    effectiveRecoveryState &&
+      !activeItemParseError &&
+      !dismissedRecoveryBannerKeys.has(recoveryBannerKey)
+  );
+  const recoveryBannerQaCount = useMemo(() => {
+    if (!showParseRecoveryBanner) return 0;
+    return scanTextGridQa(activeTg).counts.total;
+  }, [showParseRecoveryBanner, activeTg]);
   const firstOrphanRecovery = !activeCorpus && orphanRecoveryProjects.length > 0
     ? orphanRecoveryProjects[0]
     : null;
+
+  const parseRecoveryBannerNode =
+    showParseRecoveryBanner && effectiveRecoveryState ? (
+      <ParseRecoveryBanner
+        filename={recoveryFilename}
+        recovery={effectiveRecoveryState}
+        qaIssueCount={recoveryBannerQaCount}
+        busy={repairModalBusy || saveGuardBusy}
+        onOpenDetails={() => void handleOpenActiveRecoveryDetails()}
+        onSwitchToEdit={
+          effectiveRecoveryState.readOnlyInspect ? handleSwitchRecoveredToEdit : undefined
+        }
+        onSaveRepairedCopy={() => void handleSaveRepairedCopy(activeTabId)}
+        onOpenQa={() => {
+          const st = useEditorStore.getState();
+          st.setSidebarTab('inspector');
+          st.setSidebarOpen(true);
+        }}
+        onDismiss={() => {
+          if (!recoveryBannerKey) return;
+          setDismissedRecoveryBannerKeys((prev) => {
+            const next = new Set(prev);
+            next.add(recoveryBannerKey);
+            return next;
+          });
+        }}
+      />
+    ) : null;
 
   return (
     <div
@@ -9256,6 +10840,7 @@ export function App() {
               !activeCorpus.writable ? () => void handleExportCorpusZip(activeTabId) : undefined
             }
             exportingZip={exportingCorpusZip}
+            onOpenBatchRepair={() => void handleStartCorpusBatchScan(activeTabId)}
           />
         )}
 
@@ -9362,6 +10947,7 @@ export function App() {
                         </div>
                       </div>
                     )}
+                    {parseRecoveryBannerNode}
                     <CorpusNavBar
                       corpus={activeCorpus}
                       isDirty={isDirty}
@@ -9403,77 +10989,82 @@ export function App() {
                       exportingZip={exportingCorpusZip}
                     />
                   </>
-                ) : firstOrphanRecovery ? (
-                  <div
-                    className="corpus-recovery-banner"
-                    role="status"
-                    aria-live="polite"
-                    aria-label="检测到上次异常退出残留词表"
-                  >
-                    <div className="corpus-recovery-main">
-                      <span className="corpus-recovery-icon" aria-hidden="true">
-                        <UiIcon name="warning" size={14} />
-                      </span>
-                      <div className="corpus-recovery-copy">
-                        <div className="corpus-recovery-title">
-                          检测到词表「{firstOrphanRecovery.projectName}」上次异常退出有{' '}
-                          {Math.max(1, firstOrphanRecovery.draftCount)} 条未保存草稿
+                ) : firstOrphanRecovery || parseRecoveryBannerNode ? (
+                  <>
+                    {firstOrphanRecovery && (
+                      <div
+                        className="corpus-recovery-banner"
+                        role="status"
+                        aria-live="polite"
+                        aria-label="检测到上次异常退出残留词表"
+                      >
+                        <div className="corpus-recovery-main">
+                          <span className="corpus-recovery-icon" aria-hidden="true">
+                            <UiIcon name="warning" size={14} />
+                          </span>
+                          <div className="corpus-recovery-copy">
+                            <div className="corpus-recovery-title">
+                              检测到词表「{firstOrphanRecovery.projectName}」上次异常退出有{' '}
+                              {Math.max(1, firstOrphanRecovery.draftCount)} 条未保存草稿
+                            </div>
+                            <div className="corpus-recovery-sub">
+                              目录：{firstOrphanRecovery.nativeDirPath}
+                            </div>
+                          </div>
                         </div>
-                        <div className="corpus-recovery-sub">
-                          目录：{firstOrphanRecovery.nativeDirPath}
+                        <div className="corpus-recovery-actions">
+                          <button
+                            type="button"
+                            className="compact primary"
+                            onClick={() => {
+                              const dirPath = firstOrphanRecovery.nativeDirPath;
+                              if (!dirPath) return;
+                              void (async () => {
+                                const bridge = getPlatformBridge();
+                                try {
+                                  try {
+                                    const adapter = await openTauriCorpusAdapter(bridge, dirPath);
+                                    if (adapter) {
+                                      await openCorpusWithAdapter(adapter, { rethrowOnError: true });
+                                    }
+                                  } catch {
+                                    const confirmedDir = await bridge.openNativeDirectoryDialog({
+                                      title: `确认原词表文件夹以恢复草稿（${firstOrphanRecovery.projectName}）`,
+                                      defaultPath: dirPath
+                                    });
+                                    if (!confirmedDir) return;
+                                    const fallbackAdapter = await openTauriCorpusAdapter(
+                                      bridge,
+                                      confirmedDir
+                                    );
+                                    if (fallbackAdapter) {
+                                      await openCorpusWithAdapter(fallbackAdapter);
+                                    }
+                                  }
+                                } catch (err) {
+                                  showToast(`打开原目录失败：${String(err)}`, true);
+                                }
+                              })();
+                            }}
+                          >
+                            <span>打开目录并恢复</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="compact"
+                            onClick={() =>
+                              setOrphanRecoveryProjects((prev) =>
+                                prev.filter((p) => p.projectKey !== firstOrphanRecovery.projectKey)
+                              )
+                            }
+                          >
+                            <span>暂不处理</span>
+                          </button>
                         </div>
                       </div>
-                    </div>
-                    <div className="corpus-recovery-actions">
-                      <button
-                        type="button"
-                        className="compact primary"
-                        onClick={() => {
-                          const dirPath = firstOrphanRecovery.nativeDirPath;
-                          if (!dirPath) return;
-                          void (async () => {
-                            const bridge = getPlatformBridge();
-                            try {
-                              try {
-                                const adapter = await openTauriCorpusAdapter(bridge, dirPath);
-                                if (adapter) {
-                                  await openCorpusWithAdapter(adapter, { rethrowOnError: true });
-                                }
-                              } catch {
-                                const confirmedDir = await bridge.openNativeDirectoryDialog({
-                                  title: `确认原词表文件夹以恢复草稿（${firstOrphanRecovery.projectName}）`,
-                                  defaultPath: dirPath
-                                });
-                                if (!confirmedDir) return;
-                                const fallbackAdapter = await openTauriCorpusAdapter(
-                                  bridge,
-                                  confirmedDir
-                                );
-                                if (fallbackAdapter) {
-                                  await openCorpusWithAdapter(fallbackAdapter);
-                                }
-                              }
-                            } catch (err) {
-                              showToast(`打开原目录失败：${String(err)}`, true);
-                            }
-                          })();
-                        }}
-                      >
-                        <span>打开目录并恢复</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="compact"
-                        onClick={() =>
-                          setOrphanRecoveryProjects((prev) =>
-                            prev.filter((p) => p.projectKey !== firstOrphanRecovery.projectKey)
-                          )
-                        }
-                      >
-                        <span>暂不处理</span>
-                      </button>
-                    </div>
-                  </div>
+                    )}
+                    {parseRecoveryBannerNode}
+                  </>
                 ) : undefined
               }
             />
@@ -9734,6 +11325,106 @@ export function App() {
           </div>
         </div>
       )}
+
+      <OpenRepairModal
+        open={Boolean(repairModal)}
+        filename={repairModal?.filename ?? ''}
+        outcome={repairModal?.outcome ?? null}
+        dialogMode={repairModal?.dialogMode ?? 'open'}
+        parseOptions={repairModal?.parseOptions}
+        reparsing={repairModalReparsing}
+        busy={repairModalBusy}
+        onReparse={repairModal?.rawBytes ? handleRepairModalReparse : undefined}
+        onOpenReadOnly={
+          repairModal?.dialogMode === 'open' ? handleRepairModalOpenReadOnly : undefined
+        }
+        onApplyAndOpen={(opts) => void handleRepairModalApply(opts)}
+        onSaveRepairedCopy={
+          repairModal?.dialogMode === 'inspect' && repairModal.target.kind !== 'batch-item'
+            ? () => {
+                const targetTabId = repairModal.target.tabId;
+                setRepairModal(null);
+                void handleSaveRepairedCopy(targetTabId);
+              }
+            : undefined
+        }
+        onCopyText={handleCopyDiagnosticText}
+        onCancel={handleRepairModalCancel}
+      />
+
+      <UnrecoverableFileModal
+        open={Boolean(unrecoverableModal)}
+        filename={unrecoverableModal?.filename ?? ''}
+        fileSizeBytes={unrecoverableModal?.fileSizeBytes}
+        reason={unrecoverableModal?.reason ?? ''}
+        rawHeadBytes={unrecoverableModal?.rawHeadBytes}
+        onCopyText={handleCopyDiagnosticText}
+        onClose={() => setUnrecoverableModal(null)}
+      />
+
+      <RecoverySaveGuardModal
+        open={Boolean(saveGuardModal)}
+        filename={saveGuardModal?.filename ?? ''}
+        filePath={saveGuardModal?.filePath ?? null}
+        recovery={saveGuardModal?.recovery ?? null}
+        canBackupOverwrite={Boolean(saveGuardModal?.canBackupOverwrite)}
+        busy={saveGuardBusy}
+        onCancel={() => {
+          const cur = saveGuardModalRef.current;
+          setSaveGuardModal(null);
+          cur?.resolveAction('cancel');
+        }}
+        onOverwriteDirect={() => {
+          const cur = saveGuardModalRef.current;
+          setSaveGuardModal(null);
+          cur?.resolveAction('direct-overwrite');
+        }}
+        onBackupAndOverwrite={
+          saveGuardModal?.canBackupOverwrite
+            ? () => {
+                const cur = saveGuardModalRef.current;
+                setSaveGuardModal(null);
+                cur?.resolveAction('backup-overwrite');
+              }
+            : undefined
+        }
+        onSaveAsCopy={() => {
+          const cur = saveGuardModalRef.current;
+          setSaveGuardModal(null);
+          cur?.resolveAction('copy');
+        }}
+      />
+
+      <CorpusBatchRepairModal
+        open={Boolean(batchRepairModal?.open)}
+        corpusName={batchRepairModal?.corpusName ?? ''}
+        phase={batchRepairModal?.phase ?? 'idle'}
+        scanProgress={batchRepairModal?.scanProgress}
+        repairProgress={batchRepairModal?.repairProgress}
+        items={batchRepairModal?.items ?? []}
+        backupDirLabel={batchRepairModal?.backupDirLabel}
+        onClose={handleCloseBatchRepairModal}
+        onRescan={
+          batchRepairModal
+            ? () => void handleStartCorpusBatchScan(batchRepairModal.tabId)
+            : undefined
+        }
+        onInspectItem={(item) => void handleInspectBatchRepairItem(item)}
+        onRepairSelected={(ids) => void handleRunCorpusBatchRepair(ids)}
+        onExportMarkdownReport={(md) => {
+          const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.md`;
+          triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), name);
+          showToast(`已导出修复报告：${name}`);
+        }}
+        onExportJsonReport={(json) => {
+          const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.json`;
+          triggerBlobDownload(
+            new Blob([json], { type: 'application/json;charset=utf-8' }),
+            name
+          );
+          showToast(`已导出修复报告：${name}`);
+        }}
+      />
 
       <TabContextMenu
         request={tabCtxMenu}

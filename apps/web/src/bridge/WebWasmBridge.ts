@@ -2,6 +2,7 @@ import {
   initSync,
   engine_info_json,
   parse_praat_to_json,
+  parse_praat_with_recovery_json,
   parse_textgrid_to_json,
   serialize_textgrid_from_json,
   serialize_collection_from_json,
@@ -72,6 +73,9 @@ import type {
   NativeFileFilter,
   NativeFileStat,
   NativeOpenedFile,
+  ParseOptions,
+  ParseOutcome,
+  ParseRepairIssue,
   ParsedDocument,
   PlatformBridge,
   PraatMatch,
@@ -161,19 +165,106 @@ function looksLikeBomlessUtf16(bytes: Uint8Array): boolean {
   return checkWindow(256) || checkWindow(1024);
 }
 
-/**
- * Web-side legacy GB18030/GBK TextGrid normalizer using the browser's native
- * `TextDecoder` (keeping WASM binary overhead at 0 KB).
- *
- * Skips binary Praat files (`ooBinaryFile`), BOM-prefixed UTF-8/UTF-16 files,
- * BOM-less UTF-16 files, valid UTF-8 files, and non-CJK 8-bit encodings
- * (e.g. Western European Windows-1252, which pass through to Rust's Win-1252 fallback).
- */
-function normalizeLegacyTextGridBytes(bytes: Uint8Array): Uint8Array {
-  if (bytes.length < 12) return bytes;
+type WebLegacyEncoding = 'gb18030' | 'shift_jis' | 'big5' | 'euc-kr' | 'windows-1252';
 
-  // Skip binary Praat files ("ooBinaryFile")
-  if (
+interface WebDecodeResult {
+  bytes: Uint8Array;
+  transcoded: boolean;
+  detectedEncoding?: string;
+  encodingConfidence?: number;
+  hadEncodingReplacements?: boolean;
+  forced?: boolean;
+  overrideWasmForcedEncoding?: boolean;
+}
+
+const WEB_LEGACY_CANDIDATES: readonly WebLegacyEncoding[] = [
+  'gb18030',
+  'shift_jis',
+  'big5',
+  'euc-kr',
+  'windows-1252'
+];
+
+const COMMON_SIMPLIFIED_CJK = new Set(
+  '的一是不了在人有我他这个们中来上大为和国地到以说时要就出会可也你对生能而子那得于着下自之年过发后作里用道行所然家种事成方多经么去法学如都同现当没动面起看定天分还进好小部其些主样理心她本前开但因只从想实日军者意无力它与长把机十民第公此已工使情明性知全三又关点正业外将两高间由问很最重并物手应战向头文体政美相见被利什二等产或新己制身果加西斯月话合回特代内信表化老给世位次度门任常先海通教儿原东声提立及比员解水名真论处走义各入几口认条平系气题活尔更别打女变四神总何电数安少报才结反受目太量再感建务做接必场件计管期市直德资命山金指克许统区保至队形社便空决治展马科司五基眼书非则听白却界达光放强即像难且权思王象完设式色路记南品住告类求据程北边死张该交规万取拉格望觉术领共确传师观清今切院让识候带导争运笑飞风步改收根干造言联持组每济车亲极林服快办议往元英士证近失转夫令布复包江音调字词句段语停顿静音辅母韵标京'
+);
+
+const COMMON_TRADITIONAL_CJK = new Set(
+  '體國學語聲調說時會這們來為過發後種經麼現當動開實無長機點業兩高間問最重應戰見產製華話內電數報結愛萬規觀識導運飛車親辦議證轉復書聽寫讀廣東臺灣臺北粵閩客標註音韻詞彙區間層級邊界時間檔選單設定顯示編輯'
+);
+
+const COMMON_HANGUL = new Set(
+  '이다는은가에의를를하한고지도로서수있기사어그아나시보대제정안녕세요감음성조말글한국어자모발화구간층경계시간단문장표기시작끝없것등중전후내외상하좌우소'
+);
+
+const PRAAT_PREFIX_MARKERS = [
+  'ooTextFile',
+  'TextGrid',
+  'IntervalTier',
+  'TextTier',
+  'Collection',
+  'xmin',
+  'xmax',
+  'tiers?',
+  'item [',
+  'item[',
+  '&lt;exists&gt;',
+  'Praat chronological'
+];
+
+const PRAAT_STRUCTURAL_MARKERS = [
+  'ooTextFile',
+  'TextGrid',
+  'IntervalTier',
+  'TextTier',
+  'Collection',
+  'xmin',
+  'xmax',
+  'tiers?',
+  'item [',
+  'intervals [',
+  'points [',
+  'text =',
+  'mark =',
+  'number =',
+  '&lt;exists&gt;'
+];
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let j = 0; j < 8; j++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+/**
+ * Matches `tg_core::recovery::compute_bytes_hash` (`{crc32:08x}{fnv1a64:016x}`)
+ * so `originalBytesHash` is identical across Tauri and Web/WASM even when Web
+ * pre-transcodes legacy CJK encodings before calling WASM.
+ */
+function computeOriginalBytesHash(bytes: Uint8Array): string {
+  let crc = 0xffffffff;
+  let fnv = 0xcbf29ce484222325n;
+  const fnvPrime = 0x100000001b3n;
+  const mask64 = 0xffffffffffffffffn;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    crc = CRC32_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8);
+    fnv = ((fnv ^ BigInt(b)) * fnvPrime) & mask64;
+  }
+  const crcHex = ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
+  const fnvHex = fnv.toString(16).padStart(16, '0');
+  return `${crcHex}${fnvHex}`;
+}
+
+function isBinaryPraatBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 12 &&
     bytes[0] === 0x6f &&
     bytes[1] === 0x6f &&
     bytes[2] === 0x42 &&
@@ -186,51 +277,254 @@ function normalizeLegacyTextGridBytes(bytes: Uint8Array): Uint8Array {
     bytes[9] === 0x69 &&
     bytes[10] === 0x6c &&
     bytes[11] === 0x65
-  ) {
-    return bytes;
-  }
+  );
+}
 
-  // Skip UTF-16BE / UTF-16LE / UTF-8 BOMs
-  if (
-    (bytes[0] === 0xfe && bytes[1] === 0xff) ||
-    (bytes[0] === 0xff && bytes[1] === 0xfe) ||
-    (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
-  ) {
-    return bytes;
+function normalizeForcedCjkEncoding(raw: string): 'gb18030' | 'big5' | 'shift_jis' | 'euc-kr' | null {
+  switch (raw) {
+    case 'gb18030':
+    case 'gbk':
+    case 'gb2312':
+      return 'gb18030';
+    case 'big5':
+      return 'big5';
+    case 'shift_jis':
+    case 'shift-jis':
+    case 'sjis':
+      return 'shift_jis';
+    case 'euc-kr':
+    case 'euckr':
+      return 'euc-kr';
+    default:
+      return null;
   }
+}
 
-  // Skip BOM-less UTF-16 (NUL parity in header)
-  if (looksLikeBomlessUtf16(bytes)) {
-    return bytes;
+function hasPraatMarkersInPrefix(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 4096);
+  let ascii = '';
+  for (let i = 0; i < limit; i++) {
+    const b = bytes[i];
+    ascii += b < 0x80 ? String.fromCharCode(b) : ' ';
   }
+  const lower = ascii.toLowerCase();
+  for (const marker of PRAAT_PREFIX_MARKERS) {
+    if (lower.includes(marker.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
 
-  // Only inspect ASCII-header Praat text files (ooTextFile / Praat chronological)
-  let headerStart = 0;
-  const headerScanLimit = Math.min(bytes.length, 256);
-  while (
-    headerStart < headerScanLimit &&
-    (bytes[headerStart] === 0x20 ||
-      bytes[headerStart] === 0x09 ||
-      bytes[headerStart] === 0x0a ||
-      bytes[headerStart] === 0x0d)
-  ) {
-    headerStart++;
-  }
-  let line1End = Math.min(bytes.length, headerStart + 256);
-  for (let i = headerStart; i < line1End; i++) {
-    if (bytes[i] === 0x0a || bytes[i] === 0x0d) {
-      line1End = i;
+function extractScoringSample(bytes: Uint8Array): Uint8Array {
+  const maxSample = 65536;
+  if (bytes.length <= maxSample) return bytes;
+  let end = maxSample;
+  for (let i = maxSample - 1; i >= maxSample - 4096 && i > 0; i--) {
+    if (bytes[i] === 0x0a) {
+      end = i + 1;
       break;
     }
   }
-  let line1 = '';
-  for (let i = headerStart; i < line1End; i++) {
-    line1 += String.fromCharCode(bytes[i]);
+  return bytes.subarray(0, end);
+}
+
+function scoreLegacyCandidate(
+  enc: WebLegacyEncoding,
+  sample: Uint8Array,
+  rawQuoteCount: number,
+  isolatedHighCount: number,
+  adjacentHighCount: number
+): { enc: WebLegacyEncoding; score: number; replCount: number } {
+  let decoded: string;
+  try {
+    decoded = new TextDecoder(enc, { fatal: false }).decode(sample);
+  } catch {
+    return { enc, score: -1e9, replCount: sample.length };
   }
-  const isPraatTextHeader =
-    line1.includes('ooTextFile') || line1.startsWith('"Praat chronological');
-  if (!isPraatTextHeader) {
-    return bytes;
+
+  let replCount = 0;
+  let ctrlCount = 0;
+  let decodedQuoteCount = 0;
+  let cjkUnified = 0;
+  let cjkExtOrPua = 0;
+  let cjkPunct = 0;
+  let kana = 0;
+  let halfKana = 0;
+  let hangul = 0;
+  let commonSimplifiedHit = 0;
+  let commonTraditionalHit = 0;
+  let commonHangulHit = 0;
+  let latinAccentLetter = 0;
+  let latinSymbolOdd = 0;
+
+  for (const ch of decoded) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (cp === 0x22) {
+      decodedQuoteCount++;
+      continue;
+    }
+    if (cp < 0x80) {
+      if (cp < 0x20 && cp !== 0x09 && cp !== 0x0a && cp !== 0x0d) {
+        ctrlCount++;
+      } else if (cp === 0x7f) {
+        ctrlCount++;
+      }
+      continue;
+    }
+    if (cp === 0xfffd) {
+      replCount++;
+      continue;
+    }
+    if (cp <= 0x9f) {
+      ctrlCount++;
+      continue;
+    }
+    if (cp >= 0x4e00 && cp <= 0x9fff) {
+      cjkUnified++;
+      if (COMMON_SIMPLIFIED_CJK.has(ch)) commonSimplifiedHit++;
+      if (COMMON_TRADITIONAL_CJK.has(ch)) commonTraditionalHit++;
+    } else if (
+      (cp >= 0x3400 && cp <= 0x4dbf) ||
+      (cp >= 0xe000 && cp <= 0xf8ff) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      cp >= 0x20000
+    ) {
+      cjkExtOrPua++;
+    } else if ((cp >= 0x3000 && cp <= 0x303f) || (cp >= 0xff01 && cp <= 0xff60)) {
+      cjkPunct++;
+    } else if (cp >= 0x3040 && cp <= 0x30ff) {
+      kana++;
+    } else if (cp >= 0xff65 && cp <= 0xff9f) {
+      halfKana++;
+    } else if (cp >= 0xac00 && cp <= 0xd7af) {
+      hangul++;
+      if (COMMON_HANGUL.has(ch)) commonHangulHit++;
+    } else if (
+      (cp >= 0x00c0 && cp <= 0x00ff && cp !== 0x00d7 && cp !== 0x00f7) ||
+      cp === 0x0152 ||
+      cp === 0x0153 ||
+      cp === 0x0160 ||
+      cp === 0x0161 ||
+      cp === 0x0178 ||
+      cp === 0x017d ||
+      cp === 0x017e
+    ) {
+      latinAccentLetter++;
+    } else if ((cp >= 0x00a0 && cp <= 0x00bf) || cp === 0x00d7 || cp === 0x00f7) {
+      latinSymbolOdd++;
+    }
+  }
+
+  let praatHits = 0;
+  const lower = decoded.toLowerCase();
+  for (const marker of PRAAT_STRUCTURAL_MARKERS) {
+    if (lower.includes(marker.toLowerCase())) {
+      praatHits++;
+    }
+  }
+
+  let score =
+    praatHits * 4 -
+    replCount * 60 -
+    ctrlCount * 20 -
+    Math.abs(rawQuoteCount - decodedQuoteCount) * 40;
+
+  const onlyIsolatedHighBytes = isolatedHighCount > 0 && adjacentHighCount === 0;
+
+  if (enc === 'gb18030') {
+    score +=
+      cjkUnified * 3 +
+      cjkPunct * 2 +
+      commonSimplifiedHit * 8 -
+      cjkExtOrPua * 4 -
+      kana * 1;
+    if (onlyIsolatedHighBytes) score -= 30;
+  } else if (enc === 'big5') {
+    score +=
+      cjkUnified * 2.8 +
+      cjkPunct * 2 +
+      commonTraditionalHit * 10 +
+      commonSimplifiedHit * 2 -
+      cjkExtOrPua * 5;
+    if (onlyIsolatedHighBytes) score -= 30;
+  } else if (enc === 'shift_jis') {
+    score += kana * 10 + cjkUnified * 2.5 + cjkPunct * 2 - halfKana * 4 - cjkExtOrPua * 4;
+    if (kana === 0 && halfKana > cjkUnified) score -= 25;
+  } else if (enc === 'euc-kr') {
+    score +=
+      hangul * 3 +
+      commonHangulHit * 10 +
+      cjkUnified * 1.5 +
+      cjkPunct * 1.5 -
+      cjkExtOrPua * 4;
+    if (onlyIsolatedHighBytes) score -= 30;
+  } else if (enc === 'windows-1252') {
+    const isolatedLatinMatches =
+      decoded.match(/[A-Za-z][\u00C0-\u00FF]|[\u00C0-\u00FF][A-Za-z]/g)?.length ?? 0;
+    const consecutiveHighMatches = decoded.match(/[\u00A0-\u00FF]{2,}/g)?.length ?? 0;
+    score +=
+      isolatedLatinMatches * 8 +
+      latinAccentLetter * 1.5 -
+      latinSymbolOdd * 4 -
+      consecutiveHighMatches * 6;
+    if (onlyIsolatedHighBytes) score += 20;
+  }
+
+  return { enc, score, replCount };
+}
+
+/**
+ * Web-side multi-encoding detector & transcoder using browser/Node native `TextDecoder`
+ * (keeping WASM binary overhead at 0 KB since wasm32 disables `legacy-cjk-encoding`).
+ *
+ * - Passes binary Praat (`ooBinaryFile`), UTF-16 BOM / BOM-less UTF-16, UTF-8 BOM, and valid UTF-8
+ *   directly to Rust/WASM.
+ * - Handles forced legacy CJK encodings (`gb18030` / `big5` / `shift_jis` / `euc-kr`) by decoding
+ *   in JS and re-encoding to UTF-8 for WASM.
+ * - For non-UTF-8 8-bit Praat files (inspecting the first ~4 KB for Praat markers), scores
+ *   `['gb18030', 'shift_jis', 'big5', 'euc-kr', 'windows-1252']` and transcodes the winner to UTF-8.
+ */
+export function decodePraatBytesForWeb(
+  bytes: Uint8Array,
+  forcedEncoding?: string | null
+): WebDecodeResult {
+  if (bytes.length === 0 || isBinaryPraatBytes(bytes)) {
+    return { bytes, transcoded: false };
+  }
+
+  const trimmedForced = forcedEncoding?.trim().toLowerCase();
+  if (trimmedForced) {
+    const cjkEnc = normalizeForcedCjkEncoding(trimmedForced);
+    if (!cjkEnc) {
+      // utf-8, utf-16le, utf-16be, windows-1252 (and unsupported errors) are handled natively by Rust
+      return { bytes, transcoded: false };
+    }
+    const decoded = new TextDecoder(cjkEnc, { fatal: false }).decode(bytes);
+    const hadEncodingReplacements = decoded.includes('\uFFFD');
+    return {
+      bytes: new TextEncoder().encode(decoded),
+      transcoded: true,
+      detectedEncoding: cjkEnc,
+      encodingConfidence: 1.0,
+      hadEncodingReplacements,
+      forced: true,
+      overrideWasmForcedEncoding: true
+    };
+  }
+
+  // Pass UTF-16BE / UTF-16LE / UTF-8 BOM directly to Rust
+  if (
+    (bytes.length >= 2 &&
+      ((bytes[0] === 0xfe && bytes[1] === 0xff) || (bytes[0] === 0xff && bytes[1] === 0xfe))) ||
+    (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf)
+  ) {
+    return { bytes, transcoded: false };
+  }
+
+  // Pass BOM-less UTF-16 directly to Rust (including lossy recovery for odd-tail / lone surrogates)
+  if (looksLikeBomlessUtf16(bytes)) {
+    return { bytes, transcoded: false };
   }
 
   // Fast path: pure ASCII needs no re-encoding
@@ -242,73 +536,103 @@ function normalizeLegacyTextGridBytes(bytes: Uint8Array): Uint8Array {
     }
   }
   if (!hasHighByte) {
-    return bytes;
+    return { bytes, transcoded: false };
   }
 
-  // Skip valid UTF-8
+  // Valid UTF-8 passes straight to Rust
   try {
     new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-    return bytes;
+    return { bytes, transcoded: false };
   } catch {
-    // Non-UTF-8 8-bit legacy text: test GB18030/GBK heuristic below
+    // Non-UTF-8 8-bit legacy text: inspect first ~4 KB for Praat markers
   }
 
-  // Heuristic check for GB18030/GBK multi-byte pairs vs Western European Win-1252
-  let highHighPairs = 0;
-  let totalGbSeqs = 0;
-  let loneHighBytes = 0;
-  for (let i = 0; i < bytes.length; ) {
-    const b0 = bytes[i];
-    if (b0 < 0x80) {
-      i++;
-      continue;
-    }
-    if (b0 >= 0x81 && b0 <= 0xfe && i + 1 < bytes.length) {
-      const b1 = bytes[i + 1];
-      if (b1 >= 0x40 && b1 <= 0xfe && b1 !== 0x7f) {
-        totalGbSeqs++;
-        if (b0 >= 0xa1 && b1 >= 0xa1) {
-          highHighPairs++;
-        }
-        i += 2;
-        continue;
-      }
-      if (
-        b1 >= 0x30 &&
-        b1 <= 0x39 &&
-        i + 3 < bytes.length &&
-        bytes[i + 2] >= 0x81 &&
-        bytes[i + 2] <= 0xfe &&
-        bytes[i + 3] >= 0x30 &&
-        bytes[i + 3] <= 0x39
-      ) {
-        totalGbSeqs++;
-        i += 4;
-        continue;
-      }
-    }
-    loneHighBytes++;
-    i++;
+  if (!hasPraatMarkersInPrefix(bytes)) {
+    return { bytes, transcoded: false };
   }
 
-  if (
-    loneHighBytes > 0 ||
-    totalGbSeqs === 0 ||
-    highHighPairs === 0 ||
-    highHighPairs * 2 < totalGbSeqs
+  const sample = extractScoringSample(bytes);
+  let rawQuoteCount = 0;
+  let isolatedHighCount = 0;
+  let adjacentHighCount = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const b = sample[i];
+    if (b === 0x22) {
+      rawQuoteCount++;
+    } else if (b >= 0x80) {
+      const prevHigh = i > 0 && sample[i - 1] >= 0x80;
+      const nextHigh = i + 1 < sample.length && sample[i + 1] >= 0x80;
+      if (prevHigh || nextHigh) {
+        adjacentHighCount++;
+      } else {
+        isolatedHighCount++;
+      }
+    }
+  }
+
+  const scored = WEB_LEGACY_CANDIDATES.map((enc) =>
+    scoreLegacyCandidate(enc, sample, rawQuoteCount, isolatedHighCount, adjacentHighCount)
+  ).sort((a, b) => b.score - a.score);
+
+  const winner = scored[0];
+  const runnerUp = scored[1];
+  const decodedFull = new TextDecoder(winner.enc, { fatal: false }).decode(bytes);
+  const hadEncodingReplacements = decodedFull.includes('\uFFFD');
+  const margin = winner.score - (runnerUp ? runnerUp.score : 0);
+
+  let confidence: number;
+  if (hadEncodingReplacements) {
+    confidence = 0.55;
+  } else if (
+    margin >= 10 ||
+    (winner.enc === 'windows-1252' && isolatedHighCount > 0 && adjacentHighCount === 0)
   ) {
-    return bytes;
+    confidence = Number(Math.min(0.96, 0.85 + Math.min(0.11, Math.max(0, margin) / 150)).toFixed(2));
+  } else if (margin >= 4) {
+    confidence = 0.78;
+  } else {
+    confidence = 0.65;
   }
 
-  try {
-    const decoded = new TextDecoder('gb18030', { fatal: true }).decode(bytes);
-    if (!/[\u3400-\u9fff\uf900-\ufaff]/.test(decoded)) {
-      return bytes;
-    }
-    return new TextEncoder().encode(decoded);
-  } catch {
-    return bytes;
-  }
+  return {
+    bytes: new TextEncoder().encode(decodedFull),
+    transcoded: true,
+    detectedEncoding: winner.enc,
+    encodingConfidence: confidence,
+    hadEncodingReplacements,
+    forced: false,
+    overrideWasmForcedEncoding: false
+  };
+}
+
+function buildWebLegacyEncodingIssue(decoded: WebDecodeResult): ParseRepairIssue {
+  const enc = decoded.detectedEncoding || 'windows-1252';
+  const encLabel = enc.toUpperCase();
+  const confidence = decoded.encodingConfidence ?? 0.65;
+  const hadRepl = Boolean(decoded.hadEncodingReplacements);
+  const severity = confidence >= 0.85 && !hadRepl ? 'safeAuto' : 'heuristicLossy';
+  return {
+    id: 'L1_LEGACY_ENCODING#1',
+    code: 'L1_LEGACY_ENCODING',
+    category: 'encoding',
+    severity,
+    summary: decoded.forced
+      ? `已按指定编码 ${encLabel} 重新解码`
+      : `检测到非 UTF-8 历史编码（${encLabel}）`,
+    detail: hadRepl
+      ? `按 ${encLabel} 解码时出现替换字符（U+FFFD），建议在恢复面板中切换编码重试。`
+      : decoded.forced
+        ? `已按指定的 ${encLabel} 编码解码并转为 UTF-8 解析。`
+        : `文件非有效 UTF-8，已自动按 ${encLabel}（置信度 ${Math.round(confidence * 100)}%）解码。`,
+    span: null,
+    tierIndex: null,
+    itemIndex: null,
+    beforeSnippet: null,
+    afterSnippet: null,
+    applied: true,
+    configurableStrategies: ['gb18030', 'big5', 'shift_jis', 'euc-kr', 'windows-1252', 'utf-8'],
+    selectedStrategy: enc
+  };
 }
 
 function warnDesktopOnly(method: string, detail?: string): void {
@@ -388,14 +712,56 @@ export class WebWasmBridge implements PlatformBridge {
 
   async parsePraatFile(bytes: Uint8Array, filename: string): Promise<ParsedDocument> {
     await this.init();
-    const normalized = normalizeLegacyTextGridBytes(bytes);
-    return JSON.parse(parse_praat_to_json(normalized, filename)) as ParsedDocument;
+    const decoded = decodePraatBytesForWeb(bytes);
+    return JSON.parse(parse_praat_to_json(decoded.bytes, filename)) as ParsedDocument;
+  }
+
+  async parsePraatFileWithRecovery(
+    bytes: Uint8Array,
+    filename?: string,
+    options?: ParseOptions
+  ): Promise<ParseOutcome> {
+    await this.init();
+    const decoded = decodePraatBytesForWeb(bytes, options?.forcedEncoding);
+    const effectiveOptions: ParseOptions = decoded.overrideWasmForcedEncoding
+      ? { ...(options ?? {}), forcedEncoding: 'utf-8' }
+      : (options ?? {});
+    const outcome = JSON.parse(
+      parse_praat_with_recovery_json(
+        decoded.bytes,
+        filename ?? undefined,
+        JSON.stringify(effectiveOptions)
+      )
+    ) as ParseOutcome;
+
+    if (decoded.transcoded) {
+      outcome.detectedEncoding = decoded.detectedEncoding ?? outcome.detectedEncoding;
+      outcome.encodingConfidence = decoded.encodingConfidence ?? outcome.encodingConfidence;
+      outcome.hadEncodingReplacements =
+        outcome.hadEncodingReplacements || Boolean(decoded.hadEncodingReplacements);
+      outcome.originalBytesHash = computeOriginalBytesHash(bytes);
+
+      const hasLegacyEncodingIssue = outcome.issues.some((i) => i.code === 'L1_LEGACY_ENCODING');
+      if (!hasLegacyEncodingIssue) {
+        const encodingIssue = buildWebLegacyEncodingIssue(decoded);
+        outcome.issues = [encodingIssue, ...outcome.issues];
+        if (encodingIssue.severity === 'heuristicLossy') {
+          outcome.mode = 'repaired';
+        } else if (outcome.mode === 'strict') {
+          outcome.mode = 'compatible';
+        }
+      } else if (outcome.mode === 'strict') {
+        outcome.mode = outcome.hadEncodingReplacements ? 'repaired' : 'compatible';
+      }
+    }
+
+    return outcome;
   }
 
   async parseTextGrid(bytes: Uint8Array): Promise<TextGrid> {
     await this.init();
-    const normalized = normalizeLegacyTextGridBytes(bytes);
-    return JSON.parse(parse_textgrid_to_json(normalized)) as TextGrid;
+    const decoded = decodePraatBytesForWeb(bytes);
+    return JSON.parse(parse_textgrid_to_json(decoded.bytes)) as TextGrid;
   }
 
   async serializeTextGrid(tg: TextGrid, format: TextGridFormat): Promise<Uint8Array> {
@@ -871,6 +1237,18 @@ export class WebWasmBridge implements PlatformBridge {
   async writeNativeFileAtomic(_path: string, _bytes: Uint8Array): Promise<boolean> {
     warnDesktopOnly('writeNativeFileAtomic');
     return false;
+  }
+
+  /**
+   * Desktop-only: backs up an existing native file and atomically overwrites it.
+   * Web/WASM returns `null` (no direct OS filesystem access).
+   */
+  async backupAndWriteNativeFileAtomic(
+    _filePath: string,
+    _bytes: Uint8Array
+  ): Promise<{ backupPath: string } | null> {
+    warnDesktopOnly('backupAndWriteNativeFileAtomic');
+    return null;
   }
 
   /**

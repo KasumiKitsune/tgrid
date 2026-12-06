@@ -1300,6 +1300,32 @@ struct ParsePraatMeta {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ParsePraatRecoveryMeta {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    options: Option<tg_core::ParseOptions>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsePraatRecoveryJsonArgs {
+    bytes: Vec<u8>,
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    options: Option<tg_core::ParseOptions>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupWriteLocalFileJsonArgs {
+    path: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ZipEntryMeta {
     name: String,
     len: usize,
@@ -1436,6 +1462,36 @@ async fn parse_praat_bytes(request: tauri::ipc::Request<'_>) -> Result<ParsedDoc
     })
     .await
     .map_err(|e| format!("parse worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn parse_praat_bytes_with_recovery(
+    request: tauri::ipc::Request<'_>,
+) -> Result<tg_core::ParseOutcome, String> {
+    let (bytes, filename, options) = match request.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => {
+            let (meta, payload) = unpack_binary_frame_raw::<ParsePraatRecoveryMeta>(raw)?;
+            (
+                payload.to_vec(),
+                meta.filename.unwrap_or_default(),
+                meta.options.unwrap_or_default(),
+            )
+        }
+        tauri::ipc::InvokeBody::Json(val) => {
+            let args: ParsePraatRecoveryJsonArgs = serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid parse_praat_bytes_with_recovery args: {e}"))?;
+            (
+                args.bytes,
+                args.filename.unwrap_or_default(),
+                args.options.unwrap_or_default(),
+            )
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_core::parse_praat_with_recovery(&bytes, &filename, &options).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("recovery parse worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -2771,30 +2827,33 @@ async fn write_local_file(request: tauri::ipc::Request<'_>) -> Result<(), String
         .map_err(|e| format!("file write worker panicked: {e}"))?
 }
 
-fn write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Result<(), String> {
+fn atomic_write_to_resolved_path(
+    target: &Path,
+    display_path: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
     use std::io::Write;
     use std::time::Duration;
 
-    let target = path_scope().resolve_for_write(&path)?;
     let parent = target
         .parent()
-        .ok_or_else(|| format!("写入目标缺少父目录: {path}"))?;
+        .ok_or_else(|| format!("写入目标缺少父目录: {display_path}"))?;
 
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| format!("无法创建临时文件 {}: {e}", target.display()))?;
-    tmp.write_all(&bytes)
+    tmp.write_all(bytes)
         .and_then(|_| tmp.flush())
-        .map_err(|e| format!("无法写入临时文件 {path}: {e}"))?;
+        .map_err(|e| format!("无法写入临时文件 {display_path}: {e}"))?;
     let _ = tmp.as_file().sync_all();
 
     let retry_delays = [15u64, 40, 90];
     let mut attempt = 0usize;
     loop {
-        match tmp.persist(&target) {
+        match tmp.persist(target) {
             Ok(_) => return Ok(()),
             Err(err) => {
                 if attempt >= retry_delays.len() {
-                    return Err(format!("无法保存文件 {path}: {}", err.error));
+                    return Err(format!("无法保存文件 {display_path}: {}", err.error));
                 }
                 tmp = err.file;
                 std::thread::sleep(Duration::from_millis(retry_delays[attempt]));
@@ -2802,6 +2861,82 @@ fn write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Result<(), Stri
             }
         }
     }
+}
+
+fn format_utc_timestamp_compact() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}-{hour:02}{min:02}{sec:02}")
+}
+
+fn choose_safe_backup_path(target: &Path) -> Result<PathBuf, String> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("目标文件缺少父目录: {}", target.display()))?;
+    let orig_name = target
+        .file_name()
+        .ok_or_else(|| format!("无效文件名: {}", target.display()))?
+        .to_string_lossy();
+
+    let first = parent.join(format!("{orig_name}.bak"));
+    if std::fs::symlink_metadata(&first).is_err() {
+        return Ok(first);
+    }
+    let ts = format_utc_timestamp_compact();
+    let second = parent.join(format!("{orig_name}.{ts}.bak"));
+    if std::fs::symlink_metadata(&second).is_err() {
+        return Ok(second);
+    }
+    for n in 1..=999u32 {
+        let cand = parent.join(format!("{orig_name}.{ts}-{n}.bak"));
+        if std::fs::symlink_metadata(&cand).is_err() {
+            return Ok(cand);
+        }
+    }
+    Err("无法生成唯一备份文件名".to_string())
+}
+
+fn write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    let target = path_scope().resolve_for_write(&path)?;
+    atomic_write_to_resolved_path(&target, &path, &bytes)
+}
+
+fn backup_and_write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Result<String, String> {
+    let target = path_scope().resolve_for_write(&path)?;
+    let mut backup_display = String::new();
+
+    if std::fs::symlink_metadata(&target).is_ok() && target.is_file() {
+        let orig_bytes =
+            std::fs::read(&target).map_err(|e| format!("无法读取原文件用于备份 {path}: {e}"))?;
+        let backup_path = choose_safe_backup_path(&target)?;
+        let backup_str = strip_windows_verbatim(&backup_path)
+            .to_string_lossy()
+            .into_owned();
+        atomic_write_to_resolved_path(&backup_path, &backup_str, &orig_bytes)?;
+        path_scope().allow_companion_in_same_dir(&backup_path);
+        backup_display = backup_str;
+    }
+
+    atomic_write_to_resolved_path(&target, &path, &bytes)?;
+    Ok(backup_display)
 }
 
 #[tauri::command]
@@ -2812,6 +2947,28 @@ async fn write_local_file_atomic(request: tauri::ipc::Request<'_>) -> Result<(),
     tauri::async_runtime::spawn_blocking(move || write_local_file_atomic_impl(path, bytes))
         .await
         .map_err(|e| format!("atomic file write worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn backup_and_write_local_file_atomic(
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let (path, bytes) = match request.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => {
+            let (meta, payload) = unpack_binary_frame_raw::<WriteLocalFileMeta>(raw)?;
+            (meta.path, payload.to_vec())
+        }
+        tauri::ipc::InvokeBody::Json(val) => {
+            let args: BackupWriteLocalFileJsonArgs = serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid backup_and_write_local_file_atomic args: {e}"))?;
+            (args.path, args.bytes)
+        }
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        backup_and_write_local_file_atomic_impl(path, bytes)
+    })
+    .await
+    .map_err(|e| format!("backup and atomic write worker panicked: {e}"))?
 }
 
 fn companion_audio_ext_priority(ext: &str) -> Option<u8> {
@@ -3402,6 +3559,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             engine_info,
             parse_praat_bytes,
+            parse_praat_bytes_with_recovery,
             parse_textgrid_bytes,
             serialize_textgrid,
             serialize_collection,
@@ -3453,6 +3611,7 @@ pub fn run() {
             read_local_file_if_exists,
             write_local_file,
             write_local_file_atomic,
+            backup_and_write_local_file_atomic,
             find_companion_audio,
             reveal_in_explorer,
             sync_managed_plugin_dir,
@@ -3977,5 +4136,64 @@ mod tests {
             strip_windows_verbatim_str(r"\\?\unc\server\share\示例.textgrid").as_deref(),
             Some(r"\\server\share\示例.textgrid")
         );
+    }
+
+    #[test]
+    fn backup_and_write_atomic_works_on_single_file_cjk_scope_without_overwriting_existing_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "tgrid_backup_atomic_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Multibyte CJK filename (exact 15-byte boundary case!)
+        let target = dir.join("示例.textgrid");
+        let unauthorized_sibling = dir.join("其他机密.textgrid");
+        std::fs::write(&target, b"ORIGINAL_V1_BYTES").unwrap();
+        std::fs::write(&unauthorized_sibling, b"DO_NOT_TOUCH").unwrap();
+
+        // Authorize ONLY the single file `示例.textgrid` (never the parent directory)
+        path_scope().allow_trusted_file(&target).unwrap();
+
+        // Unauthorized sibling MUST be rejected
+        assert!(backup_and_write_local_file_atomic_impl(
+            unauthorized_sibling.to_string_lossy().into_owned(),
+            b"HACKED".to_vec()
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&unauthorized_sibling).unwrap(), b"DO_NOT_TOUCH");
+
+        // 1st backup+write creates `示例.textgrid.bak` and atomically writes V2
+        let bak1 = backup_and_write_local_file_atomic_impl(
+            target.to_string_lossy().into_owned(),
+            b"REPAIRED_V2_BYTES".to_vec(),
+        )
+        .unwrap();
+        assert!(
+            bak1.ends_with("示例.textgrid.bak"),
+            "expected .bak sibling path, got: {bak1}"
+        );
+        assert_eq!(std::fs::read(&bak1).unwrap(), b"ORIGINAL_V1_BYTES");
+        assert_eq!(std::fs::read(&target).unwrap(), b"REPAIRED_V2_BYTES");
+        // Backup file should be readable via PathScope (companion authorized)
+        assert_eq!(read_local_file_impl(bak1.clone()).unwrap(), b"ORIGINAL_V1_BYTES");
+
+        // 2nd backup+write MUST NOT overwrite `示例.textgrid.bak`; creates timestamped `.YYYYMMDD-HHMMSS.bak`
+        let bak2 = backup_and_write_local_file_atomic_impl(
+            target.to_string_lossy().into_owned(),
+            b"REPAIRED_V3_BYTES".to_vec(),
+        )
+        .unwrap();
+        assert_ne!(bak2, bak1);
+        assert!(
+            bak2.contains("示例.textgrid.") && bak2.ends_with(".bak"),
+            "expected timestamped backup path, got: {bak2}"
+        );
+        assert_eq!(std::fs::read(&bak1).unwrap(), b"ORIGINAL_V1_BYTES");
+        assert_eq!(std::fs::read(&bak2).unwrap(), b"REPAIRED_V2_BYTES");
+        assert_eq!(std::fs::read(&target).unwrap(), b"REPAIRED_V3_BYTES");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

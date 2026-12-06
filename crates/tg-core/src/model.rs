@@ -100,6 +100,116 @@ pub struct ParsedDocument {
     pub items: Vec<CollectionItem>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ParseMode {
+    Strict,
+    Compatible,
+    Repaired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepairSeverity {
+    SafeAuto,
+    Reviewable,
+    HeuristicLossy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepairCategory {
+    Encoding,
+    Hygiene,
+    Syntax,
+    Semantic,
+    Container,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceSpan {
+    pub line_start: usize,
+    pub line_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub col_start: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseRepairIssue {
+    pub id: String,
+    pub code: String,
+    pub category: RepairCategory,
+    pub severity: RepairSeverity,
+    pub summary: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<SourceSpan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_snippet: Option<String>,
+    pub applied: bool,
+    #[serde(default)]
+    pub configurable_strategies: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_strategy: Option<String>,
+}
+
+fn default_allow_recovery() -> bool {
+    true
+}
+
+fn default_include_snippets() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseOptions {
+    #[serde(default = "default_allow_recovery")]
+    pub allow_recovery: bool,
+    #[serde(default)]
+    pub forced_encoding: Option<String>,
+    #[serde(default)]
+    pub disabled_issue_ids: Vec<String>,
+    #[serde(default)]
+    pub strategy_overrides: std::collections::HashMap<String, String>,
+    #[serde(default = "default_include_snippets")]
+    pub include_snippets: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            allow_recovery: true,
+            forced_encoding: None,
+            disabled_issue_ids: Vec::new(),
+            strategy_overrides: std::collections::HashMap::new(),
+            include_snippets: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParseOutcome {
+    pub document: ParsedDocument,
+    pub mode: ParseMode,
+    pub detected_encoding: String,
+    pub encoding_confidence: f32,
+    pub had_encoding_replacements: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_error: Option<String>,
+    pub issues: Vec<ParseRepairIssue>,
+    pub original_bytes_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
