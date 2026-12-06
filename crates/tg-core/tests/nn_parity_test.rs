@@ -1,12 +1,32 @@
 use std::path::Path;
+use std::sync::Once;
 use tg_core::acoustic_split::{AcousticClass, AcousticSplitInput, SplitGranularity};
 use tg_core::nn::{
     align_split_boundaries_hybrid, builtin_seg2_net, builtin_vad2_net,
     detect_speech_segments_vad_v2, extract_acoustic_snap_peaks, extract_features,
-    extract_features_v2, prescan_global_energy_profile, snap_boundary_to_acoustic_edge,
-    AcousticSnapKind, GlobalEnergyProfile, MicroSegNet, TgnnError, VadNetV2, VadParams,
-    FEATURE_DIM_V2, TGNN_ARCH_SEG_V2, TGNN_ARCH_VAD_V2, TGNN_TOTAL_BYTES, TGNN_VERSION_V2,
+    extract_features_v2, prescan_global_energy_profile, register_builtin_seg2_weights,
+    register_builtin_vad1_weights, snap_boundary_to_acoustic_edge, AcousticSnapKind,
+    GlobalEnergyProfile, MicroSegNet, TgnnError, VadNetV2, VadParams, FEATURE_DIM_V2,
+    TGNN_ARCH_SEG_V2, TGNN_ARCH_VAD_V2, TGNN_TOTAL_BYTES, TGNN_VERSION_V2,
 };
+
+fn ensure_builtin_weights_registered() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let seg_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/nn/weights/tgrid-seg-2.0.tgnn"
+        ))
+        .expect("read tgrid-seg-2.0.tgnn");
+        let vad_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/nn/weights/tgrid-vad-1.0.tgnn"
+        ))
+        .expect("read tgrid-vad-1.0.tgnn");
+        register_builtin_seg2_weights(&seg_bytes).expect("register builtin seg2 weights");
+        register_builtin_vad1_weights(&vad_bytes).expect("register builtin vad1 weights");
+    });
+}
 
 fn read_u16_le(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
@@ -237,6 +257,7 @@ fn test_hybrid_split_safety_invariants() {
 
 #[test]
 fn test_builtin_acouseg_singleton_and_snap_apis() {
+    ensure_builtin_weights_registered();
     // 1. Built-in TGrid-Seg 2.0 singleton loads cleanly and matches expected architecture
     let net_a = builtin_seg2_net();
     let net_b = builtin_seg2_net();
@@ -512,6 +533,7 @@ fn test_vad_v2_python_vs_rust_numerical_parity_golden() {
 
 #[test]
 fn test_builtin_vad2_singleton_and_zero_fp_invariants() {
+    ensure_builtin_weights_registered();
     let a = builtin_vad2_net();
     let b = builtin_vad2_net();
     assert!(std::ptr::eq(a, b), "builtin_vad2_net must be a singleton");

@@ -27,22 +27,73 @@ export const FONT_TICK = `10.5px ${MONO_FONT_STACK}`;
 export const FONT_PT = `11.5px ${IPA_FONT_STACK}`;
 
 let measureCtx: CanvasRenderingContext2D | null = null;
+let lastMeasureFont = '';
+const MEASURE_CACHE_MAX = 8192;
+const measureWidthCache = new Map<string, number>();
+const monoCharWidthCache = new Map<string, number>();
+const LAYOUT_RICH_CACHE_MAX = 4096;
+const layoutRichTextCache = new Map<string, RichTextLayout>();
+let trigraphCacheVersion = 0;
+
 function getMeasureCtx(): CanvasRenderingContext2D | null {
   if (!measureCtx && typeof document !== 'undefined') {
     measureCtx = document.createElement('canvas').getContext('2d');
+    lastMeasureFont = '';
   }
   return measureCtx;
 }
 
 export function resetFontMeasureCache(): void {
   measureCtx = null;
+  lastMeasureFont = '';
+  measureWidthCache.clear();
+  monoCharWidthCache.clear();
+  layoutRichTextCache.clear();
 }
 
+const MONO_NUMERIC_RE = /^[0-9.\-+:]+$/;
+
 export function measurePx(text: string, font: string): number {
+  if (!text) return 0;
   const ctx = getMeasureCtx();
   if (!ctx) return text.length * 7;
-  ctx.font = font;
-  return ctx.measureText(text).width;
+
+  // Fast-path for monospace numeric timestamps / durations (turns 5,000 tick measures into 1!)
+  if (font.includes(MONO_FONT_STACK) && MONO_NUMERIC_RE.test(text)) {
+    let charW = monoCharWidthCache.get(font);
+    if (charW === undefined) {
+      if (lastMeasureFont !== font) {
+        ctx.font = font;
+        lastMeasureFont = font;
+      }
+      charW = ctx.measureText('0123456789').width / 10;
+      monoCharWidthCache.set(font, charW);
+    }
+    return text.length * charW;
+  }
+
+  const key = `${font}\0${text}`;
+  const cached = measureWidthCache.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  if (lastMeasureFont !== font) {
+    ctx.font = font;
+    lastMeasureFont = font;
+  }
+  const w = ctx.measureText(text).width;
+  if (measureWidthCache.size >= MEASURE_CACHE_MAX) {
+    // Evict oldest ~10% in one sweep for O(1) amortized LRU without per-hit map churn
+    const evictTarget = MEASURE_CACHE_MAX >>> 3;
+    let removed = 0;
+    for (const k of measureWidthCache.keys()) {
+      measureWidthCache.delete(k);
+      if (++removed >= evictTarget) break;
+    }
+  }
+  measureWidthCache.set(key, w);
+  return w;
 }
 
 export function formatPraatDouble(val: number): string {
@@ -98,7 +149,24 @@ export function buildDisplayTickStrings(
  * Synchronous Praat trigraph decode cache populated by Rust `tg-core` via PlatformBridge.
  * Guarantees 100% Rust single-source-of-truth across both Tauri IPC and WASM.
  */
+const TRIGRAPH_CACHE_MAX = 4096;
 const trigraphDecodeCache = new Map<string, string | null>();
+
+function setTrigraphCacheEntry(key: string, val: string | null): void {
+  if (trigraphDecodeCache.has(key)) {
+    const prev = trigraphDecodeCache.get(key);
+    trigraphDecodeCache.delete(key);
+    trigraphDecodeCache.set(key, val);
+    if (prev !== val) trigraphCacheVersion++;
+    return;
+  }
+  if (trigraphDecodeCache.size >= TRIGRAPH_CACHE_MAX) {
+    const oldest = trigraphDecodeCache.keys().next().value;
+    if (oldest !== undefined) trigraphDecodeCache.delete(oldest);
+  }
+  trigraphDecodeCache.set(key, val);
+  trigraphCacheVersion++;
+}
 
 export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge): Promise<void> {
   const pending = new Set<string>();
@@ -121,7 +189,7 @@ export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge
   await Promise.all(
     Array.from(pending).map(async (s) => {
       const res = await bridge.decodePraatTrigraphs(s);
-      trigraphDecodeCache.set(s, res.changed ? res.text : null);
+      setTrigraphCacheEntry(s, res.changed ? res.text : null);
     })
   );
 }
@@ -129,7 +197,7 @@ export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge
 export async function primeTrigraphString(str: string, bridge: PlatformBridge): Promise<void> {
   if (!str.includes('\\') || trigraphDecodeCache.has(str)) return;
   const res = await bridge.decodePraatTrigraphs(str);
-  trigraphDecodeCache.set(str, res.changed ? res.text : null);
+  setTrigraphCacheEntry(str, res.changed ? res.text : null);
 }
 
 export function decodeTrigraphGlossSync(str: string): string | null {
@@ -341,11 +409,24 @@ function truncateGlossLine(text: string, maxWidth: number, font: string, isRaw: 
   if (measureGlossPx(text, font) <= maxWidth) return text;
   const atoms = splitGlossAtoms(text, isRaw);
   const ell = '…';
-  while (atoms.length > 1 && measureGlossPx(atoms.join('') + ell, font) > maxWidth) {
-    atoms.pop();
+  if (atoms.length <= 1) {
+    const cand = (atoms[0] ?? '') + ell;
+    return measureGlossPx(cand, font) <= maxWidth ? cand : ell;
   }
-  const cand = atoms.join('') + ell;
-  return measureGlossPx(cand, font) <= maxWidth ? cand : ell;
+  let lo = 1;
+  let hi = atoms.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cand = atoms.slice(0, mid).join('') + ell;
+    if (measureGlossPx(cand, font) <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best > 0 ? atoms.slice(0, best).join('') + ell : ell;
 }
 
 function wrapGlossText(
@@ -425,6 +506,18 @@ function wrapGlossText(
   return { lines, maxLineW };
 }
 
+const EMPTY_RICH_LAYOUT: RichTextLayout = {
+  lines: [],
+  width: 0,
+  height: 0,
+  lineH: 17,
+  gloss: null,
+  glossLines: [],
+  glossLineH: 15,
+  glossH: 0,
+  glossIsRaw: false
+};
+
 export function layoutRichText(
   str: string,
   maxWidth: number,
@@ -433,21 +526,19 @@ export function layoutRichText(
   richOpts: RichLayoutOptions | null = null
 ): RichTextLayout {
   if (str === '') {
-    return {
-      lines: [],
-      width: 0,
-      height: 0,
-      lineH: 17,
-      gloss: null,
-      glossLines: [],
-      glossLineH: 15,
-      glossH: 0,
-      glossIsRaw: false
-    };
+    return EMPTY_RICH_LAYOUT;
   }
   const hideMeta = Boolean(richOpts?.hideMetaSymbols);
   const trigraphMode = richOpts?.trigraphMode ?? null;
   const fontScale = richOpts?.fontScale || 1;
+  const optFontFam = richOpts?.fontFamily || '';
+  const hasSlash = str.indexOf('\\') !== -1;
+  const widthKey = !maxWidth || maxWidth <= 0 ? 0 : Math.round(maxWidth * 4);
+  const cacheKey = `${str}\0${widthKey}\0${font}\0${mode}\0${hideMeta ? 1 : 0}\0${trigraphMode ?? ''}\0${fontScale}\0${optFontFam}\0${hasSlash ? trigraphCacheVersion : 0}`;
+  const cachedLayout = layoutRichTextCache.get(cacheKey);
+  if (cachedLayout) {
+    return cachedLayout;
+  }
   const decoded = decodeTrigraphGlossSync(str);
   const cleanDecoded = decoded ? stripInvalidXmlChars(decoded) : null;
   const cleanRawForGloss = stripInvalidXmlChars(str);
@@ -497,6 +588,8 @@ export function layoutRichText(
     }
 
     let curTokens: RichToken[] = [];
+    let curPrefixW = 0; // sum of widths of tokens before trailing plain-text run
+    let curTrailingText = ''; // coalesced trailing 'text' tokens
     const wrapPrefixW = hideMeta ? 0 : tokenWidth({ kind: 'wrap', str: '↪' }, font, fontScale);
     const spaceUpgradeExtra = hideMeta
       ? 0
@@ -506,6 +599,49 @@ export function layoutRichText(
             tokenWidth({ kind: 'text', str: ' ' }, font, fontScale)
         );
 
+    const resetLineAccum = (initial: RichToken[]) => {
+      curTokens = initial;
+      curPrefixW = 0;
+      curTrailingText = '';
+      for (let k = 0; k < initial.length; k++) {
+        const t = initial[k];
+        if (t.kind === 'text') {
+          curTrailingText += t.str;
+        } else {
+          if (curTrailingText) {
+            curPrefixW += measurePx(curTrailingText, font) * 1.04;
+            curTrailingText = '';
+          }
+          curPrefixW += tokenWidth(t, font, fontScale);
+        }
+      }
+    };
+
+    const appendTok = (t: RichToken) => {
+      curTokens.push(t);
+      if (t.kind === 'text') {
+        curTrailingText += t.str;
+      } else {
+        if (curTrailingText) {
+          curPrefixW += measurePx(curTrailingText, font) * 1.04;
+          curTrailingText = '';
+        }
+        curPrefixW += tokenWidth(t, font, fontScale);
+      }
+    };
+
+    const measureWithExtra = (t: RichToken): number => {
+      if (t.kind === 'text') {
+        const run = curTrailingText + t.str;
+        return curPrefixW + (run ? measurePx(run, font) * 1.04 : 0);
+      }
+      const trailW = curTrailingText ? measurePx(curTrailingText, font) * 1.04 : 0;
+      return curPrefixW + trailW + tokenWidth(t, font, fontScale);
+    };
+
+    const curLineWidth = (): number =>
+      curPrefixW + (curTrailingText ? measurePx(curTrailingText, font) * 1.04 : 0);
+
     const pushLine = () => {
       if (
         !hideMeta &&
@@ -514,15 +650,20 @@ export function layoutRichText(
         curTokens[curTokens.length - 1].str === ' '
       ) {
         curTokens[curTokens.length - 1] = { kind: 'space-meta', str: '␣' };
+        visualLines.push({
+          tokens: curTokens,
+          width: measureTokensWidth(curTokens, font, fontScale)
+        });
+        return;
       }
       visualLines.push({
         tokens: curTokens,
-        width: measureTokensWidth(curTokens, font, fontScale)
+        width: curLineWidth()
       });
     };
 
     for (const tok of tokens) {
-      const candW = measureTokensWidth([...curTokens, tok], font, fontScale);
+      const candW = measureWithExtra(tok);
       const tailExtra =
         !hideMeta &&
         curTokens.length > 0 &&
@@ -540,47 +681,68 @@ export function layoutRichText(
         ) {
           const atoms = splitTextAtoms(tok.str, true);
           if (atoms.length > 1) {
-            let piece = '';
-            for (const atom of atoms) {
-              const nextPiece = piece + atom;
-              const testTokens = [...curTokens, { kind: 'text' as const, str: nextPiece }];
-              const testW = measureTokensWidth(testTokens, font, fontScale);
+            let ai = 0;
+            while (ai < atoms.length) {
               const pieceTailExtra =
-                piece === '' &&
                 !hideMeta &&
                 curTokens.length > 0 &&
                 curTokens[curTokens.length - 1].kind === 'text' &&
                 curTokens[curTokens.length - 1].str === ' '
                   ? spaceUpgradeExtra
                   : 0;
-              if (testW + pieceTailExtra > maxWidth && (curTokens.length > 0 || piece.length > 0)) {
-                if (piece) {
-                  curTokens.push({ kind: 'text', str: piece });
-                  piece = '';
+              // Binary search longest prefix atoms[ai..end) that fits on current line
+              let lo = ai + 1;
+              let hi = atoms.length;
+              let best = ai;
+              while (lo <= hi) {
+                const mid = (lo + hi) >> 1;
+                const slice = atoms.slice(ai, mid).join('');
+                const testW =
+                  curPrefixW + measurePx(curTrailingText + slice, font) * 1.04;
+                if (testW + pieceTailExtra <= maxWidth) {
+                  best = mid;
+                  lo = mid + 1;
+                } else {
+                  hi = mid - 1;
                 }
-                pushLine();
-                curTokens = hideMeta ? [] : [{ kind: 'wrap', str: '↪' }];
               }
-              piece += atom;
+              if (best === ai) {
+                const hasContentOnLine =
+                  curTokens.length > 1 ||
+                  (curTokens.length === 1 && curTokens[0].kind !== 'wrap');
+                if (hasContentOnLine) {
+                  pushLine();
+                  resetLineAccum(hideMeta ? [] : [{ kind: 'wrap', str: '↪' }]);
+                  continue;
+                }
+                // Force at least 1 atom on a fresh (or wrap-prefix-only) line to guarantee progress
+                best = ai + 1;
+              }
+              const piece = atoms.slice(ai, best).join('');
+              appendTok({ kind: 'text', str: piece });
+              ai = best;
+              if (ai < atoms.length) {
+                pushLine();
+                resetLineAccum(hideMeta ? [] : [{ kind: 'wrap', str: '↪' }]);
+              }
             }
-            if (piece) curTokens.push({ kind: 'text', str: piece });
             continue;
           }
         }
         if (curTokens.length > 0) {
           pushLine();
-          curTokens = hideMeta ? [tok] : [{ kind: 'wrap', str: '↪' }, tok];
+          resetLineAccum(hideMeta ? [tok] : [{ kind: 'wrap', str: '↪' }, tok]);
         } else {
-          curTokens.push(tok);
+          appendTok(tok);
         }
       } else {
-        curTokens.push(tok);
+        appendTok(tok);
       }
     }
     if (curTokens.length > 0) {
       visualLines.push({
         tokens: curTokens,
-        width: measureTokensWidth(curTokens, font, fontScale)
+        width: curLineWidth()
       });
     }
   }
@@ -601,7 +763,7 @@ export function layoutRichText(
     visualLines.reduce((m, l) => Math.max(m, l.width), 0),
     glossWrap.maxLineW
   );
-  return {
+  const result: RichTextLayout = {
     lines: visualLines,
     width,
     height: visualLines.length * lineH + glossH,
@@ -612,4 +774,14 @@ export function layoutRichText(
     glossH,
     glossIsRaw
   };
+  if (layoutRichTextCache.size >= LAYOUT_RICH_CACHE_MAX) {
+    const evictTarget = LAYOUT_RICH_CACHE_MAX >>> 3;
+    let removed = 0;
+    for (const k of layoutRichTextCache.keys()) {
+      layoutRichTextCache.delete(k);
+      if (++removed >= evictTarget) break;
+    }
+  }
+  layoutRichTextCache.set(cacheKey, result);
+  return result;
 }

@@ -466,8 +466,7 @@ function tryParseInlinePinyinWord(word) {
         return null;
     return { normalized, syllables: syls };
 }
-function tokenizeMixedText(text, digitMode) {
-    const chars = Array.from(text);
+function tokenizeMixedText(text, digitMode, chars = Array.from(text)) {
     const chunks = [];
     const pushHanzi = (item) => {
         const last = chunks[chunks.length - 1];
@@ -681,12 +680,11 @@ function tokenizeMixedText(text, digitMode) {
 // ---------------------------------------------------------------------------
 // Erhua Word-Aware Detection
 // ---------------------------------------------------------------------------
-function shouldMergeErhuaAt(chars, wordIds, posInWords, wordLengths, idx) {
+function shouldMergeErhuaAt(chars, normChars, wordIds, posInWords, wordLengths, idx) {
     if (idx <= 0 || !isErChar(chars[idx]))
         return false;
     if (isErChar(chars[idx - 1]))
         return false;
-    const normChars = chars.map(normalizeErChar);
     // 儿 starting a multi-char lexical word (儿童, 儿子, 儿歌, 儿科...)
     if (posInWords[idx] === 0 && wordLengths[idx] >= 2)
         return false;
@@ -792,22 +790,38 @@ export function parseCustomDictWithDiagnostics(raw) {
     }
     return { dict, errors };
 }
+const EMPTY_COMPILED_DICT = {
+    sig: '',
+    byFirstChar: new Map(),
+    size: 0
+};
 const compiledCustomDictCache = new WeakMap();
 function compileCustomDict(customDict) {
     if (!customDict || typeof customDict !== 'object')
-        return [];
-    const rawEntries = Object.entries(customDict).filter((entry) => typeof entry[1] === 'string');
+        return EMPTY_COMPILED_DICT;
+    const keys = Object.keys(customDict);
+    if (keys.length === 0)
+        return EMPTY_COMPILED_DICT;
+    let sig = '';
+    const rawEntries = [];
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = customDict[k];
+        if (typeof v === 'string') {
+            rawEntries.push([k, v]);
+            sig += `${k}\0${v}\n`;
+        }
+    }
     if (rawEntries.length === 0)
-        return [];
-    const sig = rawEntries.map(([k, v]) => `${k}\0${v}`).join('\n');
+        return EMPTY_COMPILED_DICT;
     const cached = compiledCustomDictCache.get(customDict);
     if (cached && cached.sig === sig) {
-        return cached.entries;
+        return cached;
     }
     const entries = [];
-    for (const [key, value] of rawEntries) {
-        const k = key.trim();
-        const v = value.trim();
+    for (let i = 0; i < rawEntries.length; i++) {
+        const k = rawEntries[i][0].trim();
+        const v = rawEntries[i][1].trim();
         if (!k || !v)
             continue;
         const keyChars = Array.from(k);
@@ -819,8 +833,37 @@ function compileCustomDict(customDict) {
         }
     }
     entries.sort((a, b) => b.chars.length - a.chars.length);
-    compiledCustomDictCache.set(customDict, { sig, entries });
-    return entries;
+    const byFirstChar = new Map();
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        const first = entry.chars[0];
+        let bucket = byFirstChar.get(first);
+        if (!bucket) {
+            bucket = [];
+            byFirstChar.set(first, bucket);
+        }
+        bucket.push(entry);
+    }
+    const compiled = { sig, byFirstChar, size: entries.length };
+    compiledCustomDictCache.set(customDict, compiled);
+    return compiled;
+}
+const singleCharPolyphoneCache = new Map();
+function getCachedSingleCharPolyphones(pinyinMod, ch) {
+    const cached = singleCharPolyphoneCache.get(ch);
+    if (cached !== undefined)
+        return cached;
+    const raw = pinyinMod.pinyin(ch, {
+        multiple: true,
+        type: 'array',
+        toneType: 'num',
+        v: true
+    });
+    const list = Array.isArray(raw) ? raw : [];
+    if (singleCharPolyphoneCache.size < 24000) {
+        singleCharPolyphoneCache.set(ch, list);
+    }
+    return list;
 }
 // ---------------------------------------------------------------------------
 // Polyphone Override Lookup
@@ -898,13 +941,14 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
     const intervalIndex = extraOptions?.intervalIndex ?? inlineOpts?.intervalIndex ?? 0;
     const timeSec = extraOptions?.timeSec ?? inlineOpts?.timeSec;
     const polyphoneOverrides = extraOptions?.polyphoneOverrides ?? inlineOpts?.polyphoneOverrides;
-    const chunks = tokenizeMixedText(sourceText, config.digitMode);
+    const skipPolyphones = Boolean(extraOptions?.skipPolyphones ?? inlineOpts?.skipPolyphones);
+    const sourceChars = Array.from(sourceText);
+    const chunks = tokenizeMixedText(sourceText, config.digitMode, sourceChars);
     const needsPinyinPro = chunks.some((c) => c.kind === 'hanzi-run');
     const mod = needsPinyinPro ? await loadInternalPinyinPro() : null;
-    const customEntries = needsPinyinPro ? compileCustomDict(customDictRef) : [];
+    const customDictCompiled = needsPinyinPro ? compileCustomDict(customDictRef) : EMPTY_COMPILED_DICT;
     const intermediate = [];
     const polyphones = [];
-    const sourceChars = Array.from(sourceText);
     let nextWordId = 1;
     for (const chunk of chunks) {
         if (chunk.kind === 'pinyin-latin') {
@@ -966,13 +1010,7 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
         const items = chunk.items;
         const runChars = items.map((it) => it.char);
         const runStr = runChars.join('');
-        // 1. Word segmentation + base word-level disambiguation (sandhi off; handled by sandhi.ts)
-        const allResult = pinyinMod.pinyin(runStr, {
-            type: 'all',
-            toneType: 'num',
-            toneSandhi: false,
-            v: true
-        });
+        // 1. Single-pass word segmentation + disambiguation (sandhi off; handled by sandhi.ts)
         const segPinyins = [];
         const wordIds = [];
         const posInWords = [];
@@ -980,6 +1018,7 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
         const hasSegmentApi = typeof pinyinMod.segment === 'function' &&
             pinyinMod.OutputFormat != null &&
             pinyinMod.OutputFormat.AllArray !== undefined;
+        let allResult = null;
         if (hasSegmentApi) {
             const segResult = pinyinMod.segment(runStr, {
                 format: pinyinMod.OutputFormat.AllArray,
@@ -998,57 +1037,70 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
             }
         }
         // Fallback alignment guard (also handles pinyin-pro < 3.24 lacking segment() / OutputFormat.AllArray)
-        while (segPinyins.length < items.length) {
-            const idx = segPinyins.length;
-            segPinyins.push(allResult[idx]?.pinyin || allResult[idx]?.result || items[idx].char);
-            wordIds.push(nextWordId++);
-            posInWords.push(0);
-            wordLengths.push(1);
+        if (segPinyins.length < items.length) {
+            allResult = pinyinMod.pinyin(runStr, {
+                type: 'all',
+                toneType: 'num',
+                toneSandhi: false,
+                v: true
+            });
+            while (segPinyins.length < items.length) {
+                const idx = segPinyins.length;
+                segPinyins.push(allResult[idx]?.pinyin || allResult[idx]?.result || items[idx].char);
+                wordIds.push(nextWordId++);
+                posInWords.push(0);
+                wordLengths.push(1);
+            }
         }
-        // 2. Apply customDict longest-match overrides
+        // 2. Apply customDict longest-match overrides via first-char indexed buckets
         const customLocked = new Array(items.length).fill(false);
         const customAbsorbed = new Array(items.length).fill(false);
-        if (customEntries.length > 0) {
+        if (customDictCompiled.size > 0) {
+            const byFirstChar = customDictCompiled.byFirstChar;
             let pos = 0;
             while (pos < items.length) {
+                const bucket = byFirstChar.get(runChars[pos]);
                 let matched = false;
-                for (const entry of customEntries) {
-                    const len = entry.chars.length;
-                    if (pos + len > items.length)
-                        continue;
-                    let ok = true;
-                    for (let k = 0; k < len; k++) {
-                        if (runChars[pos + k] !== entry.chars[k]) {
-                            ok = false;
+                if (bucket) {
+                    for (let bIdx = 0; bIdx < bucket.length; bIdx++) {
+                        const entry = bucket[bIdx];
+                        const len = entry.chars.length;
+                        if (pos + len > items.length)
+                            continue;
+                        let ok = true;
+                        for (let k = 1; k < len; k++) {
+                            if (runChars[pos + k] !== entry.chars[k]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            const wid = nextWordId++;
+                            if (entry.trailingErhuaMerged) {
+                                const sylLen = entry.syllables.length;
+                                for (let k = 0; k < sylLen; k++) {
+                                    segPinyins[pos + k] = entry.syllables[k];
+                                    wordIds[pos + k] = wid;
+                                    posInWords[pos + k] = k;
+                                    wordLengths[pos + k] = sylLen;
+                                    customLocked[pos + k] = true;
+                                }
+                                customLocked[pos + len - 1] = true;
+                                customAbsorbed[pos + len - 1] = true;
+                            }
+                            else {
+                                for (let k = 0; k < len; k++) {
+                                    segPinyins[pos + k] = entry.syllables[k];
+                                    wordIds[pos + k] = wid;
+                                    posInWords[pos + k] = k;
+                                    wordLengths[pos + k] = len;
+                                    customLocked[pos + k] = true;
+                                }
+                            }
+                            pos += len;
+                            matched = true;
                             break;
                         }
-                    }
-                    if (ok) {
-                        const wid = nextWordId++;
-                        if (entry.trailingErhuaMerged) {
-                            const sylLen = entry.syllables.length;
-                            for (let k = 0; k < sylLen; k++) {
-                                segPinyins[pos + k] = entry.syllables[k];
-                                wordIds[pos + k] = wid;
-                                posInWords[pos + k] = k;
-                                wordLengths[pos + k] = sylLen;
-                                customLocked[pos + k] = true;
-                            }
-                            customLocked[pos + len - 1] = true;
-                            customAbsorbed[pos + len - 1] = true;
-                        }
-                        else {
-                            for (let k = 0; k < len; k++) {
-                                segPinyins[pos + k] = entry.syllables[k];
-                                wordIds[pos + k] = wid;
-                                posInWords[pos + k] = k;
-                                wordLengths[pos + k] = len;
-                                customLocked[pos + k] = true;
-                            }
-                        }
-                        pos += len;
-                        matched = true;
-                        break;
                     }
                 }
                 if (!matched)
@@ -1067,7 +1119,7 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
                 prevTok.sourceCharEnd = item.sourceCharEnd;
                 continue;
             }
-            let chosenRaw = segPinyins[k] ?? allResult[k]?.pinyin ?? '';
+            let chosenRaw = segPinyins[k] ?? allResult?.[k]?.pinyin ?? '';
             let lockedTone = customLocked[k] || Boolean(item.lockDigitTone);
             let explicitHalfThird = false;
             // Apply per-occurrence polyphone override if present and valid
@@ -1088,48 +1140,52 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
                 explicitHalfThird = Boolean(item.explicitHalfThird);
                 lockedTone = true;
             }
-            // Prepare deduplicated polyphone candidate (skip synthetic verbalized digits and customDict-locked hits)
+            // Prepare deduplicated polyphone candidate (skip synthetic verbalized digits, customDict-locked hits, and skipPolyphones)
             let polyphoneCandidate;
-            if (!item.fromDigit && !customLocked[k] && item.charIndex >= 0) {
-                const rawPoly = allResult[k]?.polyphonic ?? [];
-                const uniqueKeySet = new Set();
-                const seenFormatted = new Set();
-                const formattedCandidates = [];
-                const addCandidate = (candRaw) => {
-                    const cp = parsePinyinSyllable(candRaw);
-                    if (!cp.isValid)
-                        return;
-                    const dedupeKey = `${cp.bare}:${cp.tone}`;
-                    if (uniqueKeySet.has(dedupeKey))
-                        return;
-                    const formatted = formatPinyinSyllable(cp, polyphoneFormat, config.neutralTone.mark);
-                    if (!formatted || seenFormatted.has(formatted))
-                        return;
-                    uniqueKeySet.add(dedupeKey);
-                    seenFormatted.add(formatted);
-                    formattedCandidates.push(formatted);
-                };
-                const selectedFormatted = formatPinyinSyllable({ bare, tone, isErhua: parsed.isErhua }, polyphoneFormat, config.neutralTone.mark);
-                if (parsed.isValid && selectedFormatted) {
-                    uniqueKeySet.add(`${bare}:${tone}`);
-                    seenFormatted.add(selectedFormatted);
-                    formattedCandidates.push(selectedFormatted);
-                }
-                for (const p of rawPoly) {
-                    addCandidate(p);
-                }
-                if (formattedCandidates.length > 1) {
-                    const ctxStart = Math.max(0, item.charIndex - 3);
-                    const ctxEnd = Math.min(sourceChars.length, item.charIndex + 4);
-                    polyphoneCandidate = {
-                        intervalIndex,
-                        charIndex: item.charIndex,
-                        char: item.char,
-                        context: sourceChars.slice(ctxStart, ctxEnd).join(''),
-                        selectedPinyin: selectedFormatted,
-                        candidates: formattedCandidates,
-                        timeSec
+            if (!skipPolyphones && !item.fromDigit && !customLocked[k] && item.charIndex >= 0) {
+                const rawPoly = allResult !== null
+                    ? (allResult[k]?.polyphonic ?? [])
+                    : getCachedSingleCharPolyphones(pinyinMod, item.char);
+                if (rawPoly.length > 1) {
+                    const uniqueKeySet = new Set();
+                    const seenFormatted = new Set();
+                    const formattedCandidates = [];
+                    const addCandidate = (candRaw) => {
+                        const cp = parsePinyinSyllable(candRaw);
+                        if (!cp.isValid)
+                            return;
+                        const dedupeKey = `${cp.bare}:${cp.tone}`;
+                        if (uniqueKeySet.has(dedupeKey))
+                            return;
+                        const formatted = formatPinyinSyllable(cp, polyphoneFormat, config.neutralTone.mark);
+                        if (!formatted || seenFormatted.has(formatted))
+                            return;
+                        uniqueKeySet.add(dedupeKey);
+                        seenFormatted.add(formatted);
+                        formattedCandidates.push(formatted);
                     };
+                    const selectedFormatted = formatPinyinSyllable({ bare, tone, isErhua: parsed.isErhua }, polyphoneFormat, config.neutralTone.mark);
+                    if (parsed.isValid && selectedFormatted) {
+                        uniqueKeySet.add(`${bare}:${tone}`);
+                        seenFormatted.add(selectedFormatted);
+                        formattedCandidates.push(selectedFormatted);
+                    }
+                    for (const p of rawPoly) {
+                        addCandidate(p);
+                    }
+                    if (formattedCandidates.length > 1) {
+                        const ctxStart = Math.max(0, item.charIndex - 3);
+                        const ctxEnd = Math.min(sourceChars.length, item.charIndex + 4);
+                        polyphoneCandidate = {
+                            intervalIndex,
+                            charIndex: item.charIndex,
+                            char: item.char,
+                            context: sourceChars.slice(ctxStart, ctxEnd).join(''),
+                            selectedPinyin: selectedFormatted,
+                            candidates: formattedCandidates,
+                            timeSec
+                        };
+                    }
                 }
             }
             runTokens.push({
@@ -1160,6 +1216,7 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
         let survivingTokens;
         if (config.erhua === 'auto') {
             const merged = [];
+            let normRunChars = null;
             for (let k = 0; k < runTokens.length; k++) {
                 const cur = runTokens[k];
                 const prev = merged.length > 0 ? merged[merged.length - 1] : undefined;
@@ -1171,15 +1228,18 @@ export async function convertMandarinText(sourceText, configOrOptions, extraOpti
                     isErChar(cur.char) &&
                     cur.bare === 'er' &&
                     !cur.lockedTone &&
-                    cur.runCharIndex !== undefined &&
-                    shouldMergeErhuaAt(runChars, wordIds, posInWords, wordLengths, cur.runCharIndex)) {
-                    prev.isErhua = true;
-                    prev.sourceText += cur.sourceText;
-                    prev.sourceCharEnd = cur.sourceCharEnd;
+                    cur.runCharIndex !== undefined) {
+                    if (normRunChars === null) {
+                        normRunChars = runChars.map(normalizeErChar);
+                    }
+                    if (shouldMergeErhuaAt(runChars, normRunChars, wordIds, posInWords, wordLengths, cur.runCharIndex)) {
+                        prev.isErhua = true;
+                        prev.sourceText += cur.sourceText;
+                        prev.sourceCharEnd = cur.sourceCharEnd;
+                        continue;
+                    }
                 }
-                else {
-                    merged.push(cur);
-                }
+                merged.push(cur);
             }
             survivingTokens = merged;
         }
@@ -1329,13 +1389,13 @@ export async function extractPolyphones(sourceText, configOrOptions, extraOption
  * High-level convenience helper returning the converted IPA string for Hanzi / mixed text.
  */
 export async function mandarinToIpa(sourceText, overrides) {
-    const result = await convertMandarinText(sourceText, overrides);
+    const result = await convertMandarinText(sourceText, overrides, { skipPolyphones: true });
     return result.ipaText;
 }
 /**
  * High-level convenience helper returning the sandhi-resolved Pinyin string for Hanzi / mixed text.
  */
 export async function mandarinToPinyin(sourceText, overrides) {
-    const result = await convertMandarinText(sourceText, overrides);
+    const result = await convertMandarinText(sourceText, overrides, { skipPolyphones: true });
     return result.pinyinText;
 }

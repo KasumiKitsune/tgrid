@@ -1,4 +1,13 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { AudioAnalysisSummary, FormantPoint, PitchPoint } from '../bridge/types';
 import { MONO_FONT_STACK } from '../layout/richText';
@@ -11,6 +20,10 @@ export interface MicroLoupeAnchor {
   anchorTopY: number;
   anchorBottomY: number;
   snapLabel: string | null;
+}
+
+export interface AcousticMicroLoupeHandle {
+  updateAnchor: (next: MicroLoupeAnchor | null) => void;
 }
 
 interface AcousticMicroLoupeProps {
@@ -148,21 +161,27 @@ function findNearestZeroCrossingInChannels(
   return null;
 }
 
-export const AcousticMicroLoupe: React.FC<AcousticMicroLoupeProps> = ({
-  anchor,
-  audioBuffer,
-  audioOffset,
-  analysis,
-  showSpectrogram,
-  maxFreq,
-  cueMode = 'auto',
-  f0RangeOverride = null,
-  layoutWidth,
-  stageRef,
-  sheetRef
-}) => {
+export const AcousticMicroLoupe = forwardRef<AcousticMicroLoupeHandle, AcousticMicroLoupeProps>(
+  function AcousticMicroLoupe(
+    {
+      anchor,
+      audioBuffer,
+      audioOffset,
+      analysis,
+      showSpectrogram,
+      maxFreq,
+      cueMode = 'auto',
+      f0RangeOverride = null,
+      layoutWidth,
+      stageRef,
+      sheetRef
+    },
+    ref
+  ) {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const timeSpanRef = useRef<HTMLSpanElement>(null);
+  const tagSpanRef = useRef<HTMLSpanElement>(null);
   const specCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSpecMetaRef = useRef<{
     sessionId: number;
@@ -823,6 +842,135 @@ export const AcousticMicroLoupe: React.FC<AcousticMicroLoupeProps> = ({
     if (anchorRef.current) drawCanvas(anchorRef.current);
   };
 
+  const computeReadoutText = useCallback(
+    (curAnchor: MicroLoupeAnchor | null): { snapLabel: string | null; text: string } => {
+      const snapLabel = curAnchor?.snapLabel ?? null;
+      if (!curAnchor || snapLabel) {
+        return { snapLabel, text: snapLabel ?? '' };
+      }
+      const t = curAnchor.centerT;
+      if (analysis && cueMode !== 'plain') {
+        const pFrame = cueMode !== 'formant' ? findNearestFrame(analysis.pitchTrack, t, 0.009) : null;
+        const voicedF0 =
+          pFrame && pFrame.f0 !== null && Number.isFinite(pFrame.f0) ? Math.round(pFrame.f0) : null;
+        const fmFrame =
+          showSpec || cueMode === 'formant'
+            ? findNearestFrame(analysis.formantTrack, t, 0.012)
+            : null;
+        const f1 =
+          fmFrame &&
+          fmFrame.freqs.length >= 1 &&
+          Number.isFinite(fmFrame.freqs[0]) &&
+          fmFrame.freqs[0] > 0
+            ? Math.round(fmFrame.freqs[0])
+            : null;
+        const f2 =
+          fmFrame &&
+          fmFrame.freqs.length >= 2 &&
+          Number.isFinite(fmFrame.freqs[1]) &&
+          fmFrame.freqs[1] > 0
+            ? Math.round(fmFrame.freqs[1])
+            : null;
+
+        if (cueMode === 'formant') {
+          if (f1 !== null && f2 !== null) return { snapLabel: null, text: `F1 ${f1} · F2 ${f2} Hz` };
+          if (f1 !== null) return { snapLabel: null, text: `F1 ${f1} Hz` };
+        } else if (cueMode === 'pitch') {
+          if (voicedF0 !== null) return { snapLabel: null, text: `F0 ${voicedF0} Hz` };
+        } else {
+          if (voicedF0 !== null && f1 !== null) return { snapLabel: null, text: `F0 ${voicedF0} · F1 ${f1} Hz` };
+          if (voicedF0 !== null) return { snapLabel: null, text: `F0 ${voicedF0} Hz` };
+          if (f1 !== null && f2 !== null) return { snapLabel: null, text: `F1 ${f1} · F2 ${f2} Hz` };
+          if (f1 !== null) return { snapLabel: null, text: `F1 ${f1} Hz` };
+        }
+      }
+      if (audioBuffer && channelArrays.length > 0 && channelArrays[0].length > 1) {
+        const zcT = findNearestZeroCrossingInChannels(
+          channelArrays,
+          audioBuffer.sampleRate,
+          audioOffset,
+          t,
+          ZC_SNAP_WINDOW_SEC
+        );
+        if (zcT !== null) {
+          const dMs = (zcT - t) * 1000;
+          const sign = dMs >= 0 ? '+' : '';
+          return { snapLabel: null, text: `距过零 ${sign}${dMs.toFixed(1)} ms` };
+        }
+      }
+      return { snapLabel: null, text: showSpec ? '波 ±40 / 谱 ±150 ms' : '波形 ±40 ms' };
+    },
+    [analysis, cueMode, showSpec, audioBuffer, channelArrays, audioOffset]
+  );
+
+  const positionAndSyncFooter = useCallback(
+    (curAnchor: MicroLoupeAnchor) => {
+      const loupeW = LOUPE_CSS_W + 2;
+      const loupeH = totalCssH + FOOT_H + BORDER_H;
+
+      if (!prevVisibleRef.current || boundsDirtyRef.current) {
+        prevVisibleRef.current = true;
+        boundsDirtyRef.current = false;
+
+        let minLeft = 8;
+        let maxLeft = Math.max(8, layoutWidth - loupeW - 8);
+        let visTop = 0;
+        let visBottom = Number.POSITIVE_INFINITY;
+
+        const stageEl = stageRef.current;
+        const sheetEl = sheetRef.current;
+        if (stageEl && sheetEl) {
+          const z = getElementRectScale(sheetEl);
+          const stageRect = stageEl.getBoundingClientRect();
+          const sheetRect = sheetEl.getBoundingClientRect();
+          const visLeft = (stageRect.left - sheetRect.left) / z;
+          const visRight = (stageRect.right - sheetRect.left) / z;
+          visTop = (stageRect.top - sheetRect.top) / z;
+          visBottom = (stageRect.bottom - sheetRect.top) / z;
+
+          const clampedMin = Math.max(8, visLeft + 8);
+          const clampedMax = Math.min(layoutWidth - loupeW - 8, visRight - loupeW - 8);
+          if (clampedMin <= clampedMax) {
+            minLeft = clampedMin;
+            maxLeft = clampedMax;
+          }
+        }
+
+        boundsCacheRef.current = { minLeft, maxLeft, visTop, visBottom };
+      }
+
+      const { minLeft, maxLeft, visTop, visBottom } = boundsCacheRef.current;
+      const left = Math.round(Math.max(minLeft, Math.min(maxLeft, curAnchor.anchorX - loupeW / 2)));
+
+      const belowTop = curAnchor.anchorBottomY + 10;
+      let top: number;
+      if (belowTop + loupeH <= visBottom - 8) {
+        top = belowTop;
+      } else {
+        const aboveTop = curAnchor.anchorTopY - loupeH - 12;
+        const minTop = Math.max(6, visTop + 6);
+        top = aboveTop >= minTop ? aboveTop : Math.max(minTop, visBottom - loupeH - 8);
+      }
+      const roundedTop = Math.round(top);
+
+      lastPosRef.current = { left, top: roundedTop };
+      const rootEl = rootRef.current;
+      if (rootEl) {
+        rootEl.style.left = `${left}px`;
+        rootEl.style.top = `${roundedTop}px`;
+      }
+      if (timeSpanRef.current) {
+        timeSpanRef.current.textContent = `${curAnchor.centerT.toFixed(6)} s`;
+      }
+      if (tagSpanRef.current) {
+        const r = computeReadoutText(curAnchor);
+        tagSpanRef.current.textContent = r.text;
+        tagSpanRef.current.className = `micro-loupe-tag ${r.snapLabel ? 'snapped' : ''}`;
+      }
+    },
+    [totalCssH, layoutWidth, stageRef, sheetRef, computeReadoutText]
+  );
+
   // Throttled / coalesced Rust spectrogram fetch (1 in-flight max, latest wins)
   const pumpSpectrogramFetch = useCallback(() => {
     if (specInFlightRef.current) return;
@@ -926,121 +1074,59 @@ export const AcousticMicroLoupe: React.FC<AcousticMicroLoupeProps> = ({
     };
   }, []);
 
-  useLayoutEffect(() => {
-    if (!visible || !anchor) return;
-    const loupeW = LOUPE_CSS_W + 2;
-    const loupeH = totalCssH + FOOT_H + BORDER_H;
-
-    if (!prevVisibleRef.current || boundsDirtyRef.current) {
-      prevVisibleRef.current = true;
-      boundsDirtyRef.current = false;
-
-      let minLeft = 8;
-      let maxLeft = Math.max(8, layoutWidth - loupeW - 8);
-      let visTop = 0;
-      let visBottom = Number.POSITIVE_INFINITY;
-
-      const stageEl = stageRef.current;
-      const sheetEl = sheetRef.current;
-      if (stageEl && sheetEl) {
-        const z = getElementRectScale(sheetEl);
-        const stageRect = stageEl.getBoundingClientRect();
-        const sheetRect = sheetEl.getBoundingClientRect();
-        const visLeft = (stageRect.left - sheetRect.left) / z;
-        const visRight = (stageRect.right - sheetRect.left) / z;
-        visTop = (stageRect.top - sheetRect.top) / z;
-        visBottom = (stageRect.bottom - sheetRect.top) / z;
-
-        const clampedMin = Math.max(8, visLeft + 8);
-        const clampedMax = Math.min(layoutWidth - loupeW - 8, visRight - loupeW - 8);
-        if (clampedMin <= clampedMax) {
-          minLeft = clampedMin;
-          maxLeft = clampedMax;
+  useImperativeHandle(
+    ref,
+    () => ({
+      updateAnchor(next: MicroLoupeAnchor | null) {
+        anchorRef.current = next;
+        const rootEl = rootRef.current;
+        const hasBuf = Boolean(audioBuffer && audioBuffer.length > 0 && channelArrays.length > 0);
+        if (!next || !hasBuf) {
+          prevVisibleRef.current = false;
+          boundsDirtyRef.current = true;
+          activeRunIdRef.current++;
+          pendingSpecRef.current = null;
+          if (rafIdRef.current !== null) {
+            cancelAnimationFrame(rafIdRef.current);
+            rafIdRef.current = null;
+          }
+          if (rootEl) {
+            rootEl.classList.remove('visible');
+            rootEl.setAttribute('aria-hidden', 'true');
+          }
+          return;
+        }
+        if (rootEl) {
+          rootEl.classList.add('visible');
+          rootEl.setAttribute('aria-hidden', 'false');
+        }
+        positionAndSyncFooter(next);
+        drawCanvas(next);
+        if (showSpec && analysis) {
+          pendingSpecRef.current = {
+            centerT: next.centerT,
+            sessionId: analysis.sessionId,
+            maxFreq,
+            dpr
+          };
+          if (!specInFlightRef.current && rafIdRef.current === null) {
+            rafIdRef.current = requestAnimationFrame(() => {
+              rafIdRef.current = null;
+              pumpSpectrogramFetch();
+            });
+          }
         }
       }
+    }),
+    [audioBuffer, channelArrays, positionAndSyncFooter, drawCanvas, showSpec, analysis, maxFreq, dpr, pumpSpectrogramFetch]
+  );
 
-      boundsCacheRef.current = { minLeft, maxLeft, visTop, visBottom };
-    }
+  useLayoutEffect(() => {
+    if (!visible || !anchor) return;
+    positionAndSyncFooter(anchor);
+  }, [visible, anchor, positionAndSyncFooter]);
 
-    const { minLeft, maxLeft, visTop, visBottom } = boundsCacheRef.current;
-    const left = Math.round(Math.max(minLeft, Math.min(maxLeft, anchor.anchorX - loupeW / 2)));
-
-    const belowTop = anchor.anchorBottomY + 10;
-    let top: number;
-    if (belowTop + loupeH <= visBottom - 8) {
-      top = belowTop;
-    } else {
-      const aboveTop = anchor.anchorTopY - loupeH - 12;
-      const minTop = Math.max(6, visTop + 6);
-      top = aboveTop >= minTop ? aboveTop : Math.max(minTop, visBottom - loupeH - 8);
-    }
-    const roundedTop = Math.round(top);
-
-    lastPosRef.current = { left, top: roundedTop };
-    const rootEl = rootRef.current;
-    if (rootEl) {
-      rootEl.style.left = `${left}px`;
-      rootEl.style.top = `${roundedTop}px`;
-    }
-  }, [visible, anchor, totalCssH, layoutWidth, stageRef, sheetRef]);
-
-  const snapLabel = anchor?.snapLabel ?? null;
-
-  const liveAcousticReadout = useMemo(() => {
-    if (!anchor || snapLabel) return null;
-    const t = anchor.centerT;
-    if (analysis && cueMode !== 'plain') {
-      const pFrame = cueMode !== 'formant' ? findNearestFrame(analysis.pitchTrack, t, 0.009) : null;
-      const voicedF0 =
-        pFrame && pFrame.f0 !== null && Number.isFinite(pFrame.f0) ? Math.round(pFrame.f0) : null;
-      const fmFrame =
-        showSpec || cueMode === 'formant'
-          ? findNearestFrame(analysis.formantTrack, t, 0.012)
-          : null;
-      const f1 =
-        fmFrame &&
-        fmFrame.freqs.length >= 1 &&
-        Number.isFinite(fmFrame.freqs[0]) &&
-        fmFrame.freqs[0] > 0
-          ? Math.round(fmFrame.freqs[0])
-          : null;
-      const f2 =
-        fmFrame &&
-        fmFrame.freqs.length >= 2 &&
-        Number.isFinite(fmFrame.freqs[1]) &&
-        fmFrame.freqs[1] > 0
-          ? Math.round(fmFrame.freqs[1])
-          : null;
-
-      if (cueMode === 'formant') {
-        if (f1 !== null && f2 !== null) return `F1 ${f1} · F2 ${f2} Hz`;
-        if (f1 !== null) return `F1 ${f1} Hz`;
-      } else if (cueMode === 'pitch') {
-        if (voicedF0 !== null) return `F0 ${voicedF0} Hz`;
-      } else {
-        // cueMode === 'auto'
-        if (voicedF0 !== null && f1 !== null) return `F0 ${voicedF0} · F1 ${f1} Hz`;
-        if (voicedF0 !== null) return `F0 ${voicedF0} Hz`;
-        if (f1 !== null && f2 !== null) return `F1 ${f1} · F2 ${f2} Hz`;
-        if (f1 !== null) return `F1 ${f1} Hz`;
-      }
-    }
-    if (audioBuffer && channelArrays.length > 0 && channelArrays[0].length > 1) {
-      const zcT = findNearestZeroCrossingInChannels(
-        channelArrays,
-        audioBuffer.sampleRate,
-        audioOffset,
-        t,
-        ZC_SNAP_WINDOW_SEC
-      );
-      if (zcT !== null) {
-        const dMs = (zcT - t) * 1000;
-        const sign = dMs >= 0 ? '+' : '';
-        return `距过零 ${sign}${dMs.toFixed(1)} ms`;
-      }
-    }
-    return showSpec ? '波 ±40 / 谱 ±150 ms' : '波形 ±40 ms';
-  }, [anchor, snapLabel, analysis, showSpec, cueMode, audioBuffer, channelArrays, audioOffset]);
+  const initialReadout = useMemo(() => computeReadoutText(anchor), [anchor, computeReadoutText]);
 
   return (
     <div
@@ -1056,13 +1142,16 @@ export const AcousticMicroLoupe: React.FC<AcousticMicroLoupeProps> = ({
         style={{ width: `${LOUPE_CSS_W}px`, height: `${totalCssH}px` }}
       />
       <div className="micro-loupe-foot">
-        <span className="micro-loupe-time">
+        <span ref={timeSpanRef} className="micro-loupe-time">
           {anchor ? `${anchor.centerT.toFixed(6)} s` : '0.000000 s'}
         </span>
-        <span className={`micro-loupe-tag ${snapLabel ? 'snapped' : ''}`}>
-          {snapLabel || liveAcousticReadout}
+        <span
+          ref={tagSpanRef}
+          className={`micro-loupe-tag ${initialReadout.snapLabel ? 'snapped' : ''}`}
+        >
+          {initialReadout.text}
         </span>
       </div>
     </div>
   );
-};
+});

@@ -1,6 +1,7 @@
 pub mod acoustic_split;
 pub mod codec;
 pub mod contour;
+pub mod fft_pow2;
 pub mod ipa;
 mod ipa_data;
 pub mod model;

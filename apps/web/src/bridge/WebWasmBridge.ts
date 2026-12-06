@@ -1,3 +1,4 @@
+import * as tgWasmModule from '../wasm-pkg/tg_wasm';
 import {
   initSync,
   engine_info_json,
@@ -101,6 +102,53 @@ function decodeDataUrlToBytes(dataUrl: string): Uint8Array {
   }
   return bytes;
 }
+
+async function gunzipBytesNative(gzBytes: Uint8Array): Promise<ArrayBuffer> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('DecompressionStream("gzip") is unavailable in this browser runtime');
+  }
+  const copy = new Uint8Array(gzBytes.byteLength);
+  copy.set(gzBytes);
+  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+function unpackVadPosteriorChunkLe(packed: Uint8Array): VadPosteriorTrack {
+  if (packed.byteLength < 16) {
+    return {
+      hopMs: 10,
+      originSec: 0,
+      numFrames: 0,
+      pVad: new Uint8Array(0),
+      pObstruent: new Uint8Array(0),
+      pStopCl: new Uint8Array(0)
+    };
+  }
+  const dv = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
+  const hopMs = dv.getUint32(0, true);
+  const numFrames = dv.getUint32(4, true);
+  const originSec = dv.getFloat64(8, true);
+  const o1 = 16;
+  const o2 = o1 + numFrames;
+  const o3 = o2 + numFrames;
+  const o4 = o3 + numFrames;
+  if (o4 > packed.byteLength) {
+    throw new Error('Truncated packed VAD posterior chunk');
+  }
+  return {
+    hopMs,
+    originSec,
+    numFrames,
+    pVad: packed.subarray(o1, o2),
+    pObstruent: packed.subarray(o2, o3),
+    pStopCl: packed.subarray(o3, o4)
+  };
+}
+
+// Optional Phase 0+1 WASM exports resolved dynamically from namespace so TypeScript compiles
+// cleanly both before and after `npm run build:wasm` regenerates `tg_wasm.d.ts`.
+type DynamicWasmExports = Record<string, ((...args: unknown[]) => unknown) | undefined>;
+const dynWasm = tgWasmModule as unknown as DynamicWasmExports;
 
 function unpackRgba(packed: Uint8Array): SpectrogramRgbaResult {
   if (packed.length < 8) {
@@ -664,9 +712,23 @@ export class WebWasmBridge implements PlatformBridge {
 
   private async doInit(): Promise<void> {
     if (wasmUrl.startsWith('data:')) {
-      // Single-file offline HTML mode (works cleanly under file:// with zero CORS issues)
-      const bytes = decodeDataUrlToBytes(wasmUrl);
-      initSync({ module: bytes });
+      // Single-file offline HTML mode (supports gzip+base64 via native DecompressionStream('gzip')
+      // as well as plain uncompressed data URIs under file:// with zero CORS issues)
+      const decodedBytes = decodeDataUrlToBytes(wasmUrl);
+      const isGzipped =
+        wasmUrl.startsWith('data:application/wasm+gzip;base64,') ||
+        (decodedBytes.byteLength >= 2 && decodedBytes[0] === 0x1f && decodedBytes[1] === 0x8b);
+      const rawBuf = isGzipped
+        ? await gunzipBytesNative(decodedBytes)
+        : decodedBytes.buffer.slice(
+            decodedBytes.byteOffset,
+            decodedBytes.byteOffset + decodedBytes.byteLength
+          );
+      const mod =
+        typeof WebAssembly.compile === 'function'
+          ? await WebAssembly.compile(rawBuf as ArrayBuffer)
+          : new Uint8Array(rawBuf);
+      initSync({ module: mod });
     } else {
       const fetchWasmBytes = async (): Promise<Uint8Array> => {
         const resp = await fetch(wasmUrl);
@@ -842,6 +904,15 @@ export class WebWasmBridge implements PlatformBridge {
     return JSON.parse(summarize_audio_json(samples, Math.round(sampleRate))) as AudioSummary;
   }
 
+  async summarizeAudioSession(sessionId: number): Promise<AudioSummary> {
+    await this.init();
+    const fn = dynWasm['summarize_audio_session_json'];
+    if (typeof fn === 'function') {
+      return JSON.parse(fn(sessionId) as string) as AudioSummary;
+    }
+    throw new Error('summarize_audio_session_json is not exported by current WASM build');
+  }
+
   async loadPcmSession(
     samples: Float32Array,
     sampleRate: number,
@@ -853,9 +924,31 @@ export class WebWasmBridge implements PlatformBridge {
     ) as AudioAnalysisSummary;
   }
 
+  async loadPcmSessionLazy(
+    samples: Float32Array,
+    sampleRate: number,
+    offset: number
+  ): Promise<AudioAnalysisSummary> {
+    await this.init();
+    const fn = dynWasm['load_pcm_session_lazy_json'];
+    if (typeof fn === 'function') {
+      return JSON.parse(fn(samples, Math.round(sampleRate), offset) as string) as AudioAnalysisSummary;
+    }
+    return this.loadPcmSession(samples, sampleRate, offset);
+  }
+
   async loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
     await this.init();
     return JSON.parse(load_wav_session_json(bytes, offset)) as AudioAnalysisSummary;
+  }
+
+  async loadWavSessionLazy(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
+    await this.init();
+    const fn = dynWasm['load_wav_session_lazy_json'];
+    if (typeof fn === 'function') {
+      return JSON.parse(fn(bytes, offset) as string) as AudioAnalysisSummary;
+    }
+    return this.loadWavSession(bytes, offset);
   }
 
   /**
@@ -865,6 +958,20 @@ export class WebWasmBridge implements PlatformBridge {
   async loadWavFileSession(_path: string, _offset: number): Promise<AudioAnalysisSummary | null> {
     warnDesktopOnly('loadWavFileSession', 'Use loadPcmSession() or loadWavSession() instead.');
     return null;
+  }
+
+  async loadWavFileSessionLazy(_path: string, _offset: number): Promise<AudioAnalysisSummary | null> {
+    warnDesktopOnly('loadWavFileSessionLazy', 'Use loadPcmSessionLazy() or loadWavSessionLazy() instead.');
+    return null;
+  }
+
+  async computeSessionAcoustics(sessionId: number): Promise<AudioAnalysisSummary> {
+    await this.init();
+    const fn = dynWasm['compute_session_acoustics_json'];
+    if (typeof fn === 'function') {
+      return JSON.parse(fn(sessionId) as string) as AudioAnalysisSummary;
+    }
+    throw new Error('compute_session_acoustics_json is not exported by current WASM build');
   }
 
   async removeAudioSession(sessionId: number): Promise<void> {
@@ -965,6 +1072,22 @@ export class WebWasmBridge implements PlatformBridge {
     ) as AcousticSplitResult;
   }
 
+  async alignSplitBoundariesSession(
+    sessionId: number,
+    params: AcousticSplitParams
+  ): Promise<AcousticSplitResult> {
+    await this.init();
+    const fn = dynWasm['align_split_boundaries_session_json'];
+    if (typeof fn !== 'function') {
+      throw new Error('align_split_boundaries_session_json is not exported by current WASM build');
+    }
+    const normalizedParams: AcousticSplitParams = {
+      ...params,
+      sampleRate: Math.round(params.sampleRate)
+    };
+    return JSON.parse(fn(sessionId, JSON.stringify(normalizedParams)) as string) as AcousticSplitResult;
+  }
+
   async detectSpeechSegmentsNn(
     samples: Float32Array,
     sampleRate: number,
@@ -976,12 +1099,29 @@ export class WebWasmBridge implements PlatformBridge {
     ) as VadSegmentResult[];
   }
 
+  async detectSpeechSegmentsNnSession(
+    sessionId: number,
+    params?: VadParams
+  ): Promise<VadSegmentResult[]> {
+    await this.init();
+    const fn = dynWasm['detect_speech_segments_nn_session_json'];
+    if (typeof fn !== 'function') {
+      throw new Error('detect_speech_segments_nn_session_json is not exported by current WASM build');
+    }
+    return JSON.parse(fn(sessionId, JSON.stringify(params ?? {})) as string) as VadSegmentResult[];
+  }
+
   async extractVadPosteriorsChunk(
     sessionId: number,
     startSec: number,
     endSec: number
   ): Promise<VadPosteriorTrack> {
     await this.init();
+    const packedFn = dynWasm['extract_vad_posteriors_chunk_packed'];
+    if (typeof packedFn === 'function') {
+      const packed = packedFn(sessionId, startSec, endSec) as Uint8Array;
+      return unpackVadPosteriorChunkLe(packed);
+    }
     const raw = JSON.parse(
       extract_vad_posteriors_chunk_json(sessionId, startSec, endSec)
     ) as {
@@ -1047,6 +1187,19 @@ export class WebWasmBridge implements PlatformBridge {
     ) as AcousticSnapPeak[];
   }
 
+  async extractAcousticSnapPeaksSession(
+    sessionId: number,
+    xmin: number,
+    xmax: number
+  ): Promise<AcousticSnapPeak[]> {
+    await this.init();
+    const fn = dynWasm['extract_acoustic_snap_peaks_session_json'];
+    if (typeof fn !== 'function') {
+      throw new Error('extract_acoustic_snap_peaks_session_json is not exported by current WASM build');
+    }
+    return JSON.parse(fn(sessionId, xmin, xmax) as string) as AcousticSnapPeak[];
+  }
+
   async snapAcousticBoundary(
     samples: Float32Array,
     sampleRate: number,
@@ -1064,6 +1217,66 @@ export class WebWasmBridge implements PlatformBridge {
         windowSec
       )
     ) as AcousticSnapResult;
+  }
+
+  async snapAcousticBoundarySession(
+    sessionId: number,
+    targetTimeSec: number,
+    windowSec = 0.045
+  ): Promise<AcousticSnapResult> {
+    await this.init();
+    const fn = dynWasm['snap_acoustic_boundary_session_json'];
+    if (typeof fn !== 'function') {
+      throw new Error('snap_acoustic_boundary_session_json is not exported by current WASM build');
+    }
+    return JSON.parse(fn(sessionId, targetTimeSec, windowSec) as string) as AcousticSnapResult;
+  }
+
+  async getBuiltinNnWeightsStatus(): Promise<{ segLoaded: boolean; vadLoaded: boolean }> {
+    await this.init();
+    const statusFn = dynWasm['get_builtin_nn_weights_status_json'];
+    if (typeof statusFn === 'function') {
+      const parsed = JSON.parse(statusFn() as string) as {
+        seg2Loaded?: boolean;
+        vad1Loaded?: boolean;
+        segLoaded?: boolean;
+        vadLoaded?: boolean;
+      };
+      return {
+        segLoaded: Boolean(parsed.seg2Loaded ?? parsed.segLoaded),
+        vadLoaded: Boolean(parsed.vad1Loaded ?? parsed.vadLoaded)
+      };
+    }
+    const segFn = dynWasm['has_builtin_seg2_weights'];
+    const vadFn = dynWasm['has_builtin_vad1_weights'];
+    if (typeof segFn === 'function' && typeof vadFn === 'function') {
+      return {
+        segLoaded: Boolean(segFn()),
+        vadLoaded: Boolean(vadFn())
+      };
+    }
+    // Legacy embedded-weights WASM build always has both built-ins loaded
+    return { segLoaded: true, vadLoaded: true };
+  }
+
+  async saveAndRegisterNnWeights(
+    kind: 'seg' | 'vad',
+    bytes: Uint8Array
+  ): Promise<{ ok: boolean; byteLen: number }> {
+    await this.init();
+    const fnName = kind === 'seg' ? 'register_builtin_seg2_weights' : 'register_builtin_vad1_weights';
+    const fn = dynWasm[fnName];
+    if (typeof fn === 'function') {
+      fn(bytes);
+      return { ok: true, byteLen: bytes.byteLength };
+    }
+    // Fallback to runtime hot-swap API if older WASM build
+    if (kind === 'seg') {
+      const meta = await this.setActiveSegModelBytes('builtin-seg2', bytes);
+      return { ok: true, byteLen: meta.byteLen };
+    }
+    const meta = await this.setActiveVadModelBytes('builtin-vad1', bytes);
+    return { ok: true, byteLen: meta.byteLen };
   }
 
   async setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
@@ -1117,6 +1330,29 @@ export class WebWasmBridge implements PlatformBridge {
         Float64Array.from(sylBoundsSec),
         JSON.stringify(speechSpansSec)
       )
+    ) as FinetuneSampleStats;
+  }
+
+  async finetuneAddSampleSession(
+    finetuneSessionId: number,
+    audioSessionId: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats> {
+    await this.init();
+    const fn = dynWasm['finetune_add_sample_session'];
+    if (typeof fn !== 'function') {
+      throw new Error('finetune_add_sample_session is not exported by current WASM build');
+    }
+    return JSON.parse(
+      fn(
+        finetuneSessionId,
+        audioSessionId,
+        Float64Array.from(phoneBoundsSec),
+        Float64Array.from(sylBoundsSec),
+        JSON.stringify(speechSpansSec)
+      ) as string
     ) as FinetuneSampleStats;
   }
 

@@ -19,14 +19,15 @@ function createNullProtoMap<T>(entries: Record<string, T>): Readonly<Record<stri
   return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
 }
 
-const NON_ASCII_RE = /[^\x00-\x7f]/;
+const COMBINING_DIACRITIC_RE = /[\u0300-\u036f]/;
 
 /**
  * Normalize Unicode combining marks for Pinyin:
  * handles NFD inputs and reversed combining order (e.g. `u\u0304\u0308` -> `ǖ`, `e\u0304\u0302` -> `ê\u0304`).
+ * Fast-path: pure ASCII or already-composed NFC strings without combining marks return immediately.
  */
 function normalizePinyinUnicode(input: string): string {
-  if (!NON_ASCII_RE.test(input)) return input;
+  if (!COMBINING_DIACRITIC_RE.test(input)) return input;
   return input
     .normalize('NFD')
     .replace(/([uU])([\u0304\u0301\u030c\u0300])\u0308/g, '$1\u0308$2')

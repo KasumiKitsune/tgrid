@@ -1,18 +1,21 @@
-use std::collections::{HashMap, VecDeque};
+mod audio_probe;
+mod os_native;
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_opener::OpenerExt;
 use tg_core::acoustic_split::{
     AcousticClass, AcousticSplitInput, AcousticSplitOutput, F0Frame, PinnedCut, SplitGranularity,
 };
 use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, ContourPath, EngineInfo, IpaCandidate,
     IpaConvertResult, IpaSymbolInfo, LinearSeg, ParsedDocument, PraatMatch, SliceOptions, TextGrid,
-    TextGridFormat, TierDiagnostics, YunlongStepResult, ZipEntryInput,
+    TextGridFormat, TierDiagnostics, YunlongStepResult,
 };
 use tg_core::nn::{
     AcousticSnapPeak, AcousticSnapResult, ActiveModelsInfo, ModelProfileMeta, SegFinetuneConfig,
@@ -121,11 +124,30 @@ fn decode_le_f32_slice(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!("invalid f32 PCM byte length: {}", bytes.len()));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let count = bytes.len() / 4;
+    #[cfg(target_endian = "little")]
+    {
+        let mut out = vec![0.0f32; count];
+        if count > 0 {
+            // SAFETY: Little-endian target; `bytes.len() == count * 4`, copying raw bytes into initialized `Vec<f32>`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    out.as_mut_ptr() as *mut u8,
+                    bytes.len(),
+                );
+            }
+        }
+        Ok(out)
     }
-    Ok(out)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(count);
+        for chunk in bytes.chunks_exact(4) {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
 }
 
 fn pack_vad_posterior_track(
@@ -186,14 +208,18 @@ struct PersistedPathScope {
 #[derive(Debug, Clone)]
 struct CompanionStemEntry {
     dir: PathBuf,
+    dir_key: PathBuf,
     stem_lower: String,
 }
 
 #[derive(Debug, Default)]
 struct PathScopeInner {
-    allowed_dirs: Vec<PathBuf>,
-    allowed_files: Vec<PathBuf>,
+    allowed_dirs: Vec<(PathBuf, PathBuf)>,
+    allowed_dir_keys: HashSet<PathBuf>,
+    allowed_files: Vec<(PathBuf, PathBuf)>,
+    allowed_file_keys: HashSet<PathBuf>,
     companion_stems: Vec<CompanionStemEntry>,
+    companion_stem_keys: HashSet<(PathBuf, String)>,
     app_data_dir: Option<PathBuf>,
     scope_file: Option<PathBuf>,
     home_dir: Option<PathBuf>,
@@ -201,6 +227,7 @@ struct PathScopeInner {
 
 struct PathScope {
     inner: RwLock<PathScopeInner>,
+    persist_scheduled: AtomicBool,
 }
 
 static PATH_SCOPE: OnceLock<PathScope> = OnceLock::new();
@@ -209,6 +236,7 @@ static OPENED_LAUNCH_FILES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
 fn path_scope() -> &'static PathScope {
     PATH_SCOPE.get_or_init(|| PathScope {
         inner: RwLock::new(PathScopeInner::default()),
+        persist_scheduled: AtomicBool::new(false),
     })
 }
 
@@ -566,18 +594,21 @@ fn is_sensitive_system_path(
 
     #[cfg(windows)]
     {
-        let sys_root = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let denied_prefixes = [
-            normalize_scope_key(&sys_root),
-            normalize_scope_key(Path::new(r"C:\Program Files")),
-            normalize_scope_key(Path::new(r"C:\Program Files (x86)")),
-            normalize_scope_key(Path::new(r"C:\ProgramData")),
-            normalize_scope_key(Path::new(r"C:\System Volume Information")),
-            normalize_scope_key(Path::new(r"C:\$Recycle.Bin")),
-        ];
+        static WINDOWS_DENIED_PREFIXES: OnceLock<[PathBuf; 6]> = OnceLock::new();
+        let denied_prefixes = WINDOWS_DENIED_PREFIXES.get_or_init(|| {
+            let sys_root = std::env::var_os("SystemRoot")
+                .or_else(|| std::env::var_os("WINDIR"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            [
+                normalize_scope_key(&sys_root),
+                normalize_scope_key(Path::new(r"C:\Program Files")),
+                normalize_scope_key(Path::new(r"C:\Program Files (x86)")),
+                normalize_scope_key(Path::new(r"C:\ProgramData")),
+                normalize_scope_key(Path::new(r"C:\System Volume Information")),
+                normalize_scope_key(Path::new(r"C:\$Recycle.Bin")),
+            ]
+        });
         if denied_prefixes.iter().any(|d| key.starts_with(d)) {
             return true;
         }
@@ -631,6 +662,7 @@ fn is_too_broad_dir(canonical: &Path, home_dir: Option<&Path>) -> bool {
 /// Inserts `item` at the MRU tail (or promotes an existing matching entry to the MRU tail)
 /// while bounding capacity to `max_entries`. Returns `true` whenever `list` was mutated
 /// (either a new item was appended OR an existing non-tail item was promoted to MRU).
+#[cfg_attr(not(test), allow(dead_code))]
 fn push_bounded_unique_with_cap(
     list: &mut Vec<PathBuf>,
     item: PathBuf,
@@ -653,12 +685,44 @@ fn push_bounded_unique_with_cap(
     true
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn push_bounded_unique(list: &mut Vec<PathBuf>, item: PathBuf) -> bool {
     push_bounded_unique_with_cap(list, item, MAX_ALLOWED_FILES)
 }
 
+fn push_indexed_path_with_cap(
+    list: &mut Vec<(PathBuf, PathBuf)>,
+    key_set: &mut HashSet<PathBuf>,
+    item: PathBuf,
+    max_entries: usize,
+) -> bool {
+    let key = normalize_scope_key(&item);
+    if key_set.contains(&key) {
+        if let Some(last) = list.last() {
+            if last.1 == key {
+                return false;
+            }
+        }
+        if let Some(idx) = list.iter().position(|(_, k)| k == &key) {
+            let existing = list.remove(idx);
+            list.push(existing);
+            return true;
+        }
+    }
+    key_set.insert(key.clone());
+    list.push((item, key));
+    if list.len() > max_entries {
+        let excess = list.len() - max_entries;
+        for (_, evicted_key) in list.drain(0..excess) {
+            key_set.remove(&evicted_key);
+        }
+    }
+    true
+}
+
 fn push_bounded_companion_stem(
     list: &mut Vec<CompanionStemEntry>,
+    key_set: &mut HashSet<(PathBuf, String)>,
     dir: PathBuf,
     stem_lower: String,
 ) -> bool {
@@ -666,20 +730,33 @@ fn push_bounded_companion_stem(
         return false;
     }
     let dir_key = normalize_scope_key(&dir);
-    if let Some(idx) = list.iter().position(|e| {
-        e.stem_lower == stem_lower && normalize_scope_key(&e.dir) == dir_key
-    }) {
-        if idx + 1 == list.len() {
-            return false;
+    let pair = (dir_key.clone(), stem_lower.clone());
+    if key_set.contains(&pair) {
+        if let Some(last) = list.last() {
+            if last.stem_lower == stem_lower && last.dir_key == dir_key {
+                return false;
+            }
         }
-        let existing = list.remove(idx);
-        list.push(existing);
-        return true;
+        if let Some(idx) = list
+            .iter()
+            .position(|e| e.stem_lower == stem_lower && e.dir_key == dir_key)
+        {
+            let existing = list.remove(idx);
+            list.push(existing);
+            return true;
+        }
     }
-    list.push(CompanionStemEntry { dir, stem_lower });
+    key_set.insert(pair);
+    list.push(CompanionStemEntry {
+        dir,
+        dir_key,
+        stem_lower,
+    });
     if list.len() > MAX_COMPANION_STEMS {
         let excess = list.len() - MAX_COMPANION_STEMS;
-        list.drain(0..excess);
+        for evicted in list.drain(0..excess) {
+            key_set.remove(&(evicted.dir_key, evicted.stem_lower));
+        }
     }
     true
 }
@@ -787,80 +864,94 @@ impl PathScope {
             .as_ref()
             .map(|dir| dir.join(SCOPE_PERSIST_FILENAME));
 
-        let mut loaded_dirs = Vec::new();
-        let mut loaded_files = Vec::new();
-        let mut loaded_stems = Vec::new();
+        // Fast non-blocking startup load: avoid calling `std::fs::canonicalize()` on up to
+        // 3,072 persisted entries during `.setup()` (which stalls startup on slow/offline drives).
+        // Every file/dir access still canonicalizes the live target path and re-checks hygiene.
+        let mut loaded_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut loaded_dir_keys: HashSet<PathBuf> = HashSet::new();
+        let mut loaded_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut loaded_file_keys: HashSet<PathBuf> = HashSet::new();
+        let mut loaded_stems: Vec<CompanionStemEntry> = Vec::new();
+        let mut loaded_stem_keys: HashSet<(PathBuf, String)> = HashSet::new();
 
         if let Some(sf) = &scope_file {
             if let Ok(raw) = std::fs::read(sf) {
                 if let Ok(persisted) = serde_json::from_slice::<PersistedPathScope>(&raw) {
                     for d in persisted.allowed_dirs {
-                        if validate_raw_path_hygiene(&d).is_ok() {
-                            if let Ok(c) = std::fs::canonicalize(&d) {
-                                if c.is_dir()
-                                    && !is_canonical_prefix_unsafe(&c)
-                                    && !is_sensitive_system_path(
-                                        &c,
-                                        canonical_app_data.as_deref(),
-                                        Some(sf),
-                                    )
-                                    && !is_too_broad_dir(&c, canonical_home.as_deref())
-                                {
-                                    push_bounded_unique_with_cap(
-                                        &mut loaded_dirs,
-                                        c,
-                                        MAX_ALLOWED_DIRS,
-                                    );
-                                }
+                        if let Ok(clean) = validate_raw_path_hygiene(&d) {
+                            let p = PathBuf::from(clean);
+                            if p.is_absolute()
+                                && !is_canonical_prefix_unsafe(&p)
+                                && !is_sensitive_system_path(
+                                    &p,
+                                    canonical_app_data.as_deref(),
+                                    Some(sf),
+                                )
+                                && !is_too_broad_dir(&p, canonical_home.as_deref())
+                            {
+                                push_indexed_path_with_cap(
+                                    &mut loaded_dirs,
+                                    &mut loaded_dir_keys,
+                                    p,
+                                    MAX_ALLOWED_DIRS,
+                                );
                             }
                         }
                     }
                     for f in persisted.allowed_files {
-                        if validate_raw_path_hygiene(&f).is_ok() {
-                            if let Ok(c) = std::fs::canonicalize(&f) {
-                                if c.is_file()
-                                    && !is_canonical_prefix_unsafe(&c)
-                                    && !is_sensitive_system_path(
-                                        &c,
+                        if let Ok(clean) = validate_raw_path_hygiene(&f) {
+                            let p = PathBuf::from(clean);
+                            if p.is_absolute()
+                                && !is_canonical_prefix_unsafe(&p)
+                                && !is_sensitive_system_path(
+                                    &p,
+                                    canonical_app_data.as_deref(),
+                                    Some(sf),
+                                )
+                            {
+                                if let (Some(parent), Some(stem)) =
+                                    (p.parent(), extract_stem_for_authorized_file(&p))
+                                {
+                                    if !is_sensitive_system_path(
+                                        parent,
                                         canonical_app_data.as_deref(),
                                         Some(sf),
-                                    )
-                                {
-                                    if let (Some(parent), Some(stem)) =
-                                        (c.parent(), extract_stem_for_authorized_file(&c))
-                                    {
-                                        if !is_sensitive_system_path(
-                                            parent,
-                                            canonical_app_data.as_deref(),
-                                            Some(sf),
-                                        ) {
-                                            push_bounded_companion_stem(
-                                                &mut loaded_stems,
-                                                parent.to_path_buf(),
-                                                stem,
-                                            );
-                                        }
+                                    ) {
+                                        push_bounded_companion_stem(
+                                            &mut loaded_stems,
+                                            &mut loaded_stem_keys,
+                                            parent.to_path_buf(),
+                                            stem,
+                                        );
                                     }
-                                    push_bounded_unique(&mut loaded_files, c);
                                 }
+                                push_indexed_path_with_cap(
+                                    &mut loaded_files,
+                                    &mut loaded_file_keys,
+                                    p,
+                                    MAX_ALLOWED_FILES,
+                                );
                             }
                         }
                     }
                     for cs in persisted.companion_stems {
-                        if !cs.stem.trim().is_empty() && validate_raw_path_hygiene(&cs.dir).is_ok() {
-                            if let Ok(c_dir) = std::fs::canonicalize(&cs.dir) {
-                                if c_dir.is_dir()
-                                    && !is_canonical_prefix_unsafe(&c_dir)
+                        let stem_trim = cs.stem.trim();
+                        if !stem_trim.is_empty() {
+                            if let Ok(clean_dir) = validate_raw_path_hygiene(&cs.dir) {
+                                let p_dir = PathBuf::from(clean_dir);
+                                if p_dir.is_absolute()
+                                    && !is_canonical_prefix_unsafe(&p_dir)
                                     && !is_sensitive_system_path(
-                                        &c_dir,
+                                        &p_dir,
                                         canonical_app_data.as_deref(),
                                         Some(sf),
                                     )
                                 {
                                     push_bounded_companion_stem(
                                         &mut loaded_stems,
-                                        c_dir,
-                                        cs.stem.trim().to_lowercase(),
+                                        &mut loaded_stem_keys,
+                                        p_dir,
+                                        stem_trim.to_lowercase(),
                                     );
                                 }
                             }
@@ -871,46 +962,54 @@ impl PathScope {
         }
 
         if let Ok(mut guard) = self.inner.write() {
-            guard.home_dir = canonical_home;
-            guard.app_data_dir = canonical_app_data;
-            guard.scope_file = scope_file;
-            for d in loaded_dirs {
-                push_bounded_unique_with_cap(&mut guard.allowed_dirs, d, MAX_ALLOWED_DIRS);
+            let inner = &mut *guard;
+            inner.home_dir = canonical_home;
+            inner.app_data_dir = canonical_app_data;
+            inner.scope_file = scope_file;
+            if inner.allowed_dirs.is_empty() {
+                inner.allowed_dirs = loaded_dirs;
+                inner.allowed_dir_keys = loaded_dir_keys;
+            } else {
+                for (d, _) in loaded_dirs {
+                    push_indexed_path_with_cap(
+                        &mut inner.allowed_dirs,
+                        &mut inner.allowed_dir_keys,
+                        d,
+                        MAX_ALLOWED_DIRS,
+                    );
+                }
             }
-            for f in loaded_files {
-                push_bounded_unique(&mut guard.allowed_files, f);
+            if inner.allowed_files.is_empty() {
+                inner.allowed_files = loaded_files;
+                inner.allowed_file_keys = loaded_file_keys;
+            } else {
+                for (f, _) in loaded_files {
+                    push_indexed_path_with_cap(
+                        &mut inner.allowed_files,
+                        &mut inner.allowed_file_keys,
+                        f,
+                        MAX_ALLOWED_FILES,
+                    );
+                }
             }
-            for cs in loaded_stems {
-                push_bounded_companion_stem(&mut guard.companion_stems, cs.dir, cs.stem_lower);
+            if inner.companion_stems.is_empty() {
+                inner.companion_stems = loaded_stems;
+                inner.companion_stem_keys = loaded_stem_keys;
+            } else {
+                for cs in loaded_stems {
+                    push_bounded_companion_stem(
+                        &mut inner.companion_stems,
+                        &mut inner.companion_stem_keys,
+                        cs.dir,
+                        cs.stem_lower,
+                    );
+                }
             }
         }
     }
 
-    fn persist_snapshot(inner: &PathScopeInner) {
-        let Some(sf) = inner.scope_file.as_ref() else {
-            return;
-        };
-        let payload = PersistedPathScope {
-            allowed_dirs: inner
-                .allowed_dirs
-                .iter()
-                .map(|p| strip_windows_verbatim(p).to_string_lossy().into_owned())
-                .collect(),
-            allowed_files: inner
-                .allowed_files
-                .iter()
-                .map(|p| strip_windows_verbatim(p).to_string_lossy().into_owned())
-                .collect(),
-            companion_stems: inner
-                .companion_stems
-                .iter()
-                .map(|e| PersistedCompanionStem {
-                    dir: strip_windows_verbatim(&e.dir).to_string_lossy().into_owned(),
-                    stem: e.stem_lower.clone(),
-                })
-                .collect(),
-        };
-        let Ok(bytes) = serde_json::to_vec_pretty(&payload) else {
+    fn write_snapshot_to_disk(sf: &Path, payload: &PersistedPathScope) {
+        let Ok(bytes) = serde_json::to_vec(payload) else {
             return;
         };
         if let Some(parent) = sf.parent() {
@@ -924,11 +1023,54 @@ impl PathScope {
         }
     }
 
+    /// Debounced background persistence outside the global `RwLock` write lock:
+    /// coalesces multi-file drag-drop bursts into a single compact JSON write.
+    fn schedule_persist(&'static self) {
+        if self.persist_scheduled.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            self.persist_scheduled.store(false, Ordering::Release);
+            let snapshot = {
+                let Ok(guard) = self.inner.read() else {
+                    return;
+                };
+                let Some(sf) = guard.scope_file.clone() else {
+                    return;
+                };
+                let payload = PersistedPathScope {
+                    allowed_dirs: guard
+                        .allowed_dirs
+                        .iter()
+                        .map(|(p, _)| strip_windows_verbatim(p).to_string_lossy().into_owned())
+                        .collect(),
+                    allowed_files: guard
+                        .allowed_files
+                        .iter()
+                        .map(|(p, _)| strip_windows_verbatim(p).to_string_lossy().into_owned())
+                        .collect(),
+                    companion_stems: guard
+                        .companion_stems
+                        .iter()
+                        .map(|e| PersistedCompanionStem {
+                            dir: strip_windows_verbatim(&e.dir).to_string_lossy().into_owned(),
+                            stem: e.stem_lower.clone(),
+                        })
+                        .collect(),
+                };
+                (sf, payload)
+            };
+            Self::write_snapshot_to_disk(&snapshot.0, &snapshot.1);
+        });
+    }
+
     fn is_unc_share_authorized_locked(inner: &PathScopeInner, share_key: &str) -> bool {
         inner
             .allowed_dirs
             .iter()
-            .chain(inner.allowed_files.iter())
+            .map(|(p, _)| p)
+            .chain(inner.allowed_files.iter().map(|(p, _)| p))
             .chain(inner.companion_stems.iter().map(|e| &e.dir))
             .any(|p| extract_unc_share_key_from_path(p).as_deref() == Some(share_key))
     }
@@ -953,17 +1095,14 @@ impl PathScope {
         candidate_key: &Path,
         fname: &str,
     ) -> bool {
-        if inner
-            .allowed_files
-            .iter()
-            .any(|f| normalize_scope_key(f) == candidate_key)
-        {
+        if inner.allowed_file_keys.contains(candidate_key) {
             return true;
         }
         if let Some(cand_stem) = extract_valid_companion_stem(fname) {
-            if inner.companion_stems.iter().any(|e| {
-                e.stem_lower == cand_stem && normalize_scope_key(&e.dir) == canonical_parent_key
-            }) {
+            if inner
+                .companion_stem_keys
+                .contains(&(canonical_parent_key.to_path_buf(), cand_stem))
+            {
                 return true;
             }
         }
@@ -981,17 +1120,13 @@ impl PathScope {
             return false;
         }
         let key = normalize_scope_key(canonical);
-        if inner
-            .allowed_files
-            .iter()
-            .any(|f| normalize_scope_key(f) == key)
-        {
+        if inner.allowed_file_keys.contains(&key) {
             return true;
         }
         if inner
             .allowed_dirs
             .iter()
-            .any(|d| key.starts_with(normalize_scope_key(d)))
+            .any(|(_, dir_key)| key.starts_with(dir_key))
         {
             return true;
         }
@@ -1033,7 +1168,7 @@ impl PathScope {
         false
     }
 
-    fn allow_trusted_dir(&self, dir: &Path) -> Result<PathBuf, String> {
+    fn allow_trusted_dir(&'static self, dir: &Path) -> Result<PathBuf, String> {
         let canonical = std::fs::canonicalize(dir)
             .map_err(|e| format!("无法解析目录路径 {}: {e}", dir.display()))?;
         if !canonical.is_dir() {
@@ -1042,28 +1177,36 @@ impl PathScope {
         if is_canonical_prefix_unsafe(&canonical) {
             return Err("出于安全限制，不允许授权设备命名空间目录".to_string());
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| "path scope lock poisoned".to_string())?;
-        if is_sensitive_system_path(
-            &canonical,
-            guard.app_data_dir.as_deref(),
-            guard.scope_file.as_deref(),
-        ) {
-            return Err("出于安全限制，不允许授权敏感系统目录或应用数据目录".to_string());
-        }
-        if is_too_broad_dir(&canonical, guard.home_dir.as_deref()) {
-            return Err("出于安全限制，不允许授权根目录或用户主目录根路径".to_string());
-        }
-        if push_bounded_unique_with_cap(&mut guard.allowed_dirs, canonical.clone(), MAX_ALLOWED_DIRS)
-        {
-            Self::persist_snapshot(&guard);
+        let changed = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| "path scope lock poisoned".to_string())?;
+            let inner = &mut *guard;
+            if is_sensitive_system_path(
+                &canonical,
+                inner.app_data_dir.as_deref(),
+                inner.scope_file.as_deref(),
+            ) {
+                return Err("出于安全限制，不允许授权敏感系统目录或应用数据目录".to_string());
+            }
+            if is_too_broad_dir(&canonical, inner.home_dir.as_deref()) {
+                return Err("出于安全限制，不允许授权根目录或用户主目录根路径".to_string());
+            }
+            push_indexed_path_with_cap(
+                &mut inner.allowed_dirs,
+                &mut inner.allowed_dir_keys,
+                canonical.clone(),
+                MAX_ALLOWED_DIRS,
+            )
+        };
+        if changed {
+            self.schedule_persist();
         }
         Ok(canonical)
     }
 
-    fn allow_trusted_file(&self, file: &Path) -> Result<PathBuf, String> {
+    fn allow_trusted_file(&'static self, file: &Path) -> Result<PathBuf, String> {
         let resolved = if std::fs::symlink_metadata(file).is_ok() {
             std::fs::canonicalize(file)
                 .map_err(|e| format!("无法解析文件路径 {}: {e}", file.display()))?
@@ -1082,69 +1225,164 @@ impl PathScope {
         if is_canonical_prefix_unsafe(&resolved) {
             return Err("出于安全限制，不允许授权设备命名空间路径".to_string());
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| "path scope lock poisoned".to_string())?;
-        if is_sensitive_system_path(
-            &resolved,
-            guard.app_data_dir.as_deref(),
-            guard.scope_file.as_deref(),
-        ) {
-            return Err("出于安全限制，不允许授权敏感系统文件或应用内部文件".to_string());
-        }
-
-        // Single-file authorization NEVER adds `parent` to `allowed_dirs` (preventing over-broad
-        // exposure of e.g. `~/Downloads`). Instead, register Companion Stem Scope in `parent` so
-        // `.tgstyle.json`, companion audio, and atomic `.tmp` files work even at `~` or `D:\`.
-        let mut changed = push_bounded_unique(&mut guard.allowed_files, resolved.clone());
-        if let (Some(parent), Some(stem)) =
-            (resolved.parent(), extract_stem_for_authorized_file(&resolved))
-        {
-            if !is_canonical_prefix_unsafe(parent)
-                && !is_sensitive_system_path(
-                    parent,
-                    guard.app_data_dir.as_deref(),
-                    guard.scope_file.as_deref(),
-                )
-                && push_bounded_companion_stem(
-                    &mut guard.companion_stems,
-                    parent.to_path_buf(),
-                    stem,
-                )
-            {
-                changed = true;
+        let changed = {
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| "path scope lock poisoned".to_string())?;
+            let inner = &mut *guard;
+            if is_sensitive_system_path(
+                &resolved,
+                inner.app_data_dir.as_deref(),
+                inner.scope_file.as_deref(),
+            ) {
+                return Err("出于安全限制，不允许授权敏感系统文件或应用内部文件".to_string());
             }
-        }
+
+            // Single-file authorization NEVER adds `parent` to `allowed_dirs` (preventing over-broad
+            // exposure of e.g. `~/Downloads`). Instead, register Companion Stem Scope in `parent` so
+            // `.tgstyle.json`, companion audio, and atomic `.tmp` files work even at `~` or `D:\`.
+            let mut changed = push_indexed_path_with_cap(
+                &mut inner.allowed_files,
+                &mut inner.allowed_file_keys,
+                resolved.clone(),
+                MAX_ALLOWED_FILES,
+            );
+            if let (Some(parent), Some(stem)) =
+                (resolved.parent(), extract_stem_for_authorized_file(&resolved))
+            {
+                if !is_canonical_prefix_unsafe(parent)
+                    && !is_sensitive_system_path(
+                        parent,
+                        inner.app_data_dir.as_deref(),
+                        inner.scope_file.as_deref(),
+                    )
+                    && push_bounded_companion_stem(
+                        &mut inner.companion_stems,
+                        &mut inner.companion_stem_keys,
+                        parent.to_path_buf(),
+                        stem,
+                    )
+                {
+                    changed = true;
+                }
+            }
+            changed
+        };
         if changed {
-            Self::persist_snapshot(&guard);
+            self.schedule_persist();
         }
         Ok(resolved)
     }
 
-    fn allow_trusted_entry(&self, path: &Path) {
-        if path.is_dir() {
-            let _ = self.allow_trusted_dir(path);
-        } else {
-            let _ = self.allow_trusted_file(path);
+    fn allow_trusted_entries_batch(&'static self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        // Resolve canonical paths outside the global write lock
+        let mut resolved_items: Vec<(bool, PathBuf)> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let Ok(canonical) = std::fs::canonicalize(p) else {
+                continue;
+            };
+            if is_canonical_prefix_unsafe(&canonical) {
+                continue;
+            }
+            let is_dir = canonical.is_dir();
+            resolved_items.push((is_dir, canonical));
+        }
+        if resolved_items.is_empty() {
+            return;
+        }
+
+        let changed = {
+            let Ok(mut guard) = self.inner.write() else {
+                return;
+            };
+            let inner = &mut *guard;
+            let mut any_changed = false;
+            for (is_dir, canonical) in resolved_items {
+                if is_sensitive_system_path(
+                    &canonical,
+                    inner.app_data_dir.as_deref(),
+                    inner.scope_file.as_deref(),
+                ) {
+                    continue;
+                }
+                if is_dir {
+                    if is_too_broad_dir(&canonical, inner.home_dir.as_deref()) {
+                        continue;
+                    }
+                    if push_indexed_path_with_cap(
+                        &mut inner.allowed_dirs,
+                        &mut inner.allowed_dir_keys,
+                        canonical,
+                        MAX_ALLOWED_DIRS,
+                    ) {
+                        any_changed = true;
+                    }
+                } else {
+                    if push_indexed_path_with_cap(
+                        &mut inner.allowed_files,
+                        &mut inner.allowed_file_keys,
+                        canonical.clone(),
+                        MAX_ALLOWED_FILES,
+                    ) {
+                        any_changed = true;
+                    }
+                    if let (Some(parent), Some(stem)) =
+                        (canonical.parent(), extract_stem_for_authorized_file(&canonical))
+                    {
+                        if !is_canonical_prefix_unsafe(parent)
+                            && !is_sensitive_system_path(
+                                parent,
+                                inner.app_data_dir.as_deref(),
+                                inner.scope_file.as_deref(),
+                            )
+                            && push_bounded_companion_stem(
+                                &mut inner.companion_stems,
+                                &mut inner.companion_stem_keys,
+                                parent.to_path_buf(),
+                                stem,
+                            )
+                        {
+                            any_changed = true;
+                        }
+                    }
+                }
+            }
+            any_changed
+        };
+        if changed {
+            self.schedule_persist();
         }
     }
 
-    fn allow_companion_in_same_dir(&self, companion: &Path) {
+    fn allow_companion_in_same_dir(&'static self, companion: &Path) {
         if is_canonical_prefix_unsafe(companion) {
             return;
         }
-        if let Ok(mut guard) = self.inner.write() {
+        let changed = {
+            let Ok(mut guard) = self.inner.write() else {
+                return;
+            };
+            let inner = &mut *guard;
             if is_sensitive_system_path(
                 companion,
-                guard.app_data_dir.as_deref(),
-                guard.scope_file.as_deref(),
+                inner.app_data_dir.as_deref(),
+                inner.scope_file.as_deref(),
             ) {
                 return;
             }
-            if push_bounded_unique(&mut guard.allowed_files, companion.to_path_buf()) {
-                Self::persist_snapshot(&guard);
-            }
+            push_indexed_path_with_cap(
+                &mut inner.allowed_files,
+                &mut inner.allowed_file_keys,
+                companion.to_path_buf(),
+                MAX_ALLOWED_FILES,
+            )
+        };
+        if changed {
+            self.schedule_persist();
         }
     }
 
@@ -1443,6 +1681,45 @@ struct FinetuneAddSamplePcmMeta {
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SessionAcousticSplitParams {
+    xmin: f64,
+    xmax: f64,
+    granularity: SplitGranularity,
+    duration_weights: Vec<f64>,
+    #[serde(default)]
+    acoustic_classes: Vec<AcousticClass>,
+    #[serde(default)]
+    f0_frames: Option<Vec<F0Frame>>,
+    #[serde(default)]
+    use_nn: Option<bool>,
+    #[serde(default)]
+    pause_after_indices: Vec<usize>,
+    #[serde(default)]
+    pinned_cuts: Vec<PinnedCut>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveNnWeightsMeta {
+    kind: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuiltinNnWeightsStatus {
+    seg_loaded: bool,
+    vad_loaded: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveNnWeightsResult {
+    ok: bool,
+    byte_len: usize,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WriteLocalFileMeta {
     path: String,
 }
@@ -1458,7 +1735,11 @@ async fn parse_praat_bytes(request: tauri::ipc::Request<'_>) -> Result<ParsedDoc
     let bytes = payload.to_vec();
     let filename = meta.filename;
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::parse_praat_bytes(&bytes, &filename).map_err(|e| e.to_string())
+        if let Some((utf8_bytes, _label)) = os_native::maybe_transcode_legacy_cjk(&bytes, None) {
+            tg_core::parse_praat_bytes(&utf8_bytes, &filename).map_err(|e| e.to_string())
+        } else {
+            tg_core::parse_praat_bytes(&bytes, &filename).map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| format!("parse worker panicked: {e}"))?
@@ -1488,7 +1769,20 @@ async fn parse_praat_bytes_with_recovery(
         }
     };
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::parse_praat_with_recovery(&bytes, &filename, &options).map_err(|e| e.to_string())
+        if let Some((utf8_bytes, label)) =
+            os_native::maybe_transcode_legacy_cjk(&bytes, options.forced_encoding.as_deref())
+        {
+            let mut opts = options;
+            opts.forced_encoding = Some("utf-8".to_string());
+            let mut outcome =
+                tg_core::parse_praat_with_recovery(&utf8_bytes, &filename, &opts)
+                    .map_err(|e| e.to_string())?;
+            outcome.detected_encoding = label.to_string();
+            Ok(outcome)
+        } else {
+            tg_core::parse_praat_with_recovery(&bytes, &filename, &options)
+                .map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| format!("recovery parse worker panicked: {e}"))?
@@ -1498,7 +1792,11 @@ async fn parse_praat_bytes_with_recovery(
 async fn parse_textgrid_bytes(request: tauri::ipc::Request<'_>) -> Result<TextGrid, String> {
     let bytes = extract_raw_body(&request)?.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::parse_textgrid_bytes(&bytes).map_err(|e| e.to_string())
+        if let Some((utf8_bytes, _label)) = os_native::maybe_transcode_legacy_cjk(&bytes, None) {
+            tg_core::parse_textgrid_bytes(&utf8_bytes).map_err(|e| e.to_string())
+        } else {
+            tg_core::parse_textgrid_bytes(&bytes).map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| format!("parse worker panicked: {e}"))?
@@ -1531,13 +1829,17 @@ async fn serialize_collection(
 }
 
 #[tauri::command]
-fn slice_textgrid(tg: TextGrid, opts: SliceOptions) -> TextGrid {
-    tg_core::slice_textgrid(&tg, &opts)
+async fn slice_textgrid(tg: TextGrid, opts: SliceOptions) -> Result<TextGrid, String> {
+    tauri::async_runtime::spawn_blocking(move || tg_core::slice_textgrid(&tg, &opts))
+        .await
+        .map_err(|e| format!("slice worker panicked: {e}"))
 }
 
 #[tauri::command]
-fn scan_diagnostics(tg: TextGrid) -> Vec<TierDiagnostics> {
-    tg_core::scan_diagnostics(&tg)
+async fn scan_diagnostics(tg: TextGrid) -> Result<Vec<TierDiagnostics>, String> {
+    tauri::async_runtime::spawn_blocking(move || tg_core::scan_diagnostics(&tg))
+        .await
+        .map_err(|e| format!("diagnostics worker panicked: {e}"))
 }
 
 #[tauri::command]
@@ -1545,23 +1847,27 @@ async fn build_zip_store(
     request: tauri::ipc::Request<'_>,
 ) -> Result<tauri::ipc::Response, String> {
     let (meta, payload) = unpack_binary_frame::<BuildZipMeta>(&request)?;
-    let mut entries = Vec::with_capacity(meta.entries.len());
-    let mut offset = 0usize;
-    for entry_meta in meta.entries {
-        let end = offset
-            .checked_add(entry_meta.len)
-            .filter(|&e| e <= payload.len())
-            .ok_or_else(|| "ZIP entry payload length out of bounds".to_string())?;
-        entries.push(ZipEntryInput {
-            name: entry_meta.name,
-            data: payload[offset..end].to_vec(),
-        });
-        offset = end;
-    }
-    let bytes = tauri::async_runtime::spawn_blocking(move || tg_core::try_build_zip_store(&entries))
-        .await
-        .map_err(|e| format!("zip worker panicked: {e}"))?
-        .map_err(|e| e.to_string())?;
+    let raw_payload = payload.to_vec();
+    let meta_entries = meta.entries;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let mut ranges: Vec<(String, usize, usize)> = Vec::with_capacity(meta_entries.len());
+        let mut offset = 0usize;
+        for entry_meta in meta_entries {
+            let end = offset
+                .checked_add(entry_meta.len)
+                .filter(|&e| e <= raw_payload.len())
+                .ok_or_else(|| "ZIP entry payload length out of bounds".to_string())?;
+            ranges.push((entry_meta.name, offset, end));
+            offset = end;
+        }
+        let slices: Vec<(&str, &[u8])> = ranges
+            .iter()
+            .map(|(name, start, end)| (name.as_str(), &raw_payload[*start..*end]))
+            .collect();
+        tg_core::zip::try_build_zip_store_slices(&slices).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("zip worker panicked: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1612,9 +1918,10 @@ fn lookup_ipa_symbol(sym: String) -> IpaSymbolInfo {
 #[tauri::command]
 async fn summarize_audio(request: tauri::ipc::Request<'_>) -> Result<AudioSummary, String> {
     let (meta, payload) = unpack_binary_frame::<SummarizeAudioMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     let sample_rate = meta.sample_rate;
     tauri::async_runtime::spawn_blocking(move || {
+        let samples = decode_le_f32_slice(&raw_pcm)?;
         tg_dsp::summarize_pcm_f32(&samples, sample_rate).map_err(|e| e.to_string())
     })
     .await
@@ -1622,18 +1929,44 @@ async fn summarize_audio(request: tauri::ipc::Request<'_>) -> Result<AudioSummar
 }
 
 #[tauri::command]
+async fn summarize_audio_session(session_id: u32) -> Result<AudioSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_summarize(session_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("audio summary session worker panicked: {e}"))?
+}
+
+#[tauri::command]
 async fn load_pcm_session(
     request: tauri::ipc::Request<'_>,
 ) -> Result<AudioAnalysisSummary, String> {
     let (meta, payload) = unpack_binary_frame::<LoadPcmSessionMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     let sample_rate = meta.sample_rate;
     let offset = meta.offset;
     tauri::async_runtime::spawn_blocking(move || {
+        let samples = decode_le_f32_slice(&raw_pcm)?;
         tg_dsp::load_pcm_session(samples, sample_rate, offset).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("PCM session worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn load_pcm_session_lazy(
+    request: tauri::ipc::Request<'_>,
+) -> Result<AudioAnalysisSummary, String> {
+    let (meta, payload) = unpack_binary_frame::<LoadPcmSessionMeta>(&request)?;
+    let raw_pcm = payload.to_vec();
+    let sample_rate = meta.sample_rate;
+    let offset = meta.offset;
+    tauri::async_runtime::spawn_blocking(move || {
+        let samples = decode_le_f32_slice(&raw_pcm)?;
+        tg_dsp::load_pcm_session_lazy(samples, sample_rate, offset).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("lazy PCM session worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1651,15 +1984,53 @@ async fn load_wav_session(
 }
 
 #[tauri::command]
-async fn load_wav_file_session(path: String, offset: f64) -> Result<AudioAnalysisSummary, String> {
-    let canonical = path_scope().resolve_existing_file(&path)?;
+async fn load_wav_session_lazy(
+    request: tauri::ipc::Request<'_>,
+) -> Result<AudioAnalysisSummary, String> {
+    let (meta, payload) = unpack_binary_frame::<LoadWavSessionMeta>(&request)?;
+    let bytes = payload.to_vec();
+    let offset = meta.offset;
     tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::load_wav_session_lazy(&bytes, offset).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("lazy WAV session worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn load_wav_file_session(path: String, offset: f64) -> Result<AudioAnalysisSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = path_scope().resolve_existing_file(&path)?;
         let bytes = std::fs::read(&canonical)
             .map_err(|e| format!("无法读取音频文件 {}: {e}", canonical.display()))?;
         tg_dsp::load_wav_session(&bytes, offset).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("WAV file session worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn load_wav_file_session_lazy(
+    path: String,
+    offset: f64,
+) -> Result<AudioAnalysisSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = path_scope().resolve_existing_file(&path)?;
+        let bytes = std::fs::read(&canonical)
+            .map_err(|e| format!("无法读取音频文件 {}: {e}", canonical.display()))?;
+        tg_dsp::load_wav_session_lazy(&bytes, offset).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("lazy WAV file session worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::compute_session_acoustics(session_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("session acoustics worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1686,7 +2057,7 @@ async fn render_spectrogram_rgba_packed(
     palette_key: String,
 ) -> Result<tauri::ipc::Response, String> {
     let packed = tauri::async_runtime::spawn_blocking(move || {
-        let out = tg_dsp::session_render_spectrogram_rgba(
+        tg_dsp::session_render_spectrogram_rgba_packed(
             session_id,
             &segs,
             band_origin_x,
@@ -1697,12 +2068,7 @@ async fn render_spectrogram_rgba_packed(
             dyn_range,
             &palette_key,
         )
-        .map_err(|e| e.to_string())?;
-        let mut packed = Vec::with_capacity(8 + out.rgba.len());
-        packed.extend_from_slice(&out.width.to_be_bytes());
-        packed.extend_from_slice(&out.height.to_be_bytes());
-        packed.extend_from_slice(&out.rgba);
-        Ok::<Vec<u8>, String>(packed)
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("spectrogram worker panicked: {e}"))??;
@@ -1778,9 +2144,10 @@ async fn align_split_boundaries(
     request: tauri::ipc::Request<'_>,
 ) -> Result<AcousticSplitOutput, String> {
     let (meta, payload) = unpack_binary_frame::<AlignSplitMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     let params = meta.params;
     tauri::async_runtime::spawn_blocking(move || {
+        let samples = decode_le_f32_slice(&raw_pcm)?;
         let input = AcousticSplitInput {
             samples: &samples,
             sample_rate: params.sample_rate,
@@ -1795,13 +2162,36 @@ async fn align_split_boundaries(
             pinned_cuts: &params.pinned_cuts,
         };
         if params.use_nn.unwrap_or(true) {
-            tg_core::nn::align_split_boundaries_active(&input)
+            tg_core::nn::try_align_split_boundaries_active(&input)
         } else {
-            tg_core::align_split_boundaries(&input)
+            Ok(tg_core::align_split_boundaries(&input))
         }
     })
     .await
-    .map_err(|e| format!("align split worker panicked: {e}"))
+    .map_err(|e| format!("align split worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn align_split_boundaries_session(
+    session_id: u32,
+    params: SessionAcousticSplitParams,
+) -> Result<AcousticSplitOutput, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_align_split_boundaries(
+            session_id,
+            params.xmin,
+            params.xmax,
+            params.granularity,
+            &params.duration_weights,
+            &params.acoustic_classes,
+            params.f0_frames.as_deref(),
+            params.use_nn.unwrap_or(true),
+            &params.pause_after_indices,
+            &params.pinned_cuts,
+        )
+    })
+    .await
+    .map_err(|e| format!("align split session worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1809,14 +2199,28 @@ async fn detect_speech_segments_nn(
     request: tauri::ipc::Request<'_>,
 ) -> Result<Vec<VadSegment>, String> {
     let (meta, payload) = unpack_binary_frame::<DetectVadMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     let sample_rate = meta.sample_rate;
     let params = meta.params.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::nn::detect_speech_segments_active(&samples, sample_rate, &params)
+        let samples = decode_le_f32_slice(&raw_pcm)?;
+        tg_core::nn::try_detect_speech_segments_active(&samples, sample_rate, &params)
     })
     .await
-    .map_err(|e| format!("VAD worker panicked: {e}"))
+    .map_err(|e| format!("VAD worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn detect_speech_segments_nn_session(
+    session_id: u32,
+    params: Option<VadParams>,
+) -> Result<Vec<VadSegment>, String> {
+    let params = params.unwrap_or_default();
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_detect_speech_segments_nn(session_id, &params)
+    })
+    .await
+    .map_err(|e| format!("VAD session worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1828,14 +2232,14 @@ async fn extract_vad_posteriors_chunk(
     let packed = tauri::async_runtime::spawn_blocking(move || {
         let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 2.0)
             .map_err(|e| e.to_string())?;
-        let track = tg_core::nn::hybrid::extract_vad_posteriors_nn_window_with_profile(
+        let track = tg_core::nn::try_extract_vad_posteriors_nn_window_with_profile(
             &win.samples,
             win.sample_rate,
             win.pad_origin_sec,
             win.start_sec,
             win.end_sec,
             Some(win.global_profile),
-        );
+        )?;
         pack_vad_posterior_track(&track)
     })
     .await
@@ -1848,12 +2252,13 @@ async fn extract_vad_posteriors_pcm(
     request: tauri::ipc::Request<'_>,
 ) -> Result<tauri::ipc::Response, String> {
     let (meta, payload) = unpack_binary_frame::<ExtractVadPcmMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     let sample_rate = meta.sample_rate;
     let origin_sec = meta.origin_sec;
     let packed = tauri::async_runtime::spawn_blocking(move || {
+        let samples = decode_le_f32_slice(&raw_pcm)?;
         let track =
-            tg_core::nn::hybrid::extract_vad_posteriors_nn(&samples, sample_rate, origin_sec);
+            tg_core::nn::try_extract_vad_posteriors_nn(&samples, sample_rate, origin_sec)?;
         pack_vad_posterior_track(&track)
     })
     .await
@@ -1866,9 +2271,10 @@ async fn extract_acoustic_snap_peaks(
     request: tauri::ipc::Request<'_>,
 ) -> Result<Vec<AcousticSnapPeak>, String> {
     let (meta, payload) = unpack_binary_frame::<ExtractSnapPeaksMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::nn::extract_acoustic_snap_peaks(
+        let samples = decode_le_f32_slice(&raw_pcm)?;
+        tg_core::nn::try_extract_acoustic_snap_peaks(
             &samples,
             meta.sample_rate,
             meta.samples_origin_sec,
@@ -1877,7 +2283,20 @@ async fn extract_acoustic_snap_peaks(
         )
     })
     .await
-    .map_err(|e| format!("snap peaks worker panicked: {e}"))
+    .map_err(|e| format!("snap peaks worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn extract_acoustic_snap_peaks_session(
+    session_id: u32,
+    xmin: f64,
+    xmax: f64,
+) -> Result<Vec<AcousticSnapPeak>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_extract_acoustic_snap_peaks(session_id, xmin, xmax)
+    })
+    .await
+    .map_err(|e| format!("snap peaks session worker panicked: {e}"))?
 }
 
 #[tauri::command]
@@ -1885,9 +2304,10 @@ async fn snap_acoustic_boundary(
     request: tauri::ipc::Request<'_>,
 ) -> Result<AcousticSnapResult, String> {
     let (meta, payload) = unpack_binary_frame::<SnapBoundaryMeta>(&request)?;
-    let samples = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
-        tg_core::nn::snap_boundary_to_acoustic_edge(
+        let samples = decode_le_f32_slice(&raw_pcm)?;
+        tg_core::nn::try_snap_boundary_to_acoustic_edge(
             &samples,
             meta.sample_rate,
             meta.samples_origin_sec,
@@ -1896,7 +2316,101 @@ async fn snap_acoustic_boundary(
         )
     })
     .await
-    .map_err(|e| format!("snap boundary worker panicked: {e}"))
+    .map_err(|e| format!("snap boundary worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn snap_acoustic_boundary_session(
+    session_id: u32,
+    target_time_sec: f64,
+    window_sec: f64,
+) -> Result<AcousticSnapResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_snap_acoustic_boundary(session_id, target_time_sec, window_sec)
+    })
+    .await
+    .map_err(|e| format!("snap boundary session worker panicked: {e}"))?
+}
+
+// =========================================================================
+// Externalized Built-in NN Weight Local Cache (<app_data_dir>/models/)
+// =========================================================================
+
+const SEG2_MODEL_FILENAME: &str = "tgrid-seg-2.0.tgnn";
+const VAD1_MODEL_FILENAME: &str = "tgrid-vad-1.0.tgnn";
+
+fn try_autoload_cached_nn_weights(app_data_dir: &Path) {
+    let models_dir = app_data_dir.join("models");
+    if !tg_core::nn::has_builtin_seg2_weights() {
+        let seg_path = models_dir.join(SEG2_MODEL_FILENAME);
+        if let Ok(bytes) = std::fs::read(&seg_path) {
+            let _ = tg_core::nn::register_builtin_seg2_weights(&bytes);
+        }
+    }
+    if !tg_core::nn::has_builtin_vad1_weights() {
+        let vad_path = models_dir.join(VAD1_MODEL_FILENAME);
+        if let Ok(bytes) = std::fs::read(&vad_path) {
+            let _ = tg_core::nn::register_builtin_vad1_weights(&bytes);
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_builtin_nn_weights_status(
+    app: tauri::AppHandle,
+) -> Result<BuiltinNnWeightsStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !tg_core::nn::has_builtin_seg2_weights() || !tg_core::nn::has_builtin_vad1_weights() {
+            if let Ok(app_data_dir) = app.path().app_data_dir() {
+                try_autoload_cached_nn_weights(&app_data_dir);
+            }
+        }
+        Ok(BuiltinNnWeightsStatus {
+            seg_loaded: tg_core::nn::has_builtin_seg2_weights(),
+            vad_loaded: tg_core::nn::has_builtin_vad1_weights(),
+        })
+    })
+    .await
+    .map_err(|e| format!("NN weights status worker panicked: {e}"))?
+}
+
+#[tauri::command]
+async fn save_and_register_nn_weights(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<SaveNnWeightsResult, String> {
+    let (meta, payload) = unpack_binary_frame::<SaveNnWeightsMeta>(&request)?;
+    let kind = meta.kind;
+    let bytes = payload.to_vec();
+    tauri::async_runtime::spawn_blocking(move || {
+        let filename = match kind.as_str() {
+            "seg" => {
+                tg_core::nn::register_builtin_seg2_weights(&bytes)?;
+                SEG2_MODEL_FILENAME
+            }
+            "vad" => {
+                tg_core::nn::register_builtin_vad1_weights(&bytes)?;
+                VAD1_MODEL_FILENAME
+            }
+            other => return Err(format!("Unknown NN weight kind: {other}")),
+        };
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| format!("无法获取应用数据目录: {e}"))?;
+        let models_dir = app_data_dir.join("models");
+        std::fs::create_dir_all(&models_dir)
+            .map_err(|e| format!("无法创建模型缓存目录: {e}"))?;
+        let target = models_dir.join(filename);
+        let display = target.to_string_lossy().into_owned();
+        atomic_write_to_resolved_path(&target, &display, &bytes)?;
+        Ok(SaveNnWeightsResult {
+            ok: true,
+            byte_len: bytes.len(),
+        })
+    })
+    .await
+    .map_err(|e| format!("save NN weights worker panicked: {e}"))?
 }
 
 // =========================================================================
@@ -1913,11 +2427,22 @@ struct FinetuneSessionSlot {
     accumulated_valid_frames: usize,
 }
 
-static FINETUNE_SESSIONS: OnceLock<Mutex<HashMap<u32, FinetuneSessionSlot>>> = OnceLock::new();
+static FINETUNE_SESSIONS: OnceLock<Mutex<HashMap<u32, Arc<Mutex<FinetuneSessionSlot>>>>> =
+    OnceLock::new();
 static NEXT_FINETUNE_SESSION_ID: AtomicU32 = AtomicU32::new(1);
 
-fn finetune_sessions() -> &'static Mutex<HashMap<u32, FinetuneSessionSlot>> {
+fn finetune_sessions() -> &'static Mutex<HashMap<u32, Arc<Mutex<FinetuneSessionSlot>>>> {
     FINETUNE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_finetune_session_arc(session_id: u32) -> Result<Arc<Mutex<FinetuneSessionSlot>>, String> {
+    let guard = finetune_sessions()
+        .lock()
+        .map_err(|_| "finetune session map lock poisoned".to_string())?;
+    guard
+        .get(&session_id)
+        .cloned()
+        .ok_or_else(|| format!("Finetune session not found: {session_id}"))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2068,42 +2593,46 @@ fn get_active_models_info() -> ActiveModelsInfo {
 }
 
 #[tauri::command]
-fn finetune_create_session(kind: String, config_json: String) -> Result<u32, String> {
-    let inner = match kind.as_str() {
-        "seg" => {
-            let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
-                SegFinetuneConfig::default()
-            } else {
-                serde_json::from_str(&config_json).map_err(|e| e.to_string())?
-            };
-            FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg)?)
-        }
-        "vad" => {
-            let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
-                VadFinetuneConfig::default()
-            } else {
-                serde_json::from_str(&config_json).map_err(|e| e.to_string())?
-            };
-            FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg)?)
-        }
-        other => return Err(format!("Unknown finetune kind: {other}")),
-    };
+async fn finetune_create_session(kind: String, config_json: String) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let inner = match kind.as_str() {
+            "seg" => {
+                let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
+                    SegFinetuneConfig::default()
+                } else {
+                    serde_json::from_str(&config_json).map_err(|e| e.to_string())?
+                };
+                FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg)?)
+            }
+            "vad" => {
+                let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
+                    VadFinetuneConfig::default()
+                } else {
+                    serde_json::from_str(&config_json).map_err(|e| e.to_string())?
+                };
+                FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg)?)
+            }
+            other => return Err(format!("Unknown finetune kind: {other}")),
+        };
 
-    let mut guard = finetune_sessions()
-        .lock()
-        .map_err(|_| "finetune session lock poisoned".to_string())?;
-    let mut id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    while id == 0 || guard.contains_key(&id) {
-        id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-    }
-    guard.insert(
-        id,
-        FinetuneSessionSlot {
-            inner,
-            accumulated_valid_frames: 0,
-        },
-    );
-    Ok(id)
+        let mut guard = finetune_sessions()
+            .lock()
+            .map_err(|_| "finetune session map lock poisoned".to_string())?;
+        let mut id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        while id == 0 || guard.contains_key(&id) {
+            id = NEXT_FINETUNE_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        }
+        guard.insert(
+            id,
+            Arc::new(Mutex::new(FinetuneSessionSlot {
+                inner,
+                accumulated_valid_frames: 0,
+            })),
+        );
+        Ok(id)
+    })
+    .await
+    .map_err(|e| format!("finetune create worker panicked: {e}"))?
 }
 
 fn add_sample_pcm_sync(
@@ -2120,12 +2649,10 @@ fn add_sample_pcm_sync(
         serde_json::from_str(speech_spans_json).map_err(|e| e.to_string())?
     };
 
-    let mut guard = finetune_sessions()
+    let slot_arc = get_finetune_session_arc(session_id)?;
+    let mut slot = slot_arc
         .lock()
         .map_err(|_| "finetune session lock poisoned".to_string())?;
-    let slot = guard
-        .get_mut(&session_id)
-        .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
     let stats = match &mut slot.inner {
         FinetuneSessionKind::Seg(sess) => {
@@ -2145,8 +2672,9 @@ async fn finetune_add_sample_pcm(
     request: tauri::ipc::Request<'_>,
 ) -> Result<BridgeSampleStats, String> {
     let (meta, payload) = unpack_binary_frame::<FinetuneAddSamplePcmMeta>(&request)?;
-    let pcm = decode_le_f32_slice(payload)?;
+    let raw_pcm = payload.to_vec();
     tauri::async_runtime::spawn_blocking(move || {
+        let pcm = decode_le_f32_slice(&raw_pcm)?;
         add_sample_pcm_sync(
             meta.session_id,
             &pcm,
@@ -2161,6 +2689,31 @@ async fn finetune_add_sample_pcm(
 }
 
 #[tauri::command]
+async fn finetune_add_sample_session(
+    session_id: u32,
+    audio_session_id: u32,
+    phone_bounds_sec: Vec<f64>,
+    syl_bounds_sec: Vec<f64>,
+    speech_spans_json: String,
+) -> Result<BridgeSampleStats, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::session_with_pcm(audio_session_id, |pcm, sample_rate, _offset| {
+            add_sample_pcm_sync(
+                session_id,
+                pcm,
+                sample_rate,
+                &phone_bounds_sec,
+                &syl_bounds_sec,
+                &speech_spans_json,
+            )
+        })
+        .map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| format!("finetune session worker panicked: {e}"))?
+}
+
+#[tauri::command]
 async fn finetune_add_sample_wav_file(
     session_id: u32,
     wav_path: String,
@@ -2168,8 +2721,8 @@ async fn finetune_add_sample_wav_file(
     syl_bounds_sec: Vec<f64>,
     speech_spans_json: String,
 ) -> Result<BridgeSampleStats, String> {
-    let canonical = path_scope().resolve_existing_file(&wav_path)?;
     tauri::async_runtime::spawn_blocking(move || {
+        let canonical = path_scope().resolve_existing_file(&wav_path)?;
         let bytes = std::fs::read(&canonical)
             .map_err(|e| format!("无法读取音频文件 {}: {e}", canonical.display()))?;
         let decoded = tg_dsp::wav::decode_wav_bytes(&bytes).map_err(|e| e.to_string())?;
@@ -2189,12 +2742,10 @@ async fn finetune_add_sample_wav_file(
 #[tauri::command]
 async fn finetune_prepare_session(session_id: u32) -> Result<BridgePrepareSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = finetune_sessions()
+        let slot_arc = get_finetune_session_arc(session_id)?;
+        let mut slot = slot_arc
             .lock()
             .map_err(|_| "finetune session lock poisoned".to_string())?;
-        let slot = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
         let summary = match &mut slot.inner {
             FinetuneSessionKind::Seg(sess) => sess.prepare()?,
@@ -2212,12 +2763,10 @@ async fn finetune_prepare_session(session_id: u32) -> Result<BridgePrepareSummar
 #[tauri::command]
 async fn finetune_step_epoch(session_id: u32) -> Result<BridgeEpochMetrics, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = finetune_sessions()
+        let slot_arc = get_finetune_session_arc(session_id)?;
+        let mut slot = slot_arc
             .lock()
             .map_err(|_| "finetune session lock poisoned".to_string())?;
-        let slot = guard
-            .get_mut(&session_id)
-            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
         let metrics = match &mut slot.inner {
             FinetuneSessionKind::Seg(sess) => sess.step_epoch()?,
@@ -2237,12 +2786,10 @@ async fn finetune_finish_session(
     model_tag: String,
 ) -> Result<tauri::ipc::Response, String> {
     let packed = tauri::async_runtime::spawn_blocking(move || {
-        let guard = finetune_sessions()
+        let slot_arc = get_finetune_session_arc(session_id)?;
+        let slot = slot_arc
             .lock()
             .map_err(|_| "finetune session lock poisoned".to_string())?;
-        let slot = guard
-            .get(&session_id)
-            .ok_or_else(|| format!("Finetune session not found: {session_id}"))?;
 
         let out = match &slot.inner {
             FinetuneSessionKind::Seg(sess) => sess.finish(&model_tag)?,
@@ -2480,53 +3027,6 @@ struct CorpusDirScanResult {
     word_list_files: Vec<String>,
 }
 
-fn probe_wav_duration_hound(path: &Path) -> Option<f64> {
-    let reader = hound::WavReader::open(path).ok()?;
-    let sample_rate = reader.spec().sample_rate;
-    let frames = reader.duration();
-    if sample_rate == 0 || frames == 0 {
-        return None;
-    }
-    let dur = (frames as f64) / (sample_rate as f64);
-    (dur.is_finite() && dur > 0.0).then_some(dur)
-}
-
-fn probe_audio_duration_native(path: &Path) -> Option<f64> {
-    use symphonia::core::formats::FormatOptions;
-    use symphonia::core::io::MediaSourceStream;
-    use symphonia::core::meta::MetadataOptions;
-    use symphonia::core::probe::Hint;
-
-    let file = std::fs::File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(&ext.to_ascii_lowercase());
-    }
-
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .ok()?;
-    let track = probed.format.default_track()?;
-    let params = &track.codec_params;
-
-    let dur = match (params.n_frames, params.sample_rate, params.time_base) {
-        (Some(frames), Some(rate), _) if rate > 0 => (frames as f64) / (rate as f64),
-        (Some(frames), _, Some(tb)) => {
-            let t = tb.calc_time(frames);
-            t.seconds as f64 + t.frac
-        }
-        _ => return None,
-    };
-
-    (dur.is_finite() && dur > 0.0).then_some(dur)
-}
-
 fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
     let root = path_scope().resolve_existing_dir(&dir)?;
     let root_key = normalize_scope_key(&root);
@@ -2535,34 +3035,86 @@ fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
     let entries = std::fs::read_dir(&root)
         .map_err(|e| format!("无法读取目录 {}: {e}", display_root.display()))?;
 
-    let mut audio_files: Vec<CorpusScannedAudioFile> = Vec::new();
+    struct PendingAudioEntry {
+        path: PathBuf,
+        rel_path: String,
+        stem: String,
+        size_bytes: u64,
+        modified_ms: u64,
+    }
+
+    let mut pending_audio: Vec<PendingAudioEntry> = Vec::new();
     let mut text_grid_files: Vec<CorpusScannedFileEntry> = Vec::new();
     let mut word_list_files: Vec<String> = Vec::new();
     let mut has_project_file = false;
     let mut project_file_rel_path = ".tgrid-project.json".to_string();
 
     for entry in entries.flatten() {
-        let ep = entry.path();
-        let Ok(canonical_ep) = std::fs::canonicalize(&ep) else {
-            continue;
-        };
-        if !normalize_scope_key(&canonical_ep).starts_with(&root_key) {
-            continue;
-        }
-        let meta = match std::fs::metadata(&canonical_ep) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.is_file() {
-            continue;
-        }
         let file_name = entry.file_name().to_string_lossy().into_owned();
         if file_name.eq_ignore_ascii_case(".tgrid-project.json") {
-            has_project_file = true;
-            project_file_rel_path = file_name;
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                has_project_file = true;
+                project_file_rel_path = file_name;
+            }
             continue;
         }
         if file_name.starts_with('.') {
+            continue;
+        }
+
+        // Fast extension filter BEFORE any canonicalize / metadata syscalls
+        let fname_path = Path::new(&file_name);
+        let ext = fname_path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_audio = matches!(
+            ext.as_str(),
+            "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" | "opus"
+        );
+        let is_tg = ext == "textgrid";
+        let is_wordlist = matches!(ext.as_str(), "csv" | "tsv" | "xlsx");
+        if !is_audio && !is_tg && !is_wordlist {
+            continue;
+        }
+
+        let stem = fname_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if stem.is_empty() {
+            continue;
+        }
+
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let ep = entry.path();
+        let (target_path, meta) = if ft.is_symlink() {
+            let Ok(canonical_ep) = std::fs::canonicalize(&ep) else {
+                continue;
+            };
+            if !normalize_scope_key(&canonical_ep).starts_with(&root_key) {
+                continue;
+            }
+            let Ok(m) = std::fs::metadata(&canonical_ep) else {
+                continue;
+            };
+            if !m.is_file() {
+                continue;
+            }
+            (canonical_ep, m)
+        } else if ft.is_file() {
+            let Ok(m) = entry.metadata() else {
+                continue;
+            };
+            (ep, m)
+        } else {
+            continue;
+        };
+
+        if is_wordlist {
+            word_list_files.push(file_name);
             continue;
         }
 
@@ -2574,55 +3126,66 @@ fn scan_corpus_dir_impl(dir: String) -> Result<CorpusDirScanResult, String> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let ext = ep
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let stem = ep
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if stem.is_empty() {
-            continue;
-        }
-
-        if ext == "wav" {
-            let duration = probe_wav_duration_hound(&canonical_ep)
-                .or_else(|| probe_audio_duration_native(&canonical_ep));
-            audio_files.push(CorpusScannedAudioFile {
+        if is_audio {
+            pending_audio.push(PendingAudioEntry {
+                path: target_path,
                 rel_path: file_name,
                 stem,
-                duration,
                 size_bytes,
                 modified_ms,
             });
-        } else if matches!(
-            ext.as_str(),
-            "mp3" | "flac" | "ogg" | "m4a" | "aac" | "opus"
-        ) {
-            let duration = probe_audio_duration_native(&canonical_ep);
-            audio_files.push(CorpusScannedAudioFile {
-                rel_path: file_name,
-                stem,
-                duration,
-                size_bytes,
-                modified_ms,
-            });
-        } else if ext == "textgrid" {
+        } else if is_tg {
             text_grid_files.push(CorpusScannedFileEntry {
                 rel_path: file_name,
                 stem,
                 size_bytes,
                 modified_ms,
             });
-        } else if matches!(ext.as_str(), "csv" | "tsv" | "xlsx") {
-            word_list_files.push(file_name);
         }
     }
 
-    audio_files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
-    text_grid_files.sort_by(|a, b| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()));
-    word_list_files.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    // Probe audio header durations in parallel using bounded worker threads
+    let mut durations: Vec<Option<f64>> = vec![None; pending_audio.len()];
+    if pending_audio.len() <= 4 {
+        for (item, slot) in pending_audio.iter().zip(durations.iter_mut()) {
+            *slot = audio_probe::probe_audio_duration(&item.path);
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min(pending_audio.len());
+        let chunk_size = (pending_audio.len() + workers - 1) / workers;
+        std::thread::scope(|s| {
+            for (in_chunk, out_chunk) in pending_audio
+                .chunks(chunk_size)
+                .zip(durations.chunks_mut(chunk_size))
+            {
+                s.spawn(move || {
+                    for (item, slot) in in_chunk.iter().zip(out_chunk.iter_mut()) {
+                        *slot = audio_probe::probe_audio_duration(&item.path);
+                    }
+                });
+            }
+        });
+    }
+
+    let mut audio_files: Vec<CorpusScannedAudioFile> = pending_audio
+        .into_iter()
+        .zip(durations)
+        .map(|(item, duration)| CorpusScannedAudioFile {
+            rel_path: item.rel_path,
+            stem: item.stem,
+            duration,
+            size_bytes: item.size_bytes,
+            modified_ms: item.modified_ms,
+        })
+        .collect();
+
+    audio_files.sort_by_cached_key(|a| a.rel_path.to_lowercase());
+    text_grid_files.sort_by_cached_key(|a| a.rel_path.to_lowercase());
+    word_list_files.sort_by_cached_key(|a| a.to_lowercase());
 
     let dir_path = display_root.to_string_lossy().into_owned();
     let dir_name = display_root
@@ -2722,8 +3285,10 @@ fn inspect_dropped_paths_impl(paths: Vec<String>) -> Result<Vec<DroppedPathInfo>
 }
 
 #[tauri::command]
-fn inspect_dropped_paths(paths: Vec<String>) -> Result<Vec<DroppedPathInfo>, String> {
-    inspect_dropped_paths_impl(paths)
+async fn inspect_dropped_paths(paths: Vec<String>) -> Result<Vec<DroppedPathInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_dropped_paths_impl(paths))
+        .await
+        .map_err(|e| format!("inspect dropped paths worker panicked: {e}"))?
 }
 
 fn stat_local_file_impl(path: String) -> Result<LocalFileStat, String> {
@@ -2763,8 +3328,10 @@ fn stat_local_file_impl(path: String) -> Result<LocalFileStat, String> {
 }
 
 #[tauri::command]
-fn stat_local_file(path: String) -> Result<LocalFileStat, String> {
-    stat_local_file_impl(path)
+async fn stat_local_file(path: String) -> Result<LocalFileStat, String> {
+    tauri::async_runtime::spawn_blocking(move || stat_local_file_impl(path))
+        .await
+        .map_err(|e| format!("stat file worker panicked: {e}"))?
 }
 
 fn read_local_file_impl(path: String) -> Result<Vec<u8>, String> {
@@ -2780,6 +3347,7 @@ async fn read_local_file(path: String) -> Result<tauri::ipc::Response, String> {
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_local_file_if_exists_impl(path: String) -> Result<Option<Vec<u8>>, String> {
     let Some(canonical) = path_scope().resolve_optional_for_read(&path)? else {
         return Ok(None);
@@ -2797,15 +3365,26 @@ fn read_local_file_if_exists_impl(path: String) -> Result<Option<Vec<u8>>, Strin
 #[tauri::command]
 async fn read_local_file_if_exists(path: String) -> Result<tauri::ipc::Response, String> {
     let packed = tauri::async_runtime::spawn_blocking(move || {
-        match read_local_file_if_exists_impl(path)? {
-            Some(bytes) => {
-                let mut out = Vec::with_capacity(1 + bytes.len());
-                out.push(1u8);
-                out.extend_from_slice(&bytes);
-                Ok::<Vec<u8>, String>(out)
-            }
-            None => Ok(vec![0u8]),
+        let Some(canonical) = path_scope().resolve_optional_for_read(&path)? else {
+            return Ok::<Vec<u8>, String>(vec![0u8]);
+        };
+        let mut file = match std::fs::File::open(&canonical) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![0u8]),
+            Err(e) => return Err(format!("无法读取文件 {path}: {e}")),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("无法获取文件元数据 {path}: {e}"))?;
+        if !meta.is_file() {
+            return Ok(vec![0u8]);
         }
+        // Pre-seed [1u8] tag so the file reads directly into the final IPC buffer with zero extra copy
+        let mut out = Vec::with_capacity(1usize.saturating_add(meta.len() as usize));
+        out.push(1u8);
+        file.read_to_end(&mut out)
+            .map_err(|e| format!("无法读取文件 {path}: {e}"))?;
+        Ok(out)
     })
     .await
     .map_err(|e| format!("file read worker panicked: {e}"))??;
@@ -2924,13 +3503,13 @@ fn backup_and_write_local_file_atomic_impl(path: String, bytes: Vec<u8>) -> Resu
     let mut backup_display = String::new();
 
     if std::fs::symlink_metadata(&target).is_ok() && target.is_file() {
-        let orig_bytes =
-            std::fs::read(&target).map_err(|e| format!("无法读取原文件用于备份 {path}: {e}"))?;
         let backup_path = choose_safe_backup_path(&target)?;
         let backup_str = strip_windows_verbatim(&backup_path)
             .to_string_lossy()
             .into_owned();
-        atomic_write_to_resolved_path(&backup_path, &backup_str, &orig_bytes)?;
+        // Direct OS file copy avoids reading entire file into RAM + extra temp-file sync_all()
+        std::fs::copy(&target, &backup_path)
+            .map_err(|e| format!("无法创建原文件备份 {backup_str}: {e}"))?;
         path_scope().allow_companion_in_same_dir(&backup_path);
         backup_display = backup_str;
     }
@@ -3008,6 +3587,24 @@ fn find_companion_audio_impl(tg_path: String) -> Option<String> {
 
     let mut best: Option<(u8, String, PathBuf)> = None;
     for entry in entries.flatten() {
+        // Filter by filename extension & stem BEFORE any filesystem canonicalize() syscall!
+        // In a 5,000-file corpus dir this avoids ~4,995 CreateFileW/GetFinalPathNameByHandleW calls.
+        let fname_os = entry.file_name();
+        let fname_path = Path::new(&fname_os);
+        let Some(ext) = fname_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(rank) = companion_audio_ext_priority(ext) else {
+            continue;
+        };
+        let stem_matches = fname_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase() == stem)
+            .unwrap_or(false);
+        if !stem_matches {
+            continue;
+        }
+
         let ep = entry.path();
         let Ok(canonical_ep) = std::fs::canonicalize(&ep) else {
             continue;
@@ -3022,24 +3619,8 @@ fn find_companion_audio_impl(tg_path: String) -> Option<String> {
         if normalize_scope_key(ep_parent) != parent_key {
             continue;
         }
-        let Some(ext) = canonical_ep.extension().and_then(|e| e.to_str()) else {
-            continue;
-        };
-        let Some(rank) = companion_audio_ext_priority(ext) else {
-            continue;
-        };
-        let stem_matches = canonical_ep
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_lowercase() == stem)
-            .unwrap_or(false);
-        if !stem_matches {
-            continue;
-        }
 
-        let name_key = canonical_ep
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let name_key = fname_os.to_string_lossy().to_lowercase();
         let is_better = match &best {
             None => true,
             Some((best_rank, best_name, _)) => {
@@ -3061,8 +3642,10 @@ fn find_companion_audio_impl(tg_path: String) -> Option<String> {
 }
 
 #[tauri::command]
-fn find_companion_audio(tg_path: String) -> Option<String> {
-    find_companion_audio_impl(tg_path)
+async fn find_companion_audio(tg_path: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || find_companion_audio_impl(tg_path))
+        .await
+        .map_err(|e| format!("companion audio worker panicked: {e}"))
 }
 
 fn validate_reveal_path(raw: &str) -> Result<(PathBuf, String), String> {
@@ -3085,11 +3668,14 @@ fn validate_reveal_path(raw: &str) -> Result<(PathBuf, String), String> {
 }
 
 #[tauri::command]
-fn reveal_in_explorer(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let (_canonical, clean_str) = validate_reveal_path(&path)?;
-    app.opener()
-        .reveal_item_in_dir(Path::new(&clean_str))
-        .map_err(|e| format!("无法打开文件夹: {e}"))
+async fn reveal_in_explorer(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_canonical, clean_str) = validate_reveal_path(&path)?;
+        os_native::reveal_item_in_dir_native(Path::new(&clean_str))
+            .map_err(|e| format!("无法打开文件夹: {e}"))
+    })
+    .await
+    .map_err(|e| format!("reveal worker panicked: {e}"))?
 }
 
 // ============================================================================
@@ -3296,7 +3882,7 @@ fn read_managed_plugin_dir_impl(dir: &Path) -> Result<Option<ManagedPluginDirPay
 }
 
 #[tauri::command]
-fn sync_managed_plugin_dir(
+async fn sync_managed_plugin_dir(
     app: tauri::AppHandle,
     plugin_id: String,
     manifest_json: String,
@@ -3306,51 +3892,64 @@ fn sync_managed_plugin_dir(
     overwrite: bool,
 ) -> Result<String, String> {
     let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
-    sync_managed_plugin_dir_impl(
-        &dir,
-        &manifest_json,
-        &source_code,
-        css_text.as_deref(),
-        icon_svg.as_deref(),
-        overwrite,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        sync_managed_plugin_dir_impl(
+            &dir,
+            &manifest_json,
+            &source_code,
+            css_text.as_deref(),
+            icon_svg.as_deref(),
+            overwrite,
+        )
+    })
+    .await
+    .map_err(|e| format!("sync plugin dir worker panicked: {e}"))?
 }
 
 #[tauri::command]
-fn read_managed_plugin_dir(
+async fn read_managed_plugin_dir(
     app: tauri::AppHandle,
     plugin_id: String,
 ) -> Result<Option<ManagedPluginDirPayload>, String> {
     let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
-    read_managed_plugin_dir_impl(&dir)
+    tauri::async_runtime::spawn_blocking(move || read_managed_plugin_dir_impl(&dir))
+        .await
+        .map_err(|e| format!("read plugin dir worker panicked: {e}"))?
 }
 
 #[tauri::command]
-fn remove_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
+async fn remove_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
     let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir).map_err(|e| format!("删除插件安装目录失败: {e}"))?;
-    }
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("删除插件安装目录失败: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("remove plugin dir worker panicked: {e}"))?
 }
 
 #[tauri::command]
-fn reveal_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
+async fn reveal_managed_plugin_dir(app: tauri::AppHandle, plugin_id: String) -> Result<(), String> {
     let dir = resolve_managed_plugin_dir(&app, &plugin_id)?;
-    if !dir.exists() {
-        return Err("插件安装目录不存在".to_string());
-    }
-    let manifest_path = dir.join("manifest.json");
-    let target = if manifest_path.is_file() {
-        manifest_path
-    } else {
-        dir
-    };
-    let canonical = fs::canonicalize(&target).unwrap_or(target);
-    let clean = strip_windows_verbatim(&canonical);
-    app.opener()
-        .reveal_item_in_dir(&clean)
-        .map_err(|e| format!("无法打开插件安装目录: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        if !dir.exists() {
+            return Err("插件安装目录不存在".to_string());
+        }
+        let manifest_path = dir.join("manifest.json");
+        let target = if manifest_path.is_file() {
+            manifest_path
+        } else {
+            dir
+        };
+        let canonical = fs::canonicalize(&target).unwrap_or(target);
+        let clean = strip_windows_verbatim(&canonical);
+        os_native::reveal_item_in_dir_native(&clean)
+            .map_err(|e| format!("无法打开插件安装目录: {e}"))
+    })
+    .await
+    .map_err(|e| format!("reveal plugin dir worker panicked: {e}"))?
 }
 
 fn validate_external_url(url: &str) -> Result<&str, String> {
@@ -3369,11 +3968,11 @@ fn validate_external_url(url: &str) -> Result<&str, String> {
 }
 
 #[tauri::command]
-fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    let clean = validate_external_url(&url)?;
-    app.opener()
-        .open_url(clean, None::<&str>)
-        .map_err(|e| format!("无法打开外部浏览器: {e}"))
+async fn open_external_url(url: String) -> Result<(), String> {
+    let clean = validate_external_url(&url)?.to_string();
+    tauri::async_runtime::spawn_blocking(move || os_native::open_external_url_native(&clean))
+        .await
+        .map_err(|e| format!("open url worker panicked: {e}"))?
 }
 
 fn authorize_cli_args_from_iter<'a, I>(args: I, cwd: Option<&Path>) -> Vec<String>
@@ -3431,13 +4030,17 @@ fn authorize_launch_file_arg() -> Option<String> {
 }
 
 #[tauri::command]
-fn get_launch_file_arg() -> Option<String> {
-    if let Ok(mut queue) = opened_launch_files().lock() {
-        if let Some(opened) = queue.pop_front() {
-            return Some(opened);
+async fn get_launch_file_arg() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        if let Ok(mut queue) = opened_launch_files().lock() {
+            if let Some(opened) = queue.pop_front() {
+                return Some(opened);
+            }
         }
-    }
-    authorize_launch_file_arg()
+        authorize_launch_file_arg()
+    })
+    .await
+    .map_err(|e| format!("launch file arg worker panicked: {e}"))
 }
 
 // =========================================================================
@@ -3511,49 +4114,27 @@ async fn write_clipboard_text(text: String) -> Result<(), String> {
 fn reveal_main_window(window: tauri::WebviewWindow) {
     let _ = window.show();
     let _ = window.set_focus();
-    // Windows frameless window (decorations: false + visible: false) can fail to
-    // initialize non-client drag/hit-test bounds until the first WM_SIZE/WM_NCCALCSIZE.
-    // A 1-physical-pixel nudge and immediate restore forces the OS to recalculate bounds.
-    #[cfg(target_os = "windows")]
-    {
-        if !window.is_maximized().unwrap_or(false) {
-            if let Ok(size) = window.inner_size() {
-                if size.width > 10 && size.height > 10 {
-                    let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-                        size.width + 1,
-                        size.height,
-                    )));
-                    let _ = window.set_size(tauri::Size::Physical(size));
-                }
-            }
-        }
-    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().ok();
             let home_dir = app.path().home_dir().ok();
-            path_scope().initialize(app_data_dir, home_dir);
+            path_scope().initialize(app_data_dir.clone(), home_dir);
             let _ = authorize_launch_file_arg();
-            Ok(())
-        })
-        .on_window_event(|_window, event| {
-            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                for p in paths {
-                    path_scope().allow_trusted_entry(p);
-                }
+            if let Some(dir) = app_data_dir {
+                std::thread::spawn(move || {
+                    try_autoload_cached_nn_weights(&dir);
+                });
             }
+            Ok(())
         })
         .on_webview_event(|_webview, event| {
             if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                for p in paths {
-                    path_scope().allow_trusted_entry(p);
-                }
+                path_scope().allow_trusted_entries_batch(paths);
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -3574,9 +4155,14 @@ pub fn run() {
             get_praat_matches,
             lookup_ipa_symbol,
             summarize_audio,
+            summarize_audio_session,
             load_pcm_session,
+            load_pcm_session_lazy,
             load_wav_session,
+            load_wav_session_lazy,
             load_wav_file_session,
+            load_wav_file_session_lazy,
+            compute_session_acoustics,
             remove_audio_session,
             clear_audio_session,
             render_spectrogram_rgba_packed,
@@ -3584,11 +4170,17 @@ pub fn run() {
             compute_waveform_path,
             find_zero_crossing,
             align_split_boundaries,
+            align_split_boundaries_session,
             detect_speech_segments_nn,
+            detect_speech_segments_nn_session,
             extract_vad_posteriors_chunk,
             extract_vad_posteriors_pcm,
             extract_acoustic_snap_peaks,
+            extract_acoustic_snap_peaks_session,
             snap_acoustic_boundary,
+            snap_acoustic_boundary_session,
+            get_builtin_nn_weights_status,
+            save_and_register_nn_weights,
             set_active_seg_model_bytes,
             set_active_vad_model_bytes,
             reset_builtin_model,
@@ -3596,6 +4188,7 @@ pub fn run() {
             get_active_models_info,
             finetune_create_session,
             finetune_add_sample_pcm,
+            finetune_add_sample_session,
             finetune_add_sample_wav_file,
             finetune_prepare_session,
             finetune_step_epoch,
@@ -3681,14 +4274,14 @@ mod tests {
         path_scope().allow_trusted_file(&tg_file).unwrap();
 
         // Finds non-WAV companion audio when no WAV exists
-        let found_non_wav = find_companion_audio(tg_file.to_string_lossy().into_owned());
+        let found_non_wav = find_companion_audio_impl(tg_file.to_string_lossy().into_owned());
         assert!(found_non_wav.is_some());
         assert!(found_non_wav.unwrap().to_lowercase().ends_with("sample_01.mp3"));
 
         // Once a WAV companion is present, `.wav`/`.WAV` strictly takes priority
         let wav_file = dir.join("sample_01.WAV");
         std::fs::write(&wav_file, b"wav").unwrap();
-        let found_wav = find_companion_audio(tg_file.to_string_lossy().into_owned());
+        let found_wav = find_companion_audio_impl(tg_file.to_string_lossy().into_owned());
         assert!(found_wav.is_some());
         assert!(found_wav.unwrap().to_lowercase().ends_with("sample_01.wav"));
 

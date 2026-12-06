@@ -14,9 +14,4 @@ parallel = []
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
-hound.workspace = true
-rustfft.workspace = true
 tg-core.workspace = true
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-realfft.workspace = true

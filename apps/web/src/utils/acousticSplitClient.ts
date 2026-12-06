@@ -2,6 +2,7 @@ import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { CandidateSplitPeak, PinnedCut } from '../bridge/types';
 import { useEditorStore } from '../store/useEditorStore';
 import type { AcousticSegmentClass, SmartSplitGranularity } from './smartSplit';
+import { ensureBuiltinNnWeights, isNnWeightsNotLoadedError } from './nnWeightDownloader.ts';
 
 export type { CandidateSplitPeak, PinnedCut };
 
@@ -99,11 +100,20 @@ export async function alignSplitBoundariesAcoustically(
   const useNn =
     req.useNn !== undefined ? req.useNn : storeState?.acousticEngineMode === 'neural';
 
-  const samplesOriginSec = audioOffset + startIdx / roundedSampleRate;
   const bridge = getPlatformBridge();
-  const res = await bridge.alignSplitBoundaries(mono, {
+  if (useNn) {
+    await ensureBuiltinNnWeights('seg');
+  }
+
+  const activeSessionId =
+    storeState?.analysis &&
+    storeState.analysis.sessionId > 0 &&
+    Math.abs((storeState.audioOffset ?? 0) - audioOffset) <= 1e-4
+      ? storeState.analysis.sessionId
+      : null;
+
+  const baseParams = {
     sampleRate: roundedSampleRate,
-    samplesOriginSec,
     xmin,
     xmax,
     granularity,
@@ -118,7 +128,39 @@ export async function alignSplitBoundariesAcoustically(
       req.pinnedCuts && req.pinnedCuts.length > 0
         ? req.pinnedCuts.map((p) => ({ cutIndex: p.cutIndex, timeSec: p.timeSec }))
         : undefined
-  });
+  };
+
+  const runAlign = async () => {
+    if (
+      activeSessionId !== null &&
+      typeof bridge.alignSplitBoundariesSession === 'function'
+    ) {
+      try {
+        return await bridge.alignSplitBoundariesSession(activeSessionId, baseParams);
+      } catch (err) {
+        if (isNnWeightsNotLoadedError(err)) throw err;
+        // Fall back to PCM slice if sessionId is unavailable or expired
+      }
+    }
+    const samplesOriginSec = audioOffset + startIdx / roundedSampleRate;
+    return bridge.alignSplitBoundaries(mono, {
+      ...baseParams,
+      samplesOriginSec
+    });
+  };
+
+  let res;
+  try {
+    res = await runAlign();
+  } catch (err) {
+    if (isNnWeightsNotLoadedError(err) === 'seg') {
+      const ok = await ensureBuiltinNnWeights('seg', { forceDownload: true });
+      if (!ok) return null;
+      res = await runAlign();
+    } else {
+      throw err;
+    }
+  }
 
   const cuts = Array.isArray(res.cuts) ? res.cuts : [];
   for (let i = 0; i < cuts.length; i++) {

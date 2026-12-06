@@ -1,15 +1,7 @@
 use crate::analysis::AudioAnalysis;
-#[cfg(target_arch = "wasm32")]
-use crate::fft::wasm_realfft::{RealFftPlanner, RealToComplex};
-#[cfg(not(target_arch = "wasm32"))]
-use realfft::{RealFftPlanner, RealToComplex};
-use rustfft::num_complex::Complex;
-use std::cell::RefCell;
+use std::sync::OnceLock;
+use tg_core::fft_pow2::{plan_real_fft_f32, Pow2RealFftF32, RealFftScratchF32};
 use tg_core::model::LinearSeg;
-
-thread_local! {
-    static REAL_FFT_F32: RefCell<RealFftPlanner<f32>> = RefCell::new(RealFftPlanner::new());
-}
 
 const GAMMA_LUT_BITS: usize = 10;
 const GAMMA_LUT_LEN: usize = (1 << GAMMA_LUT_BITS) + 1;
@@ -30,19 +22,22 @@ const INVALID_CELL_SENTINEL: f32 = -1.0;
 /// ~64 MiB normalized `f32` matrix / ~64 MiB RGBA output) to prevent OOM on malformed dimensions.
 pub const MAX_SPECTROGRAM_PIXELS: usize = 16_777_216;
 
-fn build_gamma_lut() -> [f32; GAMMA_LUT_LEN] {
-    let mut lut = [0.0_f32; GAMMA_LUT_LEN];
-    let denom = (GAMMA_LUT_LEN - 1) as f64;
-    for (i, slot) in lut.iter_mut().enumerate() {
-        if i == 0 {
-            *slot = 0.0;
-        } else if i + 1 == GAMMA_LUT_LEN {
-            *slot = 1.0;
-        } else {
-            *slot = ((i as f64) / denom).powf(0.92) as f32;
+fn gamma_lut() -> &'static [f32; GAMMA_LUT_LEN] {
+    static LUT: OnceLock<[f32; GAMMA_LUT_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0.0_f32; GAMMA_LUT_LEN];
+        let denom = (GAMMA_LUT_LEN - 1) as f64;
+        for (i, slot) in lut.iter_mut().enumerate() {
+            if i == 0 {
+                *slot = 0.0;
+            } else if i + 1 == GAMMA_LUT_LEN {
+                *slot = 1.0;
+            } else {
+                *slot = ((i as f64) / denom).powf(0.92) as f32;
+            }
         }
-    }
-    lut
+        lut
+    })
 }
 
 #[inline]
@@ -88,27 +83,22 @@ fn load_windowed_frame(
     }
 }
 
-/// Evaluate ONE real STFT frame into `out[0..=max_raw_bin]` using `realfft`.
+/// Evaluate ONE real STFT frame into `out[0..=max_raw_bin]` using compact SIMD `Pow2RealFftF32`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_stft_power(
-    r2c: &dyn RealToComplex<f32>,
+    r2c: &Pow2RealFftF32,
     pre: &[f32],
     g_win: &[f32],
     half_win: isize,
     center: isize,
     time_buf: &mut [f32],
-    spec_buf: &mut [Complex<f32>],
-    scratch: &mut [Complex<f32>],
+    scratch: &mut RealFftScratchF32,
     max_raw_bin: usize,
     out: &mut [f32],
 ) {
     load_windowed_frame(pre, g_win, half_win, center, time_buf);
-    let _ = r2c.process_with_scratch(time_buf, spec_buf, scratch);
-    for b in 0..=max_raw_bin {
-        let c = spec_buf[b];
-        out[b] = c.re * c.re + c.im * c.im;
-    }
+    r2c.forward_power(time_buf, max_raw_bin, out, scratch);
 }
 
 /// Smooth raw FFT bin powers with a 3-tap `[0.18, 0.64, 0.18]` Hann kernel, convert to normalized dB,
@@ -216,9 +206,9 @@ fn compute_spectrogram_core(
 
     let min_db = (analysis.spec_max_db - dyn_range) as f32;
     let inv_dyn_range = (1.0 / dyn_range) as f32;
-    let gamma_lut = build_gamma_lut();
-    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(fft_size));
-    let g_win_f32: Vec<f32> = analysis.g_win.iter().map(|&w| w as f32).collect();
+    let gamma_lut = gamma_lut();
+    let r2c = plan_real_fft_f32(fft_size);
+    let g_win_f32: &[f32] = &analysis.g_win_f32;
 
     let denom_y = (px_h - 1).max(1) as f64;
     let mut row_valid = vec![false; px_h];
@@ -243,9 +233,8 @@ fn compute_spectrogram_core(
         return (matrix, col_active, row_valid);
     }
 
-    let mut time_buf = r2c.make_input_vec();
-    let mut spec_buf = r2c.make_output_vec();
-    let mut scratch = r2c.make_scratch_vec();
+    let mut time_buf = vec![0.0_f32; fft_size];
+    let mut scratch = r2c.make_scratch();
     let mut raw_p = vec![0.0_f32; max_raw_bin + 1];
     let mut max_p = vec![0.0_f32; max_raw_bin + 1];
     let mut sum_p = vec![0.0_f32; max_raw_bin + 1];
@@ -347,11 +336,10 @@ fn compute_spectrogram_core(
                 eval_stft_power(
                     r2c.as_ref(),
                     &analysis.pre,
-                    &g_win_f32,
+                    g_win_f32,
                     half_win,
                     center,
                     &mut time_buf,
-                    &mut spec_buf,
                     &mut scratch,
                     max_raw_bin,
                     &mut raw_p,
@@ -362,7 +350,7 @@ fn compute_spectrogram_core(
                     max_raw_bin,
                     min_db,
                     inv_dyn_range,
-                    &gamma_lut,
+                    gamma_lut,
                     &mut bin_frames,
                     n_frames,
                     f,
@@ -462,11 +450,10 @@ fn compute_spectrogram_core(
                         eval_stft_power(
                             r2c.as_ref(),
                             &analysis.pre,
-                            &g_win_f32,
+                            g_win_f32,
                             half_win,
                             center,
                             &mut time_buf,
-                            &mut spec_buf,
                             &mut scratch,
                             max_raw_bin,
                             &mut raw_p,
@@ -477,7 +464,7 @@ fn compute_spectrogram_core(
                             max_raw_bin,
                             min_db,
                             inv_dyn_range,
-                            &gamma_lut,
+                            gamma_lut,
                             &mut bin_cols,
                             col_count,
                             ci,
@@ -522,11 +509,10 @@ fn compute_spectrogram_core(
                         eval_stft_power(
                             r2c.as_ref(),
                             &analysis.pre,
-                            &g_win_f32,
+                            g_win_f32,
                             half_win,
                             center,
                             &mut time_buf,
-                            &mut spec_buf,
                             &mut scratch,
                             max_raw_bin,
                             &mut raw_p,
@@ -551,7 +537,7 @@ fn compute_spectrogram_core(
                         max_raw_bin,
                         min_db,
                         inv_dyn_range,
-                        &gamma_lut,
+                        gamma_lut,
                         &mut bin_cols,
                         col_count,
                         ci,
@@ -720,17 +706,7 @@ fn interpolate_rgb_stops(stops: &[[u8; 3]], t: f64) -> [u8; 4] {
     ]
 }
 
-/// Build a 256-entry RGBA lookup table for decoupled palette mapping.
-///
-/// Supported palette keys (case-insensitive):
-/// - `"bw"`: pure high-contrast achromatic print grayscale (`#FFFFFF` -> `#000000`)
-/// - `"grayscale"` / `"gray"`: soft achromatic grayscale (`#FFFFFF` -> `#101010`)
-/// - `"warm"` (default fallback): warm archival charcoal grayscale (`#FFFFFF` -> `#141413`)
-/// - `"cool"` / `"ice"`: paper-backed ice-blue to deep navy
-/// - `"viridis"`: perceptually uniform Viridis colormap
-/// - `"inferno"`: perceptually uniform Inferno colormap
-/// - `"magma"`: perceptually uniform Magma colormap
-pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
+fn compute_palette_lut_uncached(key: &str) -> [[u8; 4]; 256] {
     const COOL_STOPS: &[[u8; 3]] = &[
         [235, 245, 252],
         [115, 178, 220],
@@ -759,9 +735,8 @@ pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
         [252, 253, 191],
     ];
 
-    let key = palette_key.trim().to_ascii_lowercase();
     let mut lut = [[255u8; 4]; 256];
-    match key.as_str() {
+    match key {
         "bw" => {
             for (i, slot) in lut.iter_mut().enumerate() {
                 if i == 0 {
@@ -826,6 +801,47 @@ pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
         }
     }
     lut
+}
+
+fn cached_palette_lut(palette_key: &str) -> &'static [[u8; 4]; 256] {
+    static BW: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static GRAY: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static COOL: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static VIRIDIS: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static INFERNO: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static MAGMA: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+    static WARM: OnceLock<[[u8; 4]; 256]> = OnceLock::new();
+
+    let trimmed = palette_key.trim();
+    if trimmed.eq_ignore_ascii_case("bw") {
+        BW.get_or_init(|| compute_palette_lut_uncached("bw"))
+    } else if trimmed.eq_ignore_ascii_case("grayscale") || trimmed.eq_ignore_ascii_case("gray") {
+        GRAY.get_or_init(|| compute_palette_lut_uncached("grayscale"))
+    } else if trimmed.eq_ignore_ascii_case("cool") || trimmed.eq_ignore_ascii_case("ice") {
+        COOL.get_or_init(|| compute_palette_lut_uncached("cool"))
+    } else if trimmed.eq_ignore_ascii_case("viridis") {
+        VIRIDIS.get_or_init(|| compute_palette_lut_uncached("viridis"))
+    } else if trimmed.eq_ignore_ascii_case("inferno") {
+        INFERNO.get_or_init(|| compute_palette_lut_uncached("inferno"))
+    } else if trimmed.eq_ignore_ascii_case("magma") {
+        MAGMA.get_or_init(|| compute_palette_lut_uncached("magma"))
+    } else {
+        WARM.get_or_init(|| compute_palette_lut_uncached("warm"))
+    }
+}
+
+/// Build a 256-entry RGBA lookup table for decoupled palette mapping.
+///
+/// Supported palette keys (case-insensitive):
+/// - `"bw"`: pure high-contrast achromatic print grayscale (`#FFFFFF` -> `#000000`)
+/// - `"grayscale"` / `"gray"`: soft achromatic grayscale (`#FFFFFF` -> `#101010`)
+/// - `"warm"` (default fallback): warm archival charcoal grayscale (`#FFFFFF` -> `#141413`)
+/// - `"cool"` / `"ice"`: paper-backed ice-blue to deep navy
+/// - `"viridis"`: perceptually uniform Viridis colormap
+/// - `"inferno"`: perceptually uniform Inferno colormap
+/// - `"magma"`: perceptually uniform Magma colormap
+pub fn build_palette_lut(palette_key: &str) -> [[u8; 4]; 256] {
+    *cached_palette_lut(palette_key)
 }
 
 /// Compute palette-independent normalized STFT raster matrix (row-major `px_h * px_w`).
@@ -895,6 +911,17 @@ pub fn compute_spectrogram_raster_matrix(
     (px_w as u32, px_h as u32, matrix)
 }
 
+fn write_colorized_rgba(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
+    for (px_dst, &val) in dst.chunks_exact_mut(4).zip(matrix.iter()) {
+        if !val.is_finite() || val < 0.0 {
+            px_dst.copy_from_slice(&[255, 255, 255, 255]);
+        } else {
+            let lut_idx = ((val.min(1.0) * 255.0 + 0.5) as usize).min(255);
+            px_dst.copy_from_slice(&lut[lut_idx]);
+        }
+    }
+}
+
 /// Map a normalized `[0.0, 1.0]` spectrogram matrix to RGBA bytes via a decoupled palette LUT.
 /// Negative sentinel cells (`< 0.0`, e.g. above-Nyquist rows and collapsed gaps) and non-finite
 /// values always render as paper white `[255, 255, 255, 255]`, while active `0.0` floor cells
@@ -914,17 +941,35 @@ pub fn colorize_spectrogram_rgba(
     let Some(byte_len) = total.checked_mul(4) else {
         return Vec::new();
     };
-    let lut = build_palette_lut(palette_key);
+    let lut = cached_palette_lut(palette_key);
     let mut rgba = vec![0u8; byte_len];
-    for (px_dst, &val) in rgba.chunks_exact_mut(4).zip(matrix[..total].iter()) {
-        if !val.is_finite() || val < 0.0 {
-            px_dst.copy_from_slice(&[255, 255, 255, 255]);
-        } else {
-            let lut_idx = ((val.min(1.0) * 255.0 + 0.5) as usize).min(255);
-            px_dst.copy_from_slice(&lut[lut_idx]);
-        }
-    }
+    write_colorized_rgba(&mut rgba, &matrix[..total], lut);
     rgba
+}
+
+/// Map a normalized `[0.0, 1.0]` spectrogram matrix directly into a single packed binary buffer:
+/// `[u32 BE width][u32 BE height][RGBA pixels...]` without an intermediate `Vec<u8>` copy.
+pub fn colorize_spectrogram_rgba_packed(
+    width: u32,
+    height: u32,
+    matrix: &[f32],
+    palette_key: &str,
+) -> Vec<u8> {
+    let Some(total) = (width as usize).checked_mul(height as usize) else {
+        return vec![0u8; 8];
+    };
+    if total == 0 || total > MAX_SPECTROGRAM_PIXELS || matrix.len() < total {
+        return vec![0u8; 8];
+    }
+    let Some(byte_len) = total.checked_mul(4).and_then(|b| b.checked_add(8)) else {
+        return vec![0u8; 8];
+    };
+    let lut = cached_palette_lut(palette_key);
+    let mut out = vec![0u8; byte_len];
+    out[0..4].copy_from_slice(&width.to_be_bytes());
+    out[4..8].copy_from_slice(&height.to_be_bytes());
+    write_colorized_rgba(&mut out[8..], &matrix[..total], lut);
+    out
 }
 
 /// High-resolution RGBA spectrogram rasterizer (`1x`–`6x`) for all supported palettes.

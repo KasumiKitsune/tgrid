@@ -1,4 +1,4 @@
-import React, { useId, useMemo } from 'react';
+import React, { memo, useId, useMemo } from 'react';
 import { ICON_REGISTRY, type IconName } from './icons.generated';
 
 export interface TGridIconProps
@@ -7,23 +7,23 @@ export interface TGridIconProps
   size?: number | string;
 }
 
-export const TGridIcon: React.FC<TGridIconProps> = ({
+export const TGridIcon: React.FC<TGridIconProps> = memo(function TGridIcon({
   name,
   size = 16,
   className,
   ...rest
-}) => {
+}: TGridIconProps) {
   const rawUid = useId();
   const entry = ICON_REGISTRY[name];
 
-  const html = useMemo(() => {
-    if (!entry) return '';
-    if (!entry.hasIds) return entry.body;
+  const innerHtml = useMemo(() => {
+    if (!entry) return null;
+    if (!entry.hasIds) return { __html: entry.body };
     const prefix = `tgi_${rawUid.replace(/[^a-zA-Z0-9_-]/g, '')}_`;
-    return entry.body.replaceAll('{{ID}}', prefix);
+    return { __html: entry.body.replaceAll('{{ID}}', prefix) };
   }, [entry, rawUid]);
 
-  if (!entry) return null;
+  if (!entry || !innerHtml) return null;
 
   const classes = className ? `tgi tgi-${name} ${className}` : `tgi tgi-${name}`;
 
@@ -37,21 +37,21 @@ export const TGridIcon: React.FC<TGridIconProps> = ({
       className={classes}
       aria-hidden={rest['aria-label'] ? undefined : true}
       {...rest}
-      dangerouslySetInnerHTML={{ __html: html }}
+      dangerouslySetInnerHTML={innerHtml}
     />
   );
-};
+});
 
 export interface BrandLogoIconProps
   extends Omit<React.SVGProps<SVGSVGElement>, 'name' | 'width' | 'height' | 'children'> {
   size?: number;
 }
 
-export const BrandLogoIcon: React.FC<BrandLogoIconProps> = ({
+export const BrandLogoIcon: React.FC<BrandLogoIconProps> = memo(function BrandLogoIcon({
   size = 20,
   className,
   ...rest
-}) => {
+}: BrandLogoIconProps) {
   const classes = className ? `brand-icon ${className}` : 'brand-icon';
   return <TGridIcon name="brand-logo" size={size} className={classes} {...rest} />;
-};
+});

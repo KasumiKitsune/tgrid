@@ -287,26 +287,7 @@ fn soft_dice_loss_and_grads(
 
 #[inline(always)]
 fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut i = 0usize;
-    let n4 = n & !3;
-    while i < n4 {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
-    }
-    let mut acc = (s0 + s1) + (s2 + s3);
-    while i < n {
-        acc += a[i] * b[i];
-        i += 1;
-    }
-    acc
+    crate::fft_pow2::dot_f32_simd(a, b)
 }
 
 #[inline(always)]
@@ -1132,11 +1113,11 @@ impl SegFinetuneSession {
     }
 
     pub fn from_builtin(config: SegFinetuneConfig) -> Result<Self, String> {
-        Self::new(Arc::clone(crate::nn::builtin_seg2_arc()), config)
+        Self::new(crate::nn::try_builtin_seg2_arc()?.clone(), config)
     }
 
     pub fn from_active(config: SegFinetuneConfig) -> Result<Self, String> {
-        Self::new(crate::nn::active_seg2_net(), config)
+        Self::new(crate::nn::try_active_seg2_net()?, config)
     }
 
     pub fn sample_count(&self) -> usize {
@@ -2566,11 +2547,11 @@ impl VadFinetuneSession {
     }
 
     pub fn from_builtin(config: VadFinetuneConfig) -> Result<Self, String> {
-        Self::new(Arc::clone(crate::nn::builtin_vad2_arc()), config)
+        Self::new(crate::nn::try_builtin_vad2_arc()?.clone(), config)
     }
 
     pub fn from_active(config: VadFinetuneConfig) -> Result<Self, String> {
-        Self::new(crate::nn::active_vad2_net(), config)
+        Self::new(crate::nn::try_active_vad2_net()?, config)
     }
 
     pub fn sample_count(&self) -> usize {

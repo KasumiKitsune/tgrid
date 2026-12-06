@@ -4,22 +4,27 @@ pub mod spectrogram;
 pub mod wav;
 
 pub use analysis::{
-    analyze_acoustics_with_config, analyze_pcm_f32, compute_intensity_track,
-    extract_formant_poles_from_lpc, lowpass_zero_phase_butterworth_2nd, summarize_pcm_f32,
-    AcousticConfig, AudioAnalysis, AudioAnalysisSummary, AudioSummary, FormantPoint,
-    IntensityPoint, PitchPoint,
+    analyze_acoustics_with_config, analyze_pcm_f32, analyze_pcm_lazy, compute_acoustics_tracks,
+    compute_intensity_track, extract_formant_poles_from_lpc, lowpass_zero_phase_butterworth_2nd,
+    summarize_pcm_f32, AcousticConfig, AudioAnalysis, AudioAnalysisSummary, AudioSummary,
+    FormantPoint, IntensityPoint, PitchPoint,
 };
 pub use fft::{try_fft_in_place, try_ifft_in_place, MAX_SPEC_FFT_SIZE};
 pub use spectrogram::{
-    build_palette_lut, colorize_spectrogram_rgba, compute_spectrogram_grid,
-    compute_spectrogram_raster_matrix, render_spectrogram_rgba, MAX_SPECTROGRAM_PIXELS,
+    build_palette_lut, colorize_spectrogram_rgba, colorize_spectrogram_rgba_packed,
+    compute_spectrogram_grid, compute_spectrogram_raster_matrix, render_spectrogram_rgba,
+    MAX_SPECTROGRAM_PIXELS,
 };
 pub use wav::{decode_wav_bytes, DecodedWav};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
+use tg_core::acoustic_split::{
+    AcousticClass, AcousticSplitInput, AcousticSplitOutput, F0Frame, PinnedCut, SplitGranularity,
+};
 use tg_core::model::{ContourBox, ContourPath, LinearSeg};
+use tg_core::nn::{AcousticSnapPeak, AcousticSnapResult, VadParams, VadSegment};
 use thiserror::Error;
 
 const MAX_SPEC_CACHE_PER_SESSION: usize = 24;
@@ -155,25 +160,7 @@ fn session_store() -> &'static Mutex<SessionSlot> {
     })
 }
 
-/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
-/// using default [`AcousticConfig`] parameters.
-pub fn load_pcm_session(
-    samples: Vec<f32>,
-    sample_rate: u32,
-    offset: f64,
-) -> Result<AudioAnalysisSummary, DspError> {
-    load_pcm_session_with_config(samples, sample_rate, offset, &AcousticConfig::default())
-}
-
-/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
-/// using caller-specified [`AcousticConfig`] parameters.
-pub fn load_pcm_session_with_config(
-    samples: Vec<f32>,
-    sample_rate: u32,
-    offset: f64,
-    config: &AcousticConfig,
-) -> Result<AudioAnalysisSummary, DspError> {
-    let analysis = analyze_acoustics_with_config(samples, sample_rate, offset, config)?;
+fn insert_analysis_session(analysis: AudioAnalysis) -> Result<AudioAnalysisSummary, DspError> {
     let mut guard = session_store()
         .lock()
         .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
@@ -187,11 +174,50 @@ pub fn load_pcm_session_with_config(
     Ok(summary)
 }
 
+/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
+/// using default [`AcousticConfig`] parameters.
+pub fn load_pcm_session(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+) -> Result<AudioAnalysisSummary, DspError> {
+    load_pcm_session_with_config(samples, sample_rate, offset, &AcousticConfig::default())
+}
+
+/// Fast lazy PCM session loader: computes pre-emphasis + spectrogram peak dB for instant
+/// waveform/spectrogram rendering while deferring F0/formant/intensity until [`compute_session_acoustics`].
+pub fn load_pcm_session_lazy(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+) -> Result<AudioAnalysisSummary, DspError> {
+    let analysis = analyze_pcm_lazy(samples, sample_rate, offset, &AcousticConfig::default())?;
+    insert_analysis_session(analysis)
+}
+
+/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
+/// using caller-specified [`AcousticConfig`] parameters.
+pub fn load_pcm_session_with_config(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+    config: &AcousticConfig,
+) -> Result<AudioAnalysisSummary, DspError> {
+    let analysis = analyze_acoustics_with_config(samples, sample_rate, offset, config)?;
+    insert_analysis_session(analysis)
+}
+
 /// Decode WAV bytes and analyze into a new multi-session audio entry
 /// using default [`AcousticConfig`] parameters.
 pub fn load_wav_session(bytes: &[u8], offset: f64) -> Result<AudioAnalysisSummary, DspError> {
     let wav = decode_wav_bytes(bytes)?;
     load_pcm_session(wav.mono, wav.sample_rate, offset)
+}
+
+/// Decode WAV bytes into a lazy audio session (instant waveform/spectrogram, deferred F0/formants/intensity).
+pub fn load_wav_session_lazy(bytes: &[u8], offset: f64) -> Result<AudioAnalysisSummary, DspError> {
+    let wav = decode_wav_bytes(bytes)?;
+    load_pcm_session_lazy(wav.mono, wav.sample_rate, offset)
 }
 
 /// Decode WAV bytes and analyze into a new multi-session audio entry
@@ -203,6 +229,82 @@ pub fn load_wav_session_with_config(
 ) -> Result<AudioAnalysisSummary, DspError> {
     let wav = decode_wav_bytes(bytes)?;
     load_pcm_session_with_config(wav.mono, wav.sample_rate, offset, config)
+}
+
+/// Compute F0 pitch, LPC formants (F1-F3), and intensity tracks on demand for a lazy session.
+/// Idempotent: returns cached tracks immediately if already computed.
+pub fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary, DspError> {
+    let analysis = {
+        let guard = session_store()
+            .lock()
+            .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+        let entry = guard
+            .sessions
+            .get(&session_id)
+            .ok_or(DspError::SessionNotFound(session_id))?;
+        if entry.analysis.acoustics_computed {
+            return Ok(entry.analysis.to_summary(session_id));
+        }
+        Arc::clone(&entry.analysis)
+    };
+
+    let (pitch_track, f0_floor, f0_ceil, formant_track, intensity_track) =
+        compute_acoustics_tracks(&analysis, &AcousticConfig::default())?;
+
+    let summary = AudioAnalysisSummary {
+        session_id,
+        sample_rate: analysis.sample_rate,
+        sample_count: analysis.raw.len(),
+        duration: analysis.raw.len() as f64 / analysis.sample_rate as f64,
+        offset: analysis.offset,
+        peak_amplitude: analysis.peak_amplitude,
+        spec_max_db: analysis.spec_max_db,
+        f0_floor,
+        f0_ceil,
+        pitch_track: pitch_track.clone(),
+        formant_track: formant_track.clone(),
+        intensity_track: intensity_track.clone(),
+    };
+
+    // Drop our local Arc clone first so `Arc::get_mut` can update in-place with zero PCM copy
+    // when no concurrent reader holds a reference.
+    drop(analysis);
+
+    if let Ok(mut guard) = session_store().lock() {
+        if let Some(entry) = guard.sessions.get_mut(&session_id) {
+            if !entry.analysis.acoustics_computed {
+                let updated = Arc::make_mut(&mut entry.analysis);
+                updated.pitch_track = pitch_track;
+                updated.f0_floor = f0_floor;
+                updated.f0_ceil = f0_ceil;
+                updated.formant_track = formant_track;
+                updated.intensity_track = intensity_track;
+                updated.acoustics_computed = true;
+            }
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Lightweight metadata summary of an active session without passing PCM over IPC.
+pub fn session_summarize(session_id: u32) -> Result<AudioSummary, DspError> {
+    with_session(session_id, |analysis| AudioSummary {
+        sample_rate: analysis.sample_rate,
+        sample_count: analysis.raw.len(),
+        duration: analysis.raw.len() as f64 / analysis.sample_rate as f64,
+        peak_amplitude: analysis.peak_amplitude,
+    })
+}
+
+/// Borrow the raw mono PCM slice, sample rate, and time offset of an active session with zero copying.
+pub fn session_with_pcm<R, F>(session_id: u32, f: F) -> Result<R, DspError>
+where
+    F: FnOnce(&[f32], u32, f64) -> R,
+{
+    with_session(session_id, |analysis| {
+        f(&analysis.raw, analysis.sample_rate, analysis.offset)
+    })
 }
 
 /// Remove a single audio session by ID. Returns true if it existed.
@@ -250,7 +352,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn session_render_spectrogram_rgba(
+fn session_get_or_compute_spec_matrix(
     session_id: u32,
     segs: &[LinearSeg],
     band_origin_x: f64,
@@ -259,8 +361,7 @@ pub fn session_render_spectrogram_rgba(
     max_freq: f64,
     scale: f64,
     dyn_range: f64,
-    palette_key: &str,
-) -> Result<SpectrogramRgbaOutput, DspError> {
+) -> Result<Option<Arc<CachedSpecMatrix>>, DspError> {
     if !band_origin_x.is_finite()
         || !band_content_w.is_finite()
         || !spec_h.is_finite()
@@ -276,11 +377,7 @@ pub fn session_render_spectrogram_rgba(
         ));
     }
     if band_content_w < 2.0 || spec_h < 4.0 {
-        return Ok(SpectrogramRgbaOutput {
-            width: 0,
-            height: 0,
-            rgba: Vec::new(),
-        });
+        return Ok(None);
     }
     let eff_scale = scale.clamp(0.5, 6.0);
     let px_w_f = (band_content_w * eff_scale).round().max(2.0);
@@ -359,6 +456,38 @@ pub fn session_render_spectrogram_rgba(
             arc
         }
     };
+    Ok(Some(matrix))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn session_render_spectrogram_rgba(
+    session_id: u32,
+    segs: &[LinearSeg],
+    band_origin_x: f64,
+    band_content_w: f64,
+    spec_h: f64,
+    max_freq: f64,
+    scale: f64,
+    dyn_range: f64,
+    palette_key: &str,
+) -> Result<SpectrogramRgbaOutput, DspError> {
+    let Some(matrix) = session_get_or_compute_spec_matrix(
+        session_id,
+        segs,
+        band_origin_x,
+        band_content_w,
+        spec_h,
+        max_freq,
+        scale,
+        dyn_range,
+    )?
+    else {
+        return Ok(SpectrogramRgbaOutput {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        });
+    };
 
     let rgba = colorize_spectrogram_rgba(matrix.width, matrix.height, &matrix.values, palette_key);
     Ok(SpectrogramRgbaOutput {
@@ -366,6 +495,41 @@ pub fn session_render_spectrogram_rgba(
         height: matrix.height,
         rgba,
     })
+}
+
+/// Render a session spectrogram directly into `[u32 BE width][u32 BE height][RGBA...]` in a single allocation.
+#[allow(clippy::too_many_arguments)]
+pub fn session_render_spectrogram_rgba_packed(
+    session_id: u32,
+    segs: &[LinearSeg],
+    band_origin_x: f64,
+    band_content_w: f64,
+    spec_h: f64,
+    max_freq: f64,
+    scale: f64,
+    dyn_range: f64,
+    palette_key: &str,
+) -> Result<Vec<u8>, DspError> {
+    let Some(matrix) = session_get_or_compute_spec_matrix(
+        session_id,
+        segs,
+        band_origin_x,
+        band_content_w,
+        spec_h,
+        max_freq,
+        scale,
+        dyn_range,
+    )?
+    else {
+        return Ok(vec![0u8; 8]);
+    };
+
+    Ok(colorize_spectrogram_rgba_packed(
+        matrix.width,
+        matrix.height,
+        &matrix.values,
+        palette_key,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,4 +748,82 @@ pub fn session_pcm_window(
         duration_sec,
         global_profile,
     })
+}
+
+/// Align split boundaries directly against an active audio session's PCM buffer (zero PCM copy).
+#[allow(clippy::too_many_arguments)]
+pub fn session_align_split_boundaries(
+    session_id: u32,
+    xmin: f64,
+    xmax: f64,
+    granularity: SplitGranularity,
+    duration_weights: &[f64],
+    acoustic_classes: &[AcousticClass],
+    f0_frames: Option<&[F0Frame]>,
+    use_nn: bool,
+    pause_after_indices: &[usize],
+    pinned_cuts: &[PinnedCut],
+) -> Result<AcousticSplitOutput, String> {
+    session_with_pcm(session_id, |samples, sample_rate, offset| {
+        let input = AcousticSplitInput {
+            samples,
+            sample_rate,
+            samples_origin_sec: offset,
+            xmin,
+            xmax,
+            granularity,
+            duration_weights,
+            acoustic_classes,
+            f0_frames,
+            pause_after_indices,
+            pinned_cuts,
+        };
+        if use_nn {
+            tg_core::nn::try_align_split_boundaries_active(&input)
+        } else {
+            Ok(tg_core::align_split_boundaries(&input))
+        }
+    })
+    .map_err(|e| e.to_string())?
+}
+
+/// Detect speech segments using active TGrid-VAD directly on a session's PCM buffer (zero PCM copy).
+pub fn session_detect_speech_segments_nn(
+    session_id: u32,
+    params: &VadParams,
+) -> Result<Vec<VadSegment>, String> {
+    session_with_pcm(session_id, |samples, sample_rate, _offset| {
+        tg_core::nn::try_detect_speech_segments_active(samples, sample_rate, params)
+    })
+    .map_err(|e| e.to_string())?
+}
+
+/// Extract acoustic snap peaks directly on a session's PCM buffer (zero PCM copy).
+pub fn session_extract_acoustic_snap_peaks(
+    session_id: u32,
+    xmin: f64,
+    xmax: f64,
+) -> Result<Vec<AcousticSnapPeak>, String> {
+    session_with_pcm(session_id, |samples, sample_rate, offset| {
+        tg_core::nn::try_extract_acoustic_snap_peaks(samples, sample_rate, offset, xmin, xmax)
+    })
+    .map_err(|e| e.to_string())?
+}
+
+/// Snap a boundary timestamp to the nearest acoustic edge directly on a session's PCM buffer (zero PCM copy).
+pub fn session_snap_acoustic_boundary(
+    session_id: u32,
+    target_time_sec: f64,
+    window_sec: f64,
+) -> Result<AcousticSnapResult, String> {
+    session_with_pcm(session_id, |samples, sample_rate, offset| {
+        tg_core::nn::try_snap_boundary_to_acoustic_edge(
+            samples,
+            sample_rate,
+            offset,
+            target_time_sec,
+            window_sec,
+        )
+    })
+    .map_err(|e| e.to_string())?
 }

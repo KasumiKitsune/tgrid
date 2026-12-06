@@ -10,6 +10,9 @@ default = []
 # Desktop-only legacy CJK/non-UTF-8 encoding detection (GB18030 / Big5 / Shift_JIS)
 # Kept off on wasm32 so browser builds reuse native TextDecoder with 0 KB WASM overhead.
 legacy-cjk-encoding = ["dep:encoding_rs", "dep:chardetng"]
+# Optional offline embedding of built-in .tgnn weights (~926 KB). Off by default;
+# runtime callers register downloaded/cached weights via tg_core::nn::register_builtin_*_weights.
+embed-nn-weights = []
 
 [dependencies]
 serde.workspace = true
@@ -18,9 +21,5 @@ thiserror.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
 zip.workspace = true
-rustfft.workspace = true
 encoding_rs = { workspace = true, optional = true }
 chardetng = { workspace = true, optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-realfft.workspace = true

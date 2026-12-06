@@ -234,14 +234,132 @@ function formatTierNamesLabel(names: string[], suffix = ''): string {
   return `对齐「${names[0]} · ${names[1]}」等 ${names.length} 层${suffix}`;
 }
 
+interface StructuralBandItem {
+  t: number;
+  kind: 'cross-tier-boundary' | 'point';
+  priority: 1 | 3;
+  tierIndex: number;
+  tierName: string;
+  x: number;
+  linX: number;
+}
+
+interface BandStructuralSnapCache {
+  tg: TextGrid;
+  byHiddenKey: Map<string, StructuralBandItem[]>;
+}
+
+const bandSnapCache = new WeakMap<BandLayout, BandStructuralSnapCache>();
+
+function getBandStructuralItems(
+  tg: TextGrid,
+  band: BandLayout,
+  hiddenTierIndices?: number[]
+): StructuralBandItem[] {
+  const hiddenKey =
+    hiddenTierIndices && hiddenTierIndices.length > 0
+      ? hiddenTierIndices.join(',')
+      : '';
+  let entry = bandSnapCache.get(band);
+  if (!entry || entry.tg !== tg) {
+    entry = { tg, byHiddenKey: new Map() };
+    bandSnapCache.set(band, entry);
+  }
+  const hit = entry.byHiddenKey.get(hiddenKey);
+  if (hit) return hit;
+
+  const hiddenSet = new Set(hiddenTierIndices ?? []);
+  const allHidden = tg.tiers.length > 0 && tg.tiers.every((_, i) => hiddenSet.has(i));
+  const isTierVisible = (ti: number) => allHidden || !hiddenSet.has(ti);
+  const bMin = band.startT - STRICT_BOUND_EPS;
+  const bMax = band.endT + STRICT_BOUND_EPS;
+  const items: StructuralBandItem[] = [];
+
+  for (let ti = 0; ti < tg.tiers.length; ti++) {
+    if (!isTierVisible(ti)) continue;
+    const tier = tg.tiers[ti];
+    const tierName = tier.name || `层 ${ti + 1}`;
+    if (tier.kind === 'intervalTier') {
+      const seen = new Set<number>();
+      const pushB = (t: number) => {
+        if (!Number.isFinite(t) || t < bMin || t > bMax || seen.has(t)) return;
+        seen.add(t);
+        items.push({
+          t,
+          kind: 'cross-tier-boundary',
+          priority: 1,
+          tierIndex: ti,
+          tierName,
+          x: elasticXInBand(band, t),
+          linX: band.linearXForTime(t)
+        });
+      };
+      pushB(tier.xmin);
+      pushB(tier.xmax);
+      // Use already-sliced band visibleIvs when available (O(K_band) instead of O(N))!
+      const tl = band.tiersLayout[ti];
+      if (tl?.visibleIvs) {
+        for (const vi of tl.visibleIvs) {
+          pushB(vi.iv.xmin);
+          pushB(vi.iv.xmax);
+        }
+        if (tl.visibleZeros) {
+          for (const vz of tl.visibleZeros) {
+            pushB(vz.iv.xmin);
+          }
+        }
+      } else {
+        for (const iv of tier.intervals) {
+          if (iv.xmax < bMin) continue;
+          if (iv.xmin > bMax) break;
+          pushB(iv.xmin);
+          pushB(iv.xmax);
+        }
+      }
+    } else {
+      const tl = band.tiersLayout[ti];
+      if (tl?.visiblePts) {
+        for (const vp of tl.visiblePts) {
+          const t = vp.pt.number;
+          if (!Number.isFinite(t) || t < bMin || t > bMax) continue;
+          items.push({
+            t,
+            kind: 'point',
+            priority: 3,
+            tierIndex: ti,
+            tierName,
+            x: elasticXInBand(band, t),
+            linX: band.linearXForTime(t)
+          });
+        }
+      } else {
+        for (const pt of tier.points) {
+          const t = pt.number;
+          if (!Number.isFinite(t) || t < bMin || t > bMax) continue;
+          items.push({
+            t,
+            kind: 'point',
+            priority: 3,
+            tierIndex: ti,
+            tierName,
+            x: elasticXInBand(band, t),
+            linX: band.linearXForTime(t)
+          });
+        }
+      }
+    }
+  }
+
+  items.sort((a, b) => a.t - b.t || a.priority - b.priority);
+  entry.byHiddenKey.set(hiddenKey, items);
+  return items;
+}
+
 export function resolveSnap(ctx: SnapContext): SnapResult | null {
   if (ctx.bypassAlt) return null;
 
   const { tg, band, pointerX, minAllowed, maxAllowed, allowEndpoints = false } = ctx;
   const { isLinearSpace, isAcoustic } = resolveSnapSpace(ctx);
-  const hiddenSet = new Set(ctx.hiddenTierIndices ?? []);
-  const allHidden = tg.tiers.length > 0 && tg.tiers.every((_, i) => hiddenSet.has(i));
-  const isTierVisible = (ti: number) => allHidden || !hiddenSet.has(ti);
 
   const isAllowed = (t: number): boolean => {
     if (!Number.isFinite(t)) return false;
@@ -256,42 +374,52 @@ export function resolveSnap(ctx: SnapContext): SnapResult | null {
   const isSlotEdge = (t: number) =>
     slotEdges.some((se) => Number.isFinite(se) && Math.abs(se - t) <= TIME_COINCIDE_EPS);
 
-  const raw: RawCandidate[] = [];
+  // O(1) cached band-local structural candidates (already sorted by t with precomputed x/linX!)
+  const structural = getBandStructuralItems(tg, band, ctx.hiddenTierIndices);
 
-  // P1: Interval boundaries on visible IntervalTiers
-  for (let ti = 0; ti < tg.tiers.length; ti++) {
-    if (!isTierVisible(ti)) continue;
-    const tier = tg.tiers[ti];
-    if (tier.kind !== 'intervalTier') continue;
-    const tierName = tier.name || `层 ${ti + 1}`;
-    const seen = new Set<number>();
-    const addBoundary = (t: number) => {
-      if (!isAllowed(t) || seen.has(t)) return;
-      if (ti === ctx.activeTierIndex) {
+  // Binary search structural items in [minAllowed, maxAllowed] (O(log M))
+  const loBoundT = Math.max(band.startT, minAllowed) - STRICT_BOUND_EPS;
+  const hiBoundT = Math.min(band.endT, maxAllowed) + STRICT_BOUND_EPS;
+  let sLo = 0;
+  let sHi = structural.length;
+  while (sLo < sHi) {
+    const mid = (sLo + sHi) >>> 1;
+    if (structural[mid].t < loBoundT) sLo = mid + 1;
+    else sHi = mid;
+  }
+
+  // Filter structural items + collect dynamic candidates (keeping exact semantics & tie-breaking)
+  const raw: Array<RawCandidate & { x?: number; linX?: number }> = [];
+  for (let i = sLo; i < structural.length; i++) {
+    const item = structural[i];
+    if (item.t > hiBoundT) break;
+    if (!isAllowed(item.t)) continue;
+    if (item.kind === 'cross-tier-boundary') {
+      if (item.tierIndex === ctx.activeTierIndex) {
         if (
           ctx.excludeOwnBoundaryTime !== undefined &&
-          Math.abs(t - ctx.excludeOwnBoundaryTime) <= TIME_COINCIDE_EPS
+          Math.abs(item.t - ctx.excludeOwnBoundaryTime) <= TIME_COINCIDE_EPS
         ) {
-          return;
+          continue;
         }
-        if (isSlotEdge(t)) return;
+        if (isSlotEdge(item.t)) continue;
       }
-      seen.add(t);
-      raw.push({
-        t,
-        kind: 'cross-tier-boundary',
-        priority: 1,
-        label: '',
-        tierName
-      });
-    };
-
-    addBoundary(tier.xmin);
-    addBoundary(tier.xmax);
-    for (const iv of tier.intervals) {
-      addBoundary(iv.xmin);
-      addBoundary(iv.xmax);
+    } else if (
+      ctx.excludePoint &&
+      ctx.excludePoint.tierIndex === item.tierIndex &&
+      Math.abs(item.t - ctx.excludePoint.time) <= TIME_COINCIDE_EPS
+    ) {
+      continue;
     }
+    raw.push({
+      t: item.t,
+      kind: item.kind,
+      priority: item.priority,
+      label: '',
+      tierName: item.tierName,
+      x: item.x,
+      linX: item.linX
+    });
   }
 
   // P2: Active slot edges
@@ -303,31 +431,6 @@ export function resolveSnap(ctx: SnapContext): SnapResult | null {
       priority: 2,
       label: '对齐 本层边界'
     });
-  }
-
-  // P3: Points on visible TextTiers
-  for (let ti = 0; ti < tg.tiers.length; ti++) {
-    if (!isTierVisible(ti)) continue;
-    const tier = tg.tiers[ti];
-    if (tier.kind !== 'textTier') continue;
-    const tierName = tier.name || `层 ${ti + 1}`;
-    for (const pt of tier.points) {
-      if (
-        ctx.excludePoint &&
-        ctx.excludePoint.tierIndex === ti &&
-        Math.abs(pt.number - ctx.excludePoint.time) <= TIME_COINCIDE_EPS
-      ) {
-        continue;
-      }
-      if (!isAllowed(pt.number)) continue;
-      raw.push({
-        t: pt.number,
-        kind: 'point',
-        priority: 3,
-        label: '',
-        tierName
-      });
-    }
   }
 
   // P4: Play range & playhead reference lines
@@ -407,8 +510,8 @@ export function resolveSnap(ctx: SnapContext): SnapResult | null {
           ? formatTierNamesLabel(sourceTiers, '标点')
           : rep.label;
 
-    const x = elasticXInBand(band, rep.t);
-    const linX = band.linearXForTime(rep.t);
+    const x = rep.x !== undefined ? rep.x : elasticXInBand(band, rep.t);
+    const linX = rep.linX !== undefined ? rep.linX : band.linearXForTime(rep.t);
     const targetX = isLinearSpace ? linX : x;
     merged.push({
       t: rep.t,

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getPlatformBridge,
   isTauriRuntime,
@@ -45,8 +45,14 @@ import type { VadOverlayState, VadPreviewSegmentItem } from './render/renderVadO
 import {
   deleteTabAudioBuffer,
   getTabAudioBuffer,
+  setActiveTabAudioProtection,
   setTabAudioBuffer
 } from './audio/tabAudioStore';
+import { getPlaybackClock, setPlaybackClock } from './store/playbackClock';
+import {
+  pickAndInstallManualNnWeights,
+  subscribeNnWeightDownloadProgress
+} from './utils/nnWeightDownloader';
 import { corpusAudioCache } from './corpus/audioCache';
 import {
   buildTextGridFromTemplate,
@@ -154,10 +160,9 @@ import {
 } from './utils/sessionPersistence';
 import { Topbar, type ExportActionKind } from './components/Topbar';
 import { RibbonContextProvider, type RibbonContextActions } from './components/RibbonBar';
-import {
-  SplitEqualModal,
-  type SplitEqualConfirmPayload,
-  type SplitEqualDialogState
+import type {
+  SplitEqualConfirmPayload,
+  SplitEqualDialogState
 } from './components/SplitEqualModal';
 import { alignSplitBoundariesAcoustically } from './utils/acousticSplitClient';
 import type {
@@ -183,12 +188,6 @@ import {
 } from './components/sidebar/VadPanel';
 import { findSmartTieBarSplit } from './components/useIpaIme';
 import { IpaDock } from './components/IpaDock';
-import { ExportModal } from './components/ExportModal';
-import { PosterModal } from './components/PosterModal';
-import { prunePolarSpecCacheForSession } from './render/poster/polarSpectrogram';
-import { AboutModal } from './components/AboutModal';
-import { ShortcutsModal } from './components/ShortcutsModal';
-import { PreferencesModal } from './components/PreferencesModal';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { StatusBar } from './components/StatusBar';
 import {
@@ -201,10 +200,7 @@ import {
   TabContextMenu,
   type TabContextMenuRequest
 } from './components/TabContextMenu';
-import {
-  BulkDropModal,
-  type BulkDropSelectionPayload
-} from './components/BulkDropModal';
+import type { BulkDropSelectionPayload } from './components/BulkDropModal';
 import { GlobalContextMenu } from './components/GlobalContextMenu';
 import { Toast } from './components/Toast';
 import {
@@ -225,14 +221,45 @@ import {
 import { getRecoveryRawBytes, putRecoveryRawBytes } from './utils/recoveryRawCache';
 import { scanTextGridQa } from './utils/qaDiagnostics';
 import { ParseRecoveryBanner } from './components/ParseRecoveryBanner';
-import { OpenRepairModal, UnrecoverableFileModal } from './components/OpenRepairModal';
 import { RecoverySaveGuardModal } from './components/RecoverySaveGuardModal';
-import {
-  CorpusBatchRepairModal,
-  type BatchRepairItemStatus,
-  type CorpusBatchRepairItem,
-  type CorpusBatchRepairProgress
+import type {
+  BatchRepairItemStatus,
+  CorpusBatchRepairItem,
+  CorpusBatchRepairProgress
 } from './components/CorpusBatchRepairModal';
+
+const ExportModal = React.lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const PosterModal = React.lazy(() =>
+  import('./components/PosterModal').then((m) => ({ default: m.PosterModal }))
+);
+const AboutModal = React.lazy(() =>
+  import('./components/AboutModal').then((m) => ({ default: m.AboutModal }))
+);
+const ShortcutsModal = React.lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal }))
+);
+const PreferencesModal = React.lazy(() =>
+  import('./components/PreferencesModal').then((m) => ({ default: m.PreferencesModal }))
+);
+const SplitEqualModal = React.lazy(() =>
+  import('./components/SplitEqualModal').then((m) => ({ default: m.SplitEqualModal }))
+);
+const BulkDropModal = React.lazy(() =>
+  import('./components/BulkDropModal').then((m) => ({ default: m.BulkDropModal }))
+);
+const OpenRepairModal = React.lazy(() =>
+  import('./components/OpenRepairModal').then((m) => ({ default: m.OpenRepairModal }))
+);
+const UnrecoverableFileModal = React.lazy(() =>
+  import('./components/OpenRepairModal').then((m) => ({ default: m.UnrecoverableFileModal }))
+);
+const CorpusBatchRepairModal = React.lazy(() =>
+  import('./components/CorpusBatchRepairModal').then((m) => ({
+    default: m.CorpusBatchRepairModal
+  }))
+);
 import {
   cloneStyleDocument,
   createDefaultStyleDocument,
@@ -1115,18 +1142,69 @@ export function App() {
   const setVolumeStore = useEditorStore((s) => s.setVolume);
   const setExportOpen = useEditorStore((s) => s.setExportOpen);
   const setPosterOpen = useEditorStore((s) => s.setPosterOpen);
+  const exportOpen = useEditorStore((s) => s.exportOpen);
+  const posterOpen = useEditorStore((s) => s.posterOpen);
+  const aboutOpen = useEditorStore((s) => s.aboutOpen);
+  const shortcutsOpen = useEditorStore((s) => s.shortcutsOpen);
+  const preferencesOpen = useEditorStore((s) => s.preferencesOpen);
+  const activeTabIdForLru = useEditorStore((s) => s.activeTabId);
   const showToast = useEditorStore((s) => s.showToast);
+  const posterEverOpenedRef = useRef(false);
+  if (posterOpen) {
+    posterEverOpenedRef.current = true;
+  }
 
-  // Initialize Web Audio controller once (with persisted volume)
+  // Initialize Web Audio controller once (with persisted volume).
+  // High-frequency 60–120 Hz playback clock updates go exclusively through the
+  // isolated playbackClock channel instead of fanning out to all Zustand selectors;
+  // final clock position is committed back to store when playback pauses/stops.
   if (!playerRef.current) {
     playerRef.current = new AudioPlayer(
       {
-        onTimeUpdate: (t, showPlayhead) => setPlaybackTime(t, showPlayhead),
-        onPlayingChange: (playing) => setPlaying(playing)
+        onTimeUpdate: (t, showPlayhead) => setPlaybackClock(t, showPlayhead),
+        onPlayingChange: (playing) => {
+          setPlaying(playing);
+          if (!playing) {
+            const ck = getPlaybackClock();
+            setPlaybackTime(ck.currentTime, ck.showPlayhead);
+          }
+        }
       },
       useEditorStore.getState().volume
     );
   }
+
+  // Protect the active tab's decoded AudioBuffer from bounded LRU eviction
+  useEffect(() => {
+    setActiveTabAudioProtection(activeTabIdForLru);
+  }, [activeTabIdForLru]);
+
+  // Surface Mode A on-demand built-in NN weight download progress / offline import fallback
+  useEffect(() => {
+    let lastMirrorToastAt = 0;
+    return subscribeNnWeightDownloadProgress((p) => {
+      if (p.phase === 'downloading') {
+        const now = Date.now();
+        if (now - lastMirrorToastAt > 1200 || (p.mirrorIndex ?? 0) === 0) {
+          lastMirrorToastAt = now;
+          showToast(p.message);
+        }
+      } else if (p.phase === 'ready') {
+        showToast(p.message);
+      } else if (p.phase === 'error') {
+        showToast(p.message, true, {
+          label: '手动导入 .tgnn',
+          onClick: () => {
+            void pickAndInstallManualNnWeights(p.kind).then((ok) => {
+              if (ok) {
+                showToast('已成功从本地导入并激活内置神经网络模型');
+              }
+            });
+          }
+        });
+      }
+    });
+  }, [showToast]);
 
   // Sync loop, rate, and volume settings from store into AudioPlayer
   const loop = useEditorStore((s) => s.loop);
@@ -1188,7 +1266,11 @@ export function App() {
 
   const releaseAudioSessionResources = useCallback((sessionId: number) => {
     stageRef.current?.pruneSpecCacheForSession(sessionId);
-    prunePolarSpecCacheForSession(sessionId);
+    if (posterEverOpenedRef.current) {
+      void import('./render/poster/polarSpectrogram')
+        .then((m) => m.prunePolarSpecCacheForSession(sessionId))
+        .catch(() => {});
+    }
     invalidateVadCache(sessionId);
     void getPlatformBridge()
       .removeAudioSession(sessionId)
@@ -2298,15 +2380,58 @@ export function App() {
         const bridge = getPlatformBridge();
         const nativePath = adapter.resolveNativePath(item.audioRelPath);
         let analysis: AudioAnalysisSummary | null = null;
+        let usedLazy = false;
         if (nativePath && item.audioRelPath.toLowerCase().endsWith('.wav')) {
           try {
-            analysis = await bridge.loadWavFileSession(nativePath, offset);
+            if (typeof bridge.loadWavFileSessionLazy === 'function') {
+              analysis = await bridge.loadWavFileSessionLazy(nativePath, offset);
+              usedLazy = true;
+            } else {
+              analysis = await bridge.loadWavFileSession(nativePath, offset);
+            }
           } catch {
             analysis = null;
+            usedLazy = false;
           }
         }
         if (!analysis) {
-          analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, offset);
+          if (typeof bridge.loadPcmSessionLazy === 'function') {
+            analysis = await bridge.loadPcmSessionLazy(mono, buffer.sampleRate, offset);
+            usedLazy = true;
+          } else {
+            analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, offset);
+          }
+        }
+        if (usedLazy && typeof bridge.computeSessionAcoustics === 'function') {
+          const sid = analysis.sessionId;
+          setTimeout(() => {
+            void bridge
+              .computeSessionAcoustics!(sid)
+              .then((hydrated) => {
+                if (!getCorpusAdapter(projectId)) return;
+                const cached = corpusAudioCache.get(projectId, item.id);
+                if (cached && cached.analysis?.sessionId === sid) {
+                  corpusAudioCache.set(projectId, item.id, {
+                    ...cached,
+                    analysis: hydrated
+                  });
+                }
+                const st = useEditorStore.getState();
+                for (const t of st.tabs) {
+                  if (t.analysis?.sessionId === sid) {
+                    setAudioMetaForTab(t.id, {
+                      name: t.audioName,
+                      offset: t.audioOffset,
+                      duration: t.audioDuration,
+                      sampleRate: t.audioSampleRate,
+                      analysis: hydrated,
+                      filePath: t.audioFilePath
+                    });
+                  }
+                }
+              })
+              .catch(() => {});
+          }, 0);
         }
         return analysis;
       };
@@ -5005,7 +5130,11 @@ export function App() {
 
       if (prevSessionId !== null) {
         stageRef.current?.pruneSpecCacheForSession(prevSessionId);
-        prunePolarSpecCacheForSession(prevSessionId);
+        if (posterEverOpenedRef.current) {
+          void import('./render/poster/polarSpectrogram')
+            .then((m) => m.prunePolarSpecCacheForSession(prevSessionId))
+            .catch(() => {});
+        }
         invalidateVadCache(prevSessionId);
         try {
           await getPlatformBridge().removeAudioSession(prevSessionId);
@@ -5063,7 +5192,30 @@ export function App() {
         ? offset
         : resolveAlignedAudioOffset(midTg, buffer.duration, offset);
 
-      const analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, effectiveOffset);
+      let analysis: AudioAnalysisSummary | null = null;
+      let usedLazyAnalysis = false;
+      if (
+        isDesktop &&
+        filePath &&
+        /\.wav$/i.test(filePath) &&
+        typeof bridge.loadWavFileSessionLazy === 'function'
+      ) {
+        try {
+          analysis = await bridge.loadWavFileSessionLazy(filePath, effectiveOffset);
+          usedLazyAnalysis = true;
+        } catch {
+          analysis = null;
+          usedLazyAnalysis = false;
+        }
+      }
+      if (!analysis) {
+        if (typeof bridge.loadPcmSessionLazy === 'function') {
+          analysis = await bridge.loadPcmSessionLazy(mono, buffer.sampleRate, effectiveOffset);
+          usedLazyAnalysis = true;
+        } else {
+          analysis = await bridge.loadPcmSession(mono, buffer.sampleRate, effectiveOffset);
+        }
+      }
 
       // Guard if tab was closed, superseded by a newer audio load, or switched away
       const latestState = useEditorStore.getState();
@@ -5103,9 +5255,38 @@ export function App() {
         setAudioBuffer(buffer);
       }
 
+      // Hydrate pitch/formant/intensity asynchronously so audio opens without blocking UI
+      if (usedLazyAnalysis && typeof bridge.computeSessionAcoustics === 'function') {
+        const sid = analysis.sessionId;
+        setTimeout(() => {
+          void bridge
+            .computeSessionAcoustics!(sid)
+            .then((hydrated) => {
+              const st = useEditorStore.getState();
+              const curTab = st.tabs.find((t) => t.id === tabId);
+              if (
+                !curTab ||
+                tabAudioDecodeSeqRef.current.get(tabId) !== decodeSeq ||
+                curTab.analysis?.sessionId !== sid
+              ) {
+                return;
+              }
+              setAudioMetaForTab(tabId, {
+                name,
+                offset: effectiveOffset,
+                duration: buffer.duration,
+                sampleRate: buffer.sampleRate,
+                analysis: hydrated,
+                filePath: filePath ?? null
+              });
+            })
+            .catch(() => {});
+        }, 0);
+      }
+
       return { duration: buffer.duration, sampleRate: buffer.sampleRate };
     },
-    [releaseAudioSessionResources, setAudioMetaForTab]
+    [isDesktop, releaseAudioSessionResources, setAudioMetaForTab]
   );
 
   // Register Plugin Host runtime bridge hooks (audio import + corpus audio/item sync)
@@ -7548,80 +7729,106 @@ export function App() {
                 ? initialTab.id
                 : null;
 
-            const restoredTabIds: Array<string | null> = [];
+            const restoredTabIds: Array<string | null> = new Array(savedSession.tabs.length).fill(null);
 
-            for (const entry of savedSession.tabs) {
-              if (!active) return;
+            const restoreSingleEntry = async (
+              entryIdx: number,
+              replaceBlank: boolean
+            ): Promise<string | null> => {
+              const entry = savedSession.tabs[entryIdx];
+              if (!entry || !active) return null;
               if (entry.kind === 'single') {
                 try {
                   const opened = await bridge.readNativeFile(entry.filePath);
-                  if (!opened || !active) {
-                    restoredTabIds.push(null);
-                    continue;
-                  }
+                  if (!opened || !active) return null;
                   const ids = await openFilePayloads([opened], {
-                    replaceActiveTab: restoredCount === 0 && Boolean(initialBlankId),
+                    replaceActiveTab: replaceBlank,
                     silent: true,
                     nonInteractive: true
                   });
                   if (ids.length > 0) {
-                    restoredTabIds.push(ids[0]);
+                    restoredTabIds[entryIdx] = ids[0];
                     restoredCount++;
-                  } else {
-                    restoredTabIds.push(null);
+                    return ids[0];
                   }
                 } catch {
-                  restoredTabIds.push(null);
+                  // ignore individual missing/corrupt files
                 }
-              } else {
-                try {
-                  const adapter = await openTauriCorpusAdapter(bridge, entry.dirPath);
-                  if (!adapter || !active) {
-                    restoredTabIds.push(null);
-                    continue;
-                  }
-                  const tabId = await openCorpusWithAdapter(adapter, {
-                    preferredItemId: entry.activeItemId ?? null,
-                    silent: true
-                  });
-                  if (tabId) {
-                    restoredTabIds.push(tabId);
-                    restoredCount++;
-                  } else {
-                    restoredTabIds.push(null);
-                  }
-                } catch {
-                  restoredTabIds.push(null);
-                }
+                return null;
               }
-            }
+              try {
+                const adapter = await openTauriCorpusAdapter(bridge, entry.dirPath);
+                if (!adapter || !active) return null;
+                const tabId = await openCorpusWithAdapter(adapter, {
+                  preferredItemId: entry.activeItemId ?? null,
+                  silent: true
+                });
+                if (tabId) {
+                  restoredTabIds[entryIdx] = tabId;
+                  restoredCount++;
+                  return tabId;
+                }
+              } catch {
+                // ignore individual missing corpus
+              }
+              return null;
+            };
 
+            // Prioritize restoring the active tab first so cold-start reaches first paint quickly,
+            // then restore remaining tabs in the background without stealing focus.
+            const primaryIdx =
+              savedSession.activeIndex >= 0 && savedSession.activeIndex < savedSession.tabs.length
+                ? savedSession.activeIndex
+                : 0;
+            const primaryTabId = await restoreSingleEntry(primaryIdx, Boolean(initialBlankId));
             if (!active) return;
 
-            if (restoredCount > 0) {
-              if (initialBlankId) {
-                const stillBlank = useEditorStore
-                  .getState()
-                  .tabs.find(
-                    (t) =>
-                      t.id === initialBlankId &&
-                      t.kind !== 'corpus' &&
-                      t.isBlankPlaceholder &&
-                      !t.isDirty &&
-                      !t.audioName
-                  );
-                if (stillBlank && useEditorStore.getState().tabs.length > 1) {
-                  closeTabAndCleanup(initialBlankId);
-                }
+            if (primaryTabId && initialBlankId) {
+              const stillBlank = useEditorStore
+                .getState()
+                .tabs.find(
+                  (t) =>
+                    t.id === initialBlankId &&
+                    t.kind !== 'corpus' &&
+                    t.isBlankPlaceholder &&
+                    !t.isDirty &&
+                    !t.audioName
+                );
+              if (stillBlank && useEditorStore.getState().tabs.length > 1) {
+                closeTabAndCleanup(initialBlankId);
               }
+            }
+            if (primaryTabId && useEditorStore.getState().tabs.some((t) => t.id === primaryTabId)) {
+              handleSwitchTab(primaryTabId);
+            }
 
-              const targetTabId =
-                restoredTabIds[savedSession.activeIndex] ??
-                restoredTabIds.find((id): id is string => Boolean(id)) ??
-                null;
-              if (targetTabId && useEditorStore.getState().tabs.some((t) => t.id === targetTabId)) {
-                handleSwitchTab(targetTabId);
-              }
+            const remainingIndices: number[] = [];
+            for (let i = 0; i < savedSession.tabs.length; i++) {
+              if (i !== primaryIdx) remainingIndices.push(i);
+            }
+
+            if (remainingIndices.length > 0) {
+              setTimeout(() => {
+                void (async () => {
+                  for (const idx of remainingIndices) {
+                    if (!active) return;
+                    const focusedBefore = useEditorStore.getState().activeTabId;
+                    await restoreSingleEntry(idx, false);
+                    if (!active) return;
+                    // Keep focus on the user's active tab while background tabs hydrate
+                    if (
+                      focusedBefore &&
+                      useEditorStore.getState().activeTabId !== focusedBefore &&
+                      useEditorStore.getState().tabs.some((t) => t.id === focusedBefore)
+                    ) {
+                      handleSwitchTab(focusedBefore);
+                    }
+                  }
+                  if (active && restoredCount > 0) {
+                    persistDesktopSessionNow();
+                  }
+                })();
+              }, 40);
             }
           }
         }
@@ -7680,15 +7887,21 @@ export function App() {
     showToast
   ]);
 
-  // Trigger IPA WebFont load & re-measure Canvas text layout once ready (eliminates cold-start width drift)
+  // Trigger IPA WebFont load & coalesce reflow into a single debounced pass (eliminates 3x cold-start layout storms)
   useEffect(() => {
     if (typeof document === 'undefined' || !('fonts' in document)) return;
     const fontSet = document.fonts;
     let active = true;
-    const triggerReflow = () => {
+    let reflowTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleCoalescedReflow = () => {
       if (!active) return;
-      resetFontMeasureCache();
-      useEditorStore.getState().bumpDocVersion();
+      if (reflowTimer !== null) clearTimeout(reflowTimer);
+      reflowTimer = setTimeout(() => {
+        reflowTimer = null;
+        if (!active) return;
+        resetFontMeasureCache();
+        useEditorStore.getState().bumpDocVersion();
+      }, 60);
     };
     const isIpaFace = (f: FontFace) => {
       const fam = f.family.replace(/['"]/g, '').trim();
@@ -7697,16 +7910,17 @@ export function App() {
     const onLoadingDone = (ev: Event) => {
       const faces = (ev as FontFaceSetLoadEvent).fontfaces;
       if (!faces || faces.length === 0 || faces.some(isIpaFace)) {
-        triggerReflow();
+        scheduleCoalescedReflow();
       }
     };
     fontSet.addEventListener?.('loadingdone', onLoadingDone);
     void fontSet.load?.('400 12.5px "TGrid IPA Sans"').catch(() => []);
     void fontSet.ready.then(() => {
-      triggerReflow();
+      scheduleCoalescedReflow();
     });
     return () => {
       active = false;
+      if (reflowTimer !== null) clearTimeout(reflowTimer);
       fontSet.removeEventListener?.('loadingdone', onLoadingDone);
     };
   }, []);
@@ -11150,27 +11364,51 @@ export function App() {
 
       <StatusBar />
 
-      <ExportModal audioBuffer={audioBuffer} />
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <ExportModal audioBuffer={audioBuffer} />
+        </Suspense>
+      )}
 
-      <PosterModal audioBuffer={audioBuffer} />
+      {posterOpen && (
+        <Suspense fallback={null}>
+          <PosterModal audioBuffer={audioBuffer} />
+        </Suspense>
+      )}
 
-      <AboutModal />
+      {aboutOpen && (
+        <Suspense fallback={null}>
+          <AboutModal />
+        </Suspense>
+      )}
 
-      <ShortcutsModal />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal />
+        </Suspense>
+      )}
 
-      <PreferencesModal />
+      {preferencesOpen && (
+        <Suspense fallback={null}>
+          <PreferencesModal />
+        </Suspense>
+      )}
 
-      <SplitEqualModal
-        state={splitModalState}
-        hasAudio={Boolean(audioBuffer)}
-        useAcoustic={smartSplitUseAcoustic}
-        onToggleAcoustic={setSmartSplitUseAcoustic}
-        onCancel={() => {
-          setSplitModalState(null);
-          splitModalOwnerRef.current = null;
-        }}
-        onConfirm={(payload) => void handleSplitModalConfirm(payload)}
-      />
+      {splitModalState && (
+        <Suspense fallback={null}>
+          <SplitEqualModal
+            state={splitModalState}
+            hasAudio={Boolean(audioBuffer)}
+            useAcoustic={smartSplitUseAcoustic}
+            onToggleAcoustic={setSmartSplitUseAcoustic}
+            onCancel={() => {
+              setSplitModalState(null);
+              splitModalOwnerRef.current = null;
+            }}
+            onConfirm={(payload) => void handleSplitModalConfirm(payload)}
+          />
+        </Suspense>
+      )}
 
       <UnsavedDialog
         state={unsavedDialog}
@@ -11180,13 +11418,17 @@ export function App() {
         onSave={() => void handleUnsavedSave()}
       />
 
-      <BulkDropModal
-        plan={bulkDropPlan}
-        busy={bulkDropBusy}
-        onCancel={handleBulkDropCancel}
-        onOpenAsCorpus={() => void handleBulkDropOpenAsCorpus()}
-        onOpenSelected={(sel) => void handleBulkDropOpenSelected(sel)}
-      />
+      {bulkDropPlan && (
+        <Suspense fallback={null}>
+          <BulkDropModal
+            plan={bulkDropPlan}
+            busy={bulkDropBusy}
+            onCancel={handleBulkDropCancel}
+            onOpenAsCorpus={() => void handleBulkDropOpenAsCorpus()}
+            onOpenSelected={(sel) => void handleBulkDropOpenSelected(sel)}
+          />
+        </Suspense>
+      )}
 
       {corpusConflictModal && (
         <div
@@ -11326,41 +11568,49 @@ export function App() {
         </div>
       )}
 
-      <OpenRepairModal
-        open={Boolean(repairModal)}
-        filename={repairModal?.filename ?? ''}
-        outcome={repairModal?.outcome ?? null}
-        dialogMode={repairModal?.dialogMode ?? 'open'}
-        parseOptions={repairModal?.parseOptions}
-        reparsing={repairModalReparsing}
-        busy={repairModalBusy}
-        onReparse={repairModal?.rawBytes ? handleRepairModalReparse : undefined}
-        onOpenReadOnly={
-          repairModal?.dialogMode === 'open' ? handleRepairModalOpenReadOnly : undefined
-        }
-        onApplyAndOpen={(opts) => void handleRepairModalApply(opts)}
-        onSaveRepairedCopy={
-          repairModal?.dialogMode === 'inspect' && repairModal.target.kind !== 'batch-item'
-            ? () => {
-                const targetTabId = repairModal.target.tabId;
-                setRepairModal(null);
-                void handleSaveRepairedCopy(targetTabId);
-              }
-            : undefined
-        }
-        onCopyText={handleCopyDiagnosticText}
-        onCancel={handleRepairModalCancel}
-      />
+      {repairModal && (
+        <Suspense fallback={null}>
+          <OpenRepairModal
+            open={Boolean(repairModal)}
+            filename={repairModal?.filename ?? ''}
+            outcome={repairModal?.outcome ?? null}
+            dialogMode={repairModal?.dialogMode ?? 'open'}
+            parseOptions={repairModal?.parseOptions}
+            reparsing={repairModalReparsing}
+            busy={repairModalBusy}
+            onReparse={repairModal?.rawBytes ? handleRepairModalReparse : undefined}
+            onOpenReadOnly={
+              repairModal?.dialogMode === 'open' ? handleRepairModalOpenReadOnly : undefined
+            }
+            onApplyAndOpen={(opts) => void handleRepairModalApply(opts)}
+            onSaveRepairedCopy={
+              repairModal?.dialogMode === 'inspect' && repairModal.target.kind !== 'batch-item'
+                ? () => {
+                    const targetTabId = repairModal.target.tabId;
+                    setRepairModal(null);
+                    void handleSaveRepairedCopy(targetTabId);
+                  }
+                : undefined
+            }
+            onCopyText={handleCopyDiagnosticText}
+            onCancel={handleRepairModalCancel}
+          />
+        </Suspense>
+      )}
 
-      <UnrecoverableFileModal
-        open={Boolean(unrecoverableModal)}
-        filename={unrecoverableModal?.filename ?? ''}
-        fileSizeBytes={unrecoverableModal?.fileSizeBytes}
-        reason={unrecoverableModal?.reason ?? ''}
-        rawHeadBytes={unrecoverableModal?.rawHeadBytes}
-        onCopyText={handleCopyDiagnosticText}
-        onClose={() => setUnrecoverableModal(null)}
-      />
+      {unrecoverableModal && (
+        <Suspense fallback={null}>
+          <UnrecoverableFileModal
+            open={Boolean(unrecoverableModal)}
+            filename={unrecoverableModal?.filename ?? ''}
+            fileSizeBytes={unrecoverableModal?.fileSizeBytes}
+            reason={unrecoverableModal?.reason ?? ''}
+            rawHeadBytes={unrecoverableModal?.rawHeadBytes}
+            onCopyText={handleCopyDiagnosticText}
+            onClose={() => setUnrecoverableModal(null)}
+          />
+        </Suspense>
+      )}
 
       <RecoverySaveGuardModal
         open={Boolean(saveGuardModal)}
@@ -11395,36 +11645,40 @@ export function App() {
         }}
       />
 
-      <CorpusBatchRepairModal
-        open={Boolean(batchRepairModal?.open)}
-        corpusName={batchRepairModal?.corpusName ?? ''}
-        phase={batchRepairModal?.phase ?? 'idle'}
-        scanProgress={batchRepairModal?.scanProgress}
-        repairProgress={batchRepairModal?.repairProgress}
-        items={batchRepairModal?.items ?? []}
-        backupDirLabel={batchRepairModal?.backupDirLabel}
-        onClose={handleCloseBatchRepairModal}
-        onRescan={
-          batchRepairModal
-            ? () => void handleStartCorpusBatchScan(batchRepairModal.tabId)
-            : undefined
-        }
-        onInspectItem={(item) => void handleInspectBatchRepairItem(item)}
-        onRepairSelected={(ids) => void handleRunCorpusBatchRepair(ids)}
-        onExportMarkdownReport={(md) => {
-          const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.md`;
-          triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), name);
-          showToast(`已导出修复报告：${name}`);
-        }}
-        onExportJsonReport={(json) => {
-          const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.json`;
-          triggerBlobDownload(
-            new Blob([json], { type: 'application/json;charset=utf-8' }),
-            name
-          );
-          showToast(`已导出修复报告：${name}`);
-        }}
-      />
+      {batchRepairModal?.open && (
+        <Suspense fallback={null}>
+          <CorpusBatchRepairModal
+            open={Boolean(batchRepairModal?.open)}
+            corpusName={batchRepairModal?.corpusName ?? ''}
+            phase={batchRepairModal?.phase ?? 'idle'}
+            scanProgress={batchRepairModal?.scanProgress}
+            repairProgress={batchRepairModal?.repairProgress}
+            items={batchRepairModal?.items ?? []}
+            backupDirLabel={batchRepairModal?.backupDirLabel}
+            onClose={handleCloseBatchRepairModal}
+            onRescan={
+              batchRepairModal
+                ? () => void handleStartCorpusBatchScan(batchRepairModal.tabId)
+                : undefined
+            }
+            onInspectItem={(item) => void handleInspectBatchRepairItem(item)}
+            onRepairSelected={(ids) => void handleRunCorpusBatchRepair(ids)}
+            onExportMarkdownReport={(md) => {
+              const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.md`;
+              triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), name);
+              showToast(`已导出修复报告：${name}`);
+            }}
+            onExportJsonReport={(json) => {
+              const name = `${batchRepairModal?.corpusName || 'corpus'}-repair-report.json`;
+              triggerBlobDownload(
+                new Blob([json], { type: 'application/json;charset=utf-8' }),
+                name
+              );
+              showToast(`已导出修复报告：${name}`);
+            }}
+          />
+        </Suspense>
+      )}
 
       <TabContextMenu
         request={tabCtxMenu}

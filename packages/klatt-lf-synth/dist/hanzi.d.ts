@@ -6,7 +6,7 @@
  * disambiguation, per-character candidate options, user polyphone overrides,
  * configurable lexical neutral-tone resolution, and Arabic number verbalization.
  */
-import { pinyin as defaultPinyin } from 'pinyin-pro';
+type DefaultPinyinFn = typeof import('pinyin-pro').pinyin;
 export interface PolyphoneCandidateOption {
     num: string;
     marked: string;
@@ -57,7 +57,7 @@ export interface PinyinEngineOptions {
     };
 }
 export type CustomPinyinEngineFn = (word: string, options?: PinyinEngineOptions) => string | string[] | readonly PinyinProAllEntry[];
-export type PinyinEngineFn = typeof defaultPinyin | CustomPinyinEngineFn;
+export type PinyinEngineFn = DefaultPinyinFn | CustomPinyinEngineFn;
 /**
  * Inject a custom `pinyin-pro` (or compatible) engine function, or pass `null`
  * to restore the default `pinyin-pro` engine. Clears cached dictionary candidates.
@@ -93,3 +93,4 @@ export declare function resolveUtteranceInputAsync(rawInput: string, polyphoneOv
  * for `compileMandarinUtterance` / `compileMultilingualUtterance`.
  */
 export declare function installHanziResolver(): void;
+export {};

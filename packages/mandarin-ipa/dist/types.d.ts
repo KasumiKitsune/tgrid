@@ -66,6 +66,8 @@ export interface ConvertTextOptions {
     intervalIndex?: number;
     timeSec?: number;
     polyphoneOverrides?: PolyphoneOverrideMap;
+    /** Skip per-character polyphone candidate enumeration when caller only needs Pinyin/IPA output. */
+    skipPolyphones?: boolean;
 }
 export interface MandarinConvertOptions extends MandarinIpaConfigOverrides, ConvertTextOptions {
 }

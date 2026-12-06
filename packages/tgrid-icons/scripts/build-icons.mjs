@@ -53,49 +53,40 @@ function tokenizeColors(cssValue) {
   let out = cssValue;
 
   // rgba(...) patterns first so rgb channels aren't partially touched
-  out = out.replace(/rgba\(\s*37\s*,\s*99\s*,\s*235\s*,\s*0(?:\.0+)?\s*\)/gi, (m) => {
-    return `var(--tgi-accent-bg-0, ${m})`;
-  });
+  out = out.replace(/rgba\(\s*37\s*,\s*99\s*,\s*235\s*,\s*0(?:\.0+)?\s*\)/gi, 'var(--tgi-accent-bg-0)');
   out = out.replace(/rgba\(\s*37\s*,\s*99\s*,\s*235\s*,\s*(?!0(?:\.0+)?\s*\))([0-9.]+)\s*\)/gi, (m) => {
-    return `var(--tgi-accent-bg, ${m})`;
+    return `var(--tgi-accent-bg,${m})`;
   });
   out = out.replace(/rgba\(\s*55\s*,\s*65\s*,\s*81\s*,\s*[0-9.]+\s*\)/gi, (m) => {
-    return `var(--tgi-neutral-bg, ${m})`;
+    return `var(--tgi-neutral-bg,${m})`;
   });
-  out = out.replace(/rgba\(\s*245\s*,\s*158\s*,\s*11\s*,\s*0?\.08\s*\)/gi, (m) => {
-    return `var(--tgi-warning-bg, ${m})`;
-  });
-  out = out.replace(/rgba\(\s*245\s*,\s*158\s*,\s*11\s*,\s*0?\.16\s*\)/gi, (m) => {
-    return `var(--tgi-warning-bg-hover, ${m})`;
-  });
-  out = out.replace(/rgba\(\s*22\s*,\s*163\s*,\s*74\s*,\s*0?\.08\s*\)/gi, (m) => {
-    return `var(--tgi-success-bg, ${m})`;
-  });
-  out = out.replace(/rgba\(\s*22\s*,\s*163\s*,\s*74\s*,\s*0?\.16\s*\)/gi, (m) => {
-    return `var(--tgi-success-bg-hover, ${m})`;
-  });
+  out = out.replace(/rgba\(\s*245\s*,\s*158\s*,\s*11\s*,\s*0?\.08\s*\)/gi, 'var(--tgi-warning-bg)');
+  out = out.replace(/rgba\(\s*245\s*,\s*158\s*,\s*11\s*,\s*0?\.16\s*\)/gi, 'var(--tgi-warning-bg-hover)');
+  out = out.replace(/rgba\(\s*22\s*,\s*163\s*,\s*74\s*,\s*0?\.08\s*\)/gi, 'var(--tgi-success-bg)');
+  out = out.replace(/rgba\(\s*22\s*,\s*163\s*,\s*74\s*,\s*0?\.16\s*\)/gi, 'var(--tgi-success-bg-hover)');
 
   // Hex color mapping (case-insensitive, word boundary)
+  // Exact 1-to-1 tokens omit inline fallbacks (hoisted once onto :where(:root))
   const hexMap = {
-    '#374151': 'var(--tgi-stroke, #374151)',
-    '#4b5563': 'var(--tgi-stroke-muted, #4b5563)',
-    '#6b7280': 'var(--tgi-stroke-subtle, #6b7280)',
-    '#9ca3af': 'var(--tgi-stroke-faint, #9ca3af)',
-    '#111827': 'var(--tgi-stroke-hover, #111827)',
-    '#1f2937': 'var(--tgi-stroke-hover, #1f2937)',
-    '#2563eb': 'var(--tgi-accent, #2563eb)',
-    '#1d4ed8': 'var(--tgi-accent-strong, #1d4ed8)',
-    '#3b82f6': 'var(--tgi-accent-mid, #3b82f6)',
-    '#60a5fa': 'var(--tgi-accent-soft, #60a5fa)',
-    '#dc2626': 'var(--tgi-danger, #dc2626)',
-    '#ef4444': 'var(--tgi-danger, #ef4444)',
-    '#b91c1c': 'var(--tgi-danger-active, var(--tgi-danger, #b91c1c))',
-    '#d97706': 'var(--tgi-warning, #d97706)',
-    '#f59e0b': 'var(--tgi-warning, #f59e0b)',
-    '#b45309': 'var(--tgi-warning-hover, #b45309)',
-    '#16a34a': 'var(--tgi-success, #16a34a)',
-    '#059669': 'var(--tgi-success, #059669)',
-    '#15803d': 'var(--tgi-success-hover, #15803d)'
+    '#374151': 'var(--tgi-stroke)',
+    '#4b5563': 'var(--tgi-stroke-muted)',
+    '#6b7280': 'var(--tgi-stroke-subtle)',
+    '#9ca3af': 'var(--tgi-stroke-faint)',
+    '#111827': 'var(--tgi-stroke-hover,#111827)',
+    '#1f2937': 'var(--tgi-stroke-hover,#1f2937)',
+    '#2563eb': 'var(--tgi-accent)',
+    '#1d4ed8': 'var(--tgi-accent-strong)',
+    '#3b82f6': 'var(--tgi-accent-mid)',
+    '#60a5fa': 'var(--tgi-accent-soft)',
+    '#dc2626': 'var(--tgi-danger,#dc2626)',
+    '#ef4444': 'var(--tgi-danger,#ef4444)',
+    '#b91c1c': 'var(--tgi-danger-active,var(--tgi-danger,#b91c1c))',
+    '#d97706': 'var(--tgi-warning,#d97706)',
+    '#f59e0b': 'var(--tgi-warning,#f59e0b)',
+    '#b45309': 'var(--tgi-warning-hover)',
+    '#16a34a': 'var(--tgi-success,#16a34a)',
+    '#059669': 'var(--tgi-success,#059669)',
+    '#15803d': 'var(--tgi-success-hover)'
   };
 
   out = out.replace(/#[0-9a-fA-F]{6}\b/g, (hex) => {
@@ -209,9 +200,13 @@ function rewriteAnimationNames(prop, val, keyframeMap) {
 }
 
 function compactDeclValue(val, useEaseVar = true) {
-  let out = val.replace(/\s+/g, ' ').replace(/,\s+/g, ',').trim();
+  let out = val
+    .replace(/\s+/g, ' ')
+    .replace(/,\s+/g, ',')
+    .replace(/\b0\.(\d)/g, '.$1')
+    .trim();
   if (useEaseVar) {
-    out = out.replace(/cubic-bezier\(0\.22,1,0\.36,1\)/g, 'var(--tgi-ease)');
+    out = out.replace(/cubic-bezier\(\.22,1,\.36,1\)|cubic-bezier\(0\.22,1,0\.36,1\)/g, 'var(--tgi-ease)');
   }
   return out;
 }
@@ -372,7 +367,7 @@ function compileIconCssRules(name, rawStyle, svgEls) {
           phase: 0,
           kind: 'base',
           rawDesc: s,
-          rest: s,
+          rest: ` ${s}`,
           sel,
           spec: selectorSpecificityKey(sel),
           decls: items,
@@ -459,81 +454,29 @@ function compileIconCssRules(name, rawStyle, svgEls) {
 }
 
 /**
- * Format a merged rule group into minimal, specificity-preserving CSS.
+ * Format a merged rule group into compact nested CSS relative to its parent context
+ * (`.tgi`, hover-trigger, open-trigger, or active-trigger) so the 76-byte TRIGGER
+ * selector is emitted once per interaction state instead of repeated 200+ times.
  */
-function formatMergedGroup(group) {
-  if (group.kind === 'base') {
-    const byDesc = new Map();
-    for (const it of group.items) {
-      const d = it.rest === null ? 'svg' : it.rest;
-      if (!byDesc.has(d)) byDesc.set(d, []);
-      byDesc.get(d).push(it);
-    }
-    const parts = [];
-    for (const [d, list] of byDesc.entries()) {
-      if (d === 'svg') {
-        for (const it of list) parts.push(`.tgi.tgi-${it.icon}`);
-      } else {
-        const iconClasses = [...new Set(list.map((it) => `.tgi-${it.icon}`))].sort();
-        if (iconClasses.length >= 2) {
-          parts.push(`.tgi:is(${iconClasses.join(',')}) ${d}`);
-        } else {
-          parts.push(`.tgi${iconClasses[0]} ${d}`);
-        }
-      }
-    }
-    return `${[...new Set(parts)].join(',')}{${group.body}}`;
-  }
-
-  const pseudo = group.kind === 'hover' ? ':hover' : group.kind === 'open' ? '.is-open' : ':active';
-  // Keep hover/open trigger specificity at (0,4,0) via :where() so active (0,5,0) and external overrides win deterministically
-  const trigPrefix =
-    group.phase === 1
-      ? `:is(.tgi${pseudo},:where(${TRIGGER}${pseudo} .tgi))`
-      : `:is(.tgi${pseudo},${TRIGGER}${pseudo} .tgi)`;
-
+function formatNestedGroup(group) {
   const byRest = new Map();
   for (const it of group.items) {
-    if (!byRest.has(it.rest)) byRest.set(it.rest, []);
-    byRest.get(it.rest).push(it);
+    const key = it.rest === null ? '' : it.rest;
+    if (!byRest.has(key)) byRest.set(key, []);
+    byRest.get(key).push(it);
   }
 
   const parts = [];
-  const leftovers = [];
   for (const [rest, list] of byRest.entries()) {
     const iconClasses = [...new Set(list.map((it) => `.tgi-${it.icon}`))].sort();
-    const factorLen = trigPrefix.length + 5 + iconClasses.join(',').length + rest.length;
-    const inLeftoversLen = iconClasses.reduce((sum, ic) => sum + 2 * (4 + ic.length + rest.length + 1), 0);
-    if (rest.startsWith(' ') && iconClasses.length >= 2 && factorLen < inLeftoversLen) {
-      parts.push(`${trigPrefix}:is(${iconClasses.join(',')})${rest}`);
+    if (iconClasses.length >= 2) {
+      parts.push(`&:is(${iconClasses.join(',')})${rest}`);
     } else {
-      leftovers.push(...list);
+      parts.push(`&${iconClasses[0]}${rest}`);
     }
   }
 
-  if (leftovers.length === 1 && parts.length === 0) {
-    const it = leftovers[0];
-    parts.push(`${trigPrefix}.tgi-${it.icon}${it.rest}`);
-  } else if (leftovers.length > 0) {
-    const selfSels = [...new Set(leftovers.map((it) => `.tgi.tgi-${it.icon}${pseudo}${it.rest}`))];
-    const descItems = leftovers.filter((it) => it.rest.startsWith(' '));
-    const nonDescItems = leftovers.filter((it) => !it.rest.startsWith(' '));
-
-    if (selfSels.length === 1) parts.push(selfSels[0]);
-    else parts.push(`:is(${selfSels.join(',')})`);
-
-    if (descItems.length === 1) {
-      parts.push(`${TRIGGER}${pseudo} .tgi.tgi-${descItems[0].icon}${descItems[0].rest}`);
-    } else if (descItems.length > 1) {
-      const inner = [...new Set(descItems.map((it) => `.tgi.tgi-${it.icon}${it.rest}`))].join(',');
-      parts.push(`${TRIGGER}${pseudo} :is(${inner})`);
-    }
-    for (const it of nonDescItems) {
-      parts.push(`${TRIGGER}${pseudo} .tgi.tgi-${it.icon}${it.rest}`);
-    }
-  }
-
-  return `${parts.join(',')}{${group.body}}`;
+  return `${[...new Set(parts)].join(',')}{${group.body}}`;
 }
 
 /**
@@ -672,18 +615,39 @@ function main() {
 
   const cssLines = [
     '/* AUTO-GENERATED by packages/tgrid-icons/scripts/build-icons.mjs — DO NOT EDIT BY HAND */',
+    ':where(:root){--tgi-stroke:#374151;--tgi-stroke-muted:#4b5563;--tgi-stroke-subtle:#6b7280;--tgi-stroke-faint:#9ca3af;--tgi-accent:#2563eb;--tgi-accent-strong:#1d4ed8;--tgi-accent-mid:#3b82f6;--tgi-accent-soft:#60a5fa;--tgi-accent-bg-0:rgba(37,99,235,0);--tgi-warning-bg:rgba(245,158,11,.08);--tgi-warning-bg-hover:rgba(245,158,11,.16);--tgi-warning-hover:#b45309;--tgi-success-bg:rgba(22,163,74,.08);--tgi-success-bg-hover:rgba(22,163,74,.16);--tgi-success-hover:#15803d}',
     `.tgi{display:inline-block;flex-shrink:0;vertical-align:middle;overflow:visible;--tgi-ease:${EASE_STD}}`,
     ':where(button,input,select,textarea,fieldset):disabled .tgi,[aria-disabled=true] .tgi{pointer-events:none}',
     '.tgi .tgi-press{transform-origin:8px 8px;transition:transform 100ms var(--tgi-ease)}',
-    `.tgi:active .tgi-press,${TRIGGER}:active .tgi .tgi-press{transform:var(--tgi-press-tx,scale(0.91))}`
+    `.tgi:active .tgi-press,${TRIGGER}:active .tgi .tgi-press{transform:var(--tgi-press-tx,scale(.91))}`
   ];
 
   for (const kf of allKeyframes) {
     cssLines.push(kf);
   }
 
-  for (const g of orderedGroups) {
-    cssLines.push(formatMergedGroup(g));
+  const baseGroups = orderedGroups.filter((g) => g.kind === 'base');
+  const hoverGroups = orderedGroups.filter((g) => g.kind === 'hover');
+  const openGroups = orderedGroups.filter((g) => g.kind === 'open');
+  const activeGroups = orderedGroups.filter((g) => g.kind === 'active');
+
+  if (baseGroups.length > 0) {
+    cssLines.push(`.tgi{${baseGroups.map(formatNestedGroup).join('')}}`);
+  }
+  if (hoverGroups.length > 0) {
+    cssLines.push(
+      `:is(.tgi:hover,:where(${TRIGGER}:hover .tgi)){${hoverGroups.map(formatNestedGroup).join('')}}`
+    );
+  }
+  if (openGroups.length > 0) {
+    cssLines.push(
+      `:is(.tgi.is-open,:where(${TRIGGER}.is-open .tgi)){${openGroups.map(formatNestedGroup).join('')}}`
+    );
+  }
+  if (activeGroups.length > 0) {
+    cssLines.push(
+      `:is(.tgi:active,${TRIGGER}:active .tgi){${activeGroups.map(formatNestedGroup).join('')}}`
+    );
   }
 
   // Emit refined semantic press overrides via --tgi-press-tx AFTER base .tgi-press rules

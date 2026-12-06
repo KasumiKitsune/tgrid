@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { setPlaybackClock } from './playbackClock';
 import { clampPlaybackRate } from '../audio/playbackRates';
 import type {
   AudioAnalysisSummary,
@@ -2454,6 +2455,49 @@ const initialTab = createTabRecord(
   initialHistoryLimit
 );
 
+function textGridsStructurallyEqual(a: TextGrid | null | undefined, b: TextGrid | null | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.name !== b.name ||
+    a.xmin !== b.xmin ||
+    a.xmax !== b.xmax ||
+    a.tiers.length !== b.tiers.length
+  ) {
+    return false;
+  }
+  for (let ti = 0; ti < a.tiers.length; ti++) {
+    const ta = a.tiers[ti];
+    const tb = b.tiers[ti];
+    if (ta === tb) continue;
+    if (
+      ta.kind !== tb.kind ||
+      ta.name !== tb.name ||
+      ta.xmin !== tb.xmin ||
+      ta.xmax !== tb.xmax ||
+      ta.intervals.length !== tb.intervals.length ||
+      ta.points.length !== tb.points.length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < ta.intervals.length; i++) {
+      const ia = ta.intervals[i];
+      const ib = tb.intervals[i];
+      if (ia !== ib && (ia.xmin !== ib.xmin || ia.xmax !== ib.xmax || ia.text !== ib.text)) {
+        return false;
+      }
+    }
+    for (let i = 0; i < ta.points.length; i++) {
+      const pa = ta.points[i];
+      const pb = tb.points[i];
+      if (pa !== pb && (pa.number !== pb.number || pa.mark !== pb.mark)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export const useEditorStore = create<EditorState>((set, get) => ({
   tabs: [initialTab],
   ...fieldsFromTab(initialTab),
@@ -2893,7 +2937,7 @@ export const useEditorStore = create<EditorState>((set, get) => ({
         const cachedHistory = getCachedCorpusEntryHistory(target.id, payload.itemId);
         if (cachedHistory) {
           const cachedSnap = getCurrentSnapshot(cachedHistory);
-          if (JSON.stringify(cachedSnap.tg) === JSON.stringify(payload.tg)) {
+          if (textGridsStructurallyEqual(cachedSnap.tg, payload.tg)) {
             nextHistory = sealTimelineCoalesce(cachedHistory);
             // Sync latest corpus shared style into current cached snapshot if provided
             if (payload.styleDoc) {
@@ -4603,7 +4647,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   },
   showAllTiers: () => set((s) => syncActivePatch(s, { hiddenTierIndices: [] })),
   setPlayRange: (playRange) => set((s) => syncActivePatch(s, { playRange })),
-  setPlaybackTime: (currentTime, showPlayhead) => set({ currentTime, showPlayhead }),
+  setPlaybackTime: (currentTime, showPlayhead) => {
+    setPlaybackClock(currentTime, showPlayhead);
+    set({ currentTime, showPlayhead });
+  },
   setPlaying: (playing) => set({ playing }),
   setLoop: (loop) => set({ loop }),
   setFollowPlayhead: (followPlayhead) => {
@@ -9149,3 +9196,10 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     });
   }
 }));
+
+// Keep isolated playbackClock in sync whenever non-playback store actions update currentTime/showPlayhead
+useEditorStore.subscribe((state, prev) => {
+  if (state.currentTime !== prev.currentTime || state.showPlayhead !== prev.showPlayhead) {
+    setPlaybackClock(state.currentTime, state.showPlayhead);
+  }
+});

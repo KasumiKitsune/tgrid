@@ -1,6 +1,4 @@
 use crate::DspError;
-use hound::{SampleFormat, WavReader};
-use std::io::Cursor;
 use std::ops::Range;
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
@@ -215,90 +213,155 @@ fn decode_msb_i32_downmix(data: &[u8], channels: u16, sample_rate: u32) -> Decod
 /// (including `WAVE_FORMAT_EXTENSIBLE`), downmixing multi-channel audio cleanly to mono `Vec<f32>`.
 pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
     let info = inspect_wav_headers(bytes)?;
+    let data = &bytes[info.data_range];
+    let ch = info.channels as usize;
+    let bps = (info.bits_per_sample / 8) as usize;
+    let frame_stride = ch * bps;
 
-    // Fallback for 64-bit IEEE float (not supported by hound)
+    // 64-bit IEEE float
     if info.fmt_tag == 3 && info.bits_per_sample == 64 {
-        return Ok(decode_f64_downmix(
-            &bytes[info.data_range],
-            info.channels,
-            info.sample_rate,
-        ));
+        return Ok(decode_f64_downmix(data, info.channels, info.sample_rate));
     }
 
-    // Fallback for MSB-aligned <32-bit PCM in a 32-bit WAVE_FORMAT_EXTENSIBLE container
-    // (hound masks off the top byte expecting LSB alignment)
+    // MSB-aligned <32-bit PCM in a 32-bit WAVE_FORMAT_EXTENSIBLE container
     if info.fmt_tag == 1 && info.bits_per_sample == 32 && info.valid_bits < 32 {
-        return Ok(decode_msb_i32_downmix(
-            &bytes[info.data_range],
-            info.channels,
-            info.sample_rate,
-        ));
+        return Ok(decode_msb_i32_downmix(data, info.channels, info.sample_rate));
     }
 
-    let reader = WavReader::new(Cursor::new(bytes))
-        .map_err(|e| DspError::InvalidAudio(format!("Invalid WAV: {e}")))?;
-    let spec = reader.spec();
-    let ch = spec.channels as usize;
-    if ch == 0 || spec.sample_rate == 0 {
-        return Err(DspError::InvalidAudio(
-            "Invalid WAV channels or sample_rate".into(),
-        ));
+    if data.len() % frame_stride != 0 {
+        return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
     }
+
+    let frame_count = data.len() / frame_stride;
     let inv_ch = 1.0_f64 / (ch as f64);
-    let mut mono = Vec::with_capacity(reader.duration() as usize);
+    let mut mono = Vec::with_capacity(frame_count);
 
-    match (spec.sample_format, spec.bits_per_sample) {
-        (SampleFormat::Int, 8 | 16 | 24 | 32) => {
-            let scale = 1.0_f64 / ((1u64 << (spec.bits_per_sample - 1)) as f64);
-            let mut sum = 0.0_f64;
-            let mut c = 0usize;
-            for sample in reader.into_samples::<i32>() {
-                let s = sample
-                    .map_err(|e| DspError::InvalidAudio(format!("WAV sample decode error: {e}")))?;
-                sum += (s as f64) * scale;
-                c += 1;
-                if c == ch {
-                    mono.push((sum * inv_ch) as f32);
-                    sum = 0.0;
-                    c = 0;
+    match (info.fmt_tag, info.bits_per_sample) {
+        (1, 8) => {
+            const SCALE: f64 = 1.0 / 128.0;
+            if ch == 1 {
+                for &b in data {
+                    mono.push((((b as i32) - 128) as f32) * (1.0 / 128.0));
                 }
-            }
-            if c != 0 {
-                return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
+            } else {
+                for frame in data.chunks_exact(frame_stride) {
+                    let mut sum = 0.0_f64;
+                    for &b in frame {
+                        sum += ((b as i32) - 128) as f64 * SCALE;
+                    }
+                    mono.push((sum * inv_ch) as f32);
+                }
             }
         }
-        (SampleFormat::Float, 32) => {
-            let mut sum = 0.0_f64;
-            let mut c = 0usize;
-            for sample in reader.into_samples::<f32>() {
-                let s = sample.map_err(|e| {
-                    DspError::InvalidAudio(format!("WAV float sample decode error: {e}"))
-                })?;
-                if s.is_finite() {
-                    sum += s as f64;
+        (1, 16) => {
+            const SCALE_F32: f32 = 1.0 / 32768.0;
+            const SCALE_F64: f64 = 1.0 / 32768.0;
+            if ch == 1 {
+                for sample_bytes in data.chunks_exact(2) {
+                    let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                    mono.push((s as f32) * SCALE_F32);
                 }
-                c += 1;
-                if c == ch {
-                    mono.push(sanitize_downmixed_f64(sum * inv_ch));
-                    sum = 0.0;
-                    c = 0;
+            } else {
+                for frame in data.chunks_exact(frame_stride) {
+                    let mut sum = 0.0_f64;
+                    for sample_bytes in frame.chunks_exact(2) {
+                        let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                        sum += (s as f64) * SCALE_F64;
+                    }
+                    mono.push((sum * inv_ch) as f32);
                 }
             }
-            if c != 0 {
-                return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
+        }
+        (1, 24) => {
+            const SCALE: f64 = 1.0 / 8_388_608.0;
+            if ch == 1 {
+                for sample_bytes in data.chunks_exact(3) {
+                    let s = (sample_bytes[0] as i32)
+                        | ((sample_bytes[1] as i32) << 8)
+                        | ((sample_bytes[2] as i8 as i32) << 16);
+                    mono.push(((s as f64) * SCALE) as f32);
+                }
+            } else {
+                for frame in data.chunks_exact(frame_stride) {
+                    let mut sum = 0.0_f64;
+                    for sample_bytes in frame.chunks_exact(3) {
+                        let s = (sample_bytes[0] as i32)
+                            | ((sample_bytes[1] as i32) << 8)
+                            | ((sample_bytes[2] as i8 as i32) << 16);
+                        sum += (s as f64) * SCALE;
+                    }
+                    mono.push((sum * inv_ch) as f32);
+                }
+            }
+        }
+        (1, 32) => {
+            const SCALE: f64 = 1.0 / 2_147_483_648.0;
+            if ch == 1 {
+                for sample_bytes in data.chunks_exact(4) {
+                    let s = i32::from_le_bytes([
+                        sample_bytes[0],
+                        sample_bytes[1],
+                        sample_bytes[2],
+                        sample_bytes[3],
+                    ]);
+                    mono.push(((s as f64) * SCALE) as f32);
+                }
+            } else {
+                for frame in data.chunks_exact(frame_stride) {
+                    let mut sum = 0.0_f64;
+                    for sample_bytes in frame.chunks_exact(4) {
+                        let s = i32::from_le_bytes([
+                            sample_bytes[0],
+                            sample_bytes[1],
+                            sample_bytes[2],
+                            sample_bytes[3],
+                        ]);
+                        sum += (s as f64) * SCALE;
+                    }
+                    mono.push((sum * inv_ch) as f32);
+                }
+            }
+        }
+        (3, 32) => {
+            if ch == 1 {
+                for sample_bytes in data.chunks_exact(4) {
+                    let s = f32::from_le_bytes([
+                        sample_bytes[0],
+                        sample_bytes[1],
+                        sample_bytes[2],
+                        sample_bytes[3],
+                    ]);
+                    mono.push(if s.is_finite() { s } else { 0.0 });
+                }
+            } else {
+                for frame in data.chunks_exact(frame_stride) {
+                    let mut sum = 0.0_f64;
+                    for sample_bytes in frame.chunks_exact(4) {
+                        let s = f32::from_le_bytes([
+                            sample_bytes[0],
+                            sample_bytes[1],
+                            sample_bytes[2],
+                            sample_bytes[3],
+                        ]);
+                        if s.is_finite() {
+                            sum += s as f64;
+                        }
+                    }
+                    mono.push(sanitize_downmixed_f64(sum * inv_ch));
+                }
             }
         }
         _ => {
             return Err(DspError::InvalidAudio(format!(
-                "Unsupported WAV format={:?} bits_per_sample={}",
-                spec.sample_format, spec.bits_per_sample
+                "Unsupported WAV format={} bits_per_sample={}",
+                info.fmt_tag, info.bits_per_sample
             )));
         }
     }
 
     Ok(DecodedWav {
-        sample_rate: spec.sample_rate,
-        channels: spec.channels,
+        sample_rate: info.sample_rate,
+        channels: info.channels,
         mono,
     })
 }

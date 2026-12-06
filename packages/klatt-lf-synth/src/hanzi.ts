@@ -7,7 +7,8 @@
  * configurable lexical neutral-tone resolution, and Arabic number verbalization.
  */
 
-import { pinyin as defaultPinyin } from 'pinyin-pro';
+type DefaultPinyinFn = typeof import('pinyin-pro').pinyin;
+import { getBuiltinHanziMap } from './frontends/mandarin/builtinHanzi.js';
 import {
   parsePinyinSequence,
   convertArabicNumberToMandarin,
@@ -76,7 +77,7 @@ export type CustomPinyinEngineFn = (
   options?: PinyinEngineOptions
 ) => string | string[] | readonly PinyinProAllEntry[];
 
-export type PinyinEngineFn = typeof defaultPinyin | CustomPinyinEngineFn;
+export type PinyinEngineFn = DefaultPinyinFn | CustomPinyinEngineFn;
 
 function frozenNullProto<T>(entries: Record<string, T>): Readonly<Record<string, T>> {
   return Object.freeze(Object.assign(Object.create(null) as Record<string, T>, entries));
@@ -158,14 +159,85 @@ interface NormalizedSyllable {
 }
 
 const dictCandidateCache = new Map<string, PolyphoneCandidateOption[]>();
-let activePinyinEngine: PinyinEngineFn = defaultPinyin;
+let loadedDefaultPinyin: PinyinEngineFn | null = null;
+let pendingPinyinLoad: Promise<PinyinEngineFn> | null = null;
+let nodeSyncAttempted = false;
+
+const builtinFallbackPinyinEngine: CustomPinyinEngineFn = (word, options) => {
+  const map = getBuiltinHanziMap(true);
+  const chars = Array.from(String(word ?? ''));
+  if (options?.type === 'all') {
+    return chars.map((ch) => {
+      const py = Object.hasOwn(map, ch) ? map[ch] : '';
+      return {
+        origin: ch,
+        pinyin: py,
+        result: py,
+        isZh: Boolean(py),
+        polyphonic: py ? [py] : [],
+      };
+    });
+  }
+  if (options?.type === 'array') {
+    return chars.map((ch) => (Object.hasOwn(map, ch) ? map[ch] : '')).filter(Boolean);
+  }
+  return chars
+    .map((ch) => (Object.hasOwn(map, ch) ? map[ch] : ''))
+    .filter(Boolean)
+    .join(' ');
+};
+
+function tryLoadDefaultPinyinSyncInNode(): PinyinEngineFn | null {
+  if (loadedDefaultPinyin) return loadedDefaultPinyin;
+  if (nodeSyncAttempted) return null;
+  nodeSyncAttempted = true;
+  try {
+    const proc = (
+      globalThis as unknown as {
+        process?: {
+          versions?: { node?: string };
+          getBuiltinModule?: (id: string) => {
+            createRequire?: (url: string) => (id: string) => { pinyin?: PinyinEngineFn };
+          };
+        };
+      }
+    ).process;
+    if (!proc?.versions?.node || typeof proc.getBuiltinModule !== 'function') {
+      return null;
+    }
+    const modBuiltin = proc.getBuiltinModule('node:module');
+    if (typeof modBuiltin?.createRequire !== 'function') return null;
+    const req = modBuiltin.createRequire(import.meta.url);
+    const pkgName = 'pinyin' + '-pro';
+    const loaded = req(pkgName);
+    if (loaded && typeof loaded.pinyin === 'function') {
+      loadedDefaultPinyin = loaded.pinyin;
+      return loadedDefaultPinyin;
+    }
+  } catch {
+    // Optional peer dependency not installed or running in non-Node runtime
+  }
+  return null;
+}
+
+let activePinyinEngine: PinyinEngineFn | null = null;
+
+function resolveActivePinyinEngine(): CustomPinyinEngineFn {
+  if (activePinyinEngine) return activePinyinEngine as CustomPinyinEngineFn;
+  const nodeLoaded = tryLoadDefaultPinyinSyncInNode();
+  if (nodeLoaded) {
+    activePinyinEngine = nodeLoaded;
+    return nodeLoaded as CustomPinyinEngineFn;
+  }
+  return builtinFallbackPinyinEngine;
+}
 
 /**
  * Inject a custom `pinyin-pro` (or compatible) engine function, or pass `null`
  * to restore the default `pinyin-pro` engine. Clears cached dictionary candidates.
  */
 export function registerPinyinEngine(pinyinFn: PinyinEngineFn | null): void {
-  activePinyinEngine = typeof pinyinFn === 'function' ? pinyinFn : defaultPinyin;
+  activePinyinEngine = typeof pinyinFn === 'function' ? pinyinFn : loadedDefaultPinyin;
   dictCandidateCache.clear();
 }
 
@@ -173,7 +245,7 @@ export function registerPinyinEngine(pinyinFn: PinyinEngineFn | null): void {
  * Return the currently active Pinyin engine function.
  */
 export function getPinyinEngine(): PinyinEngineFn {
-  return activePinyinEngine;
+  return resolveActivePinyinEngine();
 }
 
 /**
@@ -190,14 +262,29 @@ export async function loadPinyinEngineAsync(
     installHanziResolver();
     return fn;
   }
-  const mod = await import('pinyin-pro');
-  registerPinyinEngine(mod.pinyin);
-  installHanziResolver();
-  return mod.pinyin;
+  if (loadedDefaultPinyin) {
+    registerPinyinEngine(loadedDefaultPinyin);
+    installHanziResolver();
+    return loadedDefaultPinyin;
+  }
+  if (!pendingPinyinLoad) {
+    pendingPinyinLoad = import('pinyin-pro')
+      .then((mod) => {
+        loadedDefaultPinyin = mod.pinyin;
+        registerPinyinEngine(mod.pinyin);
+        installHanziResolver();
+        return mod.pinyin;
+      })
+      .catch((err) => {
+        pendingPinyinLoad = null;
+        throw err;
+      });
+  }
+  return pendingPinyinLoad;
 }
 
 function invokeEngineArray(ch: string): string[] {
-  const fn = activePinyinEngine as CustomPinyinEngineFn;
+  const fn = resolveActivePinyinEngine();
   const raw = fn(ch, { multiple: true, type: 'array', toneType: 'num', v: true });
   if (Array.isArray(raw)) {
     return raw.map((item) =>
@@ -217,7 +304,7 @@ function isAllEntryArray(arr: readonly unknown[]): arr is readonly PinyinProAllE
 }
 
 function invokeEngineAll(rawText: string): PinyinProAllEntry[] {
-  const fn = activePinyinEngine as CustomPinyinEngineFn;
+  const fn = resolveActivePinyinEngine();
   const raw = fn(rawText, { type: 'all', toneType: 'num', v: true });
   if (Array.isArray(raw)) {
     if (raw.length === 0) return [];
@@ -893,6 +980,13 @@ export async function resolveUtteranceInputAsync(
   polyphoneOverrides: PolyphoneOverrideInput | null = null,
   options: ResolveUtteranceOptions = {}
 ): Promise<UtteranceResolution> {
+  if (!activePinyinEngine && containsHanzi(rawInput)) {
+    try {
+      await loadPinyinEngineAsync();
+    } catch {
+      // Fall back to built-in Hanzi lexicon when pinyin-pro is unavailable
+    }
+  }
   return resolveUtteranceInput(rawInput, polyphoneOverrides, options);
 }
 

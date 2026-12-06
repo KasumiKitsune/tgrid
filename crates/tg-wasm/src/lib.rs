@@ -6,7 +6,7 @@ use tg_core::acoustic_split::{
 };
 use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, LinearSeg, SliceOptions, TextGrid,
-    TextGridFormat, ZipEntryInput,
+    TextGridFormat,
 };
 use tg_core::nn::{
     SegFinetuneConfig, SegFinetuneSession, VadFinetuneConfig, VadFinetuneSession,
@@ -87,6 +87,64 @@ struct BridgeAcousticSplitParams {
     pause_after_indices: Vec<usize>,
     #[serde(default)]
     pinned_cuts: Vec<PinnedCut>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeSessionAcousticSplitParams {
+    xmin: f64,
+    xmax: f64,
+    granularity: SplitGranularity,
+    duration_weights: Vec<f64>,
+    #[serde(default)]
+    acoustic_classes: Vec<AcousticClass>,
+    #[serde(default)]
+    f0_frames: Option<Vec<F0Frame>>,
+    #[serde(default)]
+    use_nn: Option<bool>,
+    #[serde(default)]
+    pause_after_indices: Vec<usize>,
+    #[serde(default)]
+    pinned_cuts: Vec<PinnedCut>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BuiltinNnWeightsStatus {
+    seg2_loaded: bool,
+    vad1_loaded: bool,
+}
+
+#[wasm_bindgen]
+pub fn register_builtin_seg2_weights(bytes: &[u8]) -> Result<String, JsValue> {
+    let meta = tg_core::nn::register_builtin_seg2_weights(bytes).map_err(to_js_err)?;
+    serde_json::to_string(&meta).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn register_builtin_vad1_weights(bytes: &[u8]) -> Result<String, JsValue> {
+    let meta = tg_core::nn::register_builtin_vad1_weights(bytes).map_err(to_js_err)?;
+    serde_json::to_string(&meta).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn has_builtin_seg2_weights() -> bool {
+    tg_core::nn::has_builtin_seg2_weights()
+}
+
+#[wasm_bindgen]
+pub fn has_builtin_vad1_weights() -> bool {
+    tg_core::nn::has_builtin_vad1_weights()
+}
+
+#[wasm_bindgen]
+pub fn get_builtin_nn_weights_status_json() -> String {
+    let status = BuiltinNnWeightsStatus {
+        seg2_loaded: tg_core::nn::has_builtin_seg2_weights(),
+        vad1_loaded: tg_core::nn::has_builtin_vad1_weights(),
+    };
+    serde_json::to_string(&status)
+        .unwrap_or_else(|_| r#"{"seg2Loaded":false,"vad1Loaded":false}"#.to_string())
 }
 
 #[wasm_bindgen]
@@ -170,9 +228,9 @@ pub fn build_zip_store_packed(
     if names.len() != lengths.len() {
         return Err(to_js_err("names and lengths count mismatch"));
     }
-    let mut entries = Vec::with_capacity(names.len());
+    let mut entries: Vec<(&str, &[u8])> = Vec::with_capacity(names.len());
     let mut offset = 0usize;
-    for (name, &len) in names.into_iter().zip(lengths.iter()) {
+    for (name, &len) in names.iter().zip(lengths.iter()) {
         let l = len as usize;
         let end = offset
             .checked_add(l)
@@ -180,13 +238,10 @@ pub fn build_zip_store_packed(
         if end > flat_data.len() {
             return Err(to_js_err("ZIP flat_data truncated"));
         }
-        entries.push(ZipEntryInput {
-            name,
-            data: flat_data[offset..end].to_vec(),
-        });
+        entries.push((name.as_str(), &flat_data[offset..end]));
         offset = end;
     }
-    tg_core::try_build_zip_store(&entries).map_err(to_js_err)
+    tg_core::zip::try_build_zip_store_slices(&entries).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -236,19 +291,47 @@ pub fn summarize_audio_json(samples: &[f32], sample_rate: u32) -> Result<String,
 }
 
 #[wasm_bindgen]
+pub fn summarize_audio_session_json(session_id: u32) -> Result<String, JsValue> {
+    let summary = tg_dsp::session_summarize(session_id).map_err(to_js_err)?;
+    serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
 pub fn load_pcm_session_json(
-    samples: &[f32],
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+) -> Result<String, JsValue> {
+    let summary = tg_dsp::load_pcm_session(samples, sample_rate, offset).map_err(to_js_err)?;
+    serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn load_pcm_session_lazy_json(
+    samples: Vec<f32>,
     sample_rate: u32,
     offset: f64,
 ) -> Result<String, JsValue> {
     let summary =
-        tg_dsp::load_pcm_session(samples.to_vec(), sample_rate, offset).map_err(to_js_err)?;
+        tg_dsp::load_pcm_session_lazy(samples, sample_rate, offset).map_err(to_js_err)?;
     serde_json::to_string(&summary).map_err(to_js_err)
 }
 
 #[wasm_bindgen]
 pub fn load_wav_session_json(bytes: &[u8], offset: f64) -> Result<String, JsValue> {
     let summary = tg_dsp::load_wav_session(bytes, offset).map_err(to_js_err)?;
+    serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn load_wav_session_lazy_json(bytes: &[u8], offset: f64) -> Result<String, JsValue> {
+    let summary = tg_dsp::load_wav_session_lazy(bytes, offset).map_err(to_js_err)?;
+    serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn compute_session_acoustics_json(session_id: u32) -> Result<String, JsValue> {
+    let summary = tg_dsp::compute_session_acoustics(session_id).map_err(to_js_err)?;
     serde_json::to_string(&summary).map_err(to_js_err)
 }
 
@@ -277,7 +360,7 @@ pub fn render_spectrogram_rgba_packed(
     palette_key: &str,
 ) -> Result<Vec<u8>, JsValue> {
     let segs: Vec<LinearSeg> = serde_json::from_str(segs_json).map_err(to_js_err)?;
-    let out = tg_dsp::session_render_spectrogram_rgba(
+    tg_dsp::session_render_spectrogram_rgba_packed(
         session_id,
         &segs,
         band_origin_x,
@@ -288,13 +371,7 @@ pub fn render_spectrogram_rgba_packed(
         dyn_range,
         palette_key,
     )
-    .map_err(to_js_err)?;
-
-    let mut packed = Vec::with_capacity(8 + out.rgba.len());
-    packed.extend_from_slice(&out.width.to_be_bytes());
-    packed.extend_from_slice(&out.height.to_be_bytes());
-    packed.extend_from_slice(&out.rgba);
-    Ok(packed)
+    .map_err(to_js_err)
 }
 
 #[wasm_bindgen]
@@ -371,10 +448,34 @@ pub fn align_split_boundaries_json(samples: &[f32], params_json: &str) -> Result
     };
     let use_nn = params.use_nn.unwrap_or(true);
     let out = if use_nn {
-        tg_core::nn::align_split_boundaries_active(&input)
+        tg_core::nn::try_align_split_boundaries_active(&input).map_err(to_js_err)?
     } else {
         tg_core::align_split_boundaries(&input)
     };
+    serde_json::to_string(&out).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn align_split_boundaries_session_json(
+    session_id: u32,
+    params_json: &str,
+) -> Result<String, JsValue> {
+    let params: BridgeSessionAcousticSplitParams =
+        serde_json::from_str(params_json).map_err(to_js_err)?;
+    let use_nn = params.use_nn.unwrap_or(true);
+    let out = tg_dsp::session_align_split_boundaries(
+        session_id,
+        params.xmin,
+        params.xmax,
+        params.granularity,
+        &params.duration_weights,
+        &params.acoustic_classes,
+        params.f0_frames.as_deref(),
+        use_nn,
+        &params.pause_after_indices,
+        &params.pinned_cuts,
+    )
+    .map_err(to_js_err)?;
     serde_json::to_string(&out).map_err(to_js_err)
 }
 
@@ -389,7 +490,23 @@ pub fn detect_speech_segments_nn_json(
     } else {
         serde_json::from_str(params_json).map_err(to_js_err)?
     };
-    let segs = tg_core::nn::detect_speech_segments_active(samples, sample_rate, &params);
+    let segs = tg_core::nn::try_detect_speech_segments_active(samples, sample_rate, &params)
+        .map_err(to_js_err)?;
+    serde_json::to_string(&segs).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn detect_speech_segments_nn_session_json(
+    session_id: u32,
+    params_json: &str,
+) -> Result<String, JsValue> {
+    let params: tg_core::nn::VadParams = if params_json.trim().is_empty() {
+        tg_core::nn::VadParams::default()
+    } else {
+        serde_json::from_str(params_json).map_err(to_js_err)?
+    };
+    let segs =
+        tg_dsp::session_detect_speech_segments_nn(session_id, &params).map_err(to_js_err)?;
     serde_json::to_string(&segs).map_err(to_js_err)
 }
 
@@ -400,15 +517,50 @@ pub fn extract_vad_posteriors_chunk_json(
     end_sec: f64,
 ) -> Result<String, JsValue> {
     let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 2.0).map_err(to_js_err)?;
-    let track = tg_core::nn::hybrid::extract_vad_posteriors_nn_window_with_profile(
+    let track = tg_core::nn::hybrid::try_extract_vad_posteriors_nn_window_with_profile(
         &win.samples,
         win.sample_rate,
         win.pad_origin_sec,
         win.start_sec,
         win.end_sec,
         Some(win.global_profile),
-    );
+    )
+    .map_err(to_js_err)?;
     serde_json::to_string(&track).map_err(to_js_err)
+}
+
+/// Binary LE layout: `[u32 hop_ms][u32 num_frames][f64 origin_sec][u8*N p_vad][u8*N p_obstruent][u8*N p_stop_cl]`
+/// (`16 + 3*N` bytes, avoiding JSON integer-array serialization overhead).
+#[wasm_bindgen]
+pub fn extract_vad_posteriors_chunk_packed(
+    session_id: u32,
+    start_sec: f64,
+    end_sec: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let win = tg_dsp::session_pcm_window(session_id, start_sec, end_sec, 2.0).map_err(to_js_err)?;
+    let track = tg_core::nn::hybrid::try_extract_vad_posteriors_nn_window_with_profile(
+        &win.samples,
+        win.sample_rate,
+        win.pad_origin_sec,
+        win.start_sec,
+        win.end_sec,
+        Some(win.global_profile),
+    )
+    .map_err(to_js_err)?;
+    let n = track
+        .num_frames
+        .min(track.p_vad.len())
+        .min(track.p_obstruent.len())
+        .min(track.p_stop_cl.len());
+    let n_u32 = u32::try_from(n).map_err(|_| to_js_err("VAD posterior frame count exceeds u32"))?;
+    let mut out = Vec::with_capacity(16 + n * 3);
+    out.extend_from_slice(&track.hop_ms.to_le_bytes());
+    out.extend_from_slice(&n_u32.to_le_bytes());
+    out.extend_from_slice(&track.origin_sec.to_le_bytes());
+    out.extend_from_slice(&track.p_vad[..n]);
+    out.extend_from_slice(&track.p_obstruent[..n]);
+    out.extend_from_slice(&track.p_stop_cl[..n]);
+    Ok(out)
 }
 
 #[wasm_bindgen]
@@ -417,7 +569,8 @@ pub fn extract_vad_posteriors_pcm_json(
     sample_rate: u32,
     origin_sec: f64,
 ) -> Result<String, JsValue> {
-    let track = tg_core::nn::hybrid::extract_vad_posteriors_nn(samples, sample_rate, origin_sec);
+    let track = tg_core::nn::hybrid::try_extract_vad_posteriors_nn(samples, sample_rate, origin_sec)
+        .map_err(to_js_err)?;
     serde_json::to_string(&track).map_err(to_js_err)
 }
 
@@ -429,13 +582,25 @@ pub fn extract_acoustic_snap_peaks_json(
     xmin: f64,
     xmax: f64,
 ) -> Result<String, JsValue> {
-    let peaks = tg_core::nn::extract_acoustic_snap_peaks(
+    let peaks = tg_core::nn::try_extract_acoustic_snap_peaks(
         samples,
         sample_rate,
         samples_origin_sec,
         xmin,
         xmax,
-    );
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&peaks).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn extract_acoustic_snap_peaks_session_json(
+    session_id: u32,
+    xmin: f64,
+    xmax: f64,
+) -> Result<String, JsValue> {
+    let peaks = tg_dsp::session_extract_acoustic_snap_peaks(session_id, xmin, xmax)
+        .map_err(to_js_err)?;
     serde_json::to_string(&peaks).map_err(to_js_err)
 }
 
@@ -447,13 +612,25 @@ pub fn snap_acoustic_boundary_json(
     target_time_sec: f64,
     window_sec: f64,
 ) -> Result<String, JsValue> {
-    let res = tg_core::nn::snap_boundary_to_acoustic_edge(
+    let res = tg_core::nn::try_snap_boundary_to_acoustic_edge(
         samples,
         sample_rate,
         samples_origin_sec,
         target_time_sec,
         window_sec,
-    );
+    )
+    .map_err(to_js_err)?;
+    serde_json::to_string(&res).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn snap_acoustic_boundary_session_json(
+    session_id: u32,
+    target_time_sec: f64,
+    window_sec: f64,
+) -> Result<String, JsValue> {
+    let res = tg_dsp::session_snap_acoustic_boundary(session_id, target_time_sec, window_sec)
+        .map_err(to_js_err)?;
     serde_json::to_string(&res).map_err(to_js_err)
 }
 
@@ -690,6 +867,52 @@ pub fn finetune_add_sample_pcm(
         .saturating_add(stats.valid_frames);
 
     serde_json::to_string(&to_bridge_sample_stats(stats, pcm.len(), sample_rate)).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn finetune_add_sample_session(
+    finetune_session_id: u32,
+    audio_session_id: u32,
+    phone_bounds_sec: &[f64],
+    syl_bounds_sec: &[f64],
+    speech_spans_json: &str,
+) -> Result<String, JsValue> {
+    let speech_spans: Vec<(f64, f64)> = if speech_spans_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(speech_spans_json).map_err(to_js_err)?
+    };
+
+    tg_dsp::session_with_pcm(audio_session_id, |pcm, sample_rate, _offset| {
+        let mut guard = finetune_sessions()
+            .lock()
+            .map_err(|_| to_js_err("finetune session lock poisoned"))?;
+        let slot = guard.get_mut(&finetune_session_id).ok_or_else(|| {
+            to_js_err(format!("Finetune session not found: {finetune_session_id}"))
+        })?;
+
+        let stats = match &mut slot.inner {
+            FinetuneSessionKind::Seg(sess) => sess
+                .add_sample(
+                    pcm,
+                    sample_rate,
+                    phone_bounds_sec,
+                    syl_bounds_sec,
+                    &speech_spans,
+                )
+                .map_err(to_js_err)?,
+            FinetuneSessionKind::Vad(sess) => sess
+                .add_sample(pcm, sample_rate, &speech_spans)
+                .map_err(to_js_err)?,
+        };
+        slot.accumulated_valid_frames = slot
+            .accumulated_valid_frames
+            .saturating_add(stats.valid_frames);
+
+        serde_json::to_string(&to_bridge_sample_stats(stats, pcm.len(), sample_rate))
+            .map_err(to_js_err)
+    })
+    .map_err(to_js_err)?
 }
 
 #[wasm_bindgen]

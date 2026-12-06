@@ -1033,7 +1033,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
               {(
                 [
                   ['journal-bw', '期刊黑白', 'PDF · 600 DPI · 底纹'],
-                  ['paper-color', '论文/PPT 彩图', 'PDF · 300 DPI · 彩图'],
+                  ['paper-color', '论文/PPT 彩图', 'PNG · 300 DPI · 彩图'],
                   ['match-canvas', '与画布一致', '同步当前视窗与样式']
                 ] as const
               ).map(([pid, title, sub]) => (
@@ -1055,9 +1055,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
               <div className="segmented export-format-seg" role="group" aria-label="输出格式">
                 {(
                   [
-                    ['pdf', '矢量 PDF（推荐）', 'exportPdf'],
-                    ['svg', '矢量 SVG', 'exportSvg'],
-                    ['png', '位图 PNG', 'exportPng']
+                    ['png', '位图 PNG（推荐）', 'exportPng'],
+                    ['pdf', '矢量 PDF', 'exportPdf'],
+                    ['svg', '矢量 SVG', 'exportSvg']
                   ] as const
                 ).map(([fmt, lbl, icon]) => (
                   <button

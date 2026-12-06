@@ -81,13 +81,13 @@ function getCtxState(ctx: AudioContext): ExtendedAudioContextState {
 function downmixAudioBufferToMono(buffer: AudioBuffer, lengthOverride?: number): Float32Array {
   const len = lengthOverride ?? buffer.length;
   const nCh = buffer.numberOfChannels;
-  const mono = new Float32Array(len);
-  if (nCh <= 0 || len <= 0) return mono;
+  if (nCh <= 0 || len <= 0) return new Float32Array(0);
   const ch0 = buffer.getChannelData(0);
   if (nCh === 1) {
-    mono.set(len === ch0.length ? ch0 : ch0.subarray(0, len));
-    return mono;
+    // Zero-copy view for mono audio (eliminates 1x full PCM Float32Array allocation on load)
+    return len === ch0.length ? ch0 : ch0.subarray(0, len);
   }
+  const mono = new Float32Array(len);
   if (nCh === 2) {
     const ch1 = buffer.getChannelData(1);
     for (let i = 0; i < len; i++) mono[i] = 0.5 * (ch0[i] + ch1[i]);

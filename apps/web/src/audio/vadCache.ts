@@ -1,5 +1,6 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { VadPosteriorTrack } from '../bridge/types';
+import { ensureBuiltinNnWeights, isNnWeightsNotLoadedError } from '../utils/nnWeightDownloader.ts';
 import {
   extractRuleFeatureTrack,
   type RuleFeatureTrack,
@@ -401,6 +402,17 @@ export async function ensureNeuralVadTrack(
     }
 
     const bridge = getPlatformBridge();
+    // Ensure externalized built-in VAD neural weights are ready before chunk inference
+    if (typeof bridge.getBuiltinNnWeightsStatus === 'function') {
+      try {
+        const st = await bridge.getBuiltinNnWeightsStatus();
+        if (!st.vadLoaded) {
+          await ensureBuiltinNnWeights('vad');
+        }
+      } catch {
+        // Ignore status check errors; retry on NN_WEIGHTS_NOT_LOADED below
+      }
+    }
     options.onProgress?.({
       doneChunks,
       totalChunks,
@@ -430,11 +442,25 @@ export async function ensureNeuralVadTrack(
       let chunkTrack: VadPosteriorTrack;
 
       if (hasSession) {
-        chunkTrack = await bridge.extractVadPosteriorsChunk(
-          options.sessionId!,
-          ch.start,
-          ch.end
-        );
+        try {
+          chunkTrack = await bridge.extractVadPosteriorsChunk(
+            options.sessionId!,
+            ch.start,
+            ch.end
+          );
+        } catch (err) {
+          if (isNnWeightsNotLoadedError(err) === 'vad') {
+            const loaded = await ensureBuiltinNnWeights('vad', { forceDownload: true });
+            if (!loaded) throw err;
+            chunkTrack = await bridge.extractVadPosteriorsChunk(
+              options.sessionId!,
+              ch.start,
+              ch.end
+            );
+          } else {
+            throw err;
+          }
+        }
       } else {
         const sr = Math.round(sampleRateFallback);
         const mono = monoFallback!;

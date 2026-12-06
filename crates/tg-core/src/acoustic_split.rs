@@ -1,82 +1,5 @@
-#[cfg(not(target_arch = "wasm32"))]
-use realfft::RealFftPlanner;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::f64::consts::TAU;
-
-#[cfg(target_arch = "wasm32")]
-mod wasm_realfft_f32 {
-    use rustfft::{algorithm::Radix4, num_complex::Complex, Fft, FftDirection};
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    pub struct Pow2RealForwardF32 {
-        len: usize,
-        fft: Arc<Radix4<f32>>,
-    }
-
-    impl Pow2RealForwardF32 {
-        pub fn make_input_vec(&self) -> Vec<f32> {
-            vec![0.0_f32; self.len]
-        }
-        pub fn make_output_vec(&self) -> Vec<Complex<f32>> {
-            vec![Complex::new(0.0_f32, 0.0_f32); self.len / 2 + 1]
-        }
-        pub fn make_scratch_vec(&self) -> Vec<Complex<f32>> {
-            vec![
-                Complex::new(0.0_f32, 0.0_f32);
-                self.len + self.fft.get_inplace_scratch_len()
-            ]
-        }
-        pub fn process_with_scratch(
-            &self,
-            input: &mut [f32],
-            output: &mut [Complex<f32>],
-            scratch: &mut [Complex<f32>],
-        ) -> Result<(), ()> {
-            let n = self.len;
-            if input.len() != n || output.len() != n / 2 + 1 {
-                return Err(());
-            }
-            let (work, fft_scratch) = scratch.split_at_mut(n);
-            for (dst, &src) in work.iter_mut().zip(input.iter()) {
-                *dst = Complex::new(src, 0.0_f32);
-            }
-            self.fft.process_with_scratch(work, fft_scratch);
-            output.copy_from_slice(&work[..=n / 2]);
-            Ok(())
-        }
-    }
-
-    pub struct RealFftPlanner<T> {
-        fwd: HashMap<usize, Arc<Pow2RealForwardF32>>,
-        _marker: std::marker::PhantomData<T>,
-    }
-
-    impl RealFftPlanner<f32> {
-        pub fn new() -> Self {
-            Self {
-                fwd: HashMap::new(),
-                _marker: std::marker::PhantomData,
-            }
-        }
-        pub fn plan_fft_forward(&mut self, len: usize) -> Arc<Pow2RealForwardF32> {
-            Arc::clone(self.fwd.entry(len).or_insert_with(|| {
-                Arc::new(Pow2RealForwardF32 {
-                    len,
-                    fft: Arc::new(Radix4::new(len, FftDirection::Forward)),
-                })
-            }))
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-use wasm_realfft_f32::RealFftPlanner;
-
-thread_local! {
-    static REAL_FFT_F32: RefCell<RealFftPlanner<f32>> = RefCell::new(RealFftPlanner::new());
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1944,11 +1867,12 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
     let mut e_act = vec![-100.0f64; m_frames];
     let mut mel_db = vec![[-100.0f64; 20]; m_frames];
 
-    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(n_fft));
-    let mut time_buf = r2c.make_input_vec();
-    let mut spec_buf = r2c.make_output_vec();
-    let mut scratch = r2c.make_scratch_vec();
+    let r2c = crate::fft_pow2::plan_real_fft_f32(n_fft);
+    let mut fft_scratch = r2c.make_scratch();
+    let mut time_buf = vec![0.0f32; n_fft];
+    let mut power_f32 = vec![0.0f32; half_fft + 1];
     let mut p_spec = vec![0.0f64; half_fft + 1];
+    let pn2 = 2.0 * power_norm;
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < input.samples.len() {
@@ -1964,7 +1888,7 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
     };
 
     for m_idx in 0..m_frames {
-        time_buf.fill(0.0);
+        time_buf[lw..].fill(0.0);
 
         let c0 = ((frame_times[m_idx] - input.samples_origin_sec) * fs).round() as isize;
         let s0 = c0 - (lw as isize) / 2;
@@ -1972,15 +1896,12 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
             time_buf[j] = sample_at(s0 + j as isize) * hann[j];
         }
 
-        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
+        r2c.forward_power(&time_buf, half_fft, &mut power_f32, &mut fft_scratch);
 
-        p_spec[0] = (spec_buf[0].re as f64).powi(2) * power_norm;
-        p_spec[half_fft] = (spec_buf[half_fft].re as f64).powi(2) * power_norm;
+        p_spec[0] = (power_f32[0] as f64) * power_norm;
+        p_spec[half_fft] = (power_f32[half_fft] as f64) * power_norm;
         for kb in 1..half_fft {
-            let c = spec_buf[kb];
-            let re = c.re as f64;
-            let im = c.im as f64;
-            p_spec[kb] = 2.0 * (re * re + im * im) * power_norm;
+            p_spec[kb] = (power_f32[kb] as f64) * pn2;
         }
 
         let sum_bins = |bins: &[usize]| -> f64 {
@@ -3080,11 +3001,12 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
     let mut e_act = vec![-100.0f64; m_frames];
     let mut mel_db = vec![[-100.0f64; 20]; m_frames];
 
-    let r2c = REAL_FFT_F32.with(|planner| planner.borrow_mut().plan_fft_forward(n_fft));
-    let mut time_buf = r2c.make_input_vec();
-    let mut spec_buf = r2c.make_output_vec();
-    let mut scratch = r2c.make_scratch_vec();
+    let r2c = crate::fft_pow2::plan_real_fft_f32(n_fft);
+    let mut fft_scratch = r2c.make_scratch();
+    let mut time_buf = vec![0.0f32; n_fft];
+    let mut power_f32 = vec![0.0f32; half_fft + 1];
     let mut p_spec = vec![0.0f64; half_fft + 1];
+    let pn2 = 2.0 * power_norm;
 
     let sample_at = |idx: isize| -> f32 {
         if idx >= 0 && (idx as usize) < input.samples.len() {
@@ -3100,7 +3022,7 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
     };
 
     for m_idx in 0..m_frames {
-        time_buf.fill(0.0);
+        time_buf[lw..].fill(0.0);
 
         let c0 = ((frame_times[m_idx] - input.samples_origin_sec) * fs).round() as isize;
         let s0 = c0 - (lw as isize) / 2;
@@ -3108,15 +3030,12 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
             time_buf[j] = sample_at(s0 + j as isize) * hann[j];
         }
 
-        let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
+        r2c.forward_power(&time_buf, half_fft, &mut power_f32, &mut fft_scratch);
 
-        p_spec[0] = (spec_buf[0].re as f64).powi(2) * power_norm;
-        p_spec[half_fft] = (spec_buf[half_fft].re as f64).powi(2) * power_norm;
+        p_spec[0] = (power_f32[0] as f64) * power_norm;
+        p_spec[half_fft] = (power_f32[half_fft] as f64) * power_norm;
         for kb in 1..half_fft {
-            let c = spec_buf[kb];
-            let re = c.re as f64;
-            let im = c.im as f64;
-            p_spec[kb] = 2.0 * (re * re + im * im) * power_norm;
+            p_spec[kb] = (power_f32[kb] as f64) * pn2;
         }
 
         let sum_bins = |bins: &[usize]| -> f64 {

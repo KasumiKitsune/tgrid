@@ -5,19 +5,84 @@ use tg_core::model::{ContourBox, LinearSeg};
 use tg_dsp::fft::{build_gaussian_window, fft_in_place, pre_emphasis};
 use tg_dsp::{
     analyze_acoustics_with_config, analyze_pcm_f32, build_palette_lut, compute_intensity_track,
-    compute_spectrogram_grid, compute_spectrogram_raster_matrix, decode_wav_bytes,
-    extract_formant_poles_from_lpc, load_pcm_session, load_wav_session,
-    lowpass_zero_phase_butterworth_2nd, remove_audio_session, render_spectrogram_rgba,
-    session_compute_contours, session_pcm_window, session_render_spectrogram_rgba,
-    session_spec_cache_stats, session_waveform_path, session_zero_crossing, try_fft_in_place,
-    try_ifft_in_place, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
+    compute_session_acoustics, compute_spectrogram_grid, compute_spectrogram_raster_matrix,
+    decode_wav_bytes, extract_formant_poles_from_lpc, load_pcm_session, load_pcm_session_lazy,
+    load_wav_session, lowpass_zero_phase_butterworth_2nd, remove_audio_session,
+    render_spectrogram_rgba, session_compute_contours, session_pcm_window,
+    session_render_spectrogram_rgba, session_render_spectrogram_rgba_packed,
+    session_spec_cache_stats, session_summarize, session_waveform_path, session_zero_crossing,
+    try_fft_in_place, try_ifft_in_place, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
 };
+
+fn synthesize_dialogue_wav_16k(dur_sec: f64) -> Vec<u8> {
+    let sr = 16_000u32;
+    let n = (dur_sec * sr as f64).round() as usize;
+    let mut pcm16 = Vec::with_capacity(n * 2);
+    // Two-speaker alternating synthetic vowel dialogue with resonant formants (F1/F2/F3) and pauses
+    let mut y1 = [0.0f64; 3];
+    let mut y2 = [0.0f64; 3];
+    let mut phase = 0.0f64;
+    for i in 0..n {
+        let t = (i as f64) / (sr as f64);
+        let turn = (t / 2.5).floor() as usize;
+        let local_t = t - (turn as f64) * 2.5;
+        let voiced = local_t >= 0.25 && local_t <= 2.15;
+        let (f0, formants, bws) = if turn % 2 == 0 {
+            (130.0 + 12.0 * (2.0 * PI * 0.7 * local_t).sin(), [700.0, 1250.0, 2600.0], [80.0, 100.0, 130.0])
+        } else {
+            (215.0 + 18.0 * (2.0 * PI * 0.9 * local_t).sin(), [420.0, 2100.0, 2900.0], [70.0, 95.0, 130.0])
+        };
+        let src = if voiced {
+            phase += f0 / (sr as f64);
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            // Glottal pulse train rich in harmonics
+            if phase < 0.06 { 1.0 } else { -0.064 }
+        } else {
+            0.0
+        };
+        // Cascade 3 2nd-order formant resonators
+        let mut x = src * 0.12;
+        for r in 0..3 {
+            let rad = (-PI * bws[r] / (sr as f64)).exp();
+            let a1 = -2.0 * rad * (2.0 * PI * formants[r] / (sr as f64)).cos();
+            let a2 = rad * rad;
+            let gain = 1.0 + a1 + a2;
+            let y = gain * x - a1 * y1[r] - a2 * y2[r];
+            y2[r] = y1[r];
+            y1[r] = y;
+            x = y;
+        }
+        let sample = (x * 1.8).clamp(-0.95, 0.95);
+        let q = (sample * 32767.0).round() as i16;
+        pcm16.extend_from_slice(&q.to_le_bytes());
+    }
+    let data_len = pcm16.len() as u32;
+    let riff_len = 36 + data_len;
+    let mut wav = Vec::with_capacity(44 + pcm16.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_len.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&pcm16);
+    wav
+}
 
 #[test]
 fn test_dialogue_wav_decode_analysis_and_spectrogram() {
     let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../apps/web/public/samples/two_speaker_dialogue.wav");
-    let bytes = fs::read(&wav_path).expect("read two_speaker_dialogue.wav");
+    let bytes = fs::read(&wav_path).unwrap_or_else(|_| synthesize_dialogue_wav_16k(11.0));
 
     let decoded = decode_wav_bytes(&bytes).expect("decode WAV");
     assert!(decoded.sample_rate >= 8000);
@@ -1651,4 +1716,61 @@ fn test_adaptive_blip_pruning_by_hop_and_nsdf_positive_valley_fallback() {
         (med_sub - 240.0).abs() < 6.0,
         "expected ~240 Hz via local-valley fallback, got {med_sub:.2} Hz"
     );
+}
+
+#[test]
+fn test_lazy_session_and_packed_spectrogram() {
+    let sr = 16_000u32;
+    let n = sr as usize; // 1.0 s
+    let pcm: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / (sr as f64);
+            (0.45 * (2.0 * PI * 180.0 * t).sin() + 0.20 * (2.0 * PI * 540.0 * t).sin()) as f32
+        })
+        .collect();
+
+    let lazy = load_pcm_session_lazy(pcm, sr, 0.0).expect("load lazy session");
+    assert!(lazy.pitch_track.is_empty());
+    assert!(lazy.formant_track.is_empty());
+    assert!(lazy.intensity_track.is_empty());
+    assert!(lazy.spec_max_db.is_finite());
+
+    let meta = session_summarize(lazy.session_id).expect("session summarize");
+    assert_eq!(meta.sample_rate, sr);
+    assert_eq!(meta.sample_count, n);
+
+    let segs = vec![LinearSeg {
+        x0: 0.0,
+        x1: 120.0,
+        t0: 0.1,
+        t1: 0.9,
+        collapsed: false,
+    }];
+    let packed = session_render_spectrogram_rgba_packed(
+        lazy.session_id,
+        &segs,
+        0.0,
+        120.0,
+        40.0,
+        5000.0,
+        1.0,
+        55.0,
+        "warm",
+    )
+    .expect("packed spectrogram");
+    assert!(packed.len() >= 8);
+    let w = u32::from_be_bytes([packed[0], packed[1], packed[2], packed[3]]);
+    let h = u32::from_be_bytes([packed[4], packed[5], packed[6], packed[7]]);
+    assert_eq!(w, 120);
+    assert_eq!(h, 40);
+    assert_eq!(packed.len(), 8 + (w as usize) * (h as usize) * 4);
+
+    let hydrated = compute_session_acoustics(lazy.session_id).expect("hydrate acoustics");
+    assert!(!hydrated.pitch_track.is_empty());
+    assert!(!hydrated.intensity_track.is_empty());
+    // Idempotent second call
+    let hydrated2 = compute_session_acoustics(lazy.session_id).expect("hydrate acoustics cached");
+    assert_eq!(hydrated.pitch_track.len(), hydrated2.pitch_track.len());
+
+    assert!(remove_audio_session(lazy.session_id));
 }

@@ -3,6 +3,7 @@ import { resolvePlaybackSpan } from '../audio/playbackRange';
 import { PLAYBACK_RATES, formatPlaybackRate } from '../audio/playbackRates';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
+import { getPlaybackClock, subscribePlaybackClock } from '../store/playbackClock';
 import { ChevronIcon, TGridIcon, UiIcon } from './Icons';
 
 interface TransportBarProps {
@@ -98,7 +99,7 @@ export const TransportBar: React.FC<TransportBarProps> = ({
     }
   }, [audioName]);
 
-  // Imperatively sync 60fps currentTime text node without re-rendering TransportBar
+  // Imperatively sync 60fps currentTime text node via isolated playbackClock (0 Zustand fanout!)
   useEffect(() => {
     const syncTimeText = (t: number) => {
       const el = timeValRef.current;
@@ -109,12 +110,19 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         el.textContent = formatted;
       }
     };
-    syncTimeText(useEditorStore.getState().currentTime);
-    return useEditorStore.subscribe((state, prev) => {
-      if (state.currentTime !== prev.currentTime || state.tg !== prev.tg) {
-        syncTimeText(state.currentTime);
+    syncTimeText(getPlaybackClock().currentTime);
+    const unsubClock = subscribePlaybackClock((clk) => {
+      syncTimeText(clk.currentTime);
+    });
+    const unsubStore = useEditorStore.subscribe((state, prev) => {
+      if (state.tg !== prev.tg || state.currentTime !== prev.currentTime) {
+        syncTimeText(getPlaybackClock().currentTime);
       }
     });
+    return () => {
+      unsubClock();
+      unsubStore();
+    };
   }, []);
 
   useEffect(() => {
@@ -352,8 +360,8 @@ export const TransportBar: React.FC<TransportBarProps> = ({
         <div className="sep" />
         <span className="time-readout">
           <span ref={timeValRef}>
-            {(Number.isFinite(useEditorStore.getState().currentTime)
-              ? useEditorStore.getState().currentTime
+            {(Number.isFinite(getPlaybackClock().currentTime)
+              ? getPlaybackClock().currentTime
               : tgXmin
             ).toFixed(3)}
           </span>{' '}

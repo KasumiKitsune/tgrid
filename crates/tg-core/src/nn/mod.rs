@@ -25,8 +25,11 @@ pub use hybrid::{
     extract_vad_posteriors_nn_window, extract_vad_posteriors_nn_window_with_profile,
     extract_vad_posteriors_v2_window_with_model, extract_vad_posteriors_v2_with_model,
     snap_boundary_to_acoustic_edge, snap_boundary_to_acoustic_edge_seg_v2,
-    snap_boundary_to_acoustic_edge_with_model, AcousticSnapKind, AcousticSnapPeak,
-    AcousticSnapResult, VadParams, VadPosteriorTrack, VadSegment,
+    snap_boundary_to_acoustic_edge_with_model, try_align_split_boundaries_active,
+    try_detect_speech_segments_active, try_extract_acoustic_snap_peaks,
+    try_extract_vad_posteriors_nn, try_extract_vad_posteriors_nn_window_with_profile,
+    try_snap_boundary_to_acoustic_edge, AcousticSnapKind, AcousticSnapPeak, AcousticSnapResult,
+    VadParams, VadPosteriorTrack, VadSegment,
 };
 pub use tgnn::{
     crc32_ieee, decode_logits, MicroSegNet, MicroSegPosteriors, TgnnError, TgnnHeader,
@@ -38,10 +41,17 @@ pub use tgnn_v2::{
     SEG_V2_OUT_DIM, TGNN_ARCH_SEG_V2, TGNN_ARCH_VAD_V2, TGNN_VERSION_V2,
 };
 
-/// Embedded `TGrid-VAD 1.0` int8 quantized dual-anchor BiGRU voice activity detection weights.
+pub const ERR_NN_WEIGHTS_NOT_LOADED_SEG2: &str = "NN_WEIGHTS_NOT_LOADED:seg2";
+pub const ERR_NN_WEIGHTS_NOT_LOADED_VAD1: &str = "NN_WEIGHTS_NOT_LOADED:vad1";
+
+/// Embedded `TGrid-VAD 1.0` int8 quantized dual-anchor BiGRU voice activity detection weights
+/// (only compiled into the binary when the optional `embed-nn-weights` feature is enabled).
+#[cfg(feature = "embed-nn-weights")]
 pub const BUILTIN_VAD2_BYTES: &[u8] = include_bytes!("weights/tgrid-vad-1.0.tgnn");
 
-/// Embedded `TGrid-AcouSeg 2.0` int8 quantized multi-head acoustic segmentation weights.
+/// Embedded `TGrid-AcouSeg 2.0` int8 quantized multi-head acoustic segmentation weights
+/// (only compiled into the binary when the optional `embed-nn-weights` feature is enabled).
+#[cfg(feature = "embed-nn-weights")]
 pub const BUILTIN_SEG2_BYTES: &[u8] = include_bytes!("weights/tgrid-seg-2.0.tgnn");
 
 static BUILTIN_VAD2_NET: OnceLock<Arc<VadNetV2>> = OnceLock::new();
@@ -59,32 +69,134 @@ fn model_registry() -> &'static RwLock<ModelRegistry> {
     MODEL_REGISTRY.get_or_init(|| RwLock::new(ModelRegistry::default()))
 }
 
-pub(crate) fn builtin_vad2_arc() -> &'static Arc<VadNetV2> {
-    BUILTIN_VAD2_NET.get_or_init(|| {
-        Arc::new(
-            VadNetV2::from_bytes(BUILTIN_VAD2_BYTES)
-                .expect("built-in TGrid-VAD 1.0 weights must be valid .tgnn v2"),
-        )
-    })
+/// Validate and register the built-in `TGrid-AcouSeg 2.0` (`.tgnn v2`, `arch_id == 3`) weights
+/// downloaded/cached at runtime. Idempotent if already registered.
+pub fn register_builtin_seg2_weights(bytes: &[u8]) -> Result<ModelProfileMeta, String> {
+    let net = SegNetV2::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let meta = ModelProfileMeta {
+        profile_id: "builtin".to_string(),
+        kind: "seg".to_string(),
+        model_tag: net.header.model_tag.clone(),
+        byte_len: bytes.len(),
+    };
+    let _ = BUILTIN_SEG2_NET.set(Arc::new(net));
+    Ok(meta)
 }
 
-pub(crate) fn builtin_seg2_arc() -> &'static Arc<SegNetV2> {
-    BUILTIN_SEG2_NET.get_or_init(|| {
-        Arc::new(
-            SegNetV2::from_bytes(BUILTIN_SEG2_BYTES)
-                .expect("built-in TGrid-AcouSeg 2.0 weights must be valid .tgnn v2"),
-        )
-    })
+/// Validate and register the built-in `TGrid-VAD 1.0` (`.tgnn v2`, `arch_id == 2`) weights
+/// downloaded/cached at runtime. Idempotent if already registered.
+pub fn register_builtin_vad1_weights(bytes: &[u8]) -> Result<ModelProfileMeta, String> {
+    let net = VadNetV2::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let meta = ModelProfileMeta {
+        profile_id: "builtin".to_string(),
+        kind: "vad".to_string(),
+        model_tag: net.header.model_tag.clone(),
+        byte_len: bytes.len(),
+    };
+    let _ = BUILTIN_VAD2_NET.set(Arc::new(net));
+    Ok(meta)
+}
+
+/// Returns `true` if the built-in `TGrid-AcouSeg 2.0` weights are loaded (or embedded).
+pub fn has_builtin_seg2_weights() -> bool {
+    #[cfg(feature = "embed-nn-weights")]
+    {
+        true
+    }
+    #[cfg(not(feature = "embed-nn-weights"))]
+    {
+        BUILTIN_SEG2_NET.get().is_some()
+    }
+}
+
+/// Returns `true` if the built-in `TGrid-VAD 1.0` weights are loaded (or embedded).
+pub fn has_builtin_vad1_weights() -> bool {
+    #[cfg(feature = "embed-nn-weights")]
+    {
+        true
+    }
+    #[cfg(not(feature = "embed-nn-weights"))]
+    {
+        BUILTIN_VAD2_NET.get().is_some()
+    }
+}
+
+pub(crate) fn try_builtin_vad2_arc() -> Result<&'static Arc<VadNetV2>, String> {
+    if let Some(arc) = BUILTIN_VAD2_NET.get() {
+        return Ok(arc);
+    }
+    #[cfg(feature = "embed-nn-weights")]
+    {
+        return Ok(BUILTIN_VAD2_NET.get_or_init(|| {
+            Arc::new(
+                VadNetV2::from_bytes(BUILTIN_VAD2_BYTES)
+                    .expect("built-in TGrid-VAD 1.0 weights must be valid .tgnn v2"),
+            )
+        }));
+    }
+    #[cfg(not(feature = "embed-nn-weights"))]
+    {
+        #[cfg(test)]
+        {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/nn/weights/tgrid-vad-1.0.tgnn");
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(net) = VadNetV2::from_bytes(&bytes) {
+                    let _ = BUILTIN_VAD2_NET.set(Arc::new(net));
+                    if let Some(arc) = BUILTIN_VAD2_NET.get() {
+                        return Ok(arc);
+                    }
+                }
+            }
+        }
+        Err(ERR_NN_WEIGHTS_NOT_LOADED_VAD1.to_string())
+    }
+}
+
+pub(crate) fn try_builtin_seg2_arc() -> Result<&'static Arc<SegNetV2>, String> {
+    if let Some(arc) = BUILTIN_SEG2_NET.get() {
+        return Ok(arc);
+    }
+    #[cfg(feature = "embed-nn-weights")]
+    {
+        return Ok(BUILTIN_SEG2_NET.get_or_init(|| {
+            Arc::new(
+                SegNetV2::from_bytes(BUILTIN_SEG2_BYTES)
+                    .expect("built-in TGrid-AcouSeg 2.0 weights must be valid .tgnn v2"),
+            )
+        }));
+    }
+    #[cfg(not(feature = "embed-nn-weights"))]
+    {
+        #[cfg(test)]
+        {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/nn/weights/tgrid-seg-2.0.tgnn");
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(net) = SegNetV2::from_bytes(&bytes) {
+                    let _ = BUILTIN_SEG2_NET.set(Arc::new(net));
+                    if let Some(arc) = BUILTIN_SEG2_NET.get() {
+                        return Ok(arc);
+                    }
+                }
+            }
+        }
+        Err(ERR_NN_WEIGHTS_NOT_LOADED_SEG2.to_string())
+    }
 }
 
 /// Global zero-overhead read-only singleton for the built-in `TGrid-VAD 1.0` model.
+/// Panics if `embed-nn-weights` is disabled and `register_builtin_vad1_weights` has not been called.
 pub fn builtin_vad2_net() -> &'static VadNetV2 {
-    builtin_vad2_arc().as_ref()
+    try_builtin_vad2_arc()
+        .expect(ERR_NN_WEIGHTS_NOT_LOADED_VAD1)
+        .as_ref()
 }
 
 /// Global zero-overhead read-only singleton for the built-in `TGrid-AcouSeg 2.0` boundary model.
+/// Panics if `embed-nn-weights` is disabled and `register_builtin_seg2_weights` has not been called.
 pub fn builtin_seg2_net() -> &'static SegNetV2 {
-    builtin_seg2_arc().as_ref()
+    try_builtin_seg2_arc()
+        .expect(ERR_NN_WEIGHTS_NOT_LOADED_SEG2)
+        .as_ref()
 }
 
 /// Metadata returned when validating or activating a `.tgnn v2` model profile.
@@ -107,26 +219,38 @@ pub struct ActiveModelsInfo {
     pub vad_tag: String,
 }
 
+/// Return an `Arc` handle to the currently active `SegNetV2` (or built-in singleton if loaded),
+/// returning `Err("NN_WEIGHTS_NOT_LOADED:seg2")` if neither custom nor built-in weights are loaded.
+pub fn try_active_seg2_net() -> Result<Arc<SegNetV2>, String> {
+    if let Ok(guard) = model_registry().read() {
+        if let Some((_, ref net)) = guard.active_seg {
+            return Ok(Arc::clone(net));
+        }
+    }
+    try_builtin_seg2_arc().map(Arc::clone)
+}
+
+/// Return an `Arc` handle to the currently active `VadNetV2` (or built-in singleton if loaded),
+/// returning `Err("NN_WEIGHTS_NOT_LOADED:vad1")` if neither custom nor built-in weights are loaded.
+pub fn try_active_vad2_net() -> Result<Arc<VadNetV2>, String> {
+    if let Ok(guard) = model_registry().read() {
+        if let Some((_, ref net)) = guard.active_vad {
+            return Ok(Arc::clone(net));
+        }
+    }
+    try_builtin_vad2_arc().map(Arc::clone)
+}
+
 /// Return an `Arc` handle to the currently active `SegNetV2` (or built-in singleton if unset).
 /// Zero weight copying — only an atomic `Arc::clone`.
 pub fn active_seg2_net() -> Arc<SegNetV2> {
-    if let Ok(guard) = model_registry().read() {
-        if let Some((_, ref net)) = guard.active_seg {
-            return Arc::clone(net);
-        }
-    }
-    Arc::clone(builtin_seg2_arc())
+    try_active_seg2_net().expect(ERR_NN_WEIGHTS_NOT_LOADED_SEG2)
 }
 
 /// Return an `Arc` handle to the currently active `VadNetV2` (or built-in singleton if unset).
 /// Zero weight copying — only an atomic `Arc::clone`.
 pub fn active_vad2_net() -> Arc<VadNetV2> {
-    if let Ok(guard) = model_registry().read() {
-        if let Some((_, ref net)) = guard.active_vad {
-            return Arc::clone(net);
-        }
-    }
-    Arc::clone(builtin_vad2_arc())
+    try_active_vad2_net().expect(ERR_NN_WEIGHTS_NOT_LOADED_VAD1)
 }
 
 /// Validate `.tgnn v2` (`arch_id == 3` & IEEE CRC32) bytes and hot-swap the active `SegNetV2`.
@@ -222,18 +346,25 @@ pub fn inspect_tgnn_bytes(bytes: &[u8]) -> Result<ModelProfileMeta, String> {
     }
 }
 
-/// Return active profile IDs and model tags for both `seg` and `vad` (`"builtin"` when default).
+/// Return active profile IDs and model tags for both `seg` and `vad`
+/// (`"builtin"` when loaded default, `"unloaded"` if external weights have not been registered yet).
 pub fn active_models_info() -> ActiveModelsInfo {
-    let default_seg_tag = builtin_seg2_net().header.model_tag.clone();
-    let default_vad_tag = builtin_vad2_net().header.model_tag.clone();
+    let (default_seg_id, default_seg_tag) = match try_builtin_seg2_arc() {
+        Ok(net) => ("builtin".to_string(), net.header.model_tag.clone()),
+        Err(_) => ("unloaded".to_string(), String::new()),
+    };
+    let (default_vad_id, default_vad_tag) = match try_builtin_vad2_arc() {
+        Ok(net) => ("builtin".to_string(), net.header.model_tag.clone()),
+        Err(_) => ("unloaded".to_string(), String::new()),
+    };
     if let Ok(guard) = model_registry().read() {
         let (seg_id, seg_tag) = match guard.active_seg {
             Some((ref id, ref net)) => (id.clone(), net.header.model_tag.clone()),
-            None => ("builtin".to_string(), default_seg_tag),
+            None => (default_seg_id, default_seg_tag),
         };
         let (vad_id, vad_tag) = match guard.active_vad {
             Some((ref id, ref net)) => (id.clone(), net.header.model_tag.clone()),
-            None => ("builtin".to_string(), default_vad_tag),
+            None => (default_vad_id, default_vad_tag),
         };
         return ActiveModelsInfo {
             seg_id,
@@ -243,9 +374,9 @@ pub fn active_models_info() -> ActiveModelsInfo {
         };
     }
     ActiveModelsInfo {
-        seg_id: "builtin".to_string(),
+        seg_id: default_seg_id,
         seg_tag: default_seg_tag,
-        vad_id: "builtin".to_string(),
+        vad_id: default_vad_id,
         vad_tag: default_vad_tag,
     }
 }

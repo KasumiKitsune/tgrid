@@ -1,5 +1,7 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { AcousticSnapPeak, AcousticSnapResult } from '../bridge/types';
+import { useEditorStore } from '../store/useEditorStore';
+import { ensureBuiltinNnWeights, isNnWeightsNotLoadedError } from './nnWeightDownloader.ts';
 
 const SNAP_CONTEXT_PAD_SEC = 0.65;
 const MAX_CACHE_ENTRIES_PER_BUFFER = 24;
@@ -186,22 +188,58 @@ export async function prefetchAcousticSnapPeaks(
 
   const promise = (async () => {
     try {
-      const localMin = clampedMin - audioOffset;
-      const localMax = clampedMax - audioOffset;
-      const slice = extractMonoSlice(
-        audioBuffer,
-        localMin - SNAP_CONTEXT_PAD_SEC,
-        localMax + SNAP_CONTEXT_PAD_SEC
-      );
-      if (!slice) return [];
+      const bridge = getPlatformBridge();
+      const st = useEditorStore.getState();
+      const activeSessionId =
+        st?.analysis && st.analysis.sessionId > 0 && Math.abs((st.audioOffset ?? 0) - audioOffset) <= 1e-4
+          ? st.analysis.sessionId
+          : null;
 
-      const rawPeaks = await getPlatformBridge().extractAcousticSnapPeaks(
-        slice.mono,
-        slice.sampleRate,
-        slice.originSec,
-        localMin,
-        localMax
-      );
+      let rawPeaks: AcousticSnapPeak[];
+      const runExtract = async (): Promise<AcousticSnapPeak[]> => {
+        if (
+          activeSessionId !== null &&
+          typeof bridge.extractAcousticSnapPeaksSession === 'function'
+        ) {
+          try {
+            return await bridge.extractAcousticSnapPeaksSession(
+              activeSessionId,
+              clampedMin,
+              clampedMax
+            );
+          } catch (err) {
+            if (isNnWeightsNotLoadedError(err)) throw err;
+            // Fall back cleanly to PCM slice if sessionId expired or unsupported
+          }
+        }
+        const localMin = clampedMin - audioOffset;
+        const localMax = clampedMax - audioOffset;
+        const slice = extractMonoSlice(
+          audioBuffer,
+          localMin - SNAP_CONTEXT_PAD_SEC,
+          localMax + SNAP_CONTEXT_PAD_SEC
+        );
+        if (!slice) return [];
+        return bridge.extractAcousticSnapPeaks(
+          slice.mono,
+          slice.sampleRate,
+          slice.originSec,
+          localMin,
+          localMax
+        );
+      };
+
+      try {
+        rawPeaks = await runExtract();
+      } catch (err) {
+        if (isNnWeightsNotLoadedError(err) === 'seg') {
+          const ok = await ensureBuiltinNnWeights('seg');
+          if (!ok) return [];
+          rawPeaks = await runExtract();
+        } else {
+          throw err;
+        }
+      }
 
       const gridPeaks: AcousticSnapPeak[] = rawPeaks.map((p) => ({
         timeSec: Number((p.timeSec + audioOffset).toFixed(6)),

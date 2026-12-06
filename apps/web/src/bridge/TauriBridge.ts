@@ -172,7 +172,7 @@ function unpackBinaryFrame<M>(raw: ArrayBuffer | Uint8Array): { meta: M; payload
   }
   const metaJson = textDecoder.decode(bytes.subarray(4, payloadStart));
   const meta = JSON.parse(metaJson) as M;
-  const payload = bytes.slice(payloadStart);
+  const payload = bytes.subarray(payloadStart);
   return { meta, payload };
 }
 
@@ -218,9 +218,9 @@ function unpackVadPosteriorTrack(raw: ArrayBuffer | Uint8Array): VadPosteriorTra
     hopMs,
     originSec,
     numFrames,
-    pVad: bytes.slice(o1, o2),
-    pObstruent: bytes.slice(o2, o3),
-    pStopCl: bytes.slice(o3, o4)
+    pVad: bytes.subarray(o1, o2),
+    pObstruent: bytes.subarray(o2, o3),
+    pStopCl: bytes.subarray(o3, o4)
   };
 }
 
@@ -375,6 +375,11 @@ export class TauriBridge implements PlatformBridge {
     );
   }
 
+  async summarizeAudioSession(sessionId: number): Promise<AudioSummary> {
+    await this.ensureInit();
+    return invoke<AudioSummary>('summarize_audio_session', { sessionId });
+  }
+
   async loadPcmSession(
     samples: Float32Array,
     sampleRate: number,
@@ -390,15 +395,46 @@ export class TauriBridge implements PlatformBridge {
     );
   }
 
+  async loadPcmSessionLazy(
+    samples: Float32Array,
+    sampleRate: number,
+    offset: number
+  ): Promise<AudioAnalysisSummary> {
+    await this.ensureInit();
+    return invoke<AudioAnalysisSummary>(
+      'load_pcm_session_lazy',
+      packBinaryFrame(
+        { sampleRate: Math.round(sampleRate), offset },
+        float32ToLittleEndianBytes(samples)
+      )
+    );
+  }
+
   async loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
     await this.ensureInit();
     return invoke<AudioAnalysisSummary>('load_wav_session', packBinaryFrame({ offset }, bytes));
+  }
+
+  async loadWavSessionLazy(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
+    await this.ensureInit();
+    return invoke<AudioAnalysisSummary>('load_wav_session_lazy', packBinaryFrame({ offset }, bytes));
   }
 
   async loadWavFileSession(path: string, offset: number): Promise<AudioAnalysisSummary | null> {
     if (!hasTauriInternals()) return null;
     await this.ensureInit();
     return invoke<AudioAnalysisSummary>('load_wav_file_session', { path, offset });
+  }
+
+  async loadWavFileSessionLazy(path: string, offset: number): Promise<AudioAnalysisSummary | null> {
+    if (!hasTauriInternals()) return null;
+    await this.ensureInit();
+    return invoke<AudioAnalysisSummary>('load_wav_file_session_lazy', { path, offset });
+  }
+
+  async computeSessionAcoustics(sessionId: number): Promise<AudioAnalysisSummary> {
+    await this.ensureInit();
+    return invoke<AudioAnalysisSummary>('compute_session_acoustics', { sessionId });
   }
 
   async removeAudioSession(sessionId: number): Promise<void> {
@@ -496,6 +532,27 @@ export class TauriBridge implements PlatformBridge {
     );
   }
 
+  async alignSplitBoundariesSession(
+    sessionId: number,
+    params: AcousticSplitParams
+  ): Promise<AcousticSplitResult> {
+    await this.ensureInit();
+    return invoke<AcousticSplitResult>('align_split_boundaries_session', {
+      sessionId,
+      params: {
+        xmin: params.xmin,
+        xmax: params.xmax,
+        granularity: params.granularity,
+        durationWeights: params.durationWeights,
+        acousticClasses: params.acousticClasses,
+        f0Frames: params.f0Frames ?? null,
+        useNn: params.useNn ?? true,
+        pauseAfterIndices: params.pauseAfterIndices ?? [],
+        pinnedCuts: params.pinnedCuts ?? []
+      }
+    });
+  }
+
   async detectSpeechSegmentsNn(
     samples: Float32Array,
     sampleRate: number,
@@ -509,6 +566,17 @@ export class TauriBridge implements PlatformBridge {
         float32ToLittleEndianBytes(samples)
       )
     );
+  }
+
+  async detectSpeechSegmentsNnSession(
+    sessionId: number,
+    params?: VadParams
+  ): Promise<VadSegmentResult[]> {
+    await this.ensureInit();
+    return invoke<VadSegmentResult[]>('detect_speech_segments_nn_session', {
+      sessionId,
+      params: params ?? null
+    });
   }
 
   async extractVadPosteriorsChunk(
@@ -558,6 +626,19 @@ export class TauriBridge implements PlatformBridge {
     );
   }
 
+  async extractAcousticSnapPeaksSession(
+    sessionId: number,
+    xmin: number,
+    xmax: number
+  ): Promise<AcousticSnapPeak[]> {
+    await this.ensureInit();
+    return invoke<AcousticSnapPeak[]>('extract_acoustic_snap_peaks_session', {
+      sessionId,
+      xmin,
+      xmax
+    });
+  }
+
   async snapAcousticBoundary(
     samples: Float32Array,
     sampleRate: number,
@@ -572,6 +653,35 @@ export class TauriBridge implements PlatformBridge {
         { sampleRate: Math.round(sampleRate), samplesOriginSec, targetTimeSec, windowSec },
         float32ToLittleEndianBytes(samples)
       )
+    );
+  }
+
+  async snapAcousticBoundarySession(
+    sessionId: number,
+    targetTimeSec: number,
+    windowSec = 0.045
+  ): Promise<AcousticSnapResult> {
+    await this.ensureInit();
+    return invoke<AcousticSnapResult>('snap_acoustic_boundary_session', {
+      sessionId,
+      targetTimeSec,
+      windowSec
+    });
+  }
+
+  async getBuiltinNnWeightsStatus(): Promise<{ segLoaded: boolean; vadLoaded: boolean }> {
+    await this.ensureInit();
+    return invoke<{ segLoaded: boolean; vadLoaded: boolean }>('get_builtin_nn_weights_status');
+  }
+
+  async saveAndRegisterNnWeights(
+    kind: 'seg' | 'vad',
+    bytes: Uint8Array
+  ): Promise<{ ok: boolean; byteLen: number }> {
+    await this.ensureInit();
+    return invoke<{ ok: boolean; byteLen: number }>(
+      'save_and_register_nn_weights',
+      packBinaryFrame({ kind }, bytes)
     );
   }
 
@@ -639,6 +749,23 @@ export class TauriBridge implements PlatformBridge {
         float32ToLittleEndianBytes(pcm)
       )
     );
+  }
+
+  async finetuneAddSampleSession(
+    sessionId: number,
+    audioSessionId: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats> {
+    await this.ensureInit();
+    return invoke<FinetuneSampleStats>('finetune_add_sample_session', {
+      sessionId,
+      audioSessionId,
+      phoneBoundsSec,
+      sylBoundsSec,
+      speechSpansJson: JSON.stringify(speechSpansSec)
+    });
   }
 
   async finetuneAddSampleWavFile(
@@ -710,11 +837,12 @@ export class TauriBridge implements PlatformBridge {
     });
     if (!paths || paths.length === 0) return null;
     rememberDirFromPath(paths[0]);
-    const results: NativeOpenedFile[] = [];
-    for (const p of paths) {
-      const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file', { path: p });
-      results.push({ path: p, name: getBaseName(p), bytes: toTightUint8Array(toUint8View(raw)) });
-    }
+    const results = await Promise.all(
+      paths.map(async (p): Promise<NativeOpenedFile> => {
+        const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file', { path: p });
+        return { path: p, name: getBaseName(p), bytes: toTightUint8Array(toUint8View(raw)) };
+      })
+    );
     return results;
   }
 
@@ -750,7 +878,7 @@ export class TauriBridge implements PlatformBridge {
     const raw = await invoke<ArrayBuffer | Uint8Array>('read_local_file_if_exists', { path });
     const bytes = toUint8View(raw);
     if (bytes.byteLength === 0 || bytes[0] === 0) return null;
-    return bytes.slice(1);
+    return bytes.subarray(1);
   }
 
   async statNativeFile(path: string): Promise<NativeFileStat | null> {

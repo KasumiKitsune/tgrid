@@ -1,4 +1,5 @@
 use std::f64::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 pub const CANONICAL_SAMPLE_RATE: u32 = 16_000;
 pub const HOP_SAMPLES: usize = 160;
@@ -32,23 +33,40 @@ fn percentile_f64(vals: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-fn build_hann_sinc_lut() -> Vec<f32> {
-    let mut lut = vec![0.0f32; SINC_LUT_LEN + 2];
-    let n_zc = SINC_ZERO_CROSSINGS as f64;
-    for i in 0..=SINC_LUT_LEN {
-        let r = (i as f64) / (SINC_LUT_LEN as f64); // in [0.0, 1.0]
-        let u = n_zc * r;
-        let sinc = if u < 1e-12 {
-            1.0
-        } else {
-            let pu = PI * u;
-            pu.sin() / pu
-        };
-        let win = 0.5 * (1.0 + (PI * r).cos());
-        lut[i] = (sinc * win) as f32;
-    }
-    lut[SINC_LUT_LEN + 1] = 0.0;
-    lut
+fn hann_sinc_lut() -> &'static [f32] {
+    static LUT: OnceLock<Vec<f32>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = vec![0.0f32; SINC_LUT_LEN + 2];
+        let n_zc = SINC_ZERO_CROSSINGS as f64;
+        for i in 0..=SINC_LUT_LEN {
+            let r = (i as f64) / (SINC_LUT_LEN as f64); // in [0.0, 1.0]
+            let u = n_zc * r;
+            let sinc = if u < 1e-12 {
+                1.0
+            } else {
+                let pu = PI * u;
+                pu.sin() / pu
+            };
+            let win = 0.5 * (1.0 + (PI * r).cos());
+            lut[i] = (sinc * win) as f32;
+        }
+        lut[SINC_LUT_LEN + 1] = 0.0;
+        lut
+    })
+}
+
+pub(crate) fn hann_window_400() -> &'static ([f32; WIN_SAMPLES], f64) {
+    static HANN: OnceLock<([f32; WIN_SAMPLES], f64)> = OnceLock::new();
+    HANN.get_or_init(|| {
+        let mut hann = [0.0f32; WIN_SAMPLES];
+        let mut s_h = 0.0f64;
+        for (i, h) in hann.iter_mut().enumerate() {
+            let v = 0.5 - 0.5 * (TAU * (i as f64) / (WIN_SAMPLES as f64)).cos();
+            *h = v as f32;
+            s_h += v * v;
+        }
+        (hann, 1.0 / ((N_FFT as f64) * s_h))
+    })
 }
 
 /// Remove DC mean (replacing non-finite samples with 0.0) and resample to canonical 16,000 Hz
@@ -110,7 +128,7 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     let inv_half_r_lut = (SINC_LUT_LEN as f64) / half_r;
     let step_in = fs_in / fs_out;
 
-    let lut = build_hann_sinc_lut();
+    let lut = hann_sinc_lut();
     let mut out = vec![0.0f32; n_out];
 
     for (i, slot) in out.iter_mut().enumerate() {
@@ -143,49 +161,6 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
     out
 }
 
-pub(crate) fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32]) {
-    let n = re.len();
-    debug_assert!(n.is_power_of_two() && n == im.len());
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = -TAU / (len as f64);
-        let (wlen_sin, wlen_cos) = ang.sin_cos();
-        for start in (0..n).step_by(len) {
-            let (mut wr, mut wi) = (1.0f64, 0.0f64);
-            for k in 0..half {
-                let u = start + k;
-                let v = u + half;
-                let vr = (re[v] as f64) * wr - (im[v] as f64) * wi;
-                let vi = (re[v] as f64) * wi + (im[v] as f64) * wr;
-                let ur = re[u] as f64;
-                let ui = im[u] as f64;
-                re[u] = (ur + vr) as f32;
-                im[u] = (ui + vi) as f32;
-                re[v] = (ur - vr) as f32;
-                im[v] = (ui - vi) as f32;
-                let next_wr = wr * wlen_cos - wi * wlen_sin;
-                wi = wr * wlen_sin + wi * wlen_cos;
-                wr = next_wr;
-            }
-        }
-        len <<= 1;
-    }
-}
-
 #[inline]
 fn hz_to_mel_htk(hz: f64) -> f64 {
     2595.0 * (1.0 + hz / 700.0).log10()
@@ -196,49 +171,52 @@ fn mel_to_hz_htk(mel: f64) -> f64 {
     700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0)
 }
 
-fn build_mel_bank_24() -> Vec<Vec<(usize, f64)>> {
-    let half = N_FFT / 2;
-    let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
+fn mel_bank_24() -> &'static [Vec<(usize, f64)>] {
+    static BANK: OnceLock<Vec<Vec<(usize, f64)>>> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let half = N_FFT / 2;
+        let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-    let mut g_pre = vec![0.0f64; half + 1];
-    for (k, g) in g_pre.iter_mut().enumerate() {
-        *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
-    }
+        let mut g_pre = vec![0.0f64; half + 1];
+        for (k, g) in g_pre.iter_mut().enumerate() {
+            *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
+        }
 
-    let mel_lo = hz_to_mel_htk(60.0);
-    let mel_hi = hz_to_mel_htk(7600.0);
-    let mut hz_pts = [0.0f64; NUM_MEL_BANDS + 2];
-    for (i, pt) in hz_pts.iter_mut().enumerate() {
-        let mel = mel_lo + (mel_hi - mel_lo) * (i as f64) / ((NUM_MEL_BANDS + 1) as f64);
-        *pt = mel_to_hz_htk(mel);
-    }
+        let mel_lo = hz_to_mel_htk(60.0);
+        let mel_hi = hz_to_mel_htk(7600.0);
+        let mut hz_pts = [0.0f64; NUM_MEL_BANDS + 2];
+        for (i, pt) in hz_pts.iter_mut().enumerate() {
+            let mel = mel_lo + (mel_hi - mel_lo) * (i as f64) / ((NUM_MEL_BANDS + 1) as f64);
+            *pt = mel_to_hz_htk(mel);
+        }
 
-    let mut bank = Vec::with_capacity(NUM_MEL_BANDS);
-    for b in 0..NUM_MEL_BANDS {
-        let f_l = hz_pts[b];
-        let f_c = hz_pts[b + 1];
-        let f_r = hz_pts[b + 2];
-        let mut weights = Vec::new();
-        for k in 0..=half {
-            let f = (k as f64) * df;
-            let w = if f >= f_l && f <= f_c {
-                (f - f_l) / (f_c - f_l).max(1e-9)
-            } else if f > f_c && f <= f_r {
-                (f_r - f) / (f_r - f_c).max(1e-9)
-            } else {
-                0.0
-            };
-            if w > 0.0 {
-                weights.push((k, w * g_pre[k]));
+        let mut bank = Vec::with_capacity(NUM_MEL_BANDS);
+        for b in 0..NUM_MEL_BANDS {
+            let f_l = hz_pts[b];
+            let f_c = hz_pts[b + 1];
+            let f_r = hz_pts[b + 2];
+            let mut weights = Vec::new();
+            for k in 0..=half {
+                let f = (k as f64) * df;
+                let w = if f >= f_l && f <= f_c {
+                    (f - f_l) / (f_c - f_l).max(1e-9)
+                } else if f > f_c && f <= f_r {
+                    (f_r - f) / (f_r - f_c).max(1e-9)
+                } else {
+                    0.0
+                };
+                if w > 0.0 {
+                    weights.push((k, w * g_pre[k]));
+                }
             }
+            if weights.is_empty() {
+                let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
+                weights.push((k_nearest, g_pre[k_nearest]));
+            }
+            bank.push(weights);
         }
-        if weights.is_empty() {
-            let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
-            weights.push((k_nearest, g_pre[k_nearest]));
-        }
-        bank.push(weights);
-    }
-    bank
+        bank
+    })
 }
 
 fn compute_e_ref_per_frame(e_tot: &[f64]) -> Vec<f64> {
@@ -324,17 +302,9 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
     let half_fft = N_FFT / 2;
     let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-    // Periodic 25 ms Hann window (400 samples)
-    let mut hann = [0.0f32; WIN_SAMPLES];
-    let mut s_h = 0.0f64;
-    for (i, h) in hann.iter_mut().enumerate() {
-        let v = 0.5 - 0.5 * (TAU * (i as f64) / (WIN_SAMPLES as f64)).cos();
-        *h = v as f32;
-        s_h += v * v;
-    }
-    let power_norm = 1.0 / ((N_FFT as f64) * s_h);
-
-    let mel_bank = build_mel_bank_24();
+    let (hann, power_norm) = hann_window_400();
+    let power_norm = *power_norm;
+    let mel_bank = mel_bank_24();
     let tot_bins: Vec<usize> = (0..=half_fft)
         .filter(|&k| {
             let f = (k as f64) * df;
@@ -355,76 +325,39 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
         }
     };
 
-    // Dual-real packed radix-2 FFT
-    let mut fft_re = [0.0f32; N_FFT];
-    let mut fft_im = [0.0f32; N_FFT];
-    let mut p_even = [0.0f64; N_FFT / 2 + 1];
-    let mut p_odd = [0.0f64; N_FFT / 2 + 1];
+    let rfft = crate::fft_pow2::plan_real_fft_f32(N_FFT);
+    let mut fft_scratch = rfft.make_scratch();
+    let mut frame_buf = [0.0f32; N_FFT];
+    let mut power_f32 = [0.0f32; N_FFT / 2 + 1];
+    let mut spec = [0.0f64; N_FFT / 2 + 1];
 
-    let mut pair_start = 0usize;
-    while pair_start < t_len {
-        let has_odd = pair_start + 1 < t_len;
-        fft_re.fill(0.0);
-        fft_im.fill(0.0);
-
-        let c0 = (pair_start * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
+    for t_idx in 0..t_len {
+        frame_buf[WIN_SAMPLES..].fill(0.0);
+        let c0 = (t_idx * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
         let s0 = c0 - (WIN_SAMPLES as isize) / 2;
         for j in 0..WIN_SAMPLES {
-            fft_re[j] = sample_at(s0 + j as isize) * hann[j];
+            frame_buf[j] = sample_at(s0 + j as isize) * hann[j];
         }
-
-        if has_odd {
-            let c1 = ((pair_start + 1) * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
-            let s1 = c1 - (WIN_SAMPLES as isize) / 2;
-            for j in 0..WIN_SAMPLES {
-                fft_im[j] = sample_at(s1 + j as isize) * hann[j];
-            }
-        }
-
-        fft_radix2_inplace(&mut fft_re, &mut fft_im);
-
-        p_even[0] = (fft_re[0] as f64).powi(2) * power_norm;
-        p_odd[0] = (fft_im[0] as f64).powi(2) * power_norm;
-        p_even[half_fft] = (fft_re[half_fft] as f64).powi(2) * power_norm;
-        p_odd[half_fft] = (fft_im[half_fft] as f64).powi(2) * power_norm;
-
+        rfft.forward_power(&frame_buf, half_fft, &mut power_f32, &mut fft_scratch);
+        spec[0] = (power_f32[0] as f64) * power_norm;
+        spec[half_fft] = (power_f32[half_fft] as f64) * power_norm;
+        let pn2 = 2.0 * power_norm;
         for kb in 1..half_fft {
-            let kp = N_FFT - kb;
-            let rk = fft_re[kb] as f64;
-            let ik = fft_im[kb] as f64;
-            let rkp = fft_re[kp] as f64;
-            let ikp = fft_im[kp] as f64;
-            let a0 = rk + rkp;
-            let b0 = ik - ikp;
-            p_even[kb] = 0.5 * (a0 * a0 + b0 * b0) * power_norm;
-            if has_odd {
-                let a1 = ik + ikp;
-                let b1 = rk - rkp;
-                p_odd[kb] = 0.5 * (a1 * a1 + b1 * b1) * power_norm;
-            }
+            spec[kb] = (power_f32[kb] as f64) * pn2;
         }
 
-        let mut store_spec = |t_idx: usize, spec: &[f64]| {
-            let mut tot_p = 0.0f64;
-            for &b in &tot_bins {
-                tot_p += spec[b];
-            }
-            e_tot[t_idx] = 10.0 * (tot_p + 1e-10).log10();
-            for (b_idx, weights) in mel_bank.iter().enumerate() {
-                let mut ms = 0.0f64;
-                for &(bin, w) in weights {
-                    ms += w * spec[bin];
-                }
-                mel_db[t_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
-            }
-        };
-
-        store_spec(pair_start, &p_even);
-        if has_odd {
-            store_spec(pair_start + 1, &p_odd);
+        let mut tot_p = 0.0f64;
+        for &b in &tot_bins {
+            tot_p += spec[b];
         }
-
-        pair_start += 2;
+        e_tot[t_idx] = 10.0 * (tot_p + 1e-10).log10();
+        for (b_idx, weights) in mel_bank.iter().enumerate() {
+            let mut ms = 0.0f64;
+            for &(bin, w) in weights {
+                ms += w * spec[bin];
+            }
+            mel_db[t_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
+        }
     }
 
     // 5 ms subframes & 25 ms ZCR
@@ -480,7 +413,8 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
     const N_P: usize = 120;
     const TAU_MIN: usize = 8; // floor(4000 / 450)
     const TAU_MAX: usize = 54; // ceil(4000 / 75)
-    let mut u = [0.0f64; N_P];
+    let mut u = [0.0f32; N_P];
+    let mut prefix_e = [0.0f64; N_P + 1];
     let mut voicing = vec![0.0f32; t_len];
 
     for t in 0..t_len {
@@ -491,27 +425,25 @@ pub fn extract_features_from_clean_16k(x: &[f32]) -> AcousticFeatures {
         }
         let center = (t * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
         let win_start = center - ((N_P * DECIM) as isize) / 2;
-        for (i, slot) in u.iter_mut().enumerate() {
+        prefix_e[0] = 0.0;
+        for i in 0..N_P {
             let base = win_start + (i * DECIM) as isize;
-            let acc = (sample_at(base) as f64)
-                + (sample_at(base + 1) as f64)
-                + (sample_at(base + 2) as f64)
-                + (sample_at(base + 3) as f64);
-            *slot = acc * 0.25;
+            let val = 0.25
+                * (sample_at(base)
+                    + sample_at(base + 1)
+                    + sample_at(base + 2)
+                    + sample_at(base + 3));
+            u[i] = val;
+            let vd = val as f64;
+            prefix_e[i + 1] = prefix_e[i] + vd * vd;
         }
+        let total_e = prefix_e[N_P];
         let mut r_max = 0.0f64;
         for tau in TAU_MIN..=TAU_MAX {
             let len = N_P - tau;
-            let mut num = 0.0f64;
-            let mut e1 = 0.0f64;
-            let mut e2 = 0.0f64;
-            for j in 0..len {
-                let a = u[j];
-                let b = u[j + tau];
-                num += a * b;
-                e1 += a * a;
-                e2 += b * b;
-            }
+            let num = crate::fft_pow2::dot_f32_simd(&u[..len], &u[tau..N_P]) as f64;
+            let e1 = prefix_e[len];
+            let e2 = (total_e - prefix_e[tau]).max(0.0);
             let r = num / (e1 * e2 + 1e-12).sqrt();
             if r > r_max {
                 r_max = r;

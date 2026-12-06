@@ -3246,6 +3246,38 @@ export class PluginHost {
     }
   }
 
+  unregisterBuiltinPlugin(pluginId: string): void {
+    if (!builtinRegistry.has(pluginId)) return;
+    builtinRegistry.delete(pluginId);
+    knownRibbonPluginIds.delete(pluginId);
+    disposePluginResources(pluginId);
+    PluginComponentRegistry.unregisterPanelComponent(pluginId);
+    PluginComponentRegistry.unregisterRibbonComponent(pluginId);
+    usePluginStore.setState((s) => {
+      if (!s.plugins[pluginId]) return s;
+      const nextPlugins = { ...s.plugins };
+      delete nextPlugins[pluginId];
+      const nextOrder = s.pluginOrder.filter((id) => id !== pluginId);
+      const nextEnabled = s.enabledIds.filter((id) => id !== pluginId);
+      const nextPinned = s.pinnedIds.filter((id) => id !== pluginId);
+      const nextRibbonTabIds = s.ribbonTabIds.filter((id) => id !== pluginId);
+      const nextActive = s.activePluginId === pluginId ? null : s.activePluginId;
+      const nextSettings =
+        s.inPlaceSettingsPluginId === pluginId ? null : s.inPlaceSettingsPluginId;
+      const nextState = {
+        plugins: nextPlugins,
+        pluginOrder: nextOrder,
+        enabledIds: nextEnabled,
+        pinnedIds: nextPinned,
+        ribbonTabIds: nextRibbonTabIds,
+        activePluginId: nextActive,
+        inPlaceSettingsPluginId: nextSettings
+      };
+      persistCurrentPrefs(nextState);
+      return nextState;
+    });
+  }
+
   registerPanelComponent(pluginId: string, component: PluginPanelComponent): void {
     PluginComponentRegistry.registerPanelComponent(pluginId, component);
   }

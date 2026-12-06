@@ -99,6 +99,7 @@ import {
   useEditorStore,
   type SidebarTab
 } from '../store/useEditorStore';
+import { getPlaybackClock, subscribePlaybackClock } from '../store/playbackClock';
 import { resolveF0RangeOverride } from '../utils/f0Range';
 import {
   resolveSplitSourceText,
@@ -150,7 +151,11 @@ import { SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
 import { FloatingActionBar } from './FloatingActionBar';
 import { IpaImePopover, IpaModePill } from './IpaImePopover';
 import { isIpaRelatedElement, useIpaIme } from './useIpaIme';
-import { AcousticMicroLoupe, type MicroLoupeAnchor } from './AcousticMicroLoupe';
+import {
+  AcousticMicroLoupe,
+  type AcousticMicroLoupeHandle,
+  type MicroLoupeAnchor
+} from './AcousticMicroLoupe';
 import { SplitEqualModal, type SplitEqualDialogState } from './SplitEqualModal';
 
 export interface ScoreStageHandle {
@@ -212,6 +217,39 @@ interface ContextMenuItem {
 
 const UNCERTAIN_CUT_THRESHOLD = 0.42;
 const MAX_SPEC_CACHE_ENTRIES = 384;
+
+function quantizeSpectrogramDpr(rawDpr: number): number {
+  if (!Number.isFinite(rawDpr) || rawDpr <= 1.15) return 1.0;
+  if (rawDpr <= 1.72) return 1.5;
+  if (rawDpr <= 2.45) return 2.0;
+  return 3.0;
+}
+
+function createRafDragCoalescer(run: (x: number, y: number) => void): {
+  schedule: (x: number, y: number) => void;
+  cancel: () => void;
+} {
+  let rafId: number | null = null;
+  let pendingX = 0;
+  let pendingY = 0;
+  return {
+    schedule(x: number, y: number) {
+      pendingX = x;
+      pendingY = y;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        run(pendingX, pendingY);
+      });
+    },
+    cancel() {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    }
+  };
+}
 
 const PLAYHEAD_SVG_STATIC_STYLE: React.CSSProperties = {
   position: 'absolute',
@@ -1124,9 +1162,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const hiddenTierIndices = useEditorStore((s) => s.hiddenTierIndices);
     const playRange = useEditorStore((s) => s.playRange);
     const setPlayRange = useEditorStore((s) => s.setPlayRange);
-    const currentTimeRef = useRef<number>(useEditorStore.getState().currentTime);
+    const currentTimeRef = useRef<number>(getPlaybackClock().currentTime);
     const setPlaybackTime = useEditorStore((s) => s.setPlaybackTime);
-    const showPlayheadRef = useRef<boolean>(useEditorStore.getState().showPlayhead);
+    const showPlayheadRef = useRef<boolean>(getPlaybackClock().showPlayhead);
     const playingRef = useRef<boolean>(useEditorStore.getState().playing);
     const loop = useEditorStore((s) => s.loop);
     const setLoop = useEditorStore((s) => s.setLoop);
@@ -1332,10 +1370,33 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const [stageW, setStageW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1200));
     const [stageH, setStageH] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 800));
     const [trigraphTick, setTrigraphTick] = useState(0);
-    const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
+    // Ref-driven drag overlays: 0 React re-renders per pointermove pixel during drag!
+    const dragPreviewRef = useRef<DragPreviewState | null>(null);
+    const intervalDragPreviewRef = useRef<IntervalDragPreviewState | null>(null);
+    const loupeRef = useRef<AcousticMicroLoupeHandle>(null);
+    const showMicroLoupeRef = useRef<boolean>(showMicroLoupe);
+    showMicroLoupeRef.current = showMicroLoupe;
+    const [hasDragPreview, setHasDragPreview] = useState(false);
     const [scrubPreviewing, setScrubPreviewing] = useState(false);
-    const [intervalDragPreview, setIntervalDragPreview] = useState<IntervalDragPreviewState | null>(null);
-    const [loupeAnchor, setLoupeAnchor] = useState<MicroLoupeAnchor | null>(null);
+    const [hasIntervalDragPreview, setHasIntervalDragPreview] = useState(false);
+    const flushInteractiveOverlayRef = useRef<() => void>(() => {});
+    const setDragPreview = useCallback((next: DragPreviewState | null) => {
+      const prevActive = dragPreviewRef.current !== null;
+      const nextActive = next !== null;
+      dragPreviewRef.current = next;
+      if (prevActive !== nextActive) setHasDragPreview(nextActive);
+      flushInteractiveOverlayRef.current();
+    }, []);
+    const setIntervalDragPreview = useCallback((next: IntervalDragPreviewState | null) => {
+      const prevActive = intervalDragPreviewRef.current !== null;
+      const nextActive = next !== null;
+      intervalDragPreviewRef.current = next;
+      if (prevActive !== nextActive) setHasIntervalDragPreview(nextActive);
+      flushInteractiveOverlayRef.current();
+    }, []);
+    const setLoupeAnchor = useCallback((next: MicroLoupeAnchor | null) => {
+      loupeRef.current?.updateAnchor(showMicroLoupeRef.current ? next : null);
+    }, []);
     const [dismissedBlankTabIds, setDismissedBlankTabIds] = useState<Set<string>>(() => new Set());
     const [dismissedNeckBannerSig, setDismissedNeckBannerSig] = useState<string | null>(null);
     const [openSubmenuIdx, setOpenSubmenuIdx] = useState<number | null>(null);
@@ -3350,31 +3411,39 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       []
     );
 
-    // Lightweight 60fps store subscription: updates isolated playhead overlay & auto-follow with ZERO React re-renders
+    // Lightweight 60–120fps isolated playbackClock subscription: ZERO Zustand fanout & ZERO React re-renders!
     useEffect(() => {
-      const init = useEditorStore.getState();
-      currentTimeRef.current = init.currentTime;
-      showPlayheadRef.current = init.showPlayhead;
-      playingRef.current = init.playing;
-      syncPlayheadDom(init.currentTime, init.showPlayhead, init.playRange);
-      const unsub = useEditorStore.subscribe((state, prevState) => {
-        currentTimeRef.current = state.currentTime;
-        showPlayheadRef.current = state.showPlayhead;
-        playingRef.current = state.playing;
-        if (
-          state.currentTime !== prevState.currentTime ||
-          state.showPlayhead !== prevState.showPlayhead ||
-          state.playRange !== prevState.playRange
-        ) {
-          syncPlayheadDom(state.currentTime, state.showPlayhead, state.playRange);
-        }
-        if (state.playing && !prevState.playing) {
-          maybeAutoFollowPlayhead(state.currentTime, true, state.followPlayhead, true);
-        } else if (state.currentTime !== prevState.currentTime && state.playing) {
-          maybeAutoFollowPlayhead(state.currentTime, true, state.followPlayhead, false);
+      const initClock = getPlaybackClock();
+      const initStore = useEditorStore.getState();
+      currentTimeRef.current = initClock.currentTime;
+      showPlayheadRef.current = initClock.showPlayhead;
+      playingRef.current = initStore.playing;
+      syncPlayheadDom(initClock.currentTime, initClock.showPlayhead, initStore.playRange);
+
+      const unsubClock = subscribePlaybackClock((clk, prevClk) => {
+        currentTimeRef.current = clk.currentTime;
+        showPlayheadRef.current = clk.showPlayhead;
+        const st = useEditorStore.getState();
+        syncPlayheadDom(clk.currentTime, clk.showPlayhead, st.playRange);
+        if (clk.currentTime !== prevClk.currentTime && st.playing) {
+          maybeAutoFollowPlayhead(clk.currentTime, true, st.followPlayhead, false);
         }
       });
-      return unsub;
+
+      const unsubStore = useEditorStore.subscribe((state, prevState) => {
+        playingRef.current = state.playing;
+        if (state.playRange !== prevState.playRange) {
+          const clk = getPlaybackClock();
+          syncPlayheadDom(clk.currentTime, clk.showPlayhead, state.playRange);
+        }
+        if (state.playing && !prevState.playing) {
+          maybeAutoFollowPlayhead(getPlaybackClock().currentTime, true, state.followPlayhead, true);
+        }
+      });
+      return () => {
+        unsubClock();
+        unsubStore();
+      };
     }, [syncPlayheadDom, maybeAutoFollowPlayhead]);
 
     // Trigger auto-follow check if followPlayhead/layout/canvasScale toggles mid-playback
@@ -3436,7 +3505,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       [f0RangeMode, f0RangeCustom]
     );
 
-    // Render full SVG whenever structural layout changes (decoupled from async spectrogram arrival!)
+    const canvasScaleRef = useRef<number>(canvasScale);
+    canvasScaleRef.current = canvasScale;
+    const prevSpecCanvasScaleRef = useRef<number>(canvasScale);
+
+    // Render full SVG whenever structural layout changes (decoupled from canvasScale zoom & async spectrogram arrival!)
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
@@ -3445,7 +3518,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       // Synchronously hydrate any already-cached band spectrograms to avoid blank flashes on structural edits
       const initialSpecUrls = new Map<number, string>();
       if (analysis && showSpectrogram && audioName) {
-        const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
+        const dpr = quantizeSpectrogramDpr(
+          (window.devicePixelRatio || 1) * Math.max(1, canvasScaleRef.current)
+        );
         for (const band of layout.bands) {
           if (band.specH <= 0) continue;
           const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
@@ -3474,8 +3549,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         playRange,
         currentTime: currentTimeRef.current,
         showPlayhead: false,
-        dragPreview,
-        intervalDragPreview,
+        dragPreview: dragPreviewRef.current,
+        intervalDragPreview: intervalDragPreviewRef.current,
         screenSpecUrls: initialSpecUrls,
         styleDoc,
         showStyleLegendPreview: styleDoc.showLegendInExport,
@@ -3491,7 +3566,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       // Force playhead overlay geometry refresh after layout changes
       lastPlayheadBandKeyRef.current = '';
-      syncPlayheadDom(currentTimeRef.current, st.showPlayhead, st.playRange);
+      syncPlayheadDom(currentTimeRef.current, showPlayheadRef.current, st.playRange);
     }, [
       tg,
       layout,
@@ -3504,13 +3579,20 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       mode,
       styleDoc,
       showSpectrogram,
-      canvasScale,
       syncPlayheadDom
     ]);
+
+    // Quantized DPR bucket (1.0 / 1.5 / 2.0 / 3.0) so smooth Ctrl+Wheel zoom doesn't bust specCache on every 0.01 step
+    const quantizedSpecDpr = quantizeSpectrogramDpr(
+      (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1) * Math.max(1, canvasScale)
+    );
 
     // Progressively render band spectrograms via Rust tg-dsp, prioritizing visible viewport bands first
     // and patching <image data-spec-band="..."> href in-place with ZERO full-SVG rebuilds!
     useEffect(() => {
+      const scaleOnlyChange = prevSpecCanvasScaleRef.current !== canvasScale;
+      prevSpecCanvasScaleRef.current = canvasScale;
+
       if (!analysis || !showSpectrogram || !audioName) {
         specUrlsRef.current = new Map();
         for (const imgEl of specImgMapRef.current.values()) {
@@ -3520,7 +3602,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         return;
       }
       let cancelled = false;
-      const dpr = Math.min(3, (window.devicePixelRatio || 1) * Math.max(1, canvasScale));
+      let debounceTimer: number | null = null;
+      const dpr = quantizedSpecDpr;
       const bridge = getPlatformBridge();
       const cacheLimit = Math.min(512, Math.max(MAX_SPEC_CACHE_ENTRIES, layout.bands.length * 2));
 
@@ -3533,95 +3616,106 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
       };
 
-      const missing: Array<{ band: BandLayout; key: string; bandDpr: number }> = [];
-      for (const band of layout.bands) {
-        if (band.specH <= 0) continue;
-        const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
-        const bandDpr = Math.min(dpr, maxBandDpr);
-        const bandDprKey = bandDpr.toFixed(2);
-        const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
-        const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
-        const cached = specCacheRef.current.get(key);
-        if (cached) {
-          // Refresh LRU order on cache hit & patch DOM synchronously if needed
-          specCacheRef.current.delete(key);
-          specCacheRef.current.set(key, cached);
-          patchBandImage(band.bandIndex, cached);
-        } else {
-          missing.push({ band, key, bandDpr });
-        }
-      }
-
-      if (missing.length === 0) return;
-
-      // Prioritize bands nearest to the current viewport scroll center so visible audio renders immediately
-      const stageEl = stageRef.current;
-      const sheetEl = sheetRef.current;
-      let viewportCenterY = 0;
-      if (stageEl && sheetEl) {
-        const zStage = getElementRectScale(stageEl);
-        const zSheet = getElementRectScale(sheetEl);
-        const ratio = zSheet > 0 ? zStage / zSheet : 1;
-        viewportCenterY = (stageEl.scrollTop + stageEl.clientHeight * 0.5) * ratio;
-      }
-      missing.sort((a, b) => {
-        const ay = (a.band.specY + a.band.specH * 0.5) - viewportCenterY;
-        const by = (b.band.specY + b.band.specH * 0.5) - viewportCenterY;
-        return Math.abs(ay) - Math.abs(by);
-      });
-
-      (async () => {
-        for (let i = 0; i < missing.length; i++) {
-          if (cancelled) return;
-          const { band, key, bandDpr } = missing[i];
-          const segs = band.linearSegs.map((s) => ({
-            x0: s.x0,
-            x1: s.x1,
-            t0: s.t0,
-            t1: s.t1,
-            collapsed: s.collapsed
-          }));
-          const rgbaRes = await bridge.renderSpectrogramRgba(
-            analysis.sessionId,
-            segs,
-            band.originX,
-            band.bandContentW,
-            band.specH,
-            maxFreq,
-            bandDpr,
-            52,
-            'warm'
-          );
-          if (cancelled) return;
-          const url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
-          if (url) {
-            if (specCacheRef.current.has(key)) {
-              specCacheRef.current.delete(key);
-            }
-            specCacheRef.current.set(key, url);
-            while (specCacheRef.current.size > cacheLimit) {
-              const oldestKey = specCacheRef.current.keys().next().value;
-              if (oldestKey === undefined) break;
-              specCacheRef.current.delete(oldestKey);
-            }
-            patchBandImage(band.bandIndex, url);
+      const startRender = () => {
+        if (cancelled) return;
+        const missing: Array<{ band: BandLayout; key: string; bandDpr: number }> = [];
+        for (const band of layout.bands) {
+          if (band.specH <= 0) continue;
+          const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
+          const bandDpr = Math.min(dpr, maxBandDpr);
+          const bandDprKey = bandDpr.toFixed(2);
+          const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
+          const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
+          const cached = specCacheRef.current.get(key);
+          if (cached) {
+            // Refresh LRU order on cache hit & patch DOM synchronously if needed
+            specCacheRef.current.delete(key);
+            specCacheRef.current.set(key, cached);
+            patchBandImage(band.bandIndex, cached);
+          } else {
+            missing.push({ band, key, bandDpr });
           }
-          // Yield to UI / 60fps playhead frames between off-screen spectrogram bands
-          if (i + 1 < missing.length) {
-            await new Promise<void>((resolve) =>
-              window.setTimeout(resolve, playingRef.current ? 16 : 0)
+        }
+
+        if (missing.length === 0) return;
+
+        // Prioritize bands nearest to the current viewport scroll center so visible audio renders immediately
+        const stageEl = stageRef.current;
+        const sheetEl = sheetRef.current;
+        let viewportCenterY = 0;
+        if (stageEl && sheetEl) {
+          const zStage = getElementRectScale(stageEl);
+          const zSheet = getElementRectScale(sheetEl);
+          const ratio = zSheet > 0 ? zStage / zSheet : 1;
+          viewportCenterY = (stageEl.scrollTop + stageEl.clientHeight * 0.5) * ratio;
+        }
+        missing.sort((a, b) => {
+          const ay = (a.band.specY + a.band.specH * 0.5) - viewportCenterY;
+          const by = (b.band.specY + b.band.specH * 0.5) - viewportCenterY;
+          return Math.abs(ay) - Math.abs(by);
+        });
+
+        void (async () => {
+          for (let i = 0; i < missing.length; i++) {
+            if (cancelled) return;
+            const { band, key, bandDpr } = missing[i];
+            const segs = band.linearSegs.map((s) => ({
+              x0: s.x0,
+              x1: s.x1,
+              t0: s.t0,
+              t1: s.t1,
+              collapsed: s.collapsed
+            }));
+            const rgbaRes = await bridge.renderSpectrogramRgba(
+              analysis.sessionId,
+              segs,
+              band.originX,
+              band.bandContentW,
+              band.specH,
+              maxFreq,
+              bandDpr,
+              52,
+              'warm'
             );
+            if (cancelled) return;
+            const url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
+            if (url) {
+              if (specCacheRef.current.has(key)) {
+                specCacheRef.current.delete(key);
+              }
+              specCacheRef.current.set(key, url);
+              while (specCacheRef.current.size > cacheLimit) {
+                const oldestKey = specCacheRef.current.keys().next().value;
+                if (oldestKey === undefined) break;
+                specCacheRef.current.delete(oldestKey);
+              }
+              patchBandImage(band.bandIndex, url);
+            }
+            // Yield to UI / 60fps playhead frames between off-screen spectrogram bands
+            if (i + 1 < missing.length) {
+              await new Promise<void>((resolve) =>
+                window.setTimeout(resolve, playingRef.current ? 16 : 0)
+              );
+            }
           }
-        }
-      })();
+        })();
+      };
+
+      if (scaleOnlyChange) {
+        // Debounce zoom DPR upgrades until wheel gesture settles (150ms)
+        debounceTimer = window.setTimeout(startRender, 150);
+      } else {
+        startRender();
+      }
 
       return () => {
         cancelled = true;
+        if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       };
-    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, canvasScale]);
+    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, quantizedSpecDpr]);
 
-    // Fast overlay-only updates for selection, playRange, VAD, and boundary/interval drag (decoupled from 60fps playhead)
-    useEffect(() => {
+    // Fast overlay-only updates for selection, playRange, VAD, and ref-driven boundary/interval drag
+    const flushInteractiveOverlay = useCallback(() => {
       const svg = svgRef.current;
       if (!svg) return;
       const layer = svg.querySelector('#selection-playhead-layer');
@@ -3633,8 +3727,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         playRange,
         currentTime: currentTimeRef.current,
         showPlayhead: false,
-        dragPreview,
-        intervalDragPreview,
+        dragPreview: dragPreviewRef.current,
+        intervalDragPreview: intervalDragPreviewRef.current,
         hasAudio: Boolean(audioName && audioBuffer),
         vadOverlay
       });
@@ -3646,13 +3740,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       selection,
       multiSelection,
       playRange,
-      dragPreview,
-      intervalDragPreview,
       audioName,
       audioBuffer,
       vadOverlay,
       syncPlayheadDom
     ]);
+    flushInteractiveOverlayRef.current = flushInteractiveOverlay;
+
+    useEffect(() => {
+      flushInteractiveOverlay();
+    }, [flushInteractiveOverlay]);
 
     // Cloak underlying SVG text while inline-editing so text never bleeds/doubles behind <textarea>
     useEffect(() => {
@@ -3746,10 +3843,90 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     }, [layout]);
 
     // Smooth Ctrl/Meta + Wheel canvas zoom (synced with StatusBar 50%–200%, X+Y cursor-anchored)
-    // and Alt + Wheel horizontal timeline width stretch/compress (symmetric, never band-trapped)
+    // and rAF-coalesced Alt + Wheel horizontal timeline width stretch/compress
     useEffect(() => {
       const stageEl = stageRef.current;
       if (!stageEl) return;
+
+      let altWheelRaf: number | null = null;
+      let altWheelPending: {
+        dir: -1 | 1;
+        steps: number;
+        relX: number;
+        pointerXInStage: number;
+      } | null = null;
+
+      const flushAltWheel = () => {
+        altWheelRaf = null;
+        const pend = altWheelPending;
+        altWheelPending = null;
+        if (!pend) return;
+        const { dir, steps, relX, pointerXInStage } = pend;
+        const st = useEditorStore.getState();
+        const factor = Math.pow(dir > 0 ? 1.15 : 1 / 1.15, Math.min(4, Math.max(1, steps)));
+        const curStageW = (stageEl.clientWidth || getLogicalViewportSize().width) * (st.uiScale || 1);
+        const sidePad = curStageW < 480 ? 12 : 24;
+        const availW = Math.max(260, Math.round(curStageW - sidePad));
+        const renderedW = st.layout && st.layout.width > 0 ? Math.round(st.layout.width) : availW;
+        const dom = st.viewDomain || { min: st.tg.xmin, max: st.tg.xmax };
+        const dur = Math.max(
+          0.1,
+          (Number.isFinite(dom.max) ? dom.max : 1) - (Number.isFinite(dom.min) ? dom.min : 0)
+        );
+        const maxSingleW = Math.max(4800, Math.min(18000, Math.round(dur * 600)));
+
+        if (st.wrapMode === 'auto') {
+          const curEffW = st.widthAutoFit ? availW : Math.min(st.targetWidth, availW);
+          if (dir > 0) {
+            if (!st.widthAutoFit && curEffW < availW - 4) {
+              const nextW = Math.max(curEffW + 24, Math.round(curEffW * factor));
+              if (nextW >= availW - 4) {
+                setWidthAutoFit(true);
+              } else {
+                setTargetWidth(nextW);
+              }
+            } else {
+              const startW = Math.max(availW, renderedW);
+              const nextW = Math.min(maxSingleW, Math.max(startW + 120, Math.round(startW * factor)));
+              autoSwitchedToSingleRef.current = true;
+              setWrapMode('single');
+              setTargetWidth(nextW);
+            }
+          } else {
+            const nextW = Math.max(280, Math.min(curEffW - 24, Math.round(curEffW * factor)));
+            if (nextW === curEffW && !st.widthAutoFit) return;
+            setTargetWidth(nextW);
+          }
+        } else {
+          if (dir < 0 && !st.widthAutoFit && st.targetWidth < renderedW - 2) {
+            if (autoSwitchedToSingleRef.current) {
+              autoSwitchedToSingleRef.current = false;
+              setWrapMode('auto');
+              pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+            }
+            return;
+          }
+          const baseW = st.widthAutoFit
+            ? renderedW
+            : dir > 0
+              ? Math.max(st.targetWidth, renderedW)
+              : Math.min(st.targetWidth, renderedW);
+          const nextW =
+            dir > 0
+              ? Math.min(maxSingleW, Math.max(baseW + 32, Math.round(baseW * factor)))
+              : Math.max(280, Math.min(baseW - 32, Math.round(baseW * factor)));
+          if (dir < 0 && autoSwitchedToSingleRef.current && nextW <= availW) {
+            autoSwitchedToSingleRef.current = false;
+            setWrapMode('auto');
+            pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+            return;
+          }
+          if (!st.widthAutoFit && nextW === st.targetWidth) return;
+          setTargetWidth(nextW);
+        }
+
+        pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+      };
 
       const onWheel = (e: WheelEvent) => {
         const isCanvasWheel = (e.ctrlKey || e.metaKey) && !e.altKey;
@@ -3793,78 +3970,22 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        // Alt + Wheel: horizontal time-axis width adjustment (always bases on effective targetWidth, never shrunk multi-band layout.width)
         const dir: -1 | 1 = e.deltaY < 0 ? 1 : -1;
-        const factor = dir > 0 ? 1.15 : 1 / 1.15;
-        const curStageW = (stageEl.clientWidth || getLogicalViewportSize().width) * (st.uiScale || 1);
-        const sidePad = curStageW < 480 ? 12 : 24;
-        const availW = Math.max(260, Math.round(curStageW - sidePad));
-        const renderedW = st.layout && st.layout.width > 0 ? Math.round(st.layout.width) : availW;
-        const dom = st.viewDomain || { min: st.tg.xmin, max: st.tg.xmax };
-        const dur = Math.max(
-          0.1,
-          (Number.isFinite(dom.max) ? dom.max : 1) - (Number.isFinite(dom.min) ? dom.min : 0)
-        );
-        const maxSingleW = Math.max(4800, Math.min(18000, Math.round(dur * 600)));
-
-        if (st.wrapMode === 'auto') {
-          const curEffW = st.widthAutoFit ? availW : Math.min(st.targetWidth, availW);
-          if (dir > 0) {
-            if (!st.widthAutoFit && curEffW < availW - 4) {
-              const nextW = Math.max(curEffW + 24, Math.round(curEffW * factor));
-              if (nextW >= availW - 4) {
-                setWidthAutoFit(true);
-              } else {
-                setTargetWidth(nextW);
-              }
-            } else {
-              // Already at full viewport auto-wrap width: unfold cleanly into single-line timeline
-              const startW = Math.max(availW, renderedW);
-              const nextW = Math.min(maxSingleW, Math.max(startW + 120, Math.round(startW * factor)));
-              autoSwitchedToSingleRef.current = true;
-              setWrapMode('single');
-              setTargetWidth(nextW);
-            }
-          } else {
-            const nextW = Math.max(280, Math.min(curEffW - 24, Math.round(curEffW * factor)));
-            if (nextW === curEffW && !st.widthAutoFit) return;
-            setTargetWidth(nextW);
-          }
+        if (altWheelPending && altWheelPending.dir === dir) {
+          altWheelPending.steps += 1;
+          altWheelPending.relX = relX;
+          altWheelPending.pointerXInStage = pointerXInStage;
         } else {
-          // Single-line timeline mode
-          if (dir < 0 && !st.widthAutoFit && st.targetWidth < renderedW - 2) {
-            if (autoSwitchedToSingleRef.current) {
-              autoSwitchedToSingleRef.current = false;
-              setWrapMode('auto');
-              pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
-            }
-            // Already hit readability floor; zooming back in starts from renderedW with zero dead ticks
-            return;
-          }
-          const baseW = st.widthAutoFit
-            ? renderedW
-            : dir > 0
-              ? Math.max(st.targetWidth, renderedW)
-              : Math.min(st.targetWidth, renderedW);
-          const nextW =
-            dir > 0
-              ? Math.min(maxSingleW, Math.max(baseW + 32, Math.round(baseW * factor)))
-              : Math.max(280, Math.min(baseW - 32, Math.round(baseW * factor)));
-          if (dir < 0 && autoSwitchedToSingleRef.current && nextW <= availW) {
-            autoSwitchedToSingleRef.current = false;
-            setWrapMode('auto');
-            pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
-            return;
-          }
-          if (!st.widthAutoFit && nextW === st.targetWidth) return;
-          setTargetWidth(nextW);
+          altWheelPending = { dir, steps: 1, relX, pointerXInStage };
         }
-
-        pendingWidthZoomAnchorRef.current = { relX, pointerXInStage };
+        if (altWheelRaf === null) {
+          altWheelRaf = requestAnimationFrame(flushAltWheel);
+        }
       };
 
       stageEl.addEventListener('wheel', onWheel, { passive: false });
       return () => {
+        if (altWheelRaf !== null) cancelAnimationFrame(altWheelRaf);
         stageEl.removeEventListener('wheel', onWheel);
       };
     }, [setCanvasScale, setWrapMode, setTargetWidth, setWidthAutoFit]);
@@ -7131,8 +7252,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             allowEndpoints: true,
             activeTierIndex: ti,
             playRange: st.playRange,
-            currentTime: st.currentTime,
-            showPlayhead: st.showPlayhead,
+            currentTime: currentTimeRef.current,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: altKey,
             hiddenTierIndices: st.hiddenTierIndices
           });
@@ -7175,8 +7296,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             activeTierIndex: ti,
             slotEdges: !isShiftSplit ? [iv.xmin, iv.xmax] : undefined,
             playRange: st.playRange,
-            currentTime: st.currentTime,
-            showPlayhead: st.showPlayhead,
+            currentTime: currentTimeRef.current,
+            showPlayhead: showPlayheadRef.current,
             bypassAlt: altKey,
             hiddenTierIndices: st.hiddenTierIndices
           });
@@ -7552,6 +7673,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         });
       }
 
+      const moveRaf = createRafDragCoalescer((cx, cy) => {
+        if (dragActive) void updateBoundaryAt(cx, cy);
+      });
       const onMove = (ev: PointerEvent) => {
         if ((ev.buttons & 1) === 0) {
           cleanup(false);
@@ -7560,7 +7684,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
-        void updateBoundaryAt(ev.clientX, ev.clientY);
+        moveRaf.schedule(ev.clientX, ev.clientY);
       };
       const onModKey = (ev: KeyboardEvent) => {
         if (ev.type === 'keydown' && ev.key === 'Escape') {
@@ -7587,6 +7711,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        moveRaf.cancel();
         if (activeDragCancelRef.current === cancelSelf) {
           activeDragCancelRef.current = null;
         }
@@ -7865,6 +7990,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       void updateResizeAt(startClientX, startClientY);
 
+      const moveRaf = createRafDragCoalescer((cx, cy) => {
+        if (dragActive) void updateResizeAt(cx, cy);
+      });
       const onMove = (ev: PointerEvent) => {
         if ((ev.buttons & 1) === 0) {
           cleanup(false);
@@ -7873,7 +8001,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
-        void updateResizeAt(ev.clientX, ev.clientY);
+        moveRaf.schedule(ev.clientX, ev.clientY);
       };
       const onModKey = (ev: KeyboardEvent) => {
         if (ev.type === 'keydown' && ev.key === 'Escape') {
@@ -7900,6 +8028,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        moveRaf.cancel();
         if (activeDragCancelRef.current === cancelSelf) {
           activeDragCancelRef.current = null;
         }
@@ -8155,6 +8284,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       void updateSyncAt(lastClientX, lastClientY);
 
+      const moveRaf = createRafDragCoalescer((cx, cy) => {
+        if (dragActive) void updateSyncAt(cx, cy);
+      });
       const onMove = (ev: PointerEvent) => {
         if ((ev.buttons & 1) === 0) {
           cleanup(false);
@@ -8163,7 +8295,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
-        void updateSyncAt(ev.clientX, ev.clientY);
+        moveRaf.schedule(ev.clientX, ev.clientY);
       };
       const onModKey = (ev: KeyboardEvent) => {
         if (ev.type === 'keydown' && ev.key === 'Escape') {
@@ -8190,6 +8322,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        moveRaf.cancel();
         if (activeDragCancelRef.current === cancelSelf) {
           activeDragCancelRef.current = null;
         }
@@ -8496,6 +8629,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       void updateBlockMoveAt(currentClientX, currentClientY);
 
+      const moveRaf = createRafDragCoalescer((cx, cy) => {
+        if (dragActive) void updateBlockMoveAt(cx, cy);
+      });
       const onMove = (ev: PointerEvent) => {
         if ((ev.buttons & 1) === 0) {
           cleanup(false);
@@ -8504,7 +8640,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         lastClientX = ev.clientX;
         lastClientY = ev.clientY;
         altKeyDownRef.current = ev.altKey;
-        void updateBlockMoveAt(ev.clientX, ev.clientY);
+        moveRaf.schedule(ev.clientX, ev.clientY);
       };
       const onModKey = (ev: KeyboardEvent) => {
         if (ev.type === 'keydown' && ev.key === 'Escape') {
@@ -8531,6 +8667,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       const cleanup = (commit: boolean) => {
         if (!dragActive) return;
         dragActive = false;
+        moveRaf.cancel();
         if (activeDragCancelRef.current === cancelSelf) {
           activeDragCancelRef.current = null;
         }
@@ -8953,6 +9090,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         };
 
+        const moveRaf = createRafDragCoalescer((cx, cy) => {
+          if (dragActive) void updatePointAt(cx, cy);
+        });
         const onMove = (ev: PointerEvent) => {
           if ((ev.buttons & 1) === 0) {
             cleanup(false);
@@ -8969,7 +9109,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             prevBodyCursor = document.body.style.cursor;
             document.body.style.cursor = 'ew-resize';
           }
-          void updatePointAt(ev.clientX, ev.clientY);
+          moveRaf.schedule(ev.clientX, ev.clientY);
         };
         const onModKey = (ev: KeyboardEvent) => {
           if (ev.type === 'keydown' && ev.key === 'Escape') {
@@ -8996,6 +9136,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const cleanup = (commit: boolean) => {
           if (!dragActive) return;
           dragActive = false;
+          moveRaf.cancel();
           if (activeDragCancelRef.current === cancelSelf) {
             activeDragCancelRef.current = null;
           }
@@ -9457,6 +9598,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
           };
 
+          const moveRaf = createRafDragCoalescer((cx, cy) => {
+            if (dragActive) void updateCreateAt(cx, cy);
+          });
           const onMove = (ev: PointerEvent) => {
             if ((ev.buttons & 1) === 0) {
               cleanup(false);
@@ -9473,7 +9617,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               prevBodyCursor = document.body.style.cursor;
               document.body.style.cursor = 'var(--cursor-time-ibeam)';
             }
-            void updateCreateAt(ev.clientX, ev.clientY);
+            moveRaf.schedule(ev.clientX, ev.clientY);
           };
 
           const onModKey = (ev: KeyboardEvent) => {
@@ -9502,6 +9646,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           const cleanup = (commit: boolean) => {
             if (!dragActive) return;
             dragActive = false;
+            moveRaf.cancel();
             if (activeDragCancelRef.current === cancelSelf) {
               activeDragCancelRef.current = null;
             }
@@ -9799,6 +9944,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         };
 
+        const moveRaf = createRafDragCoalescer((cx, cy) => {
+          if (dragActive) void updateMoveAt(cx, cy);
+        });
         const onMove = (ev: PointerEvent) => {
           if ((ev.buttons & 1) === 0) {
             cleanup(false);
@@ -9815,7 +9963,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             prevBodyCursor = document.body.style.cursor;
             document.body.style.cursor = 'grabbing';
           }
-          void updateMoveAt(ev.clientX, ev.clientY);
+          moveRaf.schedule(ev.clientX, ev.clientY);
         };
 
         const onModKey = (ev: KeyboardEvent) => {
@@ -9844,6 +9992,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const cleanup = (commit: boolean) => {
           if (!dragActive) return;
           dragActive = false;
+          moveRaf.cancel();
           if (activeDragCancelRef.current === cancelSelf) {
             activeDragCancelRef.current = null;
           }
@@ -11155,8 +11304,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       !pendingAutoEditTarget &&
       !corpusSwitching &&
       !audioLoading &&
-      (!dragPreview || scrubPreviewing) &&
-      !intervalDragPreview
+      (!hasDragPreview || scrubPreviewing) &&
+      !hasIntervalDragPreview
         ? getSelectionAnchor(layout, selection)
         : null;
     const anchorRect = selectionAnchor?.rect ?? null;
@@ -11879,16 +12028,25 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             }
           }}
         >
-          <div
-            ref={sheetRef}
-            id="sheet"
-            className="sheet"
-            style={
-              Math.abs(canvasScale / (uiScale || 1) - 1) < 0.001
-                ? undefined
-                : { zoom: Number((canvasScale / (uiScale || 1)).toFixed(4)) }
-            }
-          >
+        {(() => {
+          const sheetScale = Number((canvasScale / (uiScale || 1)).toFixed(4));
+          const isScaled = Math.abs(sheetScale - 1) >= 0.001;
+          const sheetNode = (
+            <div
+              ref={sheetRef}
+              id="sheet"
+              className="sheet"
+              style={
+                isScaled
+                  ? {
+                      transform: `scale(${sheetScale})`,
+                      transformOrigin: '0 0',
+                      willChange: 'transform',
+                      width: `${layout.width}px`
+                    }
+                  : undefined
+              }
+            >
             <svg
               ref={svgRef}
               id="score-svg"
@@ -12153,9 +12311,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               </>
             )}
 
-            {/* Live Dual-Scale (±40 ms / ±150 ms) Floating Acoustic Micro-Loupe */}
+            {/* Live Dual-Scale (±40 ms / ±150 ms) Floating Acoustic Micro-Loupe (imperative ref-driven) */}
             <AcousticMicroLoupe
-              anchor={showMicroLoupe ? loupeAnchor : null}
+              ref={loupeRef}
+              anchor={null}
               audioBuffer={audioBuffer}
               audioOffset={audioOffset}
               analysis={analysis}
@@ -12168,6 +12327,23 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               sheetRef={sheetRef}
             />
           </div>
+          );
+          return isScaled ? (
+            <div
+              className="sheet-zoom-sizer"
+              style={{
+                width: `${Math.ceil((layout.width + 2) * sheetScale)}px`,
+                height: `${Math.ceil((svgHeight + 2) * sheetScale)}px`,
+                flexShrink: 0,
+                position: 'relative'
+              }}
+            >
+              {sheetNode}
+            </div>
+          ) : (
+            sheetNode
+          );
+        })()}
 
           {/* Live Rust-Backed Yunlong / Praat Candidate Popover */}
           <IpaImePopover ime={ipaIme} />

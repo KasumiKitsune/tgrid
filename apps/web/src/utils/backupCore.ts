@@ -1,6 +1,6 @@
 export const BACKUP_SCHEMA_VERSION = 1;
 export const BACKUP_APP_ID = 'tgrid';
-export const BACKUP_APP_VERSION = '0.2.1';
+export const BACKUP_APP_VERSION = '0.3.0';
 export const MANDARIN_PLUGIN_ID = 'tgrid.mandarin-pinyin-ipa';
 
 const PLUGIN_PREFS_KEY = 'tg_plugins_prefs_v1';

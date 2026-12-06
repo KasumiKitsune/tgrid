@@ -125,12 +125,9 @@ fn register_unique_entry_name(
     Ok(())
 }
 
-/// Fallible pure-Rust PKWARE ZIP archive builder (DEFLATE level 6 for compressible files,
-/// STORE for already-compressed media/archive formats, UTF-8 EFS flag 0x0800 for non-ASCII names).
-///
-/// Validates all entry paths against Zip Slip traversal, rejects duplicate normalized entry names,
-/// and uses checked integer conversions so oversized archives or names fail explicitly.
-pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreError> {
+/// Fallible pure-Rust PKWARE ZIP archive builder taking borrowed `(name, data)` slices
+/// to avoid cloning entry payload buffers across FFI/WASM boundaries.
+pub fn try_build_zip_store_slices<'a>(entries: &[(&'a str, &'a [u8])]) -> Result<Vec<u8>, CoreError> {
     let _count = u16::try_from(entries.len()).map_err(|_| {
         CoreError::InvalidArgument(format!(
             "ZIP entry count {} exceeds 16-bit limit {}",
@@ -144,27 +141,27 @@ pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreErr
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let mut seen_names: HashSet<String> = HashSet::with_capacity(entries.len());
 
-    for ent in entries {
-        let safe_name = sanitize_zip_entry_name(&ent.name)?;
+    for &(name, data) in entries {
+        let safe_name = sanitize_zip_entry_name(name)?;
         register_unique_entry_name(&mut seen_names, &safe_name, false)?;
 
         let _name_len = u16::try_from(safe_name.len()).map_err(|_| {
             CoreError::InvalidArgument(format!(
                 "ZIP entry name '{}' byte length {} exceeds u16::MAX",
-                ent.name,
+                name,
                 safe_name.len()
             ))
         })?;
-        let _data_len = u32::try_from(ent.data.len()).map_err(|_| {
+        let _data_len = u32::try_from(data.len()).map_err(|_| {
             CoreError::InvalidArgument(format!(
                 "ZIP entry '{}' size {} exceeds u32::MAX",
-                ent.name,
-                ent.data.len()
+                name,
+                data.len()
             ))
         })?;
 
         let base_opts = SimpleFileOptions::default().last_modified_time(fixed_time);
-        if safe_name.ends_with('/') && ent.data.is_empty() {
+        if safe_name.ends_with('/') && data.is_empty() {
             writer
                 .add_directory(&safe_name, base_opts)
                 .map_err(|e| CoreError::Serialize(format!("ZIP add_directory failed: {e}")))?;
@@ -181,7 +178,7 @@ pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreErr
                 .start_file(&safe_name, opts)
                 .map_err(|e| CoreError::Serialize(format!("ZIP start_file failed: {e}")))?;
             writer
-                .write_all(&ent.data)
+                .write_all(data)
                 .map_err(|e| CoreError::Serialize(format!("ZIP write failed: {e}")))?;
         }
     }
@@ -190,6 +187,19 @@ pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreErr
         .finish()
         .map_err(|e| CoreError::Serialize(format!("ZIP finish failed: {e}")))?;
     Ok(cursor.into_inner())
+}
+
+/// Fallible pure-Rust PKWARE ZIP archive builder (DEFLATE level 6 for compressible files,
+/// STORE for already-compressed media/archive formats, UTF-8 EFS flag 0x0800 for non-ASCII names).
+///
+/// Validates all entry paths against Zip Slip traversal, rejects duplicate normalized entry names,
+/// and uses checked integer conversions so oversized archives or names fail explicitly.
+pub fn try_build_zip_store(entries: &[ZipEntryInput]) -> Result<Vec<u8>, CoreError> {
+    let slices: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|ent| (ent.name.as_str(), ent.data.as_slice()))
+        .collect();
+    try_build_zip_store_slices(&slices)
 }
 
 /// Pure-Rust PKWARE ZIP archive builder.

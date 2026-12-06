@@ -1,9 +1,10 @@
 use crate::nn::features::{
-    fft_radix2_inplace, resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE, HOP_SAMPLES,
+    hann_window_400, resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE, HOP_SAMPLES,
     N_FFT, SUB_HOP_SAMPLES, WIN_SAMPLES,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
+use std::sync::OnceLock;
 
 pub const NUM_MEL_BANDS_V2: usize = 32;
 pub const FEATURE_DIM_V2: usize = 48;
@@ -184,63 +185,66 @@ fn mel_to_hz_htk(mel: f64) -> f64 {
 /// 32-band Mel filterbank over 60–7800 Hz with denser resolution in 2000–7800 Hz
 /// (14 bands in 60..2000 Hz, 18 bands in 2000..7800 Hz), area-normalized per triangle
 /// and pre-emphasized with 0.97 power gain.
-fn build_mel_bank_32() -> Vec<Vec<(usize, f64)>> {
-    let half = N_FFT / 2;
-    let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
+fn mel_bank_32() -> &'static [Vec<(usize, f64)>] {
+    static BANK: OnceLock<Vec<Vec<(usize, f64)>>> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let half = N_FFT / 2;
+        let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-    let mut g_pre = vec![0.0f64; half + 1];
-    for (k, g) in g_pre.iter_mut().enumerate() {
-        *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
-    }
+        let mut g_pre = vec![0.0f64; half + 1];
+        for (k, g) in g_pre.iter_mut().enumerate() {
+            *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
+        }
 
-    let mel_60 = hz_to_mel_htk(60.0);
-    let mel_2000 = hz_to_mel_htk(2000.0);
-    let mel_7800 = hz_to_mel_htk(7800.0);
+        let mel_60 = hz_to_mel_htk(60.0);
+        let mel_2000 = hz_to_mel_htk(2000.0);
+        let mel_7800 = hz_to_mel_htk(7800.0);
 
-    let mut hz_pts = [0.0f64; NUM_MEL_BANDS_V2 + 2];
-    for i in 0..=14 {
-        let mel = mel_60 + (mel_2000 - mel_60) * (i as f64) / 14.0;
-        hz_pts[i] = mel_to_hz_htk(mel);
-    }
-    for j in 1..=19 {
-        let mel = mel_2000 + (mel_7800 - mel_2000) * (j as f64) / 19.0;
-        hz_pts[14 + j] = mel_to_hz_htk(mel);
-    }
+        let mut hz_pts = [0.0f64; NUM_MEL_BANDS_V2 + 2];
+        for i in 0..=14 {
+            let mel = mel_60 + (mel_2000 - mel_60) * (i as f64) / 14.0;
+            hz_pts[i] = mel_to_hz_htk(mel);
+        }
+        for j in 1..=19 {
+            let mel = mel_2000 + (mel_7800 - mel_2000) * (j as f64) / 19.0;
+            hz_pts[14 + j] = mel_to_hz_htk(mel);
+        }
 
-    let mut bank = Vec::with_capacity(NUM_MEL_BANDS_V2);
-    for b in 0..NUM_MEL_BANDS_V2 {
-        let f_l = hz_pts[b];
-        let f_c = hz_pts[b + 1];
-        let f_r = hz_pts[b + 2];
-        let mut raw_weights = Vec::new();
-        let mut w_sum = 0.0f64;
-        for k in 0..=half {
-            let f = (k as f64) * df;
-            let w = if f >= f_l && f <= f_c {
-                (f - f_l) / (f_c - f_l).max(1e-9)
-            } else if f > f_c && f <= f_r {
-                (f_r - f) / (f_r - f_c).max(1e-9)
+        let mut bank = Vec::with_capacity(NUM_MEL_BANDS_V2);
+        for b in 0..NUM_MEL_BANDS_V2 {
+            let f_l = hz_pts[b];
+            let f_c = hz_pts[b + 1];
+            let f_r = hz_pts[b + 2];
+            let mut raw_weights = Vec::new();
+            let mut w_sum = 0.0f64;
+            for k in 0..=half {
+                let f = (k as f64) * df;
+                let w = if f >= f_l && f <= f_c {
+                    (f - f_l) / (f_c - f_l).max(1e-9)
+                } else if f > f_c && f <= f_r {
+                    (f_r - f) / (f_r - f_c).max(1e-9)
+                } else {
+                    0.0
+                };
+                if w > 0.0 {
+                    raw_weights.push((k, w));
+                    w_sum += w;
+                }
+            }
+            let mut weights = Vec::new();
+            if w_sum > 0.0 {
+                let inv_sum = 1.0 / w_sum;
+                for (k, w) in raw_weights {
+                    weights.push((k, w * inv_sum * g_pre[k]));
+                }
             } else {
-                0.0
-            };
-            if w > 0.0 {
-                raw_weights.push((k, w));
-                w_sum += w;
+                let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
+                weights.push((k_nearest, g_pre[k_nearest]));
             }
+            bank.push(weights);
         }
-        let mut weights = Vec::new();
-        if w_sum > 0.0 {
-            let inv_sum = 1.0 / w_sum;
-            for (k, w) in raw_weights {
-                weights.push((k, w * inv_sum * g_pre[k]));
-            }
-        } else {
-            let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
-            weights.push((k_nearest, g_pre[k_nearest]));
-        }
-        bank.push(weights);
-    }
-    bank
+        bank
+    })
 }
 
 fn build_anchor_indices(t_len: usize) -> Vec<usize> {
@@ -363,17 +367,9 @@ pub fn extract_features_v2_from_clean_16k(
     let half_fft = N_FFT / 2;
     let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-    // Periodic 25 ms Hann window (400 samples)
-    let mut hann = [0.0f32; WIN_SAMPLES];
-    let mut s_h = 0.0f64;
-    for (i, h) in hann.iter_mut().enumerate() {
-        let v = 0.5 - 0.5 * (TAU * (i as f64) / (WIN_SAMPLES as f64)).cos();
-        *h = v as f32;
-        s_h += v * v;
-    }
-    let power_norm = 1.0 / ((N_FFT as f64) * s_h);
-
-    let mel_bank = build_mel_bank_32();
+    let (hann, power_norm) = hann_window_400();
+    let power_norm = *power_norm;
+    let mel_bank = mel_bank_32();
     let tot_bins: Vec<(usize, f64)> = (0..=half_fft)
         .filter_map(|k| {
             let f = (k as f64) * df;
@@ -414,9 +410,8 @@ pub fn extract_features_v2_from_clean_16k(
         }
     };
 
-    // Dual-real packed radix-2 FFT
-    let mut fft_re = [0.0f32; N_FFT];
-    let mut fft_im = [0.0f32; N_FFT];
+    let mut fft_re = [0.0f64; N_FFT];
+    let mut fft_im = [0.0f64; N_FFT];
     let mut p_even = [0.0f64; N_FFT / 2 + 1];
     let mut p_odd = [0.0f64; N_FFT / 2 + 1];
 
@@ -429,30 +424,30 @@ pub fn extract_features_v2_from_clean_16k(
         let c0 = (pair_start * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
         let s0 = c0 - (WIN_SAMPLES as isize) / 2;
         for j in 0..WIN_SAMPLES {
-            fft_re[j] = sample_at(s0 + j as isize) * hann[j];
+            fft_re[j] = (sample_at(s0 + j as isize) * hann[j]) as f64;
         }
 
         if has_odd {
             let c1 = ((pair_start + 1) * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
             let s1 = c1 - (WIN_SAMPLES as isize) / 2;
             for j in 0..WIN_SAMPLES {
-                fft_im[j] = sample_at(s1 + j as isize) * hann[j];
+                fft_im[j] = (sample_at(s1 + j as isize) * hann[j]) as f64;
             }
         }
 
-        fft_radix2_inplace(&mut fft_re, &mut fft_im);
+        crate::fft_pow2::fft_f64_in_place(&mut fft_re, &mut fft_im, false);
 
-        p_even[0] = (fft_re[0] as f64).powi(2) * power_norm;
-        p_odd[0] = (fft_im[0] as f64).powi(2) * power_norm;
-        p_even[half_fft] = (fft_re[half_fft] as f64).powi(2) * power_norm;
-        p_odd[half_fft] = (fft_im[half_fft] as f64).powi(2) * power_norm;
+        p_even[0] = fft_re[0] * fft_re[0] * power_norm;
+        p_odd[0] = fft_im[0] * fft_im[0] * power_norm;
+        p_even[half_fft] = fft_re[half_fft] * fft_re[half_fft] * power_norm;
+        p_odd[half_fft] = fft_im[half_fft] * fft_im[half_fft] * power_norm;
 
         for kb in 1..half_fft {
             let kp = N_FFT - kb;
-            let rk = fft_re[kb] as f64;
-            let ik = fft_im[kb] as f64;
-            let rkp = fft_re[kp] as f64;
-            let ikp = fft_im[kp] as f64;
+            let rk = fft_re[kb];
+            let ik = fft_im[kb];
+            let rkp = fft_re[kp];
+            let ikp = fft_im[kp];
             let a0 = rk + rkp;
             let b0 = ik - ikp;
             p_even[kb] = 0.5 * (a0 * a0 + b0 * b0) * power_norm;
@@ -584,7 +579,8 @@ pub fn extract_features_v2_from_clean_16k(
     const N_P: usize = 120;
     const TAU_MIN: usize = 8; // floor(4000 / 450)
     const TAU_MAX: usize = 54; // ceil(4000 / 75)
-    let mut u = [0.0f64; N_P];
+    let mut u = [0.0f32; N_P];
+    let mut prefix_e = [0.0f64; N_P + 1];
     let mut voicing = vec![0.0f32; t_len];
 
     for t in 0..t_len {
@@ -594,27 +590,25 @@ pub fn extract_features_v2_from_clean_16k(
         }
         let center = (t * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
         let win_start = center - ((N_P * DECIM) as isize) / 2;
-        for (i, slot) in u.iter_mut().enumerate() {
+        prefix_e[0] = 0.0;
+        for i in 0..N_P {
             let base = win_start + (i * DECIM) as isize;
-            let acc = (sample_at(base) as f64)
-                + (sample_at(base + 1) as f64)
-                + (sample_at(base + 2) as f64)
-                + (sample_at(base + 3) as f64);
-            *slot = acc * 0.25;
+            let val = 0.25
+                * (sample_at(base)
+                    + sample_at(base + 1)
+                    + sample_at(base + 2)
+                    + sample_at(base + 3));
+            u[i] = val;
+            let vd = val as f64;
+            prefix_e[i + 1] = prefix_e[i] + vd * vd;
         }
+        let total_e = prefix_e[N_P];
         let mut r_max = 0.0f64;
         for tau in TAU_MIN..=TAU_MAX {
             let len = N_P - tau;
-            let mut num = 0.0f64;
-            let mut e1 = 0.0f64;
-            let mut e2 = 0.0f64;
-            for j in 0..len {
-                let a = u[j];
-                let b = u[j + tau];
-                num += a * b;
-                e1 += a * a;
-                e2 += b * b;
-            }
+            let num = crate::fft_pow2::dot_f32_simd(&u[..len], &u[tau..N_P]) as f64;
+            let e1 = prefix_e[len];
+            let e2 = (total_e - prefix_e[tau]).max(0.0);
             let r = num / (e1 * e2 + 1e-12).sqrt();
             if r > r_max {
                 r_max = r;

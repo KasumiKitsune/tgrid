@@ -3,6 +3,7 @@ use crate::model::{
     TextGridFormat, TextPoint, Tier, TierKind,
 };
 use crate::CoreError;
+use std::fmt::Write as _;
 
 const MAX_INITIAL_CAPACITY: usize = 4096;
 const MAX_COLLECTION_DEPTH: usize = 32;
@@ -36,6 +37,17 @@ pub(crate) fn is_praat_space(ch: char) -> bool {
     )
 }
 
+#[inline]
+fn push_praat_double(out: &mut String, val: f64) {
+    if !val.is_finite() {
+        out.push_str("--undefined--");
+    } else if val == 0.0 {
+        out.push('0');
+    } else {
+        let _ = write!(out, "{val}");
+    }
+}
+
 pub fn format_praat_double(val: f64) -> String {
     if !val.is_finite() {
         return "--undefined--".to_string();
@@ -46,17 +58,26 @@ pub fn format_praat_double(val: f64) -> String {
     val.to_string()
 }
 
-pub fn escape_praat_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+#[inline]
+fn push_praat_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
+    if !s.as_bytes().contains(&b'"') {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
         }
     }
     out.push('"');
+}
+
+pub fn escape_praat_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    push_praat_str(&mut out, s);
     out
 }
 
@@ -212,6 +233,9 @@ fn decode_legacy_8bit_detailed(bytes: &[u8]) -> (String, String, f32, bool) {
 }
 
 fn normalize_crlf(s: &str) -> String {
+    if !s.as_bytes().contains(&b'\r') {
+        return s.to_string();
+    }
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1168,6 +1192,15 @@ pub(crate) fn insert_sorted_interval(list: &mut Vec<Interval>, item: Interval) {
         list.push(item);
         return;
     }
+    if let Some(last) = list.last() {
+        if cmp_interval_key(last, &item) != std::cmp::Ordering::Greater {
+            list.push(item);
+            return;
+        }
+    } else {
+        list.push(item);
+        return;
+    }
     let pos = list.partition_point(|cur| cmp_interval_key(cur, &item) != std::cmp::Ordering::Greater);
     list.insert(pos, item);
 }
@@ -1178,6 +1211,21 @@ where
 {
     let k = key_fn(&item);
     if !k.is_finite() {
+        list.push(item);
+        return;
+    }
+    if let Some(last) = list.last() {
+        let lk = key_fn(last);
+        if lk.is_finite() {
+            if k > lk {
+                list.push(item);
+                return;
+            }
+            if k == lk {
+                return;
+            }
+        }
+    } else {
         list.push(item);
         return;
     }
@@ -1200,6 +1248,35 @@ where
     list.insert(lo, item);
 }
 
+fn finalize_sorted_intervals(list: &mut Vec<Interval>, sorted: bool) {
+    if !sorted {
+        list.sort_by(cmp_interval_key);
+    }
+}
+
+fn finalize_sorted_unique_points(list: &mut Vec<TextPoint>, sorted_unique: bool) {
+    if !sorted_unique {
+        list.sort_by(|a, b| match (a.number.is_finite(), b.number.is_finite()) {
+            (true, true) => a.number.total_cmp(&b.number),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        });
+        let mut write_idx = 0usize;
+        for read_idx in 0..list.len() {
+            let cur_num = list[read_idx].number;
+            if write_idx > 0 && cur_num.is_finite() && list[write_idx - 1].number == cur_num {
+                continue;
+            }
+            if write_idx != read_idx {
+                list.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+        list.truncate(write_idx);
+    }
+}
+
 fn read_interval_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Tier, CoreError> {
     let xmin = sc.read_r64()?;
     let xmax = sc.read_r64()?;
@@ -1209,6 +1286,7 @@ fn read_interval_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Ti
     let raw_size = sc.read_i32()?;
     let size = sc.check_count(raw_size, 5, "IntervalTier size")?;
     let mut intervals = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut sorted = true;
     for _ in 0..size {
         let a = sc.read_r64()?;
         let b = sc.read_r64()?;
@@ -1216,15 +1294,21 @@ fn read_interval_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Ti
             return Err(CoreError::Parse("Interval xmin > xmax".into()));
         }
         let text = sc.read_string()?;
-        insert_sorted_interval(
-            &mut intervals,
-            Interval {
-                xmin: a,
-                xmax: b,
-                text,
-            },
-        );
+        let item = Interval {
+            xmin: a,
+            xmax: b,
+            text,
+        };
+        if sorted {
+            if let Some(prev) = intervals.last() {
+                if cmp_interval_key(prev, &item) == std::cmp::Ordering::Greater {
+                    sorted = false;
+                }
+            }
+        }
+        intervals.push(item);
     }
+    finalize_sorted_intervals(&mut intervals, sorted);
     Ok(Tier {
         kind: TierKind::IntervalTier,
         name,
@@ -1244,12 +1328,28 @@ fn read_text_tier_text(sc: &mut AbcioTextScanner, name: String) -> Result<Tier, 
     }
     let raw_size = sc.read_i32()?;
     let size = sc.check_count(raw_size, 4, "TextTier size")?;
-    let mut points = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut points: Vec<TextPoint> = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut sorted_unique = true;
     for _ in 0..size {
         let number = sc.read_r64()?;
         let mark = sc.read_string()?;
-        insert_sorted_unique(&mut points, TextPoint { number, mark }, |pt| pt.number);
+        if sorted_unique {
+            if let Some(prev) = points.last() {
+                if prev.number.is_finite() && number.is_finite() {
+                    if number == prev.number {
+                        continue;
+                    }
+                    if number < prev.number {
+                        sorted_unique = false;
+                    }
+                } else if !prev.number.is_finite() && number.is_finite() {
+                    sorted_unique = false;
+                }
+            }
+        }
+        points.push(TextPoint { number, mark });
     }
+    finalize_sorted_unique_points(&mut points, sorted_unique);
     Ok(Tier {
         kind: TierKind::TextTier,
         name,
@@ -1531,6 +1631,7 @@ fn read_interval_tier_binary(br: &mut BinaryReader<'_>, name: String) -> Result<
     let raw_size = br.read_i32()?;
     let size = br.check_count(raw_size, 18, "IntervalTier size")?;
     let mut intervals = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut sorted = true;
     for _ in 0..size {
         let a = br.read_r64()?;
         let b = br.read_r64()?;
@@ -1538,15 +1639,21 @@ fn read_interval_tier_binary(br: &mut BinaryReader<'_>, name: String) -> Result<
             return Err(CoreError::Parse("Interval xmin > xmax".into()));
         }
         let text = br.read_w16()?;
-        insert_sorted_interval(
-            &mut intervals,
-            Interval {
-                xmin: a,
-                xmax: b,
-                text,
-            },
-        );
+        let item = Interval {
+            xmin: a,
+            xmax: b,
+            text,
+        };
+        if sorted {
+            if let Some(prev) = intervals.last() {
+                if cmp_interval_key(prev, &item) == std::cmp::Ordering::Greater {
+                    sorted = false;
+                }
+            }
+        }
+        intervals.push(item);
     }
+    finalize_sorted_intervals(&mut intervals, sorted);
     Ok(Tier {
         kind: TierKind::IntervalTier,
         name,
@@ -1566,12 +1673,28 @@ fn read_text_tier_binary(br: &mut BinaryReader<'_>, name: String) -> Result<Tier
     }
     let raw_size = br.read_i32()?;
     let size = br.check_count(raw_size, 10, "TextTier size")?;
-    let mut points = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut points: Vec<TextPoint> = Vec::with_capacity(size.min(MAX_INITIAL_CAPACITY));
+    let mut sorted_unique = true;
     for _ in 0..size {
         let number = br.read_r64()?;
         let mark = br.read_w16()?;
-        insert_sorted_unique(&mut points, TextPoint { number, mark }, |pt| pt.number);
+        if sorted_unique {
+            if let Some(prev) = points.last() {
+                if prev.number.is_finite() && number.is_finite() {
+                    if number == prev.number {
+                        continue;
+                    }
+                    if number < prev.number {
+                        sorted_unique = false;
+                    }
+                } else if !prev.number.is_finite() && number.is_finite() {
+                    sorted_unique = false;
+                }
+            }
+        }
+        points.push(TextPoint { number, mark });
     }
+    finalize_sorted_unique_points(&mut points, sorted_unique);
     Ok(Tier {
         kind: TierKind::TextTier,
         name,
@@ -1889,116 +2012,118 @@ pub fn serialize_textgrid(tg: &TextGrid, format: TextGridFormat) -> Result<Vec<u
     }
 }
 
+fn estimate_long_text_capacity(tg: &TextGrid) -> usize {
+    let mut cap = 256usize;
+    for tier in &tg.tiers {
+        cap = cap.saturating_add(192);
+        cap = cap.saturating_add(tier.intervals.len().saturating_mul(96));
+        cap = cap.saturating_add(tier.points.len().saturating_mul(64));
+    }
+    cap
+}
+
 pub fn serialize_long_text(tg: &TextGrid) -> String {
-    let mut lines = Vec::with_capacity(16 + tg.tiers.len() * 12);
-    lines.push("File type = \"ooTextFile\"".to_string());
-    lines.push("Object class = \"TextGrid\"".to_string());
-    lines.push(String::new());
-    lines.push(format!("xmin = {} ", format_praat_double(tg.xmin)));
-    lines.push(format!("xmax = {} ", format_praat_double(tg.xmax)));
-    lines.push("tiers? <exists> ".to_string());
-    lines.push(format!("size = {} ", tg.tiers.len()));
-    lines.push(if tg.tiers.is_empty() {
-        "item []: (empty)".to_string()
+    let mut out = String::with_capacity(estimate_long_text_capacity(tg));
+    out.push_str("File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\nxmin = ");
+    push_praat_double(&mut out, tg.xmin);
+    out.push_str(" \nxmax = ");
+    push_praat_double(&mut out, tg.xmax);
+    let _ = writeln!(out, " \ntiers? <exists> \nsize = {} ", tg.tiers.len());
+    if tg.tiers.is_empty() {
+        out.push_str("item []: (empty)\n");
     } else {
-        "item []: ".to_string()
-    });
+        out.push_str("item []: \n");
+    }
 
     for (idx, tier) in tg.tiers.iter().enumerate() {
-        lines.push(format!("    item [{}]:", idx + 1));
-        lines.push(format!(
-            "        class = {} ",
-            escape_praat_str(tier.kind.praat_class_name())
-        ));
-        lines.push(format!("        name = {} ", escape_praat_str(&tier.name)));
-        lines.push(format!(
-            "        xmin = {} ",
-            format_praat_double(tier.xmin)
-        ));
-        lines.push(format!(
-            "        xmax = {} ",
-            format_praat_double(tier.xmax)
-        ));
+        let _ = writeln!(out, "    item [{}]:", idx + 1);
+        out.push_str("        class = ");
+        push_praat_str(&mut out, tier.kind.praat_class_name());
+        out.push_str(" \n        name = ");
+        push_praat_str(&mut out, &tier.name);
+        out.push_str(" \n        xmin = ");
+        push_praat_double(&mut out, tier.xmin);
+        out.push_str(" \n        xmax = ");
+        push_praat_double(&mut out, tier.xmax);
+        out.push_str(" \n");
         match tier.kind {
             TierKind::IntervalTier => {
-                lines.push(format!(
-                    "        intervals: size = {} ",
-                    tier.intervals.len()
-                ));
+                let _ = writeln!(out, "        intervals: size = {} ", tier.intervals.len());
                 for (j, iv) in tier.intervals.iter().enumerate() {
-                    lines.push(format!("        intervals [{}]:", j + 1));
-                    lines.push(format!(
-                        "            xmin = {} ",
-                        format_praat_double(iv.xmin)
-                    ));
-                    lines.push(format!(
-                        "            xmax = {} ",
-                        format_praat_double(iv.xmax)
-                    ));
-                    lines.push(format!(
-                        "            text = {} ",
-                        escape_praat_str(&iv.text)
-                    ));
+                    let _ = writeln!(out, "        intervals [{}]:", j + 1);
+                    out.push_str("            xmin = ");
+                    push_praat_double(&mut out, iv.xmin);
+                    out.push_str(" \n            xmax = ");
+                    push_praat_double(&mut out, iv.xmax);
+                    out.push_str(" \n            text = ");
+                    push_praat_str(&mut out, &iv.text);
+                    out.push_str(" \n");
                 }
             }
             TierKind::TextTier => {
-                lines.push(format!("        points: size = {} ", tier.points.len()));
+                let _ = writeln!(out, "        points: size = {} ", tier.points.len());
                 for (j, pt) in tier.points.iter().enumerate() {
-                    lines.push(format!("        points [{}]:", j + 1));
-                    lines.push(format!(
-                        "            number = {} ",
-                        format_praat_double(pt.number)
-                    ));
-                    lines.push(format!(
-                        "            mark = {} ",
-                        escape_praat_str(&pt.mark)
-                    ));
+                    let _ = writeln!(out, "        points [{}]:", j + 1);
+                    out.push_str("            number = ");
+                    push_praat_double(&mut out, pt.number);
+                    out.push_str(" \n            mark = ");
+                    push_praat_str(&mut out, &pt.mark);
+                    out.push_str(" \n");
                 }
             }
         }
     }
 
-    let mut out = lines.join("\n");
-    out.push('\n');
     out
 }
 
 pub fn serialize_short_text(tg: &TextGrid) -> String {
-    let mut lines = Vec::with_capacity(12 + tg.tiers.len() * 10);
-    lines.push("File type = \"ooTextFile\"".to_string());
-    lines.push("Object class = \"TextGrid\"".to_string());
-    lines.push(String::new());
-    lines.push(format_praat_double(tg.xmin));
-    lines.push(format_praat_double(tg.xmax));
-    lines.push("<exists>".to_string());
-    lines.push(tg.tiers.len().to_string());
+    let mut cap = 128usize;
+    for tier in &tg.tiers {
+        cap = cap.saturating_add(64);
+        cap = cap.saturating_add(tier.intervals.len().saturating_mul(32));
+        cap = cap.saturating_add(tier.points.len().saturating_mul(24));
+    }
+    let mut out = String::with_capacity(cap);
+    out.push_str("File type = \"ooTextFile\"\nObject class = \"TextGrid\"\n\n");
+    push_praat_double(&mut out, tg.xmin);
+    out.push('\n');
+    push_praat_double(&mut out, tg.xmax);
+    let _ = writeln!(out, "\n<exists>\n{}", tg.tiers.len());
 
     for tier in &tg.tiers {
-        lines.push(escape_praat_str(tier.kind.praat_class_name()));
-        lines.push(escape_praat_str(&tier.name));
-        lines.push(format_praat_double(tier.xmin));
-        lines.push(format_praat_double(tier.xmax));
+        push_praat_str(&mut out, tier.kind.praat_class_name());
+        out.push('\n');
+        push_praat_str(&mut out, &tier.name);
+        out.push('\n');
+        push_praat_double(&mut out, tier.xmin);
+        out.push('\n');
+        push_praat_double(&mut out, tier.xmax);
+        out.push('\n');
         match tier.kind {
             TierKind::IntervalTier => {
-                lines.push(tier.intervals.len().to_string());
+                let _ = writeln!(out, "{}", tier.intervals.len());
                 for iv in &tier.intervals {
-                    lines.push(format_praat_double(iv.xmin));
-                    lines.push(format_praat_double(iv.xmax));
-                    lines.push(escape_praat_str(&iv.text));
+                    push_praat_double(&mut out, iv.xmin);
+                    out.push('\n');
+                    push_praat_double(&mut out, iv.xmax);
+                    out.push('\n');
+                    push_praat_str(&mut out, &iv.text);
+                    out.push('\n');
                 }
             }
             TierKind::TextTier => {
-                lines.push(tier.points.len().to_string());
+                let _ = writeln!(out, "{}", tier.points.len());
                 for pt in &tier.points {
-                    lines.push(format_praat_double(pt.number));
-                    lines.push(escape_praat_str(&pt.mark));
+                    push_praat_double(&mut out, pt.number);
+                    out.push('\n');
+                    push_praat_str(&mut out, &pt.mark);
+                    out.push('\n');
                 }
             }
         }
     }
 
-    let mut out = lines.join("\n");
-    out.push('\n');
     out
 }
 
@@ -2049,16 +2174,6 @@ pub fn serialize_binary(tg: &TextGrid) -> Result<Vec<u8>, CoreError> {
 }
 
 pub fn serialize_chronological(tg: &TextGrid) -> String {
-    let mut lines = vec![
-        "\"Praat chronological TextGrid text file\"".to_string(),
-        format!(
-            "{} {}   ! Time domain.",
-            format_praat_double(tg.xmin),
-            format_praat_double(tg.xmax)
-        ),
-        format!("{}   ! Number of tiers.", tg.tiers.len()),
-    ];
-
     enum Ev<'a> {
         Iv(&'a Interval),
         Pt(&'a TextPoint),
@@ -2070,15 +2185,31 @@ pub fn serialize_chronological(tg: &TextGrid) -> String {
         ev: Ev<'a>,
     }
 
-    let mut events = Vec::new();
+    let total_events: usize = tg
+        .tiers
+        .iter()
+        .map(|t| match t.kind {
+            TierKind::IntervalTier => t.intervals.len(),
+            TierKind::TextTier => t.points.len(),
+        })
+        .sum();
+    let mut out = String::with_capacity(256 + total_events * 64);
+    out.push_str("\"Praat chronological TextGrid text file\"\n");
+    push_praat_double(&mut out, tg.xmin);
+    out.push(' ');
+    push_praat_double(&mut out, tg.xmax);
+    let _ = write!(out, "   ! Time domain.\n{}   ! Number of tiers.", tg.tiers.len());
+
+    let mut events = Vec::with_capacity(total_events);
     for (idx, tier) in tg.tiers.iter().enumerate() {
-        lines.push(format!(
-            "{} {} {} {}",
-            escape_praat_str(tier.kind.praat_class_name()),
-            escape_praat_str(&tier.name),
-            format_praat_double(tier.xmin),
-            format_praat_double(tier.xmax)
-        ));
+        out.push('\n');
+        push_praat_str(&mut out, tier.kind.praat_class_name());
+        out.push(' ');
+        push_praat_str(&mut out, &tier.name);
+        out.push(' ');
+        push_praat_double(&mut out, tier.xmin);
+        out.push(' ');
+        push_praat_double(&mut out, tier.xmax);
         match tier.kind {
             TierKind::IntervalTier => {
                 for iv in &tier.intervals {
@@ -2113,33 +2244,37 @@ pub fn serialize_chronological(tg: &TextGrid) -> String {
     });
 
     for item in events {
-        lines.push(String::new());
-        let safe_name = item.tier_name.replace(['\r', '\n'], " ");
-        if !safe_name.is_empty() {
-            lines.push(format!("! {safe_name}:"));
+        out.push_str("\n\n");
+        if !item.tier_name.is_empty() {
+            out.push_str("! ");
+            if item.tier_name.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+                for ch in item.tier_name.chars() {
+                    out.push(if ch == '\r' || ch == '\n' { ' ' } else { ch });
+                }
+            } else {
+                out.push_str(item.tier_name);
+            }
+            out.push_str(":\n");
         }
         match item.ev {
             Ev::Iv(iv) => {
-                lines.push(format!(
-                    "{} {} {}",
-                    item.tier_idx + 1,
-                    format_praat_double(iv.xmin),
-                    format_praat_double(iv.xmax)
-                ));
-                lines.push(escape_praat_str(&iv.text));
+                let _ = write!(out, "{} ", item.tier_idx + 1);
+                push_praat_double(&mut out, iv.xmin);
+                out.push(' ');
+                push_praat_double(&mut out, iv.xmax);
+                out.push('\n');
+                push_praat_str(&mut out, &iv.text);
             }
             Ev::Pt(pt) => {
-                lines.push(format!(
-                    "{} {} ",
-                    item.tier_idx + 1,
-                    format_praat_double(pt.number)
-                ));
-                lines.push(escape_praat_str(&pt.mark));
+                let _ = write!(out, "{} ", item.tier_idx + 1);
+                push_praat_double(&mut out, pt.number);
+                out.push_str(" \n");
+                push_praat_str(&mut out, &pt.mark);
             }
         }
     }
 
-    lines.join("\n")
+    out
 }
 
 fn write_sound_body_binary(bw: &mut BinaryWriter, sound: &SoundObject) -> Result<(), CoreError> {
@@ -2223,19 +2358,16 @@ pub fn serialize_collection(
             Ok(bw.into_bytes())
         }
         CollectionFormat::LongText => {
-            let mut lines = vec![
-                "File type = \"ooTextFile\"".to_string(),
-                "Object class = \"Collection\"".to_string(),
-                String::new(),
-                format!("size = {} ", items.len()),
-                if items.is_empty() {
-                    "item []: (empty)".to_string()
-                } else {
-                    "item []: ".to_string()
-                },
-            ];
+            let mut out = String::with_capacity(256 + items.len() * 512);
+            out.push_str("File type = \"ooTextFile\"\nObject class = \"Collection\"\n\n");
+            let _ = writeln!(out, "size = {} ", items.len());
+            if items.is_empty() {
+                out.push_str("item []: (empty)\n");
+            } else {
+                out.push_str("item []: \n");
+            }
             for (idx, item) in items.iter().enumerate() {
-                lines.push(format!("    item [{}]:", idx + 1));
+                let _ = writeln!(out, "    item [{}]:", idx + 1);
                 match item {
                     CollectionItem::Sound(snd) => {
                         let ny = snd.ny.max(snd.channels.len()).max(1);
@@ -2254,104 +2386,99 @@ pub fn serialize_collection(
                         } else {
                             xmin + 0.5 * dx
                         };
-                        lines.push("        class = \"Sound 2\" ".to_string());
-                        lines.push(format!("        name = {} ", escape_praat_str(&snd.name)));
-                        lines.push(format!("        xmin = {} ", format_praat_double(xmin)));
-                        lines.push(format!("        xmax = {} ", format_praat_double(xmax)));
-                        lines.push(format!("        nx = {nx} "));
-                        lines.push(format!("        dx = {} ", format_praat_double(dx)));
-                        lines.push(format!("        x1 = {} ", format_praat_double(x1)));
-                        lines.push("        ymin = 1 ".to_string());
-                        lines.push(format!("        ymax = {ny} "));
-                        lines.push(format!("        ny = {ny} "));
-                        lines.push("        dy = 1 ".to_string());
-                        lines.push("        y1 = 1 ".to_string());
-                        lines.push("        z [] []: ".to_string());
+                        out.push_str("        class = \"Sound 2\" \n        name = ");
+                        push_praat_str(&mut out, &snd.name);
+                        out.push_str(" \n        xmin = ");
+                        push_praat_double(&mut out, xmin);
+                        out.push_str(" \n        xmax = ");
+                        push_praat_double(&mut out, xmax);
+                        let _ = write!(out, " \n        nx = {nx} \n        dx = ");
+                        push_praat_double(&mut out, dx);
+                        out.push_str(" \n        x1 = ");
+                        push_praat_double(&mut out, x1);
+                        let _ = writeln!(
+                            out,
+                            " \n        ymin = 1 \n        ymax = {ny} \n        ny = {ny} \n        dy = 1 \n        y1 = 1 \n        z [] []: "
+                        );
                         for ch in 0..ny {
-                            lines.push(format!("            z [{}] []:", ch + 1));
+                            let _ = writeln!(out, "            z [{}] []:", ch + 1);
                             let samples = snd.channels.get(ch);
                             for i in 0..nx {
                                 let v = samples.and_then(|s| s.get(i)).copied().unwrap_or(0.0)
                                     as f64;
-                                lines.push(format!(
-                                    "                z [{}] [{}] = {} ",
-                                    ch + 1,
-                                    i + 1,
-                                    format_praat_double(v)
-                                ));
+                                let _ = write!(out, "                z [{}] [{}] = ", ch + 1, i + 1);
+                                push_praat_double(&mut out, v);
+                                out.push_str(" \n");
                             }
                         }
                     }
                     CollectionItem::TextGrid(tg) => {
-                        lines.push("        class = \"TextGrid\" ".to_string());
-                        lines.push(format!("        name = {} ", escape_praat_str(&tg.name)));
-                        lines.push(format!("        xmin = {} ", format_praat_double(tg.xmin)));
-                        lines.push(format!("        xmax = {} ", format_praat_double(tg.xmax)));
-                        lines.push("        tiers? <exists> ".to_string());
-                        lines.push(format!("        size = {} ", tg.tiers.len()));
-                        lines.push(if tg.tiers.is_empty() {
-                            "        item []: (empty)".to_string()
+                        out.push_str("        class = \"TextGrid\" \n        name = ");
+                        push_praat_str(&mut out, &tg.name);
+                        out.push_str(" \n        xmin = ");
+                        push_praat_double(&mut out, tg.xmin);
+                        out.push_str(" \n        xmax = ");
+                        push_praat_double(&mut out, tg.xmax);
+                        let _ = writeln!(
+                            out,
+                            " \n        tiers? <exists> \n        size = {} ",
+                            tg.tiers.len()
+                        );
+                        if tg.tiers.is_empty() {
+                            out.push_str("        item []: (empty)\n");
                         } else {
-                            "        item []: ".to_string()
-                        });
+                            out.push_str("        item []: \n");
+                        }
                         for (t_idx, tier) in tg.tiers.iter().enumerate() {
-                            lines.push(format!("            item [{}]:", t_idx + 1));
-                            lines.push(format!(
-                                "                class = {} ",
-                                escape_praat_str(tier.kind.praat_class_name())
-                            ));
-                            lines.push(format!(
-                                "                name = {} ",
-                                escape_praat_str(&tier.name)
-                            ));
-                            lines.push(format!(
-                                "                xmin = {} ",
-                                format_praat_double(tier.xmin)
-                            ));
-                            lines.push(format!(
-                                "                xmax = {} ",
-                                format_praat_double(tier.xmax)
-                            ));
+                            let _ = writeln!(out, "            item [{}]:", t_idx + 1);
+                            out.push_str("                class = ");
+                            push_praat_str(&mut out, tier.kind.praat_class_name());
+                            out.push_str(" \n                name = ");
+                            push_praat_str(&mut out, &tier.name);
+                            out.push_str(" \n                xmin = ");
+                            push_praat_double(&mut out, tier.xmin);
+                            out.push_str(" \n                xmax = ");
+                            push_praat_double(&mut out, tier.xmax);
+                            out.push_str(" \n");
                             match tier.kind {
                                 TierKind::IntervalTier => {
-                                    lines.push(format!(
+                                    let _ = writeln!(
+                                        out,
                                         "                intervals: size = {} ",
                                         tier.intervals.len()
-                                    ));
+                                    );
                                     for (j, iv) in tier.intervals.iter().enumerate() {
-                                        lines.push(format!(
+                                        let _ = writeln!(
+                                            out,
                                             "                intervals [{}]:",
                                             j + 1
-                                        ));
-                                        lines.push(format!(
-                                            "                    xmin = {} ",
-                                            format_praat_double(iv.xmin)
-                                        ));
-                                        lines.push(format!(
-                                            "                    xmax = {} ",
-                                            format_praat_double(iv.xmax)
-                                        ));
-                                        lines.push(format!(
-                                            "                    text = {} ",
-                                            escape_praat_str(&iv.text)
-                                        ));
+                                        );
+                                        out.push_str("                    xmin = ");
+                                        push_praat_double(&mut out, iv.xmin);
+                                        out.push_str(" \n                    xmax = ");
+                                        push_praat_double(&mut out, iv.xmax);
+                                        out.push_str(" \n                    text = ");
+                                        push_praat_str(&mut out, &iv.text);
+                                        out.push_str(" \n");
                                     }
                                 }
                                 TierKind::TextTier => {
-                                    lines.push(format!(
+                                    let _ = writeln!(
+                                        out,
                                         "                points: size = {} ",
                                         tier.points.len()
-                                    ));
+                                    );
                                     for (j, pt) in tier.points.iter().enumerate() {
-                                        lines.push(format!("                points [{}]:", j + 1));
-                                        lines.push(format!(
-                                            "                    number = {} ",
-                                            format_praat_double(pt.number)
-                                        ));
-                                        lines.push(format!(
-                                            "                    mark = {} ",
-                                            escape_praat_str(&pt.mark)
-                                        ));
+                                        let _ = writeln!(
+                                            out,
+                                            "                points [{}]:",
+                                            j + 1
+                                        );
+                                        out.push_str("                    number = ");
+                                        push_praat_double(&mut out, pt.number);
+                                        out.push_str(" \n                    mark = ");
+                                        push_praat_str(&mut out, &pt.mark);
+                                        out.push_str(" \n");
                                     }
                                 }
                             }
@@ -2359,8 +2486,6 @@ pub fn serialize_collection(
                     }
                 }
             }
-            let mut out = lines.join("\n");
-            out.push('\n');
             Ok(out.into_bytes())
         }
     }

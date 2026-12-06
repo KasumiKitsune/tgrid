@@ -1902,20 +1902,20 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               <button
                 type="button"
                 className="ribbon-sm-btn"
-                title="快速导出矢量图 (.svg)"
-                onClick={() => onExportAction('svg')}
-              >
-                <UiIcon name="exportSvg" size={13} />
-                <span>导出矢量图 (.svg)</span>
-              </button>
-              <button
-                type="button"
-                className="ribbon-sm-btn"
                 title="快速导出高清图片 (.png)"
                 onClick={() => onExportAction('png')}
               >
                 <UiIcon name="exportPng" size={13} />
                 <span>导出高清图片 (.png)</span>
+              </button>
+              <button
+                type="button"
+                className="ribbon-sm-btn"
+                title="快速导出矢量图 (.svg)"
+                onClick={() => onExportAction('svg')}
+              >
+                <UiIcon name="exportSvg" size={13} />
+                <span>导出矢量图 (.svg)</span>
               </button>
             </div>
             <div className="ribbon-row">
@@ -5314,24 +5314,24 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 type="button"
                 onClick={() => {
                   setOpenMenu(null);
-                  onExportAction('svg');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="exportSvg" size={13} />
-                  <span>导出矢量图 (.svg)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
                   onExportAction('png');
                 }}
               >
                 <span className="btn-lead">
                   <UiIcon name="exportPng" size={13} />
                   <span>导出高清图片 (.png)</span>
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  onExportAction('svg');
+                }}
+              >
+                <span className="btn-lead">
+                  <UiIcon name="exportSvg" size={13} />
+                  <span>导出矢量图 (.svg)</span>
                 </span>
               </button>
               <button

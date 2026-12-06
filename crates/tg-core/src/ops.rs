@@ -110,37 +110,60 @@ pub fn slice_textgrid(tg: &TextGrid, opts: &SliceOptions) -> TextGrid {
 
 fn slice_intervals_continuous(src_intervals: &[Interval], a: f64, b: f64) -> Vec<Interval> {
     let mut clipped: Vec<Interval> = Vec::new();
+    let mut already_sorted = true;
     for iv in src_intervals {
         if !iv.xmin.is_finite() || !iv.xmax.is_finite() || iv.xmax < iv.xmin {
             continue;
         }
-        if (iv.xmax - iv.xmin).abs() <= 1e-12 {
+        let next = if (iv.xmax - iv.xmin).abs() <= 1e-12 {
             // Preserve zero-duration point-intervals in [a, b), strictly excluding degenerate [b, b] at right edge
             if iv.xmin >= a && iv.xmin < b - 1e-12 {
-                clipped.push(Interval {
+                Some(Interval {
                     xmin: iv.xmin,
                     xmax: iv.xmin,
                     text: iv.text.clone(),
-                });
+                })
+            } else {
+                None
             }
         } else if iv.xmax > a + 1e-12 && iv.xmin < b - 1e-12 {
             let ca = iv.xmin.max(a);
             let cb = iv.xmax.min(b);
             if cb > ca + 1e-12 {
-                clipped.push(Interval {
+                Some(Interval {
                     xmin: ca,
                     xmax: cb,
                     text: iv.text.clone(),
-                });
+                })
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some(item) = next {
+            if already_sorted {
+                if let Some(prev) = clipped.last() {
+                    let ord = prev
+                        .xmin
+                        .total_cmp(&item.xmin)
+                        .then_with(|| prev.xmax.total_cmp(&item.xmax));
+                    if ord.is_gt() {
+                        already_sorted = false;
+                    }
+                }
+            }
+            clipped.push(item);
         }
     }
 
-    clipped.sort_by(|x, y| {
-        x.xmin
-            .total_cmp(&y.xmin)
-            .then_with(|| x.xmax.total_cmp(&y.xmax))
-    });
+    if !already_sorted {
+        clipped.sort_by(|x, y| {
+            x.xmin
+                .total_cmp(&y.xmin)
+                .then_with(|| x.xmax.total_cmp(&y.xmax))
+        });
+    }
 
     let mut out: Vec<Interval> = Vec::with_capacity(clipped.len() + 2);
     let mut cursor = a;
@@ -303,10 +326,21 @@ pub fn scan_diagnostics(tg: &TextGrid) -> Vec<TierDiagnostics> {
                     }
                 }
                 TierKind::TextTier => {
-                    let mut seen_times: Vec<f64> = Vec::with_capacity(tier.points.len());
-                    let mut max_t: Option<f64> = None;
+                    #[inline]
+                    fn f64_to_ord(v: f64) -> u64 {
+                        let norm = if v == 0.0 { 0.0 } else { v };
+                        let bits = norm.to_bits();
+                        if (bits >> 63) != 0 {
+                            !bits
+                        } else {
+                            bits ^ (1u64 << 63)
+                        }
+                    }
 
-                    for pt in &tier.points {
+                    let mut max_t: Option<f64> = None;
+                    let mut seen_set: Option<std::collections::BTreeSet<u64>> = None;
+
+                    for (idx, pt) in tier.points.iter().enumerate() {
                         if !pt.number.is_finite() {
                             out_of_domain = true;
                             zero_duration_count += 1;
@@ -318,20 +352,54 @@ pub fn scan_diagnostics(tg: &TextGrid) -> Vec<TierDiagnostics> {
                             out_of_domain = true;
                         }
 
-                        let is_dup = seen_times.iter().any(|&t| (pt.number - t).abs() <= 1e-12);
-                        if is_dup {
-                            overlap_count += 1;
-                            zero_duration_count += 1;
-                        } else if let Some(prev_max) = max_t {
-                            if pt.number < prev_max - 1e-12 {
+                        if let Some(ref mut set) = seen_set {
+                            let lo = f64_to_ord(pt.number - 1e-12);
+                            let hi = f64_to_ord(pt.number + 1e-12);
+                            let is_dup = set.range(lo..=hi).next().is_some();
+                            if is_dup {
                                 overlap_count += 1;
+                                zero_duration_count += 1;
+                            } else {
+                                if let Some(prev_max) = max_t {
+                                    if pt.number < prev_max - 1e-12 {
+                                        overlap_count += 1;
+                                    }
+                                }
+                                set.insert(f64_to_ord(pt.number));
                             }
+                            max_t = Some(max_t.map_or(pt.number, |m| m.max(pt.number)));
+                        } else if let Some(prev_max) = max_t {
+                            if pt.number > prev_max + 1e-12 {
+                                max_t = Some(pt.number);
+                            } else if (pt.number - prev_max).abs() <= 1e-12 {
+                                overlap_count += 1;
+                                zero_duration_count += 1;
+                                if pt.number > prev_max {
+                                    max_t = Some(pt.number);
+                                }
+                            } else {
+                                // First out-of-order point: promote to O(N log N) ordered set
+                                let mut set = std::collections::BTreeSet::new();
+                                for prev_pt in &tier.points[..idx] {
+                                    if prev_pt.number.is_finite() {
+                                        set.insert(f64_to_ord(prev_pt.number));
+                                    }
+                                }
+                                let lo = f64_to_ord(pt.number - 1e-12);
+                                let hi = f64_to_ord(pt.number + 1e-12);
+                                let is_dup = set.range(lo..=hi).next().is_some();
+                                if is_dup {
+                                    overlap_count += 1;
+                                    zero_duration_count += 1;
+                                } else {
+                                    overlap_count += 1;
+                                    set.insert(f64_to_ord(pt.number));
+                                }
+                                seen_set = Some(set);
+                            }
+                        } else {
+                            max_t = Some(pt.number);
                         }
-
-                        if !is_dup {
-                            seen_times.push(pt.number);
-                        }
-                        max_t = Some(max_t.map_or(pt.number, |m| m.max(pt.number)));
                     }
                 }
             }

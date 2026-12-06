@@ -4117,10 +4117,19 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                 return `${Math.round(dt * 1000)}ms`;
               };
               let hasCollapsedChild = false;
-              for (let c = band.startIdx; c < band.endIdx; c++) {
-                if (!layout.colCollapsed[c]) continue;
+              // Binary search spine column range [cStart, cEnd) inside [iv.xmin, iv.xmax]
+              let cLo = band.startIdx;
+              let cHi = band.endIdx;
+              while (cLo < cHi) {
+                const mid = (cLo + cHi) >>> 1;
+                if (layout.spineT[mid] < iv.xmin) cLo = mid + 1;
+                else cHi = mid;
+              }
+              for (let c = cLo; c < band.endIdx; c++) {
                 const ct0 = layout.spineT[c];
                 const ct1 = layout.spineT[c + 1];
+                if (ct1 > iv.xmax) break;
+                if (!layout.colCollapsed[c]) continue;
                 if (iv.xmin <= ct0 && iv.xmax >= ct1) {
                   hasCollapsedChild = true;
                   const cx0 = safeColX(ct0);
@@ -4207,9 +4216,19 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
                 );
                 let ghostStr = '…' + flatText;
                 if (measurePx(ghostStr, ghostFont) > availGhostW) {
-                  let trimmed = flatText;
-                  while (trimmed.length > 1 && measurePx('…' + trimmed + '…', ghostFont) > availGhostW) trimmed = trimmed.slice(0, -1);
-                  ghostStr = '…' + trimmed + '…';
+                  let lo = 1;
+                  let hi = flatText.length - 1;
+                  let bestLen = 1;
+                  while (lo <= hi) {
+                    const mid = (lo + hi) >>> 1;
+                    if (measurePx('…' + flatText.slice(0, mid) + '…', ghostFont) <= availGhostW) {
+                      bestLen = mid;
+                      lo = mid + 1;
+                    } else {
+                      hi = mid - 1;
+                    }
+                  }
+                  ghostStr = '…' + flatText.slice(0, bestLen) + '…';
                 }
                 const ghostW = measurePx(ghostStr, ghostFont);
                 if (ghostW <= availGhostW + 2) {

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getPlatformBridge } from '../../../bridge/PlatformBridge';
+import { ensureBuiltinNnWeights } from '../../../utils/nnWeightDownloader';
 import type {
   FinetuneIntensity,
   FinetuneOutputResult
@@ -578,6 +579,9 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
       try {
         checkAborted();
         if (prefs.targetSeg) {
+          updateStage('正在准备内置切分权重…', 0.04);
+          await ensureBuiltinNnWeights('seg');
+          checkAborted();
           segSessionId = await bridge.finetuneCreateSession('seg', {
             intensity: prefs.intensity,
             blankIsSilence: prefs.blankIsSilence,
@@ -588,6 +592,9 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           sessionKinds[segSessionId] = 'seg';
         }
         if (prefs.targetVad) {
+          updateStage('正在准备内置有声段检测权重…', 0.06);
+          await ensureBuiltinNnWeights('vad');
+          checkAborted();
           vadSessionId = await bridge.finetuneCreateSession('vad', {
             intensity: prefs.intensity,
             blankIsSilence: prefs.blankIsSilence

@@ -6,7 +6,7 @@
  * disambiguation, per-character candidate options, user polyphone overrides,
  * configurable lexical neutral-tone resolution, and Arabic number verbalization.
  */
-import { pinyin as defaultPinyin } from 'pinyin-pro';
+import { getBuiltinHanziMap } from './frontends/mandarin/builtinHanzi.js';
 import { parsePinyinSequence, convertArabicNumberToMandarin, MANDARIN_NEUTRAL_TONE_WORDS, registerHanziResolver, } from './frontends/mandarin/parser.js';
 function frozenNullProto(entries) {
     return Object.freeze(Object.assign(Object.create(null), entries));
@@ -71,20 +71,83 @@ const NON_LABIAL_O_INITIALS = new Set(['', 'b', 'p', 'm', 'f', 'l', 'y']);
 const PALATAL_OR_ALVEOLAR_V_INITIALS = new Set(['n', 'l', 'j', 'q', 'x', 'y']);
 const INVALID_I_INITIALS = new Set(['g', 'k', 'h', 'f', 'w']);
 const dictCandidateCache = new Map();
-let activePinyinEngine = defaultPinyin;
+let loadedDefaultPinyin = null;
+let pendingPinyinLoad = null;
+let nodeSyncAttempted = false;
+const builtinFallbackPinyinEngine = (word, options) => {
+    const map = getBuiltinHanziMap(true);
+    const chars = Array.from(String(word ?? ''));
+    if (options?.type === 'all') {
+        return chars.map((ch) => {
+            const py = Object.hasOwn(map, ch) ? map[ch] : '';
+            return {
+                origin: ch,
+                pinyin: py,
+                result: py,
+                isZh: Boolean(py),
+                polyphonic: py ? [py] : [],
+            };
+        });
+    }
+    if (options?.type === 'array') {
+        return chars.map((ch) => (Object.hasOwn(map, ch) ? map[ch] : '')).filter(Boolean);
+    }
+    return chars
+        .map((ch) => (Object.hasOwn(map, ch) ? map[ch] : ''))
+        .filter(Boolean)
+        .join(' ');
+};
+function tryLoadDefaultPinyinSyncInNode() {
+    if (loadedDefaultPinyin)
+        return loadedDefaultPinyin;
+    if (nodeSyncAttempted)
+        return null;
+    nodeSyncAttempted = true;
+    try {
+        const proc = globalThis.process;
+        if (!proc?.versions?.node || typeof proc.getBuiltinModule !== 'function') {
+            return null;
+        }
+        const modBuiltin = proc.getBuiltinModule('node:module');
+        if (typeof modBuiltin?.createRequire !== 'function')
+            return null;
+        const req = modBuiltin.createRequire(import.meta.url);
+        const pkgName = 'pinyin' + '-pro';
+        const loaded = req(pkgName);
+        if (loaded && typeof loaded.pinyin === 'function') {
+            loadedDefaultPinyin = loaded.pinyin;
+            return loadedDefaultPinyin;
+        }
+    }
+    catch {
+        // Optional peer dependency not installed or running in non-Node runtime
+    }
+    return null;
+}
+let activePinyinEngine = null;
+function resolveActivePinyinEngine() {
+    if (activePinyinEngine)
+        return activePinyinEngine;
+    const nodeLoaded = tryLoadDefaultPinyinSyncInNode();
+    if (nodeLoaded) {
+        activePinyinEngine = nodeLoaded;
+        return nodeLoaded;
+    }
+    return builtinFallbackPinyinEngine;
+}
 /**
  * Inject a custom `pinyin-pro` (or compatible) engine function, or pass `null`
  * to restore the default `pinyin-pro` engine. Clears cached dictionary candidates.
  */
 export function registerPinyinEngine(pinyinFn) {
-    activePinyinEngine = typeof pinyinFn === 'function' ? pinyinFn : defaultPinyin;
+    activePinyinEngine = typeof pinyinFn === 'function' ? pinyinFn : loadedDefaultPinyin;
     dictCandidateCache.clear();
 }
 /**
  * Return the currently active Pinyin engine function.
  */
 export function getPinyinEngine() {
-    return activePinyinEngine;
+    return resolveActivePinyinEngine();
 }
 /**
  * Asynchronously load and register a Pinyin engine (either via custom loader or dynamic `import('pinyin-pro')`)
@@ -98,13 +161,28 @@ export async function loadPinyinEngineAsync(loader) {
         installHanziResolver();
         return fn;
     }
-    const mod = await import('pinyin-pro');
-    registerPinyinEngine(mod.pinyin);
-    installHanziResolver();
-    return mod.pinyin;
+    if (loadedDefaultPinyin) {
+        registerPinyinEngine(loadedDefaultPinyin);
+        installHanziResolver();
+        return loadedDefaultPinyin;
+    }
+    if (!pendingPinyinLoad) {
+        pendingPinyinLoad = import('pinyin-pro')
+            .then((mod) => {
+            loadedDefaultPinyin = mod.pinyin;
+            registerPinyinEngine(mod.pinyin);
+            installHanziResolver();
+            return mod.pinyin;
+        })
+            .catch((err) => {
+            pendingPinyinLoad = null;
+            throw err;
+        });
+    }
+    return pendingPinyinLoad;
 }
 function invokeEngineArray(ch) {
-    const fn = activePinyinEngine;
+    const fn = resolveActivePinyinEngine();
     const raw = fn(ch, { multiple: true, type: 'array', toneType: 'num', v: true });
     if (Array.isArray(raw)) {
         return raw.map((item) => typeof item === 'string'
@@ -120,7 +198,7 @@ function isAllEntryArray(arr) {
     return arr.length > 0 && typeof arr[0] === 'object' && arr[0] !== null && 'origin' in arr[0];
 }
 function invokeEngineAll(rawText) {
-    const fn = activePinyinEngine;
+    const fn = resolveActivePinyinEngine();
     const raw = fn(rawText, { type: 'all', toneType: 'num', v: true });
     if (Array.isArray(raw)) {
         if (raw.length === 0)
@@ -737,6 +815,14 @@ export function resolveUtteranceInput(rawInput, polyphoneOverrides = null, optio
  * alongside identical polyphone override and lexical neutral-tone semantics.
  */
 export async function resolveUtteranceInputAsync(rawInput, polyphoneOverrides = null, options = {}) {
+    if (!activePinyinEngine && containsHanzi(rawInput)) {
+        try {
+            await loadPinyinEngineAsync();
+        }
+        catch {
+            // Fall back to built-in Hanzi lexicon when pinyin-pro is unavailable
+        }
+    }
     return resolveUtteranceInput(rawInput, polyphoneOverrides, options);
 }
 /**

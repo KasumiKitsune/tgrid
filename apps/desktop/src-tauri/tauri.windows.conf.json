@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "icons/doc-textgrid.ico": "icons/doc-textgrid.ico",
+      "icons/doc-collection.ico": "icons/doc-collection.ico"
+    }
+  }
+}

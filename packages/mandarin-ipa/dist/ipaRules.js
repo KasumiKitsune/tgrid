@@ -5,13 +5,14 @@ import { createDefaultMandarinConfig } from './types.js';
 function createNullProtoMap(entries) {
     return Object.freeze(Object.assign(Object.create(null), entries));
 }
-const NON_ASCII_RE = /[^\x00-\x7f]/;
+const COMBINING_DIACRITIC_RE = /[\u0300-\u036f]/;
 /**
  * Normalize Unicode combining marks for Pinyin:
  * handles NFD inputs and reversed combining order (e.g. `u\u0304\u0308` -> `ǖ`, `e\u0304\u0302` -> `ê\u0304`).
+ * Fast-path: pure ASCII or already-composed NFC strings without combining marks return immediately.
  */
 function normalizePinyinUnicode(input) {
-    if (!NON_ASCII_RE.test(input))
+    if (!COMBINING_DIACRITIC_RE.test(input))
         return input;
     return input
         .normalize('NFD')

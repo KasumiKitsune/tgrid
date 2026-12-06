@@ -124,7 +124,7 @@ const VALID_PRESETS = new Set<ExportPresetId>([
 ]);
 
 export const DEFAULT_EXPORT_PREFS: ExportPrefs = {
-  format: 'pdf',
+  format: 'png',
   rangeMode: 'all',
   customStart: null,
   customEnd: null,
@@ -321,7 +321,7 @@ export function applyPresetToPrefs(
     next.showAcousticLegend = true;
     next.showStyleLegend = true;
   } else if (presetId === 'paper-color') {
-    next.format = 'pdf';
+    next.format = 'png';
     next.dpi = 300;
     next.pngScale = 3;
     next.colorMode = 'color';

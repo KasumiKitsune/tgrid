@@ -161,8 +161,8 @@ export function createSample(id: BuiltinSample['id']): BuiltinSample {
     return {
       id: 'dialogue',
       label: '双人对话与声谱（含录音）',
-      audioUrl: './samples/two_speaker_dialogue.wav',
-      audioName: 'two_speaker_dialogue.wav',
+      audioUrl: './samples/two_speaker_dialogue.mp3',
+      audioName: 'two_speaker_dialogue.mp3',
       tg: {
         name: 'two_speaker_dialogue.TextGrid',
         xmin: 0,

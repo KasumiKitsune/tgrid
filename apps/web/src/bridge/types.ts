@@ -488,9 +488,18 @@ export interface PlatformBridge {
 
   // Acoustic DSP Session
   summarizeAudio(samples: Float32Array, sampleRate: number): Promise<AudioSummary>;
+  summarizeAudioSession?(sessionId: number): Promise<AudioSummary>;
   loadPcmSession(samples: Float32Array, sampleRate: number, offset: number): Promise<AudioAnalysisSummary>;
+  loadPcmSessionLazy?(
+    samples: Float32Array,
+    sampleRate: number,
+    offset: number
+  ): Promise<AudioAnalysisSummary>;
   loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary>;
+  loadWavSessionLazy?(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary>;
   loadWavFileSession(path: string, offset: number): Promise<AudioAnalysisSummary | null>;
+  loadWavFileSessionLazy?(path: string, offset: number): Promise<AudioAnalysisSummary | null>;
+  computeSessionAcoustics?(sessionId: number): Promise<AudioAnalysisSummary>;
   removeAudioSession(sessionId: number): Promise<void>;
   clearAudioSession(): Promise<void>;
   renderSpectrogramRgba(
@@ -524,9 +533,17 @@ export interface PlatformBridge {
     samples: Float32Array,
     params: AcousticSplitParams
   ): Promise<AcousticSplitResult>;
+  alignSplitBoundariesSession?(
+    sessionId: number,
+    params: AcousticSplitParams
+  ): Promise<AcousticSplitResult>;
   detectSpeechSegmentsNn(
     samples: Float32Array,
     sampleRate: number,
+    params?: VadParams
+  ): Promise<VadSegmentResult[]>;
+  detectSpeechSegmentsNnSession?(
+    sessionId: number,
     params?: VadParams
   ): Promise<VadSegmentResult[]>;
   extractVadPosteriorsChunk(
@@ -546,6 +563,11 @@ export interface PlatformBridge {
     xmin: number,
     xmax: number
   ): Promise<AcousticSnapPeak[]>;
+  extractAcousticSnapPeaksSession?(
+    sessionId: number,
+    xmin: number,
+    xmax: number
+  ): Promise<AcousticSnapPeak[]>;
   snapAcousticBoundary(
     samples: Float32Array,
     sampleRate: number,
@@ -553,6 +575,18 @@ export interface PlatformBridge {
     targetTimeSec: number,
     windowSec?: number
   ): Promise<AcousticSnapResult>;
+  snapAcousticBoundarySession?(
+    sessionId: number,
+    targetTimeSec: number,
+    windowSec?: number
+  ): Promise<AcousticSnapResult>;
+
+  // Built-in NN Weight Externalization (Mode A: on-demand download + local cache)
+  getBuiltinNnWeightsStatus?(): Promise<{ segLoaded: boolean; vadLoaded: boolean }>;
+  saveAndRegisterNnWeights?(
+    kind: 'seg' | 'vad',
+    bytes: Uint8Array
+  ): Promise<{ ok: boolean; byteLen: number }>;
 
   // Runtime ModelRegistry Hot-Swap & On-Device Incremental Fine-Tuning
   setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta>;
@@ -565,6 +599,13 @@ export interface PlatformBridge {
     sessionId: number,
     pcm: Float32Array,
     sampleRate: number,
+    phoneBoundsSec: number[],
+    sylBoundsSec: number[],
+    speechSpansSec: Array<[number, number]>
+  ): Promise<FinetuneSampleStats>;
+  finetuneAddSampleSession?(
+    finetuneSessionId: number,
+    audioSessionId: number,
     phoneBoundsSec: number[],
     sylBoundsSec: number[],
     speechSpansSec: Array<[number, number]>

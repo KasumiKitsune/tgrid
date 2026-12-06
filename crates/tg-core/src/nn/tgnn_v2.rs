@@ -1291,10 +1291,7 @@ fn run_pointwise_1d_v2(
         let y = &mut out[t * c_out..(t + 1) * c_out];
         for o in 0..c_out {
             let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-            let mut acc = 0.0f32;
-            for i in 0..c_in {
-                acc += x[i] * (w_row[i] as f32);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row);
             let val = acc * scales[o] + biases[o];
             y[o] = apply_act(val, act_kind);
         }
@@ -1318,7 +1315,7 @@ fn run_depthwise_1d_v2(
 ) {
     let half = (kernel / 2) * dilation;
     let last_t = (t_in - 1) as isize;
-    let mut acc_row = vec![0.0f64; c];
+    let mut acc_row = vec![0.0f32; c];
     for m in 0..t_out {
         acc_row.fill(0.0);
         let center = (m * stride) as isize;
@@ -1328,12 +1325,12 @@ fn run_depthwise_1d_v2(
             let x = &inp[src_t * c..(src_t + 1) * c];
             let w_tap = &w_i8[k * c..(k + 1) * c];
             for ch in 0..c {
-                acc_row[ch] += (x[ch] as f64) * (w_tap[ch] as f64);
+                acc_row[ch] += x[ch] * (w_tap[ch] as f32);
             }
         }
         let y = &mut out[m * c..(m + 1) * c];
         for ch in 0..c {
-            let val = (acc_row[ch] * (scales[ch] as f64) + (biases[ch] as f64)) as f32;
+            let val = acc_row[ch] * scales[ch] + biases[ch];
             y[ch] = apply_act(val, act_kind);
         }
     }
@@ -1373,12 +1370,38 @@ fn run_conv_1d_v2(
         let y = &mut out[m * c_out..(m + 1) * c_out];
         for o in 0..c_out {
             let w_row = &w_i8[o * kc..(o + 1) * kc];
-            let mut acc = 0.0f32;
-            for j in 0..kc {
-                acc += patch[j] * (w_row[j] as f32);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(&patch, w_row);
             let val = acc * scales[o] + biases[o];
             y[o] = apply_act(val, act_kind);
+        }
+    }
+}
+
+/// Pointwise Conv1d reading `[inp_a (c_a), inp_b (c_b)]` without intermediate concat copy.
+#[allow(clippy::too_many_arguments)]
+fn run_concat_skip_pointwise_1d_v2(
+    inp_a: &[f32],
+    inp_b: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_a: usize,
+    c_b: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    act_kind: u8,
+) {
+    let c_in = c_a + c_b;
+    for t in 0..t_len {
+        let xa = &inp_a[t * c_a..(t + 1) * c_a];
+        let xb = &inp_b[t * c_b..(t + 1) * c_b];
+        let y = &mut out[t * c_out..(t + 1) * c_out];
+        for o in 0..c_out {
+            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+            let acc = crate::fft_pow2::dot_f32_i8_simd(xa, &w_row[..c_a])
+                + crate::fft_pow2::dot_f32_i8_simd(xb, &w_row[c_a..]);
+            y[o] = apply_act(acc * scales[o] + biases[o], act_kind);
         }
     }
 }
@@ -1442,11 +1465,8 @@ fn run_local_se_1d(
         // FC1: c -> c_mid with act_kind
         for m in 0..c_mid {
             let w_row = &w1_i8[m * c..(m + 1) * c];
-            let mut acc = 0.0f64;
-            for ch in 0..c {
-                acc += (pooled[ch] as f64) * (w_row[ch] as f64);
-            }
-            let val = (acc * (sc1[m] as f64) + (bi1[m] as f64)) as f32;
+            let acc = crate::fft_pow2::dot_f32_i8_simd(&pooled, w_row);
+            let val = acc * sc1[m] + bi1[m];
             mid[m] = apply_act(val, act_kind);
         }
 
@@ -1455,17 +1475,14 @@ fn run_local_se_1d(
         let y_t = &mut out[t * c..(t + 1) * c];
         for ch in 0..c {
             let w_row = &w2_i8[ch * c_mid..(ch + 1) * c_mid];
-            let mut acc = 0.0f64;
-            for m in 0..c_mid {
-                acc += (mid[m] as f64) * (w_row[m] as f64);
-            }
-            let gate = sigmoid_f32((acc * (sc2[ch] as f64) + (bi2[ch] as f64)) as f32);
+            let acc = crate::fft_pow2::dot_f32_i8_simd(&mid, w_row);
+            let gate = sigmoid_f32(acc * sc2[ch] + bi2[ch]);
             y_t[ch] = x_t[ch] * gate;
         }
     }
 }
 
-/// Bidirectional GRU with per-channel INT8 weights and f64 dot-product/gate accumulation.
+/// Bidirectional GRU with per-channel INT8 weights and SIMD dot-products + f64 gate math.
 /// Matches PyTorch `nn.GRU` gate ordering `[r, z, n]` with separate `b_ih` and `b_hh`.
 #[allow(clippy::too_many_arguments)]
 fn run_bigru_1d(
@@ -1498,18 +1515,12 @@ fn run_bigru_1d(
         let x = &inp[t * c_in..(t + 1) * c_in];
         for o in 0..g3 {
             let w_row = &w_ih_f[o * c_in..(o + 1) * c_in];
-            let mut acc = 0.0f64;
-            for i in 0..c_in {
-                acc += (x[i] as f64) * (w_row[i] as f64);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
             gi[o] = acc * (sc_ih_f[o] as f64) + (bi_ih_f[o] as f64);
         }
         for o in 0..g3 {
             let w_row = &w_hh_f[o * h_dim..(o + 1) * h_dim];
-            let mut acc = 0.0f64;
-            for j in 0..h_dim {
-                acc += (h_state[j] as f64) * (w_row[j] as f64);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
             gh[o] = acc * (sc_hh_f[o] as f64) + (bi_hh_f[o] as f64);
         }
         let y_f = &mut out[t * out_stride..t * out_stride + h_dim];
@@ -1529,18 +1540,12 @@ fn run_bigru_1d(
         let x = &inp[t * c_in..(t + 1) * c_in];
         for o in 0..g3 {
             let w_row = &w_ih_b[o * c_in..(o + 1) * c_in];
-            let mut acc = 0.0f64;
-            for i in 0..c_in {
-                acc += (x[i] as f64) * (w_row[i] as f64);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
             gi[o] = acc * (sc_ih_b[o] as f64) + (bi_ih_b[o] as f64);
         }
         for o in 0..g3 {
             let w_row = &w_hh_b[o * h_dim..(o + 1) * h_dim];
-            let mut acc = 0.0f64;
-            for j in 0..h_dim {
-                acc += (h_state[j] as f64) * (w_row[j] as f64);
-            }
+            let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
             gh[o] = acc * (sc_hh_b[o] as f64) + (bi_hh_b[o] as f64);
         }
         let y_b = &mut out[t * out_stride + h_dim..(t + 1) * out_stride];
@@ -1581,7 +1586,6 @@ pub struct SegNetV2 {
     pub scales: Vec<f32>,
     pub biases: Vec<f32>,
     pub weights: Vec<i8>,
-    weights_f32: Vec<f32>,
     max_channels: usize,
 }
 
@@ -1891,7 +1895,6 @@ impl SegNetV2 {
             .iter()
             .map(|&b| b as i8)
             .collect();
-        let weights_f32: Vec<f32> = weights.iter().map(|&w| w as f32).collect();
 
         Ok(Self {
             header,
@@ -1899,7 +1902,6 @@ impl SegNetV2 {
             scales,
             biases,
             weights,
-            weights_f32,
             max_channels,
         })
     }
@@ -2177,10 +2179,10 @@ impl SegNetV2 {
             match desc.op_kind {
                 OP_POINTWISE_1D => {
                     let co = desc.c_out as usize;
-                    let w_slice = &self.weights_f32[w_off..w_off + c_in * co];
+                    let w_slice = &self.weights[w_off..w_off + c_in * co];
                     let sc = &self.scales[p_idx..p_idx + co];
                     let bi = &self.biases[p_idx..p_idx + co];
-                    run_pointwise_1d_f32(
+                    run_pointwise_1d_v2(
                         inp_slice,
                         out,
                         t_len,
@@ -2195,10 +2197,10 @@ impl SegNetV2 {
                 OP_CONCAT_SKIP_PW => {
                     let co = desc.c_out as usize;
                     debug_assert_eq!(cur_c + skip_c, c_in);
-                    let w_slice = &self.weights_f32[w_off..w_off + c_in * co];
+                    let w_slice = &self.weights[w_off..w_off + c_in * co];
                     let sc = &self.scales[p_idx..p_idx + co];
                     let bi = &self.biases[p_idx..p_idx + co];
-                    run_concat_skip_pointwise_1d_f32(
+                    run_concat_skip_pointwise_1d_v2(
                         inp_slice,
                         &skip_buf[..t_len * skip_c],
                         out,
@@ -2237,10 +2239,10 @@ impl SegNetV2 {
                     let co = desc.c_out as usize;
                     let k = desc.kernel as usize;
                     let d = (desc.dilation as usize).max(1);
-                    let w_slice = &self.weights_f32[w_off..w_off + co * k * c_in];
+                    let w_slice = &self.weights[w_off..w_off + co * k * c_in];
                     let sc = &self.scales[p_idx..p_idx + co];
                     let bi = &self.biases[p_idx..p_idx + co];
-                    run_conv_1d_f32(
+                    run_conv_1d_v2(
                         inp_slice,
                         out,
                         t_len,
@@ -2419,121 +2421,25 @@ pub fn decode_seg_v2_logits(logits: Vec<f32>, num_frames: usize) -> SegV2Posteri
     }
 }
 
-#[inline(always)]
-fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut i = 0usize;
-    let n4 = n & !3;
-    while i < n4 {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
-    }
-    let mut acc = (s0 + s1) + (s2 + s3);
-    while i < n {
-        acc += a[i] * b[i];
-        i += 1;
-    }
-    acc
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_pointwise_1d_f32(
-    inp: &[f32],
-    out: &mut [f32],
-    t_len: usize,
-    c_in: usize,
-    c_out: usize,
-    w_f32: &[f32],
-    scales: &[f32],
-    biases: &[f32],
-    act_kind: u8,
-) {
-    for t in 0..t_len {
-        let x = &inp[t * c_in..(t + 1) * c_in];
-        let y = &mut out[t * c_out..(t + 1) * c_out];
-        for o in 0..c_out {
-            let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-            let acc = dot_f32_unrolled(x, w_row);
-            y[o] = apply_act(acc * scales[o] + biases[o], act_kind);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_conv_1d_f32(
-    inp: &[f32],
-    out: &mut [f32],
-    t_in: usize,
-    t_out: usize,
-    c_in: usize,
-    c_out: usize,
-    kernel: usize,
-    stride: usize,
-    dilation: usize,
-    w_f32: &[f32],
-    scales: &[f32],
-    biases: &[f32],
-    act_kind: u8,
-) {
-    let half = (kernel / 2) * dilation;
-    let last_t = (t_in - 1) as isize;
-    let kc = kernel * c_in;
-    let mut patch = vec![0.0f32; kc];
-    for m in 0..t_out {
-        let center = (m * stride) as isize;
-        for k in 0..kernel {
-            let src_t = (center + ((k * dilation) as isize) - (half as isize))
-                .clamp(0, last_t) as usize;
-            patch[k * c_in..(k + 1) * c_in].copy_from_slice(&inp[src_t * c_in..(src_t + 1) * c_in]);
-        }
-        let y = &mut out[m * c_out..(m + 1) * c_out];
-        for o in 0..c_out {
-            let w_row = &w_f32[o * kc..(o + 1) * kc];
-            let acc = dot_f32_unrolled(&patch, w_row);
-            y[o] = apply_act(acc * scales[o] + biases[o], act_kind);
-        }
-    }
-}
-
-/// Pointwise Conv1d reading `[inp_a (c_a), inp_b (c_b)]` without intermediate concat copy.
-#[allow(clippy::too_many_arguments)]
-fn run_concat_skip_pointwise_1d_f32(
-    inp_a: &[f32],
-    inp_b: &[f32],
-    out: &mut [f32],
-    t_len: usize,
-    c_a: usize,
-    c_b: usize,
-    c_out: usize,
-    w_f32: &[f32],
-    scales: &[f32],
-    biases: &[f32],
-    act_kind: u8,
-) {
-    let c_in = c_a + c_b;
-    for t in 0..t_len {
-        let xa = &inp_a[t * c_a..(t + 1) * c_a];
-        let xb = &inp_b[t * c_b..(t + 1) * c_b];
-        let y = &mut out[t * c_out..(t + 1) * c_out];
-        for o in 0..c_out {
-            let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-            let acc = dot_f32_unrolled(xa, &w_row[..c_a]) + dot_f32_unrolled(xb, &w_row[c_a..]);
-            y[o] = apply_act(acc * scales[o] + biases[o], act_kind);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nn::{BUILTIN_SEG2_BYTES, BUILTIN_VAD2_BYTES};
+
+    fn load_seg2_bytes() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/nn/weights/tgrid-seg-2.0.tgnn"
+        ))
+        .expect("read tgrid-seg-2.0.tgnn")
+    }
+
+    fn load_vad2_bytes() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/nn/weights/tgrid-vad-1.0.tgnn"
+        ))
+        .expect("read tgrid-vad-1.0.tgnn")
+    }
 
     fn resign_tgnn_v2_crc(bytes: &mut [u8]) {
         let crc = crc32_ieee(&bytes[TGNN_HEADER_BYTES..]);
@@ -2542,23 +2448,25 @@ mod tests {
 
     #[test]
     fn rejects_malformed_tgnn_v2_overflow_mismatch_and_nan() {
+        let builtin_vad2 = load_vad2_bytes();
+        let builtin_seg2 = load_seg2_bytes();
         // 0. Builtin models must still parse cleanly under strict validation
-        let vad = VadNetV2::from_bytes(BUILTIN_VAD2_BYTES).expect("builtin VadNetV2 parses");
-        let seg = SegNetV2::from_bytes(BUILTIN_SEG2_BYTES).expect("builtin SegNetV2 parses");
+        let vad = VadNetV2::from_bytes(&builtin_vad2).expect("builtin VadNetV2 parses");
+        let seg = SegNetV2::from_bytes(&builtin_seg2).expect("builtin SegNetV2 parses");
 
         // 1. Overflowing header offsets (e.g. channel_count = u32::MAX, weight_bytes = u32::MAX)
-        let mut vad_ovf = BUILTIN_VAD2_BYTES.to_vec();
+        let mut vad_ovf = builtin_vad2.clone();
         vad_ovf[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
         vad_ovf[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(VadNetV2::from_bytes(&vad_ovf).is_err());
 
-        let mut seg_ovf = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_ovf = builtin_seg2.clone();
         seg_ovf[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
         seg_ovf[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(SegNetV2::from_bytes(&seg_ovf).is_err());
 
         // 2. Mismatched inter-layer channels (layer 2 c_in != layer 1 c_out) with valid CRC32
-        let mut vad_mismatch = BUILTIN_VAD2_BYTES.to_vec();
+        let mut vad_mismatch = builtin_vad2.clone();
         let l2_off = TGNN_HEADER_BYTES + 2 * TGNN_LAYER_DESC_V2_BYTES;
         vad_mismatch[l2_off + 8..l2_off + 10].copy_from_slice(&63u16.to_le_bytes());
         resign_tgnn_v2_crc(&mut vad_mismatch);
@@ -2567,7 +2475,7 @@ mod tests {
             TgnnError::InvalidLayerDesc(2)
         );
 
-        let mut seg_mismatch = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_mismatch = builtin_seg2.clone();
         let sl2_off = TGNN_HEADER_BYTES + 2 * TGNN_LAYER_DESC_V2_BYTES;
         seg_mismatch[sl2_off + 8..sl2_off + 10].copy_from_slice(&140u16.to_le_bytes());
         resign_tgnn_v2_crc(&mut seg_mismatch);
@@ -2577,7 +2485,7 @@ mod tests {
         );
 
         // 3. NaN bias/scale with valid CRC32 must be cleanly rejected
-        let mut vad_nan = BUILTIN_VAD2_BYTES.to_vec();
+        let mut vad_nan = builtin_vad2.clone();
         let vad_scales_off = TGNN_HEADER_BYTES + (vad.layers.len() * TGNN_LAYER_DESC_V2_BYTES);
         let vad_biases_off = vad_scales_off + vad.scales.len() * 4;
         vad_nan[vad_biases_off..vad_biases_off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
@@ -2587,7 +2495,7 @@ mod tests {
             TgnnError::NonFiniteParam(0)
         );
 
-        let mut seg_nan = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_nan = builtin_seg2.clone();
         let seg_scales_off = TGNN_HEADER_BYTES + (seg.layers.len() * TGNN_LAYER_DESC_V2_BYTES);
         seg_nan[seg_scales_off + 4..seg_scales_off + 8].copy_from_slice(&f32::INFINITY.to_le_bytes());
         resign_tgnn_v2_crc(&mut seg_nan);
@@ -2597,7 +2505,7 @@ mod tests {
         );
 
         // 4. Shrinking hidden_dim below res_buf/skip_buf requirement must be rejected
-        let mut seg_small_h = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_small_h = builtin_seg2.clone();
         seg_small_h[18..20].copy_from_slice(&16u16.to_le_bytes());
         resign_tgnn_v2_crc(&mut seg_small_h);
         assert!(SegNetV2::from_bytes(&seg_small_h).is_err());
@@ -2622,13 +2530,13 @@ mod tests {
 
         // 7. SegNetV2 rejects tampered head kernel/dilation/c_out/act_kind or overlapping param_idx
         //    (L26 = head_phone.0, L27 = head_phone.1)
-        let mut seg_bad_dil = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_bad_dil = builtin_seg2.clone();
         let l26_off = TGNN_HEADER_BYTES + 26 * TGNN_LAYER_DESC_V2_BYTES;
         seg_bad_dil[l26_off + 6..l26_off + 8].copy_from_slice(&2u16.to_le_bytes()); // dilation = 2 != 1
         resign_tgnn_v2_crc(&mut seg_bad_dil);
         assert!(SegNetV2::from_bytes(&seg_bad_dil).is_err());
 
-        let mut seg_bad_cout = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_bad_cout = builtin_seg2.clone();
         let l27_off = TGNN_HEADER_BYTES + 27 * TGNN_LAYER_DESC_V2_BYTES;
         let l31_off = TGNN_HEADER_BYTES + 31 * TGNN_LAYER_DESC_V2_BYTES;
         // Swap 1 emitted channel from manner (13->12) to phone (2->3) keeping total emitted == 16
@@ -2638,19 +2546,19 @@ mod tests {
         assert!(SegNetV2::from_bytes(&seg_bad_cout).is_err());
 
         // Overlapping head param_idx with trunk layer param_idx=0 must be rejected
-        let mut seg_ovlp_param = BUILTIN_SEG2_BYTES.to_vec();
+        let mut seg_ovlp_param = builtin_seg2.clone();
         seg_ovlp_param[l27_off + 12..l27_off + 16].copy_from_slice(&0u32.to_le_bytes());
         resign_tgnn_v2_crc(&mut seg_ovlp_param);
         assert!(SegNetV2::from_bytes(&seg_ovlp_param).is_err());
 
         // 8. VadNetV2 rejects cumulative trunk stride != 2, tampered head act/res_mode, or overlapping weight_off
-        let mut vad_bad_stride = BUILTIN_VAD2_BYTES.to_vec();
+        let mut vad_bad_stride = builtin_vad2.clone();
         let vl0_off = TGNN_HEADER_BYTES;
         vad_bad_stride[vl0_off + 4..vl0_off + 6].copy_from_slice(&1u16.to_le_bytes()); // stride = 1 != 2
         resign_tgnn_v2_crc(&mut vad_bad_stride);
         assert!(VadNetV2::from_bytes(&vad_bad_stride).is_err());
 
-        let mut vad_ovlp_w = BUILTIN_VAD2_BYTES.to_vec();
+        let mut vad_ovlp_w = builtin_vad2.clone();
         let vl12_off = TGNN_HEADER_BYTES + 12 * TGNN_LAYER_DESC_V2_BYTES;
         vad_ovlp_w[vl12_off + 16..vl12_off + 20].copy_from_slice(&0u32.to_le_bytes());
         resign_tgnn_v2_crc(&mut vad_ovlp_w);

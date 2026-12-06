@@ -324,6 +324,22 @@ pub fn extract_vad_posteriors_nn_with_model(
     }
 }
 
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:vad1")` when weights are not yet loaded.
+pub fn try_extract_vad_posteriors_nn(
+    samples: &[f32],
+    sample_rate: u32,
+    origin_sec: f64,
+) -> Result<VadPosteriorTrack, String> {
+    let model = crate::nn::try_active_vad2_net()?;
+    Ok(extract_vad_posteriors_v2_with_model(
+        samples,
+        sample_rate,
+        origin_sec,
+        None,
+        model.as_ref(),
+    ))
+}
+
 /// Extract quantized 10 ms (100 Hz) neural VAD posteriors using the active `TGrid-VAD 2.0` model
 /// (falls back to built-in `TGrid-VAD 1.0` when no custom profile is active).
 pub fn extract_vad_posteriors_nn(
@@ -331,8 +347,17 @@ pub fn extract_vad_posteriors_nn(
     sample_rate: u32,
     origin_sec: f64,
 ) -> VadPosteriorTrack {
-    let model = crate::nn::active_vad2_net();
-    extract_vad_posteriors_v2_with_model(samples, sample_rate, origin_sec, None, model.as_ref())
+    match try_extract_vad_posteriors_nn(samples, sample_rate, origin_sec) {
+        Ok(track) => track,
+        Err(_) => VadPosteriorTrack {
+            hop_ms: 10,
+            origin_sec: if origin_sec.is_finite() { origin_sec } else { 0.0 },
+            num_frames: 0,
+            p_vad: Vec::new(),
+            p_obstruent: Vec::new(),
+            p_stop_cl: Vec::new(),
+        },
+    }
 }
 
 /// Extract quantized 10 ms posteriors strictly cropped to the 10 ms global grid covering
@@ -413,6 +438,27 @@ pub fn extract_vad_posteriors_nn_window_with_model(
     }
 }
 
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:vad1")` when weights are not yet loaded.
+pub fn try_extract_vad_posteriors_nn_window_with_profile(
+    padded_samples: &[f32],
+    sample_rate: u32,
+    pad_origin_sec: f64,
+    start_sec: f64,
+    end_sec: f64,
+    global_profile: Option<GlobalEnergyProfile>,
+) -> Result<VadPosteriorTrack, String> {
+    let model = crate::nn::try_active_vad2_net()?;
+    Ok(extract_vad_posteriors_v2_window_with_model(
+        padded_samples,
+        sample_rate,
+        pad_origin_sec,
+        start_sec,
+        end_sec,
+        global_profile,
+        model.as_ref(),
+    ))
+}
+
 /// Extract quantized 10 ms posteriors for `[start_sec, end_sec]` with the active `TGrid-VAD 2.0` model
 /// and an optional whole-recording `GlobalEnergyProfile`.
 pub fn extract_vad_posteriors_nn_window_with_profile(
@@ -423,16 +469,24 @@ pub fn extract_vad_posteriors_nn_window_with_profile(
     end_sec: f64,
     global_profile: Option<GlobalEnergyProfile>,
 ) -> VadPosteriorTrack {
-    let model = crate::nn::active_vad2_net();
-    extract_vad_posteriors_v2_window_with_model(
+    match try_extract_vad_posteriors_nn_window_with_profile(
         padded_samples,
         sample_rate,
         pad_origin_sec,
         start_sec,
         end_sec,
         global_profile,
-        model.as_ref(),
-    )
+    ) {
+        Ok(track) => track,
+        Err(_) => VadPosteriorTrack {
+            hop_ms: 10,
+            origin_sec: if start_sec.is_finite() { start_sec.max(0.0) } else { 0.0 },
+            num_frames: 0,
+            p_vad: Vec::new(),
+            p_obstruent: Vec::new(),
+            p_stop_cl: Vec::new(),
+        },
+    }
 }
 
 /// Extract quantized 10 ms posteriors for `[start_sec, end_sec]` with the built-in `TGrid-VAD 2.0` model.
@@ -633,14 +687,27 @@ pub fn extract_vad_posteriors_v2_window_with_model(
     }
 }
 
-/// Detect speech segments using the currently active `VadNetV2` model from `ModelRegistry`.
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:vad1")` when weights are not yet loaded.
+pub fn try_detect_speech_segments_active(
+    mono: &[f32],
+    sample_rate: u32,
+    params: &VadParams,
+) -> Result<Vec<VadSegment>, String> {
+    let model = crate::nn::try_active_vad2_net()?;
+    Ok(detect_speech_segments_vad_v2(mono, sample_rate, params, model.as_ref()))
+}
+
+/// Detect speech segments using the currently active `VadNetV2` model from `ModelRegistry`
+/// (gracefully falls back to classical DSP VAD if weights are unloaded).
 pub fn detect_speech_segments_active(
     mono: &[f32],
     sample_rate: u32,
     params: &VadParams,
 ) -> Vec<VadSegment> {
-    let model = crate::nn::active_vad2_net();
-    detect_speech_segments_vad_v2(mono, sample_rate, params, model.as_ref())
+    match try_detect_speech_segments_active(mono, sample_rate, params) {
+        Ok(segs) => segs,
+        Err(_) => detect_speech_segments_dsp(mono, sample_rate, params),
+    }
 }
 
 /// Splits any active speech run across sustained low-energy / low-speech pause valleys
@@ -2537,6 +2604,25 @@ pub fn extract_acoustic_snap_peaks_with_model(
     kept
 }
 
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:seg2")` when weights are not yet loaded.
+pub fn try_extract_acoustic_snap_peaks(
+    samples: &[f32],
+    sample_rate: u32,
+    samples_origin_sec: f64,
+    xmin: f64,
+    xmax: f64,
+) -> Result<Vec<AcousticSnapPeak>, String> {
+    let model = crate::nn::try_active_seg2_net()?;
+    Ok(extract_acoustic_snap_peaks_seg_v2(
+        samples,
+        sample_rate,
+        samples_origin_sec,
+        xmin,
+        xmax,
+        model.as_ref(),
+    ))
+}
+
 /// Extract acoustic boundary candidate peaks on `[xmin, xmax]` using the active `TGrid-Seg 2.0` model.
 pub fn extract_acoustic_snap_peaks(
     samples: &[f32],
@@ -2545,15 +2631,8 @@ pub fn extract_acoustic_snap_peaks(
     xmin: f64,
     xmax: f64,
 ) -> Vec<AcousticSnapPeak> {
-    let model = crate::nn::active_seg2_net();
-    extract_acoustic_snap_peaks_seg_v2(
-        samples,
-        sample_rate,
-        samples_origin_sec,
-        xmin,
-        xmax,
-        model.as_ref(),
-    )
+    try_extract_acoustic_snap_peaks(samples, sample_rate, samples_origin_sec, xmin, xmax)
+        .unwrap_or_default()
 }
 
 /// Snap a single boundary/point timestamp to the highest-scoring acoustic edge within `target_time_sec ± window_sec`.
@@ -2631,6 +2710,25 @@ pub fn snap_boundary_to_acoustic_edge_with_model(
     }
 }
 
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:seg2")` when weights are not yet loaded.
+pub fn try_snap_boundary_to_acoustic_edge(
+    samples: &[f32],
+    sample_rate: u32,
+    samples_origin_sec: f64,
+    target_time_sec: f64,
+    window_sec: f64,
+) -> Result<AcousticSnapResult, String> {
+    let model = crate::nn::try_active_seg2_net()?;
+    Ok(snap_boundary_to_acoustic_edge_seg_v2(
+        samples,
+        sample_rate,
+        samples_origin_sec,
+        target_time_sec,
+        window_sec,
+        model.as_ref(),
+    ))
+}
+
 /// Snap a single boundary/point timestamp using the active `TGrid-Seg 2.0` model.
 pub fn snap_boundary_to_acoustic_edge(
     samples: &[f32],
@@ -2639,15 +2737,23 @@ pub fn snap_boundary_to_acoustic_edge(
     target_time_sec: f64,
     window_sec: f64,
 ) -> AcousticSnapResult {
-    let model = crate::nn::active_seg2_net();
-    snap_boundary_to_acoustic_edge_seg_v2(
+    try_snap_boundary_to_acoustic_edge(
         samples,
         sample_rate,
         samples_origin_sec,
         target_time_sec,
         window_sec,
-        model.as_ref(),
     )
+    .unwrap_or(AcousticSnapResult {
+        found: false,
+        snapped_time_sec: if target_time_sec.is_finite() {
+            target_time_sec
+        } else {
+            0.0
+        },
+        confidence: 0.0,
+        kind: AcousticSnapKind::None,
+    })
 }
 
 // =========================================================================
@@ -2774,10 +2880,21 @@ fn compute_syllable_nuclei_guidance(
     (None, None)
 }
 
-/// Hybrid Neuro-Symbolic Acoustic Split using the currently active `SegNetV2` from `ModelRegistry`.
+/// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:seg2")` when weights are not yet loaded.
+pub fn try_align_split_boundaries_active(
+    input: &AcousticSplitInput<'_>,
+) -> Result<AcousticSplitOutput, String> {
+    let model = crate::nn::try_active_seg2_net()?;
+    Ok(align_split_boundaries_seg_v2(input, model.as_ref()))
+}
+
+/// Hybrid Neuro-Symbolic Acoustic Split using the currently active `SegNetV2` from `ModelRegistry`
+/// (gracefully falls back to classical DSP acoustic split if weights are unloaded).
 pub fn align_split_boundaries_active(input: &AcousticSplitInput<'_>) -> AcousticSplitOutput {
-    let model = crate::nn::active_seg2_net();
-    align_split_boundaries_seg_v2(input, model.as_ref())
+    match try_align_split_boundaries_active(input) {
+        Ok(out) => out,
+        Err(_) => crate::acoustic_split::align_split_boundaries(input),
+    }
 }
 
 /// Hybrid Neuro-Symbolic Acoustic Split powered by `TGrid-Seg 2.0`.

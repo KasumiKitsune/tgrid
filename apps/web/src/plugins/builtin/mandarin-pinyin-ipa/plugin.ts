@@ -1,8 +1,34 @@
+import React, { Suspense } from 'react';
 import { pluginHost } from '../../host';
-import type { TGridPlugin } from '../../types';
-import { MandarinPinyinIpaPanel } from './MandarinPinyinIpaPanel';
-import { MandarinPinyinIpaRibbon } from './MandarinPinyinIpaRibbon';
+import type { PluginPanelProps, PluginRibbonProps, TGridPlugin } from '../../types';
 import pluginIconSvg from './icon.svg?raw';
+
+const LazyMandarinPinyinIpaPanel = React.lazy(() =>
+  import('./MandarinPinyinIpaPanel').then((m) => ({ default: m.MandarinPinyinIpaPanel }))
+);
+const LazyMandarinPinyinIpaRibbon = React.lazy(() =>
+  import('./MandarinPinyinIpaRibbon').then((m) => ({ default: m.MandarinPinyinIpaRibbon }))
+);
+
+const panelFallback = React.createElement(
+  'div',
+  { style: { padding: '16px 12px', fontSize: 12, color: 'var(--ink-mute, #64748b)' } },
+  '正在加载普通话拼音/IPA 插件…'
+);
+
+export const MandarinPinyinIpaLazyPanel: React.FC<PluginPanelProps> = (props) =>
+  React.createElement(
+    Suspense,
+    { fallback: panelFallback },
+    React.createElement(LazyMandarinPinyinIpaPanel, props)
+  );
+
+export const MandarinPinyinIpaLazyRibbon: React.FC<PluginRibbonProps> = (props) =>
+  React.createElement(
+    Suspense,
+    { fallback: null },
+    React.createElement(LazyMandarinPinyinIpaRibbon, props)
+  );
 
 export const MANDARIN_PINYIN_IPA_ID = 'tgrid.mandarin-pinyin-ipa';
 
@@ -76,7 +102,7 @@ export const mandarinPinyinIpaPlugin: TGridPlugin = {
   },
 
   activate() {
-    pluginHost.registerPanelComponent(MANDARIN_PINYIN_IPA_ID, MandarinPinyinIpaPanel);
-    pluginHost.registerRibbonComponent(MANDARIN_PINYIN_IPA_ID, MandarinPinyinIpaRibbon);
+    pluginHost.registerPanelComponent(MANDARIN_PINYIN_IPA_ID, MandarinPinyinIpaLazyPanel);
+    pluginHost.registerRibbonComponent(MANDARIN_PINYIN_IPA_ID, MandarinPinyinIpaLazyRibbon);
   }
 };

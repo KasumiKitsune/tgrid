@@ -19,42 +19,41 @@ const disableOpt =
   isDev ||
   process.argv.includes('--no-opt') ||
   process.env.TGRID_WASM_NO_OPT === '1';
+const disableSimd =
+  process.argv.includes('--no-simd') ||
+  process.env.TGRID_WASM_NO_SIMD === '1';
 const modeArg = isDev ? '--dev' : '--release';
 const optArg = disableOpt ? ' --no-opt' : '';
 
+const existingRustflags = (process.env.RUSTFLAGS || '').trim();
+const hasSimdFlag = /\+simd128\b/.test(existingRustflags);
+const rustflags =
+  disableSimd || hasSimdFlag
+    ? existingRustflags
+    : [existingRustflags, '-C target-feature=+simd128'].filter(Boolean).join(' ');
+
+// Respect root Cargo.toml's per-crate `[profile.release]` (`opt-level = "z"` global,
+// `[profile.release.package.tg-dsp] opt-level = 3`) instead of forcing global `opt-level = "s"`.
 const buildEnv = isDev
-  ? process.env
+  ? {
+      ...process.env,
+      ...(rustflags ? { RUSTFLAGS: rustflags } : {})
+    }
   : {
       ...process.env,
-      // Optimize WASM for compact bundle size + fast DSP/NN execution without
-      // altering desktop `[profile.release]` (`opt-level = 3`).
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: process.env.CARGO_PROFILE_RELEASE_OPT_LEVEL || 's',
-      CARGO_PROFILE_RELEASE_LTO: process.env.CARGO_PROFILE_RELEASE_LTO || 'fat',
-      // Keep `target_features` intact for wasm-bindgen; wasm-opt strips `name` afterward.
+      ...(rustflags ? { RUSTFLAGS: rustflags } : {}),
+      // Keep `target_features` intact for wasm-bindgen; wasm-opt strips `name`/`producers` afterward.
       CARGO_PROFILE_RELEASE_STRIP: disableOpt ? 'true' : 'false'
     };
 
-console.log(`[build-wasm] Compiling tg-wasm (${modeArg}${optArg}) -> ${outDir}`);
-try {
-  execSync(`${bin} build "${crateDir}" --target web --out-dir "${outDir}" ${modeArg}${optArg}`, {
-    cwd: root,
-    env: buildEnv,
-    stdio: 'inherit'
-  });
-} catch (err) {
-  if (disableOpt) throw err;
-  console.warn(
-    '[build-wasm] wasm-opt failed (possibly offline); retrying with --no-opt + strip=true...'
-  );
-  execSync(`${bin} build "${crateDir}" --target web --out-dir "${outDir}" ${modeArg} --no-opt`, {
-    cwd: root,
-    env: {
-      ...buildEnv,
-      CARGO_PROFILE_RELEASE_STRIP: 'true'
-    },
-    stdio: 'inherit'
-  });
-}
+console.log(
+  `[build-wasm] Compiling tg-wasm (${modeArg}${optArg}${disableSimd ? ' no-simd' : ' +simd128'}) -> ${outDir}`
+);
+execSync(`${bin} build "${crateDir}" --target web --out-dir "${outDir}" ${modeArg}${optArg}`, {
+  cwd: root,
+  env: buildEnv,
+  stdio: 'inherit'
+});
 
 // Remove generated .gitignore so Vite & Git treat pkg predictably (git ignores wasm-pkg in root .gitignore)
 const pkgGitignore = path.join(outDir, '.gitignore');

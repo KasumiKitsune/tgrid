@@ -1,18 +1,9 @@
 use crate::fft::{build_gaussian_window, pre_emphasis};
-#[cfg(target_arch = "wasm32")]
-use crate::fft::wasm_realfft::{RealFftPlanner, RealToComplex};
 use crate::DspError;
-#[cfg(not(target_arch = "wasm32"))]
-use realfft::RealFftPlanner;
-use rustfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
 use std::f64::consts::PI;
+use tg_core::fft_pow2::{dot_f32_simd, plan_real_fft_f32};
 use tg_core::model::LinearSeg;
-
-thread_local! {
-    static REAL_FFT_F64: RefCell<RealFftPlanner<f64>> = RefCell::new(RealFftPlanner::new());
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -158,9 +149,12 @@ pub struct AudioAnalysis {
     pub fft_size: usize,
     pub half_win: usize,
     pub g_win: Vec<f64>,
+    pub g_win_f32: Vec<f32>,
     pub peak_amplitude: f32,
     pub spec_max_db: f64,
     pub max_rms: f64,
+    pub ref_rms: f64,
+    pub acoustics_computed: bool,
     pub pitch_track: Vec<PitchPoint>,
     pub f0_floor: f64,
     pub f0_ceil: f64,
@@ -391,30 +385,70 @@ struct PitchCand {
     score: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct PitchFrameObs {
     t: f64,
     hf_ratio: f64,
     zcr_hz: f64,
-    cands: Vec<PitchCand>,
+    cands: [PitchCand; 4],
+    cand_len: u8,
+}
+
+impl PitchFrameObs {
+    #[inline]
+    fn empty(t: f64, hf_ratio: f64, zcr_hz: f64) -> Self {
+        Self {
+            t,
+            hf_ratio,
+            zcr_hz,
+            cands: [PitchCand { f0: 0.0, score: 0.0 }; 4],
+            cand_len: 0,
+        }
+    }
+
+    #[inline]
+    fn cand_slice(&self) -> &[PitchCand] {
+        &self.cands[..self.cand_len as usize]
+    }
 }
 
 /// Solve all complex roots of monic polynomial `z^n + a[1]*z^{n-1} + ... + a[n] = 0`
-/// using Aberth-Ehrlich simultaneous iteration (converges cubically in ~12-20 iterations;
+/// using Aberth-Ehrlich simultaneous iteration (converges cubically in ~3-8 iterations when
+/// warm-started from adjacent frames, or ~12-20 from cold circle initialization;
 /// capped at 40 iterations for high-order polynomials with closely-spaced poles).
-fn solve_lpc_roots(a: &[f64]) -> Vec<(f64, f64)> {
+fn solve_lpc_roots_warm(a: &[f64], warm_roots: Option<&[(f64, f64)]>) -> Vec<(f64, f64)> {
     let n = a.len().saturating_sub(1);
     if n == 0 {
         return Vec::new();
     }
-    // Initial root guesses on a slightly asymmetric circle inside unit disk to break conjugate symmetry ties
-    let mut roots: Vec<(f64, f64)> = (0..n)
-        .map(|k| {
-            let angle = 2.0 * PI * (k as f64 + 0.37) / (n as f64) + 0.07;
-            let rad = 0.88;
-            (rad * angle.cos(), rad * angle.sin())
-        })
-        .collect();
+    let mut roots: Vec<(f64, f64)> = if let Some(prev) = warm_roots {
+        if prev.len() == n && prev.iter().all(|&(r, i)| r.is_finite() && i.is_finite()) {
+            // Tiny symmetry-breaking perturbation keeps warm roots distinct if two drifted close
+            prev.iter()
+                .enumerate()
+                .map(|(k, &(r, i))| {
+                    let eps = 1e-4 * ((k as f64) * 0.6180339887 - 0.5);
+                    (r + eps, i - eps)
+                })
+                .collect()
+        } else {
+            (0..n)
+                .map(|k| {
+                    let angle = 2.0 * PI * (k as f64 + 0.37) / (n as f64) + 0.07;
+                    let rad = 0.88;
+                    (rad * angle.cos(), rad * angle.sin())
+                })
+                .collect()
+        }
+    } else {
+        (0..n)
+            .map(|k| {
+                let angle = 2.0 * PI * (k as f64 + 0.37) / (n as f64) + 0.07;
+                let rad = 0.88;
+                (rad * angle.cos(), rad * angle.sin())
+            })
+            .collect()
+    };
 
     for _iter in 0..40 {
         let mut max_step_sq = 0.0_f64;
@@ -587,22 +621,13 @@ pub fn lowpass_zero_phase_butterworth_2nd(
 /// Slightly non-minimum-phase roots (`1.0 <= |z| < 1.05`) are reflected inside the unit circle via
 /// their power-spectrum-equivalent conjugate reciprocal `mag_eff = (1.0 / |z|).min(0.9995)`,
 /// while divergent roots (`|z| >= 1.05`) are strictly rejected.
-pub fn extract_formant_poles_from_lpc(
-    lpc_a: &[f64],
+fn extract_formant_poles_from_roots(
+    roots: &[(f64, f64)],
     eff_sr: f64,
     f_nyq: f64,
 ) -> Vec<(f64, f64)> {
-    if lpc_a.len() < 2
-        || !eff_sr.is_finite()
-        || eff_sr <= 0.0
-        || !f_nyq.is_finite()
-        || f_nyq <= 0.0
-    {
-        return Vec::new();
-    }
-    let roots = solve_lpc_roots(lpc_a);
     let mut poles: Vec<(f64, f64)> = Vec::with_capacity(roots.len() / 2);
-    for (zr, zi) in roots {
+    for &(zr, zi) in roots {
         if !zr.is_finite() || !zi.is_finite() || zi <= 1e-5 {
             continue;
         }
@@ -625,6 +650,23 @@ pub fn extract_formant_poles_from_lpc(
     }
     poles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     poles
+}
+
+pub fn extract_formant_poles_from_lpc(
+    lpc_a: &[f64],
+    eff_sr: f64,
+    f_nyq: f64,
+) -> Vec<(f64, f64)> {
+    if lpc_a.len() < 2
+        || !eff_sr.is_finite()
+        || eff_sr <= 0.0
+        || !f_nyq.is_finite()
+        || f_nyq <= 0.0
+    {
+        return Vec::new();
+    }
+    let roots = solve_lpc_roots_warm(lpc_a, None);
+    extract_formant_poles_from_roots(&roots, eff_sr, f_nyq)
 }
 
 /// Compute a Praat-style Gaussian-weighted RMS intensity contour in uncalibrated dB
@@ -685,19 +727,51 @@ pub fn compute_intensity_track(
     let mut track = Vec::with_capacity((samples.len() - win_len) / hop + 1);
     let mut start = 0usize;
     while start + win_len <= samples.len() {
+        let slice = &samples[start..start + win_len];
         let mut mean = 0.0_f64;
         for i in 0..win_len {
-            let s = samples[start + i] as f64;
-            if s.is_finite() {
-                mean += weights[i] * s;
+            mean += weights[i] * (slice[i] as f64);
+        }
+        let mean_sq = if mean.is_finite() {
+            let mut acc = 0.0_f64;
+            for i in 0..win_len {
+                let d = (slice[i] as f64) - mean;
+                acc += weights[i] * d * d;
             }
-        }
-        let mut mean_sq = 0.0_f64;
-        for i in 0..win_len {
-            let s = samples[start + i] as f64;
-            let d = if s.is_finite() { s - mean } else { -mean };
-            mean_sq += weights[i] * d * d;
-        }
+            if acc.is_finite() {
+                acc
+            } else {
+                let mut m = 0.0_f64;
+                for i in 0..win_len {
+                    let s = slice[i] as f64;
+                    if s.is_finite() {
+                        m += weights[i] * s;
+                    }
+                }
+                let mut ms = 0.0_f64;
+                for i in 0..win_len {
+                    let s = slice[i] as f64;
+                    let d = if s.is_finite() { s - m } else { -m };
+                    ms += weights[i] * d * d;
+                }
+                ms
+            }
+        } else {
+            let mut m = 0.0_f64;
+            for i in 0..win_len {
+                let s = slice[i] as f64;
+                if s.is_finite() {
+                    m += weights[i] * s;
+                }
+            }
+            let mut ms = 0.0_f64;
+            for i in 0..win_len {
+                let s = slice[i] as f64;
+                let d = if s.is_finite() { s - m } else { -m };
+                ms += weights[i] * d * d;
+            }
+            ms
+        };
         let db = if mean_sq > REF_P0_SQ {
             (10.0 * (mean_sq / REF_P0_SQ).log10()).max(0.0)
         } else {
@@ -744,13 +818,23 @@ fn decimate_for_formants(
             *v /= k_sum;
         }
     }
+    let lpf_kernel_f32: Vec<f32> = lpf_kernel.iter().map(|&v| v as f32).collect();
     let dec_len = len / dec;
     let mut ds = vec![0.0_f32; dec_len];
     for (n, slot) in ds.iter_mut().enumerate() {
-        let center = (n * dec) as isize;
+        let center = n * dec;
+        if center >= lpf_half && center + lpf_half < len {
+            let base = center - lpf_half;
+            let acc_fast = dot_f32_simd(&samples[base..base + tap_count], &lpf_kernel_f32);
+            if acc_fast.is_finite() {
+                *slot = acc_fast;
+                continue;
+            }
+        }
+        let center_i = center as isize;
         let mut acc = 0.0_f64;
         for k in -(lpf_half as isize)..=(lpf_half as isize) {
-            let idx = center + k;
+            let idx = center_i + k;
             if idx >= 0 && (idx as usize) < len {
                 let sv = samples[idx as usize] as f64;
                 if sv.is_finite() {
@@ -797,14 +881,10 @@ fn extract_pitch_track(
 
     if p_win >= min_abs_win && len >= p_win && pitch_ceil > pitch_floor && max_lag > min_lag + 2 {
         let p_fft_n = (p_win * 2).next_power_of_two();
-        let (r2c, c2r) = REAL_FFT_F64.with(|planner| {
-            let mut p = planner.borrow_mut();
-            (p.plan_fft_forward(p_fft_n), p.plan_fft_inverse(p_fft_n))
-        });
-        let mut acf_time = r2c.make_input_vec();
-        let mut acf_spec = r2c.make_output_vec();
-        let acf_scratch_len = r2c.get_scratch_len().max(c2r.get_scratch_len());
-        let mut acf_scratch = vec![Complex::new(0.0_f64, 0.0_f64); acf_scratch_len];
+        let rfft = plan_real_fft_f32(p_fft_n);
+        let mut acf_in = vec![0.0_f32; p_fft_n];
+        let mut acf_out = vec![0.0_f32; p_fft_n];
+        let mut acf_scratch = rfft.make_scratch();
         let mut lp_buf = vec![0.0_f64; p_win];
         let mut lp_tmp = vec![0.0_f64; p_win];
         let mut prefix_sq = vec![0.0_f64; p_win + 1];
@@ -852,6 +932,13 @@ fn extract_pitch_track(
             let hf_ratio = pre_rms / raw_rms.max(1e-9);
             let zcr_hz = (zc_count as f64 * 0.5) / win_dur_sec;
 
+            // Early silence / high-frequency sibilant gate BEFORE Butterworth lowpass & FFT!
+            if rel_rms < 0.018 || (zcr_hz > 2800.0 && hf_ratio > 1.35) {
+                frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
+                start += p_hop;
+                continue;
+            }
+
             // Zero-phase forward-backward 2nd-order Butterworth voice-band lowpass at ~1.7 kHz:
             // maintains exact -3 dB cutoff across all sample rates (8 kHz to 192+ kHz) in O(N) time,
             // stripping breathy/fricative turbulence above 2 kHz without phase distortion.
@@ -859,10 +946,10 @@ fn extract_pitch_track(
 
             let mut lp_energy = 0.0_f64;
             prefix_sq[0] = 0.0;
-            acf_time.fill(0.0);
+            acf_in[p_win..].fill(0.0);
             for i in 0..p_win {
                 let lv = lp_buf[i];
-                acf_time[i] = lv;
+                acf_in[i] = lv as f32;
                 let sq = lv * lv;
                 lp_energy += sq;
                 prefix_sq[i + 1] = lp_energy;
@@ -873,32 +960,19 @@ fn extract_pitch_track(
 
             // Allow quiet murmured speech down to rel_rms >= 0.018 (up to -35 dB below shouted peaks!),
             // while rejecting silent background or pure high-frequency sibilant/whisper turbulence.
-            if rel_rms < 0.018
-                || (zcr_hz > 2800.0 && (hf_ratio > 1.35 || vber < 0.55))
-                || vber < 0.34
-            {
-                frames.push(PitchFrameObs {
-                    t: t_center,
-                    hf_ratio,
-                    zcr_hz,
-                    cands: Vec::new(),
-                });
+            if (zcr_hz > 2800.0 && vber < 0.55) || vber < 0.34 {
+                frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
                 start += p_hop;
                 continue;
             }
 
-            // Exact autocorrelation of voice-band signal via real FFT -> |X[k]|^2 -> inverse real FFT
-            let _ = r2c.process_with_scratch(&mut acf_time, &mut acf_spec, &mut acf_scratch);
-            for c in &mut acf_spec {
-                *c = Complex::new(c.re * c.re + c.im * c.im, 0.0);
-            }
-            let _ = c2r.process_with_scratch(&mut acf_spec, &mut acf_time, &mut acf_scratch);
-            let inv_n = 1.0 / (p_fft_n as f64);
+            // Exact autocorrelation of voice-band signal via compact f32 N/2 real FFT -> |X[k]|^2 -> inverse
+            rfft.autocorr(&acf_in, &mut acf_out, &mut acf_scratch);
 
             let total_sq = prefix_sq[p_win];
             nsdf[0] = if total_sq > 1e-12 { 1.0 } else { 0.0 };
             for lag in 1..=end_lag {
-                let acf_val = acf_time[lag] * inv_n;
+                let acf_val = acf_out[lag] as f64;
                 let m = prefix_sq[p_win - lag] + (total_sq - prefix_sq[lag]);
                 let val = if m > 1e-12 { (2.0 * acf_val) / m } else { 0.0 };
                 nsdf[lag] = if val.is_finite() {
@@ -945,7 +1019,7 @@ fn extract_pitch_track(
                 }
             }
 
-            let mut cands: Vec<PitchCand> = Vec::new();
+            let mut obs = PitchFrameObs::empty(t_center, hf_ratio, zcr_hz);
             if max_peak >= 0.48 && start_search <= search_hi {
                 let cand_floor = (max_peak * 0.70).max(0.46);
                 for lag in start_search..=search_hi {
@@ -989,21 +1063,32 @@ fn extract_pitch_track(
                             let score =
                                 peak_val - 0.018 * oct_lag - hi_f0_guard - breath_pen - ultra_low_pen;
                             if score > 0.43 {
-                                cands.push(PitchCand { f0, score });
+                                let cand = PitchCand { f0, score };
+                                let len_c = obs.cand_len as usize;
+                                if len_c < 4 {
+                                    obs.cands[len_c] = cand;
+                                    obs.cand_len += 1;
+                                    // Keep top-4 sorted descending by score
+                                    let mut pos = len_c;
+                                    while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
+                                        obs.cands.swap(pos, pos - 1);
+                                        pos -= 1;
+                                    }
+                                } else if score > obs.cands[3].score {
+                                    obs.cands[3] = cand;
+                                    let mut pos = 3;
+                                    while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
+                                        obs.cands.swap(pos, pos - 1);
+                                        pos -= 1;
+                                    }
+                                }
                             }
                         }
                     }
                 }
-                cands.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-                cands.truncate(4);
             }
 
-            frames.push(PitchFrameObs {
-                t: t_center,
-                hf_ratio,
-                zcr_hz,
-                cands,
-            });
+            frames.push(obs);
             start += p_hop;
         }
 
@@ -1028,14 +1113,15 @@ fn extract_pitch_track(
 
             if t_idx == 0 {
                 dp_score[0][0] = unvoiced_emit;
-                for (k, c) in obs.cands.iter().enumerate() {
+                for (k, c) in obs.cand_slice().iter().enumerate() {
                     dp_score[0][k + 1] = c.score;
                 }
                 continue;
             }
 
             let prev_obs = &frames[t_idx - 1];
-            let prev_n_st = 1 + prev_obs.cands.len();
+            let prev_cands = prev_obs.cand_slice();
+            let prev_n_st = 1 + prev_cands.len();
 
             let mut best_u = dp_score[t_idx - 1][0];
             let mut best_u_prev = 0usize;
@@ -1049,11 +1135,11 @@ fn extract_pitch_track(
             dp_score[t_idx][0] = best_u + unvoiced_emit;
             dp_back[t_idx][0] = best_u_prev;
 
-            for (k, c) in obs.cands.iter().enumerate() {
+            for (k, c) in obs.cand_slice().iter().enumerate() {
                 let s_st = k + 1;
                 let mut best_v = dp_score[t_idx - 1][0] - VU_SWITCH_COST;
                 let mut best_v_prev = 0usize;
-                for (pk, pc) in prev_obs.cands.iter().enumerate() {
+                for (pk, pc) in prev_cands.iter().enumerate() {
                     let ps = pk + 1;
                     let d_oct = (c.f0 / pc.f0).log2().abs();
                     let jump_pen = OCTAVE_SMOOTH_WEIGHT * d_oct * d_oct
@@ -1075,7 +1161,7 @@ fn extract_pitch_track(
 
         let mut chosen_state = vec![0usize; n_frames];
         if n_frames > 0 {
-            let last_n_st = 1 + frames[n_frames - 1].cands.len();
+            let last_n_st = 1 + frames[n_frames - 1].cand_len as usize;
             let mut best_s = 0usize;
             let mut best_val = dp_score[n_frames - 1][0];
             for s_st in 1..last_n_st {
@@ -1092,8 +1178,9 @@ fn extract_pitch_track(
 
         for (t_idx, obs) in frames.iter().enumerate() {
             let st = chosen_state[t_idx];
-            let f0_opt = if st >= 1 && st <= obs.cands.len() {
-                Some(obs.cands[st - 1].f0)
+            let cands = obs.cand_slice();
+            let f0_opt = if st >= 1 && st <= cands.len() {
+                Some(cands[st - 1].f0)
             } else {
                 None
             };
@@ -1233,9 +1320,10 @@ pub fn analyze_pcm_f32(
     analyze_acoustics_with_config(samples, sample_rate, offset, &AcousticConfig::default())
 }
 
-/// Analyze mono PCM `f32` audio (STFT peak dB, F0 pitch track, LPC formant track, and RMS intensity
-/// contour) using caller-specified [`AcousticConfig`] parameters.
-pub fn analyze_acoustics_with_config(
+/// Fast lazy initialization for waveform + spectrogram playback without running
+/// F0 pitch, Burg LPC formants, or intensity contour extraction yet.
+/// Call [`compute_acoustics_tracks`] later on demand (e.g. via `compute_session_acoustics`).
+pub fn analyze_pcm_lazy(
     samples: Vec<f32>,
     sample_rate: u32,
     offset: f64,
@@ -1260,6 +1348,7 @@ pub fn analyze_acoustics_with_config(
     });
     let pre = pre_emphasis(&samples, sample_rate);
     let (fft_size, half_win, g_win) = build_gaussian_window(sample_rate);
+    let g_win_f32: Vec<f32> = g_win.iter().map(|&w| w as f32).collect();
     let win_len = g_win.len();
 
     // Estimate robust P99.5 spectrogram peak dB across sampled frames so single-frame pop spikes
@@ -1271,31 +1360,30 @@ pub fn analyze_acoustics_with_config(
     let max_bin = (fft_size >> 1).min(((8000.0 / sr) * (fft_size as f64)).ceil() as usize);
 
     if len > half_win * 2 {
-        let r2c = REAL_FFT_F64.with(|planner| planner.borrow_mut().plan_fft_forward(fft_size));
-        let mut time_buf = r2c.make_input_vec();
-        let mut spec_buf = r2c.make_output_vec();
-        let mut scratch = r2c.make_scratch_vec();
+        let r2c = plan_real_fft_f32(fft_size);
+        let mut time_buf = vec![0.0_f32; fft_size];
+        let mut power_buf = vec![0.0_f32; max_bin + 1];
+        let mut scratch = r2c.make_scratch();
         let mut c = half_win;
         while c < len - half_win {
-            time_buf.fill(0.0);
+            time_buf[win_len..].fill(0.0);
+            let slice = &pre[c - half_win..c - half_win + win_len];
             for k in 0..win_len {
-                let pv = pre[c - half_win + k];
-                time_buf[k] = (if pv.is_finite() { pv as f64 } else { 0.0 }) * g_win[k];
+                let pv = slice[k];
+                time_buf[k] = if pv.is_finite() { pv * g_win_f32[k] } else { 0.0 };
             }
-            let _ = r2c.process_with_scratch(&mut time_buf, &mut spec_buf, &mut scratch);
-            let mut frame_max = -120.0_f64;
-            for b in 1..=max_bin {
-                let bin = spec_buf[b];
-                let p = bin.re * bin.re + bin.im * bin.im;
-                if p.is_finite() && p > 1e-18 {
-                    let db = 10.0 * p.log10();
-                    if db > frame_max {
-                        frame_max = db;
-                    }
+            r2c.forward_power(&time_buf, max_bin, &mut power_buf, &mut scratch);
+            let mut max_p = 0.0_f32;
+            for &p in &power_buf[1..=max_bin] {
+                if p.is_finite() && p > max_p {
+                    max_p = p;
                 }
             }
-            if frame_max > -120.0 {
-                frame_peaks.push(frame_max);
+            if max_p > 1e-18 {
+                let db = 10.0 * (max_p as f64).log10();
+                if db > -120.0 {
+                    frame_peaks.push(db);
+                }
             }
             c += probe_step;
         }
@@ -1355,6 +1443,55 @@ pub fn analyze_acoustics_with_config(
         percentile_sorted(&rms_vals, 0.96).max(max_rms * 0.35).max(1e-6)
     };
 
+    let min_disp_floor = config.pitch_floor_hz.min(50.0);
+    let max_disp_ceil = config.pitch_ceiling_hz.max(700.0);
+    Ok(AudioAnalysis {
+        sample_rate,
+        offset,
+        raw: samples,
+        pre,
+        fft_size,
+        half_win,
+        g_win,
+        g_win_f32,
+        peak_amplitude,
+        spec_max_db,
+        max_rms,
+        ref_rms,
+        acoustics_computed: false,
+        pitch_track: Vec::new(),
+        f0_floor: 65.0_f64.max(min_disp_floor),
+        f0_ceil: 500.0_f64.min(max_disp_ceil),
+        formant_track: Vec::new(),
+        intensity_track: Vec::new(),
+    })
+}
+
+/// Compute F0 pitch, LPC formants (F1-F3), and Gaussian RMS intensity tracks from an existing
+/// [`AudioAnalysis`] (typically initialized via [`analyze_pcm_lazy`]).
+pub fn compute_acoustics_tracks(
+    analysis: &AudioAnalysis,
+    config: &AcousticConfig,
+) -> Result<
+    (
+        Vec<PitchPoint>,
+        f64,
+        f64,
+        Vec<FormantPoint>,
+        Vec<IntensityPoint>,
+    ),
+    DspError,
+> {
+    config.validate()?;
+    let samples = &analysis.raw;
+    let pre = &analysis.pre;
+    let sample_rate = analysis.sample_rate;
+    let sr = sample_rate as f64;
+    let offset = analysis.offset;
+    let ref_rms = analysis.ref_rms;
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let len = samples.len();
+
     // =========================================================================
     // 1. Pitch F0 + Intensity Contour + Anti-Aliased Formant Decimation
     //    (parallelized via std::thread::scope when `parallel` feature is active on native targets,
@@ -1366,56 +1503,56 @@ pub fn analyze_acoustics_with_config(
             std::thread::scope(|s| {
                 let worker = s.spawn(|| {
                     let intensity = compute_intensity_track(
-                        &samples,
+                        samples,
                         sample_rate,
                         offset,
                         config.intensity_window_sec,
                         config.intensity_hop_sec,
                     );
-                    let dec_res = decimate_for_formants(&samples, sr, config.max_formant_hz);
+                    let dec_res = decimate_for_formants(samples, sr, config.max_formant_hz);
                     (intensity, dec_res)
                 });
-                let pitch = extract_pitch_track(&samples, &pre, sr, offset, ref_rms, config);
+                let pitch = extract_pitch_track(samples, pre, sr, offset, ref_rms, config);
                 let (intensity, dec_res) = match worker.join() {
                     Ok(res) => res,
                     Err(_) => {
                         let intensity = compute_intensity_track(
-                            &samples,
+                            samples,
                             sample_rate,
                             offset,
                             config.intensity_window_sec,
                             config.intensity_hop_sec,
                         );
-                        let dec_res = decimate_for_formants(&samples, sr, config.max_formant_hz);
+                        let dec_res = decimate_for_formants(samples, sr, config.max_formant_hz);
                         (intensity, dec_res)
                     }
                 };
                 (pitch, intensity, dec_res)
             })
         } else {
-            let pitch = extract_pitch_track(&samples, &pre, sr, offset, ref_rms, config);
+            let pitch = extract_pitch_track(samples, pre, sr, offset, ref_rms, config);
             let intensity = compute_intensity_track(
-                &samples,
+                samples,
                 sample_rate,
                 offset,
                 config.intensity_window_sec,
                 config.intensity_hop_sec,
             );
-            let dec_res = decimate_for_formants(&samples, sr, config.max_formant_hz);
+            let dec_res = decimate_for_formants(samples, sr, config.max_formant_hz);
             (pitch, intensity, dec_res)
         };
 
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     let ((pitch_track, f0_floor, f0_ceil), intensity_track, (_dec, eff_sr, dec_owned)) = {
-        let pitch = extract_pitch_track(&samples, &pre, sr, offset, ref_rms, config);
+        let pitch = extract_pitch_track(samples, pre, sr, offset, ref_rms, config);
         let intensity = compute_intensity_track(
-            &samples,
+            samples,
             sample_rate,
             offset,
             config.intensity_window_sec,
             config.intensity_hop_sec,
         );
-        let dec_res = decimate_for_formants(&samples, sr, config.max_formant_hz);
+        let dec_res = decimate_for_formants(samples, sr, config.max_formant_hz);
         (pitch, intensity, dec_res)
     };
 
@@ -1425,7 +1562,7 @@ pub fn analyze_acoustics_with_config(
     let mut formant_track = Vec::new();
     let dec_signal: &[f32] = match dec_owned.as_deref() {
         Some(ds) => ds,
-        None => &samples,
+        None => samples,
     };
 
     let dec_len = dec_signal.len();
@@ -1442,6 +1579,7 @@ pub fn analyze_acoustics_with_config(
         let mut eb = vec![0.0_f64; f_win_dec];
         let mut lpc_a = vec![0.0_f64; p_order + 1];
         let mut lpc_prev = vec![0.0_f64; p_order + 1];
+        let mut warm_roots: Option<Vec<(f64, f64)>> = None;
         let max_fm_cap = (config.max_formant_hz - 800.0).max(config.max_formant_hz * 0.85);
         let f_nyq = (eff_sr * 0.47).min(max_fm_cap);
 
@@ -1467,14 +1605,28 @@ pub fn analyze_acoustics_with_config(
             false
         };
 
-        #[derive(Clone)]
+        #[derive(Clone, Copy)]
         struct FmCand {
-            freqs: Vec<f64>,
+            freqs: [f64; 3],
+            len: u8,
             local_cost: f64,
+        }
+        impl FmCand {
+            #[inline]
+            fn slice(&self) -> &[f64] {
+                &self.freqs[..self.len as usize]
+            }
         }
         struct RawFmFrame {
             t: f64,
-            cands: Vec<FmCand>,
+            cands: [FmCand; 6],
+            cand_len: u8,
+        }
+        impl RawFmFrame {
+            #[inline]
+            fn cand_slice(&self) -> &[FmCand] {
+                &self.cands[..self.cand_len as usize]
+            }
         }
         let mut raw_frames: Vec<RawFmFrame> = Vec::new();
 
@@ -1525,6 +1677,7 @@ pub fn analyze_acoustics_with_config(
 
             if rms < ref_rms * 0.045 || (!voiced_here && (rms < ref_rms * 0.12 || zcr_hz > 1950.0))
             {
+                warm_roots = None;
                 start += f_hop_dec;
                 continue;
             }
@@ -1570,14 +1723,25 @@ pub fn analyze_acoustics_with_config(
                 lpc_a[m] = k;
             }
             if !valid {
+                warm_roots = None;
                 start += f_hop_dec;
                 continue;
             }
 
-            let poles = extract_formant_poles_from_lpc(&lpc_a, eff_sr, f_nyq);
+            let roots = solve_lpc_roots_warm(&lpc_a, warm_roots.as_deref());
+            let poles = extract_formant_poles_from_roots(&roots, eff_sr, f_nyq);
+            warm_roots = Some(roots);
 
             let m_poles = poles.len();
-            let mut cands: Vec<FmCand> = Vec::new();
+            let mut frame = RawFmFrame {
+                t: t_center,
+                cands: [FmCand {
+                    freqs: [0.0; 3],
+                    len: 0,
+                    local_cost: f64::INFINITY,
+                }; 6],
+                cand_len: 0,
+            };
             if m_poles >= 3 {
                 for i in 0..m_poles {
                     for j in (i + 1)..m_poles {
@@ -1598,38 +1762,58 @@ pub fn analyze_acoustics_with_config(
                                 cost += 0.24 * (f[s_idx] - priors[s_idx]).abs();
                                 cost += 0.65 * b[s_idx];
                             }
-                            cands.push(FmCand {
-                                freqs: vec![f[0], f[1], f[2]],
+                            let cand = FmCand {
+                                freqs: f,
+                                len: 3,
                                 local_cost: cost,
-                            });
+                            };
+                            let lc = frame.cand_len as usize;
+                            if lc < 6 {
+                                frame.cands[lc] = cand;
+                                frame.cand_len += 1;
+                                let mut pos = lc;
+                                while pos > 0
+                                    && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
+                                {
+                                    frame.cands.swap(pos, pos - 1);
+                                    pos -= 1;
+                                }
+                            } else if cost < frame.cands[5].local_cost {
+                                frame.cands[5] = cand;
+                                let mut pos = 5;
+                                while pos > 0
+                                    && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
+                                {
+                                    frame.cands.swap(pos, pos - 1);
+                                    pos -= 1;
+                                }
+                            }
                         }
                     }
                 }
-                cands.sort_by(|a, b| {
-                    a.local_cost
-                        .partial_cmp(&b.local_cost)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                cands.truncate(6);
             }
 
-            if cands.is_empty() && !poles.is_empty() {
-                let mut fb = Vec::new();
+            if frame.cand_len == 0 && !poles.is_empty() {
+                let mut fb = [0.0_f64; 3];
+                let mut fb_len = 0usize;
                 for &(f, _) in poles.iter().take(3) {
-                    if fb.last().map_or(true, |&p| f - p >= min_df12) {
-                        fb.push(f);
+                    if fb_len == 0 || f - fb[fb_len - 1] >= min_df12 {
+                        fb[fb_len] = f;
+                        fb_len += 1;
                     }
                 }
-                if !fb.is_empty() {
-                    cands.push(FmCand {
+                if fb_len > 0 {
+                    frame.cands[0] = FmCand {
                         freqs: fb,
+                        len: fb_len as u8,
                         local_cost: 0.0,
-                    });
+                    };
+                    frame.cand_len = 1;
                 }
             }
 
-            if !cands.is_empty() {
-                raw_frames.push(RawFmFrame { t: t_center, cands });
+            if frame.cand_len > 0 {
+                raw_frames.push(frame);
             }
             start += f_hop_dec;
         }
@@ -1644,21 +1828,25 @@ pub fn analyze_acoustics_with_config(
             }
             let seg = &raw_frames[r0..r1];
             let seg_len = seg.len();
-            let mut dp: Vec<Vec<f64>> = seg.iter().map(|f| vec![1e18; f.cands.len()]).collect();
-            let mut back: Vec<Vec<usize>> = seg.iter().map(|f| vec![0; f.cands.len()]).collect();
+            let mut dp = vec![[1e18_f64; 6]; seg_len];
+            let mut back = vec![[0usize; 6]; seg_len];
 
-            for (c_idx, c) in seg[0].cands.iter().enumerate() {
+            for (c_idx, c) in seg[0].cand_slice().iter().enumerate() {
                 dp[0][c_idx] = c.local_cost;
             }
             for step in 1..seg_len {
-                for (c_idx, cur_c) in seg[step].cands.iter().enumerate() {
+                let cur_cands = seg[step].cand_slice();
+                let prev_cands = seg[step - 1].cand_slice();
+                for (c_idx, cur_c) in cur_cands.iter().enumerate() {
+                    let cur_s = cur_c.slice();
                     let mut best = 1e18_f64;
                     let mut best_p = 0usize;
-                    for (p_idx, prev_c) in seg[step - 1].cands.iter().enumerate() {
-                        let k_min = cur_c.freqs.len().min(prev_c.freqs.len());
+                    for (p_idx, prev_c) in prev_cands.iter().enumerate() {
+                        let prev_s = prev_c.slice();
+                        let k_min = cur_s.len().min(prev_s.len());
                         let mut trans = 0.0_f64;
                         for s_idx in 0..k_min {
-                            let df = (cur_c.freqs[s_idx] - prev_c.freqs[s_idx]).abs();
+                            let df = (cur_s[s_idx] - prev_s[s_idx]).abs();
                             let w = if s_idx == 0 {
                                 2.2
                             } else if s_idx == 1 {
@@ -1668,7 +1856,7 @@ pub fn analyze_acoustics_with_config(
                             };
                             trans += w * df + 0.0025 * df * df;
                         }
-                        if cur_c.freqs.len() != prev_c.freqs.len() {
+                        if cur_s.len() != prev_s.len() {
                             trans += 350.0;
                         }
                         let total = dp[step - 1][p_idx] + trans + cur_c.local_cost;
@@ -1684,7 +1872,8 @@ pub fn analyze_acoustics_with_config(
 
             let mut pick = vec![0usize; seg_len];
             let mut best_last = 1e18_f64;
-            for (c_idx, &val) in dp[seg_len - 1].iter().enumerate() {
+            let last_len = seg[seg_len - 1].cand_len as usize;
+            for (c_idx, &val) in dp[seg_len - 1][..last_len].iter().enumerate() {
                 if val < best_last {
                     best_last = val;
                     pick[seg_len - 1] = c_idx;
@@ -1696,7 +1885,7 @@ pub fn analyze_acoustics_with_config(
             for (step, &c_idx) in pick.iter().enumerate() {
                 formant_track.push(FormantPoint {
                     t: seg[step].t,
-                    freqs: seg[step].cands[c_idx].freqs.clone(),
+                    freqs: seg[step].cands[c_idx].slice().to_vec(),
                 });
             }
             r0 = r1;
@@ -1746,21 +1935,25 @@ pub fn analyze_acoustics_with_config(
         }
     }
 
-    Ok(AudioAnalysis {
-        sample_rate,
-        offset,
-        raw: samples,
-        pre,
-        fft_size,
-        half_win,
-        g_win,
-        peak_amplitude,
-        spec_max_db,
-        max_rms,
-        pitch_track,
-        f0_floor,
-        f0_ceil,
-        formant_track,
-        intensity_track,
-    })
+    Ok((pitch_track, f0_floor, f0_ceil, formant_track, intensity_track))
+}
+
+/// Analyze mono PCM `f32` audio (STFT peak dB, F0 pitch track, LPC formant track, and RMS intensity
+/// contour) using caller-specified [`AcousticConfig`] parameters.
+pub fn analyze_acoustics_with_config(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+    config: &AcousticConfig,
+) -> Result<AudioAnalysis, DspError> {
+    let mut analysis = analyze_pcm_lazy(samples, sample_rate, offset, config)?;
+    let (pitch_track, f0_floor, f0_ceil, formant_track, intensity_track) =
+        compute_acoustics_tracks(&analysis, config)?;
+    analysis.pitch_track = pitch_track;
+    analysis.f0_floor = f0_floor;
+    analysis.f0_ceil = f0_ceil;
+    analysis.formant_track = formant_track;
+    analysis.intensity_track = intensity_track;
+    analysis.acoustics_computed = true;
+    Ok(analysis)
 }
