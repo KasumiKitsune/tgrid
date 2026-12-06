@@ -3,23 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>T·Grid 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具</title>
-  <meta name="description" content="T·Grid 使用指南：免费开源的 Praat TextGrid / Collection 可视化标注编辑器。支持双尺折行排版、±40 ms 声学微距精调、有声段检测、字表批量标注、国际音标与拼音转写插件、方言模型适配及期刊级矢量插图导出。" />
-  <meta name="keywords" content="T·Grid, TGrid, Praat, TextGrid, TextGrid编辑器, 语音标注, 语音学, 声学分析, 语谱图, 基频, 共振峰, 国际音标, IPA, 有声段检测, 词表标注, 方言模型适配, SVG出图, 使用指南" />
+  <title>T·Grid (TGrid) 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具</title>
+  <meta name="description" content="T·Grid（TGrid）使用指南：免费开源的 Praat TextGrid / Collection 可视化标注编辑器与声学出图工具。支持双尺折行排版、±40 ms 声学微距精调、有声段检测、字表批量标注、国际音标与拼音转写插件、方言模型适配及期刊级矢量插图导出。" />
+  <meta name="keywords" content="TGrid, T·Grid, TGrid 语音标注, TGrid 声学, TGrid 使用指南, Praat, TextGrid, TextGrid编辑器, 语音标注, 语音学, 声学分析, 语谱图, 基频, 共振峰, 国际音标, IPA, 有声段检测, 词表标注, 方言模型适配, SVG出图, KasumiKitsune" />
   <meta name="robots" content="index, follow" />
-  <meta name="application-name" content="T·Grid" />
+  <meta name="application-name" content="T·Grid (TGrid)" />
   <meta name="author" content="KasumiKitsune" />
   <link rel="canonical" href="https://kasumikitsune.github.io/tgrid/guide.html" />
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://kasumikitsune.github.io/tgrid/llms.txt" />
   <meta property="og:type" content="article" />
   <meta property="og:locale" content="zh_CN" />
-  <meta property="og:site_name" content="T·Grid" />
-  <meta property="og:title" content="T·Grid 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具" />
-  <meta property="og:description" content="面向语言学与语音学研究的 Praat TextGrid / Collection 可视化标注、看谱切音、国际音标输入与论文矢量出图指南。" />
+  <meta property="og:site_name" content="T·Grid (TGrid)" />
+  <meta property="og:title" content="T·Grid (TGrid) 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具" />
+  <meta property="og:description" content="T·Grid（TGrid）面向语言学与语音学研究的 Praat TextGrid / Collection 可视化标注、看谱切音、国际音标输入与论文矢量出图指南。" />
   <meta property="og:url" content="https://kasumikitsune.github.io/tgrid/guide.html" />
   <meta property="og:image" content="https://kasumikitsune.github.io/tgrid/favicon.png" />
   <meta name="twitter:card" content="summary" />
-  <meta name="twitter:title" content="T·Grid 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具" />
-  <meta name="twitter:description" content="Praat TextGrid / Collection 可视化标注、看谱听辨、国际音标输入与论文矢量出图指南。" />
+  <meta name="twitter:title" content="T·Grid (TGrid) 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具" />
+  <meta name="twitter:description" content="T·Grid（TGrid）Praat TextGrid / Collection 可视化标注、看谱听辨、国际音标输入与论文矢量出图指南。" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="icon" type="image/png" sizes="512x512" href="./favicon.png" />
   <link rel="icon" href="./favicon.ico" sizes="any" />
@@ -30,21 +31,21 @@
     "@graph": [
       {
         "@type": "WebSite",
-        "name": "T·Grid",
-        "alternateName": ["TGrid", "T·Grid - TextGrid Editor"],
+        "name": "T·Grid (TGrid)",
+        "alternateName": ["TGrid", "T·Grid", "TGrid 语音标注", "T·Grid - TextGrid Editor"],
         "url": "https://kasumikitsune.github.io/tgrid/",
         "inLanguage": "zh-CN"
       },
       {
         "@type": "TechArticle",
-        "headline": "T·Grid 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具",
-        "description": "面向语言学与语音学研究的免费开源 Praat TextGrid / Collection 可视化标注编辑器使用指南。",
+        "headline": "T·Grid (TGrid) 使用指南与功能介绍 — Praat TextGrid 编辑器与语音标注出图工具",
+        "description": "T·Grid（TGrid）面向语言学与语音学研究的免费开源 Praat TextGrid / Collection 可视化标注编辑器使用指南。",
         "url": "https://kasumikitsune.github.io/tgrid/guide.html",
-        "dateModified": "2026-12-03",
+        "dateModified": "2026-12-06",
         "inLanguage": "zh-CN",
         "isPartOf": {
           "@type": "WebSite",
-          "name": "T·Grid",
+          "name": "T·Grid (TGrid)",
           "url": "https://kasumikitsune.github.io/tgrid/"
         },
         "author": {
@@ -54,7 +55,8 @@
         },
         "about": {
           "@type": "SoftwareApplication",
-          "name": "T·Grid - TextGrid Editor",
+          "name": "T·Grid (TGrid) - TextGrid Editor",
+          "alternateName": ["TGrid", "T·Grid"],
           "url": "https://kasumikitsune.github.io/tgrid/",
           "applicationCategory": "EducationalApplication",
           "operatingSystem": "Windows, macOS, Web",
@@ -210,7 +212,7 @@
             </h1>
 
             <p class="hero-c-desc">
-              面向语言学与语音学研究。直接读写 Praat <code>TextGrid</code> 与 <code>Collection</code>，支持双尺谱面精调、有声段检测、字表批量整理、拼音/IPA 与方言模型适配插件，以及期刊级矢量导出。
+              <strong>T·Grid（TGrid）</strong>面向语言学与语音学研究。直接读写 Praat <code>TextGrid</code> 与 <code>Collection</code>，支持双尺谱面精调、有声段检测、字表批量整理、拼音/IPA 与方言模型适配插件，以及期刊级矢量导出。
             </p>
 
             <div class="hero-c-actions">

@@ -1,7 +1,7 @@
 <div align="center">
   <img src="docs/pictures/logo.svg" width="300" alt="T·Grid Logo" />
-  <h1>T·Grid — TextGrid Editor</h1>
-  <p>面向语言学与语音学研究的 <strong>Praat TextGrid / Collection</strong> 可视化标注编辑器与出版级插图导出工具</p>
+  <h1>T·Grid (TGrid) — TextGrid Editor</h1>
+  <p><strong>T·Grid（TGrid）</strong>是面向语言学与语音学研究的免费开源 <strong>Praat TextGrid / Collection</strong> 可视化标注编辑器与出版级插图导出工具</p>
 
   <p>
     <a href="https://github.com/KasumiKitsune/tgrid/releases/latest" title="前往 Releases 下载 Windows 安装包（x64 / ARM64）"><img src="docs/pictures/btn-download-win.svg" alt="Windows 安装包" height="42" /></a>
@@ -209,7 +209,7 @@ npm run build:desktop-exe
 
 ## English Summary
 
-**T·Grid** is a free, open-source visual editor and publication-grade figure exporter for **Praat `.TextGrid` and `.Collection`** files, built for phonetics and field linguistics research and teaching.
+**T·Grid (TGrid)** is a free, open-source visual editor and publication-grade figure exporter for **Praat `.TextGrid` and `.Collection`** files, built for phonetics and field linguistics research and teaching.
 
 - **Acoustic Viewing & Segmentation**: Dual-scale wrapped layout pairing 1:1 waveforms and broadband spectrograms with readable annotation tiers, F₀ / formant overlays, a boundary loupe, interactive voice activity detection, and Praat format diagnostics.
 - **Wordlist & IPA Transcription**: Batch folder workflow for wordlist annotation; Yunlong / Praat IPA input plus a built-in **Mandarin Hanzi→Pinyin/IPA** plugin (broad, narrow, and dialectology presets with polyphone review).

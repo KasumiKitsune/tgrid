@@ -3,15 +3,54 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>T·Grid 内置声学模型说明</title>
-  <meta name="description" content="面向语言学老师与学生的 T·Grid 内置声学模型说明：介绍音段定界模型 TGrid-AcouSeg 2.0 与有声段检测模型 TGrid-VAD 1.0 的分工边界、实录对比、公开评测与论文引用。" />
+  <title>T·Grid (TGrid) 内置声学模型说明 — TGrid-AcouSeg 2.0 与 TGrid-VAD 1.0</title>
+  <meta name="description" content="面向语言学老师与学生的 T·Grid（TGrid）内置声学模型说明：介绍音段定界模型 TGrid-AcouSeg 2.0 与有声段检测模型 TGrid-VAD 1.0 的分工边界、实录对比、公开评测与论文引用。" />
+  <meta name="keywords" content="TGrid, T·Grid, TGrid 声学, TGrid 语音标注, TGrid-AcouSeg, TGrid-VAD, 音段定界, 有声段检测, Praat TextGrid, 方言模型适配, 语音学, KasumiKitsune" />
   <meta name="robots" content="index, follow" />
-  <meta name="application-name" content="T·Grid" />
+  <meta name="application-name" content="T·Grid (TGrid)" />
   <meta name="author" content="KasumiKitsune" />
   <link rel="canonical" href="https://kasumikitsune.github.io/tgrid/models.html" />
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="https://kasumikitsune.github.io/tgrid/llms.txt" />
+  <meta property="og:type" content="article" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:site_name" content="T·Grid (TGrid)" />
+  <meta property="og:title" content="T·Grid (TGrid) 内置声学模型说明 — TGrid-AcouSeg 2.0 与 TGrid-VAD 1.0" />
+  <meta property="og:description" content="T·Grid（TGrid）内置轻量离线声学模型说明：音段定界模型 TGrid-AcouSeg 2.0 与有声段检测模型 TGrid-VAD 1.0 的分工边界、实录对比与公开评测。" />
+  <meta property="og:url" content="https://kasumikitsune.github.io/tgrid/models.html" />
+  <meta property="og:image" content="https://kasumikitsune.github.io/tgrid/favicon.png" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="T·Grid (TGrid) 内置声学模型说明 — TGrid-AcouSeg 2.0 与 TGrid-VAD 1.0" />
+  <meta name="twitter:description" content="T·Grid（TGrid）内置轻量离线声学模型 TGrid-AcouSeg 2.0 与 TGrid-VAD 1.0 说明与公开评测。" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="icon" type="image/png" sizes="512x512" href="./favicon.png" />
   <link rel="icon" href="./favicon.ico" sizes="any" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "WebSite",
+        "name": "T·Grid (TGrid)",
+        "alternateName": ["TGrid", "T·Grid", "TGrid 语音标注"],
+        "url": "https://kasumikitsune.github.io/tgrid/",
+        "inLanguage": "zh-CN"
+      },
+      {
+        "@type": "TechArticle",
+        "headline": "T·Grid (TGrid) 内置声学模型说明 — TGrid-AcouSeg 2.0 与 TGrid-VAD 1.0",
+        "description": "面向语言学老师与学生的 T·Grid（TGrid）内置轻量离线声学模型说明与公开评测。",
+        "url": "https://kasumikitsune.github.io/tgrid/models.html",
+        "dateModified": "2026-12-06",
+        "inLanguage": "zh-CN",
+        "author": {
+          "@type": "Person",
+          "name": "KasumiKitsune",
+          "url": "https://github.com/KasumiKitsune"
+        }
+      }
+    ]
+  }
+  </script>
   <style>
     :root {
       --bg-desk: #EAE7E0;
@@ -1041,7 +1080,7 @@
     <section class="masthead" id="top">
       <h1>T·Grid 内置声学模型说明</h1>
       <p class="masthead-desc">
-        T·Grid 内置了两套专门用于语音标注的轻量模型：一套负责切分音素与音节边界（TGrid-AcouSeg 2.0），另一套负责在长录音中检出有声段（TGrid-VAD 1.0）。两套模型加起来不到 1 MB，直接随软件在本地离线运行，录音不会上传到任何服务器。
+        T·Grid（TGrid）内置了两套专门用于语音标注的轻量模型：一套负责切分音素与音节边界（TGrid-AcouSeg 2.0），另一套负责在长录音中检出有声段（TGrid-VAD 1.0）。两套模型加起来不到 1 MB，直接随软件在本地离线运行，录音不会上传到任何服务器。
       </p>
     </section>
 

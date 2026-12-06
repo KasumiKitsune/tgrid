@@ -1,7 +1,7 @@
-# T·Grid, mandarin-ipa, and klatt-lf-synth
+# T·Grid (TGrid), mandarin-ipa, and klatt-lf-synth
 
 > Open-source phonetics & speech technology ecosystem by KasumiKitsune (MIT License):
-> 1. **T·Grid** — Modern Praat `.TextGrid` / `.Collection` visual editor and publication-grade acoustic figure exporter (Rust + Tauri + React + WASM).
+> 1. **T·Grid (TGrid)** — Modern Praat `.TextGrid` / `.Collection` visual annotation editor and publication-grade acoustic figure exporter (Rust + Tauri + React + WASM). Supports dual-scale wrapped layouts, built-in offline acoustic models (`TGrid-AcouSeg 2.0`, `TGrid-VAD 1.0`, < 1 MB total), dialect model adaptation, and vector SVG / split-layer ZIP export.
 > 2. **`mandarin-ipa`** (npm) — Phonologically accurate Mandarin Chinese (Putonghua) Hanzi & Pinyin to IPA transcription engine with Sinological, Broad, and Strict IPA schools, prosodic tone sandhi, Beijing erhua, and neutral-tone lenition.
 > 3. **`klatt-lf-synth`** (npm & PyPI · v0.6.0) — Zero-dependency pure-Rust physical vocal-tract speech & singing synthesizer targeting both Python (`pip install klatt-lf-synth`, `abi3-py311` zero-copy native wheel) and JavaScript/TypeScript (`npm install klatt-lf-synth`, single-file synchronous WASM ESM). Combines a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 human voice personas, sub-millisecond LPC VoicePrint adaptation, Universal Tonal IPA/X-SAMPA, P-Center/Saitou multilingual singing synthesis, native Mandarin (4,158-Hanzi lexicon) / Japanese / English code-switching, and deterministic millisecond-accurate Ground-Truth `.wav` + Praat `.TextGrid` + `.tsv` export.
 
@@ -112,7 +112,7 @@ writeFileSync('sheep_ship.tsv', tsv, 'utf8');
 
 ---
 
-## T·Grid Desktop & Web Application
+## T·Grid (TGrid) Desktop & Web Application
 
 - **Online Web App**: https://kasumikitsune.github.io/tgrid/
 - **Interactive User Guide**: https://kasumikitsune.github.io/tgrid/guide.html
@@ -120,6 +120,11 @@ writeFileSync('sheep_ship.tsv', tsv, 'utf8');
 - **Standalone npm Packages Page**: https://kasumikitsune.github.io/tgrid/packages.html
 - **Desktop Releases (Windows x64/ARM64 & macOS Apple Silicon/Intel)**: https://github.com/KasumiKitsune/tgrid/releases/latest
 - **Repository**: https://github.com/KasumiKitsune/tgrid
+
+## Sister Open-Source Phonetics Tools by KasumiKitsune
+
+- **Praat 汉化版 (Praat Simplified Chinese)** — Official Chinese localization & modernized Windows/macOS builds of Praat (GPL v3): https://kasumikitsune.github.io/praat-simplified-chinese/ ([llms.txt](https://kasumikitsune.github.io/praat-simplified-chinese/llms.txt))
+- **PhonAcq** — Cross-platform field linguistics & dialect wordlist recording studio (Windows Microsoft Store `9NPPZL2QCMQ7`, macOS, Android) with Praat `.TextGrid`/`.Collection` export: https://kasumikitsune.github.io/PhonAcq/ ([llms.txt](https://kasumikitsune.github.io/PhonAcq/llms.txt))
 
 ## Key Documentation Files
 
