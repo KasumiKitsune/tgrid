@@ -1176,7 +1176,7 @@
           speechStatus,
           '合成或加载失败（' +
             ((err && err.message) || '网络受限') +
-            '），本地可 npm install klatt-lf-synth 体验',
+            '），本地可 npm install / pip install klatt-lf-synth 体验',
           'is-error'
         );
       })
@@ -1341,7 +1341,7 @@
   ============================================================ */
   function highlightCodeBlocks() {
     var tokenRe =
-      /(\/\/[^\n]*|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:import|from|await|const|let|return|true|false|null)\b|\b\d+(?:\.\d+)?\b)/g;
+      /(\/\/[^\n]*|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|#[^\n]*|\b(?:import|from|as|def|assert|await|const|let|return|true|false|null|True|False|None)\b|\b\d+(?:\.\d+)?\b)/g;
     document.querySelectorAll('.code-panel code').forEach(function (codeEl) {
       var raw = codeEl.textContent || '';
       var out = '';
@@ -1349,9 +1349,9 @@
       raw.replace(tokenRe, function (match, _g, offset) {
         out += escHtml(raw.slice(last, offset));
         var cls = 'tok-num';
-        if (match.slice(0, 2) === '//') cls = 'tok-cm';
-        else if (match[0] === "'" || match[0] === '`') cls = 'tok-str';
-        else if (/^[a-z]/.test(match)) cls = 'tok-kw';
+        if (match.slice(0, 2) === '//' || match[0] === '#') cls = 'tok-cm';
+        else if (match[0] === "'" || match[0] === '"' || match[0] === '`') cls = 'tok-str';
+        else if (/^[A-Za-z]/.test(match)) cls = 'tok-kw';
         out += '<span class="' + cls + '">' + escHtml(match) + '</span>';
         last = offset + match.length;
         return match;
