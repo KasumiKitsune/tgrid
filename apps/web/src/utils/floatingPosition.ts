@@ -19,6 +19,7 @@ export type { Placement, ReferenceElement, VirtualElement };
 export interface FloatingOverlayOptions {
   placement?: Placement;
   offsetPx?: number;
+  crossAxisOffsetPx?: number;
   padding?: number;
   matchReferenceWidth?: boolean;
   minWidthFloor?: number;
@@ -220,6 +221,7 @@ export async function computeFloatingOverlayPosition(
   const {
     placement = 'bottom-start',
     offsetPx = 4,
+    crossAxisOffsetPx = 0,
     padding = 8,
     matchReferenceWidth = false,
     minWidthFloor = 120,
@@ -252,7 +254,9 @@ export async function computeFloatingOverlayPosition(
   let computedMaxWidth: number | undefined;
 
   const middleware: Array<Middleware | false | null | undefined> = [
-    offsetPx !== 0 ? offset(offsetPx) : null,
+    offsetPx !== 0 || crossAxisOffsetPx !== 0
+      ? offset({ mainAxis: offsetPx, crossAxis: crossAxisOffsetPx })
+      : null,
     flip({
       padding,
       flipAlignment,

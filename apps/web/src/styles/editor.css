@@ -1996,6 +1996,7 @@ button.tg-select-trigger.is-open .chev {
   z-index: 465;
   min-width: 188px;
   max-height: calc(100vh - 24px);
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   background: var(--bg-sheet);
@@ -2081,19 +2082,22 @@ button.tg-select-trigger.is-open .chev {
   transform: none;
 }
 
-.context-menu button.danger:hover:not(:disabled) {
+.context-menu button.danger:hover:not(:disabled),
+.ctx-submenu-panel button.danger:hover:not(:disabled) {
   background: var(--accent-red-soft);
   color: var(--accent-red);
 }
 
-.context-menu .shortcut {
+.context-menu .shortcut,
+.ctx-submenu-panel .shortcut {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--ink-faint);
   margin-left: 16px;
 }
 
-.context-menu .menu-divider {
+.context-menu .menu-divider,
+.ctx-submenu-panel .menu-divider {
   height: 1px;
   background: var(--rule);
   margin: 3px 0;
@@ -6752,13 +6756,13 @@ kbd,
 }
 
 .ctx-submenu-panel {
-  position: absolute;
-  top: -4px;
-  left: calc(100% - 1px);
-  z-index: 430;
+  position: fixed;
+  z-index: 466;
   min-width: 184px;
-  max-height: 320px;
+  max-height: min(360px, calc(100vh - 16px));
+  overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--bg-sheet);
   border: 1px solid var(--ink);
   box-shadow: 0 8px 22px rgba(20, 20, 19, 0.16), 0 1px 4px rgba(20, 20, 19, 0.08);
@@ -6770,14 +6774,24 @@ kbd,
 }
 
 .ctx-submenu-panel.open-left {
-  left: auto;
-  right: calc(100% - 1px);
+  animation-name: ctx-submenu-in-left;
 }
 
 @keyframes ctx-submenu-in {
   from {
     opacity: 0;
     transform: translateX(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ctx-submenu-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(3px);
   }
   to {
     opacity: 1;
@@ -6795,6 +6809,7 @@ kbd,
   font-size: 12px;
   gap: 10px;
   transform: none;
+  flex-shrink: 0;
 }
 
 .ctx-submenu-panel button:hover:not(:disabled) {

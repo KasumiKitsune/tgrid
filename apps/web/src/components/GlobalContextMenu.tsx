@@ -404,7 +404,10 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
 
       // 2. Blank stage / canvas area (.stage or empty #score-svg background)
       const inStage = Boolean(target?.closest('.stage'));
-      if (inStage && !target?.closest('.floating-bar, .fb-arch-host, .ipa-popover, .context-menu')) {
+      if (
+        inStage &&
+        !target?.closest('.floating-bar, .fb-arch-host, .ipa-popover, .context-menu, .ctx-submenu-panel')
+      ) {
         e.preventDefault();
         window.dispatchEvent(new Event('tg-close-stage-ctx'));
 

@@ -8,6 +8,7 @@ import React, {
   useRef,
   useState
 } from 'react';
+import { createPortal } from 'react-dom';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import type { AcousticSnapPeak, TierKind } from '../bridge/types';
 import type { BatchInsertPosition } from '../corpus/batchTierOps';
@@ -147,6 +148,12 @@ import {
 import type { TextGrid } from '../bridge/types';
 import { formatPlaybackRate, stepPlaybackRate } from '../audio/playbackRates';
 import { resolveFullPlaybackBounds, resolveSeekPlaybackSpan } from '../audio/playbackRange';
+import {
+  bindFloatingOverlay,
+  createVirtualPointReference,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import { SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
 import { FloatingActionBar } from './FloatingActionBar';
 import { IpaImePopover, IpaModePill } from './IpaImePopover';
@@ -338,38 +345,53 @@ function isSafeInputShortcutEvent(e: KeyboardEvent): boolean {
 }
 
 const CtxSubmenuPanel: React.FC<{
+  anchorEl: HTMLElement | null;
   items: ContextMenuItem[];
-  openLeft: boolean;
   onSelectItem: (child: ContextMenuItem) => void;
   onMouseEnter: () => void;
-}> = ({ items, openLeft, onSelectItem, onMouseEnter }) => {
+  onMouseLeave: () => void;
+}> = ({ anchorEl, items, onSelectItem, onMouseEnter, onMouseLeave }) => {
   const panelRef = useRef<HTMLDivElement>(null);
-  const [topOffset, setTopOffset] = useState<number>(-4);
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
 
   useLayoutEffect(() => {
     const el = panelRef.current;
-    if (!el) return;
-    el.style.top = '-4px';
-    const z = getViewportZoom();
-    const rect = el.getBoundingClientRect();
-    const overflowBottom = (rect.bottom - (window.innerHeight - 8 * z)) / z;
-    if (overflowBottom > 0) {
-      const shifted = -4 - overflowBottom;
-      const minTop = -4 - Math.max(0, (rect.top - 8 * z) / z);
-      const finalTop = Math.round(Math.max(minTop, shifted));
-      el.style.top = `${finalTop}px`;
-      setTopOffset(finalTop);
-    } else {
-      setTopOffset(-4);
+    if (!anchorEl || !el) {
+      setPos(null);
+      return;
     }
-  }, [items, openLeft]);
+    return bindFloatingOverlay(anchorEl, el, setPos, {
+      placement: 'right-start',
+      offsetPx: -1,
+      crossAxisOffsetPx: -4,
+      padding: 8,
+      shiftCrossAxis: true,
+      flipAlignment: false
+    });
+  }, [anchorEl, items]);
 
-  return (
+  if (!anchorEl || typeof document === 'undefined') return null;
+
+  const openLeft = Boolean(pos?.placement.startsWith('left'));
+
+  return createPortal(
     <div
       ref={panelRef}
       className={`ctx-submenu-panel${openLeft ? ' open-left' : ''}`}
-      style={{ top: topOffset }}
+      role="menu"
+      style={{
+        left: pos ? pos.x : 0,
+        top: pos ? pos.y : 0,
+        ...(pos ? undefined : { visibility: 'hidden' })
+      }}
       onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
+      onMouseDown={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        (e.nativeEvent as MouseEvent & { __tgCtxHandled?: boolean }).__tgCtxHandled = true;
+      }}
     >
       {items.map((child, cIdx) =>
         child.divider ? (
@@ -378,7 +400,9 @@ const CtxSubmenuPanel: React.FC<{
           <button
             key={`${child.label}-${cIdx}`}
             type="button"
+            role="menuitem"
             className={child.danger ? 'danger' : ''}
+            title={child.title}
             disabled={child.disabled}
             onClick={() => onSelectItem(child)}
           >
@@ -388,7 +412,8 @@ const CtxSubmenuPanel: React.FC<{
           </button>
         )
       )}
-    </div>
+    </div>,
+    getOverlayPortalContainer(anchorEl)
   );
 };
 
@@ -1414,7 +1439,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       submenuCloseTimerRef.current = window.setTimeout(() => {
         submenuCloseTimerRef.current = null;
         setOpenSubmenuIdx(null);
-      }, 120);
+      }, 180);
     }, [cancelSubmenuClose]);
 
     useEffect(() => {
@@ -1618,12 +1643,40 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     ipaImeRef.current = ipaIme;
 
     // Context menu state
-    const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+    const [ctxMenu, setCtxMenu] = useState<{
+      clientX: number;
+      clientY: number;
+      items: ContextMenuItem[];
+    } | null>(null);
+    const [ctxMenuPos, setCtxMenuPos] = useState<FloatingOverlayPosition | null>(null);
+    const ctxMenuRef = useRef<HTMLDivElement>(null);
+    const submenuAnchorRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
     useEffect(() => {
       cancelSubmenuClose();
       setOpenSubmenuIdx(null);
+      if (!ctxMenu) {
+        submenuAnchorRefs.current = {};
+      }
     }, [ctxMenu, cancelSubmenuClose]);
+
+    useLayoutEffect(() => {
+      if (!ctxMenu) {
+        setCtxMenuPos(null);
+        return;
+      }
+      const el = ctxMenuRef.current;
+      if (!el) return;
+      const virtualRef = createVirtualPointReference(ctxMenu.clientX, ctxMenu.clientY);
+      return bindFloatingOverlay(virtualRef, el, setCtxMenuPos, {
+        placement: 'bottom-start',
+        offsetPx: 0,
+        padding: 8,
+        maxHeightCap: Number.POSITIVE_INFINITY,
+        minHeightFloor: 120,
+        shiftCrossAxis: true
+      });
+    }, [ctxMenu]);
 
     const commitSmartSplitBarState = useCallback(
       (nextBar: SmartSplitBarState | null, opts?: { clearHistoryMap?: boolean }) => {
@@ -3090,7 +3143,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     useEffect(() => {
       const onCloseStage = () => setCtxMenu(null);
       const onPointerDown = (e: PointerEvent) => {
-        if ((e.target as HTMLElement | null)?.closest('.context-menu')) return;
+        if ((e.target as HTMLElement | null)?.closest('.context-menu, .ctx-submenu-panel')) return;
         setCtxMenu(null);
       };
       window.addEventListener('tg-close-stage-ctx', onCloseStage);
@@ -11273,12 +11326,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
       (e.nativeEvent as MouseEvent & { __tgCtxHandled?: boolean }).__tgCtxHandled = true;
       window.dispatchEvent(new Event('tg-close-global-ctx'));
-      const z = getViewportZoom();
-      const { width: vw, height: vh } = getLogicalViewportSize();
-      const estHeight = items.reduce((acc, it) => acc + (it.divider ? 7 : 30), 12);
-      const x = Math.max(8, Math.min(e.clientX / z, vw - 220));
-      const y = Math.max(8, Math.min(e.clientY / z, vh - estHeight - 12));
-      setCtxMenu({ x, y, items });
+      setCtxMenu({ clientX: e.clientX, clientY: e.clientY, items });
     };
 
     // Cue CSS class calculation
@@ -12348,32 +12396,100 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           {/* Live Rust-Backed Yunlong / Praat Candidate Popover */}
           <IpaImePopover ime={ipaIme} />
 
-          {/* Right-Click Context Menu (Standard Desktop Cascading Submenus) */}
-          {ctxMenu && (
-            <div className="context-menu open" style={{ left: ctxMenu.x, top: ctxMenu.y }}>
-              {ctxMenu.items.map((item, idx) =>
-                item.divider ? (
-                  <div key={`div-${idx}`} className="menu-divider" />
-                ) : item.children && item.children.length > 0 ? (
-                  <div
-                    key={`${item.label}-${idx}`}
-                    className="ctx-submenu-wrap"
-                    onMouseEnter={() => {
-                      cancelSubmenuClose();
-                      if (!item.disabled) setOpenSubmenuIdx(idx);
-                    }}
-                    onMouseLeave={scheduleSubmenuClose}
-                  >
-                    <button
-                      type="button"
-                      className={`ctx-submenu-trigger${openSubmenuIdx === idx ? ' is-open' : ''}`}
-                      disabled={item.disabled}
-                      onClick={(ev) => {
-                        ev.stopPropagation();
+          {/* Right-Click Context Menu (Standard Desktop Cascading Submenus via Portal) */}
+          {ctxMenu &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <div
+                ref={ctxMenuRef}
+                className="context-menu open"
+                role="menu"
+                style={{
+                  left: ctxMenuPos ? ctxMenuPos.x : 0,
+                  top: ctxMenuPos ? ctxMenuPos.y : 0,
+                  ...(ctxMenuPos?.maxHeight ? { maxHeight: ctxMenuPos.maxHeight } : undefined),
+                  ...(ctxMenuPos ? undefined : { visibility: 'hidden' })
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  (e.nativeEvent as MouseEvent & { __tgCtxHandled?: boolean }).__tgCtxHandled =
+                    true;
+                }}
+              >
+                {ctxMenu.items.map((item, idx) =>
+                  item.divider ? (
+                    <div key={`div-${idx}`} className="menu-divider" />
+                  ) : item.children && item.children.length > 0 ? (
+                    <div
+                      key={`${item.label}-${idx}`}
+                      ref={(el) => {
+                        submenuAnchorRefs.current[idx] = el;
+                      }}
+                      className="ctx-submenu-wrap"
+                      onMouseEnter={() => {
                         cancelSubmenuClose();
-                        if (!item.disabled) {
-                          setOpenSubmenuIdx((prev) => (prev === idx ? null : idx));
+                        if (!item.disabled) setOpenSubmenuIdx(idx);
+                      }}
+                      onMouseLeave={scheduleSubmenuClose}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-haspopup="menu"
+                        aria-expanded={openSubmenuIdx === idx && !item.disabled}
+                        className={`ctx-submenu-trigger${openSubmenuIdx === idx ? ' is-open' : ''}`}
+                        disabled={item.disabled}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          cancelSubmenuClose();
+                          if (!item.disabled) {
+                            setOpenSubmenuIdx((prev) => (prev === idx ? null : idx));
+                          }
+                        }}
+                      >
+                        <span className="ctx-item-main">
+                          <span className="ctx-item-icon" aria-hidden="true">
+                            {item.icon ? <UiIcon name={item.icon} size={14} /> : null}
+                          </span>
+                          <span>{item.label}</span>
+                        </span>
+                        <span className="ctx-submenu-arrow">
+                          <SubmenuChevronIcon size={12} />
+                        </span>
+                      </button>
+                      {openSubmenuIdx === idx && !item.disabled && (
+                        <CtxSubmenuPanel
+                          anchorEl={submenuAnchorRefs.current[idx] ?? null}
+                          items={item.children}
+                          onMouseEnter={cancelSubmenuClose}
+                          onMouseLeave={scheduleSubmenuClose}
+                          onSelectItem={(child) => {
+                            cancelSubmenuClose();
+                            setCtxMenu(null);
+                            child.action?.();
+                          }}
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <button
+                      key={`${item.label}-${idx}`}
+                      type="button"
+                      role="menuitem"
+                      className={item.danger ? 'danger' : ''}
+                      title={item.title}
+                      disabled={item.disabled}
+                      onMouseEnter={() => {
+                        if (openSubmenuIdx !== null && submenuCloseTimerRef.current === null) {
+                          scheduleSubmenuClose();
                         }
+                      }}
+                      onClick={() => {
+                        cancelSubmenuClose();
+                        setCtxMenu(null);
+                        item.action?.();
                       }}
                     >
                       <span className="ctx-item-main">
@@ -12382,53 +12498,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                         </span>
                         <span>{item.label}</span>
                       </span>
-                      <span className="ctx-submenu-arrow">
-                        <SubmenuChevronIcon size={12} />
-                      </span>
+                      {item.shortcut && <span className="shortcut">{item.shortcut}</span>}
                     </button>
-                    {openSubmenuIdx === idx && !item.disabled && (
-                      <CtxSubmenuPanel
-                        items={item.children}
-                        openLeft={ctxMenu.x + 410 > getLogicalViewportSize().width}
-                        onMouseEnter={cancelSubmenuClose}
-                        onSelectItem={(child) => {
-                          cancelSubmenuClose();
-                          setCtxMenu(null);
-                          child.action?.();
-                        }}
-                      />
-                    )}
-                  </div>
-                ) : (
-                  <button
-                    key={`${item.label}-${idx}`}
-                    type="button"
-                    className={item.danger ? 'danger' : ''}
-                    title={item.title}
-                    disabled={item.disabled}
-                    onMouseEnter={() => {
-                      if (openSubmenuIdx !== null && submenuCloseTimerRef.current === null) {
-                        scheduleSubmenuClose();
-                      }
-                    }}
-                    onClick={() => {
-                      cancelSubmenuClose();
-                      setCtxMenu(null);
-                      item.action?.();
-                    }}
-                  >
-                    <span className="ctx-item-main">
-                      <span className="ctx-item-icon" aria-hidden="true">
-                        {item.icon ? <UiIcon name={item.icon} size={14} /> : null}
-                      </span>
-                      <span>{item.label}</span>
-                    </span>
-                    {item.shortcut && <span className="shortcut">{item.shortcut}</span>}
-                  </button>
-                )
-              )}
-            </div>
-          )}
+                  )
+                )}
+              </div>,
+              getOverlayPortalContainer(stageRef.current)
+            )}
           {/* Custom Architectural Equal-Split Slider Modal */}
           <SplitEqualModal
             state={splitEqualDialog}
