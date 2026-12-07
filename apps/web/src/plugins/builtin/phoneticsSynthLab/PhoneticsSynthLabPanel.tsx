@@ -5,6 +5,7 @@ import {
   PHONETICS_SYNTH_LAB_ID,
   ensurePhoneticsControllerInit
 } from './controller';
+import { ensurePhoneticsRuntimeActivated } from './runtime';
 import { mountSidebarPanel } from './uiPanel.js';
 
 export const PhoneticsSynthLabPanel: React.FC<PluginPanelProps> = ({
@@ -20,6 +21,7 @@ export const PhoneticsSynthLabPanel: React.FC<PluginPanelProps> = ({
     const el = containerRef.current;
     if (!el) return;
 
+    ensurePhoneticsRuntimeActivated(ctx);
     const controller = ensurePhoneticsControllerInit(ctx);
     el.innerHTML = '';
     const dispose = mountSidebarPanel(el, ctx, controller);

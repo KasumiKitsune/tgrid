@@ -1,61 +1,72 @@
-import { activateAudioRuntime } from 'klatt-lf-synth/browser';
-import { installHanziResolver } from 'klatt-lf-synth/hanzi';
+import React, { Suspense } from 'react';
 import { pluginHost } from '../../host';
-import type { PluginContext, TGridPlugin } from '../../types';
-import { PhoneticsSynthLabPanel } from './PhoneticsSynthLabPanel';
-import { PhoneticsSynthLabRibbon } from './PhoneticsSynthLabRibbon';
-import {
-  PHONETICS_SYNTH_LAB_ID,
-  ensurePhoneticsControllerInit,
-  getPhoneticsSynthLabController,
-  resetPhoneticsControllerState
-} from './controller';
+import type {
+  PluginContext,
+  PluginPanelProps,
+  PluginRibbonGroupSpec,
+  PluginRibbonProps,
+  TGridPlugin
+} from '../../types';
 import pluginIconSvg from './icon.svg?raw';
-import pluginCssText from './style.css?raw';
-import { buildRibbonGroups, mountSidebarPanel } from './uiPanel.js';
 
-installHanziResolver();
+export const PHONETICS_SYNTH_LAB_ID = 'phonetics.synth-lab';
 
-export { PHONETICS_SYNTH_LAB_ID };
+const LazyPhoneticsSynthLabPanel = React.lazy(() =>
+  import('./PhoneticsSynthLabPanel').then((m) => ({ default: m.PhoneticsSynthLabPanel }))
+);
+const LazyPhoneticsSynthLabRibbon = React.lazy(() =>
+  import('./PhoneticsSynthLabRibbon').then((m) => ({ default: m.PhoneticsSynthLabRibbon }))
+);
 
-let injectedStyleEl: HTMLStyleElement | null = null;
-let activeCtx: PluginContext | null = null;
-let settingListener: ((ev: Event) => void) | null = null;
-const activeMountDisposers = new Set<() => void>();
+const panelFallback = React.createElement(
+  'div',
+  { style: { padding: '16px 12px', fontSize: 12, color: 'var(--ink-mute, #64748b)' } },
+  '正在加载声学发音与标注室…'
+);
 
-function removeBuiltinPluginStyle(): void {
-  if (injectedStyleEl) {
-    try {
-      injectedStyleEl.remove();
-    } catch {
-      // Ignore DOM removal errors
-    }
-    injectedStyleEl = null;
-  }
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return;
-  }
-  const attrSelector = `style[data-tgrid-plugin-id="${PHONETICS_SYNTH_LAB_ID}"]`;
-  document.querySelectorAll(attrSelector).forEach((el) => {
-    try {
-      el.remove();
-    } catch {
-      // Ignore DOM removal errors
-    }
-  });
+export const PhoneticsSynthLabLazyPanel: React.FC<PluginPanelProps> = (props) =>
+  React.createElement(
+    Suspense,
+    { fallback: panelFallback },
+    React.createElement(LazyPhoneticsSynthLabPanel, props)
+  );
+
+export const PhoneticsSynthLabLazyRibbon: React.FC<PluginRibbonProps> = (props) =>
+  React.createElement(
+    Suspense,
+    { fallback: null },
+    React.createElement(LazyPhoneticsSynthLabRibbon, props)
+  );
+
+export interface PhoneticsSynthLabRuntimeBridge {
+  activateRuntime(ctx: PluginContext): void;
+  deactivateRuntime(): void;
+  mount(container: HTMLElement, ctx: PluginContext): () => void;
+  getRibbonGroups(ctx: PluginContext): PluginRibbonGroupSpec[];
 }
 
-function injectBuiltinPluginStyle(): void {
-  if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function') {
-    return;
+let loadedRuntime: PhoneticsSynthLabRuntimeBridge | null = null;
+let runtimeLoadPromise: Promise<PhoneticsSynthLabRuntimeBridge> | null = null;
+let activeCtx: PluginContext | null = null;
+
+export function registerPhoneticsSynthLabRuntime(runtime: PhoneticsSynthLabRuntimeBridge): void {
+  loadedRuntime = runtime;
+  if (activeCtx) {
+    runtime.activateRuntime(activeCtx);
   }
-  removeBuiltinPluginStyle();
-  if (!pluginCssText || !pluginCssText.trim()) return;
-  const styleEl = document.createElement('style');
-  styleEl.setAttribute('data-tgrid-plugin-id', PHONETICS_SYNTH_LAB_ID);
-  styleEl.textContent = pluginCssText;
-  document.head.appendChild(styleEl);
-  injectedStyleEl = styleEl;
+}
+
+function loadPhoneticsSynthLabRuntime(): Promise<PhoneticsSynthLabRuntimeBridge> {
+  if (loadedRuntime) return Promise.resolve(loadedRuntime);
+  if (!runtimeLoadPromise) {
+    runtimeLoadPromise = import('./runtime')
+      .then((m) => m.phoneticsSynthLabRuntime)
+      .catch((err) => {
+        runtimeLoadPromise = null;
+        throw err;
+      });
+  }
+  return runtimeLoadPromise;
 }
 
 export const phoneticsSynthLabPlugin: TGridPlugin = {
@@ -131,84 +142,44 @@ export const phoneticsSynthLabPlugin: TGridPlugin = {
 
   activate(ctx) {
     activeCtx = ctx;
-    installHanziResolver();
-    activateAudioRuntime();
-    injectBuiltinPluginStyle();
-
-    const controller = ensurePhoneticsControllerInit(ctx);
-    controller.initFromSettings(ctx);
-
-    pluginHost.registerPanelComponent(PHONETICS_SYNTH_LAB_ID, PhoneticsSynthLabPanel);
-    pluginHost.registerRibbonComponent(PHONETICS_SYNTH_LAB_ID, PhoneticsSynthLabRibbon);
-
-    if (
-      !settingListener &&
-      typeof window !== 'undefined' &&
-      typeof window.addEventListener === 'function'
-    ) {
-      settingListener = (ev: Event) => {
-        const detail = (ev as CustomEvent<{ pluginId?: string; key?: string }>).detail;
-        if (detail && detail.pluginId && detail.pluginId !== ctx.pluginId) return;
-        const defVoice = ctx.storage.getSetting<'female' | 'male'>('defaultVoice', 'female');
-        if (detail?.key === 'defaultVoice') {
-          controller.state.voice = defVoice === 'male' ? 'male' : 'female';
-        }
-        controller.notify();
-      };
-      window.addEventListener('tgrid-plugin-setting-changed', settingListener);
+    pluginHost.registerPanelComponent(PHONETICS_SYNTH_LAB_ID, PhoneticsSynthLabLazyPanel);
+    pluginHost.registerRibbonComponent(PHONETICS_SYNTH_LAB_ID, PhoneticsSynthLabLazyRibbon);
+    if (loadedRuntime) {
+      loadedRuntime.activateRuntime(ctx);
     }
   },
 
   deactivate() {
-    if (
-      settingListener &&
-      typeof window !== 'undefined' &&
-      typeof window.removeEventListener === 'function'
-    ) {
-      window.removeEventListener('tgrid-plugin-setting-changed', settingListener);
-    }
-    settingListener = null;
-
-    for (const dispose of Array.from(activeMountDisposers)) {
-      try {
-        dispose();
-      } catch {
-        // Ignore cleanup errors on deactivate
-      }
-    }
-    activeMountDisposers.clear();
-
-    resetPhoneticsControllerState();
-    removeBuiltinPluginStyle();
     activeCtx = null;
+    loadedRuntime?.deactivateRuntime();
   },
 
   mount(container, ctx) {
-    installHanziResolver();
     if (!activeCtx) {
       activeCtx = ctx;
-      injectBuiltinPluginStyle();
     }
-    const controller = ensurePhoneticsControllerInit(ctx);
-    const unmount = mountSidebarPanel(container, ctx, controller);
-    const wrappedDispose = () => {
-      activeMountDisposers.delete(wrappedDispose);
-      if (typeof unmount === 'function') {
-        unmount();
+    if (loadedRuntime) {
+      return loadedRuntime.mount(container, ctx);
+    }
+    let cancelled = false;
+    let innerDispose: (() => void) | null = null;
+    void loadPhoneticsSynthLabRuntime().then((rt) => {
+      if (cancelled) return;
+      innerDispose = rt.mount(container, ctx);
+    });
+    return () => {
+      cancelled = true;
+      if (typeof innerDispose === 'function') {
+        innerDispose();
+        innerDispose = null;
       }
     };
-    activeMountDisposers.add(wrappedDispose);
-    return wrappedDispose;
   },
 
   getRibbonGroups(ctx) {
-    installHanziResolver();
     if (!activeCtx) {
       activeCtx = ctx;
     }
-    const controller = ensurePhoneticsControllerInit(ctx);
-    return buildRibbonGroups(ctx, controller);
+    return loadedRuntime ? loadedRuntime.getRibbonGroups(ctx) : [];
   }
 };
-
-export { getPhoneticsSynthLabController };

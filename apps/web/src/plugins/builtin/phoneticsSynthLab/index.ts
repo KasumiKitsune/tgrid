@@ -1,4 +1,5 @@
 import { installHanziResolver } from 'klatt-lf-synth/hanzi';
+import './runtime';
 
 installHanziResolver();
 
@@ -126,8 +127,10 @@ export {
 export { RIBBON_ICONS, UI_ICONS, renderIcon } from './icons.js';
 export { PhoneticsSynthLabPanel } from './PhoneticsSynthLabPanel';
 export { PhoneticsSynthLabRibbon } from './PhoneticsSynthLabRibbon';
+export { getPhoneticsSynthLabController } from './controller';
 export {
   PHONETICS_SYNTH_LAB_ID,
-  getPhoneticsSynthLabController,
+  PhoneticsSynthLabLazyPanel,
+  PhoneticsSynthLabLazyRibbon,
   phoneticsSynthLabPlugin
 } from './plugin';

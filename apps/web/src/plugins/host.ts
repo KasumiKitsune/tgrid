@@ -2244,7 +2244,9 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
         if (!rec || !rec.id) continue;
         if (builtinRegistry.has(rec.id)) {
           // Built-in plugin takes precedence over any previously installed local bundle of the same ID.
+          // Evict both IndexedDB record and Desktop managed plugin directory (%APPDATA%/.../plugins/<id>).
           void deleteLocalPluginRecord(rec.id).catch(() => {});
+          void removeLocalPluginManagedDir(rec.id).catch(() => {});
           continue;
         }
         let nextRec = rec;
@@ -2283,16 +2285,21 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
         // Apply defaults once for newly shipped built-in plugins not yet recorded in knownBuiltinIds
         const knownBuiltins = resolveKnownBuiltinIds(savedPrefs);
         for (const [id, reg] of builtinRegistry.entries()) {
-          if (knownBuiltins.has(id) || initialEnabled.has(id)) continue;
-          if (reg.defaultEnabled) {
+          if (knownBuiltins.has(id)) continue;
+          if (isTauriRuntime()) {
+            // Also evict any stale Desktop managed plugin dir left over from an earlier external install.
+            void removeLocalPluginManagedDir(id).catch(() => {});
+          }
+          if (!initialEnabled.has(id) && reg.defaultEnabled) {
             initialEnabled.add(id);
-            if (
-              reg.defaultPinned &&
-              !initialPinned.includes(id) &&
-              initialPinned.length < MAX_PINNED_PLUGINS
-            ) {
-              initialPinned.push(id);
-            }
+          }
+          if (
+            initialEnabled.has(id) &&
+            reg.defaultPinned &&
+            !initialPinned.includes(id) &&
+            initialPinned.length < MAX_PINNED_PLUGINS
+          ) {
+            initialPinned.push(id);
           }
         }
       }
@@ -2470,6 +2477,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
       if (!rec || typeof rec.id !== 'string') continue;
       if (builtinRegistry.has(rec.id)) {
         void deleteLocalPluginRecord(rec.id).catch(() => {});
+        void removeLocalPluginManagedDir(rec.id).catch(() => {});
         continue;
       }
       let nextRec = rec;
@@ -3172,6 +3180,7 @@ export class PluginHost {
         disposePluginResources(id);
         void deactivateLocalPluginRuntime(id);
         void deleteLocalPluginRecord(id).catch(() => {});
+        void removeLocalPluginManagedDir(id).catch(() => {});
       }
       const caps = store.capabilities;
       const hasSaved = hasSavedHostPrefs();

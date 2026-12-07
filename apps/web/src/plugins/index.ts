@@ -1,10 +1,9 @@
 import { DialectFinetuneLazyPanel, dialectFinetunePlugin } from './builtin/dialect-finetune/plugin';
 import { MandarinPinyinIpaLazyPanel, mandarinPinyinIpaPlugin } from './builtin/mandarin-pinyin-ipa/plugin';
 import {
-  PHONETICS_SYNTH_LAB_REAL_ID,
-  PhoneticsSynthLabRemoteStubLazyPanel,
-  phoneticsSynthLabRemoteStubPlugin
-} from './builtin/phoneticsSynthLab/remoteStubPlugin';
+  PhoneticsSynthLabLazyPanel,
+  phoneticsSynthLabPlugin
+} from './builtin/phoneticsSynthLab/plugin';
 import { pluginHost, usePluginStore } from './host';
 
 export * from './types';
@@ -43,11 +42,6 @@ export {
 
 let builtinRegistered = false;
 
-function isNodeUnitTestRuntime(): boolean {
-  const proc = (globalThis as { process?: { versions?: { node?: string } } }).process;
-  return typeof import.meta.env === 'undefined' && typeof proc?.versions?.node === 'string';
-}
-
 /**
  * Registers all built-in plugins and hydrates persisted local plugins from storage.
  * Safe to call multiple times (idempotent).
@@ -63,34 +57,12 @@ export async function initializePluginHost(): Promise<void> {
       defaultEnabled: true,
       defaultPinned: true
     });
-    if (isNodeUnitTestRuntime()) {
-      // Keep Node unit tests (e.g. phoneticsSynthLab.test.mjs) green without bundling
-      // klatt-lf-synth (~881 KB) into production Vite / Singlefile builds.
-      const testBuiltinSpecifier = './builtin/' + 'phoneticsSynthLab/index.ts';
-      const mod = (await import(/* @vite-ignore */ testBuiltinSpecifier)) as {
-        phoneticsSynthLabPlugin: import('./types').TGridPlugin;
-        PhoneticsSynthLabPanel: import('./types').PluginPanelComponent;
-      };
-      pluginHost.registerBuiltinPlugin(mod.phoneticsSynthLabPlugin, mod.PhoneticsSynthLabPanel, {
-        defaultEnabled: true,
-        defaultPinned: true
-      });
-    }
+    pluginHost.registerBuiltinPlugin(phoneticsSynthLabPlugin, PhoneticsSynthLabLazyPanel, {
+      defaultEnabled: true,
+      defaultPinned: true
+    });
   }
   await pluginHost.init();
-  if (!isNodeUnitTestRuntime()) {
-    const installedReal = Boolean(usePluginStore.getState().plugins[PHONETICS_SYNTH_LAB_REAL_ID]);
-    if (!installedReal) {
-      pluginHost.registerBuiltinPlugin(
-        phoneticsSynthLabRemoteStubPlugin,
-        PhoneticsSynthLabRemoteStubLazyPanel,
-        {
-          defaultEnabled: true,
-          defaultPinned: true
-        }
-      );
-    }
-  }
 }
 
 export function getPluginStoreState() {

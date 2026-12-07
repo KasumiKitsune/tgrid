@@ -7,6 +7,7 @@ import type {
   PluginRibbonProps
 } from '../../types';
 import { ensurePhoneticsControllerInit } from './controller';
+import { ensurePhoneticsRuntimeActivated } from './runtime';
 import { buildRibbonGroups } from './uiPanel.js';
 
 const preventBlur = (e: React.MouseEvent) => {
@@ -27,6 +28,7 @@ export const PhoneticsSynthLabRibbon: React.FC<PluginRibbonProps> = ({
 
   useEffect(() => {
     const bump = () => setTick((n) => n + 1);
+    ensurePhoneticsRuntimeActivated(ctx);
     const controller = ensurePhoneticsControllerInit(ctx);
     controller.listeners.add(bump);
 
