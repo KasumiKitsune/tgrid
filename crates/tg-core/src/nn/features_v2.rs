@@ -340,13 +340,42 @@ pub fn extract_features_v2(
     global_profile: Option<GlobalEnergyProfile>,
 ) -> AcousticFeaturesV2 {
     let x16 = resample_to_16k(samples, sample_rate);
-    extract_features_v2_from_clean_16k(&x16, global_profile)
+    extract_features_v2_from_clean_16k_impl(&x16, global_profile, false)
+}
+
+/// Extract 48-dim dual-anchor features with P0-1 whole-recording `noise_floor_db + 6.0 dB`
+/// capping applied to sliding `P08` noise floors (prevents voicing collapse & Mel SNR drift
+/// on short continuous-speech slices lacking internal silence pauses).
+pub fn extract_features_v2_with_noise_cap(
+    samples: &[f32],
+    sample_rate: u32,
+    global_profile: Option<GlobalEnergyProfile>,
+) -> AcousticFeaturesV2 {
+    let x16 = resample_to_16k(samples, sample_rate);
+    extract_features_v2_from_clean_16k_impl(&x16, global_profile, true)
 }
 
 /// Extract 48-dim dual-anchor features from DC-removed 16,000 Hz mono PCM.
 pub fn extract_features_v2_from_clean_16k(
     x: &[f32],
     global_profile: Option<GlobalEnergyProfile>,
+) -> AcousticFeaturesV2 {
+    extract_features_v2_from_clean_16k_impl(x, global_profile, false)
+}
+
+/// Extract 48-dim dual-anchor features from DC-removed 16,000 Hz mono PCM with P0-1
+/// `global_profile.noise_floor_db + 6.0 dB` noise-floor capping enabled.
+pub fn extract_features_v2_from_clean_16k_with_noise_cap(
+    x: &[f32],
+    global_profile: Option<GlobalEnergyProfile>,
+) -> AcousticFeaturesV2 {
+    extract_features_v2_from_clean_16k_impl(x, global_profile, true)
+}
+
+fn extract_features_v2_from_clean_16k_impl(
+    x: &[f32],
+    global_profile: Option<GlobalEnergyProfile>,
+    cap_noise_floor: bool,
 ) -> AcousticFeaturesV2 {
     if x.is_empty() {
         return AcousticFeaturesV2 {
@@ -410,6 +439,9 @@ pub fn extract_features_v2_from_clean_16k(
         }
     };
 
+    // Cached SIMD f64 complex FFT processing 2 real frames per 512-pt FFT (zero trig calls,
+    // full AVX2/SSE2/WASM-SIMD128 butterflies, and <1e-5 parity against f64 Python golden fixtures).
+    let cfft = crate::fft_pow2::plan_complex_fft_f64(N_FFT);
     let mut fft_re = [0.0f64; N_FFT];
     let mut fft_im = [0.0f64; N_FFT];
     let mut p_even = [0.0f64; N_FFT / 2 + 1];
@@ -435,7 +467,7 @@ pub fn extract_features_v2_from_clean_16k(
             }
         }
 
-        crate::fft_pow2::fft_f64_in_place(&mut fft_re, &mut fft_im, false);
+        cfft.process_forward_in_place(&mut fft_re, &mut fft_im);
 
         p_even[0] = fft_re[0] * fft_re[0] * power_norm;
         p_odd[0] = fft_im[0] * fft_im[0] * power_norm;
@@ -574,6 +606,15 @@ pub fn extract_features_v2_from_clean_16k(
     };
     let global_peak_ref = profile.peak_ref_db.clamp(-55.0, 0.0);
 
+    // P0-1 voicing noise-floor cap (v2-safe): cap ONLY the voicing gate threshold to
+    // `profile.noise_floor_db + 6.0` without shifting the 32 Mel / energy SNR bands out of
+    // frozen `tgrid-seg-2.0`'s training distribution. (Full Mel+energy capping lives in `features_v3`.)
+    let voicing_noise_cap_db = if cap_noise_floor && profile.noise_floor_db.is_finite() {
+        profile.noise_floor_db + 6.0
+    } else {
+        f64::INFINITY
+    };
+
     // Noise-floor-gated 4 kHz decimated autocorrelation voicing (fixes e_ref-40 weak-speech bug!)
     const DECIM: usize = 4;
     const N_P: usize = 120;
@@ -584,7 +625,8 @@ pub fn extract_features_v2_from_clean_16k(
     let mut voicing = vec![0.0f32; t_len];
 
     for t in 0..t_len {
-        if e_tot[t] <= n_tot[t] + 3.0 || e_tot[t] <= -68.0 {
+        let n_tot_voicing = n_tot[t].min(voicing_noise_cap_db);
+        if e_tot[t] <= n_tot_voicing + 3.0 || e_tot[t] <= -68.0 {
             voicing[t] = 0.0;
             continue;
         }
@@ -760,6 +802,31 @@ mod tests {
             "60 Hz HPF in prescan must strongly attenuate 10 Hz rumble ({:.1} dB) relative to 500 Hz speech ({:.1} dB)",
             pre_rumble.peak_ref_db,
             pre_speech.peak_ref_db
+        );
+    }
+
+    #[test]
+    fn noise_floor_cap_preserves_voicing_on_continuous_speech_slice() {
+        let sr = 16_000u32;
+        let n = (sr as usize) * 8 / 10; // 0.8s continuous voiced tone (no silence frames)
+        let pcm: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                (0.35 * (TAU * 165.0 * t).sin() + 0.20 * (TAU * 330.0 * t).sin()) as f32
+            })
+            .collect();
+        let prof = GlobalEnergyProfile {
+            noise_floor_db: -65.0,
+            peak_ref_db: -10.0,
+            dynamic_range_db: 55.0,
+        };
+        let uncapped = extract_features_v2(&pcm, sr, Some(prof));
+        let capped = extract_features_v2_with_noise_cap(&pcm, sr, Some(prof));
+        let mid_u = uncapped.data[40 * FEATURE_DIM_V2 + 45];
+        let mid_c = capped.data[40 * FEATURE_DIM_V2 + 45];
+        assert!(
+            mid_u < 0.05 && mid_c > 0.85,
+            "noise_floor_cap must recover voicing on continuous speech (uncapped={mid_u}, capped={mid_c})"
         );
     }
 }

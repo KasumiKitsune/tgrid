@@ -8,9 +8,8 @@ use tg_core::model::{
     CollectionFormat, CollectionItem, ContourBox, LinearSeg, SliceOptions, TextGrid,
     TextGridFormat,
 };
-use tg_core::nn::{
-    SegFinetuneConfig, SegFinetuneSession, VadFinetuneConfig, VadFinetuneSession,
-};
+use tg_core::nn::finetune::{SegFinetuneOptions, VadFinetuneOptions};
+use tg_core::nn::{SegFinetuneSession, VadFinetuneSession};
 use wasm_bindgen::prelude::*;
 
 fn to_js_err(e: impl ToString) -> JsValue {
@@ -791,20 +790,20 @@ pub fn get_active_models_info() -> Result<String, JsValue> {
 pub fn finetune_create_session(kind: &str, config_json: &str) -> Result<u32, JsValue> {
     let inner = match kind {
         "seg" => {
-            let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
-                SegFinetuneConfig::default()
+            let opts: SegFinetuneOptions = if config_json.trim().is_empty() {
+                SegFinetuneOptions::default()
             } else {
                 serde_json::from_str(config_json).map_err(to_js_err)?
             };
-            FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
+            FinetuneSessionKind::Seg(SegFinetuneSession::from_options(opts).map_err(to_js_err)?)
         }
         "vad" => {
-            let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
-                VadFinetuneConfig::default()
+            let opts: VadFinetuneOptions = if config_json.trim().is_empty() {
+                VadFinetuneOptions::default()
             } else {
                 serde_json::from_str(config_json).map_err(to_js_err)?
             };
-            FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg).map_err(to_js_err)?)
+            FinetuneSessionKind::Vad(VadFinetuneSession::from_options(opts).map_err(to_js_err)?)
         }
         other => return Err(to_js_err(format!("Unknown finetune kind: {other}"))),
     };

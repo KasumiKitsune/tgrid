@@ -1,29 +1,36 @@
-// Standalone zero-dependency batch feature extractor using the EXACT same
-// `crates/tg-core/src/nn/features.rs` and `features_v2.rs` implementations (zero train/infer drift).
-// Compile on Linux/Colab with: `rustc --edition 2021 -O -o feat_dump_cli main.rs`
+// Standalone zero-dependency batch feature extractor linking the EXACT
+// `crates/tg-core/src/fft_pow2.rs`, `crates/tg-core/src/nn/features.rs`,
+// `features_v2.rs`, and `features_v3.rs` implementations (zero train/infer drift).
+// Compile on Linux/Colab/Windows with: `rustc --edition 2021 -O -o feat_dump_cli main.rs`
+
+#[path = "../../../crates/tg-core/src/fft_pow2.rs"]
+#[allow(dead_code, unused_imports)]
+mod fft_pow2;
 
 #[path = "../../../crates/tg-core/src/nn/features.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod features;
 
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod nn {
     pub(crate) use crate::features;
+    pub(crate) use crate::features_v2;
 }
 
 #[cfg(feature = "serde")]
 #[path = "../../../crates/tg-core/src/nn/features_v2.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod features_v2;
 
 #[cfg(not(feature = "serde"))]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod features_v2 {
     use crate::nn::features::{
-        fft_radix2_inplace, resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE,
-        HOP_SAMPLES, N_FFT, SUB_HOP_SAMPLES, WIN_SAMPLES,
+        hann_window_400, resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE, HOP_SAMPLES,
+        N_FFT, SUB_HOP_SAMPLES, WIN_SAMPLES,
     };
     use std::f64::consts::TAU;
+    use std::sync::OnceLock;
 
     pub const NUM_MEL_BANDS_V2: usize = 32;
     pub const FEATURE_DIM_V2: usize = 48;
@@ -97,7 +104,6 @@ mod features_v2 {
         let fs = sample_rate as f64;
         let decim = ((fs / (CANONICAL_SAMPLE_RATE as f64)).round() as usize).max(1);
         let fs_eff = fs / (decim as f64);
-        let inv_decim = 1.0 / (decim as f64);
         let rc_alpha = 1.0 / (1.0 + TAU * 60.0 / fs_eff.max(1000.0));
         let preroll_blocks = ((0.010 * fs_eff).round() as usize).clamp(4, 32);
 
@@ -115,7 +121,6 @@ mod features_v2 {
             }
             acc / ((end - pos).max(1) as f64)
         };
-        let _ = inv_decim;
 
         let eval_window_db = |base: usize, end: usize| -> f64 {
             let pre_start = base.saturating_sub(preroll_blocks * decim);
@@ -190,63 +195,66 @@ mod features_v2 {
         700.0 * (10.0_f64.powf(mel / 2595.0) - 1.0)
     }
 
-    fn build_mel_bank_32() -> Vec<Vec<(usize, f64)>> {
-        let half = N_FFT / 2;
-        let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
+    fn mel_bank_32() -> &'static [Vec<(usize, f64)>] {
+        static BANK: OnceLock<Vec<Vec<(usize, f64)>>> = OnceLock::new();
+        BANK.get_or_init(|| {
+            let half = N_FFT / 2;
+            let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-        let mut g_pre = vec![0.0f64; half + 1];
-        for (k, g) in g_pre.iter_mut().enumerate() {
-            *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
-        }
+            let mut g_pre = vec![0.0f64; half + 1];
+            for (k, g) in g_pre.iter_mut().enumerate() {
+                *g = 1.0 + 0.97 * 0.97 - 2.0 * 0.97 * (TAU * (k as f64) / (N_FFT as f64)).cos();
+            }
 
-        let mel_60 = hz_to_mel_htk(60.0);
-        let mel_2000 = hz_to_mel_htk(2000.0);
-        let mel_7800 = hz_to_mel_htk(7800.0);
+            let mel_60 = hz_to_mel_htk(60.0);
+            let mel_2000 = hz_to_mel_htk(2000.0);
+            let mel_7800 = hz_to_mel_htk(7800.0);
 
-        let mut hz_pts = [0.0f64; NUM_MEL_BANDS_V2 + 2];
-        for i in 0..=14 {
-            let mel = mel_60 + (mel_2000 - mel_60) * (i as f64) / 14.0;
-            hz_pts[i] = mel_to_hz_htk(mel);
-        }
-        for j in 1..=19 {
-            let mel = mel_2000 + (mel_7800 - mel_2000) * (j as f64) / 19.0;
-            hz_pts[14 + j] = mel_to_hz_htk(mel);
-        }
+            let mut hz_pts = [0.0f64; NUM_MEL_BANDS_V2 + 2];
+            for i in 0..=14 {
+                let mel = mel_60 + (mel_2000 - mel_60) * (i as f64) / 14.0;
+                hz_pts[i] = mel_to_hz_htk(mel);
+            }
+            for j in 1..=19 {
+                let mel = mel_2000 + (mel_7800 - mel_2000) * (j as f64) / 19.0;
+                hz_pts[14 + j] = mel_to_hz_htk(mel);
+            }
 
-        let mut bank = Vec::with_capacity(NUM_MEL_BANDS_V2);
-        for b in 0..NUM_MEL_BANDS_V2 {
-            let f_l = hz_pts[b];
-            let f_c = hz_pts[b + 1];
-            let f_r = hz_pts[b + 2];
-            let mut raw_weights = Vec::new();
-            let mut w_sum = 0.0f64;
-            for k in 0..=half {
-                let f = (k as f64) * df;
-                let w = if f >= f_l && f <= f_c {
-                    (f - f_l) / (f_c - f_l).max(1e-9)
-                } else if f > f_c && f <= f_r {
-                    (f_r - f) / (f_r - f_c).max(1e-9)
+            let mut bank = Vec::with_capacity(NUM_MEL_BANDS_V2);
+            for b in 0..NUM_MEL_BANDS_V2 {
+                let f_l = hz_pts[b];
+                let f_c = hz_pts[b + 1];
+                let f_r = hz_pts[b + 2];
+                let mut raw_weights = Vec::new();
+                let mut w_sum = 0.0f64;
+                for k in 0..=half {
+                    let f = (k as f64) * df;
+                    let w = if f >= f_l && f <= f_c {
+                        (f - f_l) / (f_c - f_l).max(1e-9)
+                    } else if f > f_c && f <= f_r {
+                        (f_r - f) / (f_r - f_c).max(1e-9)
+                    } else {
+                        0.0
+                    };
+                    if w > 0.0 {
+                        raw_weights.push((k, w));
+                        w_sum += w;
+                    }
+                }
+                let mut weights = Vec::new();
+                if w_sum > 0.0 {
+                    let inv_sum = 1.0 / w_sum;
+                    for (k, w) in raw_weights {
+                        weights.push((k, w * inv_sum * g_pre[k]));
+                    }
                 } else {
-                    0.0
-                };
-                if w > 0.0 {
-                    raw_weights.push((k, w));
-                    w_sum += w;
+                    let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
+                    weights.push((k_nearest, g_pre[k_nearest]));
                 }
+                bank.push(weights);
             }
-            let mut weights = Vec::new();
-            if w_sum > 0.0 {
-                let inv_sum = 1.0 / w_sum;
-                for (k, w) in raw_weights {
-                    weights.push((k, w * inv_sum * g_pre[k]));
-                }
-            } else {
-                let k_nearest = ((f_c / df).round() as usize).clamp(0, half);
-                weights.push((k_nearest, g_pre[k_nearest]));
-            }
-            bank.push(weights);
-        }
-        bank
+            bank
+        })
     }
 
     fn build_anchor_indices(t_len: usize) -> Vec<usize> {
@@ -338,12 +346,36 @@ mod features_v2 {
         global_profile: Option<GlobalEnergyProfile>,
     ) -> AcousticFeaturesV2 {
         let x16 = resample_to_16k(samples, sample_rate);
-        extract_features_v2_from_clean_16k(&x16, global_profile)
+        extract_features_v2_from_clean_16k_impl(&x16, global_profile, false)
+    }
+
+    pub fn extract_features_v2_with_noise_cap(
+        samples: &[f32],
+        sample_rate: u32,
+        global_profile: Option<GlobalEnergyProfile>,
+    ) -> AcousticFeaturesV2 {
+        let x16 = resample_to_16k(samples, sample_rate);
+        extract_features_v2_from_clean_16k_impl(&x16, global_profile, true)
     }
 
     pub fn extract_features_v2_from_clean_16k(
         x: &[f32],
         global_profile: Option<GlobalEnergyProfile>,
+    ) -> AcousticFeaturesV2 {
+        extract_features_v2_from_clean_16k_impl(x, global_profile, false)
+    }
+
+    pub fn extract_features_v2_from_clean_16k_with_noise_cap(
+        x: &[f32],
+        global_profile: Option<GlobalEnergyProfile>,
+    ) -> AcousticFeaturesV2 {
+        extract_features_v2_from_clean_16k_impl(x, global_profile, true)
+    }
+
+    fn extract_features_v2_from_clean_16k_impl(
+        x: &[f32],
+        global_profile: Option<GlobalEnergyProfile>,
+        cap_noise_floor: bool,
     ) -> AcousticFeaturesV2 {
         if x.is_empty() {
             return AcousticFeaturesV2 {
@@ -364,16 +396,9 @@ mod features_v2 {
         let half_fft = N_FFT / 2;
         let df = (CANONICAL_SAMPLE_RATE as f64) / (N_FFT as f64);
 
-        let mut hann = [0.0f32; WIN_SAMPLES];
-        let mut s_h = 0.0f64;
-        for (i, h) in hann.iter_mut().enumerate() {
-            let v = 0.5 - 0.5 * (TAU * (i as f64) / (WIN_SAMPLES as f64)).cos();
-            *h = v as f32;
-            s_h += v * v;
-        }
-        let power_norm = 1.0 / ((N_FFT as f64) * s_h);
-
-        let mel_bank = build_mel_bank_32();
+        let (hann, power_norm) = hann_window_400();
+        let power_norm = *power_norm;
+        let mel_bank = mel_bank_32();
         let tot_bins: Vec<(usize, f64)> = (0..=half_fft)
             .filter_map(|k| {
                 let f = (k as f64) * df;
@@ -413,8 +438,9 @@ mod features_v2 {
             }
         };
 
-        let mut fft_re = [0.0f32; N_FFT];
-        let mut fft_im = [0.0f32; N_FFT];
+        let cfft = crate::fft_pow2::plan_complex_fft_f64(N_FFT);
+        let mut fft_re = [0.0f64; N_FFT];
+        let mut fft_im = [0.0f64; N_FFT];
         let mut p_even = [0.0f64; N_FFT / 2 + 1];
         let mut p_odd = [0.0f64; N_FFT / 2 + 1];
 
@@ -427,30 +453,30 @@ mod features_v2 {
             let c0 = (pair_start * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
             let s0 = c0 - (WIN_SAMPLES as isize) / 2;
             for j in 0..WIN_SAMPLES {
-                fft_re[j] = sample_at(s0 + j as isize) * hann[j];
+                fft_re[j] = (sample_at(s0 + j as isize) * hann[j]) as f64;
             }
 
             if has_odd {
                 let c1 = ((pair_start + 1) * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
                 let s1 = c1 - (WIN_SAMPLES as isize) / 2;
                 for j in 0..WIN_SAMPLES {
-                    fft_im[j] = sample_at(s1 + j as isize) * hann[j];
+                    fft_im[j] = (sample_at(s1 + j as isize) * hann[j]) as f64;
                 }
             }
 
-            fft_radix2_inplace(&mut fft_re, &mut fft_im);
+            cfft.process_forward_in_place(&mut fft_re, &mut fft_im);
 
-            p_even[0] = (fft_re[0] as f64).powi(2) * power_norm;
-            p_odd[0] = (fft_im[0] as f64).powi(2) * power_norm;
-            p_even[half_fft] = (fft_re[half_fft] as f64).powi(2) * power_norm;
-            p_odd[half_fft] = (fft_im[half_fft] as f64).powi(2) * power_norm;
+            p_even[0] = fft_re[0] * fft_re[0] * power_norm;
+            p_odd[0] = fft_im[0] * fft_im[0] * power_norm;
+            p_even[half_fft] = fft_re[half_fft] * fft_re[half_fft] * power_norm;
+            p_odd[half_fft] = fft_im[half_fft] * fft_im[half_fft] * power_norm;
 
             for kb in 1..half_fft {
                 let kp = N_FFT - kb;
-                let rk = fft_re[kb] as f64;
-                let ik = fft_im[kb] as f64;
-                let rkp = fft_re[kp] as f64;
-                let ikp = fft_im[kp] as f64;
+                let rk = fft_re[kb];
+                let ik = fft_im[kb];
+                let rkp = fft_re[kp];
+                let ikp = fft_im[kp];
                 let a0 = rk + rkp;
                 let b0 = ik - ikp;
                 p_even[kb] = 0.5 * (a0 * a0 + b0 * b0) * power_norm;
@@ -558,9 +584,9 @@ mod features_v2 {
         for b in 0..NUM_MEL_BANDS_V2 {
             n_mel_by_band.push(compute_sliding_p08_1d(&mel_db_by_band[b], &anchors, &mut scratch));
         }
-        let n_tot = compute_sliding_p08_1d(&e_tot, &anchors, &mut scratch);
-        let n_sub_e = compute_sliding_p08_1d(&sub_e_mean, &anchors, &mut scratch);
-        let n_hf = compute_sliding_p08_1d(&sub_hf_mean, &anchors, &mut scratch);
+        let mut n_tot = compute_sliding_p08_1d(&e_tot, &anchors, &mut scratch);
+        let mut n_sub_e = compute_sliding_p08_1d(&sub_e_mean, &anchors, &mut scratch);
+        let mut n_hf = compute_sliding_p08_1d(&sub_hf_mean, &anchors, &mut scratch);
 
         let profile = match global_profile {
             Some(p)
@@ -574,11 +600,29 @@ mod features_v2 {
         };
         let global_peak_ref = profile.peak_ref_db.clamp(-55.0, 0.0);
 
+        if cap_noise_floor && profile.noise_floor_db.is_finite() {
+            let cap_db = profile.noise_floor_db + 6.0;
+            for t in 0..t_len {
+                let raw = n_tot[t];
+                let capped = raw.min(cap_db);
+                let delta_n = raw - capped;
+                if delta_n > 0.0 {
+                    n_tot[t] = capped;
+                    n_sub_e[t] -= delta_n;
+                    n_hf[t] -= delta_n;
+                    for band in &mut n_mel_by_band {
+                        band[t] -= delta_n;
+                    }
+                }
+            }
+        }
+
         const DECIM: usize = 4;
         const N_P: usize = 120;
         const TAU_MIN: usize = 8;
         const TAU_MAX: usize = 54;
-        let mut u = [0.0f64; N_P];
+        let mut u = [0.0f32; N_P];
+        let mut prefix_e = [0.0f64; N_P + 1];
         let mut voicing = vec![0.0f32; t_len];
 
         for t in 0..t_len {
@@ -588,27 +632,25 @@ mod features_v2 {
             }
             let center = (t * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
             let win_start = center - ((N_P * DECIM) as isize) / 2;
-            for (i, slot) in u.iter_mut().enumerate() {
+            prefix_e[0] = 0.0;
+            for i in 0..N_P {
                 let base = win_start + (i * DECIM) as isize;
-                let acc = (sample_at(base) as f64)
-                    + (sample_at(base + 1) as f64)
-                    + (sample_at(base + 2) as f64)
-                    + (sample_at(base + 3) as f64);
-                *slot = acc * 0.25;
+                let val = 0.25
+                    * (sample_at(base)
+                        + sample_at(base + 1)
+                        + sample_at(base + 2)
+                        + sample_at(base + 3));
+                u[i] = val;
+                let vd = val as f64;
+                prefix_e[i + 1] = prefix_e[i] + vd * vd;
             }
+            let total_e = prefix_e[N_P];
             let mut r_max = 0.0f64;
             for tau in TAU_MIN..=TAU_MAX {
                 let len = N_P - tau;
-                let mut num = 0.0f64;
-                let mut e1 = 0.0f64;
-                let mut e2 = 0.0f64;
-                for j in 0..len {
-                    let a = u[j];
-                    let b = u[j + tau];
-                    num += a * b;
-                    e1 += a * a;
-                    e2 += b * b;
-                }
+                let num = crate::fft_pow2::dot_f32_simd(&u[..len], &u[tau..N_P]) as f64;
+                let e1 = prefix_e[len];
+                let e2 = (total_e - prefix_e[tau]).max(0.0);
                 let r = num / (e1 * e2 + 1e-12).sqrt();
                 if r > r_max {
                     r_max = r;
@@ -677,11 +719,16 @@ mod features_v2 {
     }
 }
 
+#[path = "../../../crates/tg-core/src/nn/features_v3.rs"]
+#[allow(dead_code, unused_imports)]
+mod features_v3;
+
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 
 fn read_wav_mono(path: &Path) -> Result<(Vec<f32>, u32), String> {
@@ -907,6 +954,30 @@ fn write_f32_profile(
     fs::write(path, &buf).map_err(|e| format!("write {}: {}", path.display(), e))
 }
 
+fn parse_optional_profile(
+    args: &[String],
+    start: usize,
+) -> Option<features_v2::GlobalEnergyProfile> {
+    if args.len() == start + 3 {
+        let nf: f64 = args[start]
+            .parse()
+            .unwrap_or_else(|_| die_usage("invalid noise_floor_db float"));
+        let pk: f64 = args[start + 1]
+            .parse()
+            .unwrap_or_else(|_| die_usage("invalid peak_ref_db float"));
+        let dr: f64 = args[start + 2]
+            .parse()
+            .unwrap_or_else(|_| die_usage("invalid dynamic_range_db float"));
+        Some(features_v2::GlobalEnergyProfile {
+            noise_floor_db: nf,
+            peak_ref_db: pk,
+            dynamic_range_db: dr,
+        })
+    } else {
+        None
+    }
+}
+
 fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  feat_dump_cli wav <in.wav> <out.f32>");
@@ -917,7 +988,10 @@ fn print_usage() {
     eprintln!("  feat_dump_cli v2-batch <manifest.tsv> [num_threads]");
     eprintln!("  feat_dump_cli v2-profile-wav <in.wav> <out.f32>");
     eprintln!("  feat_dump_cli v2-profile-f32 <in.f32> <sample_rate> <out.f32>");
-    eprintln!("    manifest.tsv lines: <in_path>\\t<sample_rate_or_0_for_wav>\\t<out_path>");
+    eprintln!("  feat_dump_cli v3-wav <in.wav> <out.f32> [noise_floor_db peak_ref_db dynamic_range_db]");
+    eprintln!("  feat_dump_cli v3-f32 <in.f32> <sample_rate> <out.f32> [noise_floor_db peak_ref_db dynamic_range_db]");
+    eprintln!("  feat_dump_cli v3-batch <manifest.tsv> [num_threads]");
+    eprintln!("    manifest.tsv lines: <in_path>\\t<sample_rate_or_0_for_wav>\\t<out_path>[\\t<noise_db>\\t<peak_db>\\t<dyn_db>]");
 }
 
 fn die_usage(msg: &str) -> ! {
@@ -931,7 +1005,21 @@ fn die_err(msg: String) -> ! {
     std::process::exit(1);
 }
 
-fn run_batch(manifest: &Path, threads_arg: Option<&String>, use_v2: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchMode {
+    V1,
+    V2,
+    V3,
+}
+
+struct BatchJob {
+    in_path: String,
+    sr: u32,
+    out_path: String,
+    profile: Option<features_v2::GlobalEnergyProfile>,
+}
+
+fn run_batch(manifest: &Path, threads_arg: Option<&String>, mode: BatchMode) {
     let threads: usize = match threads_arg {
         Some(s) => match s.parse::<usize>() {
             Ok(n) if n > 0 => n,
@@ -943,7 +1031,7 @@ fn run_batch(manifest: &Path, threads_arg: Option<&String>, use_v2: bool) {
     };
     let file = fs::File::open(manifest)
         .unwrap_or_else(|e| die_err(format!("open manifest {}: {}", manifest.display(), e)));
-    let jobs: Vec<(String, u32, String)> = BufReader::new(file)
+    let jobs: Vec<BatchJob> = BufReader::new(file)
         .lines()
         .filter_map(|l| l.ok())
         .filter_map(|line| {
@@ -954,7 +1042,28 @@ fn run_batch(manifest: &Path, threads_arg: Option<&String>, use_v2: bool) {
             let parts: Vec<&str> = trimmed.split('\t').collect();
             if parts.len() >= 3 {
                 let sr = parts[1].parse::<u32>().unwrap_or(0);
-                Some((parts[0].to_string(), sr, parts[2].to_string()))
+                let profile = if parts.len() >= 6 {
+                    match (
+                        parts[3].parse::<f64>(),
+                        parts[4].parse::<f64>(),
+                        parts[5].parse::<f64>(),
+                    ) {
+                        (Ok(nf), Ok(pk), Ok(dr)) => Some(features_v2::GlobalEnergyProfile {
+                            noise_floor_db: nf,
+                            peak_ref_db: pk,
+                            dynamic_range_db: dr,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                Some(BatchJob {
+                    in_path: parts[0].to_string(),
+                    sr,
+                    out_path: parts[2].to_string(),
+                    profile,
+                })
             } else {
                 None
             }
@@ -962,43 +1071,70 @@ fn run_batch(manifest: &Path, threads_arg: Option<&String>, use_v2: bool) {
         .collect();
 
     let total = jobs.len();
-    let queue = Arc::new(Mutex::new(jobs.into_iter()));
-    let ok_cnt = Arc::new(Mutex::new(0usize));
-    let err_cnt = Arc::new(Mutex::new(0usize));
+    let jobs = Arc::new(jobs);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let ok_cnt = Arc::new(AtomicUsize::new(0));
+    let err_cnt = Arc::new(AtomicUsize::new(0));
 
-    let mut handles = Vec::new();
-    for _ in 0..threads.max(1) {
-        let q = Arc::clone(&queue);
+    let n_workers = threads.max(1).min(total.max(1));
+    let mut handles = Vec::with_capacity(n_workers);
+    for _ in 0..n_workers {
+        let jobs_ref = Arc::clone(&jobs);
+        let idx_ref = Arc::clone(&next_idx);
         let ok = Arc::clone(&ok_cnt);
         let err = Arc::clone(&err_cnt);
         handles.push(thread::spawn(move || loop {
-            let job = { q.lock().unwrap().next() };
-            let (in_p, sr, out_p) = match job {
-                Some(j) => j,
-                None => break,
-            };
-            let res = if sr == 0 {
-                read_wav_mono(Path::new(&in_p))
+            let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+            if i >= jobs_ref.len() {
+                break;
+            }
+            let job = &jobs_ref[i];
+            let res = if job.sr == 0 {
+                read_wav_mono(Path::new(&job.in_path))
             } else {
-                read_raw_f32_samples(Path::new(&in_p)).map(|s| (s, sr))
+                read_raw_f32_samples(Path::new(&job.in_path)).map(|s| (s, job.sr))
             };
             match res {
                 Ok((samples, rate)) => {
-                    let write_res = if use_v2 {
-                        let feats = features_v2::extract_features_v2(&samples, rate, None);
-                        write_f32_feats_dim(Path::new(&out_p), feats.num_frames, 48, &feats.data)
-                    } else {
-                        let feats = features::extract_features(&samples, rate);
-                        write_f32_feats_dim(Path::new(&out_p), feats.num_frames, 32, &feats.data)
+                    let write_res = match mode {
+                        BatchMode::V1 => {
+                            let feats = features::extract_features(&samples, rate);
+                            write_f32_feats_dim(
+                                Path::new(&job.out_path),
+                                feats.num_frames,
+                                features::FEATURE_DIM as u32,
+                                &feats.data,
+                            )
+                        }
+                        BatchMode::V2 => {
+                            let feats =
+                                features_v2::extract_features_v2(&samples, rate, job.profile);
+                            write_f32_feats_dim(
+                                Path::new(&job.out_path),
+                                feats.num_frames,
+                                features_v2::FEATURE_DIM_V2 as u32,
+                                &feats.data,
+                            )
+                        }
+                        BatchMode::V3 => {
+                            let feats =
+                                features_v3::extract_features_v3(&samples, rate, job.profile);
+                            write_f32_feats_dim(
+                                Path::new(&job.out_path),
+                                feats.num_frames,
+                                features_v3::FEATURE_DIM_V3 as u32,
+                                &feats.data,
+                            )
+                        }
                     };
                     if write_res.is_ok() {
-                        *ok.lock().unwrap() += 1;
+                        ok.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        *err.lock().unwrap() += 1;
+                        err.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 Err(_) => {
-                    *err.lock().unwrap() += 1;
+                    err.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }));
@@ -1009,8 +1145,8 @@ fn run_batch(manifest: &Path, threads_arg: Option<&String>, use_v2: bool) {
     println!(
         "batch done: total={} ok={} err={}",
         total,
-        *ok_cnt.lock().unwrap(),
-        *err_cnt.lock().unwrap()
+        ok_cnt.load(Ordering::Relaxed),
+        err_cnt.load(Ordering::Relaxed)
     );
 }
 
@@ -1050,7 +1186,7 @@ fn main() {
             if args.len() < 3 || args.len() > 4 {
                 die_usage("`batch` expects <manifest.tsv> [num_threads]");
             }
-            run_batch(Path::new(&args[2]), args.get(3), false);
+            run_batch(Path::new(&args[2]), args.get(3), BatchMode::V1);
         }
         "v2-wav" => {
             if args.len() != 4 {
@@ -1071,24 +1207,7 @@ fn main() {
             let sr: u32 = args[3]
                 .parse()
                 .unwrap_or_else(|_| die_usage("invalid <sample_rate> integer"));
-            let explicit_prof = if args.len() == 8 {
-                let nf: f64 = args[5]
-                    .parse()
-                    .unwrap_or_else(|_| die_usage("invalid noise_floor_db float"));
-                let pk: f64 = args[6]
-                    .parse()
-                    .unwrap_or_else(|_| die_usage("invalid peak_ref_db float"));
-                let dr: f64 = args[7]
-                    .parse()
-                    .unwrap_or_else(|_| die_usage("invalid dynamic_range_db float"));
-                Some(features_v2::GlobalEnergyProfile {
-                    noise_floor_db: nf,
-                    peak_ref_db: pk,
-                    dynamic_range_db: dr,
-                })
-            } else {
-                None
-            };
+            let explicit_prof = parse_optional_profile(&args, 5);
             let feats = features_v2::extract_features_v2(&samples, sr, explicit_prof);
             write_f32_feats_dim(Path::new(&args[4]), feats.num_frames, 48, &feats.data)
                 .unwrap_or_else(|e| die_err(e));
@@ -1097,7 +1216,7 @@ fn main() {
             if args.len() < 3 || args.len() > 4 {
                 die_usage("`v2-batch` expects <manifest.tsv> [num_threads]");
             }
-            run_batch(Path::new(&args[2]), args.get(3), true);
+            run_batch(Path::new(&args[2]), args.get(3), BatchMode::V2);
         }
         "v2-profile-wav" => {
             if args.len() != 4 {
@@ -1117,6 +1236,49 @@ fn main() {
                 .unwrap_or_else(|_| die_usage("invalid <sample_rate> integer"));
             let prof = features_v2::prescan_global_energy_profile(&samples, sr);
             write_f32_profile(Path::new(&args[4]), prof).unwrap_or_else(|e| die_err(e));
+        }
+        "v3-wav" => {
+            if args.len() != 4 && args.len() != 7 {
+                die_usage(
+                    "`v3-wav` expects <in.wav> <out.f32> [noise_floor_db peak_ref_db dynamic_range_db]",
+                );
+            }
+            let (samples, sr) = read_wav_mono(Path::new(&args[2])).unwrap_or_else(|e| die_err(e));
+            let explicit_prof = parse_optional_profile(&args, 4);
+            let feats = features_v3::extract_features_v3(&samples, sr, explicit_prof);
+            write_f32_feats_dim(
+                Path::new(&args[3]),
+                feats.num_frames,
+                features_v3::FEATURE_DIM_V3 as u32,
+                &feats.data,
+            )
+            .unwrap_or_else(|e| die_err(e));
+        }
+        "v3-f32" => {
+            if args.len() != 5 && args.len() != 8 {
+                die_usage(
+                    "`v3-f32` expects <in.f32> <sample_rate> <out.f32> [noise_floor_db peak_ref_db dynamic_range_db]",
+                );
+            }
+            let samples = read_raw_f32_samples(Path::new(&args[2])).unwrap_or_else(|e| die_err(e));
+            let sr: u32 = args[3]
+                .parse()
+                .unwrap_or_else(|_| die_usage("invalid <sample_rate> integer"));
+            let explicit_prof = parse_optional_profile(&args, 5);
+            let feats = features_v3::extract_features_v3(&samples, sr, explicit_prof);
+            write_f32_feats_dim(
+                Path::new(&args[4]),
+                feats.num_frames,
+                features_v3::FEATURE_DIM_V3 as u32,
+                &feats.data,
+            )
+            .unwrap_or_else(|e| die_err(e));
+        }
+        "v3-batch" => {
+            if args.len() < 3 || args.len() > 4 {
+                die_usage("`v3-batch` expects <manifest.tsv> [num_threads]");
+            }
+            run_batch(Path::new(&args[2]), args.get(3), BatchMode::V3);
         }
         other => {
             die_usage(&format!("unknown subcommand: {}", other));

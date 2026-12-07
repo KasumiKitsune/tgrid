@@ -442,10 +442,10 @@ export const PreferencesModal: React.FC = () => {
   const renderAcousticAssistCard = (searchHit = false) => {
     const cardTitle = hasCustomModel
       ? `智能声学模型（当前${customModelDetail}）`
-      : '声学辅助模型（AcouSeg 2.0 / VAD 1.0）';
+      : '声学辅助模型（TGrid-Seg 3.0 / VAD 1.0）';
     const engineButtonLabel = hasCustomModel
       ? `智能声学模型（${customModelDetail}）`
-      : '内置声学模型（AcouSeg 2.0 / VAD 1.0）';
+      : '内置声学模型（TGrid-Seg 3.0 / VAD 1.0）';
 
     return (
       <section
@@ -465,7 +465,7 @@ export const PreferencesModal: React.FC = () => {
             {acousticEngineMode === 'neural'
               ? hasCustomModel
                 ? customModelDetail
-                : 'AcouSeg 2.0 / VAD 1.0'
+                : 'TGrid-Seg 3.0 / VAD 1.0'
               : '传统规则算法'}
           </span>
         </div>

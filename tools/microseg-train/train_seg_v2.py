@@ -23,6 +23,8 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -54,6 +56,7 @@ from model.vad_net_v2 import (
     OP_LOCAL_SE,
     OP_POINTWISE_1D,
 )
+from train_qat import _boundary_f1, _peak_pick_1d
 
 
 def round_half_away(x: torch.Tensor) -> torch.Tensor:
@@ -551,6 +554,11 @@ def evaluate_epoch(
     manner_tot = 0.0
     pbnd_tp = pbnd_fp = pbnd_fn = 0.0
     sbnd_tp = sbnd_fp = sbnd_fn = 0.0
+    p10_tp = p10_fp = p10_fn = 0
+    p20_tp = p20_fp = p20_fn = 0
+    s20_tp = s20_fp = s20_fn = 0
+    p_errs: List[float] = []
+    n_pred_p = n_gt_p = 0
     attr_mae_sum = 0.0
     attr_cnt = 0.0
     int8_parity_diff = 0.0
@@ -602,6 +610,46 @@ def evaluate_epoch(
         sbnd_fp += float((~s_pos_gt & s_pos_pr).sum().item())
         sbnd_fn += float((s_pos_gt & ~s_pos_pr).sum().item())
 
+        # Event-level peak-picked Phone & Syllable F1@10ms/20ms for metric-aligned checkpoint gating
+        p_pr_np = p_prob.detach().cpu().numpy()
+        p_gt_np = p.detach().cpu().numpy()
+        s_pr_np = s_prob.detach().cpu().numpy()
+        s_gt_np = s.detach().cpu().numpy()
+        msk_np = msk.detach().cpu().numpy()
+        for bi in range(p_pr_np.shape[0]):
+            if msk_np[bi, :, 0].sum() >= 6:
+                v2 = np.repeat(msk_np[bi, :, 0] > 0.5, 2)
+                pr5 = np.where(v2, p_pr_np[bi].reshape(-1), 0.0)
+                gt5 = np.where(v2, p_gt_np[bi].reshape(-1), 0.0)
+                pr_ms = _peak_pick_1d(pr5, threshold=0.35, min_dist=4).astype(np.float64) * 5.0 + 2.5
+                gt_ms = _peak_pick_1d(gt5, threshold=0.70, min_dist=4).astype(np.float64) * 5.0 + 2.5
+                n_pred_p += len(pr_ms)
+                n_gt_p += len(gt_ms)
+                if len(gt_ms) > 0:
+                    tp, fp, fn, _ = _boundary_f1(pr_ms, gt_ms, tol_ms=10.0)
+                    p10_tp += tp; p10_fp += fp; p10_fn += fn
+                    tp, fp, fn, errs = _boundary_f1(pr_ms, gt_ms, tol_ms=20.0)
+                    p20_tp += tp; p20_fp += fp; p20_fn += fn
+                    p_errs.extend(errs)
+            if msk_np[bi, :, 1].sum() >= 6:
+                vm = msk_np[bi, :, 1] > 0.5
+                sp_pr = _peak_pick_1d(np.where(vm, s_pr_np[bi], 0.0), threshold=0.35, min_dist=6).astype(np.float64) * 10.0 + 5.0
+                sp_gt = _peak_pick_1d(np.where(vm, s_gt_np[bi], 0.0), threshold=0.70, min_dist=6).astype(np.float64) * 10.0 + 5.0
+                if len(sp_gt) > 0:
+                    tp, fp, fn, _ = _boundary_f1(sp_pr, sp_gt, tol_ms=20.0)
+                    s20_tp += tp; s20_fp += fp; s20_fn += fn
+
+    def _ev_f1(tp: int, fp: int, fn: int) -> Tuple[float, float, float]:
+        pr = tp / max(1, tp + fp)
+        rc = tp / max(1, tp + fn)
+        f1 = 2.0 * pr * rc / max(1e-9, pr + rc)
+        return round(f1 * 100.0, 2), round(pr * 100.0, 2), round(rc * 100.0, 2)
+
+    p10_ev, _, _ = _ev_f1(p10_tp, p10_fp, p10_fn)
+    p20_ev, p20_p, p20_r = _ev_f1(p20_tp, p20_fp, p20_fn)
+    s20_ev, _, _ = _ev_f1(s20_tp, s20_fp, s20_fn)
+    os_pct = round(((n_pred_p / max(1, n_gt_p)) - 1.0) * 100.0, 2) if n_gt_p > 0 else 0.0
+
     out = {k: round(float(v) / max(n_batches, 1), 4) for k, v in sums.items()}
     if "loss" not in out:
         out["loss"] = 0.0
@@ -611,9 +659,42 @@ def evaluate_epoch(
     s_f1 = 2.0 * sbnd_tp / max(2.0 * sbnd_tp + sbnd_fp + sbnd_fn, 1.0)
     out["pbnd_f1"] = round(100.0 * p_f1, 2)
     out["sbnd_f1"] = round(100.0 * s_f1, 2)
+    out["phone_f1_10ms"] = p10_ev
+    out["phone_f1_20ms"] = p20_ev
+    out["syl_f1_20ms"] = s20_ev
+    out["phone_os_pct"] = os_pct
+    out["phone_mae_ms"] = round(float(np.mean(p_errs)) if p_errs else 0.0, 2)
+    out["gate_score"] = round(0.65 * p20_ev + 0.35 * s20_ev, 3)
     if use_quant_int8:
         out["int8_numpy_max_diff"] = round(int8_parity_diff, 7)
     return out
+
+
+def _is_better_v2_metric(cand: Dict[str, float], best_score: float, best_loss: float) -> bool:
+    """Metric-aligned checkpoint selection: prefer event-level `phone_f1_20ms + syl_f1_20ms`, fall back to `-loss` on ties."""
+    sc = float(cand.get("gate_score", 0.0))
+    if sc > best_score + 1e-4:
+        return True
+    if abs(sc - best_score) <= 1e-4 and float(cand.get("loss", float("inf"))) <= best_loss:
+        return True
+    return False
+
+
+def _resolve_v2_amp_dtype(amp_arg: str, device: torch.device) -> Optional[torch.dtype]:
+    if device.type != "cuda" or amp_arg == "fp32":
+        return None
+    if amp_arg == "bf16":
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    if amp_arg == "fp16":
+        return torch.float16
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def _atomic_save_v2(payload: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -621,7 +702,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--data-dir", type=str, default="/content/seg2_data")
     ap.add_argument("--out-dir", type=str, default="/content/seg2_artifacts")
     ap.add_argument("--out-tgnn", type=str, default="", help="Optional custom output .tgnn path")
-    ap.add_argument("--epochs", type=int, default=42, help="FP32 pretraining epochs (0 to skip)")
+    ap.add_argument("--resume", type=str, default="", help="Optional checkpoint (`last.pt`) to resume FP32 stage")
+    ap.add_argument("--amp-dtype", type=str, default="auto", choices=("auto", "bf16", "fp16", "fp32"))
+    ap.add_argument("--epochs", type=int, default=42, help="FP32/BF16 pretraining epochs (0 to skip)")
     ap.add_argument("--qat-epochs", type=int, default=10, help="Stage A STE INT8 QAT epochs (0 to skip)")
     ap.add_argument("--stage-b-epochs", type=int, default=4, help="Stage B locked INT8 scale/bias refinement epochs (0 to skip)")
     ap.add_argument(
@@ -699,16 +782,40 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, args.epochs), eta_min=5e-5
     )
-    scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda"))
+    amp_dtype = _resolve_v2_amp_dtype(getattr(args, "amp_dtype", "auto"), device)
+    use_amp = amp_dtype is not None
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
     init_fp32_val = evaluate_epoch(model, val_loader, criterion, device, use_quant_int8=False)
     best_val_loss = float(init_fp32_val["loss"])
+    best_val_score = float(init_fp32_val.get("gate_score", 0.0))
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     history: List[dict] = []
+    start_ep = 1
     t_total = time.time()
 
-    # Stage 1: FP32 AMP training
-    for ep in range(1, args.epochs + 1):
+    resume_path = str(getattr(args, "resume", "") or "").strip()
+    if resume_path and Path(resume_path).is_file():
+        ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
+        if "scheduler" in ckpt:
+            scheduler.load_state_dict(ckpt["scheduler"])
+        start_ep = int(ckpt.get("epoch", 0)) + 1
+        best_val_score = float(ckpt.get("best_val_score", best_val_score))
+        best_val_loss = float(ckpt.get("best_val_loss", best_val_loss))
+        if "best_state" in ckpt:
+            best_state = ckpt["best_state"]
+        history = list(ckpt.get("history", []))
+        print(
+            f"[train_seg_v2] Resumed from {resume_path} at ep {start_ep} "
+            f"(best_score={best_val_score:.2f}, best_loss={best_val_loss:.4f})",
+            flush=True,
+        )
+
+    # Stage 1: FP32/BF16 AMP training (checkpoint gated on event-level phone_f1_20ms + syl_f1_20ms!)
+    for ep in range(start_ep, args.epochs + 1):
         t0 = time.time()
         train_ds.set_epoch(ep)
         model.train()
@@ -724,7 +831,7 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
             x = apply_gpu_specaugment(x)
             optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 logits, trunk = model(x, return_trunk=True)
                 loss, _ = criterion(logits, trunk, p, s, m, a, msk)
             scaler.scale(loss).backward()
@@ -747,15 +854,29 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
             "sec": round(dt, 1),
         }
         history.append(rec)
-        if val_m["loss"] <= best_val_loss:
+        if _is_better_v2_metric(val_m, best_val_score, best_val_loss):
+            best_val_score = float(val_m["gate_score"])
             best_val_loss = float(val_m["loss"])
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            torch.save(_to_weights_only_safe(best_state), out_dir / "tgrid-seg-2.0-fp32-best.pt")
+            _atomic_save_v2(_to_weights_only_safe(best_state), out_dir / "tgrid-seg-2.0-fp32-best.pt")
+        _atomic_save_v2(
+            {
+                "epoch": ep,
+                "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "best_val_score": best_val_score,
+                "best_val_loss": best_val_loss,
+                "best_state": best_state,
+                "history": history,
+            },
+            out_dir / "last.pt",
+        )
         print(
             f"[FP32 ep {ep:02d}/{args.epochs}] tr={rec['train_loss']:.4f} "
-            f"val={val_m['loss']:.4f} (pbnd={val_m.get('pbnd', 0.0):.4f} sbnd={val_m.get('sbnd', 0.0):.4f} "
-            f"man={val_m['manner_acc']:.1f}% pF1={val_m['pbnd_f1']:.1f}% sF1={val_m['sbnd_f1']:.1f}% "
-            f"attrMAE={val_m['attr_mae']:.3f} ctr={val_m.get('contrast', 0.0):.4f}) [{dt:.1f}s]",
+            f"val={val_m['loss']:.4f} gate={val_m['gate_score']:.2f} "
+            f"(p20={val_m['phone_f1_20ms']:.1f}% s20={val_m['syl_f1_20ms']:.1f}% "
+            f"man={val_m['manner_acc']:.1f}% attrMAE={val_m['attr_mae']:.3f}) [{dt:.1f}s]",
             flush=True,
         )
 
@@ -765,9 +886,10 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
     init_int8_val = evaluate_epoch(qat_model, val_loader, criterion, device, use_quant_int8=True)
     best_qat_loss = float(init_int8_val["loss"])
+    best_qat_score = float(init_int8_val.get("gate_score", 0.0))
     best_qat_state = {k: v.detach().cpu().clone() for k, v in qat_model.state_dict().items()}
 
-    # Stage 2A: Selective shallow freeze + STE INT8 QAT
+    # Stage 2A: Selective shallow freeze + STE INT8 QAT (BF16 activations, FP32 STE scales)
     if args.qat_epochs > 0:
         if args.freeze_shallow:
             tr_p, tot_p = freeze_seg_v2_shallow(qat_model, num_shallow_blocks=4)
@@ -786,6 +908,7 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
         qat_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             qat_opt, T_max=max(args.qat_epochs, 1), eta_min=1e-5
         )
+        qat_scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
         for ep in range(1, args.qat_epochs + 1):
             t0 = time.time()
@@ -805,11 +928,14 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
                 x = apply_gpu_specaugment(x)
                 qat_opt.zero_grad(set_to_none=True)
-                logits, trunk = qat_model(x, return_trunk=True)
-                loss, _ = criterion(logits, trunk, p, s, m, a, msk)
-                loss.backward()
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits, trunk = qat_model(x, return_trunk=True)
+                    loss, _ = criterion(logits, trunk, p, s, m, a, msk)
+                qat_scaler.scale(loss).backward()
+                qat_scaler.unscale_(qat_opt)
                 torch.nn.utils.clip_grad_norm_(qat_params, 1.5)
-                qat_opt.step()
+                qat_scaler.step(qat_opt)
+                qat_scaler.update()
                 tr_loss += float(loss.detach().item())
                 n_b += 1
 
@@ -825,19 +951,21 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
                 "sec": round(dt, 1),
             }
             history.append(rec)
-            if val_m["loss"] <= best_qat_loss:
+            if _is_better_v2_metric(val_m, best_qat_score, best_qat_loss):
+                best_qat_score = float(val_m["gate_score"])
                 best_qat_loss = float(val_m["loss"])
                 best_qat_state = {k: v.detach().cpu().clone() for k, v in qat_model.state_dict().items()}
             print(
                 f"[QAT-A ep {ep:02d}/{args.qat_epochs}] tr={rec['train_loss']:.4f} "
-                f"int8_val={val_m['loss']:.4f} (man={val_m['manner_acc']:.1f}% pF1={val_m['pbnd_f1']:.1f}% "
-                f"sF1={val_m['sbnd_f1']:.1f}% attrMAE={val_m['attr_mae']:.3f}) [{dt:.1f}s]",
+                f"int8_val={val_m['loss']:.4f} gate={val_m['gate_score']:.2f} "
+                f"(p20={val_m['phone_f1_20ms']:.1f}% s20={val_m['syl_f1_20ms']:.1f}% "
+                f"man={val_m['manner_acc']:.1f}%) [{dt:.1f}s]",
                 flush=True,
             )
 
         qat_model.load_state_dict(best_qat_state)
 
-    # Stage 2B: Lock discrete INT8 grid -> refine float32 per-channel scales & biases
+    # Stage 2B: Lock discrete INT8 grid -> refine float32 per-channel scales & biases (BF16 safe)
     if args.stage_b_epochs > 0:
         qat_model.enable_qat(False)
         for p_param in qat_model.parameters():
@@ -847,6 +975,7 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
         sb_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             sb_opt, T_max=max(args.stage_b_epochs, 1), eta_min=5e-6
         )
+        sb_scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
 
         for ep in range(1, args.stage_b_epochs + 1):
             t0 = time.time()
@@ -864,11 +993,14 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
 
                 x = apply_gpu_specaugment(x)
                 sb_opt.zero_grad(set_to_none=True)
-                logits, trunk = refiner(x, return_trunk=True)
-                loss, _ = criterion(logits, trunk, p, s, m, a, msk)
-                loss.backward()
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits, trunk = refiner(x, return_trunk=True)
+                    loss, _ = criterion(logits, trunk, p, s, m, a, msk)
+                sb_scaler.scale(loss).backward()
+                sb_scaler.unscale_(sb_opt)
                 torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
-                sb_opt.step()
+                sb_scaler.step(sb_opt)
+                sb_scaler.update()
                 tr_loss += float(loss.detach().item())
                 n_b += 1
 
@@ -877,8 +1009,9 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
             refiner.write_back(cand_model)
             val_m = evaluate_epoch(cand_model, val_loader, criterion, device, use_quant_int8=True)
             dt = time.time() - t0
-            accepted = val_m["loss"] <= best_qat_loss
+            accepted = _is_better_v2_metric(val_m, best_qat_score, best_qat_loss)
             if accepted:
+                best_qat_score = float(val_m["gate_score"])
                 best_qat_loss = float(val_m["loss"])
                 best_qat_state = {k: v.detach().cpu().clone() for k, v in cand_model.state_dict().items()}
             rec = {
@@ -893,8 +1026,8 @@ def run_train_seg_v2(args: argparse.Namespace) -> Dict[str, Any]:
             history.append(rec)
             print(
                 f"[QAT-B ep {ep:02d}/{args.stage_b_epochs}] tr={rec['train_loss']:.4f} "
-                f"int8_val={val_m['loss']:.4f} (man={val_m['manner_acc']:.1f}% pF1={val_m['pbnd_f1']:.1f}% "
-                f"sF1={val_m['sbnd_f1']:.1f}% accepted={accepted}) [{dt:.1f}s]",
+                f"int8_val={val_m['loss']:.4f} gate={val_m['gate_score']:.2f} "
+                f"(p20={val_m['phone_f1_20ms']:.1f}% s20={val_m['syl_f1_20ms']:.1f}% accepted={accepted}) [{dt:.1f}s]",
                 flush=True,
             )
 

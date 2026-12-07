@@ -44,4 +44,6 @@ desktop.ini
 __pycache__/
 *.py[cod]
 .venv/
+.venv-cuda/
+/tools/microseg-train/.venv-cuda/
 venv/

@@ -1,5 +1,6 @@
 use crate::nn::features_v2::{
-    extract_features_v2, AcousticFeaturesV2, GlobalEnergyProfile, FEATURE_DIM_V2,
+    extract_features_v2, extract_features_v2_with_noise_cap, AcousticFeaturesV2,
+    GlobalEnergyProfile, FEATURE_DIM_V2,
 };
 use crate::nn::tgnn::{crc32_ieee, TgnnError, TgnnHeader, TGNN_HEADER_BYTES, TGNN_MAGIC};
 
@@ -1015,6 +1016,7 @@ impl VadNetV2 {
         let mut buf_a = vec![0.0f32; arena_len];
         let mut buf_b = vec![0.0f32; arena_len];
         let mut res_buf = vec![0.0f32; arena_len];
+        let mut se_prefix_scratch: Vec<f64> = Vec::new();
         let mut gru_out = Vec::new();
         let head_start_idx = self.layers.len().saturating_sub(2);
 
@@ -1126,6 +1128,7 @@ impl VadNetV2 {
                         sc2,
                         bi2,
                         desc.act_kind,
+                        &mut se_prefix_scratch,
                     );
                 }
                 OP_BIGRU => {
@@ -1286,16 +1289,17 @@ fn run_pointwise_1d_v2(
     biases: &[f32],
     act_kind: u8,
 ) {
-    for t in 0..t_len {
-        let x = &inp[t * c_in..(t + 1) * c_in];
-        let y = &mut out[t * c_out..(t + 1) * c_out];
-        for o in 0..c_out {
-            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row);
-            let val = acc * scales[o] + biases[o];
-            y[o] = apply_act(val, act_kind);
-        }
-    }
+    crate::fft_pow2::matmul_f32_i8_tiled8(
+        inp,
+        out,
+        t_len,
+        c_in,
+        c_out,
+        w_i8,
+        scales,
+        biases,
+        |v| apply_act(v, act_kind),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1336,7 +1340,7 @@ fn run_depthwise_1d_v2(
     }
 }
 
-/// Full Conv1d with replicate boundary padding and arbitrary stride/dilation.
+/// Full Conv1d with replicate boundary padding and arbitrary stride/dilation (B=8 T-tiled).
 /// Weights layout: `[c_out, kernel, c_in]` row-major.
 #[allow(clippy::too_many_arguments)]
 fn run_conv_1d_v2(
@@ -1357,9 +1361,45 @@ fn run_conv_1d_v2(
     let half = (kernel / 2) * dilation;
     let last_t = (t_in - 1) as isize;
     let kc = kernel * c_in;
-    let mut patch = vec![0.0f32; kc];
+    let mut patch_blk = vec![0.0f32; 8 * kc];
 
-    for m in 0..t_out {
+    let mut m = 0usize;
+    let m8 = t_out & !7;
+    while m < m8 {
+        for b in 0..8 {
+            let center = ((m + b) * stride) as isize;
+            let p_dst = &mut patch_blk[b * kc..(b + 1) * kc];
+            for k in 0..kernel {
+                let src_t = (center + ((k * dilation) as isize) - (half as isize))
+                    .clamp(0, last_t) as usize;
+                let x = &inp[src_t * c_in..(src_t + 1) * c_in];
+                p_dst[k * c_in..(k + 1) * c_in].copy_from_slice(x);
+            }
+        }
+        let xs = [
+            &patch_blk[0..kc],
+            &patch_blk[kc..2 * kc],
+            &patch_blk[2 * kc..3 * kc],
+            &patch_blk[3 * kc..4 * kc],
+            &patch_blk[4 * kc..5 * kc],
+            &patch_blk[5 * kc..6 * kc],
+            &patch_blk[6 * kc..7 * kc],
+            &patch_blk[7 * kc..8 * kc],
+        ];
+        for o in 0..c_out {
+            let w_row = &w_i8[o * kc..(o + 1) * kc];
+            let accs = crate::fft_pow2::dot8_f32_i8_simd(xs, w_row);
+            let sc = scales[o];
+            let bi = biases[o];
+            for b in 0..8 {
+                out[(m + b) * c_out + o] = apply_act(accs[b] * sc + bi, act_kind);
+            }
+        }
+        m += 8;
+    }
+
+    let patch = &mut patch_blk[..kc];
+    while m < t_out {
         let center = (m * stride) as isize;
         for k in 0..kernel {
             let src_t = (center + ((k * dilation) as isize) - (half as isize))
@@ -1370,14 +1410,15 @@ fn run_conv_1d_v2(
         let y = &mut out[m * c_out..(m + 1) * c_out];
         for o in 0..c_out {
             let w_row = &w_i8[o * kc..(o + 1) * kc];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(&patch, w_row);
+            let acc = crate::fft_pow2::dot_f32_i8_simd(patch, w_row);
             let val = acc * scales[o] + biases[o];
             y[o] = apply_act(val, act_kind);
         }
+        m += 1;
     }
 }
 
-/// Pointwise Conv1d reading `[inp_a (c_a), inp_b (c_b)]` without intermediate concat copy.
+/// Pointwise Conv1d reading `[inp_a (c_a), inp_b (c_b)]` without intermediate concat copy (B=8 T-tiled).
 #[allow(clippy::too_many_arguments)]
 fn run_concat_skip_pointwise_1d_v2(
     inp_a: &[f32],
@@ -1393,7 +1434,42 @@ fn run_concat_skip_pointwise_1d_v2(
     act_kind: u8,
 ) {
     let c_in = c_a + c_b;
-    for t in 0..t_len {
+    let mut t = 0usize;
+    let t8 = t_len & !7;
+    while t < t8 {
+        let xas = [
+            &inp_a[t * c_a..(t + 1) * c_a],
+            &inp_a[(t + 1) * c_a..(t + 2) * c_a],
+            &inp_a[(t + 2) * c_a..(t + 3) * c_a],
+            &inp_a[(t + 3) * c_a..(t + 4) * c_a],
+            &inp_a[(t + 4) * c_a..(t + 5) * c_a],
+            &inp_a[(t + 5) * c_a..(t + 6) * c_a],
+            &inp_a[(t + 6) * c_a..(t + 7) * c_a],
+            &inp_a[(t + 7) * c_a..(t + 8) * c_a],
+        ];
+        let xbs = [
+            &inp_b[t * c_b..(t + 1) * c_b],
+            &inp_b[(t + 1) * c_b..(t + 2) * c_b],
+            &inp_b[(t + 2) * c_b..(t + 3) * c_b],
+            &inp_b[(t + 3) * c_b..(t + 4) * c_b],
+            &inp_b[(t + 4) * c_b..(t + 5) * c_b],
+            &inp_b[(t + 5) * c_b..(t + 6) * c_b],
+            &inp_b[(t + 6) * c_b..(t + 7) * c_b],
+            &inp_b[(t + 7) * c_b..(t + 8) * c_b],
+        ];
+        for o in 0..c_out {
+            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+            let acc_a = crate::fft_pow2::dot8_f32_i8_simd(xas, &w_row[..c_a]);
+            let acc_b = crate::fft_pow2::dot8_f32_i8_simd(xbs, &w_row[c_a..]);
+            let sc = scales[o];
+            let bi = biases[o];
+            for b in 0..8 {
+                out[(t + b) * c_out + o] = apply_act((acc_a[b] + acc_b[b]) * sc + bi, act_kind);
+            }
+        }
+        t += 8;
+    }
+    while t < t_len {
         let xa = &inp_a[t * c_a..(t + 1) * c_a];
         let xb = &inp_b[t * c_b..(t + 1) * c_b];
         let y = &mut out[t * c_out..(t + 1) * c_out];
@@ -1403,11 +1479,13 @@ fn run_concat_skip_pointwise_1d_v2(
                 + crate::fft_pow2::dot_f32_i8_simd(xb, &w_row[c_a..]);
             y[o] = apply_act(acc * scales[o] + biases[o], act_kind);
         }
+        t += 1;
     }
 }
 
 /// Shift-invariant Local Squeeze-Excitation block using replicate-padded sliding average pool
-/// of width `pool_k` (O(T * C) via prefix sums) followed by FC1 (act) + FC2 (sigmoid) gating.
+/// of width `pool_k` (O(T * C) via reusable prefix-sum scratch buffer) followed by B=8 T-tiled
+/// FC1 (act) + FC2 (sigmoid) gating.
 #[allow(clippy::too_many_arguments)]
 fn run_local_se_1d(
     inp: &[f32],
@@ -1423,13 +1501,18 @@ fn run_local_se_1d(
     sc2: &[f32],
     bi2: &[f32],
     act_kind: u8,
+    prefix: &mut Vec<f64>,
 ) {
     let half = (pool_k / 2) as isize;
     let inv_k = 1.0 / (pool_k as f64);
     let last_t = (t_len - 1) as isize;
 
-    // Prefix sum per channel: prefix[(t+1)*c + ch] = sum_{u=0..=t} inp[u*c + ch]
-    let mut prefix = vec![0.0f64; (t_len + 1) * c];
+    // Reuse caller-owned prefix-sum scratch buffer (zero per-layer heap allocs!)
+    let needed = (t_len + 1) * c;
+    if prefix.len() < needed {
+        prefix.resize(needed, 0.0f64);
+    }
+    prefix[..c].fill(0.0);
     for t in 0..t_len {
         let prev_off = t * c;
         let cur_off = (t + 1) * c;
@@ -1441,10 +1524,75 @@ fn run_local_se_1d(
 
     let x_first = &inp[0..c];
     let x_last = &inp[(t_len - 1) * c..t_len * c];
-    let mut pooled = vec![0.0f32; c];
-    let mut mid = vec![0.0f32; c_mid];
+    let mut pooled_blk = vec![0.0f32; 8 * c];
+    let mut mid_blk = vec![0.0f32; 8 * c_mid];
 
-    for t in 0..t_len {
+    let mut t = 0usize;
+    let t8 = t_len & !7;
+    while t < t8 {
+        for b in 0..8 {
+            let ti = (t + b) as isize;
+            let lo = ti - half;
+            let hi = ti + half;
+            let left_rep = (-lo).max(0) as f64;
+            let right_rep = (hi - last_t).max(0) as f64;
+            let c_lo = lo.max(0) as usize;
+            let c_hi = hi.min(last_t) as usize;
+            let p_lo = &prefix[c_lo * c..(c_lo + 1) * c];
+            let p_hi = &prefix[(c_hi + 1) * c..(c_hi + 2) * c];
+            let dst = &mut pooled_blk[b * c..(b + 1) * c];
+            for ch in 0..c {
+                let s = left_rep * (x_first[ch] as f64)
+                    + (p_hi[ch] - p_lo[ch])
+                    + right_rep * (x_last[ch] as f64);
+                dst[ch] = (s * inv_k) as f32;
+            }
+        }
+        let ps = [
+            &pooled_blk[0..c],
+            &pooled_blk[c..2 * c],
+            &pooled_blk[2 * c..3 * c],
+            &pooled_blk[3 * c..4 * c],
+            &pooled_blk[4 * c..5 * c],
+            &pooled_blk[5 * c..6 * c],
+            &pooled_blk[6 * c..7 * c],
+            &pooled_blk[7 * c..8 * c],
+        ];
+        for m in 0..c_mid {
+            let w_row = &w1_i8[m * c..(m + 1) * c];
+            let accs = crate::fft_pow2::dot8_f32_i8_simd(ps, w_row);
+            let sc = sc1[m];
+            let bi = bi1[m];
+            for b in 0..8 {
+                mid_blk[b * c_mid + m] = apply_act(accs[b] * sc + bi, act_kind);
+            }
+        }
+        let ms = [
+            &mid_blk[0..c_mid],
+            &mid_blk[c_mid..2 * c_mid],
+            &mid_blk[2 * c_mid..3 * c_mid],
+            &mid_blk[3 * c_mid..4 * c_mid],
+            &mid_blk[4 * c_mid..5 * c_mid],
+            &mid_blk[5 * c_mid..6 * c_mid],
+            &mid_blk[6 * c_mid..7 * c_mid],
+            &mid_blk[7 * c_mid..8 * c_mid],
+        ];
+        for ch in 0..c {
+            let w_row = &w2_i8[ch * c_mid..(ch + 1) * c_mid];
+            let accs = crate::fft_pow2::dot8_f32_i8_simd(ms, w_row);
+            let sc = sc2[ch];
+            let bi = bi2[ch];
+            for b in 0..8 {
+                let gate = sigmoid_f32(accs[b] * sc + bi);
+                out[(t + b) * c + ch] = inp[(t + b) * c + ch] * gate;
+            }
+        }
+        t += 8;
+    }
+
+    let pooled = &mut pooled_blk[..c];
+    let mid = &mut mid_blk[..c_mid];
+    while t < t_len {
         let ti = t as isize;
         let lo = ti - half;
         let hi = ti + half;
@@ -1462,28 +1610,27 @@ fn run_local_se_1d(
             pooled[ch] = (s * inv_k) as f32;
         }
 
-        // FC1: c -> c_mid with act_kind
         for m in 0..c_mid {
             let w_row = &w1_i8[m * c..(m + 1) * c];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(&pooled, w_row);
+            let acc = crate::fft_pow2::dot_f32_i8_simd(pooled, w_row);
             let val = acc * sc1[m] + bi1[m];
             mid[m] = apply_act(val, act_kind);
         }
 
-        // FC2: c_mid -> c with Sigmoid + channelwise scale
         let x_t = &inp[t * c..(t + 1) * c];
         let y_t = &mut out[t * c..(t + 1) * c];
         for ch in 0..c {
             let w_row = &w2_i8[ch * c_mid..(ch + 1) * c_mid];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(&mid, w_row);
+            let acc = crate::fft_pow2::dot_f32_i8_simd(mid, w_row);
             let gate = sigmoid_f32(acc * sc2[ch] + bi2[ch]);
             y_t[ch] = x_t[ch] * gate;
         }
+        t += 1;
     }
 }
 
-/// Bidirectional GRU with per-channel INT8 weights and SIMD dot-products + f64 gate math.
-/// Matches PyTorch `nn.GRU` gate ordering `[r, z, n]` with separate `b_ih` and `b_hh`.
+/// Bidirectional GRU with per-channel INT8 weights, hoisted B=8 T-tiled `GI = X @ W_ih^T` GEMM,
+/// and exact `f64` gate math matching PyTorch `nn.GRU` gate ordering `[r, z, n]`.
 #[allow(clippy::too_many_arguments)]
 fn run_bigru_1d(
     inp: &[f32],
@@ -1507,17 +1654,50 @@ fn run_bigru_1d(
     let g3 = 3 * h_dim;
     let out_stride = 2 * h_dim;
     let mut h_state = vec![0.0f32; h_dim];
-    let mut gi = vec![0.0f64; g3];
+    let mut gi_all = vec![0.0f64; t_len * g3];
     let mut gh = vec![0.0f64; g3];
 
-    // Forward pass (t = 0 .. t_len)
-    for t in 0..t_len {
-        let x = &inp[t * c_in..(t + 1) * c_in];
-        for o in 0..g3 {
-            let w_row = &w_ih_f[o * c_in..(o + 1) * c_in];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
-            gi[o] = acc * (sc_ih_f[o] as f64) + (bi_ih_f[o] as f64);
+    let compute_gi_hoisted = |w_ih: &[i8], sc_ih: &[f32], bi_ih: &[f32], dst: &mut [f64]| {
+        let mut t = 0usize;
+        let t8 = t_len & !7;
+        while t < t8 {
+            let xs = [
+                &inp[t * c_in..(t + 1) * c_in],
+                &inp[(t + 1) * c_in..(t + 2) * c_in],
+                &inp[(t + 2) * c_in..(t + 3) * c_in],
+                &inp[(t + 3) * c_in..(t + 4) * c_in],
+                &inp[(t + 4) * c_in..(t + 5) * c_in],
+                &inp[(t + 5) * c_in..(t + 6) * c_in],
+                &inp[(t + 6) * c_in..(t + 7) * c_in],
+                &inp[(t + 7) * c_in..(t + 8) * c_in],
+            ];
+            for o in 0..g3 {
+                let w_row = &w_ih[o * c_in..(o + 1) * c_in];
+                let accs = crate::fft_pow2::dot8_f32_i8_simd(xs, w_row);
+                let sc = sc_ih[o] as f64;
+                let bi = bi_ih[o] as f64;
+                for b in 0..8 {
+                    dst[(t + b) * g3 + o] = (accs[b] as f64) * sc + bi;
+                }
+            }
+            t += 8;
         }
+        while t < t_len {
+            let x = &inp[t * c_in..(t + 1) * c_in];
+            let row = &mut dst[t * g3..(t + 1) * g3];
+            for o in 0..g3 {
+                let w_row = &w_ih[o * c_in..(o + 1) * c_in];
+                let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
+                row[o] = acc * (sc_ih[o] as f64) + (bi_ih[o] as f64);
+            }
+            t += 1;
+        }
+    };
+
+    // Forward pass: hoist GI_f = X @ W_ih_f^T once across all T frames
+    compute_gi_hoisted(w_ih_f, sc_ih_f, bi_ih_f, &mut gi_all);
+    for t in 0..t_len {
+        let gi = &gi_all[t * g3..(t + 1) * g3];
         for o in 0..g3 {
             let w_row = &w_hh_f[o * h_dim..(o + 1) * h_dim];
             let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
@@ -1534,15 +1714,11 @@ fn run_bigru_1d(
         }
     }
 
-    // Backward pass (t = t_len-1 ..= 0)
+    // Backward pass: hoist GI_b = X @ W_ih_b^T once across all T frames (reusing gi_all)
+    compute_gi_hoisted(w_ih_b, sc_ih_b, bi_ih_b, &mut gi_all);
     h_state.fill(0.0);
     for t in (0..t_len).rev() {
-        let x = &inp[t * c_in..(t + 1) * c_in];
-        for o in 0..g3 {
-            let w_row = &w_ih_b[o * c_in..(o + 1) * c_in];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
-            gi[o] = acc * (sc_ih_b[o] as f64) + (bi_ih_b[o] as f64);
-        }
+        let gi = &gi_all[t * g3..(t + 1) * g3];
         for o in 0..g3 {
             let w_row = &w_hh_b[o * h_dim..(o + 1) * h_dim];
             let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
@@ -2138,6 +2314,7 @@ impl SegNetV2 {
         let mut skip_buf = vec![0.0f32; h_arena_len];
         let mut trunk_buf = vec![0.0f32; h_arena_len];
         let mut out_logits = vec![0.0f32; out_logits_len];
+        let mut se_prefix_scratch: Vec<f64> = Vec::new();
 
         buf_a[..features.len()].copy_from_slice(features);
         let mut a_is_input = true;
@@ -2283,6 +2460,7 @@ impl SegNetV2 {
                         sc2,
                         bi2,
                         desc.act_kind,
+                        &mut se_prefix_scratch,
                     );
                 }
                 _ => unreachable!(),
@@ -2346,6 +2524,20 @@ impl SegNetV2 {
         global_profile: Option<GlobalEnergyProfile>,
     ) -> (AcousticFeaturesV2, SegV2Posteriors) {
         let feats = extract_features_v2(samples, sample_rate, global_profile);
+        let logits = self.forward_features(&feats.data, feats.num_frames);
+        let post = decode_seg_v2_logits(logits, feats.num_frames);
+        (feats, post)
+    }
+
+    /// Extract 48-dim dual-anchor features with P0-1 whole-recording `noise_floor_db + 6.0 dB`
+    /// noise-floor capping and run `TGrid-Seg 2.0` inference.
+    pub fn forward_pcm_with_noise_cap(
+        &self,
+        samples: &[f32],
+        sample_rate: u32,
+        global_profile: Option<GlobalEnergyProfile>,
+    ) -> (AcousticFeaturesV2, SegV2Posteriors) {
+        let feats = extract_features_v2_with_noise_cap(samples, sample_rate, global_profile);
         let logits = self.forward_features(&feats.data, feats.num_frames);
         let post = decode_seg_v2_logits(logits, feats.num_frames);
         (feats, post)

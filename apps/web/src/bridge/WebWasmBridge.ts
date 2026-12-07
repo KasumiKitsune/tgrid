@@ -1272,7 +1272,8 @@ export class WebWasmBridge implements PlatformBridge {
     }
     // Fallback to runtime hot-swap API if older WASM build
     if (kind === 'seg') {
-      const meta = await this.setActiveSegModelBytes('builtin-seg2', bytes);
+      const isV3 = bytes.byteLength >= 8 && bytes[4] === 3 && bytes[5] === 0;
+      const meta = await this.setActiveSegModelBytes(isV3 ? 'builtin-seg3' : 'builtin-seg2', bytes);
       return { ok: true, byteLen: meta.byteLen };
     }
     const meta = await this.setActiveVadModelBytes('builtin-vad1', bytes);

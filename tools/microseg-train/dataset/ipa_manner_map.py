@@ -40,6 +40,13 @@ _NON_SPEECH_MARKERS = {
     "sil0", "sil1", "sil2",
 }
 
+# Spoken out-of-vocabulary / uncertain tokens that represent REAL speech (not silence)
+# and should be masked out (mask=0) in v3 supervision rather than trained as MANNER_SIL!
+_OOV_UNCERTAIN_TOKENS = {
+    "spn", "[spn]", "<spn>", "unk", "[unk]", "<unk>",
+    "oov", "[oov]", "<oov>", "err", "err'", "[err]", "<err>",
+}
+
 _SIL_TOKENS = {
     "", "sil", "[sil]", "sp", "spn", "[spn]", "nsn", "[nsn]", "pau", "h#", "epi", "#",
     "<sil>", "<eps>", "<s>", "</s>", "<unk>", "[unk]", "<sp>", "<spn>", "<nsn>",
@@ -72,14 +79,19 @@ _PINYIN_NASAL = {"m", "n", "ng"}
 _PINYIN_LIQUID_GLIDE = {"l", "r", "y", "w"}
 
 # IPA sets (by base character / prefix)
-_IPA_VL_STOP_CHARS = set("ptckqʈȶ")
+# Includes IPA affricate ligatures (ʦ ʧ ʨ / ʣ ʤ ʥ), Sinological alveolo-palatals (ȶ ȡ ȵ ȴ),
+# epiglottals (ʡ ʜ ʢ), rare flaps/trills (ɺ ⱱ ʙ), and clicks (ǀ ǃ ǁ ǂ ʘ).
+_IPA_VL_AFFR_LIGATURES = set("ʦʧʨ")
+_IPA_VD_AFFR_LIGATURES = set("ʣʤʥ")
+_IPA_CLICK_CHARS = set("ǀǃǁǂʘ")
+_IPA_VL_STOP_CHARS = set("ptckqʈȶʡ") | _IPA_VL_AFFR_LIGATURES | _IPA_CLICK_CHARS
 _IPA_GLOTTAL_OR_UNRELEASED = {"ʔ", "p̚", "t̚", "k̚", "q̚", "c̚"}
-_IPA_VD_STOP_CHARS = set("bdgɡɖɟɢɓɗʄɠʛ")
-_IPA_VD_FRIC_CHARS = set("vzʒʐʑðɣʁɦʕβʝɮ")
+_IPA_VD_STOP_CHARS = set("bdgɡɖɟɢɓɗʄɠʛȡ") | _IPA_VD_AFFR_LIGATURES
+_IPA_VD_FRIC_CHARS = set("vzʒʐʑðɣʁɦʕβʝɮʢ")
 _IPA_VD_OBS_CHARS = _IPA_VD_STOP_CHARS | _IPA_VD_FRIC_CHARS
-_IPA_VL_FRIC_CHARS = set("fsʃʂɕxχhθçɬɸħɧʍ")
-_IPA_NASAL_CHARS = set("mnŋɲɳɴɱ")
-_IPA_LIQUID_GLIDE_CHARS = set("lɭʎʟɫrɾɽɹɻʀjwɥʋɰ")
+_IPA_VL_FRIC_CHARS = set("fsʃʂɕxχhθçɬɸħɧʍʜ")
+_IPA_NASAL_CHARS = set("mnŋɲɳɴɱȵ")
+_IPA_LIQUID_GLIDE_CHARS = set("lɭʎʟɫȴrɾɽɹɻʀɺⱱʙjwɥʋɰ")
 _IPA_VOWEL_CHARS = set("aeiouyɑɒæɐəɚɛɜɝɞɪɨɯɵøœɶʉʊʌɔʏɤɿʅᴀᴇɪᴏᴜʮʯ\u1d7b\u1d7f")
 
 # Combining voiceless diacritics: U+0325 (ring below, e.g. b̥, m̥) & U+030A (ring above, e.g. ɡ̊, ŋ̊)
@@ -87,8 +99,54 @@ _DEVOICED_DIACRITICS = ("\u0325", "\u030a")
 _SYLLABIC_DIACRITICS = ("\u0329", "\u030d")
 
 _STRIP_RE = re.compile(
-    r"[\dˈˌːˑ̟̠̹̜̘̙̝̞̃̌̂́̀̄̆̈̽\u0325\u030a\u0329\u030d̯̪̺̻̼ʼʰʷʲˠˤ̚˞ʵ͜͡˥˦˧˨˩⁰¹²³⁴⁵˘]+"
+    r"[\dˈˌːˑ̟̠̹̜̘̙̝̞̃̌̂́̀̄̆̈̽\u0325\u030a\u0329\u030d̯̪̺̻̼ʼʰʱʷʲˠˤ̚˞ʵᵊ͜͡˥˦˧˨˩⁰¹²³⁴⁵˘]+"
 )
+
+
+def is_oov_or_uncertain_token(raw: str) -> bool:
+    """Return True if `raw` is a spoken OOV / uncertain marker (`spn`, `[spn]`, `<unk>`, `oov`, `err`)."""
+    s = raw.strip().lower()
+    if not s:
+        return False
+    if s in _OOV_UNCERTAIN_TOKENS:
+        return True
+    if len(s) >= 2 and ((s[0] == "[" and s[-1] == "]") or (s[0] == "<" and s[-1] == ">")):
+        inner = s[1:-1].strip()
+        if inner.startswith(("spn", "unk", "oov", "err")):
+            return True
+    return False
+
+
+# Canonical 12-dim cross-lingual articulatory attribute names for SegNetV3
+ARTICULATORY_ATTR_NAMES_12: Tuple[str, ...] = (
+    "voicing",
+    "frication",
+    "occlusion",
+    "nasality",
+    "sonority",
+    "aspirated",
+    "sibilant",
+    "labial",
+    "coronal",
+    "dorsal",
+    "high_vowel",
+    "back_vowel",
+)
+ARTICULATORY_DIM_V3: int = 12
+
+
+def map_phone_to_articulatory_12(
+    label: str,
+    manner_id: Optional[int] = None,
+    alphabet: str = "auto",
+) -> Tuple[float, ...]:
+    """Convenience re-export of the 12-dim cross-lingual articulatory mapper from `articulatory_map`."""
+    from dataset.articulatory_map import map_phone_to_articulatory_12 as _impl
+
+    if manner_id is None:
+        m, _ = map_phone_to_manner_checked(label, alphabet=alphabet)
+        manner_id = MANNER_BURST_ASP if m == NEEDS_CLOSURE_BURST_SPLIT else m
+    return _impl(label, manner_id, alphabet=alphabet)
 
 
 def is_bracketed_nonspeech_token(raw: str) -> bool:

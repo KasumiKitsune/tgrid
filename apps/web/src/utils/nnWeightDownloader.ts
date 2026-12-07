@@ -1,10 +1,13 @@
 /**
  * Mode A Externalized Built-in NN Weight Downloader & Local Cache
  *
- * Downloads `tgrid-seg-2.0.tgnn` (731 KB) and `tgrid-vad-1.0.tgnn` (195 KB) on demand
- * via a China-accessible multi-mirror fallback chain, verifies SHA-256 integrity,
+ * Downloads `tgrid-seg-3.0.tgnn` (~3.66 MB, with graceful fallback to `tgrid-seg-2.0.tgnn`)
+ * and `tgrid-vad-1.0.tgnn` (195 KB) on demand via a China-accessible multi-mirror fallback chain,
+ * verifies `.tgnn` v2/v3 binary header + exact length + IEEE CRC32 (plus SHA-256 when pinned),
  * persists locally (IndexedDB on Web; Tauri `app_data_dir/models/` on Desktop),
  * and registers into `tg_core::nn` via `PlatformBridge`.
+ * Replacing `tgrid-seg-3.0.tgnn` with a calibrated/fine-tuned `.tgnn v3` weight file works
+ * as a 1-file drop-in with zero code changes.
  * Also supports an offline manual `.tgnn` file picker fallback.
  */
 
@@ -19,13 +22,28 @@ function isTauriRuntime(): boolean {
 
 export type BuiltinNnWeightKind = 'seg' | 'vad';
 
+export interface BuiltinNnWeightFallbackSpec {
+  filename: string;
+  label: string;
+  expectedBytes: number;
+  maxBytes: number;
+  expectedVersion: number;
+  expectedArchId: number;
+  sha256: string;
+}
+
 export interface BuiltinNnWeightSpec {
   kind: BuiltinNnWeightKind;
   filename: string;
   label: string;
   expectedBytes: number;
+  maxBytes: number;
+  expectedVersion: number;
+  expectedArchId: number;
+  /** Optional pinned SHA-256 hex digest. Empty for seg v3 to support 1-file drop-in weight swaps (still verified by TGNN header + exact length + IEEE CRC32 + Rust topology check). */
   sha256: string;
   errorToken: 'NN_WEIGHTS_NOT_LOADED:seg2' | 'NN_WEIGHTS_NOT_LOADED:vad1';
+  fallback?: BuiltinNnWeightFallbackSpec;
 }
 
 export const TGRID_GITHUB_OWNER = 'KasumiKitsune';
@@ -36,17 +54,32 @@ const WEIGHTS_REPO_REL_DIR = 'crates/tg-core/src/nn/weights';
 export const BUILTIN_NN_WEIGHT_SPECS: Record<BuiltinNnWeightKind, BuiltinNnWeightSpec> = {
   seg: {
     kind: 'seg',
-    filename: 'tgrid-seg-2.0.tgnn',
-    label: 'TGrid-AcouSeg 2.0 声学切分模型',
-    expectedBytes: 731008,
-    sha256: 'd4c19ed34300a5a44cd5e24cb5a349764ddb0c56b94412fe51e23bab51ec0e3d',
-    errorToken: 'NN_WEIGHTS_NOT_LOADED:seg2'
+    filename: 'tgrid-seg-3.0.tgnn',
+    label: 'TGrid-Seg 3.0 声学切分模型',
+    expectedBytes: 3661496,
+    maxBytes: 4_900_000,
+    expectedVersion: 3,
+    expectedArchId: 4,
+    sha256: '',
+    errorToken: 'NN_WEIGHTS_NOT_LOADED:seg2',
+    fallback: {
+      filename: 'tgrid-seg-2.0.tgnn',
+      label: 'TGrid-AcouSeg 2.0 声学切分模型（兼容回退）',
+      expectedBytes: 731008,
+      maxBytes: 1_000_000,
+      expectedVersion: 2,
+      expectedArchId: 3,
+      sha256: 'd4c19ed34300a5a44cd5e24cb5a349764ddb0c56b94412fe51e23bab51ec0e3d'
+    }
   },
   vad: {
     kind: 'vad',
     filename: 'tgrid-vad-1.0.tgnn',
     label: 'TGrid-VAD 1.0 神经人声检测模型',
     expectedBytes: 194676,
+    maxBytes: 512_000,
+    expectedVersion: 2,
+    expectedArchId: 2,
     sha256: '85b2d0f587ba308645c166f57cf931502c79c766cecbb9aeee124baadd8f4ed0',
     errorToken: 'NN_WEIGHTS_NOT_LOADED:vad1'
   }
@@ -71,7 +104,126 @@ const loadedInSession = new Set<BuiltinNnWeightKind>();
 
 const IDB_NAME = 'tgrid_nn_weights_cache_v1';
 const IDB_STORE = 'weights';
-const MIRROR_TIMEOUT_MS = 12_000;
+const MIRROR_TIMEOUT_MS = 25_000;
+
+const TGNN_HEADER_BYTES = 64;
+const TGNN_CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32Ieee(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = TGNN_CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+export interface ValidatedTgnnSummary {
+  kind: BuiltinNnWeightKind;
+  version: number;
+  archId: number;
+  byteLength: number;
+  crc32: number;
+}
+
+/**
+ * Validates `.tgnn v2` (`arch_id=2|3`) and `.tgnn v3` (`arch_id=4`) container integrity:
+ * magic, version/arch compatibility, budget cap, exact structural byte length, and IEEE 802.3 CRC32.
+ */
+export function validateBuiltinTgnnBytes(
+  bytes: Uint8Array,
+  expectedKind?: BuiltinNnWeightKind,
+  opts?: { expectedVersion?: number; expectedArchId?: number; maxBytes?: number }
+): ValidatedTgnnSummary {
+  if (bytes.byteLength < TGNN_HEADER_BYTES) {
+    throw new Error(`Invalid TGNN size (${bytes.byteLength} B)`);
+  }
+  if (
+    bytes[0] !== 0x54 || // 'T'
+    bytes[1] !== 0x47 || // 'G'
+    bytes[2] !== 0x4e || // 'N'
+    bytes[3] !== 0x4e // 'N'
+  ) {
+    throw new Error(`Invalid TGNN magic (${bytes.byteLength} B)`);
+  }
+  if (opts?.maxBytes && bytes.byteLength > opts.maxBytes) {
+    throw new Error(`TGNN exceeds budget (${bytes.byteLength} B > ${opts.maxBytes} B)`);
+  }
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = dv.getUint16(4, true);
+  const archId = dv.getUint16(6, true);
+  const sampleRate = dv.getUint32(8, true);
+  const hopSamples = dv.getUint16(12, true);
+  const inDim = dv.getUint16(14, true);
+  const outDim = dv.getUint16(16, true);
+  const hiddenDim = dv.getUint16(18, true);
+  const numLayers = dv.getUint16(20, true);
+  const weightBytes = dv.getUint32(24, true);
+  const channelCount = dv.getUint32(28, true);
+  const crcExpected = dv.getUint32(32, true);
+
+  let kind: BuiltinNnWeightKind;
+  let layerDescBytes: number;
+  if (version === 3 && archId === 4) {
+    kind = 'seg';
+    layerDescBytes = 24;
+  } else if (version === 2 && archId === 3) {
+    kind = 'seg';
+    layerDescBytes = 20;
+  } else if (version === 2 && archId === 2) {
+    kind = 'vad';
+    layerDescBytes = 20;
+  } else {
+    throw new Error(`Unsupported TGNN version=${version} arch_id=${archId}`);
+  }
+
+  if (expectedKind && kind !== expectedKind) {
+    throw new Error(`TGNN kind mismatch (expected ${expectedKind}, got ${kind})`);
+  }
+  if (opts?.expectedVersion !== undefined && version !== opts.expectedVersion) {
+    throw new Error(`TGNN version mismatch (expected v${opts.expectedVersion}, got v${version})`);
+  }
+  if (opts?.expectedArchId !== undefined && archId !== opts.expectedArchId) {
+    throw new Error(`TGNN arch mismatch (expected ${opts.expectedArchId}, got ${archId})`);
+  }
+  if (
+    sampleRate === 0 ||
+    hopSamples === 0 ||
+    inDim === 0 ||
+    outDim === 0 ||
+    hiddenDim === 0 ||
+    numLayers === 0 ||
+    weightBytes === 0 ||
+    channelCount === 0
+  ) {
+    throw new Error('Corrupted TGNN header dimensions');
+  }
+
+  const expectedTotal =
+    TGNN_HEADER_BYTES + numLayers * layerDescBytes + channelCount * 8 + weightBytes;
+  if (bytes.byteLength !== expectedTotal) {
+    throw new Error(`Truncated/corrupted TGNN length (expected ${expectedTotal}, got ${bytes.byteLength})`);
+  }
+
+  const crcActual = crc32Ieee(bytes.subarray(TGNN_HEADER_BYTES));
+  if (crcActual !== crcExpected) {
+    throw new Error(
+      `TGNN CRC32 mismatch (expected 0x${crcExpected.toString(16)}, got 0x${crcActual.toString(16)})`
+    );
+  }
+
+  return { kind, version, archId, byteLength: bytes.byteLength, crc32: crcExpected };
+}
 
 export function subscribeNnWeightDownloadProgress(listener: NnWeightProgressListener): () => void {
   progressListeners.add(listener);
@@ -92,7 +244,9 @@ function emitProgress(p: NnWeightDownloadProgress): void {
 
 export function isNnWeightsNotLoadedError(err: unknown): BuiltinNnWeightKind | null {
   const msg = String(err instanceof Error ? err.message : err ?? '');
-  if (msg.includes('NN_WEIGHTS_NOT_LOADED:seg2')) return 'seg';
+  if (msg.includes('NN_WEIGHTS_NOT_LOADED:seg2') || msg.includes('NN_WEIGHTS_NOT_LOADED:seg3')) {
+    return 'seg';
+  }
   if (msg.includes('NN_WEIGHTS_NOT_LOADED:vad1')) return 'vad';
   return null;
 }
@@ -123,11 +277,14 @@ export function buildChinaMirrorUrls(
   return urls;
 }
 
-export function getNnWeightMirrorUrls(kind: BuiltinNnWeightKind): Array<{ label: string; url: string }> {
-  const spec = BUILTIN_NN_WEIGHT_SPECS[kind];
+export function getNnWeightMirrorUrls(
+  kind: BuiltinNnWeightKind,
+  filenameOverride?: string
+): Array<{ label: string; url: string }> {
+  const filename = filenameOverride || BUILTIN_NN_WEIGHT_SPECS[kind].filename;
   return buildChinaMirrorUrls(
-    `./models/${spec.filename}`,
-    `${WEIGHTS_REPO_REL_DIR}/${spec.filename}`
+    `./models/${filename}`,
+    `${WEIGHTS_REPO_REL_DIR}/${filename}`
   );
 }
 
@@ -320,17 +477,41 @@ async function registerBytesWithBridge(kind: BuiltinNnWeightKind, bytes: Uint8Ar
     return Boolean(res?.ok);
   }
   if (kind === 'seg') {
-    await bridge.setActiveSegModelBytes('builtin-seg2', bytes);
+    const isV3 = bytes.byteLength >= 8 && bytes[4] === 3 && bytes[5] === 0;
+    await bridge.setActiveSegModelBytes(isV3 ? 'builtin-seg3' : 'builtin-seg2', bytes);
     return true;
   }
   await bridge.setActiveVadModelBytes('builtin-vad1', bytes);
   return true;
 }
 
+async function verifySpecBytes(
+  kind: BuiltinNnWeightKind,
+  bytes: Uint8Array,
+  target: Pick<
+    BuiltinNnWeightSpec,
+    'expectedVersion' | 'expectedArchId' | 'maxBytes' | 'sha256'
+  >
+): Promise<boolean> {
+  validateBuiltinTgnnBytes(bytes, kind, {
+    expectedVersion: target.expectedVersion,
+    expectedArchId: target.expectedArchId,
+    maxBytes: target.maxBytes
+  });
+  if (target.sha256) {
+    const hash = await computeSha256Hex(bytes);
+    if (hash !== target.sha256) {
+      throw new Error(`SHA-256 mismatch (got ${hash.slice(0, 12)}…)`);
+    }
+  }
+  return true;
+}
+
 /**
  * Ensures the built-in `.tgnn` weights for `kind` (`'seg'` or `'vad'`) are loaded into `tg_core::nn`.
  * Fast-paths in <1 ms when already registered or cached locally; otherwise downloads from the
- * China-accessible multi-mirror chain with SHA-256 verification and persists to local cache.
+ * China-accessible multi-mirror chain (preferring `tgrid-seg-3.0.tgnn` with graceful fallback to
+ * `tgrid-seg-2.0.tgnn`), verifies TGNN CRC32 (and SHA-256 when pinned), and persists to local cache.
  */
 export async function ensureBuiltinNnWeights(
   kind: BuiltinNnWeightKind,
@@ -368,7 +549,8 @@ export async function ensureBuiltinNnWeights(
         }
       }
 
-      // 2. Check Web IndexedDB cache
+      // 2. Check Web IndexedDB cache (upgrade stale v2 cache to v3 when online, keeping v2 as fallback)
+      let cachedFallback: Uint8Array | null = null;
       if (!opts?.forceDownload && !isTauriRuntime()) {
         report({
           kind,
@@ -376,9 +558,15 @@ export async function ensureBuiltinNnWeights(
           message: `正在检查本地缓存：${spec.label}…`
         });
         const cached = await readCachedWeightsIdb(kind);
-        if (cached && cached.byteLength === spec.expectedBytes) {
-          const hash = await computeSha256Hex(cached);
-          if (hash === spec.sha256) {
+        if (cached) {
+          let matchesPrimary = false;
+          try {
+            await verifySpecBytes(kind, cached, spec);
+            matchesPrimary = true;
+          } catch {
+            matchesPrimary = false;
+          }
+          if (matchesPrimary) {
             report({
               kind,
               phase: 'registering',
@@ -389,77 +577,102 @@ export async function ensureBuiltinNnWeights(
               report({ kind, phase: 'ready', message: `${spec.label} 已就绪` });
               return true;
             }
+          } else if (spec.fallback) {
+            try {
+              await verifySpecBytes(kind, cached, spec.fallback);
+              cachedFallback = cached;
+            } catch {
+              cachedFallback = null;
+            }
           }
         }
       }
 
-      // 3. Download from China-accessible mirror chain with SHA-256 verification
-      const mirrors = getNnWeightMirrorUrls(kind);
-      let lastErr: unknown = null;
-      for (let i = 0; i < mirrors.length; i++) {
-        const m = mirrors[i];
-        report({
-          kind,
-          phase: 'downloading',
-          mirrorIndex: i,
-          mirrorCount: mirrors.length,
-          mirrorLabel: m.label,
-          loadedBytes: 0,
-          totalBytes: spec.expectedBytes,
-          message: `正在下载 ${spec.label}（${m.label} ${i + 1}/${mirrors.length}）…`
-        });
-        try {
-          const bytes = await fetchWithTimeout(m.url, MIRROR_TIMEOUT_MS, (loaded, total) => {
-            report({
-              kind,
-              phase: 'downloading',
-              mirrorIndex: i,
-              mirrorCount: mirrors.length,
-              mirrorLabel: m.label,
-              loadedBytes: loaded,
-              totalBytes: total ?? spec.expectedBytes,
-              message: `正在下载 ${spec.label}（${Math.round(loaded / 1024)} / ${Math.round((total ?? spec.expectedBytes) / 1024)} KB）…`
-            });
-          });
-          // Reject HTML 404/challenge pages or truncated downloads before hashing
-          if (
-            bytes.byteLength < 64 ||
-            bytes[0] !== 0x54 || // 'T'
-            bytes[1] !== 0x47 || // 'G'
-            bytes[2] !== 0x4e || // 'N'
-            bytes[3] !== 0x4e    // 'N'
-          ) {
-            throw new Error(`Invalid TGNN magic/size (${bytes.byteLength} B)`);
-          }
+      // Helper to download and verify a target spec across the China mirror chain
+      const tryDownloadTarget = async (
+        target: Pick<
+          BuiltinNnWeightSpec,
+          'filename' | 'label' | 'expectedBytes' | 'maxBytes' | 'expectedVersion' | 'expectedArchId' | 'sha256'
+        >
+      ): Promise<{ bytes: Uint8Array | null; lastErr: unknown }> => {
+        const mirrors = getNnWeightMirrorUrls(kind, target.filename);
+        let lastErr: unknown = null;
+        for (let i = 0; i < mirrors.length; i++) {
+          const m = mirrors[i];
           report({
             kind,
-            phase: 'verifying',
+            phase: 'downloading',
             mirrorIndex: i,
             mirrorCount: mirrors.length,
             mirrorLabel: m.label,
-            message: `正在校验 ${spec.label} SHA-256…`
+            loadedBytes: 0,
+            totalBytes: target.expectedBytes,
+            message: `正在下载 ${target.label}（${m.label} ${i + 1}/${mirrors.length}）…`
           });
-          const hash = await computeSha256Hex(bytes);
-          if (hash !== spec.sha256) {
-            throw new Error(`SHA-256 mismatch (got ${hash.slice(0, 12)}…)`);
+          try {
+            const bytes = await fetchWithTimeout(m.url, MIRROR_TIMEOUT_MS, (loaded, total) => {
+              report({
+                kind,
+                phase: 'downloading',
+                mirrorIndex: i,
+                mirrorCount: mirrors.length,
+                mirrorLabel: m.label,
+                loadedBytes: loaded,
+                totalBytes: total ?? target.expectedBytes,
+                message: `正在下载 ${target.label}（${Math.round(loaded / 1024)} / ${Math.round((total ?? target.expectedBytes) / 1024)} KB）…`
+              });
+            });
+            report({
+              kind,
+              phase: 'verifying',
+              mirrorIndex: i,
+              mirrorCount: mirrors.length,
+              mirrorLabel: m.label,
+              message: `正在校验 ${target.label} 完整性…`
+            });
+            await verifySpecBytes(kind, bytes, target);
+            return { bytes, lastErr: null };
+          } catch (err) {
+            lastErr = err;
           }
-
-          report({
-            kind,
-            phase: 'registering',
-            message: `正在注册并缓存 ${spec.label}…`
-          });
-          const ok = await registerBytesWithBridge(kind, bytes);
-          if (!ok) throw new Error('Bridge rejected NN weight registration');
-          if (!isTauriRuntime()) {
-            await writeCachedWeightsIdb(kind, bytes);
-          }
-          loadedInSession.add(kind);
-          report({ kind, phase: 'ready', message: `${spec.label} 已就绪` });
-          return true;
-        } catch (err) {
-          lastErr = err;
         }
+        return { bytes: null, lastErr };
+      };
+
+      // 3. Download primary model (`tgrid-seg-3.0.tgnn` / `tgrid-vad-1.0.tgnn`)
+      const primaryRes = await tryDownloadTarget(spec);
+      let finalBytes = primaryRes.bytes;
+      let finalLabel = spec.label;
+      let lastErr = primaryRes.lastErr;
+
+      // 4. Graceful fallback to cached v2 or remote v2 mirror chain if primary seg v3 failed
+      if (!finalBytes && cachedFallback && spec.fallback) {
+        finalBytes = cachedFallback;
+        finalLabel = spec.fallback.label;
+      } else if (!finalBytes && spec.fallback) {
+        const fbRes = await tryDownloadTarget(spec.fallback);
+        if (fbRes.bytes) {
+          finalBytes = fbRes.bytes;
+          finalLabel = spec.fallback.label;
+        } else if (fbRes.lastErr) {
+          lastErr = lastErr ?? fbRes.lastErr;
+        }
+      }
+
+      if (finalBytes) {
+        report({
+          kind,
+          phase: 'registering',
+          message: `正在注册并缓存 ${finalLabel}…`
+        });
+        const ok = await registerBytesWithBridge(kind, finalBytes);
+        if (!ok) throw new Error('Bridge rejected NN weight registration');
+        if (!isTauriRuntime()) {
+          await writeCachedWeightsIdb(kind, finalBytes);
+        }
+        loadedInSession.add(kind);
+        report({ kind, phase: 'ready', message: `${finalLabel} 已就绪` });
+        return true;
       }
 
       report({
@@ -478,20 +691,20 @@ export async function ensureBuiltinNnWeights(
 }
 
 /**
- * Manual offline fallback: install a user-selected local `.tgnn` file and cache it persistently.
+ * Manual offline fallback: install a user-selected local `.tgnn` file (v3 or v2 for seg; v2 for vad)
+ * and cache it persistently.
  */
 export async function installManualNnWeightBytes(
   kind: BuiltinNnWeightKind,
   bytes: Uint8Array
 ): Promise<{ ok: boolean; error?: string }> {
-  if (
-    bytes.byteLength < 64 ||
-    bytes[0] !== 0x54 ||
-    bytes[1] !== 0x47 ||
-    bytes[2] !== 0x4e ||
-    bytes[3] !== 0x4e
-  ) {
-    return { ok: false, error: '所选文件不是有效的 TGNN 权重文件' };
+  try {
+    validateBuiltinTgnnBytes(bytes, kind, { maxBytes: BUILTIN_NN_WEIGHT_SPECS[kind].maxBytes });
+  } catch (err) {
+    return {
+      ok: false,
+      error: `所选文件不是有效的 ${kind === 'seg' ? 'Seg (v3/v2)' : 'VAD'} TGNN 权重文件（${String(err instanceof Error ? err.message : err)}）`
+    };
   }
   const ok = await registerBytesWithBridge(kind, bytes);
   if (!ok) {

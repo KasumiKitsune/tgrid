@@ -17,9 +17,10 @@ use tg_core::model::{
     IpaConvertResult, IpaSymbolInfo, LinearSeg, ParsedDocument, PraatMatch, SliceOptions, TextGrid,
     TextGridFormat, TierDiagnostics, YunlongStepResult,
 };
+use tg_core::nn::finetune::{SegFinetuneOptions, VadFinetuneOptions};
 use tg_core::nn::{
-    AcousticSnapPeak, AcousticSnapResult, ActiveModelsInfo, ModelProfileMeta, SegFinetuneConfig,
-    SegFinetuneSession, VadFinetuneConfig, VadFinetuneSession, VadParams, VadSegment,
+    AcousticSnapPeak, AcousticSnapResult, ActiveModelsInfo, ModelProfileMeta, SegFinetuneSession,
+    VadFinetuneSession, VadParams, VadSegment,
 };
 use tg_dsp::{AudioAnalysisSummary, AudioSummary};
 
@@ -2336,14 +2337,21 @@ async fn snap_acoustic_boundary_session(
 // Externalized Built-in NN Weight Local Cache (<app_data_dir>/models/)
 // =========================================================================
 
-const SEG2_MODEL_FILENAME: &str = "tgrid-seg-2.0.tgnn";
-const VAD1_MODEL_FILENAME: &str = "tgrid-vad-1.0.tgnn";
+const SEG3_MODEL_FILENAME: &str = tg_core::nn::BUILTIN_SEG3_FILENAME;
+const SEG2_MODEL_FILENAME: &str = tg_core::nn::BUILTIN_SEG2_FILENAME;
+const VAD1_MODEL_FILENAME: &str = tg_core::nn::BUILTIN_VAD1_FILENAME;
 
 fn try_autoload_cached_nn_weights(app_data_dir: &Path) {
     let models_dir = app_data_dir.join("models");
-    if !tg_core::nn::has_builtin_seg2_weights() {
-        let seg_path = models_dir.join(SEG2_MODEL_FILENAME);
-        if let Ok(bytes) = std::fs::read(&seg_path) {
+    if !tg_core::nn::has_builtin_seg3_weights() {
+        let seg3_path = models_dir.join(SEG3_MODEL_FILENAME);
+        if let Ok(bytes) = std::fs::read(&seg3_path) {
+            let _ = tg_core::nn::register_builtin_seg3_weights(&bytes);
+        }
+    }
+    if !tg_core::nn::has_builtin_seg_weights() {
+        let seg2_path = models_dir.join(SEG2_MODEL_FILENAME);
+        if let Ok(bytes) = std::fs::read(&seg2_path) {
             let _ = tg_core::nn::register_builtin_seg2_weights(&bytes);
         }
     }
@@ -2360,13 +2368,13 @@ async fn get_builtin_nn_weights_status(
     app: tauri::AppHandle,
 ) -> Result<BuiltinNnWeightsStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !tg_core::nn::has_builtin_seg2_weights() || !tg_core::nn::has_builtin_vad1_weights() {
+        if !tg_core::nn::has_builtin_seg3_weights() || !tg_core::nn::has_builtin_vad1_weights() {
             if let Ok(app_data_dir) = app.path().app_data_dir() {
                 try_autoload_cached_nn_weights(&app_data_dir);
             }
         }
         Ok(BuiltinNnWeightsStatus {
-            seg_loaded: tg_core::nn::has_builtin_seg2_weights(),
+            seg_loaded: tg_core::nn::has_builtin_seg_weights(),
             vad_loaded: tg_core::nn::has_builtin_vad1_weights(),
         })
     })
@@ -2385,8 +2393,15 @@ async fn save_and_register_nn_weights(
     tauri::async_runtime::spawn_blocking(move || {
         let filename = match kind.as_str() {
             "seg" => {
-                tg_core::nn::register_builtin_seg2_weights(&bytes)?;
-                SEG2_MODEL_FILENAME
+                tg_core::nn::register_builtin_seg_weights(&bytes)?;
+                let is_v3 = bytes.len() >= 8
+                    && u16::from_le_bytes([bytes[4], bytes[5]]) == tg_core::nn::TGNN_VERSION_V3
+                    && u16::from_le_bytes([bytes[6], bytes[7]]) == tg_core::nn::SEG_V3_ARCH_ID;
+                if is_v3 {
+                    SEG3_MODEL_FILENAME
+                } else {
+                    SEG2_MODEL_FILENAME
+                }
             }
             "vad" => {
                 tg_core::nn::register_builtin_vad1_weights(&bytes)?;
@@ -2597,20 +2612,20 @@ async fn finetune_create_session(kind: String, config_json: String) -> Result<u3
     tauri::async_runtime::spawn_blocking(move || {
         let inner = match kind.as_str() {
             "seg" => {
-                let cfg: SegFinetuneConfig = if config_json.trim().is_empty() {
-                    SegFinetuneConfig::default()
+                let opts: SegFinetuneOptions = if config_json.trim().is_empty() {
+                    SegFinetuneOptions::default()
                 } else {
                     serde_json::from_str(&config_json).map_err(|e| e.to_string())?
                 };
-                FinetuneSessionKind::Seg(SegFinetuneSession::from_builtin(cfg)?)
+                FinetuneSessionKind::Seg(SegFinetuneSession::from_options(opts)?)
             }
             "vad" => {
-                let cfg: VadFinetuneConfig = if config_json.trim().is_empty() {
-                    VadFinetuneConfig::default()
+                let opts: VadFinetuneOptions = if config_json.trim().is_empty() {
+                    VadFinetuneOptions::default()
                 } else {
                     serde_json::from_str(&config_json).map_err(|e| e.to_string())?
                 };
-                FinetuneSessionKind::Vad(VadFinetuneSession::from_builtin(cfg)?)
+                FinetuneSessionKind::Vad(VadFinetuneSession::from_options(opts)?)
             }
             other => return Err(format!("Unknown finetune kind: {other}")),
         };

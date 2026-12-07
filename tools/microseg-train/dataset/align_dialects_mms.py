@@ -68,6 +68,10 @@ KESPEECH_STD_MANDARIN_NORM: frozenset[str] = frozenset({
     "标准普通话",
     "北京官话",
     "beijingmandarin",
+    "beijing",
+    "beijinghua",
+    "北京",
+    "北京话",
     "官话",
 })
 KESPEECH_UNKNOWN_NORM: frozenset[str] = frozenset({
@@ -460,8 +464,13 @@ def parse_tailo_syllable(syl: str) -> Optional[Tuple[str, List[Tuple[int, str]]]
             rem = rem[len(pref):]
             break
     coda = None
+    # Preserve Minnan nasalized vowels (-nn -> ã) and glottalized nasalized vowels (-nnh -> ã + ʔ)!
+    if rem.endswith("nnh") and len(rem) > 3:
+        segs.append((len(rem) - 1, "a\u0303"))
+        segs.append((1, "ʔ"))
+        return s, segs
     if rem.endswith("nn") and len(rem) > 2:
-        segs.append((len(rem), "a"))
+        segs.append((len(rem), "a\u0303"))
         return s, segs
     for suf, ipa in _TAILO_CODAS:
         if rem.endswith(suf) and len(rem) > len(suf):
@@ -562,6 +571,7 @@ _FR_DIGRAPHS = [
     ("ch", "ʃ"), ("ph", "f"), ("gn", "ɲ"), ("qu", "k"), ("th", "t"),
     ("eau", "a"), ("ou", "a"), ("au", "a"), ("ai", "a"), ("ei", "a"), ("eu", "a"), ("oi", "a"),
 ]
+_FR_NASAL_VOWELS = ("ain", "aim", "ein", "oin", "ien", "an", "am", "en", "em", "in", "im", "on", "om", "un", "um")
 _FR_SINGLE = {
     "b": "b", "d": "d", "g": "g", "v": "v", "z": "z", "j": "ʒ",
     "p": "p", "t": "t", "k": "k", "c": "k", "q": "k",
@@ -570,38 +580,216 @@ _FR_SINGLE = {
     "l": "l", "r": "ʁ", "w": "w",
     "a": "a", "e": "a", "i": "a", "o": "a", "u": "a", "y": "a",
 }
+_FR_SILENT_FINAL_SINGLE = set("esxztpd")
+_FR_PRONOUNCED_SHORT = frozenset({"est", "et", "les", "des", "mes", "tes", "ses", "ces", "une", "que", "qui", "pas", "ne", "le", "la", "de", "ce", "se", "me", "te"})
 
 
 def parse_french_word(word: str) -> Optional[Tuple[str, List[Tuple[int, str]]]]:
+    """
+    Parse French word for MMS_FA alignment while:
+      - recognizing French nasal vowel digraphs (`an/en/on/in/un/...`) as `"a\\u0303"` (nasality=0.85),
+      - marking silent final letters (`-e`, `-es`, `-ent`, `-s/-x/-z/-t/-d/-p` at end of >=3-char words)
+        with `""` so MMS_FA still aligns the full spelling without emitting phantom final obstruents!
+    """
     s = re.sub(r"[^a-z]", "", _strip_accents_ascii(word.lower()))
     if len(s) < 2:
         return None
+
+    # Identify silent orthographic suffix length (keep >=2 pronounced chars)
+    silent_len = 0
+    if len(s) >= 5 and s.endswith("ent") and s[-4] not in "aeiouy":
+        silent_len = 3
+    elif len(s) >= 4 and s.endswith("es") and s[-3] not in "aeiouy":
+        silent_len = 2
+    elif len(s) >= 3 and s[-1] == "e" and s not in _FR_PRONOUNCED_SHORT:
+        silent_len = 1
+    elif len(s) >= 3 and s[-1] in _FR_SILENT_FINAL_SINGLE and s[-1] != "e" and s not in _FR_PRONOUNCED_SHORT:
+        # Silent trailing s/x/z/t/d/p (e.g. temps -> silent p+s, beaucoup -> silent p, petit -> silent t)
+        if len(s) >= 4 and s.endswith(("ps", "ts", "ds", "gt")):
+            silent_len = 2
+        else:
+            silent_len = 1
+
+    core_end = max(1, len(s) - silent_len)
     segs: List[Tuple[int, str]] = []
     i = 0
-    while i < len(s):
+    while i < core_end:
+        # Check French nasal vowel sequences followed by non-vowel/non-nasal or end of pronounced core
+        nas_matched = False
+        for nv in _FR_NASAL_VOWELS:
+            nv_len = len(nv)
+            if i + nv_len <= core_end and s.startswith(nv, i):
+                nxt = s[i + nv_len] if i + nv_len < core_end else ""
+                if not nxt or (nxt not in "aeiouymn"):
+                    segs.append((nv_len, "a\u0303"))
+                    i += nv_len
+                    nas_matched = True
+                    break
+        if nas_matched:
+            continue
+
         matched = False
         for dg, ipa in _FR_DIGRAPHS:
-            if s.startswith(dg, i):
+            if i + len(dg) <= core_end and s.startswith(dg, i):
                 segs.append((len(dg), ipa))
                 i += len(dg)
                 matched = True
                 break
         if matched:
             continue
+
         ch = s[i]
         j = i + 1
         if ch in "aeiouy":
-            while j < len(s) and s[j] in "aeiouy":
+            while j < core_end and s[j] in "aeiouy":
                 j += 1
             segs.append((j - i, "a"))
+        elif ch == "h":
+            # French 'h' is silent; absorb as silent span
+            segs.append((1, ""))
         else:
-            while j < len(s) and s[j] == ch:
+            while j < core_end and s[j] == ch:
                 j += 1
             segs.append((j - i, _FR_SINGLE.get(ch, "a")))
         i = j
+
+    if silent_len > 0:
+        segs.append((silent_len, ""))
+
     if not segs or sum(n for n, _ in segs) != len(s):
         return None
+    if not any(ipa for _, ipa in segs):
+        return None
     return s, segs
+
+
+# -------------------------------------------------------------------------
+# Per-Manner-Pair CTC Lag Calibrator (Eliminates Systematic CTC Drift!)
+# -------------------------------------------------------------------------
+
+class PerMannerPairLagCalibrator:
+    """
+    Learns per-`(left_manner, right_manner)` signed CTC boundary lag (in seconds) on gold data,
+    with graceful fallback to `(left_manner, -1)`, `(-1, right_manner)`, and global median lag.
+    """
+
+    def __init__(self, max_abs_lag_sec: float = 0.030):
+        self.max_abs_lag_sec = float(max_abs_lag_sec)
+        self.pair_offsets: Dict[Tuple[int, int], float] = {}
+        self.left_offsets: Dict[int, float] = {}
+        self.right_offsets: Dict[int, float] = {}
+        self.global_offset: float = 0.0
+        self.fitted: bool = False
+
+    @staticmethod
+    def _manner_id(lbl: str, alphabet: str = "auto") -> int:
+        from dataset.ipa_manner_map import (
+            MANNER_BURST_ASP,
+            NEEDS_CLOSURE_BURST_SPLIT,
+            map_phone_to_manner_checked,
+        )
+        m, _ = map_phone_to_manner_checked(lbl, alphabet=alphabet)
+        return MANNER_BURST_ASP if m == NEEDS_CLOSURE_BURST_SPLIT else m
+
+    def fit(
+        self,
+        pred_lists: Sequence[Sequence[Tuple[float, float, str]]],
+        gold_lists: Sequence[Sequence[Tuple[float, float, str]]],
+        pred_alphabet: str = "ipa",
+        gold_alphabet: str = "auto",
+        match_tol_sec: float = 0.045,
+        min_pair_samples: int = 12,
+    ) -> dict:
+        pair_errs: Dict[Tuple[int, int], List[float]] = {}
+        left_errs: Dict[int, List[float]] = {}
+        right_errs: Dict[int, List[float]] = {}
+        all_errs: List[float] = []
+
+        for preds, golds in zip(pred_lists, gold_lists):
+            if len(preds) < 2 or len(golds) < 2:
+                continue
+            gt_bnds = np.array([0.5 * (golds[j][1] + golds[j + 1][0]) for j in range(len(golds) - 1)], dtype=np.float64)
+            if gt_bnds.size == 0:
+                continue
+            for i in range(len(preds) - 1):
+                pb = 0.5 * (preds[i][1] + preds[i + 1][0])
+                j = int(np.argmin(np.abs(gt_bnds - pb)))
+                diff = float(pb - gt_bnds[j])  # positive => pred is LATE, so apply -diff
+                if abs(diff) <= match_tol_sec:
+                    lm = self._manner_id(preds[i][2], alphabet=pred_alphabet)
+                    rm = self._manner_id(preds[i + 1][2], alphabet=pred_alphabet)
+                    pair_errs.setdefault((lm, rm), []).append(diff)
+                    left_errs.setdefault(lm, []).append(diff)
+                    right_errs.setdefault(rm, []).append(diff)
+                    all_errs.append(diff)
+
+        cap = self.max_abs_lag_sec
+        self.global_offset = float(np.clip(-np.median(all_errs), -cap, cap)) if all_errs else 0.0
+        self.pair_offsets = {
+            k: float(np.clip(-np.median(v), -cap, cap))
+            for k, v in pair_errs.items()
+            if len(v) >= min_pair_samples
+        }
+        self.left_offsets = {
+            k: float(np.clip(-np.median(v), -cap, cap))
+            for k, v in left_errs.items()
+            if len(v) >= min_pair_samples
+        }
+        self.right_offsets = {
+            k: float(np.clip(-np.median(v), -cap, cap))
+            for k, v in right_errs.items()
+            if len(v) >= min_pair_samples
+        }
+        self.fitted = bool(all_errs)
+        return {
+            "fitted": self.fitted,
+            "n_matched": len(all_errs),
+            "global_offset_ms": round(self.global_offset * 1000.0, 2),
+            "n_manner_pairs": len(self.pair_offsets),
+        }
+
+    def get_offset(self, left_lbl: str, right_lbl: str, alphabet: str = "ipa") -> float:
+        if not self.fitted:
+            return 0.0
+        lm = self._manner_id(left_lbl, alphabet=alphabet)
+        rm = self._manner_id(right_lbl, alphabet=alphabet)
+        if (lm, rm) in self.pair_offsets:
+            return self.pair_offsets[(lm, rm)]
+        if lm in self.left_offsets and rm in self.right_offsets:
+            return 0.5 * (self.left_offsets[lm] + self.right_offsets[rm])
+        if lm in self.left_offsets:
+            return self.left_offsets[lm]
+        if rm in self.right_offsets:
+            return self.right_offsets[rm]
+        return self.global_offset
+
+    def apply(
+        self,
+        phones: Sequence[Tuple[float, float, str]],
+        dur_sec: float,
+        alphabet: str = "ipa",
+        min_dur: float = 0.010,
+    ) -> List[Tuple[float, float, str]]:
+        if not self.fitted or len(phones) < 2:
+            return list(phones)
+        segs = [[float(s), float(e), lbl] for s, e, lbl in phones]
+        # Shift first onset & last offset by global offset
+        segs[0][0] = max(0.0, segs[0][0] + self.global_offset)
+        segs[-1][1] = min(dur_sec, max(segs[-1][0] + min_dur, segs[-1][1] + self.global_offset))
+        for i in range(len(segs) - 1):
+            off = self.get_offset(segs[i][2], segs[i + 1][2], alphabet=alphabet)
+            if abs(segs[i + 1][0] - segs[i][1]) <= 0.015:
+                mid = 0.5 * (segs[i][1] + segs[i + 1][0]) + off
+                lo = segs[i][0] + min_dur
+                hi = segs[i + 1][1] - min_dur
+                if hi > lo:
+                    mid = float(np.clip(mid, lo, hi))
+                    segs[i][1] = mid
+                    segs[i + 1][0] = mid
+            else:
+                segs[i][1] = float(np.clip(segs[i][1] + off, segs[i][0] + min_dur, dur_sec))
+                segs[i + 1][0] = float(np.clip(segs[i + 1][0] + off, segs[i][1], max(segs[i][1], segs[i + 1][1] - min_dur)))
+        return [(s, e, lbl) for s, e, lbl in segs if e > s + 0.004]
 
 
 # -------------------------------------------------------------------------
@@ -618,15 +806,25 @@ class MmsGpuAligner:
         self.tokenizer = self.bundle.get_tokenizer()
         self.aligner = self.bundle.get_aligner()
         self.valid_chars = set(self.bundle.get_dict().keys())
+        self.lag_calibrator = PerMannerPairLagCalibrator()
+
+    @staticmethod
+    def _frame_to_sec(frame_idx: float, dur_sec: float) -> float:
+        """Exact Wav2Vec2/MMS CNN frame center time: stride=320 (20ms), RF=400 (25ms), origin=+12.5ms."""
+        return float(np.clip((frame_idx * 320.0 + 200.0) / 16000.0, 0.0, dur_sec))
 
     @_inference_mode
     def align_utterance(
         self,
         x16: np.ndarray,
         parsed_words: List[Tuple[str, List[Tuple[int, str]]]],
+        apply_calibration: bool = True,
     ) -> Optional[Tuple[List[Tuple[float, float, str]], List[Tuple[float, float, str]], float]]:
         """
         Align `parsed_words` [(ascii_str, [(char_len, ipa_sym), ...]), ...] onto `x16`.
+        Uses exact Wav2Vec2/MMS 20ms frame center timing (`(k*320 + 200)/16000`), skips silent
+        orthographic suffix spans (`ipa == ""`), and applies learned per-manner-pair CTC lag
+        calibration when fitted.
         Returns (phones, syllables, mean_confidence) or None on failure.
         """
         if not parsed_words or len(x16) < 4000 or len(x16) > 16000 * 15:
@@ -645,7 +843,7 @@ class MmsGpuAligner:
         wav = torch.from_numpy(x16).unsqueeze(0).to(self.device)
         emission, _ = self.model(wav)
         em_cpu = emission[0].detach().cpu()
-        ratio = (len(x16) / float(em_cpu.shape[0])) / 16000.0
+        dur_sec = len(x16) / 16000.0
 
         try:
             tokens = self.tokenizer(clean_words)
@@ -660,26 +858,54 @@ class MmsGpuAligner:
         for w_str, segs, w_spans in zip(clean_words, clean_specs, spans_per_word):
             if len(w_spans) != len(w_str):
                 continue
-            w_s = w_spans[0].start * ratio
-            w_e = w_spans[-1].end * ratio
-            if w_e <= w_s:
-                continue
-            syllables.append((w_s, w_e, w_str))
             pos = 0
+            word_phones: List[Tuple[float, float, str]] = []
             for clen, ipa in segs:
                 sub = w_spans[pos : pos + clen]
                 pos += clen
-                if not sub:
+                if not sub or not ipa:
                     continue
-                ps = sub[0].start * ratio
-                pe = sub[-1].end * ratio
+                ps = self._frame_to_sec(float(sub[0].start), dur_sec)
+                pe = self._frame_to_sec(float(sub[-1].end), dur_sec)
                 if pe > ps:
-                    phones.append((ps, pe, ipa))
+                    word_phones.append((ps, pe, ipa))
                     scores.extend(float(sp.score) for sp in sub)
+            if word_phones:
+                phones.extend(word_phones)
+                syllables.append((word_phones[0][0], word_phones[-1][1], w_str))
 
         if len(phones) < 3 or not scores:
             return None
+        if apply_calibration and self.lag_calibrator.fitted:
+            phones = self.lag_calibrator.apply(phones, dur_sec, alphabet="ipa")
+            g_off = self.lag_calibrator.global_offset
+            syllables = [
+                (
+                    float(np.clip(s + g_off, 0.0, dur_sec)),
+                    float(np.clip(e + g_off, 0.0, dur_sec)),
+                    w,
+                )
+                for s, e, w in syllables
+                if e + g_off > s + g_off + 0.015
+            ]
         return phones, syllables, float(np.mean(scores))
+
+    def calibrate_manner_lags(
+        self,
+        gold_items: Sequence[Tuple[np.ndarray, List[Tuple[str, List[Tuple[int, str]]]], Sequence[Tuple[float, float, str]]]],
+        gold_alphabet: str = "auto",
+    ) -> dict:
+        """Fit per-manner-pair CTC lag offsets on `(audio_16k, parsed_words, gold_phones)` validation items."""
+        pred_lists = []
+        gold_lists = []
+        for x16, parsed, g_phones in gold_items:
+            res = self.align_utterance(x16, parsed, apply_calibration=False)
+            if res is not None:
+                pred_lists.append(res[0])
+                gold_lists.append(g_phones)
+        stats = self.lag_calibrator.fit(pred_lists, gold_lists, pred_alphabet="ipa", gold_alphabet=gold_alphabet)
+        print(f"[mms_fa] Per-manner-pair CTC lag calibration: {stats}", flush=True)
+        return stats
 
 
 def _filter_top_confidence(raw_items: List[Tuple[float, dict]], drop_bottom_frac: float = 0.25) -> Tuple[List[dict], float]:

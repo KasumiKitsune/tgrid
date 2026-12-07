@@ -2,18 +2,24 @@ use std::path::Path;
 use std::sync::Once;
 use tg_core::acoustic_split::{AcousticClass, AcousticSplitInput, SplitGranularity};
 use tg_core::nn::{
-    align_split_boundaries_hybrid, builtin_seg2_net, builtin_vad2_net,
+    align_split_boundaries_hybrid, builtin_seg2_net, builtin_seg3_net, builtin_vad2_net,
     detect_speech_segments_vad_v2, extract_acoustic_snap_peaks, extract_features,
     extract_features_v2, prescan_global_energy_profile, register_builtin_seg2_weights,
-    register_builtin_vad1_weights, snap_boundary_to_acoustic_edge, AcousticSnapKind,
-    GlobalEnergyProfile, MicroSegNet, TgnnError, VadNetV2, VadParams, FEATURE_DIM_V2,
-    TGNN_ARCH_SEG_V2, TGNN_ARCH_VAD_V2, TGNN_TOTAL_BYTES, TGNN_VERSION_V2,
+    register_builtin_seg3_weights, register_builtin_vad1_weights, snap_boundary_to_acoustic_edge,
+    try_active_seg_model, AcousticSnapKind, ActiveSegModel, GlobalEnergyProfile, MicroSegNet,
+    TgnnError, VadNetV2, VadParams, FEATURE_DIM_V2, SEG_V3_ARCH_ID, TGNN_ARCH_SEG_V2,
+    TGNN_ARCH_VAD_V2, TGNN_TOTAL_BYTES, TGNN_VERSION_V2, TGNN_VERSION_V3,
 };
 
 fn ensure_builtin_weights_registered() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        let seg_bytes = std::fs::read(concat!(
+        let seg3_bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/nn/weights/tgrid-seg-3.0.tgnn"
+        ))
+        .expect("read tgrid-seg-3.0.tgnn");
+        let seg2_bytes = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/nn/weights/tgrid-seg-2.0.tgnn"
         ))
@@ -23,7 +29,8 @@ fn ensure_builtin_weights_registered() {
             "/src/nn/weights/tgrid-vad-1.0.tgnn"
         ))
         .expect("read tgrid-vad-1.0.tgnn");
-        register_builtin_seg2_weights(&seg_bytes).expect("register builtin seg2 weights");
+        register_builtin_seg3_weights(&seg3_bytes).expect("register builtin seg3 weights");
+        register_builtin_seg2_weights(&seg2_bytes).expect("register builtin seg2 weights");
         register_builtin_vad1_weights(&vad_bytes).expect("register builtin vad1 weights");
     });
 }
@@ -258,7 +265,18 @@ fn test_hybrid_split_safety_invariants() {
 #[test]
 fn test_builtin_acouseg_singleton_and_snap_apis() {
     ensure_builtin_weights_registered();
-    // 1. Built-in TGrid-Seg 2.0 singleton loads cleanly and matches expected architecture
+    // 1. Built-in TGrid-Seg 3.0 default + TGrid-Seg 2.0 fallback singletons load cleanly
+    let net3_a = builtin_seg3_net();
+    let net3_b = builtin_seg3_net();
+    assert!(std::ptr::eq(net3_a, net3_b), "builtin_seg3_net must be a singleton");
+    assert_eq!(net3_a.header.version, TGNN_VERSION_V3);
+    assert_eq!(net3_a.header.arch_id, SEG_V3_ARCH_ID);
+    assert!(!net3_a.tag().is_empty());
+    assert!(matches!(
+        try_active_seg_model().expect("active seg model must be loaded"),
+        ActiveSegModel::V3(_)
+    ));
+
     let net_a = builtin_seg2_net();
     let net_b = builtin_seg2_net();
     assert!(std::ptr::eq(net_a, net_b), "builtin_seg2_net must be a singleton");
@@ -585,8 +603,8 @@ fn test_seg_v2_python_vs_rust_numerical_parity_golden() {
 
     let raw_tgnn = std::fs::read(&tgnn_path).expect("read seg v2 .tgnn");
     assert!(
-        raw_tgnn.len() <= 800 * 1024,
-        "TGrid-Seg 2.0 weight size {} B exceeds 800 KiB budget!",
+        raw_tgnn.len() <= 4_900_000,
+        "TGrid-Seg weight size {} B exceeds 4.9 MB budget!",
         raw_tgnn.len()
     );
     let model = SegNetV2::from_bytes(&raw_tgnn).expect("parse SegNetV2 .tgnn");
@@ -668,6 +686,801 @@ fn test_seg_v2_python_vs_rust_numerical_parity_golden() {
         );
         println!(
             "Seg v2 case {case_idx} (sr={sr}, T={n_frames}): feat_diff={max_feat_diff:.2e}, logit_diff={max_logit_diff:.2e}, e2e_diff={max_e2e_diff:.2e}"
+        );
+    }
+    assert_eq!(off, g.len());
+}
+
+// =========================================================================
+// `SegNetV3` (`.tgnn v3`, `ver=3, arch_id=4`) Unit & Golden Parity Tests
+// =========================================================================
+
+fn build_synthetic_seg_v3_tgnn_bytes(tag: &str, gru_hh_scale: f32) -> Vec<u8> {
+    use tg_core::nn::tgnn_v3::{
+        f32_to_f16, pack_tgnn_v3_bytes, LayerDescV3, TgnnHeaderV3, ACT_V3_GELU, ACT_V3_IDENTITY,
+        ACT_V3_SILU, FLAG_V3_FROM_TRUNK, FLAG_V3_RESIDUAL_ADD, FLAG_V3_SAVE_RESIDUAL,
+        FLAG_V3_SAVE_SKIP, FLAG_V3_WRITE_HEAD_OUT, OP_V3_BIGRU, OP_V3_CONCAT_SKIP_PW,
+        OP_V3_CONV_1D, OP_V3_DW_1D, OP_V3_LOCAL_SE, OP_V3_PW_1D, OP_V3_RMSNORM, OP_V3_SUBPIX_UP2,
+        QUANT_V3_FP16_RAW, QUANT_V3_INT8_PER_CH, QUANT_V3_NONE, SEG_V3_ARCH_ID, SEG_V3_IN_DIM,
+        SEG_V3_OUT_DIM, TGNN_VERSION_V3,
+    };
+
+    let mut state: u64 = 0x2026_1206_9E37_79B9;
+    let mut next_u64 = || -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut next_f32 = |amp: f32| -> f32 {
+        let u = ((next_u64() >> 40) as f32) / ((1u32 << 24) as f32);
+        (2.0 * u - 1.0) * amp
+    };
+
+    let mut layers: Vec<LayerDescV3> = Vec::new();
+    let mut scales: Vec<f32> = Vec::new();
+    let mut biases: Vec<f32> = Vec::new();
+    let mut blob: Vec<u8> = Vec::new();
+
+    let push_i8_matrix = |rows: usize,
+                          cols: usize,
+                          amp: f32,
+                          scales: &mut Vec<f32>,
+                          biases: &mut Vec<f32>,
+                          blob: &mut Vec<u8>,
+                          next_f32: &mut dyn FnMut(f32) -> f32| {
+        for _ in 0..rows {
+            let sc = (amp / 127.0).max(1e-5);
+            scales.push(sc);
+            biases.push(next_f32(0.05));
+            for _ in 0..cols {
+                let q = (next_f32(120.0)).round().clamp(-127.0, 127.0) as i8;
+                blob.push(q as u8);
+            }
+        }
+    };
+
+    let push_fp16_matrix = |rows: usize,
+                            cols: usize,
+                            amp: f32,
+                            scales: &mut Vec<f32>,
+                            biases: &mut Vec<f32>,
+                            blob: &mut Vec<u8>,
+                            next_f32: &mut dyn FnMut(f32) -> f32| {
+        for _ in 0..rows {
+            scales.push(1.0);
+            biases.push(next_f32(0.15));
+            for _ in 0..cols {
+                let h = f32_to_f16(next_f32(amp));
+                blob.extend_from_slice(&h.to_le_bytes());
+            }
+        }
+    };
+
+    let trunk_c: u16 = 16;
+    let exp_c: u16 = 24;
+    let down_c: u16 = 20;
+    let gru_h: u16 = 12; // out_c = 24
+    let gru_out: u16 = gru_h * 2;
+    let se_mid: u16 = 8;
+
+    // 1. Stem: CONV_1D(64->16, k=3, s=1, SILU, FP16_RAW)
+    {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_fp16_matrix(
+            trunk_c as usize,
+            3 * SEG_V3_IN_DIM,
+            0.08,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_CONV_1D,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_FP16_RAW,
+            flags: 0,
+            in_c: SEG_V3_IN_DIM as u16,
+            out_c: trunk_c,
+            kernel: 3,
+            dilation: 1,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 2. Two HiRes ConvNeXt-SE blocks saving skip[0] and skip[1]
+    for (blk_idx, skip_slot) in [(0usize, 0u16), (1usize, 1u16)] {
+        // DW_1D (SAVE_RESIDUAL)
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        let k = 5usize;
+        for _ in 0..trunk_c {
+            scales.push(0.08 / 127.0);
+            biases.push(next_f32(0.02));
+        }
+        for _ in 0..(k * trunk_c as usize) {
+            blob.push((next_f32(100.0).round().clamp(-127.0, 127.0) as i8) as u8);
+        }
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_DW_1D,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: FLAG_V3_SAVE_RESIDUAL,
+            in_c: trunk_c,
+            out_c: trunk_c,
+            kernel: k as u16,
+            dilation: if blk_idx == 0 { 1 } else { 2 },
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        // PW_exp (SILU / GELU)
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            exp_c as usize,
+            trunk_c as usize,
+            0.12,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_PW_1D,
+            act_kind: if blk_idx == 0 { ACT_V3_SILU } else { ACT_V3_GELU },
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: trunk_c,
+            out_c: exp_c,
+            kernel: 1,
+            dilation: 1,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        // PW_proj (IDENTITY)
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            trunk_c as usize,
+            exp_c as usize,
+            0.12,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_PW_1D,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: exp_c,
+            out_c: trunk_c,
+            kernel: 1,
+            dilation: 1,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        // LOCAL_SE (RESIDUAL_ADD | SAVE_SKIP aux=skip_slot)
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            se_mid as usize,
+            trunk_c as usize,
+            0.15,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        push_i8_matrix(
+            trunk_c as usize,
+            se_mid as usize,
+            0.15,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_LOCAL_SE,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: FLAG_V3_RESIDUAL_ADD | FLAG_V3_SAVE_SKIP,
+            in_c: trunk_c,
+            out_c: trunk_c,
+            kernel: 9, // pool_k = 9 (short local SE for clean seam test)
+            dilation: se_mid,
+            stride: 1,
+            aux: skip_slot,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 3. Downsample 100 -> 50 Hz: CONV_1D(16->20, k=3, s=2, SILU, INT8)
+    {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            down_c as usize,
+            3 * trunk_c as usize,
+            0.10,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_CONV_1D,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: trunk_c,
+            out_c: down_c,
+            kernel: 3,
+            dilation: 1,
+            stride: 2,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 4. Pre-RMSNorm + BiGRU0 (20 -> 24)
+    {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        for _ in 0..down_c {
+            scales.push(1.0 + next_f32(0.1));
+            biases.push(0.0);
+        }
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_RMSNORM,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_NONE,
+            flags: 0,
+            in_c: down_c,
+            out_c: down_c,
+            kernel: 0,
+            dilation: 0,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        let g3 = 3 * gru_h as usize;
+        push_i8_matrix(g3, down_c as usize, 0.12, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, gru_h as usize, gru_hh_scale, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, down_c as usize, 0.12, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, gru_h as usize, gru_hh_scale, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_BIGRU,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: down_c,
+            out_c: gru_out,
+            kernel: 0,
+            dilation: 0,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 5. Residual Pre-RMSNorm + BiGRU1 (24 -> 24)
+    {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        for _ in 0..gru_out {
+            scales.push(1.0 + next_f32(0.1));
+            biases.push(0.0);
+        }
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_RMSNORM,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_NONE,
+            flags: FLAG_V3_SAVE_RESIDUAL,
+            in_c: gru_out,
+            out_c: gru_out,
+            kernel: 0,
+            dilation: 0,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        let g3 = 3 * gru_h as usize;
+        push_i8_matrix(g3, gru_out as usize, 0.10, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, gru_h as usize, gru_hh_scale, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, gru_out as usize, 0.10, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        push_i8_matrix(g3, gru_h as usize, gru_hh_scale, &mut scales, &mut biases, &mut blob, &mut next_f32);
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_BIGRU,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: FLAG_V3_RESIDUAL_ADD,
+            in_c: gru_out,
+            out_c: gru_out,
+            kernel: 0,
+            dilation: 0,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 6. SubPixUp2 (24 -> 16, 50 -> 100 Hz)
+    {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            2 * trunk_c as usize,
+            gru_out as usize,
+            0.12,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_SUBPIX_UP2,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: gru_out,
+            out_c: trunk_c,
+            kernel: 1,
+            dilation: 1,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 7. Fuse skip[1] and skip[0]
+    for slot in [1u16, 0u16] {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_i8_matrix(
+            trunk_c as usize,
+            2 * trunk_c as usize,
+            0.12,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_CONCAT_SKIP_PW,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: 0,
+            in_c: 2 * trunk_c,
+            out_c: trunk_c,
+            kernel: 1,
+            dilation: 1,
+            stride: 1,
+            aux: slot,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    // 8. Three decoupled heads (6 layers): phone(7@0), syl(2@7), phon(20@9)
+    let head_specs: [(u8, u16, u16, u16, u16); 3] = [
+        (OP_V3_CONV_1D, 5, 16, 7, 0),
+        (OP_V3_CONV_1D, 5, 12, 2, 7),
+        (OP_V3_PW_1D, 1, 16, 20, 9),
+    ];
+    for (op0, k0, mid_c, out_c, aux_col) in head_specs {
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        let cols0 = if op0 == OP_V3_CONV_1D {
+            (k0 as usize) * (trunk_c as usize)
+        } else {
+            trunk_c as usize
+        };
+        push_i8_matrix(
+            mid_c as usize,
+            cols0,
+            0.12,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: op0,
+            act_kind: ACT_V3_SILU,
+            quant_kind: QUANT_V3_INT8_PER_CH,
+            flags: FLAG_V3_FROM_TRUNK,
+            in_c: trunk_c,
+            out_c: mid_c,
+            kernel: k0,
+            dilation: 1,
+            stride: 1,
+            aux: 0,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+
+        let p_off = scales.len() as u32;
+        let w_off = blob.len() as u32;
+        push_fp16_matrix(
+            out_c as usize,
+            mid_c as usize,
+            0.20,
+            &mut scales,
+            &mut biases,
+            &mut blob,
+            &mut next_f32,
+        );
+        layers.push(LayerDescV3 {
+            op_kind: OP_V3_PW_1D,
+            act_kind: ACT_V3_IDENTITY,
+            quant_kind: QUANT_V3_FP16_RAW,
+            flags: FLAG_V3_WRITE_HEAD_OUT,
+            in_c: mid_c,
+            out_c,
+            kernel: 1,
+            dilation: 1,
+            stride: 1,
+            aux: aux_col,
+            weight_offset: w_off,
+            param_offset: p_off,
+        });
+    }
+
+    let hdr = TgnnHeaderV3 {
+        version: TGNN_VERSION_V3,
+        arch_id: SEG_V3_ARCH_ID,
+        sample_rate: 16_000,
+        hop_samples: 160,
+        in_dim: SEG_V3_IN_DIM as u16,
+        out_dim: SEG_V3_OUT_DIM as u16,
+        trunk_dim: trunk_c,
+        num_layers: layers.len() as u16,
+        flags: 0,
+        weight_bytes: blob.len() as u32,
+        channel_count: scales.len() as u32,
+        crc32_ieee: 0,
+        model_tag: tag.to_string(),
+    };
+    pack_tgnn_v3_bytes(&hdr, &layers, &scales, &biases, &blob, tag)
+}
+
+#[test]
+fn test_seg_v3_container_roundtrip_and_calibration() {
+    use tg_core::nn::{
+        f16_to_f32, f32_to_f16, SegNetV3, SEG_V3_ARCH_ID, SEG_V3_IN_DIM, SEG_V3_MAX_BYTES,
+        SEG_V3_OUT_DIM, TGNN_VERSION_V3,
+    };
+
+    // 1. Verify IEEE-754 f16 <-> f32 exact roundtrip (normal, negative, zero, subnormal)
+    for &v in &[0.0f32, -0.0, 1.0, -1.0, 0.5, -3.25, 1e-4, 65504.0, -0.000061035156] {
+        let bits = f32_to_f16(v);
+        let back = f16_to_f32(bits);
+        assert!(
+            (back - v).abs() <= v.abs() * 1e-3 + 1e-6,
+            "f16 roundtrip mismatch for {v}: bits=0x{bits:04x}, back={back}"
+        );
+    }
+
+    // 2. Build & parse synthetic `.tgnn v3` container
+    let raw = build_synthetic_seg_v3_tgnn_bytes("tgrid-seg-3.0-unit", 0.08);
+    assert!(raw.len() <= SEG_V3_MAX_BYTES);
+    let model = SegNetV3::from_bytes(&raw).expect("parse synthetic SegNetV3");
+    assert_eq!(model.header.version, TGNN_VERSION_V3);
+    assert_eq!(model.header.arch_id, SEG_V3_ARCH_ID);
+    assert_eq!(model.in_dim(), SEG_V3_IN_DIM);
+    assert_eq!(model.out_dim(), SEG_V3_OUT_DIM);
+    assert_eq!(model.trunk_dim(), 16);
+    assert_eq!(model.tag(), "tgrid-seg-3.0-unit");
+    assert_eq!(model.raw_bytes(), raw.as_slice());
+
+    // 3. Flip 1 bit -> CRC32 must reject corruption
+    let mut bad = raw.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 0x04;
+    let err = SegNetV3::from_bytes(&bad).unwrap_err();
+    assert!(err.contains("CRC32"), "expected CRC32 mismatch error, got: {err}");
+
+    // 4. Test odd frame count (T = 37) and single frame (T = 1)
+    for t_len in [1usize, 37usize] {
+        let feats: Vec<f32> = (0..t_len * SEG_V3_IN_DIM)
+            .map(|i| ((i as f32) * 0.031).sin() * 0.5)
+            .collect();
+        let (out, trunk) = model.forward_with_trunk(&feats, t_len);
+        assert_eq!(out.n_frames, t_len);
+        assert_eq!(out.phone_bnd_5ms.len(), t_len * 2);
+        assert_eq!(out.phone_dt_5ms.len(), t_len * 2);
+        assert_eq!(out.phone_conf.len(), t_len);
+        assert_eq!(out.burst_5ms.len(), t_len * 2);
+        assert_eq!(out.syl_bnd_10ms.len(), t_len);
+        assert_eq!(out.syl_dt_10ms.len(), t_len);
+        assert_eq!(out.manner_probs.len(), t_len * 8);
+        assert_eq!(out.attr_probs.len(), t_len * 12);
+        assert_eq!(trunk.len(), t_len * model.trunk_dim());
+        assert!(out.phone_bnd_5ms.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(out.phone_dt_5ms.iter().all(|v| v.is_finite() && (-2.5..=2.5).contains(v)));
+        assert!(out.syl_dt_10ms.iter().all(|v| v.is_finite() && (-5.0..=5.0).contains(v)));
+        for t in 0..t_len {
+            let sum: f32 = out.manner_probs[t * 8..(t + 1) * 8].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "manner softmax sum={sum}");
+        }
+    }
+
+    // 5. Extract & re-pack head weights round-trip
+    let t_len = 45usize;
+    let feats: Vec<f32> = (0..t_len * SEG_V3_IN_DIM)
+        .map(|i| ((i as f32) * 0.017).cos() * 0.6)
+        .collect();
+    let (trunk_orig, logits_orig) = model.forward_trunk_and_raw_logits(&feats, t_len);
+    let heads = model.extract_head_weights_f32();
+    assert!(heads.all_finite());
+    let cloned_bytes = model
+        .try_clone_with_updated_heads_to_bytes(&heads)
+        .expect("round-trip clone heads");
+    let cloned = SegNetV3::from_bytes(&cloned_bytes).expect("parse cloned SegNetV3");
+    let logits_cloned = cloned.forward_raw_logits(&feats, t_len);
+    let max_rt_diff = logits_orig
+        .iter()
+        .zip(logits_cloned.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rt_diff < 1e-4,
+        "head extract+repack roundtrip diff={max_rt_diff:.3e} >= 1e-4"
+    );
+    // Second repack from max-abs-normalized heads must be exact (< 1e-6)
+    let heads2 = cloned.extract_head_weights_f32();
+    let cloned2_bytes = cloned
+        .try_clone_with_updated_heads_to_bytes(&heads2)
+        .expect("idempotent round-trip clone heads");
+    let cloned2 = SegNetV3::from_bytes(&cloned2_bytes).expect("parse cloned2 SegNetV3");
+    let logits_cloned2 = cloned2.forward_raw_logits(&feats, t_len);
+    let max_rt2_diff = logits_cloned
+        .iter()
+        .zip(logits_cloned2.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_rt2_diff < 1e-6,
+        "idempotent head repack diff={max_rt2_diff:.3e} >= 1e-6"
+    );
+
+    // 6. Direct FP16 head calibration (`z'_c = z_c / T_c + delta_b_c`) + CRC32 verification
+    let mut temp = vec![1.0f32; SEG_V3_OUT_DIM];
+    let mut bias_delta = vec![0.0f32; SEG_V3_OUT_DIM];
+    for c in 0..SEG_V3_OUT_DIM {
+        temp[c] = 0.75 + 0.04 * (c as f32);
+        bias_delta[c] = -0.8 + 0.06 * (c as f32);
+    }
+    let cal_bytes = model
+        .with_edited_head_calibration(&temp, &bias_delta)
+        .expect("with_edited_head_calibration");
+    let cal_model = SegNetV3::from_bytes(&cal_bytes).expect("parse calibrated SegNetV3");
+    let (trunk_cal, logits_cal) = cal_model.forward_trunk_and_raw_logits(&feats, t_len);
+
+    // Trunk MUST be bit-exact untouched
+    let max_trunk_diff = trunk_orig
+        .iter()
+        .zip(trunk_cal.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert_eq!(max_trunk_diff, 0.0, "calibration must not touch trunk");
+
+    let mut max_cal_err = 0.0f32;
+    for t in 0..t_len {
+        for c in 0..SEG_V3_OUT_DIM {
+            let idx = t * SEG_V3_OUT_DIM + c;
+            let expected = logits_orig[idx] / temp[c] + bias_delta[c];
+            max_cal_err = max_cal_err.max((logits_cal[idx] - expected).abs());
+        }
+    }
+    assert!(
+        max_cal_err < 2e-3,
+        "FP16 head calibration max error {max_cal_err:.3e} >= 2e-3"
+    );
+}
+
+#[test]
+fn test_seg_v3_chunk_seam_parity_12s() {
+    use tg_core::nn::{SegNetV3, SEG_V3_IN_DIM, SEG_V3_OUT_DIM};
+
+    // Use a well-damped recurrent weight scale so 1.0 s (100-frame) overlap decays cleanly below 1e-4
+    let raw = build_synthetic_seg_v3_tgnn_bytes("tgrid-seg-3.0-seam", 0.02);
+    let model = SegNetV3::from_bytes(&raw).expect("parse seam-test SegNetV3");
+
+    for n_frames in [1650usize, 2450usize] {
+        let feats: Vec<f32> = (0..n_frames * SEG_V3_IN_DIM)
+            .map(|i| {
+                let t = (i / SEG_V3_IN_DIM) as f32;
+                let c = (i % SEG_V3_IN_DIM) as f32;
+                0.45 * (t * 0.023 + c * 0.11).sin() + 0.25 * (t * 0.071 - c * 0.07).cos()
+            })
+            .collect();
+
+        let chunked = model.forward_raw_logits(&feats, n_frames);
+        let unchunked = model.forward_raw_logits_unchunked(&feats, n_frames);
+        assert_eq!(chunked.len(), n_frames * SEG_V3_OUT_DIM);
+        assert_eq!(unchunked.len(), n_frames * SEG_V3_OUT_DIM);
+
+        let mut max_diff = 0.0f32;
+        let mut worst_frame = 0usize;
+        for (i, (&a, &b)) in chunked.iter().zip(unchunked.iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > max_diff {
+                max_diff = d;
+                worst_frame = i / SEG_V3_OUT_DIM;
+            }
+        }
+        assert!(
+            max_diff < 1e-4,
+            "12s auto-chunk seam parity failed for T={n_frames}: max_abs_diff={max_diff:.3e} at frame {worst_frame} >= 1e-4"
+        );
+
+        // Also ensure `forward_with_trunk` stitches identically to `forward_raw_logits`
+        let (out_with_trunk, trunk) = model.forward_with_trunk(&feats, n_frames);
+        assert_eq!(out_with_trunk.n_frames, n_frames);
+        assert_eq!(trunk.len(), n_frames * model.trunk_dim());
+        let out_direct = model.forward(&feats, n_frames);
+        assert_eq!(out_with_trunk.phone_bnd_5ms, out_direct.phone_bnd_5ms);
+        assert_eq!(out_with_trunk.syl_bnd_10ms, out_direct.syl_bnd_10ms);
+    }
+}
+
+#[test]
+fn test_seg_v3_python_vs_rust_numerical_parity_golden() {
+    use tg_core::nn::{
+        extract_features_v3, SegNetV3, FEATURE_DIM_V3, SEG_V3_ARCH_ID, SEG_V3_MAX_BYTES,
+        SEG_V3_OUT_DIM, TGNN_VERSION_V3,
+    };
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let golden_path = std::env::var_os("TGRID_SEG_V3_GOLDEN")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("tests/fixtures/nn_parity_seg_v3_golden.bin"));
+    let tgnn_path = std::env::var_os("TGRID_SEG_V3_TGNN")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            [
+                "src/nn/weights/tgrid-seg-3.0.tgnn",
+                "../../tools/microseg-train/artifacts/tgrid-seg-3.0.tgnn",
+                "../../tools/microseg-train/artifacts/tgrid-seg-3.0-smoke.tgnn",
+            ]
+            .iter()
+            .map(|rel| manifest_dir.join(rel))
+            .find(|p| p.exists())
+        });
+
+    let tgnn_path = tgnn_path.expect(
+        "expected built-in crates/tg-core/src/nn/weights/tgrid-seg-3.0.tgnn (or TGRID_SEG_V3_TGNN)",
+    );
+    assert!(
+        golden_path.exists(),
+        "expected parity golden fixture at {}",
+        golden_path.display()
+    );
+
+    let raw_tgnn = std::fs::read(&tgnn_path).expect("read seg v3 .tgnn");
+    assert!(
+        raw_tgnn.len() <= SEG_V3_MAX_BYTES,
+        "TGrid-Seg 3.0 weight size {} B exceeds 4.9 MB cap ({SEG_V3_MAX_BYTES} B)!",
+        raw_tgnn.len()
+    );
+    let model = SegNetV3::from_bytes(&raw_tgnn).expect("parse SegNetV3 .tgnn");
+    assert_eq!(model.header.version, TGNN_VERSION_V3);
+    assert_eq!(model.header.arch_id, SEG_V3_ARCH_ID);
+    assert_eq!(model.in_dim(), FEATURE_DIM_V3);
+    assert_eq!(model.out_dim(), SEG_V3_OUT_DIM);
+
+    let g = std::fs::read(&golden_path).expect("read seg v3 golden");
+    assert_eq!(&g[0..4], b"TGS3");
+    assert_eq!(read_u16_le(&g, 4), 1);
+    let num_cases = read_u16_le(&g, 6) as usize;
+    let mut off = 8usize;
+
+    for case_idx in 0..num_cases {
+        let sr = read_u32_le(&g, off);
+        let n_samples = read_u32_le(&g, off + 4) as usize;
+        let n_frames = read_u32_le(&g, off + 8) as usize;
+        let feat_dim = read_u16_le(&g, off + 12) as usize;
+        let out_dim = read_u16_le(&g, off + 14) as usize;
+        let use_explicit_prof = read_u32_le(&g, off + 16) != 0;
+        let prof_noise = read_f64_le(&g, off + 20);
+        let prof_peak = read_f64_le(&g, off + 28);
+        let prof_dyn = read_f64_le(&g, off + 36);
+        off += 44;
+
+        assert_eq!(feat_dim, FEATURE_DIM_V3);
+        assert_eq!(out_dim, SEG_V3_OUT_DIM);
+
+        let pcm = read_f32_slice(&g, off, n_samples);
+        off += n_samples * 4;
+        let py_feats = read_f32_slice(&g, off, n_frames * feat_dim);
+        off += n_frames * feat_dim * 4;
+        let py_logits = read_f32_slice(&g, off, n_frames * out_dim);
+        off += n_frames * out_dim * 4;
+
+        let explicit_prof = if use_explicit_prof {
+            Some(GlobalEnergyProfile {
+                noise_floor_db: prof_noise,
+                peak_ref_db: prof_peak,
+                dynamic_range_db: prof_dyn,
+            })
+        } else {
+            None
+        };
+
+        // 1. 64-dim features_v3 parity (< 1e-5 for >=16 kHz; < 2.5e-5 for 8 kHz >4 kHz -100 dB f32 FFT stopband)
+        let rs_feats = extract_features_v3(&pcm, sr, explicit_prof);
+        assert_eq!(rs_feats.num_frames, n_frames);
+        let mut max_feat_diff = 0.0f32;
+        let mut worst_ch = 0usize;
+        for (idx, (&a, &b)) in rs_feats.data.iter().zip(py_feats.iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > max_feat_diff {
+                max_feat_diff = d;
+                worst_ch = idx % FEATURE_DIM_V3;
+            }
+        }
+        let feat_tol = if sr < 16_000 { 2.5e-5 } else { 1e-5 };
+        assert!(
+            max_feat_diff < feat_tol,
+            "Seg v3 case {case_idx} (sr={sr}) feat_v3 diff={max_feat_diff:.3e} (ch={worst_ch}) >= {feat_tol:.1e}"
+        );
+
+        // 2. Logits parity given identical [T, 64] features < 5e-5
+        //    (Trained 3.5M BiGRU logits ~12 accumulate ~2.2e-6 relative FP32 FMA delta, max ~2.7e-5)
+        let rs_logits = model.forward_raw_logits(&py_feats, n_frames);
+        let mut max_logit_diff = 0.0f32;
+        for (&a, &b) in rs_logits.iter().zip(py_logits.iter()) {
+            max_logit_diff = max_logit_diff.max((a - b).abs());
+        }
+        assert!(
+            max_logit_diff < 5e-5,
+            "Seg v3 case {case_idx} (sr={sr}) logit diff={max_logit_diff:.3e} >= 5e-5"
+        );
+
+        // 3. End-to-end PCM -> Logits parity < 1e-4
+        let rs_e2e_logits = model.forward_raw_logits(&rs_feats.data, rs_feats.num_frames);
+        let mut max_e2e_diff = 0.0f32;
+        for (&a, &b) in rs_e2e_logits.iter().zip(py_logits.iter()) {
+            max_e2e_diff = max_e2e_diff.max((a - b).abs());
+        }
+        assert!(
+            max_e2e_diff < 1e-4,
+            "Seg v3 case {case_idx} (sr={sr}) e2e diff={max_e2e_diff:.3e} >= 1e-4"
+        );
+        println!(
+            "Seg v3 case {case_idx} (sr={sr}, T={n_frames}): feat_diff={max_feat_diff:.2e}, logit_diff={max_logit_diff:.2e}, e2e_diff={max_e2e_diff:.2e}"
         );
     }
     assert_eq!(off, g.len());

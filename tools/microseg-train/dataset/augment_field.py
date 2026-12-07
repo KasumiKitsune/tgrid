@@ -169,9 +169,9 @@ def apply_creaky_modulation(x: np.ndarray, rng: np.random.Generator) -> np.ndarr
 
 
 def apply_band_degrade(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """Off-axis HF roll-off (-6..-15 dB > 3kHz) or 8 kHz narrowband telephone/tape degradation."""
+    """Zero-phase off-axis HF roll-off (-6..-15 dB > 3kHz) or 8 kHz narrowband telephone/tape degradation."""
     clean_x = _sanitize_pcm(x)
-    if len(clean_x) < 32:
+    if len(clean_x) < 48:
         return clean_x
     xf = clean_x.astype(np.float64)
     if rng.random() < 0.35:
@@ -180,7 +180,7 @@ def apply_band_degrade(x: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     else:
         cutoff = rng.uniform(2600.0, 4200.0)
         sos = signal.butter(2, cutoff, btype="lowpass", fs=SR, output="sos")
-        lp = signal.sosfilt(sos, xf)
+        lp = signal.sosfiltfilt(sos, xf)
         mix = rng.uniform(0.50, 0.85)
         return _sanitize_pcm(mix * lp + (1.0 - mix) * xf)
 
@@ -233,15 +233,17 @@ def speed_perturb(
     syllables: Optional[List[Tuple[float, float, str]]],
     alpha: float,
 ) -> Tuple[np.ndarray, List[Tuple[float, float, str]], Optional[List[Tuple[float, float, str]]]]:
-    """Resample waveform by factor alpha (>1 faster, <1 slower) and scale timestamps t -> t / alpha."""
+    """Anti-aliased zero-phase polyphase time-scaling by factor `alpha` (>1 faster, <1 slower) with exact timestamp scaling."""
     clean_x = _sanitize_pcm(x)
-    if len(clean_x) == 0:
+    if len(clean_x) < 160 or abs(alpha - 1.0) < 0.015:
         return clean_x, list(phones), list(syllables) if syllables is not None else None
-    new_len = max(160, int(round(len(clean_x) / alpha)))
-    old_idx = np.linspace(0.0, len(clean_x) - 1, new_len, dtype=np.float64)
-    y = np.interp(old_idx, np.arange(len(clean_x), dtype=np.float64), clean_x.astype(np.float64))
-    p_new = [(ts / alpha, te / alpha, lbl) for (ts, te, lbl) in phones]
-    s_new = [(ts / alpha, te / alpha, lbl) for (ts, te, lbl) in syllables] if syllables is not None else None
+    down = 40
+    up = max(25, min(60, int(round(down / float(alpha)))))
+    actual_alpha = down / float(up)
+    y = signal.resample_poly(clean_x.astype(np.float64), up, down)
+    inv_a = 1.0 / actual_alpha
+    p_new = [(ts * inv_a, te * inv_a, lbl) for (ts, te, lbl) in phones]
+    s_new = [(ts * inv_a, te * inv_a, lbl) for (ts, te, lbl) in syllables] if syllables is not None else None
     return _sanitize_pcm(y), p_new, s_new
 
 

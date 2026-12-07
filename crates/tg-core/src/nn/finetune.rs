@@ -9,9 +9,15 @@
 //! `.tgnn v2` re-quantization with honest post-quantization score reporting.
 
 use crate::nn::features_v2::{extract_features_v2, prescan_global_energy_profile};
+use crate::nn::features_v3::extract_features_v3;
 use crate::nn::tgnn_v2::{
     LayerWeightsF32, SegHeadWeightsF32, SegNetV2, VadHeadWeightsF32, VadNetV2, SEG_V2_OUT_DIM,
 };
+use crate::nn::tgnn_v3::{
+    SegNetV3, SegV3HeadWeightsF32, ACT_V3_GELU, ACT_V3_HARDSWISH, ACT_V3_IDENTITY, ACT_V3_RELU6,
+    ACT_V3_SILU,
+};
+use crate::nn::ActiveSegModel;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -42,6 +48,83 @@ impl FinetuneIntensity {
             FinetuneIntensity::Conservative => (12, 8e-4, 2.5),
             FinetuneIntensity::Balanced => (20, 1.2e-3, 1.0),
             FinetuneIntensity::Thorough => (30, 1.8e-3, 0.4),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FinetuneBaseMode {
+    /// Start from the currently active model in `ModelRegistry` (falling back to built-in).
+    /// Enables cumulative dialect refinement and adapting dialect-family profiles.
+    Active,
+    /// Always reset to the immutable built-in base model.
+    Builtin,
+}
+
+impl Default for FinetuneBaseMode {
+    fn default() -> Self {
+        Self::Active
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SegFinetuneMode {
+    /// Tier-1 Direct Weight Editor (`<100 ms` WASM / `<25 ms` native):
+    /// Closed-form Prior-Anchored Weighted Logistic IRLS + Cholesky `LL^T` on frozen pre-output
+    /// head activations + 2-parameter affine `(a, b)` calibration folded directly into output heads.
+    FastIrls,
+    /// Tier-2 Fast Merged Trunk-FiLM + Rank-4/8 LoRA (`~0.8–1.5 s` WASM):
+    /// Adapts Trunk-FiLM `(gamma, beta)` + Rank-4 (`<45 s`) / Rank-8 (`>=45 s`) LoRA on `head_*_0`
+    /// + output head linear weights, mathematically merged back into standard `.tgnn` weights.
+    FilmLora,
+    /// Full 2-layer head AdamW with L2-SP anchor, Soft-Dice, masked KD & rollback guard.
+    FullHead,
+}
+
+impl Default for SegFinetuneMode {
+    fn default() -> Self {
+        Self::FilmLora
+    }
+}
+
+/// Extended serde-compatible options wrapper for WASM/Desktop bridges (flat JSON compatible with `SegFinetuneConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SegFinetuneOptions {
+    #[serde(flatten)]
+    pub config: SegFinetuneConfig,
+    pub base_mode: FinetuneBaseMode,
+    pub mode: SegFinetuneMode,
+    pub train_manner: bool,
+}
+
+impl Default for SegFinetuneOptions {
+    fn default() -> Self {
+        Self {
+            config: SegFinetuneConfig::default(),
+            base_mode: FinetuneBaseMode::Active,
+            mode: SegFinetuneMode::FilmLora,
+            train_manner: false,
+        }
+    }
+}
+
+/// Extended serde-compatible options wrapper for VAD finetuning bridges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VadFinetuneOptions {
+    #[serde(flatten)]
+    pub config: VadFinetuneConfig,
+    pub base_mode: FinetuneBaseMode,
+}
+
+impl Default for VadFinetuneOptions {
+    fn default() -> Self {
+        Self {
+            config: VadFinetuneConfig::default(),
+            base_mode: FinetuneBaseMode::Active,
         }
     }
 }
@@ -494,17 +577,97 @@ fn scheduled_lr(base_lr: f32, epoch_zero_based: usize, total_epochs: usize) -> f
 }
 
 // =========================================================================
-// Exact 2-Layer Head Forward & Backward Kernels
+// Exact 2-Layer Head Forward & Backward Kernels (v2 ReLU6 k=3 & v3 SiLU k=5)
 // =========================================================================
 
-/// Forward pass of a 2-layer Conv1d(k=3, replicate pad) + ReLU6 -> Pointwise1d(k=1) head
-/// on a single frame `t` using its 3 replicate-padded trunk input frames `[x_prev, x_cur, x_next]`
-/// packed contiguously into `patch` of length `3 * c_in`.
-/// Stores pre-activation `z_out[c_mid]`, post-ReLU6 `h_out[c_mid]`, and logits `y_out[c_out]`.
-fn conv_k3_head_forward_frame(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadActKind {
+    Identity,
+    Relu6,
+    Silu,
+    Gelu,
+    HardSwish,
+}
+
+impl HeadActKind {
+    fn from_v3_code(code: u8) -> Self {
+        match code {
+            ACT_V3_IDENTITY => Self::Identity,
+            ACT_V3_RELU6 => Self::Relu6,
+            ACT_V3_SILU => Self::Silu,
+            ACT_V3_GELU => Self::Gelu,
+            ACT_V3_HARDSWISH => Self::HardSwish,
+            _ => Self::Relu6,
+        }
+    }
+}
+
+#[inline(always)]
+fn erf_approx_f64(x: f64) -> f64 {
+    // Abramowitz & Stegun 7.1.26 (max error < 1.5e-7)
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+        + 0.254829592)
+        * t;
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+#[inline(always)]
+fn apply_head_act(z: f32, act: HeadActKind) -> f32 {
+    match act {
+        HeadActKind::Identity => z,
+        HeadActKind::Relu6 => z.clamp(0.0, 6.0),
+        HeadActKind::Silu => z * sigmoid_f32(z),
+        HeadActKind::Gelu => {
+            let x = z as f64;
+            (0.5 * x * (1.0 + erf_approx_f64(x * std::f64::consts::FRAC_1_SQRT_2))) as f32
+        }
+        HeadActKind::HardSwish => z * (z + 3.0).clamp(0.0, 6.0) * (1.0 / 6.0),
+    }
+}
+
+#[inline(always)]
+fn apply_head_act_deriv(z: f32, act: HeadActKind) -> f32 {
+    match act {
+        HeadActKind::Identity => 1.0,
+        HeadActKind::Relu6 => {
+            if z > 0.0 && z < 6.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        HeadActKind::Silu => {
+            let s = sigmoid_f32(z);
+            s * (1.0 + z * (1.0 - s))
+        }
+        HeadActKind::Gelu => {
+            let x = z as f64;
+            let phi = 0.5 * (1.0 + erf_approx_f64(x * std::f64::consts::FRAC_1_SQRT_2));
+            let pdf = (-0.5 * x * x).exp() * 0.3989422804014327;
+            (phi + x * pdf) as f32
+        }
+        HeadActKind::HardSwish => {
+            if z <= -3.0 {
+                0.0
+            } else if z >= 3.0 {
+                1.0
+            } else {
+                (2.0 * z + 3.0) * (1.0 / 6.0)
+            }
+        }
+    }
+}
+
+/// Forward pass of a 2-layer Conv1d(k, replicate pad) + `act` -> Pointwise1d(k=1) head
+/// on a single frame `t` using its `k * c_in` packed patch.
+fn conv_head_forward_frame(
     patch: &[f32],
     l0: &LayerWeightsF32,
     l1: &LayerWeightsF32,
+    act: HeadActKind,
     z_out: &mut [f32],
     h_out: &mut [f32],
     y_out: &mut [f32],
@@ -517,7 +680,7 @@ fn conv_k3_head_forward_frame(
         let w_row = &l0.weights[o * row0..(o + 1) * row0];
         let z = dot_f32_unrolled(patch, w_row) + l0.biases[o];
         z_out[o] = z;
-        h_out[o] = z.clamp(0.0, 6.0);
+        h_out[o] = apply_head_act(z, act);
     }
     for m in 0..c_out {
         let w_row = &l1.weights[m * c_mid..(m + 1) * c_mid];
@@ -525,11 +688,12 @@ fn conv_k3_head_forward_frame(
     }
 }
 
-/// Exact analytical backward pass for `conv_k3_head_forward_frame` on a single frame.
-/// Accumulates gradients into `g0` and `g1`.
-fn conv_k3_head_backward_frame(
+/// Exact analytical backward pass for `conv_head_forward_frame` on a single frame.
+#[allow(clippy::too_many_arguments)]
+fn conv_head_backward_frame(
     patch: &[f32],
     l1: &LayerWeightsF32,
+    act: HeadActKind,
     z_mid: &[f32],
     h_mid: &[f32],
     dy: &[f32],
@@ -555,9 +719,9 @@ fn conv_k3_head_backward_frame(
     }
 
     for o in 0..c_mid {
-        let z = z_mid[o];
-        if z > 0.0 && z < 6.0 {
-            let dzo = dh_scratch[o];
+        let act_d = apply_head_act_deriv(z_mid[o], act);
+        if act_d != 0.0 {
+            let dzo = dh_scratch[o] * act_d;
             if dzo != 0.0 {
                 g0.db[o] += dzo;
                 let dw0_row = &mut g0.dw[o * row0..(o + 1) * row0];
@@ -565,6 +729,44 @@ fn conv_k3_head_backward_frame(
             }
         }
     }
+}
+
+/// Forward pass of a 2-layer Conv1d(k=3, replicate pad) + ReLU6 -> Pointwise1d(k=1) head.
+#[cfg(test)]
+fn conv_k3_head_forward_frame(
+    patch: &[f32],
+    l0: &LayerWeightsF32,
+    l1: &LayerWeightsF32,
+    z_out: &mut [f32],
+    h_out: &mut [f32],
+    y_out: &mut [f32],
+) {
+    conv_head_forward_frame(patch, l0, l1, HeadActKind::Relu6, z_out, h_out, y_out);
+}
+
+/// Exact analytical backward pass for `conv_k3_head_forward_frame` on a single frame.
+#[cfg(test)]
+fn conv_k3_head_backward_frame(
+    patch: &[f32],
+    l1: &LayerWeightsF32,
+    z_mid: &[f32],
+    h_mid: &[f32],
+    dy: &[f32],
+    g0: &mut LayerGrads,
+    g1: &mut LayerGrads,
+    dh_scratch: &mut [f32],
+) {
+    conv_head_backward_frame(
+        patch,
+        l1,
+        HeadActKind::Relu6,
+        z_mid,
+        h_mid,
+        dy,
+        g0,
+        g1,
+        dh_scratch,
+    );
 }
 
 /// Forward pass of a 2-layer Pointwise1d + ReLU6 -> Pointwise1d head on a single frame.
@@ -633,7 +835,37 @@ fn pw_head_backward_frame(
     }
 }
 
+/// Pack replicate-padded `kernel`-frame patch (`k=3` or `k=5`) from `trunk [T * c_in]` with optional jitter.
+#[allow(clippy::too_many_arguments)]
+fn fill_conv_patch(
+    trunk: &[f32],
+    n_frames: usize,
+    c_in: usize,
+    kernel: usize,
+    t: usize,
+    jitter_amp: f32,
+    rng: Option<&mut DetRng>,
+    patch: &mut [f32],
+) {
+    let half = (kernel / 2) as isize;
+    let last_t = (n_frames.saturating_sub(1)) as isize;
+    let ti = t as isize;
+    for tap in 0..kernel {
+        let src_t = (ti + (tap as isize) - half).clamp(0, last_t) as usize;
+        patch[tap * c_in..(tap + 1) * c_in]
+            .copy_from_slice(&trunk[src_t * c_in..(src_t + 1) * c_in]);
+    }
+    if jitter_amp > 0.0 {
+        if let Some(r) = rng {
+            for v in patch[..kernel * c_in].iter_mut() {
+                *v += r.next_signed_f32() * jitter_amp;
+            }
+        }
+    }
+}
+
 /// Pack replicate-padded 3-frame patch `[t-1, t, t+1]` from `trunk [T * c_in]` with optional jitter.
+#[cfg(test)]
 fn fill_conv_k3_patch(
     trunk: &[f32],
     n_frames: usize,
@@ -643,18 +875,568 @@ fn fill_conv_k3_patch(
     rng: Option<&mut DetRng>,
     patch: &mut [f32],
 ) {
-    let t0 = t.saturating_sub(1);
-    let t1 = t;
-    let t2 = (t + 1).min(n_frames - 1);
-    patch[0..c_in].copy_from_slice(&trunk[t0 * c_in..(t0 + 1) * c_in]);
-    patch[c_in..2 * c_in].copy_from_slice(&trunk[t1 * c_in..(t1 + 1) * c_in]);
-    patch[2 * c_in..3 * c_in].copy_from_slice(&trunk[t2 * c_in..(t2 + 1) * c_in]);
-    if jitter_amp > 0.0 {
-        if let Some(r) = rng {
-            for v in patch.iter_mut() {
-                *v += r.next_signed_f32() * jitter_amp;
+    fill_conv_patch(trunk, n_frames, c_in, 3, t, jitter_amp, rng, patch);
+}
+
+// =========================================================================
+// Pure-Rust Cholesky LL^T, Tier-1 Closed-Form Anchored IRLS & 2-Param Calib
+// =========================================================================
+
+/// Solve symmetric positive-definite `A x = b` (`dim x dim`) in-place via Cholesky `L L^T`.
+/// `a` is row-major `dim * dim` (lower triangle used). Returns `Some(x)` or `None` if singular.
+fn solve_spd_cholesky_f64(a: &[f64], b: &[f64], dim: usize) -> Option<Vec<f64>> {
+    if dim == 0 || a.len() < dim * dim || b.len() < dim {
+        return None;
+    }
+    let mut l = vec![0.0f64; dim * dim];
+    for i in 0..dim {
+        for j in 0..=i {
+            let mut sum = a[i * dim + j];
+            for k in 0..j {
+                sum -= l[i * dim + k] * l[j * dim + k];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-12 {
+                    return None;
+                }
+                l[i * dim + j] = sum.sqrt();
+            } else {
+                l[i * dim + j] = sum / l[j * dim + j];
             }
         }
+    }
+    // Forward substitution: L y = b
+    let mut y = vec![0.0f64; dim];
+    for i in 0..dim {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i * dim + k] * y[k];
+        }
+        y[i] = sum / l[i * dim + i];
+    }
+    // Backward substitution: L^T x = y
+    let mut x = vec![0.0f64; dim];
+    for i in (0..dim).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..dim {
+            sum -= l[k * dim + i] * x[k];
+        }
+        let v = sum / l[i * dim + i];
+        if !v.is_finite() {
+            return None;
+        }
+        x[i] = v;
+    }
+    Some(x)
+}
+
+/// Tier-1 Direct Weight Editor: Closed-form Prior-Anchored Weighted Logistic IRLS solved via
+/// 5 damped Newton-Cholesky steps on frozen pre-output head activations `h [N x d]`.
+///
+/// Minimizes:
+///   `sum_i alpha_i * BCE(sigmoid(w^T h_i + b), y_i) + 0.5 * lam_w * ||w - w0||^2 + 0.5 * lam_b * (b - b0)^2`
+/// where `alpha_i = 1 + (pos_weight - 1) * y_i`.
+#[allow(clippy::too_many_arguments)]
+fn solve_anchored_logistic_irls(
+    feats: &[f32],    // [N * d]
+    n_rows: usize,
+    d: usize,
+    targets: &[f32],  // [N]
+    w_init: &[f32],   // [d]
+    b_init: f32,
+    pos_weight: f64,
+    lam_w: f64,
+    lam_b: f64,
+    max_iters: usize,
+) -> (Vec<f32>, f32) {
+    if n_rows == 0 || d == 0 || feats.len() < n_rows * d || targets.len() < n_rows || w_init.len() < d {
+        return (w_init.to_vec(), b_init);
+    }
+    let dim = d + 1;
+    let mut theta0 = vec![0.0f64; dim];
+    for j in 0..d {
+        theta0[j] = w_init[j] as f64;
+    }
+    theta0[d] = b_init as f64;
+    let mut theta = theta0.clone();
+
+    let eval_obj = |th: &[f64]| -> f64 {
+        let mut obj = 0.0f64;
+        for i in 0..n_rows {
+            let row = &feats[i * d..(i + 1) * d];
+            let mut z = th[d];
+            for j in 0..d {
+                z += th[j] * (row[j] as f64);
+            }
+            let y = targets[i] as f64;
+            let alpha = 1.0 + (pos_weight - 1.0) * y;
+            let bce = z.max(0.0) - z * y + (-z.abs()).exp().ln_1p();
+            obj += alpha * bce;
+        }
+        for j in 0..d {
+            let diff = th[j] - theta0[j];
+            obj += 0.5 * lam_w * diff * diff;
+        }
+        let db = th[d] - theta0[d];
+        obj += 0.5 * lam_b * db * db;
+        obj
+    };
+
+    let mut cur_obj = eval_obj(&theta);
+    let mut h_mat = vec![0.0f64; dim * dim];
+    let mut grad = vec![0.0f64; dim];
+    let mut h_aug = vec![0.0f64; dim];
+    let mut cand = vec![0.0f64; dim];
+
+    for _ in 0..max_iters {
+        h_mat.fill(0.0);
+        grad.fill(0.0);
+
+        for i in 0..n_rows {
+            let row = &feats[i * d..(i + 1) * d];
+            let mut z = theta[d];
+            for j in 0..d {
+                let v = row[j] as f64;
+                h_aug[j] = v;
+                z += theta[j] * v;
+            }
+            h_aug[d] = 1.0;
+
+            let p = if z >= 0.0 {
+                1.0 / (1.0 + (-z).exp())
+            } else {
+                let e = z.exp();
+                e / (1.0 + e)
+            };
+            let y = targets[i] as f64;
+            let alpha = 1.0 + (pos_weight - 1.0) * y;
+            let r = alpha * (p - y);
+            let c = (alpha * p * (1.0 - p)).max(1e-7);
+
+            for a in 0..dim {
+                grad[a] += r * h_aug[a];
+            }
+            // Skip negligible-curvature frames in the O(d^2) Hessian accumulation (4-5x speedup
+            // on sparse speech boundary frames with negligible impact under prior lam_w).
+            if c >= 5e-4 {
+                for a in 0..dim {
+                    let c_ha = c * h_aug[a];
+                    let row_off = a * dim;
+                    let len = a + 1;
+                    let len4 = len & !3;
+                    let mut b = 0usize;
+                    while b < len4 {
+                        h_mat[row_off + b] += c_ha * h_aug[b];
+                        h_mat[row_off + b + 1] += c_ha * h_aug[b + 1];
+                        h_mat[row_off + b + 2] += c_ha * h_aug[b + 2];
+                        h_mat[row_off + b + 3] += c_ha * h_aug[b + 3];
+                        b += 4;
+                    }
+                    while b < len {
+                        h_mat[row_off + b] += c_ha * h_aug[b];
+                        b += 1;
+                    }
+                }
+            }
+        }
+
+        for j in 0..d {
+            grad[j] += lam_w * (theta[j] - theta0[j]);
+            h_mat[j * dim + j] += lam_w + 1e-6;
+        }
+        grad[d] += lam_b * (theta[d] - theta0[d]);
+        h_mat[d * dim + d] += lam_b + 1e-6;
+
+        let neg_g: Vec<f64> = grad.iter().map(|&v| -v).collect();
+        let Some(delta) = solve_spd_cholesky_f64(&h_mat, &neg_g, dim) else {
+            break;
+        };
+
+        // Backtracking line search for guaranteed monotonic objective descent
+        let mut step = 1.0f64;
+        let mut accepted = false;
+        for _ in 0..6 {
+            for k in 0..dim {
+                cand[k] = theta[k] + step * delta[k];
+            }
+            let cand_obj = eval_obj(&cand);
+            if cand_obj.is_finite() && cand_obj <= cur_obj + 1e-9 {
+                theta.copy_from_slice(&cand);
+                cur_obj = cand_obj;
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+        let max_d = delta.iter().fold(0.0f64, |acc, &v| acc.max(v.abs())) * step;
+        if max_d < 5e-4 {
+            break;
+        }
+    }
+
+    let w_out: Vec<f32> = theta[..d].iter().map(|&v| v as f32).collect();
+    let b_out = theta[d] as f32;
+    if w_out.iter().all(|v| v.is_finite()) && b_out.is_finite() {
+        (w_out, b_out)
+    } else {
+        (w_init.to_vec(), b_init)
+    }
+}
+
+/// Fit 2-parameter affine logit calibration `z' = a * z + b` minimizing masked BCE NLL
+/// via damped 2x2 Newton-Raphson with mild prior toward `(1.0, 0.0)`.
+fn fit_affine_2param_calib(logits: &[f32], targets: &[f32]) -> (f32, f32) {
+    let n = logits.len().min(targets.len());
+    if n < 16 {
+        return (1.0, 0.0);
+    }
+    let nf = n as f64;
+    let eval_nll = |a: f64, b: f64| -> f64 {
+        let mut s = 0.0f64;
+        for i in 0..n {
+            let z = a * (logits[i] as f64) + b;
+            let y = targets[i] as f64;
+            s += z.max(0.0) - z * y + (-z.abs()).exp().ln_1p();
+        }
+        s / nf
+    };
+    let nll0 = eval_nll(1.0, 0.0);
+    let mut a = 1.0f64;
+    let mut b = 0.0f64;
+    let lam_a = 5e-2;
+    let lam_b = 2e-2;
+    for _ in 0..20 {
+        let mut ga = 0.0f64;
+        let mut gb = 0.0f64;
+        let mut haa = 0.0f64;
+        let mut hab = 0.0f64;
+        let mut hbb = 0.0f64;
+        for i in 0..n {
+            let zi = logits[i] as f64;
+            let yi = targets[i] as f64;
+            let z = a * zi + b;
+            let p = if z >= 0.0 {
+                1.0 / (1.0 + (-z).exp())
+            } else {
+                let e = z.exp();
+                e / (1.0 + e)
+            };
+            let diff = p - yi;
+            let w = (p * (1.0 - p)).max(1e-7);
+            ga += diff * zi;
+            gb += diff;
+            haa += w * zi * zi;
+            hab += w * zi;
+            hbb += w;
+        }
+        ga = ga / nf + lam_a * (a - 1.0);
+        gb = gb / nf + lam_b * b;
+        haa = haa / nf + lam_a + 1e-6;
+        hab /= nf;
+        hbb = hbb / nf + lam_b + 1e-6;
+        let det = haa * hbb - hab * hab;
+        if !det.is_finite() || det <= 1e-12 {
+            break;
+        }
+        let da = -(hbb * ga - hab * gb) / det;
+        let db = -(-hab * ga + haa * gb) / det;
+        a = (a + da).clamp(0.80, 1.30);
+        b = (b + db).clamp(-0.65, 0.65);
+        if da.abs() < 1e-5 && db.abs() < 1e-5 {
+            break;
+        }
+    }
+    let nll1 = eval_nll(a, b);
+    if nll1.is_finite() && nll1 < nll0 - 1e-5 {
+        (a as f32, b as f32)
+    } else {
+        (1.0, 0.0)
+    }
+}
+
+// =========================================================================
+// Tier-2 Fast Merged Trunk-FiLM + Rank-r LoRA Adapter (`head_*_0`)
+// =========================================================================
+
+#[derive(Debug, Clone)]
+struct VecAdam {
+    m: Vec<f32>,
+    v: Vec<f32>,
+    step: u64,
+}
+
+impl VecAdam {
+    fn new(len: usize) -> Self {
+        Self {
+            m: vec![0.0; len],
+            v: vec![0.0; len],
+            step: 0,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        params: &mut [f32],
+        anchor_val: f32,
+        grads: &[f32],
+        lr: f32,
+        wd: f32,
+    ) {
+        const B1: f32 = 0.9;
+        const B2: f32 = 0.999;
+        const EPS: f32 = 1e-8;
+        if !lr.is_finite() || lr <= 0.0 || !grads.iter().all(|g| g.is_finite()) {
+            return;
+        }
+        self.step += 1;
+        let t = self.step as f64;
+        let step_size = lr / (1.0 - (B1 as f64).powf(t)) as f32;
+        let inv_sqrt_bc2 = 1.0 / ((1.0 - (B2 as f64).powf(t)) as f32).sqrt();
+        let wd_step = (lr * wd.max(0.0)).clamp(0.0, 0.5);
+        for i in 0..params.len() {
+            let g = grads[i];
+            let m = B1 * self.m[i] + (1.0 - B1) * g;
+            let v = B2 * self.v[i] + (1.0 - B2) * g * g;
+            let next = params[i] - wd_step * (params[i] - anchor_val)
+                - step_size * m / (v.sqrt() * inv_sqrt_bc2 + EPS);
+            if m.is_finite() && v.is_finite() && next.is_finite() {
+                self.m[i] = m;
+                self.v[i] = v;
+                params[i] = next;
+            }
+        }
+    }
+}
+
+/// Merged-on-export Hidden-FiLM `(gamma, delta_b0)` + Rank-`r` LoRA (`B @ A`) adapter on a frozen
+/// Conv1d `head_*_0` layer (`[c_mid, kernel * c_in]`).
+///
+/// Computes `z[o] = gamma[o] * z0[o] + (B @ (A @ x))[o] + delta_b0[o]` where `z0 = W0 @ x + b0`
+/// is precomputed ONCE per frame (eliminating `W0 @ x` and `W0^T @ dz` inside the epoch loop ->
+/// 20x faster on `SegNetV3`!) and mathematically merges with ZERO approximation into standard
+/// `LayerWeightsF32`: `W'[o] = gamma[o] * W0[o] + (B @ A)[o]`, `b'[o] = gamma[o] * b0[o] + delta_b0[o]`.
+#[derive(Debug, Clone)]
+struct FilmLoraAdapter {
+    c_in: usize,
+    kernel: usize,
+    c_mid: usize,
+    rank: usize,
+    gamma: Vec<f32>,    // [c_mid], init 1.0 (hidden-channel FiLM gain)
+    lora_a: Vec<f32>,   // [rank * (kernel * c_in)], small seeded init
+    lora_b: Vec<f32>,   // [c_mid * rank], init 0.0 -> exact identity at step 0!
+    delta_b0: Vec<f32>, // [c_mid], init 0.0 (hidden-channel FiLM shift)
+    adam_gamma: VecAdam,
+    adam_a: VecAdam,
+    adam_b: VecAdam,
+    adam_db0: VecAdam,
+}
+
+impl FilmLoraAdapter {
+    fn new(base_l0: &LayerWeightsF32, rank: usize, rng: &mut DetRng) -> Self {
+        let c_in = base_l0.c_in;
+        let kernel = base_l0.kernel;
+        let c_mid = base_l0.c_out;
+        let row0 = kernel * c_in;
+        let r = rank.clamp(2, c_mid.min(16));
+        let scale = (1.0 / (row0 as f32).sqrt()) * 0.05;
+        let mut lora_a = vec![0.0f32; r * row0];
+        for v in &mut lora_a {
+            *v = rng.next_signed_f32() * scale;
+        }
+        Self {
+            c_in,
+            kernel,
+            c_mid,
+            rank: r,
+            gamma: vec![1.0; c_mid],
+            lora_a,
+            lora_b: vec![0.0; c_mid * r],
+            delta_b0: vec![0.0; c_mid],
+            adam_gamma: VecAdam::new(c_mid),
+            adam_a: VecAdam::new(r * row0),
+            adam_b: VecAdam::new(c_mid * r),
+            adam_db0: VecAdam::new(c_mid),
+        }
+    }
+
+    /// Mathematically exact merge into standard `LayerWeightsF32`:
+    ///   `W'[o, j] = gamma[o] * W0[o, j] + sum_r B[o, r] * A[r, j]`
+    ///   `b'[o]    = gamma[o] * b0[o] + delta_b0[o]`
+    fn merge_into_layer(&self, base_l0: &LayerWeightsF32) -> LayerWeightsF32 {
+        let row0 = self.kernel * self.c_in;
+        let mut w_merged = base_l0.weights.clone();
+        let mut b_merged = base_l0.biases.clone();
+        for o in 0..self.c_mid {
+            let g_o = self.gamma[o];
+            let w_row = &mut w_merged[o * row0..(o + 1) * row0];
+            for w in w_row.iter_mut() {
+                *w *= g_o;
+            }
+            for r_i in 0..self.rank {
+                let b_or = self.lora_b[o * self.rank + r_i];
+                if b_or != 0.0 {
+                    let a_row = &self.lora_a[r_i * row0..(r_i + 1) * row0];
+                    axpy_f32_unrolled(w_row, a_row, b_or);
+                }
+            }
+            b_merged[o] = b_merged[o] * g_o + self.delta_b0[o];
+        }
+        LayerWeightsF32 {
+            c_in: self.c_in,
+            c_out: self.c_mid,
+            kernel: self.kernel,
+            weights: w_merged,
+            biases: b_merged,
+        }
+    }
+
+    /// Fast forward pass using precomputed frozen `z0_base = W0 @ raw_patch + b0`:
+    ///   `u = A @ raw_patch`
+    ///   `z = gamma * z0_base + B @ u + delta_b0`
+    ///   `h = act(z)`, `y = W1 @ h + b1`
+    #[allow(clippy::too_many_arguments)]
+    fn forward_frame_cached(
+        &self,
+        raw_patch: &[f32],
+        z0_base: &[f32],
+        l1: &LayerWeightsF32,
+        act: HeadActKind,
+        u_lora: &mut [f32],
+        z_out: &mut [f32],
+        h_out: &mut [f32],
+        y_out: &mut [f32],
+    ) {
+        let row0 = self.kernel * self.c_in;
+        for r_i in 0..self.rank {
+            let a_row = &self.lora_a[r_i * row0..(r_i + 1) * row0];
+            u_lora[r_i] = dot_f32_unrolled(&raw_patch[..row0], a_row);
+        }
+        for o in 0..self.c_mid {
+            let mut z = self.gamma[o] * z0_base[o] + self.delta_b0[o];
+            let b_row = &self.lora_b[o * self.rank..(o + 1) * self.rank];
+            for r_i in 0..self.rank {
+                z += b_row[r_i] * u_lora[r_i];
+            }
+            z_out[o] = z;
+            h_out[o] = apply_head_act(z, act);
+        }
+        let c_out = l1.c_out;
+        for m in 0..c_out {
+            let w_row = &l1.weights[m * self.c_mid..(m + 1) * self.c_mid];
+            y_out[m] = dot_f32_unrolled(h_out, w_row) + l1.biases[m];
+        }
+    }
+
+    /// Exact backward pass accumulating gradients for `(gamma, lora_a, lora_b, delta_b0, l1)`
+    /// with ZERO `W0^T @ dz` matmul (20x faster than full `head_*_0` backprop!).
+    #[allow(clippy::too_many_arguments)]
+    fn backward_frame_cached(
+        &self,
+        raw_patch: &[f32],
+        z0_base: &[f32],
+        u_lora: &[f32],
+        l1: &LayerWeightsF32,
+        act: HeadActKind,
+        z_mid: &[f32],
+        h_mid: &[f32],
+        dy: &[f32],
+        g_gamma: &mut [f32],
+        g_a: &mut [f32],
+        g_b: &mut [f32],
+        g_db0: &mut [f32],
+        g1: &mut LayerGrads,
+        dh_scratch: &mut [f32],
+        du_scratch: &mut [f32],
+    ) {
+        let row0 = self.kernel * self.c_in;
+        let c_out = l1.c_out;
+        dh_scratch.fill(0.0);
+        for m in 0..c_out {
+            let dym = dy[m];
+            if dym == 0.0 {
+                continue;
+            }
+            g1.db[m] += dym;
+            let dw1_row = &mut g1.dw[m * self.c_mid..(m + 1) * self.c_mid];
+            axpy_f32_unrolled(dw1_row, h_mid, dym);
+            let w1_row = &l1.weights[m * self.c_mid..(m + 1) * self.c_mid];
+            axpy_f32_unrolled(dh_scratch, w1_row, dym);
+        }
+
+        du_scratch.fill(0.0);
+        for o in 0..self.c_mid {
+            let act_d = apply_head_act_deriv(z_mid[o], act);
+            if act_d == 0.0 {
+                continue;
+            }
+            let dzo = dh_scratch[o] * act_d;
+            if dzo == 0.0 {
+                continue;
+            }
+            g_gamma[o] += dzo * z0_base[o];
+            g_db0[o] += dzo;
+            let b_row = &self.lora_b[o * self.rank..(o + 1) * self.rank];
+            let gb_row = &mut g_b[o * self.rank..(o + 1) * self.rank];
+            for r_i in 0..self.rank {
+                gb_row[r_i] += dzo * u_lora[r_i];
+                du_scratch[r_i] += dzo * b_row[r_i];
+            }
+        }
+
+        for r_i in 0..self.rank {
+            let dur = du_scratch[r_i];
+            if dur != 0.0 {
+                let ga_row = &mut g_a[r_i * row0..(r_i + 1) * row0];
+                axpy_f32_unrolled(ga_row, &raw_patch[..row0], dur);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_adam(
+        &mut self,
+        g_gamma: &mut [f32],
+        g_a: &mut [f32],
+        g_b: &mut [f32],
+        g_db0: &mut [f32],
+        g1: &mut LayerGrads,
+        max_norm: f32,
+        lr: f32,
+        wd: f32,
+    ) -> bool {
+        let all_ok = g_gamma.iter().all(|v| v.is_finite())
+            && g_a.iter().all(|v| v.is_finite())
+            && g_b.iter().all(|v| v.is_finite())
+            && g_db0.iter().all(|v| v.is_finite())
+            && g1.all_finite();
+        if !all_ok {
+            return false;
+        }
+        let sq: f64 = g_gamma.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            + g_a.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            + g_b.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            + g_db0.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>()
+            + g1.sq_norm();
+        if !sq.is_finite() {
+            return false;
+        }
+        let norm = sq.sqrt() as f32;
+        if norm > max_norm && norm > 0.0 {
+            let s = max_norm / norm;
+            for v in g_gamma.iter_mut() { *v *= s; }
+            for v in g_a.iter_mut() { *v *= s; }
+            for v in g_b.iter_mut() { *v *= s; }
+            for v in g_db0.iter_mut() { *v *= s; }
+            g1.scale(s);
+        }
+        self.adam_gamma.apply(&mut self.gamma, 1.0, g_gamma, lr * 0.8, wd);
+        self.adam_a.apply(&mut self.lora_a, 0.0, g_a, lr * 1.2, wd * 0.5);
+        self.adam_b.apply(&mut self.lora_b, 0.0, g_b, lr * 1.2, wd * 0.5);
+        self.adam_db0.apply(&mut self.delta_b0, 0.0, g_db0, lr * 0.8, wd * 0.2);
+        true
     }
 }
 
@@ -755,6 +1537,20 @@ fn f1_percent(tp: usize, pred: usize, gt: usize) -> f64 {
     let p = (tp as f64) / (pred as f64);
     let r = (tp as f64) / (gt as f64);
     (2.0 * p * r / (p + r)) * 100.0
+}
+
+/// Standard Räsänen et al. (2009) R-value (%) combining Recall and Over-Segmentation (`OS = pred/gt - 1`).
+/// Penalizes over-segmentation strongly so validation checkpointing never rewards +35% OS inflation.
+fn r_value_percent(tp: usize, pred: usize, gt: usize) -> f64 {
+    if gt == 0 {
+        return if pred == 0 { 100.0 } else { 0.0 };
+    }
+    let r = (tp as f64) / (gt as f64);
+    let os = (pred as f64) / (gt as f64) - 1.0;
+    let r1 = ((1.0 - r).powi(2) + os.powi(2)).sqrt();
+    let r2 = (-os + r - 1.0) / std::f64::consts::SQRT_2;
+    let rv = 1.0 - (r1.abs() + r2.abs()) * 0.5;
+    (rv * 100.0).clamp(0.0, 100.0)
 }
 
 // =========================================================================
@@ -947,28 +1743,178 @@ fn collect_noncontiguous_seams(ranges: &[(usize, usize)]) -> Vec<usize> {
 }
 
 // =========================================================================
-// SegFinetuneSession (TGrid-Seg 2.0 Frozen-Trunk Head Trainer)
+// SegFinetuneSession (TGrid-Seg 2.0 / 3.0 Frozen-Trunk Direct Weight Editor & Head Trainer)
 // =========================================================================
+
+#[derive(Clone)]
+enum SegBaseNet {
+    V2(Arc<SegNetV2>),
+    V3(Arc<SegNetV3>),
+}
+
+impl SegBaseNet {
+    fn is_v3(&self) -> bool {
+        matches!(self, Self::V3(_))
+    }
+
+    fn trunk_dim(&self) -> usize {
+        match self {
+            Self::V2(net) => net.header.hidden_dim as usize,
+            Self::V3(net) => net.trunk_dim(),
+        }
+    }
+
+    fn out_dim(&self) -> usize {
+        match self {
+            Self::V2(_) => SEG_V2_OUT_DIM,
+            Self::V3(net) => net.out_dim(),
+        }
+    }
+
+    fn phone_out_dim(&self) -> usize {
+        match self {
+            Self::V2(_) => 2,
+            Self::V3(_) => 7,
+        }
+    }
+
+    fn syl_out_dim(&self) -> usize {
+        match self {
+            Self::V2(_) => 1,
+            Self::V3(_) => 2,
+        }
+    }
+
+    fn head_acts(&self) -> (HeadActKind, HeadActKind, HeadActKind) {
+        match self {
+            Self::V2(_) => (HeadActKind::Relu6, HeadActKind::Relu6, HeadActKind::Relu6),
+            Self::V3(net) => {
+                let [p0, _, s0, _, m0, _] = net.head_layer_indices();
+                (
+                    HeadActKind::from_v3_code(net.layers[p0].act_kind),
+                    HeadActKind::from_v3_code(net.layers[s0].act_kind),
+                    HeadActKind::from_v3_code(net.layers[m0].act_kind),
+                )
+            }
+        }
+    }
+
+    fn extract_heads(&self) -> Result<SegHeadWeightsF32, String> {
+        match self {
+            Self::V2(net) => net.extract_head_weights_f32().map_err(|e| e.to_string()),
+            Self::V3(net) => {
+                let h = net.extract_head_weights_f32();
+                Ok(SegHeadWeightsF32 {
+                    head_phone_0: h.head_phone_0,
+                    head_phone_1: h.head_phone_1,
+                    head_syl_0: h.head_syl_0,
+                    head_syl_1: h.head_syl_1,
+                    head_manner_0: h.head_phon_0,
+                    head_manner_1: h.head_phon_1,
+                })
+            }
+        }
+    }
+
+    fn forward_pcm_chunk(
+        &self,
+        pcm: &[f32],
+        sample_rate: u32,
+        profile: crate::nn::features_v2::GlobalEnergyProfile,
+    ) -> Result<(usize, Vec<f32>, Vec<f32>), String> {
+        match self {
+            Self::V2(net) => {
+                let feats = extract_features_v2(pcm, sample_rate, Some(profile));
+                let t_len = feats.num_frames;
+                if t_len == 0 {
+                    return Ok((0, Vec::new(), Vec::new()));
+                }
+                let (trunk, logits) = net.forward_trunk_and_logits(&feats.data, t_len);
+                Ok((t_len, trunk, logits))
+            }
+            Self::V3(net) => {
+                let feats = extract_features_v3(pcm, sample_rate, Some(profile));
+                let t_len = feats.num_frames;
+                if t_len == 0 {
+                    return Ok((0, Vec::new(), Vec::new()));
+                }
+                let (trunk, logits) = net.forward_trunk_and_raw_logits(&feats.data, t_len);
+                Ok((t_len, trunk, logits))
+            }
+        }
+    }
+
+    fn export_updated_bytes(
+        &self,
+        heads: &SegHeadWeightsF32,
+        model_tag: &str,
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            Self::V2(net) => net
+                .try_clone_with_updated_heads_to_bytes(heads, model_tag)
+                .map_err(|e| e.to_string()),
+            Self::V3(net) => {
+                let v3_heads = SegV3HeadWeightsF32 {
+                    head_phone_0: heads.head_phone_0.clone(),
+                    head_phone_1: heads.head_phone_1.clone(),
+                    head_syl_0: heads.head_syl_0.clone(),
+                    head_syl_1: heads.head_syl_1.clone(),
+                    head_phon_0: heads.head_manner_0.clone(),
+                    head_phon_1: heads.head_manner_1.clone(),
+                };
+                net.try_clone_with_updated_heads_and_tag_to_bytes(&v3_heads, model_tag)
+            }
+        }
+    }
+
+    fn roundtrip_extract_heads(&self, bytes: &[u8]) -> Result<SegHeadWeightsF32, String> {
+        match self {
+            Self::V2(_) => {
+                let qnet = SegNetV2::from_bytes(bytes).map_err(|e| e.to_string())?;
+                qnet.extract_head_weights_f32().map_err(|e| e.to_string())
+            }
+            Self::V3(_) => {
+                let qnet = SegNetV3::from_bytes(bytes)?;
+                let h = qnet.extract_head_weights_f32();
+                Ok(SegHeadWeightsF32 {
+                    head_phone_0: h.head_phone_0,
+                    head_phone_1: h.head_phone_1,
+                    head_syl_0: h.head_syl_0,
+                    head_syl_1: h.head_syl_1,
+                    head_manner_0: h.head_phon_0,
+                    head_manner_1: h.head_phon_1,
+                })
+            }
+        }
+    }
+}
 
 struct SegCachedSample {
     num_frames: usize,
     trunk_dim: usize,
-    trunk: Vec<f32>,          // [T * 144]
-    teacher_logits: Vec<f32>, // [T * 3] -> [phone_0, phone_1, syl]
-    phone_targets: Vec<f32>,  // [T * 2] soft Gaussian (sigma = 5ms)
-    syl_targets: Vec<f32>,    // [T]     soft Gaussian (sigma = 10ms)
-    valid_mask: Vec<bool>,    // [T]
-    phone_bounds: Vec<f64>,   // interior ground-truth boundaries (sec)
-    syl_bounds: Vec<f64>,     // interior ground-truth boundaries (sec)
+    phone_out_dim: usize,
+    syl_out_dim: usize,
+    trunk: Vec<f32>,                  // [T * trunk_dim]
+    teacher_logits: Vec<f32>,         // [T * 3] -> [phone_0, phone_1, syl_0]
+    teacher_phone_full: Vec<f32>,     // [T * phone_out_dim] (protects v3 dt/conf/burst!)
+    teacher_syl_full: Vec<f32>,       // [T * syl_out_dim]   (protects v3 sbnd_dt!)
+    teacher_sil_logit: Vec<f32>,      // [T] (manner[0] SIL logit)
+    speech_target: Vec<f32>,          // [T] 1.0 in speech span, 0.0 outside (for optional manner SIL)
+    phone_targets: Vec<f32>,          // [T * 2] soft Gaussian (sigma = 5ms)
+    syl_targets: Vec<f32>,            // [T]     soft Gaussian (sigma = 10ms)
+    valid_mask: Vec<bool>,            // [T]
+    phone_bounds: Vec<f64>,           // interior ground-truth boundaries (sec)
+    syl_bounds: Vec<f64>,             // interior ground-truth boundaries (sec)
     has_phone: bool,
     has_syl: bool,
+    has_speech_spans: bool,
     speech_sec: f64,
 }
 
 impl SegCachedSample {
     /// Deterministically compact this cached sample to at most `max_frames` frames
     /// using even-aligned contiguous sub-blocks (prioritizing valid/annotated blocks),
-    /// remapping boundary timestamps and masking non-contiguous seams for Conv1d(k=3) safety.
+    /// remapping boundary timestamps and masking non-contiguous seams for Conv1d(k=3/5) safety.
     fn compact_to(&mut self, max_frames: usize) {
         if self.num_frames <= max_frames || max_frames < 4 {
             return;
@@ -988,8 +1934,14 @@ impl SegCachedSample {
         }
 
         let td = self.trunk_dim;
+        let po = self.phone_out_dim;
+        let so = self.syl_out_dim;
         let mut new_trunk = Vec::with_capacity(new_frames * td);
         let mut new_teacher = Vec::with_capacity(new_frames * 3);
+        let mut new_t_phone_full = Vec::with_capacity(new_frames * po);
+        let mut new_t_syl_full = Vec::with_capacity(new_frames * so);
+        let mut new_t_sil = Vec::with_capacity(new_frames);
+        let mut new_sp_tgt = Vec::with_capacity(new_frames);
         let mut new_phone_t = Vec::with_capacity(new_frames * 2);
         let mut new_syl_t = Vec::with_capacity(new_frames);
         let mut new_valid = Vec::with_capacity(new_frames);
@@ -997,27 +1949,44 @@ impl SegCachedSample {
         for &(lo, hi) in &ranges {
             new_trunk.extend_from_slice(&self.trunk[lo * td..hi * td]);
             new_teacher.extend_from_slice(&self.teacher_logits[lo * 3..hi * 3]);
+            new_t_phone_full.extend_from_slice(&self.teacher_phone_full[lo * po..hi * po]);
+            new_t_syl_full.extend_from_slice(&self.teacher_syl_full[lo * so..hi * so]);
+            new_t_sil.extend_from_slice(&self.teacher_sil_logit[lo..hi]);
+            new_sp_tgt.extend_from_slice(&self.speech_target[lo..hi]);
             new_phone_t.extend_from_slice(&self.phone_targets[lo * 2..hi * 2]);
             new_syl_t.extend_from_slice(&self.syl_targets[lo..hi]);
             new_valid.extend_from_slice(&self.valid_mask[lo..hi]);
         }
 
         for seam in collect_noncontiguous_seams(&ranges) {
-            if seam > 0 && seam <= new_valid.len() {
-                new_valid[seam - 1] = false;
+            for d in 1..=2 {
+                if seam >= d && seam - d < new_valid.len() {
+                    new_valid[seam - d] = false;
+                }
             }
-            if seam < new_valid.len() {
-                new_valid[seam] = false;
+            for d in 0..2 {
+                if seam + d < new_valid.len() {
+                    new_valid[seam + d] = false;
+                }
             }
         }
 
         let new_phone_bounds = remap_bounds_to_ranges(&self.phone_bounds, &ranges);
         let new_syl_bounds = remap_bounds_to_ranges(&self.syl_bounds, &ranges);
-        let ratio = (new_frames as f64) / (self.num_frames as f64);
+        let kept_sp_frames = new_sp_tgt.iter().filter(|&&v| v > 0.5).count();
+        let new_speech_sec = if self.has_speech_spans {
+            (kept_sp_frames as f64) * 0.010
+        } else {
+            self.speech_sec * ((new_frames as f64) / (self.num_frames as f64))
+        };
 
         self.num_frames = new_frames;
         self.trunk = new_trunk;
         self.teacher_logits = new_teacher;
+        self.teacher_phone_full = new_t_phone_full;
+        self.teacher_syl_full = new_t_syl_full;
+        self.teacher_sil_logit = new_t_sil;
+        self.speech_target = new_sp_tgt;
         self.phone_targets = new_phone_t;
         self.syl_targets = new_syl_t;
         self.valid_mask = new_valid;
@@ -1025,7 +1994,7 @@ impl SegCachedSample {
         self.has_syl = !new_syl_bounds.is_empty();
         self.phone_bounds = new_phone_bounds;
         self.syl_bounds = new_syl_bounds;
-        self.speech_sec *= ratio;
+        self.speech_sec = new_speech_sec;
     }
 }
 
@@ -1037,14 +2006,20 @@ struct SegValSlice {
 }
 
 pub struct SegFinetuneSession {
-    base_net: Arc<SegNetV2>,
+    base_net: SegBaseNet,
     config: SegFinetuneConfig,
+    mode: SegFinetuneMode,
+    train_manner: bool,
+    phone_act: HeadActKind,
+    syl_act: HeadActKind,
+    manner_act: HeadActKind,
     samples: Vec<SegCachedSample>,
 
     // Prepared state
     prepared: bool,
     train_phone_active: bool,
     train_syl_active: bool,
+    train_manner_active: bool,
     train_phone_indices: Vec<(usize, usize)>, // (sample_idx, t)
     train_syl_indices: Vec<(usize, usize)>,   // (sample_idx, t)
     val_slices: Vec<SegValSlice>,
@@ -1059,6 +2034,13 @@ pub struct SegFinetuneSession {
     adam_p1: AdamState,
     adam_s0: AdamState,
     adam_s1: AdamState,
+    adam_m1: AdamState,
+
+    // Tier-2 FiLM + LoRA adapters & precomputed frozen base pre-activations z0 = W0 @ x + b0
+    phone_adapter: Option<FilmLoraAdapter>,
+    syl_adapter: Option<FilmLoraAdapter>,
+    cached_train_phone_z0: Vec<f32>,
+    cached_train_syl_z0: Vec<f32>,
 
     // Schedule & tracking
     total_epochs: usize,
@@ -1072,23 +2054,48 @@ pub struct SegFinetuneSession {
 }
 
 impl SegFinetuneSession {
-    pub fn new(base_net: Arc<SegNetV2>, config: SegFinetuneConfig) -> Result<Self, String> {
-        let init_heads = base_net
-            .extract_head_weights_f32()
-            .map_err(|e| e.to_string())?;
-        let (total_epochs, base_lr, l2_anchor) = config.intensity.hyperparams();
+    fn from_base_net(
+        base_net: SegBaseNet,
+        config: SegFinetuneConfig,
+        mode: SegFinetuneMode,
+        train_manner: bool,
+    ) -> Result<Self, String> {
+        let init_heads = base_net.extract_heads()?;
+        let (phone_act, syl_act, manner_act) = base_net.head_acts();
+        let (mut total_epochs, base_lr, l2_anchor) = config.intensity.hyperparams();
+        match mode {
+            SegFinetuneMode::FastIrls => {
+                total_epochs = 1;
+            }
+            SegFinetuneMode::FilmLora => {
+                total_epochs = match config.intensity {
+                    FinetuneIntensity::Conservative => 8,
+                    FinetuneIntensity::Balanced => 12,
+                    FinetuneIntensity::Thorough => 18,
+                };
+            }
+            SegFinetuneMode::FullHead => {}
+        }
+
         let adam_p0 = AdamState::new(&init_heads.head_phone_0);
         let adam_p1 = AdamState::new(&init_heads.head_phone_1);
         let adam_s0 = AdamState::new(&init_heads.head_syl_0);
         let adam_s1 = AdamState::new(&init_heads.head_syl_1);
+        let adam_m1 = AdamState::new(&init_heads.head_manner_1);
 
         Ok(Self {
             base_net,
             config,
+            mode,
+            train_manner,
+            phone_act,
+            syl_act,
+            manner_act,
             samples: Vec::new(),
             prepared: false,
             train_phone_active: false,
             train_syl_active: false,
+            train_manner_active: false,
             train_phone_indices: Vec::new(),
             train_syl_indices: Vec::new(),
             val_slices: Vec::new(),
@@ -1101,6 +2108,11 @@ impl SegFinetuneSession {
             adam_p1,
             adam_s0,
             adam_s1,
+            adam_m1,
+            phone_adapter: None,
+            syl_adapter: None,
+            cached_train_phone_z0: Vec::new(),
+            cached_train_syl_z0: Vec::new(),
             total_epochs,
             base_lr,
             l2_anchor,
@@ -1112,12 +2124,91 @@ impl SegFinetuneSession {
         })
     }
 
+    pub fn new(base_net: Arc<SegNetV2>, config: SegFinetuneConfig) -> Result<Self, String> {
+        Self::from_base_net(
+            SegBaseNet::V2(base_net),
+            config,
+            SegFinetuneMode::FilmLora,
+            false,
+        )
+    }
+
+    pub fn new_v3(base_net: Arc<SegNetV3>, config: SegFinetuneConfig) -> Result<Self, String> {
+        Self::from_base_net(
+            SegBaseNet::V3(base_net),
+            config,
+            SegFinetuneMode::FilmLora,
+            false,
+        )
+    }
+
+    pub fn new_active_model(
+        model: ActiveSegModel,
+        config: SegFinetuneConfig,
+    ) -> Result<Self, String> {
+        let base = match model {
+            ActiveSegModel::V2(net) => SegBaseNet::V2(net),
+            ActiveSegModel::V3(net) => SegBaseNet::V3(net),
+        };
+        Self::from_base_net(base, config, SegFinetuneMode::FilmLora, false)
+    }
+
     pub fn from_builtin(config: SegFinetuneConfig) -> Result<Self, String> {
         Self::new(crate::nn::try_builtin_seg2_arc()?.clone(), config)
     }
 
     pub fn from_active(config: SegFinetuneConfig) -> Result<Self, String> {
-        Self::new(crate::nn::try_active_seg2_net()?, config)
+        let model = crate::nn::try_active_seg_model()?;
+        Self::new_active_model(model, config)
+    }
+
+    pub fn from_options(opts: SegFinetuneOptions) -> Result<Self, String> {
+        let base = match opts.base_mode {
+            FinetuneBaseMode::Active => match crate::nn::try_active_seg_model()? {
+                ActiveSegModel::V2(net) => SegBaseNet::V2(net),
+                ActiveSegModel::V3(net) => SegBaseNet::V3(net),
+            },
+            FinetuneBaseMode::Builtin => {
+                if let Ok(v3) = crate::nn::try_active_seg3_net() {
+                    // Use built-in v3 when active_seg is not set and builtin v3 is loaded
+                    if crate::nn::active_models_info().seg_id == "builtin" {
+                        SegBaseNet::V3(v3)
+                    } else {
+                        SegBaseNet::V2(crate::nn::try_builtin_seg2_arc()?.clone())
+                    }
+                } else {
+                    SegBaseNet::V2(crate::nn::try_builtin_seg2_arc()?.clone())
+                }
+            }
+        };
+        Self::from_base_net(base, opts.config, opts.mode, opts.train_manner)
+    }
+
+    pub fn with_mode(mut self, mode: SegFinetuneMode) -> Self {
+        self.mode = mode;
+        self.total_epochs = match mode {
+            SegFinetuneMode::FastIrls => 1,
+            SegFinetuneMode::FilmLora => match self.config.intensity {
+                FinetuneIntensity::Conservative => 8,
+                FinetuneIntensity::Balanced => 12,
+                FinetuneIntensity::Thorough => 18,
+            },
+            SegFinetuneMode::FullHead => self.config.intensity.hyperparams().0,
+        };
+        self
+    }
+
+    pub fn with_train_manner(mut self, enabled: bool) -> Self {
+        self.train_manner = enabled;
+        self
+    }
+
+    pub fn is_v3(&self) -> bool {
+        self.base_net.is_v3()
+    }
+
+    pub fn mode(&self) -> SegFinetuneMode {
+        self.mode
     }
 
     pub fn sample_count(&self) -> usize {
@@ -1178,127 +2269,180 @@ impl SegFinetuneSession {
             MAX_SESSION_FRAMES.saturating_sub(after_compact).max(16)
         };
 
-        let trunk_dim = self.base_net.header.hidden_dim as usize;
-        let (t_len, trunk, teacher_logits, phone_bounds, syl_bounds, effective_spans, seams) =
-            if total_frames <= CHUNK_FRAMES && total_frames <= incoming_cap {
-                // Short recording within budget: exact single-pass extraction
-                let feats = extract_features_v2(pcm, sample_rate, Some(profile));
-                let t_len = feats.num_frames;
-                if t_len < 5 {
-                    return Err("audio sample too short (< 50 ms)".to_string());
-                }
-                let duration = (t_len as f64) * 0.010;
-                let (trunk, full_logits) = self.base_net.forward_trunk_and_logits(&feats.data, t_len);
-                let req_trunk = t_len
-                    .checked_mul(trunk_dim)
-                    .ok_or_else(|| "SegNetV2 trunk buffer length overflow".to_string())?;
-                let req_logits = t_len
-                    .checked_mul(SEG_V2_OUT_DIM)
-                    .ok_or_else(|| "SegNetV2 logits buffer length overflow".to_string())?;
-                if trunk.len() < req_trunk || full_logits.len() < req_logits {
-                    return Err("SegNetV2 forward_trunk_and_logits returned truncated/empty output".to_string());
-                }
+        let trunk_dim = self.base_net.trunk_dim();
+        let out_dim = self.base_net.out_dim();
+        let phone_out_dim = self.base_net.phone_out_dim();
+        let syl_out_dim = self.base_net.syl_out_dim();
+        let is_v3 = self.base_net.is_v3();
+        let syl_col = if is_v3 { 7usize } else { 2usize };
+        let sil_col = if is_v3 { 9usize } else { 3usize };
 
-                let teach_cap = t_len
-                    .checked_mul(3)
-                    .ok_or_else(|| "teacher logits length overflow".to_string())?;
-                let mut teacher_logits = Vec::with_capacity(teach_cap);
-                for t in 0..t_len {
-                    let row = &full_logits[t * SEG_V2_OUT_DIM..t * SEG_V2_OUT_DIM + 3];
-                    teacher_logits.extend_from_slice(row);
-                }
+        let (
+            t_len,
+            trunk,
+            teacher_logits,
+            teacher_phone_full,
+            teacher_syl_full,
+            teacher_sil_logit,
+            phone_bounds,
+            syl_bounds,
+            effective_spans,
+            seams,
+        ) = if total_frames <= CHUNK_FRAMES && total_frames <= incoming_cap {
+            // Short recording within budget: exact single-pass extraction
+            let (t_len, trunk, full_logits) =
+                self.base_net.forward_pcm_chunk(pcm, sample_rate, profile)?;
+            if t_len < 5 {
+                return Err("audio sample too short (< 50 ms)".to_string());
+            }
+            let duration = (t_len as f64) * 0.010;
+            let req_trunk = t_len
+                .checked_mul(trunk_dim)
+                .ok_or_else(|| "SegNet trunk buffer length overflow".to_string())?;
+            let req_logits = t_len
+                .checked_mul(out_dim)
+                .ok_or_else(|| "SegNet logits buffer length overflow".to_string())?;
+            if trunk.len() < req_trunk || full_logits.len() < req_logits {
+                return Err("SegNet forward_trunk_and_logits returned truncated/empty output".to_string());
+            }
 
-                let clean_bounds = |raw: &[f64]| -> Vec<f64> {
-                    let mut out: Vec<f64> = raw
-                        .iter()
-                        .copied()
-                        .filter(|&b| b.is_finite() && b > 1e-4 && b < duration - 1e-4)
-                        .collect();
-                    out.sort_by(|a, b| a.total_cmp(b));
-                    out.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
-                    out
-                };
-                let pb = clean_bounds(phone_bounds_sec);
-                let sb = clean_bounds(syl_bounds_sec);
-                let spans: Vec<(f64, f64)> = speech_spans_sec.to_vec();
-                (t_len, trunk, teacher_logits, pb, sb, spans, Vec::new())
-            } else {
-                // Chunked 30s extraction with 1.5s context overlap (+ deterministic strided capping if > budget)
-                let ranges = select_chunk_ranges(
-                    total_frames,
-                    incoming_cap,
-                    CHUNK_FRAMES,
-                    |lo, hi| {
-                        let c_lo = (lo as f64) * 0.010;
-                        let c_hi = (hi as f64) * 0.010;
-                        phone_bounds_sec
-                            .iter()
-                            .chain(syl_bounds_sec.iter())
-                            .any(|&b| b.is_finite() && b >= c_lo && b < c_hi)
-                            || speech_spans_sec
-                                .iter()
-                                .any(|&(s0, s1)| s0.is_finite() && s1.is_finite() && s1 > c_lo && s0 < c_hi)
-                    },
-                );
-                let packed_frames: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
-                if packed_frames < 5 {
-                    return Err("audio sample too short (< 50 ms)".to_string());
-                }
+            let mut teacher_logits = Vec::with_capacity(t_len * 3);
+            let mut teacher_phone_full = Vec::with_capacity(t_len * phone_out_dim);
+            let mut teacher_syl_full = Vec::with_capacity(t_len * syl_out_dim);
+            let mut teacher_sil_logit = Vec::with_capacity(t_len);
+            for t in 0..t_len {
+                let row = &full_logits[t * out_dim..(t + 1) * out_dim];
+                teacher_logits.push(row[0]);
+                teacher_logits.push(row[1]);
+                teacher_logits.push(row[syl_col]);
+                teacher_phone_full.extend_from_slice(&row[0..phone_out_dim]);
+                teacher_syl_full.extend_from_slice(&row[syl_col..syl_col + syl_out_dim]);
+                teacher_sil_logit.push(row[sil_col]);
+            }
 
-                let fs = sample_rate as f64;
-                let mut trunk = Vec::with_capacity(packed_frames * trunk_dim);
-                let mut teacher_logits = Vec::with_capacity(packed_frames * 3);
-
-                for &(f_lo, f_hi) in &ranges {
-                    let pad_f_lo = f_lo.saturating_sub(OVERLAP_FRAMES);
-                    let pad_f_hi = (f_hi + OVERLAP_FRAMES).min(total_frames);
-                    let s_lo = (((pad_f_lo as f64) * 0.010 * fs).round() as usize).min(pcm.len());
-                    let s_hi = if pad_f_hi >= total_frames {
-                        pcm.len()
-                    } else {
-                        (((pad_f_hi as f64) * 0.010 * fs).round() as usize).min(pcm.len())
-                    };
-                    if s_hi <= s_lo {
-                        let need = f_hi - f_lo;
-                        trunk.resize(trunk.len() + need * trunk_dim, 0.0);
-                        teacher_logits.resize(teacher_logits.len() + need * 3, 0.0);
-                        continue;
-                    }
-                    let feats = extract_features_v2(&pcm[s_lo..s_hi], sample_rate, Some(profile));
-                    let chunk_t = feats.num_frames;
-                    let (chunk_trunk, chunk_full_logits) =
-                        self.base_net.forward_trunk_and_logits(&feats.data, chunk_t);
-                    let req_ct = chunk_t.checked_mul(trunk_dim);
-                    let req_cl = chunk_t.checked_mul(SEG_V2_OUT_DIM);
-                    if chunk_t == 0
-                        || req_ct.is_none_or(|r| chunk_trunk.len() < r)
-                        || req_cl.is_none_or(|r| chunk_full_logits.len() < r)
-                    {
-                        let need = f_hi - f_lo;
-                        trunk.resize(trunk.len() + need * trunk_dim, 0.0);
-                        teacher_logits.resize(teacher_logits.len() + need * 3, 0.0);
-                        continue;
-                    }
-                    let offset = f_lo - pad_f_lo;
-                    let max_f = chunk_t.saturating_sub(1);
-                    for local_idx in 0..(f_hi - f_lo) {
-                        let src_f = (offset + local_idx).min(max_f);
-                        trunk.extend_from_slice(
-                            &chunk_trunk[src_f * trunk_dim..(src_f + 1) * trunk_dim],
-                        );
-                        teacher_logits.extend_from_slice(
-                            &chunk_full_logits[src_f * SEG_V2_OUT_DIM..src_f * SEG_V2_OUT_DIM + 3],
-                        );
-                    }
-                }
-
-                let pb = remap_bounds_to_ranges(phone_bounds_sec, &ranges);
-                let sb = remap_bounds_to_ranges(syl_bounds_sec, &ranges);
-                let spans = remap_spans_to_ranges(speech_spans_sec, &ranges);
-                let seams = collect_noncontiguous_seams(&ranges);
-                let _ = raw_duration;
-                (packed_frames, trunk, teacher_logits, pb, sb, spans, seams)
+            let clean_bounds = |raw: &[f64]| -> Vec<f64> {
+                let mut out: Vec<f64> = raw
+                    .iter()
+                    .copied()
+                    .filter(|&b| b.is_finite() && b > 1e-4 && b < duration - 1e-4)
+                    .collect();
+                out.sort_by(|a, b| a.total_cmp(b));
+                out.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+                out
             };
+            let pb = clean_bounds(phone_bounds_sec);
+            let sb = clean_bounds(syl_bounds_sec);
+            let spans: Vec<(f64, f64)> = speech_spans_sec.to_vec();
+            (
+                t_len,
+                trunk,
+                teacher_logits,
+                teacher_phone_full,
+                teacher_syl_full,
+                teacher_sil_logit,
+                pb,
+                sb,
+                spans,
+                Vec::new(),
+            )
+        } else {
+            // Chunked 30s extraction with 1.5s context overlap (+ deterministic strided capping if > budget)
+            let ranges = select_chunk_ranges(
+                total_frames,
+                incoming_cap,
+                CHUNK_FRAMES,
+                |lo, hi| {
+                    let c_lo = (lo as f64) * 0.010;
+                    let c_hi = (hi as f64) * 0.010;
+                    phone_bounds_sec
+                        .iter()
+                        .chain(syl_bounds_sec.iter())
+                        .any(|&b| b.is_finite() && b >= c_lo && b < c_hi)
+                        || speech_spans_sec
+                            .iter()
+                            .any(|&(s0, s1)| s0.is_finite() && s1.is_finite() && s1 > c_lo && s0 < c_hi)
+                },
+            );
+            let packed_frames: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
+            if packed_frames < 5 {
+                return Err("audio sample too short (< 50 ms)".to_string());
+            }
+
+            let fs = sample_rate as f64;
+            let mut trunk = Vec::with_capacity(packed_frames * trunk_dim);
+            let mut teacher_logits = Vec::with_capacity(packed_frames * 3);
+            let mut teacher_phone_full = Vec::with_capacity(packed_frames * phone_out_dim);
+            let mut teacher_syl_full = Vec::with_capacity(packed_frames * syl_out_dim);
+            let mut teacher_sil_logit = Vec::with_capacity(packed_frames);
+
+            for &(f_lo, f_hi) in &ranges {
+                let pad_f_lo = f_lo.saturating_sub(OVERLAP_FRAMES);
+                let pad_f_hi = (f_hi + OVERLAP_FRAMES).min(total_frames);
+                let s_lo = (((pad_f_lo as f64) * 0.010 * fs).round() as usize).min(pcm.len());
+                let s_hi = if pad_f_hi >= total_frames {
+                    pcm.len()
+                } else {
+                    (((pad_f_hi as f64) * 0.010 * fs).round() as usize).min(pcm.len())
+                };
+                let need = f_hi - f_lo;
+                if s_hi <= s_lo {
+                    trunk.resize(trunk.len() + need * trunk_dim, 0.0);
+                    teacher_logits.resize(teacher_logits.len() + need * 3, 0.0);
+                    teacher_phone_full.resize(teacher_phone_full.len() + need * phone_out_dim, 0.0);
+                    teacher_syl_full.resize(teacher_syl_full.len() + need * syl_out_dim, 0.0);
+                    teacher_sil_logit.resize(teacher_sil_logit.len() + need, 0.0);
+                    continue;
+                }
+                let (chunk_t, chunk_trunk, chunk_full_logits) =
+                    self.base_net.forward_pcm_chunk(&pcm[s_lo..s_hi], sample_rate, profile)?;
+                let req_ct = chunk_t.checked_mul(trunk_dim);
+                let req_cl = chunk_t.checked_mul(out_dim);
+                if chunk_t == 0
+                    || req_ct.is_none_or(|r| chunk_trunk.len() < r)
+                    || req_cl.is_none_or(|r| chunk_full_logits.len() < r)
+                {
+                    trunk.resize(trunk.len() + need * trunk_dim, 0.0);
+                    teacher_logits.resize(teacher_logits.len() + need * 3, 0.0);
+                    teacher_phone_full.resize(teacher_phone_full.len() + need * phone_out_dim, 0.0);
+                    teacher_syl_full.resize(teacher_syl_full.len() + need * syl_out_dim, 0.0);
+                    teacher_sil_logit.resize(teacher_sil_logit.len() + need, 0.0);
+                    continue;
+                }
+                let offset = f_lo - pad_f_lo;
+                let max_f = chunk_t.saturating_sub(1);
+                for local_idx in 0..need {
+                    let src_f = (offset + local_idx).min(max_f);
+                    trunk.extend_from_slice(
+                        &chunk_trunk[src_f * trunk_dim..(src_f + 1) * trunk_dim],
+                    );
+                    let row = &chunk_full_logits[src_f * out_dim..(src_f + 1) * out_dim];
+                    teacher_logits.push(row[0]);
+                    teacher_logits.push(row[1]);
+                    teacher_logits.push(row[syl_col]);
+                    teacher_phone_full.extend_from_slice(&row[0..phone_out_dim]);
+                    teacher_syl_full.extend_from_slice(&row[syl_col..syl_col + syl_out_dim]);
+                    teacher_sil_logit.push(row[sil_col]);
+                }
+            }
+
+            let pb = remap_bounds_to_ranges(phone_bounds_sec, &ranges);
+            let sb = remap_bounds_to_ranges(syl_bounds_sec, &ranges);
+            let spans = remap_spans_to_ranges(speech_spans_sec, &ranges);
+            let seams = collect_noncontiguous_seams(&ranges);
+            let _ = raw_duration;
+            (
+                packed_frames,
+                trunk,
+                teacher_logits,
+                teacher_phone_full,
+                teacher_syl_full,
+                teacher_sil_logit,
+                pb,
+                sb,
+                spans,
+                seams,
+            )
+        };
 
         let duration = (t_len as f64) * 0.010;
         debug_assert_eq!(trunk.len(), t_len * trunk_dim);
@@ -1341,13 +2485,23 @@ impl SegFinetuneSession {
             }
         }
 
-        // Valid-frame mask respecting `blank_is_silence`
+        // Speech span target & valid-frame mask respecting `blank_is_silence`
+        let mut speech_target = vec![0.0f32; t_len];
         let mut speech_sec = 0.0f64;
+        let mut has_speech_spans = false;
         for &(s0, s1) in &effective_spans {
             if s0.is_finite() && s1.is_finite() && s1 > s0 {
                 let c0 = s0.clamp(0.0, duration);
                 let c1 = s1.clamp(c0, duration);
-                speech_sec += c1 - c0;
+                if c1 > c0 {
+                    has_speech_spans = true;
+                    speech_sec += c1 - c0;
+                    let f0 = ((c0 * 100.0).floor() as usize).min(t_len);
+                    let f1 = ((c1 * 100.0).ceil() as usize).min(t_len);
+                    for slot in &mut speech_target[f0..f1] {
+                        *slot = 1.0;
+                    }
+                }
             }
         }
 
@@ -1368,7 +2522,10 @@ impl SegFinetuneSession {
                     *slot = true;
                 }
             }
-            // If no explicit speech spans were supplied, mark ±50 ms around annotated boundaries
+            // If no explicit speech spans were supplied:
+            // 1) Mark ±50 ms around annotated boundaries, AND
+            // 2) Mine high-confidence interior negatives (teacher p < 0.05 and > 35 ms away from
+            //    every user boundary, capped at 3x positive boundary count) to prevent over-segmentation!
             if !m.iter().any(|&v| v) {
                 for &b in phone_bounds.iter().chain(syl_bounds.iter()) {
                     let c = (b * 100.0).round() as isize;
@@ -1376,6 +2533,40 @@ impl SegFinetuneSession {
                     let f1 = (c + 6).clamp(0, t_len as isize) as usize;
                     for slot in &mut m[f0..f1] {
                         *slot = true;
+                    }
+                }
+                let pos_count = phone_bounds.len().max(syl_bounds.len()).max(1);
+                let neg_cap = pos_count * 3;
+                let mut neg_cands: Vec<usize> = Vec::new();
+                for t in 0..t_len {
+                    if m[t] {
+                        continue;
+                    }
+                    let t_sec = (t as f64) * 0.010 + 0.005;
+                    let far_from_user = phone_bounds
+                        .iter()
+                        .chain(syl_bounds.iter())
+                        .all(|&b| (b - t_sec).abs() > 0.035);
+                    if !far_from_user {
+                        continue;
+                    }
+                    let tp0 = sigmoid_f32(teacher_logits[t * 3]);
+                    let tp1 = sigmoid_f32(teacher_logits[t * 3 + 1]);
+                    let ts = sigmoid_f32(teacher_logits[t * 3 + 2]);
+                    if tp0.max(tp1) < 0.05 && ts < 0.05 {
+                        neg_cands.push(t);
+                    }
+                }
+                if !neg_cands.is_empty() {
+                    if neg_cands.len() <= neg_cap {
+                        for t in neg_cands {
+                            m[t] = true;
+                        }
+                    } else {
+                        for i in 0..neg_cap {
+                            let t = neg_cands[(i * neg_cands.len()) / neg_cap];
+                            m[t] = true;
+                        }
                     }
                 }
                 if speech_sec <= 0.0 {
@@ -1386,13 +2577,17 @@ impl SegFinetuneSession {
             m
         };
 
-        // Mask 1-frame seam at non-contiguous subsampled chunk jumps so Conv1d(k=3) stays pure
+        // Mask ±2 frames around non-contiguous subsampled chunk jumps so Conv1d(k=3/5) stays pure
         for seam in seams {
-            if seam > 0 && seam <= valid_mask.len() {
-                valid_mask[seam - 1] = false;
+            for d in 1..=2 {
+                if seam >= d && seam - d < valid_mask.len() {
+                    valid_mask[seam - d] = false;
+                }
             }
-            if seam < valid_mask.len() {
-                valid_mask[seam] = false;
+            for d in 0..2 {
+                if seam + d < valid_mask.len() {
+                    valid_mask[seam + d] = false;
+                }
             }
         }
 
@@ -1405,8 +2600,14 @@ impl SegFinetuneSession {
         self.samples.push(SegCachedSample {
             num_frames: t_len,
             trunk_dim,
+            phone_out_dim,
+            syl_out_dim,
             trunk,
             teacher_logits,
+            teacher_phone_full,
+            teacher_syl_full,
+            teacher_sil_logit,
+            speech_target,
             phone_targets,
             syl_targets,
             valid_mask,
@@ -1414,6 +2615,7 @@ impl SegFinetuneSession {
             syl_bounds,
             has_phone,
             has_syl,
+            has_speech_spans,
             speech_sec,
         });
 
@@ -1869,6 +3071,71 @@ impl SegFinetuneSession {
             } else {
                 self.evaluate_heads(&self.init_heads)
             };
+        let speech_sec: f64 = self.samples.iter().map(|s| s.speech_sec).sum();
+        self.train_manner_active = self.train_manner
+            && self
+                .samples
+                .iter()
+                .any(|s| s.has_speech_spans && self.config.blank_is_silence);
+
+        // Initialize Tier-2 Hidden-FiLM + Rank-4 (<45s) / Rank-8 (>=45s) LoRA adapters
+        // and precompute frozen base pre-activations z0 = W0 @ x + b0 ONCE (20x faster epochs!)
+        self.cached_train_phone_z0.clear();
+        self.cached_train_syl_z0.clear();
+        if self.mode == SegFinetuneMode::FilmLora {
+            let rank = if speech_sec < 45.0 { 4 } else { 8 };
+            let c_in = self.init_heads.head_phone_0.c_in;
+            self.phone_adapter = if self.train_phone_active {
+                let k_p = self.init_heads.head_phone_0.kernel;
+                let c_mid = self.init_heads.head_phone_0.c_out;
+                let row0 = k_p * c_in;
+                let mut patch = vec![0.0f32; row0];
+                let mut z0_buf = Vec::with_capacity(self.train_phone_indices.len() * c_mid);
+                for &(s_idx, t) in &self.train_phone_indices {
+                    let s = &self.samples[s_idx];
+                    fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_p, t, 0.0, None, &mut patch);
+                    for o in 0..c_mid {
+                        let w_row = &self.init_heads.head_phone_0.weights[o * row0..(o + 1) * row0];
+                        z0_buf.push(dot_f32_unrolled(&patch, w_row) + self.init_heads.head_phone_0.biases[o]);
+                    }
+                }
+                self.cached_train_phone_z0 = z0_buf;
+                Some(FilmLoraAdapter::new(
+                    &self.init_heads.head_phone_0,
+                    rank,
+                    &mut self.rng,
+                ))
+            } else {
+                None
+            };
+            self.syl_adapter = if self.train_syl_active {
+                let k_s = self.init_heads.head_syl_0.kernel;
+                let c_mid = self.init_heads.head_syl_0.c_out;
+                let row0 = k_s * c_in;
+                let mut patch = vec![0.0f32; row0];
+                let mut z0_buf = Vec::with_capacity(self.train_syl_indices.len() * c_mid);
+                for &(s_idx, t) in &self.train_syl_indices {
+                    let s = &self.samples[s_idx];
+                    fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_s, t, 0.0, None, &mut patch);
+                    for o in 0..c_mid {
+                        let w_row = &self.init_heads.head_syl_0.weights[o * row0..(o + 1) * row0];
+                        z0_buf.push(dot_f32_unrolled(&patch, w_row) + self.init_heads.head_syl_0.biases[o]);
+                    }
+                }
+                self.cached_train_syl_z0 = z0_buf;
+                Some(FilmLoraAdapter::new(
+                    &self.init_heads.head_syl_0,
+                    rank,
+                    &mut self.rng,
+                ))
+            } else {
+                None
+            };
+        } else {
+            self.phone_adapter = None;
+            self.syl_adapter = None;
+        }
+
         self.before_score = before_score;
         self.best_val_score = before_score;
         self.best_val_loss = init_val_loss;
@@ -1877,7 +3144,6 @@ impl SegFinetuneSession {
         self.current_epoch = 0;
         self.prepared = true;
 
-        let speech_sec: f64 = self.samples.iter().map(|s| s.speech_sec).sum();
         let boundary_count: usize = self
             .samples
             .iter()
@@ -1917,7 +3183,8 @@ impl SegFinetuneSession {
         }
 
         const TOL_SEC: f64 = 0.020;
-        const PEAK_TH: f32 = 0.30;
+        let is_v3 = self.base_net.is_v3();
+        let peak_th: f32 = if is_v3 { 0.35 } else { 0.30 };
 
         let mut phone_tp = 0usize;
         let mut phone_pred = 0usize;
@@ -1932,13 +3199,16 @@ impl SegFinetuneSession {
         let mut kd_loss_cnt = 0usize;
 
         let c_in = heads.head_phone_0.c_in;
-        let mut patch = vec![0.0f32; 3 * c_in];
+        let k_p = heads.head_phone_0.kernel;
+        let k_s = heads.head_syl_0.kernel;
+        let max_k = k_p.max(k_s);
+        let mut patch = vec![0.0f32; max_k * c_in];
         let mut z_p = vec![0.0f32; heads.head_phone_0.c_out];
         let mut h_p = vec![0.0f32; heads.head_phone_0.c_out];
-        let mut y_p = [0.0f32; 2];
+        let mut y_p = vec![0.0f32; heads.head_phone_1.c_out];
         let mut z_s = vec![0.0f32; heads.head_syl_0.c_out];
         let mut h_s = vec![0.0f32; heads.head_syl_0.c_out];
-        let mut y_s = [0.0f32; 1];
+        let mut y_s = vec![0.0f32; heads.head_syl_1.c_out];
 
         for slice in &self.val_slices {
             let s = &self.samples[slice.sample_idx];
@@ -1955,11 +3225,28 @@ impl SegFinetuneSession {
                 let mut probs_200 = vec![0.0f32; n_f * 2];
                 let mut valid_200 = vec![false; n_f * 2];
                 for (local_t, t) in (lo..hi).enumerate() {
-                    fill_conv_k3_patch(&s.trunk, s.num_frames, s.trunk_dim, t, 0.0, None, &mut patch);
-                    conv_k3_head_forward_frame(
-                        &patch,
+                    let v = s.valid_mask[t];
+                    let need_eval = v
+                        || (t > lo && s.valid_mask[t - 1])
+                        || (t + 1 < hi && s.valid_mask[t + 1]);
+                    if !need_eval {
+                        continue;
+                    }
+                    fill_conv_patch(
+                        &s.trunk,
+                        s.num_frames,
+                        s.trunk_dim,
+                        k_p,
+                        t,
+                        0.0,
+                        None,
+                        &mut patch[..k_p * c_in],
+                    );
+                    conv_head_forward_frame(
+                        &patch[..k_p * c_in],
                         &heads.head_phone_0,
                         &heads.head_phone_1,
+                        self.phone_act,
                         &mut z_p,
                         &mut h_p,
                         &mut y_p,
@@ -1968,14 +3255,19 @@ impl SegFinetuneSession {
                     let p1 = sigmoid_f32(y_p[1]);
                     probs_200[local_t * 2] = p0;
                     probs_200[local_t * 2 + 1] = p1;
-                    let v = s.valid_mask[t];
                     valid_200[local_t * 2] = v;
                     valid_200[local_t * 2 + 1] = v;
                     if v {
                         let t0 = s.phone_targets[t * 2];
                         let t1 = s.phone_targets[t * 2 + 1];
-                        let (l0, _) = focal_bce_loss_and_grad(y_p[0], t0, 1.5, 4.0);
-                        let (l1, _) = focal_bce_loss_and_grad(y_p[1], t1, 1.5, 4.0);
+                        let (l0, l1) = if is_v3 {
+                            (bce_with_logits(y_p[0], t0), bce_with_logits(y_p[1], t1))
+                        } else {
+                            (
+                                focal_bce_loss_and_grad(y_p[0], t0, 1.5, 4.0).0,
+                                focal_bce_loss_and_grad(y_p[1], t1, 1.5, 4.0).0,
+                            )
+                        };
                         val_loss_sum += (l0 + l1) as f64;
                         val_loss_cnt += 2;
 
@@ -1994,7 +3286,7 @@ impl SegFinetuneSession {
                     &valid_200,
                     t_lo_sec + 0.0025,
                     0.005,
-                    PEAK_TH,
+                    peak_th,
                     0.015,
                 );
                 let gts: Vec<f64> = s
@@ -2019,22 +3311,42 @@ impl SegFinetuneSession {
                 let mut probs_100 = vec![0.0f32; n_f];
                 let mut valid_100 = vec![false; n_f];
                 for (local_t, t) in (lo..hi).enumerate() {
-                    fill_conv_k3_patch(&s.trunk, s.num_frames, s.trunk_dim, t, 0.0, None, &mut patch);
-                    conv_k3_head_forward_frame(
-                        &patch,
+                    let v = s.valid_mask[t];
+                    let need_eval = v
+                        || (t > lo && s.valid_mask[t - 1])
+                        || (t + 1 < hi && s.valid_mask[t + 1]);
+                    if !need_eval {
+                        continue;
+                    }
+                    fill_conv_patch(
+                        &s.trunk,
+                        s.num_frames,
+                        s.trunk_dim,
+                        k_s,
+                        t,
+                        0.0,
+                        None,
+                        &mut patch[..k_s * c_in],
+                    );
+                    conv_head_forward_frame(
+                        &patch[..k_s * c_in],
                         &heads.head_syl_0,
                         &heads.head_syl_1,
+                        self.syl_act,
                         &mut z_s,
                         &mut h_s,
                         &mut y_s,
                     );
                     let ps = sigmoid_f32(y_s[0]);
                     probs_100[local_t] = ps;
-                    let v = s.valid_mask[t];
                     valid_100[local_t] = v;
                     if v {
                         let ts = s.syl_targets[t];
-                        let (ls, _) = focal_bce_loss_and_grad(y_s[0], ts, 1.5, 6.0);
+                        let ls = if is_v3 {
+                            bce_with_logits(y_s[0], ts)
+                        } else {
+                            focal_bce_loss_and_grad(y_s[0], ts, 1.5, 6.0).0
+                        };
                         val_loss_sum += ls as f64;
                         val_loss_cnt += 1;
 
@@ -2051,7 +3363,7 @@ impl SegFinetuneSession {
                     &valid_100,
                     t_lo_sec + 0.005,
                     0.010,
-                    PEAK_TH,
+                    peak_th,
                     0.025,
                 );
                 let gts: Vec<f64> = s
@@ -2082,11 +3394,23 @@ impl SegFinetuneSession {
         let mut score_sum = 0.0f64;
         let mut score_heads = 0usize;
         if self.train_phone_active && phone_gt > 0 {
-            score_sum += f1_percent(phone_tp, phone_pred, phone_gt);
+            let f1 = f1_percent(phone_tp, phone_pred, phone_gt);
+            let head_sc = if is_v3 {
+                0.5 * f1 + 0.5 * r_value_percent(phone_tp, phone_pred, phone_gt)
+            } else {
+                f1
+            };
+            score_sum += head_sc;
             score_heads += 1;
         }
         if self.train_syl_active && syl_gt > 0 {
-            score_sum += f1_percent(syl_tp, syl_pred, syl_gt);
+            let f1 = f1_percent(syl_tp, syl_pred, syl_gt);
+            let head_sc = if is_v3 {
+                0.5 * f1 + 0.5 * r_value_percent(syl_tp, syl_pred, syl_gt)
+            } else {
+                f1
+            };
+            score_sum += head_sc;
             score_heads += 1;
         }
 
@@ -2121,6 +3445,413 @@ impl SegFinetuneSession {
         (score, mean_loss)
     }
 
+    /// Stratified truncation preserving positive boundary frames when `order.len() > cap`.
+    #[allow(dead_code)]
+    fn sample_stratified_order(
+        &mut self,
+        indices: &[(usize, usize)],
+        cap: usize,
+        is_phone: bool,
+    ) -> Vec<(usize, usize)> {
+        if indices.len() <= cap {
+            let mut order = indices.to_vec();
+            self.rng.shuffle(&mut order);
+            return order;
+        }
+        let mut pos = Vec::new();
+        let mut neg = Vec::new();
+        for &(si, t) in indices {
+            let s = &self.samples[si];
+            let is_pos = if is_phone {
+                s.phone_targets[t * 2].max(s.phone_targets[t * 2 + 1]) >= 0.35
+            } else {
+                s.syl_targets[t] >= 0.35
+            };
+            if is_pos {
+                pos.push((si, t));
+            } else {
+                neg.push((si, t));
+            }
+        }
+        self.rng.shuffle(&mut pos);
+        self.rng.shuffle(&mut neg);
+        let max_pos = (cap / 2).max(1);
+        if pos.len() > max_pos {
+            pos.truncate(max_pos);
+        }
+        let rem_neg = cap.saturating_sub(pos.len());
+        if neg.len() > rem_neg {
+            neg.truncate(rem_neg);
+        }
+        let mut combined = pos;
+        combined.extend_from_slice(&neg);
+        self.rng.shuffle(&mut combined);
+        combined
+    }
+
+    /// Fit 2-parameter affine calibration `(a, b)` on validation slices for active Bernoulli channels
+    /// (`pbnd[0..2]` and `sbnd[0]`) and fold directly into `heads` ONLY when validation improves.
+    fn try_affine_calibrate_heads(&self, heads: &SegHeadWeightsF32) -> SegHeadWeightsF32 {
+        if self.val_slices.is_empty() {
+            return heads.clone();
+        }
+        let (base_score, base_loss) = self.evaluate_heads(heads);
+        let mut cal = heads.clone();
+        let c_in = heads.head_phone_0.c_in;
+
+        if self.train_phone_active {
+            let k_p = heads.head_phone_0.kernel;
+            let c_mid = heads.head_phone_0.c_out;
+            let mut patch = vec![0.0f32; k_p * c_in];
+            let mut z_p = vec![0.0f32; c_mid];
+            let mut h_p = vec![0.0f32; c_mid];
+            let mut y_p = vec![0.0f32; heads.head_phone_1.c_out];
+            let mut z0 = Vec::new();
+            let mut t0 = Vec::new();
+            let mut z1 = Vec::new();
+            let mut t1 = Vec::new();
+            for sl in &self.val_slices {
+                let s = &self.samples[sl.sample_idx];
+                if !s.has_phone {
+                    continue;
+                }
+                for t in sl.frame_lo..sl.frame_hi.min(s.num_frames) {
+                    if !s.valid_mask[t] {
+                        continue;
+                    }
+                    fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_p, t, 0.0, None, &mut patch);
+                    conv_head_forward_frame(
+                        &patch,
+                        &heads.head_phone_0,
+                        &heads.head_phone_1,
+                        self.phone_act,
+                        &mut z_p,
+                        &mut h_p,
+                        &mut y_p,
+                    );
+                    z0.push(y_p[0]);
+                    t0.push(s.phone_targets[t * 2]);
+                    z1.push(y_p[1]);
+                    t1.push(s.phone_targets[t * 2 + 1]);
+                }
+            }
+            for (sub, (zs, ts)) in [(z0, t0), (z1, t1)].into_iter().enumerate() {
+                let (a, b) = fit_affine_2param_calib(&zs, &ts);
+                let row = &mut cal.head_phone_1.weights[sub * c_mid..(sub + 1) * c_mid];
+                for w in row.iter_mut() {
+                    *w *= a;
+                }
+                cal.head_phone_1.biases[sub] = cal.head_phone_1.biases[sub] * a + b;
+            }
+        }
+
+        if self.train_syl_active {
+            let k_s = heads.head_syl_0.kernel;
+            let c_mid = heads.head_syl_0.c_out;
+            let mut patch = vec![0.0f32; k_s * c_in];
+            let mut z_s = vec![0.0f32; c_mid];
+            let mut h_s = vec![0.0f32; c_mid];
+            let mut y_s = vec![0.0f32; heads.head_syl_1.c_out];
+            let mut zs = Vec::new();
+            let mut ts = Vec::new();
+            for sl in &self.val_slices {
+                let s = &self.samples[sl.sample_idx];
+                if !s.has_syl {
+                    continue;
+                }
+                for t in sl.frame_lo..sl.frame_hi.min(s.num_frames) {
+                    if !s.valid_mask[t] {
+                        continue;
+                    }
+                    fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_s, t, 0.0, None, &mut patch);
+                    conv_head_forward_frame(
+                        &patch,
+                        &heads.head_syl_0,
+                        &heads.head_syl_1,
+                        self.syl_act,
+                        &mut z_s,
+                        &mut h_s,
+                        &mut y_s,
+                    );
+                    zs.push(y_s[0]);
+                    ts.push(s.syl_targets[t]);
+                }
+            }
+            let (a, b) = fit_affine_2param_calib(&zs, &ts);
+            let row = &mut cal.head_syl_1.weights[0..c_mid];
+            for w in row.iter_mut() {
+                *w *= a;
+            }
+            cal.head_syl_1.biases[0] = cal.head_syl_1.biases[0] * a + b;
+        }
+
+        let (cal_score, cal_loss) = self.evaluate_heads(&cal);
+        if cal.all_finite()
+            && (cal_score > base_score + 0.15
+                || ((cal_score - base_score).abs() <= 1e-6 && cal_loss < base_loss - 1e-3))
+        {
+            cal
+        } else {
+            heads.clone()
+        }
+    }
+
+    /// Uniform random subsample of positions `0..len` preserving exact positive/negative class priors.
+    fn sample_uniform_positions(&mut self, len: usize, cap: usize) -> Vec<usize> {
+        let mut pos: Vec<usize> = (0..len).collect();
+        self.rng.shuffle(&mut pos);
+        if pos.len() > cap {
+            pos.truncate(cap);
+        }
+        pos
+    }
+
+    /// Execute Tier-1 Closed-Form Prior-Anchored Weighted Logistic IRLS + Cholesky `LL^T`
+    /// (`<100 ms` WASM / `<25 ms` native). Strictly isolates Bernoulli boundary rows (`pbnd[0..2]`
+    /// and `sbnd[0]`), freezing all v3 regression/burst/conf rows (`pbnd_dt`, `conf`, `burst`, `sbnd_dt`)!
+    fn step_tier1_fast_irls(&mut self) -> f32 {
+        let is_v3 = self.base_net.is_v3();
+        let lam_base: f64 = if is_v3 {
+            match self.config.intensity {
+                FinetuneIntensity::Conservative => 55.0,
+                FinetuneIntensity::Balanced => 28.0,
+                FinetuneIntensity::Thorough => 12.0,
+            }
+        } else {
+            match self.config.intensity {
+                FinetuneIntensity::Conservative => 8.0,
+                FinetuneIntensity::Balanced => 3.5,
+                FinetuneIntensity::Thorough => 1.5,
+            }
+        };
+        let pos_w_phone: f64 = if is_v3 { 1.35 } else { 1.5 };
+        let pos_w_syl: f64 = if is_v3 { 1.35 } else { 1.8 };
+        let c_in = self.init_heads.head_phone_0.c_in;
+        let mut loss_sum = 0.0f64;
+        let mut loss_cnt = 0usize;
+
+        if self.train_phone_active {
+            let pos = self.sample_uniform_positions(self.train_phone_indices.len(), 1_000);
+            let k_p = self.init_heads.head_phone_0.kernel;
+            let c_mid = self.init_heads.head_phone_0.c_out;
+            let mut patch = vec![0.0f32; k_p * c_in];
+            let mut z_mid = vec![0.0f32; c_mid];
+            let mut h_mid = vec![0.0f32; c_mid];
+            let mut y_dummy = vec![0.0f32; self.init_heads.head_phone_1.c_out];
+
+            let mut feats = Vec::with_capacity(pos.len() * c_mid);
+            let mut tgt0 = Vec::with_capacity(pos.len());
+            let mut tgt1 = Vec::with_capacity(pos.len());
+            for &idx in &pos {
+                let (s_idx, t) = self.train_phone_indices[idx];
+                let s = &self.samples[s_idx];
+                fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_p, t, 0.0, None, &mut patch);
+                conv_head_forward_frame(
+                    &patch,
+                    &self.init_heads.head_phone_0,
+                    &self.init_heads.head_phone_1,
+                    self.phone_act,
+                    &mut z_mid,
+                    &mut h_mid,
+                    &mut y_dummy,
+                );
+                feats.extend_from_slice(&h_mid);
+                tgt0.push(s.phone_targets[t * 2]);
+                tgt1.push(s.phone_targets[t * 2 + 1]);
+            }
+
+            let dim_scale = (c_mid as f64 / 64.0).max(0.5);
+            let lam_w = lam_base * dim_scale * ((pos.len() as f64) / 800.0).clamp(0.5, 2.0);
+            let lam_b = lam_w * 0.20;
+            for (sub, tgts) in [tgt0, tgt1].into_iter().enumerate() {
+                let w0 = &self.init_heads.head_phone_1.weights[sub * c_mid..(sub + 1) * c_mid];
+                let b0 = self.init_heads.head_phone_1.biases[sub];
+                let (w_new, b_new) = solve_anchored_logistic_irls(
+                    &feats,
+                    pos.len(),
+                    c_mid,
+                    &tgts,
+                    w0,
+                    b0,
+                    pos_w_phone,
+                    lam_w,
+                    lam_b,
+                    3,
+                );
+                self.cur_heads.head_phone_1.weights[sub * c_mid..(sub + 1) * c_mid]
+                    .copy_from_slice(&w_new);
+                self.cur_heads.head_phone_1.biases[sub] = b_new;
+
+                for (i, &yt) in tgts.iter().enumerate() {
+                    let h = &feats[i * c_mid..(i + 1) * c_mid];
+                    let z = dot_f32_unrolled(h, &w_new) + b_new;
+                    loss_sum += bce_with_logits(z, yt) as f64;
+                    loss_cnt += 1;
+                }
+            }
+        }
+
+        if self.train_syl_active {
+            let pos = self.sample_uniform_positions(self.train_syl_indices.len(), 1_000);
+            let k_s = self.init_heads.head_syl_0.kernel;
+            let c_mid = self.init_heads.head_syl_0.c_out;
+            let mut patch = vec![0.0f32; k_s * c_in];
+            let mut z_mid = vec![0.0f32; c_mid];
+            let mut h_mid = vec![0.0f32; c_mid];
+            let mut y_dummy = vec![0.0f32; self.init_heads.head_syl_1.c_out];
+
+            let mut feats = Vec::with_capacity(pos.len() * c_mid);
+            let mut tgts = Vec::with_capacity(pos.len());
+            for &idx in &pos {
+                let (s_idx, t) = self.train_syl_indices[idx];
+                let s = &self.samples[s_idx];
+                fill_conv_patch(&s.trunk, s.num_frames, s.trunk_dim, k_s, t, 0.0, None, &mut patch);
+                conv_head_forward_frame(
+                    &patch,
+                    &self.init_heads.head_syl_0,
+                    &self.init_heads.head_syl_1,
+                    self.syl_act,
+                    &mut z_mid,
+                    &mut h_mid,
+                    &mut y_dummy,
+                );
+                feats.extend_from_slice(&h_mid);
+                tgts.push(s.syl_targets[t]);
+            }
+
+            let dim_scale = (c_mid as f64 / 64.0).max(0.5);
+            let lam_w = lam_base * dim_scale * ((pos.len() as f64) / 800.0).clamp(0.5, 2.0);
+            let lam_b = lam_w * 0.20;
+            let w0 = &self.init_heads.head_syl_1.weights[0..c_mid];
+            let b0 = self.init_heads.head_syl_1.biases[0];
+            let (w_new, b_new) = solve_anchored_logistic_irls(
+                &feats,
+                pos.len(),
+                c_mid,
+                &tgts,
+                w0,
+                b0,
+                pos_w_syl,
+                lam_w,
+                lam_b,
+                3,
+            );
+            self.cur_heads.head_syl_1.weights[0..c_mid].copy_from_slice(&w_new);
+            self.cur_heads.head_syl_1.biases[0] = b_new;
+
+            for (i, &yt) in tgts.iter().enumerate() {
+                let h = &feats[i * c_mid..(i + 1) * c_mid];
+                let z = dot_f32_unrolled(h, &w_new) + b_new;
+                loss_sum += bce_with_logits(z, yt) as f64;
+                loss_cnt += 1;
+            }
+        }
+
+        // 2-parameter affine (a, b) calibration folded directly into output head weights/biases
+        self.cur_heads = self.try_affine_calibrate_heads(&self.cur_heads);
+
+        if loss_cnt > 0 {
+            (loss_sum / (loss_cnt as f64)) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Optional lightweight linear update on `head_manner_1` row `0` (`SIL` logit) when
+    /// `train_manner_active == true`, fixing fieldwork silence over-gating in `hybrid.rs`.
+    fn step_manner_sil_linear(&mut self, lr: f32) {
+        if !self.train_manner_active {
+            return;
+        }
+        let c_in = self.init_heads.head_manner_0.c_in;
+        let c_mid = self.init_heads.head_manner_0.c_out;
+        let mut z_m = vec![0.0f32; c_mid];
+        let mut h_m = vec![0.0f32; c_mid];
+        let mut y_m = vec![0.0f32; self.init_heads.head_manner_1.c_out];
+        let mut g_m1 = LayerGrads::zeros_like(&self.cur_heads.head_manner_1);
+
+        let mut indices: Vec<(usize, usize)> = Vec::new();
+        let mut n_sil = 0usize;
+        let mut n_speech = 0usize;
+        for (si, s) in self.samples.iter().enumerate() {
+            if !s.has_speech_spans {
+                continue;
+            }
+            for t in (0..s.num_frames).step_by(2) {
+                if s.valid_mask[t] {
+                    indices.push((si, t));
+                    if s.speech_target[t] < 0.5 {
+                        n_sil += 1;
+                    } else {
+                        n_speech += 1;
+                    }
+                }
+            }
+        }
+        if indices.len() < 16 || n_sil < 4 || n_speech < 4 {
+            return;
+        }
+        let sil_pos_w = ((n_speech as f32) / (n_sil as f32)).clamp(1.0, 4.0);
+        self.rng.shuffle(&mut indices);
+        if indices.len() > 2_048 {
+            indices.truncate(2_048);
+        }
+
+        for batch in indices.chunks(256) {
+            g_m1.zero_out();
+            let inv_b = 1.0 / (batch.len() as f32);
+            for &(si, t) in batch {
+                let s = &self.samples[si];
+                let x = &s.trunk[t * c_in..(t + 1) * c_in];
+                conv_head_forward_frame(
+                    x,
+                    &self.init_heads.head_manner_0,
+                    &self.cur_heads.head_manner_1,
+                    self.manner_act,
+                    &mut z_m,
+                    &mut h_m,
+                    &mut y_m,
+                );
+                // Row 0 is MANNER_SIL under multi-class manner softmax (8 classes on v3, 6 on v2):
+                // P(SIL) = exp(y_m[0]) / sum_{c=0..n_manner} exp(y_m[c])
+                // Exact gradient of binary NLL(P(SIL), target_sil) w.r.t. y_m[0] is (P(SIL) - target_sil).
+                let n_manner = if self.base_net.is_v3() {
+                    y_m.len().min(8)
+                } else {
+                    y_m.len().min(6)
+                };
+                let mut max_l = f32::NEG_INFINITY;
+                for &v in &y_m[..n_manner] {
+                    if v > max_l {
+                        max_l = v;
+                    }
+                }
+                let mut sum_e = 0.0f32;
+                for &v in &y_m[..n_manner] {
+                    sum_e += (v - max_l).exp();
+                }
+                let p_sil = if sum_e > 0.0 && sum_e.is_finite() {
+                    ((y_m[0] - max_l).exp() / sum_e).clamp(1e-6, 1.0 - 1e-6)
+                } else {
+                    0.5
+                };
+                let target_sil = 1.0 - s.speech_target[t];
+                let w_bal = if target_sil > 0.5 { sil_pos_w } else { 1.0 };
+                let g_sil = w_bal * (p_sil - target_sil);
+                let dy0 = g_sil * inv_b;
+                g_m1.db[0] += dy0;
+                axpy_f32_unrolled(&mut g_m1.dw[0..c_mid], &h_m, dy0);
+            }
+            self.adam_m1.apply_step(
+                &mut self.cur_heads.head_manner_1,
+                Some(&self.init_heads.head_manner_1),
+                &g_m1,
+                lr * 0.8,
+                self.l2_anchor * 1.5,
+            );
+        }
+    }
+
     /// Execute a single fine-tuning epoch across all active head(s), returning progress metrics.
     pub fn step_epoch(&mut self) -> Result<EpochStepMetrics, String> {
         if !self.prepared {
@@ -2138,196 +3869,540 @@ impl SegFinetuneSession {
             });
         }
 
-        const BATCH_SIZE: usize = 256;
-        const MAX_FRAMES_PER_EPOCH: usize = 12_000;
-        const JITTER_AMP: f32 = 0.015;
-        const FOCAL_GAMMA: f32 = 1.5;
-        const KD_LAMBDA: f32 = 0.25;
-        const GRAD_CLIP: f32 = 5.0;
+        let train_loss = if self.mode == SegFinetuneMode::FastIrls {
+            self.step_tier1_fast_irls()
+        } else {
+            const BATCH_SIZE: usize = 256;
+            const JITTER_AMP: f32 = 0.015;
+            const DICE_WEIGHT: f32 = 0.25;
+            const KD_FROZEN_CH_LAMBDA: f32 = 0.15;
+            const GRAD_CLIP: f32 = 5.0;
 
-        let lr = scheduled_lr(self.base_lr, self.current_epoch, self.total_epochs);
-        let mut loss_sum = 0.0f64;
-        let mut loss_cnt = 0usize;
+            let is_v3 = self.base_net.is_v3();
+            let focal_gamma: f32 = if is_v3 { 1.0 } else { 1.5 };
+            let phone_pos_w: f32 = if is_v3 { 1.15 } else { 4.0 };
+            let syl_pos_w: f32 = if is_v3 { 1.15 } else { 6.0 };
+            let kd_neg_lambda: f32 = if is_v3 { 0.18 } else { 0.20 };
+            let max_frames_per_epoch: usize = if self.mode == SegFinetuneMode::FilmLora {
+                2_500
+            } else {
+                12_000
+            };
 
-        let c_in = self.cur_heads.head_phone_0.c_in;
-        let mut patch = vec![0.0f32; 3 * c_in];
+            let lr = scheduled_lr(self.base_lr, self.current_epoch, self.total_epochs);
+            let mut loss_sum = 0.0f64;
+            let mut loss_cnt = 0usize;
+            let c_in = self.cur_heads.head_phone_0.c_in;
 
-        // 1. Train Phone Head (decoupled)
-        if self.train_phone_active {
-            let mut order = self.train_phone_indices.clone();
-            self.rng.shuffle(&mut order);
-            if order.len() > MAX_FRAMES_PER_EPOCH {
-                order.truncate(MAX_FRAMES_PER_EPOCH);
+            // 1. Train Phone Head (Tier-2 Hidden-FiLM+LoRA OR FullHead, with Soft-Dice + positive-masked KD + v3 frozen-ch KD)
+            if self.train_phone_active {
+                let k_p = self.init_heads.head_phone_0.kernel;
+                let row0 = k_p * c_in;
+                let c_mid = self.cur_heads.head_phone_0.c_out;
+                let c_out = self.cur_heads.head_phone_1.c_out;
+                let use_film = self.mode == SegFinetuneMode::FilmLora && self.phone_adapter.is_some();
+
+                let pos_order =
+                    self.sample_uniform_positions(self.train_phone_indices.len(), max_frames_per_epoch);
+
+                let mut g0 = LayerGrads::zeros_like(&self.cur_heads.head_phone_0);
+                let mut g1 = LayerGrads::zeros_like(&self.cur_heads.head_phone_1);
+                let mut dh_scratch = vec![0.0f32; c_mid];
+
+                let rank = self.phone_adapter.as_ref().map_or(0, |a| a.rank);
+                let mut g_gamma = vec![0.0f32; c_mid];
+                let mut g_a = vec![0.0f32; rank * row0];
+                let mut g_b = vec![0.0f32; c_mid * rank];
+                let mut g_db0 = vec![0.0f32; c_mid];
+                let mut du_scratch = vec![0.0f32; rank];
+
+                let mut b_raw_patches = Vec::with_capacity(BATCH_SIZE * row0);
+                let mut b_z0_noisy = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_u_lora = Vec::with_capacity(BATCH_SIZE * rank.max(1));
+                let mut b_z_mid = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_h_mid = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_y = Vec::with_capacity(BATCH_SIZE * c_out);
+                let mut dice_logits = Vec::with_capacity(BATCH_SIZE * 2);
+                let mut dice_targets = Vec::with_capacity(BATCH_SIZE * 2);
+                let mut dice_valid = Vec::with_capacity(BATCH_SIZE * 2);
+                let mut dice_grads = Vec::with_capacity(BATCH_SIZE * 2);
+                let mut dy = vec![0.0f32; c_out];
+
+                for batch in pos_order.chunks(BATCH_SIZE) {
+                    let bn = batch.len();
+                    g0.zero_out();
+                    g1.zero_out();
+                    if use_film {
+                        g_gamma.fill(0.0);
+                        g_a.fill(0.0);
+                        g_b.fill(0.0);
+                        g_db0.fill(0.0);
+                    }
+
+                    b_raw_patches.resize(bn * row0, 0.0);
+                    b_z0_noisy.resize(bn * c_mid, 0.0);
+                    b_u_lora.resize(bn * rank.max(1), 0.0);
+                    b_z_mid.resize(bn * c_mid, 0.0);
+                    b_h_mid.resize(bn * c_mid, 0.0);
+                    b_y.resize(bn * c_out, 0.0);
+                    dice_logits.clear();
+                    dice_targets.clear();
+                    dice_valid.clear();
+
+                    for (bi, &idx) in batch.iter().enumerate() {
+                        let (s_idx, t) = self.train_phone_indices[idx];
+                        let s = &self.samples[s_idx];
+                        let raw_p = &mut b_raw_patches[bi * row0..(bi + 1) * row0];
+                        if use_film {
+                            fill_conv_patch(
+                                &s.trunk,
+                                s.num_frames,
+                                s.trunk_dim,
+                                k_p,
+                                t,
+                                0.0,
+                                None,
+                                raw_p,
+                            );
+                            let z0_src = &self.cached_train_phone_z0[idx * c_mid..(idx + 1) * c_mid];
+                            let z0_dst = &mut b_z0_noisy[bi * c_mid..(bi + 1) * c_mid];
+                            for o in 0..c_mid {
+                                z0_dst[o] = z0_src[o] + self.rng.next_signed_f32() * JITTER_AMP;
+                            }
+                            let ad = self.phone_adapter.as_ref().unwrap();
+                            ad.forward_frame_cached(
+                                raw_p,
+                                z0_dst,
+                                &self.cur_heads.head_phone_1,
+                                self.phone_act,
+                                &mut b_u_lora[bi * rank..(bi + 1) * rank],
+                                &mut b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_y[bi * c_out..(bi + 1) * c_out],
+                            );
+                        } else {
+                            fill_conv_patch(
+                                &s.trunk,
+                                s.num_frames,
+                                s.trunk_dim,
+                                k_p,
+                                t,
+                                JITTER_AMP,
+                                Some(&mut self.rng),
+                                raw_p,
+                            );
+                            conv_head_forward_frame(
+                                raw_p,
+                                &self.cur_heads.head_phone_0,
+                                &self.cur_heads.head_phone_1,
+                                self.phone_act,
+                                &mut b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_y[bi * c_out..(bi + 1) * c_out],
+                            );
+                        }
+                        for sub in 0..2 {
+                            dice_logits.push(b_y[bi * c_out + sub]);
+                            dice_targets.push(s.phone_targets[t * 2 + sub]);
+                            dice_valid.push(true);
+                        }
+                    }
+
+                    dice_grads.clear();
+                    dice_grads.resize(bn * 2, 0.0);
+                    let d_loss = soft_dice_loss_and_grads(
+                        &dice_logits,
+                        &dice_targets,
+                        &dice_valid,
+                        &mut dice_grads,
+                        DICE_WEIGHT,
+                    );
+                    if d_loss.is_finite() {
+                        loss_sum += (d_loss as f64) * ((bn * 2) as f64);
+                    }
+
+                    let inv_b = 1.0 / ((bn * 2) as f32);
+                    for (bi, &idx) in batch.iter().enumerate() {
+                        let (s_idx, t) = self.train_phone_indices[idx];
+                        let s = &self.samples[s_idx];
+                        let y_row = &b_y[bi * c_out..(bi + 1) * c_out];
+                        dy.fill(0.0);
+
+                        for sub in 0..2 {
+                            let target = s.phone_targets[t * 2 + sub];
+                            let (l_sup, g_sup) =
+                                focal_bce_loss_and_grad(y_row[sub], target, focal_gamma, phone_pos_w);
+                            // Zero KD on user-annotated positive boundaries (`target >= 0.45`)!
+                            let (l_kd, g_kd) = if target >= 0.45 {
+                                (0.0, 0.0)
+                            } else {
+                                let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + sub]);
+                                let (lk, gk) = bce_with_logits_and_grad(y_row[sub], teacher_p);
+                                (kd_neg_lambda * lk, kd_neg_lambda * gk)
+                            };
+                            let term = (l_sup + l_kd) as f64;
+                            if term.is_finite() {
+                                loss_sum += term;
+                                loss_cnt += 1;
+                            }
+                            dy[sub] = (g_sup + g_kd) * inv_b + dice_grads[bi * 2 + sub];
+                        }
+
+                        // v3 frozen channels [2..7]: anchor `pbnd_dt[2..4]`, `conf[4]`, `burst[5..7]`
+                        // with 0.15x KD so `head_phone_0` FiLM/LoRA updates never drift calibration (`#13` §3.6)
+                        if c_out > 2 {
+                            let t_full = &s.teacher_phone_full[t * c_out..(t + 1) * c_out];
+                            for ch in 2..c_out {
+                                if ch == 2 || ch == 3 {
+                                    // Bounded tanh offset regression: MSE on tanh(z)
+                                    let th_s = y_row[ch].tanh();
+                                    let th_t = t_full[ch].tanh();
+                                    let g_dt = (th_s - th_t) * (1.0 - th_s * th_s);
+                                    dy[ch] = KD_FROZEN_CH_LAMBDA * g_dt * inv_b;
+                                } else {
+                                    let tp = sigmoid_f32(t_full[ch]);
+                                    let (_, g_k) = bce_with_logits_and_grad(y_row[ch], tp);
+                                    dy[ch] = KD_FROZEN_CH_LAMBDA * g_k * inv_b;
+                                }
+                            }
+                        }
+
+                        if use_film {
+                            let ad = self.phone_adapter.as_ref().unwrap();
+                            ad.backward_frame_cached(
+                                &b_raw_patches[bi * row0..(bi + 1) * row0],
+                                &b_z0_noisy[bi * c_mid..(bi + 1) * c_mid],
+                                &b_u_lora[bi * rank..(bi + 1) * rank],
+                                &self.cur_heads.head_phone_1,
+                                self.phone_act,
+                                &b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &dy,
+                                &mut g_gamma,
+                                &mut g_a,
+                                &mut g_b,
+                                &mut g_db0,
+                                &mut g1,
+                                &mut dh_scratch,
+                                &mut du_scratch,
+                            );
+                        } else {
+                            conv_head_backward_frame(
+                                &b_raw_patches[bi * row0..(bi + 1) * row0],
+                                &self.cur_heads.head_phone_1,
+                                self.phone_act,
+                                &b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &dy,
+                                &mut g0,
+                                &mut g1,
+                                &mut dh_scratch,
+                            );
+                        }
+                    }
+
+                    // On v3, freeze `head_phone_1` rows [2..7] directly in gradient buffer
+                    if c_out > 2 {
+                        for ch in 2..c_out {
+                            g1.db[ch] = 0.0;
+                            g1.dw[ch * c_mid..(ch + 1) * c_mid].fill(0.0);
+                        }
+                    }
+
+                    if use_film {
+                        let ad = self.phone_adapter.as_mut().unwrap();
+                        if ad.step_adam(
+                            &mut g_gamma,
+                            &mut g_a,
+                            &mut g_b,
+                            &mut g_db0,
+                            &mut g1,
+                            GRAD_CLIP,
+                            lr,
+                            self.l2_anchor,
+                        ) {
+                            self.adam_p1.apply_step(
+                                &mut self.cur_heads.head_phone_1,
+                                Some(&self.init_heads.head_phone_1),
+                                &g1,
+                                lr,
+                                self.l2_anchor,
+                            );
+                        }
+                    } else if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
+                        self.adam_p0.apply_step(
+                            &mut self.cur_heads.head_phone_0,
+                            Some(&self.init_heads.head_phone_0),
+                            &g0,
+                            lr,
+                            self.l2_anchor,
+                        );
+                        self.adam_p1.apply_step(
+                            &mut self.cur_heads.head_phone_1,
+                            Some(&self.init_heads.head_phone_1),
+                            &g1,
+                            lr,
+                            self.l2_anchor,
+                        );
+                    }
+                }
+
+                if let Some(ref ad) = self.phone_adapter {
+                    self.cur_heads.head_phone_0 = ad.merge_into_layer(&self.init_heads.head_phone_0);
+                }
             }
 
-            let c_mid = self.cur_heads.head_phone_0.c_out;
-            let mut g0 = LayerGrads::zeros_like(&self.cur_heads.head_phone_0);
-            let mut g1 = LayerGrads::zeros_like(&self.cur_heads.head_phone_1);
-            let mut z_mid = vec![0.0f32; c_mid];
-            let mut h_mid = vec![0.0f32; c_mid];
-            let mut dh_scratch = vec![0.0f32; c_mid];
-            let mut y = [0.0f32; 2];
-            let mut dy = [0.0f32; 2];
+            // 2. Train Syllable Head (Tier-2 Hidden-FiLM+LoRA OR FullHead, decoupled)
+            if self.train_syl_active {
+                let k_s = self.init_heads.head_syl_0.kernel;
+                let row0 = k_s * c_in;
+                let c_mid = self.cur_heads.head_syl_0.c_out;
+                let c_out = self.cur_heads.head_syl_1.c_out;
+                let use_film = self.mode == SegFinetuneMode::FilmLora && self.syl_adapter.is_some();
 
-            for batch in order.chunks(BATCH_SIZE) {
-                g0.zero_out();
-                g1.zero_out();
-                let inv_b = 1.0 / ((batch.len() * 2) as f32);
+                let pos_order =
+                    self.sample_uniform_positions(self.train_syl_indices.len(), max_frames_per_epoch);
 
-                for &(s_idx, t) in batch {
-                    let s = &self.samples[s_idx];
-                    fill_conv_k3_patch(
-                        &s.trunk,
-                        s.num_frames,
-                        s.trunk_dim,
-                        t,
-                        JITTER_AMP,
-                        Some(&mut self.rng),
-                        &mut patch,
+                let mut g0 = LayerGrads::zeros_like(&self.cur_heads.head_syl_0);
+                let mut g1 = LayerGrads::zeros_like(&self.cur_heads.head_syl_1);
+                let mut dh_scratch = vec![0.0f32; c_mid];
+
+                let rank = self.syl_adapter.as_ref().map_or(0, |a| a.rank);
+                let mut g_gamma = vec![0.0f32; c_mid];
+                let mut g_a = vec![0.0f32; rank * row0];
+                let mut g_b = vec![0.0f32; c_mid * rank];
+                let mut g_db0 = vec![0.0f32; c_mid];
+                let mut du_scratch = vec![0.0f32; rank];
+
+                let mut b_raw_patches = Vec::with_capacity(BATCH_SIZE * row0);
+                let mut b_z0_noisy = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_u_lora = Vec::with_capacity(BATCH_SIZE * rank.max(1));
+                let mut b_z_mid = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_h_mid = Vec::with_capacity(BATCH_SIZE * c_mid);
+                let mut b_y = Vec::with_capacity(BATCH_SIZE * c_out);
+                let mut dice_logits = Vec::with_capacity(BATCH_SIZE);
+                let mut dice_targets = Vec::with_capacity(BATCH_SIZE);
+                let mut dice_valid = Vec::with_capacity(BATCH_SIZE);
+                let mut dice_grads = Vec::with_capacity(BATCH_SIZE);
+                let mut dy = vec![0.0f32; c_out];
+
+                for batch in pos_order.chunks(BATCH_SIZE) {
+                    let bn = batch.len();
+                    g0.zero_out();
+                    g1.zero_out();
+                    if use_film {
+                        g_gamma.fill(0.0);
+                        g_a.fill(0.0);
+                        g_b.fill(0.0);
+                        g_db0.fill(0.0);
+                    }
+
+                    b_raw_patches.resize(bn * row0, 0.0);
+                    b_z0_noisy.resize(bn * c_mid, 0.0);
+                    b_u_lora.resize(bn * rank.max(1), 0.0);
+                    b_z_mid.resize(bn * c_mid, 0.0);
+                    b_h_mid.resize(bn * c_mid, 0.0);
+                    b_y.resize(bn * c_out, 0.0);
+                    dice_logits.clear();
+                    dice_targets.clear();
+                    dice_valid.clear();
+
+                    for (bi, &idx) in batch.iter().enumerate() {
+                        let (s_idx, t) = self.train_syl_indices[idx];
+                        let s = &self.samples[s_idx];
+                        let raw_p = &mut b_raw_patches[bi * row0..(bi + 1) * row0];
+                        if use_film {
+                            fill_conv_patch(
+                                &s.trunk,
+                                s.num_frames,
+                                s.trunk_dim,
+                                k_s,
+                                t,
+                                0.0,
+                                None,
+                                raw_p,
+                            );
+                            let z0_src = &self.cached_train_syl_z0[idx * c_mid..(idx + 1) * c_mid];
+                            let z0_dst = &mut b_z0_noisy[bi * c_mid..(bi + 1) * c_mid];
+                            for o in 0..c_mid {
+                                z0_dst[o] = z0_src[o] + self.rng.next_signed_f32() * JITTER_AMP;
+                            }
+                            let ad = self.syl_adapter.as_ref().unwrap();
+                            ad.forward_frame_cached(
+                                raw_p,
+                                z0_dst,
+                                &self.cur_heads.head_syl_1,
+                                self.syl_act,
+                                &mut b_u_lora[bi * rank..(bi + 1) * rank],
+                                &mut b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_y[bi * c_out..(bi + 1) * c_out],
+                            );
+                        } else {
+                            fill_conv_patch(
+                                &s.trunk,
+                                s.num_frames,
+                                s.trunk_dim,
+                                k_s,
+                                t,
+                                JITTER_AMP,
+                                Some(&mut self.rng),
+                                raw_p,
+                            );
+                            conv_head_forward_frame(
+                                raw_p,
+                                &self.cur_heads.head_syl_0,
+                                &self.cur_heads.head_syl_1,
+                                self.syl_act,
+                                &mut b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &mut b_y[bi * c_out..(bi + 1) * c_out],
+                            );
+                        }
+                        dice_logits.push(b_y[bi * c_out]);
+                        dice_targets.push(s.syl_targets[t]);
+                        dice_valid.push(true);
+                    }
+
+                    dice_grads.clear();
+                    dice_grads.resize(bn, 0.0);
+                    let d_loss = soft_dice_loss_and_grads(
+                        &dice_logits,
+                        &dice_targets,
+                        &dice_valid,
+                        &mut dice_grads,
+                        DICE_WEIGHT,
                     );
-                    conv_k3_head_forward_frame(
-                        &patch,
-                        &self.cur_heads.head_phone_0,
-                        &self.cur_heads.head_phone_1,
-                        &mut z_mid,
-                        &mut h_mid,
-                        &mut y,
-                    );
+                    if d_loss.is_finite() {
+                        loss_sum += (d_loss as f64) * (bn as f64);
+                    }
 
-                    for sub in 0..2 {
-                        let target = s.phone_targets[t * 2 + sub];
-                        let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + sub]);
-                        let (l_sup, g_sup) = focal_bce_loss_and_grad(y[sub], target, FOCAL_GAMMA, 4.0);
-                        let (l_kd, g_kd) = bce_with_logits_and_grad(y[sub], teacher_p);
-                        let term = (l_sup + KD_LAMBDA * l_kd) as f64;
+                    let inv_b = 1.0 / (bn as f32);
+                    for (bi, &idx) in batch.iter().enumerate() {
+                        let (s_idx, t) = self.train_syl_indices[idx];
+                        let s = &self.samples[s_idx];
+                        let y_row = &b_y[bi * c_out..(bi + 1) * c_out];
+                        dy.fill(0.0);
+
+                        let target = s.syl_targets[t];
+                        let (l_sup, g_sup) =
+                            focal_bce_loss_and_grad(y_row[0], target, focal_gamma, syl_pos_w);
+                        let (l_kd, g_kd) = if target >= 0.45 {
+                            (0.0, 0.0)
+                        } else {
+                            let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + 2]);
+                            let (lk, gk) = bce_with_logits_and_grad(y_row[0], teacher_p);
+                            (kd_neg_lambda * lk, kd_neg_lambda * gk)
+                        };
+                        let term = (l_sup + l_kd) as f64;
                         if term.is_finite() {
                             loss_sum += term;
                             loss_cnt += 1;
                         }
-                        dy[sub] = (g_sup + KD_LAMBDA * g_kd) * inv_b;
+                        dy[0] = (g_sup + g_kd) * inv_b + dice_grads[bi];
+
+                        // Protect v3 `sbnd_dt` channel (index 1) with 0.15x tanh-MSE KD
+                        if c_out > 1 {
+                            let th_s = y_row[1].tanh();
+                            let th_t = s.teacher_syl_full[t * c_out + 1].tanh();
+                            dy[1] = KD_FROZEN_CH_LAMBDA * (th_s - th_t) * (1.0 - th_s * th_s) * inv_b;
+                        }
+
+                        if use_film {
+                            let ad = self.syl_adapter.as_ref().unwrap();
+                            ad.backward_frame_cached(
+                                &b_raw_patches[bi * row0..(bi + 1) * row0],
+                                &b_z0_noisy[bi * c_mid..(bi + 1) * c_mid],
+                                &b_u_lora[bi * rank..(bi + 1) * rank],
+                                &self.cur_heads.head_syl_1,
+                                self.syl_act,
+                                &b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &dy,
+                                &mut g_gamma,
+                                &mut g_a,
+                                &mut g_b,
+                                &mut g_db0,
+                                &mut g1,
+                                &mut dh_scratch,
+                                &mut du_scratch,
+                            );
+                        } else {
+                            conv_head_backward_frame(
+                                &b_raw_patches[bi * row0..(bi + 1) * row0],
+                                &self.cur_heads.head_syl_1,
+                                self.syl_act,
+                                &b_z_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &b_h_mid[bi * c_mid..(bi + 1) * c_mid],
+                                &dy,
+                                &mut g0,
+                                &mut g1,
+                                &mut dh_scratch,
+                            );
+                        }
                     }
 
-                    conv_k3_head_backward_frame(
-                        &patch,
-                        &self.cur_heads.head_phone_1,
-                        &z_mid,
-                        &h_mid,
-                        &dy,
-                        &mut g0,
-                        &mut g1,
-                        &mut dh_scratch,
-                    );
-                }
-
-                if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
-                    self.adam_p0.apply_step(
-                        &mut self.cur_heads.head_phone_0,
-                        Some(&self.init_heads.head_phone_0),
-                        &g0,
-                        lr,
-                        self.l2_anchor,
-                    );
-                    self.adam_p1.apply_step(
-                        &mut self.cur_heads.head_phone_1,
-                        Some(&self.init_heads.head_phone_1),
-                        &g1,
-                        lr,
-                        self.l2_anchor,
-                    );
-                }
-            }
-        }
-
-        // 2. Train Syllable Head (decoupled)
-        if self.train_syl_active {
-            let mut order = self.train_syl_indices.clone();
-            self.rng.shuffle(&mut order);
-            if order.len() > MAX_FRAMES_PER_EPOCH {
-                order.truncate(MAX_FRAMES_PER_EPOCH);
-            }
-
-            let c_mid = self.cur_heads.head_syl_0.c_out;
-            let mut g0 = LayerGrads::zeros_like(&self.cur_heads.head_syl_0);
-            let mut g1 = LayerGrads::zeros_like(&self.cur_heads.head_syl_1);
-            let mut z_mid = vec![0.0f32; c_mid];
-            let mut h_mid = vec![0.0f32; c_mid];
-            let mut dh_scratch = vec![0.0f32; c_mid];
-            let mut y = [0.0f32; 1];
-            let mut dy = [0.0f32; 1];
-
-            for batch in order.chunks(BATCH_SIZE) {
-                g0.zero_out();
-                g1.zero_out();
-                let inv_b = 1.0 / (batch.len() as f32);
-
-                for &(s_idx, t) in batch {
-                    let s = &self.samples[s_idx];
-                    fill_conv_k3_patch(
-                        &s.trunk,
-                        s.num_frames,
-                        s.trunk_dim,
-                        t,
-                        JITTER_AMP,
-                        Some(&mut self.rng),
-                        &mut patch,
-                    );
-                    conv_k3_head_forward_frame(
-                        &patch,
-                        &self.cur_heads.head_syl_0,
-                        &self.cur_heads.head_syl_1,
-                        &mut z_mid,
-                        &mut h_mid,
-                        &mut y,
-                    );
-
-                    let target = s.syl_targets[t];
-                    let teacher_p = sigmoid_f32(s.teacher_logits[t * 3 + 2]);
-                    let (l_sup, g_sup) = focal_bce_loss_and_grad(y[0], target, FOCAL_GAMMA, 6.0);
-                    let (l_kd, g_kd) = bce_with_logits_and_grad(y[0], teacher_p);
-                    let term = (l_sup + KD_LAMBDA * l_kd) as f64;
-                    if term.is_finite() {
-                        loss_sum += term;
-                        loss_cnt += 1;
+                    if c_out > 1 {
+                        g1.db[1] = 0.0;
+                        g1.dw[c_mid..2 * c_mid].fill(0.0);
                     }
-                    dy[0] = (g_sup + KD_LAMBDA * g_kd) * inv_b;
 
-                    conv_k3_head_backward_frame(
-                        &patch,
-                        &self.cur_heads.head_syl_1,
-                        &z_mid,
-                        &h_mid,
-                        &dy,
-                        &mut g0,
-                        &mut g1,
-                        &mut dh_scratch,
-                    );
+                    if use_film {
+                        let ad = self.syl_adapter.as_mut().unwrap();
+                        if ad.step_adam(
+                            &mut g_gamma,
+                            &mut g_a,
+                            &mut g_b,
+                            &mut g_db0,
+                            &mut g1,
+                            GRAD_CLIP,
+                            lr,
+                            self.l2_anchor,
+                        ) {
+                            self.adam_s1.apply_step(
+                                &mut self.cur_heads.head_syl_1,
+                                Some(&self.init_heads.head_syl_1),
+                                &g1,
+                                lr,
+                                self.l2_anchor,
+                            );
+                        }
+                    } else if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
+                        self.adam_s0.apply_step(
+                            &mut self.cur_heads.head_syl_0,
+                            Some(&self.init_heads.head_syl_0),
+                            &g0,
+                            lr,
+                            self.l2_anchor,
+                        );
+                        self.adam_s1.apply_step(
+                            &mut self.cur_heads.head_syl_1,
+                            Some(&self.init_heads.head_syl_1),
+                            &g1,
+                            lr,
+                            self.l2_anchor,
+                        );
+                    }
                 }
 
-                if clip_two_layer_grads(&mut g0, &mut g1, GRAD_CLIP) {
-                    self.adam_s0.apply_step(
-                        &mut self.cur_heads.head_syl_0,
-                        Some(&self.init_heads.head_syl_0),
-                        &g0,
-                        lr,
-                        self.l2_anchor,
-                    );
-                    self.adam_s1.apply_step(
-                        &mut self.cur_heads.head_syl_1,
-                        Some(&self.init_heads.head_syl_1),
-                        &g1,
-                        lr,
-                        self.l2_anchor,
-                    );
+                if let Some(ref ad) = self.syl_adapter {
+                    self.cur_heads.head_syl_0 = ad.merge_into_layer(&self.init_heads.head_syl_0);
                 }
             }
-        }
+
+            // 3. Optional lightweight `head_manner_1` SIL row adaptation when explicitly enabled
+            if self.train_manner_active {
+                self.step_manner_sil_linear(lr);
+            }
+
+            if loss_cnt > 0 {
+                (loss_sum / (loss_cnt as f64)) as f32
+            } else {
+                0.0
+            }
+        };
 
         self.current_epoch += 1;
-        let train_loss = if loss_cnt > 0 {
-            (loss_sum / (loss_cnt as f64)) as f32
-        } else {
-            0.0
-        };
 
         let no_val = self.val_slices.is_empty() || self.val_frames_count == 0;
         let (val_score, val_loss) = if no_val {
@@ -2349,6 +4424,10 @@ impl SegFinetuneSession {
             self.best_val_score = val_score;
             self.best_val_loss = val_loss;
             self.best_heads = self.cur_heads.clone();
+        } else if self.train_manner_active && heads_ok && self.cur_heads.head_manner_1.all_finite() {
+            // `head_manner_1` row 0 (SIL) is decoupled from boundary F1 evaluation; retain its
+            // adapted weights even when phone/syl validation score stays tied at baseline.
+            self.best_heads.head_manner_1 = self.cur_heads.head_manner_1.clone();
         }
 
         Ok(EpochStepMetrics {
@@ -2362,25 +4441,40 @@ impl SegFinetuneSession {
         })
     }
 
-    /// Re-quantize `best_heads` into a valid `.tgnn v2` binary, round-trip verify with
-    /// `SegNetV2::from_bytes`, and compute the honest post-quantization `after_score`.
+    /// Re-quantize `best_heads` into a valid `.tgnn v2` or `.tgnn v3` binary, apply optional
+    /// affine polish, round-trip verify, compute honest post-quantization `after_score`,
+    /// and enforce a **strict rollback guard**: if `after_score < before_score` on validation,
+    /// reject the regressed weights and emit the untouched base model!
     pub fn finish(&self, model_tag: &str) -> Result<FinetuneOutput, String> {
         if !self.prepared {
             return Err("prepare() must be called before finish()".to_string());
         }
         if !self.best_heads.all_finite() {
-            return Err("cannot export SegNetV2: finetuned head weights/biases contain non-finite values".to_string());
+            return Err("cannot export SegNet: finetuned head weights/biases contain non-finite values".to_string());
         }
 
-        let tgnn_bytes = self
-            .base_net
-            .try_clone_with_updated_heads_to_bytes(&self.best_heads, model_tag)
-            .map_err(|e| e.to_string())?;
-        let quantized_net = SegNetV2::from_bytes(&tgnn_bytes).map_err(|e| e.to_string())?;
-        let quantized_heads = quantized_net
-            .extract_head_weights_f32()
-            .map_err(|e| e.to_string())?;
-        let (after_score, _) = self.evaluate_heads(&quantized_heads);
+        // Optional post-training 2-param affine polish (kept only if it improves val score/loss)
+        let polished_heads = if !self.val_slices.is_empty() && self.mode != SegFinetuneMode::FastIrls {
+            self.try_affine_calibrate_heads(&self.best_heads)
+        } else {
+            self.best_heads.clone()
+        };
+
+        let mut tgnn_bytes = self.base_net.export_updated_bytes(&polished_heads, model_tag)?;
+        let quantized_heads = self.base_net.roundtrip_extract_heads(&tgnn_bytes)?;
+        let (mut after_score, _) = self.evaluate_heads(&quantized_heads);
+
+        // Strict post-quantization rollback guard (prevents 30s / 240s PTQ regression!)
+        let has_val = !self.val_slices.is_empty() && self.val_frames_count > 0;
+        if has_val && after_score + 1e-4 < self.before_score {
+            let fallback_bytes = self.base_net.export_updated_bytes(&self.init_heads, model_tag)?;
+            let fallback_heads = self.base_net.roundtrip_extract_heads(&fallback_bytes)?;
+            let (fb_score, _) = self.evaluate_heads(&fallback_heads);
+            if fb_score >= after_score {
+                tgnn_bytes = fallback_bytes;
+                after_score = fb_score;
+            }
+        }
 
         let speech_sec: f64 = self.samples.iter().map(|s| s.speech_sec).sum();
         let boundary_count: usize = self
@@ -2552,6 +4646,13 @@ impl VadFinetuneSession {
 
     pub fn from_active(config: VadFinetuneConfig) -> Result<Self, String> {
         Self::new(crate::nn::try_active_vad2_net()?, config)
+    }
+
+    pub fn from_options(opts: VadFinetuneOptions) -> Result<Self, String> {
+        match opts.base_mode {
+            FinetuneBaseMode::Active => Self::from_active(opts.config),
+            FinetuneBaseMode::Builtin => Self::from_builtin(opts.config),
+        }
     }
 
     pub fn sample_count(&self) -> usize {
@@ -3065,6 +5166,8 @@ impl VadFinetuneSession {
             } else {
                 self.evaluate_heads(&self.init_heads)
             };
+        let speech_sec: f64 = self.samples.iter().map(|s| s.speech_sec).sum();
+
         self.before_score = before_score;
         self.best_val_score = before_score;
         self.best_val_loss = init_val_loss;
@@ -3073,7 +5176,6 @@ impl VadFinetuneSession {
         self.current_epoch = 0;
         self.prepared = true;
 
-        let speech_sec: f64 = self.samples.iter().map(|s| s.speech_sec).sum();
         let boundary_count: usize = self.samples.iter().map(|s| s.span_count * 2).sum();
 
         Ok(PrepareSummary {
@@ -4748,6 +6850,450 @@ mod tests {
         assert!(
             collapsed_vad_score < 50.0 && collapsed_vad_score < vad_init_score,
             "pure-silence VAD val slice must NOT award 100.0 to all-silence collapsed head: collapsed={collapsed_vad_score:.2}, init={vad_init_score:.2}"
+        );
+    }
+
+    fn build_synthetic_seg_v3_for_test() -> Arc<SegNetV3> {
+        use crate::nn::tgnn_v3::{
+            f32_to_f16, pack_tgnn_v3_bytes, LayerDescV3, TgnnHeaderV3, ACT_V3_IDENTITY,
+            ACT_V3_SILU, FLAG_V3_FROM_TRUNK, FLAG_V3_WRITE_HEAD_OUT, OP_V3_CONV_1D, OP_V3_PW_1D,
+            QUANT_V3_FP16_RAW, QUANT_V3_INT8_PER_CH, SEG_V3_ARCH_ID, SEG_V3_IN_DIM,
+            SEG_V3_OUT_DIM, TGNN_VERSION_V3,
+        };
+
+        let mut rng = DetRng::new(0x5E63_0001);
+        let trunk_dim = 16usize;
+        let mut layers: Vec<LayerDescV3> = Vec::new();
+        let mut scales: Vec<f32> = Vec::new();
+        let mut biases: Vec<f32> = Vec::new();
+        let mut weights_blob: Vec<u8> = Vec::new();
+
+        let mut push_layer = |op_kind: u8,
+                              act_kind: u8,
+                              quant_kind: u8,
+                              flags: u8,
+                              in_c: usize,
+                              out_c: usize,
+                              kernel: usize,
+                              aux: u16,
+                              bias_init: f32| {
+            let p_off = scales.len() as u32;
+            let w_off = weights_blob.len() as u32;
+            let n_w = out_c * kernel * in_c;
+            if quant_kind == QUANT_V3_FP16_RAW {
+                for _ in 0..out_c {
+                    scales.push(1.0);
+                    biases.push(bias_init + rng.next_signed_f32() * 0.1);
+                }
+                for _ in 0..n_w {
+                    let v = rng.next_signed_f32() * 0.09;
+                    weights_blob.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+                }
+            } else {
+                for _ in 0..out_c {
+                    scales.push(0.005 + rng.next_signed_f32() * 0.001);
+                    biases.push(bias_init + rng.next_signed_f32() * 0.05);
+                }
+                for _ in 0..n_w {
+                    let q = (rng.next_signed_f32() * 80.0).round().clamp(-127.0, 127.0) as i8;
+                    weights_blob.push(q as u8);
+                }
+            }
+            layers.push(LayerDescV3 {
+                op_kind,
+                act_kind,
+                quant_kind,
+                flags,
+                in_c: in_c as u16,
+                out_c: out_c as u16,
+                kernel: kernel as u16,
+                dilation: 1,
+                stride: 1,
+                aux,
+                weight_offset: w_off,
+                param_offset: p_off,
+            });
+        };
+
+        // 0: trunk stem Conv1d(64 -> 16, k=3, SiLU, FP16)
+        push_layer(OP_V3_CONV_1D, ACT_V3_SILU, QUANT_V3_FP16_RAW, 0, SEG_V3_IN_DIM, trunk_dim, 3, 0, 0.0);
+        // 1-2: phone head Conv1d(16 -> 12, k=5, SiLU, INT8) -> PW(12 -> 7, FP16, aux=0)
+        push_layer(OP_V3_CONV_1D, ACT_V3_SILU, QUANT_V3_INT8_PER_CH, FLAG_V3_FROM_TRUNK, trunk_dim, 12, 5, 0, 0.0);
+        push_layer(OP_V3_PW_1D, ACT_V3_IDENTITY, QUANT_V3_FP16_RAW, FLAG_V3_WRITE_HEAD_OUT, 12, 7, 1, 0, -2.0);
+        // 3-4: syl head Conv1d(16 -> 8, k=5, SiLU, INT8) -> PW(8 -> 2, FP16, aux=7)
+        push_layer(OP_V3_CONV_1D, ACT_V3_SILU, QUANT_V3_INT8_PER_CH, FLAG_V3_FROM_TRUNK, trunk_dim, 8, 5, 0, 0.0);
+        push_layer(OP_V3_PW_1D, ACT_V3_IDENTITY, QUANT_V3_FP16_RAW, FLAG_V3_WRITE_HEAD_OUT, 8, 2, 1, 7, -2.0);
+        // 5-6: phon head PW(16 -> 12, SiLU, INT8) -> PW(12 -> 20, FP16, aux=9)
+        push_layer(OP_V3_PW_1D, ACT_V3_SILU, QUANT_V3_INT8_PER_CH, FLAG_V3_FROM_TRUNK, trunk_dim, 12, 1, 0, 0.0);
+        push_layer(OP_V3_PW_1D, ACT_V3_IDENTITY, QUANT_V3_FP16_RAW, FLAG_V3_WRITE_HEAD_OUT, 12, 20, 1, 9, 0.0);
+
+        let header = TgnnHeaderV3 {
+            version: TGNN_VERSION_V3,
+            arch_id: SEG_V3_ARCH_ID,
+            sample_rate: 16_000,
+            hop_samples: 160,
+            in_dim: SEG_V3_IN_DIM as u16,
+            out_dim: SEG_V3_OUT_DIM as u16,
+            trunk_dim: trunk_dim as u16,
+            num_layers: layers.len() as u16,
+            flags: 0,
+            weight_bytes: weights_blob.len() as u32,
+            channel_count: scales.len() as u32,
+            crc32_ieee: 0,
+            model_tag: "test-seg-v3".to_string(),
+        };
+        let bytes = pack_tgnn_v3_bytes(&header, &layers, &scales, &biases, &weights_blob, "test-seg-v3");
+        Arc::new(SegNetV3::from_bytes(&bytes).expect("parse synthetic SegNetV3"))
+    }
+
+    #[test]
+    fn test_tier1_fast_irls_cholesky_and_affine_calib_v2() {
+        // 1. Direct Cholesky SPD solver numerical accuracy check
+        let a = vec![
+            6.0, 1.5, 0.5, 0.2,
+            1.5, 5.0, 1.0, 0.3,
+            0.5, 1.0, 4.0, 0.8,
+            0.2, 0.3, 0.8, 3.5,
+        ];
+        let x_true = [1.25f64, -0.75, 2.0, -0.5];
+        let mut rhs = [0.0f64; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                rhs[r] += a[r * 4 + c] * x_true[c];
+            }
+        }
+        let x_sol = solve_spd_cholesky_f64(&a, &rhs, 4).expect("Cholesky SPD solve");
+        let max_err = x_sol
+            .iter()
+            .zip(x_true.iter())
+            .map(|(u, v)| (u - v).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-12, "Cholesky residual too large: {max_err:.3e}");
+
+        // 2. End-to-end Tier-1 FastIrls session on builtin SegNetV2
+        let mut sess = SegFinetuneSession::from_builtin(SegFinetuneConfig {
+            intensity: FinetuneIntensity::Balanced,
+            blank_is_silence: true,
+            train_phone: true,
+            train_syl: true,
+        })
+        .expect("init FastIrls SegNetV2")
+        .with_mode(SegFinetuneMode::FastIrls);
+
+        for i in 0..2u64 {
+            let (pcm, spans, pb, sb) = synth_alternating_speech(16_000, 2.4, 0x1A15_0000 + i);
+            sess.add_sample(&pcm, 16_000, &pb, &sb, &spans)
+                .expect("add sample for FastIrls");
+        }
+        let prep = sess.prepare().expect("prepare FastIrls");
+        assert_eq!(prep.total_epochs, 1, "FastIrls must run in a single closed-form step");
+        let step = sess.step_epoch().expect("step FastIrls");
+        assert_eq!(step.epoch, 1);
+        assert!(step.train_loss.is_finite());
+        let res = sess.finish("fast-irls-v2").expect("finish FastIrls");
+        assert!(
+            res.after_score + 1e-4 >= res.before_score,
+            "rollback guard must prevent score regression: before={:.2}, after={:.2}",
+            res.before_score,
+            res.after_score
+        );
+        let reloaded = SegNetV2::from_bytes(&res.tgnn_bytes).expect("reparse FastIrls v2 .tgnn");
+        assert_eq!(reloaded.header.model_tag, "fast-irls-v2");
+    }
+
+    #[test]
+    fn test_tier2_film_lora_exact_merge_and_options_serde() {
+        // 1. Verify FilmLoraAdapter::merge_into_layer matches forward_frame to < 1e-5
+        let mut rng = DetRng::new(0xF11A_108A);
+        let c_in = 16usize;
+        let c_out = 12usize;
+        let y_dim = 7usize;
+        let k = 5usize;
+        let base = LayerWeightsF32 {
+            c_in,
+            c_out,
+            kernel: k,
+            weights: (0..c_out * k * c_in)
+                .map(|_| rng.next_signed_f32() * 0.2)
+                .collect(),
+            biases: (0..c_out).map(|_| rng.next_signed_f32() * 0.1).collect(),
+        };
+        let l1 = LayerWeightsF32 {
+            c_in: c_out,
+            c_out: y_dim,
+            kernel: 1,
+            weights: (0..y_dim * c_out)
+                .map(|_| rng.next_signed_f32() * 0.2)
+                .collect(),
+            biases: (0..y_dim).map(|_| rng.next_signed_f32() * 0.1).collect(),
+        };
+        let mut adapter = FilmLoraAdapter::new(&base, 4, &mut rng);
+        for v in &mut adapter.gamma {
+            *v = 1.0 + rng.next_signed_f32() * 0.15;
+        }
+        for v in &mut adapter.lora_b {
+            *v = rng.next_signed_f32() * 0.08;
+        }
+        for v in &mut adapter.delta_b0 {
+            *v = rng.next_signed_f32() * 0.05;
+        }
+
+        let merged = adapter.merge_into_layer(&base);
+        let t_len = 14usize;
+        let trunk: Vec<f32> = (0..t_len * c_in).map(|_| rng.next_signed_f32()).collect();
+        let mut patch = vec![0.0f32; k * c_in];
+        let mut z0_base = vec![0.0f32; c_out];
+        let mut u_lora = vec![0.0f32; 4];
+        let mut z_a = vec![0.0f32; c_out];
+        let mut h_a = vec![0.0f32; c_out];
+        let mut y_a = vec![0.0f32; y_dim];
+        let mut z_m = vec![0.0f32; c_out];
+        let mut h_m = vec![0.0f32; c_out];
+        let mut y_m = vec![0.0f32; y_dim];
+        let mut max_diff = 0.0f32;
+        let row0 = k * c_in;
+        for t in 0..t_len {
+            fill_conv_patch(&trunk, t_len, c_in, k, t, 0.0, None, &mut patch);
+            for o in 0..c_out {
+                z0_base[o] =
+                    dot_f32_unrolled(&patch, &base.weights[o * row0..(o + 1) * row0]) + base.biases[o];
+            }
+            adapter.forward_frame_cached(
+                &patch,
+                &z0_base,
+                &l1,
+                HeadActKind::Silu,
+                &mut u_lora,
+                &mut z_a,
+                &mut h_a,
+                &mut y_a,
+            );
+            conv_head_forward_frame(
+                &patch,
+                &merged,
+                &l1,
+                HeadActKind::Silu,
+                &mut z_m,
+                &mut h_m,
+                &mut y_m,
+            );
+            for o in 0..c_out {
+                max_diff = max_diff.max((z_a[o] - z_m[o]).abs()).max((h_a[o] - h_m[o]).abs());
+            }
+            for o in 0..y_dim {
+                max_diff = max_diff.max((y_a[o] - y_m[o]).abs());
+            }
+        }
+        assert!(
+            max_diff < 1e-5,
+            "FilmLora merged weights must match adapter forward exactly, max_diff={max_diff:.3e}"
+        );
+
+        // 2. Verify SegFinetuneOptions / VadFinetuneOptions flat-JSON backward compatibility
+        let legacy_seg: SegFinetuneOptions = serde_json::from_str(
+            r#"{"intensity":"conservative","blankIsSilence":true,"trainPhone":true,"trainSyl":false}"#,
+        )
+        .expect("parse legacy SegFinetuneConfig JSON into SegFinetuneOptions");
+        assert_eq!(legacy_seg.config.intensity, FinetuneIntensity::Conservative);
+        assert!(legacy_seg.config.blank_is_silence);
+        assert!(legacy_seg.config.train_phone);
+        assert!(!legacy_seg.config.train_syl);
+        assert_eq!(legacy_seg.base_mode, FinetuneBaseMode::Active);
+        assert_eq!(legacy_seg.mode, SegFinetuneMode::FilmLora);
+        assert!(!legacy_seg.train_manner);
+
+        let custom_seg: SegFinetuneOptions = serde_json::from_str(
+            r#"{"mode":"fastIrls","baseMode":"builtin","trainManner":true}"#,
+        )
+        .expect("parse extended SegFinetuneOptions JSON");
+        assert_eq!(custom_seg.mode, SegFinetuneMode::FastIrls);
+        assert_eq!(custom_seg.base_mode, FinetuneBaseMode::Builtin);
+        assert!(custom_seg.train_manner);
+
+        let legacy_vad: VadFinetuneOptions =
+            serde_json::from_str(r#"{"intensity":"thorough","blankIsSilence":false}"#)
+                .expect("parse legacy VadFinetuneConfig JSON into VadFinetuneOptions");
+        assert_eq!(legacy_vad.config.intensity, FinetuneIntensity::Thorough);
+        assert_eq!(legacy_vad.base_mode, FinetuneBaseMode::Active);
+    }
+
+    #[test]
+    fn test_seg_v3_tier1_irls_channel_isolation_and_tier2_film_lora() {
+        let net_v3 = build_synthetic_seg_v3_for_test();
+        let init_v3_heads = net_v3.extract_head_weights_f32();
+        let (pcm0, spans0, pb0, sb0) = synth_alternating_speech(16_000, 2.2, 0x3300_0001);
+        let (pcm1, spans1, pb1, sb1) = synth_alternating_speech(16_000, 2.2, 0x3300_0002);
+
+        // 1. Tier-1 FastIrls on SegNetV3: must isolate Bernoulli rows and preserve dt/conf/burst/phon!
+        let mut sess_irls = SegFinetuneSession::new_v3(
+            net_v3.clone(),
+            SegFinetuneConfig {
+                intensity: FinetuneIntensity::Balanced,
+                blank_is_silence: true,
+                train_phone: true,
+                train_syl: true,
+            },
+        )
+        .expect("init v3 FastIrls")
+        .with_mode(SegFinetuneMode::FastIrls);
+        assert!(sess_irls.is_v3());
+        sess_irls
+            .add_sample(&pcm0, 16_000, &pb0, &sb0, &spans0)
+            .expect("add v3 sample 0");
+        sess_irls
+            .add_sample(&pcm1, 16_000, &pb1, &sb1, &spans1)
+            .expect("add v3 sample 1");
+        sess_irls.prepare().expect("prepare v3 FastIrls");
+        sess_irls.step_epoch().expect("step v3 FastIrls");
+        let res_irls = sess_irls.finish("v3-irls").expect("finish v3 FastIrls");
+        let net_irls = SegNetV3::from_bytes(&res_irls.tgnn_bytes).expect("reparse v3 FastIrls");
+        let after_irls = net_irls.extract_head_weights_f32();
+
+        // Phone rows 2..7 (`pbnd_dt[0..2]`, `conf`, `burst[0..2]`) must be untouched!
+        let p_in = init_v3_heads.head_phone_1.c_in;
+        assert_eq!(
+            after_irls.head_phone_1.weights[2 * p_in..7 * p_in],
+            init_v3_heads.head_phone_1.weights[2 * p_in..7 * p_in],
+            "SegNetV3 FastIrls must never modify phone_dt/conf/burst weights"
+        );
+        assert_eq!(
+            after_irls.head_phone_1.biases[2..7],
+            init_v3_heads.head_phone_1.biases[2..7],
+            "SegNetV3 FastIrls must never modify phone_dt/conf/burst biases"
+        );
+        // Syl row 1 (`sbnd_dt`) must be untouched!
+        let s_in = init_v3_heads.head_syl_1.c_in;
+        assert_eq!(
+            after_irls.head_syl_1.weights[s_in..2 * s_in],
+            init_v3_heads.head_syl_1.weights[s_in..2 * s_in],
+            "SegNetV3 FastIrls must never modify syl_dt weights"
+        );
+        assert_eq!(
+            after_irls.head_syl_1.biases[1],
+            init_v3_heads.head_syl_1.biases[1],
+            "SegNetV3 FastIrls must never modify syl_dt bias"
+        );
+        assert_eq!(after_irls.head_phon_1.weights, init_v3_heads.head_phon_1.weights);
+
+        // 2. Tier-2 FilmLora on SegNetV3 (k=5 SiLU heads + FP16_RAW outputs)
+        let mut sess_lora = SegFinetuneSession::new_v3(
+            net_v3.clone(),
+            SegFinetuneConfig {
+                intensity: FinetuneIntensity::Conservative,
+                blank_is_silence: true,
+                train_phone: true,
+                train_syl: true,
+            },
+        )
+        .expect("init v3 FilmLora")
+        .with_mode(SegFinetuneMode::FilmLora);
+        sess_lora
+            .add_sample(&pcm0, 16_000, &pb0, &sb0, &spans0)
+            .expect("add v3 lora sample 0");
+        sess_lora
+            .add_sample(&pcm1, 16_000, &pb1, &sb1, &spans1)
+            .expect("add v3 lora sample 1");
+        sess_lora.prepare().expect("prepare v3 FilmLora");
+        for _ in 0..3 {
+            let st = sess_lora.step_epoch().expect("step v3 FilmLora");
+            assert!(st.train_loss.is_finite());
+        }
+        let res_lora = sess_lora.finish("v3-lora").expect("finish v3 FilmLora");
+        let net_lora = SegNetV3::from_bytes(&res_lora.tgnn_bytes).expect("reparse v3 FilmLora");
+        let after_lora = net_lora.extract_head_weights_f32();
+        assert_eq!(
+            after_lora.head_phone_1.weights[2 * p_in..7 * p_in],
+            init_v3_heads.head_phone_1.weights[2 * p_in..7 * p_in],
+            "SegNetV3 FilmLora must preserve frozen dt/conf/burst output rows"
+        );
+        let feats_v3 = extract_features_v3(&pcm0, 16_000, None);
+        let out_v3 = net_lora.forward(&feats_v3.data, feats_v3.num_frames);
+        assert_eq!(out_v3.n_frames, feats_v3.num_frames);
+        assert!(out_v3.phone_bnd_5ms.iter().all(|v| v.is_finite()));
+        assert!(out_v3.syl_bnd_10ms.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_negative_mining_without_spans_and_rollback_guard() {
+        // 1. Verify high-confidence interior negative mining when blank_is_silence=false & speech_spans is empty
+        let (pcm, _, pb, sb) = synth_alternating_speech(16_000, 3.0, 0x9E60_0001);
+        let mut sess = SegFinetuneSession::from_builtin(SegFinetuneConfig {
+            intensity: FinetuneIntensity::Conservative,
+            blank_is_silence: false,
+            train_phone: true,
+            train_syl: true,
+        })
+        .expect("init seg session for negative mining");
+        // Use only 2 sparse boundaries on a 3.0s clip so ±50ms covers at most ~22 frames
+        let sparse_pb = vec![pb[0], pb[pb.len() / 2]];
+        let sparse_sb = vec![sb[0]];
+        let stats = sess
+            .add_sample(&pcm, 16_000, &sparse_pb, &sparse_sb, &[])
+            .expect("add sample without spans");
+        let s0 = &sess.samples[0];
+        let mut far_valid_negatives = 0usize;
+        for t in 0..s0.num_frames {
+            if !s0.valid_mask[t] {
+                continue;
+            }
+            let t_sec = (t as f64) * 0.010 + 0.005;
+            let far = sparse_pb
+                .iter()
+                .chain(sparse_sb.iter())
+                .all(|&b| (b - t_sec).abs() > 0.055);
+            if far {
+                far_valid_negatives += 1;
+            }
+        }
+        assert!(
+            far_valid_negatives > 0 && stats.valid_frames > far_valid_negatives,
+            "empty speech_spans with blank_is_silence=false must mine interior negatives outside ±50ms: far_neg={far_valid_negatives}, total_valid={}",
+            stats.valid_frames
+        );
+
+        // 2. Verify strict post-quantization rollback guard reverts poisoned best_heads back to init_heads
+        let (pcm2, spans2, pb2, sb2) = synth_alternating_speech(16_000, 2.5, 0x9E60_0002);
+        let mut guard_sess = SegFinetuneSession::from_builtin(SegFinetuneConfig {
+            intensity: FinetuneIntensity::Conservative,
+            blank_is_silence: true,
+            train_phone: true,
+            train_syl: true,
+        })
+        .expect("init rollback guard session");
+        guard_sess
+            .add_sample(&pcm2, 16_000, &pb2, &sb2, &spans2)
+            .expect("add sample");
+        let prep = guard_sess.prepare().expect("prepare rollback guard");
+        assert!(prep.val_frames > 0);
+        guard_sess.step_epoch().expect("step 1 epoch");
+
+        // Deliberately poison best_heads so it collapses to predicting zero boundaries
+        guard_sess.best_heads.head_phone_1.weights.fill(0.0);
+        guard_sess.best_heads.head_phone_1.biases.fill(-12.0);
+        guard_sess.best_heads.head_syl_1.weights.fill(0.0);
+        guard_sess.best_heads.head_syl_1.biases.fill(-12.0);
+
+        let res = guard_sess.finish("rollback-guard").expect("finish with rollback guard");
+        assert!(
+            res.after_score + 1e-4 >= res.before_score,
+            "rollback guard failed to protect against poisoned heads: before={:.2}, after={:.2}",
+            res.before_score,
+            res.after_score
+        );
+        let reloaded = SegNetV2::from_bytes(&res.tgnn_bytes).expect("parse rolled-back .tgnn");
+        let reloaded_heads = reloaded
+            .extract_head_weights_f32()
+            .expect("extract rolled-back v2 head weights");
+        let max_bias_diff = reloaded_heads
+            .head_phone_1
+            .biases
+            .iter()
+            .zip(guard_sess.init_heads.head_phone_1.biases.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_bias_diff < 1e-5,
+            "rolled-back .tgnn should restore init_heads biases, max_diff={max_bias_diff:.3e}"
         );
     }
 }

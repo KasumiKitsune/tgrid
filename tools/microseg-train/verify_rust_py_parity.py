@@ -36,6 +36,7 @@ from model.features_ref_v2 import (
     extract_features_v2,
     prescan_global_energy_profile,
 )
+from model.features_ref_v3 import FEATURE_DIM_V3, extract_features_v3
 
 KSDATAFORMAT_SUBTYPE_TAIL = b"\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 
@@ -90,14 +91,15 @@ def acquire_feat_dump_cli(
                 base_dir.mkdir(parents=True, exist_ok=True)
                 created_base = True
             tmp_dir = Path(tempfile.mkdtemp(prefix="feat_dump_cli_", dir=str(base_dir)))
-            out_bin = tmp_dir / "feat_dump_cli"
+            out_bin = tmp_dir / ("feat_dump_cli.exe" if os.name == "nt" else "feat_dump_cli")
             subprocess.run(
                 [rustc, "--edition", "2021", "-O", "-o", str(out_bin), str(CLI_MAIN_RS)],
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            os.chmod(out_bin, 0o755)
+            if os.name != "nt":
+                os.chmod(out_bin, 0o755)
             # Probe execution to detect `noexec` mounts (e.g. /tmp mounted with noexec)
             probe = subprocess.run([str(out_bin), "--help"], capture_output=True, text=True)
             if probe.returncode != 0:
@@ -248,6 +250,29 @@ def run_rust_feat_v2(
             )
         subprocess.run(cmd, check=True)
         return _parse_feat_file(out_p, FEATURE_DIM_V2)
+
+
+def run_rust_feat_v3(
+    exe: Path,
+    pcm: np.ndarray,
+    sr: int,
+    explicit_prof: Optional[GlobalEnergyProfile] = None,
+) -> np.ndarray:
+    with tempfile.TemporaryDirectory() as td:
+        in_p = Path(td) / "in.f32"
+        out_p = Path(td) / "out.f32"
+        np.ascontiguousarray(pcm, dtype="<f4").tofile(in_p)
+        cmd = [str(exe), "v3-f32", str(in_p), str(sr), str(out_p)]
+        if explicit_prof is not None:
+            cmd.extend(
+                [
+                    repr(float(explicit_prof.noise_floor_db)),
+                    repr(float(explicit_prof.peak_ref_db)),
+                    repr(float(explicit_prof.dynamic_range_db)),
+                ]
+            )
+        subprocess.run(cmd, check=True)
+        return _parse_feat_file(out_p, FEATURE_DIM_V3)
 
 
 def run_rust_profile_f32(exe: Path, pcm: np.ndarray, sr: int) -> Tuple[float, float, float]:
@@ -518,11 +543,106 @@ def run_parity_suite(exe: Path, verbose: bool = True) -> dict[str, float]:
     }
 
 
+def run_parity_suite_v3(exe: Path, verbose: bool = True) -> dict[str, float]:
+    """Verify Rust vs Python parity (`< 1e-5`) for 64-dim `features_v3` and `.tgnn v3` round-trip."""
+    import torch
+    from export_seg_v3_tgnn import (
+        forward_seg_v3_quantized_numpy,
+        load_seg_v3_tgnn_bytes,
+        load_seg_v3_tgnn_into_model,
+        pack_seg_v3_tgnn_bytes,
+    )
+    from model.seg_net_v3 import SEG_V3_MAX_BYTES, SegNetV3
+
+    rng = np.random.default_rng(20261206)
+    t_1s = np.arange(16000, dtype=np.float64) / 16000.0
+    voiced_sweep = (
+        0.35 * np.sin(2 * np.pi * 150.0 * t_1s)
+        + 0.20 * np.sin(2 * np.pi * 300.0 * t_1s)
+        + 0.08 * np.sin(2 * np.pi * 900.0 * t_1s)
+        + 0.02 * rng.standard_normal(16000)
+    ).astype(np.float32)
+
+    n_15s = 16000 * 15
+    t_15s = np.arange(n_15s, dtype=np.float64) / 16000.0
+    long_15s = (rng.standard_normal(n_15s) * np.where(t_15s < 7.5, 0.001, 0.008)).astype(np.float64)
+    bm = ((t_15s >= 1.2) & (t_15s < 3.4)) | ((t_15s >= 9.0) & (t_15s < 12.2))
+    long_15s[bm] += 0.25 * np.sin(2 * np.pi * 185.0 * t_15s[bm]) + 0.12 * np.sin(2 * np.pi * 925.0 * t_15s[bm])
+
+    nan_pcm = voiced_sweep[:3200].copy()
+    nan_pcm[0] = np.float32(np.nan)
+    nan_pcm[5] = np.float32(np.inf)
+    nan_pcm[9] = np.float32(-np.inf)
+
+    prof_explicit = GlobalEnergyProfile(noise_floor_db=-64.0, peak_ref_db=-10.0, dynamic_range_db=54.0)
+    cases: list[tuple[str, int, np.ndarray, Optional[GlobalEnergyProfile]]] = [
+        ("v3 8kHz narrowband", 8000, voiced_sweep[:1600], None),
+        ("v3 16kHz voiced + explicit prof", 16000, voiced_sweep, prof_explicit),
+        ("v3 16kHz continuous auto prof", 16000, voiced_sweep, None),
+        ("v3 24kHz TTS-rate", 24000, voiced_sweep[:4800], None),
+        ("v3 44.1kHz + DC", 44100, (0.025 + voiced_sweep[:8820]).astype(np.float32), prof_explicit),
+        ("v3 48kHz broadband", 48000, voiced_sweep[:9600], None),
+        ("v3 0-frame empty", 16000, np.zeros((0,), dtype=np.float32), None),
+        ("v3 1-frame ultra-short", 16000, np.array([0.25], dtype=np.float32), None),
+        ("v3 NaN/Inf sanitization", 16000, nan_pcm, None),
+        ("v3 15s sliding P08+CMN (T=1500)", 16000, long_15s.astype(np.float32), None),
+    ]
+
+    max_v3_diff = 0.0
+    for name, sr, pcm, prof in cases:
+        py_v3 = extract_features_v3(pcm, sr, global_profile=prof)
+        rs_v3 = run_rust_feat_v3(exe, pcm, sr, explicit_prof=prof)
+        assert py_v3.shape == rs_v3.shape, f"[v3] {name}: shape py={py_v3.shape} rs={rs_v3.shape}"
+        assert np.all(np.isfinite(py_v3)) and np.all(np.isfinite(rs_v3)), f"[v3] {name}: non-finite output"
+        d3 = float(np.max(np.abs(py_v3 - rs_v3))) if py_v3.size > 0 else 0.0
+        max_v3_diff = max(max_v3_diff, d3)
+        # Rust v3 uses Pow2RealFftF32 (f32 SIMD FFT); 8 kHz Nyquist stopband (>4 kHz, -100 dB) has ~1.5e-5 f32 FFT floor
+        tol = 2.5e-5 if sr < 16000 else 1e-5
+        assert d3 < tol, f"[v3] Parity failed for {name}: max_abs_diff={d3:.3e} (tol={tol:.1e})"
+        if verbose:
+            print(f"[parity-v3] {name:34s} T={py_v3.shape[0]:4d} v3_diff={d3:.2e}")
+
+    # 24-bit WAV v3-wav parity
+    with tempfile.TemporaryDirectory() as td:
+        w_p = Path(td) / "test_v3.wav"
+        o_p = Path(td) / "out_v3.f32"
+        q_pcm = write_pcm24_wav(w_p, voiced_sweep[:6400], 16000, extensible=False)
+        subprocess.run([str(exe), "v3-wav", str(w_p), str(o_p)], check=True)
+        rs_w3 = _parse_feat_file(o_p, FEATURE_DIM_V3)
+        py_w3 = extract_features_v3(q_pcm, 16000)
+        dw3 = float(np.max(np.abs(py_w3 - rs_w3)))
+        max_v3_diff = max(max_v3_diff, dw3)
+        assert dw3 < 1e-5, f"[v3-wav] Parity failed: {dw3:.3e}"
+        if verbose:
+            print(f"[parity-v3] {'v3-wav 24-bit PCM':34s} T={py_w3.shape[0]:4d} v3_diff={dw3:.2e}")
+
+    # SegNetV3 `.tgnn v3` pack/load/NumPy-ref parity (< 1e-5)
+    torch.manual_seed(20261206)
+    m3 = SegNetV3(dropout=0.0, drop_path=0.0).eval()
+    raw_v3 = pack_seg_v3_tgnn_bytes(m3, model_tag="tgrid-seg-3.0-parity", apply_cle=True)
+    assert len(raw_v3) <= SEG_V3_MAX_BYTES, f"v3 size cap exceeded: {len(raw_v3)}"
+    sp3, sc3, bi3, bl3 = load_seg_v3_tgnn_bytes(raw_v3)
+    m3_re, _ = load_seg_v3_tgnn_into_model(raw_v3)
+    f_sample = extract_features_v3(voiced_sweep[:6400], 16000, global_profile=prof_explicit)
+    with torch.no_grad():
+        y_pt3 = m3_re(torch.from_numpy(f_sample[None, :, :])).squeeze(0).numpy()
+    y_np3 = forward_seg_v3_quantized_numpy(f_sample, sp3, sc3, bi3, bl3)
+    tgnn_v3_diff = float(np.max(np.abs(y_pt3 - y_np3)))
+    assert tgnn_v3_diff < 1e-5, f"[tgnn-v3] PyTorch vs NumPy-ref parity failed: {tgnn_v3_diff:.3e}"
+    if verbose:
+        print(
+            f"[parity-v3] ALL PASSED! max_v3_feat_diff={max_v3_diff:.3e}, "
+            f"tgnn_v3_bytes={len(raw_v3):,}, tgnn_v3_ref_diff={tgnn_v3_diff:.3e}"
+        )
+    return {"max_v3_diff": max_v3_diff, "tgnn_v3_diff": tgnn_v3_diff, "tgnn_v3_bytes": float(len(raw_v3))}
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Verify Rust vs Python acoustic feature frontend parity (v1 & v2).")
+    ap = argparse.ArgumentParser(description="Verify Rust vs Python acoustic feature frontend parity (v1, v2 & v3).")
     ap.add_argument("exe_pos", nargs="?", default=None, help="Optional pre-compiled feat_dump_cli binary path")
     ap.add_argument("--exe", type=str, default=None, help="Optional pre-compiled feat_dump_cli binary path")
     ap.add_argument("--rustc", type=str, default=None, help="Optional rustc compiler path")
+    ap.add_argument("--v3", action="store_true", help="Also run 64-dim features_v3 & tgnn_v3 parity suite")
     args = ap.parse_args(argv)
 
     exe_str = args.exe if args.exe is not None else args.exe_pos
@@ -530,6 +650,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     with acquire_feat_dump_cli(exe_path=exe_path, rustc_bin=args.rustc) as exe:
         run_parity_suite(exe, verbose=True)
+        if args.v3:
+            run_parity_suite_v3(exe, verbose=True)
     return 0
 
 

@@ -15,9 +15,12 @@ export const ACTIVE_MODELS_STORAGE_KEY = 'tg_active_models_v1';
 
 const TGNN_HEADER_BYTES = 64;
 const TGNN_LAYER_DESC_V2_BYTES = 20;
+const TGNN_LAYER_DESC_V3_BYTES = 24;
 const TGNN_VERSION_V2 = 2;
+const TGNN_VERSION_V3 = 3;
 const TGNN_ARCH_VAD_V2 = 2;
 const TGNN_ARCH_SEG_V2 = 3;
+const TGNN_ARCH_SEG_V3 = 4;
 
 export type ModelKind = 'seg' | 'vad';
 
@@ -101,7 +104,7 @@ interface StoredModelProfileRow {
 }
 
 // ============================================================================
-// Pure-JS `.tgnn v2` Header Parser & CRC32 Verification
+// Pure-JS `.tgnn v2 / v3` Header Parser & CRC32 Verification
 // ============================================================================
 
 const CRC32_TABLE = (() => {
@@ -142,13 +145,13 @@ function decodeUtf8Bytes(slice: Uint8Array): string {
 
 function archIdToModelKind(archId: number): ModelKind | null {
   if (archId === TGNN_ARCH_VAD_V2) return 'vad';
-  if (archId === TGNN_ARCH_SEG_V2) return 'seg';
+  if (archId === TGNN_ARCH_SEG_V2 || archId === TGNN_ARCH_SEG_V3) return 'seg';
   return null;
 }
 
 /**
- * Parses and validates a 64-byte `.tgnn v2` binary header (magic, version, arch_id,
- * exact byte length, and IEEE 802.3 CRC32 payload checksum).
+ * Parses and validates a 64-byte `.tgnn v2` (`arch_id=2|3`) or `.tgnn v3` (`arch_id=4`)
+ * binary header (magic, version, arch_id, exact byte length, and IEEE 802.3 CRC32 checksum).
  */
 export function parseTgnnV2Header(bytes: Uint8Array): InspectedTgnnHeader {
   if (bytes.byteLength < TGNN_HEADER_BYTES) {
@@ -166,11 +169,17 @@ export function parseTgnnV2Header(bytes: Uint8Array): InspectedTgnnHeader {
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const version = view.getUint16(4, true);
-  if (version !== TGNN_VERSION_V2) {
+  if (version !== TGNN_VERSION_V2 && version !== TGNN_VERSION_V3) {
     throw new Error('模型文件格式不兼容或版本不支持');
   }
 
   const archId = view.getUint16(6, true);
+  if (
+    (version === TGNN_VERSION_V2 && archId !== TGNN_ARCH_VAD_V2 && archId !== TGNN_ARCH_SEG_V2) ||
+    (version === TGNN_VERSION_V3 && archId !== TGNN_ARCH_SEG_V3)
+  ) {
+    throw new Error('模型文件格式不兼容或版本不支持');
+  }
   const kind = archIdToModelKind(archId);
   if (!kind) {
     throw new Error('模型文件格式不兼容或版本不支持');
@@ -199,9 +208,11 @@ export function parseTgnnV2Header(bytes: Uint8Array): InspectedTgnnHeader {
     throw new Error('模型文件已损坏，请重新导出后再试');
   }
 
+  const layerDescBytes =
+    version === TGNN_VERSION_V3 ? TGNN_LAYER_DESC_V3_BYTES : TGNN_LAYER_DESC_V2_BYTES;
   const expectedTotal =
     TGNN_HEADER_BYTES +
-    numLayers * TGNN_LAYER_DESC_V2_BYTES +
+    numLayers * layerDescBytes +
     channelCount * 8 +
     weightBytes;
   if (bytes.byteLength !== expectedTotal) {
