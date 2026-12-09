@@ -1,5 +1,5 @@
-import { activateAudioRuntime } from 'klatt-lf-synth/browser';
-import { installHanziResolver } from 'klatt-lf-synth/hanzi';
+import { installHanziResolver } from './hanziResolver';
+import { activateAudioRuntime, ensureKlattReady, isKlattReady } from './klattAdapter';
 import type { PluginContext, PluginRibbonGroupSpec } from '../../types';
 import {
   PHONETICS_SYNTH_LAB_ID,
@@ -70,6 +70,18 @@ export function ensurePhoneticsRuntimeActivated(ctx: PluginContext): void {
       injectBuiltinPluginStyle();
     }
     ensurePhoneticsControllerInit(ctx);
+  }
+
+  if (!isKlattReady()) {
+    void ensureKlattReady()
+      .then(() => {
+        if (runtimeActive) {
+          ensurePhoneticsControllerInit(ctx).notify();
+        }
+      })
+      .catch(() => {
+        // Synthesis calls re-await ensureKlattReady() and surface user-facing errors if needed
+      });
   }
 
   if (

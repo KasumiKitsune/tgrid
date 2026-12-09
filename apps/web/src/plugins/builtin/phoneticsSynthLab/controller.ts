@@ -1,4 +1,4 @@
-import { installHanziResolver } from 'klatt-lf-synth/hanzi';
+import { installHanziResolver } from './hanziResolver';
 import type { PluginContext } from '../../types';
 import { createPluginController, type PhoneticsPluginController } from './uiPanel.js';
 

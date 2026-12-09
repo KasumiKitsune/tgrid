@@ -12,10 +12,16 @@ import pluginIconSvg from './icon.svg?raw';
 export const PHONETICS_SYNTH_LAB_ID = 'phonetics.synth-lab';
 
 const LazyPhoneticsSynthLabPanel = React.lazy(() =>
-  import('./PhoneticsSynthLabPanel').then((m) => ({ default: m.PhoneticsSynthLabPanel }))
+  Promise.all([
+    import('./PhoneticsSynthLabPanel'),
+    import('./klattAdapter').then((k) => k.ensureKlattReady())
+  ]).then(([m]) => ({ default: m.PhoneticsSynthLabPanel }))
 );
 const LazyPhoneticsSynthLabRibbon = React.lazy(() =>
-  import('./PhoneticsSynthLabRibbon').then((m) => ({ default: m.PhoneticsSynthLabRibbon }))
+  Promise.all([
+    import('./PhoneticsSynthLabRibbon'),
+    import('./klattAdapter').then((k) => k.ensureKlattReady())
+  ]).then(([m]) => ({ default: m.PhoneticsSynthLabRibbon }))
 );
 
 const panelFallback = React.createElement(
@@ -59,8 +65,11 @@ export function registerPhoneticsSynthLabRuntime(runtime: PhoneticsSynthLabRunti
 function loadPhoneticsSynthLabRuntime(): Promise<PhoneticsSynthLabRuntimeBridge> {
   if (loadedRuntime) return Promise.resolve(loadedRuntime);
   if (!runtimeLoadPromise) {
-    runtimeLoadPromise = import('./runtime')
-      .then((m) => m.phoneticsSynthLabRuntime)
+    runtimeLoadPromise = Promise.all([
+      import('./runtime'),
+      import('./klattAdapter').then((k) => k.ensureKlattReady())
+    ])
+      .then(([m]) => m.phoneticsSynthLabRuntime)
       .catch((err) => {
         runtimeLoadPromise = null;
         throw err;

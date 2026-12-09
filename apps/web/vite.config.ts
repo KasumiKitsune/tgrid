@@ -4,7 +4,12 @@ import react from '@vitejs/plugin-react';
 function manualChunks(id: string): string | undefined {
   const norm = id.replace(/\\/g, '/');
   if (norm.includes('/node_modules/pinyin-pro/')) return 'vendor-pinyin';
-  if (norm.includes('/packages/klatt-lf-synth/')) return 'vendor-klatt';
+  if (
+    norm.includes('/packages/klatt-lf-synth/') ||
+    norm.includes('/node_modules/klatt-lf-synth/')
+  ) {
+    return 'vendor-klatt';
+  }
   if (norm.includes('/packages/mandarin-ipa/')) return 'vendor-mandarin-ipa';
   if (
     norm.includes('/node_modules/react/') ||
@@ -28,6 +33,9 @@ function manualChunks(id: string): string | undefined {
 export default defineConfig({
   base: './',
   plugins: [react()],
+  optimizeDeps: {
+    exclude: ['klatt-lf-synth']
+  },
   server: {
     port: 5173,
     strictPort: true

@@ -1,11 +1,11 @@
 import type {
+  MandarinGroundTruth,
+  MultilingualGroundTruth,
   PhoneticsPrinciples,
   PhoneticsVoice,
   VoiceGender,
   VoiceProfile
-} from 'klatt-lf-synth/dsp';
-import type { MultilingualGroundTruth } from 'klatt-lf-synth/frontends';
-import type { MandarinGroundTruth } from 'klatt-lf-synth/frontends/mandarin';
+} from './klattAdapter';
 import type { Disposable, PluginContext, PluginRibbonGroupSpec } from '../../types';
 import type { GradeAnnotationResult } from './gradingEngine.js';
 import type { LabLangDraft, PendingDemoWrite, PhoneticsLanguage } from './labModal.js';

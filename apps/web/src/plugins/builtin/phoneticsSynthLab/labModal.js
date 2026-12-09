@@ -8,23 +8,25 @@
 import {
   DEFAULT_PRINCIPLES,
   MAX_SYNTH_DURATION_SEC,
+  SUPPORTED_LANGUAGES,
   SUPPORTED_VOICES,
   VOICE_PROFILES,
-  isSupportedVoice,
-  resolveVoiceProfile,
-  synthesizeFromPlan,
-} from 'klatt-lf-synth/dsp';
-import {
-  SUPPORTED_LANGUAGES,
   compileMultilingualUtterance,
+  ensureKlattReady,
   getLanguageFrontend,
-} from 'klatt-lf-synth/frontends';
+  isPlaying,
+  isSupportedVoice,
+  playPcm,
+  resolveVoiceProfile,
+  stop,
+  synthesizeAsync,
+  synthesizeFromPlan,
+} from './klattAdapter';
 import {
   containsHanzi,
   installHanziResolver,
   resolveUtteranceInput,
-} from 'klatt-lf-synth/hanzi';
-import { synthesizeAsync, playPcm, stop, isPlaying } from 'klatt-lf-synth/browser';
+} from './hanziResolver';
 import { renderIcon } from './icons.js';
 import { renderPrincipleGlyph } from './principleIcons.js';
 
@@ -345,41 +347,13 @@ function slicePlanForWindow(plan, sortedKnots, extStart, extEnd, chunkIndex) {
 
 /**
  * Synthesize arbitrarily long utterances (up to 180 s) without hitting the
- * 25 s single-pass cap (`MAX_SYNTH_DURATION_SEC`) in `klatt-lf-synth/dsp`.
+ * 25 s single-pass cap (`MAX_SYNTH_DURATION_SEC`) in `klattAdapter`.
  * Short utterances (<= ~24.9 s) delegate directly to `synthesizeAsync`.
+ * Note: `klatt-lf-synth` v0.7.1 Rust `klatt-ipa` natively applies `vowelFormantShift`.
  */
-function applyVowelFormantShiftToPlan(plan, f1Scale, f2Scale) {
-  if (!plan || !Array.isArray(plan.knots)) return { plan, shifted: false };
-  const s1 = Number.isFinite(Number(f1Scale)) ? clampVal(Number(f1Scale), 0.72, 1.35) : 1.0;
-  const s2 = Number.isFinite(Number(f2Scale)) ? clampVal(Number(f2Scale), 0.72, 1.35) : 1.0;
-  if (Math.abs(s1 - 1.0) <= 1e-4 && Math.abs(s2 - 1.0) <= 1e-4) {
-    return { plan, shifted: false };
-  }
-  const shiftedKnots = plan.knots.map((k) => {
-    if (!k || typeof k !== 'object') return k;
-    const hasF1 = typeof k.f1 === 'number' && Number.isFinite(k.f1) && k.f1 > 0;
-    const hasF2 = typeof k.f2 === 'number' && Number.isFinite(k.f2) && k.f2 > 0;
-    if (!hasF1 && !hasF2) return k;
-    const nextF1 = hasF1 ? clampVal(k.f1 * s1, 180, 1180) : k.f1;
-    const minF2 = typeof nextF1 === 'number' && Number.isFinite(nextF1) ? nextF1 + 80 : 520;
-    const nextF2 = hasF2 ? clampVal(k.f2 * s2, minF2, 3450) : k.f2;
-    let nextF3 = k.f3;
-    if (
-      typeof nextF3 === 'number' &&
-      Number.isFinite(nextF3) &&
-      typeof nextF2 === 'number' &&
-      Number.isFinite(nextF2) &&
-      nextF3 < nextF2 + 120
-    ) {
-      nextF3 = Math.min(4400, nextF2 + 120);
-    }
-    return { ...k, f1: nextF1, f2: nextF2, f3: nextF3 };
-  });
-  return { plan: { ...plan, knots: shiftedKnots }, shifted: true };
-}
-
 export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options = {}) {
   installHanziResolver();
+  await ensureKlattReady();
   const safeOpts = {
     sampleRate: options.sampleRate ?? 24000,
     oversample: options.oversample ?? 4,
@@ -402,17 +376,7 @@ export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options
         : { ...inputObj, ipa: inputObj.pinyin };
   }
   const compiled = compileMultilingualUtterance(normalizedInput, overrides);
-  let activePlan = compiled.plan;
-  let ipaPlanShifted = false;
-  if (overrides?.lang === 'ipa' && overrides?.vowelFormantShift) {
-    const resShift = applyVowelFormantShiftToPlan(
-      compiled.plan,
-      overrides.vowelFormantShift.f1Scale,
-      overrides.vowelFormantShift.f2Scale
-    );
-    activePlan = resShift.plan;
-    ipaPlanShifted = resShift.shifted;
-  }
+  const activePlan = compiled.plan;
   const fullPlanDur = Math.max(0.05, Number(activePlan?.duration) || 0.5);
   const singlePassLimit = Math.max(5.0, (Number(MAX_SYNTH_DURATION_SEC) || 25.0) - 0.1);
 
@@ -429,23 +393,6 @@ export async function synthesizeUtteranceAsync(inputObj, overrides = {}, options
   };
 
   if (fullPlanDur <= singlePassLimit) {
-    if (ipaPlanShifted) {
-      await new Promise((r) => setTimeout(r, 0));
-      const synthOut = synthesizeFromPlan(activePlan, safeOpts);
-      return {
-        pcm: synthOut.pcm,
-        sampleRate: synthOut.sampleRate,
-        duration: synthOut.duration,
-        curves: synthOut.curves,
-        plan: activePlan,
-        groundTruth: compiled.groundTruth,
-        tokens: compiled.tokens,
-        meta: compiled.meta,
-        vowelRenderMeta,
-        truncated: false,
-        fullPlanDuration: fullPlanDur,
-      };
-    }
     const res = await synthesizeAsync(normalizedInput, overrides, safeOpts);
     return { ...res, vowelRenderMeta, truncated: false, fullPlanDuration: fullPlanDur };
   }

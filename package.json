@@ -2,7 +2,8 @@
   "name": "textgrid-editor-workspace",
   "private": true,
   "workspaces": [
-    "packages/*",
+    "packages/mandarin-ipa",
+    "packages/tgrid-icons",
     "apps/web"
   ],
   "engines": {
@@ -10,7 +11,7 @@
   },
   "scripts": {
     "build:icons": "node packages/tgrid-icons/scripts/build-icons.mjs",
-    "build:packages": "npm --workspace mandarin-ipa run build && npm --workspace klatt-lf-synth run build",
+    "build:packages": "npm --workspace mandarin-ipa run build",
     "build:wasm": "node scripts/build-wasm.mjs",
     "dev:web": "npm run build:icons && npm run build:packages && npm --workspace apps/web run dev",
     "build:web": "npm run build:icons && npm run build:packages && npm run build:wasm && npm --workspace apps/web run build",

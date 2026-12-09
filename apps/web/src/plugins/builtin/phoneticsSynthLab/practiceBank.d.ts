@@ -1,7 +1,9 @@
-import type { PhoneticsLanguage } from 'klatt-lf-synth/frontends';
-import type { MandarinCompileOverrides } from 'klatt-lf-synth/frontends/mandarin';
-import type { JapaneseCompileOverrides } from 'klatt-lf-synth/frontends/japanese';
-import type { EnglishCompileOverrides } from 'klatt-lf-synth/frontends/english';
+import type {
+  EnglishCompileOverrides,
+  JapaneseCompileOverrides,
+  MandarinCompileOverrides,
+  PhoneticsLanguage
+} from './klattAdapter';
 
 export interface PracticeQuizItem {
   id: string;
@@ -59,7 +61,9 @@ export declare const JAPANESE_PRACTICE_BANK: PracticeBankLevels<JapanesePractice
 export declare const ENGLISH_PRACTICE_BANK: PracticeBankLevels<EnglishPracticeQuizItem>;
 export declare const PRACTICE_BANKS_BY_LANG: PracticeBanksByLang;
 
-export declare function getLanguagePracticeBank<L extends PhoneticsLanguage>(
+export declare function getLanguagePracticeBank<L extends keyof PracticeBanksByLang>(
   lang: L
 ): PracticeBanksByLang[L];
-export declare function getLanguagePracticeBank(lang?: string | null): PracticeBankLevels;
+export declare function getLanguagePracticeBank(
+  lang?: PhoneticsLanguage | string | null
+): PracticeBankLevels;

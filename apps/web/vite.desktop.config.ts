@@ -56,7 +56,12 @@ function copyDesktopPublicAssetsPlugin(): Plugin {
 function manualChunks(id: string): string | undefined {
   const norm = id.replace(/\\/g, '/');
   if (norm.includes('/node_modules/pinyin-pro/')) return 'vendor-pinyin';
-  if (norm.includes('/packages/klatt-lf-synth/')) return 'vendor-klatt';
+  if (
+    norm.includes('/packages/klatt-lf-synth/') ||
+    norm.includes('/node_modules/klatt-lf-synth/')
+  ) {
+    return 'vendor-klatt';
+  }
   if (norm.includes('/packages/mandarin-ipa/')) return 'vendor-mandarin-ipa';
   if (
     norm.includes('/node_modules/react/') ||
@@ -81,6 +86,9 @@ export default defineConfig({
   base: './',
   publicDir: false,
   plugins: [react(), stubWebWasmBridgePlugin(), copyDesktopPublicAssetsPlugin()],
+  optimizeDeps: {
+    exclude: ['klatt-lf-synth']
+  },
   build: {
     outDir: 'dist-desktop',
     emptyOutDir: true,

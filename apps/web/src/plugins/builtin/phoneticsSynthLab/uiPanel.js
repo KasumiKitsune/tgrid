@@ -9,33 +9,27 @@
 
 import {
   DEFAULT_PRINCIPLES,
+  SUPPORTED_LANGUAGES,
   SUPPORTED_VOICES,
   VOICE_PROFILES,
-  isSupportedVoice,
-  resolveVoiceProfile,
-} from 'klatt-lf-synth/dsp';
-import {
-  SUPPORTED_LANGUAGES,
-  getLanguageFrontend,
-} from 'klatt-lf-synth/frontends';
-import {
-  getLanguagePresets,
-  extractPresetInput,
+  disposeAudioRuntime,
   extractPresetDisplaySub,
-} from 'klatt-lf-synth/presets';
+  extractPresetInput,
+  getLanguageFrontend,
+  getLanguagePresets,
+  getPlayGeneration,
+  isPlaying,
+  isSupportedVoice,
+  playPcm,
+  resolveVoiceProfile,
+  stop,
+  synthesizeAsync,
+} from './klattAdapter';
 import {
   containsHanzi,
   installHanziResolver,
   resolveUtteranceInput,
-} from 'klatt-lf-synth/hanzi';
-import {
-  synthesizeAsync,
-  playPcm,
-  stop,
-  isPlaying,
-  getPlayGeneration,
-  disposeAudioRuntime,
-} from 'klatt-lf-synth/browser';
+} from './hanziResolver';
 import {
   gradeAnnotation,
   buildGradingOverlayStyle,

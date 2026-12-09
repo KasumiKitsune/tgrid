@@ -231,6 +231,11 @@ registerHooks({
     if (specifier.endsWith('/workspaceAdapter')) {
       return { url: 'virtual:psl-stub-corpus-adapter', shortCircuit: true };
     }
+    if (specifier.endsWith('?url')) {
+      const bare = specifier.slice(0, -4);
+      const resolved = nextResolve(bare, context);
+      return { url: `${resolved.url}?url`, shortCircuit: true };
+    }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
       const parentDir = path.dirname(fileURLToPath(context.parentURL));
       if (specifier.endsWith('?raw')) {
@@ -262,6 +267,14 @@ registerHooks({
         shortCircuit: true
       };
     }
+    if (url.endsWith('?url')) {
+      const assetUrl = url.slice(0, -4);
+      return {
+        format: 'module',
+        source: `export default ${JSON.stringify(assetUrl)};`,
+        shortCircuit: true
+      };
+    }
     if (url.endsWith('?raw') && url.startsWith('file:')) {
       const filePath = fileURLToPath(url.slice(0, -4));
       const text = readFileSync(filePath, 'utf8');
@@ -278,23 +291,27 @@ registerHooks({
 const {
   PHONETICS_SYNTH_LAB_ID,
   IPA_VOWEL_TABLE_FEMALE,
+  MAX_SYNTH_DURATION_SEC,
   compileMandarinUtterance,
   compileMultilingualUtterance,
+  ensureKlattReady,
   extractPresetDisplaySub,
   extractPresetInput,
+  getHanziResolver,
   getLanguageFrontend,
   getLanguagePresets,
   getPhoneticsSynthLabController,
   gradeAnnotation,
   buildGradingOverlayStyle,
+  hanziToPinyin,
+  installHanziResolver,
   phoneticsSynthLabPlugin,
+  registerHanziResolver,
   synthesizeAsync,
   synthesizeFromPlan
 } = await import('../src/plugins/builtin/phoneticsSynthLab/index.ts');
+await ensureKlattReady();
 const { buildPracticeDiagItems, createPluginController } = await import('../src/plugins/builtin/phoneticsSynthLab/uiPanel.js');
-const { MAX_SYNTH_DURATION_SEC, runPoleZeroBranch } = await import('klatt-lf-synth/dsp');
-const { registerHanziResolver } = await import('klatt-lf-synth/frontends/mandarin');
-const { installHanziResolver } = await import('klatt-lf-synth/hanzi');
 const { buildDiffIntervals } = await import('../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js');
 const {
   IPA_QUICK_SYMBOLS,
@@ -531,21 +548,71 @@ test('built-in phonetics.synth-lab synthesis, quiz creation, grading & style ove
   }
 });
 
-test('dspKernel safety: bounded runPoleZeroBranch, voiceless breath gate, duration cap, NaN/f0Ref guard, and -33 dB ambient noise', () => {
+test('dspKernel safety: bounded high-SR pole-zero synthesis, voiceless breath gate, duration cap, NaN/f0Ref guard, and -33 dB ambient noise', () => {
+  // High-SR nasal + lateral pole-zero branch stability via Rust WASM synthesizeFromPlan (no Nyquist blow-up)
   for (const sr of [44100, 96000]) {
-    const n = Math.round(sr * 0.05);
-    const nyqX = new Float64Array(n);
-    for (let i = 0; i < n; i++) nyqX[i] = i % 2 === 0 ? 1.0 : -1.0;
-    const uBuf = new Float64Array(n);
-    const out = new Float64Array(n);
-    runPoleZeroBranch(nyqX, 2500, 150, 110, 35, sr, uBuf, out);
-    let maxNyq = 0;
-    for (let i = 0; i < n; i++) {
-      assert.ok(Number.isFinite(out[i]));
-      maxNyq = Math.max(maxNyq, Math.abs(out[i]));
+    const pzOut = synthesizeFromPlan(
+      {
+        duration: 0.12,
+        voice: 'female',
+        f0Ref: 220,
+        vtScale: 1.0,
+        seed: 7,
+        noiseFloorDb: null,
+        knots: [
+          {
+            t: 0,
+            f0: 220,
+            av: 0.85,
+            ah: 0.04,
+            rd: 1.0,
+            f1: 350,
+            f2: 1800,
+            f3: 2600,
+            f4: 3800,
+            wNas: 1.0,
+            nasPoleHz: 2500,
+            nasZeroHz: 110,
+            nasZeroBw: 35,
+            wLat: 0.8,
+            latPoleHz: 2500,
+            latZeroHz: 110
+          },
+          {
+            t: 0.12,
+            f0: 220,
+            av: 0.85,
+            ah: 0.04,
+            rd: 1.0,
+            f1: 350,
+            f2: 1800,
+            f3: 2600,
+            f4: 3800,
+            wNas: 1.0,
+            nasPoleHz: 2500,
+            nasZeroHz: 110,
+            nasZeroBw: 35,
+            wLat: 0.8,
+            latPoleHz: 2500,
+            latZeroHz: 110
+          }
+        ],
+        landmarks: [],
+        stopClosures: [],
+        consonants: []
+      },
+      { sampleRate: sr }
+    );
+    assert.ok(pzOut.pcm instanceof Float32Array && pzOut.pcm.length >= Math.round(sr * 0.1));
+    let maxAbs = 0;
+    for (let i = 0; i < pzOut.pcm.length; i++) {
+      assert.ok(Number.isFinite(pzOut.pcm[i]), `Non-finite PCM sample at sr=${sr}, i=${i}`);
+      maxAbs = Math.max(maxAbs, Math.abs(pzOut.pcm[i]));
     }
-    const nyqDb = 20 * Math.log10(Math.max(1e-12, maxNyq));
-    assert.ok(nyqDb < 12.0, `runPoleZeroBranch Nyquist gain must stay bounded, got ${nyqDb.toFixed(2)} dB`);
+    assert.ok(
+      maxAbs > 0.05 && maxAbs <= 1.0,
+      `Pole-zero synthesis at sr=${sr} must stay audible and bounded, got peak=${maxAbs.toFixed(4)}`
+    );
   }
 
   // Pure voiceless breath must not be boosted 40x
@@ -693,36 +760,48 @@ test('cross-tab write guard, tier domain preservation, language f0RefBase, permi
   assert.equal(ctrl.state.pendingQuizInit, null);
 });
 
-test('tree-shaking guard: v0.5.0 built-in 3,793-char Hanzi fallback works zero-dep and installHanziResolver() restores phrase polyphone disambiguation', async () => {
-  // Simulate a bundler stripping top-level side effects by clearing the external pinyin-pro resolver
+test('tree-shaking guard: v0.7.1 built-in Rust Hanzi/polyphone lexicon works zero-dep and installHanziResolver() restores external pinyin-pro resolver', async () => {
+  // Simulate clearing the external pinyin-pro resolver: Rust klatt-mandarin's built-in 8,500-Hanzi / 3,060-polyphone lexicon handles phrases zero-dep
   registerHanziResolver(null);
-  const builtinOnly = compileMandarinUtterance('重庆长寿', { voice: 'female' });
+  assert.equal(getHanziResolver(), null);
+
+  const builtinChongqing = compileMandarinUtterance('重庆长寿', { voice: 'female' });
   assert.deepEqual(
-    builtinOnly.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
-    ['zhong4', 'qing4', 'chang2', 'shou4']
+    builtinChongqing.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['chong2', 'qing4', 'chang2', 'shou4']
   );
-  // Rare character outside the built-in 3,793-char table degrades gracefully without crashing
+  const builtinBank = compileMandarinUtterance('银行行长', { voice: 'female' });
+  assert.deepEqual(
+    builtinBank.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
+    ['yin2', 'hang2', 'hang2', 'zhang3']
+  );
+  assert.equal(hanziToPinyin('音乐快乐'), 'yin1 yue4 kuai4 le4');
+
+  // Rare character outside the built-in lexicon degrades gracefully without crashing
   const rareFallback = compileMandarinUtterance('中龘文', { voice: 'female' });
   assert.deepEqual(
     rareFallback.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
     ['zhong1', 'wen2']
   );
 
-  // Re-initializing controller or re-enabling plugin explicitly calls installHanziResolver()
+  // Re-initializing controller explicitly calls installHanziResolver()
   createPluginController();
+  assert.equal(typeof getHanziResolver(), 'function');
   const compiled = compileMandarinUtterance('重庆长寿', { voice: 'female' });
   assert.deepEqual(
     compiled.tokens.filter((t) => t.kind === 'syllable').map((t) => t.pinyin),
     ['chong2', 'qing4', 'chang2', 'shou4']
   );
 
-  // Plugin activate path also explicitly installs Hanzi resolver
+  // Plugin activate path also explicitly installs external Hanzi resolver
   registerHanziResolver(null);
+  assert.equal(getHanziResolver(), null);
   await usePluginStore.getState().disablePlugin(PHONETICS_SYNTH_LAB_ID);
   await usePluginStore.getState().enablePlugin(PHONETICS_SYNTH_LAB_ID);
+  assert.equal(typeof getHanziResolver(), 'function');
   const synthRes = await synthesizeAsync('重庆长寿', { voice: 'female' }, { sampleRate: 24000, oversample: 2 });
   assert.equal(synthRes.meta.syllableCount, 4);
-  assert.ok(synthRes.pcm.length > 2000);
+  assert.ok(synthRes.pcm.length > 2000 && synthRes.pcm.every((v) => Number.isFinite(v)));
 
   installHanziResolver();
 });

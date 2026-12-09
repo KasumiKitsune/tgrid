@@ -1,43 +1,82 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
-import { compileMandarinUtterance } from 'klatt-lf-synth/frontends/mandarin';
-import { compileJapaneseUtterance } from 'klatt-lf-synth/frontends/japanese';
-import { compileEnglishUtterance } from 'klatt-lf-synth/frontends/english';
-import {
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('?url')) {
+      const bare = specifier.slice(0, -4);
+      const resolved = nextResolve(bare, context);
+      return { url: `${resolved.url}?url`, shortCircuit: true };
+    }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      if (!path.extname(base)) {
+        for (const ext of ['.ts', '.js', '.mjs']) {
+          if (existsSync(base + ext)) {
+            return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+          }
+        }
+        if (existsSync(path.join(base, 'index.ts'))) {
+          return { url: pathToFileURL(path.join(base, 'index.ts')).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('?url')) {
+      const assetUrl = url.slice(0, -4);
+      return {
+        format: 'module',
+        source: `export default ${JSON.stringify(assetUrl)};`,
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const {
   SUPPORTED_LANGUAGES,
   LANGUAGE_FRONTENDS,
   normalizeLanguageCode,
   detectLanguage,
   getLanguageFrontend,
+  compileMandarinUtterance,
+  compileJapaneseUtterance,
+  compileEnglishUtterance,
   compileMultilingualUtterance,
-} from 'klatt-lf-synth/frontends';
-import {
   getLanguagePresets,
   extractPresetInput,
   extractPresetDisplaySub,
-  JAPANESE_PRESETS,
-  ENGLISH_PRESETS,
-} from 'klatt-lf-synth/presets';
-import {
+  ensureKlattReady,
+  synthesizeFromPlan,
+  synthesizeAsync,
+  synthesizeMultilingualAsync,
+} = await import('../src/plugins/builtin/phoneticsSynthLab/klattAdapter.ts');
+const { installHanziResolver } = await import('../src/plugins/builtin/phoneticsSynthLab/hanziResolver.ts');
+const {
   MANDARIN_PRACTICE_BANK,
   JAPANESE_PRACTICE_BANK,
   ENGLISH_PRACTICE_BANK,
   getLanguagePracticeBank,
-} from '../src/plugins/builtin/phoneticsSynthLab/practiceBank.js';
-import { installHanziResolver } from 'klatt-lf-synth/hanzi';
-import {
-  synthesizeAsync,
-  synthesizeMultilingualAsync,
-} from 'klatt-lf-synth/browser';
-import {
+} = await import('../src/plugins/builtin/phoneticsSynthLab/practiceBank.js');
+const {
   gradeAnnotation,
   buildDiffIntervals,
   buildGradingOverlayStyle,
-} from '../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js';
+} = await import('../src/plugins/builtin/phoneticsSynthLab/gradingEngine.js');
 
+await ensureKlattReady();
 installHanziResolver();
+
+const JAPANESE_PRESETS = getLanguagePresets('ja').presets;
+const ENGLISH_PRESETS = getLanguagePresets('en').presets;
 
 const JARGON_REGEX = /\b(MAE|RMSE|DP|Ground Truth|F1|IoU|Precision|Recall)\b/i;
 
@@ -1091,7 +1130,15 @@ describe('Frontend Hardening — Prototype Safety, NaN Clamping, Routing, G2P & 
     assert.throws(() => compileJapaneseUtterance('???'), /无法解析日语输入/);
     assert.throws(() => compileJapaneseUtterance('学校に行く'), /暂不支持该日语汉字.*学.*校/);
     assert.throws(() => compileJapaneseUtterance('図書館'), /暂不支持该日语汉字/);
-    assert.throws(() => compileJapaneseUtterance('春夏秋冬'), /暂不支持该日语汉字/);
+    assert.throws(() => compileJapaneseUtterance('薔薇'), /暂不支持该日语汉字/);
+
+    // Built-in v0.7.1 Japanese kanji lexicon natively compiles common kanji without throwing
+    const shunka = compileJapaneseUtterance('春夏秋冬', { voice: 'female' });
+    assertStrictGroundTruth(shunka.groundTruth, shunka.plan.duration, 'ja-kanji:春夏秋冬');
+    assert.deepEqual(
+      shunka.tokens.map((t) => t.romaji),
+      ['ha', 'ru', 'na', 'tsu', 'a', 'ki', 'fu', 'yu']
+    );
   });
 
   it('implements Mandarin numbers, footRole [1+2] T3 sandhi, 一/不 sandhi, neutral-tone words, and mixed alignment', () => {

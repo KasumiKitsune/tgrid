@@ -1,16 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('?url')) {
+      const bare = specifier.slice(0, -4);
+      const resolved = nextResolve(bare, context);
+      return { url: `${resolved.url}?url`, shortCircuit: true };
+    }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
+      const parentDir = path.dirname(fileURLToPath(context.parentURL));
+      const base = path.resolve(parentDir, specifier);
+      if (!path.extname(base)) {
+        for (const ext of ['.ts', '.js', '.mjs']) {
+          if (existsSync(base + ext)) {
+            return { url: pathToFileURL(base + ext).href, shortCircuit: true };
+          }
+        }
+        if (existsSync(path.join(base, 'index.ts'))) {
+          return { url: pathToFileURL(path.join(base, 'index.ts')).href, shortCircuit: true };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('?url')) {
+      const assetUrl = url.slice(0, -4);
+      return {
+        format: 'module',
+        source: `export default ${JSON.stringify(assetUrl)};`,
+        shortCircuit: true,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const {
   containsHanzi,
   installHanziResolver,
-  resolveUtteranceInput,
-} from 'klatt-lf-synth/hanzi';
-import {
-  compileMandarinUtterance,
   parsePinyinSequence,
-} from 'klatt-lf-synth/frontends/mandarin';
-import { synthesizeFromPlan } from 'klatt-lf-synth/dsp';
+  resolveUtteranceInput,
+} = await import('../src/plugins/builtin/phoneticsSynthLab/hanziResolver.ts');
+const {
+  compileMandarinUtterance,
+  ensureKlattReady,
+  synthesizeFromPlan,
+} = await import('../src/plugins/builtin/phoneticsSynthLab/klattAdapter.ts');
 
+await ensureKlattReady();
 installHanziResolver();
 
 function assertCompilesAndSynthesizes(res, label) {

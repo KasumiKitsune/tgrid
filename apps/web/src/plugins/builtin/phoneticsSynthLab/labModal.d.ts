@@ -1,21 +1,16 @@
-import type { AsyncSynthesisResult } from 'klatt-lf-synth/browser';
 import type {
+  AsyncSynthesisResult,
+  MandarinGroundTruth,
+  MultilingualCompileInput,
+  MultilingualCompileOverrides,
+  MultilingualGroundTruth,
+  PhoneticsLanguage,
   PhoneticsPrinciples,
   PhoneticsVoice,
   SynthesizePlanOptions,
   VoiceGender,
   VoiceProfile
-} from 'klatt-lf-synth/dsp';
-import type {
-  MultilingualCompileInput,
-  MultilingualCompileOverrides,
-  MultilingualGroundTruth,
-  PhoneticsLanguage
-} from 'klatt-lf-synth/frontends';
-import type {
-  MandarinCompileOverrides,
-  MandarinGroundTruth
-} from 'klatt-lf-synth/frontends/mandarin';
+} from './klattAdapter';
 import type { Disposable, PluginContext, PluginMutationResult } from '../../types';
 
 export type { PhoneticsLanguage, PhoneticsVoice, VoiceGender, VoiceProfile };
