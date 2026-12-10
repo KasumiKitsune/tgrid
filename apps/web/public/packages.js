@@ -674,8 +674,8 @@
   var PERSONAS = {
     female: {
       id: 'female',
-      title: '标准女声 · 清亮通透',
-      desc: '均衡工作室次女高音声道几何，清晰咬字与纯常态发声。',
+      title: '标准女声 · 默认基准',
+      desc: '中高女声基准频段（232 Hz），1.00× 默认声道比例与平直高频增益（0 dB），保留典型的参数化共振峰听感。',
       f0Hz: 232,
       vtAvg: 1.0,
       rd: 0.96,
@@ -684,8 +684,8 @@
     },
     female_warm: {
       id: 'female_warm',
-      title: '温润女声 · 柔和醇厚',
-      desc: '延长咽腔比例与柔和 H1 胸声基底，天鹅绒闭合相温暖耐听。',
+      title: '温润女声 · 偏低音区',
+      desc: '较低女声基频（205 Hz）配略长声道缩放（0.95×）与偏大 Rd（1.025），高频衰减约 1 dB，频谱更柔和。',
       f0Hz: 205,
       vtAvg: 0.946,
       rd: 1.025,
@@ -694,8 +694,8 @@
     },
     female_bright: {
       id: 'female_bright',
-      title: '清亮女声 · 灵动少女',
-      desc: '较短声道几何与敏捷喉高耦合，清脆高频谐波轻快明亮。',
+      title: '清亮女声 · 偏高音区',
+      desc: '较高女声基频（262 Hz）配较短声道缩放（1.06×）与较小 Rd（0.928），高频提升 +1.15 dB，明亮度更高。',
       f0Hz: 262,
       vtAvg: 1.061,
       rd: 0.928,
@@ -704,8 +704,8 @@
     },
     male: {
       id: 'male',
-      title: '标准男声 · 温厚男中音',
-      desc: '稳健沉着的自然男中音声道基准，阻尼均衡适合示范与对比。',
+      title: '标准男声 · 男中音基准',
+      desc: '男中音基准频段（136 Hz），1.00× 默认声道比例与平直高频响应（0 dB），适合作为男声合成参照。',
       f0Hz: 136,
       vtAvg: 1.0,
       rd: 0.9,
@@ -714,8 +714,8 @@
     },
     male_bright: {
       id: 'male_bright',
-      title: '清亮男声 · 清爽男高音',
-      desc: '年轻男高音基频搭配略短声道比例，高频泛音干脆利落。',
+      title: '清亮男声 · 男高音区',
+      desc: '男高音基频（159 Hz）配略短声道缩放（1.05×）与较低 Rd（0.872），高频提升 +1.15 dB，轮廓更靠前。',
       f0Hz: 159,
       vtAvg: 1.053,
       rd: 0.872,
@@ -724,8 +724,8 @@
     },
     male_deep: {
       id: 'male_deep',
-      title: '浑厚男声 · 磁性男低音',
-      desc: '长咽腔结构叠加深沉胸腔共鸣与紧致闭合相，厚而不闷。',
+      title: '浑厚男声 · 男低音区',
+      desc: '较低男声基频（113 Hz）配较长声道缩放（0.94×）与较低 Rd（0.845），共振峰整体下移并保留 +0.45 dB 中高频清晰度。',
       f0Hz: 113,
       vtAvg: 0.935,
       rd: 0.845,
@@ -1117,7 +1117,7 @@
   function runSpeechSynthesis() {
     var text = speechInput ? speechInput.value.trim() : '';
     if (!text) {
-      setStatus(speechStatus, '请先输入拼音、英语、日语假名或 /IPA/ 文本', 'is-error');
+      setStatus(speechStatus, '请先输入汉字、拼音、英语、日语或 /IPA/ 文本', 'is-error');
       return;
     }
     stopAllAudio();
@@ -1271,7 +1271,7 @@
         if (myToken !== playToken) return null;
         activeKlattMod = mod;
         if (!mod || typeof mod.singAsync !== 'function' || typeof mod.playPcm !== 'function') {
-          throw new Error('singAsync 需 klatt-lf-synth >= 0.4.0');
+          throw new Error('当前加载的 browser 模块缺少 singAsync / playPcm 接口');
         }
         return mod.singAsync(dsl, singOpts);
       })

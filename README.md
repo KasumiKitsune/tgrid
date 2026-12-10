@@ -82,9 +82,9 @@
 
 ---
 
-## 独立开源 npm 包（可脱离 T·Grid 单独集成）
+## 独立开源工具包（可脱离 T·Grid 单独集成）
 
-从 T·Grid 核心引擎抽离出的两个纯 ESM / TypeScript 开源语音学工具库（MIT 协议，支持 Node.js ≥ 18 与浏览器直接调用，亦支持 `esm.sh` 单文件 HTML 引入）：
+从 T·Grid 抽离出的两个 MIT 协议开源语音学工具库：`mandarin-ipa` 为纯 TypeScript / ESM 包（保留于本仓库 `packages/`，支持 Node.js ≥ 18、浏览器与 `esm.sh`）；`klatt-lf-synth`（v0.7.1）现已迁至独立 Rust 仓库 [`KasumiKitsune/klatt-lf-synth`](https://github.com/KasumiKitsune/klatt-lf-synth) 维护，同步发布 PyPI Python 轮子与 npm 同步/流式 WASM 包：
 
 <table>
   <tr>
@@ -102,9 +102,9 @@
         <strong><a href="https://www.npmjs.com/package/klatt-lf-synth"><code>klatt-lf-synth</code></a></strong>&nbsp;
         <a href="https://www.npmjs.com/package/klatt-lf-synth"><img src="https://img.shields.io/npm/v/klatt-lf-synth.svg" alt="klatt-lf-synth npm version" align="absmiddle" /></a>
       </p>
-      <p><strong>零运行时依赖</strong>物理声道语音与歌唱合成及毫秒级真值边界引擎（4× 过采样 Fant LF 声门源 + 统一 Klatt 声道滤波器 + <code>/singing</code> 物理歌唱引擎）。内置 6 组人声音色、中/日/英三语混说与简谱/音名歌唱合成，支持一键导出 16/32-bit <code>.wav</code>、标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>。</p>
-      <pre><code>npm install klatt-lf-synth</code></pre>
-      <p><sub><a href="packages/klatt-lf-synth/README.md">包文档</a> · <a href="https://www.npmjs.com/package/klatt-lf-synth">npm 主页</a> · <a href="https://kasumikitsune.github.io/tgrid/packages.html#klatt-lf-synth">在线说明</a></sub></p>
+      <p>物理声道语音与歌唱合成及确定性音素/音符边界导出引擎（Rust 核心，4× 过采样 Fant LF 声门源 + Klatt 声道滤波器，发布包零外部运行时依赖）。内置 6 组人声音色、中/日/英三语混说与简谱/音名歌唱合成，支持导出 16/32-bit <code>.wav</code>、标准 Praat <code>.TextGrid</code> 与 <code>.tsv</code>，提供 PyPI Python 轮子与 npm 同步/流式 WASM。</p>
+      <pre><code>npm install klatt-lf-synth   # 或 pip install klatt-lf-synth</code></pre>
+      <p><sub><a href="https://github.com/KasumiKitsune/klatt-lf-synth">GitHub 仓库</a> · <a href="https://www.npmjs.com/package/klatt-lf-synth">npm 主页</a> · <a href="https://kasumikitsune.github.io/tgrid/packages.html#klatt-lf-synth">在线说明</a></sub></p>
     </td>
   </tr>
 </table>
@@ -136,7 +136,7 @@
 | **[双尺折行标注图：核心设计规范（精简版）](docs/TEXTGRID_VISUALIZATION_SPEC_LITE.md)** | 概述「1:1 真实时间声学视图 → 对齐连线区 → 按字宽舒展标注层」的核心规则与视觉底线。 |
 | **[双尺折行标注图：完整可视化与交互编辑规范](docs/TEXTGRID_VISUALIZATION_AND_EDITOR_SPEC.md)** | 完整工程蓝图，涵盖就近借宽算法、多行均衡折行、声学计算基准与音频同步机制。 |
 | **[Praat `.TextGrid` 与 `.Collection` 文件格式规范](docs/PRAAT_TEXTGRID_AND_COLLECTION_SPEC.md)** | 对照 Praat 源码核验的读写参考，涵盖长文本、短文本、二进制、按时间排序文本、独立单层及 `.Collection`。 |
-| **[`TGrid-AcouSeg 2.0` 声学边界分割模型规范](docs/ACOUSEG_MODEL_SPEC.md)** | 说明 48 维声学特征前端、网络结构、`.tgnn v2` 协议、实测基准、应用内方言适配与训练复现。 |
+| **[`TGrid-AcouSeg 2.0` 声学边界分割模型规范](docs/ACOUSEG_MODEL_SPEC.md)** | 说明 48 维声学特征前端、网络结构、`.tgnn v2` 协议、实测基准、应用内方言适配与训练复现（注：默认内置分割模型现已升级为 `.tgnn v3` 的 `TGrid-Seg 3.0`，`AcouSeg 2.0` 作为 v2 兼容回退）。 |
 | **[`TGrid-VAD 1.0` 语音端点检测模型规范](docs/VAD_MODEL_SPEC.md)** | 说明共享 48 维前端、清辅音与塞音保护机制、多场景基准、应用内方言适配与训练复现。 |
 
 </details>
@@ -151,22 +151,22 @@
 ```text
 tgrid/
 ├── crates/
-│   ├── tg-core/              # Praat 编解码、切片诊断、IPA 双方案引擎、等值轮廓、ZIP 打包
-│   │   └── src/nn/           # TGrid-AcouSeg 2.0 & TGrid-VAD 1.0 推理引擎、ModelRegistry 与 finetune.rs
-│   ├── tg-dsp/               # WAV 解码、FFT/STFT 语谱图、F0 基频、LPC 共振峰与多会话缓存
+│   ├── tg-core/              # Praat 编解码、切片诊断、IPA 转换、等值轮廓、ZIP 打包
+│   │   └── src/nn/           # TGrid-Seg 3.0 (v3 默认)、AcouSeg 2.0 (v2 回退)、VAD 1.0 推理与 finetune.rs
+│   ├── tg-dsp/               # WAV 解码、语谱图、F0 基频、LPC 共振峰与会话缓存
 │   └── tg-wasm/              # WebAssembly 绑定
 ├── packages/
-│   ├── klatt-lf-synth/       # klatt-lf-synth 独立零依赖物理声道语音与歌唱合成及 TextGrid 真值导出库（npm）
-│   ├── mandarin-ipa/         # mandarin-ipa 独立普通话汉字/拼音转国际音标（IPA）引擎（npm）
-│   └── tgrid-icons/          # @tgrid/icons 独立微动效 SVG 图标库与硬件光标资源
+│   ├── klatt-lf-synth/       # 旧版 v0.5.1 TS 归档（已移出 workspace；apps/web 直接从 npm 安装新版）
+│   ├── mandarin-ipa/         # mandarin-ipa 普通话汉字/拼音转 IPA 引擎（npm）
+│   └── tgrid-icons/          # @tgrid/icons SVG 图标与光标资源
 ├── apps/
-│   ├── web/                  # React 19 + TypeScript + Vite 界面
-│   │   ├── public/guide.html # 在线使用指南与交互演示页
+│   ├── web/                  # React 19 + TypeScript + Vite 前端
+│   │   ├── public/guide.html # 在线使用指南与演示页
 │   │   └── src/
-│   │       ├── corpus/       # 字表项目批量标注管理与工作区适配
-│   │       ├── plugins/      # 插件宿主、本地加载器与内置插件（拼音/IPA、方言模型适配）
-│   │       └── render/poster/# 5 套声纹海报模板渲染器
-│   └── desktop/              # Tauri v2 桌面端外壳（Windows NSIS / macOS DMG）
+│   │       ├── corpus/       # 字表项目批量标注管理
+│   │       ├── plugins/      # 插件宿主与内置插件（拼音/IPA、方言模型适配、phoneticsSynthLab）
+│   │       └── render/poster/# 声纹海报模板渲染器
+│   └── desktop/              # Tauri v2 桌面端外壳（Windows / macOS）
 ├── docs/
 │   ├── PLUGIN_AUTHORING_GUIDE.md
 │   ├── ACOUSEG_MODEL_SPEC.md
@@ -216,13 +216,13 @@ npm run build:desktop-exe
 - **Dialect Adaptation & Plugins**: Built-in **Dialect Model Adaptation** plugin to fine-tune segmentation and VAD models from verified annotations, extensible local plugins, and unified configuration/model backup.
 - **Publication Figures & Posters**: Journal-ready presets exporting pure vector SVG, split-layer packages, high-resolution PNG, and 5 voiceprint poster templates.
 
-- **Standalone npm Packages (MIT, TypeScript/ESM)**:
-  - **[`mandarin-ipa`](https://www.npmjs.com/package/mandarin-ipa)**: Mandarin Chinese Hanzi & Pinyin to IPA converter (Sinological, Broad & Strict schools, prosodic T3/`一`/`不` sandhi, word-aware Beijing erhua, neutral-tone lenition; zero-dep `mandarin-ipa/pinyin` subpath).
-  - **[`klatt-lf-synth`](https://www.npmjs.com/package/klatt-lf-synth)**: Zero-dependency physical vocal-tract speech & singing synthesizer (Fant LF glottal source + Klatt resonators + P-Center/Saitou singing engine) with 6 voice personas, native trilingual code-switching (`zh`/`ja`/`en`), and deterministic `.wav` + Praat `.TextGrid` + `.tsv` ground-truth export.
+- **Standalone Open-Source Packages (MIT)**:
+  - **[`mandarin-ipa`](https://www.npmjs.com/package/mandarin-ipa)** *(pure TypeScript/ESM, npm)*: Mandarin Chinese Hanzi & Pinyin to IPA converter (Sinological, Broad & Strict schools, prosodic T3/`一`/`不` sandhi, word-aware Beijing erhua, neutral-tone lenition; zero runtime dependencies on `mandarin-ipa/pinyin`).
+  - **[`klatt-lf-synth`](https://github.com/KasumiKitsune/klatt-lf-synth)** *(v0.7.1, standalone Rust repo — PyPI Python wheels + npm sync/streaming WASM, zero runtime deps on published packages)*: Physical vocal-tract speech & singing synthesizer (Fant LF glottal source + Klatt resonators) with 6 voice personas, trilingual code-switching (`zh`/`ja`/`en`), and deterministic `.wav`, Praat `.TextGrid`, and `.tsv` alignment export.
 - **Desktop Installers (Windows x64 / ARM64 & macOS Apple Silicon / Intel)**: [GitHub Releases](https://github.com/KasumiKitsune/tgrid/releases/latest)
 - **Web App, Docs & LLM Index**: [Open T·Grid](https://kasumikitsune.github.io/tgrid/) · [User Guide](https://kasumikitsune.github.io/tgrid/guide.html) · [Acoustic Models](https://kasumikitsune.github.io/tgrid/models.html) · [npm Packages](https://kasumikitsune.github.io/tgrid/packages.html) · [llms.txt](https://kasumikitsune.github.io/tgrid/llms.txt)
 - **Plugin Authoring Guide**: [docs/PLUGIN_AUTHORING_GUIDE.md](docs/PLUGIN_AUTHORING_GUIDE.md)
-- **Open Specifications**: Dual-Scale Wrapped Score ([Lite Spec](docs/TEXTGRID_VISUALIZATION_SPEC_LITE.md) / [Full Engineering Spec](docs/TEXTGRID_VISUALIZATION_AND_EDITOR_SPEC.md)), [Praat TextGrid & Collection Format Spec](docs/PRAAT_TEXTGRID_AND_COLLECTION_SPEC.md), [TGrid-AcouSeg 2.0 Spec](docs/ACOUSEG_MODEL_SPEC.md), and [TGrid-VAD 1.0 Spec](docs/VAD_MODEL_SPEC.md)
+- **Open Specifications**: Dual-Scale Wrapped Score ([Lite Spec](docs/TEXTGRID_VISUALIZATION_SPEC_LITE.md) / [Full Engineering Spec](docs/TEXTGRID_VISUALIZATION_AND_EDITOR_SPEC.md)), [Praat TextGrid & Collection Format Spec](docs/PRAAT_TEXTGRID_AND_COLLECTION_SPEC.md), [TGrid-AcouSeg 2.0 Spec](docs/ACOUSEG_MODEL_SPEC.md) *(legacy v2 fallback; `TGrid-Seg 3.0` `.tgnn v3` is now the default built-in segmentation model)*, and [TGrid-VAD 1.0 Spec](docs/VAD_MODEL_SPEC.md)
 
 ## License
 

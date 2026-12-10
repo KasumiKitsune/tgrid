@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>mandarin-ipa &amp; klatt-lf-synth — T·Grid (TGrid) 语音学转写与物理声道合成开源工具包</title>
-  <meta name="description" content="T·Grid（TGrid）生态下的两款 MIT 开源语音学工具包在线演练场：mandarin-ipa（普通话汉字/拼音实时转国际音标 IPA，支持汉学派/宽式/严式、连续变调与北京儿化）与 klatt-lf-synth v0.7.1（纯 Rust 驱动的零依赖物理声道说话与歌唱合成器，提供 npm 单文件同步 WASM / 独立流式 WASM 与 PyPI Python 原生零拷贝扩展，支持中英日、通用 IPA 及 WAV/TextGrid 导出）。" />
+  <meta name="description" content="T·Grid（TGrid）生态下的两款 MIT 开源语音学工具包在线演练场：mandarin-ipa（普通话汉字/拼音实时转国际音标 IPA，支持汉学派/宽式/严式、连续变调与北京儿化）与 klatt-lf-synth v0.7.1（Rust 核心驱动的参数化物理声道说话与歌唱合成器，同步发布 npm WASM 与 PyPI Python 原生包，支持中英日、通用 IPA 及 WAV/TextGrid 导出）。" />
   <meta name="keywords" content="TGrid, T·Grid, mandarin-ipa, klatt-lf-synth, pinyin to ipa, hanzi to ipa, chinese ipa javascript, klatt synthesizer javascript, klatt synthesizer python, pypi tts, rust wasm speech synthesis, singing voice synthesis, formant speech synthesis, fant lf glottal source, praat textgrid generator, webaudio tts, 普通话转国际音标, 物理声道语音合成, 歌唱合成, KasumiKitsune" />
   <meta name="robots" content="index, follow" />
   <meta name="application-name" content="T·Grid (TGrid)" />
@@ -15,12 +15,12 @@
   <meta property="og:locale" content="zh_CN" />
   <meta property="og:site_name" content="T·Grid" />
   <meta property="og:title" content="mandarin-ipa &amp; klatt-lf-synth — 语音学与物理声道合成开源工具包" />
-  <meta property="og:description" content="在线实时体验普通话汉字/拼音转 IPA（mandarin-ipa）与纯 Rust 物理声道说话/歌唱合成（klatt-lf-synth v0.7.1，npm + PyPI）。" />
+  <meta property="og:description" content="在线实时体验普通话汉字/拼音转 IPA（mandarin-ipa）与参数化物理声道说话/歌唱合成（klatt-lf-synth v0.7.1，npm + PyPI）。" />
   <meta property="og:url" content="https://kasumikitsune.github.io/tgrid/packages.html" />
   <meta property="og:image" content="https://kasumikitsune.github.io/tgrid/favicon.png" />
   <meta name="twitter:card" content="summary" />
   <meta name="twitter:title" content="mandarin-ipa &amp; klatt-lf-synth — 语音学与物理声道合成开源工具包" />
-  <meta name="twitter:description" content="普通话汉字/拼音实时转 IPA（mandarin-ipa）与纯 Rust 零依赖物理声道说话/歌唱合成试听（klatt-lf-synth v0.7.1，npm WASM + PyPI Python）。" />
+  <meta name="twitter:description" content="普通话汉字/拼音实时转 IPA（mandarin-ipa）与参数化物理声道说话/歌唱合成试听（klatt-lf-synth v0.7.1，npm + PyPI）。" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="icon" type="image/png" sizes="512x512" href="./favicon.png" />
   <link rel="icon" href="./favicon.ico" sizes="any" />
@@ -53,7 +53,7 @@
         "@type": "SoftwareSourceCode",
         "name": "klatt-lf-synth",
         "version": "0.7.1",
-        "description": "Zero-dependency pure-Rust physical vocal-tract speech and singing synthesizer targeting both Python (PyPI abi3 zero-copy native wheel) and JavaScript/TypeScript (npm single-file synchronous WASM ESM). Combines a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 vocal-tract profiles, sub-millisecond LPC VoicePrint adaptation, Universal Tonal IPA/X-SAMPA, P-Center/Saitou multilingual singing synthesis, built-in 4,158-Hanzi Mandarin/Japanese/English code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
+        "description": "Parametric Klatt + Fant LF physical vocal-tract speech and singing synthesizer built in Rust for Python (PyPI abi3 native wheel) and JavaScript/TypeScript (npm synchronous WASM ESM and streaming /wasm & /browser-wasm entries), with zero runtime dependencies in published packages (no ML weights, FFmpeg, or eSpeak). Combines a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel formant resonators (distinctly parametric timbre), 6 preset voice profiles, lightweight acoustic-coloring VoicePrint (median F0, LPC residual, 64-tap EQ FIR; not neural voice cloning), Universal Tonal IPA/X-SAMPA, P-Center/Saitou multilingual singing synthesis, built-in 8,500-Hanzi / 3,060-polyphone-phrase Mandarin plus Japanese and English code-switching, and deterministic 16/32-bit WAV, Praat TextGrid, and TSV ground-truth alignment export.",
         "codeRepository": "https://github.com/KasumiKitsune/klatt-lf-synth",
         "url": "https://www.npmjs.com/package/klatt-lf-synth",
         "sameAs": [
@@ -61,7 +61,7 @@
           "https://github.com/KasumiKitsune/klatt-lf-synth"
         ],
         "programmingLanguage": ["Rust", "Python", "TypeScript", "JavaScript"],
-        "runtimePlatform": ["Python >= 3.11 (abi3 native wheel)", "Node.js >= 18", "Web Browser (Sync WASM / ESM / WebAudio)"],
+        "runtimePlatform": ["Python >= 3.11 (abi3 native wheel)", "Node.js >= 18", "Web Browser (Sync & Streaming WASM / ESM / WebAudio)"],
         "license": "https://opensource.org/licenses/MIT",
         "author": { "@type": "Person", "name": "KasumiKitsune", "url": "https://github.com/KasumiKitsune" },
         "keywords": ["klatt", "fant-lf", "formant-synthesis", "speech-synthesis", "singing-synthesis", "rust", "wasm", "python", "pypi", "ipa", "voiceprint", "phonetics", "textgrid", "praat", "webaudio", "ground-truth", "zero-dependency"]
@@ -125,7 +125,7 @@
         </span>
       </h1>
       <p class="hero-desc">
-        两款可独立集成的 MIT 开源语音学工具库：普通话汉字与拼音转国际音标（<code>mandarin-ipa</code>，npm），以及纯 Rust 统一核心驱动的零依赖物理声道说话与歌唱合成器（<code>klatt-lf-synth</code>，同步发布 npm 单文件 WASM 与 PyPI Python 原生扩展）。
+        两款可独立集成的 MIT 开源语音学工具库：普通话汉字与拼音转国际音标（<code>mandarin-ipa</code>，npm），以及由 Rust 核心构建的参数化物理声道说话与歌唱合成器（<code>klatt-lf-synth</code>，同步发布 npm WASM 与 PyPI Python 原生包，发行包零运行时依赖，无需模型权重、FFmpeg 或 eSpeak）。
       </p>
       <div class="hero-actions">
         <a class="btn primary" href="#mandarin-ipa">
@@ -142,7 +142,7 @@
         </a>
         <a class="telemetry-card" href="#klatt-lf-synth">
           <div class="telemetry-head"><span class="telemetry-pkg">klatt-lf-synth</span><span class="telemetry-ver">v0.7.1</span></div>
-          <span class="telemetry-meta">Rust + WASM + Python · npm &amp; PyPI · 0 Deps · WAV + TextGrid</span>
+          <span class="telemetry-meta">npm &amp; PyPI · 参数化物理声道 · 说话/歌唱 · WAV + TextGrid</span>
         </a>
       </div>
     </div>
@@ -150,7 +150,7 @@
     <div class="specimen-frame" aria-label="声门波、共振峰轨迹与国际音标对齐示意图">
       <div class="specimen-bar">
         <span class="specimen-bar-left"><span class="pulse-dot" aria-hidden="true"></span><span>FIG 00 · ACOUSTIC-PHONETIC PIPELINE</span></span>
-        <span>24 kHz · 4× LF · ±0.5 ms GT</span>
+        <span>24 kHz · 4× LF · 精确 GT 对齐</span>
       </div>
       <div class="specimen-canvas">
         <svg class="hero-svg" id="heroSpecimenSvg" viewBox="0 0 520 256" role="img" aria-label="Fant LF 声门导数脉冲、Klatt F1-F3 共振峰连续轨迹与普通话一点儿花儿 IPA 对齐示意">
@@ -159,7 +159,7 @@
           <text x="8" y="13" class="svg-track-label">01 FANT LF GLOTTAL PULSE · dUg/dt (Rd = 0.96)</text>
           <line x1="8" y1="54" x2="512" y2="54" stroke="#E0DDD4" />
           <path id="heroLfWave" class="svg-lf-path" d="M8,54 L512,54" />
-          <text x="454" y="29" class="svg-axis-tick">HNR &gt; 37 dB</text>
+          <text x="512" y="29" text-anchor="end" class="svg-axis-tick">Steady vowel HNR 38–42 dB</text>
           <line x1="8" y1="86" x2="512" y2="86" stroke="#D3CFC5" />
           <text x="8" y="99" class="svg-track-label">02 KLATT FORMANT TRAJECTORIES · F1 / F2 / F3 (Hz)</text>
           <text x="478" y="114" class="svg-axis-tick">3.2 kHz</text>
@@ -335,7 +335,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
   <div class="section-head" data-reveal>
     <div>
       <div class="section-kicker is-teal"><span class="section-kicker-bar" aria-hidden="true"></span><span>02 / KLATT-LF-SYNTH</span></div>
-      <h2 class="section-title"><span class="pkg-mono">klatt-lf-synth</span><span class="pkg-sub">零依赖物理声道说话 &amp; 歌唱合成器</span></h2>
+      <h2 class="section-title"><span class="pkg-mono">klatt-lf-synth</span><span class="pkg-sub">参数化物理声道说话 &amp; 歌唱合成器</span></h2>
     </div>
     <div class="section-head-right">
       <div class="install-pill">
@@ -363,7 +363,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
           <button type="button" class="seg-btn" role="tab" aria-selected="false" data-mode="singing">歌唱 Singing</button>
         </div>
       </div>
-      <span class="spec-chip is-teal">v0.7.1 · Rust + WASM · Python &amp; JS · 0 Deps</span>
+      <span class="spec-chip is-teal">v0.7.1 · Fant LF + Klatt 参数合成 · npm &amp; PyPI</span>
     </div>
 
     <!-- Shared 6-Voice Switcher -->
@@ -385,15 +385,15 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
     <div class="monitor-strip">
       <div class="monitor-meta">
         <div class="monitor-head">
-          <span class="monitor-title" id="personaTitle">标准女声 · 清亮通透</span>
+          <span class="monitor-title" id="personaTitle">标准女声 · 默认基准</span>
           <span class="monitor-id" id="personaId">female</span>
         </div>
-        <p class="monitor-desc" id="personaDesc">均衡工作室次女高音声道几何，清晰咬字与纯常态发声。</p>
+        <p class="monitor-desc" id="personaDesc">中高女声基准频段（232 Hz），1.00× 默认声道比例与平直高频增益（0 dB），保留典型的参数化共振峰听感。</p>
         <div class="monitor-kv">
           <div><span>REF F0</span><strong id="kvF0">232 Hz</strong></div>
           <div><span>VT SCALE</span><strong id="kvVt">1.00×</strong></div>
           <div><span>LF Rd</span><strong id="kvRd">0.960</strong></div>
-          <div><span>MODAL HNR</span><strong>&gt; 37 dB</strong></div>
+          <div><span>VOWEL HNR</span><strong>38–42 dB</strong></div>
         </div>
       </div>
       <div class="monitor-svg-wrap">
@@ -431,7 +431,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
       <div class="input-zone">
         <div class="input-row">
           <div class="field-wrap is-teal">
-            <input type="text" class="text-input" id="speechInput" value="ni3 hao3, huan1 ying2 shi3 yong4" placeholder="输入中文汉字/拼音、英语、日语假名、/IPA/ 或三语混说..." aria-label="输入待合成语音文本" autocomplete="off" spellcheck="false" />
+            <input type="text" class="text-input" id="speechInput" value="ni3 hao3, huan1 ying2 shi3 yong4" placeholder="输入中文汉字/拼音、英语、日语（假名/罗马音/汉字）、/IPA/ 或三语混说..." aria-label="输入待合成语音文本" autocomplete="off" spellcheck="false" />
             <button type="button" class="clear-btn" id="speechClearBtn" title="清空文本" aria-label="清空文本">×</button>
           </div>
           <div class="cselect" id="speechLang" data-value="auto">
@@ -458,7 +458,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
               </button>
               <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="ja" data-code="JA">
                 <span class="cselect-opt-code">JA</span>
-                <span class="cselect-opt-label">日语 (假名)</span>
+                <span class="cselect-opt-label">日语</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>
               </button>
               <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="ipa" data-code="IPA">
@@ -521,7 +521,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
 
   <details class="tech-drawer" data-reveal>
     <summary>
-      <span>接入代码与双生态分发矩阵（v0.7.1 · npm 单文件同步 WASM / 独立流式 WASM + PyPI 零依赖 Python 原生扩展）</span>
+      <span>接入代码与分发矩阵（v0.7.1 · npm &amp; PyPI）</span>
       <span class="drawer-plus" aria-hidden="true">+</span>
     </summary>
     <div class="tech-drawer-body">
@@ -543,7 +543,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
           <pre class="code-panel is-active" data-panel="klatt-export"><code>import { writeFileSync } from 'node:fs';
 import { synthesizeToWav } from 'klatt-lf-synth';
 
-// 单文件同步 WASM，无需 await init() 与额外打包器插件
+// 根入口为 Base64 内联同步 WASM（~3.6 MB），无需 await init()
 const { wav, textGrid, tsv } = synthesizeToWav('/ˈʃiːp / ˈʃɪp/', {
   voice: 'female_warm',
   sampleRate: 24000,
@@ -554,7 +554,7 @@ writeFileSync('utterance.TextGrid', textGrid, 'utf8');</code></pre>
           <pre class="code-panel" data-panel="klatt-python"><code>from pathlib import Path
 import klatt_lf_synth as klatt
 
-# 零第三方依赖 · GIL-Free 多线程 · PEP 3118 零拷贝 AudioSamples
+# 发行包零运行时依赖（无需模型权重/FFmpeg/eSpeak）· 释放 GIL · PEP 3118 零拷贝 AudioSamples
 res = klatt.speak(
     "我今天用 Rust 写了轻量 TTS engine，日本語のテストも pass しました！",
     voice="female_warm",
@@ -574,7 +574,7 @@ const { wav, textGrid, duration } = singToWav(
 console.log(duration.toFixed(2), 'sec');</code></pre>
           <pre class="code-panel" data-panel="klatt-mix"><code>import { synthesizeToWav } from 'klatt-lf-synth';
 
-// 内置 4,158 汉字词库 + 中英日 + 通用声调 IPA 自动切分混说
+// 内置 8,500 汉字 / 3,060 多音词词库 + 中英日 + 通用声调 IPA 自动切分混说
 const mixed = synthesizeToWav(
   '我今天用 Rust 写了轻量 TTS engine，日本語のテストも pass しました！',
   { voice: 'female_bright', sampleRate: 24000 }
@@ -591,8 +591,8 @@ console.log(mixed.duration.toFixed(2), mixed.groundTruth.phones.length);</code><
 
       <div class="table-wrap">
         <div class="table-caption-bar">
-          <span>DISTRIBUTION &amp; SUBPATH MATRIX · v0.7.1 纯 Rust 统一核心（npm + PyPI）</span>
-          <span class="table-caption-tag">Rust + Sync/Stream WASM + abi3</span>
+          <span>DISTRIBUTION &amp; SUBPATH MATRIX · v0.7.1（发行包零运行时依赖，无模型权重/FFmpeg/eSpeak）</span>
+          <span class="table-caption-tag">Sync / Stream WASM · abi3</span>
         </div>
         <table class="spec-table is-subpath">
           <colgroup>
@@ -606,33 +606,38 @@ console.log(mixed.duration.toFixed(2), mixed.groundTruth.phones.length);</code><
           <tbody>
             <tr>
               <td class="subpath-cell"><code>klatt-lf-synth</code> <span style="color:var(--ink-faint)">(npm)</span></td>
-              <td class="num-col"><span class="size-meter"><span class="size-num">Sync WASM</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
-              <td class="desc-cell">单文件同步 ESM（Base64 内联 <code>wasm-opt -Oz</code> + 懒加载 <code>initSync()</code>），内置 4,158 汉字词库、通用声调 IPA、声纹提取与 WAV/TextGrid/TSV 导出</td>
+              <td class="num-col"><span class="size-meter"><span class="size-num">~3.6 MB JS</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
+              <td class="desc-cell">Base64 内联同步 ESM（<code>initSync()</code> 懒初始化，免 <code>await init()</code>）；内置 8,500 汉字 / 3,060 多音词词库、通用声调 IPA、轻量声学染色 <code>VoicePrint</code>（中位 F0 + LPC 残差 + 64-tap EQ FIR，非神经网络声音克隆）及 WAV/TextGrid/TSV 导出</td>
             </tr>
             <tr>
               <td class="subpath-cell"><code>klatt-lf-synth/wasm</code></td>
-              <td class="num-col"><span class="size-meter"><span class="size-num">Stream WASM</span><span class="size-track" aria-hidden="true"><i style="width:68%"></i></span></span></td>
-              <td class="desc-cell">零 Base64 独立 <code>klatt_lf_synth.wasm</code> 流式加载入口，适配 Vite / Webpack 按需拆包与单文件 HTML gzip-9 压缩内联</td>
+              <td class="num-col"><span class="size-meter"><span class="size-num">64KB + 2.65MB</span><span class="size-track" aria-hidden="true"><i style="width:75%"></i></span></span></td>
+              <td class="desc-cell">标准打包器流式加载入口（<code>~64 KB</code> JS + 独立 <code>~2.65 MB</code> <code>.wasm</code>，JS 包不含 Base64，需 <code>await init()</code>），适合 Vite / Webpack 按需拆包与流式编译</td>
             </tr>
             <tr>
               <td class="subpath-cell"><code>klatt-lf-synth/browser</code></td>
-              <td class="num-col"><span class="size-meter"><span class="size-num">WebAudio</span><span class="size-track" aria-hidden="true"><i style="width:36%"></i></span></span></td>
-              <td class="desc-cell">无爆音 WebAudio 试听（<code>playPcm</code> / <code>stop</code>）与异步说话/歌唱调度（<code>esm.sh</code> / jsDelivr 直连）</td>
+              <td class="num-col"><span class="size-meter"><span class="size-num">~3.6 MB JS</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
+              <td class="desc-cell">无爆音 WebAudio 试听（<code>playPcm</code> / <code>stop</code>）与异步说话/歌唱调度（复用 Base64 内联同步 WASM，适合 <code>esm.sh</code> / jsDelivr 直连）</td>
+            </tr>
+            <tr>
+              <td class="subpath-cell"><code>klatt-lf-synth/browser-wasm</code></td>
+              <td class="num-col"><span class="size-meter"><span class="size-num">64KB + 2.65MB</span><span class="size-track" aria-hidden="true"><i style="width:75%"></i></span></span></td>
+              <td class="desc-cell">WebAudio 试听 + 标准打包器流式 WASM 入口（<code>~64 KB</code> JS + 独立 <code>~2.65 MB</code> <code>.wasm</code>，JS 包不含 Base64，需 <code>await init()</code>）</td>
             </tr>
             <tr>
               <td class="subpath-cell"><code>klatt-lf-synth/{ipa,singing,voiceprint,export,dsp,presets,frontends}</code></td>
-              <td class="num-col"><span class="size-meter"><span class="size-num">v0.5 兼容</span><span class="size-track" aria-hidden="true"><i style="width:48%"></i></span></span></td>
-              <td class="desc-cell">完整向后兼容子路径导出，支持 v0.5.x 现有项目零改动升级至 Rust WASM 内核（千本樱 162 小节实测 38.1× 实时）</td>
+              <td class="num-col"><span class="size-meter"><span class="size-num">v0.5 兼容</span><span class="size-track" aria-hidden="true"><i style="width:100%"></i></span></span></td>
+              <td class="desc-cell">完整向后兼容子路径导出（共享同步 WASM 核心），便于 v0.5.x 现有项目平滑升级至 Rust WASM 内核</td>
             </tr>
             <tr>
               <td class="subpath-cell"><code>pip install klatt-lf-synth</code> <span style="color:var(--ink-faint)">(PyPI)</span></td>
               <td class="num-col"><span class="size-meter"><span class="size-num">abi3-py311</span><span class="size-track" aria-hidden="true"><i style="width:74%"></i></span></span></td>
-              <td class="desc-cell">零依赖 Python 原生扩展（Win x64 · macOS ARM64/x64 · Linux x64/ARM64 + <code>sdist</code>），GIL-Free 多线程 + PEP 3118 零拷贝 <code>AudioSamples</code></td>
+              <td class="desc-cell">发行包零运行时依赖的 Python 原生扩展（Win x64 · macOS ARM64/x64 · Linux x64/ARM64 + <code>sdist</code>），释放 GIL 多线程 + PEP 3118 零拷贝 <code>AudioSamples</code></td>
             </tr>
             <tr>
               <td class="subpath-cell"><code>KasumiKitsune/klatt-lf-synth</code> <span style="color:var(--ink-faint)">(Rust)</span></td>
               <td class="num-col"><span class="size-meter"><span class="size-num">10 Crates</span><span class="size-track" aria-hidden="true"><i style="width:58%"></i></span></span></td>
-              <td class="desc-cell">独立纯 Rust Monorepo（<code>klatt-types</code> / <code>klatt-dsp</code> / 4 语种前端 / <code>klatt-singing</code> / <code>klatt-core</code> / <code>klatt-py</code> / <code>klatt-wasm</code>）</td>
+              <td class="desc-cell">Rust Cargo Workspace（含 <code>klatt-types</code> / <code>klatt-dsp</code> / 4 语种前端 / <code>klatt-singing</code> / <code>klatt-core</code> / <code>klatt-py</code> / <code>klatt-wasm</code>，构建期使用标准 Rust 依赖）</td>
             </tr>
           </tbody>
         </table>

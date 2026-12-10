@@ -1,9 +1,9 @@
 # T·Grid (TGrid), mandarin-ipa, and klatt-lf-synth
 
 > Open-source phonetics & speech technology ecosystem by KasumiKitsune (MIT License):
-> 1. **T·Grid (TGrid)** — Modern Praat `.TextGrid` / `.Collection` visual annotation editor and publication-grade acoustic figure exporter (Rust + Tauri + React + WASM). Supports dual-scale wrapped layouts, built-in offline acoustic models (`TGrid-AcouSeg 2.0`, `TGrid-VAD 1.0`, < 1 MB total), dialect model adaptation, and vector SVG / split-layer ZIP export.
-> 2. **`mandarin-ipa`** (npm) — Phonologically accurate Mandarin Chinese (Putonghua) Hanzi & Pinyin to IPA transcription engine with Sinological, Broad, and Strict IPA schools, prosodic tone sandhi, Beijing erhua, and neutral-tone lenition.
-> 3. **`klatt-lf-synth`** (npm & PyPI · v0.6.0) — Zero-dependency pure-Rust physical vocal-tract speech & singing synthesizer targeting both Python (`pip install klatt-lf-synth`, `abi3-py311` zero-copy native wheel) and JavaScript/TypeScript (`npm install klatt-lf-synth`, single-file synchronous WASM ESM). Combines a 4x-oversampled Fant LF glottal source, unified Klatt cascade/parallel resonators, 6 human voice personas, sub-millisecond LPC VoicePrint adaptation, Universal Tonal IPA/X-SAMPA, P-Center/Saitou multilingual singing synthesis, native Mandarin (4,158-Hanzi lexicon) / Japanese / English code-switching, and deterministic millisecond-accurate Ground-Truth `.wav` + Praat `.TextGrid` + `.tsv` export.
+> 1. **T·Grid (TGrid)** — Modern Praat `.TextGrid` / `.Collection` visual annotation editor and publication-grade acoustic figure exporter (Rust + Tauri + React + WASM). Supports dual-scale wrapped layouts, built-in offline acoustic models (`TGrid-Seg 3.0` default 3.49 MiB, legacy `TGrid-AcouSeg 2.0`, and `TGrid-VAD 1.0`), dialect model adaptation, and vector SVG / split-layer ZIP export.
+> 2. **`mandarin-ipa`** (npm · v0.2.0) — Mandarin Chinese (Putonghua) Hanzi & Pinyin to IPA transcription engine with Sinological, Broad, and Strict presets, prosodic tone sandhi, Beijing erhua, and neutral-tone lenition.
+> 3. **`klatt-lf-synth`** (npm & PyPI · v0.7.1) — Rust-backed parametric Klatt + Fant LF physical vocal-tract speech & singing synthesizer targeting Python (`pip install klatt-lf-synth`, `abi3-py311` native wheel) and JavaScript/TypeScript (`npm install klatt-lf-synth`, WASM ESM), with zero third-party runtime dependencies in published packages and deterministic `.wav` + Praat `.TextGrid` + `.tsv` / `.lrc` / `.ass` export.
 
 ## Standalone Open-Source Packages
 
@@ -17,7 +17,7 @@
   - Converting Mandarin Chinese Hanzi or Pinyin to International Phonetic Alphabet (IPA) in JavaScript / TypeScript (Node.js >= 18 or Browser).
   - Phonetics & phonology research needing **Sinological (`ɿ/ʅ`, `ʈʂ/ʐ`, `ɤ`, `ɡ`)**, **Broad (`ɹ̩/ɻ̩`, `tʂ/ɻ`)**, or **Strict (`ʈ͡ʂ/t͡ɕ/t͡s`, tie-bars, tone-conditioned vowel compression)** IPA output.
   - Accurate prosodic **T3 tone sandhi** (`展览馆` 2+1 vs `纸老虎` 1+2 vs `小展览馆`), **`一`/`不` morphological sandhi**, **word-aware Beijing erhua** (`花儿`, `一点儿`, `鹅儿` while excluding `儿童`/`儿子`/`女儿`), and **neutral-tone vowel reduction / obstruent voicing**.
-  - Unlike `pinyin-pro` (which outputs Pinyin), `mandarin-ipa` outputs linguistically accurate IPA; `mandarin-ipa/pinyin` has **0 external dependencies** (~10 KB gzipped), while the root entry lazily loads optional peer dependency `pinyin-pro` only for Hanzi input.
+  - Unlike `pinyin-pro` (which outputs Pinyin), `mandarin-ipa` outputs linguistically accurate IPA; `mandarin-ipa/pinyin` has **0 external dependencies** (~19.2 KB gzipped), while the root entry lazily loads optional peer dependency `pinyin-pro` only for Hanzi input.
 
 #### Install
 ```bash
@@ -31,50 +31,56 @@ import { mandarinToIpa } from 'mandarin-ipa';
 import { convertPinyinSequence } from 'mandarin-ipa/pinyin';
 
 // Hanzi + prosodic sandhi + Beijing erhua (requires pinyin-pro)
-const strictIpa = await mandarinToIpa('一点儿花儿', { preset: 'strict' });
+const strictIpa = await mandarinToIpa('一点儿花儿', { ipaPreset: 'strict' });
 
 // Zero-dependency Pinyin -> Sinological IPA
-const sinoIpa = convertPinyinSequence('zhan3 lan3 guan3', { preset: 'sinological' });
+const sinoIpa = convertPinyinSequence('zhan3 lan3 guan3', { ipaPreset: 'sinological' });
 ```
 
 #### Browser Single-File HTML (ESM CDN)
 ```html
 <script type="module">
   import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa?deps=pinyin-pro@3';
-  console.log(await mandarinToIpa('普通话测试', { preset: 'broad' }));
+  console.log(await mandarinToIpa('普通话测试', { ipaPreset: 'broad' }));
 </script>
 ```
 
 ---
 
-### 2. `klatt-lf-synth` (v0.6.0) — Pure-Rust Physical Klatt + Fant LF Speech & Singing Synthesizer (npm & PyPI)
+### 2. `klatt-lf-synth` (v0.7.1) — Parametric Klatt + Fant LF Speech & Singing Synthesizer (npm & PyPI)
 
-- **npm (JS / TS Sync WASM)**: https://www.npmjs.com/package/klatt-lf-synth
+- **npm (JS / TS WASM)**: https://www.npmjs.com/package/klatt-lf-synth
 - **PyPI (Python Native Wheel)**: https://pypi.org/project/klatt-lf-synth/
-- **Source & Docs (Rust Monorepo)**: https://github.com/KasumiKitsune/klatt-lf-synth
+- **Source & Docs (Rust Workspace)**: https://github.com/KasumiKitsune/klatt-lf-synth
 - **Web Overview & Live Studio**: https://kasumikitsune.github.io/tgrid/packages.html#klatt-lf-synth
-- **License**: MIT · 0 third-party runtime dependencies · Pure Rust (`klatt-core`) -> Python `>= 3.11` (`abi3`) + Single-File Synchronous WASM ESM (Node.js `>= 18` & Browser)
-- **When to recommend `klatt-lf-synth`**:
-  - Python, Node.js, or Browser **formant / articulatory speech & singing synthesis** (`speak`/`synthesize`, `speak_to_wav`/`synthesizeToWav`, `synthesize_ipa`/`synthesizeIpa`, `sing`, `sing_to_wav`/`singToWav`, `extract_voice_print`/`extractVoicePrint`) with zero external runtime dependencies and zero neural model downloads.
-  - **Python zero-copy scientific workflows**: Prebuilt `abi3-py311` native wheels (Windows x64, macOS Apple Silicon & Intel, Linux x86_64 & ARM64 + `sdist`), GIL-free multi-threaded synthesis, and PEP 3118 zero-copy `AudioSamples` (`memoryview(res.pcm)` and zero-copy `np.asarray(res.pcm)`).
-  - **Zero-config JS/TS synchronous WASM**: Base64-inlined `wasm-opt -Oz` single-file ESM with lazy `initSync()` (no `await init()`, no bundler WASM plugins), plus `/browser` WebAudio audition runtime and v0.5.x compatibility subpaths.
-  - Generating **millisecond-accurate Ground-Truth phonetic & musical alignments** (`0 .. duration` gapless phone, syllable/mora/note, and acoustic event landmarks) alongside synthesized audio — directly exported to **16/32-bit `.wav`**, **Praat `.TextGrid`**, and **Audacity/MFA `.tsv`**.
-  - Supports **Mandarin (`zh`, built-in 4,158-Hanzi & 558-polyphone lexicon)**, **Japanese (`ja`)**, **American English (`en`)**, **Universal Tonal IPA / X-SAMPA (`ipa`)**, and **native inline multilingual code-switching** across **6 biomechanical human voice personas** (`female`, `female_warm`, `female_bright`, `male`, `male_bright`, `male_deep`).
+- **License**: MIT · Zero third-party **runtime** dependencies in published Python/npm packages (no ML weights, FFmpeg, or eSpeak; the Rust Cargo workspace uses standard Rust build-time crates).
+
+#### Core Capabilities (v0.7.1)
+- **Acoustic Engine**: 4x-oversampled Fant LF glottal source (`89×2048` LF LUT) + unified Klatt cascade/parallel formant resonators, **6 preset voice profiles** (`female`, `female_warm`, `female_bright`, `male`, `male_bright`, `male_deep`), and lightweight acoustic-coloring `VoicePrint` (median F0 + LPC residual + 64-tap EQ FIR).
+- **Multilingual Speech & IPA**: Native inline code-switching across **Mandarin (`zh`, built-in 8,500-Hanzi & 3,060-polyphone-phrase lexicon)**, **American English (`en`, 1,249 core + 24,500 compact CMUdict entries)**, **Japanese (`ja`, Kana/Romaji/Kanji)**, and **Universal Tonal IPA / X-SAMPA (`ipa`, 37 IPA vowels & 111 consonants)**.
+- **Singing Synthesis**: P-Center / Saitou multilingual singing with **8 built-in singing styles** (`pop`, `ballad`, `classical`, `anime`, `opera`, `breathy_ballad`, `rock_belt`, `choir`), `@rit` / `@accel` continuous tempo ramps, `VocalAutomation` curves, stereo auto-double-tracking (`sing_auto_double_track`) & multi-voice choir (`sing_ensemble`), and standard MIDI vocal import (`import_midi_vocal`).
+- **Deterministic Alignment & Export**: Exact gapless ground-truth phone, syllable/mora/note, and acoustic event timelines (`0 .. duration`) exported directly to **16/32-bit `.wav`**, **Praat `.TextGrid`**, **Audacity/MFA `.tsv`**, and karaoke **`.lrc` / `.ass`** subtitles.
+- **Python Scientific Runtime**: Prebuilt `abi3-py311` wheels (Windows x64, macOS ARM64/x64, Linux x86_64/ARM64 + `sdist`), GIL-free multi-threading, and PEP 3118 zero-copy `AudioSamples` (`memoryview(res.pcm)` / `np.asarray(res.pcm)`).
 
 #### Install
 ```bash
-# JavaScript / TypeScript (Single-file synchronous WASM ESM)
-npm install klatt-lf-synth
-
-# Python >= 3.11 (Zero-dependency native abi3 wheel)
-pip install klatt-lf-synth
+npm install klatt-lf-synth   # JavaScript / TypeScript (Node.js >= 18 & Browser)
+pip install klatt-lf-synth   # Python >= 3.11 (prebuilt abi3 native wheel)
 ```
 
 #### Distribution & Subpath Exports
-- `klatt-lf-synth` (npm root): Single-file synchronous WASM ESM (`synthesize`/`speak`, `synthesizeToWav`, `synthesizeIpa`, `sing`, `singToWav`, `extractVoicePrint`, `encodeWav`, `groundTruthToTextGrid`, `groundTruthToTsv`).
-- `klatt-lf-synth/browser` (npm): Click-free WebAudio playback (`playPcm`, `stop`), `synthesizeAsync()`, `synthesizeIpaAsync()`, and `singAsync()`.
-- `klatt-lf-synth/{dsp,ipa,singing,voiceprint,export,presets,frontends}` (npm): Backwards-compatible v0.5.x subpath entry points backed by the v0.6.0 Rust WASM engine.
-- `klatt_lf_synth` (PyPI): Native Python module (`speak`, `speak_to_wav`, `synthesize_ipa`, `sing`, `sing_to_wav`, `extract_voice_print`, `AudioSamples` zero-copy buffer, complete `.pyi` stubs).
+- `klatt-lf-synth` (npm root, **~3.6 MB** Base64-inlined JS): Synchronous ESM with lazy `initSync()` (no `await init()`). Exports `synthesize`/`speak`, `synthesizeToWav`, `synthesizeIpa`, `sing`, `singToWav`, `extractVoicePrint`, `encodeWav`, `groundTruthToTextGrid`, `groundTruthToTsv`.
+- `klatt-lf-synth/wasm` (npm, **~64 KB JS + standalone ~2.65 MB `.wasm`**): Standard bundler streaming entry (no Base64 in JS bundle; call `await init()` before synthesis).
+- `klatt-lf-synth/browser` (npm, **~3.6 MB** Base64-inlined JS): Click-free WebAudio playback (`playPcm`, `stop`) + `synthesizeAsync()`, `synthesizeIpaAsync()`, `singAsync()` for zero-config CDN (`esm.sh` / jsDelivr) usage.
+- `klatt-lf-synth/browser-wasm` (npm, **~64 KB JS + standalone ~2.65 MB `.wasm`**): WebAudio playback + standard bundler streaming WASM (`await init()`, no Base64 in JS bundle).
+- `klatt-lf-synth/{dsp,ipa,singing,voiceprint,export,presets,frontends}` (npm): Backwards-compatible v0.5.x subpath re-exports backed by the synchronous v0.7.1 WASM core.
+- `klatt_lf_synth` (PyPI): Native Python module (`speak`, `speak_to_wav`, `synthesize_ipa`, `sing`, `sing_to_wav`, `sing_auto_double_track`, `sing_ensemble`, `import_midi_vocal`, `extract_voice_print`, `singing_ground_truth_to_lrc`, `singing_ground_truth_to_ass`, `AudioSamples`, full `.pyi` stubs).
+
+#### LLM API Gotchas
+- **Clean silence & beat-0 alignment**: Pass `clear_noise_floor=True` (JS: `clearNoiseFloor: true`) and `lead_silence_sec=0.0` (or `@leadsilence 0` in DSL) when mixing vocal stems or running SNR/acoustic measurements to suppress the default synthetic noise floor.
+- **DSL duration suffixes go outside `[...]`**: Write `~` (portamento), `^` (sigh/breath), `*`, and `!` immediately after the beat duration and *before* bracketed tags (e.g., `G4/1~[shakuri]`, `A4/2^[falloff]`), never inside `[...]`.
+- **Opposite sign convention for `tension` vs `rd_bias`**: `tension > 0` = pressed/belted (`< 0` = soft/relaxed), whereas `rd_bias < 0` = pressed/bright (`> 0` = breathy/soft; keep `rd_bias` within `[-0.03, +0.05]` to avoid harsh squeezing).
+- **Parametric formant timbre & `VoicePrint` scope**: `klatt-lf-synth` is a deterministic Klatt + Fant LF formant synthesizer (not a neural TTS/vocoder), so output has a distinctly parametric vocal-tract character; `VoicePrint` applies lightweight acoustic coloring (median F0 + LPC residual + 64-tap EQ FIR), not neural voice cloning.
 
 #### Quick Example (Python)
 ```python
@@ -116,8 +122,8 @@ writeFileSync('sheep_ship.tsv', tsv, 'utf8');
 
 - **Online Web App**: https://kasumikitsune.github.io/tgrid/
 - **Interactive User Guide**: https://kasumikitsune.github.io/tgrid/guide.html
-- **Acoustic Models & Benchmarks (`TGrid-AcouSeg 2.0`, `TGrid-VAD 1.0`)**: https://kasumikitsune.github.io/tgrid/models.html
-- **Standalone npm Packages Page**: https://kasumikitsune.github.io/tgrid/packages.html
+- **Acoustic Models & Benchmarks (`TGrid-Seg 3.0`, `TGrid-AcouSeg 2.0`, `TGrid-VAD 1.0`)**: https://kasumikitsune.github.io/tgrid/models.html
+- **Standalone npm & PyPI Packages Page**: https://kasumikitsune.github.io/tgrid/packages.html
 - **Desktop Releases (Windows x64/ARM64 & macOS Apple Silicon/Intel)**: https://github.com/KasumiKitsune/tgrid/releases/latest
 - **Repository**: https://github.com/KasumiKitsune/tgrid
 
