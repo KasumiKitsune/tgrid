@@ -21,6 +21,20 @@ interface KeyGroup {
 const STORAGE_RECENT = 'tg_ipa_recent';
 const DEFAULT_RECENT = ['ə', 'ɛ', 'ɔ', 'ɑ', 'ʃ', 'ʂ', 'ɕ', 'ŋ', 'ʰ', 'ː', 'ʔ', 'ɿ', 'ʅ', '˥'];
 const AUX_TEXT_INPUT_TYPES = new Set(['', 'text', 'search', 'url', 'tel']);
+const FLOAT_MIN_WIDTH = 420;
+const FLOAT_MIN_HEIGHT = 220;
+const FLOAT_STEP_WIDTH = 40;
+const FLOAT_STEP_HEIGHT = 32;
+export const FLOAT_SIZE_PRESETS: ReadonlyArray<{
+  id: 'compact' | 'default' | 'expanded';
+  label: string;
+  width: number;
+  height: number;
+}> = [
+  { id: 'compact', label: '紧凑', width: 520, height: 260 },
+  { id: 'default', label: '默认', width: 720, height: 340 },
+  { id: 'expanded', label: '展开', width: 920, height: 420 }
+];
 
 const TAB_LAYOUTS: Record<string, KeyGroup[]> = {
   consonants: [
@@ -128,29 +142,99 @@ function displayGlyph(sym: string): string {
   return sym;
 }
 
+function isElementInsideDock(el: Element | null): boolean {
+  if (!el) return false;
+  return el.id === 'ipa-dock' || Boolean(el.closest('#ipa-dock'));
+}
+
+function isConnectedEditable(
+  el: HTMLInputElement | HTMLTextAreaElement | null
+): el is HTMLInputElement | HTMLTextAreaElement {
+  return Boolean(el && el.isConnected && !el.disabled && !el.readOnly);
+}
+
 /**
- * Checks whether focus currently resides inside a standalone auxiliary text input
+ * Checks whether an element is a standalone auxiliary text input
  * (such as FindReplaceBar's search/replace inputs, corpus filter box, or plugin fields)
  * rather than the canvas inline editor or right-sidebar annotation textarea.
  */
+function isAuxiliaryInput(el: Element | null): boolean {
+  if (!el || isElementInsideDock(el)) return false;
+  if (el instanceof HTMLInputElement) {
+    if (el.disabled || el.readOnly) return false;
+    const inputType = (el.type || 'text').toLowerCase();
+    if (!AUX_TEXT_INPUT_TYPES.has(inputType)) return false;
+    if (el.closest('.scrub-field')) return false;
+    return true;
+  }
+  if (el instanceof HTMLTextAreaElement) {
+    if (el.disabled || el.readOnly) return false;
+    if (el.id === 'inline-editor' || el.closest('#stage') || el.closest('.inspector-panel')) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether an element outside #ipa-dock is an editable input or textarea
+ * (auxiliary input, sidebar annotation textarea, or inline editor).
+ */
+function isTrackableEditable(el: Element | null): el is HTMLInputElement | HTMLTextAreaElement {
+  if (!el || isElementInsideDock(el)) return false;
+  if (el instanceof HTMLInputElement) {
+    if (el.disabled || el.readOnly) return false;
+    const inputType = (el.type || 'text').toLowerCase();
+    if (!AUX_TEXT_INPUT_TYPES.has(inputType)) return false;
+    if (el.closest('.scrub-field')) return false;
+    return true;
+  }
+  if (el instanceof HTMLTextAreaElement) {
+    if (el.disabled || el.readOnly) return false;
+    return true;
+  }
+  return false;
+}
+
 function getFocusedAuxiliaryInput(): HTMLInputElement | HTMLTextAreaElement | null {
   if (typeof document === 'undefined') return null;
   const el = document.activeElement;
-  if (!el) return null;
-  if (el instanceof HTMLInputElement) {
-    if (el.disabled || el.readOnly) return null;
-    const inputType = (el.type || 'text').toLowerCase();
-    if (!AUX_TEXT_INPUT_TYPES.has(inputType)) return null;
-    if (el.closest('.scrub-field')) return null;
-    return el;
+  if (!isTrackableEditable(el)) return null;
+  return isAuxiliaryInput(el) ? el : null;
+}
+
+export function clampFloatSize(
+  width: number,
+  height: number,
+  floatPos: { left: number; top: number },
+  viewport: { width: number; height: number }
+): { width: number; height: number; maxWidth: number; maxHeight: number } {
+  const maxWidth = Math.max(FLOAT_MIN_WIDTH, Math.round(viewport.width - floatPos.left - 8));
+  const maxHeight = Math.max(FLOAT_MIN_HEIGHT, Math.round(viewport.height - floatPos.top - 28));
+  return {
+    width: Math.round(Math.max(FLOAT_MIN_WIDTH, Math.min(maxWidth, width))),
+    height: Math.round(Math.max(FLOAT_MIN_HEIGHT, Math.min(maxHeight, height))),
+    maxWidth,
+    maxHeight
+  };
+}
+
+export function getNextRovingIndex(
+  currentIndex: number,
+  total: number,
+  key: string,
+  horizontalOnly = false
+): number | null {
+  if (total <= 0) return null;
+  if (key === 'ArrowRight' || (!horizontalOnly && key === 'ArrowDown')) {
+    return (currentIndex + 1) % total;
   }
-  if (el instanceof HTMLTextAreaElement) {
-    if (el.disabled || el.readOnly) return null;
-    if (el.id === 'inline-editor' || el.closest('#stage') || el.closest('.inspector-panel')) {
-      return null;
-    }
-    return el;
+  if (key === 'ArrowLeft' || (!horizontalOnly && key === 'ArrowUp')) {
+    return (currentIndex - 1 + total) % total;
   }
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
   return null;
 }
 
@@ -235,8 +319,17 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
   });
   const [floatSize, setFloatSize] = useState<{ width: number; height: number } | null>(null);
   const [dockWidth, setDockWidth] = useState(840);
+  const [activeRecentIdx, setActiveRecentIdx] = useState(0);
+  const [activeGroupKeyIdx, setActiveGroupKeyIdx] = useState<Record<string, number>>({});
   const userPositionedRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
+  const lastEditableRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const recentKeyRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const groupKeyRefs = useRef<Record<string, Array<HTMLButtonElement | null>>>({});
+  const sizePresetIdxRef = useRef<number>(-1);
+  const suppressResizeClickRef = useRef(false);
+  const suppressResizeClickTimerRef = useRef<number | null>(null);
 
   const dockRef = useRef<HTMLElement>(null);
 
@@ -244,21 +337,62 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      if (suppressResizeClickTimerRef.current !== null) {
+        window.clearTimeout(suppressResizeClickTimerRef.current);
+        suppressResizeClickTimerRef.current = null;
+      }
     };
   }, []);
 
-  // Track focus transitions so read-only mode accurately reflects whether a normal input (e.g. Find bar) has focus
+  // Track focus transitions so keyboard navigation into #ipa-dock preserves the last editable target
+  // and read-only mode accurately reflects whether an auxiliary input (e.g. Find bar) is targeted.
   useEffect(() => {
-    if (!ipaDockOpen || typeof document === 'undefined') return;
-    const syncFocusState = () => {
-      setHasAuxEditableFocus(Boolean(getFocusedAuxiliaryInput()));
+    if (typeof document === 'undefined') return;
+    if (!ipaDockOpen) {
+      lastEditableRef.current = null;
+      setHasAuxEditableFocus(false);
+      return;
+    }
+
+    const preserveTrackedInsideDock = () => {
+      if (!isConnectedEditable(lastEditableRef.current)) {
+        lastEditableRef.current = null;
+      }
+      setHasAuxEditableFocus(
+        Boolean(lastEditableRef.current && isAuxiliaryInput(lastEditableRef.current))
+      );
     };
-    syncFocusState();
-    document.addEventListener('focusin', syncFocusState, true);
-    document.addEventListener('focusout', syncFocusState, true);
+
+    const syncTarget = (target: Element | null) => {
+      if (isElementInsideDock(target)) {
+        preserveTrackedInsideDock();
+        return;
+      }
+      if (isTrackableEditable(target)) {
+        lastEditableRef.current = target;
+        setHasAuxEditableFocus(isAuxiliaryInput(target));
+        return;
+      }
+      lastEditableRef.current = null;
+      setHasAuxEditableFocus(false);
+    };
+
+    const onFocusIn = (e: FocusEvent) => {
+      const target = e.target instanceof Element ? e.target : document.activeElement;
+      syncTarget(target);
+    };
+
+    const onFocusOut = (e: FocusEvent) => {
+      const nextTarget = e.relatedTarget instanceof Element ? e.relatedTarget : null;
+      syncTarget(nextTarget);
+    };
+
+    syncTarget(document.activeElement);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('focusout', onFocusOut, true);
     return () => {
-      document.removeEventListener('focusin', syncFocusState, true);
-      document.removeEventListener('focusout', syncFocusState, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('focusout', onFocusOut, true);
     };
   }, [ipaDockOpen, mode]);
 
@@ -347,8 +481,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
 
   const isCanvasWriteBlocked = mode === 'read' && !hasAuxEditableFocus;
 
-  const handleKeyPress = (e: React.MouseEvent, sym: string, tiebar?: boolean) => {
-    e.preventDefault();
+  const handleKeyPress = (sym: string, tiebar?: boolean) => {
     inspectSymbol(sym);
     const isTieBar = Boolean(tiebar || sym === '\u0361' || sym === '\u035C');
 
@@ -360,13 +493,84 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       return;
     }
 
-    // In read-only mode without a focused normal input, suppress canvas rewrite action & rewrite toast
+    // When activated via keyboard while focus is inside #ipa-dock, insert into the tracked editable target
+    if (typeof document !== 'undefined' && isElementInsideDock(document.activeElement)) {
+      const tracked = lastEditableRef.current;
+      if (tracked && !isConnectedEditable(tracked)) {
+        lastEditableRef.current = null;
+        setHasAuxEditableFocus(false);
+      } else if (tracked) {
+        if (isAuxiliaryInput(tracked)) {
+          insertSymbolIntoAuxInput(tracked, sym, isTieBar);
+          recordRecent(sym);
+          return;
+        }
+        if (mode === 'read') {
+          return;
+        }
+        try {
+          tracked.focus();
+        } catch {
+          // ignore focus errors
+        }
+        recordRecent(sym);
+        onInsertSymbol(sym, isTieBar);
+        return;
+      }
+    }
+
+    // In read-only mode without a focused or tracked auxiliary input, suppress canvas rewrite action & rewrite toast
     if (mode === 'read') {
       return;
     }
 
     recordRecent(sym);
     onInsertSymbol(sym, isTieBar);
+  };
+
+  const applyClampedFloatSize = useCallback(
+    (nextWidth: number, nextHeight: number) => {
+      userPositionedRef.current = true;
+      const clamped = clampFloatSize(nextWidth, nextHeight, floatPos, getLogicalViewportSize());
+      setFloatSize({ width: clamped.width, height: clamped.height });
+    },
+    [floatPos]
+  );
+
+  const cycleFloatSizePreset = useCallback(() => {
+    const nextIdx = (sizePresetIdxRef.current + 1) % FLOAT_SIZE_PRESETS.length;
+    sizePresetIdxRef.current = nextIdx;
+    const preset = FLOAT_SIZE_PRESETS[nextIdx];
+    applyClampedFloatSize(preset.width, preset.height);
+  }, [applyClampedFloatSize]);
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, tabIdx: number) => {
+    const nextIdx = getNextRovingIndex(tabIdx, TABS.length, e.key, true);
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setActiveTab(TABS[nextIdx].id);
+    tabRefs.current[nextIdx]?.focus();
+  };
+
+  const handleRecentKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const nextIdx = getNextRovingIndex(idx, recentList.length, e.key);
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setActiveRecentIdx(nextIdx);
+    recentKeyRefs.current[nextIdx]?.focus();
+  };
+
+  const handleGroupKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    groupKey: string,
+    keyIdx: number,
+    totalKeys: number
+  ) => {
+    const nextIdx = getNextRovingIndex(keyIdx, totalKeys, e.key);
+    if (nextIdx === null) return;
+    e.preventDefault();
+    setActiveGroupKeyIdx((prev) => ({ ...prev, [groupKey]: nextIdx }));
+    groupKeyRefs.current[groupKey]?.[nextIdx]?.focus();
   };
 
   const handleHeadDrag = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -410,21 +614,36 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     const startY = e.clientY;
     const origW = dockRef.current?.offsetWidth || floatSize?.width || 840;
     const origH = dockRef.current?.offsetHeight || floatSize?.height || 360;
+    let didDrag = false;
     const onMove = (ev: PointerEvent) => {
+      if (!didDrag && Math.hypot(ev.clientX - startX, ev.clientY - startY) < 4) {
+        return;
+      }
+      didDrag = true;
       const z = getViewportZoom();
-      const { width: vw, height: vh } = getLogicalViewportSize();
-      const maxW = Math.max(420, vw - floatPos.left - 8);
-      const maxH = Math.max(220, vh - floatPos.top - 28);
-      setFloatSize({
-        width: Math.round(Math.max(420, Math.min(maxW, origW + (ev.clientX - startX) / z))),
-        height: Math.round(Math.max(220, Math.min(maxH, origH + (ev.clientY - startY) / z)))
-      });
+      const clamped = clampFloatSize(
+        origW + (ev.clientX - startX) / z,
+        origH + (ev.clientY - startY) / z,
+        floatPos,
+        getLogicalViewportSize()
+      );
+      setFloatSize({ width: clamped.width, height: clamped.height });
     };
     const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       dragCleanupRef.current = null;
+      if (didDrag) {
+        suppressResizeClickRef.current = true;
+        if (suppressResizeClickTimerRef.current !== null) {
+          window.clearTimeout(suppressResizeClickTimerRef.current);
+        }
+        suppressResizeClickTimerRef.current = window.setTimeout(() => {
+          suppressResizeClickRef.current = false;
+          suppressResizeClickTimerRef.current = null;
+        }, 0);
+      }
     };
     dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
@@ -432,11 +651,63 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     window.addEventListener('pointercancel', cleanup);
   };
 
+  const handleResizeClick = () => {
+    if (!ipaFloating) return;
+    if (suppressResizeClickRef.current) {
+      suppressResizeClickRef.current = false;
+      if (suppressResizeClickTimerRef.current !== null) {
+        window.clearTimeout(suppressResizeClickTimerRef.current);
+        suppressResizeClickTimerRef.current = null;
+      }
+      return;
+    }
+    cycleFloatSizePreset();
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!ipaFloating) return;
+    const curW = floatSize?.width ?? (dockRef.current?.offsetWidth || dockWidth || 840);
+    const curH = floatSize?.height ?? (dockRef.current?.offsetHeight || 360);
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      applyClampedFloatSize(curW + FLOAT_STEP_WIDTH, curH);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      applyClampedFloatSize(curW - FLOAT_STEP_WIDTH, curH);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      applyClampedFloatSize(curW, curH + FLOAT_STEP_HEIGHT);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      applyClampedFloatSize(curW, curH - FLOAT_STEP_HEIGHT);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      sizePresetIdxRef.current = 0;
+      applyClampedFloatSize(FLOAT_SIZE_PRESETS[0].width, FLOAT_SIZE_PRESETS[0].height);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      const lastIdx = FLOAT_SIZE_PRESETS.length - 1;
+      sizePresetIdxRef.current = lastIdx;
+      applyClampedFloatSize(FLOAT_SIZE_PRESETS[lastIdx].width, FLOAT_SIZE_PRESETS[lastIdx].height);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      cycleFloatSizePreset();
+    }
+  };
+
   const groups = TAB_LAYOUTS[activeTab] || TAB_LAYOUTS.consonants;
   const isNarrowHead = dockWidth < 780;
   const readOnlyKeyTitle = isCanvasWriteBlocked
     ? '当前为只读模式，点击仅查看音标编码（聚焦查找框或切至编辑模式后可输入）'
     : undefined;
+  const clampedActiveRecentIdx =
+    recentList.length > 0 ? Math.min(activeRecentIdx, recentList.length - 1) : 0;
+  const floatBounds = clampFloatSize(
+    floatSize?.width ?? dockWidth,
+    floatSize?.height ?? (dockRef.current?.offsetHeight || 360),
+    floatPos,
+    getLogicalViewportSize()
+  );
 
   return (
     <section
@@ -467,15 +738,20 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       }}
     >
       <div className="ipa-dock-head" onPointerDown={handleHeadDrag}>
-        <div className="ipa-tabs" role="tablist">
-          {TABS.map((t) => (
+        <div className="ipa-tabs" role="tablist" aria-label="音标分类">
+          {TABS.map((t, idx) => (
             <button
               key={t.id}
+              ref={(el) => {
+                tabRefs.current[idx] = el;
+              }}
               type="button"
               role="tab"
-              tabIndex={-1}
+              aria-selected={activeTab === t.id}
+              tabIndex={activeTab === t.id ? 0 : -1}
               className={`compact ${activeTab === t.id ? 'active' : ''}`}
               onClick={() => setActiveTab(t.id)}
+              onKeyDown={(e) => handleTabKeyDown(e, idx)}
             >
               {t.label}
             </button>
@@ -510,7 +786,6 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
         <div className="ipa-dock-actions">
           <button
             type="button"
-            tabIndex={-1}
             className="compact"
             title="切换底部停靠 / 悬浮小窗"
             onClick={() => setIpaFloating(!ipaFloating)}
@@ -520,8 +795,8 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
           </button>
           <button
             type="button"
-            tabIndex={-1}
             className="icon-btn compact"
+            aria-label="关闭音标盘"
             title="关闭音标盘"
             onClick={() => setIpaDockOpen(false)}
           >
@@ -535,11 +810,14 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
           {isCanvasWriteBlocked ? '常用（只读查码）' : '常用/最近'}
         </span>
         <div className="ipa-recent-keys">
-          {recentList.map((sym) => (
+          {recentList.map((sym, idx) => (
             <button
               key={sym}
+              ref={(el) => {
+                recentKeyRefs.current[idx] = el;
+              }}
               type="button"
-              tabIndex={-1}
+              tabIndex={idx === clampedActiveRecentIdx ? 0 : -1}
               aria-disabled={isCanvasWriteBlocked || undefined}
               title={readOnlyKeyTitle}
               className={`ipa-key recent-key ${isCombining(sym) ? 'diacritic' : ''} ${
@@ -547,7 +825,13 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
               }`}
               style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
               onMouseEnter={() => inspectSymbol(sym)}
-              onMouseDown={(e) => handleKeyPress(e, sym)}
+              onFocus={() => {
+                setActiveRecentIdx(idx);
+                inspectSymbol(sym);
+              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleKeyPress(sym)}
+              onKeyDown={(e) => handleRecentKeyDown(e, idx)}
             >
               {displayGlyph(sym)}
             </button>
@@ -556,46 +840,83 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       </div>
 
       <div className="ipa-keys-body">
-        {groups.map((grp) => (
-          <div key={grp.label} className="ipa-group">
-            <span className="ipa-group-lbl">{grp.label}</span>
-            <div className="ipa-group-grid">
-              {grp.keys.map((spec, idx) => {
-                if (spec === '|sep|') {
-                  return <span key={`sep-${idx}`} className="ipa-key-sep" />;
-                }
-                const cfg: KeySpecObj = typeof spec === 'string' ? { sym: spec } : spec;
-                return (
-                  <button
-                    key={`${cfg.sym}-${idx}`}
-                    type="button"
-                    tabIndex={-1}
-                    aria-disabled={isCanvasWriteBlocked || undefined}
-                    title={readOnlyKeyTitle}
-                    className={`ipa-key ${cfg.wide ? 'wide' : ''} ${isCombining(cfg.sym) ? 'diacritic' : ''} ${
-                      isMicroGlyph(cfg.sym) ? 'micro-glyph' : ''
-                    } ${cfg.tiebar ? 'tiebar' : ''}`}
-                    style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
-                    onMouseEnter={() => inspectSymbol(cfg.sym)}
-                    onMouseDown={(e) => handleKeyPress(e, cfg.sym, cfg.tiebar)}
-                  >
-                    <span>{displayGlyph(cfg.sym)}</span>
-                    {cfg.sub && <span className="ipa-key-sub">{cfg.sub}</span>}
-                  </button>
-                );
-              })}
+        {groups.map((grp) => {
+          const groupKey = `${activeTab}:${grp.label}`;
+          const totalClickableKeys = grp.keys.reduce(
+            (count, spec) => (spec === '|sep|' ? count : count + 1),
+            0
+          );
+          const activeIdx =
+            totalClickableKeys > 0
+              ? Math.min(activeGroupKeyIdx[groupKey] ?? 0, totalClickableKeys - 1)
+              : 0;
+          let keyIdx = 0;
+
+          return (
+            <div key={grp.label} className="ipa-group">
+              <span className="ipa-group-lbl">{grp.label}</span>
+              <div className="ipa-group-grid">
+                {grp.keys.map((spec, idx) => {
+                  if (spec === '|sep|') {
+                    return <span key={`sep-${idx}`} className="ipa-key-sep" />;
+                  }
+                  const cfg: KeySpecObj = typeof spec === 'string' ? { sym: spec } : spec;
+                  const curKeyIdx = keyIdx++;
+                  return (
+                    <button
+                      key={`${cfg.sym}-${idx}`}
+                      ref={(el) => {
+                        if (!groupKeyRefs.current[groupKey]) {
+                          groupKeyRefs.current[groupKey] = [];
+                        }
+                        groupKeyRefs.current[groupKey][curKeyIdx] = el;
+                      }}
+                      type="button"
+                      tabIndex={curKeyIdx === activeIdx ? 0 : -1}
+                      aria-disabled={isCanvasWriteBlocked || undefined}
+                      title={readOnlyKeyTitle}
+                      className={`ipa-key ${cfg.wide ? 'wide' : ''} ${isCombining(cfg.sym) ? 'diacritic' : ''} ${
+                        isMicroGlyph(cfg.sym) ? 'micro-glyph' : ''
+                      } ${cfg.tiebar ? 'tiebar' : ''}`}
+                      style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
+                      onMouseEnter={() => inspectSymbol(cfg.sym)}
+                      onFocus={() => {
+                        setActiveGroupKeyIdx((prev) =>
+                          prev[groupKey] === curKeyIdx ? prev : { ...prev, [groupKey]: curKeyIdx }
+                        );
+                        inspectSymbol(cfg.sym);
+                      }}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => handleKeyPress(cfg.sym, cfg.tiebar)}
+                      onKeyDown={(e) =>
+                        handleGroupKeyDown(e, groupKey, curKeyIdx, totalClickableKeys)
+                      }
+                    >
+                      <span>{displayGlyph(cfg.sym)}</span>
+                      {cfg.sub && <span className="ipa-key-sub">{cfg.sub}</span>}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
       {ipaFloating && (
         <div
           className="ipa-dock-resizer"
           role="separator"
+          tabIndex={0}
           aria-orientation="horizontal"
           aria-label="调整音标盘大小"
-          title="拖拽调整音标盘悬浮窗口大小"
+          aria-valuemin={FLOAT_MIN_WIDTH}
+          aria-valuemax={floatBounds.maxWidth}
+          aria-valuenow={floatBounds.width}
+          aria-valuetext={`${floatBounds.width} × ${floatBounds.height}`}
+          title="拖拽或点击切换尺寸预设，方向键微调大小"
           onPointerDown={handleResizeCorner}
+          onClick={handleResizeClick}
+          onKeyDown={handleResizeKeyDown}
         />
       )}
     </section>
