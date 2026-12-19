@@ -56,29 +56,14 @@
       }
 
       var scrollBar = document.getElementById('scrollProgress');
-      var navActiveBar = document.getElementById('navActiveBar');
       var railVernier = document.getElementById('railVernier');
       var sectionIds = ['hero', 'features', 'quickstart', 'shortcuts', 'editions', 'faq'];
       var sectionEls = sectionIds.map(function (id) { return document.getElementById(id); }).filter(Boolean);
-      var navLinks = Array.prototype.slice.call(document.querySelectorAll('.nav-link'));
       var railItems = Array.prototype.slice.call(document.querySelectorAll('.rail-item'));
       var scrollRafPending = false;
       var lastActiveSection = '';
 
       function syncNavCursors(activeId) {
-        var navTargetId = activeId === 'hero' ? 'features' : activeId;
-        var activeNavEl = null;
-        navLinks.forEach(function (a) {
-          var isCur = a.getAttribute('href') === '#' + navTargetId;
-          a.classList.toggle('is-active', isCur);
-          if (isCur) activeNavEl = a;
-        });
-        if (navActiveBar && activeNavEl && activeNavEl.offsetWidth > 0) {
-          var barX = activeNavEl.offsetLeft + 11;
-          var barW = Math.max(12, activeNavEl.offsetWidth - 22);
-          navActiveBar.style.transform = 'translate3d(' + barX.toFixed(1) + 'px, 0, 0) scaleX(' + (barW / 100).toFixed(4) + ')';
-        }
-
         var activeRailEl = null;
         railItems.forEach(function (a) {
           var isCur = a.getAttribute('href') === '#' + activeId;
