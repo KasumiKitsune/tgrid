@@ -9,7 +9,7 @@
   --recovery-green-soft: var(--accent-green-soft, #ECFDF3);
   --recovery-green-border: #86EFAC;
   --recovery-amber-border: #F59E0B;
-  --recovery-blue-border: #93C5FD;
+  --recovery-blue-border: var(--accent-blue-border, #2563EB);
   --recovery-red-border: #FCA5A5;
 }
 
@@ -1070,7 +1070,7 @@
   padding: 0 6px;
   margin-left: -1px;
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   font-size: 11.5px;
   transform: none;

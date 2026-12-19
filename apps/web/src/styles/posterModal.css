@@ -142,7 +142,7 @@
   padding: 6px 4px 6px;
   height: auto;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   text-align: center;
   cursor: pointer;
@@ -413,7 +413,7 @@
   font-family: var(--font-sans);
   color: var(--ink);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   justify-content: space-between;
   gap: 8px;
 }
@@ -672,7 +672,7 @@
   font-family: var(--font-sans);
   color: var(--ink);
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   transition: border-color 120ms var(--ease), background-color 120ms var(--ease), box-shadow 120ms var(--ease);
 }
 

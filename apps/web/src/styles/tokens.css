@@ -23,11 +23,13 @@
   --bg-active: #E0DDD4;
   --ink: #141413;
   --ink-muted: #57544D;
-  --ink-faint: #767269;
+  --ink-faint: #68655D;
   --rule: #D3CFC5;
-  --rule-hover: #8C887F;
+  --rule-control: #858177;
+  --rule-hover: #68655D;
   --accent-blue: #1D4ED8;
   --accent-blue-soft: #EEF3FF;
+  --accent-blue-border: #2563EB;
   --accent-red: #B91C1C;
   --accent-red-soft: #FEF2F2;
   --accent-amber: #B45309;

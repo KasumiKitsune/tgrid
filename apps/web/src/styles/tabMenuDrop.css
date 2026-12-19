@@ -124,7 +124,7 @@
   padding: 0 8px;
   font-size: 11.5px;
   background: var(--bg-subtle);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   cursor: pointer;
 }

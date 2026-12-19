@@ -1992,7 +1992,7 @@ export const StylePanel: React.FC = () => {
             padding: '2px 7px',
             fontSize: 10.5,
             fontWeight: styleDoc.bwPrintMode ? 600 : 500,
-            border: `1px solid ${styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--rule)'}`,
+            border: `1px solid ${styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--rule-control)'}`,
             background: styleDoc.bwPrintMode ? 'var(--accent-blue-soft)' : 'var(--bg-subtle)',
             color: styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--ink-muted)',
             flexShrink: 0
