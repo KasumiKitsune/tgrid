@@ -17,6 +17,8 @@ import {
   applyMandarinConversionPlan,
   buildMandarinConversionPlan,
   deduplicateTierName,
+  mergeSpansIntoExistingTier,
+  normalizeContiguousIntervals,
   validateContiguousTiling
 } from '../src/plugins/builtin/mandarin-pinyin-ipa/tierBuilder.ts';
 import {
@@ -1167,4 +1169,262 @@ test('SandhiConfig neutralParticles & reduplication default to true, P1-21 per-r
   );
   assert.equal(ovPlan.rows[0].pinyinText, 'yín xíng');
   assert.equal(ovPlan.rows[1].pinyinText, 'mén');
+});
+
+// ---------------------------------------------------------------------------
+// 9. Single-Pass Sweep Merge Equivalence, Edge Cases & Scale
+// ---------------------------------------------------------------------------
+
+function referenceMergeSpansIntoExistingTier(
+  existingIntervals,
+  tierXmin,
+  tierXmax,
+  spans,
+  fillEmptyOnly
+) {
+  const BOUNDARY_EPS = 1e-6;
+  const MIN_INTERVAL_DUR = 1e-9;
+  let current = normalizeContiguousIntervals(existingIntervals, tierXmin, tierXmax);
+  if (spans.length === 0) return current;
+
+  const sortedSpans = [...spans].sort((a, b) => a.xmin - b.xmin);
+
+  for (const span of sortedSpans) {
+    if (span.xmax - span.xmin <= MIN_INTERVAL_DUR) continue;
+    const next = [];
+
+    if (!fillEmptyOnly) {
+      let inserted = false;
+      for (const iv of current) {
+        if (iv.xmax <= span.xmin + BOUNDARY_EPS) {
+          next.push({ ...iv });
+          continue;
+        }
+        if (iv.xmin >= span.xmax - BOUNDARY_EPS) {
+          if (!inserted) {
+            for (const seg of span.segments) next.push({ ...seg });
+            inserted = true;
+          }
+          next.push({ ...iv });
+          continue;
+        }
+        if (iv.xmin < span.xmin - BOUNDARY_EPS) {
+          next.push({ xmin: iv.xmin, xmax: span.xmin, text: iv.text });
+        }
+        if (!inserted) {
+          for (const seg of span.segments) next.push({ ...seg });
+          inserted = true;
+        }
+        if (iv.xmax > span.xmax + BOUNDARY_EPS) {
+          next.push({ xmin: span.xmax, xmax: iv.xmax, text: iv.text });
+        }
+      }
+      if (!inserted) {
+        for (const seg of span.segments) next.push({ ...seg });
+      }
+      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
+    } else {
+      for (const iv of current) {
+        if (iv.xmax <= span.xmin + BOUNDARY_EPS || iv.xmin >= span.xmax - BOUNDARY_EPS) {
+          next.push({ ...iv });
+          continue;
+        }
+        if (iv.text.trim().length > 0) {
+          next.push({ ...iv });
+          continue;
+        }
+        const overlapStart = Math.max(iv.xmin, span.xmin);
+        const overlapEnd = Math.min(iv.xmax, span.xmax);
+        if (iv.xmin < overlapStart - BOUNDARY_EPS) {
+          next.push({ xmin: iv.xmin, xmax: overlapStart, text: '' });
+        }
+        const clipped = [];
+        for (const seg of span.segments) {
+          const s0 = Math.max(overlapStart, seg.xmin);
+          const s1 = Math.min(overlapEnd, seg.xmax);
+          if (s1 - s0 > MIN_INTERVAL_DUR) {
+            clipped.push({ xmin: s0, xmax: s1, text: seg.text });
+          }
+        }
+        if (clipped.length > 0) {
+          next.push(...clipped);
+        } else {
+          next.push({ xmin: overlapStart, xmax: overlapEnd, text: '' });
+        }
+        if (iv.xmax > overlapEnd + BOUNDARY_EPS) {
+          next.push({ xmin: overlapEnd, xmax: iv.xmax, text: '' });
+        }
+      }
+      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
+    }
+  }
+
+  return current;
+}
+
+test('mergeSpansIntoExistingTier matches reference across overwrite, fill-empty, partial overlaps, multi-span splits, and overlapping spans', () => {
+  const cases = [
+    {
+      name: 'single interval split by multiple unsorted spans',
+      xmin: 0,
+      xmax: 10,
+      existing: [{ xmin: 0, xmax: 10, text: '' }],
+      spans: [
+        { xmin: 6, xmax: 8, segments: [{ xmin: 6, xmax: 7, text: 'c1' }, { xmin: 7, xmax: 8, text: 'c2' }] },
+        { xmin: 1, xmax: 3, segments: [{ xmin: 1, xmax: 3, text: 'a' }] },
+        { xmin: 3.5, xmax: 4.5, segments: [{ xmin: 3.5, xmax: 4.5, text: 'b' }] },
+        // Degenerate span must be ignored
+        { xmin: 5, xmax: 5, segments: [{ xmin: 5, xmax: 5, text: 'ignored' }] }
+      ]
+    },
+    {
+      name: 'single span spanning multiple existing intervals with mixed filled/empty',
+      xmin: 0,
+      xmax: 6,
+      existing: [
+        { xmin: 0, xmax: 1, text: '' },
+        { xmin: 1, xmax: 2.5, text: 'KEEP_A' },
+        { xmin: 2.5, xmax: 4, text: '' },
+        { xmin: 4, xmax: 5, text: 'KEEP_B' },
+        { xmin: 5, xmax: 6, text: '' }
+      ],
+      spans: [
+        {
+          xmin: 0.5,
+          xmax: 5.5,
+          segments: [
+            { xmin: 0.5, xmax: 2.0, text: 's1' },
+            { xmin: 2.0, xmax: 3.5, text: 's2' },
+            { xmin: 3.5, xmax: 5.5, text: 's3' }
+          ]
+        }
+      ]
+    },
+    {
+      name: 'partial overlaps on left and right plus empty clipped segments in fill-empty mode',
+      xmin: 0,
+      xmax: 5,
+      existing: [
+        { xmin: 0, xmax: 1.5, text: 'L' },
+        { xmin: 1.5, xmax: 3.5, text: '' },
+        { xmin: 3.5, xmax: 5, text: 'R' }
+      ],
+      spans: [
+        { xmin: 1.0, xmax: 2.2, segments: [{ xmin: 1.0, xmax: 1.4, text: 'out_of_empty' }] },
+        { xmin: 2.5, xmax: 4.0, segments: [{ xmin: 2.5, xmax: 3.0, text: 'mid' }, { xmin: 3.0, xmax: 4.0, text: 'tail' }] }
+      ]
+    },
+    {
+      name: 'overlapping planned spans: later overwrites in overwrite mode, earlier filled stays protected in fill-empty mode',
+      xmin: 0,
+      xmax: 8,
+      existing: [
+        { xmin: 0, xmax: 4, text: '' },
+        { xmin: 4, xmax: 8, text: 'ORIG' }
+      ],
+      spans: [
+        { xmin: 1.0, xmax: 3.5, segments: [{ xmin: 1.0, xmax: 2.0, text: 'A1' }, { xmin: 2.0, xmax: 3.5, text: '' }] },
+        { xmin: 1.5, xmax: 3.0, segments: [{ xmin: 1.5, xmax: 3.0, text: 'B_NESTED' }] },
+        { xmin: 4.5, xmax: 6.5, segments: [{ xmin: 4.5, xmax: 6.5, text: 'C1' }] },
+        { xmin: 5.5, xmax: 7.5, segments: [{ xmin: 5.5, xmax: 7.5, text: 'C2_LATER' }] }
+      ]
+    },
+    {
+      name: 'all invalid spans returns normalized current unchanged',
+      xmin: 0,
+      xmax: 2,
+      existing: [
+        { xmin: 0, xmax: 1, text: 'X' },
+        { xmin: 1, xmax: 2, text: '' }
+      ],
+      spans: [
+        { xmin: 0.5, xmax: 0.5, segments: [{ xmin: 0.5, xmax: 0.5, text: 'nope' }] }
+      ]
+    }
+  ];
+
+  for (const tc of cases) {
+    for (const fillEmptyOnly of [false, true]) {
+      const actual = mergeSpansIntoExistingTier(tc.existing, tc.xmin, tc.xmax, tc.spans, fillEmptyOnly);
+      const expected = referenceMergeSpansIntoExistingTier(
+        tc.existing,
+        tc.xmin,
+        tc.xmax,
+        tc.spans,
+        fillEmptyOnly
+      );
+
+      assert.deepEqual(
+        actual,
+        expected,
+        `Mismatch in "${tc.name}" (fillEmptyOnly=${fillEmptyOnly})`
+      );
+
+      const v = validateContiguousTiling({
+        kind: 'intervalTier',
+        name: tc.name,
+        xmin: tc.xmin,
+        xmax: tc.xmax,
+        intervals: actual,
+        points: []
+      });
+      assert.equal(v.ok, true, `Tiling invalid in "${tc.name}": ${v.errors.join('; ')}`);
+    }
+  }
+});
+
+test('mergeSpansIntoExistingTier handles 2,000 spans in both overwrite and fill-empty-only modes with valid contiguous tiling', () => {
+  const N = 2000;
+  const step = 0.5;
+  const tierXmin = 0;
+  const tierXmax = N * step;
+
+  const existingOverwrite = [];
+  const existingFillEmpty = [];
+  const spans = [];
+  for (let i = 0; i < N; i++) {
+    const xmin = i * step;
+    const xmax = (i + 1) * step;
+    const mid = xmin + step / 2;
+    existingOverwrite.push({ xmin, xmax, text: '' });
+    existingFillEmpty.push({ xmin, xmax, text: i % 2 === 0 ? `KEEP_${i}` : '' });
+    spans.push({
+      xmin,
+      xmax,
+      segments: [
+        { xmin, xmax: mid, text: `s${i}_a` },
+        { xmin: mid, xmax, text: `s${i}_b` }
+      ]
+    });
+  }
+
+  const owResult = mergeSpansIntoExistingTier(existingOverwrite, tierXmin, tierXmax, spans, false);
+  assert.equal(owResult.length, N * 2);
+  assert.equal(owResult[0].text, 's0_a');
+  assert.equal(owResult[owResult.length - 1].text, `s${N - 1}_b`);
+  const owValid = validateContiguousTiling({
+    kind: 'intervalTier',
+    name: 'ow_2000',
+    xmin: tierXmin,
+    xmax: tierXmax,
+    intervals: owResult,
+    points: []
+  });
+  assert.equal(owValid.ok, true, owValid.errors.join('; '));
+
+  const feResult = mergeSpansIntoExistingTier(existingFillEmpty, tierXmin, tierXmax, spans, true);
+  // 1,000 preserved even intervals + 1,000 odd intervals split into 2 segments each = 3,000 intervals
+  assert.equal(feResult.length, N / 2 + (N / 2) * 2);
+  assert.equal(feResult[0].text, 'KEEP_0');
+  assert.equal(feResult[1].text, 's1_a');
+  assert.equal(feResult[2].text, 's1_b');
+  const feValid = validateContiguousTiling({
+    kind: 'intervalTier',
+    name: 'fe_2000',
+    xmin: tierXmin,
+    xmax: tierXmax,
+    intervals: feResult,
+    points: []
+  });
+  assert.equal(feValid.ok, true, feValid.errors.join('; '));
 });
