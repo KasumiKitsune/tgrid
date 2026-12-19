@@ -98,10 +98,32 @@ function gzipInlineWasmPlugin(): Plugin {
   };
 }
 
+function neutralizeWorkerWasmFallbackPlugin(): Plugin {
+  return {
+    name: 'tgrid-neutralize-worker-wasm-fallback',
+    enforce: 'pre',
+    transform(code, id) {
+      const cleanId = id.split('?')[0].replace(/\\/g, '/');
+      if (cleanId.endsWith('/wasm-pkg/tg_wasm.js')) {
+        const replaced = code.replace(
+          /new\s+URL\(\s*['"`](?:\.\/)?tg_wasm_bg\.wasm['"`]\s*,\s*import\.meta\.url\s*\)/g,
+          "''"
+        );
+        return replaced === code ? null : { code: replaced, map: null };
+      }
+      return null;
+    }
+  };
+}
+
 export default defineConfig({
   base: './',
   publicDir: false,
   plugins: [gzipInlineWasmPlugin(), react(), viteSingleFile()],
+  worker: {
+    format: 'iife',
+    plugins: () => [neutralizeWorkerWasmFallbackPlugin()]
+  },
   build: {
     outDir: 'dist-singlefile',
     emptyOutDir: true,
