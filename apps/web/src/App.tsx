@@ -173,7 +173,10 @@ import { TransportBar } from './components/TransportBar';
 import { LegendDock } from './components/LegendDock';
 import { CorpusSidebar, filterCorpusItems } from './components/CorpusSidebar';
 import { CorpusNavBar } from './components/CorpusNavBar';
-import { CorpusRecoveryBanner } from './components/CorpusRecoveryBanner';
+import {
+  CorpusRecoveryBanner,
+  formatCorpusRecoveryAnnouncement
+} from './components/CorpusRecoveryBanner';
 import { CloseIcon, UiIcon } from './components/Icons';
 import {
   ScoreStage,
@@ -220,7 +223,10 @@ import {
 } from './utils/dropIntake';
 import { getRecoveryRawBytes, putRecoveryRawBytes } from './utils/recoveryRawCache';
 import { scanTextGridQa } from './utils/qaDiagnostics';
-import { ParseRecoveryBanner } from './components/ParseRecoveryBanner';
+import {
+  ParseRecoveryBanner,
+  formatParseRecoveryAnnouncement
+} from './components/ParseRecoveryBanner';
 import { RecoverySaveGuardModal } from './components/RecoverySaveGuardModal';
 import type {
   BatchRepairItemStatus,
@@ -10919,6 +10925,41 @@ export function App() {
     ? orphanRecoveryProjects[0]
     : null;
 
+  const recoveryAnnouncement = useMemo(() => {
+    const parts: string[] = [];
+    if (activeCorpus && activePendingRecovery) {
+      const updatedAt =
+        activePendingRecovery.bundle.project?.updatedAt ??
+        activePendingRecovery.bundle.drafts[activePendingRecovery.bundle.drafts.length - 1]
+          ?.updatedAt ??
+        0;
+      parts.push(
+        formatCorpusRecoveryAnnouncement({
+          projectName: activeCorpus.projectName,
+          draftCount: activePendingRecovery.bundle.drafts.length,
+          updatedAt,
+          externalModifiedCount: activePendingRecovery.externalModifiedCount,
+          hasProjectMetaChanges: hasRecoveryMetaDelta(activePendingRecovery.bundle.project)
+        })
+      );
+    } else if (firstOrphanRecovery) {
+      parts.push(
+        `检测到词表「${firstOrphanRecovery.projectName}」上次异常退出有 ${Math.max(1, firstOrphanRecovery.draftCount)} 条未保存草稿。`
+      );
+    }
+    if (showParseRecoveryBanner && effectiveRecoveryState) {
+      parts.push(formatParseRecoveryAnnouncement(recoveryFilename, effectiveRecoveryState));
+    }
+    return parts.join(' ');
+  }, [
+    activeCorpus,
+    activePendingRecovery,
+    firstOrphanRecovery,
+    showParseRecoveryBanner,
+    effectiveRecoveryState,
+    recoveryFilename
+  ]);
+
   const parseRecoveryBannerNode =
     showParseRecoveryBanner && effectiveRecoveryState ? (
       <ParseRecoveryBanner
@@ -11208,8 +11249,7 @@ export function App() {
                     {firstOrphanRecovery && (
                       <div
                         className="corpus-recovery-banner"
-                        role="status"
-                        aria-live="polite"
+                        role="region"
                         aria-label="检测到上次异常退出残留词表"
                       >
                         <div className="corpus-recovery-main">
@@ -11363,6 +11403,16 @@ export function App() {
       </div>
 
       <StatusBar />
+
+      <div
+        id="recovery-live-region"
+        className="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {recoveryAnnouncement}
+      </div>
 
       {exportOpen && (
         <Suspense fallback={null}>

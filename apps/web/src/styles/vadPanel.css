@@ -252,9 +252,27 @@
   width: 100%;
   height: 4px;
   background: var(--bg-active);
-  outline: none;
   cursor: pointer;
   margin: 4px 0;
+}
+
+.vad-range:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.vad-range:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
+
+.vad-range:focus-visible::-webkit-slider-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+
+.vad-range:focus-visible::-moz-range-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
 .vad-range::-webkit-slider-thumb {
@@ -310,7 +328,6 @@
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 12px;
-  outline: none;
   transition: border-color 120ms var(--ease);
 }
 
@@ -318,8 +335,17 @@
   border-color: var(--rule-hover);
 }
 
+.vad-text-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .vad-text-input:focus {
   border-color: var(--vad-teal-dark);
+}
+
+.vad-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .vad-dual-inputs {

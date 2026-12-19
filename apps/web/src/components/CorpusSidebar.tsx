@@ -582,9 +582,9 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
             <div className="corpus-head">
               <div className="corpus-head-left">
                 <CorpusFolderIcon size={14} className="corpus-head-icon" />
-                <span className="corpus-title" title={corpus.projectName}>
+                <h2 className="corpus-title" title={corpus.projectName}>
                   {corpus.projectName}
-                </span>
+                </h2>
                 <span
                   className="sidebar-head-badge corpus-progress-badge"
                   title={headBadgeTitle}

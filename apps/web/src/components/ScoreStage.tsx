@@ -6473,9 +6473,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
         if (e.key === 'Tab' && !e.altKey) {
-          e.preventDefault();
-          stepSelection(e.shiftKey ? -1 : 1, 'x', false);
-          return;
+          const activeEl = document.activeElement as HTMLElement | null;
+          if (stageRef.current && activeEl && stageRef.current.contains(activeEl)) {
+            e.preventDefault();
+            stepSelection(e.shiftKey ? -1 : 1, 'x', false);
+            return;
+          }
         }
 
         // Structural Home / End -> first / last item in active tier
@@ -12058,6 +12061,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         <main
           ref={stageRef}
           id="stage"
+          tabIndex={-1}
           className={`stage${styleBrush ? ' is-style-brush' : ''}`}
           onPointerDownCapture={handleStagePointerDownCapture}
           onClickCapture={(e) => {
