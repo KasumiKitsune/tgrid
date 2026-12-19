@@ -239,7 +239,7 @@ export const ShortcutsModal: React.FC = () => {
           </section>
         </div>
 
-        <div className="about-modal-foot">
+        <div className="modal-foot">
           <span className="about-foot-meta">
             {IS_MAC ? 'macOS 键位（⌘ / ⌥）' : 'Windows / Linux 键位（Ctrl / Alt）'}
             {modalTriggerKeys.length > 0 ? ` · 按 ${modalTriggerKeys.join(' / ')} 随时唤出` : ''}

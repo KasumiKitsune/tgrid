@@ -794,24 +794,16 @@
 }
 
 /* Modal Footer */
-.repair-modal-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  background: var(--bg-sheet);
-  border-top: 1px solid var(--rule);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
 .repair-foot-left,
 .repair-foot-right {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+}
+
+.repair-foot-right {
+  margin-left: auto;
 }
 
 /* ============================================================================
@@ -929,10 +921,6 @@
   font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--ink);
-}
-
-.save-guard-foot {
-  flex-wrap: wrap;
 }
 
 /* ============================================================================

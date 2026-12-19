@@ -316,7 +316,7 @@ export const UnsavedDialog: React.FC<UnsavedDialogProps> = ({
           )}
         </div>
 
-        <div className="unsaved-modal-foot">
+        <div className="modal-foot">
           <button type="button" disabled={busy} onClick={onCancel}>
             取消
           </button>

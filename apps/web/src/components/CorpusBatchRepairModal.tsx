@@ -619,7 +619,7 @@ export const CorpusBatchRepairModal: React.FC<CorpusBatchRepairModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="repair-modal-foot">
+        <div className="modal-foot">
           <div className="repair-foot-left">
             <button
               type="button"

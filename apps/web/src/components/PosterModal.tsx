@@ -843,6 +843,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             type="button"
             className="icon-btn compact"
             title="关闭 (Esc)"
+            aria-label="关闭"
             onClick={() => setOpen(false)}
           >
             <CloseIcon />
@@ -1541,7 +1542,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span
             className={`export-foot-note ${
               actionReceipt ? (actionReceipt.isError ? 'is-error' : 'is-success') : ''

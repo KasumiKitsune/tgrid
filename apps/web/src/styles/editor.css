@@ -2458,6 +2458,18 @@ dialog.tg-modal-shell[open] .modal-card {
   gap: var(--space-4);
 }
 
+.modal-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--bg-sheet);
+  border-top: 1px solid var(--rule);
+  flex-shrink: 0;
+}
+
 .modal-section {
   display: flex;
   flex-direction: column;
@@ -3979,18 +3991,6 @@ button.active .export-btn-sub {
   letter-spacing: 0.04em;
 }
 
-.export-modal-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2) var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  background: var(--bg-sheet);
-  border-top: 1px solid var(--rule);
-  flex-shrink: 0;
-}
-
 .export-foot-note {
   font-size: var(--text-sm);
   color: var(--ink-muted);
@@ -5168,21 +5168,12 @@ button.active .export-btn-sub {
   min-width: 0;
 }
 
-.unsaved-modal-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  background: var(--bg-sheet);
-  border-top: 1px solid var(--rule);
-  flex-shrink: 0;
-}
-
 .unsaved-foot-right {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-left: auto;
 }
 
 /* Settings Panel About Footer */
@@ -5496,17 +5487,6 @@ a.about-link-btn:focus-visible {
   line-height: 1.5;
   color: var(--ink-muted);
   user-select: text;
-}
-
-.about-modal-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-4);
-  background: var(--bg-sheet);
-  border-top: 1px solid var(--rule);
-  flex-shrink: 0;
 }
 
 .about-foot-meta {

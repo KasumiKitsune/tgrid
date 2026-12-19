@@ -755,8 +755,8 @@ export const PreferencesModal: React.FC = () => {
       ariaLabelledBy="prefs-modal-title"
     >
       <div ref={modalCardRef} className="modal-card prefs-modal-card">
-        <div className="prefs-head">
-          <span id="prefs-modal-title" className="prefs-title">
+        <div className="modal-head prefs-head">
+          <span id="prefs-modal-title" className="modal-title prefs-title">
             <UiIcon name="gear" size={14} />
             <span>偏好设置</span>
             <span className="prefs-title-kbd">{formatKeyCombo('Mod+,')}</span>
@@ -806,7 +806,7 @@ export const PreferencesModal: React.FC = () => {
             type="button"
             className="icon-btn compact prefs-close-btn"
             title="关闭 (Esc)"
-            aria-label="关闭偏好设置"
+            aria-label="关闭"
             onClick={() => setPreferencesOpen(false)}
           >
             <CloseIcon />
