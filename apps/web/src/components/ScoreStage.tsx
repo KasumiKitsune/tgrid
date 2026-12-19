@@ -78,6 +78,7 @@ import {
   getEffectiveShortcutHint,
   isComposingEvent,
   isEditableTarget,
+  isStageKeyboardScope,
   matchesKeyCombo,
   matchesShortcut,
   normalizeKeyCombo
@@ -161,7 +162,7 @@ import {
   getOverlayPortalContainer,
   type FloatingOverlayPosition
 } from '../utils/floatingPosition';
-import { SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
+import { CloseIcon, SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
 import { FloatingActionBar } from './FloatingActionBar';
 import { IpaImePopover, IpaModePill } from './IpaImePopover';
 import { isIpaRelatedElement, useIpaIme } from './useIpaIme';
@@ -1718,6 +1719,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         e.preventDefault();
         e.stopPropagation();
         closeInlineRef.current(false);
+        stageRef.current?.focus({ preventScroll: true });
       } else if (e.key === 'Tab') {
         e.preventDefault();
         e.stopPropagation();
@@ -1757,6 +1759,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         e.preventDefault();
         e.stopPropagation();
         closeInlineRef.current(true);
+        stageRef.current?.focus({ preventScroll: true });
       }
     }, []);
 
@@ -5530,6 +5533,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         if (e.defaultPrevented) return;
         if (e.target instanceof Element && e.target.closest('[data-a11y-control="true"]')) return;
 
+        const stageKeyboardActive = isStageKeyboardScope({
+          stageEl: stageRef.current,
+          eventTarget: e.target,
+          activeElement: document.activeElement,
+          body: document.body,
+          documentElement: document.documentElement
+        });
+
         if (matchesZeroCrossingHoldDown(e, draggingRef.current, customShortcuts)) {
           zKeyDownRef.current = true;
         }
@@ -5812,11 +5823,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Playback stop & reset / toggle play (default: Shift+Space / Space)
-        if (matchesShortcut('play-stop-reset', e, customShortcuts)) {
+        if (stageKeyboardActive && matchesShortcut('play-stop-reset', e, customShortcuts)) {
           e.preventDefault();
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           const savedRange = playRange;
           const resetT = savedRange?.start ?? viewDomain?.min ?? tg.xmin;
           onStopPlayback();
@@ -5831,11 +5839,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           !e.metaKey &&
           !e.altKey &&
           !e.shiftKey;
-        if (isPlainSpace && !isSpaceReboundToOtherAction(mode, customShortcuts)) {
+        if (
+          stageKeyboardActive &&
+          isPlainSpace &&
+          !isSpaceReboundToOtherAction(mode, customShortcuts)
+        ) {
           e.preventDefault();
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           if (e.repeat || spacePanRef.current.held || draggingRef.current) {
             return;
           }
@@ -5850,12 +5859,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           stageRef.current?.classList.add('space-pan');
           return;
         }
-        if (matchesShortcut('play-toggle', e, customShortcuts)) {
+        if (stageKeyboardActive && matchesShortcut('play-toggle', e, customShortcuts)) {
           e.preventDefault();
           if (e.repeat) return;
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           onTogglePlay();
           return;
         }
@@ -6101,7 +6107,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Inline edit (default: Enter, F2; in read mode plays selected item)
-        if (matchesShortcut('inline-edit', e, customShortcuts) && selection) {
+        if (stageKeyboardActive && matchesShortcut('inline-edit', e, customShortcuts) && selection) {
           if (mode === 'edit') {
             if (selection.kind === 'interval' || selection.kind === 'point') {
               e.preventDefault();
@@ -6504,12 +6510,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Keyboard non-drag playback range mark start / end (Shift+[ / Shift+])
-        if (e.shiftKey && !mod && !e.altKey && (e.code === 'BracketLeft' || e.key === '{')) {
+        if (stageKeyboardActive && e.shiftKey && !mod && !e.altKey && (e.code === 'BracketLeft' || e.key === '{')) {
           e.preventDefault();
           markRangeBoundaryFromKeyboard('start');
           return;
         }
-        if (e.shiftKey && !mod && !e.altKey && (e.code === 'BracketRight' || e.key === '}')) {
+        if (stageKeyboardActive && e.shiftKey && !mod && !e.altKey && (e.code === 'BracketRight' || e.key === '}')) {
           e.preventDefault();
           markRangeBoundaryFromKeyboard('end');
           return;
@@ -6517,6 +6523,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
         // Keyboard non-drag canvas panning (Alt + Arrow keys)
         if (
+          stageKeyboardActive &&
           e.altKey &&
           !e.shiftKey &&
           !mod &&
@@ -6534,8 +6541,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        // Structural Arrows
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        // Structural Arrows (scoped to stage focus; Tab is left to native DOM focus traversal)
+        if (stageKeyboardActive && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
           e.preventDefault();
           const dir: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
           if (
@@ -6629,19 +6636,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        if (e.key === 'ArrowUp' && !e.altKey) {
+        if (stageKeyboardActive && e.key === 'ArrowUp' && !e.altKey) {
           e.preventDefault();
           stepSelection(-1, 'y', false);
           return;
         }
-        if (e.key === 'ArrowDown' && !e.altKey) {
+        if (stageKeyboardActive && e.key === 'ArrowDown' && !e.altKey) {
           e.preventDefault();
           stepSelection(1, 'y', false);
           return;
         }
 
         // Structural Home / End -> first / last item in active tier
-        if ((e.key === 'Home' || e.key === 'End') && !e.altKey && !e.shiftKey) {
+        if (stageKeyboardActive && (e.key === 'Home' || e.key === 'End') && !e.altKey && !e.shiftKey) {
           e.preventDefault();
           const hiddenSet = new Set(hiddenTierIndices);
           const ti =
@@ -6686,7 +6693,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Read-mode Enter fallback if inline-edit was rebound away from Enter
-        if (e.key === 'Enter' && !e.shiftKey && !e.altKey && mode === 'read' && selection) {
+        if (stageKeyboardActive && e.key === 'Enter' && !e.shiftKey && !e.altKey && mode === 'read' && selection) {
           if (selection.kind === 'interval') {
             const iv = tg.tiers[selection.tierIndex]?.intervals[selection.itemIndex];
             if (iv && iv.xmax > iv.xmin) {
@@ -8964,6 +8971,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
 
       if (e.button !== 0) return;
+      stageRef.current?.focus({ preventScroll: true });
       setCtxMenu(null);
       if (inlineTarget) closeInline(true);
       altKeyDownRef.current = e.altKey;
@@ -12100,15 +12108,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       <div
         ref={stageWrapRef}
         className="stage-inner-wrap"
-        style={{
-          flex: '1 1 auto',
-          minWidth: 0,
-          minHeight: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          position: 'relative',
-          overflow: 'hidden'
-        }}
       >
         {topBanner}
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -12232,14 +12231,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 return (
                   <button
                     type="button"
-                    className="vad-stage-banner-btn"
-                    style={{
-                      background: '#2563EB',
-                      borderColor: '#1D4ED8',
-                      color: '#FFFFFF',
-                      fontWeight: 600,
-                      opacity: applyDisabled ? 0.5 : 1
-                    }}
+                    className="vad-stage-banner-btn vad-stage-banner-btn-apply"
                     disabled={applyDisabled}
                     title={
                       vadBanner.writeLockedReason
@@ -12380,7 +12372,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                   setDismissedNeckBannerSig(`${activeTabId}:${layout.tierScales.join(',')}`)
                 }
               >
-                ×
+                <CloseIcon size={11} />
               </button>
             </div>
           )}
@@ -12388,6 +12380,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         <main
           ref={stageRef}
           id="stage"
+          tabIndex={0}
+          aria-label="标注画布工作区"
           className={`stage${styleBrush ? ' is-style-brush' : ''}`}
           onPointerDownCapture={handleStagePointerDownCapture}
           onClickCapture={(e) => {

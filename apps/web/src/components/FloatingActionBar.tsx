@@ -334,87 +334,17 @@ function getBoundaryBounds(
   return { minAllowed, maxAllowed };
 }
 
-const DragGripIcon: React.FC = () => (
-  <svg width={11} height={11} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-    <circle cx="4" cy="2.5" r="0.95" />
-    <circle cx="8" cy="2.5" r="0.95" />
-    <circle cx="4" cy="6" r="0.95" />
-    <circle cx="8" cy="6" r="0.95" />
-    <circle cx="4" cy="9.5" r="0.95" />
-    <circle cx="8" cy="9.5" r="0.95" />
-  </svg>
-);
+const DragGripIcon: React.FC = () => <UiIcon name="drag-grip" size={12} />;
 
-const MoreDotsIcon: React.FC = () => (
-  <svg width={14} height={14} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-    <circle cx="3.5" cy="8" r="1.2" />
-    <circle cx="8" cy="8" r="1.2" />
-    <circle cx="12.5" cy="8" r="1.2" />
-  </svg>
-);
+const MoreDotsIcon: React.FC = () => <UiIcon name="more-dots" size={14} />;
 
-const CollapseIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.6}
-    strokeLinecap="round"
-    aria-hidden="true"
-  >
-    <path d="M4 8h8" />
-  </svg>
-);
+const CollapseIcon: React.FC = () => <UiIcon name="collapse" size={12} />;
 
-const ExpandIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.6}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M5 10l3-3 3 3" />
-  </svg>
-);
+const ExpandIcon: React.FC = () => <UiIcon name="expand" size={12} />;
 
-const NudgeLeftIcon: React.FC = () => (
-  <svg
-    width={13}
-    height={13}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M8.5 3.5L5 7l3.5 3.5" />
-  </svg>
-);
+const NudgeLeftIcon: React.FC = () => <UiIcon name="nudge-left" size={12} />;
 
-const NudgeRightIcon: React.FC = () => (
-  <svg
-    width={13}
-    height={13}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M5.5 3.5L9 7l-3.5 3.5" />
-  </svg>
-);
+const NudgeRightIcon: React.FC = () => <UiIcon name="nudge-right" size={12} />;
 
 const FloatingBarPositionContext = createContext('');
 
@@ -858,11 +788,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <span
                     className={`fb-arch-pop-check ${cfg.boundaryExtend.value ? 'is-on' : ''}`}
                   >
-                    {cfg.boundaryExtend.value && (
-                      <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                        <path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-                      </svg>
-                    )}
+                    {cfg.boundaryExtend.value && <UiIcon name="check" size={11} />}
                   </span>
                 </button>
               </>
@@ -2415,11 +2341,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     <span
                       className={`fb-arch-pop-check ${smartSplitUseAcoustic && audioBuffer ? 'is-on' : ''}`}
                     >
-                      {smartSplitUseAcoustic && audioBuffer && (
-                        <svg viewBox="0 0 12 12" width="10" height="10" fill="none" aria-hidden="true">
-                          <path d="M2.2 6.3L4.8 8.9L9.8 3.4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                      )}
+                      {smartSplitUseAcoustic && audioBuffer && <UiIcon name="check" size={11} />}
                     </span>
                   </div>
                   <div className="fb-arch-pop-div" />
@@ -3280,7 +3202,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                       </button>
                     ))
                   ) : (
-                    <div className="fb-arch-pop-title" style={{ fontWeight: 400 }}>
+                    <div className="fb-arch-pop-title is-regular">
                       所有区间层均已存在此边界
                     </div>
                   )}
@@ -5477,8 +5399,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 <button
                   type="button"
                   className="fb-arch-util-btn"
-                  title="快速播放"
                   aria-label="快速播放"
+                  title="快速播放"
                   onClick={quickPlayHandler}
                 >
                   <UiIcon name="play" size={11} />
@@ -5540,8 +5462,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <button
                     type="button"
                     className="fb-arch-util-btn"
-                    title="打开右侧属性栏"
                     aria-label="打开右侧属性栏"
+                    title="打开右侧属性栏"
                     onClick={openInspectorSidebar}
                   >
                     <UiIcon name="inspector" size={11} />
@@ -5549,8 +5471,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <button
                     type="button"
                     className="fb-arch-util-btn"
-                    title="折叠为极窄迷你条"
                     aria-label="折叠为极窄迷你条"
+                    title="折叠为极窄迷你条"
                     onClick={() => {
                       setOpenPop(null);
                       setCollapsed(true);

@@ -15,6 +15,7 @@ import { useEditorStore, type SidebarTab } from '../../store/useEditorStore';
 import { scanTextGridQa } from '../../utils/qaDiagnostics';
 import { getLogicalViewportSize, getViewportZoom } from '../../utils/uiScale';
 import { CloseIcon, InfoIcon, ShortcutsIcon, UiIcon, type IconName } from '../Icons';
+import { useInertCollapse } from '../useInertCollapse';
 import { PanelResizer } from '../PanelResizer';
 import { HistoryPanel } from './HistoryPanel';
 import { InspectorPanel, type InspectorPanelHandle } from './InspectorPanel';
@@ -217,6 +218,30 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
 
     const isVadActive = Boolean(vadOpen && vadPanel);
     const effectiveOpen = sidebarOpen || isVadActive;
+
+    const { collapseProps: paneCollapseProps, collapseClassName: paneCollapseClassName } =
+      useInertCollapse<HTMLDivElement>({
+        open: effectiveOpen,
+        ref: paneRef,
+        getReturnFocusTarget: () => {
+          const rail = railRef.current;
+          if (!rail) return null;
+          if (sidebarTab === 'plugins' && activePluginId) {
+            const escapedId =
+              typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                ? CSS.escape(activePluginId)
+                : activePluginId.replace(/"/g, '\\"');
+            const pluginBtn = rail.querySelector<HTMLElement>(
+              `button[data-rail-plugin="${escapedId}"]`
+            );
+            if (pluginBtn) return pluginBtn;
+          }
+          return (
+            rail.querySelector<HTMLElement>(`button[data-rail-tab="${sidebarTab}"]`) ??
+            rail.querySelector<HTMLElement>('button.sidebar-rail-btn')
+          );
+        }
+      });
 
     const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 || !effectiveOpen) return;
@@ -526,13 +551,13 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
     return (
       <aside
         className={`right-sidebar ${effectiveOpen ? 'open' : 'collapsed'} ${resizing ? 'is-resizing resizing' : ''}`}
+        aria-label={`${displayTitle}侧边面板`}
       >
         <div
           ref={paneRef}
-          className={`sidebar-pane ${resizing ? 'is-resizing' : ''} ${isNarrowPane ? 'is-narrow' : ''}`}
+          className={`sidebar-pane ${paneCollapseClassName} ${resizing ? 'is-resizing' : ''} ${isNarrowPane ? 'is-narrow' : ''}`}
           style={{ '--sidebar-w': `${sidebarWidth}px` } as React.CSSProperties}
-          aria-label={`${displayTitle}侧边面板`}
-          aria-hidden={!effectiveOpen}
+          {...paneCollapseProps}
         >
           <PanelResizer
             className="sidebar-resizer"
@@ -556,9 +581,9 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
           <div className="sidebar-pane-inner">
             <div className="sidebar-head">
               <div className="sidebar-head-left">
-                <span className="sidebar-title" title={displayTitle}>
+                <h2 className="sidebar-title" title={displayTitle}>
                   {displayTitle}
-                </span>
+                </h2>
                 {displayBadge && (
                   <span
                     className={`sidebar-head-badge${headBadgeBlue ? ' is-blue' : ''}${
@@ -588,7 +613,6 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
                             : '显示顶部工具栏专属页签'
                         }
                         aria-pressed={activePluginEntry.ribbonVisible}
-                        tabIndex={effectiveOpen ? 0 : -1}
                         onClick={handleHeaderRibbonTabClick}
                       >
                         <UiIcon name="ribbonTab" size={13} />
@@ -604,7 +628,6 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
                       }
                       aria-label={activePluginEntry.pinned ? '取消固定插件' : '固定插件到工具栏'}
                       aria-pressed={activePluginEntry.pinned}
-                      tabIndex={effectiveOpen ? 0 : -1}
                       onClick={handleHeaderPinClick}
                     >
                       <UiIcon name="pin" size={13} />
@@ -621,7 +644,6 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
                       }
                       aria-label="插件设置与权限"
                       aria-pressed={inPlaceSettingsPluginId === activePluginEntry.id}
-                      tabIndex={effectiveOpen ? 0 : -1}
                       onClick={() => toggleInPlaceSettings(activePluginEntry.id)}
                     >
                       <UiIcon name="gear" size={13} />
@@ -634,7 +656,6 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
                   className="icon-btn compact sidebar-close-btn"
                   title={isVadActive ? '退出语音切分预览 (Esc)' : '收起面板 (Ctrl+B)'}
                   aria-label={isVadActive ? '关闭语音切分面板' : '收起面板'}
-                  tabIndex={effectiveOpen ? 0 : -1}
                   onClick={() => {
                     if (isVadActive) {
                       onCloseVad?.();
@@ -703,6 +724,7 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
               <button
                 key={item.tab}
                 type="button"
+                data-rail-tab={item.tab}
                 className={`sidebar-rail-btn ${isActive ? 'active' : ''}`}
                 title={
                   showQaDot
@@ -755,6 +777,7 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
               <button
                 key={pid}
                 type="button"
+                data-rail-plugin={pid}
                 className={`sidebar-rail-btn ${isActive ? 'active' : ''}`}
                 title={tip}
                 aria-label={entry.manifest.name}
@@ -778,6 +801,7 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
           {/* Plugins Hub Button (Alt+6) */}
           <button
             type="button"
+            data-rail-tab="plugins"
             className={`sidebar-rail-btn ${isHubRailActive ? 'active' : ''}`}
             title={hubTooltip}
             aria-label={foldedPinCount > 0 ? `扩展插件（含 ${foldedPinCount} 个已折叠）` : '扩展插件'}

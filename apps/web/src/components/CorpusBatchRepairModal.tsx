@@ -7,6 +7,7 @@ import {
   ShieldBackupIcon,
   UiIcon
 } from './Icons';
+import { Checkbox } from './Checkbox';
 import { ModalShell } from './ModalShell';
 
 /* ============================================================================
@@ -537,12 +538,10 @@ export const CorpusBatchRepairModal: React.FC<CorpusBatchRepairModalProps> = ({
                           className="batch-repair-col-check"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <input
-                            type="checkbox"
-                            className="repair-checkbox"
+                          <Checkbox
                             checked={checked}
                             disabled={isBusy || isUnrec || isRepaired}
-                            aria-label={item.relPath}
+                            ariaLabel={item.relPath}
                             onChange={() => toggleItem(item)}
                           />
                         </td>
@@ -620,7 +619,7 @@ export const CorpusBatchRepairModal: React.FC<CorpusBatchRepairModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="repair-modal-foot">
+        <div className="modal-foot">
           <div className="repair-foot-left">
             <button
               type="button"
