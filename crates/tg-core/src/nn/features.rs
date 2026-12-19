@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const CANONICAL_SAMPLE_RATE: u32 = 16_000;
 pub const HOP_SAMPLES: usize = 160;
@@ -12,6 +14,137 @@ pub const FEATURE_DIM: usize = 32;
 const SINC_ZERO_CROSSINGS: usize = 16;
 const SINC_LUT_PER_ZC: usize = 512;
 const SINC_LUT_LEN: usize = SINC_ZERO_CROSSINGS * SINC_LUT_PER_ZC;
+const MAX_POLYPHASE_PHASES: u32 = 1024;
+const MAX_POLYPHASE_CACHE_ENTRIES: usize = 64;
+
+#[inline]
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+struct PolyphasePlan {
+    p: usize,
+    q: usize,
+    half_r: f64,
+    half_r_ceil: usize,
+    inv_half_r_lut: f64,
+    tap_len: usize,
+    /// Flat `[p][tap_len]` normalized `f32` FIR kernels indexed by `rem = (i * q) % p`.
+    kernels: Vec<f32>,
+}
+
+fn build_polyphase_plan(sample_rate: u32, p: u32, q: u32) -> PolyphasePlan {
+    let fs_in = sample_rate as f64;
+    let fc = 7600.0_f64.min(0.45 * fs_in);
+    let two_fc_norm = 2.0 * fc / fs_in;
+    let half_r = (SINC_ZERO_CROSSINGS as f64) / two_fc_norm;
+    let half_r_ceil = half_r.ceil() as usize;
+    let inv_half_r_lut = (SINC_LUT_LEN as f64) / half_r;
+    let tap_len = 2 * half_r_ceil + 1;
+    let p_usize = p as usize;
+    let lut = hann_sinc_lut();
+
+    let mut kernels = vec![0.0f32; p_usize * tap_len];
+    let mut weights_f64 = vec![0.0f64; tap_len];
+
+    for rem in 0..p_usize {
+        let frac_pos = (rem as f64) / (p as f64);
+        let mut w_sum = 0.0f64;
+        for (k, w_slot) in weights_f64.iter_mut().enumerate() {
+            let offset = (k as isize) - (half_r_ceil as isize);
+            let dist = (frac_pos - (offset as f64)).abs();
+            if dist >= half_r {
+                *w_slot = 0.0;
+                continue;
+            }
+            let lut_pos = dist * inv_half_r_lut;
+            let li = lut_pos as usize;
+            let frac = lut_pos - (li as f64);
+            let w = (lut[li] as f64) * (1.0 - frac) + (lut[li + 1] as f64) * frac;
+            *w_slot = w;
+            w_sum += w;
+        }
+        let dst = &mut kernels[rem * tap_len..(rem + 1) * tap_len];
+        if w_sum.abs() > 1e-9 {
+            let inv_w = 1.0 / w_sum;
+            for (d, &w) in dst.iter_mut().zip(weights_f64.iter()) {
+                *d = (w * inv_w) as f32;
+            }
+        }
+    }
+
+    PolyphasePlan {
+        p: p_usize,
+        q: q as usize,
+        half_r,
+        half_r_ceil,
+        inv_half_r_lut,
+        tap_len,
+        kernels,
+    }
+}
+
+fn get_or_build_polyphase_plan(sample_rate: u32, p: u32, q: u32) -> Arc<PolyphasePlan> {
+    static CACHE: OnceLock<RwLock<HashMap<u32, Arc<PolyphasePlan>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+
+    if let Ok(map) = cache.read() {
+        if let Some(plan) = map.get(&sample_rate) {
+            return Arc::clone(plan);
+        }
+    }
+
+    let plan = Arc::new(build_polyphase_plan(sample_rate, p, q));
+    if let Ok(mut map) = cache.write() {
+        if let Some(existing) = map.get(&sample_rate) {
+            return Arc::clone(existing);
+        }
+        if map.len() < MAX_POLYPHASE_CACHE_ENTRIES {
+            map.insert(sample_rate, Arc::clone(&plan));
+        }
+    }
+    plan
+}
+
+#[inline]
+fn resample_scalar_at(
+    clean: &[f32],
+    lut: &[f32],
+    src_pos: f64,
+    half_r: f64,
+    half_r_ceil: isize,
+    inv_half_r_lut: f64,
+) -> f32 {
+    let n_in = clean.len() as isize;
+    let center = src_pos.floor() as isize;
+    let start = (center - half_r_ceil).max(0);
+    let end = (center + half_r_ceil).min(n_in - 1);
+
+    let mut acc = 0.0f64;
+    let mut w_sum = 0.0f64;
+    for idx in start..=end {
+        let dist = (src_pos - (idx as f64)).abs();
+        if dist >= half_r {
+            continue;
+        }
+        let lut_pos = dist * inv_half_r_lut;
+        let li = lut_pos as usize;
+        let frac = lut_pos - (li as f64);
+        let w = (lut[li] as f64) * (1.0 - frac) + (lut[li + 1] as f64) * frac;
+        acc += (clean[idx as usize] as f64) * w;
+        w_sum += w;
+    }
+    if w_sum.abs() > 1e-9 {
+        (acc / w_sum) as f32
+    } else {
+        0.0
+    }
+}
 
 fn percentile_f64(vals: &[f64], p: f64) -> f64 {
     if vals.is_empty() {
@@ -87,12 +220,26 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
         return Vec::new();
     }
 
+    const HALF_MAX_SAFE_PCM_AMP: f32 = MAX_SAFE_PCM_AMP * 0.5;
     let mut dc_acc = 0.0f64;
     let mut dc_cnt = 0usize;
+    let mut all_clean = true;
+    let mut all_half_range = true;
     for &s in samples {
-        if s.is_finite() {
-            dc_acc += sanitize_pcm_sample(s) as f64;
+        let a = s.abs();
+        if a <= MAX_SAFE_PCM_AMP {
+            dc_acc += s as f64;
             dc_cnt += 1;
+            if a > HALF_MAX_SAFE_PCM_AMP {
+                all_half_range = false;
+            }
+        } else {
+            all_clean = false;
+            all_half_range = false;
+            if s.is_finite() {
+                dc_acc += s.clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP) as f64;
+                dc_cnt += 1;
+            }
         }
     }
     let dc_mean = if dc_cnt > 0 {
@@ -101,61 +248,153 @@ pub fn resample_to_16k(samples: &[f32], sample_rate: u32) -> Vec<f32> {
         0.0f32
     };
 
-    let clean: Vec<f32> = samples
-        .iter()
-        .map(|&s| {
-            if s.is_finite() {
-                (sanitize_pcm_sample(s) - dc_mean).clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
-            } else {
-                0.0
-            }
-        })
-        .collect();
-
     if sample_rate == CANONICAL_SAMPLE_RATE {
-        return clean;
+        if all_clean && dc_mean == 0.0 {
+            return samples.to_vec();
+        }
+        if all_half_range {
+            return samples.iter().map(|&s| s - dc_mean).collect();
+        }
+        return samples
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    (sanitize_pcm_sample(s) - dc_mean).clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
     }
+
+    let clean_cow: Cow<'_, [f32]> = if all_clean && dc_mean == 0.0 {
+        Cow::Borrowed(samples)
+    } else if all_half_range {
+        Cow::Owned(samples.iter().map(|&s| s - dc_mean).collect())
+    } else {
+        Cow::Owned(
+            samples
+                .iter()
+                .map(|&s| {
+                    if s.is_finite() {
+                        (sanitize_pcm_sample(s) - dc_mean)
+                            .clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect(),
+        )
+    };
+    let clean: &[f32] = &clean_cow;
 
     let fs_in = sample_rate as f64;
     let fs_out = CANONICAL_SAMPLE_RATE as f64;
     let n_in = clean.len();
     let n_out = ((n_in as f64) * fs_out / fs_in).round().max(1.0) as usize;
-
-    let fc = 7600.0_f64.min(0.45 * fs_in);
-    let two_fc_norm = 2.0 * fc / fs_in; // sinc argument scale per input sample
-    let half_r = (SINC_ZERO_CROSSINGS as f64) / two_fc_norm;
-    let half_r_ceil = half_r.ceil() as isize;
-    let inv_half_r_lut = (SINC_LUT_LEN as f64) / half_r;
     let step_in = fs_in / fs_out;
+
+    let g = gcd_u32(sample_rate, CANONICAL_SAMPLE_RATE);
+    let p_u32 = CANONICAL_SAMPLE_RATE / g;
+    let q_u32 = sample_rate / g;
 
     let lut = hann_sinc_lut();
     let mut out = vec![0.0f32; n_out];
 
-    for (i, slot) in out.iter_mut().enumerate() {
-        let src_pos = (i as f64) * step_in;
-        let center = src_pos.floor() as isize;
-        let start = (center - half_r_ceil).max(0);
-        let end = (center + half_r_ceil).min((n_in as isize) - 1);
-
-        let mut acc = 0.0f64;
-        let mut w_sum = 0.0f64;
-        for idx in start..=end {
-            let dist = (src_pos - (idx as f64)).abs();
-            if dist >= half_r {
-                continue;
-            }
-            let lut_pos = dist * inv_half_r_lut;
-            let li = lut_pos as usize;
-            let frac = lut_pos - (li as f64);
-            let w = (lut[li] as f64) * (1.0 - frac) + (lut[li + 1] as f64) * frac;
-            acc += (clean[idx as usize] as f64) * w;
-            w_sum += w;
+    if p_u32 > MAX_POLYPHASE_PHASES {
+        let fc = 7600.0_f64.min(0.45 * fs_in);
+        let two_fc_norm = 2.0 * fc / fs_in;
+        let half_r = (SINC_ZERO_CROSSINGS as f64) / two_fc_norm;
+        let half_r_ceil = half_r.ceil() as isize;
+        let inv_half_r_lut = (SINC_LUT_LEN as f64) / half_r;
+        for (i, slot) in out.iter_mut().enumerate() {
+            let src_pos = (i as f64) * step_in;
+            *slot = resample_scalar_at(clean, lut, src_pos, half_r, half_r_ceil, inv_half_r_lut);
         }
-        *slot = if w_sum.abs() > 1e-9 {
-            (acc / w_sum) as f32
-        } else {
-            0.0
-        };
+        return out;
+    }
+
+    let plan = get_or_build_polyphase_plan(sample_rate, p_u32, q_u32);
+    let half_r = plan.half_r;
+    let half_r_ceil_u = plan.half_r_ceil;
+    let half_r_ceil_i = half_r_ceil_u as isize;
+    let inv_half_r_lut = plan.inv_half_r_lut;
+    let tap_len = plan.tap_len;
+    let p = plan.p;
+    let q = plan.q;
+
+    let (interior_start, interior_end) = if n_in <= 2 * half_r_ceil_u {
+        (n_out, n_out)
+    } else {
+        let min_center = half_r_ceil_u as u64;
+        let max_center = (n_in - 1 - half_r_ceil_u) as u64;
+        let p64 = p as u64;
+        let q64 = q as u64;
+        let start = (min_center * p64).div_ceil(q64).min(n_out as u64) as usize;
+        let end = ((max_center + 1) * p64).div_ceil(q64).min(n_out as u64) as usize;
+        (start, end.max(start))
+    };
+
+    // Leading boundary samples with exact truncated f64 renormalization
+    for (i, slot) in out[..interior_start].iter_mut().enumerate() {
+        let src_pos = (i as f64) * step_in;
+        *slot = resample_scalar_at(clean, lut, src_pos, half_r, half_r_ceil_i, inv_half_r_lut);
+    }
+
+    // Interior samples with precomputed normalized f32 polyphase kernels + SIMD dot products
+    if p == 1 {
+        let kernel = &plan.kernels[..tap_len];
+        let mut i = interior_start;
+        let interior_end_8 = interior_start + ((interior_end - interior_start) & !7);
+        while i < interior_end_8 {
+            let b0 = i * q - half_r_ceil_u;
+            let xs = [
+                &clean[b0..b0 + tap_len],
+                &clean[b0 + q..b0 + q + tap_len],
+                &clean[b0 + 2 * q..b0 + 2 * q + tap_len],
+                &clean[b0 + 3 * q..b0 + 3 * q + tap_len],
+                &clean[b0 + 4 * q..b0 + 4 * q + tap_len],
+                &clean[b0 + 5 * q..b0 + 5 * q + tap_len],
+                &clean[b0 + 6 * q..b0 + 6 * q + tap_len],
+                &clean[b0 + 7 * q..b0 + 7 * q + tap_len],
+            ];
+            let vals = crate::fft_pow2::dot8_f32_simd(xs, kernel);
+            out[i..i + 8].copy_from_slice(&vals);
+            i += 8;
+        }
+        while i < interior_end {
+            let b = i * q - half_r_ceil_u;
+            out[i] = crate::fft_pow2::dot_f32_simd(&clean[b..b + tap_len], kernel);
+            i += 1;
+        }
+    } else if interior_start < interior_end {
+        let num = (interior_start as u64) * (q as u64);
+        let p64 = p as u64;
+        let mut center = (num / p64) as usize;
+        let mut rem = (num % p64) as usize;
+        let q_div_p = q / p;
+        let q_mod_p = q % p;
+
+        for slot in &mut out[interior_start..interior_end] {
+            let base = center - half_r_ceil_u;
+            let k_off = rem * tap_len;
+            let kernel = &plan.kernels[k_off..k_off + tap_len];
+            *slot = crate::fft_pow2::dot_f32_simd(&clean[base..base + tap_len], kernel);
+
+            center += q_div_p;
+            rem += q_mod_p;
+            if rem >= p {
+                rem -= p;
+                center += 1;
+            }
+        }
+    }
+
+    // Trailing boundary samples with exact truncated f64 renormalization
+    for (idx, slot) in out[interior_end..].iter_mut().enumerate() {
+        let i = interior_end + idx;
+        let src_pos = (i as f64) * step_in;
+        *slot = resample_scalar_at(clean, lut, src_pos, half_r, half_r_ceil_i, inv_half_r_lut);
     }
 
     out
@@ -518,5 +757,151 @@ mod tests {
         assert!(f_resampled.num_frames > 0);
         assert!(f_resampled.data.iter().all(|v| v.is_finite()));
         assert!(f_resampled.e_tot_db.iter().all(|v| v.is_finite()));
+    }
+
+    fn resample_to_16k_scalar_ref(samples: &[f32], sample_rate: u32) -> Vec<f32> {
+        if samples.is_empty() || sample_rate == 0 {
+            return Vec::new();
+        }
+        let mut dc_acc = 0.0f64;
+        let mut dc_cnt = 0usize;
+        for &s in samples {
+            if s.is_finite() {
+                dc_acc += sanitize_pcm_sample(s) as f64;
+                dc_cnt += 1;
+            }
+        }
+        let dc_mean = if dc_cnt > 0 {
+            (dc_acc / (dc_cnt as f64)) as f32
+        } else {
+            0.0f32
+        };
+        let clean: Vec<f32> = samples
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    (sanitize_pcm_sample(s) - dc_mean).clamp(-MAX_SAFE_PCM_AMP, MAX_SAFE_PCM_AMP)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        if sample_rate == CANONICAL_SAMPLE_RATE {
+            return clean;
+        }
+        let fs_in = sample_rate as f64;
+        let fs_out = CANONICAL_SAMPLE_RATE as f64;
+        let n_in = clean.len();
+        let n_out = ((n_in as f64) * fs_out / fs_in).round().max(1.0) as usize;
+        let fc = 7600.0_f64.min(0.45 * fs_in);
+        let two_fc_norm = 2.0 * fc / fs_in;
+        let half_r = (SINC_ZERO_CROSSINGS as f64) / two_fc_norm;
+        let half_r_ceil = half_r.ceil() as isize;
+        let inv_half_r_lut = (SINC_LUT_LEN as f64) / half_r;
+        let step_in = fs_in / fs_out;
+        let lut = hann_sinc_lut();
+        let mut out = vec![0.0f32; n_out];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let src_pos = (i as f64) * step_in;
+            *slot = resample_scalar_at(&clean, lut, src_pos, half_r, half_r_ceil, inv_half_r_lut);
+        }
+        out
+    }
+
+    fn make_test_signal(sample_rate: u32, duration_sec: f64, dc_offset: f32) -> Vec<f32> {
+        let n = (sample_rate as f64 * duration_sec).round() as usize;
+        let fs = sample_rate as f64;
+        (0..n)
+            .map(|i| {
+                let t = (i as f64) / fs;
+                let s = 0.45 * (TAU * 220.0 * t).sin()
+                    + 0.30 * (TAU * 1350.0 * t + 0.4).sin()
+                    + 0.15 * (TAU * 3800.0 * t + 1.1).sin();
+                s as f32 + dc_offset
+            })
+            .collect()
+    }
+
+    #[test]
+    fn resample_to_16k_polyphase_matches_scalar_reference_across_rates() {
+        let rates = [8_000u32, 16_000, 24_000, 44_100, 48_000, 96_000, 44_101];
+        for &sr in &rates {
+            for &dc in &[0.0f32, 0.35f32] {
+                let sig = make_test_signal(sr, 0.25, dc);
+                let got = resample_to_16k(&sig, sr);
+                let expected = resample_to_16k_scalar_ref(&sig, sr);
+                assert_eq!(
+                    got.len(),
+                    expected.len(),
+                    "length mismatch for sr={sr}, dc={dc}"
+                );
+                let max_diff = got
+                    .iter()
+                    .zip(expected.iter())
+                    .map(|(&a, &b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff < 1e-5,
+                    "sr={sr}, dc={dc}: max_abs_diff={max_diff:.3e} >= 1e-5"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resample_to_16k_handles_zero_dc_borrow_short_empty_and_nonfinite_inputs() {
+        // Empty and zero sample rate
+        assert!(resample_to_16k(&[], 48_000).is_empty());
+        assert!(resample_to_16k(&[0.1, -0.1], 0).is_empty());
+
+        // Exact zero-DC signal (exercises zero-copy borrow path)
+        let mut zero_dc = vec![0.0f32; 4800];
+        for i in 0..2400 {
+            let v = ((i as f32) * 0.013).sin() * 0.5;
+            zero_dc[2 * i] = v;
+            zero_dc[2 * i + 1] = -v;
+        }
+        let got_zdc = resample_to_16k(&zero_dc, 48_000);
+        let ref_zdc = resample_to_16k_scalar_ref(&zero_dc, 48_000);
+        let max_diff_zdc = got_zdc
+            .iter()
+            .zip(ref_zdc.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff_zdc < 1e-5,
+            "zero-DC borrow path diff={max_diff_zdc:.3e}"
+        );
+
+        // Short signal (all samples are boundary samples)
+        let short = vec![0.2f32, -0.3, 0.5, -0.1, 0.05];
+        for &sr in &[8_000u32, 44_100, 48_000, 96_000] {
+            let got = resample_to_16k(&short, sr);
+            let expected = resample_to_16k_scalar_ref(&short, sr);
+            assert_eq!(got, expected, "short boundary parity mismatch at sr={sr}");
+        }
+
+        // NaN / Inf / out-of-range inputs
+        let mut dirty = make_test_signal(48_000, 0.1, 0.1);
+        dirty[0] = f32::NAN;
+        dirty[17] = f32::INFINITY;
+        dirty[100] = f32::NEG_INFINITY;
+        dirty[500] = f32::MAX;
+        dirty[501] = -f32::MAX;
+        for &sr in &[16_000u32, 44_100, 48_000, 44_101] {
+            let got = resample_to_16k(&dirty, sr);
+            let expected = resample_to_16k_scalar_ref(&dirty, sr);
+            assert_eq!(got.len(), expected.len());
+            assert!(got.iter().all(|v| v.is_finite()));
+            let max_rel = got
+                .iter()
+                .zip(expected.iter())
+                .map(|(&a, &b)| (a - b).abs() / b.abs().max(1.0))
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_rel < 1e-5,
+                "dirty input sr={sr}: max_rel_diff={max_rel:.3e}"
+            );
+        }
     }
 }
