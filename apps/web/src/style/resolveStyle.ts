@@ -267,6 +267,30 @@ function getTierStylePatch(
   };
 }
 
+interface CompiledRuleRegexCacheEntry {
+  pattern: string;
+  flags: string;
+  regex: RegExp | null;
+}
+
+const ruleRegexCache = new WeakMap<StyleRule, CompiledRuleRegexCacheEntry>();
+
+function getCompiledRuleRegex(rule: StyleRule): RegExp | null {
+  const flags = rule.caseSensitive ? 'u' : 'iu';
+  const cached = ruleRegexCache.get(rule);
+  if (cached && cached.pattern === rule.pattern && cached.flags === flags) {
+    return cached.regex;
+  }
+  let regex: RegExp | null = null;
+  try {
+    regex = new RegExp(rule.pattern, flags);
+  } catch {
+    regex = null;
+  }
+  ruleRegexCache.set(rule, { pattern: rule.pattern, flags, regex });
+  return regex;
+}
+
 export function matchesStyleRule(rule: StyleRule, tierName: string, text: string): boolean {
   if (!rule.enabled) return false;
   if (rule.tierName && rule.tierName.trim().length > 0 && rule.tierName !== tierName) {
@@ -289,13 +313,8 @@ export function matchesStyleRule(rule: StyleRule, tierName: string, text: string
     }
     case 'regex': {
       if (rule.pattern.length === 0) return false;
-      try {
-        const flags = rule.caseSensitive ? 'u' : 'iu';
-        const re = new RegExp(rule.pattern, flags);
-        return re.test(text);
-      } catch {
-        return false;
-      }
+      const re = getCompiledRuleRegex(rule);
+      return re ? re.test(text) : false;
     }
     default:
       return false;
@@ -411,6 +430,63 @@ function applyIntervalPatch(
   }
 }
 
+interface IndexedEntry<T> {
+  order: number;
+  ov: T;
+}
+
+interface IntervalOverrideIndex {
+  length: number;
+  byIndex: Map<number, Map<number, IntervalStyleOverride>>;
+  byTierTime: Map<string, Map<number, IndexedEntry<IntervalStyleOverride>[]>>;
+}
+
+const intervalOverrideIndexCache = new WeakMap<IntervalStyleOverride[], IntervalOverrideIndex>();
+
+function getIntervalOverrideIndex(overrides: IntervalStyleOverride[]): IntervalOverrideIndex {
+  const cached = intervalOverrideIndexCache.get(overrides);
+  if (cached && cached.length === overrides.length) {
+    return cached;
+  }
+  const byIndex = new Map<number, Map<number, IntervalStyleOverride>>();
+  const byTierTime = new Map<string, Map<number, IndexedEntry<IntervalStyleOverride>[]>>();
+
+  for (let i = 0; i < overrides.length; i += 1) {
+    const ov = overrides[i];
+    let tierIdxMap = byIndex.get(ov.tierIndex);
+    if (!tierIdxMap) {
+      tierIdxMap = new Map();
+      byIndex.set(ov.tierIndex, tierIdxMap);
+    }
+    if (!tierIdxMap.has(ov.itemIndex)) {
+      tierIdxMap.set(ov.itemIndex, ov);
+    }
+
+    if (Number.isFinite(ov.xmin) && Number.isFinite(ov.xmax)) {
+      let tierBuckets = byTierTime.get(ov.tierName);
+      if (!tierBuckets) {
+        tierBuckets = new Map();
+        byTierTime.set(ov.tierName, tierBuckets);
+      }
+      const bucketKey = Math.floor(ov.xmin / TIME_MATCH_EPS);
+      let bucket = tierBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = [];
+        tierBuckets.set(bucketKey, bucket);
+      }
+      bucket.push({ order: i, ov });
+    }
+  }
+
+  const index: IntervalOverrideIndex = {
+    length: overrides.length,
+    byIndex,
+    byTierTime
+  };
+  intervalOverrideIndexCache.set(overrides, index);
+  return index;
+}
+
 function findIntervalOverride(
   doc: StyleDocument,
   tierIndex: number,
@@ -419,21 +495,34 @@ function findIntervalOverride(
   xmin: number,
   xmax: number
 ): IntervalStyleOverride | null {
-  for (const ov of doc.intervalOverrides) {
-    if (ov.tierIndex === tierIndex && ov.itemIndex === itemIndex) {
-      return ov;
+  if (doc.intervalOverrides.length === 0) return null;
+  const index = getIntervalOverrideIndex(doc.intervalOverrides);
+  const indexHit = index.byIndex.get(tierIndex)?.get(itemIndex);
+  if (indexHit) return indexHit;
+
+  if (!Number.isFinite(xmin) || !Number.isFinite(xmax)) return null;
+  const tierBuckets = index.byTierTime.get(tierName);
+  if (!tierBuckets) return null;
+
+  const b = Math.floor(xmin / TIME_MATCH_EPS);
+  let best: IndexedEntry<IntervalStyleOverride> | null = null;
+  for (let bucketKey = b - 1; bucketKey <= b + 1; bucketKey += 1) {
+    const bucket = tierBuckets.get(bucketKey);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i += 1) {
+      const entry = bucket[i];
+      if (best && entry.order >= best.order) break;
+      const ov = entry.ov;
+      if (
+        Math.abs(ov.xmin - xmin) <= TIME_MATCH_EPS &&
+        Math.abs(ov.xmax - xmax) <= TIME_MATCH_EPS
+      ) {
+        best = entry;
+        break;
+      }
     }
   }
-  for (const ov of doc.intervalOverrides) {
-    if (
-      ov.tierName === tierName &&
-      Math.abs(ov.xmin - xmin) <= TIME_MATCH_EPS &&
-      Math.abs(ov.xmax - xmax) <= TIME_MATCH_EPS
-    ) {
-      return ov;
-    }
-  }
-  return null;
+  return best ? best.ov : null;
 }
 
 function finalizeIntervalAcc(
@@ -646,6 +735,72 @@ function applyBoundaryPatch(
   }
 }
 
+interface BoundaryOverrideIndex {
+  length: number;
+  byTierTime: Map<number | null, Map<number, IndexedEntry<BoundaryStyleOverride>[]>>;
+}
+
+const boundaryOverrideIndexCache = new WeakMap<BoundaryStyleOverride[], BoundaryOverrideIndex>();
+
+function getBoundaryOverrideIndex(overrides: BoundaryStyleOverride[]): BoundaryOverrideIndex {
+  const cached = boundaryOverrideIndexCache.get(overrides);
+  if (cached && cached.length === overrides.length) {
+    return cached;
+  }
+  const byTierTime = new Map<number | null, Map<number, IndexedEntry<BoundaryStyleOverride>[]>>();
+
+  for (let i = 0; i < overrides.length; i += 1) {
+    const ov = overrides[i];
+    if (!Number.isFinite(ov.time)) continue;
+    let tierBuckets = byTierTime.get(ov.tierIndex);
+    if (!tierBuckets) {
+      tierBuckets = new Map();
+      byTierTime.set(ov.tierIndex, tierBuckets);
+    }
+    const bucketKey = Math.floor(ov.time / TIME_MATCH_EPS);
+    let bucket = tierBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      tierBuckets.set(bucketKey, bucket);
+    }
+    bucket.push({ order: i, ov });
+  }
+
+  const index: BoundaryOverrideIndex = {
+    length: overrides.length,
+    byTierTime
+  };
+  boundaryOverrideIndexCache.set(overrides, index);
+  return index;
+}
+
+function findBoundaryOverride(
+  doc: StyleDocument,
+  tierIndex: number | null,
+  time: number
+): BoundaryStyleOverride | null {
+  if (doc.boundaryOverrides.length === 0 || !Number.isFinite(time)) return null;
+  const index = getBoundaryOverrideIndex(doc.boundaryOverrides);
+  const tierBuckets = index.byTierTime.get(tierIndex);
+  if (!tierBuckets) return null;
+
+  const b = Math.floor(time / TIME_MATCH_EPS);
+  let best: IndexedEntry<BoundaryStyleOverride> | null = null;
+  for (let bucketKey = b - 1; bucketKey <= b + 1; bucketKey += 1) {
+    const bucket = tierBuckets.get(bucketKey);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i += 1) {
+      const entry = bucket[i];
+      if (best && entry.order >= best.order) break;
+      if (Math.abs(entry.ov.time - time) <= TIME_MATCH_EPS) {
+        best = entry;
+        break;
+      }
+    }
+  }
+  return best ? best.ov : null;
+}
+
 export function resolveBoundaryStyle(
   doc: StyleDocument,
   tg: TextGrid,
@@ -669,19 +824,17 @@ export function resolveBoundaryStyle(
   const tierStyle = getTierStylePatch(doc, tierName, tierIndex);
   applyBoundaryPatch(acc, tierStyle?.boundaryDefault, doc.paletteId);
 
-  // Layer 3: Shared aligned-time boundary override (tierIndex === null)
-  for (const ov of doc.boundaryOverrides) {
-    if (ov.tierIndex === null && Math.abs(ov.time - time) <= TIME_MATCH_EPS) {
-      applyBoundaryPatch(acc, ov.style, doc.paletteId);
-      break;
+  if (doc.boundaryOverrides.length > 0) {
+    // Layer 3: Shared aligned-time boundary override (tierIndex === null)
+    const sharedOverride = findBoundaryOverride(doc, null, time);
+    if (sharedOverride) {
+      applyBoundaryPatch(acc, sharedOverride.style, doc.paletteId);
     }
-  }
 
-  // Layer 4: Tier-specific boundary override
-  for (const ov of doc.boundaryOverrides) {
-    if (ov.tierIndex === tierIndex && Math.abs(ov.time - time) <= TIME_MATCH_EPS) {
-      applyBoundaryPatch(acc, ov.style, doc.paletteId);
-      break;
+    // Layer 4: Tier-specific boundary override
+    const tierOverride = findBoundaryOverride(doc, tierIndex, time);
+    if (tierOverride) {
+      applyBoundaryPatch(acc, tierOverride.style, doc.paletteId);
     }
   }
 
@@ -779,6 +932,58 @@ function applyPointPatch(
   }
 }
 
+interface PointOverrideIndex {
+  length: number;
+  byIndex: Map<number, Map<number, PointStyleOverride>>;
+  byTierTime: Map<string, Map<number, IndexedEntry<PointStyleOverride>[]>>;
+}
+
+const pointOverrideIndexCache = new WeakMap<PointStyleOverride[], PointOverrideIndex>();
+
+function getPointOverrideIndex(overrides: PointStyleOverride[]): PointOverrideIndex {
+  const cached = pointOverrideIndexCache.get(overrides);
+  if (cached && cached.length === overrides.length) {
+    return cached;
+  }
+  const byIndex = new Map<number, Map<number, PointStyleOverride>>();
+  const byTierTime = new Map<string, Map<number, IndexedEntry<PointStyleOverride>[]>>();
+
+  for (let i = 0; i < overrides.length; i += 1) {
+    const ov = overrides[i];
+    let tierIdxMap = byIndex.get(ov.tierIndex);
+    if (!tierIdxMap) {
+      tierIdxMap = new Map();
+      byIndex.set(ov.tierIndex, tierIdxMap);
+    }
+    if (!tierIdxMap.has(ov.itemIndex)) {
+      tierIdxMap.set(ov.itemIndex, ov);
+    }
+
+    if (Number.isFinite(ov.time)) {
+      let tierBuckets = byTierTime.get(ov.tierName);
+      if (!tierBuckets) {
+        tierBuckets = new Map();
+        byTierTime.set(ov.tierName, tierBuckets);
+      }
+      const bucketKey = Math.floor(ov.time / TIME_MATCH_EPS);
+      let bucket = tierBuckets.get(bucketKey);
+      if (!bucket) {
+        bucket = [];
+        tierBuckets.set(bucketKey, bucket);
+      }
+      bucket.push({ order: i, ov });
+    }
+  }
+
+  const index: PointOverrideIndex = {
+    length: overrides.length,
+    byIndex,
+    byTierTime
+  };
+  pointOverrideIndexCache.set(overrides, index);
+  return index;
+}
+
 function findPointOverride(
   doc: StyleDocument,
   tierIndex: number,
@@ -786,17 +991,30 @@ function findPointOverride(
   itemIndex: number,
   time: number
 ): PointStyleOverride | null {
-  for (const ov of doc.pointOverrides) {
-    if (ov.tierIndex === tierIndex && ov.itemIndex === itemIndex) {
-      return ov;
+  if (doc.pointOverrides.length === 0) return null;
+  const index = getPointOverrideIndex(doc.pointOverrides);
+  const indexHit = index.byIndex.get(tierIndex)?.get(itemIndex);
+  if (indexHit) return indexHit;
+
+  if (!Number.isFinite(time)) return null;
+  const tierBuckets = index.byTierTime.get(tierName);
+  if (!tierBuckets) return null;
+
+  const b = Math.floor(time / TIME_MATCH_EPS);
+  let best: IndexedEntry<PointStyleOverride> | null = null;
+  for (let bucketKey = b - 1; bucketKey <= b + 1; bucketKey += 1) {
+    const bucket = tierBuckets.get(bucketKey);
+    if (!bucket) continue;
+    for (let i = 0; i < bucket.length; i += 1) {
+      const entry = bucket[i];
+      if (best && entry.order >= best.order) break;
+      if (Math.abs(entry.ov.time - time) <= TIME_MATCH_EPS) {
+        best = entry;
+        break;
+      }
     }
   }
-  for (const ov of doc.pointOverrides) {
-    if (ov.tierName === tierName && Math.abs(ov.time - time) <= TIME_MATCH_EPS) {
-      return ov;
-    }
-  }
-  return null;
+  return best ? best.ov : null;
 }
 
 export function resolvePointStyle(
