@@ -247,46 +247,7 @@
   color: var(--ink-muted);
 }
 
-.vad-range {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 4px;
-  background: var(--bg-active);
-  outline: none;
-  cursor: pointer;
-  margin: var(--space-1) 0;
-}
-
-.vad-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 11px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--vad-teal-dark);
-  cursor: pointer;
-  transition: background-color 120ms var(--ease), transform 100ms var(--ease);
-}
-
-.vad-range::-webkit-slider-thumb:hover {
-  background: var(--vad-teal);
-  border-color: var(--vad-teal-dark);
-}
-
-.vad-range::-moz-range-thumb {
-  width: 11px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--vad-teal-dark);
-  border-radius: 0;
-  cursor: pointer;
-}
-
-.vad-range:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
+/* VAD sliders use shared .tg-range from controls.css */
 
 /* Form rows */
 .vad-field-row {
@@ -311,8 +272,24 @@
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-base);
-  outline: none;
   transition: border-color 120ms var(--ease);
+}
+
+.vad-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
+}
+
+.vad-panel button:focus-visible,
+.vad-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.vad-panel button:active:not(:disabled),
+.vad-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 .vad-text-input:hover {

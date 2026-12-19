@@ -814,97 +814,7 @@
   z-index: var(--z-base);
 }
 
-.ribbon-width-range {
-  -webkit-appearance: none;
-  appearance: none;
-  position: relative;
-  z-index: var(--z-raised);
-  width: 100%;
-  height: 20px;
-  margin: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
-.ribbon-width-range:focus {
-  outline: none;
-}
-
-.ribbon-width-range:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1px;
-}
-
-.ribbon-width-range::-webkit-slider-runnable-track {
-  height: 3px;
-  background: linear-gradient(
-    to right,
-    var(--rw-fill) 0%,
-    var(--rw-fill) var(--rw-pct, 33.3%),
-    var(--rule) var(--rw-pct, 33.3%),
-    var(--rule) 100%
-  );
-}
-
-.ribbon-width-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 9px;
-  height: 14px;
-  margin-top: -5.5px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px var(--ink-alpha-12);
-  cursor: pointer;
-  transition:
-    background-color 110ms var(--ease),
-    border-color 110ms var(--ease);
-}
-
-.ribbon-width-range:hover::-webkit-slider-thumb,
-.ribbon-width-range:focus-visible::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.ribbon-width-range:active::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
-}
-
-.ribbon-width-range::-moz-range-track {
-  height: 3px;
-  background: var(--rule);
-  border: none;
-}
-
-.ribbon-width-range::-moz-range-progress {
-  height: 3px;
-  background: var(--rw-fill);
-}
-
-.ribbon-width-range::-moz-range-thumb {
-  width: 9px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px var(--ink-alpha-12);
-  cursor: pointer;
-  transition:
-    background-color 110ms var(--ease),
-    border-color 110ms var(--ease);
-}
-
-.ribbon-width-range:hover::-moz-range-thumb,
-.ribbon-width-range:focus-visible::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.ribbon-width-range:active::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
-}
+/* Ribbon width slider uses shared .tg-range from controls.css */
 
 /* Global Time Range Inputs (Tiers & Time Tab) */
 .ribbon-field {
@@ -921,31 +831,11 @@
   text-align: right;
 }
 
-.ribbon-field input[type="number"] {
+.ribbon-field .tg-number-field {
   width: 82px;
   height: 22px;
   padding: 0 var(--space-2);
-  font-family: var(--font-mono);
   font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
-  background: var(--bg-sheet);
-  border: 1px solid var(--rule-control);
-  color: var(--ink);
-}
-
-.ribbon-field input[type="number"]:hover:not(:disabled) {
-  border-color: var(--rule-hover);
-}
-
-.ribbon-field input[type="number"]:focus {
-  border-color: var(--accent-blue);
-  background: var(--bg-sheet);
-}
-
-.ribbon-field input[type="number"]:disabled {
-  opacity: 0.45;
-  background: var(--bg-subtle);
-  cursor: default;
 }
 
 /* Collection Select Trigger inside File Tab */

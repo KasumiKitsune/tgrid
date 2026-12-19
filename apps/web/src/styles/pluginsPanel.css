@@ -113,7 +113,12 @@
   background: var(--bg-sheet);
   border: 1px solid var(--rule-control);
   color: var(--ink);
-  outline: none;
+}
+
+.plugins-panel input[type="search"].hub-search-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
 }
 
 .plugins-panel input[type="search"].hub-search-input:hover {
@@ -668,12 +673,18 @@
   border: 1px solid var(--rule-control);
   color: var(--ink);
   font-size: var(--text-sm);
-  outline: none;
 }
 
 .plugin-setting-input:focus,
 .plugin-setting-textarea:focus {
   border-color: var(--ink);
+}
+
+.plugin-setting-input:focus-visible,
+.plugin-setting-textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
 }
 
 .plugin-setting-textarea {
@@ -686,7 +697,17 @@
   font-size: var(--text-sm);
   resize: vertical;
   min-height: 54px;
-  outline: none;
+}
+
+.plugins-panel button:focus-visible,
+.plugins-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.plugins-panel button:active:not(:disabled),
+.plugins-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 /* Empty States */

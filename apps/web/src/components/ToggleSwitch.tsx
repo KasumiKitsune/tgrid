@@ -1,5 +1,14 @@
 import React, { useState } from 'react';
 
+/**
+ * Shared architectural toggle switch primitive.
+ *
+ * Usage guidelines (ToggleSwitch vs Checkbox):
+ * - Use `ToggleSwitch` for immediate binary mode or feature switches that take
+ *   effect directly in the workspace (e.g., display modes, auto-fit, pure visual mode).
+ * - Use `Checkbox` for multi-item selection lists, batch/repair checklists, and
+ *   export/print configuration options.
+ */
 export interface ToggleSwitchProps {
   label: React.ReactNode;
   checked: boolean;

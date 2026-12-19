@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from '../Checkbox';
+import { RangeSlider } from '../RangeSlider';
 import {
   BUILTIN_STYLE_RULE_PRESETS,
   PALETTES,
@@ -595,19 +597,17 @@ export const StylePanel: React.FC = () => {
               <div className="sp-form-row">
                 <span className="sp-form-lbl">透明度</span>
                 <div className="sp-range-wrap">
-                  <input
-                    type="range"
+                  <RangeSlider
                     min={0}
                     max={100}
                     step={5}
                     value={opacityPct}
-                    className="sp-range-slider"
-                    style={{ '--sp-range-pct': `${opacityPct}%` } as React.CSSProperties}
-                    aria-label="填充透明度"
+                    tone="blue"
+                    ariaLabel="填充透明度"
                     title={`填充透明度 ${opacityPct}%`}
-                    onChange={(e) =>
+                    onChange={(val) =>
                       applyPatch(
-                        { fillOpacity: Number(e.target.value) / 100 },
+                        { fillOpacity: val / 100 },
                         { coalesce: true }
                       )
                     }
@@ -1660,13 +1660,12 @@ export const StylePanel: React.FC = () => {
                     }`}
                   >
                     <div className="sp-rule-head">
-                      <input
-                        type="checkbox"
-                        className="sp-rule-check"
+                      <Checkbox
+                        tone="blue"
                         checked={rule.enabled}
-                        aria-label={`启用规则 ${rule.name || rule.id}`}
+                        ariaLabel={`启用规则 ${rule.name || rule.id}`}
                         title={rule.enabled ? '暂停此规则' : '启用此规则'}
-                        onChange={(e) => toggleStyleRule(rule.id, e.target.checked)}
+                        onChange={(checked) => toggleStyleRule(rule.id, checked)}
                       />
                       <span className="sp-rule-preview-chip" title={swatch.name}>
                         {curPattern !== 'none' ? (

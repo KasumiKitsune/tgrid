@@ -1,5 +1,7 @@
 import React, { Component, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { NumberField } from './NumberField';
+import { RangeSlider } from './RangeSlider';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import type { BuiltinSampleId } from '../data/samples';
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
@@ -949,31 +951,14 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       ? `${history.cursor + 1}/${history.entries.length}`
       : String(history.entries.length);
 
-  // Global time bounds local state (replicated faithfully from EditStrip.tsx)
-  const [minText, setMinText] = useState(formatPraatDouble(tg.xmin));
-  const [maxText, setMaxText] = useState(formatPraatDouble(tg.xmax));
-  const skipMinBlurRef = useRef(false);
-  const skipMaxBlurRef = useRef(false);
-
-  useEffect(() => {
-    setMinText(formatPraatDouble(tg.xmin));
-    setMaxText(formatPraatDouble(tg.xmax));
-  }, [tg.xmin, tg.xmax]);
-
-  const commitGlobalMin = () => {
-    if (skipMinBlurRef.current) {
-      skipMinBlurRef.current = false;
-      return;
-    }
+  // Global time bounds commit handlers (replicated faithfully from EditStrip.tsx)
+  const commitGlobalMin = (val: number): boolean | void => {
     if (isReadOnly) {
-      setMinText(formatPraatDouble(tg.xmin));
-      return;
+      return false;
     }
-    const val = parseFloat(minText);
     if (!Number.isFinite(val) || val >= tg.xmax) {
       showToast('全局起点必须严格小于终点', true);
-      setMinText(formatPraatDouble(tg.xmin));
-      return;
+      return false;
     }
     if (val !== tg.xmin) {
       const oldMin = tg.xmin;
@@ -983,34 +968,29 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         if (origTier.xmin !== oldMin) continue;
         if (val >= origTier.xmax) {
           showToast(`全局起点不能大于或等于「${origTier.name || `第 ${ti + 1} 层`}」终点`, true);
-          setMinText(formatPraatDouble(tg.xmin));
-          return;
+          return false;
         }
         if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
           const ivs = origTier.intervals;
           if (ivs.some((iv) => iv.text !== '' && val > iv.xmin + eps)) {
             showToast(`全局起点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
           const first = ivs[0];
           const touchesOldMin = Math.abs(first.xmin - oldMin) <= eps;
           if (touchesOldMin) {
             if (val >= first.xmax - 1e-6) {
               showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
-              setMinText(formatPraatDouble(tg.xmin));
-              return;
+              return false;
             }
           } else if (val > first.xmin + eps) {
             showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的首段边界`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         } else if (origTier.kind === 'textTier') {
           if (origTier.points.some((pt) => pt.number < val - eps)) {
             showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         }
       }
@@ -1051,20 +1031,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
   };
 
-  const commitGlobalMax = () => {
-    if (skipMaxBlurRef.current) {
-      skipMaxBlurRef.current = false;
-      return;
-    }
+  const commitGlobalMax = (val: number): boolean | void => {
     if (isReadOnly) {
-      setMaxText(formatPraatDouble(tg.xmax));
-      return;
+      return false;
     }
-    const val = parseFloat(maxText);
     if (!Number.isFinite(val) || val <= tg.xmin) {
       showToast('全局终点必须严格大于起点', true);
-      setMaxText(formatPraatDouble(tg.xmax));
-      return;
+      return false;
     }
     if (val !== tg.xmax) {
       const oldMax = tg.xmax;
@@ -1074,34 +1047,29 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         if (origTier.xmax !== oldMax) continue;
         if (val <= origTier.xmin) {
           showToast(`全局终点不能小于或等于「${origTier.name || `第 ${ti + 1} 层`}」起点`, true);
-          setMaxText(formatPraatDouble(tg.xmax));
-          return;
+          return false;
         }
         if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
           const ivs = origTier.intervals;
           if (ivs.some((iv) => iv.text !== '' && val < iv.xmax - eps)) {
             showToast(`全局终点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
           const last = ivs[ivs.length - 1];
           const touchesOldMax = Math.abs(last.xmax - oldMax) <= eps;
           if (touchesOldMax) {
             if (val <= last.xmin + 1e-6) {
               showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
-              setMaxText(formatPraatDouble(tg.xmax));
-              return;
+              return false;
             }
           } else if (val < last.xmax - eps) {
             showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的末段边界`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         } else if (origTier.kind === 'textTier') {
           if (origTier.points.some((pt) => pt.number > val + eps)) {
             showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         }
       }
@@ -2270,27 +2238,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   title={isReadOnly ? readOnlyHint : '修改文档全局起点时间 (秒)，回车确认 / Esc 取消'}
                 >
                   <span className="ribbon-field-lbl">起点</span>
-                  <input
-                    type="number"
-                    step="any"
+                  <NumberField
                     disabled={isReadOnly}
-                    aria-label="全局起点时间"
-                    value={minText}
-                    onChange={(e) => setMinText(e.target.value)}
-                    onBlur={commitGlobalMin}
-                    onKeyDown={(e) => {
-                      if (isComposingEvent(e)) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        (e.target as HTMLInputElement).blur();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        skipMinBlurRef.current = true;
-                        setMinText(formatPraatDouble(tg.xmin));
-                        (e.target as HTMLInputElement).blur();
-                      }
-                    }}
+                    ariaLabel="全局起点时间"
+                    value={tg.xmin}
+                    clampOnCommit={false}
+                    formatValue={formatPraatDouble}
+                    onCommit={commitGlobalMin}
                   />
                 </label>
               </div>
@@ -2300,27 +2254,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   title={isReadOnly ? readOnlyHint : '修改文档全局终点时间 (秒)，回车确认 / Esc 取消'}
                 >
                   <span className="ribbon-field-lbl">终点</span>
-                  <input
-                    type="number"
-                    step="any"
+                  <NumberField
                     disabled={isReadOnly}
-                    aria-label="全局终点时间"
-                    value={maxText}
-                    onChange={(e) => setMaxText(e.target.value)}
-                    onBlur={commitGlobalMax}
-                    onKeyDown={(e) => {
-                      if (isComposingEvent(e)) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        (e.target as HTMLInputElement).blur();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        skipMaxBlurRef.current = true;
-                        setMaxText(formatPraatDouble(tg.xmax));
-                        (e.target as HTMLInputElement).blur();
-                      }
-                    }}
+                    ariaLabel="全局终点时间"
+                    value={tg.xmax}
+                    clampOnCommit={false}
+                    formatValue={formatPraatDouble}
+                    onCommit={commitGlobalMax}
                   />
                 </label>
               </div>
@@ -2513,18 +2453,18 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     style={{ left: `${widthState.baseTickPct.toFixed(2)}%` }}
                     aria-hidden="true"
                   />
-                  <input
-                    type="range"
-                    className="ribbon-width-range"
+                  <RangeSlider
+                    density="compact"
                     min={0}
                     max={SINGLE_LINE_SLIDER_STEPS}
                     step={1}
                     value={widthState.sliderPos}
-                    aria-label="单行展开宽度"
-                    aria-valuetext={`${widthState.pct}% (${widthState.renderedW} 像素)`}
+                    progressPct={widthState.sliderProgressPct}
+                    ariaLabel="单行展开宽度"
+                    ariaValueText={`${widthState.pct}% (${widthState.renderedW} 像素)`}
                     title={widthSliderTitle}
-                    style={{ '--rw-pct': `${widthState.sliderProgressPct.toFixed(2)}%` } as React.CSSProperties}
-                    onChange={(e) => handleSingleWidthSlider(Number(e.target.value))}
+                    style={{ '--tg-range-fill': 'var(--rw-fill, var(--accent-blue))', zIndex: 1 } as React.CSSProperties}
+                    onChange={handleSingleWidthSlider}
                   />
                 </div>
                 <button

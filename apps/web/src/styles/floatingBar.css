@@ -456,7 +456,11 @@
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
-  outline: none;
+}
+
+.fb-arch .scrub-field input.scrub-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .fb-arch-inline-text {
@@ -479,7 +483,24 @@
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
-  outline: none;
+}
+
+.fb-arch-inline-text input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.fb-arch button:focus-visible,
+.fb-arch [role="button"]:focus-visible,
+.fb-arch-mini button:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  z-index: var(--z-focus);
+}
+
+.fb-arch button:active:not(:disabled),
+.fb-arch-mini button:active:not(:disabled) {
+  background: var(--active-tint);
 }
 
 /* Collapsed Ultra-Narrow Mini Bar (28px) */
