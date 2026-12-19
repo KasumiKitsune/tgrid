@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
 import { resolvePlaybackSpan } from '../audio/playbackRange';
 import { PLAYBACK_RATES, formatPlaybackRate } from '../audio/playbackRates';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
 import { getPlaybackClock, subscribePlaybackClock } from '../store/playbackClock';
-import { ChevronIcon, TGridIcon, UiIcon } from './Icons';
+import { CustomSelect, type CustomSelectOption } from './CustomSelect';
+import { TGridIcon, UiIcon } from './Icons';
 
 interface TransportBarProps {
   onTogglePlay: () => void;
@@ -51,12 +52,20 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   const playShortcutLabel =
     !playToggleHint || playToggleHint === 'Space' ? '空格' : playToggleHint;
 
-  const [rateOpen, setRateOpen] = useState(false);
-  const rateOpenRef = useRef(false);
-  rateOpenRef.current = rateOpen;
+  const rateOptions = useMemo<CustomSelectOption<string>[]>(
+    () =>
+      PLAYBACK_RATES.map((r) => ({
+        value: String(r),
+        label: formatPlaybackRate(r)
+      })),
+    []
+  );
 
-  const rateWrapRef = useRef<HTMLDivElement>(null);
-  const rateTriggerRef = useRef<HTMLButtonElement>(null);
+  const selectedRateValue = useMemo(() => {
+    const matched = PLAYBACK_RATES.find((r) => Math.abs(rate - r) < 1e-6);
+    return matched !== undefined ? String(matched) : String(rate);
+  }, [rate]);
+
   const volTrackRef = useRef<HTMLDivElement>(null);
   const timeValRef = useRef<HTMLSpanElement>(null);
   const lastFormattedTimeRef = useRef<string>('');
@@ -68,30 +77,6 @@ export const TransportBar: React.FC<TransportBarProps> = ({
   if (volume > 0) {
     lastNonZeroVolRef.current = volume;
   }
-
-  useEffect(() => {
-    const onDocPointerOrClick = (e: Event) => {
-      if (rateOpenRef.current && rateWrapRef.current && !rateWrapRef.current.contains(e.target as Node)) {
-        setRateOpen(false);
-      }
-    };
-    const onKeyDownCapture = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && rateOpenRef.current && !document.querySelector('.modal-backdrop.open')) {
-        e.preventDefault();
-        e.stopPropagation();
-        setRateOpen(false);
-        rateTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', onDocPointerOrClick);
-    document.addEventListener('click', onDocPointerOrClick);
-    window.addEventListener('keydown', onKeyDownCapture, true);
-    return () => {
-      document.removeEventListener('pointerdown', onDocPointerOrClick);
-      document.removeEventListener('click', onDocPointerOrClick);
-      window.removeEventListener('keydown', onKeyDownCapture, true);
-    };
-  }, []);
 
   useEffect(() => {
     if (!audioName) {
@@ -284,10 +269,11 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           type="button"
           className="icon-btn"
           disabled={!canPlay}
+          aria-label="停止并回到起点"
           title="停止并回到起点"
           onClick={onStop}
         >
-          <TGridIcon name="transport-stop" size={14} />
+          <TGridIcon name="transport-stop" size={14} aria-hidden="true" />
         </button>
 
         <button
@@ -314,48 +300,19 @@ export const TransportBar: React.FC<TransportBarProps> = ({
           <span className="transport-btn-label">跟随</span>
         </button>
 
-        <div
-          ref={rateWrapRef}
-          className={`menu-wrap ${rateOpen ? 'open' : ''}`}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && rateOpen) {
-              e.preventDefault();
-              e.stopPropagation();
-              setRateOpen(false);
-              rateTriggerRef.current?.focus();
-            }
-          }}
-        >
-          <button
-            ref={rateTriggerRef}
-            type="button"
-            className="select-trigger transport-rate-trigger"
-            aria-haspopup="listbox"
-            aria-expanded={rateOpen}
-            title="播放倍速（变速不变调 0.25× – 3.0×）"
-            onClick={() => setRateOpen((prev) => !prev)}
-          >
-            <span>{formatPlaybackRate(rate)}</span>
-            <ChevronIcon />
-          </button>
-          <div className="dropdown left narrow" role="listbox" aria-label="播放倍速">
-            {PLAYBACK_RATES.map((r) => (
-              <button
-                key={r}
-                type="button"
-                role="option"
-                aria-selected={Math.abs(rate - r) < 1e-6}
-                className={Math.abs(rate - r) < 1e-6 ? 'selected' : ''}
-                onClick={() => {
-                  onRateChange(r);
-                  setRateOpen(false);
-                }}
-              >
-                {formatPlaybackRate(r)}
-              </button>
-            ))}
-          </div>
-        </div>
+        <CustomSelect
+          value={selectedRateValue}
+          options={rateOptions}
+          onChange={(val) => onRateChange(Number(val))}
+          placeholder={formatPlaybackRate(rate)}
+          size="compact"
+          placement="top-start"
+          minWidthFloor={84}
+          ariaLabel="播放倍速"
+          title="播放倍速（变速不变调 0.25× – 3.0×）"
+          className="transport-rate-trigger"
+          menuClassName="transport-rate-menu"
+        />
 
         <div className="sep" />
         <span className="time-readout">

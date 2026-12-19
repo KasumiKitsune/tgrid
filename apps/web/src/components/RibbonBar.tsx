@@ -1,6 +1,10 @@
 import React, { Component, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
+import {
+  AccessibleMenu,
+  AccessibleMenuItem,
+  AccessibleMenuSeparator
+} from './AccessibleMenu';
 import type { BuiltinSampleId } from '../data/samples';
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
 import {
@@ -147,12 +151,6 @@ type RibbonPopoutMenuId =
   | 'derive-point-tier'
   | 'style-palette'
   | 'tabs-overflow';
-
-interface PopoutPos {
-  left: number;
-  top: number;
-  maxHeight?: number;
-}
 
 const BASE_TABS: Array<{ id: RibbonTabId; label: string }> = [
   { id: 'file', label: '文件' },
@@ -1143,13 +1141,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   };
 
   // Dropdown state: 'export' lives in .ribbon-tabrow (overflow visible),
-  // while panel menus are detached popouts inside .ribbon-bar to never clip on .ribbon-panel scroll.
+  // while panel menus are detached AccessibleMenu portals anchored to their trigger button.
   const [openMenu, setOpenMenu] = useState<RibbonPopoutMenuId | null>(null);
-  const [popoutPos, setPopoutPos] = useState<PopoutPos | null>(null);
+  const [popoutTriggerEl, setPopoutTriggerEl] = useState<HTMLElement | null>(null);
   const [exportMaxHeight, setExportMaxHeight] = useState<number | undefined>(undefined);
   const openMenuRef = useRef<RibbonPopoutMenuId | null>(null);
   openMenuRef.current = openMenu;
-  const popoutTriggerRef = useRef<HTMLElement | null>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const ribbonBarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -1209,49 +1206,32 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     el.scrollBy({ left: delta, behavior: 'smooth' });
   }, []);
 
+  const closePopoutMenu = useCallback(() => {
+    setPopoutTriggerEl(null);
+    setOpenMenu(null);
+  }, []);
+
   useEffect(() => {
     const onDocPointerDown = (e: PointerEvent) => {
       const curMenu = openMenuRef.current;
-      if (!curMenu) return;
+      if (curMenu !== 'export') return;
       const target = e.target as HTMLElement | null;
-      if (!target) {
-        popoutTriggerRef.current = null;
-        setOpenMenu(null);
+      if (target && exportWrapRef.current && exportWrapRef.current.contains(target)) {
         return;
       }
-      if (curMenu === 'export') {
-        if (exportWrapRef.current && exportWrapRef.current.contains(target)) {
-          return;
-        }
-        setOpenMenu(null);
-        return;
-      }
-      if (target.closest('.ribbon-popout-menu')) {
-        return;
-      }
-      if (popoutTriggerRef.current && popoutTriggerRef.current.contains(target)) {
-        return;
-      }
-      popoutTriggerRef.current = null;
       setOpenMenu(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        popoutTriggerRef.current = null;
-        setOpenMenu(null);
+        if (openMenuRef.current === 'export') {
+          setOpenMenu(null);
+        }
         if (useEditorStore.getState().styleBrush) {
           useEditorStore.getState().clearStyleBrush();
         }
       }
     };
     const onResize = () => {
-      setOpenMenu((cur) => {
-        if (cur && cur !== 'export') {
-          popoutTriggerRef.current = null;
-          return null;
-        }
-        return cur;
-      });
       if (openMenuRef.current === 'export' && exportWrapRef.current) {
         const z = getViewportZoom();
         const { height: vh } = getLogicalViewportSize();
@@ -1270,7 +1250,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   }, []);
 
   useEffect(() => {
-    popoutTriggerRef.current = null;
+    setPopoutTriggerEl(null);
     setOpenMenu(null);
   }, [effectiveTab, isContextualViewActive, contextualKind, ribbonCollapsed]);
 
@@ -1279,28 +1259,11 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     triggerEl: HTMLElement
   ) => {
     if (openMenu === menu) {
-      popoutTriggerRef.current = null;
+      setPopoutTriggerEl(null);
       setOpenMenu(null);
       return;
     }
-    popoutTriggerRef.current = triggerEl;
-    const barEl = ribbonBarRef.current;
-    if (barEl) {
-      const barRect = barEl.getBoundingClientRect();
-      const btnRect = triggerEl.getBoundingClientRect();
-      const scale = getElementRectScale(barEl);
-      const { height: vh } = getLogicalViewportSize();
-      const rawLeft = (btnRect.left - barRect.left) / scale;
-      const barLogicalW = barRect.width / scale;
-      const clampedLeft = Math.max(4, Math.min(rawLeft, Math.max(4, barLogicalW - 260)));
-      const menuViewportTop = btnRect.bottom / scale + 4;
-      const availMaxH = Math.min(360, Math.max(120, Math.floor(vh - menuViewportTop - 12)));
-      setPopoutPos({
-        left: clampedLeft,
-        top: (btnRect.bottom - barRect.top) / scale + 4,
-        maxHeight: availMaxH
-      });
-    }
+    setPopoutTriggerEl(triggerEl);
     setOpenMenu(menu);
   };
 
@@ -1370,31 +1333,16 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   // Plugin Ribbon tab right-click context menu
   const [pluginTabCtxMenu, setPluginTabCtxMenu] = useState<{
     pluginId: string;
-    left: number;
-    top: number;
+    clientX: number;
+    clientY: number;
   } | null>(null);
-  const pluginTabCtxMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!pluginTabCtxMenu) return;
-    const handlePointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (target && pluginTabCtxMenuRef.current?.contains(target)) return;
-      setPluginTabCtxMenu(null);
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setPluginTabCtxMenu(null);
-      }
-    };
     const handleClose = () => setPluginTabCtxMenu(null);
-    window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('resize', handleClose);
     window.addEventListener('scroll', handleClose, true);
     return () => {
-      window.removeEventListener('pointerdown', handlePointerDown, true);
-      window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('resize', handleClose);
       window.removeEventListener('scroll', handleClose, true);
     };
@@ -1416,13 +1364,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     (e: React.MouseEvent, pluginId: string) => {
       e.preventDefault();
       e.stopPropagation();
-      const z = getViewportZoom();
-      const { width: vw, height: vh } = getLogicalViewportSize();
-      const menuW = 166;
-      const menuH = 66;
-      const left = Math.max(8, Math.min(vw - menuW - 8, e.clientX / z));
-      const top = Math.max(8, Math.min(vh - menuH - 8, e.clientY / z));
-      setPluginTabCtxMenu({ pluginId, left: Math.round(left), top: Math.round(top) });
+      setPluginTabCtxMenu({ pluginId, clientX: e.clientX, clientY: e.clientY });
     },
     []
   );
@@ -5259,7 +5201,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   setOpenMenu(null);
                   return;
                 }
-                popoutTriggerRef.current = null;
+                setPopoutTriggerEl(null);
                 if (exportWrapRef.current) {
                   const z = getViewportZoom();
                   const { height: vh } = getLogicalViewportSize();
@@ -5544,156 +5486,182 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         </div>
       </div>
 
-      {/* Detached Popout Menus (mounted outside scrollable .ribbon-panel so they never clip) */}
-      {openMenu === 'samples' && popoutPos && (
-        <div
-          className="ribbon-popout-menu"
-          role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
+      {/* Detached Popout Menus (mounted via AccessibleMenu portal so they never clip) */}
+      <AccessibleMenu
+        open={openMenu === 'samples' && Boolean(popoutTriggerEl)}
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu"
+        ariaLabel="内置示例菜单"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('dialogue');
+          }}
         >
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('dialogue');
-            }}
-          >
-            <span className="btn-lead">
-              <UiIcon name="waveform" size={13} />
-              <span>双人对话与声谱（含录音）</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('corpus');
-            }}
-          >
-            <span className="btn-lead">
-              <CorpusFolderIcon size={13} />
-              <span>文件夹批量标注示例（5 条）</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('poem');
-            }}
-          >
-            <span className="btn-lead">
-              <UiIcon name="samples" size={13} />
-              <span>普通话与音标示例</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('edge');
-            }}
-          >
-            <span className="btn-lead">
-              <UiIcon name="samples" size={13} />
-              <span>完整字符与边界示例</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('wild');
-            }}
-          >
-            <span className="btn-lead">
-              <UiIcon name="samples" size={13} />
-              <span>长停顿与特殊结构示例</span>
-            </span>
-          </button>
-          <div className="menu-divider" />
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              onLoadSample('blank');
-            }}
-          >
-            <span className="btn-lead">
-              <UiIcon name="tab-add" size={13} />
-              <span>新建空白文件</span>
-            </span>
-            <span className="shortcut">{formatKeyCombo('Mod+T')}</span>
-          </button>
-        </div>
-      )}
-
-      {openMenu === 'col' && popoutPos && collectionTgs.length > 1 && (
-        <div
-          className="ribbon-popout-menu"
-          role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
+          <span className="btn-lead">
+            <UiIcon name="waveform" size={13} />
+            <span>双人对话与声谱（含录音）</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('corpus');
+          }}
         >
-          {collectionTgs.map((item, idx) => (
-            <button
-              key={`${item.name}-${idx}`}
-              type="button"
-              className={idx === collectionActiveIdx ? 'selected' : ''}
-              onClick={() => {
-                if (document.activeElement instanceof HTMLElement) {
-                  document.activeElement.blur();
-                }
-                ctxActions?.onFlushActiveEdits?.();
-                switchCollectionItem(idx);
-                setOpenMenu(null);
-              }}
-            >
-              <span>
-                {idx + 1}. {item.name || `TextGrid ${idx + 1}`}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
+          <span className="btn-lead">
+            <CorpusFolderIcon size={13} />
+            <span>文件夹批量标注示例（5 条）</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('poem');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="samples" size={13} />
+            <span>普通话与音标示例</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('edge');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="samples" size={13} />
+            <span>完整字符与边界示例</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('wild');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="samples" size={13} />
+            <span>长停顿与特殊结构示例</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuSeparator />
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onLoadSample('blank');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="tab-add" size={13} />
+            <span>新建空白文件</span>
+          </span>
+          <span className="shortcut">{formatKeyCombo('Mod+T')}</span>
+        </AccessibleMenuItem>
+      </AccessibleMenu>
 
-      {openMenu === 'smart-split' &&
-        popoutPos &&
-        selection?.kind === 'interval' &&
-        activeInterval &&
-        activeIntervalTier?.kind === 'intervalTier' && (() => {
-          const recommendVadTop = Boolean(
-            onOpenVad &&
-              audioBuffer &&
-              activeInterval.text.trim().length === 0 &&
-              activeInterval.xmax - activeInterval.xmin >= 0.3
-          );
-          const triggerIntervalVad = () => {
-            setOpenMenu(null);
-            onOpenVad?.({
-              scopeMode: 'interval',
-              writeMode: 'split-interval',
-              tierIndex: selection.tierIndex,
-              itemIndex: selection.itemIndex
-            });
-          };
-          return (
-          <div
+      <AccessibleMenu
+        open={openMenu === 'col' && Boolean(popoutTriggerEl) && collectionTgs.length > 1}
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu"
+        ariaLabel="合集文件切换菜单"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        {collectionTgs.map((item, idx) => (
+          <AccessibleMenuItem
+            key={`${item.name}-${idx}`}
+            className={idx === collectionActiveIdx ? 'selected' : ''}
+            onClick={() => {
+              if (document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
+              ctxActions?.onFlushActiveEdits?.();
+              switchCollectionItem(idx);
+              closePopoutMenu();
+            }}
+          >
+            <span>
+              {idx + 1}. {item.name || `TextGrid ${idx + 1}`}
+            </span>
+          </AccessibleMenuItem>
+        ))}
+      </AccessibleMenu>
+
+      {(() => {
+        const smartSplitOpen =
+          openMenu === 'smart-split' &&
+          Boolean(popoutTriggerEl) &&
+          selection?.kind === 'interval' &&
+          Boolean(activeInterval) &&
+          activeIntervalTier?.kind === 'intervalTier';
+        if (!smartSplitOpen || selection?.kind !== 'interval' || !activeInterval) {
+          return null;
+        }
+        const recommendVadTop = Boolean(
+          onOpenVad &&
+            audioBuffer &&
+            activeInterval.text.trim().length === 0 &&
+            activeInterval.xmax - activeInterval.xmin >= 0.3
+        );
+        const triggerIntervalVad = () => {
+          closePopoutMenu();
+          onOpenVad?.({
+            scopeMode: 'interval',
+            writeMode: 'split-interval',
+            tierIndex: selection.tierIndex,
+            itemIndex: selection.itemIndex
+          });
+        };
+        return (
+          <AccessibleMenu
+            open={smartSplitOpen}
+            onClose={closePopoutMenu}
+            anchorEl={popoutTriggerEl}
+            restoreFocusTo={popoutTriggerEl}
             className="ribbon-popout-menu ipa-ctrl-noblur"
-            role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-            onMouseDown={preventBlur}
+            ariaLabel="智能拆分菜单"
+            floatingOptions={{
+              placement: 'bottom-start',
+              offsetPx: 4,
+              padding: 8,
+              maxHeightCap: 360,
+              minHeightFloor: 120,
+              shiftCrossAxis: true
+            }}
           >
             {recommendVadTop && (
               <>
                 <div className="ribbon-menu-heading">语音活动检测</div>
-                <button type="button" onClick={triggerIntervalVad}>
+                <AccessibleMenuItem onClick={triggerIntervalVad}>
                   <span className="btn-lead">
                     <UiIcon name="vadDetect" size={13} />
                     <span>区间内语音检测 (VAD)…</span>
                   </span>
                   <span className="ribbon-menu-badge is-primary">推荐</span>
-                </button>
-                <div className="menu-divider" />
+                </AccessibleMenuItem>
+                <AccessibleMenuSeparator />
               </>
             )}
             {intervalSmartPlan?.primary && (
@@ -5702,11 +5670,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 {[intervalSmartPlan.primary, ...intervalSmartPlan.alternatives]
                   .slice(0, 4)
                   .map((cand, cIdx) => (
-                    <button
+                    <AccessibleMenuItem
                       key={cand.id}
-                      type="button"
                       onClick={() => {
-                        setOpenMenu(null);
+                        closePopoutMenu();
                         void executeSmartSplitCandidate(
                           selection.tierIndex,
                           selection.itemIndex,
@@ -5727,13 +5694,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                       <span className={`ribbon-menu-badge ${cIdx === 0 ? 'is-primary' : ''}`}>
                         {cIdx === 0 ? `首推 · ${cand.texts.length}段` : `${cand.texts.length}段`}
                       </span>
-                    </button>
+                    </AccessibleMenuItem>
                   ))}
                 {audioBuffer && (
                   <>
-                    <div className="menu-divider" />
-                    <button
-                      type="button"
+                    <AccessibleMenuSeparator />
+                    <AccessibleMenuItem
                       onClick={() => setSmartSplitUseAcoustic(!smartSplitUseAcoustic)}
                     >
                       <span className="btn-lead">
@@ -5743,20 +5709,19 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                       <span className="ribbon-menu-badge">
                         {smartSplitUseAcoustic ? '已开启' : '已关闭'}
                       </span>
-                    </button>
+                    </AccessibleMenuItem>
                   </>
                 )}
-                <div className="menu-divider" />
+                <AccessibleMenuSeparator />
               </>
             )}
 
             <div className="ribbon-menu-heading">快速等分与按文本拆分</div>
             {([2, 3, 4] as const).map((n) => (
-              <button
+              <AccessibleMenuItem
                 key={`eq-${n}`}
-                type="button"
                 onClick={() => {
-                  setOpenMenu(null);
+                  closePopoutMenu();
                   splitIntervalEqualN(selection.tierIndex, selection.itemIndex, n);
                 }}
               >
@@ -5764,13 +5729,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   <UiIcon name="splitEqual" size={13} />
                   <span>等分为 {n} 段</span>
                 </span>
-              </button>
+              </AccessibleMenuItem>
             ))}
-            <button
-              type="button"
+            <AccessibleMenuItem
               disabled={!intervalSplitTextStats.canCharSplit}
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 splitIntervalByChars(selection.tierIndex, selection.itemIndex, {
                   punctuation: 'ignore'
                 });
@@ -5783,12 +5747,11 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               {intervalSplitTextStats.canCharSplit && (
                 <span className="ribbon-menu-badge">{intervalSplitTextStats.charCount}段</span>
               )}
-            </button>
-            <button
-              type="button"
+            </AccessibleMenuItem>
+            <AccessibleMenuItem
               disabled={!intervalSplitTextStats.canSpaceSplit}
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 splitIntervalByDelimiter(selection.tierIndex, selection.itemIndex, {
                   preset: 'whitespace',
                   stripEdgePunctuation: true
@@ -5802,13 +5765,12 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               {intervalSplitTextStats.canSpaceSplit && (
                 <span className="ribbon-menu-badge">{intervalSplitTextStats.spaceCount}段</span>
               )}
-            </button>
-            <div className="menu-divider" />
-            <button
-              type="button"
+            </AccessibleMenuItem>
+            <AccessibleMenuSeparator />
+            <AccessibleMenuItem
               disabled={!onOpenSplitModal}
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 onOpenSplitModal?.(selection.tierIndex, selection.itemIndex);
               }}
             >
@@ -5816,142 +5778,174 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 <UiIcon name="customize" size={13} />
                 <span>自定义等分…</span>
               </span>
-            </button>
+            </AccessibleMenuItem>
             {onOpenVad && !recommendVadTop && (
               <>
-                <div className="menu-divider" />
-                <button type="button" onClick={triggerIntervalVad}>
+                <AccessibleMenuSeparator />
+                <AccessibleMenuItem onClick={triggerIntervalVad}>
                   <span className="btn-lead">
                     <UiIcon name="vadDetect" size={13} />
                     <span>区间内语音检测 (VAD)…</span>
                   </span>
-                </button>
+                </AccessibleMenuItem>
               </>
             )}
-          </div>
-          );
-        })()}
+          </AccessibleMenu>
+        );
+      })()}
 
-      {openMenu === 'copy-interval-tier' &&
-        popoutPos &&
-        selection?.kind === 'interval' &&
-        activeInterval && (
-          <div
-            className="ribbon-popout-menu ipa-ctrl-noblur"
-            role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-            onMouseDown={preventBlur}
-          >
-            <div className="ribbon-menu-heading">复制区间到其他层</div>
-            {tg.tiers
-              .map((tier, idx) => ({ tier, idx }))
-              .filter(({ tier, idx }) => idx !== selection.tierIndex && tier.kind === 'intervalTier')
-              .map(({ tier, idx }) => (
-                <div key={`copy-iv-${idx}`} className="ribbon-menu-tier-row">
-                  <span
-                    className="ribbon-menu-tier-name"
-                    title={tier.name || `层 ${idx + 1}`}
-                  >
-                    {idx + 1}. {tier.name || '未命名层'}
-                  </span>
-                  <div className="ribbon-menu-tier-actions">
-                    <button
-                      type="button"
-                      title="复制起止边界并保留文本"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        copyIntervalSpanToTier(selection.tierIndex, selection.itemIndex, idx, true);
-                      }}
-                    >
-                      含文本
-                    </button>
-                    <button
-                      type="button"
-                      title="仅复制起止边界，不覆盖文本"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        copyIntervalSpanToTier(selection.tierIndex, selection.itemIndex, idx, false);
-                      }}
-                    >
-                      仅边界
-                    </button>
-                  </div>
-                </div>
-              ))}
-          </div>
-        )}
-
-      {openMenu === 'project-boundary' &&
-        popoutPos &&
-        selection &&
-        (selection.kind === 'boundary' || selection.kind === 'spine') && (
-          <div
-            className="ribbon-popout-menu ipa-ctrl-noblur"
-            role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-            onMouseDown={preventBlur}
-          >
-            <div className="ribbon-menu-heading">复制边界到其他区间层</div>
-            {tg.tiers
-              .map((tier, idx) => ({ tier, idx }))
-              .filter(
-                ({ tier, idx }) =>
-                  tier.kind === 'intervalTier' &&
-                  (selection.kind !== 'boundary' || idx !== selection.tierIndex)
-              )
-              .map(({ tier, idx }) => {
-                const alreadyAligned =
-                  tier.kind === 'intervalTier' &&
-                  tier.intervals.some(
-                    (iv) =>
-                      Math.abs(iv.xmin - selection.time) <= 1e-5 ||
-                      Math.abs(iv.xmax - selection.time) <= 1e-5
-                  );
-                return (
-                  <button
-                    key={`proj-bnd-${idx}`}
-                    type="button"
-                    disabled={alreadyAligned}
+      <AccessibleMenu
+        open={
+          openMenu === 'copy-interval-tier' &&
+          Boolean(popoutTriggerEl) &&
+          selection?.kind === 'interval' &&
+          Boolean(activeInterval)
+        }
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu ipa-ctrl-noblur"
+        ariaLabel="复制区间到其他层"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <div className="ribbon-menu-heading">复制区间到其他层</div>
+        {selection?.kind === 'interval' &&
+          tg.tiers
+            .map((tier, idx) => ({ tier, idx }))
+            .filter(({ tier, idx }) => idx !== selection.tierIndex && tier.kind === 'intervalTier')
+            .map(({ tier, idx }) => (
+              <div key={`copy-iv-${idx}`} className="ribbon-menu-tier-row">
+                <span
+                  className="ribbon-menu-tier-name"
+                  title={tier.name || `层 ${idx + 1}`}
+                >
+                  {idx + 1}. {tier.name || '未命名层'}
+                </span>
+                <div className="ribbon-menu-tier-actions">
+                  <AccessibleMenuItem
+                    title="复制起止边界并保留文本"
                     onClick={() => {
-                      setOpenMenu(null);
-                      if (!alreadyAligned) {
-                        projectBoundaryToTier(idx, selection.time);
-                      }
+                      closePopoutMenu();
+                      copyIntervalSpanToTier(selection.tierIndex, selection.itemIndex, idx, true);
                     }}
                   >
-                    <span className="btn-lead">
-                      <UiIcon name="projectToTier" size={13} />
-                      <span>
-                        {idx + 1}. {tier.name || '未命名层'}
-                      </span>
-                    </span>
-                    {alreadyAligned && (
-                      <span className="ribbon-menu-check">
-                        <UiIcon name="check" size={12} />
-                        <span>已对齐</span>
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-          </div>
-        )}
+                    含文本
+                  </AccessibleMenuItem>
+                  <AccessibleMenuItem
+                    title="仅复制起止边界，不覆盖文本"
+                    onClick={() => {
+                      closePopoutMenu();
+                      copyIntervalSpanToTier(selection.tierIndex, selection.itemIndex, idx, false);
+                    }}
+                  >
+                    仅边界
+                  </AccessibleMenuItem>
+                </div>
+              </div>
+            ))}
+      </AccessibleMenu>
 
-      {openMenu === 'derive-point-tier' &&
-        popoutPos &&
-        selection?.kind === 'tier' &&
-        activeTierObj?.kind === 'intervalTier' && (
-          <div
-            className="ribbon-popout-menu ipa-ctrl-noblur"
-            role="menu"
-            style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-            onMouseDown={preventBlur}
-          >
-            <div className="ribbon-menu-heading">按区间位置生成点层</div>
-            <button
-              type="button"
+      <AccessibleMenu
+        open={
+          openMenu === 'project-boundary' &&
+          Boolean(popoutTriggerEl) &&
+          Boolean(selection) &&
+          (selection?.kind === 'boundary' || selection?.kind === 'spine')
+        }
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu ipa-ctrl-noblur"
+        ariaLabel="复制边界到其他区间层"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <div className="ribbon-menu-heading">复制边界到其他区间层</div>
+        {selection &&
+          (selection.kind === 'boundary' || selection.kind === 'spine') &&
+          tg.tiers
+            .map((tier, idx) => ({ tier, idx }))
+            .filter(
+              ({ tier, idx }) =>
+                tier.kind === 'intervalTier' &&
+                (selection.kind !== 'boundary' || idx !== selection.tierIndex)
+            )
+            .map(({ tier, idx }) => {
+              const alreadyAligned =
+                tier.kind === 'intervalTier' &&
+                tier.intervals.some(
+                  (iv) =>
+                    Math.abs(iv.xmin - selection.time) <= 1e-5 ||
+                    Math.abs(iv.xmax - selection.time) <= 1e-5
+                );
+              return (
+                <AccessibleMenuItem
+                  key={`proj-bnd-${idx}`}
+                  disabled={alreadyAligned}
+                  onClick={() => {
+                    closePopoutMenu();
+                    if (!alreadyAligned) {
+                      projectBoundaryToTier(idx, selection.time);
+                    }
+                  }}
+                >
+                  <span className="btn-lead">
+                    <UiIcon name="projectToTier" size={13} />
+                    <span>
+                      {idx + 1}. {tier.name || '未命名层'}
+                    </span>
+                  </span>
+                  {alreadyAligned && (
+                    <span className="ribbon-menu-check">
+                      <UiIcon name="check" size={12} />
+                      <span>已对齐</span>
+                    </span>
+                  )}
+                </AccessibleMenuItem>
+              );
+            })}
+      </AccessibleMenu>
+
+      <AccessibleMenu
+        open={
+          openMenu === 'derive-point-tier' &&
+          Boolean(popoutTriggerEl) &&
+          selection?.kind === 'tier' &&
+          activeTierObj?.kind === 'intervalTier'
+        }
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu ipa-ctrl-noblur"
+        ariaLabel="按区间位置生成点层"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <div className="ribbon-menu-heading">按区间位置生成点层</div>
+        {selection?.kind === 'tier' && (
+          <>
+            <AccessibleMenuItem
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 derivePointTierFromIntervals(selection.tierIndex, 'start');
               }}
             >
@@ -5959,11 +5953,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 <UiIcon name="derivePointTier" size={13} />
                 <span>按区间起点生成</span>
               </span>
-            </button>
-            <button
-              type="button"
+            </AccessibleMenuItem>
+            <AccessibleMenuItem
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 derivePointTierFromIntervals(selection.tierIndex, 'mid');
               }}
             >
@@ -5971,11 +5964,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 <UiIcon name="derivePointTier" size={13} />
                 <span>按区间中点生成</span>
               </span>
-            </button>
-            <button
-              type="button"
+            </AccessibleMenuItem>
+            <AccessibleMenuItem
               onClick={() => {
-                setOpenMenu(null);
+                closePopoutMenu();
                 derivePointTierFromIntervals(selection.tierIndex, 'end');
               }}
             >
@@ -5983,162 +5975,182 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 <UiIcon name="derivePointTier" size={13} />
                 <span>按区间终点生成</span>
               </span>
-            </button>
-          </div>
+            </AccessibleMenuItem>
+          </>
         )}
+      </AccessibleMenu>
 
-      {openMenu === 'style-palette' && popoutPos && (
-        <div
-          className="ribbon-popout-menu ipa-ctrl-noblur"
-          role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-          onMouseDown={preventBlur}
-        >
-          <div className="ribbon-menu-heading">选择学术配色方案</div>
-          {PALETTES.map((pal) => {
-            const isSelected = pal.id === styleDoc.paletteId;
-            return (
-              <button
-                key={`rb-pal-${pal.id}`}
-                type="button"
-                className={`rb-palette-opt${isSelected ? ' is-selected' : ''}`}
-                onClick={() => {
-                  setStylePalette(pal.id);
-                  setOpenMenu(null);
-                }}
-              >
-                <div className="rb-palette-menu-item">
-                  <div className="rb-palette-menu-top">
-                    <span className="btn-lead">
-                      <span className="rb-palette-mini-strip" aria-hidden="true">
-                        {pal.swatches.slice(0, 4).map((sw) => (
-                          <span
-                            key={sw.id}
-                            className="rb-palette-mini-bar"
-                            style={{
-                              background: sw.fill,
-                              borderColor: sw.stroke
-                            }}
-                          />
-                        ))}
-                      </span>
-                      <span>{pal.name}</span>
+      <AccessibleMenu
+        open={openMenu === 'style-palette' && Boolean(popoutTriggerEl)}
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu ipa-ctrl-noblur"
+        ariaLabel="选择学术配色方案"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <div className="ribbon-menu-heading">选择学术配色方案</div>
+        {PALETTES.map((pal) => {
+          const isSelected = pal.id === styleDoc.paletteId;
+          return (
+            <AccessibleMenuItem
+              key={`rb-pal-${pal.id}`}
+              className={`rb-palette-opt${isSelected ? ' is-selected' : ''}`}
+              onClick={() => {
+                setStylePalette(pal.id);
+                closePopoutMenu();
+              }}
+            >
+              <div className="rb-palette-menu-item">
+                <div className="rb-palette-menu-top">
+                  <span className="btn-lead">
+                    <span className="rb-palette-mini-strip" aria-hidden="true">
+                      {pal.swatches.slice(0, 4).map((sw) => (
+                        <span
+                          key={sw.id}
+                          className="rb-palette-mini-bar"
+                          style={{
+                            background: sw.fill,
+                            borderColor: sw.stroke
+                          }}
+                        />
+                      ))}
                     </span>
-                    {isSelected && (
-                      <span className="ribbon-menu-check">
-                        <UiIcon name="check" size={12} />
-                        <span>当前</span>
-                      </span>
-                    )}
-                  </div>
-                  <span className="rb-palette-menu-desc">{pal.description}</span>
+                    <span>{pal.name}</span>
+                  </span>
+                  {isSelected && (
+                    <span className="ribbon-menu-check">
+                      <UiIcon name="check" size={12} />
+                      <span>当前</span>
+                    </span>
+                  )}
                 </div>
-              </button>
-            );
-          })}
-        </div>
-      )}
+                <span className="rb-palette-menu-desc">{pal.description}</span>
+              </div>
+            </AccessibleMenuItem>
+          );
+        })}
+      </AccessibleMenu>
 
-      {openMenu === 'tabs-overflow' && popoutPos && (
-        <div
-          className="ribbon-popout-menu ipa-ctrl-noblur"
-          role="menu"
-          style={{ left: popoutPos.left, top: popoutPos.top, ...(popoutPos.maxHeight ? { maxHeight: popoutPos.maxHeight } : undefined) }}
-          onMouseDown={preventBlur}
-        >
-          <div className="ribbon-menu-heading">功能页签</div>
-          {BASE_TABS.map((tab) => {
-            const isActive = !isContextualViewActive && effectiveTab === tab.id;
-            return (
-              <button
-                key={`ovf-base-${tab.id}`}
-                type="button"
-                className={isActive ? 'selected' : ''}
+      <AccessibleMenu
+        open={openMenu === 'tabs-overflow' && Boolean(popoutTriggerEl)}
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu ipa-ctrl-noblur"
+        ariaLabel="功能页签菜单"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: 360,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <div className="ribbon-menu-heading">功能页签</div>
+        {BASE_TABS.map((tab) => {
+          const isActive = !isContextualViewActive && effectiveTab === tab.id;
+          return (
+            <AccessibleMenuItem
+              key={`ovf-base-${tab.id}`}
+              className={isActive ? 'selected' : ''}
+              onClick={() => {
+                closePopoutMenu();
+                handleTabClick(tab.id);
+              }}
+            >
+              <span>{tab.label}</span>
+            </AccessibleMenuItem>
+          );
+        })}
+        {visiblePluginTabs.length > 0 && (
+          <>
+            <AccessibleMenuSeparator />
+            <div className="ribbon-menu-heading">插件页签</div>
+            {visiblePluginTabs.map((pt) => {
+              const isActive = !isContextualViewActive && effectiveTab === pt.tabId;
+              return (
+                <AccessibleMenuItem
+                  key={`ovf-plg-${pt.tabId}`}
+                  className={isActive ? 'selected' : ''}
+                  onClick={() => {
+                    closePopoutMenu();
+                    handleTabClick(pt.tabId);
+                  }}
+                >
+                  <span className="btn-lead">
+                    <PluginIcon
+                      manifest={pt.entry.manifest}
+                      size={13}
+                      customSize={14}
+                      className="ribbon-plugin-tab-icon"
+                      fallbackClassName="ribbon-plugin-tab-char"
+                    />
+                    <span>{pt.label}</span>
+                  </span>
+                </AccessibleMenuItem>
+              );
+            })}
+          </>
+        )}
+        {(isCorpus || contextualKind !== null) && (
+          <>
+            <AccessibleMenuSeparator />
+            <div className="ribbon-menu-heading">上下文页签</div>
+            {isCorpus && (
+              <AccessibleMenuItem
+                className={!isContextualViewActive && effectiveTab === 'corpus' ? 'selected' : ''}
                 onClick={() => {
-                  setOpenMenu(null);
-                  handleTabClick(tab.id);
+                  closePopoutMenu();
+                  handleTabClick('corpus');
                 }}
               >
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-          {visiblePluginTabs.length > 0 && (
-            <>
-              <div className="menu-divider" />
-              <div className="ribbon-menu-heading">插件页签</div>
-              {visiblePluginTabs.map((pt) => {
-                const isActive = !isContextualViewActive && effectiveTab === pt.tabId;
-                return (
-                  <button
-                    key={`ovf-plg-${pt.tabId}`}
-                    type="button"
-                    className={isActive ? 'selected' : ''}
-                    onClick={() => {
-                      setOpenMenu(null);
-                      handleTabClick(pt.tabId);
-                    }}
-                  >
-                    <span className="btn-lead">
-                      <PluginIcon
-                        manifest={pt.entry.manifest}
-                        size={13}
-                        customSize={14}
-                        className="ribbon-plugin-tab-icon"
-                        fallbackClassName="ribbon-plugin-tab-char"
-                      />
-                      <span>{pt.label}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </>
-          )}
-          {(isCorpus || contextualKind !== null) && (
-            <>
-              <div className="menu-divider" />
-              <div className="ribbon-menu-heading">上下文页签</div>
-              {isCorpus && (
-                <button
-                  type="button"
-                  className={!isContextualViewActive && effectiveTab === 'corpus' ? 'selected' : ''}
-                  onClick={() => {
-                    setOpenMenu(null);
-                    handleTabClick('corpus');
-                  }}
-                >
-                  <span>词表</span>
-                </button>
-              )}
-              {contextualKind !== null && (
-                <button
-                  type="button"
-                  className={isContextualViewActive ? 'selected' : ''}
-                  onClick={() => {
-                    setOpenMenu(null);
-                    handleContextualTabClick();
-                  }}
-                >
-                  <span>{contextualTabLabel}</span>
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      )}
+                <span>词表</span>
+              </AccessibleMenuItem>
+            )}
+            {contextualKind !== null && (
+              <AccessibleMenuItem
+                className={isContextualViewActive ? 'selected' : ''}
+                onClick={() => {
+                  closePopoutMenu();
+                  handleContextualTabClick();
+                }}
+              >
+                <span>{contextualTabLabel}</span>
+              </AccessibleMenuItem>
+            )}
+          </>
+        )}
+      </AccessibleMenu>
 
-      {pluginTabCtxMenu &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            ref={pluginTabCtxMenuRef}
-            className="ribbon-plugin-ctx-menu"
-            role="menu"
-            style={{ left: pluginTabCtxMenu.left, top: pluginTabCtxMenu.top }}
-          >
-            <button
-              type="button"
-              role="menuitem"
+      <AccessibleMenu
+        open={Boolean(pluginTabCtxMenu)}
+        onClose={() => setPluginTabCtxMenu(null)}
+        anchorPoint={
+          pluginTabCtxMenu
+            ? { clientX: pluginTabCtxMenu.clientX, clientY: pluginTabCtxMenu.clientY }
+            : null
+        }
+        className="ribbon-plugin-ctx-menu"
+        ariaLabel="插件页签操作菜单"
+        floatingOptions={{
+          placement: 'bottom-start',
+          offsetPx: 0,
+          padding: 8,
+          shiftCrossAxis: true
+        }}
+      >
+        {pluginTabCtxMenu && (
+          <>
+            <AccessibleMenuItem
               onClick={() => {
                 const pid = pluginTabCtxMenu.pluginId;
                 setPluginTabCtxMenu(null);
@@ -6147,10 +6159,8 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             >
               <UiIcon name="plugins" size={13} />
               <span>打开右侧插件面板</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
+            </AccessibleMenuItem>
+            <AccessibleMenuItem
               onClick={() => {
                 const pid = pluginTabCtxMenu.pluginId;
                 const entry = plugins[pid];
@@ -6166,10 +6176,10 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
             >
               <UiIcon name="ribbonTab" size={13} />
               <span>隐藏此顶部页签</span>
-            </button>
-          </div>,
-          document.body
+            </AccessibleMenuItem>
+          </>
         )}
+      </AccessibleMenu>
     </div>
   );
 };
