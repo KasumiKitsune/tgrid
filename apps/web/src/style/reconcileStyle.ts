@@ -252,6 +252,191 @@ export function propagateStylesOnBoundaryMove(
   return next;
 }
 
+interface IntervalBounds {
+  xmin: number;
+  xmax: number;
+}
+
+function ensureSortedFiniteNumbers(values: readonly number[]): readonly number[] {
+  let prev = -Infinity;
+  let sorted = true;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isFinite(v) || v < prev) {
+      sorted = false;
+      break;
+    }
+    prev = v;
+  }
+  if (sorted) return values;
+  const copy: number[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (Number.isFinite(v)) copy.push(v);
+  }
+  copy.sort((a, b) => a - b);
+  return copy;
+}
+
+function hasSortedTimeWithinEps(
+  sortedTimes: readonly number[],
+  target: number,
+  eps: number
+): boolean {
+  const len = sortedTimes.length;
+  if (len === 0 || !Number.isFinite(target)) return false;
+
+  let lo = 0;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedTimes[mid] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  return (
+    (lo < len && Math.abs(sortedTimes[lo] - target) <= eps) ||
+    (lo > 0 && Math.abs(sortedTimes[lo - 1] - target) <= eps)
+  );
+}
+
+function hasSortedIntervalWithinEps(
+  sortedRanges: readonly IntervalBounds[],
+  xmin: number,
+  xmax: number,
+  eps: number
+): boolean {
+  const len = sortedRanges.length;
+  if (len === 0 || !Number.isFinite(xmin) || !Number.isFinite(xmax)) return false;
+
+  let lo = 0;
+  let hi = len;
+  const minX = xmin - eps;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedRanges[mid].xmin < minX) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  while (lo > 0 && Math.abs(sortedRanges[lo - 1].xmin - xmin) <= eps) {
+    lo -= 1;
+  }
+
+  for (let j = lo; j < len; j += 1) {
+    const ref = sortedRanges[j];
+    if (ref.xmin > xmin && ref.xmin - xmin > eps) break;
+    if (Math.abs(ref.xmin - xmin) <= eps && Math.abs(ref.xmax - xmax) <= eps) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ensureSortedFiniteIntervals(
+  intervals: readonly IntervalBounds[]
+): readonly IntervalBounds[] {
+  let prevXmin = -Infinity;
+  let sorted = true;
+  for (let i = 0; i < intervals.length; i += 1) {
+    const iv = intervals[i];
+    if (!Number.isFinite(iv.xmin) || !Number.isFinite(iv.xmax) || iv.xmin < prevXmin) {
+      sorted = false;
+      break;
+    }
+    prevXmin = iv.xmin;
+  }
+  if (sorted) return intervals;
+
+  const copy: IntervalBounds[] = [];
+  for (let i = 0; i < intervals.length; i += 1) {
+    const iv = intervals[i];
+    if (Number.isFinite(iv.xmin) && Number.isFinite(iv.xmax)) {
+      copy.push({ xmin: iv.xmin, xmax: iv.xmax });
+    }
+  }
+  copy.sort((a, b) => a.xmin - b.xmin);
+  return copy;
+}
+
+function forEachMatchedIntervalIndex(
+  refs: readonly IntervalBounds[],
+  queries: readonly IntervalBounds[],
+  eps: number,
+  onMatch: (queryIndex: number) => void
+): void {
+  if (refs.length === 0 || queries.length === 0) return;
+
+  const sortedRefs = ensureSortedFiniteIntervals(refs);
+  if (sortedRefs.length === 0) return;
+
+  let queriesSorted = true;
+  let prevXmin = -Infinity;
+  for (let i = 0; i < queries.length; i += 1) {
+    const q = queries[i];
+    if (!Number.isFinite(q.xmin) || !Number.isFinite(q.xmax) || q.xmin < prevXmin) {
+      queriesSorted = false;
+      break;
+    }
+    prevXmin = q.xmin;
+  }
+
+  let windowStart = 0;
+  if (queriesSorted) {
+    for (let i = 0; i < queries.length; i += 1) {
+      const q = queries[i];
+      while (
+        windowStart < sortedRefs.length &&
+        sortedRefs[windowStart].xmin < q.xmin &&
+        q.xmin - sortedRefs[windowStart].xmin > eps
+      ) {
+        windowStart += 1;
+      }
+      for (let j = windowStart; j < sortedRefs.length; j += 1) {
+        const ref = sortedRefs[j];
+        if (ref.xmin > q.xmin && ref.xmin - q.xmin > eps) break;
+        if (Math.abs(ref.xmin - q.xmin) <= eps && Math.abs(ref.xmax - q.xmax) <= eps) {
+          onMatch(i);
+          break;
+        }
+      }
+    }
+    return;
+  }
+
+  const indexedQueries: Array<{ xmin: number; xmax: number; index: number }> = [];
+  for (let i = 0; i < queries.length; i += 1) {
+    const q = queries[i];
+    if (Number.isFinite(q.xmin) && Number.isFinite(q.xmax)) {
+      indexedQueries.push({ xmin: q.xmin, xmax: q.xmax, index: i });
+    }
+  }
+  indexedQueries.sort((a, b) => a.xmin - b.xmin);
+
+  for (let i = 0; i < indexedQueries.length; i += 1) {
+    const q = indexedQueries[i];
+    while (
+      windowStart < sortedRefs.length &&
+      sortedRefs[windowStart].xmin < q.xmin &&
+      q.xmin - sortedRefs[windowStart].xmin > eps
+    ) {
+      windowStart += 1;
+    }
+    for (let j = windowStart; j < sortedRefs.length; j += 1) {
+      const ref = sortedRefs[j];
+      if (ref.xmin > q.xmin && ref.xmin - q.xmin > eps) break;
+      if (Math.abs(ref.xmin - q.xmin) <= eps && Math.abs(ref.xmax - q.xmax) <= eps) {
+        onMatch(q.index);
+        break;
+      }
+    }
+  }
+}
+
 export interface ReconcileOptions {
   pinnedIntervalTiers?: ReadonlyMap<string, number>;
   pinnedBoundaryTiers?: ReadonlyMap<string, number | null>;
@@ -369,58 +554,127 @@ export function propagateStylesOnTierChange(
   const protectedBoundaries = new Set<string>();
   const protectedPoints = new Set<string>();
 
+  const intervalOverridesByTier = new Map<
+    number,
+    { itemIndices: Set<number>; ranges: IntervalBounds[] }
+  >();
+  for (const ov of doc.intervalOverrides) {
+    let entry = intervalOverridesByTier.get(ov.tierIndex);
+    if (!entry) {
+      entry = { itemIndices: new Set<number>(), ranges: [] };
+      intervalOverridesByTier.set(ov.tierIndex, entry);
+    }
+    entry.itemIndices.add(ov.itemIndex);
+    if (Number.isFinite(ov.xmin) && Number.isFinite(ov.xmax)) {
+      entry.ranges.push({ xmin: ov.xmin, xmax: ov.xmax });
+    }
+  }
+  for (const entry of intervalOverridesByTier.values()) {
+    entry.ranges.sort((a, b) => a.xmin - b.xmin);
+  }
+
+  const boundaryOverrideTimesByTier = new Map<number, number[]>();
+  const globalBoundaryOverrideTimes: number[] = [];
+  for (const ov of doc.boundaryOverrides) {
+    if (!Number.isFinite(ov.time)) continue;
+    if (ov.tierIndex === null) {
+      globalBoundaryOverrideTimes.push(ov.time);
+    } else {
+      let times = boundaryOverrideTimesByTier.get(ov.tierIndex);
+      if (!times) {
+        times = [];
+        boundaryOverrideTimesByTier.set(ov.tierIndex, times);
+      }
+      times.push(ov.time);
+    }
+  }
+  globalBoundaryOverrideTimes.sort((a, b) => a - b);
+  for (const times of boundaryOverrideTimesByTier.values()) {
+    times.sort((a, b) => a - b);
+  }
+
+  const pointOverridesByTier = new Map<number, { itemIndices: Set<number>; times: number[] }>();
+  for (const ov of doc.pointOverrides) {
+    let entry = pointOverridesByTier.get(ov.tierIndex);
+    if (!entry) {
+      entry = { itemIndices: new Set<number>(), times: [] };
+      pointOverridesByTier.set(ov.tierIndex, entry);
+    }
+    entry.itemIndices.add(ov.itemIndex);
+    if (Number.isFinite(ov.time)) {
+      entry.times.push(ov.time);
+    }
+  }
+  for (const entry of pointOverridesByTier.values()) {
+    entry.times.sort((a, b) => a - b);
+  }
+
   for (const [prevTi, nextTi] of prevToNextTier.entries()) {
     const prevTier = prevTg.tiers[prevTi];
     const nextTier = nextTg.tiers[nextTi];
     if (prevTier.kind === 'intervalTier' && nextTier.kind === 'intervalTier') {
-      const unstyledPrevIntervals = prevTier.intervals.filter((iv, pi) => {
-        return !doc.intervalOverrides.some(
-          (ov) =>
-            ov.tierIndex === prevTi &&
-            (ov.itemIndex === pi ||
-              (Math.abs(ov.xmin - iv.xmin) <= TIME_MATCH_EPS &&
-                Math.abs(ov.xmax - iv.xmax) <= TIME_MATCH_EPS))
-        );
-      });
-      for (let ni = 0; ni < nextTier.intervals.length; ni += 1) {
-        const niv = nextTier.intervals[ni];
-        if (
-          unstyledPrevIntervals.some(
-            (piv) =>
-              Math.abs(piv.xmin - niv.xmin) <= TIME_MATCH_EPS &&
-              Math.abs(piv.xmax - niv.xmax) <= TIME_MATCH_EPS
+      const tierIntervalOverrides = intervalOverridesByTier.get(prevTi);
+      const unstyledPrevIntervals = tierIntervalOverrides
+        ? prevTier.intervals.filter(
+            (iv, pi) =>
+              !tierIntervalOverrides.itemIndices.has(pi) &&
+              !hasSortedIntervalWithinEps(
+                tierIntervalOverrides.ranges,
+                iv.xmin,
+                iv.xmax,
+                TIME_MATCH_EPS
+              )
           )
-        ) {
+        : prevTier.intervals;
+
+      forEachMatchedIntervalIndex(
+        unstyledPrevIntervals,
+        nextTier.intervals,
+        TIME_MATCH_EPS,
+        (ni) => {
           protectedIntervals.add(`${nextTi}:${ni}`);
         }
-      }
-
-      const prevTimes = collectTierBoundaryTimes(prevTier);
-      const unstyledPrevTimes = prevTimes.filter(
-        (t) =>
-          !doc.boundaryOverrides.some(
-            (ov) => ov.tierIndex === prevTi && Math.abs(ov.time - t) <= TIME_MATCH_EPS
-          )
       );
+
+      const tierBoundaryOverrideTimes = boundaryOverrideTimesByTier.get(prevTi);
+      const prevTimes = collectTierBoundaryTimes(prevTier);
+      const unstyledPrevTimes = tierBoundaryOverrideTimes
+        ? prevTimes.filter(
+            (t) => !hasSortedTimeWithinEps(tierBoundaryOverrideTimes, t, TIME_MATCH_EPS)
+          )
+        : prevTimes;
+      const sortedUnstyledPrevTimes = ensureSortedFiniteNumbers(unstyledPrevTimes);
       const nextTimes = collectTierBoundaryTimes(nextTier);
       for (let ci = 0; ci < nextTimes.length; ci += 1) {
-        const nt = nextTimes[ci];
-        if (unstyledPrevTimes.some((pt) => Math.abs(pt - nt) <= TIME_MATCH_EPS)) {
+        if (hasSortedTimeWithinEps(sortedUnstyledPrevTimes, nextTimes[ci], TIME_MATCH_EPS)) {
           protectedBoundaries.add(`${nextTi}:${ci}`);
         }
       }
     } else if (prevTier.kind === 'textTier' && nextTier.kind === 'textTier') {
-      const unstyledPrevPoints = prevTier.points.filter(
-        (pt, pi) =>
-          !doc.pointOverrides.some(
-            (ov) =>
-              ov.tierIndex === prevTi &&
-              (ov.itemIndex === pi || Math.abs(ov.time - pt.number) <= TIME_MATCH_EPS)
-          )
-      );
+      const tierPointOverrides = pointOverridesByTier.get(prevTi);
+      const unstyledPrevPointTimes: number[] = [];
+      for (let pi = 0; pi < prevTier.points.length; pi += 1) {
+        const pt = prevTier.points[pi];
+        if (
+          tierPointOverrides &&
+          (tierPointOverrides.itemIndices.has(pi) ||
+            hasSortedTimeWithinEps(tierPointOverrides.times, pt.number, TIME_MATCH_EPS))
+        ) {
+          continue;
+        }
+        if (Number.isFinite(pt.number)) {
+          unstyledPrevPointTimes.push(pt.number);
+        }
+      }
+      const sortedUnstyledPrevPointTimes = ensureSortedFiniteNumbers(unstyledPrevPointTimes);
       for (let ni = 0; ni < nextTier.points.length; ni += 1) {
-        const npt = nextTier.points[ni];
-        if (unstyledPrevPoints.some((ppt) => Math.abs(ppt.number - npt.number) <= TIME_MATCH_EPS)) {
+        if (
+          hasSortedTimeWithinEps(
+            sortedUnstyledPrevPointTimes,
+            nextTier.points[ni].number,
+            TIME_MATCH_EPS
+          )
+        ) {
           protectedPoints.add(`${nextTi}:${ni}`);
         }
       }
@@ -428,16 +682,16 @@ export function propagateStylesOnTierChange(
   }
 
   const prevGlobalTimes = collectAllBoundaryTimes(prevTg);
-  const unstyledGlobalTimes = prevGlobalTimes.filter(
-    (t) =>
-      !doc.boundaryOverrides.some(
-        (ov) => ov.tierIndex === null && Math.abs(ov.time - t) <= TIME_MATCH_EPS
-      )
-  );
+  const unstyledGlobalTimes =
+    globalBoundaryOverrideTimes.length > 0
+      ? prevGlobalTimes.filter(
+          (t) => !hasSortedTimeWithinEps(globalBoundaryOverrideTimes, t, TIME_MATCH_EPS)
+        )
+      : prevGlobalTimes;
+  const sortedUnstyledGlobalTimes = ensureSortedFiniteNumbers(unstyledGlobalTimes);
   const nextGlobalTimes = collectAllBoundaryTimes(nextTg);
   for (let ci = 0; ci < nextGlobalTimes.length; ci += 1) {
-    const nt = nextGlobalTimes[ci];
-    if (unstyledGlobalTimes.some((pt) => Math.abs(pt - nt) <= TIME_MATCH_EPS)) {
+    if (hasSortedTimeWithinEps(sortedUnstyledGlobalTimes, nextGlobalTimes[ci], TIME_MATCH_EPS)) {
       protectedBoundaries.add(`global:${ci}`);
     }
   }
