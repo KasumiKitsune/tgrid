@@ -1,14 +1,12 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useState } from 'react';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { formatKeyCombo, getEffectiveShortcutHint } from '../shortcuts/registry';
 import { useEditorStore } from '../store/useEditorStore';
 import {
-  bindFloatingOverlay,
-  createVirtualPointReference,
-  getOverlayPortalContainer,
-  type FloatingOverlayPosition
-} from '../utils/floatingPosition';
+  AccessibleMenu,
+  AccessibleMenuItem,
+  AccessibleMenuSeparator
+} from './AccessibleMenu';
 import { UiIcon, type IconName } from './Icons';
 
 interface GlobalMenuItem {
@@ -105,8 +103,6 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
     portalTarget: HTMLElement | null;
     items: GlobalMenuItem[];
   } | null>(null);
-  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const isDesktop = isTauriRuntime();
@@ -497,69 +493,40 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
       }
     };
 
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
-      setMenu(null);
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenu(null);
-    };
-
     document.addEventListener('contextmenu', onContextMenu);
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown);
     window.addEventListener('blur', closeMenu);
     window.addEventListener('tg-close-global-ctx', closeMenu);
 
     return () => {
       document.removeEventListener('contextmenu', onContextMenu);
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', closeMenu);
       window.removeEventListener('tg-close-global-ctx', closeMenu);
     };
   }, [onOpenTextGridPicker, onOpenAudioPicker]);
 
-  useLayoutEffect(() => {
-    if (!menu) {
-      setPos(null);
-      return;
-    }
-    const el = menuRef.current;
-    if (!el) return;
-    const virtualRef = createVirtualPointReference(menu.clientX, menu.clientY);
-    return bindFloatingOverlay(virtualRef, el, setPos, {
-      placement: 'bottom-start',
-      offsetPx: 0,
-      padding: 8,
-      maxHeightCap: Number.POSITIVE_INFINITY,
-      minHeightFloor: 120,
-      shiftCrossAxis: true
-    });
-  }, [menu]);
-
-  if (!menu || typeof document === 'undefined') return null;
-
-  return createPortal(
-    <div
-      ref={menuRef}
+  return (
+    <AccessibleMenu
+      open={Boolean(menu)}
+      onClose={() => setMenu(null)}
+      anchorPoint={menu ? { clientX: menu.clientX, clientY: menu.clientY } : null}
+      portalTarget={menu?.portalTarget ?? null}
       className="context-menu open"
-      style={{
-        left: pos ? pos.x : 0,
-        top: pos ? pos.y : 0,
-        ...(pos?.maxHeight ? { maxHeight: pos.maxHeight } : undefined),
-        ...(pos ? undefined : { visibility: 'hidden' })
+      ariaLabel="上下文菜单"
+      floatingOptions={{
+        placement: 'bottom-start',
+        offsetPx: 0,
+        padding: 8,
+        maxHeightCap: Number.POSITIVE_INFINITY,
+        minHeightFloor: 120,
+        shiftCrossAxis: true
       }}
-      onMouseDown={(e) => e.preventDefault()}
     >
-      {menu.items.map((item, idx) =>
+      {menu?.items.map((item, idx) =>
         item.divider ? (
-          <div key={`gdiv-${idx}`} className="menu-divider" />
+          <AccessibleMenuSeparator key={`gdiv-${idx}`} />
         ) : (
-          <button
+          <AccessibleMenuItem
             key={`${item.label}-${idx}`}
-            type="button"
             disabled={item.disabled}
             onClick={() => {
               setMenu(null);
@@ -573,10 +540,9 @@ export const GlobalContextMenu: React.FC<GlobalContextMenuProps> = ({
               <span>{item.label}</span>
             </span>
             {item.shortcut && <span className="shortcut">{item.shortcut}</span>}
-          </button>
+          </AccessibleMenuItem>
         )
       )}
-    </div>,
-    getOverlayPortalContainer(menu.portalTarget)
+    </AccessibleMenu>
   );
 };

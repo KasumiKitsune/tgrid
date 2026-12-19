@@ -109,7 +109,12 @@ export const ShortcutsModal: React.FC = () => {
           </button>
         </div>
 
-        <div className="modal-body shortcuts-modal-body">
+        <div
+          className="modal-body shortcuts-modal-body"
+          tabIndex={0}
+          role="region"
+          aria-label="快捷键与交互速查内容"
+        >
           {/* 2-Column Grouped Keyboard Shortcuts */}
           <div className="shortcuts-grid">
             {SHORTCUT_GROUPS.map((group) => (
@@ -239,7 +244,7 @@ export const ShortcutsModal: React.FC = () => {
           </section>
         </div>
 
-        <div className="about-modal-foot">
+        <div className="modal-foot">
           <span className="about-foot-meta">
             {IS_MAC ? 'macOS 键位（⌘ / ⌥）' : 'Windows / Linux 键位（Ctrl / Alt）'}
             {modalTriggerKeys.length > 0 ? ` · 按 ${modalTriggerKeys.join(' / ')} 随时唤出` : ''}

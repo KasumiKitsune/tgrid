@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from '../Checkbox';
 import {
   SHORTCUT_GROUPS,
   eventToKeyCombo,
@@ -27,70 +28,16 @@ import { ChevronIcon, CloseIcon, UiIcon, type IconName } from '../Icons';
 import '../../styles/floatingBar.css';
 
 const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
-  <svg width={size} height={size} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-    <circle cx="4" cy="2.5" r="0.95" />
-    <circle cx="8" cy="2.5" r="0.95" />
-    <circle cx="4" cy="6" r="0.95" />
-    <circle cx="8" cy="6" r="0.95" />
-    <circle cx="4" cy="9.5" r="0.95" />
-    <circle cx="8" cy="9.5" r="0.95" />
-  </svg>
+  <UiIcon name="drag-grip" size={size} />
 );
 
-const MoreDotsIcon: React.FC = () => (
-  <svg width={13} height={13} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-    <circle cx="3.5" cy="8" r="1.2" />
-    <circle cx="8" cy="8" r="1.2" />
-    <circle cx="12.5" cy="8" r="1.2" />
-  </svg>
-);
+const MoreDotsIcon: React.FC = () => <UiIcon name="more-dots" size={14} />;
 
-const CollapseIcon: React.FC = () => (
-  <svg
-    width={11}
-    height={11}
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.6}
-    strokeLinecap="round"
-    aria-hidden="true"
-  >
-    <path d="M4 8h8" />
-  </svg>
-);
+const CollapseIcon: React.FC = () => <UiIcon name="collapse" size={12} />;
 
-const NudgeLeftIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M8.5 3.5L5 7l3.5 3.5" />
-  </svg>
-);
+const NudgeLeftIcon: React.FC = () => <UiIcon name="nudge-left" size={12} />;
 
-const NudgeRightIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M5.5 3.5L9 7l-3.5 3.5" />
-  </svg>
-);
+const NudgeRightIcon: React.FC = () => <UiIcon name="nudge-right" size={12} />;
 
 type CustomizeSubtab = 'floating' | 'shortcuts';
 
@@ -987,27 +934,27 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                       >
                         <DragGripIcon size={11} />
                       </span>
-                      <label
+                      <Checkbox
                         className="export-check cust-item-check"
                         title={item.label}
-                        onClick={(e) => {
+                        checked={!isHidden}
+                        ariaLabel={`显示 ${item.label}`}
+                        onLabelClick={(e) => {
                           if (suppressClickRef.current) {
                             e.preventDefault();
                             e.stopPropagation();
                           }
                         }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={!isHidden}
-                          aria-label={`显示 ${item.label}`}
-                          onChange={() => toggleFloatingBarItem(target, item.id)}
-                        />
-                        {FLOATING_ITEM_ICONS[item.id] && (
-                          <UiIcon name={FLOATING_ITEM_ICONS[item.id]!} size={12} />
-                        )}
-                        <span className="cust-item-label">{item.label}</span>
-                      </label>
+                        onChange={() => toggleFloatingBarItem(target, item.id)}
+                        label={
+                          <>
+                            {FLOATING_ITEM_ICONS[item.id] && (
+                              <UiIcon name={FLOATING_ITEM_ICONS[item.id]!} size={12} />
+                            )}
+                            <span className="cust-item-label">{item.label}</span>
+                          </>
+                        }
+                      />
                       {isHidden && <span className="cust-item-overflow-tag">收纳至「…」</span>}
                     </div>
                   );

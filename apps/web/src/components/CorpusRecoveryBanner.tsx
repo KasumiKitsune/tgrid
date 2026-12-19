@@ -42,6 +42,29 @@ function formatRecoveryTime(ts: number): string {
   }
 }
 
+export function formatCorpusRecoveryAnnouncement(params: {
+  projectName: string;
+  draftCount: number;
+  updatedAt: number;
+  externalModifiedCount?: number;
+  hasProjectMetaChanges?: boolean;
+}): string {
+  const timeLabel = formatRecoveryTime(params.updatedAt);
+  const summaryParts: string[] = [];
+  if (params.draftCount > 0) {
+    summaryParts.push(`${params.draftCount} 条未保存词条草稿`);
+  }
+  if (params.hasProjectMetaChanges) {
+    summaryParts.push('未保存的词条状态变更');
+  }
+  const summaryText = summaryParts.length > 0 ? summaryParts.join('及') : '未保存草稿';
+  const extNote =
+    (params.externalModifiedCount ?? 0) > 0
+      ? ` 注意：其中 ${params.externalModifiedCount} 条磁盘原文件已被外部程序修改。`
+      : '';
+  return `检测到「${params.projectName}」上次异常退出（${timeLabel}）残留 ${summaryText}。${extNote}`;
+}
+
 export const CorpusRecoveryBanner: React.FC<CorpusRecoveryBannerProps> = ({
   projectName,
   draftCount,
@@ -66,8 +89,7 @@ export const CorpusRecoveryBanner: React.FC<CorpusRecoveryBannerProps> = ({
   return (
     <div
       className="corpus-recovery-banner"
-      role="status"
-      aria-live="polite"
+      role="region"
       aria-label="词表异常退出恢复提示"
     >
       <div className="corpus-recovery-main">

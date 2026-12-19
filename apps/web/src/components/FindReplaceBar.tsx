@@ -5,6 +5,7 @@ import { isComposingEvent } from '../shortcuts/registry';
 import { formatQuote, formatTierLabel } from '../store/historyModel';
 import { useEditorStore } from '../store/useEditorStore';
 import { getElementRectScale } from '../utils/uiScale';
+import { CustomSelect, type CustomSelectOption } from './CustomSelect';
 import { CloseIcon, UiIcon } from './Icons';
 
 interface FindMatch {
@@ -273,17 +274,13 @@ export const FindReplaceBar: React.FC = () => {
   const [useRegex, setUseRegex] = useState(false);
   const [activeIdx, setActiveIdx] = useState(0);
   const [hasNavigated, setHasNavigated] = useState(false);
-  const [tierMenuOpen, setTierMenuOpen] = useState(false);
-  const [tierFocusIdx, setTierFocusIdx] = useState(0);
 
   const findInputRef = useRef<HTMLInputElement>(null);
   const replaceInputRef = useRef<HTMLInputElement>(null);
-  const tierDropdownRef = useRef<HTMLDivElement>(null);
-  const tierTriggerRef = useRef<HTMLButtonElement>(null);
 
   const hiddenTierSet = useMemo(() => new Set(hiddenTierIndices), [hiddenTierIndices]);
 
-  const tierOptions = useMemo<Array<{ value: 'all' | number; label: string }>>(() => {
+  const tierSelectOptions = useMemo<CustomSelectOption<string>[]>(() => {
     const visibleCount = tg.tiers.reduce(
       (acc, _t, idx) => acc + (hiddenTierSet.has(idx) ? 0 : 1),
       0
@@ -295,43 +292,11 @@ export const FindReplaceBar: React.FC = () => {
     return [
       { value: 'all', label: allLabel },
       ...tg.tiers.map((tier, idx) => ({
-        value: idx,
+        value: String(idx),
         label: `${idx + 1}. ${tier.name || '未命名'}${hiddenTierSet.has(idx) ? '（已隐藏）' : ''}`
       }))
     ];
   }, [tg.tiers, hiddenTierSet]);
-
-  // Close tier dropdown when bar closes or active document context switches
-  useEffect(() => {
-    if (!findBarOpen) setTierMenuOpen(false);
-  }, [findBarOpen]);
-
-  useEffect(() => {
-    setTierMenuOpen(false);
-  }, [activeTabId, corpusActiveEntryId, collectionActiveIdx]);
-
-  useEffect(() => {
-    if (!tierMenuOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (tierDropdownRef.current?.contains(e.target as Node)) return;
-      setTierMenuOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setTierMenuOpen(false);
-        tierTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [tierMenuOpen]);
 
   // Keep tierScope valid if tiers shrink or tab switches
   useEffect(() => {
@@ -876,105 +841,18 @@ export const FindReplaceBar: React.FC = () => {
 
       {/* Tier scope & subtle hint */}
       <div className="find-replace-meta-row">
-        <div className="find-replace-tier-dropdown" ref={tierDropdownRef}>
-          <button
-            ref={tierTriggerRef}
-            type="button"
-            className={`find-replace-tier-trigger ${tierMenuOpen ? 'open' : ''}`}
-            aria-label="查找层级范围"
-            aria-haspopup="listbox"
-            aria-expanded={tierMenuOpen}
-            onClick={() => {
-              if (tierMenuOpen) {
-                setTierMenuOpen(false);
-              } else {
-                const selIdx = tierOptions.findIndex((o) => o.value === tierScope);
-                setTierFocusIdx(selIdx >= 0 ? selIdx : 0);
-                setTierMenuOpen(true);
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown') {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!tierMenuOpen) {
-                  const selIdx = tierOptions.findIndex((o) => o.value === tierScope);
-                  setTierFocusIdx(selIdx >= 0 ? selIdx : 0);
-                  setTierMenuOpen(true);
-                } else {
-                  setTierFocusIdx((i) => (i + 1) % tierOptions.length);
-                }
-              } else if (e.key === 'ArrowUp') {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!tierMenuOpen) {
-                  const selIdx = tierOptions.findIndex((o) => o.value === tierScope);
-                  setTierFocusIdx(selIdx >= 0 ? selIdx : tierOptions.length - 1);
-                  setTierMenuOpen(true);
-                } else {
-                  setTierFocusIdx((i) => (i - 1 + tierOptions.length) % tierOptions.length);
-                }
-              } else if (e.key === 'Home' && tierMenuOpen) {
-                e.preventDefault();
-                e.stopPropagation();
-                setTierFocusIdx(0);
-              } else if (e.key === 'End' && tierMenuOpen) {
-                e.preventDefault();
-                e.stopPropagation();
-                setTierFocusIdx(tierOptions.length - 1);
-              } else if ((e.key === 'Enter' || e.key === ' ') && tierMenuOpen) {
-                e.preventDefault();
-                e.stopPropagation();
-                const chosen = tierOptions[tierFocusIdx];
-                if (chosen) setTierScope(chosen.value);
-                setTierMenuOpen(false);
-              } else if (e.key === 'Escape' && tierMenuOpen) {
-                e.preventDefault();
-                e.stopPropagation();
-                setTierMenuOpen(false);
-              }
-            }}
-          >
-            <span className="find-replace-tier-trigger-label">
-              {tierOptions.find((o) => o.value === tierScope)?.label ?? `全部层 (${tg.tiers.length})`}
-            </span>
-            <span className="find-replace-tier-chevron" aria-hidden="true">
-              <UiIcon name="section-chevron" size={10} />
-            </span>
-          </button>
-
-          {tierMenuOpen && (
-            <div className="find-replace-tier-menu" role="listbox" aria-label="查找层级范围">
-              {tierOptions.map((opt, idx) => {
-                const isSelected = opt.value === tierScope;
-                const isFocused = idx === tierFocusIdx;
-                return (
-                  <button
-                    key={String(opt.value)}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`find-replace-tier-option ${isSelected ? 'is-selected' : ''} ${
-                      isFocused ? 'is-focused' : ''
-                    }`}
-                    onMouseEnter={() => setTierFocusIdx(idx)}
-                    onClick={() => {
-                      setTierScope(opt.value);
-                      setTierMenuOpen(false);
-                      tierTriggerRef.current?.focus();
-                    }}
-                  >
-                    <span className="find-replace-tier-option-text">{opt.label}</span>
-                    {isSelected && (
-                      <span className="find-replace-tier-check" aria-hidden="true">
-                        <UiIcon name="check" size={11} />
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+        <div className="find-replace-tier-dropdown">
+          <CustomSelect
+            key={`${activeTabId}-${corpusActiveEntryId ?? ''}-${collectionActiveIdx}`}
+            value={tierScope === 'all' ? 'all' : String(tierScope)}
+            options={tierSelectOptions}
+            onChange={(val) => setTierScope(val === 'all' ? 'all' : Number(val))}
+            size="compact"
+            ariaLabel="查找层级范围"
+            className="find-replace-tier-trigger"
+            menuClassName="find-replace-tier-menu"
+            maxMenuHeight={224}
+          />
         </div>
 
         <span>

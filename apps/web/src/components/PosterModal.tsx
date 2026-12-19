@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from './Checkbox';
+import { NumberField } from './NumberField';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { formatByteSize } from '../render/exporter';
 import {
@@ -840,6 +842,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           <button
             type="button"
             className="icon-btn compact"
+            aria-label="关闭"
             title="关闭 (Esc)"
             onClick={() => setOpen(false)}
           >
@@ -1002,19 +1005,18 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                 <div className="export-sub-row">
                   <span className="setting-label">构图随机种子</span>
                   <div className="poster-seed-ctrl">
-                    <input
-                      type="number"
+                    <NumberField
                       min={0}
                       max={9999999}
                       step={1}
                       className="poster-seed-input"
-                      aria-label="构图随机种子"
+                      ariaLabel="构图随机种子"
                       value={prefs.bgSeed ?? 202612}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        if (Number.isFinite(raw)) {
-                          updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
-                        }
+                      onChangeValue={(raw) => {
+                        updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
+                      }}
+                      onCommit={(raw) => {
+                        updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
                       }}
                     />
                     <button
@@ -1033,14 +1035,12 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                   </div>
                 </div>
               )}
-              <label className="export-check">
-                <input
-                  type="checkbox"
-                  checked={prefs.includeBleed}
-                  onChange={(e) => updatePrefs({ includeBleed: e.target.checked })}
-                />
-                <span>附带 3mm 印刷出血与裁切角线</span>
-              </label>
+              <Checkbox
+                className="export-check"
+                checked={prefs.includeBleed}
+                onChange={(checked) => updatePrefs({ includeBleed: checked })}
+                label="附带 3mm 印刷出血与裁切角线"
+              />
             </div>
 
             {/* 3. 时间范围与层级映射 */}
@@ -1109,36 +1109,33 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
               <div className="poster-acoustic-row">
                 <span className="setting-label">声学底图</span>
                 <div className="poster-acoustic-checks">
-                  <label
-                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio}
                     title={!hasAudio ? '需加载音频后才能渲染频谱' : undefined}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio}
-                      checked={hasAudio && prefs.showSpectrogram}
-                      onChange={(e) => updatePrefs({ showSpectrogram: e.target.checked })}
-                    />
-                    <span>
-                      频谱{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
-                    </span>
-                  </label>
-                  <label
-                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                    checked={hasAudio && prefs.showSpectrogram}
+                    onChange={(checked) => updatePrefs({ showSpectrogram: checked })}
+                    label={
+                      <>
+                        频谱{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                      </>
+                    }
+                  />
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio}
                     title={!hasAudio ? '需加载音频后才能渲染波形' : undefined}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio}
-                      checked={hasAudio && prefs.showWaveform}
-                      onChange={(e) => updatePrefs({ showWaveform: e.target.checked })}
-                    />
-                    <span>
-                      波形{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
-                    </span>
-                  </label>
-                  <label
-                    className={`export-check${!hasAudio || !analysis?.pitchTrack?.length ? ' is-disabled' : ''}`}
+                    checked={hasAudio && prefs.showWaveform}
+                    onChange={(checked) => updatePrefs({ showWaveform: checked })}
+                    label={
+                      <>
+                        波形{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                      </>
+                    }
+                  />
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio || !analysis?.pitchTrack?.length}
                     title={
                       !hasAudio
                         ? '需加载音频后才能渲染基频'
@@ -1146,22 +1143,19 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                           ? '当前音频未检出基频轨迹'
                           : undefined
                     }
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio || !analysis?.pitchTrack?.length}
-                      checked={Boolean(hasAudio && analysis?.pitchTrack?.length && prefs.showPitch)}
-                      onChange={(e) => updatePrefs({ showPitch: e.target.checked })}
-                    />
-                    <span>
-                      基频
-                      {!hasAudio ? (
-                        <span className="poster-audio-req">(需加载音频)</span>
-                      ) : !analysis?.pitchTrack?.length ? (
-                        <span className="poster-audio-req">(无基频)</span>
-                      ) : null}
-                    </span>
-                  </label>
+                    checked={Boolean(hasAudio && analysis?.pitchTrack?.length && prefs.showPitch)}
+                    onChange={(checked) => updatePrefs({ showPitch: checked })}
+                    label={
+                      <>
+                        基频
+                        {!hasAudio ? (
+                          <span className="poster-audio-req">(需加载音频)</span>
+                        ) : !analysis?.pitchTrack?.length ? (
+                          <span className="poster-audio-req">(无基频)</span>
+                        ) : null}
+                      </>
+                    }
+                  />
                 </div>
               </div>
 
@@ -1207,8 +1201,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                     : undefined
                               }
                             >
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 checked={isChecked}
                                 disabled={rowDisabled}
                                 onChange={() => toggleIntervalTier(tierIdx)}
@@ -1232,19 +1225,21 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '上移一层' : '向内环移动'}
+                                aria-label={isLinearTemplate ? '上移一层' : '向内环移动'}
                                 disabled={pos === 0}
                                 onClick={() => moveOrderedTier(pos, -1)}
                               >
-                                ↑
+                                <UiIcon name="up" size={12} />
                               </button>
                               <button
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '下移一层' : '向外环移动'}
+                                aria-label={isLinearTemplate ? '下移一层' : '向外环移动'}
                                 disabled={pos === orderedIntervalTiers.length - 1}
                                 onClick={() => moveOrderedTier(pos, 1)}
                               >
-                                ↓
+                                <UiIcon name="down" size={12} />
                               </button>
                             </div>
                           )}
@@ -1351,7 +1346,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       onClick={() => setCopyOpen((v) => !v)}
                     >
                       <span className="poster-copy-chev" aria-hidden="true">
-                        {copyOpen ? '▾' : '▸'}
+                        <ChevronIcon size={10} />
                       </span>
                       <span className="poster-copy-trigger-label">标题、副题与标点释义</span>
                       <span className={`poster-copy-status ${customCopyCount > 0 ? 'modified' : ''}`}>
@@ -1426,9 +1421,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空主标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, title: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1457,9 +1453,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空副标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, subtitle: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1489,9 +1486,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                   type="button"
                                   className="poster-input-clear"
                                   title="清空"
+                                  aria-label="清空页脚铭文"
                                   onClick={() => setCopyOverrides((prev) => ({ ...prev, footer: '' }))}
                                 >
-                                  ×
+                                  <CloseIcon size={10} />
                                 </button>
                               )}
                             </div>
@@ -1544,7 +1542,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span
             className={`export-foot-note ${
               actionReceipt ? (actionReceipt.isError ? 'is-error' : 'is-success') : ''
