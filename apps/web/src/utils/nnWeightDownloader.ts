@@ -3,12 +3,10 @@
  *
  * Downloads `tgrid-seg-3.0.tgnn` (~3.66 MB, with graceful fallback to `tgrid-seg-2.0.tgnn`)
  * and `tgrid-vad-1.0.tgnn` (195 KB) on demand via a China-accessible multi-mirror fallback chain,
- * verifies `.tgnn` v2/v3 binary header + exact length + IEEE CRC32 (plus SHA-256 when pinned),
+ * verifies `.tgnn` v2/v3 binary header + exact length + IEEE CRC32 + pinned SHA-256,
  * persists locally (IndexedDB on Web; Tauri `app_data_dir/models/` on Desktop),
  * and registers into `tg_core::nn` via `PlatformBridge`.
- * Replacing `tgrid-seg-3.0.tgnn` with a calibrated/fine-tuned `.tgnn v3` weight file works
- * as a 1-file drop-in with zero code changes.
- * Also supports an offline manual `.tgnn` file picker fallback.
+ * Also supports an offline manual `.tgnn` file picker fallback for custom drop-in weights.
  */
 
 import { getPlatformBridge } from '../bridge/PlatformBridge';
@@ -40,7 +38,7 @@ export interface BuiltinNnWeightSpec {
   maxBytes: number;
   expectedVersion: number;
   expectedArchId: number;
-  /** Optional pinned SHA-256 hex digest. Empty for seg v3 to support 1-file drop-in weight swaps (still verified by TGNN header + exact length + IEEE CRC32 + Rust topology check). */
+  /** Required pinned SHA-256 hex digest for built-in remote/cached downloads. */
   sha256: string;
   errorToken: 'NN_WEIGHTS_NOT_LOADED:seg2' | 'NN_WEIGHTS_NOT_LOADED:vad1';
   fallback?: BuiltinNnWeightFallbackSpec;
@@ -60,7 +58,7 @@ export const BUILTIN_NN_WEIGHT_SPECS: Record<BuiltinNnWeightKind, BuiltinNnWeigh
     maxBytes: 4_900_000,
     expectedVersion: 3,
     expectedArchId: 4,
-    sha256: '',
+    sha256: '20260aae09b6512177b68e4b0449722a5b6f1e0b5c16eb65a64b04424f0d2881',
     errorToken: 'NN_WEIGHTS_NOT_LOADED:seg2',
     fallback: {
       filename: 'tgrid-seg-2.0.tgnn',
@@ -427,8 +425,12 @@ async function writeCachedWeightsIdb(kind: BuiltinNnWeightKind, bytes: Uint8Arra
 async function fetchWithTimeout(
   url: string,
   timeoutMs: number,
+  maxBytes: number,
   onChunk?: (loaded: number, total?: number) => void
 ): Promise<Uint8Array> {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new Error(`Invalid maxBytes limit (${maxBytes})`);
+  }
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
   try {
@@ -441,17 +443,44 @@ async function fetchWithTimeout(
     }
     const contentLen = Number(resp.headers.get('content-length') || '0');
     const total = Number.isFinite(contentLen) && contentLen > 0 ? contentLen : undefined;
-    if (resp.body && typeof resp.body.getReader === 'function' && onChunk) {
+    if (total !== undefined && total > maxBytes) {
+      ctrl?.abort();
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      throw new Error(`Response exceeds maxBytes (${total} B > ${maxBytes} B)`);
+    }
+    if (resp.body && typeof resp.body.getReader === 'function') {
       const reader = resp.body.getReader();
       const chunks: Uint8Array[] = [];
       let loaded = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          chunks.push(value);
-          loaded += value.byteLength;
-          onChunk(loaded, total);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            const nextLoaded = loaded + value.byteLength;
+            if (nextLoaded > maxBytes) {
+              ctrl?.abort();
+              try {
+                await reader.cancel();
+              } catch {
+                // ignore cancel errors
+              }
+              throw new Error(`Response stream exceeds maxBytes (${nextLoaded} B > ${maxBytes} B)`);
+            }
+            chunks.push(value);
+            loaded = nextLoaded;
+            onChunk?.(loaded, total);
+          }
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore releaseLock errors
         }
       }
       const out = new Uint8Array(loaded);
@@ -463,6 +492,9 @@ async function fetchWithTimeout(
       return out;
     }
     const buf = new Uint8Array(await resp.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Response exceeds maxBytes (${buf.byteLength} B > ${maxBytes} B)`);
+    }
     onChunk?.(buf.byteLength, total ?? buf.byteLength);
     return buf;
   } finally {
@@ -498,11 +530,13 @@ async function verifySpecBytes(
     expectedArchId: target.expectedArchId,
     maxBytes: target.maxBytes
   });
-  if (target.sha256) {
-    const hash = await computeSha256Hex(bytes);
-    if (hash !== target.sha256) {
-      throw new Error(`SHA-256 mismatch (got ${hash.slice(0, 12)}…)`);
-    }
+  const expectedSha256 = target.sha256?.trim().toLowerCase();
+  if (!expectedSha256) {
+    throw new Error(`Missing pinned SHA-256 digest for ${kind}`);
+  }
+  const hash = await computeSha256Hex(bytes);
+  if (hash !== expectedSha256) {
+    throw new Error(`SHA-256 mismatch (got ${hash.slice(0, 12)}…)`);
   }
   return true;
 }
@@ -511,7 +545,7 @@ async function verifySpecBytes(
  * Ensures the built-in `.tgnn` weights for `kind` (`'seg'` or `'vad'`) are loaded into `tg_core::nn`.
  * Fast-paths in <1 ms when already registered or cached locally; otherwise downloads from the
  * China-accessible multi-mirror chain (preferring `tgrid-seg-3.0.tgnn` with graceful fallback to
- * `tgrid-seg-2.0.tgnn`), verifies TGNN CRC32 (and SHA-256 when pinned), and persists to local cache.
+ * `tgrid-seg-2.0.tgnn`), verifies TGNN CRC32 and pinned SHA-256, and persists to local cache.
  */
 export async function ensureBuiltinNnWeights(
   kind: BuiltinNnWeightKind,
@@ -610,7 +644,7 @@ export async function ensureBuiltinNnWeights(
             message: `正在下载 ${target.label}（${m.label} ${i + 1}/${mirrors.length}）…`
           });
           try {
-            const bytes = await fetchWithTimeout(m.url, MIRROR_TIMEOUT_MS, (loaded, total) => {
+            const bytes = await fetchWithTimeout(m.url, MIRROR_TIMEOUT_MS, target.maxBytes, (loaded, total) => {
               report({
                 kind,
                 phase: 'downloading',
