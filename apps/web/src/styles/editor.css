@@ -2307,7 +2307,7 @@ button.tg-select-trigger.is-open .chev {
 .modal-backdrop {
   position: fixed;
   top: var(--tg-chrome-top-h, 32px);
-  bottom: var(--tg-chrome-bottom-h, 25px);
+  bottom: var(--tg-chrome-bottom-h, 28px);
   left: 0;
   right: 0;
   z-index: 440;
@@ -2375,7 +2375,7 @@ dialog.tg-modal-shell.modal-backdrop,
 dialog.tg-modal-shell.modal-backdrop.open {
   position: fixed;
   top: var(--tg-chrome-top-h, 32px);
-  bottom: var(--tg-chrome-bottom-h, 25px);
+  bottom: var(--tg-chrome-bottom-h, 28px);
   left: 0;
   right: 0;
   z-index: 440;
@@ -6183,8 +6183,8 @@ kbd,
 
 /* Thin Bottom App Status Bar */
 .app-status-bar {
-  height: 25px;
-  min-height: 25px;
+  height: var(--tg-chrome-bottom-h, 28px);
+  min-height: var(--tg-chrome-bottom-h, 28px);
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -6242,7 +6242,8 @@ kbd,
 }
 
 .status-diag-pill {
-  height: 19px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 6px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -6284,7 +6285,8 @@ kbd,
 }
 
 .status-ipa-pill {
-  height: 19px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 6px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -6332,9 +6334,15 @@ kbd,
 }
 
 .status-help-btn {
-  width: 19px;
-  height: 19px;
+  min-width: 24px;
+  width: 24px;
+  min-height: 24px;
+  height: 24px;
   padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
@@ -8322,12 +8330,14 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 .status-zoom-group {
   display: inline-flex;
   align-items: center;
+  gap: 2px;
   flex-shrink: 0;
 }
 
 .status-zoom-btn,
 .status-zoom-val {
-  height: 19px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 5px;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -8336,17 +8346,13 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
   color: var(--ink-muted);
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
-  margin-left: -1px;
   transform: none;
   justify-content: center;
 }
 
-.status-zoom-btn:first-child {
-  margin-left: 0;
-}
-
 .status-zoom-btn {
-  width: 19px;
+  min-width: 24px;
+  width: 24px;
   padding: 0;
   font-size: 11.5px;
 }
