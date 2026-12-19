@@ -3,6 +3,7 @@
    Paper/Ink architectural language · Zero border-radius · Soft blue active states
    ============================================================================ */
 
+@layer components {
 /* Subtle "?" hover/focus tooltip (rendered in body portal to avoid sidebar overflow clipping) */
 .pref-qtip {
   position: relative;
@@ -30,7 +31,11 @@
   border-color: var(--accent-blue);
   background: var(--accent-blue-soft);
   color: var(--accent-blue);
-  outline: none;
+}
+
+.pref-qtip:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .pref-qtip-portal {
@@ -62,7 +67,7 @@
 /* Soft Blue Segmented Control (replaces solid black segments everywhere in settings & prefs) */
 .pref-seg {
   display: inline-flex;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -91,13 +96,13 @@
 }
 
 .pref-seg button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .pref-seg button:hover:not(:disabled):not(.is-active) {
   background: var(--bg-hover);
   color: var(--ink);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .pref-seg button:active:not(:disabled) {
@@ -152,7 +157,7 @@
 
 .pvc-card {
   appearance: none;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   height: auto;
@@ -319,7 +324,7 @@
 }
 
 .pvc-toggle-card {
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   padding: var(--space-2) var(--space-3) var(--space-2);
   display: flex;
@@ -534,13 +539,11 @@
   color: var(--ink-muted);
 }
 
-.cs-f0-custom input[type="number"] {
+.cs-f0-custom .tg-number-field {
   width: 62px;
   height: 22px;
   padding: 0 var(--space-1);
-  font-family: var(--font-mono);
   font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
 }
 
 .cs-panel .width-readout.is-scrubbable {
@@ -629,23 +632,10 @@
 }
 
 .prefs-head {
-  height: 46px;
-  padding: 0 var(--space-4);
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--rule);
-  display: flex;
-  align-items: center;
   gap: var(--space-3);
-  flex-shrink: 0;
 }
 
 .prefs-title {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-md);
-  font-weight: 600;
-  color: var(--ink);
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -683,7 +673,7 @@
   height: 28px;
   padding: 0 calc(var(--space-9) * 2) 0 var(--space-7);
   font-size: var(--text-base);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
 }
@@ -719,7 +709,7 @@
 }
 
 .prefs-search-wrap button.prefs-search-clear:hover:not(:disabled) {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   background: var(--bg-hover);
   color: var(--ink);
 }
@@ -732,7 +722,7 @@
 }
 
 .prefs-head button.prefs-close-btn:hover:not(:disabled) {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   background: var(--bg-hover);
   color: var(--ink);
 }
@@ -1174,7 +1164,7 @@
 
 .prefs-backup-seg {
   display: inline-flex;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
 }
 
@@ -1182,7 +1172,7 @@
   height: 26px;
   padding: 0 var(--space-3);
   border: none;
-  border-right: 1px solid var(--rule);
+  border-right: 1px solid var(--rule-control);
   background: transparent;
   color: var(--ink-muted);
   font-size: var(--text-sm);
@@ -1215,4 +1205,43 @@
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+.pvc-toggle-card.is-spaced-top {
+  margin-top: var(--space-2);
+}
+
+.pvc-toggle-label {
+  font-size: var(--text-md);
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.pref-seg.is-engine-full {
+  width: 100%;
+  margin-top: var(--space-2);
+}
+
+.pref-seg.is-flex {
+  flex: 1 1 auto;
+}
+
+.pref-seg.is-w-164 {
+  width: 164px;
+}
+
+.pref-seg.is-w-148 {
+  width: 148px;
+}
+
+.cs-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.pvc-svg.is-scale-card {
+  height: 34px;
+}
 }

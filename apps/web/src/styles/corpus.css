@@ -3,6 +3,8 @@
    Strictly reuses tokens.css variables, sharp corners, and RightSidebar patterns
    ============================================================================ */
 
+@layer components {
+
 /* Top Tab Bar Corpus Indicators (shared with Topbar.tsx) */
 .tab-corpus-ind {
   display: inline-flex;
@@ -121,13 +123,6 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   pointer-events: none;
 }
 
-.corpus-sidebar.is-resizing .corpus-pane-shell,
-.corpus-pane-shell.is-resizing,
-.corpus-sidebar.is-resizing .corpus-pane,
-.corpus-pane.is-resizing {
-  transition: none !important;
-}
-
 .corpus-pane {
   position: relative;
   display: flex;
@@ -136,19 +131,26 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   width: 100%;
   height: 100%;
   opacity: 1;
+  visibility: visible;
   background: var(--bg-bar);
   border-right: 1px solid var(--rule);
   overflow: hidden;
   transition:
     opacity 180ms var(--ease),
-    border-right-width 180ms var(--ease);
+    border-right-width 180ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .corpus-sidebar:not(.open) .corpus-pane {
   opacity: 0;
+  visibility: hidden;
   border-right-width: 0;
   pointer-events: none;
   overflow: hidden;
+  transition:
+    opacity 180ms var(--ease),
+    border-right-width 180ms var(--ease),
+    visibility 0s linear 220ms;
 }
 
 .corpus-pane-inner {
@@ -187,6 +189,8 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 }
 
 .corpus-resizer:hover::after,
+.corpus-resizer:focus-visible::after,
+.corpus-resizer:focus-within::after,
 .corpus-sidebar.resizing .corpus-resizer::after,
 .corpus-sidebar.is-resizing .corpus-resizer::after {
   background: var(--ink);
@@ -219,6 +223,7 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 }
 
 .corpus-title {
+  margin: 0;
   font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink);
@@ -267,7 +272,7 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   font-size: var(--text-sm);
   white-space: nowrap;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   transform: none;
 }
@@ -299,12 +304,12 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 
 .corpus-search-input {
   width: 100%;
-  height: 26px !important;
-  padding: 0 var(--space-6) 0 var(--space-6) !important;
-  font-family: var(--font-ipa) !important;
-  font-size: var(--text-base) !important;
+  height: 26px;
+  padding: 0 var(--space-6) 0 var(--space-6);
+  font-family: var(--font-ipa);
+  font-size: var(--text-base);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -1059,7 +1064,6 @@ html[data-ui-short="1"] .corpus-navbar-right {
 .corpus-row-dirty-dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
   background: var(--accent-amber);
   flex-shrink: 0;
   align-self: center;
@@ -1154,7 +1158,7 @@ html[data-ui-short="1"] .corpus-navbar-right {
   gap: var(--space-1);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   transform: none;
 }
@@ -1176,7 +1180,6 @@ html[data-ui-short="1"] .corpus-navbar-right {
   width: 22px;
   height: 12px;
   background: var(--rule-hover);
-  border-radius: 6px;
   transition: background-color 140ms var(--ease);
 }
 
@@ -1190,7 +1193,6 @@ html[data-ui-short="1"] .corpus-navbar-right {
   left: 2px;
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   background: var(--bg-sheet);
   transition: transform 140ms var(--ease);
 }
@@ -1210,7 +1212,6 @@ html[data-ui-short="1"] .corpus-navbar-right {
 .corpus-save-dot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
   background: var(--accent-amber);
   flex-shrink: 0;
 }
@@ -1221,7 +1222,7 @@ html[data-ui-short="1"] .corpus-navbar-right {
   gap: var(--space-1);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   transform: none;
 }
@@ -1386,4 +1387,14 @@ html[data-ui-short="1"] .corpus-navbar-right {
   font-size: var(--text-sm);
   color: var(--ink-muted);
   word-break: break-all;
+}
+}
+
+@layer states {
+  .corpus-sidebar.is-resizing .corpus-pane-shell,
+  .corpus-pane-shell.is-resizing,
+  .corpus-sidebar.is-resizing .corpus-pane,
+  .corpus-pane.is-resizing {
+    transition: none;
+  }
 }

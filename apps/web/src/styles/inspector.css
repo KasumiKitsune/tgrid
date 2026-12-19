@@ -3,6 +3,7 @@
    Paper / Ink architectural language · Zero border-radius · 260-340px safe
    ============================================================================ */
 
+@layer components {
 .insp-root {
   --insp-accent: var(--accent-blue);
   --insp-accent-soft: var(--accent-blue-soft);
@@ -119,7 +120,7 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-bar);
   height: 24px;
 }
@@ -288,7 +289,7 @@
   font-weight: 500;
   color: var(--ink);
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   white-space: nowrap;
   transform: none;
   transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
@@ -386,7 +387,7 @@
 
 .insp-root .insp-icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   color: var(--ink);
 }
 
@@ -451,7 +452,7 @@
 .insp-seg {
   display: flex;
   width: 100%;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
 }
 
@@ -475,14 +476,14 @@
 
 .insp-anchor-group button + button,
 .insp-seg button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .insp-anchor-group button:hover:not(:disabled):not(.active):not(.is-active),
 .insp-seg button:hover:not(:disabled):not(.active):not(.is-active) {
   background: var(--bg-hover);
   color: var(--ink);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .insp-anchor-group button.active,
@@ -518,15 +519,31 @@
   min-height: 62px;
   max-height: 160px;
   padding: var(--space-2) var(--space-2);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   font-family: var(--font-ipa);
   font-size: var(--text-md);
   line-height: 1.45;
   resize: vertical;
-  outline: none;
   transition: border-color 120ms var(--ease);
+}
+
+.insp-textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
+}
+
+.inspector-panel button:focus-visible,
+.inspector-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.inspector-panel button:active:not(:disabled),
+.inspector-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 .insp-textarea:hover:not(:disabled) {
@@ -701,7 +718,7 @@
 .insp-nudge-group {
   display: inline-flex;
   align-items: center;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   flex-shrink: 0;
 }
@@ -721,13 +738,13 @@
 }
 
 .insp-nudge-group button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .insp-nudge-group button:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--ink);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .insp-nudge-group button.active,
@@ -753,7 +770,7 @@
   font-size: var(--text-md);
   font-weight: 600;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   transform: none;
 }
@@ -768,7 +785,7 @@
 .insp-play-trio {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-bar);
 }
 
@@ -787,13 +804,13 @@
 }
 
 .insp-play-trio button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .insp-play-trio button:hover:not(:disabled) {
   background: var(--accent-blue-soft);
   color: var(--accent-blue);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 /* ============================================================================
@@ -1546,7 +1563,7 @@
   font-weight: 500;
   color: var(--ink-muted);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   flex-shrink: 0;
   white-space: nowrap;
   transform: none;
@@ -1584,7 +1601,7 @@
   font-weight: 500;
   color: var(--ink-muted);
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   max-width: 100%;
   transform: none;
 }
@@ -1650,7 +1667,6 @@
 .insp-split-seg.cls-syllable     { background: var(--accent-blue-soft); color: var(--accent-blue); }
 .insp-split-seg.cls-other        { background: var(--bg-bar-subtle); color: var(--ink-secondary); }
 .insp-split-seg.is-alt-tint      { filter: brightness(0.96); }
-.insp-split-seg.is-ellipsis      { background: var(--bg-subtle); color: var(--ink-faint); flex: 0 0 22px !important; }
 
 .insp-split-seg-tok {
   display: inline-block;
@@ -1708,4 +1724,36 @@
 
 .insp-split-actions .insp-btn {
   flex-shrink: 0;
+}
+
+.insp-btn.is-grow {
+  flex: 1 1 0;
+}
+
+.insp-field-label.is-indented {
+  padding-left: var(--space-1);
+}
+
+.insp-field-label.is-flush {
+  margin-bottom: 0;
+}
+
+.insp-inline-row.is-spaced {
+  margin-bottom: var(--space-2);
+}
+
+.insp-wave-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+}
+
+@layer states {
+  .insp-split-seg.is-ellipsis {
+    background: var(--bg-subtle);
+    color: var(--ink-faint);
+    flex: 0 0 22px;
+  }
 }

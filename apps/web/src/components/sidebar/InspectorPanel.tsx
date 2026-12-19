@@ -68,7 +68,7 @@ import {
   type QaScanResult
 } from '../../utils/qaDiagnostics';
 import type { SmartSplitCandidate } from '../../utils/smartSplit';
-import { UiIcon } from '../Icons';
+import { CloseIcon, UiIcon } from '../Icons';
 import { IpaImePopover, IpaModePill } from '../IpaImePopover';
 import { ScrubNumberInput } from '../ScrubNumberInput';
 import { ToggleSwitch } from '../ToggleSwitch';
@@ -2509,7 +2509,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                               removeFromMultiSelection({ tierIndex: ti, itemIndex: ii });
                             }}
                           >
-                            ×
+                            <CloseIcon size={10} />
                           </button>
                         </div>
                       );
@@ -2591,8 +2591,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <div className="insp-row-wrap">
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly || !multiAnalysis.capabilities.canAlignBounds}
                 title={
                   multiAnalysis.capabilities.canAlignBounds
@@ -2605,8 +2604,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
               </button>
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly || !multiAnalysis.capabilities.canAlignBounds}
                 title={
                   multiAnalysis.capabilities.canAlignBounds
@@ -3000,7 +2998,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                 }
                 onClick={() => selectSiblingInterval(ii - 1)}
               >
-                <span>←</span>
+                <UiIcon name="arrow-left" size={12} />
                 <span className="insp-neighbor-text">
                   {prevIv ? prevIv.text.trim() || '空白' : '无'}
                 </span>
@@ -3030,7 +3028,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                     · {formatShortDur(nextIv.xmax - nextIv.xmin)}
                   </span>
                 )}
-                <span>→</span>
+                <UiIcon name="arrow-right" size={12} />
               </button>
             </div>
             <div className="sb-hint">
@@ -3646,7 +3644,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
             {/* 单行微调 */}
             <div className="insp-nudge-row" aria-label="时刻微调">
-              <span className="insp-field-label" style={{ paddingLeft: 2 }}>
+              <span className="insp-field-label is-indented">
                 微调
               </span>
               <div className="insp-nudge-group" role="group" aria-label="步长">
@@ -4068,7 +4066,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             </div>
 
             <div className="insp-nudge-row" aria-label="时刻微调">
-              <span className="insp-field-label" style={{ paddingLeft: 2 }}>
+              <span className="insp-field-label is-indented">
                 微调
               </span>
               <div className="insp-nudge-group" role="group" aria-label="步长">
@@ -4107,8 +4105,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <div className="insp-row-wrap">
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly || !effectiveAudioBuffer}
                 title="吸附至附近音素或音节声学边界（TGrid-Seg 3.0）"
                 onClick={() => void handleSnapPointAcoustic()}
@@ -4117,8 +4114,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
               </button>
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly || (!analysis && !effectiveAudioBuffer)}
                 onClick={() => void handleSnapPointZero()}
               >
@@ -4128,8 +4124,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             <div className="insp-row-wrap">
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly}
                 onClick={handleSnapPointNearestBoundary}
               >
@@ -4137,8 +4132,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
               </button>
               <button
                 type="button"
-                className="insp-btn is-xs"
-                style={{ flex: '1 1 0' }}
+                className="insp-btn is-xs is-grow"
                 disabled={isReadOnly}
                 onClick={handleMovePointIntervalMid}
               >
@@ -4404,8 +4398,8 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
 
             <div className="insp-divider" />
 
-            <div className="insp-inline-row" style={{ marginBottom: 6 }}>
-              <span className="insp-field-label" style={{ marginBottom: 0 }}>
+            <div className="insp-inline-row is-spaced">
+              <span className="insp-field-label is-flush">
                 时间比例
               </span>
               {(() => {
@@ -4903,8 +4897,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
           <div className="insp-row-wrap">
             <button
               type="button"
-              className="insp-btn is-xs"
-              style={{ flex: '1 1 0' }}
+              className="insp-btn is-xs is-grow"
               disabled={isReadOnly}
               title={
                 isReadOnly
@@ -4923,8 +4916,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
             </button>
             <button
               type="button"
-              className={`insp-btn is-xs ${structAnomalyTotal > 0 ? 'insp-btn-primary' : ''}`}
-              style={{ flex: '1 1 0' }}
+              className={`insp-btn is-xs is-grow ${structAnomalyTotal > 0 ? 'insp-btn-primary' : ''}`}
               disabled={isReadOnly}
               title={isReadOnly ? '请先切换至编辑模式' : '统一各层起止范围并补齐连续区间'}
               onClick={() => {

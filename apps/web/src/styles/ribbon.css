@@ -5,6 +5,7 @@
    - Single ink-black primary button ("导出与保存") in the entire upper chrome
    ============================================================================ */
 
+@layer components {
 .ribbon-bar {
   position: relative;
   display: flex;
@@ -321,7 +322,7 @@
 .ribbon-mode-seg {
   display: inline-flex;
   align-items: stretch;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -513,7 +514,7 @@
 
 .ribbon-bar button.ribbon-big-btn.is-menu-open {
   background: var(--bg-hover);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar button.ribbon-big-btn.is-menu-open .ribbon-big-label-caret .chev,
@@ -533,7 +534,7 @@
 
 .ribbon-split-big:hover:not(.is-disabled),
 .ribbon-split-big.is-menu-open {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar .ribbon-split-big button.ribbon-split-main {
@@ -565,7 +566,7 @@
 
 .ribbon-split-big:hover:not(.is-disabled) button.ribbon-split-caret,
 .ribbon-split-big.is-menu-open button.ribbon-split-caret {
-  border-left-color: var(--rule);
+  border-left-color: var(--rule-control);
 }
 
 .ribbon-split-big.is-menu-open button.ribbon-split-caret {
@@ -615,7 +616,7 @@
 
 .ribbon-bar button.ribbon-sm-btn.is-menu-open {
   background: var(--bg-hover);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar button.ribbon-sm-btn .chev {
@@ -648,7 +649,7 @@
 .ribbon-seg {
   display: inline-flex;
   align-items: stretch;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -658,7 +659,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   border: none;
-  border-right: 1px solid var(--rule);
+  border-right: 1px solid var(--rule-control);
   background: transparent;
   color: var(--ink-muted);
 }
@@ -726,7 +727,7 @@
   font-variant-numeric: tabular-nums;
   line-height: 1;
   justify-content: center;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink-muted);
   flex-shrink: 0;
@@ -772,7 +773,7 @@
   height: 20px;
   padding: 0;
   justify-content: center;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink-muted);
   flex-shrink: 0;
@@ -813,97 +814,7 @@
   z-index: var(--z-base);
 }
 
-.ribbon-width-range {
-  -webkit-appearance: none;
-  appearance: none;
-  position: relative;
-  z-index: var(--z-raised);
-  width: 100%;
-  height: 20px;
-  margin: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
-.ribbon-width-range:focus {
-  outline: none;
-}
-
-.ribbon-width-range:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1px;
-}
-
-.ribbon-width-range::-webkit-slider-runnable-track {
-  height: 3px;
-  background: linear-gradient(
-    to right,
-    var(--rw-fill) 0%,
-    var(--rw-fill) var(--rw-pct, 33.3%),
-    var(--rule) var(--rw-pct, 33.3%),
-    var(--rule) 100%
-  );
-}
-
-.ribbon-width-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 9px;
-  height: 14px;
-  margin-top: -5.5px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px var(--ink-alpha-12);
-  cursor: pointer;
-  transition:
-    background-color 110ms var(--ease),
-    border-color 110ms var(--ease);
-}
-
-.ribbon-width-range:hover::-webkit-slider-thumb,
-.ribbon-width-range:focus-visible::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.ribbon-width-range:active::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
-}
-
-.ribbon-width-range::-moz-range-track {
-  height: 3px;
-  background: var(--rule);
-  border: none;
-}
-
-.ribbon-width-range::-moz-range-progress {
-  height: 3px;
-  background: var(--rw-fill);
-}
-
-.ribbon-width-range::-moz-range-thumb {
-  width: 9px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px var(--ink-alpha-12);
-  cursor: pointer;
-  transition:
-    background-color 110ms var(--ease),
-    border-color 110ms var(--ease);
-}
-
-.ribbon-width-range:hover::-moz-range-thumb,
-.ribbon-width-range:focus-visible::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.ribbon-width-range:active::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
-}
+/* Ribbon width slider uses shared .tg-range from controls.css */
 
 /* Global Time Range Inputs (Tiers & Time Tab) */
 .ribbon-field {
@@ -920,38 +831,18 @@
   text-align: right;
 }
 
-.ribbon-field input[type="number"] {
+.ribbon-field .tg-number-field {
   width: 82px;
   height: 22px;
   padding: 0 var(--space-2);
-  font-family: var(--font-mono);
   font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
-  background: var(--bg-sheet);
-  border: 1px solid var(--rule);
-  color: var(--ink);
-}
-
-.ribbon-field input[type="number"]:hover:not(:disabled) {
-  border-color: var(--rule-hover);
-}
-
-.ribbon-field input[type="number"]:focus {
-  border-color: var(--accent-blue);
-  background: var(--bg-sheet);
-}
-
-.ribbon-field input[type="number"]:disabled {
-  opacity: 0.45;
-  background: var(--bg-subtle);
-  cursor: default;
 }
 
 /* Collection Select Trigger inside File Tab */
 .ribbon-bar button.ribbon-col-trigger {
   max-width: 170px;
   justify-content: space-between;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   padding: 0 var(--space-2);
 }
@@ -1002,9 +893,9 @@
   background: var(--bg-active);
 }
 
-/* Detached Popout Menu (for triggers inside horizontally-scrollable .ribbon-panel) */
+/* Detached Popout Menu (portaled via AccessibleMenu so it never clips on .ribbon-panel scroll) */
 .ribbon-popout-menu {
-  position: absolute;
+  position: fixed;
   min-width: 224px;
   max-width: 310px;
   max-height: min(360px, calc(100vh - 24px));
@@ -1013,7 +904,7 @@
   background: var(--bg-sheet);
   border: 1px solid var(--ink);
   box-shadow: 0 6px 18px var(--ink-alpha-12);
-  z-index: var(--z-dropdown);
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   padding: var(--space-1) 0;
@@ -1093,21 +984,23 @@
   flex-shrink: 0;
 }
 
-.ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button {
+.ribbon-popout-menu .ribbon-menu-tier-actions button {
   width: auto;
   height: 22px;
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   color: var(--ink);
   justify-content: center;
 }
 
-.ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button:hover:not(:disabled) {
+.ribbon-popout-menu .ribbon-menu-tier-actions button:hover:not(:disabled),
+.ribbon-popout-menu .ribbon-menu-tier-actions button:focus-visible:not(:disabled) {
   background: var(--accent-blue-soft);
   border-color: var(--accent-blue-border);
   color: var(--accent-blue);
+  outline: none;
 }
 
 @keyframes ribbonMenuDrop {
@@ -1121,29 +1014,41 @@
   }
 }
 
-.ribbon-bar .ribbon-popout-menu button {
+.ribbon-popout-menu button {
   border: none;
   background: transparent;
+  display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: var(--space-2);
   height: 29px;
   padding: 0 var(--space-3);
   width: 100%;
+  font-family: var(--font-sans);
   font-size: var(--text-base);
   color: var(--ink);
   text-align: left;
+  cursor: pointer;
   flex-shrink: 0;
 }
 
-.ribbon-bar .ribbon-popout-menu button:hover:not(:disabled) {
+.ribbon-popout-menu button:hover:not(:disabled),
+.ribbon-popout-menu button:focus-visible:not(:disabled) {
   background: var(--bg-hover);
   border: none;
+  outline: none;
 }
 
-.ribbon-bar .ribbon-popout-menu button:active:not(:disabled) {
+.ribbon-popout-menu button:active:not(:disabled) {
   background: var(--bg-active);
 }
 
-.ribbon-bar .ribbon-popout-menu button.selected::after {
+.ribbon-popout-menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ribbon-popout-menu button.selected::after {
   content: "";
   width: 5px;
   height: 5px;
@@ -1178,4 +1083,11 @@ html[data-ui-narrow="1"] .ribbon-tab {
 html[data-ui-compact="1"] .ribbon-tabrow {
   padding: 0 var(--space-2);
   gap: var(--space-2);
+}
+
+.ribbon-collection-count {
+  font-size: var(--text-sm);
+  color: var(--ink-faint);
+  padding: 0 var(--space-1);
+}
 }

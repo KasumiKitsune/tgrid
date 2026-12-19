@@ -4,6 +4,8 @@
    hairline borders, restrained semantic accents, tabular monospace telemetry.
    ============================================================================ */
 
+@layer components {
+
 /* ============================================================================
    1. ParseRecoveryBanner — Word-Style Non-Blocking Stage Top Banner
    ============================================================================ */
@@ -129,9 +131,9 @@
 }
 
 .parse-recovery-dismiss {
-  width: 24px !important;
-  height: 24px !important;
-  padding: 0 !important;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   background: transparent;
   border-color: transparent;
   color: var(--ink-muted);
@@ -206,61 +208,7 @@
   font-weight: 600;
 }
 
-/* Architectural Square Checkbox (100% aligned with .bulk-drop-checkbox) */
-.repair-checkbox {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  margin: 0;
-  padding: 0;
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-  border: 1px solid var(--rule-hover);
-  background: var(--bg-sheet);
-  cursor: pointer;
-  transition:
-    background-color 120ms var(--ease),
-    border-color 120ms var(--ease);
-}
-
-.repair-checkbox:hover:not(:disabled) {
-  border-color: var(--ink);
-}
-
-.repair-checkbox:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 2px;
-}
-
-.repair-checkbox:checked {
-  background: var(--ink);
-  border-color: var(--ink);
-}
-
-.repair-checkbox:checked::after {
-  content: "";
-  position: absolute;
-  left: 3px;
-  top: 1px;
-  width: 4px;
-  height: 7px;
-  border-right: 1.5px solid var(--bg-bar);
-  border-bottom: 1.5px solid var(--bg-bar);
-  transform: rotate(40deg);
-}
-
-.repair-checkbox:disabled {
-  background: var(--bg-subtle);
-  border-color: var(--rule);
-  opacity: 0.65;
-  cursor: not-allowed;
-}
-
-.repair-checkbox:disabled:checked {
-  background: var(--ink-faint);
-  border-color: var(--ink-faint);
-}
+/* Checkboxes use shared .tg-checkbox-input from controls.css */
 
 /* ============================================================================
    3. OpenRepairModal — Word-Style "Open & Optional Repair" Split Dialog
@@ -348,8 +296,21 @@
   cursor: pointer;
   color: var(--ink-muted);
   user-select: none;
-  outline: none;
   transition: color 120ms var(--ease);
+}
+
+.repair-strict-details summary:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.repair-strict-details summary:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
+
+.repair-strict-details summary:active {
+  color: var(--ink);
+  background: var(--active-tint);
 }
 
 .repair-strict-details summary::-webkit-details-marker {
@@ -837,24 +798,16 @@
 }
 
 /* Modal Footer */
-.repair-modal-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  background: var(--bg-sheet);
-  border-top: 1px solid var(--rule);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
 .repair-foot-left,
 .repair-foot-right {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
+}
+
+.repair-foot-right {
+  margin-left: auto;
 }
 
 /* ============================================================================
@@ -974,10 +927,6 @@
   color: var(--ink);
 }
 
-.save-guard-foot {
-  flex-wrap: wrap;
-}
-
 /* ============================================================================
    6. CorpusBatchRepairModal — Batch Scan & Repair Workbench
    ============================================================================ */
@@ -1061,7 +1010,7 @@
   padding: 0 var(--space-2);
   margin-left: calc(var(--space-hairline) * -1);
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   font-size: var(--text-sm);
   transform: none;
@@ -1297,4 +1246,5 @@
 html[data-ui-compact="1"] .parse-recovery-banner {
   padding: var(--space-2) var(--space-3);
   gap: var(--space-2) var(--space-3);
+}
 }

@@ -512,7 +512,7 @@ const LocalPluginMountHost: React.FC<LocalPluginMountHostProps> = ({
             <span className="plugin-settings-card-title">{entry.manifest.name}</span>
             <span className="sidebar-head-badge">v{entry.manifest.version}</span>
           </div>
-          <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+          <div className="plugin-settings-desc">
             {entry.manifest.description || '该本地插件已启用，未提供自定义侧边栏界面。'}
           </div>
           <div className="hub-meta-line">
@@ -824,7 +824,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         {showBackStrip && (
           <div className="plugin-back-strip">
             <button type="button" className="plugin-back-btn" onClick={onBackToHub}>
-              <span aria-hidden="true">←</span>
+              <UiIcon name="arrow-left" size={12} />
               <span>全部插件</span>
             </button>
             <span className="plugin-back-hint">
@@ -864,7 +864,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                           className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                           title={info.description}
                         >
-                          {info.sensitive && <span aria-hidden="true">⚠ </span>}
+                          {info.sensitive && <UiIcon name="warning" size={11} />}
                           {info.label}
                         </span>
                       );
@@ -965,7 +965,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             )}
 
             {!activeEntry.platformSupported && (
-              <div className="hub-perm-confirm" style={{ margin: '8px 8px 0' }} role="status">
+              <div className="hub-perm-confirm is-inset" role="status">
                 <div className="hub-perm-confirm-title">当前运行环境受限</div>
                 <div>该插件仅支持在受支持的平台环境运行（当前：{capabilities.platform}）。</div>
               </div>
@@ -1103,6 +1103,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
 
     let subText = m.description || m.id;
     let subCls = '';
+    let showRunningDot = false;
     if (entry.loadError) {
       subText = `错误：${entry.loadError}`;
       subCls = ' is-error';
@@ -1114,8 +1115,9 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         typeof activeJob.ratio === 'number'
           ? ` ${Math.round(activeJob.ratio * 100)}%`
           : '';
-      subText = `● 运行中${pct} · ${activeJob.stage}`;
+      subText = `运行中${pct} · ${activeJob.stage}`;
       subCls = ' is-running';
+      showRunningDot = true;
     } else if (!entry.platformSupported) {
       subText = '需桌面端运行';
       subCls = ' is-warn';
@@ -1196,7 +1198,8 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 </span>
               </div>
               <div className={`hub-row-sub${subCls}`} title={subText}>
-                {subText}
+                {showRunningDot && <UiIcon name="status-dot" size={8} />}
+                <span>{subText}</span>
               </div>
             </div>
           </div>
@@ -1309,7 +1312,11 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 const info = getPermissionInfo(perm);
                 return (
                   <div key={perm} className="perm-bullet">
-                    <span aria-hidden="true">{info.sensitive ? '⚠' : '·'}</span>
+                    {info.sensitive ? (
+                      <UiIcon name="warning" size={12} />
+                    ) : (
+                      <UiIcon name="status-dot" size={7} />
+                    )}
                     <span>
                       <strong>{info.label}</strong>
                       {info.sensitive && <span className="perm-risk-tag">敏感</span>}
@@ -1371,7 +1378,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                       className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                       title={info.description}
                     >
-                      {info.sensitive && <span aria-hidden="true">⚠ </span>}
+                      {info.sensitive && <UiIcon name="warning" size={11} />}
                       {info.label}
                     </span>
                   );
@@ -1386,8 +1393,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 <span>工具栏固定状态</span>
                 <button
                   type="button"
-                  className="compact"
-                  style={{ height: 22, background: 'var(--bg-sheet)' }}
+                  className="compact hub-acc-pin-btn"
                   onClick={() => handlePinToggle(entry.id)}
                 >
                   {entry.pinned ? '取消固定' : '固定到工具栏'}
@@ -1448,7 +1454,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         type="file"
         accept=".tgplugin,.zip,.js,.mjs"
         multiple
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => void handleFileInputChange(e)}
       />
 
@@ -1585,11 +1591,16 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                     title={isSearching ? '清空搜索关键词后可调整固定顺序' : '调整已固定插件顺序'}
                     onClick={() => setReorderMode((prev) => !prev)}
                   >
-                    {effectiveReorderMode
-                      ? '完成排序'
-                      : foldedPinCount > 0
-                        ? `${foldedPinCount}个已折叠 · 排序`
-                        : '排序 ↕'}
+                    {effectiveReorderMode ? (
+                      '完成排序'
+                    ) : foldedPinCount > 0 ? (
+                      `${foldedPinCount}个已折叠 · 排序`
+                    ) : (
+                      <>
+                        <span>排序</span>
+                        <UiIcon name="sort-vertical" size={12} />
+                      </>
+                    )}
                   </button>
                 ) : foldedPinCount > 0 ? (
                   <span>{foldedPinCount}个已折叠</span>

@@ -3,6 +3,7 @@
    Paper / Ink Precision Aesthetic · Zero border-radius · 240-460px safe
    ============================================================================ */
 
+@layer components {
 .vad-panel {
   --vad-teal: var(--accent-blue-vivid);
   --vad-teal-dark: var(--accent-blue);
@@ -88,7 +89,7 @@
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   min-width: 0;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
 }
 
@@ -199,7 +200,7 @@
   gap: var(--space-1);
   height: 22px;
   padding: 0 var(--space-2);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -246,45 +247,24 @@
   color: var(--ink-muted);
 }
 
-.vad-range {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 100%;
-  height: 4px;
-  background: var(--bg-active);
+/* VAD sliders use shared .tg-range from controls.css */
+.vad-range:focus:not(:focus-visible) {
   outline: none;
-  cursor: pointer;
-  margin: var(--space-1) 0;
 }
 
-.vad-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 11px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--vad-teal-dark);
-  cursor: pointer;
-  transition: background-color 120ms var(--ease), transform 100ms var(--ease);
+.vad-range:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
-.vad-range::-webkit-slider-thumb:hover {
-  background: var(--vad-teal);
-  border-color: var(--vad-teal-dark);
+.vad-range:focus-visible::-webkit-slider-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
-.vad-range::-moz-range-thumb {
-  width: 11px;
-  height: 14px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--vad-teal-dark);
-  border-radius: 0;
-  cursor: pointer;
-}
-
-.vad-range:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
+.vad-range:focus-visible::-moz-range-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
 }
 
 /* Form rows */
@@ -306,20 +286,45 @@
   height: 26px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-base);
-  outline: none;
   transition: border-color 120ms var(--ease);
+}
+
+.vad-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
+}
+
+.vad-panel button:focus-visible,
+.vad-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.vad-panel button:active:not(:disabled),
+.vad-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 .vad-text-input:hover {
   border-color: var(--rule-hover);
 }
 
+.vad-text-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .vad-text-input:focus {
   border-color: var(--vad-teal-dark);
+}
+
+.vad-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .vad-dual-inputs {
@@ -568,7 +573,7 @@
   gap: var(--space-1);
   height: 29px;
   padding: 0 var(--space-3);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   font-family: var(--font-sans);
@@ -729,4 +734,5 @@ button.blank-quickstart-vad-btn {
 
 button.blank-quickstart-vad-btn:hover {
   background: var(--accent-blue);
+}
 }

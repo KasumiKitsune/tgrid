@@ -3,6 +3,7 @@
    Paper / Ink Precision Aesthetic · Zero border-radius · 240–460px safe
    ============================================================================ */
 
+@layer components {
 .plugins-panel {
   display: flex;
   flex-direction: column;
@@ -49,7 +50,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink);
@@ -70,7 +71,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   font-size: var(--text-sm);
   color: var(--ink);
   display: inline-flex;
@@ -110,9 +111,14 @@
   padding: 0 var(--space-2) 0 var(--space-7);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
-  outline: none;
+}
+
+.plugins-panel input[type="search"].hub-search-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
 }
 
 .plugins-panel input[type="search"].hub-search-input:hover {
@@ -142,7 +148,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   flex-shrink: 0;
   cursor: pointer;
@@ -494,6 +500,9 @@
 }
 
 .hub-perm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-xs);
   padding: var(--space-1) var(--space-1);
   background: var(--bg-sheet);
@@ -528,7 +537,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   cursor: pointer;
 }
@@ -605,7 +614,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -661,10 +670,9 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-size: var(--text-sm);
-  outline: none;
 }
 
 .plugin-setting-input:focus,
@@ -672,17 +680,34 @@
   border-color: var(--ink);
 }
 
+.plugin-setting-input:focus-visible,
+.plugin-setting-textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
+}
+
 .plugin-setting-textarea {
   width: 100%;
   padding: var(--space-1) var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
   resize: vertical;
   min-height: 54px;
-  outline: none;
+}
+
+.plugins-panel button:focus-visible,
+.plugins-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.plugins-panel button:active:not(:disabled),
+.plugins-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 /* Empty States */
@@ -812,7 +837,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -875,7 +900,7 @@
   height: 27px;
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -1083,11 +1108,6 @@
   transition: width 200ms var(--ease);
 }
 
-.job-dock-progress-line.is-indeterminate {
-  width: 38% !important;
-  animation: tgJobSlide 1.3s ease-in-out infinite;
-}
-
 @keyframes tgJobSlide {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(300%); }
@@ -1137,6 +1157,21 @@
 .job-dock button.job-dock-link-btn:hover {
   color: var(--ink);
   background: var(--bg-hover);
+}
+
+.job-dock .job-dock-toggle-btn .chev {
+  transform: rotate(180deg);
+  transition: transform 160ms var(--ease);
+}
+
+.job-dock .job-dock-toggle-btn.is-expanded .chev {
+  transform: rotate(0deg);
+}
+
+.plugins-panel .hub-row-sub.is-running {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
 }
 
 .job-item-card {
@@ -1228,11 +1263,6 @@
   transition: width 180ms var(--ease);
 }
 
-.job-item-fill.is-indeterminate {
-  width: 38% !important;
-  animation: tgJobSlide 1.3s ease-in-out infinite;
-}
-
 .job-item-actions {
   display: flex;
   align-items: center;
@@ -1245,7 +1275,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-xs);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   cursor: pointer;
 }
@@ -1297,18 +1327,7 @@
 }
 
 /* ================= 240px Narrow Responsive Adaptations ================= */
-.sidebar-pane.is-narrow .hide-narrow {
-  display: none !important;
-}
-
 @container plugins-panel (max-width: 260px) {
-  .hub-filter-btn,
-  .hub-src-tag,
-  .plugin-back-hint,
-  .hub-btn-text-narrow-hide {
-    display: none !important;
-  }
-
   .hub-row {
     padding: var(--space-2) var(--space-2);
     gap: var(--space-1);
@@ -1377,4 +1396,56 @@
 .plugin-modal-mount {
   width: 100%;
   min-width: 0;
+}
+
+.hub-mini-btn.is-dock-ctl {
+  width: 20px;
+  height: 20px;
+}
+
+.job-dock-chevron {
+  font-size: var(--text-xs);
+  line-height: 1;
+}
+
+.plugin-settings-desc {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.hub-perm-confirm.is-inset {
+  margin: var(--space-2) var(--space-2) 0;
+}
+
+.hub-acc-pin-btn {
+  height: 22px;
+  background: var(--bg-sheet);
+}
+}
+
+@layer states {
+  .job-dock-progress-line.is-indeterminate {
+    width: 38%;
+    animation: tgJobSlide 1.3s ease-in-out infinite;
+  }
+
+  .job-item-fill.is-indeterminate {
+    width: 38%;
+    animation: tgJobSlide 1.3s ease-in-out infinite;
+  }
+}
+
+@layer utilities {
+  .sidebar-pane.is-narrow .hide-narrow {
+    display: none;
+  }
+
+  @container plugins-panel (max-width: 260px) {
+    .hub-filter-btn,
+    .hub-src-tag,
+    .plugin-back-hint,
+    .hub-btn-text-narrow-hide {
+      display: none;
+    }
+  }
 }
