@@ -1774,3 +1774,138 @@ fn test_lazy_session_and_packed_spectrogram() {
 
     assert!(remove_audio_session(lazy.session_id));
 }
+
+#[test]
+fn test_chunked_butterworth_equivalence_nan_handling_and_multichunk_f0_tracks() {
+    // 1. Chunked zero-phase Butterworth filtering with 2*pad halo matches whole-signal pass
+    //    across sample rates and handles NaN/+-Inf spikes near chunk borders identically.
+    let cutoff = 1700.0_f64;
+    let chunk_step = 32_768usize;
+    for sr in [16_000.0_f64, 44_100.0_f64, 48_000.0_f64, 96_000.0_f64] {
+        let len = 75_000usize;
+        let pad = (2.0 * sr / cutoff.min(sr * 0.42)).round() as usize;
+        let halo = pad * 2;
+        let mut signal: Vec<f64> = (0..len)
+            .map(|i| {
+                let t = (i as f64) / sr;
+                0.55 * (2.0 * PI * 165.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 820.0 * t).sin()
+                    + 0.20 * (2.0 * PI * 3900.0 * t).sin()
+                    + 0.04
+            })
+            .collect();
+        // Inject non-finite spikes right on and around the first chunk boundary
+        signal[chunk_step - 2] = f64::NAN;
+        signal[chunk_step] = f64::INFINITY;
+        signal[chunk_step + 3] = f64::NEG_INFINITY;
+
+        let mut whole = signal.clone();
+        let mut whole_tmp = vec![0.0_f64; len];
+        lowpass_zero_phase_butterworth_2nd(&mut whole, &mut whole_tmp, sr, cutoff);
+        assert!(whole.iter().all(|v| v.is_finite()));
+
+        let mut chunked = vec![0.0_f64; len];
+        let mut buf = Vec::new();
+        let mut tmp = Vec::new();
+        let mut v_start = 0usize;
+        while v_start < len {
+            let v_end = (v_start + chunk_step).min(len);
+            let r_start = v_start.saturating_sub(halo);
+            let r_end = (v_end + halo).min(len);
+            let raw_len = r_end - r_start;
+            buf.resize(raw_len, 0.0);
+            tmp.resize(raw_len, 0.0);
+            buf.copy_from_slice(&signal[r_start..r_end]);
+            lowpass_zero_phase_butterworth_2nd(&mut buf, &mut tmp, sr, cutoff);
+            let offset = v_start - r_start;
+            chunked[v_start..v_end].copy_from_slice(&buf[offset..offset + (v_end - v_start)]);
+            v_start = v_end;
+        }
+        assert!(chunked.iter().all(|v| v.is_finite()));
+
+        let max_err = whole
+            .iter()
+            .zip(&chunked)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err < 1e-5,
+            "sr={sr}: chunked 2*pad filtering diverged from whole-signal filtering (max_err={max_err:.3e})"
+        );
+    }
+
+    // 2. Multi-chunk F0 tracking (> 32,768 samples) across sample rates with NaN/Inf at chunk border
+    let target_f0 = 155.0_f64;
+    for sr in [16_000u32, 44_100u32, 48_000u32, 96_000u32] {
+        // Ensure > 2 chunks at 48 kHz and >= 2 chunks at 16 kHz (at least 70,000 samples)
+        let dur_sec = (70_000.0 / sr as f64).max(0.8);
+        let mut vowel = synthesize_three_formant_vowel(
+            sr,
+            target_f0,
+            dur_sec,
+            [(520.0, 60.0), (1550.0, 90.0), (2600.0, 120.0)],
+        );
+        // Place NaN / Inf spikes right around the 32,768 chunk boundary
+        vowel[32_766] = f32::NAN;
+        vowel[32_768] = f32::INFINITY;
+        vowel[32_770] = f32::NEG_INFINITY;
+
+        let analysis = analyze_pcm_f32(vowel, sr, 0.0).expect("multi-chunk analyze");
+        assert!(analysis
+            .pitch_track
+            .iter()
+            .all(|p| p.t.is_finite() && p.f0.is_none_or(f64::is_finite)));
+
+        let voiced_f0: Vec<f64> = analysis.pitch_track.iter().filter_map(|p| p.f0).collect();
+        assert!(
+            voiced_f0.len() >= 40,
+            "sr={sr}: expected >= 40 voiced frames, got {}",
+            voiced_f0.len()
+        );
+        let med = median_f64(voiced_f0.clone());
+        assert!(
+            (med - target_f0).abs() < 3.0,
+            "sr={sr}: multi-chunk median F0={med:.2} Hz expected ~{target_f0} Hz"
+        );
+        // Check no wild pitch jump occurs near the 32,768-sample chunk border
+        let border_t = 32_768.0 / sr as f64;
+        let border_f0s: Vec<f64> = analysis
+            .pitch_track
+            .iter()
+            .filter(|p| (p.t - border_t).abs() < 0.05)
+            .filter_map(|p| p.f0)
+            .collect();
+        assert!(
+            !border_f0s.is_empty(),
+            "sr={sr}: expected voiced frames across chunk boundary"
+        );
+        for f0 in border_f0s {
+            assert!(
+                (f0 - target_f0).abs() < 5.0,
+                "sr={sr}: chunk boundary F0={f0:.2} Hz drifted from {target_f0} Hz"
+            );
+        }
+    }
+
+    // 3. Passthrough mode when pitch_lowpass_hz >= sr * 0.45 still tracks F0 cleanly
+    let sr = 8_000u32;
+    let vowel = synthesize_three_formant_vowel(
+        sr,
+        180.0,
+        0.5,
+        [(500.0, 60.0), (1500.0, 90.0), (2500.0, 120.0)],
+    );
+    let cfg = AcousticConfig {
+        pitch_lowpass_hz: 3800.0, // >= 8000 * 0.45 = 3600 Hz -> passthrough
+        ..AcousticConfig::default()
+    };
+    let analysis =
+        analyze_acoustics_with_config(vowel, sr, 0.0, &cfg).expect("passthrough cutoff analyze");
+    let voiced_f0: Vec<f64> = analysis.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(voiced_f0.len() >= 20);
+    let med = median_f64(voiced_f0);
+    assert!(
+        (med - 180.0).abs() < 4.0,
+        "passthrough cutoff median F0={med:.2} Hz expected ~180 Hz"
+    );
+}
