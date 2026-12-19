@@ -517,11 +517,22 @@
 }
 
 .poster-copy-chev {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: var(--text-xs);
   color: var(--ink-muted);
-  width: 10px;
-  text-align: center;
+  width: 12px;
   flex-shrink: 0;
+}
+
+.poster-copy-chev .chev {
+  transform: rotate(-90deg);
+  transition: transform 160ms var(--ease);
+}
+
+.poster-copy-card.open .poster-copy-chev .chev {
+  transform: rotate(0deg);
 }
 
 .poster-copy-trigger-label {

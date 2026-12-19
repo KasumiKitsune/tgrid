@@ -154,7 +154,7 @@ import {
   getOverlayPortalContainer,
   type FloatingOverlayPosition
 } from '../utils/floatingPosition';
-import { SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
+import { CloseIcon, SubmenuChevronIcon, UiIcon, type IconName } from './Icons';
 import { FloatingActionBar } from './FloatingActionBar';
 import { IpaImePopover, IpaModePill } from './IpaImePopover';
 import { isIpaRelatedElement, useIpaIme } from './useIpaIme';
@@ -12034,7 +12034,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                   setDismissedNeckBannerSig(`${activeTabId}:${layout.tierScales.join(',')}`)
                 }
               >
-                ×
+                <CloseIcon size={11} />
               </button>
             </div>
           )}

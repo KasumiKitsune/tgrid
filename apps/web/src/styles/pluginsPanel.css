@@ -495,6 +495,9 @@
 }
 
 .hub-perm-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
   font-size: var(--text-xs);
   padding: var(--space-1) var(--space-1);
   background: var(--bg-sheet);
@@ -1133,6 +1136,21 @@
 .job-dock button.job-dock-link-btn:hover {
   color: var(--ink);
   background: var(--bg-hover);
+}
+
+.job-dock .job-dock-toggle-btn .chev {
+  transform: rotate(180deg);
+  transition: transform 160ms var(--ease);
+}
+
+.job-dock .job-dock-toggle-btn.is-expanded .chev {
+  transform: rotate(0deg);
+}
+
+.plugins-panel .hub-row-sub.is-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .job-item-card {

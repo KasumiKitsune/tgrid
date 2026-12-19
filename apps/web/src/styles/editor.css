@@ -1061,6 +1061,7 @@ button.tg-select-trigger.is-open .chev {
   color: var(--ink);
 }
 
+.transportbar .menu-wrap.open .transport-rate-trigger .tgi-chevron,
 .transportbar .menu-wrap.open .transport-rate-trigger .tgi-ChevronIcon {
   transform: rotate(180deg);
 }
@@ -3946,6 +3947,21 @@ button.active .export-btn-sub {
   color: var(--ink);
   height: 30px;
   padding: 0 var(--space-3);
+}
+
+.export-adv-toggle-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.export-adv-toggle .chev {
+  transform: rotate(-90deg);
+  transition: transform 160ms var(--ease);
+}
+
+.export-adv-toggle.is-open .chev {
+  transform: rotate(0deg);
 }
 
 .export-adv-body {

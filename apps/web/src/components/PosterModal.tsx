@@ -1232,19 +1232,21 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '上移一层' : '向内环移动'}
+                                aria-label={isLinearTemplate ? '上移一层' : '向内环移动'}
                                 disabled={pos === 0}
                                 onClick={() => moveOrderedTier(pos, -1)}
                               >
-                                ↑
+                                <UiIcon name="up" size={12} />
                               </button>
                               <button
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '下移一层' : '向外环移动'}
+                                aria-label={isLinearTemplate ? '下移一层' : '向外环移动'}
                                 disabled={pos === orderedIntervalTiers.length - 1}
                                 onClick={() => moveOrderedTier(pos, 1)}
                               >
-                                ↓
+                                <UiIcon name="down" size={12} />
                               </button>
                             </div>
                           )}
@@ -1351,7 +1353,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       onClick={() => setCopyOpen((v) => !v)}
                     >
                       <span className="poster-copy-chev" aria-hidden="true">
-                        {copyOpen ? '▾' : '▸'}
+                        <ChevronIcon size={10} />
                       </span>
                       <span className="poster-copy-trigger-label">标题、副题与标点释义</span>
                       <span className={`poster-copy-status ${customCopyCount > 0 ? 'modified' : ''}`}>
@@ -1426,9 +1428,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空主标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, title: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1457,9 +1460,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空副标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, subtitle: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1489,9 +1493,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                   type="button"
                                   className="poster-input-clear"
                                   title="清空"
+                                  aria-label="清空页脚铭文"
                                   onClick={() => setCopyOverrides((prev) => ({ ...prev, footer: '' }))}
                                 >
-                                  ×
+                                  <CloseIcon size={10} />
                                 </button>
                               )}
                             </div>

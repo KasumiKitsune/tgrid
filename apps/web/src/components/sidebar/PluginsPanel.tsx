@@ -824,7 +824,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         {showBackStrip && (
           <div className="plugin-back-strip">
             <button type="button" className="plugin-back-btn" onClick={onBackToHub}>
-              <span aria-hidden="true">←</span>
+              <UiIcon name="arrow-left" size={12} />
               <span>全部插件</span>
             </button>
             <span className="plugin-back-hint">
@@ -864,7 +864,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                           className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                           title={info.description}
                         >
-                          {info.sensitive && <span aria-hidden="true">⚠ </span>}
+                          {info.sensitive && <UiIcon name="warning" size={11} />}
                           {info.label}
                         </span>
                       );
@@ -1103,6 +1103,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
 
     let subText = m.description || m.id;
     let subCls = '';
+    let showRunningDot = false;
     if (entry.loadError) {
       subText = `错误：${entry.loadError}`;
       subCls = ' is-error';
@@ -1114,8 +1115,9 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         typeof activeJob.ratio === 'number'
           ? ` ${Math.round(activeJob.ratio * 100)}%`
           : '';
-      subText = `● 运行中${pct} · ${activeJob.stage}`;
+      subText = `运行中${pct} · ${activeJob.stage}`;
       subCls = ' is-running';
+      showRunningDot = true;
     } else if (!entry.platformSupported) {
       subText = '需桌面端运行';
       subCls = ' is-warn';
@@ -1196,7 +1198,8 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 </span>
               </div>
               <div className={`hub-row-sub${subCls}`} title={subText}>
-                {subText}
+                {showRunningDot && <UiIcon name="status-dot" size={8} />}
+                <span>{subText}</span>
               </div>
             </div>
           </div>
@@ -1309,7 +1312,11 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 const info = getPermissionInfo(perm);
                 return (
                   <div key={perm} className="perm-bullet">
-                    <span aria-hidden="true">{info.sensitive ? '⚠' : '·'}</span>
+                    {info.sensitive ? (
+                      <UiIcon name="warning" size={12} />
+                    ) : (
+                      <UiIcon name="status-dot" size={7} />
+                    )}
                     <span>
                       <strong>{info.label}</strong>
                       {info.sensitive && <span className="perm-risk-tag">敏感</span>}
@@ -1371,7 +1378,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                       className={`hub-perm-chip${info.sensitive ? ' is-elevated' : ''}`}
                       title={info.description}
                     >
-                      {info.sensitive && <span aria-hidden="true">⚠ </span>}
+                      {info.sensitive && <UiIcon name="warning" size={11} />}
                       {info.label}
                     </span>
                   );
@@ -1584,11 +1591,16 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                     title={isSearching ? '清空搜索关键词后可调整固定顺序' : '调整已固定插件顺序'}
                     onClick={() => setReorderMode((prev) => !prev)}
                   >
-                    {effectiveReorderMode
-                      ? '完成排序'
-                      : foldedPinCount > 0
-                        ? `${foldedPinCount}个已折叠 · 排序`
-                        : '排序 ↕'}
+                    {effectiveReorderMode ? (
+                      '完成排序'
+                    ) : foldedPinCount > 0 ? (
+                      `${foldedPinCount}个已折叠 · 排序`
+                    ) : (
+                      <>
+                        <span>排序</span>
+                        <UiIcon name="sort-vertical" size={12} />
+                      </>
+                    )}
                   </button>
                 ) : foldedPinCount > 0 ? (
                   <span>{foldedPinCount}个已折叠</span>

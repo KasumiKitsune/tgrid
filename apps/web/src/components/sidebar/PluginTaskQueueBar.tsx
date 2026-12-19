@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { usePluginStore, type PluginJob } from '../../plugins';
-import { CloseIcon } from '../Icons';
+import { ChevronIcon, CloseIcon } from '../Icons';
 
 export interface PluginTaskQueueBarProps {
   onOpenPlugin: (pluginId: string) => void;
@@ -97,7 +97,8 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
                 title="收起任务队列抽屉"
                 onClick={() => setExpanded(false)}
               >
-                收起 ▾
+                <span>收起</span>
+                <ChevronIcon size={10} />
               </button>
             </div>
           </div>
@@ -212,7 +213,7 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
 
         <button
           type="button"
-          className="hub-mini-btn is-dock-ctl"
+          className={`hub-mini-btn is-dock-ctl job-dock-toggle-btn${expanded ? ' is-expanded' : ''}`}
           aria-label={expanded ? '收起任务队列' : '展开任务队列'}
           title={expanded ? '收起任务队列' : '展开任务队列'}
           onClick={(e) => {
@@ -220,9 +221,7 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
             setExpanded((prev) => !prev);
           }}
         >
-          <span aria-hidden="true" className="job-dock-chevron">
-            {expanded ? '▾' : '▴'}
-          </span>
+          <ChevronIcon size={10} />
         </button>
 
         <button
