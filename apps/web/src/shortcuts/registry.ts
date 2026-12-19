@@ -32,6 +32,106 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+const INTERACTIVE_ARIA_ROLES = new Set([
+  'button',
+  'link',
+  'tab',
+  'menuitem',
+  'checkbox',
+  'radio',
+  'switch',
+  'slider',
+  'combobox',
+  'listbox',
+  'option'
+]);
+
+const INTERACTIVE_TARGET_SELECTOR = [
+  'button',
+  'a[href]',
+  'summary',
+  'input',
+  'select',
+  'textarea',
+  '[contenteditable="true"]',
+  '[contenteditable=""]',
+  '[contenteditable="plaintext-only"]',
+  '[role="button"]',
+  '[role="link"]',
+  '[role="tab"]',
+  '[role="menuitem"]',
+  '[role="checkbox"]',
+  '[role="radio"]',
+  '[role="switch"]',
+  '[role="slider"]',
+  '[role="combobox"]',
+  '[role="listbox"]',
+  '[role="option"]'
+].join(', ');
+
+export function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const raw = target as Partial<HTMLElement> & { parentElement?: HTMLElement | null };
+  const el = (typeof raw.tagName === 'string' ? raw : raw.parentElement) as HTMLElement | null;
+  if (!el || typeof el !== 'object') return false;
+  if (isEditableTarget(el)) return true;
+
+  const tag = (el.tagName || '').toUpperCase();
+  if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
+  if (tag === 'A') {
+    const hasHref =
+      typeof el.hasAttribute === 'function'
+        ? el.hasAttribute('href')
+        : typeof el.getAttribute === 'function' && el.getAttribute('href') !== null;
+    if (hasHref) return true;
+  }
+
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable');
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true;
+    const role = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (role && INTERACTIVE_ARIA_ROLES.has(role)) return true;
+  }
+
+  if (typeof el.closest === 'function' && el.closest(INTERACTIVE_TARGET_SELECTOR)) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface StageKeyboardScopeOptions {
+  stageEl: { contains?: (other: Node | null) => boolean } | null;
+  eventTarget: EventTarget | null;
+  activeElement: EventTarget | null;
+  body?: EventTarget | null;
+  documentElement?: EventTarget | null;
+}
+
+export function isStageKeyboardScope({
+  stageEl,
+  eventTarget,
+  activeElement,
+  body,
+  documentElement
+}: StageKeyboardScopeOptions): boolean {
+  if (isInteractiveTarget(eventTarget) || isInteractiveTarget(activeElement)) {
+    return false;
+  }
+  if (
+    stageEl &&
+    activeElement &&
+    typeof stageEl.contains === 'function' &&
+    stageEl.contains(activeElement as Node)
+  ) {
+    return true;
+  }
+  if (!activeElement || activeElement === body || activeElement === documentElement) {
+    return true;
+  }
+  return false;
+}
+
 export function isComposingEvent(e: {
   isComposing?: boolean;
   keyCode?: number;
@@ -152,7 +252,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
         id: 'nav-horizontal',
         keys: ['←', '→'],
         label: '同层前 / 后一项',
-        description: '从边界或时间列按方向键切入相邻区间，并同步选区',
+        description: '聚焦画布后按方向键在同层切入相邻区间并同步选区（Tab 用于在编辑器控件间移动焦点）',
         icon: 'navHorizontal',
         scope: 'all',
         rebindable: false
@@ -168,8 +268,8 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       {
         id: 'nav-tab',
         keys: ['Tab', 'Shift+Tab'],
-        label: '下一格 / 上一格',
-        description: '原地编辑时自动提交并进入相邻格',
+        label: '切换控件焦点 / 原地编辑切换相邻格',
+        description: '常规状态下用于移动编辑器控件焦点；画布项导航请使用方向键，原地编辑时自动提交并进入相邻格（Esc 退出回画布）',
         icon: 'navHorizontal',
         scope: 'input',
         rebindable: false
