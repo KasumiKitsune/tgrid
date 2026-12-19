@@ -61,9 +61,11 @@
       --ink: #141413;
       --ink-secondary: #3D3B36;
       --ink-muted: #5C5951;
-      --ink-faint: #78746B;
+      --ink-faint: #68655D;
       --rule: #D3CFC5;
       --rule-strong: #B6B1A4;
+      --rule-control: #858177;
+      --rule-hover: #68655D;
       --accent: #1D4ED8;
       --series-alt: #B45309;
       --series-teal: #0F766E;
@@ -443,7 +445,7 @@
     .segmented {
       display: inline-flex;
       flex-wrap: wrap;
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
       background: var(--bg-subtle);
     }
 
@@ -451,7 +453,7 @@
       appearance: none;
       background: transparent;
       border: none;
-      border-right: 1px solid var(--rule);
+      border-right: 1px solid var(--rule-control);
       padding: 7px 14px;
       font-size: var(--text-sm);
       font-weight: 500;

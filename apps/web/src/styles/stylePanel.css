@@ -219,7 +219,7 @@
   min-height: 0;
   padding: 0;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   cursor: pointer;
   transform: none;
@@ -493,7 +493,7 @@
 
 .style-panel button.sp-link-action:hover:not(:disabled) {
   color: var(--ink);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   background: var(--bg-sheet);
 }
 
@@ -537,7 +537,7 @@
   width: 100%;
   padding: var(--space-1) var(--space-1) var(--space-1);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   white-space: normal;
   line-height: 1.25;
@@ -695,7 +695,7 @@
   width: 100%;
   padding: var(--space-1) var(--space-1) var(--space-1);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   white-space: normal;
   line-height: 1.25;
@@ -776,7 +776,7 @@
   width: 100%;
   padding: var(--space-2) var(--space-1) var(--space-1);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   white-space: normal;
   line-height: 1.2;
@@ -829,7 +829,7 @@
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   width: 100%;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
 }
 
@@ -859,14 +859,14 @@
 }
 
 .style-panel button.sp-seg-btn + button.sp-seg-btn {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .style-panel button.sp-seg-btn:hover:not(:disabled):not(.is-active) {
   background: var(--bg-hover);
   color: var(--ink);
   border-color: transparent;
-  border-left-color: var(--rule);
+  border-left-color: var(--rule-control);
 }
 
 .style-panel button.sp-seg-btn:active:not(:disabled) {
@@ -1029,7 +1029,7 @@
   min-height: 0;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -1078,7 +1078,7 @@
   min-height: 28px;
   padding: var(--space-1) var(--space-3);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -1155,7 +1155,7 @@
   width: 100%;
   padding: var(--space-2) var(--space-3);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   text-align: left;
   white-space: normal;
@@ -1368,7 +1368,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-size: var(--text-sm);
   font-family: var(--font-sans);
@@ -1450,7 +1450,7 @@
   min-height: 24px;
   padding: var(--space-1) var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -1751,7 +1751,7 @@
   height: 20px;
   min-height: 0;
   padding: var(--space-1);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   cursor: pointer;
   overflow: hidden;
@@ -1788,7 +1788,7 @@
   min-height: 26px;
   padding: 0 var(--space-2) 0 var(--space-1);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -2070,7 +2070,7 @@
   align-items: center;
   height: 25px;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   padding: 0 var(--space-2);
   gap: var(--space-1);
   transition: border-color 120ms var(--ease);
@@ -2155,7 +2155,7 @@
   min-height: 0;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   font-family: var(--font-sans);
   font-size: var(--text-sm);
@@ -2276,7 +2276,7 @@
 
 /* Palette Popout Trigger & Menu Items in Ribbon View Tab */
 .ribbon-bar button.rb-palette-trigger {
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   padding: 0 var(--space-2);
   gap: var(--space-1);

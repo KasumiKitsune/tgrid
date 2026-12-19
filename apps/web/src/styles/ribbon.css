@@ -321,7 +321,7 @@
 .ribbon-mode-seg {
   display: inline-flex;
   align-items: stretch;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -513,7 +513,7 @@
 
 .ribbon-bar button.ribbon-big-btn.is-menu-open {
   background: var(--bg-hover);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar button.ribbon-big-btn.is-menu-open .ribbon-big-label-caret .chev,
@@ -533,7 +533,7 @@
 
 .ribbon-split-big:hover:not(.is-disabled),
 .ribbon-split-big.is-menu-open {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar .ribbon-split-big button.ribbon-split-main {
@@ -565,7 +565,7 @@
 
 .ribbon-split-big:hover:not(.is-disabled) button.ribbon-split-caret,
 .ribbon-split-big.is-menu-open button.ribbon-split-caret {
-  border-left-color: var(--rule);
+  border-left-color: var(--rule-control);
 }
 
 .ribbon-split-big.is-menu-open button.ribbon-split-caret {
@@ -615,7 +615,7 @@
 
 .ribbon-bar button.ribbon-sm-btn.is-menu-open {
   background: var(--bg-hover);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .ribbon-bar button.ribbon-sm-btn .chev {
@@ -648,7 +648,7 @@
 .ribbon-seg {
   display: inline-flex;
   align-items: stretch;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -658,7 +658,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   border: none;
-  border-right: 1px solid var(--rule);
+  border-right: 1px solid var(--rule-control);
   background: transparent;
   color: var(--ink-muted);
 }
@@ -726,7 +726,7 @@
   font-variant-numeric: tabular-nums;
   line-height: 1;
   justify-content: center;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink-muted);
   flex-shrink: 0;
@@ -772,7 +772,7 @@
   height: 20px;
   padding: 0;
   justify-content: center;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink-muted);
   flex-shrink: 0;
@@ -928,7 +928,7 @@
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -951,7 +951,7 @@
 .ribbon-bar button.ribbon-col-trigger {
   max-width: 170px;
   justify-content: space-between;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   padding: 0 var(--space-2);
 }
@@ -1098,7 +1098,7 @@
   height: 22px;
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   color: var(--ink);
   justify-content: center;

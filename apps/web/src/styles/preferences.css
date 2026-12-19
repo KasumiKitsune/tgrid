@@ -62,7 +62,7 @@
 /* Soft Blue Segmented Control (replaces solid black segments everywhere in settings & prefs) */
 .pref-seg {
   display: inline-flex;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
   flex-shrink: 0;
 }
@@ -91,13 +91,13 @@
 }
 
 .pref-seg button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .pref-seg button:hover:not(:disabled):not(.is-active) {
   background: var(--bg-hover);
   color: var(--ink);
-  border-color: var(--rule);
+  border-color: var(--rule-control);
 }
 
 .pref-seg button:active:not(:disabled) {
@@ -152,7 +152,7 @@
 
 .pvc-card {
   appearance: none;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   height: auto;
@@ -319,7 +319,7 @@
 }
 
 .pvc-toggle-card {
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   padding: var(--space-2) var(--space-3) var(--space-2);
   display: flex;
@@ -683,7 +683,7 @@
   height: 28px;
   padding: 0 calc(var(--space-9) * 2) 0 var(--space-7);
   font-size: var(--text-base);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
 }
@@ -719,7 +719,7 @@
 }
 
 .prefs-search-wrap button.prefs-search-clear:hover:not(:disabled) {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   background: var(--bg-hover);
   color: var(--ink);
 }
@@ -732,7 +732,7 @@
 }
 
 .prefs-head button.prefs-close-btn:hover:not(:disabled) {
-  border-color: var(--rule);
+  border-color: var(--rule-control);
   background: var(--bg-hover);
   color: var(--ink);
 }
@@ -1174,7 +1174,7 @@
 
 .prefs-backup-seg {
   display: inline-flex;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
 }
 
@@ -1182,7 +1182,7 @@
   height: 26px;
   padding: 0 var(--space-3);
   border: none;
-  border-right: 1px solid var(--rule);
+  border-right: 1px solid var(--rule-control);
   background: transparent;
   color: var(--ink-muted);
   font-size: var(--text-sm);

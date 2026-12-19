@@ -898,7 +898,7 @@
 
 button.prefs-fb-density-card {
   appearance: none;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
   color: var(--ink);
   height: auto;
@@ -1040,7 +1040,7 @@ button.prefs-fb-density-card.is-active .prefs-fb-density-card-name {
 
 .cust-quick-seg {
   display: inline-flex;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   background: var(--bg-sheet);
 }
 
@@ -1057,7 +1057,7 @@ button.prefs-fb-density-card.is-active .prefs-fb-density-card-name {
 }
 
 .cust-quick-seg button + button {
-  border-left: 1px solid var(--rule);
+  border-left: 1px solid var(--rule-control);
 }
 
 .cust-quick-seg button:hover:not(:disabled) {

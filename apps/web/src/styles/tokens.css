@@ -32,13 +32,14 @@
   --ink-soft: #2C2B28;
   --ink-secondary: #4A4842;
   --ink-muted: #57544D;
-  --ink-faint: #767269;
+  --ink-faint: #68655D;
 
   --rule-subtle: #DFDCD3;
   --rule: #D3CFC5;
   --rule-strong: #C6C2B8;
   --rule-muted: #A8A49B;
-  --rule-hover: #8C887F;
+  --rule-control: #858177;
+  --rule-hover: #68655D;
 
   /* ==========================================================================
      2. Semantic & Interactive Accent Palette
@@ -52,7 +53,7 @@
   --accent-blue-tint: #E1EBFF;
   --accent-blue-tint-strong: #D4E2FF;
   --accent-blue-border-soft: #BFDBFE;
-  --accent-blue-border: #93C5FD;
+  --accent-blue-border: #2563EB;
 
   /* Green (Resolved / Success / Corpus Done) */
   --accent-green: #15803D;
@@ -90,7 +91,7 @@
   --accent-violet-soft: #F5F3FF;
   --accent-violet-border: #C4B5FD;
 
-  --accent-teal: #0D9488;
+  --accent-teal: #0F766E;
   --accent-teal-deep: #115E59;
   --accent-teal-soft: #F0FDFA;
   --accent-teal-tint: #CCFBF1;

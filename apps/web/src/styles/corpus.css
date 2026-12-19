@@ -267,7 +267,7 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   font-size: var(--text-sm);
   white-space: nowrap;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   transform: none;
 }
@@ -304,7 +304,7 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   font-family: var(--font-ipa) !important;
   font-size: var(--text-base) !important;
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -1154,7 +1154,7 @@ html[data-ui-short="1"] .corpus-navbar-right {
   gap: var(--space-1);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   transform: none;
 }
@@ -1221,7 +1221,7 @@ html[data-ui-short="1"] .corpus-navbar-right {
   gap: var(--space-1);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   transform: none;
 }

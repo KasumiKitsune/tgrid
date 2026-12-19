@@ -49,7 +49,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   font-size: var(--text-sm);
   font-weight: 600;
   color: var(--ink);
@@ -70,7 +70,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   font-size: var(--text-sm);
   color: var(--ink);
   display: inline-flex;
@@ -110,7 +110,7 @@
   padding: 0 var(--space-2) 0 var(--space-7);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   outline: none;
 }
@@ -142,7 +142,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   flex-shrink: 0;
   cursor: pointer;
@@ -528,7 +528,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   cursor: pointer;
 }
@@ -605,7 +605,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -661,7 +661,7 @@
   height: 25px;
   padding: 0 var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-size: var(--text-sm);
   outline: none;
@@ -676,7 +676,7 @@
   width: 100%;
   padding: var(--space-1) var(--space-2);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   font-family: var(--font-mono);
   font-size: var(--text-sm);
@@ -812,7 +812,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -875,7 +875,7 @@
   height: 27px;
   font-size: var(--text-sm);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
 }
 
@@ -1245,7 +1245,7 @@
   padding: 0 var(--space-2);
   font-size: var(--text-xs);
   background: var(--bg-sheet);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink);
   cursor: pointer;
 }

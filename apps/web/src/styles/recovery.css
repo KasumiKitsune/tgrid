@@ -1061,7 +1061,7 @@
   padding: 0 var(--space-2);
   margin-left: calc(var(--space-hairline) * -1);
   background: var(--bg-bar);
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-control);
   color: var(--ink-muted);
   font-size: var(--text-sm);
   transform: none;
