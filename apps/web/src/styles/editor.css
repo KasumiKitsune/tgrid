@@ -1696,17 +1696,31 @@ button.tg-select-trigger.is-open .chev {
   cursor: grabbing !important;
 }
 
+/* Shared collapsible inert pane visibility helper */
+.collapsible-pane {
+  visibility: visible;
+}
+
+.collapsible-pane.is-collapsed,
+.collapsible-pane[inert] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 /* Tier 3: Docked Zero-Overlap Reading Legend (Bottom) & Hover Cross-Highlighting */
 .legend-dock {
   overflow: hidden;
   max-height: 0;
   opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
   border-top: 0 solid var(--rule);
   background: var(--bg-bar);
   transition:
     max-height 220ms var(--ease),
     opacity 180ms var(--ease),
-    border-top-width 180ms var(--ease);
+    border-top-width 180ms var(--ease),
+    visibility 0s linear 220ms;
   flex-shrink: 0;
   user-select: none;
   position: relative;
@@ -1716,7 +1730,14 @@ button.tg-select-trigger.is-open .chev {
 .legend-dock.visible {
   max-height: 124px;
   opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
   border-top-width: 1px;
+  transition:
+    max-height 220ms var(--ease),
+    opacity 180ms var(--ease),
+    border-top-width 180ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .legend-dock-inner {
@@ -2259,9 +2280,13 @@ button.tg-select-trigger.is-open .chev {
   font-size: 12px;
   z-index: 520;
   opacity: 0;
+  visibility: hidden;
   transform: translateY(6px);
   pointer-events: none;
-  transition: opacity 180ms var(--ease), transform 180ms var(--ease);
+  transition:
+    opacity 180ms var(--ease),
+    transform 180ms var(--ease),
+    visibility 0s linear 180ms;
   max-width: 440px;
   display: inline-flex;
   align-items: center;
@@ -2270,7 +2295,12 @@ button.tg-select-trigger.is-open .chev {
 
 .toast.visible {
   opacity: 1;
+  visibility: visible;
   transform: translateY(0);
+  transition:
+    opacity 180ms var(--ease),
+    transform 180ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .toast.visible.has-action {
@@ -4150,21 +4180,29 @@ button.active .export-btn-sub {
   flex-shrink: 0;
   width: min(var(--sidebar-w, 300px), max(210px, calc(var(--vw) * 0.48 - 42px)), calc(var(--vw) - 46px));
   opacity: 1;
+  visibility: visible;
   background: var(--bg-bar);
   border-left: 1px solid var(--rule);
   overflow: hidden;
   transition:
     width 220ms var(--ease),
     opacity 180ms var(--ease),
-    border-left-width 180ms var(--ease);
+    border-left-width 180ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .right-sidebar:not(.open) .sidebar-pane {
   width: 0;
   opacity: 0;
+  visibility: hidden;
   border-left-width: 0;
   pointer-events: none;
   overflow: hidden;
+  transition:
+    width 220ms var(--ease),
+    opacity 180ms var(--ease),
+    border-left-width 180ms var(--ease),
+    visibility 0s linear 220ms;
 }
 
 .right-sidebar.is-resizing .sidebar-pane,

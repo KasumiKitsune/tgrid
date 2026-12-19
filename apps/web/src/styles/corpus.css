@@ -141,19 +141,26 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
   width: 100%;
   height: 100%;
   opacity: 1;
+  visibility: visible;
   background: var(--bg-bar);
   border-right: 1px solid var(--rule);
   overflow: hidden;
   transition:
     opacity 180ms var(--ease),
-    border-right-width 180ms var(--ease);
+    border-right-width 180ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .corpus-sidebar:not(.open) .corpus-pane {
   opacity: 0;
+  visibility: hidden;
   border-right-width: 0;
   pointer-events: none;
   overflow: hidden;
+  transition:
+    opacity 180ms var(--ease),
+    border-right-width 180ms var(--ease),
+    visibility 0s linear 220ms;
 }
 
 .corpus-pane-inner {
