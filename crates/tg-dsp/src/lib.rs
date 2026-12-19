@@ -266,8 +266,9 @@ pub fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary
         intensity_track: intensity_track.clone(),
     };
 
-    // Drop our local Arc clone first so `Arc::get_mut` can update in-place with zero PCM copy
-    // when no concurrent reader holds a reference.
+    // Drop our local Arc clone first so `Arc::make_mut` updates in-place when uncontended;
+    // even if a concurrent reader holds a reference, immutable PCM/window buffers are Arc-shared
+    // so cloning `AudioAnalysis` only bumps refcounts with zero PCM heap allocation.
     drop(analysis);
 
     if let Ok(mut guard) = session_store().lock() {

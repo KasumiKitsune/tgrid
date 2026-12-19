@@ -4,14 +4,15 @@ use std::path::Path;
 use tg_core::model::{ContourBox, LinearSeg};
 use tg_dsp::fft::{build_gaussian_window, fft_in_place, pre_emphasis};
 use tg_dsp::{
-    analyze_acoustics_with_config, analyze_pcm_f32, build_palette_lut, compute_intensity_track,
-    compute_session_acoustics, compute_spectrogram_grid, compute_spectrogram_raster_matrix,
-    decode_wav_bytes, extract_formant_poles_from_lpc, load_pcm_session, load_pcm_session_lazy,
-    load_wav_session, lowpass_zero_phase_butterworth_2nd, remove_audio_session,
-    render_spectrogram_rgba, session_compute_contours, session_pcm_window,
-    session_render_spectrogram_rgba, session_render_spectrogram_rgba_packed,
-    session_spec_cache_stats, session_summarize, session_waveform_path, session_zero_crossing,
-    try_fft_in_place, try_ifft_in_place, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
+    analyze_acoustics_with_config, analyze_pcm_f32, analyze_pcm_lazy, build_palette_lut,
+    compute_intensity_track, compute_session_acoustics, compute_spectrogram_grid,
+    compute_spectrogram_raster_matrix, decode_wav_bytes, extract_formant_poles_from_lpc,
+    load_pcm_session, load_pcm_session_lazy, load_wav_session,
+    lowpass_zero_phase_butterworth_2nd, remove_audio_session, render_spectrogram_rgba,
+    session_compute_contours, session_pcm_window, session_render_spectrogram_rgba,
+    session_render_spectrogram_rgba_packed, session_spec_cache_stats, session_summarize,
+    session_waveform_path, session_zero_crossing, try_fft_in_place, try_ifft_in_place,
+    with_session, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
 };
 
 fn synthesize_dialogue_wav_16k(dur_sec: f64) -> Vec<u8> {
@@ -1773,4 +1774,146 @@ fn test_lazy_session_and_packed_spectrogram() {
     assert_eq!(hydrated.pitch_track.len(), hydrated2.pitch_track.len());
 
     assert!(remove_audio_session(lazy.session_id));
+}
+
+#[test]
+fn test_audio_analysis_clone_shares_pcm_and_window_arc_buffers() {
+    let sr = 16_000u32;
+    let n = sr as usize; // 1.0 s
+    let pcm: Vec<f32> = (0..n)
+        .map(|i| (0.4 * (2.0 * PI * 220.0 * (i as f64) / (sr as f64)).sin()) as f32)
+        .collect();
+    let original_pcm_ptr = pcm.as_ptr();
+
+    let analysis =
+        analyze_pcm_lazy(pcm, sr, 0.0, &AcousticConfig::default()).expect("analyze_pcm_lazy");
+    assert_eq!(
+        analysis.raw.as_ptr(),
+        original_pcm_ptr,
+        "analyze_pcm_lazy must move owned Vec<f32> into Arc without reallocating"
+    );
+
+    let cloned = analysis.clone();
+    assert_eq!(
+        analysis.raw.as_ptr(),
+        cloned.raw.as_ptr(),
+        "AudioAnalysis::clone() must share raw PCM buffer via Arc"
+    );
+    assert_eq!(
+        analysis.pre.as_ptr(),
+        cloned.pre.as_ptr(),
+        "AudioAnalysis::clone() must share pre-emphasized PCM buffer via Arc"
+    );
+    assert_eq!(
+        analysis.g_win.as_ptr(),
+        cloned.g_win.as_ptr(),
+        "AudioAnalysis::clone() must share g_win buffer via Arc"
+    );
+    assert_eq!(
+        analysis.g_win_f32.as_ptr(),
+        cloned.g_win_f32.as_ptr(),
+        "AudioAnalysis::clone() must share g_win_f32 buffer via Arc"
+    );
+}
+
+#[test]
+fn test_concurrent_compute_session_acoustics_preserves_pcm_buffer_pointers() {
+    use std::sync::mpsc;
+
+    let sr = 16_000u32;
+    let n = sr as usize; // 1.0 s
+    let pcm: Vec<f32> = (0..n)
+        .map(|i| {
+            let t = (i as f64) / (sr as f64);
+            (0.45 * (2.0 * PI * 190.0 * t).sin() + 0.18 * (2.0 * PI * 570.0 * t).sin()) as f32
+        })
+        .collect();
+    let original_pcm_ptr = pcm.as_ptr();
+
+    let lazy = load_pcm_session_lazy(pcm, sr, 0.0).expect("load lazy session");
+    let sid = lazy.session_id;
+
+    let (raw_before, pre_before, g_win_before, g_win_f32_before) = with_session(sid, |a| {
+        assert!(!a.acoustics_computed);
+        (
+            a.raw.as_ptr() as usize,
+            a.pre.as_ptr() as usize,
+            a.g_win.as_ptr() as usize,
+            a.g_win_f32.as_ptr() as usize,
+        )
+    })
+    .expect("read initial session pointers");
+    assert_eq!(raw_before, original_pcm_ptr as usize);
+
+    let (reader_ready_tx, reader_ready_rx) = mpsc::channel();
+    let (release_reader_tx, release_reader_rx) = mpsc::channel();
+
+    // Hold a cloned Arc<AudioAnalysis> inside `with_session` across the entire
+    // `compute_session_acoustics` write-back so `Arc::make_mut` must clone `AudioAnalysis`.
+    let reader = std::thread::spawn(move || {
+        with_session(sid, |a| {
+            let ptrs = (
+                a.raw.as_ptr() as usize,
+                a.pre.as_ptr() as usize,
+                a.g_win.as_ptr() as usize,
+                a.g_win_f32.as_ptr() as usize,
+            );
+            reader_ready_tx.send(ptrs).expect("signal reader ready");
+            release_reader_rx.recv().expect("wait for release");
+            // Confirm reader's view remains intact after writer's Arc::make_mut.
+            assert_eq!(a.raw.as_ptr() as usize, ptrs.0);
+            assert_eq!(a.pre.as_ptr() as usize, ptrs.1);
+        })
+        .expect("reader with_session");
+    });
+
+    let reader_ptrs = reader_ready_rx.recv().expect("receive reader ptrs");
+    assert_eq!(reader_ptrs, (raw_before, pre_before, g_win_before, g_win_f32_before));
+
+    let hydrated = compute_session_acoustics(sid).expect("compute_session_acoustics");
+    assert!(!hydrated.pitch_track.is_empty());
+    assert!(!hydrated.intensity_track.is_empty());
+
+    release_reader_tx.send(()).expect("release reader");
+    reader.join().expect("join reader thread");
+
+    let (raw_after, pre_after, g_win_after, g_win_f32_after, computed) = with_session(sid, |a| {
+        (
+            a.raw.as_ptr() as usize,
+            a.pre.as_ptr() as usize,
+            a.g_win.as_ptr() as usize,
+            a.g_win_f32.as_ptr() as usize,
+            a.acoustics_computed,
+        )
+    })
+    .expect("read post-hydration session pointers");
+
+    assert!(computed, "acoustics_computed must be true after write-back");
+    assert_eq!(
+        raw_after, raw_before,
+        "raw PCM buffer must not be reallocated during concurrent compute_session_acoustics"
+    );
+    assert_eq!(
+        pre_after, pre_before,
+        "pre PCM buffer must not be reallocated during concurrent compute_session_acoustics"
+    );
+    assert_eq!(
+        g_win_after, g_win_before,
+        "g_win buffer must not be reallocated during concurrent compute_session_acoustics"
+    );
+    assert_eq!(
+        g_win_f32_after, g_win_f32_before,
+        "g_win_f32 buffer must not be reallocated during concurrent compute_session_acoustics"
+    );
+
+    // Idempotent second call returns identical results
+    let hydrated2 = compute_session_acoustics(sid).expect("cached compute_session_acoustics");
+    assert_eq!(hydrated.pitch_track.len(), hydrated2.pitch_track.len());
+    assert_eq!(hydrated.formant_track.len(), hydrated2.formant_track.len());
+    assert_eq!(
+        hydrated.intensity_track.len(),
+        hydrated2.intensity_track.len()
+    );
+
+    assert!(remove_audio_session(sid));
 }
