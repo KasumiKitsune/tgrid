@@ -219,7 +219,6 @@
   /* ==========================================================================
      7. Cursors, Motion, Font Stacks & Layout Metrics
      ========================================================================== */
-=======
   /* Shared Interaction State & Focus-Visible Tokens */
   --focus-ring-color: var(--accent-blue);
   --focus-ring-width: 1.5px;

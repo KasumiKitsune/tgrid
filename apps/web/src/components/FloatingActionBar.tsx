@@ -5401,7 +5401,6 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   className="fb-arch-util-btn"
                   aria-label="快速播放"
                   title="快速播放"
-                  aria-label="快速播放"
                   onClick={quickPlayHandler}
                 >
                   <UiIcon name="play" size={11} />
@@ -5465,7 +5464,6 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     className="fb-arch-util-btn"
                     aria-label="打开右侧属性栏"
                     title="打开右侧属性栏"
-                    aria-label="打开右侧属性栏"
                     onClick={openInspectorSidebar}
                   >
                     <UiIcon name="inspector" size={11} />
@@ -5475,7 +5473,6 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     className="fb-arch-util-btn"
                     aria-label="折叠为极窄迷你条"
                     title="折叠为极窄迷你条"
-                    aria-label="折叠为极窄迷你条"
                     onClick={() => {
                       setOpenPop(null);
                       setCollapsed(true);

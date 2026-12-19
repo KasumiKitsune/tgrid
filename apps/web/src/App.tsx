@@ -194,7 +194,6 @@ import { findSmartTieBarSplit } from './components/useIpaIme';
 import { IpaDock } from './components/IpaDock';
 import { FindReplaceBar } from './components/FindReplaceBar';
 import { StatusBar } from './components/StatusBar';
-import { ModalShell } from './components/ModalShell';
 import {
   UnsavedDialog,
   type UnsavedCorpusDetail,

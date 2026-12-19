@@ -866,7 +866,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             className="icon-btn compact"
             aria-label="关闭"
             title="关闭 (Esc)"
-            aria-label="关闭"
             onClick={() => setOpen(false)}
           >
             <CloseIcon />

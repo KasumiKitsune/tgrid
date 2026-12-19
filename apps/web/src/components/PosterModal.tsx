@@ -844,7 +844,6 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             className="icon-btn compact"
             aria-label="关闭"
             title="关闭 (Esc)"
-            aria-label="关闭"
             onClick={() => setOpen(false)}
           >
             <CloseIcon />
