@@ -107,7 +107,7 @@
   min-width: 68px;
   max-width: 200px;
   height: 27px;
-  padding: 0 var(--space-2) 0 var(--space-2);
+  padding: 0 var(--space-2) 0 0;
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
@@ -144,7 +144,36 @@
   z-index: var(--z-focus);
 }
 
-.tab-item:focus-visible {
+.tab-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px 0 9px;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+  text-align: left;
+  cursor: pointer;
+  transform: none;
+}
+
+.tab-trigger:hover:not(:disabled),
+.tab-trigger:active:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  color: inherit;
+  transform: none;
+  z-index: auto;
+}
+
+.tab-trigger:focus-visible,
+.tab-close-btn:focus-visible {
   outline: 1.5px solid var(--accent-blue);
   outline-offset: -2px;
   z-index: var(--z-focus-top);

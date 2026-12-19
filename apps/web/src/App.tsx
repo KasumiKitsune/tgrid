@@ -11026,6 +11026,7 @@ export function App() {
           onNewTab={handleNewTab}
           onSwitchTab={handleSwitchTab}
           onRequestCloseTab={requestCloseTab}
+          unsavedDialogOpen={Boolean(unsavedDialog)}
           ctxTargetTabId={tabCtxMenu?.kind === 'tab' ? tabCtxMenu.tabId : null}
           onTabContextMenu={handleTabContextMenu}
           onTabStripBlankContextMenu={handleTabStripBlankContextMenu}
@@ -11045,7 +11046,12 @@ export function App() {
         />
       </RibbonContextProvider>
 
-      <div className="workspace-body">
+      <div
+        id="workspace-tabpanel"
+        className="workspace-body"
+        role="tabpanel"
+        aria-labelledby={activeTabId ? `doc-tab-${activeTabId}` : undefined}
+      >
         {activeCorpus && (
           <CorpusSidebar
             corpus={activeCorpus}
