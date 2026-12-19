@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from './Checkbox';
 import type {
   CollectionItem,
   ParseOptions,
@@ -654,12 +655,10 @@ export const OpenRepairModal: React.FC<OpenRepairModalProps> = ({
                       onClick={() => setSelectedIssueId(issue.id)}
                     >
                       <div className="repair-issue-top">
-                        <input
-                          type="checkbox"
-                          className="repair-checkbox"
+                        <Checkbox
                           checked={checked}
                           disabled={disabledAll || !onReparse || mandatory}
-                          aria-label={issue.summary}
+                          ariaLabel={issue.summary}
                           title={
                             mandatory
                               ? '基础兼容读取项（必需）'
@@ -667,7 +666,7 @@ export const OpenRepairModal: React.FC<OpenRepairModalProps> = ({
                                 ? '取消勾选以跳过此修复项'
                                 : '勾选以应用此修复项'
                           }
-                          onClick={(e) => e.stopPropagation()}
+                          stopPropagation
                           onChange={() => handleToggleIssue(issue)}
                         />
                         <span className={`repair-chip ${sevMeta.chipClass}`}>
@@ -825,7 +824,7 @@ export const OpenRepairModal: React.FC<OpenRepairModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="repair-modal-foot">
+        <div className="modal-foot">
           <div className="repair-foot-left">
             <button
               type="button"
@@ -1041,7 +1040,7 @@ export const UnrecoverableFileModal: React.FC<UnrecoverableFileModalProps> = ({
           </ul>
         </div>
 
-        <div className="unsaved-modal-foot">
+        <div className="modal-foot">
           <button type="button" onClick={handleCopyError}>
             <UiIcon name={copied ? 'check' : 'copy'} size={13} />
             <span>{copied ? '已复制错误详情' : '复制错误详情'}</span>

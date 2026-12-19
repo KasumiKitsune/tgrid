@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RangeSlider } from './RangeSlider';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import { decodeTrigraphGlossSync, primeTrigraphString } from '../layout/richText';
 import { isComposingEvent } from '../shortcuts/registry';
@@ -649,19 +650,18 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
               </div>
 
               <div className="split-equal-range-wrap">
-                <input
+                <RangeSlider
                   ref={sliderRef}
                   id="split-equal-range"
-                  type="range"
-                  className="split-equal-range"
+                  tone="ink"
                   min={MIN_SEGMENTS}
                   max={MAX_SEGMENTS}
                   step={1}
                   value={count}
-                  aria-label="等分段数"
-                  aria-valuetext={`${count} 段，每段约 ${formatDuration(segDur)}`}
-                  style={{ '--split-pct': `${progressPct}%` } as React.CSSProperties}
-                  onChange={(e) => setCount(clampSegments(Number(e.target.value)))}
+                  progressPct={progressPct}
+                  ariaLabel="等分段数"
+                  ariaValueText={`${count} 段，每段约 ${formatDuration(segDur)}`}
+                  onChange={(val) => setCount(clampSegments(val))}
                 />
                 <div className="split-equal-range-ticks" aria-hidden="true">
                   <span>2</span>
@@ -805,7 +805,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
           ) : null}
         </div>
 
-        <div className="unsaved-modal-foot split-equal-foot">
+        <div className="modal-foot split-equal-foot">
           <span className="split-equal-foot-hint">
             {isReadOnly
               ? '只读模式下不可切分 · Esc 关闭'

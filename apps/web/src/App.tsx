@@ -178,6 +178,7 @@ import {
   formatCorpusRecoveryAnnouncement
 } from './components/CorpusRecoveryBanner';
 import { CloseIcon, UiIcon } from './components/Icons';
+import { ModalShell } from './components/ModalShell';
 import {
   ScoreStage,
   type ScoreStageHandle,
@@ -10541,18 +10542,6 @@ export function App() {
           setTabCtxMenu(null);
           return;
         }
-        if (corpusConflictModalRef.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          setCorpusConflictModal(null);
-          return;
-        }
-        if (corpusConfirmModalRef.current) {
-          e.preventDefault();
-          e.stopPropagation();
-          setCorpusConfirmModal(null);
-          return;
-        }
         if (
           document.querySelector(
             'dialog[open], .modal-backdrop.open, .context-menu.open, .tg-select-menu, .ipa-popover.visible'
@@ -11036,6 +11025,7 @@ export function App() {
           onNewTab={handleNewTab}
           onSwitchTab={handleSwitchTab}
           onRequestCloseTab={requestCloseTab}
+          unsavedDialogOpen={Boolean(unsavedDialog)}
           ctxTargetTabId={tabCtxMenu?.kind === 'tab' ? tabCtxMenu.tabId : null}
           onTabContextMenu={handleTabContextMenu}
           onTabStripBlankContextMenu={handleTabStripBlankContextMenu}
@@ -11055,7 +11045,12 @@ export function App() {
         />
       </RibbonContextProvider>
 
-      <div className="workspace-body">
+      <div
+        id="workspace-tabpanel"
+        className="workspace-body"
+        role="tabpanel"
+        aria-labelledby={activeTabId ? `doc-tab-${activeTabId}` : undefined}
+      >
         {activeCorpus && (
           <CorpusSidebar
             corpus={activeCorpus}
@@ -11481,16 +11476,16 @@ export function App() {
       )}
 
       {corpusConflictModal && (
-        <div
-          className="modal-backdrop open"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="corpus-conflict-title"
-          onClick={(e) => {
-            if (!corpusConflictBusy && e.target === e.currentTarget) {
+        <ModalShell
+          open
+          onClose={() => {
+            if (!corpusConflictBusy) {
               setCorpusConflictModal(null);
             }
           }}
+          ariaLabelledBy="corpus-conflict-title"
+          closeOnBackdropClick={!corpusConflictBusy}
+          closeOnEscape={!corpusConflictBusy}
         >
           <div className="modal-card corpus-confirm-modal-card">
             <div className="modal-head">
@@ -11515,7 +11510,7 @@ export function App() {
               </p>
               <div className="corpus-confirm-detail">{corpusConflictModal.tgRelPath}</div>
             </div>
-            <div className="unsaved-modal-foot">
+            <div className="modal-foot">
               <button
                 type="button"
                 disabled={corpusConflictBusy}
@@ -11550,20 +11545,20 @@ export function App() {
               </div>
             </div>
           </div>
-        </div>
+        </ModalShell>
       )}
 
       {corpusConfirmModal && (
-        <div
-          className="modal-backdrop open"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="corpus-confirm-title"
-          onClick={(e) => {
-            if (!corpusConfirmBusy && e.target === e.currentTarget) {
+        <ModalShell
+          open
+          onClose={() => {
+            if (!corpusConfirmBusy) {
               setCorpusConfirmModal(null);
             }
           }}
+          ariaLabelledBy="corpus-confirm-title"
+          closeOnBackdropClick={!corpusConfirmBusy}
+          closeOnEscape={!corpusConfirmBusy}
         >
           <div className="modal-card corpus-confirm-modal-card">
             <div className="modal-head">
@@ -11588,7 +11583,7 @@ export function App() {
                 <div className="corpus-confirm-detail">{corpusConfirmModal.detail}</div>
               )}
             </div>
-            <div className="unsaved-modal-foot">
+            <div className="modal-foot">
               <button
                 type="button"
                 disabled={corpusConfirmBusy}
@@ -11615,7 +11610,7 @@ export function App() {
               </div>
             </div>
           </div>
-        </div>
+        </ModalShell>
       )}
 
       {repairModal && (

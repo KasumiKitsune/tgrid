@@ -1,3 +1,5 @@
+@layer reset, base, components, states, utilities;
+
 @font-face {
   font-family: "TGrid IPA Sans";
   src: url("../assets/fonts/tgrid-ipa-sans.woff2") format("woff2");
@@ -15,27 +17,216 @@
 }
 
 :root {
+  /* ==========================================================================
+     1. Archival Paper & Ink Surfaces, Text, and Rules
+     ========================================================================== */
   --bg-desk: #EAE7E0;
   --bg-bar: #FAF9F6;
+  --bg-bar-subtle: #F4F2EC;
   --bg-sheet: #FFFFFF;
   --bg-subtle: #F2F0EA;
   --bg-hover: #ECE9E1;
+  --bg-elevated: #E6E3DA;
   --bg-active: #E0DDD4;
+
+  --ink-strong: #000000;
   --ink: #141413;
+  --ink-soft: #2C2B28;
+  --ink-secondary: #4A4842;
   --ink-muted: #57544D;
-  --ink-faint: #767269;
+  --ink-faint: #68655D;
+
+  --rule-subtle: #DFDCD3;
   --rule: #D3CFC5;
-  --rule-hover: #8C887F;
+  --rule-strong: #C6C2B8;
+  --rule-muted: #A8A49B;
+  --rule-control: #858177;
+  --rule-hover: #68655D;
+
+  /* ==========================================================================
+     2. Semantic & Interactive Accent Palette
+     ========================================================================== */
+  /* Blue (Primary Interactive) */
   --accent-blue: #1D4ED8;
+  --accent-blue-vivid: #2563EB;
+  --accent-blue-hover: #1E40AF;
+  --accent-blue-deep: #1E3A8A;
   --accent-blue-soft: #EEF3FF;
+  --accent-blue-tint: #E1EBFF;
+  --accent-blue-tint-strong: #D4E2FF;
+  --accent-blue-border-soft: #BFDBFE;
+  --accent-blue-border: #2563EB;
+
+  /* Green (Resolved / Success / Corpus Done) */
+  --accent-green: #15803D;
+  --accent-green-deep: #166534;
+  --accent-green-soft: #ECFDF3;
+  --accent-green-border: #86EFAC;
+
+  /* Red (Destructive / Error / Alert) */
   --accent-red: #B91C1C;
+  --accent-red-deep: #991B1B;
   --accent-red-soft: #FEF2F2;
+  --accent-red-tint: #FEE2E2;
+  --accent-red-border-soft: #FECACA;
+  --accent-red-border: #FCA5A5;
+
+  /* Amber (Warning / Boundary / Recovery) */
   --accent-amber: #B45309;
+  --accent-amber-vivid: #D97706;
+  --accent-amber-deep: #92400E;
+  --accent-amber-dark: #78350F;
   --accent-amber-soft: #FEF3C7;
-  --focus-ring-width: 1.5px;
+  --accent-amber-tint: #FFFBEB;
+  --accent-amber-border-soft: #FDE68A;
+  --accent-amber-border: #FCD34D;
+  --accent-amber-border-strong: #F59E0B;
+
+  /* Object & Category Accents (Floating Bar, Inspector, Ribbon, Style Panel) */
+  --accent-indigo: #4F46E5;
+  --accent-indigo-soft: #EEF2FF;
+  --accent-indigo-tint: #E0E7FF;
+  --accent-indigo-border: #C7D2FE;
+
+  --accent-violet: #6D28D9;
+  --accent-violet-deep: #5B21B6;
+  --accent-violet-soft: #F5F3FF;
+  --accent-violet-border: #C4B5FD;
+
+  --accent-teal: #0F766E;
+  --accent-teal-deep: #115E59;
+  --accent-teal-soft: #F0FDFA;
+  --accent-teal-tint: #CCFBF1;
+  --accent-teal-border: #99F6E4;
+
+  --accent-slate: #475569;
+  --accent-slate-soft: #F1F5F9;
+  --accent-slate-tint: #E2E8F0;
+  --accent-slate-border: #CBD5E1;
+
+  /* ===================================================================
+     3. Translucent Elevation, Focus Rings & Overlays
+     ========================================================================== */
+  --ink-alpha-0: rgba(20, 20, 19, 0);
+  --ink-alpha-06: rgba(20, 20, 19, 0.06);
+  --ink-alpha-08: rgba(20, 20, 19, 0.08);
+  --ink-alpha-12: rgba(20, 20, 19, 0.12);
+  --ink-alpha-16: rgba(20, 20, 19, 0.16);
+  --ink-alpha-24: rgba(20, 20, 19, 0.24);
+  --ink-alpha-36: rgba(20, 20, 19, 0.36);
+  --ink-alpha-45: rgba(20, 20, 19, 0.45);
+
+  --paper-alpha-0: rgba(250, 249, 246, 0);
+  --paper-alpha-12: rgba(250, 249, 246, 0.12);
+  --paper-alpha-30: rgba(250, 249, 246, 0.3);
+  --paper-alpha-45: rgba(250, 249, 246, 0.45);
+  --paper-alpha-85: rgba(250, 249, 246, 0.85);
+  --paper-alpha-92: rgba(250, 249, 246, 0.92);
+
+  --sheet-alpha-22: rgba(255, 255, 255, 0.22);
+  --sheet-alpha-72: rgba(255, 255, 255, 0.72);
+  --sheet-alpha-85: rgba(255, 255, 255, 0.85);
+
+  --rule-alpha-42: rgba(194, 190, 180, 0.42);
+  --rule-alpha-75: rgba(211, 207, 197, 0.75);
+
+  --blue-alpha-0: rgba(29, 78, 216, 0);
+  --blue-alpha-08: rgba(29, 78, 216, 0.08);
+  --blue-alpha-14: rgba(29, 78, 216, 0.14);
+  --blue-alpha-25: rgba(29, 78, 216, 0.25);
+  --blue-alpha-35: rgba(29, 78, 216, 0.35);
+  --blue-alpha-50: rgba(29, 78, 216, 0.5);
+  --blue-soft-alpha-72: rgba(238, 243, 255, 0.72);
+  --blue-soft-alpha-94: rgba(238, 243, 255, 0.94);
+
+  --red-alpha-10: rgba(185, 28, 28, 0.1);
+  --red-alpha-35: rgba(185, 28, 28, 0.35);
+  --red-alpha-45: rgba(185, 28, 28, 0.45);
+
+  --amber-alpha-10: rgba(180, 83, 9, 0.1);
+  --amber-alpha-16: rgba(180, 83, 9, 0.16);
+  --amber-alpha-32: rgba(217, 119, 6, 0.32);
+  --amber-alpha-42: rgba(180, 83, 9, 0.42);
+
+  --indigo-alpha-08: rgba(79, 70, 229, 0.08);
+  --indigo-alpha-14: rgba(79, 70, 229, 0.14);
+
+  --violet-alpha-08: rgba(109, 40, 217, 0.08);
+  --violet-alpha-25: rgba(109, 40, 217, 0.25);
+
+  --teal-alpha-08: rgba(13, 148, 136, 0.08);
+  --teal-alpha-14: rgba(13, 148, 136, 0.14);
+
+  --slate-alpha-08: rgba(71, 85, 105, 0.08);
+  --slate-alpha-14: rgba(71, 85, 105, 0.14);
+  --slate-alpha-22: rgba(71, 85, 105, 0.22);
+
+  /* ==========================================================================
+     4. Layered Z-Index Scale
+     ========================================================================== */
+  --z-base: 0;
+  --z-raised: 1;
+  --z-active: 2;
+  --z-focus: 3;
+  --z-focus-top: 4;
+  --z-overlay-local: 12;
+  --z-rail: 25;
+  --z-resizer: 30;
+  --z-chrome: 40;
+  --z-sidebar: 50;
+  --z-topbar: 60;
+  --z-ribbon: 64;
+  --z-dock: 90;
+  --z-floating: 150;
+  --z-floating-active: 180;
+  --z-dropdown: 250;
+  --z-modal: 400;
+  --z-select: 450;
+  --z-context-menu: 460;
+  --z-context-submenu: 465;
+  --z-popover: 480;
+  --z-drop-overlay: 500;
+  --z-toast: 520;
+  --z-tooltip: 600;
+
+  /* ==========================================================================
+     5. Discrete Typography Scale (Integer px, Zero Sub-Pixel)
+     ========================================================================== */
+  --text-2xs: 9px;
+  --text-xs: 10px;
+  --text-sm: 11px;
+  --text-base: 12px;
+  --text-md: 13px;
+  --text-lg: 14px;
+  --text-xl: 16px;
+
+  /* ==========================================================================
+     6. 4px-Based Spacing Scale
+     ========================================================================== */
+  --space-0: 0px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 28px;
+  --space-8: 32px;
+  --space-9: 36px;
+  --space-10: 40px;
+  --space-hairline: 1px;
+
+  /* ==========================================================================
+     7. Cursors, Motion, Font Stacks & Layout Metrics
+     ========================================================================== */
+  /* Shared Interaction State & Focus-Visible Tokens */
   --focus-ring-color: var(--accent-blue);
+  --focus-ring-width: 1.5px;
   --focus-ring-offset: -1.5px;
+  --focus-ring-offset-inset: -1.5px;
   --focus-ring-offset-outer: 2px;
+  --active-tint: var(--bg-active);
+  --disabled-opacity: 0.42;
   --cursor-time-ibeam: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cg fill='%23FFFFFF'%3E%3Crect x='9' y='2' width='7' height='3'/%3E%3Crect x='9' y='20' width='7' height='3'/%3E%3Crect x='11' y='4' width='3' height='7'/%3E%3Crect x='11' y='14' width='3' height='7'/%3E%3Crect x='7' y='11' width='4' height='3'/%3E%3Crect x='14' y='11' width='4' height='3'/%3E%3C/g%3E%3Cg fill='%23141413'%3E%3Crect x='10' y='3' width='5' height='1'/%3E%3Crect x='10' y='21' width='5' height='1'/%3E%3Crect x='12' y='4' width='1' height='7'/%3E%3Crect x='12' y='14' width='1' height='7'/%3E%3Crect x='8' y='12' width='3' height='1'/%3E%3Crect x='14' y='12' width='3' height='1'/%3E%3C/g%3E%3C/svg%3E") 12 12, text;
   --cursor-interval-slide: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M4 2.5 L4 16.2 L7.4 12.9 L9.8 17.6 L11.7 16.6 L9.3 11.9 L13.8 11.9 Z' fill='%23FFFFFF' stroke='%23FFFFFF' stroke-width='2.4' stroke-linejoin='miter' stroke-miterlimit='4'/%3E%3Cpath d='M11.6 19.5 L15.2 16.2 L15.2 18.2 L18.8 18.2 L18.8 16.2 L22.4 19.5 L18.8 22.8 L18.8 20.8 L15.2 20.8 L15.2 22.8 Z' fill='%23FFFFFF' stroke='%23FFFFFF' stroke-width='2' stroke-linejoin='miter'/%3E%3Cpath d='M4 2.5 L4 16.2 L7.4 12.9 L9.8 17.6 L11.7 16.6 L9.3 11.9 L13.8 11.9 Z' fill='%23141413'/%3E%3Cpath d='M12.3 19.5 L15.2 17 L15.2 18.7 L18.8 18.7 L18.8 17 L21.7 19.5 L18.8 22 L18.8 20.3 L15.2 20.3 L15.2 22 Z' fill='%231D4ED8'/%3E%3C/svg%3E") 4 3, pointer;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -46,79 +237,81 @@
   --vw: calc(100vw / var(--ui-scale, 1));
   --vh: calc(100vh / var(--ui-scale, 1));
   --tg-chrome-top-h: 32px;
-  --tg-chrome-bottom-h: 25px;
+  --tg-chrome-bottom-h: 28px;
   --modal-avail-h: calc(var(--vh) - var(--tg-chrome-top-h) - var(--tg-chrome-bottom-h));
 }
 
-* {
-  box-sizing: border-box;
-  border-radius: 0 !important;
-}
+@layer reset {
+  * {
+    box-sizing: border-box;
+    border-radius: 0;
+  }
 
-.focus-ring:focus:not(:focus-visible) {
-  outline: none;
-}
+  .focus-ring:focus:not(:focus-visible) {
+    outline: none;
+  }
 
-.focus-ring:focus-visible {
-  outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: var(--focus-ring-offset);
-}
+  .focus-ring:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
+  }
 
-::selection {
-  background: #141413;
-  color: #FAF9F6;
-}
+  ::selection {
+    background: var(--ink);
+    color: var(--bg-bar);
+  }
 
-html, body, #root {
-  margin: 0;
-  padding: 0;
-  height: 100%;
-  width: 100%;
-  background: var(--bg-desk);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.4;
-  -webkit-font-smoothing: antialiased;
-  overflow: hidden;
-  overscroll-behavior: none;
-  user-select: none;
-  -webkit-user-select: none;
-}
+  html, body, #root {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    background: var(--bg-desk);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-md);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
 
-input,
-textarea,
-[contenteditable="true"],
-.selectable {
-  user-select: text;
-  -webkit-user-select: text;
-}
+  input,
+  textarea,
+  [contenteditable="true"],
+  .selectable {
+    user-select: text;
+    -webkit-user-select: text;
+  }
 
-img,
-svg,
-a,
-button {
-  -webkit-user-drag: none;
-}
+  img,
+  svg,
+  a,
+  button {
+    -webkit-user-drag: none;
+  }
 
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-::-webkit-scrollbar-track {
-  background: var(--bg-desk);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--rule-hover);
-  border-radius: 0;
-  transition: background-color 0.16s var(--ease);
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--ink-muted);
-}
-::-webkit-scrollbar-thumb:active {
-  background: var(--ink);
-}
-::-webkit-scrollbar-corner {
-  background: var(--bg-desk);
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--bg-desk);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--rule-hover);
+    border-radius: 0;
+    transition: background-color 0.16s var(--ease);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink-muted);
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background: var(--ink);
+  }
+  ::-webkit-scrollbar-corner {
+    background: var(--bg-desk);
+  }
 }

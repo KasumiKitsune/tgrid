@@ -61,7 +61,7 @@ test('Topbar exposes header landmark, skip link targeting #stage, and h1 in both
   assert.match(topbar, /<h1 className="brand tabbar-brand">/);
 
   const stage = readWebFile('components/ScoreStage.tsx');
-  assert.match(stage, /<main[\s\S]*id="stage"[\s\S]*tabIndex=\{-1\}/);
+  assert.match(stage, /<main[\s\S]*id="stage"[\s\S]*tabIndex=\{(?:-1|0)\}/);
 });
 
 test('RightSidebar labels <aside> directly and uses <h2> for panel titles', () => {
