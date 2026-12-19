@@ -84,7 +84,7 @@ import {
   matchesShortcut,
   normalizeKeyCombo
 } from '../shortcuts/registry';
-import { rgbaToPngDataUrl } from '../render/exporter';
+import { loadScoreStageSpectrogramBands } from '../render/spectrogramLoader';
 import {
   clampCanvasScale,
   getElementRectScale,
@@ -3845,50 +3845,21 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return Math.abs(ay) - Math.abs(by);
         });
 
-        void (async () => {
-          for (let i = 0; i < missing.length; i++) {
-            if (cancelled) return;
-            const { band, key, bandDpr } = missing[i];
-            const segs = band.linearSegs.map((s) => ({
-              x0: s.x0,
-              x1: s.x1,
-              t0: s.t0,
-              t1: s.t1,
-              collapsed: s.collapsed
-            }));
-            const rgbaRes = await bridge.renderSpectrogramRgba(
-              analysis.sessionId,
-              segs,
-              band.originX,
-              band.bandContentW,
-              band.specH,
-              maxFreq,
-              bandDpr,
-              52,
-              'warm'
-            );
-            if (cancelled) return;
-            const url = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
-            if (url) {
-              if (specCacheRef.current.has(key)) {
-                specCacheRef.current.delete(key);
-              }
-              specCacheRef.current.set(key, url);
-              while (specCacheRef.current.size > cacheLimit) {
-                const oldestKey = specCacheRef.current.keys().next().value;
-                if (oldestKey === undefined) break;
-                specCacheRef.current.delete(oldestKey);
-              }
-              patchBandImage(band.bandIndex, url);
-            }
-            // Yield to UI / 60fps playhead frames between off-screen spectrogram bands
-            if (i + 1 < missing.length) {
-              await new Promise<void>((resolve) =>
-                window.setTimeout(resolve, playingRef.current ? 16 : 0)
-              );
-            }
+        void loadScoreStageSpectrogramBands({
+          missing,
+          sessionId: analysis.sessionId,
+          maxFreq,
+          bridge,
+          specCache: specCacheRef.current,
+          cacheLimit,
+          isCancelled: () => cancelled,
+          isPlaying: () => playingRef.current,
+          patchBandImage
+        }).catch((err) => {
+          if (!cancelled) {
+            console.error('Spectrogram band render failed:', err);
           }
-        })();
+        });
       };
 
       if (scaleOnlyChange) {
