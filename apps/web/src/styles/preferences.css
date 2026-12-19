@@ -3,6 +3,7 @@
    Paper/Ink architectural language · Zero border-radius · Soft blue active states
    ============================================================================ */
 
+@layer components {
 /* Subtle "?" hover/focus tooltip (rendered in body portal to avoid sidebar overflow clipping) */
 .pref-qtip {
   position: relative;
@@ -1215,4 +1216,43 @@
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+.pvc-toggle-card.is-spaced-top {
+  margin-top: 10px;
+}
+
+.pvc-toggle-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.pref-seg.is-engine-full {
+  width: 100%;
+  margin-top: 6px;
+}
+
+.pref-seg.is-flex {
+  flex: 1 1 auto;
+}
+
+.pref-seg.is-w-164 {
+  width: 164px;
+}
+
+.pref-seg.is-w-148 {
+  width: 148px;
+}
+
+.cs-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pvc-svg.is-scale-card {
+  height: 34px;
+}
 }

@@ -709,13 +709,7 @@ export const FindReplaceBar: React.FC = () => {
           aria-label={findBarReplaceMode ? '收起替换栏' : '展开替换栏'}
           onClick={() => openFindBar(!findBarReplaceMode)}
         >
-          <span
-            style={{
-              display: 'inline-flex',
-              transform: findBarReplaceMode ? 'rotate(90deg)' : 'none',
-              transition: 'transform 140ms ease'
-            }}
-          >
+          <span className={`find-replace-chevron${findBarReplaceMode ? ' is-open' : ''}`}>
             <UiIcon name="section-chevron" size={12} />
           </span>
         </button>
@@ -818,7 +812,7 @@ export const FindReplaceBar: React.FC = () => {
       {/* Replace Row */}
       {findBarReplaceMode && (
         <div className="find-replace-row">
-          <span style={{ width: 24, flexShrink: 0 }} aria-hidden="true" />
+          <span className="find-replace-spacer" aria-hidden="true" />
           <div className="find-replace-input-wrap">
             <input
               ref={replaceInputRef}

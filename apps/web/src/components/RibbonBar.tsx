@@ -1813,7 +1813,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 </button>
               </div>
               <div className="ribbon-row">
-                <span style={{ fontSize: 10.5, color: 'var(--ink-faint)', padding: '0 2px' }}>
+                <span className="ribbon-collection-count">
                   共 {collectionTgs.length} 个对象
                 </span>
               </div>

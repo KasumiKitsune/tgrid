@@ -544,8 +544,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
               title={readOnlyKeyTitle}
               className={`ipa-key recent-key ${isCombining(sym) ? 'diacritic' : ''} ${
                 isMicroGlyph(sym) ? 'micro-glyph' : ''
-              }`}
-              style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
+              }${isCanvasWriteBlocked ? ' is-readonly' : ''}`}
               onMouseEnter={() => inspectSymbol(sym)}
               onMouseDown={(e) => handleKeyPress(e, sym)}
             >
@@ -574,8 +573,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
                     title={readOnlyKeyTitle}
                     className={`ipa-key ${cfg.wide ? 'wide' : ''} ${isCombining(cfg.sym) ? 'diacritic' : ''} ${
                       isMicroGlyph(cfg.sym) ? 'micro-glyph' : ''
-                    } ${cfg.tiebar ? 'tiebar' : ''}`}
-                    style={isCanvasWriteBlocked ? { opacity: 0.65, cursor: 'default' } : undefined}
+                    } ${cfg.tiebar ? 'tiebar' : ''}${isCanvasWriteBlocked ? ' is-readonly' : ''}`}
                     onMouseEnter={() => inspectSymbol(cfg.sym)}
                     onMouseDown={(e) => handleKeyPress(e, cfg.sym, cfg.tiebar)}
                   >

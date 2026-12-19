@@ -512,7 +512,7 @@ const LocalPluginMountHost: React.FC<LocalPluginMountHostProps> = ({
             <span className="plugin-settings-card-title">{entry.manifest.name}</span>
             <span className="sidebar-head-badge">v{entry.manifest.version}</span>
           </div>
-          <div style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+          <div className="plugin-settings-desc">
             {entry.manifest.description || '该本地插件已启用，未提供自定义侧边栏界面。'}
           </div>
           <div className="hub-meta-line">
@@ -965,7 +965,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
             )}
 
             {!activeEntry.platformSupported && (
-              <div className="hub-perm-confirm" style={{ margin: '8px 8px 0' }} role="status">
+              <div className="hub-perm-confirm is-inset" role="status">
                 <div className="hub-perm-confirm-title">当前运行环境受限</div>
                 <div>该插件仅支持在受支持的平台环境运行（当前：{capabilities.platform}）。</div>
               </div>
@@ -1386,8 +1386,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
                 <span>工具栏固定状态</span>
                 <button
                   type="button"
-                  className="compact"
-                  style={{ height: 22, background: 'var(--bg-sheet)' }}
+                  className="compact hub-acc-pin-btn"
                   onClick={() => handlePinToggle(entry.id)}
                 >
                   {entry.pinned ? '取消固定' : '固定到工具栏'}
@@ -1448,7 +1447,7 @@ export const PluginsPanel: React.FC<PluginsPanelProps> = ({
         type="file"
         accept=".tgplugin,.zip,.js,.mjs"
         multiple
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => void handleFileInputChange(e)}
       />
 

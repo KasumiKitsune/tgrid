@@ -3,6 +3,7 @@
    Paper / Ink Precision Aesthetic · Zero border-radius · 240–460px safe
    ============================================================================ */
 
+@layer components {
 .plugins-panel {
   display: flex;
   flex-direction: column;
@@ -1083,11 +1084,6 @@
   transition: width 200ms var(--ease);
 }
 
-.job-dock-progress-line.is-indeterminate {
-  width: 38% !important;
-  animation: tgJobSlide 1.3s ease-in-out infinite;
-}
-
 @keyframes tgJobSlide {
   0% { transform: translateX(-100%); }
   100% { transform: translateX(300%); }
@@ -1228,11 +1224,6 @@
   transition: width 180ms var(--ease);
 }
 
-.job-item-fill.is-indeterminate {
-  width: 38% !important;
-  animation: tgJobSlide 1.3s ease-in-out infinite;
-}
-
 .job-item-actions {
   display: flex;
   align-items: center;
@@ -1297,18 +1288,7 @@
 }
 
 /* ================= 240px Narrow Responsive Adaptations ================= */
-.sidebar-pane.is-narrow .hide-narrow {
-  display: none !important;
-}
-
 @container plugins-panel (max-width: 260px) {
-  .hub-filter-btn,
-  .hub-src-tag,
-  .plugin-back-hint,
-  .hub-btn-text-narrow-hide {
-    display: none !important;
-  }
-
   .hub-row {
     padding: var(--space-2) var(--space-2);
     gap: var(--space-1);
@@ -1377,4 +1357,56 @@
 .plugin-modal-mount {
   width: 100%;
   min-width: 0;
+}
+
+.hub-mini-btn.is-dock-ctl {
+  width: 20px;
+  height: 20px;
+}
+
+.job-dock-chevron {
+  font-size: 10px;
+  line-height: 1;
+}
+
+.plugin-settings-desc {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.hub-perm-confirm.is-inset {
+  margin: 8px 8px 0;
+}
+
+.hub-acc-pin-btn {
+  height: 22px;
+  background: var(--bg-sheet);
+}
+}
+
+@layer states {
+  .job-dock-progress-line.is-indeterminate {
+    width: 38%;
+    animation: tgJobSlide 1.3s ease-in-out infinite;
+  }
+
+  .job-item-fill.is-indeterminate {
+    width: 38%;
+    animation: tgJobSlide 1.3s ease-in-out infinite;
+  }
+}
+
+@layer utilities {
+  .sidebar-pane.is-narrow .hide-narrow {
+    display: none;
+  }
+
+  @container plugins-panel (max-width: 260px) {
+    .hub-filter-btn,
+    .hub-src-tag,
+    .plugin-back-hint,
+    .hub-btn-text-narrow-hide {
+      display: none;
+    }
+  }
 }

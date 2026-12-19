@@ -1,3 +1,5 @@
+@layer reset, base, components, states, utilities;
+
 @font-face {
   font-family: "TGrid IPA Sans";
   src: url("../assets/fonts/tgrid-ipa-sans.woff2") format("woff2");
@@ -231,66 +233,68 @@
   --modal-avail-h: calc(var(--vh) - var(--tg-chrome-top-h) - var(--tg-chrome-bottom-h));
 }
 
-* {
-  box-sizing: border-box;
-  border-radius: 0 !important;
-}
+@layer reset {
+  * {
+    box-sizing: border-box;
+    border-radius: 0;
+  }
 
-::selection {
-  background: var(--ink);
-  color: var(--bg-bar);
-}
+  ::selection {
+    background: var(--ink);
+    color: var(--bg-bar);
+  }
 
-html, body, #root {
-  margin: 0;
-  padding: 0;
-  height: 100%;
-  width: 100%;
-  background: var(--bg-desk);
-  color: var(--ink);
-  font-family: var(--font-sans);
-  font-size: var(--text-md);
-  line-height: 1.4;
-  -webkit-font-smoothing: antialiased;
-  overflow: hidden;
-  overscroll-behavior: none;
-  user-select: none;
-  -webkit-user-select: none;
-}
+  html, body, #root {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    background: var(--bg-desk);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-md);
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
 
-input,
-textarea,
-[contenteditable="true"],
-.selectable {
-  user-select: text;
-  -webkit-user-select: text;
-}
+  input,
+  textarea,
+  [contenteditable="true"],
+  .selectable {
+    user-select: text;
+    -webkit-user-select: text;
+  }
 
-img,
-svg,
-a,
-button {
-  -webkit-user-drag: none;
-}
+  img,
+  svg,
+  a,
+  button {
+    -webkit-user-drag: none;
+  }
 
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-::-webkit-scrollbar-track {
-  background: var(--bg-desk);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--rule-hover);
-  border-radius: 0;
-  transition: background-color 0.16s var(--ease);
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--ink-muted);
-}
-::-webkit-scrollbar-thumb:active {
-  background: var(--ink);
-}
-::-webkit-scrollbar-corner {
-  background: var(--bg-desk);
+  ::-webkit-scrollbar {
+    width: 7px;
+    height: 7px;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--bg-desk);
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--rule-hover);
+    border-radius: 0;
+    transition: background-color 0.16s var(--ease);
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink-muted);
+  }
+  ::-webkit-scrollbar-thumb:active {
+    background: var(--ink);
+  }
+  ::-webkit-scrollbar-corner {
+    background: var(--bg-desk);
+  }
 }

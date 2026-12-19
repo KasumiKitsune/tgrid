@@ -4,6 +4,7 @@
    Left 3px semantic accent bar · 24px status header + 34px frameless action row
    ============================================================================ */
 
+@layer components {
 .fb-arch-host {
   position: absolute;
   z-index: var(--z-floating);
@@ -39,10 +40,6 @@
   z-index: var(--z-floating-active);
 }
 
-.fb-arch-host.is-dragging {
-  transition: none !important;
-  z-index: var(--z-floating-active);
-}
 
 /* Object Semantic Accent Tokens (aligned with Ribbon & Inspector) */
 .fb-obj-interval {
@@ -1135,7 +1132,6 @@ button.prefs-fb-density-card.is-active .prefs-fb-density-card-name {
   display: inline-block;
   width: 12px;
   height: 12px;
-  border-radius: 50%;
   border: 1.5px solid var(--ink-muted);
   box-sizing: border-box;
   flex-shrink: 0;
@@ -1385,13 +1381,7 @@ button.fb-style-more-btn.is-active:active:not(:disabled) {
   background: var(--accent-blue-tint-strong);
 }
 
-/* Format Brush Active Canvas Cursor & Top Lightweight Status Banner */
-.stage.is-style-brush,
-svg.is-style-brush,
-svg.is-style-brush [data-role] {
-  cursor: crosshair !important;
-}
-
+/* Format Brush Top Lightweight Status Banner */
 .fb-brush-banner {
   position: absolute;
   top: 8px;
@@ -1466,4 +1456,142 @@ button.fb-brush-banner-btn.is-exit {
 button.fb-brush-banner-btn.is-exit:hover {
   background: var(--bg-elevated);
   border-color: var(--ink-muted);
+}
+
+.fb-arch-pop-title.is-regular {
+  font-weight: 400;
+}
+
+/* CustomizePanel semantic layout & control classes */
+.cust-scroll-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cust-scroll-body.is-embedded {
+  padding: 14px 18px 16px;
+  gap: 12px;
+}
+
+.sb-readonly-banner.is-flush,
+.sb-hint.is-flush {
+  margin: 0;
+}
+
+.cust-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cust-section-row.is-wrap {
+  flex-wrap: wrap;
+}
+
+.cust-section-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cust-mini-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+.cust-mini-btn.is-wide {
+  padding: 0 8px;
+}
+
+.cust-mini-btn.is-muted {
+  padding: 0 5px;
+  color: var(--ink-muted);
+}
+
+.cust-search-bar {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--bg-subtle);
+  flex-shrink: 0;
+}
+
+.cust-search-bar.is-embedded {
+  padding: 10px 18px;
+}
+
+.cust-key-list-scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 10px 12px;
+}
+
+.cust-key-list-scroll.is-embedded {
+  padding: 12px 18px;
+}
+
+.sb-hint.cust-empty-hint {
+  text-align: center;
+  padding: 16px 0;
+}
+
+.cust-key-group-head {
+  padding: 5px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--ink-muted);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--rule);
+}
+
+.cust-key-warn {
+  font-size: 10px;
+  color: var(--accent-amber);
+  margin-left: 4px;
+}
+
+.cust-key-controls.is-fixed-keys {
+  gap: 3px;
+}
+
+.kbd.is-fixed-key {
+  opacity: 0.78;
+}
+
+.cust-conflict-banner.is-inline {
+  border-left: none;
+  border-right: none;
+  border-top: none;
+}
+
+.cust-conflict-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+}
+
+@layer states {
+  .fb-arch-host.is-dragging {
+    transition: none;
+    z-index: 235;
+  }
+
+  .stage.is-style-brush,
+  svg.is-style-brush,
+  svg.is-style-brush [data-role] {
+    cursor: crosshair;
+  }
 }

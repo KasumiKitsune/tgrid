@@ -422,8 +422,7 @@ export const PreferencesModal: React.FC = () => {
         onToggleMicroLoupe={setShowMicroLoupe}
       />
       <div
-        className={`pvc-toggle-card ${autoSwitchContextualRibbon ? 'is-on' : ''}`}
-        style={{ marginTop: 10 }}
+        className={`pvc-toggle-card is-spaced-top ${autoSwitchContextualRibbon ? 'is-on' : ''}`}
       >
         <div className="pvc-toggle-foot">
           <ToggleSwitch
@@ -472,12 +471,11 @@ export const PreferencesModal: React.FC = () => {
 
         <div className="pvc-toggle-card is-on">
           <div className="pvc-toggle-foot">
-            <span style={{ fontSize: 12.5, fontWeight: 500, color: 'var(--ink)' }}>
+            <span className="pvc-toggle-label">
               声学辅助引擎
             </span>
             <div
-              className="pref-seg"
-              style={{ width: '100%', marginTop: 6 }}
+              className="pref-seg is-engine-full"
               role="group"
               aria-label="声学辅助引擎"
             >
@@ -506,8 +504,7 @@ export const PreferencesModal: React.FC = () => {
         </div>
 
         <div
-          className={`pvc-toggle-card ${smartAcousticSnap ? 'is-on' : ''}`}
-          style={{ marginTop: 10 }}
+          className={`pvc-toggle-card is-spaced-top ${smartAcousticSnap ? 'is-on' : ''}`}
         >
           <div className="pvc-toggle-foot">
             <ToggleSwitch
@@ -544,7 +541,7 @@ export const PreferencesModal: React.FC = () => {
       <HistoryLimitTimelineBar value={historyLimit} />
 
       <div className="prefs-hist-row">
-        <div className="pref-seg" style={{ flex: '1 1 auto' }} role="group" aria-label="操作历史上限预设">
+        <div className="pref-seg is-flex" role="group" aria-label="操作历史上限预设">
           {([20, 50, 100, 200] as const).map((preset) => (
             <button
               key={preset}

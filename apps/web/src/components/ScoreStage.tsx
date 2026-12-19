@@ -11864,15 +11864,6 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       <div
         ref={stageWrapRef}
         className="stage-inner-wrap"
-        style={{
-          flex: '1 1 auto',
-          minWidth: 0,
-          minHeight: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          position: 'relative',
-          overflow: 'hidden'
-        }}
       >
         {topBanner}
         {vadBanner && (
@@ -11902,14 +11893,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 return (
                   <button
                     type="button"
-                    className="vad-stage-banner-btn"
-                    style={{
-                      background: '#2563EB',
-                      borderColor: '#1D4ED8',
-                      color: '#FFFFFF',
-                      fontWeight: 600,
-                      opacity: applyDisabled ? 0.5 : 1
-                    }}
+                    className="vad-stage-banner-btn vad-stage-banner-btn-apply"
                     disabled={applyDisabled}
                     title={
                       vadBanner.writeLockedReason

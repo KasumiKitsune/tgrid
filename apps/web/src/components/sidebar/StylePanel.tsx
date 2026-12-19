@@ -407,8 +407,7 @@ export const StylePanel: React.FC = () => {
           </div>
           <button
             type="button"
-            className="sp-action-btn"
-            style={{ maxWidth: 204, marginTop: 4 }}
+            className="sp-action-btn is-empty-cta"
             onClick={() => setActiveTab('theme')}
           >
             <span>主题与自动着色规则</span>
@@ -758,7 +757,7 @@ export const StylePanel: React.FC = () => {
                       })
                     }
                   >
-                    <span style={{ fontWeight: 700 }}>B</span>
+                    <span className="sp-fmt-bold-glyph">B</span>
                     <span>加粗</span>
                   </button>
                   <button
@@ -771,7 +770,7 @@ export const StylePanel: React.FC = () => {
                       })
                     }
                   >
-                    <span style={{ fontStyle: 'italic', fontFamily: 'Georgia, serif' }}>I</span>
+                    <span className="sp-fmt-italic-glyph">I</span>
                     <span>斜体</span>
                   </button>
                 </div>
@@ -1138,7 +1137,7 @@ export const StylePanel: React.FC = () => {
                       })
                     }
                   >
-                    <span style={{ fontWeight: 700 }}>B</span>
+                    <span className="sp-fmt-bold-glyph">B</span>
                     <span>加粗</span>
                   </button>
                 </div>
@@ -1529,40 +1528,15 @@ export const StylePanel: React.FC = () => {
             <div
               role="group"
               aria-label="确认清空全文档样式"
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 6,
-                padding: '4px 8px',
-                minHeight: 28,
-                border: '1px solid #FCA5A5',
-                background: 'var(--accent-red-soft)'
-              }}
+              className="sp-clear-confirm-bar"
             >
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: 'var(--accent-red)',
-                  whiteSpace: 'nowrap'
-                }}
-              >
+              <span className="sp-clear-confirm-label">
                 确认清空？
               </span>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+              <div className="sp-clear-confirm-actions">
                 <button
                   type="button"
-                  className="sp-action-btn"
-                  style={{
-                    width: 'auto',
-                    minHeight: 22,
-                    padding: '2px 8px',
-                    fontSize: 11,
-                    background: 'var(--accent-red)',
-                    borderColor: 'var(--accent-red)',
-                    color: '#FFFFFF'
-                  }}
+                  className="sp-action-btn is-confirm-danger"
                   onClick={() => {
                     setConfirmClearAll(false);
                     clearAllDocumentStyles();
@@ -1573,14 +1547,7 @@ export const StylePanel: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  className="sp-action-btn is-subtle"
-                  style={{
-                    width: 'auto',
-                    minHeight: 22,
-                    padding: '2px 8px',
-                    fontSize: 11,
-                    background: 'var(--bg-sheet)'
-                  }}
+                  className="sp-action-btn is-subtle is-confirm-cancel"
                   onClick={() => setConfirmClearAll(false)}
                 >
                   取消
@@ -1726,23 +1693,7 @@ export const StylePanel: React.FC = () => {
                         <span className="sp-rule-title">{rule.name || '未命名规则'}</span>
                         <span
                           title={rule.enabled ? `当前命中 ${hitCount} 处` : '规则已暂停'}
-                          style={{
-                            fontSize: 10,
-                            fontFamily: 'var(--font-mono)',
-                            fontVariantNumeric: 'tabular-nums',
-                            padding: '0 4px',
-                            lineHeight: '15px',
-                            flexShrink: 0,
-                            border: `1px solid ${hitCount > 0 && rule.enabled ? '#93C5FD' : 'var(--rule)'}`,
-                            background:
-                              hitCount > 0 && rule.enabled
-                                ? 'var(--accent-blue-soft)'
-                                : 'var(--bg-sheet)',
-                            color:
-                              hitCount > 0 && rule.enabled
-                                ? 'var(--accent-blue)'
-                                : 'var(--ink-faint)'
-                          }}
+                          className={`sp-rule-hit-badge${hitCount > 0 && rule.enabled ? ' is-active' : ''}`}
                         >
                           命中 {hitCount} 处
                         </span>
@@ -1948,12 +1899,9 @@ export const StylePanel: React.FC = () => {
   return (
     <div className="style-panel">
       {/* Top Primary Text Tabs + Lightweight Canvas BW Proofing Toggle */}
-      <div
-        className="sp-tabs"
-        style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
-      >
+      <div className="sp-tabs is-split">
         <div
-          style={{ display: 'flex', alignItems: 'stretch', gap: 14, minWidth: 0 }}
+          className="sp-tabs-list"
           role="tablist"
           aria-label="样式面板分区"
         >
@@ -1982,34 +1930,12 @@ export const StylePanel: React.FC = () => {
 
         <button
           type="button"
-          className="sp-link-action"
+          className={`sp-link-action sp-bw-proof-btn${styleDoc.bwPrintMode ? ' is-active' : ''}`}
           aria-pressed={styleDoc.bwPrintMode}
           title="切换画布黑白校样预览（自动套用灰度与矢量底纹，仅用于画布预览）"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: 4,
-            padding: '2px 7px',
-            fontSize: 10.5,
-            fontWeight: styleDoc.bwPrintMode ? 600 : 500,
-            border: `1px solid ${styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--rule-control)'}`,
-            background: styleDoc.bwPrintMode ? 'var(--accent-blue-soft)' : 'var(--bg-subtle)',
-            color: styleDoc.bwPrintMode ? 'var(--accent-blue)' : 'var(--ink-muted)',
-            flexShrink: 0
-          }}
           onClick={() => setStyleBwPrintMode(!styleDoc.bwPrintMode)}
         >
-          <span
-            aria-hidden="true"
-            style={{
-              width: 7,
-              height: 7,
-              border: '1px solid currentColor',
-              background: styleDoc.bwPrintMode
-                ? 'linear-gradient(135deg, #141413 50%, #FFFFFF 50%)'
-                : 'linear-gradient(135deg, #D97706 50%, #2563EB 50%)'
-            }}
-          />
+          <span aria-hidden="true" className="sp-bw-proof-swatch" />
           <span>黑白校样</span>
         </button>
       </div>

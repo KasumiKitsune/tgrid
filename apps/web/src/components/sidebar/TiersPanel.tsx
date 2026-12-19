@@ -365,7 +365,7 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
         defaultOpen={true}
       >
         {(hiddenTierIndices.length > 0 || tg.tiers.length >= 2) && (
-          <div style={{ display: 'flex', gap: 6, marginBottom: 6 }}>
+          <div className="sb-tier-toolbar">
             {hiddenTierIndices.length > 0 && (
               <button
                 type="button"
@@ -601,22 +601,13 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
 
                   {!isReadOnly && !isEditing && isSelected && (
                     <div
-                      style={{
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: 4,
-                        padding: '4px 6px 5px 24px',
-                        background: 'var(--bg-subtle)',
-                        borderBottom:
-                          idx < tg.tiers.length - 1 ? '1px solid var(--rule)' : 'none'
-                      }}
+                      className={`sb-tier-subactions${idx >= tg.tiers.length - 1 ? ' is-last' : ''}`}
                       onClick={(e) => e.stopPropagation()}
                     >
                       {isInterval && (
                         <button
                           type="button"
-                          className="compact"
-                          style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                          className="compact sb-tier-sub-btn"
                           title="新建区间层并继承当前层全部边界（清空文本）"
                           onClick={() => duplicateTier(idx, { copyText: false })}
                         >
@@ -626,8 +617,7 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
                       )}
                       <button
                         type="button"
-                        className="compact"
-                        style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                        className="compact sb-tier-sub-btn"
                         title="复制整层（含边界与全部标注文本）"
                         onClick={() => duplicateTier(idx, { copyText: true })}
                       >
@@ -637,8 +627,7 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
                       {isInterval && (
                         <button
                           type="button"
-                          className="compact"
-                          style={{ height: 22, padding: '0 6px', fontSize: 11 }}
+                          className="compact sb-tier-sub-btn"
                           title="按当前层所有非空区间中点派生新点层"
                           onClick={() => derivePointTierFromIntervals(idx, 'mid')}
                         >
@@ -654,7 +643,7 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
           </div>
         )}
         {tg.tiers.length > 0 && (
-          <div className="sb-hint" style={{ marginTop: 6 }}>
+          <div className="sb-hint is-spaced-top">
             {isReadOnly
               ? '单击层级查看详情；眼睛图标可隐藏层级（Alt+单击独显）。'
               : '拖拽手柄调序 · 眼睛隐藏（Alt+单击独显）· 单击展开复制/派生 · 双击改名。'}

@@ -1,4 +1,5 @@
 /* Artistic Voiceprint Poster Modal — Archival Swiss Styling */
+@layer components {
 .modal-card.poster-modal-card {
   width: min(1040px, calc(var(--vw) - 32px));
   height: min(820px, calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px));
@@ -212,7 +213,6 @@
 .poster-template-dot {
   width: 6px;
   height: 6px;
-  border-radius: 1px;
   flex-shrink: 0;
 }
 
@@ -863,4 +863,20 @@ html[data-ui-compact="1"] .poster-controls-pane,
 html[data-ui-short="1"] .poster-controls-pane {
   flex: 1 0 auto;
   overflow-y: visible;
+}
+
+.poster-tier-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.export-check.poster-tier-check {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.poster-muted-note.is-fixed {
+  flex-shrink: 0;
+}
 }

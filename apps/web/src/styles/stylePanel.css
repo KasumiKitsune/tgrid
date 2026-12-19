@@ -4,6 +4,7 @@
    High-specificity button overrides prevent global editor.css button erosion.
    ============================================================================ */
 
+@layer components {
 /* ============================================================================
    1. StylePanel Root & Office-Style Top Text Tabs
    ============================================================================ */
@@ -2334,4 +2335,136 @@
 
 .ribbon-popout-menu button.rb-palette-opt.is-selected {
   background: var(--accent-blue-soft);
+}
+
+/* StylePanel & styleVisuals semantic classes */
+.sp-action-btn.is-empty-cta {
+  max-width: 204px;
+  margin-top: 4px;
+}
+
+.sp-fmt-bold-glyph {
+  font-weight: 700;
+}
+
+.sp-fmt-italic-glyph {
+  font-style: italic;
+  font-family: Georgia, serif;
+}
+
+.sp-clear-confirm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  min-height: 28px;
+  border: 1px solid #FCA5A5;
+  background: var(--accent-red-soft);
+}
+
+.sp-clear-confirm-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-red);
+  white-space: nowrap;
+}
+
+.sp-clear-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sp-action-btn.is-confirm-danger {
+  width: auto;
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 11px;
+  background: var(--accent-red);
+  border-color: var(--accent-red);
+  color: #FFFFFF;
+}
+
+.sp-action-btn.is-confirm-cancel {
+  width: auto;
+  min-height: 22px;
+  padding: 2px 8px;
+  font-size: 11px;
+  background: var(--bg-sheet);
+}
+
+.sp-rule-hit-badge {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+  line-height: 15px;
+  flex-shrink: 0;
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+  color: var(--ink-faint);
+}
+
+.sp-rule-hit-badge.is-active {
+  border-color: #93C5FD;
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+}
+
+.sp-tabs.is-split {
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.sp-tabs-list {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+  min-width: 0;
+}
+
+.sp-bw-proof-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 500;
+  border: 1px solid var(--rule);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.sp-bw-proof-btn.is-active {
+  font-weight: 600;
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+  color: var(--accent-blue);
+}
+
+.sp-bw-proof-swatch {
+  width: 7px;
+  height: 7px;
+  border: 1px solid currentColor;
+  background: linear-gradient(135deg, #D97706 50%, #2563EB 50%);
+}
+
+.sp-bw-proof-btn.is-active .sp-bw-proof-swatch {
+  background: linear-gradient(135deg, #141413 50%, #FFFFFF 50%);
+}
+
+.sp-swatch-line-box {
+  width: 100%;
+  height: 100%;
+  position: relative;
+}
+
+.sp-swatch-fill-box {
+  width: 100%;
+  height: 100%;
+}
 }
