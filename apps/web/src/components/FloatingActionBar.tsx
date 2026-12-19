@@ -3276,7 +3276,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                       </button>
                     ))
                   ) : (
-                    <div className="fb-arch-pop-title" style={{ fontWeight: 400 }}>
+                    <div className="fb-arch-pop-title is-regular">
                       所有区间层均已存在此边界
                     </div>
                   )}

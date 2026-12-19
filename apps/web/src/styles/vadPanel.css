@@ -3,6 +3,7 @@
    Paper / Ink Precision Aesthetic · Zero border-radius · 240-460px safe
    ============================================================================ */
 
+@layer components {
 .vad-panel {
   --vad-teal: var(--accent-blue, #2563EB);
   --vad-teal-dark: #1D4ED8;
@@ -729,4 +730,5 @@ button.blank-quickstart-vad-btn {
 
 button.blank-quickstart-vad-btn:hover {
   background: #1D4ED8;
+}
 }

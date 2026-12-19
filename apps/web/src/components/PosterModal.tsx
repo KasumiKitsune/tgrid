@@ -1166,7 +1166,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
               </div>
 
               {orderedIntervalTiers.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div className="poster-tier-section">
                   <div className="export-group-head">
                     <span className="setting-label">
                       区间标注层（{isLinearTemplate ? '自上而下' : '由内向外'}）
@@ -1198,8 +1198,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                         >
                           <div className="poster-tier-left">
                             <label
-                              className={`export-check${rowDisabled ? ' is-disabled' : ''}`}
-                              style={{ minWidth: 0, flex: '1 1 auto' }}
+                              className={`export-check poster-tier-check${rowDisabled ? ' is-disabled' : ''}`}
                               title={
                                 rowDisabled
                                   ? '最多选择 6 个区间层'
@@ -1221,7 +1220,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 {tier.name || `层 ${tierIdx + 1}`}
                               </span>
                               {isOverflow && (
-                                <span className="poster-muted-note" style={{ flexShrink: 0 }}>
+                                <span className="poster-muted-note is-fixed">
                                   (超出当前模板上限)
                                 </span>
                               )}
@@ -1325,7 +1324,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* 4. 文案与题注 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <div className="export-group-head">
                 <span className="export-group-title">文案与题注</span>
                 {!isEmblem && activeTemplateMeta.supportsPureVisual && (

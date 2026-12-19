@@ -462,7 +462,7 @@ export const UiScaleVisualCards: React.FC<{
               {preset.label} {preset.pct}
             </span>
           </div>
-          <svg className="pvc-svg" style={{ height: 34 }} viewBox="0 0 116 34" aria-hidden="true">
+          <svg className="pvc-svg is-scale-card" viewBox="0 0 116 34" aria-hidden="true">
             <rect x="4" y="3" width="108" height="28" fill="#FFFFFF" stroke="#D3CFC5" strokeWidth="0.9" />
             {/* Proportional topbar */}
             <rect x="4" y="3" width="108" height={meta.barH} fill={fill} stroke={hi} strokeWidth="0.9" />

@@ -3,6 +3,7 @@
    Paper / Ink architectural language · Zero border-radius · 260-340px safe
    ============================================================================ */
 
+@layer components {
 .insp-root {
   --insp-accent: var(--accent-blue);
   --insp-accent-soft: var(--accent-blue-soft);
@@ -1650,7 +1651,6 @@
 .insp-split-seg.cls-syllable     { background: #EEF3FF; color: #1D4ED8; }
 .insp-split-seg.cls-other        { background: #F5F3EE; color: #44403C; }
 .insp-split-seg.is-alt-tint      { filter: brightness(0.96); }
-.insp-split-seg.is-ellipsis      { background: var(--bg-subtle); color: var(--ink-faint); flex: 0 0 22px !important; }
 
 .insp-split-seg-tok {
   display: inline-block;
@@ -1708,4 +1708,36 @@
 
 .insp-split-actions .insp-btn {
   flex-shrink: 0;
+}
+
+.insp-btn.is-grow {
+  flex: 1 1 0;
+}
+
+.insp-field-label.is-indented {
+  padding-left: 2px;
+}
+
+.insp-field-label.is-flush {
+  margin-bottom: 0;
+}
+
+.insp-inline-row.is-spaced {
+  margin-bottom: 6px;
+}
+
+.insp-wave-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+}
+
+@layer states {
+  .insp-split-seg.is-ellipsis {
+    background: var(--bg-subtle);
+    color: var(--ink-faint);
+    flex: 0 0 22px;
+  }
 }

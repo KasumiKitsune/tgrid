@@ -1434,7 +1434,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
 
                 {styleLegendItems.length > 0 && (
                   <>
-                    <div className="export-sub-row" style={{ minHeight: 'auto' }}>
+                    <div className="export-sub-row is-auto-height">
                       <label className="export-check">
                         <input
                           type="checkbox"
@@ -1509,7 +1509,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* Collapsed Drawer: 高级声学与排版微调 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <button
                 type="button"
                 className="export-adv-toggle"

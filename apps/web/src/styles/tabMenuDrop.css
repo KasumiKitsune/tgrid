@@ -1,5 +1,6 @@
 /* Tab Right-Click Highlight & Bulk Drop Intake Modal */
 
+@layer components {
 .tab-item.ctx-target:not(.active) {
   background: var(--bg-hover);
   color: var(--ink);
@@ -370,4 +371,5 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
 }

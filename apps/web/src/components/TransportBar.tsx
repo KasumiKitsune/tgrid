@@ -518,25 +518,12 @@ export const TransportBar: React.FC<TransportBarProps> = ({
             <div className="vol-control">
               <button
                 type="button"
-                className="tgi-trigger"
+                className={`tgi-trigger vol-mute-btn${isMuted ? ' is-muted' : ''}`}
                 aria-label={isMuted ? '取消静音' : '静音'}
                 aria-pressed={isMuted}
                 title={isMuted ? '取消静音' : `静音 (当前 ${volPercent}%)`}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={handleToggleMute}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  padding: 0,
-                  margin: 0,
-                  height: 'auto',
-                  minWidth: 0,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  cursor: 'pointer',
-                  opacity: isMuted ? 0.42 : 1,
-                  transform: 'none'
-                }}
               >
                 <TGridIcon name="transport-volume" size={14} />
               </button>

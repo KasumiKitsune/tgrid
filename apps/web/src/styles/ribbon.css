@@ -5,6 +5,7 @@
    - Single ink-black primary button ("导出与保存") in the entire upper chrome
    ============================================================================ */
 
+@layer components {
 .ribbon-bar {
   position: relative;
   display: flex;
@@ -1178,4 +1179,11 @@ html[data-ui-narrow="1"] .ribbon-tab {
 html[data-ui-compact="1"] .ribbon-tabrow {
   padding: 0 6px;
   gap: 6px;
+}
+
+.ribbon-collection-count {
+  font-size: 10.5px;
+  color: var(--ink-faint);
+  padding: 0 2px;
+}
 }
