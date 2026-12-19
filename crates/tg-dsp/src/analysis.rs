@@ -2,6 +2,7 @@ use crate::fft::{build_gaussian_window, pre_emphasis};
 use crate::DspError;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::Arc;
 use tg_core::fft_pow2::{dot_f32_simd, plan_real_fft_f32};
 use tg_core::model::LinearSeg;
 
@@ -144,12 +145,12 @@ pub struct AudioAnalysisSummary {
 pub struct AudioAnalysis {
     pub sample_rate: u32,
     pub offset: f64,
-    pub raw: Vec<f32>,
-    pub pre: Vec<f32>,
+    pub raw: Arc<Vec<f32>>,
+    pub pre: Arc<Vec<f32>>,
     pub fft_size: usize,
     pub half_win: usize,
-    pub g_win: Vec<f64>,
-    pub g_win_f32: Vec<f32>,
+    pub g_win: Arc<Vec<f64>>,
+    pub g_win_f32: Arc<Vec<f32>>,
     pub peak_amplitude: f32,
     pub spec_max_db: f64,
     pub max_rms: f64,
@@ -1448,12 +1449,12 @@ pub fn analyze_pcm_lazy(
     Ok(AudioAnalysis {
         sample_rate,
         offset,
-        raw: samples,
-        pre,
+        raw: Arc::new(samples),
+        pre: Arc::new(pre),
         fft_size,
         half_win,
-        g_win,
-        g_win_f32,
+        g_win: Arc::new(g_win),
+        g_win_f32: Arc::new(g_win_f32),
         peak_amplitude,
         spec_max_db,
         max_rms,
@@ -1483,8 +1484,8 @@ pub fn compute_acoustics_tracks(
     DspError,
 > {
     config.validate()?;
-    let samples = &analysis.raw;
-    let pre = &analysis.pre;
+    let samples: &[f32] = &analysis.raw;
+    let pre: &[f32] = &analysis.pre;
     let sample_rate = analysis.sample_rate;
     let sr = sample_rate as f64;
     let offset = analysis.offset;
