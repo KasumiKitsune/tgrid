@@ -109,7 +109,12 @@ export const ShortcutsModal: React.FC = () => {
           </button>
         </div>
 
-        <div className="modal-body shortcuts-modal-body">
+        <div
+          className="modal-body shortcuts-modal-body"
+          tabIndex={0}
+          role="region"
+          aria-label="快捷键与交互速查内容"
+        >
           {/* 2-Column Grouped Keyboard Shortcuts */}
           <div className="shortcuts-grid">
             {SHORTCUT_GROUPS.map((group) => (

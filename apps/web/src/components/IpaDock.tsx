@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { getPlatformBridge, type IpaSymbolInfo } from '../bridge/PlatformBridge';
 import { useEditorStore } from '../store/useEditorStore';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
@@ -438,7 +439,7 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
     ? '当前为只读模式，点击仅查看音标编码（聚焦查找框或切至编辑模式后可输入）'
     : undefined;
 
-  return (
+  const dockNode = (
     <section
       ref={dockRef}
       id="ipa-dock"
@@ -598,4 +599,9 @@ export const IpaDock: React.FC<IpaDockProps> = ({ onInsertSymbol }) => {
       )}
     </section>
   );
+
+  if (ipaFloating && typeof document !== 'undefined' && document.body) {
+    return createPortal(dockNode, document.body);
+  }
+  return dockNode;
 };
