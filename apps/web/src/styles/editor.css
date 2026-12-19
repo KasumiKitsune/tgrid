@@ -6015,6 +6015,11 @@ a.about-link-btn:focus-visible {
   gap: 14px;
 }
 
+.shortcuts-modal-body:focus-visible {
+  outline: 2px solid var(--accent-blue, #1d4ed8);
+  outline-offset: -2px;
+}
+
 .shortcuts-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
