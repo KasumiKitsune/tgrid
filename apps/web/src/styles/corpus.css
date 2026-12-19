@@ -214,6 +214,7 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 }
 
 .corpus-title {
+  margin: 0;
   font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink);

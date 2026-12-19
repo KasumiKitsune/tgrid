@@ -6,6 +6,10 @@
   max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
 }
 
+.modal-card.poster-modal-card:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .modal-card.poster-modal-card:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-offset-inset);
@@ -20,6 +24,11 @@
 .poster-modal-card button:active:not(:disabled),
 .poster-modal-card [role="button"]:active:not([aria-disabled="true"]) {
   background: var(--active-tint);
+}
+
+.modal-card.poster-modal-card:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .poster-split {

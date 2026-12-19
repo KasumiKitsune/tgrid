@@ -411,7 +411,20 @@ export const Topbar: React.FC<TopbarProps> = ({
   );
 
   return (
-    <div className="topbar-stack">
+    <header className="topbar-stack">
+      <a
+        href="#stage"
+        className="sr-only skip-link"
+        onClick={(e) => {
+          const stage = document.getElementById('stage');
+          if (stage) {
+            e.preventDefault();
+            stage.focus();
+          }
+        }}
+      >
+        跳至主工作区
+      </a>
       {isDesktop ? (
         <div
           className="titlebar"
@@ -453,10 +466,10 @@ export const Topbar: React.FC<TopbarProps> = ({
           }}
         >
           <div className="titlebar-brand-slot" data-tauri-drag-region="">
-            <span className="brand titlebar-brand" data-tauri-drag-region="">
+            <h1 className="brand titlebar-brand" data-tauri-drag-region="">
               <BrandLockupLogo height={16} />
               <span className="sr-only">T·Grid</span>
-            </span>
+            </h1>
           </div>
 
           {tabStrip}
@@ -533,6 +546,6 @@ export const Topbar: React.FC<TopbarProps> = ({
         onExportCorpusZip={onExportCorpusZip}
         exportingCorpusZip={exportingCorpusZip}
       />
-    </div>
+    </header>
   );
 };

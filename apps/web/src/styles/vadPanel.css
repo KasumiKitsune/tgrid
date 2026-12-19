@@ -248,6 +248,24 @@
 }
 
 /* VAD sliders use shared .tg-range from controls.css */
+.vad-range:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.vad-range:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
+
+.vad-range:focus-visible::-webkit-slider-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
+
+.vad-range:focus-visible::-moz-range-thumb {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: 1px;
+}
 
 /* Form rows */
 .vad-field-row {
@@ -296,8 +314,17 @@
   border-color: var(--rule-hover);
 }
 
+.vad-text-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .vad-text-input:focus {
   border-color: var(--vad-teal-dark);
+}
+
+.vad-text-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .vad-dual-inputs {

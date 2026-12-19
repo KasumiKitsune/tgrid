@@ -458,9 +458,18 @@
   font-variant-numeric: tabular-nums;
 }
 
+.fb-arch .scrub-field input.scrub-input:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .fb-arch .scrub-field input.scrub-input:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-offset-inset);
+}
+
+.fb-arch .scrub-field input.scrub-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .fb-arch-inline-text {
@@ -485,6 +494,10 @@
   font-size: var(--text-sm);
 }
 
+.fb-arch-inline-text input:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .fb-arch-inline-text input:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-offset-inset);
@@ -501,6 +514,11 @@
 .fb-arch button:active:not(:disabled),
 .fb-arch-mini button:active:not(:disabled) {
   background: var(--active-tint);
+}
+
+.fb-arch-inline-text input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
 }
 
 /* Collapsed Ultra-Narrow Mini Bar (28px) */

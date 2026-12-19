@@ -525,12 +525,12 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
     return (
       <aside
         className={`right-sidebar ${effectiveOpen ? 'open' : 'collapsed'} ${resizing ? 'is-resizing resizing' : ''}`}
+        aria-label={`${displayTitle}侧边面板`}
       >
         <div
           ref={paneRef}
           className={`sidebar-pane ${resizing ? 'is-resizing' : ''} ${isNarrowPane ? 'is-narrow' : ''}`}
           style={{ '--sidebar-w': `${sidebarWidth}px` } as React.CSSProperties}
-          aria-label={`${displayTitle}侧边面板`}
           aria-hidden={!effectiveOpen}
         >
           <div
@@ -546,9 +546,9 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
           <div className="sidebar-pane-inner">
             <div className="sidebar-head">
               <div className="sidebar-head-left">
-                <span className="sidebar-title" title={displayTitle}>
+                <h2 className="sidebar-title" title={displayTitle}>
                   {displayTitle}
-                </span>
+                </h2>
                 {displayBadge && (
                   <span
                     className={`sidebar-head-badge${headBadgeBlue ? ' is-blue' : ''}${

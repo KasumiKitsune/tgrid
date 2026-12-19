@@ -299,9 +299,13 @@
   transition: color 120ms var(--ease);
 }
 
+.repair-strict-details summary:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .repair-strict-details summary:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: var(--focus-ring-offset);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .repair-strict-details summary:active {
