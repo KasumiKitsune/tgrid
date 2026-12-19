@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from './Checkbox';
+import { NumberField } from './NumberField';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { formatByteSize } from '../render/exporter';
 import {
@@ -840,6 +842,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           <button
             type="button"
             className="icon-btn compact"
+            aria-label="关闭"
             title="关闭 (Esc)"
             onClick={() => setOpen(false)}
           >
@@ -1002,19 +1005,18 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                 <div className="export-sub-row">
                   <span className="setting-label">构图随机种子</span>
                   <div className="poster-seed-ctrl">
-                    <input
-                      type="number"
+                    <NumberField
                       min={0}
                       max={9999999}
                       step={1}
                       className="poster-seed-input"
-                      aria-label="构图随机种子"
+                      ariaLabel="构图随机种子"
                       value={prefs.bgSeed ?? 202612}
-                      onChange={(e) => {
-                        const raw = Number(e.target.value);
-                        if (Number.isFinite(raw)) {
-                          updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
-                        }
+                      onChangeValue={(raw) => {
+                        updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
+                      }}
+                      onCommit={(raw) => {
+                        updatePrefs({ bgSeed: Math.max(0, Math.floor(Math.abs(raw))) });
                       }}
                     />
                     <button
@@ -1033,14 +1035,12 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                   </div>
                 </div>
               )}
-              <label className="export-check">
-                <input
-                  type="checkbox"
-                  checked={prefs.includeBleed}
-                  onChange={(e) => updatePrefs({ includeBleed: e.target.checked })}
-                />
-                <span>附带 3mm 印刷出血与裁切角线</span>
-              </label>
+              <Checkbox
+                className="export-check"
+                checked={prefs.includeBleed}
+                onChange={(checked) => updatePrefs({ includeBleed: checked })}
+                label="附带 3mm 印刷出血与裁切角线"
+              />
             </div>
 
             {/* 3. 时间范围与层级映射 */}
@@ -1109,36 +1109,33 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
               <div className="poster-acoustic-row">
                 <span className="setting-label">声学底图</span>
                 <div className="poster-acoustic-checks">
-                  <label
-                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio}
                     title={!hasAudio ? '需加载音频后才能渲染频谱' : undefined}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio}
-                      checked={hasAudio && prefs.showSpectrogram}
-                      onChange={(e) => updatePrefs({ showSpectrogram: e.target.checked })}
-                    />
-                    <span>
-                      频谱{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
-                    </span>
-                  </label>
-                  <label
-                    className={`export-check${!hasAudio ? ' is-disabled' : ''}`}
+                    checked={hasAudio && prefs.showSpectrogram}
+                    onChange={(checked) => updatePrefs({ showSpectrogram: checked })}
+                    label={
+                      <>
+                        频谱{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                      </>
+                    }
+                  />
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio}
                     title={!hasAudio ? '需加载音频后才能渲染波形' : undefined}
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio}
-                      checked={hasAudio && prefs.showWaveform}
-                      onChange={(e) => updatePrefs({ showWaveform: e.target.checked })}
-                    />
-                    <span>
-                      波形{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
-                    </span>
-                  </label>
-                  <label
-                    className={`export-check${!hasAudio || !analysis?.pitchTrack?.length ? ' is-disabled' : ''}`}
+                    checked={hasAudio && prefs.showWaveform}
+                    onChange={(checked) => updatePrefs({ showWaveform: checked })}
+                    label={
+                      <>
+                        波形{!hasAudio && <span className="poster-audio-req">(需加载音频)</span>}
+                      </>
+                    }
+                  />
+                  <Checkbox
+                    className="export-check"
+                    disabled={!hasAudio || !analysis?.pitchTrack?.length}
                     title={
                       !hasAudio
                         ? '需加载音频后才能渲染基频'
@@ -1146,27 +1143,24 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                           ? '当前音频未检出基频轨迹'
                           : undefined
                     }
-                  >
-                    <input
-                      type="checkbox"
-                      disabled={!hasAudio || !analysis?.pitchTrack?.length}
-                      checked={Boolean(hasAudio && analysis?.pitchTrack?.length && prefs.showPitch)}
-                      onChange={(e) => updatePrefs({ showPitch: e.target.checked })}
-                    />
-                    <span>
-                      基频
-                      {!hasAudio ? (
-                        <span className="poster-audio-req">(需加载音频)</span>
-                      ) : !analysis?.pitchTrack?.length ? (
-                        <span className="poster-audio-req">(无基频)</span>
-                      ) : null}
-                    </span>
-                  </label>
+                    checked={Boolean(hasAudio && analysis?.pitchTrack?.length && prefs.showPitch)}
+                    onChange={(checked) => updatePrefs({ showPitch: checked })}
+                    label={
+                      <>
+                        基频
+                        {!hasAudio ? (
+                          <span className="poster-audio-req">(需加载音频)</span>
+                        ) : !analysis?.pitchTrack?.length ? (
+                          <span className="poster-audio-req">(无基频)</span>
+                        ) : null}
+                      </>
+                    }
+                  />
                 </div>
               </div>
 
               {orderedIntervalTiers.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div className="poster-tier-section">
                   <div className="export-group-head">
                     <span className="setting-label">
                       区间标注层（{isLinearTemplate ? '自上而下' : '由内向外'}）
@@ -1198,8 +1192,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                         >
                           <div className="poster-tier-left">
                             <label
-                              className={`export-check${rowDisabled ? ' is-disabled' : ''}`}
-                              style={{ minWidth: 0, flex: '1 1 auto' }}
+                              className={`export-check poster-tier-check${rowDisabled ? ' is-disabled' : ''}`}
                               title={
                                 rowDisabled
                                   ? '最多选择 6 个区间层'
@@ -1208,8 +1201,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                     : undefined
                               }
                             >
-                              <input
-                                type="checkbox"
+                              <Checkbox
                                 checked={isChecked}
                                 disabled={rowDisabled}
                                 onChange={() => toggleIntervalTier(tierIdx)}
@@ -1221,7 +1213,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 {tier.name || `层 ${tierIdx + 1}`}
                               </span>
                               {isOverflow && (
-                                <span className="poster-muted-note" style={{ flexShrink: 0 }}>
+                                <span className="poster-muted-note is-fixed">
                                   (超出当前模板上限)
                                 </span>
                               )}
@@ -1327,7 +1319,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* 4. 文案与题注 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <div className="export-group-head">
                 <span className="export-group-title">文案与题注</span>
                 {!isEmblem && activeTemplateMeta.supportsPureVisual && (
@@ -1550,7 +1542,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span
             className={`export-foot-note ${
               actionReceipt ? (actionReceipt.isError ? 'is-error' : 'is-success') : ''

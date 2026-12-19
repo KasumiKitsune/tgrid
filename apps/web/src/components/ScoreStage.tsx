@@ -17,6 +17,13 @@ import {
   prefetchAcousticSnapPeaks
 } from '../utils/acousticSnapClient';
 import {
+  computeFloatingDockPosition,
+  formatInlineEditorLabel,
+  formatPlayRangeAnnouncement,
+  formatSelectionAnnouncement,
+  type FloatingDockTarget
+} from '../utils/a11yAnnouncements';
+import {
   computeLayout,
   elasticXInBand,
   getTierScaleInBand,
@@ -71,6 +78,7 @@ import {
   getEffectiveShortcutHint,
   isComposingEvent,
   isEditableTarget,
+  isStageKeyboardScope,
   matchesKeyCombo,
   matchesShortcut,
   normalizeKeyCombo
@@ -1488,6 +1496,126 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     // Inline editor state
     const [inlineTarget, setInlineTarget] = useState<InlineTarget | null>(null);
+    const [liveAnnouncement, setLiveAnnouncement] = useState('');
+    const liveAnnouncementTimerRef = useRef<number | null>(null);
+
+    const announceLive = useCallback((message: string, opts?: { immediate?: boolean }) => {
+      if (liveAnnouncementTimerRef.current !== null) {
+        window.clearTimeout(liveAnnouncementTimerRef.current);
+        liveAnnouncementTimerRef.current = null;
+      }
+      const text = message.trim();
+      if (!text) return;
+      if (opts?.immediate) {
+        setLiveAnnouncement(text);
+        return;
+      }
+      liveAnnouncementTimerRef.current = window.setTimeout(() => {
+        liveAnnouncementTimerRef.current = null;
+        setLiveAnnouncement(text);
+      }, 120);
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        if (liveAnnouncementTimerRef.current !== null) {
+          window.clearTimeout(liveAnnouncementTimerRef.current);
+          liveAnnouncementTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    const prevAnnouncedSelectionRef = useRef<EditorSelection | undefined>(undefined);
+    const prevAnnouncedPlayRangeRef = useRef<typeof playRange | undefined>(undefined);
+
+    useEffect(() => {
+      if (prevAnnouncedSelectionRef.current === undefined) {
+        prevAnnouncedSelectionRef.current = selection;
+        prevAnnouncedPlayRangeRef.current = playRange;
+        return;
+      }
+      const selectionChanged = selection !== prevAnnouncedSelectionRef.current;
+      const playRangeChanged = playRange !== prevAnnouncedPlayRangeRef.current;
+      prevAnnouncedSelectionRef.current = selection;
+      prevAnnouncedPlayRangeRef.current = playRange;
+
+      if (selectionChanged) {
+        announceLive(formatSelectionAnnouncement(tg, selection));
+      } else if (playRangeChanged) {
+        announceLive(formatPlayRangeAnnouncement(playRange));
+      }
+    }, [tg, selection, playRange, announceLive]);
+
+    // Single-pointer & keyboard non-drag playback range selection state
+    const [rangeMarkMode, setRangeMarkMode] = useState(false);
+    const [rangeMarkAnchor, setRangeMarkAnchor] = useState<number | null>(null);
+    const rangeMarkModeRef = useRef(false);
+    rangeMarkModeRef.current = rangeMarkMode;
+    const rangeMarkAnchorRef = useRef<number | null>(null);
+    rangeMarkAnchorRef.current = rangeMarkAnchor;
+
+    const panStageBy = useCallback(
+      (dx: number, dy: number, directionLabel?: string) => {
+        const stageEl = stageRef.current;
+        if (!stageEl) return;
+        const nextLeft = Math.max(
+          0,
+          Math.min(stageEl.scrollWidth - stageEl.clientWidth, stageEl.scrollLeft + dx)
+        );
+        const nextTop = Math.max(
+          0,
+          Math.min(stageEl.scrollHeight - stageEl.clientHeight, stageEl.scrollTop + dy)
+        );
+        stageEl.scrollLeft = nextLeft;
+        stageEl.scrollTop = nextTop;
+        if (directionLabel) {
+          announceLive(`画布已${directionLabel}平移`);
+        }
+      },
+      [announceLive]
+    );
+
+    const markRangeBoundaryFromKeyboard = useCallback(
+      (which: 'start' | 'end') => {
+        let candidateT = Number.isFinite(currentTimeRef.current) ? currentTimeRef.current : tg.xmin;
+        if (selection?.kind === 'interval') {
+          const iv = tg.tiers[selection.tierIndex]?.intervals[selection.itemIndex];
+          if (iv) {
+            candidateT = which === 'start' ? iv.xmin : iv.xmax;
+          }
+        } else if (selection?.kind === 'point') {
+          const pt = tg.tiers[selection.tierIndex]?.points[selection.itemIndex];
+          if (pt) candidateT = pt.number;
+        } else if (selection?.kind === 'boundary' || selection?.kind === 'spine') {
+          candidateT = selection.time;
+        }
+        const t = Number(Math.max(tg.xmin, Math.min(tg.xmax, candidateT)).toFixed(6));
+        if (which === 'start') {
+          setRangeMarkAnchor(t);
+          setPlaybackTime(t, true);
+          if (playRange && playRange.end - t >= 0.001) {
+            setPlayRange({ start: t, end: playRange.end });
+          } else {
+            announceLive(`已标记播放区间起点 ${t.toFixed(3)} 秒`, { immediate: true });
+            showToast(`已标记播放区间起点 ${t.toFixed(3)} s`);
+          }
+        } else {
+          const anchor = rangeMarkAnchorRef.current ?? playRange?.start ?? tg.xmin;
+          const a = Math.min(anchor, t);
+          const b = Math.max(anchor, t);
+          if (b - a < 0.001) {
+            announceLive('播放区间起点与终点过近，请移动播放头后再标记终点', { immediate: true });
+            showToast('播放区间起点与终点过近', true);
+            return;
+          }
+          setRangeMarkAnchor(null);
+          setRangeMarkMode(false);
+          setPlayRange({ start: a, end: b });
+          setPlaybackTime(a, true);
+        }
+      },
+      [tg, selection, playRange, setPlayRange, setPlaybackTime, announceLive, showToast]
+    );
     const [inlineBox, setInlineBox] = useState<(BoxRect & { align: 'center' | 'left' }) | null>(null);
     const [inlineVal, setInlineVal] = useState('');
     const inlineValRef = useRef('');
@@ -1591,6 +1719,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         e.preventDefault();
         e.stopPropagation();
         closeInlineRef.current(false);
+        stageRef.current?.focus({ preventScroll: true });
       } else if (e.key === 'Tab') {
         e.preventDefault();
         e.stopPropagation();
@@ -1630,6 +1759,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         e.preventDefault();
         e.stopPropagation();
         closeInlineRef.current(true);
+        stageRef.current?.focus({ preventScroll: true });
       }
     }, []);
 
@@ -5400,6 +5530,16 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         if (editable || hasOpenModal) return;
+        if (e.defaultPrevented) return;
+        if (e.target instanceof Element && e.target.closest('[data-a11y-control="true"]')) return;
+
+        const stageKeyboardActive = isStageKeyboardScope({
+          stageEl: stageRef.current,
+          eventTarget: e.target,
+          activeElement: document.activeElement,
+          body: document.body,
+          documentElement: document.documentElement
+        });
 
         if (matchesZeroCrossingHoldDown(e, draggingRef.current, customShortcuts)) {
           zKeyDownRef.current = true;
@@ -5431,6 +5571,13 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           if (spacePanRef.current.held) {
             e.preventDefault();
             exitSpacePan(false);
+            return;
+          }
+          if (rangeMarkModeRef.current || rangeMarkAnchorRef.current !== null) {
+            e.preventDefault();
+            setRangeMarkMode(false);
+            setRangeMarkAnchor(null);
+            announceLive('已退出单点区间选取模式', { immediate: true });
             return;
           }
           if (styleBrush) {
@@ -5676,11 +5823,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Playback stop & reset / toggle play (default: Shift+Space / Space)
-        if (matchesShortcut('play-stop-reset', e, customShortcuts)) {
+        if (stageKeyboardActive && matchesShortcut('play-stop-reset', e, customShortcuts)) {
           e.preventDefault();
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           const savedRange = playRange;
           const resetT = savedRange?.start ?? viewDomain?.min ?? tg.xmin;
           onStopPlayback();
@@ -5695,11 +5839,12 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           !e.metaKey &&
           !e.altKey &&
           !e.shiftKey;
-        if (isPlainSpace && !isSpaceReboundToOtherAction(mode, customShortcuts)) {
+        if (
+          stageKeyboardActive &&
+          isPlainSpace &&
+          !isSpaceReboundToOtherAction(mode, customShortcuts)
+        ) {
           e.preventDefault();
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           if (e.repeat || spacePanRef.current.held || draggingRef.current) {
             return;
           }
@@ -5714,12 +5859,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           stageRef.current?.classList.add('space-pan');
           return;
         }
-        if (matchesShortcut('play-toggle', e, customShortcuts)) {
+        if (stageKeyboardActive && matchesShortcut('play-toggle', e, customShortcuts)) {
           e.preventDefault();
           if (e.repeat) return;
-          if (document.activeElement instanceof HTMLButtonElement) {
-            document.activeElement.blur();
-          }
           onTogglePlay();
           return;
         }
@@ -5965,7 +6107,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Inline edit (default: Enter, F2; in read mode plays selected item)
-        if (matchesShortcut('inline-edit', e, customShortcuts) && selection) {
+        if (stageKeyboardActive && matchesShortcut('inline-edit', e, customShortcuts) && selection) {
           if (mode === 'edit') {
             if (selection.kind === 'interval' || selection.kind === 'point') {
               e.preventDefault();
@@ -6367,8 +6509,40 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           }
         }
 
-        // Structural Arrows & Tab
-        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        // Keyboard non-drag playback range mark start / end (Shift+[ / Shift+])
+        if (stageKeyboardActive && e.shiftKey && !mod && !e.altKey && (e.code === 'BracketLeft' || e.key === '{')) {
+          e.preventDefault();
+          markRangeBoundaryFromKeyboard('start');
+          return;
+        }
+        if (stageKeyboardActive && e.shiftKey && !mod && !e.altKey && (e.code === 'BracketRight' || e.key === '}')) {
+          e.preventDefault();
+          markRangeBoundaryFromKeyboard('end');
+          return;
+        }
+
+        // Keyboard non-drag canvas panning (Alt + Arrow keys)
+        if (
+          stageKeyboardActive &&
+          e.altKey &&
+          !e.shiftKey &&
+          !mod &&
+          (e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight' ||
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown')
+        ) {
+          e.preventDefault();
+          const stepPx = 160;
+          if (e.key === 'ArrowLeft') panStageBy(-stepPx, 0, '向左');
+          else if (e.key === 'ArrowRight') panStageBy(stepPx, 0, '向右');
+          else if (e.key === 'ArrowUp') panStageBy(0, -stepPx, '向上');
+          else if (e.key === 'ArrowDown') panStageBy(0, stepPx, '向下');
+          return;
+        }
+
+        // Structural Arrows (scoped to stage focus; Tab is left to native DOM focus traversal)
+        if (stageKeyboardActive && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
           e.preventDefault();
           const dir: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
           if (
@@ -6462,24 +6636,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           return;
         }
 
-        if (e.key === 'ArrowUp' && !e.altKey) {
+        if (stageKeyboardActive && e.key === 'ArrowUp' && !e.altKey) {
           e.preventDefault();
           stepSelection(-1, 'y', false);
           return;
         }
-        if (e.key === 'ArrowDown' && !e.altKey) {
+        if (stageKeyboardActive && e.key === 'ArrowDown' && !e.altKey) {
           e.preventDefault();
           stepSelection(1, 'y', false);
           return;
         }
-        if (e.key === 'Tab' && !e.altKey) {
-          e.preventDefault();
-          stepSelection(e.shiftKey ? -1 : 1, 'x', false);
-          return;
-        }
 
         // Structural Home / End -> first / last item in active tier
-        if ((e.key === 'Home' || e.key === 'End') && !e.altKey && !e.shiftKey) {
+        if (stageKeyboardActive && (e.key === 'Home' || e.key === 'End') && !e.altKey && !e.shiftKey) {
           e.preventDefault();
           const hiddenSet = new Set(hiddenTierIndices);
           const ti =
@@ -6524,7 +6693,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         }
 
         // Read-mode Enter fallback if inline-edit was rebound away from Enter
-        if (e.key === 'Enter' && !e.shiftKey && !e.altKey && mode === 'read' && selection) {
+        if (stageKeyboardActive && e.key === 'Enter' && !e.shiftKey && !e.altKey && mode === 'read' && selection) {
           if (selection.kind === 'interval') {
             const iv = tg.tiers[selection.tierIndex]?.intervals[selection.itemIndex];
             if (iv && iv.xmax > iv.xmin) {
@@ -6908,6 +7077,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       syncAudioForSelection,
       scrollSelectionIntoStageView,
       openInline,
+      announceLive,
+      panStageBy,
+      markRangeBoundaryFromKeyboard,
       commitTgMutation,
       splitInterval,
       mergeIntervalWith,
@@ -8799,6 +8971,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       }
 
       if (e.button !== 0) return;
+      stageRef.current?.focus({ preventScroll: true });
       setCtxMenu(null);
       if (inlineTarget) closeInline(true);
       altKeyDownRef.current = e.altKey;
@@ -10290,6 +10463,33 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         const t0 = startSnap
           ? startSnap.t
           : Math.max(tg.xmin, Math.min(tg.xmax, timeFromLinearX(band, pt.x)));
+
+        // Non-drag single-pointer click-start / click-end playback range mode
+        if (rangeMarkModeRef.current) {
+          draggingRef.current = false;
+          document.body.style.cursor = prevBodyCursor;
+          const anchor = rangeMarkAnchorRef.current;
+          if (anchor === null) {
+            setRangeMarkAnchor(t0);
+            setPlaybackTime(t0, true);
+            announceLive(`已标记播放区间起点 ${t0.toFixed(3)} 秒，请点击终点`, { immediate: true });
+            showToast(`区间起点 ${t0.toFixed(3)} s · 请单击终点`);
+          } else {
+            const a = Math.min(anchor, t0);
+            const b = Math.max(anchor, t0);
+            if (b - a < 0.001) {
+              setRangeMarkAnchor(t0);
+              setPlaybackTime(t0, true);
+              announceLive('起点与终点重合，请点击其他位置作为终点', { immediate: true });
+            } else {
+              setPlayRange({ start: a, end: b });
+              setPlaybackTime(a, true);
+              setRangeMarkAnchor(null);
+              setRangeMarkMode(false);
+            }
+          }
+          return;
+        }
         const startClientX = e.clientX;
         let dragged = false;
         let latestT = t0;
@@ -11507,7 +11707,51 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       setIsFloatingBarDragging(false);
       lastFloatingAutoRef.current = null;
       setFloatingManualPos(null);
-    }, []);
+      announceLive('浮动工具栏已恢复默认位置');
+    }, [announceLive]);
+
+    const handleFloatingBarNudge = useCallback(
+      (dx: number, dy: number) => {
+        const basePos =
+          floatingManualPosRef.current ?? floatingPosRef.current ?? { left: 12, top: 12 };
+        const nextPos = clampFloatingPosToStage(basePos.left + dx, basePos.top + dy);
+        setFloatingManualPos(nextPos);
+      },
+      [clampFloatingPosToStage]
+    );
+
+    const handleFloatingBarDock = useCallback(
+      (target: FloatingDockTarget) => {
+        if (target === 'reset') {
+          handleFloatingBarDragReset();
+          return;
+        }
+        const wrapEl = stageWrapRef.current;
+        const stageEl = stageRef.current;
+        const barEl = floatingBarRef.current;
+        if (!wrapEl || !stageEl) return;
+        const wrapScale = getElementRectScale(wrapEl);
+        const wrapRect = wrapEl.getBoundingClientRect();
+        const stageRect = stageEl.getBoundingClientRect();
+        const barWidth = barEl ? barEl.offsetWidth : 480;
+        const barHeight = barEl ? barEl.offsetHeight : 60;
+        const stageLeft = (stageRect.left - wrapRect.left) / wrapScale + stageEl.clientLeft;
+        const stageTop = (stageRect.top - wrapRect.top) / wrapScale + stageEl.clientTop;
+        const docked = computeFloatingDockPosition({
+          target,
+          stageLeft,
+          stageTop,
+          stageWidth: stageEl.clientWidth,
+          stageHeight: stageEl.clientHeight,
+          barWidth,
+          barHeight,
+          edgePad: 8
+        });
+        setFloatingManualPos(clampFloatingPosToStage(docked.left, docked.top));
+        announceLive(target === 'top' ? '浮动工具栏已停靠至顶部' : '浮动工具栏已停靠至底部');
+      },
+      [clampFloatingPosToStage, handleFloatingBarDragReset, announceLive]
+    );
 
     const handleOpenSplitModalFromFloating = useCallback(
       (ti: number, ii: number) => {
@@ -11864,17 +12108,102 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       <div
         ref={stageWrapRef}
         className="stage-inner-wrap"
-        style={{
-          flex: '1 1 auto',
-          minWidth: 0,
-          minHeight: 0,
-          display: 'flex',
-          flexDirection: 'column',
-          position: 'relative',
-          overflow: 'hidden'
-        }}
       >
         {topBanner}
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {liveAnnouncement}
+        </div>
+        <div
+          className="stage-a11y-controls"
+          role="toolbar"
+          aria-label="画布区间选点与平移控制"
+        >
+          <button
+            type="button"
+            className={`stage-a11y-btn${rangeMarkMode ? ' is-active' : ''}`}
+            data-a11y-control="true"
+            aria-pressed={rangeMarkMode}
+            title="开启后依次单击声学区设置播放区间起点与终点（键盘：Shift+[ 标记起点，Shift+] 标记终点）"
+            onClick={() => {
+              if (rangeMarkMode) {
+                setRangeMarkMode(false);
+                setRangeMarkAnchor(null);
+                announceLive('已退出单点区间选取模式', { immediate: true });
+              } else {
+                setRangeMarkMode(true);
+                setRangeMarkAnchor(null);
+                announceLive('已开启单点区间选取模式，请依次单击声学区设置起点与终点', {
+                  immediate: true
+                });
+              }
+            }}
+          >
+            {rangeMarkMode
+              ? rangeMarkAnchor !== null
+                ? `点击终点 (起点 ${rangeMarkAnchor.toFixed(2)}s)`
+                : '点击起点…'
+              : '点选区间'}
+          </button>
+          {(playRange || rangeMarkAnchor !== null) && (
+            <button
+              type="button"
+              className="stage-a11y-btn"
+              data-a11y-control="true"
+              title="清除当前播放区间"
+              aria-label="清除播放区间"
+              onClick={() => {
+                setPlayRange(null);
+                setRangeMarkAnchor(null);
+                setRangeMarkMode(false);
+              }}
+            >
+              清除区间
+            </button>
+          )}
+          <span className="stage-a11y-sep" aria-hidden="true" />
+          <div className="stage-a11y-pan-group" role="group" aria-label="画布方向平移">
+            <button
+              type="button"
+              className="stage-a11y-btn stage-a11y-pan-btn"
+              data-a11y-control="true"
+              title="向左平移画布 (Alt+←)"
+              aria-label="向左平移画布"
+              onClick={() => panStageBy(-160, 0, '向左')}
+            >
+              ←
+            </button>
+            <button
+              type="button"
+              className="stage-a11y-btn stage-a11y-pan-btn"
+              data-a11y-control="true"
+              title="向上平移画布 (Alt+↑)"
+              aria-label="向上平移画布"
+              onClick={() => panStageBy(0, -160, '向上')}
+            >
+              ↑
+            </button>
+            <button
+              type="button"
+              className="stage-a11y-btn stage-a11y-pan-btn"
+              data-a11y-control="true"
+              title="向下平移画布 (Alt+↓)"
+              aria-label="向下平移画布"
+              onClick={() => panStageBy(0, 160, '向下')}
+            >
+              ↓
+            </button>
+            <button
+              type="button"
+              className="stage-a11y-btn stage-a11y-pan-btn"
+              data-a11y-control="true"
+              title="向右平移画布 (Alt+→)"
+              aria-label="向右平移画布"
+              onClick={() => panStageBy(160, 0, '向右')}
+            >
+              →
+            </button>
+          </div>
+        </div>
         {vadBanner && (
           <div className="vad-stage-banner" role="status" aria-live="polite">
             <div className="vad-stage-banner-left">
@@ -11902,14 +12231,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 return (
                   <button
                     type="button"
-                    className="vad-stage-banner-btn"
-                    style={{
-                      background: '#2563EB',
-                      borderColor: '#1D4ED8',
-                      color: '#FFFFFF',
-                      fontWeight: 600,
-                      opacity: applyDisabled ? 0.5 : 1
-                    }}
+                    className="vad-stage-banner-btn vad-stage-banner-btn-apply"
                     disabled={applyDisabled}
                     title={
                       vadBanner.writeLockedReason
@@ -12058,6 +12380,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         <main
           ref={stageRef}
           id="stage"
+          tabIndex={0}
+          aria-label="标注画布工作区"
           className={`stage${styleBrush ? ' is-style-brush' : ''}`}
           onPointerDownCapture={handleStagePointerDownCapture}
           onClickCapture={(e) => {
@@ -12099,6 +12423,9 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               ref={svgRef}
               id="score-svg"
               xmlns="http://www.w3.org/2000/svg"
+              tabIndex={0}
+              role="region"
+              aria-label={`TextGrid 声学与标注画布，${mode === 'edit' ? '编辑模式' : '查看模式'}，共 ${tg.tiers.length} 层；使用方向键导航，回车编辑文本`}
               width={layout.width}
               height={svgHeight}
               viewBox={`0 0 ${layout.width} ${svgHeight}`}
@@ -12156,13 +12483,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                   const renderedPeakTimes: number[] = [];
                   const nodes: React.ReactNode[] = [];
                   const reviewTier = tg.tiers[smartSplitBar.tierIndex];
+                  const activeReviewIvIdx =
+                    hoveredReviewIntervalIdx ??
+                    (selection?.kind === 'interval' &&
+                    selection.tierIndex === smartSplitBar.tierIndex
+                      ? selection.itemIndex
+                      : null);
                   const hoveredIv =
-                    hoveredReviewIntervalIdx !== null &&
+                    activeReviewIvIdx !== null &&
                     reviewTier?.kind === 'intervalTier' &&
-                    hoveredReviewIntervalIdx >= smartSplitBar.startItemIndex &&
-                    hoveredReviewIntervalIdx <
+                    activeReviewIvIdx >= smartSplitBar.startItemIndex &&
+                    activeReviewIvIdx <
                       smartSplitBar.startItemIndex + smartSplitBar.currentCount
-                      ? reviewTier.intervals[hoveredReviewIntervalIdx] ?? null
+                      ? reviewTier.intervals[activeReviewIvIdx] ?? null
                       : null;
                   const visiblePeaks = hoveredIv
                     ? selectIntervalReviewPeaks(
@@ -12177,7 +12510,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                     const tl = band.tiersLayout[smartSplitBar.tierIndex];
                     if (!tl) continue;
 
-                    // 1. On-demand candidate split peaks (▾): ONLY inside the currently hovered review interval (max 2, >= 35ms apart)
+                    // 1. On-demand candidate split peaks (▾): inside hovered or selected review interval (max 2, >= 35ms apart)
                     for (let pIdx = 0; pIdx < visiblePeaks.length; pIdx += 1) {
                       const peak = visiblePeaks[pIdx];
                       const t = peak.timeSec;
@@ -12195,12 +12528,24 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                       const px = xForTierTime(band, smartSplitBar.tierIndex, t);
                       const tipY = tl.y + 1;
                       const baseY = tl.y - 5.5;
-                      const pinnedHoverIdx = hoveredReviewIntervalIdx;
+                      const pinnedHoverIdx = activeReviewIvIdx;
 
                       nodes.push(
                         <g
                           key={`ss-peak-${t.toFixed(6)}`}
                           className="ss-review-peak"
+                          role="button"
+                          tabIndex={0}
+                          data-a11y-control="true"
+                          aria-label={`在 ${t.toFixed(3)} 秒处插入备选切分边界`}
+                          onFocus={() => {
+                            if (
+                              pinnedHoverIdx !== null &&
+                              hoveredReviewIntervalIdxRef.current !== pinnedHoverIdx
+                            ) {
+                              setHoveredReviewIntervalIdx(pinnedHoverIdx);
+                            }
+                          }}
                           onPointerEnter={() => {
                             if (
                               pinnedHoverIdx !== null &&
@@ -12225,6 +12570,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                           onClick={(e) => {
                             e.stopPropagation();
                             handleReviewInsertPeak(peak);
+                            announceLive(`已在 ${t.toFixed(3)} 秒处插入备选切分边界`, {
+                              immediate: true
+                            });
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              handleReviewInsertPeak(peak);
+                              announceLive(`已在 ${t.toFixed(3)} 秒处插入备选切分边界`, {
+                                immediate: true
+                              });
+                            }
                           }}
                         >
                           <title>备选切分位置 · 点击在此处切开区间（不移动文字）</title>
@@ -12292,6 +12650,10 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                             />
                             <g
                               className="ss-review-uncertain-dot"
+                              role="button"
+                              tabIndex={0}
+                              data-a11y-control="true"
+                              aria-label={`删除 ${cutT.toFixed(3)} 秒处的不确定边界`}
                               transform={`translate(${bx}, ${tl.y})`}
                               onPointerDown={(e) => {
                                 e.stopPropagation();
@@ -12300,6 +12662,19 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                               onClick={(e) => {
                                 e.stopPropagation();
                                 handleReviewDeleteCut(cIdx, cutT);
+                                announceLive(`已删除 ${cutT.toFixed(3)} 秒处的不确定边界`, {
+                                  immediate: true
+                                });
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ' || e.code === 'Space') {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  handleReviewDeleteCut(cIdx, cutT);
+                                  announceLive(`已删除 ${cutT.toFixed(3)} 秒处的不确定边界`, {
+                                    immediate: true
+                                  });
+                                }
                               }}
                             >
                               <title>此处边界不太确定 · 点击删除此边界</title>
@@ -12327,6 +12702,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
                 <textarea
                   ref={inlineRef}
                   className="inline-editor visible"
+                  aria-label={formatInlineEditorLabel(tg, inlineTarget)}
                   spellCheck={false}
                   value={inlineVal}
                   style={{
@@ -12580,6 +12956,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
             isPinned={Boolean(floatingManualPos)}
             onDragHandlePointerDown={handleFloatingBarDragStart}
             onDragHandleDoubleClick={handleFloatingBarDragReset}
+            onNudgePosition={handleFloatingBarNudge}
+            onDockPosition={handleFloatingBarDock}
             onStartPlayback={onStartPlayback}
             onOpenInline={openInline}
             onCopyText={copyText}

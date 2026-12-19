@@ -382,7 +382,7 @@ export const BoundaryMicroWave: React.FC<BoundaryMicroWaveProps> = ({
         ) : (
           <span className="insp-wave-status">附近波形（±30 ms）</span>
         )}
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        <div className="insp-wave-actions">
           {onSnapAcoustic && (
             <button
               type="button"
@@ -1144,7 +1144,7 @@ export const SmartSplitInlineCard: React.FC<SmartSplitInlineCardProps> = ({
               <div
                 key={seg.key}
                 className={`insp-split-seg ${seg.cls}${seg.altTint ? ' is-alt-tint' : ''}${seg.isEllipsis ? ' is-ellipsis' : ''}`}
-                style={{ flexGrow: seg.weight, flexShrink: 1, flexBasis: 0 }}
+                style={seg.isEllipsis ? undefined : { flexGrow: seg.weight, flexShrink: 1, flexBasis: 0 }}
                 title={seg.isEllipsis ? `共 ${segCount} 段` : seg.text}
               >
                 <span className="insp-split-seg-tok">{seg.text}</span>

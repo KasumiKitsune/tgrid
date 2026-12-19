@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo } from 'react';
+import { RangeSlider } from '../RangeSlider';
 import type { Tier } from '../../bridge/types';
 import type { VadExtractProgress } from '../../audio/vadCache';
 import {
@@ -633,15 +634,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               <span className="vad-slider-label">最短有声</span>
               <span className="vad-slider-val">{Math.round(params.minSpeechMs)} ms</span>
             </div>
-            <input
-              type="range"
-              className="vad-range"
+            <RangeSlider
+              density="compact"
+              tone="teal"
               min={20}
               max={500}
               step={5}
               value={Math.round(params.minSpeechMs)}
-              aria-label="最短有声时长"
-              onChange={(e) => updateParam('minSpeechMs', Number(e.target.value))}
+              ariaLabel="最短有声时长"
+              onChange={(val) => updateParam('minSpeechMs', val)}
             />
           </div>
 
@@ -650,15 +651,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               <span className="vad-slider-label">最短停顿</span>
               <span className="vad-slider-val">{Math.round(params.mergeGapMs)} ms</span>
             </div>
-            <input
-              type="range"
-              className="vad-range"
+            <RangeSlider
+              density="compact"
+              tone="teal"
               min={20}
               max={1000}
               step={10}
               value={Math.round(params.mergeGapMs)}
-              aria-label="最短停顿时长"
-              onChange={(e) => updateParam('mergeGapMs', Number(e.target.value))}
+              ariaLabel="最短停顿时长"
+              onChange={(val) => updateParam('mergeGapMs', val)}
             />
           </div>
 
@@ -667,15 +668,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               <span className="vad-slider-label">边界留白</span>
               <span className="vad-slider-val">{Math.round(params.padMs)} ms</span>
             </div>
-            <input
-              type="range"
-              className="vad-range"
+            <RangeSlider
+              density="compact"
+              tone="teal"
               min={0}
               max={150}
               step={5}
               value={Math.round(params.padMs)}
-              aria-label="边界留白时长"
-              onChange={(e) => updateParam('padMs', Number(e.target.value))}
+              ariaLabel="边界留白时长"
+              onChange={(val) => updateParam('padMs', val)}
             />
           </div>
         </section>
@@ -821,15 +822,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               <span className="vad-slider-label">触发阈值</span>
               <span className="vad-slider-val">{params.highProbTh.toFixed(2)}</span>
             </div>
-            <input
-              type="range"
-              className="vad-range"
+            <RangeSlider
+              density="compact"
+              tone="teal"
               min={0.1}
               max={0.85}
               step={0.02}
               value={params.highProbTh}
-              aria-label="触发阈值"
-              onChange={(e) => updateParam('highProbTh', Number(e.target.value))}
+              ariaLabel="触发阈值"
+              onChange={(val) => updateParam('highProbTh', val)}
             />
           </div>
 
@@ -838,15 +839,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
               <span className="vad-slider-label">延展阈值</span>
               <span className="vad-slider-val">{params.lowProbTh.toFixed(2)}</span>
             </div>
-            <input
-              type="range"
-              className="vad-range"
+            <RangeSlider
+              density="compact"
+              tone="teal"
               min={0.04}
               max={0.7}
               step={0.02}
               value={params.lowProbTh}
-              aria-label="延展阈值"
-              onChange={(e) => updateParam('lowProbTh', Number(e.target.value))}
+              ariaLabel="延展阈值"
+              onChange={(val) => updateParam('lowProbTh', val)}
             />
           </div>
 
@@ -862,15 +863,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                   </span>
                   <span className="vad-slider-val">{params.obsProtectTh.toFixed(2)}</span>
                 </div>
-                <input
-                  type="range"
-                  className="vad-range"
+                <RangeSlider
+                  density="compact"
+                  tone="teal"
                   min={0.02}
                   max={0.4}
                   step={0.02}
                   value={params.obsProtectTh}
-                  aria-label="清擦音保护阈值"
-                  onChange={(e) => updateParam('obsProtectTh', Number(e.target.value))}
+                  ariaLabel="清擦音保护阈值"
+                  onChange={(val) => updateParam('obsProtectTh', val)}
                 />
               </div>
 
@@ -879,15 +880,15 @@ export const VadPanel: React.FC<VadPanelProps> = ({
                   <span className="vad-slider-label">塞音桥接上限</span>
                   <span className="vad-slider-val">{Math.round(params.maxStopGapMs)} ms</span>
                 </div>
-                <input
-                  type="range"
-                  className="vad-range"
+                <RangeSlider
+                  density="compact"
+                  tone="teal"
                   min={0}
                   max={300}
                   step={10}
                   value={Math.round(params.maxStopGapMs)}
-                  aria-label="塞音闭塞桥接上限"
-                  onChange={(e) => updateParam('maxStopGapMs', Number(e.target.value))}
+                  ariaLabel="塞音闭塞桥接上限"
+                  onChange={(val) => updateParam('maxStopGapMs', val)}
                 />
               </div>
             </>

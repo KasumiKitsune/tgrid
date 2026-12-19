@@ -213,8 +213,7 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
 
         <button
           type="button"
-          className={`hub-mini-btn job-dock-toggle-btn${expanded ? ' is-expanded' : ''}`}
-          style={{ width: 20, height: 20 }}
+          className={`hub-mini-btn is-dock-ctl job-dock-toggle-btn${expanded ? ' is-expanded' : ''}`}
           aria-label={expanded ? '收起任务队列' : '展开任务队列'}
           title={expanded ? '收起任务队列' : '展开任务队列'}
           onClick={(e) => {
@@ -227,8 +226,7 @@ export const PluginTaskQueueBar: React.FC<PluginTaskQueueBarProps> = ({ onOpenPl
 
         <button
           type="button"
-          className="hub-mini-btn"
-          style={{ width: 20, height: 20 }}
+          className="hub-mini-btn is-dock-ctl"
           aria-label={primaryJob.status === 'running' ? '取消当前任务' : '清除任务记录'}
           title={primaryJob.status === 'running' ? '取消当前任务' : '清除任务记录'}
           onClick={(e) => {

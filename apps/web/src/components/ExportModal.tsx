@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from './Checkbox';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import { useEditorStore } from '../store/useEditorStore';
 import { resolveEffectiveF0Range, resolveF0RangeOverride } from '../utils/f0Range';
@@ -863,6 +864,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           <button
             type="button"
             className="icon-btn compact"
+            aria-label="关闭"
             title="关闭 (Esc)"
             onClick={() => setOpen(false)}
           >
@@ -1249,14 +1251,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                 </div>
               )}
 
-              <label className="export-check">
-                <input
-                  type="checkbox"
-                  checked={prefs.zeroRelativeTime}
-                  onChange={(e) => updatePrefs({ zeroRelativeTime: e.target.checked }, false)}
-                />
-                <span>时间轴从 0.00 s 起算</span>
-              </label>
+              <Checkbox
+                className="export-check"
+                checked={prefs.zeroRelativeTime}
+                onChange={(checked) => updatePrefs({ zeroRelativeTime: checked }, false)}
+                label="时间轴从 0.00 s 起算"
+              />
 
               <div className="export-block-stack">
                 <span className="setting-label">版面宽度</span>
@@ -1379,14 +1379,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                     </button>
                   ))}
                 </div>
-                <label className="export-check">
-                  <input
-                    type="checkbox"
-                    checked={prefs.transparentBg}
-                    onChange={(e) => updatePrefs({ transparentBg: e.target.checked })}
-                  />
-                  <span>透明背景</span>
-                </label>
+                <Checkbox
+                  className="export-check"
+                  checked={prefs.transparentBg}
+                  onChange={(checked) => updatePrefs({ transparentBg: checked })}
+                  label="透明背景"
+                />
               </div>
             </div>
 
@@ -1413,36 +1411,31 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
               </div>
 
               <div className="export-check-list">
-                <label className="export-check">
-                  <input
-                    type="checkbox"
-                    checked={prefs.showAcousticLegend && prefs.legendMode !== 'off'}
-                    onChange={(e) => {
-                      const on = e.target.checked;
-                      updatePrefs({
-                        showAcousticLegend: on,
-                        legendMode: on
-                          ? prefs.legendMode === 'off'
-                            ? 'compact'
-                            : prefs.legendMode
-                          : 'off'
-                      });
-                    }}
-                  />
-                  <span>声学符号图例</span>
-                </label>
+                <Checkbox
+                  className="export-check"
+                  checked={prefs.showAcousticLegend && prefs.legendMode !== 'off'}
+                  onChange={(on) => {
+                    updatePrefs({
+                      showAcousticLegend: on,
+                      legendMode: on
+                        ? prefs.legendMode === 'off'
+                          ? 'compact'
+                          : prefs.legendMode
+                        : 'off'
+                    });
+                  }}
+                  label="声学符号图例"
+                />
 
                 {styleLegendItems.length > 0 && (
                   <>
-                    <div className="export-sub-row" style={{ minHeight: 'auto' }}>
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.showStyleLegend}
-                          onChange={(e) => updatePrefs({ showStyleLegend: e.target.checked })}
-                        />
-                        <span>标注色块图例</span>
-                      </label>
+                    <div className="export-sub-row is-auto-height">
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.showStyleLegend}
+                        onChange={(checked) => updatePrefs({ showStyleLegend: checked })}
+                        label="标注色块图例"
+                      />
                       <span className="export-btn-sub">{styleLegendItems.length} 项</span>
                     </div>
 
@@ -1509,7 +1502,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* Collapsed Drawer: 高级声学与排版微调 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <button
                 type="button"
                 className={`export-adv-toggle${advOpen ? ' is-open' : ''}`}
@@ -1671,21 +1664,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                       </div>
                     </div>
 
-                    <label
-                      className={`export-check ${
-                        prefs.tickPrecision === 'full' || prefs.tickPrecision === 'none'
-                          ? 'is-disabled'
-                          : ''
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={prefs.tickPrecision === 'full' || prefs.tickPrecision === 'none'}
-                        checked={prefs.tickFixedDecimals}
-                        onChange={(e) => updatePrefs({ tickFixedDecimals: e.target.checked })}
-                      />
-                      <span>固定小数位补零（如 10.30）</span>
-                    </label>
+                    <Checkbox
+                      className="export-check"
+                      disabled={prefs.tickPrecision === 'full' || prefs.tickPrecision === 'none'}
+                      checked={prefs.tickFixedDecimals}
+                      onChange={(checked) => updatePrefs({ tickFixedDecimals: checked })}
+                      label="固定小数位补零（如 10.30）"
+                    />
 
                     <div className="export-sub-row">
                       <span className="setting-label">留白紧凑度</span>
@@ -1800,64 +1785,50 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                     </div>
 
                     <div className="export-check-list">
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.showCaption}
-                          onChange={(e) => updatePrefs({ showCaption: e.target.checked })}
-                        />
-                        <span>添加题注标题与起止时间</span>
-                      </label>
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.showLinearScaleBar}
-                          onChange={(e) => updatePrefs({ showLinearScaleBar: e.target.checked })}
-                        />
-                        <span>线性模式附时间比例尺条</span>
-                      </label>
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.hideMetaSymbols}
-                          onChange={(e) => updatePrefs({ hideMetaSymbols: e.target.checked })}
-                        />
-                        <span>隐藏空格与折行元符号</span>
-                      </label>
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.hideStretchCues}
-                          onChange={(e) => updatePrefs({ hideStretchCues: e.target.checked })}
-                        />
-                        <span>隐藏自适应拉伸提示</span>
-                      </label>
-                      <label className="export-check">
-                        <input
-                          type="checkbox"
-                          checked={prefs.hideScaleBadges}
-                          onChange={(e) => updatePrefs({ hideScaleBadges: e.target.checked })}
-                        />
-                        <span>隐藏混合模式 1:1 层标</span>
-                      </label>
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.showCaption}
+                        onChange={(checked) => updatePrefs({ showCaption: checked })}
+                        label="添加题注标题与起止时间"
+                      />
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.showLinearScaleBar}
+                        onChange={(checked) => updatePrefs({ showLinearScaleBar: checked })}
+                        label="线性模式附时间比例尺条"
+                      />
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.hideMetaSymbols}
+                        onChange={(checked) => updatePrefs({ hideMetaSymbols: checked })}
+                        label="隐藏空格与折行元符号"
+                      />
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.hideStretchCues}
+                        onChange={(checked) => updatePrefs({ hideStretchCues: checked })}
+                        label="隐藏自适应拉伸提示"
+                      />
+                      <Checkbox
+                        className="export-check"
+                        checked={prefs.hideScaleBadges}
+                        onChange={(checked) => updatePrefs({ hideScaleBadges: checked })}
+                        label="隐藏混合模式 1:1 层标"
+                      />
                       {prefs.format === 'svg' && (
                         <>
-                          <label className="export-check">
-                            <input
-                              type="checkbox"
-                              checked={prefs.semanticGroups}
-                              onChange={(e) => updatePrefs({ semanticGroups: e.target.checked })}
-                            />
-                            <span>按层语义编组（便于 AI / Inkscape 编辑）</span>
-                          </label>
-                          <label className="export-check">
-                            <input
-                              type="checkbox"
-                              checked={embedProjectMetadata}
-                              onChange={(e) => setEmbedProjectMetadata(e.target.checked)}
-                            />
-                            <span>在 SVG 中内嵌工程数据（拖回可还原编辑）</span>
-                          </label>
+                          <Checkbox
+                            className="export-check"
+                            checked={prefs.semanticGroups}
+                            onChange={(checked) => updatePrefs({ semanticGroups: checked })}
+                            label="按层语义编组（便于 AI / Inkscape 编辑）"
+                          />
+                          <Checkbox
+                            className="export-check"
+                            checked={embedProjectMetadata}
+                            onChange={(checked) => setEmbedProjectMetadata(checked)}
+                            label="在 SVG 中内嵌工程数据（拖回可还原编辑）"
+                          />
                         </>
                       )}
                     </div>
@@ -1868,7 +1839,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span className="export-foot-note">
             {busyAction === 'download'
               ? '正在生成出版级成图…'
