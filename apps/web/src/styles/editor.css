@@ -2977,6 +2977,11 @@ button.ipa-mode-pill.is-praat:active:not(:disabled) {
   );
 }
 
+.ipa-dock-resizer:focus-visible {
+  outline: 1.5px solid var(--accent-blue);
+  outline-offset: -1.5px;
+}
+
 .ipa-dock.floating .ipa-dock-head {
   cursor: grab;
 }
