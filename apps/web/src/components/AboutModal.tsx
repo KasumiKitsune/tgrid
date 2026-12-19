@@ -471,7 +471,7 @@ export const AboutModal: React.FC = () => {
           </section>
         </div>
 
-        <div className="about-modal-foot">
+        <div className="modal-foot">
           <span className="about-foot-meta">KasumiKitsune · 开源语音学研究工具</span>
           <button type="button" className="compact" onClick={() => setAboutOpen(false)}>
             关闭

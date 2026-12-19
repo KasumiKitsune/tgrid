@@ -7,6 +7,11 @@ import { CorpusFolderIcon } from '../corpus/corpusIcons';
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
 import { CloseIcon, TGridIcon, UiIcon } from './Icons';
 import { RibbonBar } from './RibbonBar';
+import {
+  getNextFocusCandidateOnClose,
+  resolvePostCloseFocusTabId,
+  resolveTabNavIndex
+} from '../utils/tabKeyboardNav';
 
 const BrandLockupLogo: React.FC<{ height: number }> = ({ height }) => {
   const width = Math.round((height * 352.5) / 72 * 10) / 10;
@@ -80,6 +85,7 @@ export interface TopbarProps {
   onNewTab: () => void;
   onSwitchTab: (tabId: string) => void;
   onRequestCloseTab: (tabId: string) => void;
+  unsavedDialogOpen?: boolean;
   ctxTargetTabId?: string | null;
   onTabContextMenu?: (tabId: string, e: React.MouseEvent) => void;
   onTabStripBlankContextMenu?: (e: React.MouseEvent) => void;
@@ -107,6 +113,7 @@ export const Topbar: React.FC<TopbarProps> = ({
   onNewTab,
   onSwitchTab,
   onRequestCloseTab,
+  unsavedDialogOpen = false,
   ctxTargetTabId,
   onTabContextMenu,
   onTabStripBlankContextMenu,
@@ -134,6 +141,43 @@ export const Topbar: React.FC<TopbarProps> = ({
 
   const [isMaximized, setIsMaximized] = useState(false);
   const tabstripRef = useRef<HTMLDivElement>(null);
+  const tabButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingDeleteFocusRef = useRef<{
+    closedTabId: string;
+    preferredNextId: string | null;
+    sawDialogOpen: boolean;
+  } | null>(null);
+
+  // Restore or advance focus after keyboard tab close (including UnsavedDialog cancel/confirm)
+  useEffect(() => {
+    const pending = pendingDeleteFocusRef.current;
+    if (!pending) return;
+
+    if (unsavedDialogOpen) {
+      pending.sawDialogOpen = true;
+      return;
+    }
+
+    const stillExists = tabs.some((t) => t.id === pending.closedTabId);
+    if (!stillExists) {
+      const targetId = resolvePostCloseFocusTabId(
+        tabs,
+        pending.preferredNextId,
+        activeTabId
+      );
+      pendingDeleteFocusRef.current = null;
+      if (targetId) {
+        tabButtonRefs.current.get(targetId)?.focus();
+      }
+      return;
+    }
+
+    if (pending.sawDialogOpen) {
+      const restoreId = pending.closedTabId;
+      pendingDeleteFocusRef.current = null;
+      tabButtonRefs.current.get(restoreId)?.focus();
+    }
+  }, [tabs, activeTabId, unsavedDialogOpen]);
 
   // Scroll active tab smoothly into view when switching / opening tabs
   useEffect(() => {
@@ -267,6 +311,11 @@ export const Topbar: React.FC<TopbarProps> = ({
     <div
       className="tabstrip-area"
       onContextMenu={handleBlankStripContextMenu}
+      onKeyDown={(e) => {
+        if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.stopPropagation();
+        }
+      }}
       onDoubleClick={(e) => {
         if ((e.target as HTMLElement).closest('.tab-item, button')) return;
         e.stopPropagation();
@@ -274,12 +323,16 @@ export const Topbar: React.FC<TopbarProps> = ({
       }}
     >
       <div
-        ref={tabstripRef}
-        className="tabstrip"
+        className="sr-only"
         role="tablist"
         aria-label="已打开的文档标签页"
+        aria-owns={tabs.map((t) => `doc-tab-${t.id}`).join(' ')}
+      />
+      <div
+        ref={tabstripRef}
+        className="tabstrip"
       >
-        {tabs.map((tab) => {
+        {tabs.map((tab, tabIndex) => {
           const isActive = tab.id === activeTabId;
           const isCorpus = tab.kind === 'corpus' && Boolean(tab.corpus);
           const corpusSummary = isCorpus
@@ -316,29 +369,21 @@ export const Topbar: React.FC<TopbarProps> = ({
             : tab.currentFilePath
               ? `${tab.currentFilePath}${tab.isDirty ? ' (未保存)' : ''}`
               : `${tab.filename}${tab.isDirty ? ' (未保存)' : ''}`;
+          const unsavedStatusText =
+            isCorpus && corpusUnsavedCount > 0
+              ? `有 ${corpusUnsavedCount} 条词条未保存`
+              : '有未保存的修改';
           return (
             <div
               key={tab.id}
-              role="tab"
-              tabIndex={isActive ? 0 : -1}
-              aria-selected={isActive}
               data-tab-active={isActive ? 'true' : undefined}
               className={`tab-item ${isActive ? 'active' : ''} ${isCorpus ? 'is-corpus' : ''} ${ctxTargetTabId === tab.id ? 'ctx-target' : ''}`}
-              title={tooltip}
-              onClick={() => onSwitchTab(tab.id)}
               onContextMenu={(e) => {
                 if (!onTabContextMenu) return;
                 e.preventDefault();
                 e.stopPropagation();
                 (e.nativeEvent as MouseEvent & { __tgCtxHandled?: boolean }).__tgCtxHandled = true;
                 onTabContextMenu(tab.id, e);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSwitchTab(tab.id);
-                }
               }}
               onMouseDown={(e) => {
                 if (e.button === 1) e.preventDefault();
@@ -351,43 +396,104 @@ export const Topbar: React.FC<TopbarProps> = ({
                 }
               }}
             >
-              {tabHasUnsaved && (
-                <span
-                  className="dirty-dot"
-                  aria-label={
-                    isCorpus && corpusUnsavedCount > 0
-                      ? `有 ${corpusUnsavedCount} 条词条未保存`
-                      : '有未保存的修改'
+              <button
+                ref={(el) => {
+                  if (el) {
+                    tabButtonRefs.current.set(tab.id, el);
+                  } else {
+                    tabButtonRefs.current.delete(tab.id);
                   }
-                />
-              )}
-              {isCorpus ? (
-                <span className="tab-corpus-ind" title={`文件夹项目：${tab.corpus!.projectName}`}>
-                  <CorpusFolderIcon size={12} />
-                </span>
-              ) : (
-                tab.audioName && (
-                  <span className="tab-audio-ind" title={`已载入录音：${tab.audioName}`}>
-                    <UiIcon name="waveform" size={11} />
+                }}
+                type="button"
+                id={`doc-tab-${tab.id}`}
+                role="tab"
+                className="tab-trigger"
+                tabIndex={isActive ? 0 : -1}
+                aria-selected={isActive}
+                aria-controls="workspace-tabpanel"
+                title={tooltip}
+                onClick={() => {
+                  pendingDeleteFocusRef.current = null;
+                  onSwitchTab(tab.id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.altKey || e.ctrlKey || e.metaKey) return;
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    pendingDeleteFocusRef.current = null;
+                    onSwitchTab(tab.id);
+                    return;
+                  }
+                  if (e.key === 'Delete') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    pendingDeleteFocusRef.current = {
+                      closedTabId: tab.id,
+                      preferredNextId: getNextFocusCandidateOnClose(tabs, tabIndex),
+                      sawDialogOpen: false
+                    };
+                    onRequestCloseTab(tab.id);
+                    return;
+                  }
+                  const nextIdx = resolveTabNavIndex(tabIndex, tabs.length, e.key);
+                  if (nextIdx !== null) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    pendingDeleteFocusRef.current = null;
+                    const targetTab = tabs[nextIdx];
+                    if (targetTab) {
+                      tabButtonRefs.current.get(targetTab.id)?.focus();
+                      if (targetTab.id !== activeTabId) {
+                        onSwitchTab(targetTab.id);
+                      }
+                    }
+                  }
+                }}
+              >
+                {tabHasUnsaved && (
+                  <>
+                    <span className="dirty-dot" aria-hidden="true" />
+                    <span className="sr-only">{unsavedStatusText}</span>
+                  </>
+                )}
+                {isCorpus ? (
+                  <span className="tab-corpus-ind" title={`文件夹项目：${tab.corpus!.projectName}`}>
+                    <CorpusFolderIcon size={12} />
                   </span>
-                )
-              )}
-              <span className="tab-label" title={tooltip}>
-                {displayTitle}
-              </span>
-              {isCorpus && (
-                <span className="tab-corpus-progress" title={progressTitle}>
-                  {progressText}
+                ) : (
+                  tab.audioName && (
+                    <span className="tab-audio-ind" title={`已载入录音：${tab.audioName}`}>
+                      <UiIcon name="waveform" size={11} />
+                    </span>
+                  )
+                )}
+                <span className="tab-label" title={tooltip}>
+                  {displayTitle}
                 </span>
-              )}
+                {isCorpus && (
+                  <span className="tab-corpus-progress" title={progressTitle}>
+                    {progressText}
+                  </span>
+                )}
+              </button>
               <button
                 type="button"
                 className="tab-close-btn"
                 title={`关闭标签页 (${formatKeyCombo('Mod+W')})`}
                 aria-label={`关闭 ${displayTitle}`}
-                tabIndex={-1}
+                tabIndex={isActive ? 0 : -1}
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (e.detail === 0) {
+                    pendingDeleteFocusRef.current = {
+                      closedTabId: tab.id,
+                      preferredNextId: getNextFocusCandidateOnClose(tabs, tabIndex),
+                      sawDialogOpen: false
+                    };
+                  } else {
+                    pendingDeleteFocusRef.current = null;
+                  }
                   onRequestCloseTab(tab.id);
                 }}
               >
@@ -411,7 +517,20 @@ export const Topbar: React.FC<TopbarProps> = ({
   );
 
   return (
-    <div className="topbar-stack">
+    <header className="topbar-stack">
+      <a
+        href="#stage"
+        className="sr-only skip-link"
+        onClick={(e) => {
+          const stage = document.getElementById('stage');
+          if (stage) {
+            e.preventDefault();
+            stage.focus();
+          }
+        }}
+      >
+        跳至主工作区
+      </a>
       {isDesktop ? (
         <div
           className="titlebar"
@@ -453,10 +572,10 @@ export const Topbar: React.FC<TopbarProps> = ({
           }}
         >
           <div className="titlebar-brand-slot" data-tauri-drag-region="">
-            <span className="brand titlebar-brand" data-tauri-drag-region="">
+            <h1 className="brand titlebar-brand" data-tauri-drag-region="">
               <BrandLockupLogo height={16} />
               <span className="sr-only">T·Grid</span>
-            </span>
+            </h1>
           </div>
 
           {tabStrip}
@@ -533,6 +652,6 @@ export const Topbar: React.FC<TopbarProps> = ({
         onExportCorpusZip={onExportCorpusZip}
         exportingCorpusZip={exportingCorpusZip}
       />
-    </div>
+    </header>
   );
 };

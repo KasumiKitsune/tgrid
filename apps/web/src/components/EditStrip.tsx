@@ -1,10 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React from 'react';
 import { formatPraatDouble } from '../layout/richText';
+import { NumberField } from './NumberField';
 import {
   IS_MAC,
   formatKeyCombo,
-  getEffectiveShortcutHint,
-  isComposingEvent
+  getEffectiveShortcutHint
 } from '../shortcuts/registry';
 import {
   canRedoTimeline,
@@ -40,16 +40,6 @@ export const EditStrip: React.FC = () => {
   const tapSplitHint = getEffectiveShortcutHint('tap-split-playhead', customShortcuts);
   const shortcutsHint = getEffectiveShortcutHint('shortcuts-modal', customShortcuts);
 
-  const [minText, setMinText] = useState(formatPraatDouble(tg.xmin));
-  const [maxText, setMaxText] = useState(formatPraatDouble(tg.xmax));
-  const skipMinBlurRef = useRef(false);
-  const skipMaxBlurRef = useRef(false);
-
-  useEffect(() => {
-    setMinText(formatPraatDouble(tg.xmin));
-    setMaxText(formatPraatDouble(tg.xmax));
-  }, [tg.xmin, tg.xmax]);
-
   const canUndo = canUndoTimeline(history);
   const canRedo = canRedoTimeline(history);
   const undoEntry = getLatestUndoEntry(history);
@@ -67,16 +57,10 @@ export const EditStrip: React.FC = () => {
       ? `${history.cursor + 1}/${history.entries.length}`
       : String(history.entries.length);
 
-  const commitGlobalMin = () => {
-    if (skipMinBlurRef.current) {
-      skipMinBlurRef.current = false;
-      return;
-    }
-    const val = parseFloat(minText);
+  const commitGlobalMin = (val: number): boolean | void => {
     if (!Number.isFinite(val) || val >= tg.xmax) {
       showToast('全局起点必须严格小于终点', true);
-      setMinText(formatPraatDouble(tg.xmin));
-      return;
+      return false;
     }
     if (val !== tg.xmin) {
       const oldMin = tg.xmin;
@@ -90,16 +74,14 @@ export const EditStrip: React.FC = () => {
             `全局起点不能越过「${tierLabel}」的层起点 (${formatPraatDouble(tier.xmin)} s)`,
             true
           );
-          setMinText(formatPraatDouble(tg.xmin));
-          return;
+          return false;
         }
         if (val >= tier.xmax) {
           showToast(
             `全局起点必须小于「${tierLabel}」的层终点 (${formatPraatDouble(tier.xmax)} s)`,
             true
           );
-          setMinText(formatPraatDouble(tg.xmin));
-          return;
+          return false;
         }
 
         if (tier.kind === 'intervalTier' && tier.intervals.length > 0) {
@@ -110,16 +92,14 @@ export const EditStrip: React.FC = () => {
                 `全局起点不能大于等于「${tierLabel}」首区间的右界 (${formatPraatDouble(firstIv.xmax)} s)`,
                 true
               );
-              setMinText(formatPraatDouble(tg.xmin));
-              return;
+              return false;
             }
           } else if (val > firstIv.xmin) {
             showToast(
               `全局起点不能越过「${tierLabel}」首区间的左界 (${formatPraatDouble(firstIv.xmin)} s)`,
               true
             );
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         } else if (tier.kind === 'textTier' && tier.points.length > 0) {
           let firstPtTime = Infinity;
@@ -133,8 +113,7 @@ export const EditStrip: React.FC = () => {
               `全局起点不能越过「${tierLabel}」的首个标点 (${formatPraatDouble(firstPtTime)} s)`,
               true
             );
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         }
       }
@@ -174,19 +153,12 @@ export const EditStrip: React.FC = () => {
         }
       );
     }
-    setMinText(formatPraatDouble(val));
   };
 
-  const commitGlobalMax = () => {
-    if (skipMaxBlurRef.current) {
-      skipMaxBlurRef.current = false;
-      return;
-    }
-    const val = parseFloat(maxText);
+  const commitGlobalMax = (val: number): boolean | void => {
     if (!Number.isFinite(val) || val <= tg.xmin) {
       showToast('全局终点必须严格大于起点', true);
-      setMaxText(formatPraatDouble(tg.xmax));
-      return;
+      return false;
     }
     if (val !== tg.xmax) {
       const oldMax = tg.xmax;
@@ -200,16 +172,14 @@ export const EditStrip: React.FC = () => {
             `全局终点不能小于「${tierLabel}」的层终点 (${formatPraatDouble(tier.xmax)} s)`,
             true
           );
-          setMaxText(formatPraatDouble(tg.xmax));
-          return;
+          return false;
         }
         if (val <= tier.xmin) {
           showToast(
             `全局终点必须大于「${tierLabel}」的层起点 (${formatPraatDouble(tier.xmin)} s)`,
             true
           );
-          setMaxText(formatPraatDouble(tg.xmax));
-          return;
+          return false;
         }
 
         if (tier.kind === 'intervalTier' && tier.intervals.length > 0) {
@@ -220,16 +190,14 @@ export const EditStrip: React.FC = () => {
                 `全局终点不能小于等于「${tierLabel}」末区间的左界 (${formatPraatDouble(lastIv.xmin)} s)`,
                 true
               );
-              setMaxText(formatPraatDouble(tg.xmax));
-              return;
+              return false;
             }
           } else if (val < lastIv.xmax) {
             showToast(
               `全局终点不能小于「${tierLabel}」末区间的右界 (${formatPraatDouble(lastIv.xmax)} s)`,
               true
             );
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         } else if (tier.kind === 'textTier' && tier.points.length > 0) {
           let lastPtTime = -Infinity;
@@ -243,8 +211,7 @@ export const EditStrip: React.FC = () => {
               `全局终点不能小于「${tierLabel}」的末尾标点 (${formatPraatDouble(lastPtTime)} s)`,
               true
             );
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         }
       }
@@ -284,7 +251,6 @@ export const EditStrip: React.FC = () => {
         }
       );
     }
-    setMaxText(formatPraatDouble(val));
   };
 
   return (
@@ -352,48 +318,20 @@ export const EditStrip: React.FC = () => {
           <div className="sep" />
           <label className="field-inline">
             起点
-            <input
-              type="number"
-              step="any"
-              value={minText}
-              onChange={(e) => setMinText(e.target.value)}
-              onBlur={commitGlobalMin}
-              onKeyDown={(e) => {
-                if (isComposingEvent(e)) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  (e.target as HTMLInputElement).blur();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  skipMinBlurRef.current = true;
-                  setMinText(formatPraatDouble(tg.xmin));
-                  (e.target as HTMLInputElement).blur();
-                }
-              }}
+            <NumberField
+              value={tg.xmin}
+              clampOnCommit={false}
+              formatValue={formatPraatDouble}
+              onCommit={commitGlobalMin}
             />
           </label>
           <label className="field-inline">
             终点
-            <input
-              type="number"
-              step="any"
-              value={maxText}
-              onChange={(e) => setMaxText(e.target.value)}
-              onBlur={commitGlobalMax}
-              onKeyDown={(e) => {
-                if (isComposingEvent(e)) return;
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  (e.target as HTMLInputElement).blur();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  skipMaxBlurRef.current = true;
-                  setMaxText(formatPraatDouble(tg.xmax));
-                  (e.target as HTMLInputElement).blur();
-                }
-              }}
+            <NumberField
+              value={tg.xmax}
+              clampOnCommit={false}
+              formatValue={formatPraatDouble}
+              onCommit={commitGlobalMax}
             />
           </label>
 

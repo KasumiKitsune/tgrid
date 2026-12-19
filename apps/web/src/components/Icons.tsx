@@ -8,12 +8,26 @@ import {
 
 export { BrandLogoIcon, ICON_NAMES, TGridIcon, type IconName };
 
-export const ChevronIcon: React.FC<{ size?: number }> = ({ size = 11 }) => (
-  <TGridIcon name="ChevronIcon" size={size} className="chev" />
+export const ChevronIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 11,
+  className
+}) => (
+  <TGridIcon
+    name="chevron"
+    size={size}
+    className={className ? `ui-icon chev ${className}` : 'ui-icon chev'}
+  />
 );
 
-export const CloseIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
-  <TGridIcon name="CloseIcon" size={size} />
+export const CloseIcon: React.FC<{ size?: number; className?: string }> = ({
+  size = 12,
+  className
+}) => (
+  <TGridIcon
+    name="close"
+    size={size}
+    className={className ? `ui-icon ${className}` : 'ui-icon'}
+  />
 );
 
 export const ShortcutsIcon: React.FC<{ size?: number; className?: string }> = ({
