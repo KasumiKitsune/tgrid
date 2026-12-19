@@ -74,6 +74,8 @@ export interface FloatingActionBarProps {
   isPinned?: boolean;
   onDragHandlePointerDown: (e: React.PointerEvent<HTMLElement>) => void;
   onDragHandleDoubleClick?: () => void;
+  onNudgePosition?: (dx: number, dy: number) => void;
+  onDockPosition?: (target: 'top' | 'bottom' | 'reset') => void;
   onStartPlayback: (startT: number, endT: number) => void;
   onOpenInline: (target: FloatingInlineTarget) => void;
   onCopyText: (text: string, label: string) => void;
@@ -528,6 +530,8 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
       isPinned = false,
       onDragHandlePointerDown,
       onDragHandleDoubleClick,
+      onNudgePosition,
+      onDockPosition,
       onStartPlayback,
       onOpenInline,
       onCopyText,
@@ -5346,8 +5350,95 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
     }
 
     const dragHandleTitle = isPinned
-      ? '拖动移动工具栏，双击恢复默认位置（当前为手动定位）'
-      : '拖动移动工具栏，双击恢复默认位置';
+      ? '拖动或按方向键移动工具栏，双击恢复默认位置（当前为手动定位）'
+      : '拖动或按方向键移动工具栏，双击恢复默认位置';
+
+    const handleDragHandleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+      const step = e.shiftKey ? 40 : 16;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onNudgePosition?.(-step, 0);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onNudgePosition?.(step, 0);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onNudgePosition?.(0, -step);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onNudgePosition?.(0, step);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onDockPosition?.('top');
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        onDockPosition?.('bottom');
+      } else if (e.key === '0') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpenPop(null);
+        if (onDockPosition) onDockPosition('reset');
+        else onDragHandleDoubleClick?.();
+      }
+    };
+
+    const dockControls = (
+      <div className="fb-arch-dock-group" role="group" aria-label="浮动工具栏定位">
+        <button
+          type="button"
+          className="fb-arch-util-btn fb-arch-dock-btn"
+          data-a11y-control="true"
+          title="停靠至画布顶部"
+          aria-label="将浮动工具栏停靠至顶部"
+          onClick={() => {
+            setOpenPop(null);
+            onDockPosition?.('top');
+          }}
+        >
+          ↑
+        </button>
+        <button
+          type="button"
+          className="fb-arch-util-btn fb-arch-dock-btn"
+          data-a11y-control="true"
+          title="停靠至画布底部"
+          aria-label="将浮动工具栏停靠至底部"
+          onClick={() => {
+            setOpenPop(null);
+            onDockPosition?.('bottom');
+          }}
+        >
+          ↓
+        </button>
+        <button
+          type="button"
+          className="fb-arch-util-btn fb-arch-dock-btn"
+          data-a11y-control="true"
+          disabled={!isPinned}
+          title="恢复默认位置"
+          aria-label="恢复浮动工具栏默认位置"
+          onClick={() => {
+            setOpenPop(null);
+            if (onDockPosition) onDockPosition('reset');
+            else onDragHandleDoubleClick?.();
+          }}
+        >
+          ↺
+        </button>
+      </div>
+    );
 
     return (
       <FloatingBarPositionContext.Provider value={`${position.left}:${position.top}`}>
@@ -5360,9 +5451,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         >
           {collapsed ? (
             <div className={`fb-arch-mini fb-obj-${objClass}`}>
-              <span
+              <button
+                type="button"
                 className={`fb-arch-drag${isPinned ? ' is-pinned' : ''}`}
+                data-a11y-control="true"
                 title={dragHandleTitle}
+                aria-label="移动浮动工具栏（按方向键微调位置，Home 置顶，End 置底）"
                 onPointerDown={(e) => {
                   setOpenPop(null);
                   onDragHandlePointerDown(e);
@@ -5372,16 +5466,19 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   setOpenPop(null);
                   onDragHandleDoubleClick?.();
                 }}
+                onKeyDown={handleDragHandleKeyDown}
               >
                 <DragGripIcon />
-              </span>
+              </button>
               <span className="fb-arch-kind">{kindLabel}</span>
               <span className="fb-arch-mini-time">{timeSummary}</span>
+              {dockControls}
               {quickPlayHandler && (
                 <button
                   type="button"
                   className="fb-arch-util-btn"
                   title="快速播放"
+                  aria-label="快速播放"
                   onClick={quickPlayHandler}
                 >
                   <UiIcon name="play" size={11} />
@@ -5401,9 +5498,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             <div className={`fb-arch fb-obj-${objClass} ${isCompact ? 'is-compact' : ''}`}>
               <div className="fb-arch-head">
                 <div className="fb-arch-head-left">
-                  <span
+                  <button
+                    type="button"
                     className={`fb-arch-drag${isPinned ? ' is-pinned' : ''}`}
+                    data-a11y-control="true"
                     title={dragHandleTitle}
+                    aria-label="移动浮动工具栏（按方向键微调位置，Home 置顶，End 置底）"
                     onPointerDown={(e) => {
                       setOpenPop(null);
                       onDragHandlePointerDown(e);
@@ -5413,9 +5513,10 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                       setOpenPop(null);
                       onDragHandleDoubleClick?.();
                     }}
+                    onKeyDown={handleDragHandleKeyDown}
                   >
                     <DragGripIcon />
-                  </span>
+                  </button>
                   <span className="fb-arch-kind">{kindLabel}</span>
                   <span className="fb-arch-ctx" title={ctxLabel}>
                     {ctxLabel}
@@ -5435,10 +5536,12 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   </div>
                 </div>
                 <div className="fb-arch-head-right">
+                  {dockControls}
                   <button
                     type="button"
                     className="fb-arch-util-btn"
                     title="打开右侧属性栏"
+                    aria-label="打开右侧属性栏"
                     onClick={openInspectorSidebar}
                   >
                     <UiIcon name="inspector" size={11} />
@@ -5447,6 +5550,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                     type="button"
                     className="fb-arch-util-btn"
                     title="折叠为极窄迷你条"
+                    aria-label="折叠为极窄迷你条"
                     onClick={() => {
                       setOpenPop(null);
                       setCollapsed(true);
