@@ -918,87 +918,9 @@
   width: 100%;
 }
 
-.style-panel .sp-range-slider {
-  -webkit-appearance: none;
-  appearance: none;
+/* Style panel range slider uses shared .tg-range from controls.css */
+.style-panel .sp-range-wrap .tg-range {
   flex: 1 1 auto;
-  min-width: 0;
-  height: 18px;
-  margin: 0;
-  background: transparent;
-  outline: none;
-  cursor: pointer;
-}
-
-.style-panel .sp-range-slider::-webkit-slider-runnable-track {
-  height: 4px;
-  background: linear-gradient(
-    to right,
-    var(--accent-blue) 0%,
-    var(--accent-blue) var(--sp-range-pct, 100%),
-    var(--rule) var(--sp-range-pct, 100%),
-    var(--rule) 100%
-  );
-}
-
-.style-panel .sp-range-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 16px;
-  margin-top: -6px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
-  cursor: pointer;
-  transition:
-    background-color 110ms var(--ease),
-    border-color 110ms var(--ease),
-    transform 100ms var(--ease);
-}
-
-.style-panel .sp-range-slider:hover::-webkit-slider-thumb,
-.style-panel .sp-range-slider:focus-visible::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.style-panel .sp-range-slider:active::-webkit-slider-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
-  transform: scale(0.94);
-}
-
-.style-panel .sp-range-slider::-moz-range-track {
-  height: 4px;
-  background: var(--rule);
-  border: none;
-}
-
-.style-panel .sp-range-slider::-moz-range-progress {
-  height: 4px;
-  background: var(--accent-blue);
-}
-
-.style-panel .sp-range-slider::-moz-range-thumb {
-  width: 12px;
-  height: 16px;
-  background: var(--bg-sheet);
-  border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
-  cursor: pointer;
-  transition: background-color 110ms var(--ease), border-color 110ms var(--ease);
-}
-
-.style-panel .sp-range-slider:hover::-moz-range-thumb,
-.style-panel .sp-range-slider:focus-visible::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue-soft);
-}
-
-.style-panel .sp-range-slider:active::-moz-range-thumb {
-  border-color: var(--accent-blue);
-  background: var(--accent-blue);
 }
 
 .style-panel .sp-range-val {
@@ -1372,11 +1294,16 @@
   color: var(--ink);
   font-size: 11.5px;
   font-family: var(--font-sans);
-  outline: none;
   min-width: 0;
   transition:
     border-color 120ms var(--ease),
     background-color 120ms var(--ease);
+}
+
+.style-panel input.sp-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
 }
 
 .style-panel input.sp-input.is-mono {
@@ -1527,49 +1454,7 @@
   border-bottom-color: transparent;
 }
 
-/* Custom Architectural Square Checkbox (Aligned with .export-check) */
-.style-panel input.sp-rule-check {
-  appearance: none;
-  -webkit-appearance: none;
-  position: relative;
-  width: 13px;
-  height: 13px;
-  margin: 0;
-  padding: 0;
-  border: 1px solid var(--rule-hover);
-  background: var(--bg-sheet);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition:
-    background-color 120ms var(--ease),
-    border-color 120ms var(--ease);
-}
-
-.style-panel input.sp-rule-check:hover {
-  border-color: var(--ink);
-}
-
-.style-panel input.sp-rule-check:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 1.5px;
-}
-
-.style-panel input.sp-rule-check:checked {
-  background: var(--accent-blue);
-  border-color: var(--accent-blue);
-}
-
-.style-panel input.sp-rule-check:checked::after {
-  content: "";
-  position: absolute;
-  left: 3px;
-  top: 1px;
-  width: 4px;
-  height: 7px;
-  border-right: 1.5px solid #FAF9F6;
-  border-bottom: 1.5px solid #FAF9F6;
-  transform: rotate(40deg);
-}
+/* Rule enable checkbox uses shared .tg-checkbox-input from controls.css */
 
 .style-panel .sp-rule-preview-chip {
   width: 16px;
@@ -2104,7 +1989,11 @@
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  outline: none;
+}
+
+.sp-color-popover input.sp-cp-hex-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .sp-color-popover input.sp-cp-hex-input:hover,

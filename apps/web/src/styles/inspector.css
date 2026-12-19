@@ -525,8 +525,24 @@
   font-size: 13px;
   line-height: 1.45;
   resize: vertical;
-  outline: none;
   transition: border-color 120ms var(--ease);
+}
+
+.insp-textarea:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
+}
+
+.inspector-panel button:focus-visible,
+.inspector-panel [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.inspector-panel button:active:not(:disabled),
+.inspector-panel [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 .insp-textarea:hover:not(:disabled) {

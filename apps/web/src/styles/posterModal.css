@@ -5,8 +5,20 @@
   max-height: calc(var(--modal-avail-h, calc(var(--vh) - 57px)) - 24px);
 }
 
-.modal-card.poster-modal-card:focus {
-  outline: none;
+.modal-card.poster-modal-card:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.poster-modal-card button:focus-visible,
+.poster-modal-card [role="button"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.poster-modal-card button:active:not(:disabled),
+.poster-modal-card [role="button"]:active:not([aria-disabled="true"]) {
+  background: var(--active-tint);
 }
 
 .poster-split {
@@ -305,8 +317,13 @@
 }
 
 .poster-seed-input:focus {
-  outline: none;
   border-color: var(--ink);
+}
+
+.poster-seed-input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
+  border-color: var(--accent-blue);
 }
 
 .poster-tier-head-meta {
@@ -686,10 +703,14 @@
 }
 
 .poster-input-wrap input:focus {
-  outline: none;
   border-color: var(--ink);
   background: var(--bg-sheet);
   box-shadow: inset 2px 0 0 var(--ink);
+}
+
+.poster-input-wrap input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .poster-modal-card button.poster-input-clear {
@@ -801,9 +822,13 @@
 }
 
 .poster-point-note-row input:focus {
-  outline: none;
   background: #FCFBF8;
   box-shadow: inset 2px 0 0 var(--ink);
+}
+
+.poster-point-note-row input:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .poster-spec-bar {

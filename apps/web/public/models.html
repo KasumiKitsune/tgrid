@@ -127,6 +127,34 @@
       color: inherit;
     }
 
+    :where(
+      a[href],
+      button,
+      input,
+      textarea,
+      select,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [tabindex]:not([tabindex="-1"])
+    ):focus-visible {
+      outline: 1.5px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    :where(button, [role="button"], [role="tab"], summary):focus-visible {
+      outline-offset: -1.5px;
+    }
+
+    :where(button, [role="button"], [role="tab"], summary, .btn-primary):active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    :where(button, input, textarea, select):disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
     /* Top Navigation */
     .top-nav {
       position: fixed;
@@ -188,6 +216,7 @@
       display: flex;
       align-items: center;
       gap: 22px;
+      padding: 4px 2px;
       overflow-x: auto;
       scrollbar-width: none;
     }

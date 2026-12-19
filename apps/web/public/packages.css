@@ -1024,7 +1024,11 @@ code { font-family: var(--font-mono); }
   padding: 9px 12px;
   font-size: 14.5px;
   color: var(--ink);
-  outline: none;
+}
+
+.text-input:focus-visible {
+  outline: 1.5px solid var(--accent-blue, #1D4ED8);
+  outline-offset: -1.5px;
 }
 
 .text-input::placeholder { color: var(--ink-faint); font-size: 13px; }
@@ -1074,9 +1078,13 @@ code { font-family: var(--font-mono); }
 
 .cselect.is-open .cselect-trigger,
 .cselect-trigger:focus-visible {
-  outline: none;
   border-color: var(--accent-teal);
   background: var(--bg-sheet);
+}
+
+.cselect-trigger:focus-visible {
+  outline: 1.5px solid var(--accent-blue, #1D4ED8);
+  outline-offset: -1.5px;
 }
 
 .cselect-tag {
@@ -1164,9 +1172,13 @@ code { font-family: var(--font-mono); }
 
 .cselect-option:hover,
 .cselect-option:focus-visible {
-  outline: none;
   background: var(--bg-bar);
   border-color: var(--rule);
+}
+
+.cselect-option:focus-visible {
+  outline: 1.5px solid var(--accent-blue, #1D4ED8);
+  outline-offset: -1.5px;
 }
 
 .cselect-option.is-selected {
@@ -1220,8 +1232,12 @@ code { font-family: var(--font-mono); }
   line-height: 1.62;
   color: var(--ink);
   resize: vertical;
-  outline: none;
   transition: border-color 0.18s var(--ease), box-shadow 0.18s var(--ease);
+}
+
+.dsl-textarea:focus-visible {
+  outline: 1.5px solid var(--accent-blue, #1D4ED8);
+  outline-offset: -1.5px;
 }
 
 .dsl-textarea:focus {

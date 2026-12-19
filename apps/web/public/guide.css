@@ -73,6 +73,35 @@
 
     a { color: inherit; }
 
+    :where(
+      a[href],
+      button,
+      input,
+      textarea,
+      select,
+      summary,
+      [role="button"],
+      [role="tab"],
+      [tabindex]:not([tabindex="-1"])
+    ):focus-visible {
+      outline: 1.5px solid var(--accent-blue);
+      outline-offset: 2px;
+    }
+
+    :where(button, [role="button"], [role="tab"], summary):focus-visible {
+      outline-offset: -1.5px;
+    }
+
+    :where(button, [role="button"], [role="tab"], summary):active:not(:disabled) {
+      background-color: var(--bg-active);
+      transform: translateY(1px);
+    }
+
+    :where(button, input, textarea, select):disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
     /* ============================================================
        TOP DRAFTING BAR & TIME-RULER PROGRESS
     ============================================================ */

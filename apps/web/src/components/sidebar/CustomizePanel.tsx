@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Checkbox } from '../Checkbox';
 import {
   SHORTCUT_GROUPS,
   eventToKeyCombo,
@@ -1016,27 +1017,27 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                       >
                         <DragGripIcon size={11} />
                       </span>
-                      <label
+                      <Checkbox
                         className="export-check cust-item-check"
                         title={item.label}
-                        onClick={(e) => {
+                        checked={!isHidden}
+                        ariaLabel={`显示 ${item.label}`}
+                        onLabelClick={(e) => {
                           if (suppressClickRef.current) {
                             e.preventDefault();
                             e.stopPropagation();
                           }
                         }}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={!isHidden}
-                          aria-label={`显示 ${item.label}`}
-                          onChange={() => toggleFloatingBarItem(target, item.id)}
-                        />
-                        {FLOATING_ITEM_ICONS[item.id] && (
-                          <UiIcon name={FLOATING_ITEM_ICONS[item.id]!} size={12} />
-                        )}
-                        <span className="cust-item-label">{item.label}</span>
-                      </label>
+                        onChange={() => toggleFloatingBarItem(target, item.id)}
+                        label={
+                          <>
+                            {FLOATING_ITEM_ICONS[item.id] && (
+                              <UiIcon name={FLOATING_ITEM_ICONS[item.id]!} size={12} />
+                            )}
+                            <span className="cust-item-label">{item.label}</span>
+                          </>
+                        }
+                      />
                       {isHidden && <span className="cust-item-overflow-tag">收纳至「…」</span>}
                     </div>
                   );

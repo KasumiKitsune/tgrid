@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { NumberField, type NumberFieldHandle } from './NumberField';
 import { isTauriRuntime } from '../bridge/PlatformBridge';
 import {
   clearExpiredRecoverySnapshots,
@@ -175,22 +176,19 @@ export const PreferencesModal: React.FC = () => {
   const hasCustomModel = customModelDetail.length > 0;
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [historyLimitText, setHistoryLimitText] = useState(() => String(historyLimit));
   const [recoveryStats, setRecoveryStats] = useState<RecoveryStorageStats | null>(null);
   const [recoveryLoading, setRecoveryLoading] = useState(false);
   const [cleaningBackup, setCleaningBackup] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const modalCardRef = useRef<HTMLDivElement>(null);
-  const suppressHistoryBlurRef = useRef(false);
+  const histLimitFieldRef = useRef<NumberFieldHandle>(null);
   const backupEscapeGuardRef = useRef<(() => boolean) | null>(null);
 
   const preferencesOpenRef = useRef(preferencesOpen);
   preferencesOpenRef.current = preferencesOpen;
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
-  const historyLimitRef = useRef(historyLimit);
-  historyLimitRef.current = historyLimit;
 
   const refreshRecoveryStats = useCallback(async () => {
     setRecoveryLoading(true);
@@ -203,10 +201,6 @@ export const PreferencesModal: React.FC = () => {
       setRecoveryLoading(false);
     }
   }, []);
-
-  useEffect(() => {
-    setHistoryLimitText(String(historyLimit));
-  }, [historyLimit]);
 
   useEffect(() => {
     if (!preferencesOpen) return;
@@ -250,9 +244,7 @@ export const PreferencesModal: React.FC = () => {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          suppressHistoryBlurRef.current = true;
-          setHistoryLimitText(String(historyLimitRef.current));
-          activeEl.blur();
+          histLimitFieldRef.current?.cancel();
           return;
         }
         if (activeEl.classList.contains('cust-key-search') && activeEl.value.length > 0) {
@@ -334,18 +326,8 @@ export const PreferencesModal: React.FC = () => {
     }
   };
 
-  const commitHistoryLimit = () => {
-    if (suppressHistoryBlurRef.current) {
-      suppressHistoryBlurRef.current = false;
-      return;
-    }
-    const parsed = Number(historyLimitText);
-    if (!Number.isFinite(parsed)) {
-      setHistoryLimitText(String(historyLimit));
-      return;
-    }
+  const commitHistoryLimit = (parsed: number) => {
     const clamped = clampHistoryLimit(parsed);
-    setHistoryLimitText(String(clamped));
     if (clamped !== historyLimit) {
       setHistoryLimit(clamped);
     }
@@ -557,34 +539,15 @@ export const PreferencesModal: React.FC = () => {
           ))}
         </div>
         <div className="prefs-hist-input-wrap">
-          <input
-            type="number"
+          <NumberField
+            ref={histLimitFieldRef}
             className="pref-hist-input"
             min={10}
             max={200}
             step={10}
-            aria-label="自定义操作历史上限步数"
-            value={historyLimitText}
-            onChange={(e) => setHistoryLimitText(e.target.value)}
-            onFocus={() => {
-              suppressHistoryBlurRef.current = false;
-            }}
-            onBlur={commitHistoryLimit}
-            onKeyDown={(e) => {
-              if (isComposingEvent(e)) return;
-              if (e.key === 'Enter' || e.code === 'NumpadEnter') {
-                e.preventDefault();
-                e.stopPropagation();
-                suppressHistoryBlurRef.current = false;
-                (e.target as HTMLInputElement).blur();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                e.stopPropagation();
-                suppressHistoryBlurRef.current = true;
-                setHistoryLimitText(String(historyLimit));
-                (e.target as HTMLInputElement).blur();
-              }
-            }}
+            ariaLabel="自定义操作历史上限步数"
+            value={historyLimit}
+            onCommit={commitHistoryLimit}
           />
           <span className="prefs-hist-unit">步</span>
         </div>
