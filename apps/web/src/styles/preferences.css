@@ -1208,18 +1208,18 @@
 }
 
 .pvc-toggle-card.is-spaced-top {
-  margin-top: 10px;
+  margin-top: var(--space-2);
 }
 
 .pvc-toggle-label {
-  font-size: 12.5px;
+  font-size: var(--text-md);
   font-weight: 500;
   color: var(--ink);
 }
 
 .pref-seg.is-engine-full {
   width: 100%;
-  margin-top: 6px;
+  margin-top: var(--space-2);
 }
 
 .pref-seg.is-flex {
@@ -1238,7 +1238,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .pvc-svg.is-scale-card {

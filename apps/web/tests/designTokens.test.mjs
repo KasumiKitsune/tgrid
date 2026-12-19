@@ -15,6 +15,7 @@ const RUNTIME_CUSTOM_PROPERTIES = new Set([
   '--split-pct',
   '--rw-pct',
   '--sp-range-pct',
+  '--tg-range-pct',
   '--tgi-stroke',
   '--tgi-stroke-muted',
   '--tgi-stroke-hover',
@@ -156,9 +157,9 @@ test('tokens.css defines complete semantic color, z-index, typography, and 4px s
   assert.match(selectionBlock, /color\s*:\s*var\(--bg-bar\)/);
 });
 
-test('all 12 application stylesheets have zero hardcoded hex/rgb/rgba/hsl color literals', () => {
+test('all 13 application stylesheets have zero hardcoded hex/rgb/rgba/hsl color literals', () => {
   const files = listStylesheets().filter((f) => f !== 'tokens.css');
-  assert.equal(files.length, 12, 'Expected 12 application stylesheets alongside tokens.css');
+  assert.equal(files.length, 13, 'Expected 13 application stylesheets alongside tokens.css');
 
   const violations = [];
   for (const file of files) {

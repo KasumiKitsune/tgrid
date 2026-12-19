@@ -1731,7 +1731,7 @@
 }
 
 .insp-field-label.is-indented {
-  padding-left: 2px;
+  padding-left: var(--space-1);
 }
 
 .insp-field-label.is-flush {
@@ -1739,13 +1739,13 @@
 }
 
 .insp-inline-row.is-spaced {
-  margin-bottom: 6px;
+  margin-bottom: var(--space-2);
 }
 
 .insp-wave-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 }

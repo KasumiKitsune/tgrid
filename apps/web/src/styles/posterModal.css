@@ -913,7 +913,7 @@ html[data-ui-short="1"] .poster-controls-pane {
 .poster-tier-section {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: var(--space-1);
 }
 
 .export-check.poster-tier-check {

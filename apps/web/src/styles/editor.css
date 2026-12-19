@@ -148,7 +148,7 @@
   flex: 1 1 auto;
   min-width: 0;
   height: 100%;
-  padding: 0 2px 0 9px;
+  padding: 0 var(--space-1) 0 var(--space-2);
   margin: 0;
   border: none;
   background: transparent;
@@ -157,7 +157,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 5px;
+  gap: var(--space-1);
   text-align: left;
   cursor: pointer;
   transform: none;
@@ -169,7 +169,7 @@
   border-color: transparent;
   color: inherit;
   transform: none;
-  z-index: auto;
+  z-index: var(--z-base);
 }
 
 .tab-trigger:focus-visible,
@@ -334,15 +334,15 @@
   width: auto;
   height: auto;
   margin: 0;
-  padding: 6px 12px;
+  padding: var(--space-2) var(--space-3);
   overflow: visible;
   clip: auto;
   white-space: nowrap;
-  z-index: 9999;
+  z-index: var(--z-tooltip);
   background: var(--ink);
   color: var(--bg-bar);
   border: 1px solid var(--ink);
-  font-size: 12px;
+  font-size: var(--text-base);
   font-weight: 600;
   line-height: 1.3;
   text-decoration: none;
@@ -476,7 +476,6 @@
   color: var(--ink);
   background: var(--bg-sheet);
   border: 1px solid var(--rule-control);
-  border-radius: 0;
   height: 28px;
   padding: 0 var(--space-3);
   transition:
@@ -810,7 +809,6 @@ button.tg-select-trigger {
   gap: var(--space-2);
   background: var(--bg-sheet);
   border: 1px solid var(--rule-control);
-  border-radius: 0;
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: var(--text-base);
@@ -918,7 +916,6 @@ button.tg-select-trigger.is-open .chev {
   appearance: none;
   -webkit-appearance: none;
   border: none;
-  border-radius: 0;
   background: transparent;
   width: 100%;
   height: 30px;
@@ -2570,8 +2567,8 @@ dialog.tg-modal-shell[open] .modal-card {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding: 10px 14px;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
   background: var(--bg-sheet);
   border-top: 1px solid var(--rule);
   flex-shrink: 0;
@@ -2635,7 +2632,6 @@ dialog.tg-modal-shell[open] .modal-card {
   border: none;
   border-top: 1px solid var(--rule);
   border-bottom: 1px solid var(--rule);
-  border-radius: 0;
   padding: 0 var(--space-2);
   color: var(--ink);
   cursor: default;
@@ -4061,7 +4057,7 @@ button.active .export-btn-sub {
 .export-adv-toggle-lead {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .export-adv-toggle .chev {
@@ -4303,7 +4299,7 @@ button.active .export-btn-sub {
 }
 
 .panel-resizer:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: -1px;
 }
 
@@ -4313,15 +4309,14 @@ button.active .export-btn-sub {
   transform: translateY(-50%);
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 6px;
-  background: var(--bg-sheet, #FFFFFF);
-  border: 1px solid var(--rule, #D6D3CD);
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+  gap: var(--space-1);
+  padding: var(--space-1);
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+  box-shadow: 0 2px 8px var(--ink-alpha-12);
   opacity: 0.22;
   transition: opacity 140ms var(--ease);
-  z-index: 35;
+  z-index: var(--z-resizer);
 }
 
 .panel-resizer-right .panel-resizer-controls {
@@ -4347,21 +4342,20 @@ button.active .export-btn-sub {
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
-  border-radius: 4px;
   background: transparent;
-  color: var(--ink, #1F2937);
-  font-size: 11px;
+  color: var(--ink);
+  font-size: var(--text-sm);
   line-height: 1;
   cursor: pointer;
 }
 
 .panel-resizer-btn:hover:not(:disabled) {
-  background: rgba(37, 99, 235, 0.1);
-  color: #1D4ED8;
+  background: var(--blue-alpha-08);
+  color: var(--accent-blue);
 }
 
 .panel-resizer-btn:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: 1px;
 }
 
@@ -4372,44 +4366,42 @@ button.active .export-btn-sub {
 
 /* Score Canvas Focus Ring & Non-Drag Stage Controls */
 #score-svg:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: 2px;
-  border-radius: 2px;
 }
 
 .stage-a11y-controls {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
-  padding: 3px 10px;
-  background: var(--bg-sheet, #FAF9F6);
-  border-bottom: 1px solid var(--rule, #E5E2DC);
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  background: var(--bg-sheet);
+  border-bottom: 1px solid var(--rule);
   flex-shrink: 0;
-  z-index: 12;
+  z-index: var(--z-overlay-local);
 }
 
 .stage-a11y-pan-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-1);
 }
 
 .stage-a11y-sep {
   width: 1px;
   height: 14px;
-  background: var(--rule, #DDD8CE);
-  margin: 0 2px;
+  background: var(--rule);
+  margin: 0 var(--space-1);
 }
 
 .stage-a11y-btn {
   height: 22px;
-  padding: 0 7px;
-  border: 1px solid var(--rule, #D6D3CD);
-  border-radius: 4px;
-  background: #FFFFFF;
-  color: var(--ink, #1F2937);
-  font-size: 11px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--rule);
+  background: var(--bg-sheet);
+  color: var(--ink);
+  font-size: var(--text-sm);
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -4419,20 +4411,20 @@ button.active .export-btn-sub {
 }
 
 .stage-a11y-btn:hover {
-  background: rgba(37, 99, 235, 0.08);
-  border-color: #93C5FD;
-  color: #1D4ED8;
+  background: var(--blue-alpha-08);
+  border-color: var(--accent-blue-border);
+  color: var(--accent-blue);
 }
 
 .stage-a11y-btn.is-active {
-  background: #2563EB;
-  border-color: #1D4ED8;
-  color: #FFFFFF;
+  background: var(--accent-blue-vivid);
+  border-color: var(--accent-blue);
+  color: var(--bg-sheet);
   font-weight: 600;
 }
 
 .stage-a11y-btn:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: 1px;
 }
 
@@ -6142,7 +6134,7 @@ button.tg-select-trigger.find-replace-tier-trigger.is-open {
 }
 
 .shortcuts-modal-body:focus-visible {
-  outline: 2px solid var(--accent-blue, #1d4ed8);
+  outline: 2px solid var(--accent-blue);
   outline-offset: -2px;
 }
 
@@ -7153,7 +7145,6 @@ kbd,
   font-size: var(--text-base);
   background: var(--bg-sheet);
   border: 1px solid var(--rule-control);
-  border-radius: 0;
   color: var(--ink);
   transition:
     border-color 140ms var(--ease),
@@ -8075,12 +8066,12 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .ss-review-uncertain-dot:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: 2px;
 }
 
 .ss-review-uncertain-dot:focus-visible .ss-review-uncertain-bg {
-  stroke: #1D4ED8;
+  stroke: var(--accent-blue);
   stroke-width: 2.2;
 }
 
@@ -8140,12 +8131,12 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .ss-review-peak:focus-visible {
-  outline: 2px solid #2563EB;
+  outline: 2px solid var(--accent-blue-vivid);
   outline-offset: 2px;
 }
 
 .ss-review-peak:focus-visible .ss-review-peak-tri {
-  stroke: #1D4ED8;
+  stroke: var(--accent-blue);
   stroke-width: 1.6;
 }
 
@@ -8425,7 +8416,7 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 .status-zoom-group {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
@@ -9271,14 +9262,14 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 .vad-stage-banner-btn-apply {
   background: var(--accent-blue-vivid);
   border-color: var(--accent-blue);
-  color: #FFFFFF;
+  color: var(--bg-sheet);
   font-weight: 600;
 }
 
 .vad-stage-banner-btn-apply:hover:not(:disabled) {
   background: var(--accent-blue);
   border-color: var(--accent-blue);
-  color: #FFFFFF;
+  color: var(--bg-sheet);
 }
 
 .vad-stage-banner-btn-apply:disabled {
@@ -9322,19 +9313,19 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 .shortcuts-foot-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .status-help-btn.is-link {
   width: auto;
-  padding: 0 6px;
+  padding: 0 var(--space-2);
   text-decoration: none;
 }
 
 .status-help-btn.is-labeled {
   width: auto;
-  padding: 0 6px;
-  gap: 4px;
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
 }
 
 .vol-mute-btn {
@@ -9363,15 +9354,15 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 
 .sb-tier-toolbar {
   display: flex;
-  gap: 6px;
-  margin-bottom: 6px;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
 }
 
 .sb-tier-subactions {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 4px 6px 5px 24px;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-6);
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--rule);
 }
@@ -9382,12 +9373,12 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 
 .sb-tier-sub-btn {
   height: 22px;
-  padding: 0 6px;
-  font-size: 11px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
 }
 
 .sb-hint.is-spaced-top {
-  margin-top: 6px;
+  margin-top: var(--space-2);
 }
 }
 
