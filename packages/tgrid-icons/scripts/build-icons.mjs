@@ -20,6 +20,203 @@ const OUT_CSS = path.join(SRC_DIR, 'icons.generated.css');
 
 const STATIC_BRAND_ICONS = new Set(['brand-logo']);
 
+const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+const ICON_ALIASES = {
+  ChevronIcon: 'chevron',
+  CloseIcon: 'close'
+};
+
+const ALIASES_BY_CANONICAL = new Map();
+for (const [alias, canonical] of Object.entries(ICON_ALIASES)) {
+  if (!ALIASES_BY_CANONICAL.has(canonical)) ALIASES_BY_CANONICAL.set(canonical, []);
+  ALIASES_BY_CANONICAL.get(canonical).push(alias);
+}
+
+const LEGACY_NON_KEBAB_ICONS = new Set([
+  'addIntervalTier',
+  'addPointTier',
+  'autoPlay',
+  'autoSplit',
+  'codeDiff',
+  'convertPraat',
+  'convertUnicode',
+  'copyTime',
+  'corpusExportZip',
+  'corpusFilterAll',
+  'corpusFolder',
+  'corpusNext',
+  'corpusPrev',
+  'corpusSidebarToggle',
+  'createFromRange',
+  'delBoundary',
+  'delBoundaryAll',
+  'derivePointTier',
+  'dockBottom',
+  'duplicateTier',
+  'encodingCharset',
+  'exportPdf',
+  'exportPng',
+  'exportSvg',
+  'externalLink',
+  'fileCollection',
+  'fileRepair',
+  'floatWin',
+  'followPlayhead',
+  'formatBrush',
+  'hideTier',
+  'ipaMode',
+  'ipaToggleLang',
+  'locatePlayhead',
+  'mergeLeft',
+  'mergeRight',
+  'navHorizontal',
+  'navVertical',
+  'nextEmpty',
+  'nudgeBoundary',
+  'nudgeFine',
+  'nudgeShared',
+  'playContext',
+  'prevEmpty',
+  'projectToTier',
+  'rateDown',
+  'rateUp',
+  'readMode',
+  'removeAudio',
+  'ribbonTab',
+  'saveAs',
+  'seekBack',
+  'seekForward',
+  'selectAll',
+  'selectLeftEdge',
+  'selectRightEdge',
+  'shieldBackup',
+  'showTier',
+  'sidebarToggle',
+  'splitAllTiers',
+  'splitEqual',
+  'statusPending',
+  'statusRetake',
+  'stylePalette',
+  'submenuChevron',
+  'toggleScale',
+  'vadDetect',
+  'wrapToggle',
+  'zeroCross',
+  'zoomIn',
+  'zoomReset'
+]);
+
+const STROKE_TOKENS = {
+  thin: { varName: '--tgi-stroke-thin', value: '1.2' },
+  base: { varName: '--tgi-stroke-base', value: '1.5' },
+  bold: { varName: '--tgi-stroke-bold', value: '1.75' }
+};
+
+const HEX_COLOR_MAP = {
+  '#374151': 'var(--tgi-stroke)',
+  '#4b5563': 'var(--tgi-stroke-muted)',
+  '#6b7280': 'var(--tgi-stroke-subtle)',
+  '#9ca3af': 'var(--tgi-stroke-faint)',
+  '#111827': 'var(--tgi-stroke-hover,#111827)',
+  '#1f2937': 'var(--tgi-stroke-hover,#1f2937)',
+  '#2563eb': 'var(--tgi-accent)',
+  '#1d4ed8': 'var(--tgi-accent-strong)',
+  '#3b82f6': 'var(--tgi-accent-mid)',
+  '#60a5fa': 'var(--tgi-accent-soft)',
+  '#dc2626': 'var(--tgi-danger,#dc2626)',
+  '#ef4444': 'var(--tgi-danger,#ef4444)',
+  '#b91c1c': 'var(--tgi-danger-active,var(--tgi-danger,#b91c1c))',
+  '#d97706': 'var(--tgi-warning,#d97706)',
+  '#f59e0b': 'var(--tgi-warning,#f59e0b)',
+  '#b45309': 'var(--tgi-warning-hover)',
+  '#16a34a': 'var(--tgi-success,#16a34a)',
+  '#059669': 'var(--tgi-success,#059669)',
+  '#15803d': 'var(--tgi-success-hover)'
+};
+
+const MASK_LUMINANCE_HEX = new Set(['#000000', '#ffffff', '#000', '#fff']);
+
+function getIconClassSelectors(name) {
+  const aliases = ALIASES_BY_CANONICAL.get(name) || [];
+  return [`.tgi-${name}`, ...aliases.map((a) => `.tgi-${a}`)];
+}
+
+function tokenizeStrokeWidth(cssValue) {
+  const trimmed = cssValue.trim();
+  const match = trimmed.match(/^([0-9]*\.?[0-9]+)(?:px)?$/i);
+  if (!match) return cssValue;
+  const num = Number.parseFloat(match[1]);
+  if (!Number.isFinite(num)) return cssValue;
+  if (num <= 1.3) return `var(${STROKE_TOKENS.thin.varName})`;
+  if (num <= 1.6) return `var(${STROKE_TOKENS.base.varName})`;
+  return `var(${STROKE_TOKENS.bold.varName})`;
+}
+
+function validateSvgFile(name, raw, styleChunks) {
+  const errors = [];
+  const isLegacyName = LEGACY_NON_KEBAB_ICONS.has(name);
+
+  if (!KEBAB_CASE_RE.test(name) && !isLegacyName) {
+    errors.push(
+      `${name}.svg: filename must use kebab-case (got "${name}")`
+    );
+  }
+
+  if (STATIC_BRAND_ICONS.has(name)) {
+    return errors;
+  }
+
+  // Check unmapped hex colors across the entire SVG (ignoring url(#id) / href="#id" references)
+  const sanitizedForHex = raw
+    .replace(/url\(#[^)]+\)/gi, '')
+    .replace(/\b(?:xlink:)?href="#[^"]+"/gi, '');
+  const hexMatches =
+    sanitizedForHex.match(/#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![a-zA-Z0-9_-])/g) || [];
+  const seenUnmapped = new Set();
+  for (const hex of hexMatches) {
+    const key = hex.toLowerCase();
+    if (MASK_LUMINANCE_HEX.has(key) || HEX_COLOR_MAP[key]) continue;
+    if (!seenUnmapped.has(key)) {
+      seenUnmapped.add(key);
+      errors.push(`${name}.svg: unmapped hex color "${hex}"`);
+    }
+  }
+
+  // Check stroke-width values in <style> blocks and XML attributes
+  const minStroke = 0.6;
+  const maxStroke = 2.0;
+
+  const checkStroke = (rawVal, source) => {
+    const trimmed = rawVal.trim();
+    if (/^var\(--tgi-stroke-(thin|base|bold)\)$/.test(trimmed)) return;
+    const match = trimmed.match(/^([0-9]*\.?[0-9]+)(?:px)?$/i);
+    if (!match) {
+      errors.push(`${name}.svg: invalid ${source} stroke-width "${trimmed}"`);
+      return;
+    }
+    const num = Number.parseFloat(match[1]);
+    if (!Number.isFinite(num) || num < minStroke || num > maxStroke) {
+      errors.push(
+        `${name}.svg: out-of-band ${source} stroke-width "${trimmed}" (expected ${minStroke}..${maxStroke})`
+      );
+    }
+  };
+
+  for (const cssText of styleChunks) {
+    for (const m of cssText.matchAll(/\bstroke-width\s*:\s*([^;}\n]+)/gi)) {
+      checkStroke(m[1], 'CSS');
+    }
+  }
+
+  const noStyle = raw.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
+  for (const m of noStyle.matchAll(/\bstroke-width="([^"]+)"/gi)) {
+    checkStroke(m[1], 'XML');
+  }
+
+  return errors;
+}
+
 const TRIGGER =
   ':where(button,a,[role=button],.tgi-trigger):not(:disabled,[aria-disabled=true])';
 
@@ -67,31 +264,9 @@ function tokenizeColors(cssValue) {
 
   // Hex color mapping (case-insensitive, word boundary)
   // Exact 1-to-1 tokens omit inline fallbacks (hoisted once onto :where(:root))
-  const hexMap = {
-    '#374151': 'var(--tgi-stroke)',
-    '#4b5563': 'var(--tgi-stroke-muted)',
-    '#6b7280': 'var(--tgi-stroke-subtle)',
-    '#9ca3af': 'var(--tgi-stroke-faint)',
-    '#111827': 'var(--tgi-stroke-hover,#111827)',
-    '#1f2937': 'var(--tgi-stroke-hover,#1f2937)',
-    '#2563eb': 'var(--tgi-accent)',
-    '#1d4ed8': 'var(--tgi-accent-strong)',
-    '#3b82f6': 'var(--tgi-accent-mid)',
-    '#60a5fa': 'var(--tgi-accent-soft)',
-    '#dc2626': 'var(--tgi-danger,#dc2626)',
-    '#ef4444': 'var(--tgi-danger,#ef4444)',
-    '#b91c1c': 'var(--tgi-danger-active,var(--tgi-danger,#b91c1c))',
-    '#d97706': 'var(--tgi-warning,#d97706)',
-    '#f59e0b': 'var(--tgi-warning,#f59e0b)',
-    '#b45309': 'var(--tgi-warning-hover)',
-    '#16a34a': 'var(--tgi-success,#16a34a)',
-    '#059669': 'var(--tgi-success,#059669)',
-    '#15803d': 'var(--tgi-success-hover)'
-  };
-
   out = out.replace(/#[0-9a-fA-F]{6}\b/g, (hex) => {
     const key = hex.toLowerCase();
-    return hexMap[key] ?? hex;
+    return HEX_COLOR_MAP[key] ?? hex;
   });
 
   return out;
@@ -330,7 +505,8 @@ function compileIconCssRules(name, rawStyle, svgEls) {
         seenProps.add(prop);
         const withAnim = rewriteAnimationNames(prop, val, keyframeMap);
         const withColors = tokenizeColors(withAnim);
-        return { prop, val: compactDeclValue(withColors, true) };
+        const withStroke = prop === 'stroke-width' ? tokenizeStrokeWidth(withColors) : withColors;
+        return { prop, val: compactDeclValue(withStroke, true) };
       });
       if (!hasConflict && !hasDup) {
         items.sort((a, b) => (a.prop < b.prop ? -1 : a.prop > b.prop ? 1 : 0));
@@ -468,7 +644,9 @@ function formatNestedGroup(group) {
 
   const parts = [];
   for (const [rest, list] of byRest.entries()) {
-    const iconClasses = [...new Set(list.map((it) => `.tgi-${it.icon}`))].sort();
+    const iconClasses = [
+      ...new Set(list.flatMap((it) => getIconClassSelectors(it.icon)))
+    ].sort();
     if (iconClasses.length >= 2) {
       parts.push(`&:is(${iconClasses.join(',')})${rest}`);
     } else {
@@ -519,10 +697,15 @@ function compactSvgMarkup(markup) {
 }
 
 function main() {
+  const args = new Set(process.argv.slice(2));
+  const validateOnly = args.has('--validate') || args.has('--check');
+
   if (!fs.existsSync(SVG_DIR)) {
     throw new Error(`SVG source directory not found: ${SVG_DIR}`);
   }
-  fs.mkdirSync(SRC_DIR, { recursive: true });
+  if (!validateOnly) {
+    fs.mkdirSync(SRC_DIR, { recursive: true });
+  }
 
   const svgFiles = fs
     .readdirSync(SVG_DIR)
@@ -533,6 +716,8 @@ function main() {
   const allKeyframes = [];
   const allRules = [];
   const fastControlNames = [];
+  const validationErrors = [];
+  const namingErrors = [];
 
   for (const file of svgFiles) {
     const name = path.basename(file, '.svg');
@@ -561,6 +746,15 @@ function main() {
       styleChunks.push(cssText);
       return '';
     });
+
+    if (!KEBAB_CASE_RE.test(name) && !LEGACY_NON_KEBAB_ICONS.has(name)) {
+      namingErrors.push(`${name}.svg: filename must use kebab-case (got "${name}")`);
+    }
+
+    if (validateOnly) {
+      validationErrors.push(...validateSvgFile(name, raw, styleChunks));
+      continue;
+    }
 
     const isStaticBrand = STATIC_BRAND_ICONS.has(name);
     let body = compactSvgMarkup(inner);
@@ -591,6 +785,32 @@ function main() {
     }
   }
 
+  if (validateOnly) {
+    for (const [alias, canonical] of Object.entries(ICON_ALIASES)) {
+      if (!svgFiles.includes(`${canonical}.svg`)) {
+        validationErrors.push(
+          `Alias "${alias}" targets missing canonical SVG "${canonical}.svg"`
+        );
+      }
+    }
+    if (validationErrors.length > 0) {
+      console.error(
+        `[@tgrid/icons] Validation failed with ${validationErrors.length} error(s):\n` +
+          validationErrors.map((e) => `  - ${e}`).join('\n')
+      );
+      process.exit(1);
+    }
+    console.log(`[@tgrid/icons] Validated ${svgFiles.length} SVGs with 0 errors.`);
+    return;
+  }
+
+  if (namingErrors.length > 0) {
+    throw new Error(
+      `[@tgrid/icons] Non-kebab-case SVG filename(s) detected:\n` +
+        namingErrors.map((e) => `  - ${e}`).join('\n')
+    );
+  }
+
   // Deduplicate & merge rules sharing identical (phase, layer, kind, specificity, declaration body)
   const mergedGroups = new Map();
   for (const r of allRules) {
@@ -615,7 +835,7 @@ function main() {
 
   const cssLines = [
     '/* AUTO-GENERATED by packages/tgrid-icons/scripts/build-icons.mjs — DO NOT EDIT BY HAND */',
-    ':where(:root){--tgi-stroke:#374151;--tgi-stroke-muted:#4b5563;--tgi-stroke-subtle:#6b7280;--tgi-stroke-faint:#9ca3af;--tgi-accent:#2563eb;--tgi-accent-strong:#1d4ed8;--tgi-accent-mid:#3b82f6;--tgi-accent-soft:#60a5fa;--tgi-accent-bg-0:rgba(37,99,235,0);--tgi-warning-bg:rgba(245,158,11,.08);--tgi-warning-bg-hover:rgba(245,158,11,.16);--tgi-warning-hover:#b45309;--tgi-success-bg:rgba(22,163,74,.08);--tgi-success-bg-hover:rgba(22,163,74,.16);--tgi-success-hover:#15803d}',
+    `:where(:root){--tgi-stroke:#374151;--tgi-stroke-muted:#4b5563;--tgi-stroke-subtle:#6b7280;--tgi-stroke-faint:#9ca3af;${STROKE_TOKENS.thin.varName}:${STROKE_TOKENS.thin.value};${STROKE_TOKENS.base.varName}:${STROKE_TOKENS.base.value};${STROKE_TOKENS.bold.varName}:${STROKE_TOKENS.bold.value};--tgi-accent:#2563eb;--tgi-accent-strong:#1d4ed8;--tgi-accent-mid:#3b82f6;--tgi-accent-soft:#60a5fa;--tgi-accent-bg-0:rgba(37,99,235,0);--tgi-warning-bg:rgba(245,158,11,.08);--tgi-warning-bg-hover:rgba(245,158,11,.16);--tgi-warning-hover:#b45309;--tgi-success-bg:rgba(22,163,74,.08);--tgi-success-bg-hover:rgba(22,163,74,.16);--tgi-success-hover:#15803d}`,
     `.tgi{display:inline-block;flex-shrink:0;vertical-align:middle;overflow:visible;--tgi-ease:${EASE_STD}}`,
     ':where(button,input,select,textarea,fieldset):disabled .tgi,[aria-disabled=true] .tgi{pointer-events:none}',
     '.tgi .tgi-press{transform-origin:8px 8px;transition:transform 100ms var(--tgi-ease)}',
@@ -652,7 +872,7 @@ function main() {
 
   // Emit refined semantic press overrides via --tgi-press-tx AFTER base .tgi-press rules
   if (fastControlNames.length > 0) {
-    const fastClasses = fastControlNames.map((n) => `.tgi-${n}`).join(',');
+    const fastClasses = fastControlNames.flatMap((n) => getIconClassSelectors(n)).join(',');
     cssLines.push(`.tgi:is(${fastClasses}) .tgi-press{transition-duration:80ms}`);
     cssLines.push(`.tgi:is(${fastClasses}){--tgi-press-tx:scale(0.92)}`);
   }
@@ -664,7 +884,7 @@ function main() {
   ]) {
     const compactTx = compactDeclValue(transform, false);
     if (!pressByTransform.has(compactTx)) pressByTransform.set(compactTx, []);
-    pressByTransform.get(compactTx).push(`.tgi-${name}`);
+    pressByTransform.get(compactTx).push(...getIconClassSelectors(name));
   }
 
   for (const [tx, classes] of pressByTransform.entries()) {
@@ -680,6 +900,15 @@ function main() {
 
   // Write icons.generated.ts
   const iconNamesList = registry.map((r) => r.name);
+  const aliasEntries = Object.entries(ICON_ALIASES).sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
+  );
+  for (const [alias, canonical] of aliasEntries) {
+    if (!iconNamesList.includes(canonical)) {
+      throw new Error(`[@tgrid/icons] Alias "${alias}" targets missing canonical icon "${canonical}"`);
+    }
+  }
+
   const tsLines = [
     '// AUTO-GENERATED by packages/tgrid-icons/scripts/build-icons.mjs — DO NOT EDIT BY HAND',
     '',
@@ -692,9 +921,15 @@ function main() {
     '',
     `export const ICON_NAMES = ${JSON.stringify(iconNamesList, null, 2)} as const;`,
     '',
-    'export type IconName = (typeof ICON_NAMES)[number];',
+    'export type CanonicalIconName = (typeof ICON_NAMES)[number];',
     '',
-    'export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {'
+    `export const ICON_ALIASES = ${JSON.stringify(Object.fromEntries(aliasEntries), null, 2)} as const satisfies Record<string, CanonicalIconName>;`,
+    '',
+    'export type IconAliasName = keyof typeof ICON_ALIASES;',
+    '',
+    'export type IconName = CanonicalIconName | IconAliasName;',
+    '',
+    'const CANONICAL_ICON_REGISTRY: Record<CanonicalIconName, CompiledIconEntry> = {'
   ];
 
   for (const item of registry) {
@@ -708,11 +943,17 @@ function main() {
   }
 
   tsLines.push('};', '');
+  tsLines.push('export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {');
+  tsLines.push('  ...CANONICAL_ICON_REGISTRY,');
+  for (const [alias, canonical] of aliasEntries) {
+    tsLines.push(`  ${JSON.stringify(alias)}: CANONICAL_ICON_REGISTRY[${JSON.stringify(canonical)}],`);
+  }
+  tsLines.push('};', '');
 
   fs.writeFileSync(OUT_TS, tsLines.join('\n'), 'utf8');
 
   console.log(
-    `[@tgrid/icons] Compiled ${registry.length} icons -> src/icons.generated.ts & src/icons.generated.css`
+    `[@tgrid/icons] Compiled ${registry.length} icons (${aliasEntries.length} aliases) -> src/icons.generated.ts & src/icons.generated.css`
   );
 }
 

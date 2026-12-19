@@ -111,6 +111,7 @@
     ]
   }
   </script>
+  <link rel="stylesheet" href="./companion-base.css" />
   <link rel="stylesheet" href="./guide.css" />
   <script>
     (function () {
@@ -132,19 +133,13 @@
         <span class="nav-brand-sub">使用指南</span>
       </a>
 
-      <nav class="nav-links" id="topNavLinks" aria-label="章节导航">
-        <span class="nav-active-bar" id="navActiveBar" aria-hidden="true"></span>
-        <a class="nav-link is-active" href="#features">核心能力</a>
-        <a class="nav-link" href="#quickstart">三步上手</a>
-        <a class="nav-link" href="#shortcuts">快捷键</a>
-        <a class="nav-link" href="#editions">版本选择</a>
-        <a class="nav-link" href="#faq">常见问题</a>
+      <nav class="nav-links" id="topNavLinks" aria-label="主导航">
+        <a class="nav-link is-active" href="./guide.html" aria-current="page">使用指南</a>
+        <a class="nav-link" href="./models.html">声学模型</a>
+        <a class="nav-link" href="./packages.html">开源工具包</a>
       </nav>
 
       <div class="nav-actions">
-        <a class="btn compact" href="https://github.com/KasumiKitsune/tgrid/releases/latest" target="_blank" rel="noopener noreferrer">
-          <span>下载桌面端</span>
-        </a>
         <a class="btn compact primary" href="./">
           <span>打开编辑器</span>
           <svg class="ico-arrow" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
@@ -240,15 +235,15 @@
               <div class="hero-c-tier-stub" aria-hidden="true">TIERS</div>
               <div class="hero-c-tier-cell">
                 <span class="hero-c-tier-val">双尺折行排版</span>
-                <span class="hero-c-tier-lbl">声谱 1:1，短塞音自动舒展</span>
+                <span class="hero-c-tier-lbl">声谱 1:1，<br />短塞音自动舒展</span>
               </div>
               <div class="hero-c-tier-cell">
                 <span class="hero-c-tier-val">原生兼容 Praat</span>
-                <span class="hero-c-tier-lbl">六种文本/二进制集合直读</span>
+                <span class="hero-c-tier-lbl">六种文本与<br />二进制集合直读</span>
               </div>
               <div class="hero-c-tier-cell">
                 <span class="hero-c-tier-val">矢量论文插图</span>
-                <span class="hero-c-tier-lbl">等值轮廓 SVG 与图文分离</span>
+                <span class="hero-c-tier-lbl">等值轮廓 SVG<br />与图文分离</span>
               </div>
             </div>
           </div>
@@ -1550,6 +1545,7 @@
         <div class="footer-links">
           <a href="./">返回在线编辑器</a>
           <a href="./models.html">内置声学模型</a>
+          <a href="./packages.html">开源工具包</a>
           <a href="https://github.com/KasumiKitsune/tgrid" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
           <a href="https://github.com/KasumiKitsune/tgrid/releases/latest" target="_blank" rel="noopener noreferrer">下载安装包</a>
           <a href="https://github.com/KasumiKitsune/tgrid/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>

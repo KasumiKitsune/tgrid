@@ -6,7 +6,7 @@
     }
     .close-line {
       stroke: #6b7280;
-      stroke-width: 1.9;
+      stroke-width: 1.75;
       stroke-linecap: round;
       transition: stroke 0.2s ease;
     }

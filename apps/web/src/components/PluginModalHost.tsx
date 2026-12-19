@@ -101,7 +101,7 @@ const PluginModalDialog: React.FC<PluginModalDialogProps> = ({ modal }) => {
             type="button"
             className="icon-btn compact"
             title="关闭 (Esc)"
-            aria-label="关闭弹窗"
+            aria-label="关闭"
             onClick={() => closePluginModal(modal.id)}
           >
             <CloseIcon />

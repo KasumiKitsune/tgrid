@@ -1,10 +1,19 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react';
 import { createPortal } from 'react-dom';
 import { isComposingEvent } from '../shortcuts/registry';
 import {
   bindFloatingOverlay,
   getOverlayPortalContainer,
-  type FloatingOverlayPosition
+  type FloatingOverlayPosition,
+  type Placement
 } from '../utils/floatingPosition';
 import { ChevronIcon } from './Icons';
 
@@ -24,6 +33,8 @@ export interface CustomSelectProps<T extends string = string> {
   disabled?: boolean;
   size?: 'default' | 'compact';
   align?: 'left' | 'right';
+  placement?: Placement;
+  minWidthFloor?: number;
   ariaLabel?: string;
   title?: string;
   className?: string;
@@ -42,12 +53,20 @@ export function CustomSelect<T extends string = string>({
   disabled = false,
   size = 'default',
   align = 'left',
+  placement,
+  minWidthFloor = 120,
   ariaLabel,
   title,
   className,
   menuClassName,
   maxMenuHeight = 240
 }: CustomSelectProps<T>): React.ReactElement {
+  const baseId = useId();
+  const labelId = `${baseId}-label`;
+  const valueId = `${baseId}-value`;
+  const listboxId = `${baseId}-listbox`;
+  const getOptionId = (idx: number) => `${baseId}-opt-${idx}`;
+
   const [open, setOpen] = useState(false);
   const openRef = useRef(false);
   openRef.current = open;
@@ -111,17 +130,17 @@ export function CustomSelect<T extends string = string>({
         : 240;
 
     return bindFloatingOverlay(btn, menu, setPos, {
-      placement: align === 'right' ? 'bottom-end' : 'bottom-start',
+      placement: placement ?? (align === 'right' ? 'bottom-end' : 'bottom-start'),
       offsetPx: MENU_GAP,
       padding: VIEWPORT_MARGIN,
       matchReferenceWidth: true,
-      minWidthFloor: 120,
+      minWidthFloor,
       maxWidthCap: 260,
       maxHeightCap: safeMaxMenuH,
       minHeightFloor: 72,
       shiftCrossAxis: false
     });
-  }, [open, align, maxMenuHeight, options.length, size]);
+  }, [open, align, placement, minWidthFloor, maxMenuHeight, options.length, size]);
 
   const isPositioned = pos !== null;
 
@@ -286,18 +305,24 @@ export function CustomSelect<T extends string = string>({
     .filter(Boolean)
     .join(' ');
 
+  const activeOptionId =
+    open && focusedIndex >= 0 && focusedIndex < options.length
+      ? getOptionId(focusedIndex)
+      : undefined;
+
   const menuNode =
     open && typeof document !== 'undefined'
       ? createPortal(
           <div
             ref={menuRef}
+            id={listboxId}
             className={menuClasses}
             role="listbox"
             aria-label={ariaLabel}
             style={{
               left: pos ? pos.x : 0,
               top: pos ? pos.y : 0,
-              minWidth: pos?.minWidth ?? 120,
+              minWidth: pos?.minWidth ?? minWidthFloor,
               maxWidth: pos?.maxWidth ?? 260,
               maxHeight: pos?.maxHeight ?? maxMenuHeight,
               visibility: pos ? 'visible' : 'hidden'
@@ -309,6 +334,7 @@ export function CustomSelect<T extends string = string>({
               return (
                 <button
                   key={`${opt.value}-${idx}`}
+                  id={getOptionId(idx)}
                   ref={(el) => {
                     optionRefs.current[idx] = el;
                   }}
@@ -350,7 +376,9 @@ export function CustomSelect<T extends string = string>({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={ariaLabel}
+        aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={activeOptionId}
+        aria-labelledby={ariaLabel ? `${labelId} ${valueId}` : undefined}
         title={title ?? selectedOption?.title ?? displayLabel}
         onClick={() => {
           if (open) {
@@ -361,7 +389,15 @@ export function CustomSelect<T extends string = string>({
         }}
         onKeyDown={handleTriggerKeyDown}
       >
-        <span className={`tg-select-value${!selectedOption ? ' is-placeholder' : ''}`}>
+        {ariaLabel && (
+          <span id={labelId} className="sr-only">
+            {ariaLabel}
+          </span>
+        )}
+        <span
+          id={valueId}
+          className={`tg-select-value${!selectedOption ? ' is-placeholder' : ''}`}
+        >
           {displayLabel}
         </span>
         <ChevronIcon />

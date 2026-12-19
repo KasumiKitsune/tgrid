@@ -156,14 +156,7 @@ export const ShortcutsModal: React.FC = () => {
                               </kbd>
                             ))
                           ) : (
-                            <span
-                              className="kbd"
-                              style={{
-                                color: 'var(--ink-faint)',
-                                borderStyle: 'dashed',
-                                background: 'var(--bg-subtle)'
-                              }}
-                            >
+                            <span className="kbd is-unbound">
                               未绑定
                             </span>
                           )}
@@ -251,12 +244,12 @@ export const ShortcutsModal: React.FC = () => {
           </section>
         </div>
 
-        <div className="about-modal-foot">
+        <div className="modal-foot">
           <span className="about-foot-meta">
             {IS_MAC ? 'macOS 键位（⌘ / ⌥）' : 'Windows / Linux 键位（Ctrl / Alt）'}
             {modalTriggerKeys.length > 0 ? ` · 按 ${modalTriggerKeys.join(' / ')} 随时唤出` : ''}
           </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+          <div className="shortcuts-foot-actions">
             <button
               type="button"
               className="compact"
