@@ -14,6 +14,7 @@ import {
   hasAnyCustomStyle
 } from '../src/style/palettes.ts';
 import {
+  TIME_MATCH_EPS,
   applyStyleToSameTextIntervals,
   buildStyleLegendItems,
   buildSvgPatternDefs,
@@ -664,4 +665,360 @@ test('SVG <metadata> roundtrips TextGrid + StyleDocument with XML special chars 
   // Corrupted TGrid metadata returns null safely
   const brokenMetaSvg = `<svg><metadata><tgrid:project xmlns:tgrid="${TGRID_SVG_METADATA_NS}">{not valid json</tgrid:project></metadata></svg>`;
   assert.equal(extractProjectFromSvgText(brokenMetaSvg), null);
+});
+
+// ============================================================================
+// 6. Regex caching & WeakMap override indexing correctness
+// ============================================================================
+
+test('matchesStyleRule caches compiled RegExp per rule, caches invalid patterns, and invalidates on in-place edits', () => {
+  const OriginalRegExp = globalThis.RegExp;
+  let compileCount = 0;
+
+  // Wrap RegExp constructor to observe compilation count
+  function CountingRegExp(pattern, flags) {
+    compileCount += 1;
+    return new OriginalRegExp(pattern, flags);
+  }
+  CountingRegExp.prototype = OriginalRegExp.prototype;
+  globalThis.RegExp = CountingRegExp;
+
+  try {
+    const rule = {
+      id: 'r-cache',
+      name: 'cache test',
+      enabled: true,
+      matchKind: 'regex',
+      pattern: '^[ptk][ʰh]?$',
+      caseSensitive: false
+    };
+
+    assert.equal(matchesStyleRule(rule, '音素', 'pʰ'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'P'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'a'), false);
+    assert.equal(compileCount, 1);
+
+    // In-place caseSensitive update invalidates cache and recompiles
+    rule.caseSensitive = true;
+    assert.equal(matchesStyleRule(rule, '音素', 'P'), false);
+    assert.equal(matchesStyleRule(rule, '音素', 'p'), true);
+    assert.equal(compileCount, 2);
+
+    // In-place pattern update invalidates cache and recompiles
+    rule.pattern = '^a+$';
+    assert.equal(matchesStyleRule(rule, '音素', 'aaa'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'p'), false);
+    assert.equal(compileCount, 3);
+
+    // Invalid regex caches null so repeated calls return false without recompiling
+    const badRule = {
+      id: 'r-bad',
+      name: 'bad regex',
+      enabled: true,
+      matchKind: 'regex',
+      pattern: '[unclosed(',
+      caseSensitive: false
+    };
+    assert.equal(matchesStyleRule(badRule, '音素', 'a'), false);
+    assert.equal(matchesStyleRule(badRule, '音素', 'b'), false);
+    assert.equal(matchesStyleRule(badRule, '音素', 'c'), false);
+    assert.equal(compileCount, 4);
+
+    // Fixing an invalid pattern in place triggers recompilation and starts matching
+    badRule.pattern = '^fixed$';
+    assert.equal(matchesStyleRule(badRule, '音素', 'fixed'), true);
+    assert.equal(matchesStyleRule(badRule, '音素', 'other'), false);
+    assert.equal(compileCount, 5);
+  } finally {
+    globalThis.RegExp = OriginalRegExp;
+  }
+});
+
+test('override time-bucket lookup matches within TIME_MATCH_EPS across adjacent buckets and rejects outside epsilon', () => {
+  const tg = {
+    name: 'eps.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          // Straddling bucket boundary at 1.0000 (floor(0.99996 / 1e-4) = 9999, floor(1.00004 / 1e-4) = 10000)
+          { xmin: 0.99996, xmax: 1.50004, text: 'hit-minus' },
+          { xmin: 1.00004, xmax: 1.49996, text: 'hit-plus' },
+          { xmin: 1.00015, xmax: 1.5, text: 'miss-xmin' },
+          { xmin: 1.0, xmax: 1.50015, text: 'miss-xmax' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 1.99996, mark: 'H*' },
+          { number: 2.00004, mark: 'L*' },
+          { number: 2.00015, mark: 'miss' }
+        ]
+      }
+    ]
+  };
+
+  const doc = createDefaultStyleDocument('warm-academic');
+  // Deliberately use non-matching itemIndex (99) so time-bucket fallback is exercised
+  doc.intervalOverrides.push({
+    id: 'iv-eps',
+    tierIndex: 0,
+    tierName: 'words',
+    itemIndex: 99,
+    xmin: 1.0,
+    xmax: 1.5,
+    textSnapshot: 'target',
+    style: { swatchId: 's1' }
+  });
+  doc.boundaryOverrides.push(
+    {
+      id: 'bd-shared-eps',
+      tierIndex: null,
+      tierName: '',
+      time: 1.0,
+      style: { swatchId: 's3', extendToAcoustic: true }
+    },
+    {
+      id: 'bd-tier-eps',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 2.0,
+      style: { swatchId: 's4', strokeWidth: 3 }
+    }
+  );
+  doc.pointOverrides.push({
+    id: 'pt-eps',
+    tierIndex: 1,
+    tierName: 'tones',
+    itemIndex: 99,
+    time: 2.0,
+    markSnapshot: 'H*',
+    style: { swatchId: 's2', shape: 'diamond' }
+  });
+
+  // Interval epsilon checks across b - 1 and b + 1
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 0).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 1).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 3).swatchId, null);
+
+  // Boundary epsilon checks (shared & tier-specific) across b - 1, b, b + 1
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 - TIME_MATCH_EPS * 0.8).swatchId, 's3');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 + TIME_MATCH_EPS * 0.8).swatchId, 's3');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 + TIME_MATCH_EPS * 1.5).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 - TIME_MATCH_EPS * 0.8).swatchId, 's4');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 + TIME_MATCH_EPS * 0.8).swatchId, 's4');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 - TIME_MATCH_EPS * 1.5).swatchId, null);
+
+  // Point epsilon checks across b - 1 and b + 1
+  assert.equal(resolvePointStyle(doc, tg, 1, 0).swatchId, 's2');
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, 's2');
+  assert.equal(resolvePointStyle(doc, tg, 1, 2).swatchId, null);
+});
+
+test('override indexing preserves first-match precedence across adjacent buckets, index-over-time priority, and in-place array updates', () => {
+  const tg = {
+    name: 'order.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          // Query at xmin = 0.99999 (bucket 9999)
+          { xmin: 0.99999, xmax: 1.5, text: 'cross-bucket' },
+          { xmin: 2.0, xmax: 2.5, text: 'index-wins' },
+          { xmin: 3.0, xmax: 3.5, text: 'in-place' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 0.99999, mark: 'H*' },
+          { number: 3.0, mark: 'L%' }
+        ]
+      }
+    ]
+  };
+
+  const doc = createDefaultStyleDocument('warm-academic');
+
+  // Interval cross-bucket first-match:
+  // Order 0 is in bucket 10000 (b + 1), Order 1 is in bucket 9999 (b). Order 0 must win.
+  doc.intervalOverrides.push(
+    {
+      id: 'iv-order-0',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 90,
+      xmin: 1.00004,
+      xmax: 1.5,
+      textSnapshot: 'first',
+      style: { swatchId: 's1' }
+    },
+    {
+      id: 'iv-order-1',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 91,
+      xmin: 0.99998,
+      xmax: 1.5,
+      textSnapshot: 'second',
+      style: { swatchId: 's2' }
+    },
+    // Time-matching override appears earlier than index-matching override; index match must still win
+    {
+      id: 'iv-time-earlier',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 92,
+      xmin: 2.0,
+      xmax: 2.5,
+      textSnapshot: 'time-hit',
+      style: { swatchId: 's3' }
+    },
+    {
+      id: 'iv-index-later',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 1,
+      xmin: 9.0,
+      xmax: 9.5,
+      textSnapshot: 'index-hit',
+      style: { swatchId: 's4' }
+    }
+  );
+
+  // Boundary cross-bucket first-match for both shared (null) and tier-specific (0)
+  doc.boundaryOverrides.push(
+    {
+      id: 'bd-shared-0',
+      tierIndex: null,
+      tierName: '',
+      time: 1.00004,
+      style: { swatchId: 's1', extendToAcoustic: true }
+    },
+    {
+      id: 'bd-shared-1',
+      tierIndex: null,
+      tierName: '',
+      time: 0.99998,
+      style: { swatchId: 's2', extendToAcoustic: false }
+    },
+    {
+      id: 'bd-tier-0',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 1.00004,
+      style: { swatchId: 's5', strokeDash: 'dashed' }
+    },
+    {
+      id: 'bd-tier-1',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 0.99998,
+      style: { swatchId: 's6', strokeDash: 'dotted' }
+    }
+  );
+
+  // Point cross-bucket first-match
+  doc.pointOverrides.push(
+    {
+      id: 'pt-order-0',
+      tierIndex: 1,
+      tierName: 'tones',
+      itemIndex: 90,
+      time: 1.00004,
+      markSnapshot: 'first',
+      style: { swatchId: 's1', shape: 'diamond' }
+    },
+    {
+      id: 'pt-order-1',
+      tierIndex: 1,
+      tierName: 'tones',
+      itemIndex: 91,
+      time: 0.99998,
+      markSnapshot: 'second',
+      style: { swatchId: 's2', shape: 'triangle' }
+    }
+  );
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 0).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 1).swatchId, 's4');
+
+  const bRes = resolveBoundaryStyle(doc, tg, 0, 0.99999);
+  assert.equal(bRes.swatchId, 's5');
+  assert.equal(bRes.strokeDash, 'dashed');
+  assert.equal(bRes.extendToAcoustic, true);
+
+  const pRes = resolvePointStyle(doc, tg, 1, 0);
+  assert.equal(pRes.swatchId, 's1');
+  assert.equal(pRes.shape, 'diamond');
+
+  // Shallow clone (as in renderScoreSvg effectiveStyleDoc) shares indexed arrays cleanly
+  const shallowDoc = { ...doc, bwPrintMode: true };
+  assert.equal(resolveIntervalStyle(shallowDoc, tg, 0, 0).swatchId, 's1');
+
+  // In-place array push/pop invalidates cached length and reflects mutations immediately
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, null);
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, null);
+
+  doc.intervalOverrides.push({
+    id: 'iv-push',
+    tierIndex: 0,
+    tierName: 'words',
+    itemIndex: 2,
+    xmin: 3.0,
+    xmax: 3.5,
+    textSnapshot: 'in-place',
+    style: { swatchId: 's7' }
+  });
+  doc.boundaryOverrides.push({
+    id: 'bd-push',
+    tierIndex: 0,
+    tierName: 'words',
+    time: 3.0,
+    style: { swatchId: 's7' }
+  });
+  doc.pointOverrides.push({
+    id: 'pt-push',
+    tierIndex: 1,
+    tierName: 'tones',
+    itemIndex: 1,
+    time: 3.0,
+    markSnapshot: 'L%',
+    style: { swatchId: 's7' }
+  });
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, 's7');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, 's7');
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, 's7');
+
+  doc.intervalOverrides.pop();
+  doc.boundaryOverrides.pop();
+  doc.pointOverrides.pop();
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, null);
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, null);
 });
