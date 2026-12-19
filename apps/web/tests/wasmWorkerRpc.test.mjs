@@ -280,3 +280,122 @@ test('WebWasmBridge falls back to direct in-thread execution when Worker is unde
   assert.equal(throwingBridge.executionMode, 'direct');
   assert.equal(info2.version, info1.version);
 });
+
+test('WebWasmBridge falls back to direct in-thread WASM when worker init RPC rejects', { skip: wasmSkipReason }, async () => {
+  const workers = [];
+  class FailingInitWorker extends MockRpcWorker {
+    postMessage(msg, transfer = []) {
+      const cloned = structuredClone(msg, { transfer });
+      if (cloned.method === 'init') {
+        queueMicrotask(() => {
+          if (this.terminated) return;
+          this.onmessage?.({
+            data: { id: cloned.id, ok: false, error: 'blocked blob fetch in worker' }
+          });
+        });
+        return;
+      }
+      super.postMessage(msg, transfer);
+    }
+  }
+
+  const bridge = new WebWasmBridge({
+    createWorker: () => {
+      const w = new FailingInitWorker();
+      workers.push(w);
+      return w;
+    }
+  });
+
+  const info = await bridge.getEngineInfo();
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].terminated, true, 'failed worker must be terminated on init RPC error');
+  assert.equal(bridge.executionMode, 'direct');
+  assert.equal(bridge.pendingRpcCount, 0);
+  assert.ok(typeof info.version === 'string' && info.version.length > 0);
+  bridge.dispose();
+});
+
+test('WebWasmBridge dispose() during in-flight init() terminates worker and avoids marking initialized', { skip: wasmSkipReason }, async () => {
+  // 1. Dispose while createWorker() promise is still pending
+  let resolveWorker;
+  const createdWorkers = [];
+  const bridge1 = new WebWasmBridge({
+    createWorker: () => {
+      if (createdWorkers.length === 0) {
+        return new Promise((resolve) => {
+          resolveWorker = resolve;
+        });
+      }
+      const w = new MockRpcWorker();
+      createdWorkers.push(w);
+      return w;
+    }
+  });
+
+  const pendingInit1 = bridge1.init();
+  bridge1.dispose();
+  const lateWorker = new MockRpcWorker();
+  createdWorkers.push(lateWorker);
+  resolveWorker(lateWorker);
+  await pendingInit1;
+
+  assert.equal(lateWorker.terminated, true, 'late worker must be terminated if disposed mid-spawn');
+  assert.equal(bridge1.executionMode, 'direct');
+
+  // Subsequent init() must spawn a fresh worker because bridge1 was not marked initialized
+  await bridge1.init();
+  assert.equal(createdWorkers.length, 2);
+  assert.equal(bridge1.executionMode, 'worker');
+  bridge1.dispose();
+
+  // 2. Dispose while worker init RPC is in flight
+  const workers2 = [];
+  const bridge2 = new WebWasmBridge({
+    createWorker: () => {
+      const w = new MockRpcWorker();
+      if (workers2.length === 0) {
+        w.paused = true;
+      }
+      workers2.push(w);
+      return w;
+    }
+  });
+
+  const pendingInit2 = bridge2.init();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(workers2.length, 1);
+  bridge2.dispose();
+  await pendingInit2;
+
+  assert.equal(workers2[0].terminated, true, 'in-flight worker must be terminated on dispose()');
+  assert.equal(bridge2.executionMode, 'direct');
+
+  // Subsequent init() must spawn a replacement worker (must not stick in direct fallback)
+  await bridge2.init();
+  assert.equal(workers2.length, 2);
+  assert.equal(bridge2.executionMode, 'worker');
+  bridge2.dispose();
+});
+
+test('WebWasmBridge invoke() falls back safely when worker crashes immediately after init()', { skip: wasmSkipReason }, async () => {
+  const workers = [];
+  const bridge = new WebWasmBridge({
+    createWorker: () => {
+      const w = new MockRpcWorker();
+      workers.push(w);
+      return w;
+    }
+  });
+
+  const origInit = bridge.init.bind(bridge);
+  bridge.init = async () => {
+    await origInit();
+    workers[0]?.triggerCrash('race crash right after init');
+  };
+
+  const info = await bridge.getEngineInfo();
+  assert.equal(workers[0].terminated, true);
+  assert.ok(typeof info.version === 'string' && info.version.length > 0);
+  bridge.dispose();
+});

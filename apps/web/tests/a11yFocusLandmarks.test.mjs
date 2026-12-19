@@ -11,12 +11,36 @@ function readWebFile(relPath) {
   return readFileSync(path.join(webSrc, relPath), 'utf8');
 }
 
-test('tokens.css defines shared focus-visible tokens and reusable .focus-ring utility', () => {
+test('tokens.css defines shared focus-visible tokens and places .focus-ring in @layer utilities', () => {
   const tokens = readWebFile('styles/tokens.css');
   assert.match(tokens, /--focus-ring-width:\s*[^;]+;/);
   assert.match(tokens, /--focus-ring-color:\s*var\(--accent-blue\);/);
   assert.match(tokens, /--focus-ring-offset:\s*[^;]+;/);
-  assert.match(tokens, /\.focus-ring:focus-visible\s*\{[\s\S]*outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring-color\);/);
+  assert.match(
+    tokens,
+    /@layer\s+utilities\s*\{[\s\S]*\.focus-ring:focus-visible\s*\{[\s\S]*outline:\s*var\(--focus-ring-width\)\s+solid\s+var\(--focus-ring-color\);/
+  );
+  const resetMatch = tokens.match(/@layer\s+reset\s*\{([\s\S]*?)\n\}/);
+  assert.ok(resetMatch, 'tokens.css must define @layer reset');
+  assert.doesNotMatch(
+    resetMatch[1],
+    /\.focus-ring/,
+    '.focus-ring must not live in @layer reset where @layer base overrides it'
+  );
+});
+
+test('icons stylesheet is wrapped in @layer base and imported after tokens.css', () => {
+  const iconsCss = readFileSync(
+    path.resolve(__dirname, '../../../packages/tgrid-icons/src/icons.generated.css'),
+    'utf8'
+  );
+  assert.match(iconsCss, /@layer\s+base\s*\{/, 'icons.generated.css must be wrapped in @layer base');
+
+  const mainTsx = readWebFile('main.tsx');
+  const tokensIdx = mainTsx.indexOf("import './styles/tokens.css';");
+  const iconsIdx = mainTsx.indexOf("import '@tgrid/icons/styles.css';");
+  assert.ok(tokensIdx !== -1 && iconsIdx !== -1 && tokensIdx < iconsIdx,
+    'main.tsx must import tokens.css before @tgrid/icons/styles.css so layer order stays intact');
 });
 
 test('audited stylesheets replace bare outline: none with shared :focus-visible rings', () => {

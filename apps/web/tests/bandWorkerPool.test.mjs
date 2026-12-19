@@ -351,36 +351,69 @@ test('runBoundedPool propagates first rejection immediately without hanging or d
 // 2. Async PNG encoding helper tests
 // ============================================================================
 
-test('rgbaToPngDataUrlAsync uses canvas.toBlob when available and falls back to toDataURL otherwise', async () => {
+test('rgbaToPngDataUrlAsync uses canvas.toBlob when available, falls back to toDataURL, and releases backing store', async () => {
   const rgba = new Uint8ClampedArray([77, 10, 20, 255, 77, 10, 20, 255, 77, 10, 20, 255, 77, 10, 20, 255]);
 
   // 1) toBlob path
   const calls1 = [];
+  let canvas1 = null;
   const url1 = await withMockBrowserEnv(
-    () => makeFakeCanvas({ useToBlob: true, onEncode: (kind) => calls1.push(kind) }),
+    () => {
+      canvas1 = makeFakeCanvas({ useToBlob: true, onEncode: (kind) => calls1.push(kind) });
+      return canvas1;
+    },
     () => rgbaToPngDataUrlAsync(2, 2, rgba)
   );
   assert.deepEqual(calls1, ['toBlob']);
   assert.ok(url1.startsWith('data:image/png;base64,'));
   assert.equal(Buffer.from(url1.split(',')[1], 'base64').toString('utf8'), 'ASYNC_PNG_77');
+  assert.equal(canvas1.width, 0, 'canvas backing store width must be cleared after toBlob');
+  assert.equal(canvas1.height, 0, 'canvas backing store height must be cleared after toBlob');
 
   // 2) Fallback when toBlob returns null
   const calls2 = [];
+  let canvas2 = null;
   const url2 = await withMockBrowserEnv(
-    () => makeFakeCanvas({ useToBlob: true, toBlobReturnsNull: true, onEncode: (kind) => calls2.push(kind) }),
+    () => {
+      canvas2 = makeFakeCanvas({ useToBlob: true, toBlobReturnsNull: true, onEncode: (kind) => calls2.push(kind) });
+      return canvas2;
+    },
     () => rgbaToPngDataUrlAsync(2, 2, rgba)
   );
   assert.deepEqual(calls2, ['toBlob', 'toDataURL']);
   assert.equal(Buffer.from(url2.split(',')[1], 'base64').toString('utf8'), 'SYNC_PNG_77');
+  assert.equal(canvas2.width, 0);
+  assert.equal(canvas2.height, 0);
 
   // 3) Fallback when toBlob is absent
   const calls3 = [];
+  let canvas3 = null;
   const url3 = await withMockBrowserEnv(
-    () => makeFakeCanvas({ useToBlob: false, onEncode: (kind) => calls3.push(kind) }),
+    () => {
+      canvas3 = makeFakeCanvas({ useToBlob: false, onEncode: (kind) => calls3.push(kind) });
+      return canvas3;
+    },
     () => rgbaToPngDataUrlAsync(2, 2, rgba)
   );
   assert.deepEqual(calls3, ['toDataURL']);
   assert.equal(Buffer.from(url3.split(',')[1], 'base64').toString('utf8'), 'SYNC_PNG_77');
+  assert.equal(canvas3.width, 0);
+  assert.equal(canvas3.height, 0);
+
+  // 4) Fallback when toBlob throws
+  const calls4 = [];
+  let canvas4 = null;
+  const url4 = await withMockBrowserEnv(
+    () => {
+      canvas4 = makeFakeCanvas({ useToBlob: true, toBlobThrows: true, onEncode: (kind) => calls4.push(kind) });
+      return canvas4;
+    },
+    () => rgbaToPngDataUrlAsync(2, 2, rgba)
+  );
+  assert.deepEqual(calls4, ['toDataURL']);
+  assert.equal(Buffer.from(url4.split(',')[1], 'base64').toString('utf8'), 'SYNC_PNG_77');
+  assert.equal(canvas4.width, 0);
+  assert.equal(canvas4.height, 0);
 });
 
 // ============================================================================

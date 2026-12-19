@@ -1,6 +1,6 @@
 import wasmUrl from '../wasm-pkg/tg_wasm_bg.wasm?url';
 import { setModelBridgeHooks } from '../plugins/modelStore';
-import { executeWasmRpc } from './wasmExecutor';
+import { executeWasmRpc, initWasmRuntime } from './wasmExecutor';
 import { WasmWorkerClient } from './wasmWorkerClient';
 import type {
   PackedVadChunkRpcResult,
@@ -655,6 +655,7 @@ export class WebWasmBridge implements PlatformBridge {
   private hooksRegistered = false;
   private workerClient: WasmWorkerClient | null = null;
   private useDirectFallback = false;
+  private initGeneration = 0;
   private readonly options: WebWasmBridgeOptions;
 
   constructor(options: WebWasmBridgeOptions = {}) {
@@ -670,6 +671,7 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   dispose(): void {
+    this.initGeneration += 1;
     if (this.workerClient) {
       const client = this.workerClient;
       this.workerClient = null;
@@ -718,7 +720,19 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   private async doInit(): Promise<void> {
+    const gen = this.initGeneration;
     const worker = await this.spawnWorkerIfAvailable();
+    if (gen !== this.initGeneration) {
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors during disposed init
+        }
+      }
+      return;
+    }
+
     if (worker) {
       const client = new WasmWorkerClient(worker, {
         onCrash: () => {
@@ -737,10 +751,29 @@ export class WebWasmBridge implements PlatformBridge {
         if (this.workerClient === client) {
           this.workerClient = null;
         }
-        throw err;
+        if (gen !== this.initGeneration) {
+          return;
+        }
+        if (import.meta.env?.DEV) {
+          console.warn(
+            '[WebWasmBridge] Web Worker init RPC failed; falling back to direct in-thread WASM.',
+            err
+          );
+        }
+        this.useDirectFallback = true;
+        await initWasmRuntime(wasmUrl);
       }
     } else {
-      await executeWasmRpc('init', [wasmUrl]);
+      await initWasmRuntime(wasmUrl);
+    }
+
+    if (gen !== this.initGeneration) {
+      if (this.workerClient) {
+        const client = this.workerClient;
+        this.workerClient = null;
+        client.dispose();
+      }
+      return;
     }
 
     this.initialized = true;
@@ -773,6 +806,7 @@ export class WebWasmBridge implements PlatformBridge {
     if (this.workerClient && this.workerClient.isAlive) {
       return this.workerClient.call<T>(method, args, transfer);
     }
+    await initWasmRuntime(wasmUrl);
     const out = await executeWasmRpc(method, args);
     return out.result as T;
   }

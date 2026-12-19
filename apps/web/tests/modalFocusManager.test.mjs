@@ -375,3 +375,87 @@ test('registerOpenModal / unregisterOpenModal manages background inertness and n
     restore();
   }
 });
+
+test('ModalShell traps Tab in capture phase and Topbar guards stopPropagation while a modal is open', async () => {
+  const { readFileSync } = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = path.dirname(fileURLToPath(import.meta.url));
+  const modalShellSrc = readFileSync(path.resolve(dir, '../src/components/ModalShell.tsx'), 'utf8');
+  const topbarSrc = readFileSync(path.resolve(dir, '../src/components/Topbar.tsx'), 'utf8');
+
+  assert.match(
+    modalShellSrc,
+    /window\.addEventListener\('keydown',\s*onWindowKeyDownCapture,\s*true\)/,
+    'ModalShell must trap Tab in the capture phase'
+  );
+  assert.match(
+    modalShellSrc,
+    /window\.addEventListener\('keydown',\s*onWindowKeyDown\)/,
+    'ModalShell must keep Escape handling in the bubble phase'
+  );
+  assert.match(
+    topbarSrc,
+    /getOpenModalCount\(\)\s*===\s*0/,
+    'Topbar .tabstrip-area must not stopPropagation on Tab when a modal is open'
+  );
+
+  // Runtime check: focus inside non-inert .tabstrip-area is pulled back into topmost open modal on Tab
+  const { MockElement, body, mockDocument, restore } = createMockDom();
+  try {
+    const app = body.appendChild(new MockElement('DIV', { className: 'app-shell' }));
+    const tabstrip = app.appendChild(new MockElement('DIV', { className: 'tabstrip-area' }));
+    const tabBtn = tabstrip.appendChild(new MockElement('BUTTON', { id: 'tab-1' }));
+    const dialog = body.appendChild(new MockElement('DIALOG', { className: 'tg-modal-shell', open: true }));
+    const modalFirst = dialog.appendChild(new MockElement('BUTTON', { id: 'modal-first' }));
+    const modalLast = dialog.appendChild(new MockElement('BUTTON', { id: 'modal-last' }));
+
+    registerOpenModal(dialog);
+    mockDocument.activeElement = tabBtn;
+
+    let prevented = false;
+    handleFocusTrapKeyDown(
+      {
+        key: 'Tab',
+        shiftKey: false,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        get defaultPrevented() {
+          return prevented;
+        },
+        preventDefault() {
+          prevented = true;
+        }
+      },
+      dialog
+    );
+    assert.equal(prevented, true);
+    assert.equal(mockDocument.activeElement, modalFirst);
+
+    mockDocument.activeElement = tabBtn;
+    prevented = false;
+    handleFocusTrapKeyDown(
+      {
+        key: 'Tab',
+        shiftKey: true,
+        altKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        get defaultPrevented() {
+          return prevented;
+        },
+        preventDefault() {
+          prevented = true;
+        }
+      },
+      dialog
+    );
+    assert.equal(prevented, true);
+    assert.equal(mockDocument.activeElement, modalLast);
+
+    unregisterOpenModal(dialog);
+  } finally {
+    restore();
+  }
+});

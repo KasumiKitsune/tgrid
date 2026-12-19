@@ -574,27 +574,32 @@ export async function rgbaToPngDataUrlAsync(
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-  const copy = new Uint8ClampedArray(width * height * 4);
-  copy.set(rgba.subarray(0, width * height * 4));
-  const imgData = new ImageData(copy, width, height);
-  ctx.putImageData(imgData, 0, 0);
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    const copy = new Uint8ClampedArray(width * height * 4);
+    copy.set(rgba.subarray(0, width * height * 4));
+    const imgData = new ImageData(copy, width, height);
+    ctx.putImageData(imgData, 0, 0);
 
-  if (typeof canvas.toBlob === 'function') {
-    try {
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob((result) => resolve(result), 'image/png');
-      });
-      if (blob) {
-        const dataUrl = await blobToDataUrl(blob);
-        if (dataUrl) return dataUrl;
+    if (typeof canvas.toBlob === 'function') {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) => {
+          canvas.toBlob((result) => resolve(result), 'image/png');
+        });
+        if (blob) {
+          const dataUrl = await blobToDataUrl(blob);
+          if (dataUrl) return dataUrl;
+        }
+      } catch {
+        // Fall back to synchronous toDataURL when toBlob fails or is unsupported
       }
-    } catch {
-      // Fall back to synchronous toDataURL when toBlob fails or is unsupported
     }
+    return canvas.toDataURL('image/png');
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
   }
-  return canvas.toDataURL('image/png');
 }
 
 export function dataUrlToUint8Array(dataUrl: string): Uint8Array {

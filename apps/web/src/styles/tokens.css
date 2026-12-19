@@ -247,15 +247,6 @@
     border-radius: 0;
   }
 
-  .focus-ring:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .focus-ring:focus-visible {
-    outline: var(--focus-ring-width) solid var(--focus-ring-color);
-    outline-offset: var(--focus-ring-offset);
-  }
-
   ::selection {
     background: var(--ink);
     color: var(--bg-bar);
@@ -313,5 +304,16 @@
   }
   ::-webkit-scrollbar-corner {
     background: var(--bg-desk);
+  }
+}
+
+@layer utilities {
+  .focus-ring:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .focus-ring:focus-visible {
+    outline: var(--focus-ring-width) solid var(--focus-ring-color);
+    outline-offset: var(--focus-ring-offset);
   }
 }

@@ -7,6 +7,7 @@ import { CorpusFolderIcon } from '../corpus/corpusIcons';
 import { getCorpusUnsavedSummary } from '../corpus/draftManager';
 import { CloseIcon, TGridIcon, UiIcon } from './Icons';
 import { RibbonBar } from './RibbonBar';
+import { getOpenModalCount } from '../utils/modalFocusManager';
 import {
   getNextFocusCandidateOnClose,
   resolvePostCloseFocusTabId,
@@ -312,7 +313,13 @@ export const Topbar: React.FC<TopbarProps> = ({
       className="tabstrip-area"
       onContextMenu={handleBlankStripContextMenu}
       onKeyDown={(e) => {
-        if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (
+          e.key === 'Tab' &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          getOpenModalCount() === 0
+        ) {
           e.stopPropagation();
         }
       }}

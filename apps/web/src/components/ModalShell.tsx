@@ -105,18 +105,26 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     };
   }, [open]);
 
-  // Trap Tab/Shift+Tab and handle Escape on the topmost open ModalShell.
+  // Trap Tab/Shift+Tab in capture phase so stopPropagation() in non-inert chrome
+  // (e.g. .tabstrip-area) cannot bypass the topmost open ModalShell's focus trap.
+  useEffect(() => {
+    if (!open || typeof window === 'undefined') return;
+    const onWindowKeyDownCapture = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const el = dialogRef.current;
+      if (!el || !el.open || !isTopmostOpenModal(el)) return;
+      handleFocusTrapKeyDown(e, el);
+    };
+    window.addEventListener('keydown', onWindowKeyDownCapture, true);
+    return () => window.removeEventListener('keydown', onWindowKeyDownCapture, true);
+  }, [open]);
+
+  // Handle Escape in bubble phase so inner transient overlays can intercept it first.
   useEffect(() => {
     if (!open || typeof window === 'undefined') return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
       const el = dialogRef.current;
       if (!el || !el.open) return;
-
-      if (e.key === 'Tab') {
-        if (!isTopmostOpenModal(el)) return;
-        handleFocusTrapKeyDown(e, el);
-        return;
-      }
 
       if (!closeOnEscape || e.key !== 'Escape' || e.defaultPrevented) return;
       if (e.isComposing || e.keyCode === 229) return;
