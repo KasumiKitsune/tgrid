@@ -36,7 +36,8 @@ import {
   createWebFallbackCorpusAdapter,
   createWebFsaCorpusAdapterFromHandle,
   disposeCorpusAdapter,
-  openTauriCorpusAdapter
+  openTauriCorpusAdapter,
+  WEB_FSA_SCAN_PROBE_CONCURRENCY
 } from '../src/corpus/workspaceAdapter.ts';
 import {
   commitToTimeline,
@@ -1208,4 +1209,241 @@ test('audioCache: protects active itemId from LRU eviction during preload or bat
   cache.set('proj_1', '004_other', makeInput(104));
   assert.equal(cache.has('proj_1', '001_active'), false);
   assert.equal(cache.has('proj_1', '004_other'), true);
+});
+
+function makeValidWavHeaderBytes(durationSec = 1.0, sampleRate = 16000) {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const dataSize = Math.round(durationSec * byteRate);
+  const buf = new ArrayBuffer(44);
+  const view = new DataView(buf);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+  return { headerBytes: new Uint8Array(buf), totalSize: 44 + dataSize };
+}
+
+test('WebFsaCorpusAdapter: single-pass scan, bounded parallel probing, deterministic order, and per-file error resilience', async () => {
+  const totalAudio = WEB_FSA_SCAN_PROBE_CONCURRENCY * 2 + 6;
+  const entries = [];
+  // Intentionally yield audio files in reverse order so out-of-order completion must still sort deterministically
+  for (let i = totalAudio; i >= 1; i--) {
+    const idx = String(i).padStart(3, '0');
+    const name = `${idx}_item.wav`;
+    const { headerBytes, totalSize } = makeValidWavHeaderBytes(0.5 + (i % 4) * 0.25);
+    entries.push({
+      name,
+      headerBytes,
+      totalSize,
+      lastModified: 1700000000000 + i,
+      // Vary delay so earlier items finish later than subsequent items
+      delayMs: 2 + (i % 5) * 2,
+      failGetFile: i === 3,
+      failHeaderRead: i === 5
+    });
+  }
+
+  let entriesCalls = 0;
+  let totalGetFileCalls = 0;
+  let inFlight = 0;
+  let peakInFlight = 0;
+  const getFileCallsByName = new Map();
+
+  const dirHandle = {
+    kind: 'directory',
+    name: 'parallel_corpus',
+    async queryPermission() {
+      return 'granted';
+    },
+    async *entries() {
+      entriesCalls++;
+      // Mix in TextGrid and word list files in non-sorted order
+      yield ['002_item.TextGrid', { kind: 'file', name: '002_item.TextGrid', async getFile() { throw new Error('unexpected'); } }];
+      yield ['z_words.csv', { kind: 'file', name: 'z_words.csv', async getFile() { throw new Error('unexpected'); } }];
+      yield ['a_words.tsv', { kind: 'file', name: 'a_words.tsv', async getFile() { throw new Error('unexpected'); } }];
+      yield ['001_item.TextGrid', { kind: 'file', name: '001_item.TextGrid', async getFile() { throw new Error('unexpected'); } }];
+
+      for (const entry of entries) {
+        yield [
+          entry.name,
+          {
+            kind: 'file',
+            name: entry.name,
+            async getFile() {
+              totalGetFileCalls++;
+              getFileCallsByName.set(entry.name, (getFileCallsByName.get(entry.name) ?? 0) + 1);
+              inFlight++;
+              if (inFlight > peakInFlight) peakInFlight = inFlight;
+              try {
+                await new Promise((r) => setTimeout(r, entry.delayMs));
+                if (entry.failGetFile) {
+                  throw new Error(`simulated getFile failure for ${entry.name}`);
+                }
+                return {
+                  name: entry.name,
+                  size: entry.totalSize,
+                  lastModified: entry.lastModified,
+                  slice(start = 0, end = entry.headerBytes.byteLength) {
+                    return {
+                      async arrayBuffer() {
+                        inFlight++;
+                        if (inFlight > peakInFlight) peakInFlight = inFlight;
+                        try {
+                          await new Promise((r) => setTimeout(r, entry.delayMs));
+                          if (entry.failHeaderRead) {
+                            throw new Error(`simulated header read failure for ${entry.name}`);
+                          }
+                          const sliceEnd = Math.min(end, entry.headerBytes.byteLength);
+                          return entry.headerBytes.slice(start, sliceEnd).buffer;
+                        } finally {
+                          inFlight--;
+                        }
+                      }
+                    };
+                  }
+                };
+              } finally {
+                inFlight--;
+              }
+            }
+          }
+        ];
+      }
+    },
+    async getFileHandle() {
+      throw new Error('not expected');
+    }
+  };
+
+  const adapter = await createWebFsaCorpusAdapterFromHandle(dirHandle);
+  assert.ok(adapter);
+  // Creating the adapter must NOT scan the directory or call getFile()
+  assert.equal(entriesCalls, 0);
+  assert.equal(totalGetFileCalls, 0);
+
+  try {
+    const scan = await adapter.scan();
+
+    // Single directory enumeration pass and exactly one getFile() per audio file
+    assert.equal(entriesCalls, 1);
+    assert.equal(totalGetFileCalls, totalAudio);
+    for (const entry of entries) {
+      assert.equal(getFileCallsByName.get(entry.name), 1, `expected 1 getFile() call for ${entry.name}`);
+    }
+
+    // Parallel execution occurred (fails if serial loop is reintroduced) and stayed within cap
+    assert.ok(peakInFlight > 1, `expected parallel probing (peakInFlight > 1), got ${peakInFlight}`);
+    assert.ok(
+      peakInFlight <= WEB_FSA_SCAN_PROBE_CONCURRENCY,
+      `expected peakInFlight (${peakInFlight}) <= ${WEB_FSA_SCAN_PROBE_CONCURRENCY}`
+    );
+
+    // Deterministic sorting regardless of yield / completion order
+    assert.equal(scan.audioFiles.length, totalAudio);
+    for (let i = 1; i < scan.audioFiles.length; i++) {
+      assert.ok(scan.audioFiles[i - 1].relPath < scan.audioFiles[i].relPath);
+    }
+    assert.deepEqual(
+      scan.textGridFiles.map((f) => f.relPath),
+      ['001_item.TextGrid', '002_item.TextGrid']
+    );
+    assert.deepEqual(scan.wordListFiles, ['a_words.tsv', 'z_words.csv']);
+
+    // Per-file error resilience: failed getFile() and failed header read stay isolated
+    const item1 = scan.audioFiles.find((f) => f.relPath === '001_item.wav');
+    assert.ok(item1);
+    assert.equal(item1.duration, 0.75);
+    assert.equal(item1.modifiedMs, 1700000000001);
+
+    const item3 = scan.audioFiles.find((f) => f.relPath === '003_item.wav');
+    assert.ok(item3);
+    assert.equal(item3.sizeBytes, 0);
+    assert.equal(item3.modifiedMs, 0);
+    assert.equal(item3.duration, null);
+
+    const item5 = scan.audioFiles.find((f) => f.relPath === '005_item.wav');
+    assert.ok(item5);
+    assert.ok(item5.sizeBytes > 0);
+    assert.equal(item5.duration, null);
+
+    // Final rootKey matches buildWebCorpusRootKey over the scanned audio files
+    const expectedRootKey = buildWebCorpusRootKey(
+      'web-fsa',
+      'parallel_corpus',
+      scan.audioFiles.map((f) => ({ name: f.relPath, sizeBytes: f.sizeBytes }))
+    );
+    assert.equal(adapter.rootKey, expectedRootKey);
+  } finally {
+    disposeCorpusAdapter(adapter.projectId);
+  }
+});
+
+test('WebFsaCorpusAdapter: preserves 200-WAV header probe cap when wavCount > 200', async () => {
+  const wavCount = 205;
+  const { headerBytes, totalSize } = makeValidWavHeaderBytes(1.0);
+  let headerReads = 0;
+
+  const dirHandle = {
+    kind: 'directory',
+    name: 'large_corpus_205',
+    async queryPermission() {
+      return 'granted';
+    },
+    async *entries() {
+      for (let i = 1; i <= wavCount; i++) {
+        const name = `${String(i).padStart(3, '0')}.wav`;
+        yield [
+          name,
+          {
+            kind: 'file',
+            name,
+            async getFile() {
+              return {
+                name,
+                size: totalSize,
+                lastModified: 1700000000000 + i,
+                slice() {
+                  return {
+                    async arrayBuffer() {
+                      headerReads++;
+                      return headerBytes.buffer;
+                    }
+                  };
+                }
+              };
+            }
+          }
+        ];
+      }
+    },
+    async getFileHandle() {
+      throw new Error('not expected');
+    }
+  };
+
+  const adapter = await createWebFsaCorpusAdapterFromHandle(dirHandle);
+  assert.ok(adapter);
+  try {
+    const scan = await adapter.scan();
+    assert.equal(scan.audioFiles.length, wavCount);
+    assert.equal(headerReads, 0);
+    assert.ok(scan.audioFiles.every((f) => f.duration === null && f.sizeBytes === totalSize));
+  } finally {
+    disposeCorpusAdapter(adapter.projectId);
+  }
 });
