@@ -89,7 +89,7 @@ test('all dialog wrappers use ModalShell instead of raw .modal-backdrop elements
 
 test('all modal footers use shared .modal-foot and no duplicated footer classes remain', () => {
   const editorCss = readText(path.join(STYLES_DIR, 'editor.css'));
-  assert.match(editorCss, /\.modal-foot\s*\{[\s\S]*?padding:\s*10px 14px;/);
+  assert.match(editorCss, /\.modal-foot\s*\{[\s\S]*?padding:\s*var\(--space-2\)\s+var\(--space-3\);/);
   assert.match(editorCss, /\.modal-foot\s*\{[\s\S]*?flex-wrap:\s*wrap;/);
   assert.match(editorCss, /\.modal-foot\s*\{[\s\S]*?justify-content:\s*space-between;/);
 

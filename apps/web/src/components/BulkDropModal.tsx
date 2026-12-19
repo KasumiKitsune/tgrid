@@ -7,6 +7,7 @@ import {
   type DropOpenUnit
 } from '../utils/dropIntake';
 import { CorpusFolderIcon } from '../corpus/corpusIcons';
+import { Checkbox } from './Checkbox';
 import { CloseIcon, UiIcon } from './Icons';
 import { ModalShell } from './ModalShell';
 import '../styles/tabMenuDrop.css';
@@ -330,13 +331,11 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
                     }
                   }}
                 >
-                  <input
-                    type="checkbox"
-                    className="bulk-drop-checkbox"
+                  <Checkbox
                     checked={checked}
                     disabled={busy || row.alreadyOpen || capBlocked}
-                    aria-label={row.label}
-                    onClick={(e) => e.stopPropagation()}
+                    ariaLabel={row.label}
+                    stopPropagation
                     onChange={() => toggleRow(row.key)}
                   />
                   <span className="bulk-drop-item-icon" aria-hidden="true">
