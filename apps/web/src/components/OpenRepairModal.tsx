@@ -824,7 +824,7 @@ export const OpenRepairModal: React.FC<OpenRepairModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="repair-modal-foot">
+        <div className="modal-foot">
           <div className="repair-foot-left">
             <button
               type="button"
@@ -1040,7 +1040,7 @@ export const UnrecoverableFileModal: React.FC<UnrecoverableFileModalProps> = ({
           </ul>
         </div>
 
-        <div className="unsaved-modal-foot">
+        <div className="modal-foot">
           <button type="button" onClick={handleCopyError}>
             <UiIcon name={copied ? 'check' : 'copy'} size={13} />
             <span>{copied ? '已复制错误详情' : '复制错误详情'}</span>

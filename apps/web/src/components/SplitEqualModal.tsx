@@ -805,7 +805,7 @@ export const SplitEqualModal: React.FC<SplitEqualModalProps> = ({
           ) : null}
         </div>
 
-        <div className="unsaved-modal-foot split-equal-foot">
+        <div className="modal-foot split-equal-foot">
           <span className="split-equal-foot-hint">
             {isReadOnly
               ? '只读模式下不可切分 · Esc 关闭'

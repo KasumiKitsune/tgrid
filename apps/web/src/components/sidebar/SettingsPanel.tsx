@@ -315,7 +315,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
 
           <div className="cs-block">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div className="cs-block-head">
               <span className="cs-lbl cs-lbl-muted">时间比例</span>
               {tg.tiers.length >= 2 && (
                 <button
@@ -338,10 +338,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 type="button"
                 className="icon-btn compact"
                 disabled={minusDisabled}
+                aria-label="收窄宽度"
                 title={minusDisabled ? '已达最小宽度' : '收窄宽度'}
                 onClick={handleNarrow}
               >
-                <TGridIcon name="stepper-minus" size={13} />
+                <TGridIcon name="stepper-minus" size={13} aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -363,10 +364,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 type="button"
                 className="icon-btn compact"
                 disabled={plusDisabled}
+                aria-label="加宽宽度"
                 title={plusDisabled ? '已达最大宽度' : '加宽宽度'}
                 onClick={handleWiden}
               >
-                <TGridIcon name="stepper-plus" size={13} />
+                <TGridIcon name="stepper-plus" size={13} aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -379,7 +381,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 tip="仅简化画面刻度显示并自动展开相邻冲突小数位；悬停、编辑、复制与导出均保留完整精度。"
               />
             </span>
-            <div className="pref-seg" style={{ width: 164 }} role="group" aria-label="刻度精度">
+            <div className="pref-seg is-w-164" role="group" aria-label="刻度精度">
               {(
                 [
                   ['2', '2 位'],
@@ -507,7 +509,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           <div className="cs-row">
             <span className={`cs-lbl ${!hasSpec ? 'cs-lbl-muted' : ''}`}>最大频率</span>
-            <div className="pref-seg" style={{ width: 164 }} role="group" aria-label="最大频率">
+            <div className="pref-seg is-w-164" role="group" aria-label="最大频率">
               {(
                 [
                   [5000, '5 kHz', '5 kHz（聚焦元音与共振峰 F1–F3）'],
@@ -595,7 +597,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           {hasSpec && (
             <div className="cs-row">
               <span className="cs-lbl">层级顺序</span>
-              <div className="pref-seg" style={{ width: 148 }} role="group" aria-label="层级排列顺序">
+              <div className="pref-seg is-w-148" role="group" aria-label="层级排列顺序">
                 <button
                   type="button"
                   className={tierOrder === 'raw' ? 'is-active' : ''}

@@ -131,7 +131,7 @@ export const RecoverySaveGuardModal: React.FC<RecoverySaveGuardModalProps> = ({
           )}
         </div>
 
-        <div className="unsaved-modal-foot save-guard-foot">
+        <div className="modal-foot">
           <button type="button" disabled={busy} onClick={onCancel}>
             取消
           </button>

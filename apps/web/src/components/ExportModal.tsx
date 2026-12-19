@@ -27,7 +27,7 @@ import {
 import { formatPraatDouble } from '../layout/richText';
 import { buildStyleLegendItems } from '../style/resolveStyle';
 import type { StyleLegendItem } from '../style/types';
-import { CloseIcon, UiIcon } from './Icons';
+import { ChevronIcon, CloseIcon, UiIcon } from './Icons';
 import { ModalShell } from './ModalShell';
 import { ScrubNumberInput } from './ScrubNumberInput';
 
@@ -864,6 +864,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           <button
             type="button"
             className="icon-btn compact"
+            aria-label="关闭"
             title="关闭 (Esc)"
             onClick={() => setOpen(false)}
           >
@@ -1428,7 +1429,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
 
                 {styleLegendItems.length > 0 && (
                   <>
-                    <div className="export-sub-row" style={{ minHeight: 'auto' }}>
+                    <div className="export-sub-row is-auto-height">
                       <Checkbox
                         className="export-check"
                         checked={prefs.showStyleLegend}
@@ -1501,14 +1502,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* Collapsed Drawer: 高级声学与排版微调 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <button
                 type="button"
-                className="export-adv-toggle"
+                className={`export-adv-toggle${advOpen ? ' is-open' : ''}`}
                 aria-expanded={advOpen}
                 onClick={() => setAdvOpen((v) => !v)}
               >
-                <span>{advOpen ? '▾ 高级声学与排版微调' : '▸ 高级声学与排版微调'}</span>
+                <span className="export-adv-toggle-lead">
+                  <ChevronIcon size={10} />
+                  <span>高级声学与排版微调</span>
+                </span>
               </button>
 
               {advOpen && (
@@ -1835,7 +1839,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span className="export-foot-note">
             {busyAction === 'download'
               ? '正在生成出版级成图…'

@@ -2440,6 +2440,8 @@ function loadSavedVolume(): number {
 }
 
 let toastTimeout: ReturnType<typeof setTimeout> | null = null;
+let toastCleanupTimeout: ReturnType<typeof setTimeout> | null = null;
+const TOAST_FADEOUT_MS = 180;
 const initialHistoryLimit = loadSavedHistoryLimit();
 const initialIsFirstOpen = consumeIsFirstOpen();
 const initialSample = createSample(initialIsFirstOpen ? 'poem' : 'blank');
@@ -5025,17 +5027,33 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   bumpDocVersion: () => set((s) => ({ docVersion: s.docVersion + 1 })),
 
   showToast: (message, isError = false, action = null) => {
-    set({ toast: { message, isError, visible: true, action } });
     if (toastTimeout) clearTimeout(toastTimeout);
+    if (toastCleanupTimeout) {
+      clearTimeout(toastCleanupTimeout);
+      toastCleanupTimeout = null;
+    }
+    set({ toast: { message, isError, visible: true, action } });
     const duration = action || isError ? 4200 : 2400;
     toastTimeout = setTimeout(() => {
+      toastTimeout = null;
       set((s) => ({ toast: { ...s.toast, visible: false } }));
+      toastCleanupTimeout = setTimeout(() => {
+        toastCleanupTimeout = null;
+        set((s) => (s.toast.visible ? s : { toast: { ...s.toast, action: null } }));
+      }, TOAST_FADEOUT_MS);
     }, duration);
   },
 
   hideToast: () => {
-    if (toastTimeout) clearTimeout(toastTimeout);
-    set((s) => ({ toast: { ...s.toast, visible: false } }));
+    if (toastTimeout) {
+      clearTimeout(toastTimeout);
+      toastTimeout = null;
+    }
+    if (toastCleanupTimeout) {
+      clearTimeout(toastCleanupTimeout);
+      toastCleanupTimeout = null;
+    }
+    set((s) => ({ toast: { ...s.toast, visible: false, action: null } }));
   },
 
   splitInterval: (tierIndex, itemIndex, splitTime, opts) => {

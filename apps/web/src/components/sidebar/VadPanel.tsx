@@ -1038,9 +1038,7 @@ export const VadPanel: React.FC<VadPanelProps> = ({
           title={applyButtonTitle}
           onClick={onApply}
         >
-          <svg viewBox="0 0 12 12" width="12" height="12" fill="none" aria-hidden="true">
-            <path d="M2 6.4L4.7 9.1L10 3.2" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
+          <UiIcon name="check" size={12} />
           <span>
             {applying
               ? '正在写入…'

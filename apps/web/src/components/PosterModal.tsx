@@ -842,6 +842,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           <button
             type="button"
             className="icon-btn compact"
+            aria-label="关闭"
             title="关闭 (Esc)"
             onClick={() => setOpen(false)}
           >
@@ -1159,7 +1160,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
               </div>
 
               {orderedIntervalTiers.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div className="poster-tier-section">
                   <div className="export-group-head">
                     <span className="setting-label">
                       区间标注层（{isLinearTemplate ? '自上而下' : '由内向外'}）
@@ -1191,8 +1192,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                         >
                           <div className="poster-tier-left">
                             <label
-                              className={`export-check${rowDisabled ? ' is-disabled' : ''}`}
-                              style={{ minWidth: 0, flex: '1 1 auto' }}
+                              className={`export-check poster-tier-check${rowDisabled ? ' is-disabled' : ''}`}
                               title={
                                 rowDisabled
                                   ? '最多选择 6 个区间层'
@@ -1213,7 +1213,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 {tier.name || `层 ${tierIdx + 1}`}
                               </span>
                               {isOverflow && (
-                                <span className="poster-muted-note" style={{ flexShrink: 0 }}>
+                                <span className="poster-muted-note is-fixed">
                                   (超出当前模板上限)
                                 </span>
                               )}
@@ -1225,19 +1225,21 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '上移一层' : '向内环移动'}
+                                aria-label={isLinearTemplate ? '上移一层' : '向内环移动'}
                                 disabled={pos === 0}
                                 onClick={() => moveOrderedTier(pos, -1)}
                               >
-                                ↑
+                                <UiIcon name="up" size={12} />
                               </button>
                               <button
                                 type="button"
                                 className="compact"
                                 title={isLinearTemplate ? '下移一层' : '向外环移动'}
+                                aria-label={isLinearTemplate ? '下移一层' : '向外环移动'}
                                 disabled={pos === orderedIntervalTiers.length - 1}
                                 onClick={() => moveOrderedTier(pos, 1)}
                               >
-                                ↓
+                                <UiIcon name="down" size={12} />
                               </button>
                             </div>
                           )}
@@ -1317,7 +1319,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
             </div>
 
             {/* 4. 文案与题注 */}
-            <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
+            <div className="export-group is-borderless">
               <div className="export-group-head">
                 <span className="export-group-title">文案与题注</span>
                 {!isEmblem && activeTemplateMeta.supportsPureVisual && (
@@ -1344,7 +1346,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                       onClick={() => setCopyOpen((v) => !v)}
                     >
                       <span className="poster-copy-chev" aria-hidden="true">
-                        {copyOpen ? '▾' : '▸'}
+                        <ChevronIcon size={10} />
                       </span>
                       <span className="poster-copy-trigger-label">标题、副题与标点释义</span>
                       <span className={`poster-copy-status ${customCopyCount > 0 ? 'modified' : ''}`}>
@@ -1419,9 +1421,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空主标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, title: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1450,9 +1453,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                 type="button"
                                 className="poster-input-clear"
                                 title="清空"
+                                aria-label="清空副标题"
                                 onClick={() => setCopyOverrides((prev) => ({ ...prev, subtitle: '' }))}
                               >
-                                ×
+                                <CloseIcon size={10} />
                               </button>
                             )}
                           </div>
@@ -1482,9 +1486,10 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                                   type="button"
                                   className="poster-input-clear"
                                   title="清空"
+                                  aria-label="清空页脚铭文"
                                   onClick={() => setCopyOverrides((prev) => ({ ...prev, footer: '' }))}
                                 >
-                                  ×
+                                  <CloseIcon size={10} />
                                 </button>
                               )}
                             </div>
@@ -1537,7 +1542,7 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span
             className={`export-foot-note ${
               actionReceipt ? (actionReceipt.isError ? 'is-error' : 'is-success') : ''

@@ -28,70 +28,16 @@ import { ChevronIcon, CloseIcon, UiIcon, type IconName } from '../Icons';
 import '../../styles/floatingBar.css';
 
 const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
-  <svg width={size} height={size} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-    <circle cx="4" cy="2.5" r="0.95" />
-    <circle cx="8" cy="2.5" r="0.95" />
-    <circle cx="4" cy="6" r="0.95" />
-    <circle cx="8" cy="6" r="0.95" />
-    <circle cx="4" cy="9.5" r="0.95" />
-    <circle cx="8" cy="9.5" r="0.95" />
-  </svg>
+  <UiIcon name="drag-grip" size={size} />
 );
 
-const MoreDotsIcon: React.FC = () => (
-  <svg width={13} height={13} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-    <circle cx="3.5" cy="8" r="1.2" />
-    <circle cx="8" cy="8" r="1.2" />
-    <circle cx="12.5" cy="8" r="1.2" />
-  </svg>
-);
+const MoreDotsIcon: React.FC = () => <UiIcon name="more-dots" size={14} />;
 
-const CollapseIcon: React.FC = () => (
-  <svg
-    width={11}
-    height={11}
-    viewBox="0 0 16 16"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.6}
-    strokeLinecap="round"
-    aria-hidden="true"
-  >
-    <path d="M4 8h8" />
-  </svg>
-);
+const CollapseIcon: React.FC = () => <UiIcon name="collapse" size={12} />;
 
-const NudgeLeftIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M8.5 3.5L5 7l3.5 3.5" />
-  </svg>
-);
+const NudgeLeftIcon: React.FC = () => <UiIcon name="nudge-left" size={12} />;
 
-const NudgeRightIcon: React.FC = () => (
-  <svg
-    width={12}
-    height={12}
-    viewBox="0 0 14 14"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth={1.55}
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M5.5 3.5L9 7l-3.5 3.5" />
-  </svg>
-);
+const NudgeRightIcon: React.FC = () => <UiIcon name="nudge-right" size={12} />;
 
 type CustomizeSubtab = 'floating' | 'shortcuts';
 
@@ -779,22 +725,9 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
 
       {activeSubtab === 'floating' ? (
         <>
-          <div
-            className="sb-panel-root"
-            style={{
-              flex: '1 1 auto',
-              minWidth: 0,
-              minHeight: 0,
-              overflowX: 'hidden',
-              overflowY: 'auto',
-              padding: embedded ? '14px 18px 16px' : '10px 12px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: embedded ? 12 : 10
-            }}
-          >
+          <div className={`sb-panel-root cust-scroll-body${embedded ? ' is-embedded' : ''}`}>
             {editInspectorMode !== 'floating' && (
-              <div className="sb-readonly-banner" role="status" style={{ margin: 0 }}>
+              <div className="sb-readonly-banner is-flush" role="status">
                 <span className="sb-readonly-text">当前为侧边栏模式</span>
                 <button
                   type="button"
@@ -868,16 +801,9 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
             </div>
 
             <div className="sb-setting-block">
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 6
-                }}
-              >
+              <div className="cust-section-row">
                 <span className="sb-field-lbl">实时预览</span>
-                <span className="sb-hint" style={{ margin: 0 }}>
+                <span className="sb-hint is-flush">
                   {hiddenCount > 0
                     ? `隐藏的 ${hiddenCount} 项已自动归入右侧「…」菜单`
                     : '全部常用项已展开于主行'}
@@ -936,18 +862,10 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
             </div>
 
             <div className="sb-setting-block">
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  flexWrap: 'wrap',
-                  gap: 6
-                }}
-              >
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <div className="cust-section-row is-wrap">
+                <div className="cust-section-title-group">
                   <span className="sb-field-lbl">按钮与排序</span>
-                  <span className="sb-hint" style={{ margin: 0 }}>
+                  <span className="sb-hint is-flush">
                     {visibleItems.length} / {orderedItems.length} 显示
                   </span>
                 </div>
@@ -967,8 +885,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                   </div>
                   <button
                     type="button"
-                    className="compact"
-                    style={{ height: 22, padding: '0 7px', fontSize: 11 }}
+                    className="compact cust-mini-btn"
                     title="重置所有对象的按钮显隐、顺序与默认显示样式"
                     onClick={() => {
                       resetFloatingBarConfig();
@@ -1053,14 +970,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
       ) : (
         <>
           {externalShortcutQuery === undefined && (
-            <div
-              style={{
-                padding: embedded ? '10px 18px' : '9px 12px',
-                borderBottom: '1px solid var(--rule)',
-                background: 'var(--bg-subtle)',
-                flexShrink: 0
-              }}
-            >
+            <div className={`cust-search-bar${embedded ? ' is-embedded' : ''}`}>
               <input
                 type="search"
                 className="cust-key-search"
@@ -1079,34 +989,15 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
             </div>
           )}
 
-          <div
-            style={{
-              flex: '1 1 auto',
-              minWidth: 0,
-              minHeight: 0,
-              overflowX: 'hidden',
-              overflowY: 'auto',
-              padding: embedded ? '12px 18px' : '10px 12px'
-            }}
-          >
+          <div className={`cust-key-list-scroll${embedded ? ' is-embedded' : ''}`}>
             {filteredGroups.length === 0 ? (
-              <div className="sb-hint" style={{ textAlign: 'center', padding: '16px 0' }}>
+              <div className="sb-hint cust-empty-hint">
                 未找到匹配的快捷键动作
               </div>
             ) : (
               filteredGroups.map((group) => (
                 <section key={group.id} className="cust-key-group" aria-label={group.title}>
-                  <div
-                    style={{
-                      padding: '5px 8px',
-                      fontSize: 11,
-                      fontWeight: 600,
-                      letterSpacing: '0.03em',
-                      color: 'var(--ink-muted)',
-                      background: 'var(--bg-subtle)',
-                      borderBottom: '1px solid var(--rule)'
-                    }}
-                  >
+                  <div className="cust-key-group-head">
                     {group.title}
                   </div>
 
@@ -1152,11 +1043,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                               )}
                               {lacksInputSafe && (
                                 <span
-                                  style={{
-                                    fontSize: 10,
-                                    color: '#B45309',
-                                    marginLeft: 4
-                                  }}
+                                  className="cust-key-warn"
                                   title={`当前绑定键在文本输入框内打字时不会触发；若需在输入框内使用，请绑定含 ${formatKeyCombo('Mod')} / ${formatKeyCombo('Alt')} 或 F1–F12 的组合键`}
                                 >
                                   (输入框内不触发)
@@ -1167,12 +1054,11 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
 
                           {entry.rebindable === false ? (
                             <span
-                              className="cust-key-controls"
-                              style={{ gap: 3 }}
+                              className="cust-key-controls is-fixed-keys"
                               title="内置组合键，不可重绑"
                             >
                               {entry.keys.map((k) => (
-                                <kbd key={k} className="kbd" style={{ opacity: 0.78 }}>
+                                <kbd key={k} className="kbd is-fixed-key">
                                   {formatKeyCombo(k)}
                                 </kbd>
                               ))}
@@ -1182,13 +1068,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                               {customized && !isRecording && (
                                 <button
                                   type="button"
-                                  className="compact"
-                                  style={{
-                                    height: 22,
-                                    padding: '0 5px',
-                                    fontSize: 11,
-                                    color: 'var(--ink-muted)'
-                                  }}
+                                  className="compact cust-mini-btn is-muted"
                                   title="恢复此动作默认快捷键"
                                   onClick={() => {
                                     resetCustomShortcut(entry.id);
@@ -1237,13 +1117,8 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
 
                         {conflictHere && (
                           <div
-                            className="cust-conflict-banner"
+                            className="cust-conflict-banner is-inline"
                             role="alert"
-                            style={{
-                              borderLeft: 'none',
-                              borderRight: 'none',
-                              borderTop: 'none'
-                            }}
                           >
                             <span>
                               <strong>{formatKeyCombo(conflictHere.combo)}</strong>{' '}
@@ -1255,12 +1130,11 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                                     .map((c) => c.label)
                                     .join('、')}」冲突`}
                             </span>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <div className="cust-conflict-actions">
                               {!hasFixedConflict && (
                                 <button
                                   type="button"
-                                  className="compact primary"
-                                  style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                                  className="compact primary cust-mini-btn is-wide"
                                   onClick={() => {
                                     applyResolvedRebind(
                                       conflictHere.actionId,
@@ -1275,8 +1149,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
                               )}
                               <button
                                 type="button"
-                                className="compact"
-                                style={{ height: 22, padding: '0 8px', fontSize: 11 }}
+                                className="compact cust-mini-btn is-wide"
                                 onClick={() => setPendingConflict(null)}
                               >
                                 取消
@@ -1293,7 +1166,7 @@ export const CustomizePanel: React.FC<CustomizePanelProps> = ({
           </div>
 
           <div className="cust-footer-actions">
-            <span className="sb-hint" style={{ margin: 0 }}>
+            <span className="sb-hint is-flush">
               {customizedCount > 0 ? `已自定义 ${customizedCount} 项` : '当前全部为默认键位'}
             </span>
             <button

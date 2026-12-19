@@ -237,7 +237,7 @@ export const SwatchVisualFill: React.FC<{
     const lineColor = bwMode ? swatch.bwStroke : swatch.stroke;
     const bgColor = bwMode ? '#F4F4F4' : '#FAF9F6';
     return (
-      <div style={{ width: '100%', height: '100%', background: bgColor, position: 'relative' }}>
+      <div className="sp-swatch-line-box" style={{ background: bgColor }}>
         <span className="sp-swatch-line-bar" style={{ background: lineColor }} />
       </div>
     );
@@ -249,9 +249,8 @@ export const SwatchVisualFill: React.FC<{
   }
   return (
     <div
+      className="sp-swatch-fill-box"
       style={{
-        width: '100%',
-        height: '100%',
         background: swatch.fill,
         borderLeft: `3px solid ${swatch.stroke}`
       }}

@@ -5,6 +5,7 @@
    - Styles .tg-checkbox, .tg-range, and .tg-number-field primitives
    ============================================================================ */
 
+@layer base {
 /* 1. Central Interactive Focus / Active / Disabled Baseline (zero-specificity :where) */
 :where(
   button,
@@ -22,8 +23,8 @@
   [role="option"],
   [tabindex]:not([tabindex="-1"])
 ):focus-visible {
-  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color, #1D4ED8);
-  outline-offset: var(--focus-ring-offset, 2px);
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 :where(button, [role="button"], summary):focus-visible {
@@ -40,14 +41,17 @@
   cursor: not-allowed;
 }
 
+}
+
+@layer components {
 /* ============================================================================
    2. Shared Checkbox Primitive (.tg-checkbox / .tg-checkbox-input)
    ============================================================================ */
 .tg-checkbox {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  font-size: 12px;
+  gap: var(--space-2);
+  font-size: var(--text-base);
   color: var(--ink);
   cursor: pointer;
   user-select: none;
@@ -62,7 +66,7 @@
 .tg-checkbox-label {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
@@ -97,8 +101,8 @@
 }
 
 .tg-checkbox-input:focus-visible {
-  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color, #1D4ED8);
-  outline-offset: var(--focus-ring-offset, 2px);
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .tg-checkbox-input:checked {
@@ -113,14 +117,14 @@
 
 .tg-checkbox-input:checked:active:not(:disabled),
 .tg-checkbox:active:not(.is-disabled) .tg-checkbox-input:checked:not(:disabled) {
-  background: #2C2B28;
-  border-color: #2C2B28;
+  background: var(--ink-soft);
+  border-color: var(--ink-soft);
 }
 
 .tg-checkbox-input.tone-blue:checked:active:not(:disabled),
 .tg-checkbox:active:not(.is-disabled) .tg-checkbox-input.tone-blue:checked:not(:disabled) {
-  background: #1E40AF;
-  border-color: #1E40AF;
+  background: var(--accent-blue-hover);
+  border-color: var(--accent-blue-hover);
 }
 
 .tg-checkbox-input:checked::after {
@@ -130,8 +134,8 @@
   top: 1px;
   width: 4px;
   height: 7px;
-  border-right: 1.5px solid #FAF9F6;
-  border-bottom: 1.5px solid #FAF9F6;
+  border-right: 1.5px solid var(--bg-bar);
+  border-bottom: 1.5px solid var(--bg-bar);
   transform: rotate(40deg);
 }
 
@@ -187,12 +191,12 @@
 }
 
 .tg-range.tone-teal {
-  --tg-range-fill: var(--vad-teal, #0F766E);
-  --tg-range-thumb-border: var(--vad-teal-dark, #115E59);
+  --tg-range-fill: var(--vad-teal, var(--accent-teal));
+  --tg-range-thumb-border: var(--vad-teal-dark, var(--accent-teal-deep));
 }
 
 .tg-range:focus-visible {
-  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color, #1D4ED8);
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
   outline-offset: 2px;
 }
 
@@ -215,7 +219,7 @@
   margin-top: var(--tg-range-thumb-mt);
   background: var(--bg-sheet);
   border: 1.5px solid var(--tg-range-thumb-border);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
   cursor: pointer;
   transition:
     background-color 110ms var(--ease),
@@ -251,7 +255,7 @@
   height: var(--tg-range-thumb-h);
   background: var(--bg-sheet);
   border: 1.5px solid var(--tg-range-thumb-border);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
   cursor: pointer;
   transition:
     background-color 110ms var(--ease),
@@ -290,13 +294,13 @@
 input.tg-number-field {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--ink);
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
   border-radius: 0;
   height: 28px;
-  padding: 0 7px;
+  padding: 0 var(--space-2);
   transition:
     border-color 120ms var(--ease),
     background-color 120ms var(--ease),
@@ -309,11 +313,11 @@ input.tg-number-field:hover:not(:disabled) {
 
 input.tg-number-field:focus {
   border-color: var(--ink);
-  background: #FFFFFF;
+  background: var(--bg-sheet);
 }
 
 input.tg-number-field:focus-visible {
-  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color, #1D4ED8);
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
   outline-offset: var(--focus-ring-offset-inset, -1.5px);
   border-color: var(--accent-blue);
 }
@@ -323,4 +327,6 @@ input.tg-number-field:disabled {
   color: var(--ink-faint);
   opacity: var(--disabled-opacity, 0.42);
   cursor: not-allowed;
+}
+
 }
