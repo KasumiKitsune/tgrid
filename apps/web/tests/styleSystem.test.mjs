@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 
 import { STYLE_SCHEMA_VERSION } from '../src/style/types.ts';
 import {
@@ -14,6 +15,7 @@ import {
   hasAnyCustomStyle
 } from '../src/style/palettes.ts';
 import {
+  TIME_MATCH_EPS,
   applyStyleToSameTextIntervals,
   buildStyleLegendItems,
   buildSvgPatternDefs,
@@ -476,6 +478,361 @@ test('propagateStylesOnTierChange remaps reordered tiers and #index tierStyles',
   assert.equal(synced.tierStyles['#0'], undefined);
   assert.equal(synced.intervalOverrides[0].tierIndex, 1);
   assert.equal(synced.intervalOverrides[0].tierName, '词');
+});
+
+test('propagateStylesOnTierChange protects unstyled bystanders across splits, merges, boundaries, and points', () => {
+  const prevTg = {
+    name: 'bystander.TextGrid',
+    xmin: 0,
+    xmax: 4.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 4.0,
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 2.0, text: 'beta' },
+          { xmin: 2.0, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 4.0,
+        intervals: [],
+        points: [
+          { number: 3.0, mark: 'H*' },
+          { number: 3.05, mark: 'H*' }
+        ]
+      }
+    ]
+  };
+
+  // --- Split scenario ---
+  let splitDoc = createDefaultStyleDocument();
+  splitDoc = setIntervalStyleOverride(splitDoc, prevTg, 0, 1, { swatchId: 's1' }); // 'beta' 1-2
+  splitDoc = setIntervalStyleOverride(splitDoc, prevTg, 0, 3, { swatchId: 's2' }); // 'delta' 3-4
+  splitDoc = setBoundaryStyleOverride(splitDoc, prevTg, 0, 2.0, { swatchId: 's3' });
+  splitDoc = setBoundaryStyleOverride(splitDoc, prevTg, null, 2.0, { swatchId: 's4' });
+  splitDoc = setPointStyleOverride(splitDoc, prevTg, 1, 0, { swatchId: 's5' }); // H* @ 3.0
+
+  // Split interval 1 (1..2 -> 1..1.4 + 1.4..2), keep unstyled 0 & 2 unchanged,
+  // and delete styled point at 3.0 while keeping unstyled nearby point at 3.05.
+  const splitNextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 1.4, text: 'be' },
+          { xmin: 1.4, xmax: 2.0, text: 'ta' },
+          { xmin: 2.0, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      {
+        ...prevTg.tiers[1],
+        points: [{ number: 3.05, mark: 'H*' }]
+      }
+    ]
+  };
+
+  const afterSplit = propagateStylesOnTierChange(splitDoc, prevTg, splitNextTg);
+  // 'delta' shifted from index 3 -> 4 exact match
+  assert.equal(
+    afterSplit.intervalOverrides.find((o) => o.style.swatchId === 's2')?.itemIndex,
+    4
+  );
+  // 'beta' fuzzy-matched one of the new child segments, never hijacking unstyled 'alpha' (0) or 'gamma' (3)
+  const betaAfterSplit = afterSplit.intervalOverrides.find((o) => o.style.swatchId === 's1');
+  assert.ok(betaAfterSplit);
+  assert.ok(betaAfterSplit.itemIndex === 1 || betaAfterSplit.itemIndex === 2);
+  // Surviving boundaries at 2.0 stay exact
+  assert.equal(afterSplit.boundaryOverrides.length, 2);
+  // Deleted point override at 3.0 must NOT hijack surviving unstyled point at 3.05
+  assert.equal(afterSplit.pointOverrides.length, 0);
+  assert.equal(afterSplit.orphaned?.points.length, 1);
+
+  // --- Merge scenario ---
+  // Merge intervals 1 (styled 'beta' 1..1.05) and 2 (unstyled 'gamma' 1.05..3) into 1..3,
+  // eliminating boundary 1.05 while nearby unstyled boundary at 1.0 survives within fuzzy window.
+  const mergePrevTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 1.05, text: 'beta' },
+          { xmin: 1.05, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      prevTg.tiers[1]
+    ]
+  };
+  const mergeNextTg = {
+    ...mergePrevTg,
+    tiers: [
+      {
+        ...mergePrevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 3.0, text: 'beta gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      mergePrevTg.tiers[1]
+    ]
+  };
+
+  let mergeDoc = createDefaultStyleDocument();
+  mergeDoc = setIntervalStyleOverride(mergeDoc, mergePrevTg, 0, 2, { swatchId: 's1' }); // 1.05..3
+  mergeDoc = setIntervalStyleOverride(mergeDoc, mergePrevTg, 0, 3, { swatchId: 's2' }); // 3..4
+  mergeDoc = setBoundaryStyleOverride(mergeDoc, mergePrevTg, 0, 1.05, { swatchId: 's3' });
+  mergeDoc = setBoundaryStyleOverride(mergeDoc, mergePrevTg, null, 1.05, { swatchId: 's4' });
+
+  const afterMerge = propagateStylesOnTierChange(mergeDoc, mergePrevTg, mergeNextTg);
+  // 'gamma' (1.05..3) fuzzy-matches merged interval 1..3 (index 1); 'delta' exact-matches at index 2
+  assert.equal(
+    afterMerge.intervalOverrides.find((o) => o.style.swatchId === 's1')?.itemIndex,
+    1
+  );
+  assert.equal(
+    afterMerge.intervalOverrides.find((o) => o.style.swatchId === 's2')?.itemIndex,
+    2
+  );
+  // Eliminated boundary overrides at 1.05 must NOT fuzzy-hijack protected unstyled boundary at 1.0
+  assert.equal(afterMerge.boundaryOverrides.length, 0);
+  assert.equal(afterMerge.orphaned?.boundaries.length, 2);
+});
+
+test('propagateStylesOnTierChange scans all micro-intervals sharing xmin within TIME_MATCH_EPS', () => {
+  const epsHalf = TIME_MATCH_EPS * 0.4;
+  const prevTg = {
+    name: 'micro.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'micro',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 1.0, xmax: 1.0 + epsHalf, text: 'tiny' }, // unstyled micro-interval
+          { xmin: 1.0 + epsHalf * 0.5, xmax: 1.8, text: 'target' }, // unstyled bystander sharing xmin window
+          { xmin: 1.0 + epsHalf, xmax: 1.78, text: 'target' } // styled interval that will be deleted
+        ],
+        points: []
+      }
+    ]
+  };
+
+  let doc = createDefaultStyleDocument();
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 2, { swatchId: 's4' });
+
+  // Delete interval 2 while keeping both micro-interval 0 and unstyled bystander 1 unchanged.
+  // Interval 1 has >0.95 IoU and identical text with deleted override 2, so it MUST be protected
+  // even though interval 0 comes first with an xmin within TIME_MATCH_EPS and a different xmax.
+  const nextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 1.0, xmax: 1.0 + epsHalf, text: 'tiny' },
+          { xmin: 1.0 + epsHalf * 0.5, xmax: 1.8, text: 'target' }
+        ]
+      }
+    ]
+  };
+
+  const synced = propagateStylesOnTierChange(doc, prevTg, nextTg);
+  assert.equal(synced.intervalOverrides.length, 0);
+  assert.equal(synced.orphaned?.intervals.length, 1);
+  assert.equal(synced.orphaned?.intervals[0].style.swatchId, 's4');
+});
+
+test('propagateStylesOnTierChange handles unsorted intervals and points without mutating inputs', () => {
+  const prevTg = {
+    name: 'unsorted.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          { xmin: 3.0, xmax: 4.0, text: 'late' }, // styled s1 (kept)
+          { xmin: 1.0, xmax: 2.0, text: 'bystander' }, // unstyled (kept)
+          { xmin: 1.02, xmax: 1.98, text: 'bystander' }, // styled s2 (deleted)
+          { xmin: 0.0, xmax: 1.0, text: 'early' } // unstyled (kept)
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 3.5, mark: 'L%' }, // styled s3 (kept)
+          { number: 1.2, mark: 'H*' }, // unstyled bystander (kept)
+          { number: 1.23, mark: 'H*' } // styled s4 (deleted)
+        ]
+      }
+    ]
+  };
+
+  let doc = createDefaultStyleDocument();
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 0, { swatchId: 's1' });
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 2, { swatchId: 's2' });
+  doc = setPointStyleOverride(doc, prevTg, 1, 0, { swatchId: 's3' });
+  doc = setPointStyleOverride(doc, prevTg, 1, 2, { swatchId: 's4' });
+
+  const nextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'early' },
+          { xmin: 3.0, xmax: 4.0, text: 'late' },
+          { xmin: 1.0, xmax: 2.0, text: 'bystander' }
+        ]
+      },
+      {
+        ...prevTg.tiers[1],
+        points: [
+          { number: 1.2, mark: 'H*' },
+          { number: 3.5, mark: 'L%' }
+        ]
+      }
+    ]
+  };
+
+  const prevIntervalsOrder = prevTg.tiers[0].intervals.map((iv) => iv.xmin);
+  const nextIntervalsOrder = nextTg.tiers[0].intervals.map((iv) => iv.xmin);
+  const prevPointsOrder = prevTg.tiers[1].points.map((pt) => pt.number);
+  const nextPointsOrder = nextTg.tiers[1].points.map((pt) => pt.number);
+
+  const synced = propagateStylesOnTierChange(doc, prevTg, nextTg);
+
+  // Inputs must not be mutated
+  assert.deepEqual(
+    prevTg.tiers[0].intervals.map((iv) => iv.xmin),
+    prevIntervalsOrder
+  );
+  assert.deepEqual(
+    nextTg.tiers[0].intervals.map((iv) => iv.xmin),
+    nextIntervalsOrder
+  );
+  assert.deepEqual(
+    prevTg.tiers[1].points.map((pt) => pt.number),
+    prevPointsOrder
+  );
+  assert.deepEqual(
+    nextTg.tiers[1].points.map((pt) => pt.number),
+    nextPointsOrder
+  );
+
+  // Kept overrides match exact new indices; deleted overrides do NOT hijack unstyled bystanders
+  assert.equal(synced.intervalOverrides.length, 1);
+  assert.equal(synced.intervalOverrides[0].style.swatchId, 's1');
+  assert.equal(synced.intervalOverrides[0].itemIndex, 1);
+  assert.equal(synced.orphaned?.intervals.length, 1);
+  assert.equal(synced.orphaned?.intervals[0].style.swatchId, 's2');
+
+  assert.equal(synced.pointOverrides.length, 1);
+  assert.equal(synced.pointOverrides[0].style.swatchId, 's3');
+  assert.equal(synced.pointOverrides[0].itemIndex, 1);
+  assert.equal(synced.orphaned?.points.length, 1);
+  assert.equal(synced.orphaned?.points[0].style.swatchId, 's4');
+});
+
+test('propagateStylesOnTierChange stays near-linear on 3 tiers x 2,000 intervals with 5 rules and 100 overrides', () => {
+  const numTiers = 3;
+  const intervalsPerTier = 2000;
+  const tiers = [];
+  for (let t = 0; t < numTiers; t += 1) {
+    const intervals = [];
+    for (let i = 0; i < intervalsPerTier; i += 1) {
+      intervals.push({
+        xmin: i * 0.05,
+        xmax: (i + 1) * 0.05,
+        text: `w${i % 20}`
+      });
+    }
+    tiers.push({
+      kind: 'intervalTier',
+      name: `tier_${t}`,
+      xmin: 0,
+      xmax: intervalsPerTier * 0.05,
+      intervals,
+      points: []
+    });
+  }
+  const prevTg = {
+    name: 'large.TextGrid',
+    xmin: 0,
+    xmax: intervalsPerTier * 0.05,
+    tiers
+  };
+
+  let doc = createDefaultStyleDocument('warm-academic');
+  for (let r = 0; r < 5; r += 1) {
+    doc.rules.push({
+      id: `r${r}`,
+      name: `rule ${r}`,
+      enabled: true,
+      matchKind: 'exact',
+      pattern: `w${r}`,
+      intervalStyle: { swatchId: 's1' }
+    });
+  }
+  for (let k = 0; k < 100; k += 1) {
+    doc = setIntervalStyleOverride(doc, prevTg, k % numTiers, k * 19, { swatchId: 's2' });
+  }
+
+  // Split one interval in the middle of tier 0
+  const nextTg = structuredClone(prevTg);
+  const splitIdx = 1000;
+  const orig = nextTg.tiers[0].intervals[splitIdx];
+  const mid = (orig.xmin + orig.xmax) / 2;
+  nextTg.tiers[0].intervals.splice(
+    splitIdx,
+    1,
+    { xmin: orig.xmin, xmax: mid, text: orig.text },
+    { xmin: mid, xmax: orig.xmax, text: '' }
+  );
+
+  const durationsMs = [];
+  let result = null;
+  for (let run = 0; run < 5; run += 1) {
+    const t0 = performance.now();
+    result = propagateStylesOnTierChange(doc, prevTg, nextTg);
+    durationsMs.push(performance.now() - t0);
+  }
+  durationsMs.sort((a, b) => a - b);
+  const medianMs = durationsMs[2];
+
+  assert.ok(result);
+  assert.equal(result.intervalOverrides.length, 100);
+  // Well below the 271.80 ms quadratic baseline
+  assert.ok(
+    medianMs < 150,
+    `Expected median propagateStylesOnTierChange time < 150 ms (baseline 271.80 ms), got ${medianMs.toFixed(2)} ms`
+  );
 });
 
 // ============================================================================
