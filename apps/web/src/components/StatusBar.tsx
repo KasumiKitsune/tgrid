@@ -202,6 +202,14 @@ export const StatusBar: React.FC = () => {
             >
               声学模型
             </a>
+            <a
+              href="./packages.html"
+              className="status-help-btn"
+              style={{ width: 'auto', padding: '0 6px', textDecoration: 'none' }}
+              title="查看 T·Grid 生态开源语音学工具包"
+            >
+              开源工具包
+            </a>
           </>
         )}
 

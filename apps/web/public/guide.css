@@ -1,221 +1,7 @@
-    :root {
-      --bg-desk: #EAE7E0;
-      --bg-bar: #FAF9F6;
-      --bg-sheet: #FFFFFF;
-      --bg-subtle: #F2F0EA;
-      --bg-hover: #ECE9E1;
-      --bg-active: #E0DDD4;
-      --ink: #141413;
-      --ink-muted: #5C5951;
-      --ink-faint: #68655D;
-      --rule: #D3CFC5;
-      --rule-strong: #B6B1A4;
-      --rule-control: #858177;
-      --rule-hover: #68655D;
-      --accent-blue: #1D4ED8;
-      --accent-blue-soft: #EEF3FF;
-      --accent-red: #B91C1C;
-      --accent-red-soft: #FEF2F2;
-      --accent-amber: #B45309;
-      --accent-amber-soft: #FEF3C7;
-      --accent-purple: #7C3AED;
-      --accent-green: #15803D;
-      --accent-green-soft: #F0FDF4;
-      --ease: cubic-bezier(0.22, 1, 0.36, 1);
-      --ease-draft: cubic-bezier(0.16, 1, 0.3, 1);
-      --ease-caliper: cubic-bezier(0.25, 1, 0.32, 1);
-      --font-sans: "Inter", "Noto Sans CJK SC", "Source Han Sans SC", "Hiragino Sans GB", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-      --font-ipa: "Andika", "Charis SIL", "Doulos SIL", "Gentium Plus", "Segoe UI", "Lucida Grande", "Helvetica Neue", "Geneva", "Noto Sans", "DejaVu Sans", "Liberation Sans", "Noto Sans CJK SC", "Microsoft YaHei", "Segoe UI Symbol", "Apple Symbols", "Noto Sans Symbols 2", sans-serif;
-      --font-mono: "JetBrains Mono", "SF Mono", "Cascadia Code", "Menlo", "Consolas", "DejaVu Sans Mono", "Noto Sans Mono CJK SC", monospace;
-      --nav-h: 54px;
-    }
-
-    *, *::before, *::after {
-      box-sizing: border-box;
-      border-radius: 0 !important;
-    }
-
-    ::selection {
-      background: var(--ink);
-      color: var(--bg-bar);
-    }
-
-    svg ::selection,
-    svg text::selection,
-    svg tspan::selection {
-      background: rgba(29, 78, 216, 0.22);
-    }
-
-    html {
-      scroll-behavior: smooth;
-      scroll-padding-top: calc(var(--nav-h) + 28px);
-      background: var(--bg-desk);
-    }
-
-    body {
-      margin: 0;
-      color: var(--ink);
-      background-color: var(--bg-desk);
-      background-image:
-        linear-gradient(to right, rgba(20, 20, 19, 0.032) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(20, 20, 19, 0.032) 1px, transparent 1px);
-      background-size: 32px 32px;
-      font-family: var(--font-sans);
-      font-size: 14px;
-      line-height: 1.72;
-      -webkit-font-smoothing: antialiased;
-      overflow-x: hidden;
-    }
-
-    ::-webkit-scrollbar { width: 7px; height: 7px; }
-    ::-webkit-scrollbar-track { background: var(--bg-desk); }
-    ::-webkit-scrollbar-thumb { background: var(--rule-hover); transition: background-color 0.16s var(--ease); }
-    ::-webkit-scrollbar-thumb:hover { background: var(--ink-muted); }
-
-    a { color: inherit; }
-
     /* ============================================================
-       TOP DRAFTING BAR & TIME-RULER PROGRESS
+       GUIDE-SPECIFIC CONTROLS & OVERRIDES
+       (Shared tokens, top-nav, .btn, .page-shell, .sheet in companion-base.css)
     ============================================================ */
-    .top-nav {
-      position: sticky;
-      top: 0;
-      z-index: 60;
-      background: rgba(250, 249, 246, 0.94);
-      backdrop-filter: blur(10px);
-      -webkit-backdrop-filter: blur(10px);
-      border-bottom: 1px solid var(--rule);
-    }
-
-    .top-nav-inner {
-      max-width: 1180px;
-      margin: 0 auto;
-      height: var(--nav-h);
-      padding: 0 24px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-    }
-
-    .nav-brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 10px;
-      text-decoration: none;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-
-    .nav-brand img {
-      display: block;
-      width: 22px;
-      height: 22px;
-    }
-
-    .nav-brand-name {
-      font-weight: 700;
-      font-size: 14px;
-      letter-spacing: 0.04em;
-      color: var(--ink);
-    }
-
-    .nav-brand-sep {
-      width: 1px;
-      height: 14px;
-      background: var(--rule-strong);
-    }
-
-    .nav-brand-sub {
-      font-size: 12px;
-      color: var(--ink-muted);
-      letter-spacing: 0.02em;
-    }
-
-    .nav-links {
-      position: relative;
-      display: flex;
-      align-items: center;
-      gap: 4px;
-    }
-
-    .nav-link {
-      position: relative;
-      padding: 6px 11px;
-      font-size: 12.5px;
-      color: var(--ink-muted);
-      text-decoration: none;
-      transition: color 0.18s var(--ease-caliper), background-color 0.18s var(--ease-caliper);
-    }
-
-    .nav-link::after {
-      content: "";
-      position: absolute;
-      left: 11px;
-      right: 11px;
-      bottom: 0;
-      height: 1.5px;
-      background: var(--rule-hover);
-      transform: scaleX(0);
-      transform-origin: right center;
-      transition: transform 0.22s var(--ease-caliper);
-    }
-
-    .nav-link:hover {
-      color: var(--ink);
-    }
-
-    .nav-link:hover::after {
-      transform: scaleX(1);
-      transform-origin: left center;
-    }
-
-    .nav-link.is-active {
-      color: var(--ink);
-      font-weight: 600;
-    }
-
-    .nav-link.is-active::after {
-      transform: scaleX(0);
-    }
-
-    .nav-active-bar {
-      position: absolute;
-      left: 0;
-      bottom: 0;
-      width: 100px;
-      height: 2px;
-      background: var(--accent-blue);
-      transform-origin: left center;
-      transform: translate3d(11px, 0, 0) scaleX(0.5);
-      transition: transform 0.32s var(--ease-draft);
-      pointer-events: none;
-    }
-
-    .nav-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-    }
-
-    .scroll-ruler {
-      position: relative;
-      height: 3px;
-      background: var(--bg-subtle);
-      overflow: hidden;
-    }
-
-    .scroll-ruler-fill {
-      height: 100%;
-      width: 100%;
-      background: linear-gradient(90deg, var(--ink) 0%, var(--accent-blue) 100%);
-      transform-origin: left center;
-      transform: scaleX(0);
-      will-change: transform;
-    }
-
-    /* ============================================================
        STYLIZED ARCHITECTURAL BUTTONS & CONTROLS
     ============================================================ */
     .btn {
@@ -293,6 +79,7 @@
       transform: translateX(3px);
     }
 
+=======
     .btn.ghost {
       background: transparent;
       border-color: transparent;
@@ -498,42 +285,6 @@
     /* ============================================================
        MAIN SHEET CONTAINER & FLOATING CHAPTER RAIL
     ============================================================ */
-    .page-shell {
-      max-width: 1180px;
-      margin: 0 auto;
-      padding: 28px 24px 72px;
-      position: relative;
-    }
-
-    .sheet {
-      background: var(--bg-sheet);
-      border: 1px solid var(--rule);
-      box-shadow: 0 1px 0 rgba(20, 20, 19, 0.04), 0 18px 44px -26px rgba(20, 20, 19, 0.18);
-      position: relative;
-    }
-
-    /* Drafting Corner Crosshairs */
-    .sheet::before,
-    .sheet::after {
-      content: "";
-      position: absolute;
-      width: 10px;
-      height: 10px;
-      pointer-events: none;
-    }
-    .sheet::before {
-      top: -1px;
-      left: -1px;
-      border-top: 2px solid var(--ink);
-      border-left: 2px solid var(--ink);
-    }
-    .sheet::after {
-      top: -1px;
-      right: -1px;
-      border-top: 2px solid var(--ink);
-      border-right: 2px solid var(--ink);
-    }
-
     .section-block {
       padding: 52px 48px;
       border-bottom: 1px solid var(--rule);
@@ -991,7 +742,7 @@
     }
 
     .hero-c-tier-cell {
-      padding: 10px 11px;
+      padding: 10px 10px;
       border-right: 1px solid var(--rule);
       background: var(--bg-sheet);
       cursor: default;
@@ -1021,6 +772,7 @@
       font-size: 11px;
       line-height: 1.42;
       color: var(--ink-muted);
+      text-wrap: balance;
     }
 
     @container heroleft (max-width: 385px) {
