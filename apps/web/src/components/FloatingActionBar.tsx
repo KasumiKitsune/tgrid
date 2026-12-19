@@ -5303,6 +5303,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                 <button
                   type="button"
                   className="fb-arch-util-btn"
+                  aria-label="快速播放"
                   title="快速播放"
                   onClick={quickPlayHandler}
                 >
@@ -5360,6 +5361,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <button
                     type="button"
                     className="fb-arch-util-btn"
+                    aria-label="打开右侧属性栏"
                     title="打开右侧属性栏"
                     onClick={openInspectorSidebar}
                   >
@@ -5368,6 +5370,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
                   <button
                     type="button"
                     className="fb-arch-util-btn"
+                    aria-label="折叠为极窄迷你条"
                     title="折叠为极窄迷你条"
                     onClick={() => {
                       setOpenPop(null);

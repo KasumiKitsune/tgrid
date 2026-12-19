@@ -893,9 +893,9 @@
   background: var(--bg-active);
 }
 
-/* Detached Popout Menu (for triggers inside horizontally-scrollable .ribbon-panel) */
+/* Detached Popout Menu (portaled via AccessibleMenu so it never clips on .ribbon-panel scroll) */
 .ribbon-popout-menu {
-  position: absolute;
+  position: fixed;
   min-width: 224px;
   max-width: 310px;
   max-height: min(360px, calc(100vh - 24px));
@@ -904,7 +904,7 @@
   background: var(--bg-sheet);
   border: 1px solid var(--ink);
   box-shadow: 0 6px 18px var(--ink-alpha-12);
-  z-index: var(--z-dropdown);
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   padding: var(--space-1) 0;
@@ -984,7 +984,7 @@
   flex-shrink: 0;
 }
 
-.ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button {
+.ribbon-popout-menu .ribbon-menu-tier-actions button {
   width: auto;
   height: 22px;
   padding: 0 var(--space-2);
@@ -995,10 +995,12 @@
   justify-content: center;
 }
 
-.ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button:hover:not(:disabled) {
+.ribbon-popout-menu .ribbon-menu-tier-actions button:hover:not(:disabled),
+.ribbon-popout-menu .ribbon-menu-tier-actions button:focus-visible:not(:disabled) {
   background: var(--accent-blue-soft);
   border-color: var(--accent-blue-border);
   color: var(--accent-blue);
+  outline: none;
 }
 
 @keyframes ribbonMenuDrop {
@@ -1012,29 +1014,41 @@
   }
 }
 
-.ribbon-bar .ribbon-popout-menu button {
+.ribbon-popout-menu button {
   border: none;
   background: transparent;
+  display: flex;
+  align-items: center;
   justify-content: space-between;
+  gap: 8px;
   height: 29px;
   padding: 0 var(--space-3);
   width: 100%;
+  font-family: var(--font-sans);
   font-size: var(--text-base);
   color: var(--ink);
   text-align: left;
+  cursor: pointer;
   flex-shrink: 0;
 }
 
-.ribbon-bar .ribbon-popout-menu button:hover:not(:disabled) {
+.ribbon-popout-menu button:hover:not(:disabled),
+.ribbon-popout-menu button:focus-visible:not(:disabled) {
   background: var(--bg-hover);
   border: none;
+  outline: none;
 }
 
-.ribbon-bar .ribbon-popout-menu button:active:not(:disabled) {
+.ribbon-popout-menu button:active:not(:disabled) {
   background: var(--bg-active);
 }
 
-.ribbon-bar .ribbon-popout-menu button.selected::after {
+.ribbon-popout-menu button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ribbon-popout-menu button.selected::after {
   content: "";
   width: 5px;
   height: 5px;

@@ -939,23 +939,44 @@
     ? Array.prototype.slice.call(speechLangMenu.querySelectorAll('.cselect-option'))
     : [];
   var curSpeechLang = 'auto';
+  var activeSpeechLangIdx = 0;
+
+  // Ensure every option has a stable id for aria-activedescendant
+  speechLangOptions.forEach(function (opt, idx) {
+    if (!opt.id) {
+      opt.id = 'speechLangOpt-' + (opt.getAttribute('data-value') || idx);
+    }
+  });
 
   // Portal dropdown menu to document.body to prevent clipping by overflow:hidden ancestors
   if (speechLangMenu && speechLangMenu.parentNode !== document.body) {
     document.body.appendChild(speechLangMenu);
   }
 
+  function syncSpeechLangActiveDescendant(idx) {
+    if (!speechLangTrigger || !speechLangEl || !speechLangEl.classList.contains('is-open')) {
+      return;
+    }
+    var opt = speechLangOptions[idx];
+    if (opt && opt.id) {
+      activeSpeechLangIdx = idx;
+      speechLangTrigger.setAttribute('aria-activedescendant', opt.id);
+    }
+  }
+
   function setSpeechLang(val) {
     var target = val || 'auto';
-    var matched =
-      speechLangOptions.find(function (opt) {
-        return opt.getAttribute('data-value') === target;
-      }) || speechLangOptions[0];
+    var matchedIdx = speechLangOptions.findIndex(function (opt) {
+      return opt.getAttribute('data-value') === target;
+    });
+    if (matchedIdx < 0) matchedIdx = 0;
+    var matched = speechLangOptions[matchedIdx];
     if (!matched) {
       curSpeechLang = target;
       return;
     }
     curSpeechLang = matched.getAttribute('data-value') || 'auto';
+    activeSpeechLangIdx = matchedIdx;
     if (speechLangEl) speechLangEl.setAttribute('data-value', curSpeechLang);
     if (speechLangCode) {
       speechLangCode.textContent = matched.getAttribute('data-code') || curSpeechLang.toUpperCase();
@@ -967,6 +988,7 @@
       opt.classList.toggle('is-selected', active);
       opt.setAttribute('aria-selected', active ? 'true' : 'false');
     });
+    syncSpeechLangActiveDescendant(matchedIdx);
   }
 
   function positionSpeechLangMenu() {
@@ -992,33 +1014,83 @@
     positionSpeechLangMenu();
     speechLangEl.classList.add('is-open');
     speechLangMenu.classList.add('is-open');
-    if (speechLangTrigger) speechLangTrigger.setAttribute('aria-expanded', 'true');
+    var selectedIdx = speechLangOptions.findIndex(function (opt) {
+      return opt.getAttribute('data-value') === curSpeechLang;
+    });
+    if (selectedIdx < 0) selectedIdx = 0;
+    activeSpeechLangIdx = selectedIdx;
+    if (speechLangTrigger) {
+      speechLangTrigger.setAttribute('aria-expanded', 'true');
+      if (speechLangMenu.id) {
+        speechLangTrigger.setAttribute('aria-controls', speechLangMenu.id);
+      }
+      syncSpeechLangActiveDescendant(selectedIdx);
+    }
   }
 
   function closeSpeechLangMenu() {
     if (!speechLangEl) return;
     speechLangEl.classList.remove('is-open');
     if (speechLangMenu) speechLangMenu.classList.remove('is-open');
-    if (speechLangTrigger) speechLangTrigger.setAttribute('aria-expanded', 'false');
+    if (speechLangTrigger) {
+      speechLangTrigger.setAttribute('aria-expanded', 'false');
+      speechLangTrigger.removeAttribute('aria-controls');
+      speechLangTrigger.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  function focusSpeechLangOption(idx) {
+    if (!speechLangOptions.length) return;
+    var clamped = ((idx % speechLangOptions.length) + speechLangOptions.length) % speechLangOptions.length;
+    syncSpeechLangActiveDescendant(clamped);
+    speechLangOptions[clamped].focus();
   }
 
   function handleSpeechLangKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return;
+    var isOpen = speechLangEl && speechLangEl.classList.contains('is-open');
     if (e.key === 'Escape') {
-      closeSpeechLangMenu();
-      if (speechLangTrigger) speechLangTrigger.focus();
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      if (!speechLangEl.classList.contains('is-open')) {
-        openSpeechLangMenu();
+      if (isOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSpeechLangMenu();
+        if (speechLangTrigger) speechLangTrigger.focus();
       }
-      var idx = speechLangOptions.findIndex(function (o) {
-        return o.getAttribute('data-value') === curSpeechLang;
-      });
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (!isOpen) {
+        openSpeechLangMenu();
+        focusSpeechLangOption(activeSpeechLangIdx);
+        return;
+      }
+      var curIdx = speechLangOptions.indexOf(document.activeElement);
+      if (curIdx < 0) curIdx = activeSpeechLangIdx;
       var nextIdx =
-        (idx + (e.key === 'ArrowDown' ? 1 : -1) + speechLangOptions.length) %
+        (curIdx + (e.key === 'ArrowDown' ? 1 : -1) + speechLangOptions.length) %
         speechLangOptions.length;
-      setSpeechLang(speechLangOptions[nextIdx].getAttribute('data-value') || 'auto');
-      speechLangOptions[nextIdx].focus();
+      focusSpeechLangOption(nextIdx);
+      return;
+    }
+    if (e.key === 'Home' && isOpen) {
+      e.preventDefault();
+      focusSpeechLangOption(0);
+      return;
+    }
+    if (e.key === 'End' && isOpen) {
+      e.preventDefault();
+      focusSpeechLangOption(speechLangOptions.length - 1);
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === ' ') && isOpen) {
+      var focusedOptIdx = speechLangOptions.indexOf(document.activeElement);
+      if (focusedOptIdx >= 0) {
+        e.preventDefault();
+        setSpeechLang(speechLangOptions[focusedOptIdx].getAttribute('data-value') || 'auto');
+        closeSpeechLangMenu();
+        if (speechLangTrigger) speechLangTrigger.focus();
+      }
     }
   }
 
@@ -1031,7 +1103,10 @@
         openSpeechLangMenu();
       }
     });
-    speechLangOptions.forEach(function (opt) {
+    speechLangOptions.forEach(function (opt, idx) {
+      opt.addEventListener('focus', function () {
+        syncSpeechLangActiveDescendant(idx);
+      });
       opt.addEventListener('click', function (e) {
         e.stopPropagation();
         setSpeechLang(opt.getAttribute('data-value') || 'auto');

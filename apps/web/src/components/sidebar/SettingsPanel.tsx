@@ -338,10 +338,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 type="button"
                 className="icon-btn compact"
                 disabled={minusDisabled}
+                aria-label="收窄宽度"
                 title={minusDisabled ? '已达最小宽度' : '收窄宽度'}
                 onClick={handleNarrow}
               >
-                <TGridIcon name="stepper-minus" size={13} />
+                <TGridIcon name="stepper-minus" size={13} aria-hidden="true" />
               </button>
               <button
                 type="button"
@@ -363,10 +364,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 type="button"
                 className="icon-btn compact"
                 disabled={plusDisabled}
+                aria-label="加宽宽度"
                 title={plusDisabled ? '已达最大宽度' : '加宽宽度'}
                 onClick={handleWiden}
               >
-                <TGridIcon name="stepper-plus" size={13} />
+                <TGridIcon name="stepper-plus" size={13} aria-hidden="true" />
               </button>
             </div>
           </div>
