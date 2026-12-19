@@ -40,6 +40,7 @@ import {
   SANS_FONT_STACK,
   decodeTrigraphGlossSync,
   formatPraatDouble,
+  getTrigraphCacheVersion,
   measurePx,
   prefetchTrigraphCache,
   primeTrigraphString
@@ -1402,7 +1403,8 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     const [stageW, setStageW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1200));
     const [stageH, setStageH] = useState(() => (typeof window !== 'undefined' ? window.innerHeight : 800));
-    const [trigraphTick, setTrigraphTick] = useState(0);
+    const [trigraphTick, setTrigraphTick] = useState(() => getTrigraphCacheVersion());
+    const layoutTrigraphVersionRef = useRef<number>(getTrigraphCacheVersion());
     // Ref-driven drag overlays: 0 React re-renders per pointermove pixel during drag!
     const dragPreviewRef = useRef<DragPreviewState | null>(null);
     const intervalDragPreviewRef = useRef<IntervalDragPreviewState | null>(null);
@@ -3312,7 +3314,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     useEffect(() => {
       let cancelled = false;
       void prefetchTrigraphCache(tg, getPlatformBridge()).then(() => {
-        if (!cancelled) setTrigraphTick((n) => n + 1);
+        if (cancelled) return;
+        const nextVersion = getTrigraphCacheVersion();
+        if (nextVersion !== layoutTrigraphVersionRef.current) {
+          setTrigraphTick(nextVersion);
+        }
       });
       return () => {
         cancelled = true;
@@ -3326,6 +3332,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
 
     // Compute ScoreLayout
     const layout = useMemo(() => {
+      layoutTrigraphVersionRef.current = getTrigraphCacheVersion();
       const sidePad = stageW < 480 ? 12 : 24;
       const availableW = Math.max(260, stageW - sidePad);
       const effWidth =
