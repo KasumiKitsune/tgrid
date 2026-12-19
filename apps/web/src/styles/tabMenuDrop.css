@@ -4,7 +4,7 @@
   background: var(--bg-hover);
   color: var(--ink);
   box-shadow: inset 0 0 0 1px var(--ink);
-  z-index: 3;
+  z-index: var(--z-focus);
 }
 
 .tab-item.ctx-target.active {
@@ -13,7 +13,7 @@
 
 .context-menu.tab-ctx-menu {
   min-width: 214px;
-  z-index: 460;
+  z-index: var(--z-context-menu);
 }
 
 /* Bulk Drop Confirmation & Routing Modal */
@@ -24,17 +24,17 @@
 }
 
 .bulk-drop-modal-body {
-  padding: 14px 16px 14px;
+  padding: var(--space-4) var(--space-4) var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: var(--space-3);
   min-height: 0;
   overflow: hidden;
 }
 
 .bulk-drop-summary {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--text-base);
   line-height: 1.55;
   color: var(--ink);
   user-select: text;
@@ -48,8 +48,8 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-3);
   background: var(--accent-blue-soft);
   border: 1px solid var(--rule);
   border-left: 3px solid var(--accent-blue);
@@ -58,22 +58,22 @@
 .bulk-drop-recommend-text {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: var(--space-1);
   min-width: 0;
 }
 
 .bulk-drop-recommend-title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
+  gap: var(--space-2);
+  font-size: var(--text-base);
   font-weight: 600;
   color: var(--ink);
 }
 
 .bulk-drop-recommend-desc {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--ink-muted);
 }
@@ -86,8 +86,8 @@
 
 .bulk-drop-cap-notice {
   margin: 0;
-  padding: 7px 10px;
-  font-size: 11.5px;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
   line-height: 1.45;
   color: var(--accent-amber);
   background: var(--accent-amber-soft);
@@ -98,12 +98,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }
 
 .bulk-drop-list-count {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--ink-muted);
   font-family: var(--font-mono);
 }
@@ -116,13 +116,13 @@
 .bulk-drop-quick-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .bulk-drop-quick-btn {
   height: 24px;
-  padding: 0 8px;
-  font-size: 11.5px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
   background: var(--bg-subtle);
   border: 1px solid var(--rule);
   color: var(--ink);
@@ -154,10 +154,10 @@
 .bulk-drop-item {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--rule);
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--ink);
   cursor: pointer;
   transition: background-color 120ms var(--ease);
@@ -223,8 +223,8 @@
   top: 1px;
   width: 4px;
   height: 7px;
-  border-right: 1.5px solid #FAF9F6;
-  border-bottom: 1.5px solid #FAF9F6;
+  border-right: 1.5px solid var(--bg-bar);
+  border-bottom: 1.5px solid var(--bg-bar);
   transform: rotate(40deg);
 }
 
@@ -257,13 +257,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: var(--text-sm);
 }
 
 .bulk-drop-badge {
   flex-shrink: 0;
-  padding: 1px 5px;
-  font-size: 10.5px;
+  padding: var(--space-1) var(--space-1);
+  font-size: var(--text-xs);
   line-height: 1.35;
   border: 1px solid var(--rule);
   background: var(--bg-subtle);
@@ -288,17 +288,17 @@
 .bulk-drop-item-size {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-sm);
   color: var(--ink-faint);
   min-width: 54px;
   text-align: right;
 }
 
 .bulk-drop-ignored {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--ink-faint);
   line-height: 1.45;
-  padding: 6px 9px;
+  padding: var(--space-2) var(--space-2);
   background: var(--bg-subtle);
   border: 1px solid var(--rule);
 }
@@ -306,7 +306,7 @@
 .bulk-drop-ignored summary {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
   list-style: none;
   cursor: pointer;
   color: var(--ink-muted);
@@ -345,10 +345,10 @@
 }
 
 .bulk-drop-ignored-list {
-  margin: 5px 0 0;
-  padding-left: 16px;
+  margin: var(--space-1) 0 0;
+  padding-left: var(--space-4);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-sm);
   max-height: 76px;
   overflow-y: auto;
 }
@@ -357,8 +357,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 14px;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
   background: var(--bg-sheet);
   border-top: 1px solid var(--rule);
   flex-shrink: 0;
@@ -368,6 +368,6 @@
 .bulk-drop-foot-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
   flex-wrap: wrap;
 }

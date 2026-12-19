@@ -11,7 +11,7 @@
   flex-direction: column;
   flex-shrink: 0;
   background: var(--bg-bar);
-  z-index: 62;
+  z-index: var(--z-ribbon);
   user-select: none;
   overflow: visible;
 }
@@ -22,9 +22,9 @@
   border: 1px solid transparent;
   color: var(--ink);
   height: 26px;
-  padding: 0 8px;
-  font-size: 12px;
-  gap: 5px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-base);
+  gap: var(--space-1);
   transform: none;
   box-shadow: none;
   transition:
@@ -38,7 +38,7 @@
   background: var(--bg-hover);
   border-color: transparent;
   color: var(--ink);
-  z-index: 1;
+  z-index: var(--z-raised);
 }
 
 .ribbon-bar button:active:not(:disabled) {
@@ -50,13 +50,13 @@
 .ribbon-bar button:focus-visible {
   outline: 1.5px solid var(--accent-blue);
   outline-offset: -1.5px;
-  z-index: 3;
+  z-index: var(--z-focus);
 }
 
 /* Soft active state (pale blue tint + fine border, never heavy black) */
 .ribbon-bar button.ribbon-soft-active {
   background: var(--accent-blue-soft);
-  border-color: #93B4F5;
+  border-color: var(--accent-blue-border);
   color: var(--accent-blue);
   font-weight: 500;
   --tgi-stroke: var(--accent-blue);
@@ -65,13 +65,13 @@
 }
 
 .ribbon-bar button.ribbon-soft-active:hover:not(:disabled) {
-  background: #E1EBFF;
+  background: var(--accent-blue-tint);
   border-color: var(--accent-blue);
   color: var(--accent-blue);
 }
 
 .ribbon-bar button.ribbon-soft-active:active:not(:disabled) {
-  background: #D4E2FF;
+  background: var(--accent-blue-tint-strong);
   border-color: var(--accent-blue);
 }
 
@@ -86,11 +86,11 @@
   display: flex;
   align-items: stretch;
   justify-content: space-between;
-  padding: 0 10px;
-  gap: 10px;
+  padding: 0 var(--space-3);
+  gap: var(--space-3);
   flex-shrink: 0;
   position: relative;
-  z-index: 64;
+  z-index: var(--z-ribbon);
   overflow: visible;
 }
 
@@ -100,14 +100,14 @@
   flex: 1 1 auto;
   min-width: 0;
   position: relative;
-  margin-bottom: -1px;
+  margin-bottom: calc(var(--space-hairline) * -1);
 }
 
 .ribbon-tabs {
   display: inline-flex;
   align-items: stretch;
   flex: 1 1 auto;
-  gap: 2px;
+  gap: var(--space-1);
   min-width: 0;
   height: 100%;
   overflow-x: auto;
@@ -122,11 +122,11 @@
 .ribbon-tabs-overflow-bar {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: var(--space-1);
   flex-shrink: 0;
-  padding-left: 4px;
-  margin-left: 2px;
-  margin-bottom: 1px;
+  padding-left: var(--space-1);
+  margin-left: var(--space-1);
+  margin-bottom: var(--space-1);
   background: var(--bg-bar);
   border-left: 1px solid var(--rule);
 }
@@ -152,10 +152,10 @@
 
 .ribbon-bar button.ribbon-tab-overflow-btn {
   height: 20px;
-  padding: 0 5px;
-  font-size: 11px;
+  padding: 0 var(--space-1);
+  font-size: var(--text-sm);
   color: var(--ink-muted);
-  gap: 3px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
@@ -167,8 +167,8 @@
 
 .ribbon-bar button.ribbon-tab {
   height: 100%;
-  padding: 0 11px;
-  font-size: 12px;
+  padding: 0 var(--space-3);
+  font-size: var(--text-base);
   color: var(--ink-muted);
   background: transparent;
   border: none;
@@ -202,7 +202,7 @@
   height: 14px;
   background: var(--rule);
   align-self: center;
-  margin: 0 5px;
+  margin: 0 var(--space-1);
   flex-shrink: 0;
 }
 
@@ -216,7 +216,7 @@
   width: 5px;
   height: 5px;
   background: var(--accent-blue);
-  margin-right: 2px;
+  margin-right: var(--space-1);
   flex-shrink: 0;
 }
 
@@ -228,50 +228,50 @@
 
 /* Office-style Contextual Object Tabs (top color accent bar + 6% tint, zero layout shift) */
 .ribbon-bar button.ribbon-tab.is-contextual-obj {
-  --ctx-color: #2563EB;
-  --ctx-tint: rgba(37, 99, 235, 0.06);
-  --ctx-tint-hover: rgba(37, 99, 235, 0.11);
-  --ctx-tint-active: rgba(37, 99, 235, 0.13);
+  --ctx-color: var(--accent-blue-vivid);
+  --ctx-tint: var(--blue-alpha-08);
+  --ctx-tint-hover: var(--blue-alpha-14);
+  --ctx-tint-active: var(--blue-alpha-14);
   border-top: 2.5px solid var(--ctx-color);
   background: var(--ctx-tint);
   color: var(--ctx-color);
   font-weight: 600;
-  padding: 0 11px;
+  padding: 0 var(--space-3);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj[data-ctx-kind="multi"] {
-  --ctx-color: #4F46E5;
-  --ctx-tint: rgba(79, 70, 229, 0.06);
-  --ctx-tint-hover: rgba(79, 70, 229, 0.11);
-  --ctx-tint-active: rgba(79, 70, 229, 0.13);
+  --ctx-color: var(--accent-indigo);
+  --ctx-tint: var(--indigo-alpha-08);
+  --ctx-tint-hover: var(--indigo-alpha-14);
+  --ctx-tint-active: var(--indigo-alpha-14);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj[data-ctx-kind="interval"] {
-  --ctx-color: #2563EB;
-  --ctx-tint: rgba(37, 99, 235, 0.06);
-  --ctx-tint-hover: rgba(37, 99, 235, 0.11);
-  --ctx-tint-active: rgba(37, 99, 235, 0.13);
+  --ctx-color: var(--accent-blue-vivid);
+  --ctx-tint: var(--blue-alpha-08);
+  --ctx-tint-hover: var(--blue-alpha-14);
+  --ctx-tint-active: var(--blue-alpha-14);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj[data-ctx-kind="boundary"] {
-  --ctx-color: #D97706;
-  --ctx-tint: rgba(217, 119, 6, 0.06);
-  --ctx-tint-hover: rgba(217, 119, 6, 0.11);
-  --ctx-tint-active: rgba(217, 119, 6, 0.13);
+  --ctx-color: var(--accent-amber-vivid);
+  --ctx-tint: var(--amber-alpha-10);
+  --ctx-tint-hover: var(--amber-alpha-10);
+  --ctx-tint-active: var(--amber-alpha-16);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj[data-ctx-kind="point"] {
-  --ctx-color: #0D9488;
-  --ctx-tint: rgba(13, 148, 136, 0.06);
-  --ctx-tint-hover: rgba(13, 148, 136, 0.11);
-  --ctx-tint-active: rgba(13, 148, 136, 0.13);
+  --ctx-color: var(--accent-teal);
+  --ctx-tint: var(--teal-alpha-08);
+  --ctx-tint-hover: var(--teal-alpha-14);
+  --ctx-tint-active: var(--teal-alpha-14);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj[data-ctx-kind="tier"] {
-  --ctx-color: #475569;
-  --ctx-tint: rgba(71, 85, 105, 0.06);
-  --ctx-tint-hover: rgba(71, 85, 105, 0.11);
-  --ctx-tint-active: rgba(71, 85, 105, 0.13);
+  --ctx-color: var(--accent-slate);
+  --ctx-tint: var(--slate-alpha-08);
+  --ctx-tint-hover: var(--slate-alpha-14);
+  --ctx-tint-active: var(--slate-alpha-14);
 }
 
 .ribbon-bar button.ribbon-tab.is-contextual-obj:hover:not(:disabled) {
@@ -292,16 +292,16 @@
 .ribbon-right-pin {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
 .ribbon-bar button.ribbon-pin-btn {
   height: 22px;
-  padding: 0 6px;
-  font-size: 11.5px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
   color: var(--ink-muted);
-  gap: 4px;
+  gap: var(--space-1);
 }
 
 .ribbon-bar button.ribbon-pin-btn:hover:not(:disabled) {
@@ -313,7 +313,7 @@
   width: 1px;
   height: 14px;
   background: var(--rule);
-  margin: 0 2px;
+  margin: 0 var(--space-1);
   flex-shrink: 0;
 }
 
@@ -328,9 +328,9 @@
 
 .ribbon-bar .ribbon-mode-seg button {
   height: 20px;
-  padding: 0 7px;
-  font-size: 11px;
-  gap: 4px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
+  gap: var(--space-1);
   border: none;
   background: transparent;
   color: var(--ink-muted);
@@ -356,30 +356,30 @@
 
 .ribbon-bar button.ribbon-export-btn.ribbon-ink-primary {
   height: 22px;
-  padding: 0 9px;
-  font-size: 11.5px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
   font-weight: 500;
-  gap: 5px;
+  gap: var(--space-1);
   background: var(--ink);
-  color: #FAF9F6;
+  color: var(--bg-bar);
   border: 1px solid var(--ink);
-  --tgi-stroke: #FAF9F6;
-  --tgi-stroke-muted: #C2BEB4;
-  --tgi-stroke-subtle: #A8A49B;
-  --tgi-stroke-hover: #FFFFFF;
-  --tgi-accent: #93C5FD;
+  --tgi-stroke: var(--bg-bar);
+  --tgi-stroke-muted: var(--rule-strong);
+  --tgi-stroke-subtle: var(--rule-muted);
+  --tgi-stroke-hover: var(--bg-sheet);
+  --tgi-accent: var(--accent-blue-border);
 }
 
 .ribbon-bar button.ribbon-export-btn.ribbon-ink-primary:hover:not(:disabled),
 .ribbon-export-wrap.open button.ribbon-export-btn.ribbon-ink-primary {
-  background: #2C2B28;
-  border-color: #2C2B28;
-  color: #FFFFFF;
+  background: var(--ink-soft);
+  border-color: var(--ink-soft);
+  color: var(--bg-sheet);
 }
 
 .ribbon-bar button.ribbon-export-btn.ribbon-ink-primary:active:not(:disabled) {
-  background: #000000;
-  border-color: #000000;
+  background: var(--ink-strong);
+  border-color: var(--ink-strong);
 }
 
 .ribbon-export-wrap.open .ribbon-export-btn .chev {
@@ -429,7 +429,7 @@
 
 .ribbon-panel {
   height: 74px;
-  padding: 4px 10px 2px;
+  padding: var(--space-1) var(--space-3) var(--space-1);
   display: flex;
   flex-wrap: nowrap;
   align-items: stretch;
@@ -448,13 +448,13 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 0 10px;
+  padding: 0 var(--space-3);
   border-right: 1px solid var(--rule);
   flex-shrink: 0;
 }
 
 .ribbon-group:first-child {
-  padding-left: 2px;
+  padding-left: var(--space-1);
 }
 
 .ribbon-group:last-child {
@@ -464,17 +464,17 @@
 .ribbon-group-body {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--space-1);
   flex: 1 1 auto;
   min-height: 0;
 }
 
 .ribbon-group-label {
-  font-size: 10px;
+  font-size: var(--text-xs);
   color: var(--ink-faint);
   text-align: center;
   line-height: 13px;
-  padding-top: 1px;
+  padding-top: var(--space-1);
   letter-spacing: 0.02em;
   white-space: nowrap;
 }
@@ -483,11 +483,11 @@
 .ribbon-bar button.ribbon-big-btn {
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: var(--space-1);
   height: 52px;
   min-width: 52px;
-  padding: 4px 7px;
-  font-size: 11px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
   line-height: 1.15;
   flex-shrink: 0;
 }
@@ -500,7 +500,7 @@
 .ribbon-big-label-caret {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-1);
   white-space: nowrap;
 }
 
@@ -539,11 +539,11 @@
 .ribbon-bar .ribbon-split-big button.ribbon-split-main {
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: var(--space-1);
   height: 100%;
   min-width: 50px;
-  padding: 4px 6px;
-  font-size: 11px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--text-sm);
   line-height: 1.15;
   border: none;
 }
@@ -575,16 +575,16 @@
 
 /* Subtle Danger Action Hover (Destructive Commands inside Contextual Tabs) */
 .ribbon-bar button.is-danger:hover:not(:disabled) {
-  background: rgba(220, 38, 38, 0.08);
-  color: #B91C1C;
-  --tgi-stroke: #B91C1C;
-  --tgi-stroke-muted: #B91C1C;
-  --tgi-stroke-hover: #B91C1C;
+  background: var(--red-alpha-10);
+  color: var(--accent-red);
+  --tgi-stroke: var(--accent-red);
+  --tgi-stroke-muted: var(--accent-red);
+  --tgi-stroke-hover: var(--accent-red);
 }
 
 .ribbon-bar button.is-danger:active:not(:disabled) {
-  background: rgba(220, 38, 38, 0.14);
-  color: #991B1B;
+  background: var(--red-alpha-10);
+  color: var(--accent-red-deep);
 }
 
 /* Right Two-Row Compact Stack */
@@ -592,23 +592,23 @@
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
 .ribbon-row {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: var(--space-1);
   flex-wrap: nowrap;
 }
 
 /* Small Row Button */
 .ribbon-bar button.ribbon-sm-btn {
   height: 22px;
-  padding: 0 7px;
-  font-size: 11.5px;
-  gap: 4px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
+  gap: var(--space-1);
   justify-content: flex-start;
   flex-shrink: 0;
 }
@@ -630,18 +630,18 @@
 
 .ribbon-count-pill {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--text-xs);
   color: var(--ink-muted);
   background: var(--bg-subtle);
   border: 1px solid var(--rule);
-  padding: 0 4px;
+  padding: 0 var(--space-1);
   line-height: 14px;
 }
 
 .ribbon-bar button.ribbon-soft-active .ribbon-count-pill {
   color: var(--accent-blue);
-  border-color: #93B4F5;
-  background: #FFFFFF;
+  border-color: var(--accent-blue-border);
+  background: var(--bg-sheet);
 }
 
 /* Compact Inline Segmented Controls (IPA Mode / Acoustic Cue Mode) */
@@ -655,8 +655,8 @@
 
 .ribbon-bar .ribbon-seg button {
   height: 20px;
-  padding: 0 7px;
-  font-size: 11px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
   border: none;
   border-right: 1px solid var(--rule);
   background: transparent;
@@ -683,11 +683,11 @@
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 3px;
+  gap: var(--space-1);
   width: 164px;
   flex-shrink: 0;
-  padding-left: 8px;
-  margin-left: 2px;
+  padding-left: var(--space-2);
+  margin-left: var(--space-1);
   border-left: 1px solid var(--rule);
   --rw-fill: var(--ink-faint);
 }
@@ -700,12 +700,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: var(--space-1);
   height: 22px;
 }
 
 .ribbon-width-lbl {
-  font-size: 11px;
+  font-size: var(--text-sm);
   color: var(--ink-muted);
   white-space: nowrap;
   line-height: 1;
@@ -719,9 +719,9 @@
 .ribbon-bar button.ribbon-width-val {
   height: 18px;
   min-width: 44px;
-  padding: 0 5px;
+  padding: 0 var(--space-1);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1;
@@ -749,13 +749,13 @@
 
 .ribbon-bar button.ribbon-width-val.is-custom {
   background: var(--accent-blue-soft);
-  border-color: #93B4F5;
+  border-color: var(--accent-blue-border);
   color: var(--accent-blue);
   font-weight: 600;
 }
 
 .ribbon-bar button.ribbon-width-val.is-custom:hover:not(:disabled) {
-  background: #E1EBFF;
+  background: var(--accent-blue-tint);
   border-color: var(--accent-blue);
   color: var(--accent-blue);
 }
@@ -763,7 +763,7 @@
 .ribbon-width-track-row {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: var(--space-1);
   height: 22px;
 }
 
@@ -810,14 +810,14 @@
   transform: translate(-50%, -50%);
   background: var(--rule-hover);
   pointer-events: none;
-  z-index: 0;
+  z-index: var(--z-base);
 }
 
 .ribbon-width-range {
   -webkit-appearance: none;
   appearance: none;
   position: relative;
-  z-index: 1;
+  z-index: var(--z-raised);
   width: 100%;
   height: 20px;
   margin: 0;
@@ -853,7 +853,7 @@
   margin-top: -5.5px;
   background: var(--bg-sheet);
   border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
   cursor: pointer;
   transition:
     background-color 110ms var(--ease),
@@ -887,7 +887,7 @@
   height: 14px;
   background: var(--bg-sheet);
   border: 1.5px solid var(--ink);
-  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.14);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
   cursor: pointer;
   transition:
     background-color 110ms var(--ease),
@@ -909,8 +909,8 @@
 .ribbon-field {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  font-size: 11px;
+  gap: var(--space-1);
+  font-size: var(--text-sm);
   color: var(--ink-muted);
   white-space: nowrap;
 }
@@ -923,9 +923,9 @@
 .ribbon-field input[type="number"] {
   width: 82px;
   height: 22px;
-  padding: 0 6px;
+  padding: 0 var(--space-2);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
@@ -938,7 +938,7 @@
 
 .ribbon-field input[type="number"]:focus {
   border-color: var(--accent-blue);
-  background: #FFFFFF;
+  background: var(--bg-sheet);
 }
 
 .ribbon-field input[type="number"]:disabled {
@@ -953,7 +953,7 @@
   justify-content: space-between;
   border: 1px solid var(--rule);
   background: var(--bg-sheet);
-  padding: 0 7px;
+  padding: 0 var(--space-2);
 }
 
 .ribbon-bar button.ribbon-col-trigger:hover:not(:disabled) {
@@ -973,11 +973,11 @@
    ============================================================================ */
 
 .ribbon-bar .dropdown {
-  z-index: 260;
+  z-index: var(--z-dropdown);
   max-height: calc(100vh - 24px);
   overflow-y: auto;
   overscroll-behavior: contain;
-  box-shadow: 0 6px 18px rgba(20, 20, 19, 0.14);
+  box-shadow: 0 6px 18px var(--ink-alpha-12);
 }
 
 .ribbon-bar .dropdown button {
@@ -985,9 +985,9 @@
   background: transparent;
   justify-content: space-between;
   height: 29px;
-  padding: 0 12px;
+  padding: 0 var(--space-3);
   width: 100%;
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--ink);
   text-align: left;
   flex-shrink: 0;
@@ -1012,54 +1012,54 @@
   overscroll-behavior: contain;
   background: var(--bg-sheet);
   border: 1px solid var(--ink);
-  box-shadow: 0 6px 18px rgba(20, 20, 19, 0.14);
-  z-index: 270;
+  box-shadow: 0 6px 18px var(--ink-alpha-12);
+  z-index: var(--z-dropdown);
   display: flex;
   flex-direction: column;
-  padding: 3px 0;
+  padding: var(--space-1) 0;
   animation: ribbonMenuDrop 140ms var(--ease);
 }
 
 .ribbon-menu-heading {
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   font-weight: 600;
   color: var(--ink-faint);
-  padding: 5px 12px 3px;
+  padding: var(--space-1) var(--space-3) var(--space-1);
   letter-spacing: 0.02em;
   user-select: none;
 }
 
 .ribbon-menu-empty {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
   color: var(--ink-faint);
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
 }
 
 .ribbon-menu-badge {
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--text-xs);
   color: var(--ink-muted);
   background: var(--bg-subtle);
   border: 1px solid var(--rule);
-  padding: 0 5px;
+  padding: 0 var(--space-1);
   line-height: 16px;
-  margin-left: 10px;
+  margin-left: var(--space-3);
   flex-shrink: 0;
 }
 
 .ribbon-menu-badge.is-primary {
   color: var(--accent-blue);
   background: var(--accent-blue-soft);
-  border-color: #93B4F5;
+  border-color: var(--accent-blue-border);
 }
 
 .ribbon-menu-check {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  font-size: 10.5px;
-  color: #15803D;
-  margin-left: 10px;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  color: var(--accent-green);
+  margin-left: var(--space-3);
   flex-shrink: 0;
 }
 
@@ -1067,8 +1067,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 3px 8px 3px 12px;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-3);
   min-height: 29px;
 }
 
@@ -1077,7 +1077,7 @@
 }
 
 .ribbon-menu-tier-name {
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1089,15 +1089,15 @@
 .ribbon-menu-tier-actions {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   flex-shrink: 0;
 }
 
 .ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button {
   width: auto;
   height: 22px;
-  padding: 0 7px;
-  font-size: 11px;
+  padding: 0 var(--space-2);
+  font-size: var(--text-sm);
   border: 1px solid var(--rule);
   background: var(--bg-subtle);
   color: var(--ink);
@@ -1106,7 +1106,7 @@
 
 .ribbon-bar .ribbon-popout-menu .ribbon-menu-tier-actions button:hover:not(:disabled) {
   background: var(--accent-blue-soft);
-  border-color: #93B4F5;
+  border-color: var(--accent-blue-border);
   color: var(--accent-blue);
 }
 
@@ -1126,9 +1126,9 @@
   background: transparent;
   justify-content: space-between;
   height: 29px;
-  padding: 0 12px;
+  padding: 0 var(--space-3);
   width: 100%;
-  font-size: 12px;
+  font-size: var(--text-base);
   color: var(--ink);
   text-align: left;
   flex-shrink: 0;
@@ -1149,21 +1149,21 @@
   height: 5px;
   background: var(--ink);
   flex-shrink: 0;
-  margin-left: 10px;
+  margin-left: var(--space-3);
 }
 
 .ribbon-popout-menu .menu-divider {
   height: 1px;
   background: var(--rule);
-  margin: 3px 0;
+  margin: var(--space-1) 0;
   flex-shrink: 0;
 }
 
 .ribbon-popout-menu .shortcut {
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: var(--text-xs);
   color: var(--ink-faint);
-  margin-left: 16px;
+  margin-left: var(--space-4);
 }
 
 /* Compact Viewport Adaptation */
@@ -1172,10 +1172,10 @@ html[data-ui-narrow="1"] .ribbon-pin-btn .ribbon-pin-label {
 }
 
 html[data-ui-narrow="1"] .ribbon-tab {
-  padding: 0 8px;
+  padding: 0 var(--space-2);
 }
 
 html[data-ui-compact="1"] .ribbon-tabrow {
-  padding: 0 6px;
-  gap: 6px;
+  padding: 0 var(--space-2);
+  gap: var(--space-2);
 }
