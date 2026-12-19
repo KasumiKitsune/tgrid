@@ -189,6 +189,8 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 }
 
 .corpus-resizer:hover::after,
+.corpus-resizer:focus-visible::after,
+.corpus-resizer:focus-within::after,
 .corpus-sidebar.resizing .corpus-resizer::after,
 .corpus-sidebar.is-resizing .corpus-resizer::after {
   background: var(--ink);

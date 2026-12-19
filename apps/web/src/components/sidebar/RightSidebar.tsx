@@ -16,6 +16,7 @@ import { scanTextGridQa } from '../../utils/qaDiagnostics';
 import { getLogicalViewportSize, getViewportZoom } from '../../utils/uiScale';
 import { CloseIcon, InfoIcon, ShortcutsIcon, UiIcon, type IconName } from '../Icons';
 import { useInertCollapse } from '../useInertCollapse';
+import { PanelResizer } from '../PanelResizer';
 import { HistoryPanel } from './HistoryPanel';
 import { InspectorPanel, type InspectorPanelHandle } from './InspectorPanel';
 import { PluginIcon } from './PluginIcon';
@@ -558,14 +559,23 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
           style={{ '--sidebar-w': `${sidebarWidth}px` } as React.CSSProperties}
           {...paneCollapseProps}
         >
-          <div
+          <PanelResizer
             className="sidebar-resizer"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整侧边栏宽度"
-            title="左右拖拽调整宽度，拖窄收起，双击恢复默认"
+            side="right"
+            width={sidebarWidth}
+            minWidth={240}
+            maxWidth={Math.max(
+              240,
+              Math.min(460, Math.floor(getLogicalViewportSize().width * 0.48 - 42))
+            )}
+            defaultWidth={300}
+            ariaLabel="调整侧边栏宽度"
+            panelName="右侧边栏"
+            title="左右拖拽或按左右方向键调整宽度，拖窄收起，双击或按回车恢复默认"
+            disabled={!effectiveOpen}
+            onResize={(nextW) => setSidebarWidth(nextW)}
+            onReset={() => setSidebarWidth(300)}
             onPointerDown={handleResizePointerDown}
-            onDoubleClick={() => setSidebarWidth(300)}
           />
 
           <div className="sidebar-pane-inner">

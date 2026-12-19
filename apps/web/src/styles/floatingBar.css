@@ -127,16 +127,24 @@
 .fb-arch-drag {
   cursor: grab;
   color: var(--rule-hover);
+  background: transparent;
+  border: 1px solid transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: var(--space-1) var(--space-1);
   margin-left: -2px;
   flex-shrink: 0;
-  transition: color 120ms var(--ease);
+  transition: color 120ms var(--ease), background-color 120ms var(--ease);
 }
 
 .fb-arch-drag:hover {
+  color: var(--ink);
+}
+
+.fb-arch-drag:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 1px;
   color: var(--ink);
 }
 
@@ -147,6 +155,25 @@
 
 .fb-arch-drag.is-pinned {
   color: var(--fb-accent, var(--accent-blue-vivid));
+}
+
+.fb-arch-dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.fb-arch-dock-btn {
+  min-width: 18px;
+  padding: 0 3px;
+  font-size: 10.5px;
+  line-height: 1;
+}
+
+.fb-arch-dock-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
 }
 
 .fb-arch-kind {

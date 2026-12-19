@@ -4295,9 +4295,150 @@ button.active .export-btn-sub {
 }
 
 .sidebar-resizer:hover::after,
+.sidebar-resizer:focus-visible::after,
+.sidebar-resizer:focus-within::after,
 .right-sidebar.resizing .sidebar-resizer::after,
 .right-sidebar.is-resizing .sidebar-resizer::after {
   background: var(--ink);
+}
+
+.panel-resizer:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: -1px;
+}
+
+.panel-resizer-controls {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--bg-sheet, #FFFFFF);
+  border: 1px solid var(--rule, #D6D3CD);
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+  opacity: 0.22;
+  transition: opacity 140ms var(--ease);
+  z-index: 35;
+}
+
+.panel-resizer-right .panel-resizer-controls {
+  left: 4px;
+}
+
+.panel-resizer-left .panel-resizer-controls {
+  right: 4px;
+}
+
+.panel-resizer:hover .panel-resizer-controls,
+.panel-resizer:focus-visible .panel-resizer-controls,
+.panel-resizer:focus-within .panel-resizer-controls,
+.panel-resizer-controls:hover {
+  opacity: 1;
+}
+
+.panel-resizer-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink, #1F2937);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.panel-resizer-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.1);
+  color: #1D4ED8;
+}
+
+.panel-resizer-btn:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 1px;
+}
+
+.panel-resizer-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Score Canvas Focus Ring & Non-Drag Stage Controls */
+#score-svg:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.stage-a11y-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 3px 10px;
+  background: var(--bg-sheet, #FAF9F6);
+  border-bottom: 1px solid var(--rule, #E5E2DC);
+  flex-shrink: 0;
+  z-index: 12;
+}
+
+.stage-a11y-pan-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.stage-a11y-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--rule, #DDD8CE);
+  margin: 0 2px;
+}
+
+.stage-a11y-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--rule, #D6D3CD);
+  border-radius: 4px;
+  background: #FFFFFF;
+  color: var(--ink, #1F2937);
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms var(--ease), border-color 120ms var(--ease), color 120ms var(--ease);
+}
+
+.stage-a11y-btn:hover {
+  background: rgba(37, 99, 235, 0.08);
+  border-color: #93C5FD;
+  color: #1D4ED8;
+}
+
+.stage-a11y-btn.is-active {
+  background: #2563EB;
+  border-color: #1D4ED8;
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.stage-a11y-btn:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 1px;
+}
+
+.stage-a11y-pan-btn {
+  width: 22px;
+  padding: 0;
 }
 
 .sidebar-head {
@@ -7919,16 +8060,29 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
   transition: opacity 110ms var(--ease);
 }
 
-.ss-review-uncertain-dot:hover .ss-review-uncertain-bg {
+.ss-review-uncertain-dot:hover .ss-review-uncertain-bg,
+.ss-review-uncertain-dot:focus-visible .ss-review-uncertain-bg {
   fill: var(--accent-amber-vivid);
   transform: scale(1.12);
 }
 
-.ss-review-uncertain-dot:hover .ss-review-uncertain-core {
+.ss-review-uncertain-dot:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+}
+
+.ss-review-uncertain-dot:focus-visible .ss-review-uncertain-bg {
+  stroke: #1D4ED8;
+  stroke-width: 2.2;
+}
+
+.ss-review-uncertain-dot:hover .ss-review-uncertain-core,
+.ss-review-uncertain-dot:focus-visible .ss-review-uncertain-core {
   opacity: 0;
 }
 
-.ss-review-uncertain-dot:hover .ss-review-uncertain-x {
+.ss-review-uncertain-dot:hover .ss-review-uncertain-x,
+.ss-review-uncertain-dot:focus-visible .ss-review-uncertain-x {
   opacity: 1;
 }
 
@@ -7971,12 +8125,24 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
   transition: stroke-opacity 130ms var(--ease);
 }
 
-.ss-review-peak:hover .ss-review-peak-tri {
+.ss-review-peak:hover .ss-review-peak-tri,
+.ss-review-peak:focus-visible .ss-review-peak-tri {
   fill: var(--accent-blue-vivid);
   fill-opacity: 1;
 }
 
-.ss-review-peak:hover .ss-review-peak-guide {
+.ss-review-peak:focus-visible {
+  outline: 2px solid #2563EB;
+  outline-offset: 2px;
+}
+
+.ss-review-peak:focus-visible .ss-review-peak-tri {
+  stroke: #1D4ED8;
+  stroke-width: 1.6;
+}
+
+.ss-review-peak:hover .ss-review-peak-guide,
+.ss-review-peak:focus-visible .ss-review-peak-guide {
   stroke-opacity: 0.85;
 }
 

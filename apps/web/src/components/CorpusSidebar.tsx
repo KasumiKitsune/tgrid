@@ -24,6 +24,7 @@ import { formatKeyCombo } from '../shortcuts/registry';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import { UiIcon } from './Icons';
 import { useInertCollapse } from './useInertCollapse';
+import { PanelResizer } from './PanelResizer';
 
 export interface CorpusSidebarProps {
   corpus: CorpusProjectState;
@@ -957,14 +958,23 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
         </div>
 
         {sidebarOpen && (
-          <div
+          <PanelResizer
             className="corpus-resizer"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整词条列表宽度"
-            title="左右拖拽调整宽度，拖窄收起，双击恢复默认"
+            side="left"
+            width={sidebarWidth || DEFAULT_SIDEBAR_WIDTH}
+            minWidth={210}
+            maxWidth={Math.max(
+              220,
+              Math.min(440, Math.floor(getLogicalViewportSize().width * 0.45))
+            )}
+            defaultWidth={DEFAULT_SIDEBAR_WIDTH}
+            ariaLabel="调整词条列表宽度"
+            panelName="词条列表"
+            title="左右拖拽或按左右方向键调整宽度，拖窄收起，双击或按回车恢复默认"
+            disabled={!sidebarOpen}
+            onResize={onResizeWidth}
+            onReset={() => onResizeWidth(DEFAULT_SIDEBAR_WIDTH)}
             onPointerDown={handleResizePointerDown}
-            onDoubleClick={() => onResizeWidth(DEFAULT_SIDEBAR_WIDTH)}
           />
         )}
       </div>
