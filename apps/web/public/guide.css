@@ -13,7 +13,7 @@
     .btn.ghost:hover {
       color: var(--ink);
       background: var(--bg-hover);
-      border-color: var(--rule);
+      border-color: var(--rule-control);
     }
 
     /* Segmented Control with Caliper Stretch & Sub-Pixel Inverse Clip Layer */
@@ -21,7 +21,7 @@
       position: relative;
       display: inline-flex;
       align-items: stretch;
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
       background: var(--bg-subtle);
       padding: 2px;
       gap: 2px;
@@ -100,7 +100,7 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      border: 1px solid var(--rule);
+      border: 1px solid var(--rule-control);
       background: var(--bg-sheet);
       padding: 4px 10px 4px 7px;
       font-family: var(--font-sans);
@@ -122,7 +122,7 @@
       width: 28px;
       height: 16px;
       padding: 2px;
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
       background: var(--bg-subtle);
       flex-shrink: 0;
       transition: background-color 0.2s var(--ease), border-color 0.2s var(--ease);
@@ -1405,7 +1405,7 @@
     .vernier-range::-webkit-slider-runnable-track {
       height: 4px;
       background: var(--rule);
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
     }
 
     .vernier-range::-webkit-slider-thumb {
@@ -1427,7 +1427,7 @@
     .vernier-range::-moz-range-track {
       height: 4px;
       background: var(--rule);
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
     }
 
     .vernier-range::-moz-range-thumb {
@@ -1557,7 +1557,7 @@
     }
 
     .ipa-key {
-      border: 1px solid var(--rule-strong);
+      border: 1px solid var(--rule-control);
       background: var(--bg-sheet);
       padding: 7px 6px;
       cursor: pointer;

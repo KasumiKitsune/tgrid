@@ -143,7 +143,7 @@ export const AboutModal: React.FC = () => {
   const setAboutOpen = useEditorStore((s) => s.setAboutOpen);
   const showToast = useEditorStore((s) => s.showToast);
 
-  const [appVersion, setAppVersion] = useState('0.3.0');
+  const [appVersion, setAppVersion] = useState('0.3.1');
   const [updateState, setUpdateState] = useState<UpdateState>({ status: 'idle' });
   const abortRef = useRef<AbortController | null>(null);
 
@@ -471,7 +471,7 @@ export const AboutModal: React.FC = () => {
           </section>
         </div>
 
-        <div className="about-modal-foot">
+        <div className="modal-foot">
           <span className="about-foot-meta">KasumiKitsune · 开源语音学研究工具</span>
           <button type="button" className="compact" onClick={() => setAboutOpen(false)}>
             关闭

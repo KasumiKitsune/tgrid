@@ -1,13 +1,11 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useMemo } from 'react';
 import { formatKeyCombo } from '../shortcuts/registry';
 import type { TabRecord } from '../store/useEditorStore';
 import {
-  bindFloatingOverlay,
-  createVirtualPointReference,
-  getOverlayPortalContainer,
-  type FloatingOverlayPosition
-} from '../utils/floatingPosition';
+  AccessibleMenu,
+  AccessibleMenuItem,
+  AccessibleMenuSeparator
+} from './AccessibleMenu';
 import { UiIcon, type IconName } from './Icons';
 import '../styles/tabMenuDrop.css';
 
@@ -98,9 +96,6 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
   onOpenTextGridPicker,
   onOpenCorpusFolder
 }) => {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
-
   const checkUnsaved = hasTabUnsaved ?? defaultHasTabUnsaved;
   const isMac = useMemo(() => isMacPlatform(), []);
 
@@ -111,37 +106,19 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
 
   // 与全局右键菜单和画布右键菜单互斥关闭
   useEffect(() => {
-    if (!request) {
-      setPos(null);
-      return;
-    }
+    if (!request) return;
     window.dispatchEvent(new Event('tg-close-global-ctx'));
     window.dispatchEvent(new Event('tg-close-stage-ctx'));
   }, [request]);
 
-  // 点击菜单外部、Esc、失焦或外部广播时关闭
+  // 失焦或外部广播时关闭
   useEffect(() => {
     if (!request) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && menuRef.current.contains(e.target as Node)) return;
-      onClose();
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
     const handleClose = () => onClose();
 
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('blur', handleClose);
     window.addEventListener('tg-close-tab-ctx', handleClose);
     return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('blur', handleClose);
       window.removeEventListener('tg-close-tab-ctx', handleClose);
     };
@@ -416,42 +393,21 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
     targetTab
   ]);
 
-  // 基于当前 UI 缩放与菜单实际尺寸定位，避免贴边裁切
-  useLayoutEffect(() => {
-    if (!request || items.length === 0) {
-      setPos(null);
-      return;
-    }
-    const el = menuRef.current;
-    if (!el) return;
-    const virtualRef = createVirtualPointReference(request.x, request.y);
-    return bindFloatingOverlay(virtualRef, el, setPos, {
-      placement: 'bottom-start',
-      offsetPx: 0,
-      padding: 8,
-      maxHeightCap: Number.POSITIVE_INFINITY,
-      minHeightFloor: 120,
-      shiftCrossAxis: true
-    });
-  }, [request, items.length]);
-
-  if (!request || items.length === 0 || typeof document === 'undefined') {
-    return null;
-  }
-
-  return createPortal(
-    <div
-      ref={menuRef}
+  return (
+    <AccessibleMenu
+      open={Boolean(request && items.length > 0)}
+      onClose={onClose}
+      anchorPoint={request ? { clientX: request.x, clientY: request.y } : null}
       className="context-menu open tab-ctx-menu"
-      role="menu"
-      aria-label={request.kind === 'tab' ? '标签页操作菜单' : '标签栏操作菜单'}
-      style={{
-        left: pos ? pos.x : 0,
-        top: pos ? pos.y : 0,
-        ...(pos?.maxHeight ? { maxHeight: pos.maxHeight } : undefined),
-        ...(pos ? undefined : { visibility: 'hidden' })
+      ariaLabel={request?.kind === 'tab' ? '标签页操作菜单' : '标签栏操作菜单'}
+      floatingOptions={{
+        placement: 'bottom-start',
+        offsetPx: 0,
+        padding: 8,
+        maxHeightCap: Number.POSITIVE_INFINITY,
+        minHeightFloor: 120,
+        shiftCrossAxis: true
       }}
-      onMouseDown={(e) => e.preventDefault()}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -460,12 +416,10 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
     >
       {items.map((item, idx) =>
         item.divider ? (
-          <div key={`tdiv-${idx}`} className="menu-divider" />
+          <AccessibleMenuSeparator key={`tdiv-${idx}`} />
         ) : (
-          <button
+          <AccessibleMenuItem
             key={`${item.label}-${idx}`}
-            type="button"
-            role="menuitem"
             className={item.danger ? 'danger' : undefined}
             disabled={item.disabled}
             onClick={() => {
@@ -480,10 +434,9 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
               <span>{item.label}</span>
             </span>
             {item.shortcut && <span className="shortcut">{item.shortcut}</span>}
-          </button>
+          </AccessibleMenuItem>
         )
       )}
-    </div>,
-    getOverlayPortalContainer()
+    </AccessibleMenu>
   );
 };

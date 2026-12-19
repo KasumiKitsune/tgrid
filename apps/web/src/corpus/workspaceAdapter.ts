@@ -60,6 +60,9 @@ export interface CorpusWorkspaceAdapter {
 const AUDIO_EXTENSIONS = new Set<string>(CORPUS_AUDIO_EXTENSIONS);
 const WORDLIST_EXTENSIONS = new Set<string>(CORPUS_WORDLIST_EXTENSIONS);
 
+/** Web FSA 扫描阶段并行探测文件元数据与 WAV 头的最大并发数 */
+export const WEB_FSA_SCAN_PROBE_CONCURRENCY = 16;
+
 const ADAPTER_READABLE_EXTENSIONS = new Set<string>([
   ...CORPUS_AUDIO_EXTENSIONS,
   'textgrid',
@@ -634,18 +637,28 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
     const wavCount = audioHandles.reduce((acc, h) => acc + (h.isWav ? 1 : 0), 0);
     const shouldProbeWavHeader = wavCount <= 200;
 
-    for (const { item, handle, isWav } of audioHandles) {
-      try {
-        const f = await handle.getFile();
-        item.sizeBytes = f.size;
-        item.modifiedMs = f.lastModified;
-        if (isWav && shouldProbeWavHeader) {
-          const head = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
-          item.duration = probeWavDurationFromHeaderBytes(head, f.size);
+    const workerCount = Math.min(WEB_FSA_SCAN_PROBE_CONCURRENCY, audioHandles.length);
+    if (workerCount > 0) {
+      let nextIndex = 0;
+      const runWorker = async (): Promise<void> => {
+        while (true) {
+          const idx = nextIndex++;
+          if (idx >= audioHandles.length) return;
+          const { item, handle, isWav } = audioHandles[idx];
+          try {
+            const f = await handle.getFile();
+            item.sizeBytes = f.size;
+            item.modifiedMs = f.lastModified;
+            if (isWav && shouldProbeWavHeader) {
+              const head = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
+              item.duration = probeWavDurationFromHeaderBytes(head, f.size);
+            }
+          } catch {
+            // 忽略单个文件读元数据或读头失败
+          }
         }
-      } catch {
-        // 忽略单个文件读元数据或读头失败
-      }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
     }
 
     audioFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
@@ -1376,38 +1389,7 @@ export async function createWebFsaCorpusAdapterFromHandle(
     readOnlyReason = '浏览器限制了目录写入权限，修改将暂存到本地缓存，请完成后导出压缩包。';
   }
 
-  const initialAudioEntries: Array<{ name: string; sizeBytes: number }> = [];
-  const initialTgNames: string[] = [];
-  try {
-    for await (const [rawName, handle] of dirHandle.entries()) {
-      if (handle.kind !== 'file') continue;
-      const safeName = sanitizeAdapterReadPath(rawName);
-      if (!safeName || safeName.startsWith('.')) continue;
-      const { stem, ext } = splitFileName(safeName);
-      if (!stem) continue;
-      if (AUDIO_EXTENSIONS.has(ext)) {
-        let sizeBytes = 0;
-        try {
-          const f = await handle.getFile();
-          sizeBytes = f.size;
-        } catch {
-          sizeBytes = 0;
-        }
-        initialAudioEntries.push({ name: safeName, sizeBytes });
-      } else if (ext === 'textgrid') {
-        initialTgNames.push(safeName);
-      }
-    }
-  } catch {
-    // 扫描阶段会再次刷新目录指纹
-  }
-
-  const adapter = new WebFsaCorpusAdapter(
-    dirHandle,
-    writable,
-    readOnlyReason,
-    selectWebFingerprintEntries(initialAudioEntries, initialTgNames)
-  );
+  const adapter = new WebFsaCorpusAdapter(dirHandle, writable, readOnlyReason, []);
   registerCorpusAdapter(adapter);
   return adapter;
 }

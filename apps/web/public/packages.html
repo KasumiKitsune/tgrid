@@ -433,33 +433,34 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
             <button type="button" class="clear-btn" id="speechClearBtn" title="清空文本" aria-label="清空文本">×</button>
           </div>
           <div class="cselect" id="speechLang" data-value="auto">
-            <button type="button" class="cselect-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="选择语种">
+            <span class="sr-only" id="speechLangFieldLabel">选择语种</span>
+            <button type="button" class="cselect-trigger" aria-haspopup="listbox" aria-expanded="false" aria-labelledby="speechLangFieldLabel speechLangCode speechLangLabel">
               <span class="cselect-tag" id="speechLangCode">AUTO</span>
               <span class="cselect-label" id="speechLangLabel">自动检测</span>
               <svg class="cselect-chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2.5 4.5L6 8L9.5 4.5" /></svg>
             </button>
-            <div class="cselect-menu" role="listbox" aria-label="合成语种列表">
-              <button type="button" class="cselect-option is-selected" role="option" aria-selected="true" data-value="auto" data-code="AUTO">
+            <div class="cselect-menu" id="speechLangListbox" role="listbox" aria-labelledby="speechLangFieldLabel">
+              <button type="button" class="cselect-option is-selected" id="speechLangOpt-auto" role="option" aria-selected="true" data-value="auto" data-code="AUTO">
                 <span class="cselect-opt-code">AUTO</span>
                 <span class="cselect-opt-label">自动检测</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>
               </button>
-              <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="zh" data-code="ZH">
+              <button type="button" class="cselect-option" id="speechLangOpt-zh" role="option" aria-selected="false" data-value="zh" data-code="ZH">
                 <span class="cselect-opt-code">ZH</span>
                 <span class="cselect-opt-label">中文 (汉字/拼音)</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>
               </button>
-              <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="en" data-code="EN">
+              <button type="button" class="cselect-option" id="speechLangOpt-en" role="option" aria-selected="false" data-value="en" data-code="EN">
                 <span class="cselect-opt-code">EN</span>
                 <span class="cselect-opt-label">英语 / IPA</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>
               </button>
-              <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="ja" data-code="JA">
+              <button type="button" class="cselect-option" id="speechLangOpt-ja" role="option" aria-selected="false" data-value="ja" data-code="JA">
                 <span class="cselect-opt-code">JA</span>
                 <span class="cselect-opt-label">日语</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>
               </button>
-              <button type="button" class="cselect-option" role="option" aria-selected="false" data-value="ipa" data-code="IPA">
+              <button type="button" class="cselect-option" id="speechLangOpt-ipa" role="option" aria-selected="false" data-value="ipa" data-code="IPA">
                 <span class="cselect-opt-code">IPA</span>
                 <span class="cselect-opt-label">通用声调 IPA</span>
                 <span class="cselect-opt-dot" aria-hidden="true"></span>

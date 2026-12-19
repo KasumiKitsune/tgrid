@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 
 import { STYLE_SCHEMA_VERSION } from '../src/style/types.ts';
 import {
@@ -14,6 +15,7 @@ import {
   hasAnyCustomStyle
 } from '../src/style/palettes.ts';
 import {
+  TIME_MATCH_EPS,
   applyStyleToSameTextIntervals,
   buildStyleLegendItems,
   buildSvgPatternDefs,
@@ -478,6 +480,361 @@ test('propagateStylesOnTierChange remaps reordered tiers and #index tierStyles',
   assert.equal(synced.intervalOverrides[0].tierName, '词');
 });
 
+test('propagateStylesOnTierChange protects unstyled bystanders across splits, merges, boundaries, and points', () => {
+  const prevTg = {
+    name: 'bystander.TextGrid',
+    xmin: 0,
+    xmax: 4.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 4.0,
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 2.0, text: 'beta' },
+          { xmin: 2.0, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 4.0,
+        intervals: [],
+        points: [
+          { number: 3.0, mark: 'H*' },
+          { number: 3.05, mark: 'H*' }
+        ]
+      }
+    ]
+  };
+
+  // --- Split scenario ---
+  let splitDoc = createDefaultStyleDocument();
+  splitDoc = setIntervalStyleOverride(splitDoc, prevTg, 0, 1, { swatchId: 's1' }); // 'beta' 1-2
+  splitDoc = setIntervalStyleOverride(splitDoc, prevTg, 0, 3, { swatchId: 's2' }); // 'delta' 3-4
+  splitDoc = setBoundaryStyleOverride(splitDoc, prevTg, 0, 2.0, { swatchId: 's3' });
+  splitDoc = setBoundaryStyleOverride(splitDoc, prevTg, null, 2.0, { swatchId: 's4' });
+  splitDoc = setPointStyleOverride(splitDoc, prevTg, 1, 0, { swatchId: 's5' }); // H* @ 3.0
+
+  // Split interval 1 (1..2 -> 1..1.4 + 1.4..2), keep unstyled 0 & 2 unchanged,
+  // and delete styled point at 3.0 while keeping unstyled nearby point at 3.05.
+  const splitNextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 1.4, text: 'be' },
+          { xmin: 1.4, xmax: 2.0, text: 'ta' },
+          { xmin: 2.0, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      {
+        ...prevTg.tiers[1],
+        points: [{ number: 3.05, mark: 'H*' }]
+      }
+    ]
+  };
+
+  const afterSplit = propagateStylesOnTierChange(splitDoc, prevTg, splitNextTg);
+  // 'delta' shifted from index 3 -> 4 exact match
+  assert.equal(
+    afterSplit.intervalOverrides.find((o) => o.style.swatchId === 's2')?.itemIndex,
+    4
+  );
+  // 'beta' fuzzy-matched one of the new child segments, never hijacking unstyled 'alpha' (0) or 'gamma' (3)
+  const betaAfterSplit = afterSplit.intervalOverrides.find((o) => o.style.swatchId === 's1');
+  assert.ok(betaAfterSplit);
+  assert.ok(betaAfterSplit.itemIndex === 1 || betaAfterSplit.itemIndex === 2);
+  // Surviving boundaries at 2.0 stay exact
+  assert.equal(afterSplit.boundaryOverrides.length, 2);
+  // Deleted point override at 3.0 must NOT hijack surviving unstyled point at 3.05
+  assert.equal(afterSplit.pointOverrides.length, 0);
+  assert.equal(afterSplit.orphaned?.points.length, 1);
+
+  // --- Merge scenario ---
+  // Merge intervals 1 (styled 'beta' 1..1.05) and 2 (unstyled 'gamma' 1.05..3) into 1..3,
+  // eliminating boundary 1.05 while nearby unstyled boundary at 1.0 survives within fuzzy window.
+  const mergePrevTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 1.05, text: 'beta' },
+          { xmin: 1.05, xmax: 3.0, text: 'gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      prevTg.tiers[1]
+    ]
+  };
+  const mergeNextTg = {
+    ...mergePrevTg,
+    tiers: [
+      {
+        ...mergePrevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'alpha' },
+          { xmin: 1.0, xmax: 3.0, text: 'beta gamma' },
+          { xmin: 3.0, xmax: 4.0, text: 'delta' }
+        ]
+      },
+      mergePrevTg.tiers[1]
+    ]
+  };
+
+  let mergeDoc = createDefaultStyleDocument();
+  mergeDoc = setIntervalStyleOverride(mergeDoc, mergePrevTg, 0, 2, { swatchId: 's1' }); // 1.05..3
+  mergeDoc = setIntervalStyleOverride(mergeDoc, mergePrevTg, 0, 3, { swatchId: 's2' }); // 3..4
+  mergeDoc = setBoundaryStyleOverride(mergeDoc, mergePrevTg, 0, 1.05, { swatchId: 's3' });
+  mergeDoc = setBoundaryStyleOverride(mergeDoc, mergePrevTg, null, 1.05, { swatchId: 's4' });
+
+  const afterMerge = propagateStylesOnTierChange(mergeDoc, mergePrevTg, mergeNextTg);
+  // 'gamma' (1.05..3) fuzzy-matches merged interval 1..3 (index 1); 'delta' exact-matches at index 2
+  assert.equal(
+    afterMerge.intervalOverrides.find((o) => o.style.swatchId === 's1')?.itemIndex,
+    1
+  );
+  assert.equal(
+    afterMerge.intervalOverrides.find((o) => o.style.swatchId === 's2')?.itemIndex,
+    2
+  );
+  // Eliminated boundary overrides at 1.05 must NOT fuzzy-hijack protected unstyled boundary at 1.0
+  assert.equal(afterMerge.boundaryOverrides.length, 0);
+  assert.equal(afterMerge.orphaned?.boundaries.length, 2);
+});
+
+test('propagateStylesOnTierChange scans all micro-intervals sharing xmin within TIME_MATCH_EPS', () => {
+  const epsHalf = TIME_MATCH_EPS * 0.4;
+  const prevTg = {
+    name: 'micro.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'micro',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 1.0, xmax: 1.0 + epsHalf, text: 'tiny' }, // unstyled micro-interval
+          { xmin: 1.0 + epsHalf * 0.5, xmax: 1.8, text: 'target' }, // unstyled bystander sharing xmin window
+          { xmin: 1.0 + epsHalf, xmax: 1.78, text: 'target' } // styled interval that will be deleted
+        ],
+        points: []
+      }
+    ]
+  };
+
+  let doc = createDefaultStyleDocument();
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 2, { swatchId: 's4' });
+
+  // Delete interval 2 while keeping both micro-interval 0 and unstyled bystander 1 unchanged.
+  // Interval 1 has >0.95 IoU and identical text with deleted override 2, so it MUST be protected
+  // even though interval 0 comes first with an xmin within TIME_MATCH_EPS and a different xmax.
+  const nextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 1.0, xmax: 1.0 + epsHalf, text: 'tiny' },
+          { xmin: 1.0 + epsHalf * 0.5, xmax: 1.8, text: 'target' }
+        ]
+      }
+    ]
+  };
+
+  const synced = propagateStylesOnTierChange(doc, prevTg, nextTg);
+  assert.equal(synced.intervalOverrides.length, 0);
+  assert.equal(synced.orphaned?.intervals.length, 1);
+  assert.equal(synced.orphaned?.intervals[0].style.swatchId, 's4');
+});
+
+test('propagateStylesOnTierChange handles unsorted intervals and points without mutating inputs', () => {
+  const prevTg = {
+    name: 'unsorted.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          { xmin: 3.0, xmax: 4.0, text: 'late' }, // styled s1 (kept)
+          { xmin: 1.0, xmax: 2.0, text: 'bystander' }, // unstyled (kept)
+          { xmin: 1.02, xmax: 1.98, text: 'bystander' }, // styled s2 (deleted)
+          { xmin: 0.0, xmax: 1.0, text: 'early' } // unstyled (kept)
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 3.5, mark: 'L%' }, // styled s3 (kept)
+          { number: 1.2, mark: 'H*' }, // unstyled bystander (kept)
+          { number: 1.23, mark: 'H*' } // styled s4 (deleted)
+        ]
+      }
+    ]
+  };
+
+  let doc = createDefaultStyleDocument();
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 0, { swatchId: 's1' });
+  doc = setIntervalStyleOverride(doc, prevTg, 0, 2, { swatchId: 's2' });
+  doc = setPointStyleOverride(doc, prevTg, 1, 0, { swatchId: 's3' });
+  doc = setPointStyleOverride(doc, prevTg, 1, 2, { swatchId: 's4' });
+
+  const nextTg = {
+    ...prevTg,
+    tiers: [
+      {
+        ...prevTg.tiers[0],
+        intervals: [
+          { xmin: 0.0, xmax: 1.0, text: 'early' },
+          { xmin: 3.0, xmax: 4.0, text: 'late' },
+          { xmin: 1.0, xmax: 2.0, text: 'bystander' }
+        ]
+      },
+      {
+        ...prevTg.tiers[1],
+        points: [
+          { number: 1.2, mark: 'H*' },
+          { number: 3.5, mark: 'L%' }
+        ]
+      }
+    ]
+  };
+
+  const prevIntervalsOrder = prevTg.tiers[0].intervals.map((iv) => iv.xmin);
+  const nextIntervalsOrder = nextTg.tiers[0].intervals.map((iv) => iv.xmin);
+  const prevPointsOrder = prevTg.tiers[1].points.map((pt) => pt.number);
+  const nextPointsOrder = nextTg.tiers[1].points.map((pt) => pt.number);
+
+  const synced = propagateStylesOnTierChange(doc, prevTg, nextTg);
+
+  // Inputs must not be mutated
+  assert.deepEqual(
+    prevTg.tiers[0].intervals.map((iv) => iv.xmin),
+    prevIntervalsOrder
+  );
+  assert.deepEqual(
+    nextTg.tiers[0].intervals.map((iv) => iv.xmin),
+    nextIntervalsOrder
+  );
+  assert.deepEqual(
+    prevTg.tiers[1].points.map((pt) => pt.number),
+    prevPointsOrder
+  );
+  assert.deepEqual(
+    nextTg.tiers[1].points.map((pt) => pt.number),
+    nextPointsOrder
+  );
+
+  // Kept overrides match exact new indices; deleted overrides do NOT hijack unstyled bystanders
+  assert.equal(synced.intervalOverrides.length, 1);
+  assert.equal(synced.intervalOverrides[0].style.swatchId, 's1');
+  assert.equal(synced.intervalOverrides[0].itemIndex, 1);
+  assert.equal(synced.orphaned?.intervals.length, 1);
+  assert.equal(synced.orphaned?.intervals[0].style.swatchId, 's2');
+
+  assert.equal(synced.pointOverrides.length, 1);
+  assert.equal(synced.pointOverrides[0].style.swatchId, 's3');
+  assert.equal(synced.pointOverrides[0].itemIndex, 1);
+  assert.equal(synced.orphaned?.points.length, 1);
+  assert.equal(synced.orphaned?.points[0].style.swatchId, 's4');
+});
+
+test('propagateStylesOnTierChange stays near-linear on 3 tiers x 2,000 intervals with 5 rules and 100 overrides', () => {
+  const numTiers = 3;
+  const intervalsPerTier = 2000;
+  const tiers = [];
+  for (let t = 0; t < numTiers; t += 1) {
+    const intervals = [];
+    for (let i = 0; i < intervalsPerTier; i += 1) {
+      intervals.push({
+        xmin: i * 0.05,
+        xmax: (i + 1) * 0.05,
+        text: `w${i % 20}`
+      });
+    }
+    tiers.push({
+      kind: 'intervalTier',
+      name: `tier_${t}`,
+      xmin: 0,
+      xmax: intervalsPerTier * 0.05,
+      intervals,
+      points: []
+    });
+  }
+  const prevTg = {
+    name: 'large.TextGrid',
+    xmin: 0,
+    xmax: intervalsPerTier * 0.05,
+    tiers
+  };
+
+  let doc = createDefaultStyleDocument('warm-academic');
+  for (let r = 0; r < 5; r += 1) {
+    doc.rules.push({
+      id: `r${r}`,
+      name: `rule ${r}`,
+      enabled: true,
+      matchKind: 'exact',
+      pattern: `w${r}`,
+      intervalStyle: { swatchId: 's1' }
+    });
+  }
+  for (let k = 0; k < 100; k += 1) {
+    doc = setIntervalStyleOverride(doc, prevTg, k % numTiers, k * 19, { swatchId: 's2' });
+  }
+
+  // Split one interval in the middle of tier 0
+  const nextTg = structuredClone(prevTg);
+  const splitIdx = 1000;
+  const orig = nextTg.tiers[0].intervals[splitIdx];
+  const mid = (orig.xmin + orig.xmax) / 2;
+  nextTg.tiers[0].intervals.splice(
+    splitIdx,
+    1,
+    { xmin: orig.xmin, xmax: mid, text: orig.text },
+    { xmin: mid, xmax: orig.xmax, text: '' }
+  );
+
+  const durationsMs = [];
+  let result = null;
+  for (let run = 0; run < 5; run += 1) {
+    const t0 = performance.now();
+    result = propagateStylesOnTierChange(doc, prevTg, nextTg);
+    durationsMs.push(performance.now() - t0);
+  }
+  durationsMs.sort((a, b) => a - b);
+  const medianMs = durationsMs[2];
+
+  assert.ok(result);
+  assert.equal(result.intervalOverrides.length, 100);
+  // Well below the 271.80 ms quadratic baseline
+  assert.ok(
+    medianMs < 150,
+    `Expected median propagateStylesOnTierChange time < 150 ms (baseline 271.80 ms), got ${medianMs.toFixed(2)} ms`
+  );
+});
+
 // ============================================================================
 // 4. Three-tier reconciliation after external Praat edits
 // ============================================================================
@@ -664,4 +1021,360 @@ test('SVG <metadata> roundtrips TextGrid + StyleDocument with XML special chars 
   // Corrupted TGrid metadata returns null safely
   const brokenMetaSvg = `<svg><metadata><tgrid:project xmlns:tgrid="${TGRID_SVG_METADATA_NS}">{not valid json</tgrid:project></metadata></svg>`;
   assert.equal(extractProjectFromSvgText(brokenMetaSvg), null);
+});
+
+// ============================================================================
+// 6. Regex caching & WeakMap override indexing correctness
+// ============================================================================
+
+test('matchesStyleRule caches compiled RegExp per rule, caches invalid patterns, and invalidates on in-place edits', () => {
+  const OriginalRegExp = globalThis.RegExp;
+  let compileCount = 0;
+
+  // Wrap RegExp constructor to observe compilation count
+  function CountingRegExp(pattern, flags) {
+    compileCount += 1;
+    return new OriginalRegExp(pattern, flags);
+  }
+  CountingRegExp.prototype = OriginalRegExp.prototype;
+  globalThis.RegExp = CountingRegExp;
+
+  try {
+    const rule = {
+      id: 'r-cache',
+      name: 'cache test',
+      enabled: true,
+      matchKind: 'regex',
+      pattern: '^[ptk][ʰh]?$',
+      caseSensitive: false
+    };
+
+    assert.equal(matchesStyleRule(rule, '音素', 'pʰ'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'P'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'a'), false);
+    assert.equal(compileCount, 1);
+
+    // In-place caseSensitive update invalidates cache and recompiles
+    rule.caseSensitive = true;
+    assert.equal(matchesStyleRule(rule, '音素', 'P'), false);
+    assert.equal(matchesStyleRule(rule, '音素', 'p'), true);
+    assert.equal(compileCount, 2);
+
+    // In-place pattern update invalidates cache and recompiles
+    rule.pattern = '^a+$';
+    assert.equal(matchesStyleRule(rule, '音素', 'aaa'), true);
+    assert.equal(matchesStyleRule(rule, '音素', 'p'), false);
+    assert.equal(compileCount, 3);
+
+    // Invalid regex caches null so repeated calls return false without recompiling
+    const badRule = {
+      id: 'r-bad',
+      name: 'bad regex',
+      enabled: true,
+      matchKind: 'regex',
+      pattern: '[unclosed(',
+      caseSensitive: false
+    };
+    assert.equal(matchesStyleRule(badRule, '音素', 'a'), false);
+    assert.equal(matchesStyleRule(badRule, '音素', 'b'), false);
+    assert.equal(matchesStyleRule(badRule, '音素', 'c'), false);
+    assert.equal(compileCount, 4);
+
+    // Fixing an invalid pattern in place triggers recompilation and starts matching
+    badRule.pattern = '^fixed$';
+    assert.equal(matchesStyleRule(badRule, '音素', 'fixed'), true);
+    assert.equal(matchesStyleRule(badRule, '音素', 'other'), false);
+    assert.equal(compileCount, 5);
+  } finally {
+    globalThis.RegExp = OriginalRegExp;
+  }
+});
+
+test('override time-bucket lookup matches within TIME_MATCH_EPS across adjacent buckets and rejects outside epsilon', () => {
+  const tg = {
+    name: 'eps.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          // Straddling bucket boundary at 1.0000 (floor(0.99996 / 1e-4) = 9999, floor(1.00004 / 1e-4) = 10000)
+          { xmin: 0.99996, xmax: 1.50004, text: 'hit-minus' },
+          { xmin: 1.00004, xmax: 1.49996, text: 'hit-plus' },
+          { xmin: 1.00015, xmax: 1.5, text: 'miss-xmin' },
+          { xmin: 1.0, xmax: 1.50015, text: 'miss-xmax' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 1.99996, mark: 'H*' },
+          { number: 2.00004, mark: 'L*' },
+          { number: 2.00015, mark: 'miss' }
+        ]
+      }
+    ]
+  };
+
+  const doc = createDefaultStyleDocument('warm-academic');
+  // Deliberately use non-matching itemIndex (99) so time-bucket fallback is exercised
+  doc.intervalOverrides.push({
+    id: 'iv-eps',
+    tierIndex: 0,
+    tierName: 'words',
+    itemIndex: 99,
+    xmin: 1.0,
+    xmax: 1.5,
+    textSnapshot: 'target',
+    style: { swatchId: 's1' }
+  });
+  doc.boundaryOverrides.push(
+    {
+      id: 'bd-shared-eps',
+      tierIndex: null,
+      tierName: '',
+      time: 1.0,
+      style: { swatchId: 's3', extendToAcoustic: true }
+    },
+    {
+      id: 'bd-tier-eps',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 2.0,
+      style: { swatchId: 's4', strokeWidth: 3 }
+    }
+  );
+  doc.pointOverrides.push({
+    id: 'pt-eps',
+    tierIndex: 1,
+    tierName: 'tones',
+    itemIndex: 99,
+    time: 2.0,
+    markSnapshot: 'H*',
+    style: { swatchId: 's2', shape: 'diamond' }
+  });
+
+  // Interval epsilon checks across b - 1 and b + 1
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 0).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 1).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 3).swatchId, null);
+
+  // Boundary epsilon checks (shared & tier-specific) across b - 1, b, b + 1
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 - TIME_MATCH_EPS * 0.8).swatchId, 's3');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 + TIME_MATCH_EPS * 0.8).swatchId, 's3');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 1.0 + TIME_MATCH_EPS * 1.5).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 - TIME_MATCH_EPS * 0.8).swatchId, 's4');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 + TIME_MATCH_EPS * 0.8).swatchId, 's4');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 2.0 - TIME_MATCH_EPS * 1.5).swatchId, null);
+
+  // Point epsilon checks across b - 1 and b + 1
+  assert.equal(resolvePointStyle(doc, tg, 1, 0).swatchId, 's2');
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, 's2');
+  assert.equal(resolvePointStyle(doc, tg, 1, 2).swatchId, null);
+});
+
+test('override indexing preserves first-match precedence across adjacent buckets, index-over-time priority, and in-place array updates', () => {
+  const tg = {
+    name: 'order.TextGrid',
+    xmin: 0,
+    xmax: 5.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'words',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [
+          // Query at xmin = 0.99999 (bucket 9999)
+          { xmin: 0.99999, xmax: 1.5, text: 'cross-bucket' },
+          { xmin: 2.0, xmax: 2.5, text: 'index-wins' },
+          { xmin: 3.0, xmax: 3.5, text: 'in-place' }
+        ],
+        points: []
+      },
+      {
+        kind: 'textTier',
+        name: 'tones',
+        xmin: 0,
+        xmax: 5.0,
+        intervals: [],
+        points: [
+          { number: 0.99999, mark: 'H*' },
+          { number: 3.0, mark: 'L%' }
+        ]
+      }
+    ]
+  };
+
+  const doc = createDefaultStyleDocument('warm-academic');
+
+  // Interval cross-bucket first-match:
+  // Order 0 is in bucket 10000 (b + 1), Order 1 is in bucket 9999 (b). Order 0 must win.
+  doc.intervalOverrides.push(
+    {
+      id: 'iv-order-0',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 90,
+      xmin: 1.00004,
+      xmax: 1.5,
+      textSnapshot: 'first',
+      style: { swatchId: 's1' }
+    },
+    {
+      id: 'iv-order-1',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 91,
+      xmin: 0.99998,
+      xmax: 1.5,
+      textSnapshot: 'second',
+      style: { swatchId: 's2' }
+    },
+    // Time-matching override appears earlier than index-matching override; index match must still win
+    {
+      id: 'iv-time-earlier',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 92,
+      xmin: 2.0,
+      xmax: 2.5,
+      textSnapshot: 'time-hit',
+      style: { swatchId: 's3' }
+    },
+    {
+      id: 'iv-index-later',
+      tierIndex: 0,
+      tierName: 'words',
+      itemIndex: 1,
+      xmin: 9.0,
+      xmax: 9.5,
+      textSnapshot: 'index-hit',
+      style: { swatchId: 's4' }
+    }
+  );
+
+  // Boundary cross-bucket first-match for both shared (null) and tier-specific (0)
+  doc.boundaryOverrides.push(
+    {
+      id: 'bd-shared-0',
+      tierIndex: null,
+      tierName: '',
+      time: 1.00004,
+      style: { swatchId: 's1', extendToAcoustic: true }
+    },
+    {
+      id: 'bd-shared-1',
+      tierIndex: null,
+      tierName: '',
+      time: 0.99998,
+      style: { swatchId: 's2', extendToAcoustic: false }
+    },
+    {
+      id: 'bd-tier-0',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 1.00004,
+      style: { swatchId: 's5', strokeDash: 'dashed' }
+    },
+    {
+      id: 'bd-tier-1',
+      tierIndex: 0,
+      tierName: 'words',
+      time: 0.99998,
+      style: { swatchId: 's6', strokeDash: 'dotted' }
+    }
+  );
+
+  // Point cross-bucket first-match
+  doc.pointOverrides.push(
+    {
+      id: 'pt-order-0',
+      tierIndex: 1,
+      tierName: 'tones',
+      itemIndex: 90,
+      time: 1.00004,
+      markSnapshot: 'first',
+      style: { swatchId: 's1', shape: 'diamond' }
+    },
+    {
+      id: 'pt-order-1',
+      tierIndex: 1,
+      tierName: 'tones',
+      itemIndex: 91,
+      time: 0.99998,
+      markSnapshot: 'second',
+      style: { swatchId: 's2', shape: 'triangle' }
+    }
+  );
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 0).swatchId, 's1');
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 1).swatchId, 's4');
+
+  const bRes = resolveBoundaryStyle(doc, tg, 0, 0.99999);
+  assert.equal(bRes.swatchId, 's5');
+  assert.equal(bRes.strokeDash, 'dashed');
+  assert.equal(bRes.extendToAcoustic, true);
+
+  const pRes = resolvePointStyle(doc, tg, 1, 0);
+  assert.equal(pRes.swatchId, 's1');
+  assert.equal(pRes.shape, 'diamond');
+
+  // Shallow clone (as in renderScoreSvg effectiveStyleDoc) shares indexed arrays cleanly
+  const shallowDoc = { ...doc, bwPrintMode: true };
+  assert.equal(resolveIntervalStyle(shallowDoc, tg, 0, 0).swatchId, 's1');
+
+  // In-place array push/pop invalidates cached length and reflects mutations immediately
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, null);
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, null);
+
+  doc.intervalOverrides.push({
+    id: 'iv-push',
+    tierIndex: 0,
+    tierName: 'words',
+    itemIndex: 2,
+    xmin: 3.0,
+    xmax: 3.5,
+    textSnapshot: 'in-place',
+    style: { swatchId: 's7' }
+  });
+  doc.boundaryOverrides.push({
+    id: 'bd-push',
+    tierIndex: 0,
+    tierName: 'words',
+    time: 3.0,
+    style: { swatchId: 's7' }
+  });
+  doc.pointOverrides.push({
+    id: 'pt-push',
+    tierIndex: 1,
+    tierName: 'tones',
+    itemIndex: 1,
+    time: 3.0,
+    markSnapshot: 'L%',
+    style: { swatchId: 's7' }
+  });
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, 's7');
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, 's7');
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, 's7');
+
+  doc.intervalOverrides.pop();
+  doc.boundaryOverrides.pop();
+  doc.pointOverrides.pop();
+
+  assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
+  assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, null);
+  assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, null);
 });

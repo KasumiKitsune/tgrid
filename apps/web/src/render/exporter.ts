@@ -7,13 +7,13 @@ import {
   type GlobalScaleMode,
   type ScoreLayout,
   type TierScaleMode
-} from '../layout/computeLayout';
+} from '../layout/computeLayout.ts';
 import {
   SVG_NS,
   formatCaptionTimeText,
   getExportPalette,
   resolveScreenCueOpacities
-} from '../layout/legendCore';
+} from '../layout/legendCore.ts';
 import {
   IPA_COMPAT_FONT_STACK,
   IPA_FONT_STACK,
@@ -24,23 +24,24 @@ import {
   SYMBOL_COMPAT_FONT_STACK,
   formatDisplayTick,
   prefetchTrigraphCache
-} from '../layout/richText';
+} from '../layout/richText.ts';
 import {
   renderScoreSvg,
   type BandSpecRenderResult,
   type EditorSelection
-} from './renderScoreSvg';
+} from './renderScoreSvg.ts';
 import type { F0RangeBounds } from '../utils/f0Range';
 import {
   detectReferencedIpaFonts,
   ensureIpaFontsLoaded,
   estimateEmbeddedFontBytes,
   injectIpaFontsIntoSvg
-} from '../utils/ipaFontEmbed';
-import { buildHybridVectorPdfFromSvg } from '../utils/pdfWriter';
-import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes';
-import { propagateStylesOnTierChange } from '../style/reconcileStyle';
+} from '../utils/ipaFontEmbed.ts';
+import { buildHybridVectorPdfFromSvg } from '../utils/pdfWriter.ts';
+import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes.ts';
+import { propagateStylesOnTierChange } from '../style/reconcileStyle.ts';
 import type { StyleDocument } from '../style/types';
+import { resolveExportBandConcurrency, runBoundedPool } from '../utils/boundedPool.ts';
 
 export type ExportFormat = 'pdf' | 'svg' | 'png';
 export type ExportColorMode = 'color' | 'bw-gray' | 'bw-pattern';
@@ -544,6 +545,61 @@ export function rgbaToPngDataUrl(width: number, height: number, rgba: Uint8Clamp
   const imgData = new ImageData(copy, width, height);
   ctx.putImageData(imgData, 0, 0);
   return canvas.toDataURL('image/png');
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  if (typeof FileReader !== 'undefined') {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(reader.error ?? new Error('Failed to encode PNG blob'));
+      reader.readAsDataURL(blob);
+    });
+  }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return `data:${blob.type || 'image/png'};base64,${btoa(parts.join(''))}`;
+}
+
+export async function rgbaToPngDataUrlAsync(
+  width: number,
+  height: number,
+  rgba: Uint8ClampedArray
+): Promise<string> {
+  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) return '';
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    const copy = new Uint8ClampedArray(width * height * 4);
+    copy.set(rgba.subarray(0, width * height * 4));
+    const imgData = new ImageData(copy, width, height);
+    ctx.putImageData(imgData, 0, 0);
+
+    if (typeof canvas.toBlob === 'function') {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) => {
+          canvas.toBlob((result) => resolve(result), 'image/png');
+        });
+        if (blob) {
+          const dataUrl = await blobToDataUrl(blob);
+          if (dataUrl) return dataUrl;
+        }
+      } catch {
+        // Fall back to synchronous toDataURL when toBlob fails or is unsupported
+      }
+    }
+    return canvas.toDataURL('image/png');
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
@@ -1153,37 +1209,42 @@ async function renderOffscreenExportCore(
 
   if (specPanelAvailable && input.analysis && specStrategy !== 'curves-only' && cueOps.spec > 0.001) {
     const sessionId = input.analysis.sessionId;
-    for (const band of layout.bands) {
-      if (band.specH <= 0) continue;
-      const bNum = band.bandIndex + 1;
-      const segs = band.linearSegs.map((s) => ({
-        x0: s.x0,
-        x1: s.x1,
-        t0: s.t0,
-        t1: s.t1,
-        collapsed: s.collapsed
-      }));
-      if (specStrategy === 'contour') {
-        const maxCols = previewMode ? 720 : 1800;
-        const colDensity = previewMode ? 0.44 : 0.56;
-        const cols = Math.max(140, Math.min(maxCols, Math.round(band.bandContentW * colDensity)));
-        const rows = Math.max(52, Math.min(84, Math.round(band.specH * 0.68)));
-        const paths = await bridge.computeBandContours(
-          sessionId,
-          segs,
-          band.originX,
-          band.bandContentW,
-          input.maxFreq,
-          cols,
-          rows,
-          prefs.specDynRange,
-          true,
-          { x: band.originX, y: band.specY, width: band.bandContentW, height: band.specH },
-          prefs.contourLevels,
-          effectivePaletteKey
-        );
-        bandSpecResults.set(band.bandIndex, { kind: 'contour', paths });
-      } else {
+    const specBands = layout.bands.filter((band) => band.specH > 0);
+    type PerBandComputed =
+      | { bandIndex: number; kind: 'contour'; paths: Awaited<ReturnType<PlatformBridge['computeBandContours']>> }
+      | { bandIndex: number; kind: 'raster'; dataUrl: string; approxPngBytes: number };
+
+    const computedList = await runBoundedPool<BandLayout, PerBandComputed>(
+      specBands,
+      async (band) => {
+        const segs = band.linearSegs.map((s) => ({
+          x0: s.x0,
+          x1: s.x1,
+          t0: s.t0,
+          t1: s.t1,
+          collapsed: s.collapsed
+        }));
+        if (specStrategy === 'contour') {
+          const maxCols = previewMode ? 720 : 1800;
+          const colDensity = previewMode ? 0.44 : 0.56;
+          const cols = Math.max(140, Math.min(maxCols, Math.round(band.bandContentW * colDensity)));
+          const rows = Math.max(52, Math.min(84, Math.round(band.specH * 0.68)));
+          const paths = await bridge.computeBandContours(
+            sessionId,
+            segs,
+            band.originX,
+            band.bandContentW,
+            input.maxFreq,
+            cols,
+            rows,
+            prefs.specDynRange,
+            true,
+            { x: band.originX, y: band.specY, width: band.bandContentW, height: band.specH },
+            prefs.contourLevels,
+            effectivePaletteKey
+          );
+          return { bandIndex: band.bandIndex, kind: 'contour', paths };
+        }
         const scale = specStrategy === 'raster-png' ? rasterScale : previewMode ? 1.5 : rasterScale;
         const rgbaRes = await bridge.renderSpectrogramRgba(
           sessionId,
@@ -1196,8 +1257,26 @@ async function renderOffscreenExportCore(
           prefs.specDynRange,
           effectivePaletteKey
         );
-        const dataUrl = rgbaToPngDataUrl(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
+        const dataUrl = await rgbaToPngDataUrlAsync(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
         const approxPngBytes = Math.round(dataUrl.length * 0.75);
+        return { bandIndex: band.bandIndex, kind: 'raster', dataUrl, approxPngBytes };
+      },
+      { concurrency: resolveExportBandConcurrency() }
+    );
+
+    const computedByBandIndex = new Map<number, PerBandComputed>();
+    for (const entry of computedList) {
+      computedByBandIndex.set(entry.bandIndex, entry);
+    }
+
+    for (const band of specBands) {
+      const entry = computedByBandIndex.get(band.bandIndex);
+      if (!entry) continue;
+      if (entry.kind === 'contour') {
+        bandSpecResults.set(band.bandIndex, { kind: 'contour', paths: entry.paths });
+      } else {
+        const bNum = band.bandIndex + 1;
+        const { dataUrl, approxPngBytes } = entry;
         embeddedSpecRasterBytes += approxPngBytes;
         if (specStrategy === 'embed-defs') {
           bandSpecResults.set(band.bandIndex, { kind: 'embed-defs', defId: `${idPrefix}spec-band-${bNum}`, dataUrl });

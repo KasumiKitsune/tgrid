@@ -190,16 +190,14 @@ export const StatusBar: React.FC = () => {
           <>
             <a
               href="./guide.html"
-              className="status-help-btn"
-              style={{ width: 'auto', padding: '0 6px', textDecoration: 'none' }}
+              className="status-help-btn is-link"
               title="查看 T·Grid 使用指南与功能介绍"
             >
               使用指南
             </a>
             <a
               href="./models.html"
-              className="status-help-btn"
-              style={{ width: 'auto', padding: '0 6px', textDecoration: 'none' }}
+              className="status-help-btn is-link"
               title="查看 T·Grid 内置声学模型说明与评测"
             >
               声学模型
@@ -217,8 +215,7 @@ export const StatusBar: React.FC = () => {
 
         <button
           type="button"
-          className="status-help-btn"
-          style={{ width: 'auto', padding: '0 6px', gap: 4 }}
+          className="status-help-btn is-labeled"
           title={
             shortcutsHint
               ? `打开快捷键与交互速查表 (${shortcutsHint})`

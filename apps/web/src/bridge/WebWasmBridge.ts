@@ -1,51 +1,12 @@
-import * as tgWasmModule from '../wasm-pkg/tg_wasm';
-import {
-  initSync,
-  engine_info_json,
-  parse_praat_to_json,
-  parse_praat_with_recovery_json,
-  parse_textgrid_to_json,
-  serialize_textgrid_from_json,
-  serialize_collection_from_json,
-  slice_textgrid_json,
-  scan_diagnostics_json,
-  build_zip_store_packed,
-  decode_praat_trigraphs_json,
-  encode_praat_trigraphs_json,
-  has_praat_trigraphs,
-  get_yunlong_candidates_json,
-  step_yunlong_char_json,
-  get_praat_matches_json,
-  lookup_ipa_symbol_json,
-  summarize_audio_json,
-  load_pcm_session_json,
-  load_wav_session_json,
-  remove_audio_session,
-  clear_audio_session,
-  render_spectrogram_rgba_packed,
-  compute_band_contours_json,
-  compute_waveform_path,
-  find_zero_crossing,
-  align_split_boundaries_json,
-  detect_speech_segments_nn_json,
-  extract_vad_posteriors_chunk_json,
-  extract_vad_posteriors_pcm_json,
-  extract_acoustic_snap_peaks_json,
-  snap_acoustic_boundary_json,
-  set_active_seg_model_bytes,
-  set_active_vad_model_bytes,
-  reset_builtin_model,
-  inspect_tgnn_bytes,
-  get_active_models_info,
-  finetune_create_session,
-  finetune_add_sample_pcm,
-  finetune_prepare_session,
-  finetune_step_epoch,
-  finetune_finish_session,
-  finetune_drop_session
-} from '../wasm-pkg/tg_wasm';
 import wasmUrl from '../wasm-pkg/tg_wasm_bg.wasm?url';
 import { setModelBridgeHooks } from '../plugins/modelStore';
+import { executeWasmRpc, initWasmRuntime } from './wasmExecutor';
+import { WasmWorkerClient } from './wasmWorkerClient';
+import type {
+  PackedVadChunkRpcResult,
+  VadTrackBuffers,
+  WasmRpcMethod
+} from './wasmRpcProtocol';
 import type {
   AcousticSnapPeak,
   AcousticSnapResult,
@@ -92,27 +53,6 @@ import type {
   ZipEntryInput
 } from './types';
 
-function decodeDataUrlToBytes(dataUrl: string): Uint8Array {
-  const comma = dataUrl.indexOf(',');
-  const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes;
-}
-
-async function gunzipBytesNative(gzBytes: Uint8Array): Promise<ArrayBuffer> {
-  if (typeof DecompressionStream !== 'function') {
-    throw new Error('DecompressionStream("gzip") is unavailable in this browser runtime');
-  }
-  const copy = new Uint8Array(gzBytes.byteLength);
-  copy.set(gzBytes);
-  const stream = new Blob([copy]).stream().pipeThrough(new DecompressionStream('gzip'));
-  return new Response(stream).arrayBuffer();
-}
-
 function unpackVadPosteriorChunkLe(packed: Uint8Array): VadPosteriorTrack {
   if (packed.byteLength < 16) {
     return {
@@ -144,11 +84,6 @@ function unpackVadPosteriorChunkLe(packed: Uint8Array): VadPosteriorTrack {
     pStopCl: packed.subarray(o3, o4)
   };
 }
-
-// Optional Phase 0+1 WASM exports resolved dynamically from namespace so TypeScript compiles
-// cleanly both before and after `npm run build:wasm` regenerates `tg_wasm.d.ts`.
-type DynamicWasmExports = Record<string, ((...args: unknown[]) => unknown) | undefined>;
-const dynWasm = tgWasmModule as unknown as DynamicWasmExports;
 
 function unpackRgba(packed: Uint8Array): SpectrogramRgbaResult {
   if (packed.length < 8) {
@@ -692,11 +627,59 @@ function warnDesktopOnly(method: string, detail?: string): void {
   );
 }
 
+function resolveWasmUrlForWorker(url: string): string {
+  if (url.startsWith('data:') || url.startsWith('blob:') || /^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(url)) {
+    return url;
+  }
+  if (typeof location !== 'undefined' && typeof location.href === 'string' && location.href) {
+    try {
+      return new URL(url, location.href).href;
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
+
+export interface WebWasmBridgeOptions {
+  /** Optional custom worker factory (primarily for unit tests). */
+  createWorker?: () => Worker | Promise<Worker>;
+  /** Force direct in-thread WASM execution instead of spawning a Web Worker. */
+  disableWorker?: boolean;
+}
+
 export class WebWasmBridge implements PlatformBridge {
   readonly kind = 'wasm' as const;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private hooksRegistered = false;
+  private workerClient: WasmWorkerClient | null = null;
+  private useDirectFallback = false;
+  private initGeneration = 0;
+  private readonly options: WebWasmBridgeOptions;
+
+  constructor(options: WebWasmBridgeOptions = {}) {
+    this.options = options;
+  }
+
+  get executionMode(): 'worker' | 'direct' {
+    return this.workerClient && this.workerClient.isAlive ? 'worker' : 'direct';
+  }
+
+  get pendingRpcCount(): number {
+    return this.workerClient?.pendingCount ?? 0;
+  }
+
+  dispose(): void {
+    this.initGeneration += 1;
+    if (this.workerClient) {
+      const client = this.workerClient;
+      this.workerClient = null;
+      client.dispose();
+    }
+    this.initialized = false;
+    this.initPromise = null;
+  }
 
   async init(): Promise<void> {
     if (this.initialized) return;
@@ -710,42 +693,89 @@ export class WebWasmBridge implements PlatformBridge {
     return this.initPromise;
   }
 
+  private async spawnWorkerIfAvailable(): Promise<Worker | null> {
+    if (this.options.disableWorker || this.useDirectFallback) {
+      return null;
+    }
+    if (!this.options.createWorker && typeof Worker === 'undefined') {
+      this.useDirectFallback = true;
+      return null;
+    }
+    try {
+      if (this.options.createWorker) {
+        return await this.options.createWorker();
+      }
+      const mod = await import('./wasmWorker?worker&inline');
+      return new mod.default();
+    } catch (err) {
+      if (import.meta.env?.DEV) {
+        console.warn(
+          '[WebWasmBridge] Web Worker creation failed; falling back to direct in-thread WASM.',
+          err
+        );
+      }
+      this.useDirectFallback = true;
+      return null;
+    }
+  }
+
   private async doInit(): Promise<void> {
-    if (wasmUrl.startsWith('data:')) {
-      // Single-file offline HTML mode (supports gzip+base64 via native DecompressionStream('gzip')
-      // as well as plain uncompressed data URIs under file:// with zero CORS issues)
-      const decodedBytes = decodeDataUrlToBytes(wasmUrl);
-      const isGzipped =
-        wasmUrl.startsWith('data:application/wasm+gzip;base64,') ||
-        (decodedBytes.byteLength >= 2 && decodedBytes[0] === 0x1f && decodedBytes[1] === 0x8b);
-      const rawBuf = isGzipped
-        ? await gunzipBytesNative(decodedBytes)
-        : decodedBytes.buffer.slice(
-            decodedBytes.byteOffset,
-            decodedBytes.byteOffset + decodedBytes.byteLength
-          );
-      const mod =
-        typeof WebAssembly.compile === 'function'
-          ? await WebAssembly.compile(rawBuf as ArrayBuffer)
-          : new Uint8Array(rawBuf);
-      initSync({ module: mod });
-    } else {
-      const fetchWasmBytes = async (): Promise<Uint8Array> => {
-        const resp = await fetch(wasmUrl);
-        if (!resp.ok) {
-          throw new Error(
-            `Failed to fetch WASM module: HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`
+    const gen = this.initGeneration;
+    const worker = await this.spawnWorkerIfAvailable();
+    if (gen !== this.initGeneration) {
+      if (worker) {
+        try {
+          worker.terminate();
+        } catch {
+          // Ignore terminate errors during disposed init
+        }
+      }
+      return;
+    }
+
+    if (worker) {
+      const client = new WasmWorkerClient(worker, {
+        onCrash: () => {
+          if (this.workerClient === client) {
+            this.workerClient = null;
+            this.initialized = false;
+            this.initPromise = null;
+          }
+        }
+      });
+      this.workerClient = client;
+      try {
+        await client.call<void>('init', [resolveWasmUrlForWorker(wasmUrl)]);
+      } catch (err) {
+        client.dispose();
+        if (this.workerClient === client) {
+          this.workerClient = null;
+        }
+        if (gen !== this.initGeneration) {
+          return;
+        }
+        if (import.meta.env?.DEV) {
+          console.warn(
+            '[WebWasmBridge] Web Worker init RPC failed; falling back to direct in-thread WASM.',
+            err
           );
         }
-        return new Uint8Array(await resp.arrayBuffer());
-      };
-
-      const mod =
-        typeof WebAssembly.compileStreaming === 'function'
-          ? await WebAssembly.compileStreaming(fetch(wasmUrl)).catch(() => fetchWasmBytes())
-          : await fetchWasmBytes();
-      initSync({ module: mod });
+        this.useDirectFallback = true;
+        await initWasmRuntime(wasmUrl);
+      }
+    } else {
+      await initWasmRuntime(wasmUrl);
     }
+
+    if (gen !== this.initGeneration) {
+      if (this.workerClient) {
+        const client = this.workerClient;
+        this.workerClient = null;
+        client.dispose();
+      }
+      return;
+    }
+
     this.initialized = true;
     if (!this.hooksRegistered) {
       this.hooksRegistered = true;
@@ -767,15 +797,27 @@ export class WebWasmBridge implements PlatformBridge {
     }
   }
 
-  async getEngineInfo(): Promise<EngineInfo> {
+  private async invoke<T>(
+    method: WasmRpcMethod,
+    args: unknown[] = [],
+    transfer?: Transferable[]
+  ): Promise<T> {
     await this.init();
-    return JSON.parse(engine_info_json()) as EngineInfo;
+    if (this.workerClient && this.workerClient.isAlive) {
+      return this.workerClient.call<T>(method, args, transfer);
+    }
+    await initWasmRuntime(wasmUrl);
+    const out = await executeWasmRpc(method, args);
+    return out.result as T;
+  }
+
+  async getEngineInfo(): Promise<EngineInfo> {
+    return this.invoke<EngineInfo>('engineInfo');
   }
 
   async parsePraatFile(bytes: Uint8Array, filename: string): Promise<ParsedDocument> {
-    await this.init();
     const decoded = decodePraatBytesForWeb(bytes);
-    return JSON.parse(parse_praat_to_json(decoded.bytes, filename)) as ParsedDocument;
+    return this.invoke<ParsedDocument>('parsePraat', [decoded.bytes, filename]);
   }
 
   async parsePraatFileWithRecovery(
@@ -783,18 +825,15 @@ export class WebWasmBridge implements PlatformBridge {
     filename?: string,
     options?: ParseOptions
   ): Promise<ParseOutcome> {
-    await this.init();
     const decoded = decodePraatBytesForWeb(bytes, options?.forcedEncoding);
     const effectiveOptions: ParseOptions = decoded.overrideWasmForcedEncoding
       ? { ...(options ?? {}), forcedEncoding: 'utf-8' }
       : (options ?? {});
-    const outcome = JSON.parse(
-      parse_praat_with_recovery_json(
-        decoded.bytes,
-        filename ?? undefined,
-        JSON.stringify(effectiveOptions)
-      )
-    ) as ParseOutcome;
+    const outcome = await this.invoke<ParseOutcome>('parsePraatWithRecovery', [
+      decoded.bytes,
+      filename ?? undefined,
+      JSON.stringify(effectiveOptions)
+    ]);
 
     if (decoded.transcoded) {
       outcome.detectedEncoding = decoded.detectedEncoding ?? outcome.detectedEncoding;
@@ -821,33 +860,32 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   async parseTextGrid(bytes: Uint8Array): Promise<TextGrid> {
-    await this.init();
     const decoded = decodePraatBytesForWeb(bytes);
-    return JSON.parse(parse_textgrid_to_json(decoded.bytes)) as TextGrid;
+    return this.invoke<TextGrid>('parseTextGrid', [decoded.bytes]);
   }
 
   async serializeTextGrid(tg: TextGrid, format: TextGridFormat): Promise<Uint8Array> {
-    await this.init();
-    return serialize_textgrid_from_json(JSON.stringify(tg), format);
+    const buf = await this.invoke<ArrayBuffer>('serializeTextGrid', [JSON.stringify(tg), format]);
+    return new Uint8Array(buf);
   }
 
   async serializeCollection(items: CollectionItem[], format: CollectionFormat): Promise<Uint8Array> {
-    await this.init();
-    return serialize_collection_from_json(JSON.stringify(items), format);
+    const buf = await this.invoke<ArrayBuffer>('serializeCollection', [
+      JSON.stringify(items),
+      format
+    ]);
+    return new Uint8Array(buf);
   }
 
   async sliceTextGrid(tg: TextGrid, opts: SliceOptions): Promise<TextGrid> {
-    await this.init();
-    return JSON.parse(slice_textgrid_json(JSON.stringify(tg), JSON.stringify(opts))) as TextGrid;
+    return this.invoke<TextGrid>('sliceTextGrid', [JSON.stringify(tg), JSON.stringify(opts)]);
   }
 
   async scanDiagnostics(tg: TextGrid): Promise<TierDiagnostics[]> {
-    await this.init();
-    return JSON.parse(scan_diagnostics_json(JSON.stringify(tg))) as TierDiagnostics[];
+    return this.invoke<TierDiagnostics[]>('scanDiagnostics', [JSON.stringify(tg)]);
   }
 
   async buildZipStore(entries: ZipEntryInput[]): Promise<Uint8Array> {
-    await this.init();
     const names = entries.map((e) => e.name);
     const lengths = new Uint32Array(entries.length);
     let total = 0;
@@ -861,56 +899,50 @@ export class WebWasmBridge implements PlatformBridge {
       flat.set(e.data, off);
       off += e.data.length;
     }
-    return build_zip_store_packed(JSON.stringify(names), lengths, flat);
+    // `lengths` and `flat` are newly allocated here and not held by callers, so transferring
+    // them to the worker avoids a redundant copy without detaching any caller-owned buffers.
+    const buf = await this.invoke<ArrayBuffer>(
+      'buildZipStore',
+      [JSON.stringify(names), lengths, flat],
+      [lengths.buffer, flat.buffer]
+    );
+    return new Uint8Array(buf);
   }
 
   async decodePraatTrigraphs(input: string): Promise<IpaConvertResult> {
-    await this.init();
-    return JSON.parse(decode_praat_trigraphs_json(input)) as IpaConvertResult;
+    return this.invoke<IpaConvertResult>('decodePraatTrigraphs', [input]);
   }
 
   async encodePraatTrigraphs(input: string): Promise<IpaConvertResult> {
-    await this.init();
-    return JSON.parse(encode_praat_trigraphs_json(input)) as IpaConvertResult;
+    return this.invoke<IpaConvertResult>('encodePraatTrigraphs', [input]);
   }
 
   async hasPraatTrigraphs(input: string): Promise<boolean> {
-    await this.init();
-    return has_praat_trigraphs(input);
+    return this.invoke<boolean>('hasPraatTrigraphs', [input]);
   }
 
   async getYunlongCandidates(buffer: string): Promise<IpaCandidate[]> {
-    await this.init();
-    return JSON.parse(get_yunlong_candidates_json(buffer)) as IpaCandidate[];
+    return this.invoke<IpaCandidate[]>('getYunlongCandidates', [buffer]);
   }
 
   async stepYunlongChar(buffer: string, ch: string): Promise<YunlongStepResult> {
-    await this.init();
-    return JSON.parse(step_yunlong_char_json(buffer, ch)) as YunlongStepResult;
+    return this.invoke<YunlongStepResult>('stepYunlongChar', [buffer, ch]);
   }
 
   async getPraatMatches(firstChar?: string): Promise<PraatMatch[]> {
-    await this.init();
-    return JSON.parse(get_praat_matches_json(firstChar ?? '')) as PraatMatch[];
+    return this.invoke<PraatMatch[]>('getPraatMatches', [firstChar ?? '']);
   }
 
   async lookupIpaSymbol(sym: string): Promise<IpaSymbolInfo> {
-    await this.init();
-    return JSON.parse(lookup_ipa_symbol_json(sym)) as IpaSymbolInfo;
+    return this.invoke<IpaSymbolInfo>('lookupIpaSymbol', [sym]);
   }
 
   async summarizeAudio(samples: Float32Array, sampleRate: number): Promise<AudioSummary> {
-    await this.init();
-    return JSON.parse(summarize_audio_json(samples, Math.round(sampleRate))) as AudioSummary;
+    return this.invoke<AudioSummary>('summarizeAudio', [samples, Math.round(sampleRate)]);
   }
 
   async summarizeAudioSession(sessionId: number): Promise<AudioSummary> {
-    await this.init();
-    const fn = dynWasm['summarize_audio_session_json'];
-    if (typeof fn === 'function') {
-      return JSON.parse(fn(sessionId) as string) as AudioSummary;
-    }
-    throw new Error('summarize_audio_session_json is not exported by current WASM build');
+    return this.invoke<AudioSummary>('summarizeAudioSession', [sessionId]);
   }
 
   async loadPcmSession(
@@ -918,10 +950,11 @@ export class WebWasmBridge implements PlatformBridge {
     sampleRate: number,
     offset: number
   ): Promise<AudioAnalysisSummary> {
-    await this.init();
-    return JSON.parse(
-      load_pcm_session_json(samples, Math.round(sampleRate), offset)
-    ) as AudioAnalysisSummary;
+    return this.invoke<AudioAnalysisSummary>('loadPcmSession', [
+      samples,
+      Math.round(sampleRate),
+      offset
+    ]);
   }
 
   async loadPcmSessionLazy(
@@ -929,26 +962,19 @@ export class WebWasmBridge implements PlatformBridge {
     sampleRate: number,
     offset: number
   ): Promise<AudioAnalysisSummary> {
-    await this.init();
-    const fn = dynWasm['load_pcm_session_lazy_json'];
-    if (typeof fn === 'function') {
-      return JSON.parse(fn(samples, Math.round(sampleRate), offset) as string) as AudioAnalysisSummary;
-    }
-    return this.loadPcmSession(samples, sampleRate, offset);
+    return this.invoke<AudioAnalysisSummary>('loadPcmSessionLazy', [
+      samples,
+      Math.round(sampleRate),
+      offset
+    ]);
   }
 
   async loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
-    await this.init();
-    return JSON.parse(load_wav_session_json(bytes, offset)) as AudioAnalysisSummary;
+    return this.invoke<AudioAnalysisSummary>('loadWavSession', [bytes, offset]);
   }
 
   async loadWavSessionLazy(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
-    await this.init();
-    const fn = dynWasm['load_wav_session_lazy_json'];
-    if (typeof fn === 'function') {
-      return JSON.parse(fn(bytes, offset) as string) as AudioAnalysisSummary;
-    }
-    return this.loadWavSession(bytes, offset);
+    return this.invoke<AudioAnalysisSummary>('loadWavSessionLazy', [bytes, offset]);
   }
 
   /**
@@ -966,22 +992,15 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   async computeSessionAcoustics(sessionId: number): Promise<AudioAnalysisSummary> {
-    await this.init();
-    const fn = dynWasm['compute_session_acoustics_json'];
-    if (typeof fn === 'function') {
-      return JSON.parse(fn(sessionId) as string) as AudioAnalysisSummary;
-    }
-    throw new Error('compute_session_acoustics_json is not exported by current WASM build');
+    return this.invoke<AudioAnalysisSummary>('computeSessionAcoustics', [sessionId]);
   }
 
   async removeAudioSession(sessionId: number): Promise<void> {
-    await this.init();
-    remove_audio_session(sessionId);
+    await this.invoke<void>('removeAudioSession', [sessionId]);
   }
 
   async clearAudioSession(): Promise<void> {
-    await this.init();
-    clear_audio_session();
+    await this.invoke<void>('clearAudioSession');
   }
 
   async renderSpectrogramRgba(
@@ -995,8 +1014,7 @@ export class WebWasmBridge implements PlatformBridge {
     dynRange: number,
     paletteKey: string
   ): Promise<SpectrogramRgbaResult> {
-    await this.init();
-    const packed = render_spectrogram_rgba_packed(
+    const packedBuf = await this.invoke<ArrayBuffer>('renderSpectrogramRgba', [
       sessionId,
       JSON.stringify(segs),
       bandOriginX,
@@ -1006,8 +1024,8 @@ export class WebWasmBridge implements PlatformBridge {
       scale,
       dynRange,
       paletteKey
-    );
-    return unpackRgba(packed);
+    ]);
+    return unpackRgba(new Uint8Array(packedBuf));
   }
 
   async computeBandContours(
@@ -1024,23 +1042,20 @@ export class WebWasmBridge implements PlatformBridge {
     levels: number,
     paletteKey: string
   ): Promise<ContourPath[]> {
-    await this.init();
-    return JSON.parse(
-      compute_band_contours_json(
-        sessionId,
-        JSON.stringify(segs),
-        bandOriginX,
-        bandContentW,
-        maxFreq,
-        cols,
-        rows,
-        dynRange,
-        smooth,
-        JSON.stringify(box),
-        levels,
-        paletteKey
-      )
-    ) as ContourPath[];
+    return this.invoke<ContourPath[]>('computeBandContours', [
+      sessionId,
+      JSON.stringify(segs),
+      bandOriginX,
+      bandContentW,
+      maxFreq,
+      cols,
+      rows,
+      dynRange,
+      smooth,
+      JSON.stringify(box),
+      levels,
+      paletteKey
+    ]);
   }
 
   async computeWaveformPath(
@@ -1049,43 +1064,39 @@ export class WebWasmBridge implements PlatformBridge {
     y: number,
     h: number
   ): Promise<string> {
-    await this.init();
-    return compute_waveform_path(sessionId, JSON.stringify(segs), y, h);
+    return this.invoke<string>('computeWaveformPath', [sessionId, JSON.stringify(segs), y, h]);
   }
 
   async findZeroCrossing(sessionId: number, t: number, maxWindowSec: number): Promise<number> {
-    await this.init();
-    return find_zero_crossing(sessionId, t, maxWindowSec);
+    return this.invoke<number>('findZeroCrossing', [sessionId, t, maxWindowSec]);
   }
 
   async alignSplitBoundaries(
     samples: Float32Array,
     params: AcousticSplitParams
   ): Promise<AcousticSplitResult> {
-    await this.init();
     const normalizedParams: AcousticSplitParams = {
       ...params,
       sampleRate: Math.round(params.sampleRate)
     };
-    return JSON.parse(
-      align_split_boundaries_json(samples, JSON.stringify(normalizedParams))
-    ) as AcousticSplitResult;
+    return this.invoke<AcousticSplitResult>('alignSplitBoundaries', [
+      samples,
+      JSON.stringify(normalizedParams)
+    ]);
   }
 
   async alignSplitBoundariesSession(
     sessionId: number,
     params: AcousticSplitParams
   ): Promise<AcousticSplitResult> {
-    await this.init();
-    const fn = dynWasm['align_split_boundaries_session_json'];
-    if (typeof fn !== 'function') {
-      throw new Error('align_split_boundaries_session_json is not exported by current WASM build');
-    }
     const normalizedParams: AcousticSplitParams = {
       ...params,
       sampleRate: Math.round(params.sampleRate)
     };
-    return JSON.parse(fn(sessionId, JSON.stringify(normalizedParams)) as string) as AcousticSplitResult;
+    return this.invoke<AcousticSplitResult>('alignSplitBoundariesSession', [
+      sessionId,
+      JSON.stringify(normalizedParams)
+    ]);
   }
 
   async detectSpeechSegmentsNn(
@@ -1093,22 +1104,21 @@ export class WebWasmBridge implements PlatformBridge {
     sampleRate: number,
     params?: VadParams
   ): Promise<VadSegmentResult[]> {
-    await this.init();
-    return JSON.parse(
-      detect_speech_segments_nn_json(samples, Math.round(sampleRate), JSON.stringify(params ?? {}))
-    ) as VadSegmentResult[];
+    return this.invoke<VadSegmentResult[]>('detectSpeechSegmentsNn', [
+      samples,
+      Math.round(sampleRate),
+      JSON.stringify(params ?? {})
+    ]);
   }
 
   async detectSpeechSegmentsNnSession(
     sessionId: number,
     params?: VadParams
   ): Promise<VadSegmentResult[]> {
-    await this.init();
-    const fn = dynWasm['detect_speech_segments_nn_session_json'];
-    if (typeof fn !== 'function') {
-      throw new Error('detect_speech_segments_nn_session_json is not exported by current WASM build');
-    }
-    return JSON.parse(fn(sessionId, JSON.stringify(params ?? {})) as string) as VadSegmentResult[];
+    return this.invoke<VadSegmentResult[]>('detectSpeechSegmentsNnSession', [
+      sessionId,
+      JSON.stringify(params ?? {})
+    ]);
   }
 
   async extractVadPosteriorsChunk(
@@ -1116,29 +1126,21 @@ export class WebWasmBridge implements PlatformBridge {
     startSec: number,
     endSec: number
   ): Promise<VadPosteriorTrack> {
-    await this.init();
-    const packedFn = dynWasm['extract_vad_posteriors_chunk_packed'];
-    if (typeof packedFn === 'function') {
-      const packed = packedFn(sessionId, startSec, endSec) as Uint8Array;
-      return unpackVadPosteriorChunkLe(packed);
+    const res = await this.invoke<PackedVadChunkRpcResult>('extractVadPosteriorsChunk', [
+      sessionId,
+      startSec,
+      endSec
+    ]);
+    if (res.kind === 'packed') {
+      return unpackVadPosteriorChunkLe(new Uint8Array(res.buffer));
     }
-    const raw = JSON.parse(
-      extract_vad_posteriors_chunk_json(sessionId, startSec, endSec)
-    ) as {
-      hopMs: number;
-      originSec: number;
-      numFrames: number;
-      pVad: number[];
-      pObstruent: number[];
-      pStopCl: number[];
-    };
     return {
-      hopMs: raw.hopMs,
-      originSec: raw.originSec,
-      numFrames: raw.numFrames,
-      pVad: Uint8Array.from(raw.pVad),
-      pObstruent: Uint8Array.from(raw.pObstruent),
-      pStopCl: Uint8Array.from(raw.pStopCl)
+      hopMs: res.hopMs,
+      originSec: res.originSec,
+      numFrames: res.numFrames,
+      pVad: new Uint8Array(res.pVad),
+      pObstruent: new Uint8Array(res.pObstruent),
+      pStopCl: new Uint8Array(res.pStopCl)
     };
   }
 
@@ -1147,24 +1149,18 @@ export class WebWasmBridge implements PlatformBridge {
     sampleRate: number,
     originSec = 0
   ): Promise<VadPosteriorTrack> {
-    await this.init();
-    const raw = JSON.parse(
-      extract_vad_posteriors_pcm_json(samples, Math.round(sampleRate), originSec)
-    ) as {
-      hopMs: number;
-      originSec: number;
-      numFrames: number;
-      pVad: number[];
-      pObstruent: number[];
-      pStopCl: number[];
-    };
+    const res = await this.invoke<VadTrackBuffers>('extractVadPosteriorsPcm', [
+      samples,
+      Math.round(sampleRate),
+      originSec
+    ]);
     return {
-      hopMs: raw.hopMs,
-      originSec: raw.originSec,
-      numFrames: raw.numFrames,
-      pVad: Uint8Array.from(raw.pVad),
-      pObstruent: Uint8Array.from(raw.pObstruent),
-      pStopCl: Uint8Array.from(raw.pStopCl)
+      hopMs: res.hopMs,
+      originSec: res.originSec,
+      numFrames: res.numFrames,
+      pVad: new Uint8Array(res.pVad),
+      pObstruent: new Uint8Array(res.pObstruent),
+      pStopCl: new Uint8Array(res.pStopCl)
     };
   }
 
@@ -1175,16 +1171,13 @@ export class WebWasmBridge implements PlatformBridge {
     xmin: number,
     xmax: number
   ): Promise<AcousticSnapPeak[]> {
-    await this.init();
-    return JSON.parse(
-      extract_acoustic_snap_peaks_json(
-        samples,
-        Math.round(sampleRate),
-        samplesOriginSec,
-        xmin,
-        xmax
-      )
-    ) as AcousticSnapPeak[];
+    return this.invoke<AcousticSnapPeak[]>('extractAcousticSnapPeaks', [
+      samples,
+      Math.round(sampleRate),
+      samplesOriginSec,
+      xmin,
+      xmax
+    ]);
   }
 
   async extractAcousticSnapPeaksSession(
@@ -1192,12 +1185,11 @@ export class WebWasmBridge implements PlatformBridge {
     xmin: number,
     xmax: number
   ): Promise<AcousticSnapPeak[]> {
-    await this.init();
-    const fn = dynWasm['extract_acoustic_snap_peaks_session_json'];
-    if (typeof fn !== 'function') {
-      throw new Error('extract_acoustic_snap_peaks_session_json is not exported by current WASM build');
-    }
-    return JSON.parse(fn(sessionId, xmin, xmax) as string) as AcousticSnapPeak[];
+    return this.invoke<AcousticSnapPeak[]>('extractAcousticSnapPeaksSession', [
+      sessionId,
+      xmin,
+      xmax
+    ]);
   }
 
   async snapAcousticBoundary(
@@ -1207,16 +1199,13 @@ export class WebWasmBridge implements PlatformBridge {
     targetTimeSec: number,
     windowSec = 0.045
   ): Promise<AcousticSnapResult> {
-    await this.init();
-    return JSON.parse(
-      snap_acoustic_boundary_json(
-        samples,
-        Math.round(sampleRate),
-        samplesOriginSec,
-        targetTimeSec,
-        windowSec
-      )
-    ) as AcousticSnapResult;
+    return this.invoke<AcousticSnapResult>('snapAcousticBoundary', [
+      samples,
+      Math.round(sampleRate),
+      samplesOriginSec,
+      targetTimeSec,
+      windowSec
+    ]);
   }
 
   async snapAcousticBoundarySession(
@@ -1224,93 +1213,49 @@ export class WebWasmBridge implements PlatformBridge {
     targetTimeSec: number,
     windowSec = 0.045
   ): Promise<AcousticSnapResult> {
-    await this.init();
-    const fn = dynWasm['snap_acoustic_boundary_session_json'];
-    if (typeof fn !== 'function') {
-      throw new Error('snap_acoustic_boundary_session_json is not exported by current WASM build');
-    }
-    return JSON.parse(fn(sessionId, targetTimeSec, windowSec) as string) as AcousticSnapResult;
+    return this.invoke<AcousticSnapResult>('snapAcousticBoundarySession', [
+      sessionId,
+      targetTimeSec,
+      windowSec
+    ]);
   }
 
   async getBuiltinNnWeightsStatus(): Promise<{ segLoaded: boolean; vadLoaded: boolean }> {
-    await this.init();
-    const statusFn = dynWasm['get_builtin_nn_weights_status_json'];
-    if (typeof statusFn === 'function') {
-      const parsed = JSON.parse(statusFn() as string) as {
-        seg2Loaded?: boolean;
-        vad1Loaded?: boolean;
-        segLoaded?: boolean;
-        vadLoaded?: boolean;
-      };
-      return {
-        segLoaded: Boolean(parsed.seg2Loaded ?? parsed.segLoaded),
-        vadLoaded: Boolean(parsed.vad1Loaded ?? parsed.vadLoaded)
-      };
-    }
-    const segFn = dynWasm['has_builtin_seg2_weights'];
-    const vadFn = dynWasm['has_builtin_vad1_weights'];
-    if (typeof segFn === 'function' && typeof vadFn === 'function') {
-      return {
-        segLoaded: Boolean(segFn()),
-        vadLoaded: Boolean(vadFn())
-      };
-    }
-    // Legacy embedded-weights WASM build always has both built-ins loaded
-    return { segLoaded: true, vadLoaded: true };
+    return this.invoke<{ segLoaded: boolean; vadLoaded: boolean }>('getBuiltinNnWeightsStatus');
   }
 
   async saveAndRegisterNnWeights(
     kind: 'seg' | 'vad',
     bytes: Uint8Array
   ): Promise<{ ok: boolean; byteLen: number }> {
-    await this.init();
-    const fnName = kind === 'seg' ? 'register_builtin_seg2_weights' : 'register_builtin_vad1_weights';
-    const fn = dynWasm[fnName];
-    if (typeof fn === 'function') {
-      fn(bytes);
-      return { ok: true, byteLen: bytes.byteLength };
-    }
-    // Fallback to runtime hot-swap API if older WASM build
-    if (kind === 'seg') {
-      const isV3 = bytes.byteLength >= 8 && bytes[4] === 3 && bytes[5] === 0;
-      const meta = await this.setActiveSegModelBytes(isV3 ? 'builtin-seg3' : 'builtin-seg2', bytes);
-      return { ok: true, byteLen: meta.byteLen };
-    }
-    const meta = await this.setActiveVadModelBytes('builtin-vad1', bytes);
-    return { ok: true, byteLen: meta.byteLen };
+    return this.invoke<{ ok: boolean; byteLen: number }>('saveAndRegisterNnWeights', [kind, bytes]);
   }
 
   async setActiveSegModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
-    await this.init();
-    return JSON.parse(set_active_seg_model_bytes(profileId, bytes)) as ModelProfileMeta;
+    return this.invoke<ModelProfileMeta>('setActiveSegModelBytes', [profileId, bytes]);
   }
 
   async setActiveVadModelBytes(profileId: string, bytes: Uint8Array): Promise<ModelProfileMeta> {
-    await this.init();
-    return JSON.parse(set_active_vad_model_bytes(profileId, bytes)) as ModelProfileMeta;
+    return this.invoke<ModelProfileMeta>('setActiveVadModelBytes', [profileId, bytes]);
   }
 
   async resetBuiltinModel(kind: 'seg' | 'vad'): Promise<void> {
-    await this.init();
-    reset_builtin_model(kind);
+    await this.invoke<void>('resetBuiltinModel', [kind]);
   }
 
   async inspectTgnnBytes(bytes: Uint8Array): Promise<ModelProfileMeta> {
-    await this.init();
-    return JSON.parse(inspect_tgnn_bytes(bytes)) as ModelProfileMeta;
+    return this.invoke<ModelProfileMeta>('inspectTgnnBytes', [bytes]);
   }
 
   async getActiveModelsInfo(): Promise<ActiveModelsInfo> {
-    await this.init();
-    return JSON.parse(get_active_models_info()) as ActiveModelsInfo;
+    return this.invoke<ActiveModelsInfo>('getActiveModelsInfo');
   }
 
   async finetuneCreateSession(
     kind: 'seg' | 'vad',
     config: FinetuneSessionConfig
   ): Promise<number> {
-    await this.init();
-    return finetune_create_session(kind, JSON.stringify(config));
+    return this.invoke<number>('finetuneCreateSession', [kind, JSON.stringify(config)]);
   }
 
   async finetuneAddSamplePcm(
@@ -1321,17 +1266,16 @@ export class WebWasmBridge implements PlatformBridge {
     sylBoundsSec: number[],
     speechSpansSec: Array<[number, number]>
   ): Promise<FinetuneSampleStats> {
-    await this.init();
-    return JSON.parse(
-      finetune_add_sample_pcm(
-        sessionId,
-        pcm,
-        Math.round(sampleRate),
-        Float64Array.from(phoneBoundsSec),
-        Float64Array.from(sylBoundsSec),
-        JSON.stringify(speechSpansSec)
-      )
-    ) as FinetuneSampleStats;
+    const phoneBounds = Float64Array.from(phoneBoundsSec);
+    const sylBounds = Float64Array.from(sylBoundsSec);
+    return this.invoke<FinetuneSampleStats>('finetuneAddSamplePcm', [
+      sessionId,
+      pcm,
+      Math.round(sampleRate),
+      phoneBounds,
+      sylBounds,
+      JSON.stringify(speechSpansSec)
+    ]);
   }
 
   async finetuneAddSampleSession(
@@ -1341,20 +1285,15 @@ export class WebWasmBridge implements PlatformBridge {
     sylBoundsSec: number[],
     speechSpansSec: Array<[number, number]>
   ): Promise<FinetuneSampleStats> {
-    await this.init();
-    const fn = dynWasm['finetune_add_sample_session'];
-    if (typeof fn !== 'function') {
-      throw new Error('finetune_add_sample_session is not exported by current WASM build');
-    }
-    return JSON.parse(
-      fn(
-        finetuneSessionId,
-        audioSessionId,
-        Float64Array.from(phoneBoundsSec),
-        Float64Array.from(sylBoundsSec),
-        JSON.stringify(speechSpansSec)
-      ) as string
-    ) as FinetuneSampleStats;
+    const phoneBounds = Float64Array.from(phoneBoundsSec);
+    const sylBounds = Float64Array.from(sylBoundsSec);
+    return this.invoke<FinetuneSampleStats>('finetuneAddSampleSession', [
+      finetuneSessionId,
+      audioSessionId,
+      phoneBounds,
+      sylBounds,
+      JSON.stringify(speechSpansSec)
+    ]);
   }
 
   /**
@@ -1373,27 +1312,26 @@ export class WebWasmBridge implements PlatformBridge {
   }
 
   async finetunePrepareSession(sessionId: number): Promise<FinetunePrepareSummary> {
-    await this.init();
-    return JSON.parse(finetune_prepare_session(sessionId)) as FinetunePrepareSummary;
+    return this.invoke<FinetunePrepareSummary>('finetunePrepareSession', [sessionId]);
   }
 
   async finetuneStepEpoch(sessionId: number): Promise<FinetuneEpochMetrics> {
-    await this.init();
-    return JSON.parse(finetune_step_epoch(sessionId)) as FinetuneEpochMetrics;
+    return this.invoke<FinetuneEpochMetrics>('finetuneStepEpoch', [sessionId]);
   }
 
   async finetuneFinishSession(
     sessionId: number,
     modelTag: string
   ): Promise<FinetuneOutputResult> {
-    await this.init();
-    const packed = finetune_finish_session(sessionId, modelTag);
-    return unpackFinetuneFinish(packed);
+    const packedBuf = await this.invoke<ArrayBuffer>('finetuneFinishSession', [
+      sessionId,
+      modelTag
+    ]);
+    return unpackFinetuneFinish(new Uint8Array(packedBuf));
   }
 
   async finetuneDropSession(sessionId: number): Promise<void> {
-    await this.init();
-    finetune_drop_session(sessionId);
+    await this.invoke<void>('finetuneDropSession', [sessionId]);
   }
 
   /**

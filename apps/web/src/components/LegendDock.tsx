@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useEditorStore } from '../store/useEditorStore';
+import { useInertCollapse } from './useInertCollapse';
 import type { GlobalScaleMode } from '../layout/computeLayout';
 import {
   WARM_PALETTE,
@@ -110,6 +111,9 @@ export const LegendDock: React.FC = () => {
   const selection = useEditorStore((s) => s.selection);
 
   const [hoverKey, setHoverKey] = useState<string | null>(null);
+  const { ref: dockRef, collapseProps, collapseClassName } = useInertCollapse<HTMLElement>({
+    open: legendOpen
+  });
 
   useEffect(() => {
     if (!legendOpen) {
@@ -151,10 +155,11 @@ export const LegendDock: React.FC = () => {
 
   return (
     <section
+      ref={dockRef}
       id="legend-dock"
-      className={`legend-dock ${legendOpen ? 'visible' : ''}`}
+      className={`legend-dock ${collapseClassName} ${legendOpen ? 'visible' : ''}`}
       aria-label="读图图例"
-      aria-hidden={!legendOpen}
+      {...collapseProps}
     >
       <div className="legend-dock-inner">
         <div className="legend-dock-struct">
@@ -190,7 +195,7 @@ export const LegendDock: React.FC = () => {
               key={item.key}
               className={`legend-pill ${hoverKey === item.key ? 'is-hover' : ''}`}
               role="listitem"
-              tabIndex={legendOpen ? 0 : -1}
+              tabIndex={0}
               title={`悬停高亮画布中的「${item.label}」`}
               onMouseEnter={() => setHoverKey(item.key)}
               onFocus={() => setHoverKey(item.key)}

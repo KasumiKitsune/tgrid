@@ -261,7 +261,7 @@ button {
 .segmented {
   display: inline-flex;
   flex-wrap: wrap;
-  border: 1px solid var(--rule-strong);
+  border: 1px solid var(--rule-control);
   background: var(--bg-subtle);
 }
 
@@ -269,7 +269,7 @@ button {
   appearance: none;
   background: transparent;
   border: none;
-  border-right: 1px solid var(--rule);
+  border-right: 1px solid var(--rule-control);
   padding: 7px 14px;
   font-size: var(--text-sm);
   font-weight: 500;
