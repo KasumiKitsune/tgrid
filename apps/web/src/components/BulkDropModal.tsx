@@ -371,7 +371,7 @@ export const BulkDropModal: React.FC<BulkDropModalProps> = ({
           )}
         </div>
 
-        <div className="bulk-drop-foot">
+        <div className="modal-foot">
           <button type="button" disabled={busy} onClick={onCancel}>
             取消
           </button>

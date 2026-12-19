@@ -629,23 +629,10 @@
 }
 
 .prefs-head {
-  height: 46px;
-  padding: 0 14px;
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--rule);
-  display: flex;
-  align-items: center;
   gap: 12px;
-  flex-shrink: 0;
 }
 
 .prefs-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--ink);
   white-space: nowrap;
   flex-shrink: 0;
 }

@@ -864,6 +864,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             type="button"
             className="icon-btn compact"
             title="关闭 (Esc)"
+            aria-label="关闭"
             onClick={() => setOpen(false)}
           >
             <CloseIcon />
@@ -1865,7 +1866,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
           </div>
         </div>
 
-        <div className="export-modal-foot">
+        <div className="modal-foot">
           <span className="export-foot-note">
             {busyAction === 'download'
               ? '正在生成出版级成图…'
