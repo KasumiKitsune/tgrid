@@ -8,16 +8,20 @@ export interface CompiledIconEntry {
 }
 
 export const ICON_NAMES = [
-  "ChevronIcon",
-  "CloseIcon",
   "addIntervalTier",
   "addPointTier",
+  "arrow-left",
+  "arrow-right",
   "autoPlay",
   "autoSplit",
   "brand-logo",
+  "bw-print-hatch",
   "check",
+  "chevron",
   "clear",
+  "close",
   "codeDiff",
+  "collapse",
   "convertPraat",
   "convertUnicode",
   "copy",
@@ -36,9 +40,11 @@ export const ICON_NAMES = [
   "derivePointTier",
   "dockBottom",
   "down",
+  "drag-grip",
   "duplicateTier",
   "edit",
   "encodingCharset",
+  "expand",
   "export",
   "exportPdf",
   "exportPng",
@@ -64,10 +70,13 @@ export const ICON_NAMES = [
   "loop",
   "mergeLeft",
   "mergeRight",
+  "more-dots",
   "navHorizontal",
   "navVertical",
   "nextEmpty",
   "normalize",
+  "nudge-left",
+  "nudge-right",
   "nudgeBoundary",
   "nudgeFine",
   "nudgeShared",
@@ -100,9 +109,11 @@ export const ICON_NAMES = [
   "shortcuts",
   "showTier",
   "sidebarToggle",
+  "sort-vertical",
   "split",
   "splitAllTiers",
   "splitEqual",
+  "status-dot",
   "statusPending",
   "statusRetake",
   "stepper-minus",
@@ -132,19 +143,32 @@ export const ICON_NAMES = [
   "zoomReset"
 ] as const;
 
-export type IconName = (typeof ICON_NAMES)[number];
+export type CanonicalIconName = (typeof ICON_NAMES)[number];
 
-export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
-  "ChevronIcon": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"chevron\" d=\"M3.5 6 L8 10.5 L12.5 6\" /></g>"},
-  "CloseIcon": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"close-group\"><path class=\"close-line\" d=\"M4.2 4.2 L11.8 11.8\" /><path class=\"close-line\" d=\"M11.8 4.2 L4.2 11.8\" /></g></g>"},
+export const ICON_ALIASES = {
+  "ChevronIcon": "chevron",
+  "CloseIcon": "close"
+} as const satisfies Record<string, CanonicalIconName>;
+
+export type IconAliasName = keyof typeof ICON_ALIASES;
+
+export type IconName = CanonicalIconName | IconAliasName;
+
+const CANONICAL_ICON_REGISTRY: Record<CanonicalIconName, CompiledIconEntry> = {
   "addIntervalTier": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"it-root\"><rect class=\"it-frame\" x=\"2.2\" y=\"4.2\" width=\"11.6\" height=\"7.6\" rx=\"1.6\" /><path class=\"it-divider\" d=\"M8 4.2 V11.8\" /></g></g>"},
   "addPointTier": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"pt-root\"><path class=\"pt-axis ax-l\" d=\"M2 8 H5.1\" /><path class=\"pt-axis ax-r\" d=\"M10.9 8 H14\" /><path class=\"pt-diamond\" d=\"M8 5.1 L10.9 8 L8 10.9 L5.1 8 Z\" /></g></g>"},
+  "arrow-left": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"al-arrow\"><path d=\"M13 8 H3.2\" /><path d=\"M7 4.2 L3.1 8 L7 11.8\" /></g></g>"},
+  "arrow-right": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"ar-arrow\"><path d=\"M3 8 H12.8\" /><path d=\"M9 4.2 L12.9 8 L9 11.8\" /></g></g>"},
   "autoPlay": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"ap-root\"><g class=\"ap-ring\"><path d=\"M13.17 10.52 A5.75 5.75 0 1 1 12.53 4.46\" /><path d=\"M12.53 2.31 V4.46 H10.38\" /></g><path class=\"ap-play\" d=\"M6.4 6 Q6.4 5.45 6.87 5.74 L9.98 7.71 Q10.45 8 9.98 8.29 L6.87 10.26 Q6.4 10.55 6.4 10 Z\" /></g></g>"},
   "autoSplit": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"as-root\"><path class=\"as-sil as-sil-l\" d=\"M2.2 5 H3.4\" /><path class=\"as-sil as-sil-r\" d=\"M12.6 5 H13.8\" /><path class=\"as-bar as-b1\" d=\"M5.9 4 V6\" /><path class=\"as-bar as-b2\" d=\"M8 2.8 V7.2\" /><path class=\"as-bar as-b3\" d=\"M10.1 3.7 V6.3\" /><rect class=\"as-seg-fill\" x=\"4.8\" y=\"9.8\" width=\"6.4\" height=\"3.7\" /><rect class=\"as-tier\" x=\"2.1\" y=\"9.8\" width=\"11.8\" height=\"3.7\" rx=\"0.95\" /><path class=\"as-blade as-blade-l\" d=\"M4.8 9 V13.8\" /><path class=\"as-blade as-blade-r\" d=\"M11.2 9 V13.8\" /></g></g>"},
   "brand-logo": {"viewBox":"0 0 512 512","hasIds":false,"body":"<path d=\"M 256 0 C 48 0 0 48 0 256 C 0 464 48 512 256 512 C 464 512 512 464 512 256 C 512 48 464 0 256 0 Z\" fill=\"#ECEAE3\"/><path d=\"M 132 122 H 380 A 18 18 0 0 1 398 140 V 168 A 18 18 0 0 1 380 186 H 288 V 372 A 18 18 0 0 1 270 390 H 242 A 18 18 0 0 1 224 372 V 186 H 132 A 18 18 0 0 1 114 168 V 140 A 18 18 0 0 1 132 122 Z\" fill=\"#18181B\"/><rect x=\"114\" y=\"204\" width=\"92\" height=\"56\" rx=\"14\" fill=\"#2563EB\"/><rect x=\"114\" y=\"278\" width=\"92\" height=\"112\" rx=\"14\" fill=\"#D2CEC2\"/><rect x=\"306\" y=\"204\" width=\"92\" height=\"112\" rx=\"14\" fill=\"#D2CEC2\"/><rect x=\"306\" y=\"334\" width=\"92\" height=\"56\" rx=\"14\" fill=\"#7C3AED\"/>"},
+  "bw-print-hatch": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"bwh-frame\" x=\"2\" y=\"2\" width=\"12\" height=\"12\" rx=\"1\" /><g class=\"bwh-lines\"><line x1=\"2\" y1=\"6.8\" x2=\"6.8\" y2=\"2\" /><line x1=\"2\" y1=\"11.6\" x2=\"11.6\" y2=\"2\" /><line x1=\"4.4\" y1=\"14\" x2=\"14\" y2=\"4.4\" /><line x1=\"9.2\" y1=\"14\" x2=\"14\" y2=\"9.2\" /></g></g>"},
   "check": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"chk-root\"><circle class=\"chk-ring\" cx=\"8\" cy=\"8\" r=\"5.8\" /><path class=\"chk-mark\" d=\"M5.3 8.1 L7.15 9.95 L10.85 6.05\" /></g></g>"},
+  "chevron": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"chevron\" d=\"M3.5 6 L8 10.5 L12.5 6\" /></g>"},
   "clear": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"clr-root\"><path class=\"trace-line\" d=\"M7.2 12.6 H13.8\" /><g class=\"eraser-group\"><path class=\"eraser-grip\" d=\"M5 6.9 L8.2 3.7 C8.55 3.35 9.12 3.35 9.47 3.7 L12.1 6.33 C12.45 6.68 12.45 7.25 12.1 7.6 L8.8 10.9 Z\" /><path class=\"eraser-stroke\" d=\"M5.1 12.6 L2.55 10.05 C2.15 9.65 2.15 9 2.55 8.6 L8.15 3 C8.55 2.6 9.2 2.6 9.6 3 L12.35 5.75 C12.75 6.15 12.75 6.8 12.35 7.2 L7.1 12.6 Z\" /><path class=\"eraser-stroke\" d=\"M5 6.7 L8.9 10.6\" /></g></g></g>"},
+  "close": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"close-group\"><path class=\"close-line\" d=\"M4.2 4.2 L11.8 11.8\" /><path class=\"close-line\" d=\"M11.8 4.2 L4.2 11.8\" /></g></g>"},
   "codeDiff": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"cd-root\"><rect class=\"cd-frame\" x=\"2.1\" y=\"2.2\" width=\"11.8\" height=\"11.6\" rx=\"1.4\" /><path class=\"cd-sep\" d=\"M2.6 8 H13.4\" /><g class=\"cd-del\"><path d=\"M4.3 5.1 H6.3\" /><path d=\"M8.1 5.1 H11.7\" /></g><g class=\"cd-add\"><path d=\"M4.3 10.9 H6.3 M5.3 9.9 V11.9\" /><path d=\"M8.1 10.9 H11.7\" /></g></g></g>"},
+  "collapse": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"collapse-line\" d=\"M4 8 H12\" /></g>"},
   "convertPraat": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"cp-press\"><g class=\"cp-ring\"><path d=\"M3.1 4.2 A6.2 6.2 0 0 1 12.9 4.2\" /><path d=\"M11.1 4 L12.9 4.2 L12.8 2.3\" /><path d=\"M12.9 11.8 A6.2 6.2 0 0 1 3.1 11.8\" /><path d=\"M4.9 12 L3.1 11.8 L3.2 13.7\" /></g><g class=\"cp-glyph\"><path d=\"M4.65 5.45 L6.45 10.55\" /><path d=\"M8.55 6.95 L11.35 10.45\" /><path d=\"M11.35 6.95 L8.55 10.45\" /></g></g></g>"},
   "convertUnicode": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"cu-press\"><g class=\"cu-ring\"><path d=\"M3.1 4.2 A6.2 6.2 0 0 1 12.9 4.2\" /><path d=\"M11.1 4 L12.9 4.2 L12.8 2.3\" /><path d=\"M12.9 11.8 A6.2 6.2 0 0 1 3.1 11.8\" /><path d=\"M4.9 12 L3.1 11.8 L3.2 13.7\" /></g><path class=\"cu-glyph\" d=\"M5.8 5.5 V8.5 C5.8 9.65 6.75 10.5 8 10.5 C9.25 10.5 10.2 9.65 10.2 8.5 V5.5\" /></g></g>"},
   "copy": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"copy-root\"><path class=\"sheet-back\" d=\"M5.6 10.4 H3.8 C2.92 10.4 2.2 9.68 2.2 8.8 V3.8 C2.2 2.92 2.92 2.2 3.8 2.2 H8.8 C9.68 2.2 10.4 2.92 10.4 3.8 V5.6\" /><rect class=\"sheet-front\" x=\"5.6\" y=\"5.6\" width=\"8.2\" height=\"8.2\" rx=\"1.6\" /></g></g>"},
@@ -163,9 +187,11 @@ export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
   "derivePointTier": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"2\" y=\"1.5\" width=\"12\" height=\"3.5\" rx=\"1\" fill=\"currentColor\" /><rect x=\"2\" y=\"1.5\" width=\"12\" height=\"3.5\" rx=\"1\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub tg-derive\" d=\"M6.5 7.25L8 8.75L9.5 7.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub\" d=\"M2 12.75H14\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path class=\"tg-diamond\" d=\"M8 10.5L10.25 12.75L8 15L5.75 12.75Z\" fill=\"currentColor\" /></g>"},
   "dockBottom": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"dbot-root\"><path class=\"base-win\" d=\"M2 7.5 V4.2 C2 3.32 2.72 2.6 3.6 2.6 H12.4 C13.28 2.6 14 3.32 14 4.2 V7.5\" /><rect class=\"dock-tray\" x=\"2\" y=\"9.4\" width=\"12\" height=\"4\" rx=\"1.2\" /></g></g>"},
   "down": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"dn-press\"><g class=\"dn-arrow\"><path d=\"M8 3 V12.8\" /><path d=\"M4.2 9 L8 12.9 L11.8 9\" /></g></g></g>"},
+  "drag-grip": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><circle class=\"grip-dot\" cx=\"5.5\" cy=\"3.5\" r=\"1.25\" /><circle class=\"grip-dot\" cx=\"10.5\" cy=\"3.5\" r=\"1.25\" /><circle class=\"grip-dot\" cx=\"5.5\" cy=\"8\" r=\"1.25\" /><circle class=\"grip-dot\" cx=\"10.5\" cy=\"8\" r=\"1.25\" /><circle class=\"grip-dot\" cx=\"5.5\" cy=\"12.5\" r=\"1.25\" /><circle class=\"grip-dot\" cx=\"10.5\" cy=\"12.5\" r=\"1.25\" /></g>"},
   "duplicateTier": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect x=\"2\" y=\"2\" width=\"12\" height=\"4\" rx=\"1\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path d=\"M6 2V6\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><g class=\"tg-sub tg-clone\"><rect class=\"tg-fill\" x=\"2\" y=\"9.5\" width=\"6.25\" height=\"4\" rx=\"0.75\" fill=\"currentColor\" /><path d=\"M8.25 9.5H3C2.45 9.5 2 9.95 2 10.5V12.5C2 13.05 2.45 13.5 3 13.5H8.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path d=\"M6 9.5V13.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /></g><path class=\"tg-plus\" d=\"M12.5 9.75V13.25M10.75 11.5H14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /></g>"},
   "edit": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"edit-root\"><g class=\"pencil\"><path d=\"M10.45 2.65 C10.92 2.18 11.68 2.18 12.15 2.65 L13.35 3.85 C13.82 4.32 13.82 5.08 13.35 5.55 L6.2 12.7 L2.6 13.4 L3.3 9.8 Z\" /><path d=\"M8.9 4.2 L11.8 7.1\" /></g><path class=\"baseline\" d=\"M9.4 13.4 H13.6\" /></g></g>"},
   "encodingCharset": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"ec-root\"><path class=\"ec-latin\" d=\"M2.3 7.8 L4.45 2.4 L6.6 7.8 M3.1 6.15 H5.8\" /><g class=\"ec-cjk\"><path d=\"M11.15 6.8 V8.1\" /><path d=\"M8.5 8.1 H13.8\" /><path d=\"M12.65 8.1 C12.15 10.55 10.6 12.4 8.55 13.45\" /><path d=\"M9.65 9.4 C10.6 11.15 12.1 12.55 13.75 13.45\" /></g><path class=\"ec-swap\" d=\"M9.4 2.8 H11.6 C12.48 2.8 13.2 3.52 13.2 4.4 V5.4 M12.05 4.35 L13.2 5.5 L14.35 4.35\" /><path class=\"ec-swap\" d=\"M6.4 13.2 H4.4 C3.52 13.2 2.8 12.48 2.8 11.6 V10.6 M1.65 11.65 L2.8 10.5 L3.95 11.65\" /></g></g>"},
+  "expand": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"expand-chev\" d=\"M4.75 10 L8 6.75 L11.25 10\" /></g>"},
   "export": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"export-root\"><g class=\"arrow\"><path d=\"M8 2.4 V9.8\" /><path d=\"M5.2 7.2 L8 10 L10.8 7.2\" /></g><path class=\"tray\" d=\"M2.6 10.6 V12.1 C2.6 12.8 3.2 13.4 3.9 13.4 H12.1 C12.8 13.4 13.4 12.8 13.4 12.1 V10.6\" /></g></g>"},
   "exportPdf": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"epdf-root\"><rect class=\"epdf-band\" x=\"1.35\" y=\"6.65\" width=\"13.3\" height=\"5.1\" rx=\"1.25\" /><g class=\"epdf-top\"><path class=\"epdf-page\" d=\"M2.75 5.3 V3.15 C2.75 2.4 3.35 1.8 4.1 1.8 H10.05 L13.25 5.0 V5.3\" /><path class=\"epdf-fold\" d=\"M10.05 1.8 V4.15 C10.05 4.62 10.43 5.0 10.9 5.0 H13.25\" /></g><path class=\"epdf-bottom\" d=\"M2.75 12.95 C2.75 13.64 3.31 14.2 4.0 14.2 H12.0 C12.69 14.2 13.25 13.64 13.25 12.95\" /><g class=\"epdf-type\"><path d=\"M2.25 10.85 V7.55 H3.75 C4.33 7.55 4.75 7.95 4.75 8.5 C4.75 9.05 4.33 9.45 3.75 9.45 H2.25\" /><path d=\"M6.85 7.55 V10.85 H8.05 C8.98 10.85 9.6 10.15 9.6 9.2 C9.6 8.25 8.98 7.55 8.05 7.55 H6.85 Z\" /><path d=\"M11.7 10.85 V7.55 H13.75 M11.7 9.35 H13.3\" /></g></g></g>"},
   "exportPng": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"epng-root\"><path class=\"epng-tint\" d=\"M3.5 13.7 L9.25 7.95 C9.64 7.56 10.26 7.56 10.65 7.95 L13.9 11.2 V12.15 C13.9 13.01 13.21 13.7 12.35 13.7 Z\" /><rect class=\"epng-frame\" x=\"2.1\" y=\"2.3\" width=\"11.8\" height=\"11.4\" rx=\"1.55\" /><path class=\"epng-peaks\" d=\"M3.5 13.7 L9.25 7.95 C9.64 7.56 10.26 7.56 10.65 7.95 L13.9 11.2\" /><circle class=\"epng-sun\" cx=\"5.5\" cy=\"5.7\" r=\"1.15\" /></g></g>"},
@@ -191,10 +217,13 @@ export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
   "loop": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"loop-press\"><g class=\"loop-spin\"><path class=\"loop-path\" d=\"M2.4 7.4 V6 C2.4 4.78 3.38 3.8 4.6 3.8 H12.6\" /><path class=\"loop-path\" d=\"M10.6 2 L12.7 3.8 L10.6 5.6\" /><path class=\"loop-path\" d=\"M13.6 8.6 V10 C13.6 11.22 12.62 12.2 11.4 12.2 H3.4\" /><path class=\"loop-path\" d=\"M5.4 14 L3.3 12.2 L5.4 10.4\" /></g></g></g>"},
   "mergeLeft": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"ml-root\"><path class=\"slot\" d=\"M6.4 3.4 H3.7 C2.87 3.4 2.2 4.07 2.2 4.9 V11.1 C2.2 11.93 2.87 12.6 3.7 12.6 H6.4\" /><g class=\"arrow\"><path d=\"M13.8 8 H6.2\" /><path d=\"M8.7 5.5 L6.1 8 L8.7 10.5\" /></g></g></g>"},
   "mergeRight": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"mr-root\"><path class=\"slot\" d=\"M9.6 3.4 H12.3 C13.13 3.4 13.8 4.07 13.8 4.9 V11.1 C13.8 11.93 13.13 12.6 12.3 12.6 H9.6\" /><g class=\"arrow\"><path d=\"M2.2 8 H9.8\" /><path d=\"M7.3 5.5 L9.9 8 L7.3 10.5\" /></g></g></g>"},
+  "more-dots": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><circle class=\"more-dot\" cx=\"3.5\" cy=\"8\" r=\"1.25\" /><circle class=\"more-dot\" cx=\"8\" cy=\"8\" r=\"1.25\" /><circle class=\"more-dot\" cx=\"12.5\" cy=\"8\" r=\"1.25\" /></g>"},
   "navHorizontal": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"5.75\" y=\"5.5\" width=\"4.5\" height=\"5\" rx=\"1\" fill=\"currentColor\" /><rect x=\"5.75\" y=\"5.5\" width=\"4.5\" height=\"5\" rx=\"1\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub tg-chev-l\" d=\"M3.5 5.75L1.75 8L3.5 10.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub tg-chev-r\" d=\"M12.5 5.75L14.25 8L12.5 10.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
   "navVertical": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"2.25\" y=\"6\" width=\"11.5\" height=\"4\" rx=\"1.1\" fill=\"currentColor\" /><rect x=\"2.25\" y=\"6\" width=\"11.5\" height=\"4\" rx=\"1.1\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub tg-chev-t\" d=\"M5.75 3.5L8 1.75L10.25 3.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub tg-chev-b\" d=\"M5.75 12.5L8 14.25L10.25 12.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
   "nextEmpty": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"8.75\" y=\"3.5\" width=\"5.5\" height=\"9\" rx=\"1\" fill=\"currentColor\" /><path class=\"tg-jump\" d=\"M1.75 8H6.25M4.25 6L6.25 8L4.25 10\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub\" d=\"M8.75 5.75V4.5C8.75 3.95 9.2 3.5 9.75 3.5H10.25M12.75 3.5H13.25C13.8 3.5 14.25 3.95 14.25 4.5V5.75M14.25 10.25V11.5C14.25 12.05 13.8 12.5 13.25 12.5H12.75M10.25 12.5H9.75C9.2 12.5 8.75 12.05 8.75 11.5V10.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
   "normalize": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"norm-root\"><path class=\"bound\" d=\"M2.2 2.8 V13.2\" /><path class=\"bound\" d=\"M13.8 2.8 V13.2\" /><path class=\"seg s1\" d=\"M4.8 4.5 H9.5\" /><path class=\"seg s2\" d=\"M5.4 8 H10.6\" /><path class=\"seg s3\" d=\"M6.5 11.5 H11.2\" /></g></g>"},
+  "nudge-left": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"nudge-l\" d=\"M9.75 4 L5.75 8 L9.75 12\" /></g>"},
+  "nudge-right": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"nudge-r\" d=\"M6.25 4 L10.25 8 L6.25 12\" /></g>"},
   "nudgeBoundary": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"6.5\" y=\"2.25\" width=\"3\" height=\"11.5\" rx=\"1\" fill=\"currentColor\" /><path d=\"M8 1.75V14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path class=\"tg-sub tg-arr-l\" d=\"M5.5 8H1.75M3.75 5.75L1.75 8L3.75 10.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub tg-arr-r\" d=\"M10.5 8H14.25M12.25 5.75L14.25 8L12.25 10.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
   "nudgeFine": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path d=\"M8 1.75V5.45M8 9.05V14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><circle class=\"tg-node\" cx=\"8\" cy=\"7.25\" r=\"1.8\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub tg-arr-l\" d=\"M3.5 5.5L1.75 7.25L3.5 9\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub tg-arr-r\" d=\"M12.5 5.5L14.25 7.25L12.5 9\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub\" d=\"M2.5 13V14.25M5.25 13V14.25M10.75 13V14.25M13.5 13V14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /></g>"},
   "nudgeShared": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"6.5\" y=\"2\" width=\"3\" height=\"12\" rx=\"1\" fill=\"currentColor\" /><path class=\"tg-sub\" d=\"M2 3H14M2 13H14\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path d=\"M8 1.5V14.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path class=\"tg-sub tg-arr-l\" d=\"M5.5 8H1.75M3.5 6.25L1.75 8L3.5 9.75\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /><path class=\"tg-sub tg-arr-r\" d=\"M10.5 8H14.25M12.5 6.25L14.25 8L12.5 9.75\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
@@ -227,9 +256,11 @@ export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
   "shortcuts": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"sc-root\"><circle class=\"sc-ring\" cx=\"8\" cy=\"8\" r=\"5.8\" /><path class=\"sc-q\" d=\"M6.25 6.35 C6.25 5.35 7.0 4.7 8.05 4.7 C9.05 4.7 9.75 5.3 9.75 6.15 C9.75 6.9 9.25 7.35 8.55 7.75 C8.15 7.98 7.98 8.25 7.98 8.72 V9.05\" /><circle class=\"sc-dot\" cx=\"8\" cy=\"11.2\" r=\"0.85\" /></g></g>"},
   "showTier": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"st-root\"><path class=\"st-lid\" d=\"M1.75 8 C3.3 4.3 5.5 3 8 3 C10.5 3 12.7 4.3 14.25 8 C12.7 11.7 10.5 13 8 13 C5.5 13 3.3 11.7 1.75 8 Z\" /><circle class=\"st-iris\" cx=\"8\" cy=\"8\" r=\"2.4\" /></g></g>"},
   "sidebarToggle": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"tg-pane-fill\" d=\"M10.5 2.5H12.75C13.58 2.5 14.25 3.17 14.25 4V12C14.25 12.83 13.58 13.5 12.75 13.5H10.5V2.5Z\" fill=\"currentColor\" /><rect x=\"1.75\" y=\"2.5\" width=\"12.5\" height=\"11\" rx=\"1.5\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path d=\"M10.5 2.5V13.5\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub tg-chev\" d=\"M5.5 6.25L7.25 8L5.5 9.75\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" /></g>"},
+  "sort-vertical": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"sv-up\"><path d=\"M5.5 12.5 V3.5\" /><path d=\"M3.3 5.7 L5.5 3.5 L7.7 5.7\" /></g><g class=\"sv-down\"><path d=\"M10.5 3.5 V12.5\" /><path d=\"M8.3 10.3 L10.5 12.5 L12.7 10.3\" /></g></g>"},
   "split": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"split-root\"><path class=\"half half-l\" d=\"M5.4 4.3 H3.4 C2.74 4.3 2.2 4.84 2.2 5.5 V10.5 C2.2 11.16 2.74 11.7 3.4 11.7 H5.4\" /><path class=\"half half-r\" d=\"M10.6 4.3 H12.6 C13.26 4.3 13.8 4.84 13.8 5.5 V10.5 C13.8 11.16 13.26 11.7 12.6 11.7 H10.6\" /><path class=\"blade\" d=\"M8 2.2 V13.8\" /></g></g>"},
   "splitAllTiers": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"tg-sub\" d=\"M2 6.25H14M2 9.75H14M2 13.25H14\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><g class=\"tg-drop\"><path d=\"M5.75 1.5H10.25L8 4.25Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"0.75\" stroke-linejoin=\"round\" /><path d=\"M8 3.9V14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /></g></g>"},
   "splitEqual": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><rect class=\"tg-fill\" x=\"6\" y=\"5\" width=\"4\" height=\"6\" fill=\"currentColor\" /><rect x=\"2\" y=\"5\" width=\"12\" height=\"6\" rx=\"1.25\" stroke=\"currentColor\" stroke-width=\"1.5\" /><path class=\"tg-sub\" d=\"M6 5V11M10 5V11\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path class=\"tg-sub tg-cut-top\" d=\"M6 1.75V2.5M10 1.75V2.5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /><path class=\"tg-sub tg-cut-bottom\" d=\"M6 13.5V14.25M10 13.5V14.25\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" /></g>"},
+  "status-dot": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><circle class=\"sd-dot\" cx=\"8\" cy=\"8\" r=\"4\" /></g>"},
   "statusPending": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"sp-root\"><circle class=\"sp-bg\" cx=\"8\" cy=\"8\" r=\"5.8\" /><circle class=\"sp-ring\" cx=\"8\" cy=\"8\" r=\"5.8\" /><circle class=\"sp-dot\" cx=\"8\" cy=\"8\" r=\"1.15\" /></g></g>"},
   "statusRetake": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"sr-root\"><circle class=\"sr-bg\" cx=\"8\" cy=\"8\" r=\"5.6\" /><g class=\"sr-arrow\"><path d=\"M12.94 10.63 A5.6 5.6 0 1 1 12.55 4.75\" /><path d=\"M12.55 2.55 V4.75 H10.35\" /></g><circle class=\"sr-dot\" cx=\"8\" cy=\"8\" r=\"1.7\" /></g></g>"},
   "stepper-minus": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><path class=\"step-m\" d=\"M3.4 8 H12.6\" /></g>"},
@@ -257,4 +288,10 @@ export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
   "zeroCross": {"viewBox":"0 0 16 16","fill":"none","hasIds":true,"body":"<defs><mask id=\"{{ID}}zc-center-mask\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\" fill=\"#ffffff\" /><circle class=\"ring-cut\" cx=\"8\" cy=\"8\" r=\"2.15\" /></mask></defs><g class=\"tgi-press\"><g class=\"zc-root\"><g mask=\"url(#{{ID}}zc-center-mask)\"><path class=\"zero-axis\" d=\"M1.8 8 H14.2\" /><path class=\"sine\" d=\"M2.2 4.8 C4.1 2.2 6.2 4.3 8 8 C9.8 11.7 11.9 13.8 13.8 11.2\" /></g><circle class=\"ring\" cx=\"8\" cy=\"8\" r=\"1.85\" /><circle class=\"lock-core\" cx=\"8\" cy=\"8\" r=\"0.72\" /></g></g>"},
   "zoomIn": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"zi-root\"><path class=\"corner c-tl\" d=\"M2.2 5.2 V3.4 C2.2 2.74 2.74 2.2 3.4 2.2 H5.2\" /><path class=\"corner c-tr\" d=\"M10.8 2.2 H12.6 C13.26 2.2 13.8 2.74 13.8 3.4 V5.2\" /><path class=\"corner c-br\" d=\"M13.8 10.8 V12.6 C13.8 13.26 13.26 13.8 12.6 13.8 H10.8\" /><path class=\"corner c-bl\" d=\"M5.2 13.8 H3.4 C2.74 13.8 2.2 13.26 2.2 12.6 V10.8\" /><path class=\"plus\" d=\"M8 5.6 V10.4 M5.6 8 H10.4\" /></g></g>"},
   "zoomReset": {"viewBox":"0 0 16 16","fill":"none","hasIds":false,"body":"<g class=\"tgi-press\"><g class=\"zr-root\"><path class=\"bound\" d=\"M2.2 3.2 V12.8\" /><path class=\"bound\" d=\"M13.8 3.2 V12.8\" /><path class=\"axis\" d=\"M5 8 H11\" /><path class=\"arr arr-l\" d=\"M6.8 5.9 L4.7 8 L6.8 10.1\" /><path class=\"arr arr-r\" d=\"M9.2 5.9 L11.3 8 L9.2 10.1\" /></g></g>"},
+};
+
+export const ICON_REGISTRY: Record<IconName, CompiledIconEntry> = {
+  ...CANONICAL_ICON_REGISTRY,
+  "ChevronIcon": CANONICAL_ICON_REGISTRY["chevron"],
+  "CloseIcon": CANONICAL_ICON_REGISTRY["close"],
 };

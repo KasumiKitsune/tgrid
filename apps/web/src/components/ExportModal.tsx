@@ -26,7 +26,7 @@ import {
 import { formatPraatDouble } from '../layout/richText';
 import { buildStyleLegendItems } from '../style/resolveStyle';
 import type { StyleLegendItem } from '../style/types';
-import { CloseIcon, UiIcon } from './Icons';
+import { ChevronIcon, CloseIcon, UiIcon } from './Icons';
 import { ModalShell } from './ModalShell';
 import { ScrubNumberInput } from './ScrubNumberInput';
 
@@ -1512,11 +1512,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
             <div className="export-group" style={{ borderBottom: 'none', paddingBottom: 0 }}>
               <button
                 type="button"
-                className="export-adv-toggle"
+                className={`export-adv-toggle${advOpen ? ' is-open' : ''}`}
                 aria-expanded={advOpen}
                 onClick={() => setAdvOpen((v) => !v)}
               >
-                <span>{advOpen ? '▾ 高级声学与排版微调' : '▸ 高级声学与排版微调'}</span>
+                <span className="export-adv-toggle-lead">
+                  <ChevronIcon size={10} />
+                  <span>高级声学与排版微调</span>
+                </span>
               </button>
 
               {advOpen && (

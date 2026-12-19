@@ -690,6 +690,12 @@
 .fb-arch-pop-check.is-on {
   border-color: var(--fb-accent, #2563EB);
   background: var(--fb-accent, #2563EB);
+  --tgi-success: currentColor;
+  --tgi-success-hover: currentColor;
+}
+
+.fb-arch-pop-check .tgi-check .chk-ring {
+  display: none;
 }
 
 /* Time Fine-Tune Popover Card */

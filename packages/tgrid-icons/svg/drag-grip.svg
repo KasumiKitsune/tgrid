@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none">
+  <style>
+    .grip-dot {
+      fill: #374151;
+      transition: fill 0.2s ease;
+    }
+    svg { cursor: grab; overflow: visible; }
+    svg:hover .grip-dot {
+      fill: #111827;
+    }
+  </style>
+
+  <circle class="grip-dot" cx="5.5" cy="3.5" r="1.25" />
+  <circle class="grip-dot" cx="10.5" cy="3.5" r="1.25" />
+  <circle class="grip-dot" cx="5.5" cy="8" r="1.25" />
+  <circle class="grip-dot" cx="10.5" cy="8" r="1.25" />
+  <circle class="grip-dot" cx="5.5" cy="12.5" r="1.25" />
+  <circle class="grip-dot" cx="10.5" cy="12.5" r="1.25" />
+</svg>

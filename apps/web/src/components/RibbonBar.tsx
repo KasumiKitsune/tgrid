@@ -2616,21 +2616,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               onMouseDown={preventBlur}
               onClick={() => setStyleBwPrintMode(!styleDoc.bwPrintMode)}
             >
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.3"
-                aria-hidden="true"
-              >
-                <rect x="2.5" y="2.5" width="15" height="15" />
-                <line x1="2.5" y1="8.5" x2="8.5" y2="2.5" />
-                <line x1="2.5" y1="14.5" x2="14.5" y2="2.5" />
-                <line x1="5.5" y1="17.5" x2="17.5" y2="5.5" />
-                <line x1="11.5" y1="17.5" x2="17.5" y2="11.5" />
-              </svg>
+              <UiIcon name="bw-print-hatch" size={20} />
               <span>黑白底纹</span>
             </button>
 

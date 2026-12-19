@@ -68,7 +68,7 @@ import {
   type QaScanResult
 } from '../../utils/qaDiagnostics';
 import type { SmartSplitCandidate } from '../../utils/smartSplit';
-import { UiIcon } from '../Icons';
+import { CloseIcon, UiIcon } from '../Icons';
 import { IpaImePopover, IpaModePill } from '../IpaImePopover';
 import { ScrubNumberInput } from '../ScrubNumberInput';
 import { ToggleSwitch } from '../ToggleSwitch';
@@ -2509,7 +2509,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                               removeFromMultiSelection({ tierIndex: ti, itemIndex: ii });
                             }}
                           >
-                            ×
+                            <CloseIcon size={10} />
                           </button>
                         </div>
                       );
@@ -3000,7 +3000,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                 }
                 onClick={() => selectSiblingInterval(ii - 1)}
               >
-                <span>←</span>
+                <UiIcon name="arrow-left" size={12} />
                 <span className="insp-neighbor-text">
                   {prevIv ? prevIv.text.trim() || '空白' : '无'}
                 </span>
@@ -3030,7 +3030,7 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
                     · {formatShortDur(nextIv.xmax - nextIv.xmin)}
                   </span>
                 )}
-                <span>→</span>
+                <UiIcon name="arrow-right" size={12} />
               </button>
             </div>
             <div className="sb-hint">

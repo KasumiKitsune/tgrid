@@ -32,14 +32,7 @@ interface TierInlineRenameTarget {
 }
 
 const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
-  <svg width={size} height={size} viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-    <circle cx="4" cy="2.5" r="0.95" />
-    <circle cx="8" cy="2.5" r="0.95" />
-    <circle cx="4" cy="6" r="0.95" />
-    <circle cx="8" cy="6" r="0.95" />
-    <circle cx="4" cy="9.5" r="0.95" />
-    <circle cx="8" cy="9.5" r="0.95" />
-  </svg>
+  <UiIcon name="drag-grip" size={size} />
 );
 
 export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_props, ref) {
