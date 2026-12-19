@@ -192,7 +192,7 @@ function buildSegmentsForRow(
 // Strict Contiguous Praat Tiling Normalization & Span Merging
 // ---------------------------------------------------------------------------
 
-interface PlannedSpan {
+export interface PlannedSpan {
   xmin: number;
   xmax: number;
   segments: Interval[];
@@ -271,77 +271,242 @@ export function normalizeContiguousIntervals(
   return out.filter((iv) => iv.xmax - iv.xmin > MIN_INTERVAL_DUR);
 }
 
-function mergeSpansIntoExistingTier(
+function resolveSpansForOverwrite(sortedSpans: readonly PlannedSpan[]): readonly PlannedSpan[] {
+  let hasOverlap = false;
+  for (let i = 1; i < sortedSpans.length; i++) {
+    if (sortedSpans[i].xmin < sortedSpans[i - 1].xmax - BOUNDARY_EPS) {
+      hasOverlap = true;
+      break;
+    }
+  }
+  if (!hasOverlap) {
+    return sortedSpans;
+  }
+
+  // Merge only overlapping span clusters in order so later spans take precedence
+  const resolved: PlannedSpan[] = [];
+  let i = 0;
+  while (i < sortedSpans.length) {
+    const first = sortedSpans[i];
+    const clusterXmin = first.xmin;
+    let clusterXmax = first.xmax;
+    let j = i + 1;
+    while (j < sortedSpans.length && sortedSpans[j].xmin < clusterXmax - BOUNDARY_EPS) {
+      if (sortedSpans[j].xmax > clusterXmax) {
+        clusterXmax = sortedSpans[j].xmax;
+      }
+      j++;
+    }
+
+    if (j === i + 1) {
+      resolved.push(first);
+    } else {
+      let clusterIntervals = normalizeContiguousIntervals(
+        first.segments.length > 0
+          ? first.segments
+          : [{ xmin: first.xmin, xmax: first.xmax, text: '' }],
+        first.xmin,
+        first.xmax
+      );
+      let currentEnd = first.xmax;
+
+      for (let k = i + 1; k < j; k++) {
+        const span = sortedSpans[k];
+        const nextEnd = Math.max(currentEnd, span.xmax);
+        const next: Interval[] = [];
+        let inserted = false;
+        for (const iv of clusterIntervals) {
+          if (iv.xmax <= span.xmin + BOUNDARY_EPS) {
+            next.push({ ...iv });
+            continue;
+          }
+          if (iv.xmin >= span.xmax - BOUNDARY_EPS) {
+            if (!inserted) {
+              for (const seg of span.segments) next.push({ ...seg });
+              inserted = true;
+            }
+            next.push({ ...iv });
+            continue;
+          }
+          if (iv.xmin < span.xmin - BOUNDARY_EPS) {
+            next.push({ xmin: iv.xmin, xmax: span.xmin, text: iv.text });
+          }
+          if (!inserted) {
+            for (const seg of span.segments) next.push({ ...seg });
+            inserted = true;
+          }
+          if (iv.xmax > span.xmax + BOUNDARY_EPS) {
+            next.push({ xmin: span.xmax, xmax: iv.xmax, text: iv.text });
+          }
+        }
+        if (!inserted) {
+          for (const seg of span.segments) next.push({ ...seg });
+        }
+        clusterIntervals = normalizeContiguousIntervals(next, clusterXmin, nextEnd);
+        currentEnd = nextEnd;
+      }
+
+      resolved.push({
+        xmin: clusterXmin,
+        xmax: clusterXmax,
+        segments: clusterIntervals
+      });
+    }
+    i = j;
+  }
+
+  return resolved;
+}
+
+export function mergeSpansIntoExistingTier(
   existingIntervals: readonly Interval[],
   tierXmin: number,
   tierXmax: number,
   spans: readonly PlannedSpan[],
   fillEmptyOnly: boolean
 ): Interval[] {
-  let current = normalizeContiguousIntervals(existingIntervals, tierXmin, tierXmax);
-  if (spans.length === 0) return current;
+  const current = normalizeContiguousIntervals(existingIntervals, tierXmin, tierXmax);
+  if (current.length === 0 || spans.length === 0) return current;
 
-  const sortedSpans = [...spans].sort((a, b) => a.xmin - b.xmin);
+  const sortedSpans = spans
+    .filter((span) => span.xmax - span.xmin > MIN_INTERVAL_DUR)
+    .sort((a, b) => a.xmin - b.xmin);
+  if (sortedSpans.length === 0) return current;
 
-  for (const span of sortedSpans) {
-    if (span.xmax - span.xmin <= MIN_INTERVAL_DUR) continue;
-    const next: Interval[] = [];
+  const next: Interval[] = [];
 
-    if (!fillEmptyOnly) {
-      let inserted = false;
-      for (const iv of current) {
-        // Completely before span
-        if (iv.xmax <= span.xmin + BOUNDARY_EPS) {
-          next.push({ ...iv });
-          continue;
-        }
-        // Completely after span
-        if (iv.xmin >= span.xmax - BOUNDARY_EPS) {
-          if (!inserted) {
-            for (const seg of span.segments) next.push({ ...seg });
-            inserted = true;
+  if (!fillEmptyOnly) {
+    const resolvedSpans = resolveSpansForOverwrite(sortedSpans);
+    let spanIdx = 0;
+    let spanEmitted = false;
+
+    for (const iv of current) {
+      let remStart = iv.xmin;
+      const remEnd = iv.xmax;
+      let overlapped = false;
+
+      // Flush any spans completely before this interval
+      while (spanIdx < resolvedSpans.length && resolvedSpans[spanIdx].xmax <= remStart + BOUNDARY_EPS) {
+        if (!spanEmitted) {
+          for (const seg of resolvedSpans[spanIdx].segments) {
+            next.push({ ...seg });
           }
-          next.push({ ...iv });
-          continue;
         }
+        spanIdx++;
+        spanEmitted = false;
+      }
+
+      // Sweep all spans overlapping [remStart, remEnd]
+      while (spanIdx < resolvedSpans.length) {
+        const span = resolvedSpans[spanIdx];
+        if (remEnd <= span.xmin + BOUNDARY_EPS) {
+          break;
+        }
+
+        overlapped = true;
+
         // Left remainder before span.xmin
-        if (iv.xmin < span.xmin - BOUNDARY_EPS) {
-          next.push({ xmin: iv.xmin, xmax: span.xmin, text: iv.text });
-        }
-        if (!inserted) {
-          for (const seg of span.segments) next.push({ ...seg });
-          inserted = true;
-        }
-        // Right remainder after span.xmax
-        if (iv.xmax > span.xmax + BOUNDARY_EPS) {
-          next.push({ xmin: span.xmax, xmax: iv.xmax, text: iv.text });
-        }
-      }
-      if (!inserted) {
-        for (const seg of span.segments) next.push({ ...seg });
-      }
-      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
-    } else {
-      // Fill empty only: preserve every non-empty existing sub-interval verbatim
-      for (const iv of current) {
-        if (iv.xmax <= span.xmin + BOUNDARY_EPS || iv.xmin >= span.xmax - BOUNDARY_EPS) {
-          next.push({ ...iv });
-          continue;
-        }
-        if (iv.text.trim().length > 0) {
-          // Existing interval already has annotation -> never overwrite
-          next.push({ ...iv });
-          continue;
+        if (remStart < span.xmin - BOUNDARY_EPS) {
+          next.push({ xmin: remStart, xmax: span.xmin, text: iv.text });
         }
 
-        // Empty existing interval overlapping [span.xmin, span.xmax]
-        const overlapStart = Math.max(iv.xmin, span.xmin);
+        if (!spanEmitted) {
+          for (const seg of span.segments) {
+            next.push({ ...seg });
+          }
+          spanEmitted = true;
+        }
+
+        if (span.xmax > remEnd + BOUNDARY_EPS) {
+          // Span continues into subsequent intervals
+          remStart = remEnd;
+          break;
+        }
+
+        remStart = span.xmax;
+        spanIdx++;
+        spanEmitted = false;
+      }
+
+      if (!overlapped) {
+        next.push({ ...iv });
+      } else if (remEnd > remStart + BOUNDARY_EPS) {
+        next.push({ xmin: remStart, xmax: remEnd, text: iv.text });
+      }
+    }
+
+    // Flush any remaining spans completely after current
+    while (spanIdx < resolvedSpans.length) {
+      if (!spanEmitted) {
+        for (const seg of resolvedSpans[spanIdx].segments) {
+          next.push({ ...seg });
+        }
+      }
+      spanIdx++;
+      spanEmitted = false;
+    }
+
+    return normalizeContiguousIntervals(next, tierXmin, tierXmax);
+  }
+
+  // Fill empty only: preserve every non-empty existing sub-interval verbatim
+  let spanIdx = 0;
+
+  for (const iv of current) {
+    if (iv.text.trim().length > 0) {
+      // Existing interval already has annotation -> never overwrite
+      next.push({ ...iv });
+      while (spanIdx < sortedSpans.length && sortedSpans[spanIdx].xmax <= iv.xmax + BOUNDARY_EPS) {
+        spanIdx++;
+      }
+      continue;
+    }
+
+    // Skip spans ending at or before iv.xmin
+    while (spanIdx < sortedSpans.length && sortedSpans[spanIdx].xmax <= iv.xmin + BOUNDARY_EPS) {
+      spanIdx++;
+    }
+
+    // Identify all spans overlapping this empty interval
+    let endIdx = spanIdx;
+    let hasOverlapInIv = false;
+    let maxEndInIv = -Infinity;
+    while (endIdx < sortedSpans.length && sortedSpans[endIdx].xmin < iv.xmax - BOUNDARY_EPS) {
+      const sp = sortedSpans[endIdx];
+      if (sp.xmax > iv.xmin + BOUNDARY_EPS) {
+        if (maxEndInIv > -Infinity && sp.xmin < maxEndInIv - BOUNDARY_EPS) {
+          hasOverlapInIv = true;
+        }
+        if (sp.xmax > maxEndInIv) {
+          maxEndInIv = sp.xmax;
+        }
+      }
+      endIdx++;
+    }
+
+    if (endIdx === spanIdx) {
+      next.push({ ...iv });
+      continue;
+    }
+
+    if (!hasOverlapInIv) {
+      // Fast path: non-overlapping spans inside iv -> monotonic local cursor sweep
+      let cursor = iv.xmin;
+      let anyApplied = false;
+
+      for (let k = spanIdx; k < endIdx; k++) {
+        const span = sortedSpans[k];
+        if (span.xmax <= cursor + BOUNDARY_EPS) continue;
+
+        const overlapStart = Math.max(cursor, span.xmin);
         const overlapEnd = Math.min(iv.xmax, span.xmax);
-        if (iv.xmin < overlapStart - BOUNDARY_EPS) {
-          next.push({ xmin: iv.xmin, xmax: overlapStart, text: '' });
+        if (overlapEnd - overlapStart <= MIN_INTERVAL_DUR) continue;
+
+        anyApplied = true;
+        if (cursor < overlapStart - BOUNDARY_EPS) {
+          next.push({ xmin: cursor, xmax: overlapStart, text: '' });
         }
 
-        // Clip planned segments to [overlapStart, overlapEnd]
         const clipped: Interval[] = [];
         for (const seg of span.segments) {
           const s0 = Math.max(overlapStart, seg.xmin);
@@ -356,15 +521,65 @@ function mergeSpansIntoExistingTier(
           next.push({ xmin: overlapStart, xmax: overlapEnd, text: '' });
         }
 
-        if (iv.xmax > overlapEnd + BOUNDARY_EPS) {
-          next.push({ xmin: overlapEnd, xmax: iv.xmax, text: '' });
-        }
+        cursor = overlapEnd;
       }
-      current = normalizeContiguousIntervals(next, tierXmin, tierXmax);
+
+      if (!anyApplied) {
+        next.push({ ...iv });
+      } else if (iv.xmax > cursor + BOUNDARY_EPS) {
+        next.push({ xmin: cursor, xmax: iv.xmax, text: '' });
+      }
+    } else {
+      // Slow path: overlapping planned spans inside iv -> apply sequentially so earlier
+      // filled regions stay protected while remaining empty sub-regions remain fillable
+      let subIntervals: Interval[] = [{ xmin: iv.xmin, xmax: iv.xmax, text: '' }];
+      for (let k = spanIdx; k < endIdx; k++) {
+        const span = sortedSpans[k];
+        if (span.xmax <= iv.xmin + BOUNDARY_EPS) continue;
+        const subNext: Interval[] = [];
+        for (const sub of subIntervals) {
+          if (sub.xmax <= span.xmin + BOUNDARY_EPS || sub.xmin >= span.xmax - BOUNDARY_EPS) {
+            subNext.push(sub);
+            continue;
+          }
+          if (sub.text.trim().length > 0) {
+            subNext.push(sub);
+            continue;
+          }
+          const overlapStart = Math.max(sub.xmin, span.xmin);
+          const overlapEnd = Math.min(sub.xmax, span.xmax);
+          if (sub.xmin < overlapStart - BOUNDARY_EPS) {
+            subNext.push({ xmin: sub.xmin, xmax: overlapStart, text: '' });
+          }
+          const clipped: Interval[] = [];
+          for (const seg of span.segments) {
+            const s0 = Math.max(overlapStart, seg.xmin);
+            const s1 = Math.min(overlapEnd, seg.xmax);
+            if (s1 - s0 > MIN_INTERVAL_DUR) {
+              clipped.push({ xmin: s0, xmax: s1, text: seg.text });
+            }
+          }
+          if (clipped.length > 0) {
+            subNext.push(...clipped);
+          } else {
+            subNext.push({ xmin: overlapStart, xmax: overlapEnd, text: '' });
+          }
+          if (sub.xmax > overlapEnd + BOUNDARY_EPS) {
+            subNext.push({ xmin: overlapEnd, xmax: sub.xmax, text: '' });
+          }
+        }
+        subIntervals = normalizeContiguousIntervals(subNext, iv.xmin, iv.xmax);
+      }
+      next.push(...subIntervals);
+    }
+
+    // Advance spanIdx past spans that cannot overlap any subsequent interval in current
+    while (spanIdx < endIdx && sortedSpans[spanIdx].xmax <= iv.xmax + BOUNDARY_EPS) {
+      spanIdx++;
     }
   }
 
-  return current;
+  return normalizeContiguousIntervals(next, tierXmin, tierXmax);
 }
 
 // ---------------------------------------------------------------------------

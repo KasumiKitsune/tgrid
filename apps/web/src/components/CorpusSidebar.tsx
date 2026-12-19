@@ -23,6 +23,8 @@ import type {
 import { formatKeyCombo } from '../shortcuts/registry';
 import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import { UiIcon } from './Icons';
+import { useInertCollapse } from './useInertCollapse';
+import { PanelResizer } from './PanelResizer';
 
 export interface CorpusSidebarProps {
   corpus: CorpusProjectState;
@@ -220,6 +222,15 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
   const listViewportRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
+  const railToggleBtnRef = useRef<HTMLButtonElement>(null);
+
+  const { collapseProps: paneCollapseProps, collapseClassName: paneCollapseClassName } =
+    useInertCollapse<HTMLDivElement>({
+      open: sidebarOpen,
+      ref: paneRef,
+      getReturnFocusTarget: () => railToggleBtnRef.current
+    });
 
   const corpusExt = corpus as CorpusProjectState & {
     recoveryDegraded?: boolean;
@@ -535,6 +546,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
       {!sidebarOpen && (
         <div className="corpus-rail" aria-label="展开词条列表">
           <button
+            ref={railToggleBtnRef}
             type="button"
             className="corpus-rail-btn"
             title={
@@ -575,16 +587,17 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
         style={{ '--corpus-sidebar-w': `${sidebarWidth || DEFAULT_SIDEBAR_WIDTH}px` } as React.CSSProperties}
       >
         <div
-          className={`corpus-pane ${resizing ? 'is-resizing' : ''}`}
-          aria-hidden={!sidebarOpen}
+          ref={paneRef}
+          className={`corpus-pane ${paneCollapseClassName} ${resizing ? 'is-resizing' : ''}`}
+          {...paneCollapseProps}
         >
           <div className="corpus-pane-inner">
             <div className="corpus-head">
               <div className="corpus-head-left">
                 <CorpusFolderIcon size={14} className="corpus-head-icon" />
-                <span className="corpus-title" title={corpus.projectName}>
+                <h2 className="corpus-title" title={corpus.projectName}>
                   {corpus.projectName}
-                </span>
+                </h2>
                 <span
                   className="sidebar-head-badge corpus-progress-badge"
                   title={headBadgeTitle}
@@ -597,7 +610,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                 className="icon-btn compact sidebar-close-btn"
                 title="收起词条列表"
                 aria-label="收起词条列表"
-                tabIndex={sidebarOpen ? 0 : -1}
                 onClick={() => onToggleOpen(false)}
               >
                 <CorpusSidebarToggleIcon size={14} />
@@ -614,7 +626,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                     className="corpus-search-input"
                     placeholder="搜索文件名、字词或音标"
                     aria-label="搜索词条"
-                    tabIndex={sidebarOpen ? 0 : -1}
                     value={filter.query}
                     onChange={(e) => onChangeFilter({ query: e.target.value })}
                     onKeyDown={(e) => {
@@ -634,7 +645,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       className="corpus-search-clear"
                       title="清空搜索"
                       aria-label="清空搜索"
-                      tabIndex={sidebarOpen ? 0 : -1}
                       onClick={() => {
                         onChangeFilter({ query: '' });
                         searchInputRef.current?.focus();
@@ -656,7 +666,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                         : '扫描并批量修复语料库中的异常 TextGrid 文件'
                     }
                     aria-label="批量体检/修复"
-                    tabIndex={sidebarOpen ? 0 : -1}
                     onClick={onOpenBatchRepair}
                   >
                     <UiIcon name="fileRepair" size={13} />
@@ -672,7 +681,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                     className={`corpus-filter-btn is-all ${filter.status === 'all' ? 'active-filter' : ''}`}
                     aria-pressed={filter.status === 'all'}
                     title={`全部 (${counts.all})`}
-                    tabIndex={sidebarOpen ? 0 : -1}
                     onClick={() => onChangeFilter({ status: 'all' })}
                   >
                     <span className="corpus-filter-label">全部</span>
@@ -692,7 +700,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                         className={`corpus-filter-btn is-${status} ${isSelected ? 'active-filter' : ''}`}
                         aria-pressed={isSelected}
                         title={`${meta.label} (${counts[status]})`}
-                        tabIndex={sidebarOpen ? 0 : -1}
                         onClick={() => onChangeFilter({ status })}
                       >
                         <span className="corpus-filter-label">{meta.label}</span>
@@ -726,7 +733,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                     <button
                       type="button"
                       className="compact"
-                      tabIndex={sidebarOpen ? 0 : -1}
                       onClick={() => onChangeFilter({ query: '', status: 'all' })}
                     >
                       显示全部词条
@@ -758,7 +764,7 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                           key={item.id}
                           role="option"
                           aria-selected={isActive}
-                          tabIndex={sidebarOpen ? 0 : -1}
+                          tabIndex={0}
                           className={`corpus-row is-${item.status} ${isActive ? 'is-active' : ''} ${isCtxTarget ? 'is-ctx-target' : ''} ${isItemUnsaved ? 'is-unsaved' : ''} ${!showStatusMarks ? 'no-status-mark' : ''} ${item.missing ? 'is-missing' : ''}`}
                           style={{ height: ROW_HEIGHT }}
                           title={`${order}. ${displayTitle}${primaryRelPath ? ` (${primaryRelPath})` : ''}${isItemUnsaved ? ' [未保存]' : ''}${parseError ? ` [原文件损坏：${parseError}]` : needsRepair ? ' [兼容修复载入，待确认保存]' : ''}${item.ipaPreview ? ` — ${item.ipaPreview}` : ''}`}
@@ -856,7 +862,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       <button
                         type="button"
                         className="corpus-footer-link-btn"
-                        tabIndex={sidebarOpen ? 0 : -1}
                         title="放弃全部已暂存修改"
                         onClick={onDiscardAllDrafts}
                       >
@@ -869,7 +874,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       type="button"
                       className="compact primary corpus-export-zip-btn"
                       disabled={exportingZip}
-                      tabIndex={sidebarOpen ? 0 : -1}
                       title="将已修改的标注文件与项目索引打包导出为 .zip"
                       onClick={onExportModifiedZip}
                     >
@@ -895,7 +899,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                       <button
                         type="button"
                         className="corpus-footer-link-btn"
-                        tabIndex={sidebarOpen ? 0 : -1}
                         title="放弃全部未保存词条修改，恢复磁盘原文件"
                         onClick={onDiscardAllDrafts}
                       >
@@ -910,7 +913,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                         type="button"
                         className={`compact corpus-save-all-btn ${hasPendingSave ? 'primary' : ''}`}
                         disabled={!hasPendingSave || isSaving}
-                        tabIndex={sidebarOpen ? 0 : -1}
                         title={`批量将全部未保存词条写回原文件夹 (${formatKeyCombo('Mod+Alt+S')})`}
                         onClick={onSaveAll}
                       >
@@ -935,7 +937,6 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
                         role="switch"
                         aria-checked={corpusAutoSave}
                         className={`compact corpus-autosave-toggle ${corpusAutoSave ? 'is-on' : ''}`}
-                        tabIndex={sidebarOpen ? 0 : -1}
                         title={
                           corpusAutoSave
                             ? '自动保存已开启（覆盖原文件前会保留 7 天编辑前备份）；点击关闭'
@@ -957,14 +958,23 @@ export const CorpusSidebar: React.FC<CorpusSidebarProps> = ({
         </div>
 
         {sidebarOpen && (
-          <div
+          <PanelResizer
             className="corpus-resizer"
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="调整词条列表宽度"
-            title="左右拖拽调整宽度，拖窄收起，双击恢复默认"
+            side="left"
+            width={sidebarWidth || DEFAULT_SIDEBAR_WIDTH}
+            minWidth={210}
+            maxWidth={Math.max(
+              220,
+              Math.min(440, Math.floor(getLogicalViewportSize().width * 0.45))
+            )}
+            defaultWidth={DEFAULT_SIDEBAR_WIDTH}
+            ariaLabel="调整词条列表宽度"
+            panelName="词条列表"
+            title="左右拖拽或按左右方向键调整宽度，拖窄收起，双击或按回车恢复默认"
+            disabled={!sidebarOpen}
+            onResize={onResizeWidth}
+            onReset={() => onResizeWidth(DEFAULT_SIDEBAR_WIDTH)}
             onPointerDown={handleResizePointerDown}
-            onDoubleClick={() => onResizeWidth(DEFAULT_SIDEBAR_WIDTH)}
           />
         )}
       </div>

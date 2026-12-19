@@ -35,6 +35,10 @@ const LAYOUT_RICH_CACHE_MAX = 4096;
 const layoutRichTextCache = new Map<string, RichTextLayout>();
 let trigraphCacheVersion = 0;
 
+export function getTrigraphCacheVersion(): number {
+  return trigraphCacheVersion;
+}
+
 function getMeasureCtx(): CanvasRenderingContext2D | null {
   if (!measureCtx && typeof document !== 'undefined') {
     measureCtx = document.createElement('canvas').getContext('2d');
@@ -165,10 +169,10 @@ function setTrigraphCacheEntry(key: string, val: string | null): void {
     if (oldest !== undefined) trigraphDecodeCache.delete(oldest);
   }
   trigraphDecodeCache.set(key, val);
-  trigraphCacheVersion++;
+  if (val !== null) trigraphCacheVersion++;
 }
 
-export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge): Promise<void> {
+export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge): Promise<boolean> {
   const pending = new Set<string>();
   for (const tier of tg.tiers) {
     if (tier.kind === 'intervalTier') {
@@ -185,13 +189,15 @@ export async function prefetchTrigraphCache(tg: TextGrid, bridge: PlatformBridge
       }
     }
   }
-  if (pending.size === 0) return;
+  if (pending.size === 0) return false;
+  const startVersion = trigraphCacheVersion;
   await Promise.all(
     Array.from(pending).map(async (s) => {
       const res = await bridge.decodePraatTrigraphs(s);
       setTrigraphCacheEntry(s, res.changed ? res.text : null);
     })
   );
+  return trigraphCacheVersion !== startVersion;
 }
 
 export async function primeTrigraphString(str: string, bridge: PlatformBridge): Promise<void> {
