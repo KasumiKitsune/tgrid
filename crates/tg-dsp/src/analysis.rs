@@ -2,6 +2,7 @@ use crate::fft::{build_gaussian_window, pre_emphasis};
 use crate::DspError;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::sync::Arc;
 use tg_core::fft_pow2::{dot_f32_simd, plan_real_fft_f32};
 use tg_core::model::LinearSeg;
 
@@ -144,12 +145,12 @@ pub struct AudioAnalysisSummary {
 pub struct AudioAnalysis {
     pub sample_rate: u32,
     pub offset: f64,
-    pub raw: Vec<f32>,
-    pub pre: Vec<f32>,
+    pub raw: Arc<Vec<f32>>,
+    pub pre: Arc<Vec<f32>>,
     pub fft_size: usize,
     pub half_win: usize,
-    pub g_win: Vec<f64>,
-    pub g_win_f32: Vec<f32>,
+    pub g_win: Arc<Vec<f64>>,
+    pub g_win_f32: Arc<Vec<f32>>,
     pub peak_amplitude: f32,
     pub spec_max_db: f64,
     pub max_rms: f64,
@@ -521,6 +522,106 @@ fn solve_lpc_roots_warm(a: &[f64], warm_roots: Option<&[(f64, f64)]>) -> Vec<(f6
     roots
 }
 
+/// Precomputed bilinear-transformed 2nd-order Butterworth biquad coefficients for
+/// zero-phase forward-backward lowpass filtering.
+#[derive(Debug, Clone, Copy)]
+struct Butterworth2ndCoeffs {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    pad: usize,
+}
+
+impl Butterworth2ndCoeffs {
+    fn new(sample_rate: f64, cutoff_hz: f64) -> Option<Self> {
+        if !sample_rate.is_finite()
+            || sample_rate <= 0.0
+            || !cutoff_hz.is_finite()
+            || cutoff_hz <= 0.0
+            || cutoff_hz >= sample_rate * 0.45
+        {
+            return None;
+        }
+        let fc = cutoff_hz.min(sample_rate * 0.42);
+        let k_scale = (std::f64::consts::SQRT_2 - 1.0).powf(0.25);
+        let k = (PI * fc / sample_rate).tan() / k_scale;
+        let k2 = k * k;
+        let norm = 1.0 / (1.0 + std::f64::consts::SQRT_2 * k + k2);
+        let b0 = k2 * norm;
+        let b1 = 2.0 * b0;
+        let b2 = b0;
+        let a1 = 2.0 * (k2 - 1.0) * norm;
+        let a2 = (1.0 - std::f64::consts::SQRT_2 * k + k2) * norm;
+        let pad = (2.0 * sample_rate / fc).round() as usize;
+        Some(Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            pad,
+        })
+    }
+
+    /// Execute the forward and backward Direct Form II Transposed passes with odd-symmetric
+    /// reflected warm-up on a pre-sanitized buffer (all samples finite).
+    fn filter_zero_phase_sanitized(&self, buf: &mut [f64], tmp: &mut [f64]) {
+        let n = buf.len();
+        if n < 2 || tmp.len() < n {
+            return;
+        }
+        let pad = self.pad.min(n - 1);
+        let Self {
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            ..
+        } = *self;
+
+        // Forward pass (Direct Form II Transposed) with odd-symmetric reflected warm-up
+        let x0 = buf[0];
+        let x_init = 2.0 * x0 - buf[pad];
+        let mut z1 = (1.0 - b0) * x_init;
+        let mut z2 = (b2 - a2) * x_init;
+        for k_idx in (1..=pad).rev() {
+            let x = 2.0 * x0 - buf[k_idx];
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+        }
+        for i in 0..n {
+            let x = buf[i];
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            tmp[i] = if y.is_finite() { y } else { 0.0 };
+        }
+
+        // Backward pass with odd-symmetric reflected warm-up for exact zero phase
+        let yn = tmp[n - 1];
+        let y_init = 2.0 * yn - tmp[n - 1 - pad];
+        let mut z1 = (1.0 - b0) * y_init;
+        let mut z2 = (b2 - a2) * y_init;
+        for k_idx in (1..=pad).rev() {
+            let x = 2.0 * yn - tmp[n - 1 - k_idx];
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+        }
+        for i in (0..n).rev() {
+            let x = tmp[i];
+            let y = b0 * x + z1;
+            z1 = b1 * x - a1 * y + z2;
+            z2 = b2 * x - a2 * y;
+            buf[i] = if y.is_finite() { y } else { 0.0 };
+        }
+    }
+}
+
 /// Zero-phase forward-backward 2nd-order Butterworth lowpass filter (`O(N)` independent of `sample_rate`).
 ///
 /// # Transfer Function
@@ -550,68 +651,11 @@ pub fn lowpass_zero_phase_butterworth_2nd(
     }
 
     let n = buf.len();
-    if n < 2
-        || tmp.len() < n
-        || !sample_rate.is_finite()
-        || sample_rate <= 0.0
-        || !cutoff_hz.is_finite()
-        || cutoff_hz <= 0.0
-    {
+    if n < 2 || tmp.len() < n {
         return;
     }
-    if cutoff_hz >= sample_rate * 0.45 {
-        return;
-    }
-
-    let fc = cutoff_hz.min(sample_rate * 0.42);
-    let k_scale = (std::f64::consts::SQRT_2 - 1.0).powf(0.25);
-    let k = (PI * fc / sample_rate).tan() / k_scale;
-    let k2 = k * k;
-    let norm = 1.0 / (1.0 + std::f64::consts::SQRT_2 * k + k2);
-    let b0 = k2 * norm;
-    let b1 = 2.0 * b0;
-    let b2 = b0;
-    let a1 = 2.0 * (k2 - 1.0) * norm;
-    let a2 = (1.0 - std::f64::consts::SQRT_2 * k + k2) * norm;
-
-    let pad = ((2.0 * sample_rate / fc).round() as usize).min(n - 1);
-
-    // Forward pass (Direct Form II Transposed) with odd-symmetric reflected warm-up
-    let x0 = buf[0];
-    let x_init = 2.0 * x0 - buf[pad];
-    let mut z1 = (1.0 - b0) * x_init;
-    let mut z2 = (b2 - a2) * x_init;
-    for k_idx in (1..=pad).rev() {
-        let x = 2.0 * x0 - buf[k_idx];
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-    }
-    for i in 0..n {
-        let x = buf[i];
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        tmp[i] = if y.is_finite() { y } else { 0.0 };
-    }
-
-    // Backward pass with odd-symmetric reflected warm-up for exact zero phase
-    let yn = tmp[n - 1];
-    let y_init = 2.0 * yn - tmp[n - 1 - pad];
-    let mut z1 = (1.0 - b0) * y_init;
-    let mut z2 = (b2 - a2) * y_init;
-    for k_idx in (1..=pad).rev() {
-        let x = 2.0 * yn - tmp[n - 1 - k_idx];
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-    }
-    for i in (0..n).rev() {
-        let x = tmp[i];
-        let y = b0 * x + z1;
-        z1 = b1 * x - a1 * y + z2;
-        z2 = b2 * x - a2 * y;
-        buf[i] = if y.is_finite() { y } else { 0.0 };
+    if let Some(coeffs) = Butterworth2ndCoeffs::new(sample_rate, cutoff_hz) {
+        coeffs.filter_zero_phase_sanitized(buf, tmp);
     }
 }
 
@@ -885,8 +929,28 @@ fn extract_pitch_track(
         let mut acf_in = vec![0.0_f32; p_fft_n];
         let mut acf_out = vec![0.0_f32; p_fft_n];
         let mut acf_scratch = rfft.make_scratch();
-        let mut lp_buf = vec![0.0_f64; p_win];
-        let mut lp_tmp = vec![0.0_f64; p_win];
+        let lp_coeffs = Butterworth2ndCoeffs::new(sr, config.pitch_lowpass_hz);
+        let chunk_step = 32_768usize.max(p_win * 2);
+        let halo = lp_coeffs.map_or(0, |c| {
+            c.pad
+                .min(len.saturating_sub(1))
+                .saturating_mul(2)
+                .min(len)
+        });
+        let max_chunk_len = if lp_coeffs.is_some() {
+            if len <= chunk_step {
+                len
+            } else {
+                chunk_step.saturating_add(halo.saturating_mul(2)).min(len)
+            }
+        } else {
+            0
+        };
+        let mut lp_chunk_buf: Vec<f64> = Vec::new();
+        let mut lp_chunk_tmp: Vec<f64> = Vec::new();
+        let mut chunk_raw_start = 0usize;
+        let mut chunk_valid_start = 0usize;
+        let mut chunk_valid_end = 0usize;
         let mut prefix_sq = vec![0.0_f64; p_win + 1];
         let end_lag = (max_lag + 1).min(p_win - 1);
         let mut nsdf = vec![0.0_f64; end_lag + 1];
@@ -917,7 +981,6 @@ fn extract_pitch_track(
                 let s = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
                 let pr_i = pre[start + i];
                 let ps = if pr_i.is_finite() { pr_i as f64 } else { 0.0 };
-                lp_buf[i] = s;
                 raw_energy += s * s;
                 pre_energy += ps * ps;
                 if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
@@ -940,19 +1003,62 @@ fn extract_pitch_track(
             }
 
             // Zero-phase forward-backward 2nd-order Butterworth voice-band lowpass at ~1.7 kHz:
-            // maintains exact -3 dB cutoff across all sample rates (8 kHz to 192+ kHz) in O(N) time,
-            // stripping breathy/fricative turbulence above 2 kHz without phase distortion.
-            lowpass_zero_phase_butterworth_2nd(&mut lp_buf, &mut lp_tmp, sr, config.pitch_lowpass_hz);
-
+            // precomputed coefficients and lazy chunked filtering with a 2*pad halo filter voiced
+            // samples once per chunk instead of per overlapping 28 ms frame, while preserving
+            // exact -3 dB cutoff and unity DC gain (so subtracting `dc` after filtering is exact).
             let mut lp_energy = 0.0_f64;
             prefix_sq[0] = 0.0;
             acf_in[p_win..].fill(0.0);
-            for i in 0..p_win {
-                let lv = lp_buf[i];
-                acf_in[i] = lv as f32;
-                let sq = lv * lv;
-                lp_energy += sq;
-                prefix_sq[i + 1] = lp_energy;
+            if let Some(coeffs) = lp_coeffs {
+                if start < chunk_valid_start || start + p_win > chunk_valid_end {
+                    let (valid_start, valid_end, raw_start, raw_end) = if len <= chunk_step {
+                        (0, len, 0, len)
+                    } else {
+                        let v_start = start;
+                        let v_end = (start + chunk_step).min(len);
+                        let r_start = v_start.saturating_sub(halo);
+                        let r_end = (v_end + halo).min(len);
+                        (v_start, v_end, r_start, r_end)
+                    };
+                    let raw_len = raw_end - raw_start;
+                    if lp_chunk_buf.capacity() < max_chunk_len {
+                        lp_chunk_buf.reserve(max_chunk_len - lp_chunk_buf.len());
+                        lp_chunk_tmp.reserve(max_chunk_len - lp_chunk_tmp.len());
+                    }
+                    lp_chunk_buf.resize(raw_len, 0.0);
+                    lp_chunk_tmp.resize(raw_len, 0.0);
+                    for (dst, &s) in lp_chunk_buf[..raw_len]
+                        .iter_mut()
+                        .zip(&samples[raw_start..raw_end])
+                    {
+                        *dst = if s.is_finite() { s as f64 } else { 0.0 };
+                    }
+                    coeffs.filter_zero_phase_sanitized(
+                        &mut lp_chunk_buf[..raw_len],
+                        &mut lp_chunk_tmp[..raw_len],
+                    );
+                    chunk_raw_start = raw_start;
+                    chunk_valid_start = valid_start;
+                    chunk_valid_end = valid_end;
+                }
+                let chunk_offset = start - chunk_raw_start;
+                let lp_slice = &lp_chunk_buf[chunk_offset..chunk_offset + p_win];
+                for i in 0..p_win {
+                    let lv = lp_slice[i] - dc;
+                    acf_in[i] = lv as f32;
+                    let sq = lv * lv;
+                    lp_energy += sq;
+                    prefix_sq[i + 1] = lp_energy;
+                }
+            } else {
+                for i in 0..p_win {
+                    let sr_i = samples[start + i];
+                    let lv = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
+                    acf_in[i] = lv as f32;
+                    let sq = lv * lv;
+                    lp_energy += sq;
+                    prefix_sq[i + 1] = lp_energy;
+                }
             }
             let lp_rms = (lp_energy / p_win as f64).sqrt();
             // Voice-band energy ratio: near 1.0 for vowels/murmurs, < 0.50 for voiceless sibilants/whispers
@@ -1448,12 +1554,12 @@ pub fn analyze_pcm_lazy(
     Ok(AudioAnalysis {
         sample_rate,
         offset,
-        raw: samples,
-        pre,
+        raw: Arc::new(samples),
+        pre: Arc::new(pre),
         fft_size,
         half_win,
-        g_win,
-        g_win_f32,
+        g_win: Arc::new(g_win),
+        g_win_f32: Arc::new(g_win_f32),
         peak_amplitude,
         spec_max_db,
         max_rms,
@@ -1483,8 +1589,8 @@ pub fn compute_acoustics_tracks(
     DspError,
 > {
     config.validate()?;
-    let samples = &analysis.raw;
-    let pre = &analysis.pre;
+    let samples: &[f32] = &analysis.raw;
+    let pre: &[f32] = &analysis.pre;
     let sample_rate = analysis.sample_rate;
     let sr = sample_rate as f64;
     let offset = analysis.offset;
@@ -1956,4 +2062,73 @@ pub fn analyze_acoustics_with_config(
     analysis.intensity_track = intensity_track;
     analysis.acoustics_computed = true;
     Ok(analysis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn butterworth_coeffs_passthrough_on_invalid_or_high_cutoff() {
+        assert!(Butterworth2ndCoeffs::new(0.0, 1700.0).is_none());
+        assert!(Butterworth2ndCoeffs::new(-48_000.0, 1700.0).is_none());
+        assert!(Butterworth2ndCoeffs::new(f64::NAN, 1700.0).is_none());
+        assert!(Butterworth2ndCoeffs::new(48_000.0, 0.0).is_none());
+        assert!(Butterworth2ndCoeffs::new(48_000.0, -100.0).is_none());
+        assert!(Butterworth2ndCoeffs::new(48_000.0, f64::INFINITY).is_none());
+        assert!(Butterworth2ndCoeffs::new(48_000.0, 48_000.0 * 0.45).is_none());
+        assert!(Butterworth2ndCoeffs::new(48_000.0, 48_000.0 * 0.449).is_some());
+    }
+
+    #[test]
+    fn butterworth_chunked_with_2pad_halo_matches_whole_signal() {
+        let sr = 48_000.0_f64;
+        let cutoff = 1700.0_f64;
+        let len = 80_000usize;
+        let chunk_step = 32_768usize;
+        let coeffs = Butterworth2ndCoeffs::new(sr, cutoff).expect("valid coeffs");
+        let halo = coeffs.pad * 2;
+
+        let signal: Vec<f64> = (0..len)
+            .map(|i| {
+                let t = i as f64 / sr;
+                0.5 * (2.0 * PI * 180.0 * t).sin()
+                    + 0.3 * (2.0 * PI * 900.0 * t).sin()
+                    + 0.2 * (2.0 * PI * 4200.0 * t).sin()
+                    + 0.05
+            })
+            .collect();
+
+        let mut whole = signal.clone();
+        let mut whole_tmp = vec![0.0_f64; len];
+        lowpass_zero_phase_butterworth_2nd(&mut whole, &mut whole_tmp, sr, cutoff);
+
+        let mut chunked = vec![0.0_f64; len];
+        let mut buf = Vec::new();
+        let mut tmp = Vec::new();
+        let mut v_start = 0usize;
+        while v_start < len {
+            let v_end = (v_start + chunk_step).min(len);
+            let r_start = v_start.saturating_sub(halo);
+            let r_end = (v_end + halo).min(len);
+            let raw_len = r_end - r_start;
+            buf.resize(raw_len, 0.0);
+            tmp.resize(raw_len, 0.0);
+            buf.copy_from_slice(&signal[r_start..r_end]);
+            coeffs.filter_zero_phase_sanitized(&mut buf, &mut tmp);
+            let offset = v_start - r_start;
+            chunked[v_start..v_end].copy_from_slice(&buf[offset..offset + (v_end - v_start)]);
+            v_start = v_end;
+        }
+
+        let max_err = whole
+            .iter()
+            .zip(&chunked)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_err < 1e-6,
+            "chunked filtering with 2*pad halo diverged from whole-signal pass: max_err={max_err:.3e}"
+        );
+    }
 }
