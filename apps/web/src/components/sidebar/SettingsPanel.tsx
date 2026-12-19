@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { formatKeyCombo, isComposingEvent } from '../../shortcuts/registry';
+import { NumberField } from '../NumberField';
 import { useEditorStore } from '../../store/useEditorStore';
 import { resolveEffectiveF0Range, type F0RangeMode } from '../../utils/f0Range';
 import { getViewportZoom } from '../../utils/uiScale';
@@ -58,13 +59,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const setTierOrder = useEditorStore((s) => s.setTierOrder);
   const setPreferencesOpen = useEditorStore((s) => s.setPreferencesOpen);
 
-  const [f0MinText, setF0MinText] = useState(() => String(f0RangeCustom[0]));
-  const [f0MaxText, setF0MaxText] = useState(() => String(f0RangeCustom[1]));
   const [widthScrubbing, setWidthScrubbing] = useState(false);
   const [confirmClearAudio, setConfirmClearAudio] = useState(false);
   const widthScrubCleanupRef = useRef<(() => void) | null>(null);
   const widthSuppressClickRef = useRef(false);
-  const suppressF0BlurCommitRef = useRef<'min' | 'max' | null>(null);
   const confirmClearAudioRef = useRef(false);
   confirmClearAudioRef.current = confirmClearAudio;
 
@@ -97,27 +95,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    setF0MinText(String(f0RangeCustom[0]));
-    setF0MaxText(String(f0RangeCustom[1]));
-  }, [f0RangeCustom[0], f0RangeCustom[1]]);
-
   const hasAudio = Boolean(audioName);
   const hasSpec = hasAudio && showSpectrogram;
   const f0Active = hasSpec && (cueMode === 'auto' || cueMode === 'pitch');
   const effF0 = resolveEffectiveF0Range(analysis, f0RangeMode, f0RangeCustom);
 
-  const commitCustomF0 = (which: 'min' | 'max') => {
-    if (suppressF0BlurCommitRef.current === which) {
-      suppressF0BlurCommitRef.current = null;
-      return;
-    }
-    const minVal = which === 'min' ? parseFloat(f0MinText) : f0RangeCustom[0];
-    const maxVal = which === 'max' ? parseFloat(f0MaxText) : f0RangeCustom[1];
+  const commitCustomF0 = (which: 'min' | 'max', val: number) => {
+    const minVal = which === 'min' ? val : f0RangeCustom[0];
+    const maxVal = which === 'max' ? val : f0RangeCustom[1];
     if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
-      setF0MinText(String(f0RangeCustom[0]));
-      setF0MaxText(String(f0RangeCustom[1]));
-      return;
+      return false;
     }
     setF0RangeCustom(minVal, maxVal);
   };
@@ -328,7 +315,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
 
           <div className="cs-block">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div className="cs-block-head">
               <span className="cs-lbl cs-lbl-muted">时间比例</span>
               {tg.tiers.length >= 2 && (
                 <button
@@ -394,7 +381,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 tip="仅简化画面刻度显示并自动展开相邻冲突小数位；悬停、编辑、复制与导出均保留完整精度。"
               />
             </span>
-            <div className="pref-seg" style={{ width: 164 }} role="group" aria-label="刻度精度">
+            <div className="pref-seg is-w-164" role="group" aria-label="刻度精度">
               {(
                 [
                   ['2', '2 位'],
@@ -522,7 +509,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           <div className="cs-row">
             <span className={`cs-lbl ${!hasSpec ? 'cs-lbl-muted' : ''}`}>最大频率</span>
-            <div className="pref-seg" style={{ width: 164 }} role="group" aria-label="最大频率">
+            <div className="pref-seg is-w-164" role="group" aria-label="最大频率">
               {(
                 [
                   [5000, '5 kHz', '5 kHz（聚焦元音与共振峰 F1–F3）'],
@@ -585,66 +572,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             {f0Active && f0RangeMode === 'custom' && (
               <div className="cs-f0-custom">
                 <span>起</span>
-                <input
-                  type="number"
+                <NumberField
                   min={40}
                   max={975}
                   step={5}
-                  aria-label="基频下限 Hz"
-                  value={f0MinText}
-                  onChange={(e) => setF0MinText(e.target.value)}
-                  onFocus={() => {
-                    if (suppressF0BlurCommitRef.current === 'min') {
-                      suppressF0BlurCommitRef.current = null;
-                    }
-                  }}
-                  onBlur={() => commitCustomF0('min')}
-                  onKeyDown={(e) => {
-                    if (isComposingEvent(e)) return;
-                    if (e.key === 'Enter' || e.code === 'NumpadEnter') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      suppressF0BlurCommitRef.current = null;
-                      (e.target as HTMLInputElement).blur();
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      suppressF0BlurCommitRef.current = 'min';
-                      setF0MinText(String(f0RangeCustom[0]));
-                      (e.target as HTMLInputElement).blur();
-                    }
-                  }}
+                  ariaLabel="基频下限 Hz"
+                  value={f0RangeCustom[0]}
+                  onCommit={(val) => commitCustomF0('min', val)}
                 />
                 <span>止</span>
-                <input
-                  type="number"
+                <NumberField
                   min={65}
                   max={1000}
                   step={5}
-                  aria-label="基频上限 Hz"
-                  value={f0MaxText}
-                  onChange={(e) => setF0MaxText(e.target.value)}
-                  onFocus={() => {
-                    if (suppressF0BlurCommitRef.current === 'max') {
-                      suppressF0BlurCommitRef.current = null;
-                    }
-                  }}
-                  onBlur={() => commitCustomF0('max')}
-                  onKeyDown={(e) => {
-                    if (isComposingEvent(e)) return;
-                    if (e.key === 'Enter' || e.code === 'NumpadEnter') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      suppressF0BlurCommitRef.current = null;
-                      (e.target as HTMLInputElement).blur();
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      suppressF0BlurCommitRef.current = 'max';
-                      setF0MaxText(String(f0RangeCustom[1]));
-                      (e.target as HTMLInputElement).blur();
-                    }
-                  }}
+                  ariaLabel="基频上限 Hz"
+                  value={f0RangeCustom[1]}
+                  onCommit={(val) => commitCustomF0('max', val)}
                 />
                 <span>Hz</span>
               </div>
@@ -654,7 +597,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           {hasSpec && (
             <div className="cs-row">
               <span className="cs-lbl">层级顺序</span>
-              <div className="pref-seg" style={{ width: 148 }} role="group" aria-label="层级排列顺序">
+              <div className="pref-seg is-w-148" role="group" aria-label="层级排列顺序">
                 <button
                   type="button"
                   className={tierOrder === 'raw' ? 'is-active' : ''}

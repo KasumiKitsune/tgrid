@@ -1,5 +1,13 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  focusElementSafely,
+  focusInitialElement,
+  handleFocusTrapKeyDown,
+  isTopmostOpenModal,
+  registerOpenModal,
+  unregisterOpenModal
+} from '../utils/modalFocusManager';
 
 export interface ModalShellProps {
   open: boolean;
@@ -9,6 +17,7 @@ export interface ModalShellProps {
   className?: string;
   closeOnBackdropClick?: boolean;
   closeOnEscape?: boolean;
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
   children: React.ReactNode;
 }
 
@@ -23,16 +32,26 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   className,
   closeOnBackdropClick = true,
   closeOnEscape = true,
+  initialFocusRef,
   children
 }) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const backdropDownRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const initialFocusRefHolder = useRef(initialFocusRef);
+  initialFocusRefHolder.current = initialFocusRef;
 
   useIsomorphicLayoutEffect(() => {
     const el = dialogRef.current;
     if (!open || !el) return;
+
+    const activeBeforeOpen =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const previouslyFocused =
+      activeBeforeOpen && !el.contains(activeBeforeOpen) ? activeBeforeOpen : null;
 
     // Open in non-modal mode (without Top-Layer showModal()) so the topmost tab/title bar,
     // bottom status bar (IPA mode switcher), floating IpaDock, and IPA candidate popovers
@@ -49,8 +68,12 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       }
     }
 
+    registerOpenModal(el);
+    focusInitialElement(el, initialFocusRefHolder.current?.current ?? null);
+
     return () => {
       backdropDownRef.current = false;
+      unregisterOpenModal(el);
       if (el.open) {
         if (typeof el.close === 'function') {
           try {
@@ -64,17 +87,39 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       } else if (el.hasAttribute('open')) {
         el.removeAttribute('open');
       }
+
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        const currentActive =
+          typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        const activeInsideOtherOpenModal = Boolean(
+          currentActive &&
+            currentActive !== el &&
+            currentActive.closest('dialog.tg-modal-shell[open]')
+        );
+        if (!activeInsideOtherOpenModal) {
+          focusElementSafely(previouslyFocused);
+        }
+      }
     };
   }, [open]);
 
-  // Close the topmost open ModalShell on Escape when no higher transient popover/menu consumes it.
+  // Trap Tab/Shift+Tab and handle Escape on the topmost open ModalShell.
   useEffect(() => {
-    if (!open || !closeOnEscape || typeof window === 'undefined') return;
+    if (!open || typeof window === 'undefined') return;
     const onWindowKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (e.isComposing || e.keyCode === 229) return;
       const el = dialogRef.current;
       if (!el || !el.open) return;
+
+      if (e.key === 'Tab') {
+        if (!isTopmostOpenModal(el)) return;
+        handleFocusTrapKeyDown(e, el);
+        return;
+      }
+
+      if (!closeOnEscape || e.key !== 'Escape' || e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
 
       // Defer to active transient overlays (IPA IME popover, select menus, context menus, shortcut recorder)
       if (
@@ -86,8 +131,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
       }
 
       // Only the topmost (last in DOM order) open ModalShell should handle Escape
-      const openShells = document.querySelectorAll('dialog.tg-modal-shell[open]');
-      if (openShells.length > 0 && openShells[openShells.length - 1] !== el) {
+      if (!isTopmostOpenModal(el)) {
         return;
       }
 
@@ -137,6 +181,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     <dialog
       ref={dialogRef}
       className={classes}
+      tabIndex={-1}
       aria-modal="true"
       aria-labelledby={ariaLabelledBy}
       aria-label={ariaLabel}

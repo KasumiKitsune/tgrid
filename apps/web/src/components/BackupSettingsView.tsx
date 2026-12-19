@@ -260,7 +260,7 @@ export const BackupSettingsView: React.FC<BackupSettingsViewProps> = ({ escapeGu
         ref={fileInputRef}
         type="file"
         accept=".tgrid-backup,.json,.zip"
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => void handleFileInputChange(e)}
       />
 

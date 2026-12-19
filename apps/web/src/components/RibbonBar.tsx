@@ -1,4 +1,6 @@
 import React, { Component, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { NumberField } from './NumberField';
+import { RangeSlider } from './RangeSlider';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import {
   AccessibleMenu,
@@ -947,31 +949,14 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       ? `${history.cursor + 1}/${history.entries.length}`
       : String(history.entries.length);
 
-  // Global time bounds local state (replicated faithfully from EditStrip.tsx)
-  const [minText, setMinText] = useState(formatPraatDouble(tg.xmin));
-  const [maxText, setMaxText] = useState(formatPraatDouble(tg.xmax));
-  const skipMinBlurRef = useRef(false);
-  const skipMaxBlurRef = useRef(false);
-
-  useEffect(() => {
-    setMinText(formatPraatDouble(tg.xmin));
-    setMaxText(formatPraatDouble(tg.xmax));
-  }, [tg.xmin, tg.xmax]);
-
-  const commitGlobalMin = () => {
-    if (skipMinBlurRef.current) {
-      skipMinBlurRef.current = false;
-      return;
-    }
+  // Global time bounds commit handlers (replicated faithfully from EditStrip.tsx)
+  const commitGlobalMin = (val: number): boolean | void => {
     if (isReadOnly) {
-      setMinText(formatPraatDouble(tg.xmin));
-      return;
+      return false;
     }
-    const val = parseFloat(minText);
     if (!Number.isFinite(val) || val >= tg.xmax) {
       showToast('全局起点必须严格小于终点', true);
-      setMinText(formatPraatDouble(tg.xmin));
-      return;
+      return false;
     }
     if (val !== tg.xmin) {
       const oldMin = tg.xmin;
@@ -981,34 +966,29 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         if (origTier.xmin !== oldMin) continue;
         if (val >= origTier.xmax) {
           showToast(`全局起点不能大于或等于「${origTier.name || `第 ${ti + 1} 层`}」终点`, true);
-          setMinText(formatPraatDouble(tg.xmin));
-          return;
+          return false;
         }
         if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
           const ivs = origTier.intervals;
           if (ivs.some((iv) => iv.text !== '' && val > iv.xmin + eps)) {
             showToast(`全局起点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
           const first = ivs[0];
           const touchesOldMin = Math.abs(first.xmin - oldMin) <= eps;
           if (touchesOldMin) {
             if (val >= first.xmax - 1e-6) {
               showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
-              setMinText(formatPraatDouble(tg.xmin));
-              return;
+              return false;
             }
           } else if (val > first.xmin + eps) {
             showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的首段边界`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         } else if (origTier.kind === 'textTier') {
           if (origTier.points.some((pt) => pt.number < val - eps)) {
             showToast(`全局起点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
-            setMinText(formatPraatDouble(tg.xmin));
-            return;
+            return false;
           }
         }
       }
@@ -1049,20 +1029,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
   };
 
-  const commitGlobalMax = () => {
-    if (skipMaxBlurRef.current) {
-      skipMaxBlurRef.current = false;
-      return;
-    }
+  const commitGlobalMax = (val: number): boolean | void => {
     if (isReadOnly) {
-      setMaxText(formatPraatDouble(tg.xmax));
-      return;
+      return false;
     }
-    const val = parseFloat(maxText);
     if (!Number.isFinite(val) || val <= tg.xmin) {
       showToast('全局终点必须严格大于起点', true);
-      setMaxText(formatPraatDouble(tg.xmax));
-      return;
+      return false;
     }
     if (val !== tg.xmax) {
       const oldMax = tg.xmax;
@@ -1072,34 +1045,29 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
         if (origTier.xmax !== oldMax) continue;
         if (val <= origTier.xmin) {
           showToast(`全局终点不能小于或等于「${origTier.name || `第 ${ti + 1} 层`}」起点`, true);
-          setMaxText(formatPraatDouble(tg.xmax));
-          return;
+          return false;
         }
         if (origTier.kind === 'intervalTier' && origTier.intervals.length > 0) {
           const ivs = origTier.intervals;
           if (ivs.some((iv) => iv.text !== '' && val < iv.xmax - eps)) {
             showToast(`全局终点不能截断「${origTier.name || `第 ${ti + 1} 层`}」的非空区间`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
           const last = ivs[ivs.length - 1];
           const touchesOldMax = Math.abs(last.xmax - oldMax) <= eps;
           if (touchesOldMax) {
             if (val <= last.xmin + 1e-6) {
               showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的内部切分边界`, true);
-              setMaxText(formatPraatDouble(tg.xmax));
-              return;
+              return false;
             }
           } else if (val < last.xmax - eps) {
             showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的末段边界`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         } else if (origTier.kind === 'textTier') {
           if (origTier.points.some((pt) => pt.number > val + eps)) {
             showToast(`全局终点不能越过「${origTier.name || `第 ${ti + 1} 层`}」的已有标点`, true);
-            setMaxText(formatPraatDouble(tg.xmax));
-            return;
+            return false;
           }
         }
       }
@@ -1755,7 +1723,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 </button>
               </div>
               <div className="ribbon-row">
-                <span style={{ fontSize: 10.5, color: 'var(--ink-faint)', padding: '0 2px' }}>
+                <span className="ribbon-collection-count">
                   共 {collectionTgs.length} 个对象
                 </span>
               </div>
@@ -2212,27 +2180,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   title={isReadOnly ? readOnlyHint : '修改文档全局起点时间 (秒)，回车确认 / Esc 取消'}
                 >
                   <span className="ribbon-field-lbl">起点</span>
-                  <input
-                    type="number"
-                    step="any"
+                  <NumberField
                     disabled={isReadOnly}
-                    aria-label="全局起点时间"
-                    value={minText}
-                    onChange={(e) => setMinText(e.target.value)}
-                    onBlur={commitGlobalMin}
-                    onKeyDown={(e) => {
-                      if (isComposingEvent(e)) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        (e.target as HTMLInputElement).blur();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        skipMinBlurRef.current = true;
-                        setMinText(formatPraatDouble(tg.xmin));
-                        (e.target as HTMLInputElement).blur();
-                      }
-                    }}
+                    ariaLabel="全局起点时间"
+                    value={tg.xmin}
+                    clampOnCommit={false}
+                    formatValue={formatPraatDouble}
+                    onCommit={commitGlobalMin}
                   />
                 </label>
               </div>
@@ -2242,27 +2196,13 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                   title={isReadOnly ? readOnlyHint : '修改文档全局终点时间 (秒)，回车确认 / Esc 取消'}
                 >
                   <span className="ribbon-field-lbl">终点</span>
-                  <input
-                    type="number"
-                    step="any"
+                  <NumberField
                     disabled={isReadOnly}
-                    aria-label="全局终点时间"
-                    value={maxText}
-                    onChange={(e) => setMaxText(e.target.value)}
-                    onBlur={commitGlobalMax}
-                    onKeyDown={(e) => {
-                      if (isComposingEvent(e)) return;
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        (e.target as HTMLInputElement).blur();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        skipMaxBlurRef.current = true;
-                        setMaxText(formatPraatDouble(tg.xmax));
-                        (e.target as HTMLInputElement).blur();
-                      }
-                    }}
+                    ariaLabel="全局终点时间"
+                    value={tg.xmax}
+                    clampOnCommit={false}
+                    formatValue={formatPraatDouble}
+                    onCommit={commitGlobalMax}
                   />
                 </label>
               </div>
@@ -2455,18 +2395,18 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     style={{ left: `${widthState.baseTickPct.toFixed(2)}%` }}
                     aria-hidden="true"
                   />
-                  <input
-                    type="range"
-                    className="ribbon-width-range"
+                  <RangeSlider
+                    density="compact"
                     min={0}
                     max={SINGLE_LINE_SLIDER_STEPS}
                     step={1}
                     value={widthState.sliderPos}
-                    aria-label="单行展开宽度"
-                    aria-valuetext={`${widthState.pct}% (${widthState.renderedW} 像素)`}
+                    progressPct={widthState.sliderProgressPct}
+                    ariaLabel="单行展开宽度"
+                    ariaValueText={`${widthState.pct}% (${widthState.renderedW} 像素)`}
                     title={widthSliderTitle}
-                    style={{ '--rw-pct': `${widthState.sliderProgressPct.toFixed(2)}%` } as React.CSSProperties}
-                    onChange={(e) => handleSingleWidthSlider(Number(e.target.value))}
+                    style={{ '--tg-range-fill': 'var(--rw-fill, var(--accent-blue))', zIndex: 1 } as React.CSSProperties}
+                    onChange={handleSingleWidthSlider}
                   />
                 </div>
                 <button
@@ -2558,21 +2498,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               onMouseDown={preventBlur}
               onClick={() => setStyleBwPrintMode(!styleDoc.bwPrintMode)}
             >
-              <svg
-                width="20"
-                height="20"
-                viewBox="0 0 20 20"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.3"
-                aria-hidden="true"
-              >
-                <rect x="2.5" y="2.5" width="15" height="15" />
-                <line x1="2.5" y1="8.5" x2="8.5" y2="2.5" />
-                <line x1="2.5" y1="14.5" x2="14.5" y2="2.5" />
-                <line x1="5.5" y1="17.5" x2="17.5" y2="5.5" />
-                <line x1="11.5" y1="17.5" x2="17.5" y2="11.5" />
-              </svg>
+              <UiIcon name="bw-print-hatch" size={20} />
               <span>黑白底纹</span>
             </button>
 

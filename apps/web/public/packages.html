@@ -69,6 +69,7 @@
     ]
   }
   </script>
+  <link rel="stylesheet" href="./companion-base.css" />
   <link rel="stylesheet" href="./packages.css" />
   <script>
     (function(){var b=!!(navigator.webdriver||/bingbot|msnbot|adidxbot|googlebot|baiduspider|yandex|duckduckbot|slurp|applebot|bot\b|crawl|spider|headless/i.test(navigator.userAgent||''));if(!b&&(!window.matchMedia||!window.matchMedia('(prefers-reduced-motion: reduce)').matches)){document.documentElement.classList.add('js-anim');}})();
@@ -78,20 +79,17 @@
 <header class="top-nav">
   <div class="top-nav-inner">
     <a class="nav-brand" href="./">
-      <img src="./icon.svg" alt="标志" width="22" height="22" />
+      <img src="./icon.svg" alt="T·Grid 标志" width="22" height="22" />
       <span class="nav-brand-name">T·Grid</span>
       <span class="nav-brand-sep" aria-hidden="true"></span>
       <span class="nav-brand-sub">开源工具包</span>
     </a>
     <nav class="nav-links" aria-label="主导航">
-      <a class="nav-link" href="./">在线编辑器</a>
       <a class="nav-link" href="./guide.html">使用指南</a>
       <a class="nav-link" href="./models.html">声学模型</a>
       <a class="nav-link is-active" href="./packages.html" aria-current="page">开源工具包</a>
-      <a class="nav-link" href="https://github.com/KasumiKitsune/tgrid" target="_blank" rel="noopener noreferrer">GitHub</a>
     </nav>
     <div class="nav-actions">
-      <a class="btn compact" href="./llms.txt">llms.txt</a>
       <a class="btn compact primary" href="./">
         <span>打开编辑器</span>
         <svg class="ico-arrow" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M3 8H13M9 4L13 8L9 12" /></svg>
@@ -162,12 +160,12 @@
           <text x="512" y="29" text-anchor="end" class="svg-axis-tick">Steady vowel HNR 38–42 dB</text>
           <line x1="8" y1="86" x2="512" y2="86" stroke="#D3CFC5" />
           <text x="8" y="99" class="svg-track-label">02 KLATT FORMANT TRAJECTORIES · F1 / F2 / F3 (Hz)</text>
-          <text x="478" y="114" class="svg-axis-tick">3.2 kHz</text>
-          <text x="478" y="143" class="svg-axis-tick">1.6 kHz</text>
-          <text x="478" y="172" class="svg-axis-tick">0.4 kHz</text>
-          <path id="heroF3Path" class="svg-f3-path" d="M8,118 C110,116 170,126 250,122 C330,118 420,130 512,126" />
-          <path id="heroF2Path" class="svg-f2-path" d="M8,130 C95,126 160,148 245,142 C330,136 410,152 512,146" />
-          <path id="heroF1Path" class="svg-f1-path" d="M8,168 C90,165 170,152 255,158 C340,163 420,154 512,158" />
+          <text x="512" y="114" text-anchor="end" class="svg-axis-tick">3.2 kHz</text>
+          <text x="512" y="143" text-anchor="end" class="svg-axis-tick">1.6 kHz</text>
+          <text x="512" y="172" text-anchor="end" class="svg-axis-tick">0.4 kHz</text>
+          <path id="heroF3Path" class="svg-f3-path" d="M8,118 C100,116 156,126 228,122 C300,118 380,130 462,126" />
+          <path id="heroF2Path" class="svg-f2-path" d="M8,130 C88,126 146,148 224,142 C300,136 372,152 462,146" />
+          <path id="heroF1Path" class="svg-f1-path" d="M8,168 C84,165 156,152 232,158 C308,163 380,154 462,158" />
           <line x1="8" y1="186" x2="512" y2="186" stroke="#D3CFC5" />
           <text x="8" y="199" class="svg-track-label">03 ALIGNED IPA &amp; PRAAT TEXTGRID TIER · 一点儿花儿</text>
           <g id="heroTierGroup">

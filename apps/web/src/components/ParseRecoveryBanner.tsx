@@ -51,6 +51,31 @@ function isPlainUtf8Encoding(encoding: string): boolean {
   return norm === '' || norm === 'utf8' || norm === 'ascii';
 }
 
+export function formatParseRecoveryAnnouncement(
+  filename: string,
+  recovery: DocumentRecoveryState
+): string {
+  const counts = summarizeIssueCounts(recovery.issues);
+  const isReadOnly = recovery.readOnlyInspect;
+  const isResolved = !isReadOnly && recovery.saveGuard === 'resolved';
+
+  const countParts: string[] = [];
+  if (counts.safeAuto > 0) countParts.push(`自动兼容 ${counts.safeAuto}`);
+  if (counts.reviewable > 0) countParts.push(`结构修正 ${counts.reviewable}`);
+  if (counts.heuristicLossy > 0) countParts.push(`有损挽救 ${counts.heuristicLossy}`);
+  if (countParts.length === 0 && recovery.issues.length > 0) {
+    countParts.push(`检出兼容项 ${recovery.issues.length}`);
+  }
+
+  const stateText = isReadOnly
+    ? '正以兼容只读模式预览'
+    : isResolved
+      ? '已保存为标准 Praat 副本'
+      : '已通过容错修复载入';
+  const detailText = countParts.length > 0 ? `（${countParts.join('，')}）` : '';
+  return `「${filename}」${stateText}${detailText}。`;
+}
+
 export const ParseRecoveryBanner: React.FC<ParseRecoveryBannerProps> = ({
   filename,
   recovery,
@@ -98,8 +123,7 @@ export const ParseRecoveryBanner: React.FC<ParseRecoveryBannerProps> = ({
   return (
     <div
       className={`parse-recovery-banner ${toneClass}`}
-      role="status"
-      aria-live="polite"
+      role="region"
       aria-label="文件兼容与修复提示"
     >
       <div className="parse-recovery-main">

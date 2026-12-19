@@ -15,7 +15,8 @@
     "./cursors/time-ibeam.svg": "./cursors/time-ibeam.svg"
   },
   "scripts": {
-    "build": "node scripts/build-icons.mjs"
+    "build": "node scripts/build-icons.mjs",
+    "validate": "node scripts/build-icons.mjs --validate"
   },
   "peerDependencies": {
     "react": ">=18.0.0"

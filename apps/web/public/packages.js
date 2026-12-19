@@ -275,7 +275,7 @@
     var d = '';
     for (var i = 0; i <= 50; i++) {
       var t = i / 50;
-      var x = 8 + t * 504;
+      var x = 8 + t * 454;
       var seg = t * (basePts.length - 1);
       var idx = Math.min(basePts.length - 2, Math.floor(seg));
       var frac = seg - idx;

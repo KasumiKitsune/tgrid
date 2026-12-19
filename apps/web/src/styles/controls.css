@@ -1,0 +1,332 @@
+/* ============================================================================
+   Central Interaction State Layer & Shared Control Primitives
+   - Preserves sharp-cornered (border-radius: 0) architectural design language
+   - Provides baseline :focus-visible, :active, and :disabled states
+   - Styles .tg-checkbox, .tg-range, and .tg-number-field primitives
+   ============================================================================ */
+
+@layer base {
+/* 1. Central Interactive Focus / Active / Disabled Baseline (zero-specificity :where) */
+:where(
+  button,
+  a[href],
+  input,
+  textarea,
+  select,
+  summary,
+  [role="button"],
+  [role="checkbox"],
+  [role="switch"],
+  [role="slider"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [tabindex]:not([tabindex="-1"])
+):focus-visible {
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
+
+:where(button, [role="button"], summary):focus-visible {
+  outline-offset: var(--focus-ring-offset-inset, -1.5px);
+}
+
+:where(button, [role="button"], [role="tab"], [role="menuitem"], summary):active:not(:disabled):not([aria-disabled="true"]) {
+  background-color: var(--active-tint, var(--bg-active));
+}
+
+:where(button, input, textarea, select, [role="button"], [role="checkbox"], [role="switch"], [role="slider"]):disabled,
+:where([role="button"], [role="checkbox"], [role="switch"], [role="slider"], [role="tab"], [role="menuitem"])[aria-disabled="true"] {
+  opacity: var(--disabled-opacity, 0.42);
+  cursor: not-allowed;
+}
+
+}
+
+@layer components {
+/* ============================================================================
+   2. Shared Checkbox Primitive (.tg-checkbox / .tg-checkbox-input)
+   ============================================================================ */
+.tg-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-base);
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.35;
+}
+
+.tg-checkbox.is-disabled {
+  opacity: var(--disabled-opacity, 0.42);
+  cursor: not-allowed;
+}
+
+.tg-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.tg-checkbox-input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  margin: 0;
+  padding: 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  border: 1px solid var(--rule-hover);
+  border-radius: 0;
+  background: var(--bg-sheet);
+  cursor: pointer;
+  transition:
+    background-color 120ms var(--ease),
+    border-color 120ms var(--ease),
+    transform 80ms var(--ease);
+}
+
+.tg-checkbox:hover:not(.is-disabled) .tg-checkbox-input:not(:disabled),
+.tg-checkbox-input:hover:not(:disabled) {
+  border-color: var(--ink);
+}
+
+.tg-checkbox:active:not(.is-disabled) .tg-checkbox-input:not(:disabled),
+.tg-checkbox-input:active:not(:disabled) {
+  background: var(--active-tint, var(--bg-active));
+  transform: scale(0.94);
+}
+
+.tg-checkbox-input:focus-visible {
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
+
+.tg-checkbox-input:checked {
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+.tg-checkbox-input.tone-blue:checked {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue);
+}
+
+.tg-checkbox-input:checked:active:not(:disabled),
+.tg-checkbox:active:not(.is-disabled) .tg-checkbox-input:checked:not(:disabled) {
+  background: var(--ink-soft);
+  border-color: var(--ink-soft);
+}
+
+.tg-checkbox-input.tone-blue:checked:active:not(:disabled),
+.tg-checkbox:active:not(.is-disabled) .tg-checkbox-input.tone-blue:checked:not(:disabled) {
+  background: var(--accent-blue-hover);
+  border-color: var(--accent-blue-hover);
+}
+
+.tg-checkbox-input:checked::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 1px;
+  width: 4px;
+  height: 7px;
+  border-right: 1.5px solid var(--bg-bar);
+  border-bottom: 1.5px solid var(--bg-bar);
+  transform: rotate(40deg);
+}
+
+.tg-checkbox-input:disabled {
+  background: var(--bg-subtle);
+  border-color: var(--rule);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.tg-checkbox-input:disabled:checked {
+  background: var(--ink-faint);
+  border-color: var(--ink-faint);
+}
+
+/* ============================================================================
+   3. Shared RangeSlider Primitive (.tg-range)
+   ============================================================================ */
+.tg-range {
+  --tg-range-fill: var(--accent-blue);
+  --tg-range-track-h: 4px;
+  --tg-range-thumb-w: 12px;
+  --tg-range-thumb-h: 16px;
+  --tg-range-thumb-mt: -6px;
+  --tg-range-thumb-border: var(--ink);
+  -webkit-appearance: none;
+  appearance: none;
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tg-range.is-compact {
+  --tg-range-track-h: 3px;
+  --tg-range-thumb-w: 10px;
+  --tg-range-thumb-h: 14px;
+  --tg-range-thumb-mt: -5.5px;
+  height: 16px;
+}
+
+.tg-range.tone-ink {
+  --tg-range-fill: var(--ink);
+}
+
+.tg-range.tone-blue {
+  --tg-range-fill: var(--accent-blue);
+}
+
+.tg-range.tone-teal {
+  --tg-range-fill: var(--vad-teal, var(--accent-teal));
+  --tg-range-thumb-border: var(--vad-teal-dark, var(--accent-teal-deep));
+}
+
+.tg-range:focus-visible {
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: 2px;
+}
+
+.tg-range::-webkit-slider-runnable-track {
+  height: var(--tg-range-track-h);
+  background: linear-gradient(
+    to right,
+    var(--tg-range-fill) 0%,
+    var(--tg-range-fill) var(--tg-range-pct, 0%),
+    var(--rule) var(--tg-range-pct, 0%),
+    var(--rule) 100%
+  );
+}
+
+.tg-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--tg-range-thumb-w);
+  height: var(--tg-range-thumb-h);
+  margin-top: var(--tg-range-thumb-mt);
+  background: var(--bg-sheet);
+  border: 1.5px solid var(--tg-range-thumb-border);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease),
+    border-color 110ms var(--ease),
+    transform 90ms var(--ease);
+}
+
+.tg-range:hover:not(:disabled)::-webkit-slider-thumb,
+.tg-range:focus-visible:not(:disabled)::-webkit-slider-thumb {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.tg-range:active:not(:disabled)::-webkit-slider-thumb {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue);
+  transform: scale(0.94);
+}
+
+.tg-range::-moz-range-track {
+  height: var(--tg-range-track-h);
+  background: var(--rule);
+  border: none;
+}
+
+.tg-range::-moz-range-progress {
+  height: var(--tg-range-track-h);
+  background: var(--tg-range-fill);
+}
+
+.tg-range::-moz-range-thumb {
+  width: var(--tg-range-thumb-w);
+  height: var(--tg-range-thumb-h);
+  background: var(--bg-sheet);
+  border: 1.5px solid var(--tg-range-thumb-border);
+  box-shadow: 0 1px 2px var(--ink-alpha-12);
+  cursor: pointer;
+  transition:
+    background-color 110ms var(--ease),
+    border-color 110ms var(--ease),
+    transform 90ms var(--ease);
+}
+
+.tg-range:hover:not(:disabled)::-moz-range-thumb,
+.tg-range:focus-visible:not(:disabled)::-moz-range-thumb {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue-soft);
+}
+
+.tg-range:active:not(:disabled)::-moz-range-thumb {
+  border-color: var(--accent-blue);
+  background: var(--accent-blue);
+  transform: scale(0.94);
+}
+
+.tg-range:disabled {
+  opacity: var(--disabled-opacity, 0.42);
+  cursor: not-allowed;
+}
+
+.tg-range:disabled::-webkit-slider-thumb {
+  cursor: not-allowed;
+}
+
+.tg-range:disabled::-moz-range-thumb {
+  cursor: not-allowed;
+}
+
+/* ============================================================================
+   4. Shared NumberField Primitive (.tg-number-field)
+   ============================================================================ */
+input.tg-number-field {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-base);
+  color: var(--ink);
+  background: var(--bg-sheet);
+  border: 1px solid var(--rule);
+  border-radius: 0;
+  height: 28px;
+  padding: 0 var(--space-2);
+  transition:
+    border-color 120ms var(--ease),
+    background-color 120ms var(--ease),
+    opacity 120ms var(--ease);
+}
+
+input.tg-number-field:hover:not(:disabled) {
+  border-color: var(--rule-hover);
+}
+
+input.tg-number-field:focus {
+  border-color: var(--ink);
+  background: var(--bg-sheet);
+}
+
+input.tg-number-field:focus-visible {
+  outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset, -1.5px);
+  border-color: var(--accent-blue);
+}
+
+input.tg-number-field:disabled {
+  background: var(--bg-subtle);
+  color: var(--ink-faint);
+  opacity: var(--disabled-opacity, 0.42);
+  cursor: not-allowed;
+}
+
+}
