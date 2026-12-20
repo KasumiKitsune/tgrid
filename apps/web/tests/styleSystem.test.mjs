@@ -1420,8 +1420,15 @@ test('style rules reject catastrophic and overly long regex patterns across side
     }
   }
   assert.ok(detectCatastrophicRegex(redosPattern) !== null);
+  assert.ok(detectCatastrophicRegex('(a+)+') !== null);
   assert.ok(detectCatastrophicRegex(longPattern) !== null);
   assert.equal(detectCatastrophicRegex(boundarySafePattern), null);
+  // Unicode brace/angle escapes must not be misparsed as brace quantifiers
+  assert.equal(detectCatastrophicRegex('(?:[aeiou]\\u{0303})+'), null);
+  assert.equal(detectCatastrophicRegex('(?:[aeiou]\\p{M})+'), null);
+  assert.equal(detectCatastrophicRegex('(?:[aeiou]\\P{M})+'), null);
+  assert.equal(detectCatastrophicRegex('(?<v>[aeiou])\\k<v>+'), null);
+  assert.ok(detectCatastrophicRegex('(?:[aeiou]\\u{0303}+)+') !== null);
 
   // 1) Sidecar import rejects unsafe regex rules while preserving safe regex and non-regex rules
   const sidecarObj = {

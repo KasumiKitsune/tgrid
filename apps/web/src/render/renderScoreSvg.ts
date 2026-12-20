@@ -2701,7 +2701,6 @@ function renderBandIntoGraphicRoot(
     hasStyle,
     reqZeroOffset,
     overrideTickStrings,
-    medianPitchStep,
     maxPitchGapSec,
     richStyle,
     sw,

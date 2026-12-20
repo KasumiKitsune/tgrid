@@ -10,7 +10,6 @@ const __dirname = path.dirname(__filename);
 const wasmPath = path.resolve(__dirname, '../src/wasm-pkg/tg_wasm_bg.wasm');
 const wasmJsPath = path.resolve(__dirname, '../src/wasm-pkg/tg_wasm.js');
 const hasBuiltWasm = existsSync(wasmPath) && existsSync(wasmJsPath);
-const wasmSkipReason = hasBuiltWasm ? false : 'tg-wasm pkg not built in desktop-only CI';
 const wasmDataUrl = hasBuiltWasm
   ? `data:application/wasm;base64,${readFileSync(wasmPath).toString('base64')}`
   : 'data:application/wasm;base64,';
@@ -77,7 +76,17 @@ registerHooks({
 const webBridgeMod = hasBuiltWasm ? await import('../src/bridge/WebWasmBridge.ts') : null;
 const executorMod = hasBuiltWasm ? await import('../src/bridge/wasmExecutor.ts') : null;
 const wasmMod = hasBuiltWasm ? await import('../src/wasm-pkg/tg_wasm.js') : null;
-const legacyExecutorMod = hasBuiltWasm
+const hasPackedWasm =
+  hasBuiltWasm &&
+  typeof wasmMod?.load_pcm_session_packed === 'function' &&
+  typeof wasmMod?.load_wav_session_packed === 'function' &&
+  typeof wasmMod?.compute_session_acoustics_packed === 'function';
+const wasmSkipReason = !hasBuiltWasm
+  ? 'tg-wasm pkg not built in desktop-only CI'
+  : !hasPackedWasm
+    ? 'stale tg-wasm pkg missing *_packed exports; run npm run build:wasm'
+    : false;
+const legacyExecutorMod = hasPackedWasm
   ? await import('../src/bridge/wasmExecutor.ts?fallback=legacy-json')
   : null;
 

@@ -45,6 +45,20 @@ function readTrailingQuantifier(
   return null;
 }
 
+function skipEscape(pattern: string, idx: number): number {
+  const next = pattern[idx + 1];
+  if (!next) return pattern.length;
+  if ((next === 'u' || next === 'p' || next === 'P') && pattern[idx + 2] === '{') {
+    const closeIdx = pattern.indexOf('}', idx + 3);
+    if (closeIdx >= 0) return closeIdx + 1;
+  }
+  if (next === 'k' && pattern[idx + 2] === '<') {
+    const closeIdx = pattern.indexOf('>', idx + 3);
+    if (closeIdx >= 0) return closeIdx + 1;
+  }
+  return idx + 2;
+}
+
 /**
  * Intercepts nested quantifiers (e.g. `(x+)+`, `([a-z]+)*`, `(a?)+`, `(a|a)+`)
  * that trigger exponential backtracking on non-matching input.
@@ -70,7 +84,7 @@ export function detectCatastrophicRegex(pattern: string): string | null {
     const ch = pattern[i];
 
     if (ch === '\\') {
-      i += 2;
+      i = skipEscape(pattern, i);
       if (!inCharClass && stack.length > 0) {
         const q = readTrailingQuantifier(pattern, i);
         if (q) {

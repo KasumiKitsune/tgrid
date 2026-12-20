@@ -97,8 +97,10 @@ function fmtNum(n: number): string {
 // RFC 1950 Zlib Compression (via fflate)
 // ---------------------------------------------------------------------------
 
+const ASYNC_ZLIB_MIN_BYTES = 32768;
+
 function deflateZlib(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
-  if (typeof Worker === 'undefined') {
+  if (typeof Worker === 'undefined' || data.byteLength < ASYNC_ZLIB_MIN_BYTES) {
     return Promise.resolve(zlibSync(data, { level: 6 }));
   }
   return new Promise<Uint8Array<ArrayBuffer>>((resolve) => {

@@ -60,7 +60,9 @@ export function collectRuleTrackTransferables(track: RuleFeatureTrack): Transfer
 }
 
 const workerScope =
-  typeof self !== 'undefined' ? (self as unknown as WorkerScopeLike) : null;
+  typeof self !== 'undefined' && typeof window === 'undefined'
+    ? (self as unknown as WorkerScopeLike)
+    : null;
 
 if (workerScope) {
   workerScope.onmessage = (event: MessageEvent<RuleVadWorkerExtractRequest>) => {
