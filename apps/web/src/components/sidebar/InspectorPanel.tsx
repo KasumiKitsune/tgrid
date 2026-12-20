@@ -28,7 +28,6 @@ import {
   matchesShortcut
 } from '../../shortcuts/registry';
 import {
-  formatDeltaTime,
   formatQuote,
   formatTierLabel,
   formatTimeSec

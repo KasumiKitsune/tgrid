@@ -1,5 +1,4 @@
 import { getPlatformBridge } from '../bridge/PlatformBridge';
-import type { VadPosteriorTrack } from '../bridge/types';
 import type { VadSegment } from '../corpus/types';
 import { useEditorStore } from '../store/useEditorStore';
 import {

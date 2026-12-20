@@ -625,7 +625,6 @@ export function remapInteriorBoundaries(
   if (m === 0) return [];
 
   const loBound = Math.min(newA, newB);
-  const hiBound = Math.max(newA, newB);
   const oldDur = oldB - oldA;
   const newDur = newB - newA;
 

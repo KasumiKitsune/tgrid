@@ -10,7 +10,6 @@ import {
   fmtNum,
   formatPosterCellText,
   humanizePosterPointMark,
-  isAuxiliaryVadTier,
   isSilentOrPauseToken,
   isTierIpaLike,
   renderPrintMarksSvg,

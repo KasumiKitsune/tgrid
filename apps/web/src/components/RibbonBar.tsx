@@ -27,8 +27,7 @@ import {
 import {
   IS_MAC,
   formatKeyCombo,
-  getEffectiveShortcutHint,
-  isComposingEvent
+  getEffectiveShortcutHint
 } from '../shortcuts/registry';
 import {
   canRedoTimeline,
@@ -72,7 +71,7 @@ import type {
   PointStylePatch,
   StyleBrush
 } from '../style/types';
-import { getElementRectScale, getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
+import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import {
   SINGLE_LINE_SLIDER_STEPS,
   resolveSingleLineWidthState,
