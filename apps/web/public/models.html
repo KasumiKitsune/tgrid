@@ -199,8 +199,8 @@
         <div class="lab-toolbar">
           <div class="segmented" role="tablist" aria-label="选择展示语料" id="sampleTabs"></div>
           <div class="legend-inline">
-            <span class="legend-item"><span class="legend-line is-dashed" style="color:#78746B"></span>参考金标切点</span>
-            <span class="legend-item"><span class="legend-line" style="background:#1D4ED8"></span>当前方案切点</span>
+            <span class="legend-item"><span class="legend-line is-dashed legend-line--ref"></span>参考金标切点</span>
+            <span class="legend-item"><span class="legend-line legend-line--primary"></span>当前方案切点</span>
           </div>
         </div>
 
@@ -265,7 +265,7 @@
 
         <div class="lab-footer-note">
           <span id="labFocusNote"></span>
-          <span id="labSourceNote" style="color:var(--ink-muted);white-space:nowrap;"></span>
+          <span id="labSourceNote" class="lab-source-note"></span>
         </div>
       </div>
     </section>
@@ -301,7 +301,7 @@
         <div class="chart-summary-line" id="cdfSummaryLine"></div>
       </div>
 
-      <div class="data-table-wrap">
+      <div class="data-table-wrap scroll-region" tabindex="0" role="region" aria-label="常见声学边界类型误差对照表">
         <table class="data-table">
           <thead>
             <tr>
@@ -360,9 +360,9 @@
             </div>
           </div>
           <div class="legend-inline" style="margin-bottom:8px;">
-            <span class="legend-item"><span class="legend-line" style="background:#1D4ED8;height:6px;"></span>TGrid-VAD 1.0</span>
-            <span class="legend-item"><span class="legend-line" style="background:#0F766E;height:6px;"></span>Silero v5</span>
-            <span class="legend-item"><span class="legend-line" style="background:#B45309;height:6px;"></span>传统能量规则</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--primary"></span>TGrid-VAD 1.0</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--teal"></span>Silero v5</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--amber"></span>传统能量规则</span>
           </div>
           <div class="bar-list" id="negFpBars"></div>
         </div>
@@ -410,17 +410,19 @@
                 <p class="chart-sub">以下为桌面端在普通个人电脑单线程下的实测耗时，60 秒长的录音不到 0.4 秒即可检测完毕。</p>
               </div>
             </div>
-            <table class="data-table" style="border:1px solid var(--rule);">
-              <thead>
-                <tr>
-                  <th>录音长度</th>
-                  <th class="num">提取声学特征</th>
-                  <th class="num">音段定界耗时</th>
-                  <th class="num">有声段检测耗时</th>
-                </tr>
-              </thead>
-              <tbody id="runtimeBody"></tbody>
-            </table>
+            <div class="data-table-wrap scroll-region" tabindex="0" role="region" aria-label="普通电脑实际运行耗时表">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>录音长度</th>
+                    <th class="num">提取声学特征</th>
+                    <th class="num">音段定界耗时</th>
+                    <th class="num">有声段检测耗时</th>
+                  </tr>
+                </thead>
+                <tbody id="runtimeBody"></tbody>
+              </table>
+            </div>
           </div>
           <div class="chart-summary-line">
             <span>桌面端与网页端离线运行逻辑一致，同一份录音在不同电脑上得出的切分位置完全相同。</span>
@@ -1111,12 +1113,12 @@
         row.innerHTML =
           `<div class="bar-row-head">` +
             `<span class="bar-row-label">${ev.label}</span>` +
-            `<span class="bar-row-vals"><strong style="color:#1D4ED8">${(d.vad1_fp_rate * 100).toFixed(2)}%</strong> / ${(d.silero_v5_fp_rate * 100).toFixed(2)}% / ${(d.dsp_fp_rate * 100).toFixed(1)}%</span>` +
+            `<span class="bar-row-vals"><strong class="bar-val-primary">${(d.vad1_fp_rate * 100).toFixed(2)}%</strong> / ${(d.silero_v5_fp_rate * 100).toFixed(2)}% / ${(d.dsp_fp_rate * 100).toFixed(1)}%</span>` +
           `</div>` +
           `<div class="bar-tracks">` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.vad1_fp_rate)};background:#1D4ED8"></div></div>` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.silero_v5_fp_rate)};background:#0F766E"></div></div>` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.dsp_fp_rate)};background:#B45309"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--primary" style="width:${scale(d.vad1_fp_rate)}"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--teal" style="width:${scale(d.silero_v5_fp_rate)}"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--amber" style="width:${scale(d.dsp_fp_rate)}"></div></div>` +
           `</div>`;
         wrap.appendChild(row);
       });

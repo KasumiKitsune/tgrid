@@ -9,6 +9,9 @@
   --series-teal: var(--accent-teal);
   --series-red: var(--accent-red);
   --series-muted: var(--rule-hover);
+  --lab-stage-bg: #FCFBF8;
+  --legend-ref-ink: #78746B;
+  --tooltip-bg: rgba(250, 249, 246, 0.98);
   --text-heading: 24px;
   --text-body: 15px;
   --text-sm: 13px;
@@ -151,7 +154,7 @@ button {
 /* Firewall Split */
 .firewall-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
 }
@@ -218,7 +221,7 @@ button {
 .model-pair {
   margin-top: 22px;
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 22px;
 }
 
@@ -290,6 +293,11 @@ button {
 .segmented [role="tab"][aria-selected="true"] {
   background: var(--ink);
   color: var(--bg-bar);
+}
+
+.segmented [role="tab"]:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 /* Acoustic Workbench */
@@ -408,7 +416,7 @@ button {
   position: relative;
   width: 100%;
   border: 1px solid var(--rule-strong);
-  background: #FCFBF8;
+  background: var(--lab-stage-bg);
   cursor: crosshair;
   user-select: none;
 }
@@ -482,6 +490,16 @@ button {
   align-items: baseline;
   font-size: var(--text-sm);
   color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
+.lab-footer-note > * {
+  min-width: 0;
+}
+
+.lab-source-note {
+  color: var(--ink-muted);
+  white-space: nowrap;
 }
 
 .legend-inline {
@@ -510,11 +528,32 @@ button {
   height: 1.5px;
 }
 
+.legend-line--ref {
+  color: var(--legend-ref-ink);
+}
+
+.legend-line--primary {
+  background: var(--accent);
+}
+
+.legend-line--teal {
+  background: var(--series-teal);
+}
+
+.legend-line--amber {
+  background: var(--series-alt);
+}
+
+.legend-line--bar {
+  height: 6px;
+}
+
 /* Charts & Tables */
 .chart-panel {
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
   padding: 24px 26px;
+  min-width: 0;
 }
 
 .chart-head {
@@ -573,6 +612,10 @@ button {
   overflow-x: auto;
 }
 
+.chart-panel .data-table-wrap {
+  margin-top: 0;
+}
+
 .data-table {
   width: 100%;
   border-collapse: collapse;
@@ -602,8 +645,10 @@ button {
   background: var(--bg-subtle);
 }
 
-.num {
-  text-align: right !important;
+.num,
+.data-table th.num,
+.data-table td.num {
+  text-align: right;
   white-space: nowrap;
 }
 
@@ -621,7 +666,7 @@ button {
 
 .split-grid-equal {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 22px;
   align-items: stretch;
 }
@@ -691,6 +736,22 @@ button {
 .bar-fill {
   height: 100%;
   transition: width 240ms var(--ease);
+}
+
+.bar-val-primary {
+  color: var(--accent);
+}
+
+.bar-fill--primary {
+  background: var(--accent);
+}
+
+.bar-fill--teal {
+  background: var(--series-teal);
+}
+
+.bar-fill--amber {
+  background: var(--series-alt);
 }
 
 .cite-box {
@@ -770,18 +831,22 @@ button {
 }
 
 .appendix-links a:hover { border-bottom-color: var(--accent); }
+.appendix-links a:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
+}
 
 
 .chart-tooltip {
   position: absolute;
   pointer-events: none;
-  background: rgba(250, 249, 246, 0.98);
+  background: var(--tooltip-bg);
   border: 1px solid var(--ink);
   padding: 8px 11px;
   font-size: 13px;
   line-height: 1.5;
   color: var(--ink);
-  z-index: 20;
+  z-index: var(--z-overlay-local);
   white-space: nowrap;
   opacity: 0;
   transition: opacity 120ms var(--ease);
@@ -796,7 +861,7 @@ button {
   .split-grid,
   .split-grid-equal,
   .lab-footer-note {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .firewall-col + .firewall-col {
@@ -804,7 +869,8 @@ button {
     border-top: 1px solid var(--rule);
   }
 
-  .lab-meta-row { grid-template-columns: 1fr; }
+  .lab-meta-row { grid-template-columns: minmax(0, 1fr); }
+  .lab-source-note { white-space: normal; }
   .lab-play-cluster { align-items: flex-start; }
   .lab-mae-readout { text-align: left; }
 }
@@ -817,7 +883,7 @@ button {
     padding-left: 16px;
     padding-right: 16px;
   }
-  .duty-list li { grid-template-columns: 1fr; gap: 3px; }
+  .duty-list li { grid-template-columns: minmax(0, 1fr); gap: 3px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

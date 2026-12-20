@@ -3,6 +3,16 @@
    Canonical tokens synced with apps/web/src/styles/tokens.css
 ============================================================ */
 
+@layer reset;
+
+@font-face {
+  font-family: "TGrid IPA Sans";
+  src: url("./fonts/tgrid-ipa-sans.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --bg-desk: #EAE7E0;
   --bg-bar: #FAF9F6;
@@ -10,12 +20,13 @@
   --bg-subtle: #F2F0EA;
   --bg-hover: #ECE9E1;
   --bg-active: #E0DDD4;
+  --ink-strong: #000000;
   --ink: #141413;
-  --ink-secondary: #3D3B36;
+  --ink-secondary: #4A4842;
   --ink-muted: #57544D;
   --ink-faint: #68655D;
   --rule: #D3CFC5;
-  --rule-strong: #B6B1A4;
+  --rule-strong: #C6C2B8;
   --rule-control: #858177;
   --rule-hover: #68655D;
   --accent-blue: #1D4ED8;
@@ -27,8 +38,33 @@
   --accent-teal: #0F766E;
   --accent-teal-soft: #F0FDFA;
   --accent-green: #15803D;
-  --accent-green-soft: #F0FDF4;
-  --accent-purple: #7C3AED;
+  --accent-green-soft: #ECFDF3;
+  --accent-green-border: #86EFAC;
+  --accent-violet: #6D28D9;
+  --ink-alpha-06: rgba(20, 20, 19, 0.06);
+  --ink-alpha-12: rgba(20, 20, 19, 0.12);
+  --blue-alpha-0: rgba(29, 78, 216, 0);
+  --blue-alpha-08: rgba(29, 78, 216, 0.08);
+  --blue-alpha-25: rgba(29, 78, 216, 0.25);
+  --blue-alpha-35: rgba(29, 78, 216, 0.35);
+  --companion-selection-svg: rgba(29, 78, 216, 0.22);
+  --companion-grid-line: rgba(20, 20, 19, 0.032);
+  --companion-nav-bg: rgba(250, 249, 246, 0.94);
+  --companion-sheet-edge: rgba(20, 20, 19, 0.04);
+  --companion-sheet-shadow: rgba(20, 20, 19, 0.18);
+  --z-base: 0;
+  --z-raised: 1;
+  --z-active: 2;
+  --z-focus: 3;
+  --z-overlay-local: 12;
+  --z-chrome: 40;
+  --z-topbar: 60;
+  --z-dropdown: 250;
+  --focus-ring-color: var(--accent-blue);
+  --focus-ring-width: 1.5px;
+  --focus-ring-offset: -1.5px;
+  --focus-ring-offset-inset: -1.5px;
+  --focus-ring-offset-outer: 2px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-draft: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-caliper: cubic-bezier(0.25, 1, 0.32, 1);
@@ -38,9 +74,11 @@
   --nav-h: 54px;
 }
 
-*, *::before, *::after {
-  box-sizing: border-box;
-  border-radius: 0 !important;
+@layer reset {
+  *, *::before, *::after {
+    box-sizing: border-box;
+    border-radius: 0;
+  }
 }
 
 ::selection {
@@ -51,7 +89,7 @@
 svg ::selection,
 svg text::selection,
 svg tspan::selection {
-  background: rgba(29, 78, 216, 0.22);
+  background: var(--companion-selection-svg);
 }
 
 html {
@@ -65,8 +103,8 @@ body {
   color: var(--ink);
   background-color: var(--bg-desk);
   background-image:
-    linear-gradient(to right, rgba(20, 20, 19, 0.032) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(20, 20, 19, 0.032) 1px, transparent 1px);
+    linear-gradient(to right, var(--companion-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--companion-grid-line) 1px, transparent 1px);
   background-size: 32px 32px;
   font-family: var(--font-sans);
   font-size: 14px;
@@ -93,12 +131,24 @@ a { color: inherit; }
   [role="tab"],
   [tabindex]:not([tabindex="-1"])
 ):focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 :where(button, [role="button"], [role="tab"], summary):focus-visible {
-  outline-offset: -1.5px;
+  outline-offset: var(--focus-ring-offset-inset);
+}
+
+.scroll-region {
+  overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.scroll-region:focus-visible {
+  outline: 1.5px solid var(--accent-blue);
+  outline-offset: -2px;
 }
 
 :where(button, [role="button"], [role="tab"], summary):active:not(:disabled) {
@@ -117,8 +167,8 @@ a { color: inherit; }
 .top-nav {
   position: sticky;
   top: 0;
-  z-index: 60;
-  background: rgba(250, 249, 246, 0.94);
+  z-index: var(--z-topbar);
+  background: var(--companion-nav-bg);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--rule);
@@ -286,7 +336,7 @@ a { color: inherit; }
 
 .btn.compact {
   padding: 6px 12px;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .btn.primary {
@@ -303,12 +353,12 @@ a { color: inherit; }
   transform: scaleX(0);
   transform-origin: right center;
   transition: transform 0.3s var(--ease-draft);
-  z-index: 0;
+  z-index: var(--z-base);
 }
 
 .btn.primary:hover:not(:disabled) {
   border-color: var(--accent-blue);
-  color: #FFFFFF;
+  color: var(--bg-sheet);
 }
 
 .btn.primary:hover:not(:disabled)::before {
@@ -318,7 +368,7 @@ a { color: inherit; }
 
 .btn.primary > :not(.hero-cta-sheen) {
   position: relative;
-  z-index: 1;
+  z-index: var(--z-raised);
 }
 
 .btn .ico-arrow {
@@ -342,7 +392,7 @@ a { color: inherit; }
 .sheet {
   background: var(--bg-sheet);
   border: 1px solid var(--rule);
-  box-shadow: 0 1px 0 rgba(20, 20, 19, 0.04), 0 18px 44px -26px rgba(20, 20, 19, 0.18);
+  box-shadow: 0 1px 0 var(--companion-sheet-edge), 0 18px 44px -26px var(--companion-sheet-shadow);
   position: relative;
   min-width: 0;
   max-width: 100%;
@@ -355,7 +405,7 @@ a { color: inherit; }
   width: 10px;
   height: 10px;
   pointer-events: none;
-  z-index: 2;
+  z-index: var(--z-active);
 }
 
 .sheet::before {
