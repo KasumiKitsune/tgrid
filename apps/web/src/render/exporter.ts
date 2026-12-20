@@ -533,20 +533,6 @@ export function formatByteSize(bytes: number): string {
   return `约 ${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function rgbaToPngDataUrl(width: number, height: number, rgba: Uint8ClampedArray): string {
-  if (width <= 0 || height <= 0 || rgba.length < width * height * 4) return '';
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-  const copy = new Uint8ClampedArray(width * height * 4);
-  copy.set(rgba.subarray(0, width * height * 4));
-  const imgData = new ImageData(copy, width, height);
-  ctx.putImageData(imgData, 0, 0);
-  return canvas.toDataURL('image/png');
-}
-
 async function blobToDataUrl(blob: Blob): Promise<string> {
   if (typeof FileReader !== 'undefined') {
     return await new Promise<string>((resolve, reject) => {

@@ -81,22 +81,6 @@ function setLruValue<V>(cache: Map<string, V>, key: string, val: V, maxSize = MA
   }
 }
 
-export function clearPosterAcousticsCache(): void {
-  specMatrixCache.clear();
-  braunDataUrlCache.clear();
-  fanRasterCache.clear();
-  risoBandCache.clear();
-}
-
-export function prunePosterAcousticsCacheForSession(sessionId: number): void {
-  const prefix = `${sessionId}|`;
-  for (const key of Array.from(specMatrixCache.keys())) {
-    if (key.startsWith(prefix)) {
-      specMatrixCache.delete(key);
-    }
-  }
-}
-
 function setSpecCache(key: string, val: PosterSpecMatrix): void {
   if (specMatrixCache.has(key)) specMatrixCache.delete(key);
   specMatrixCache.set(key, val);

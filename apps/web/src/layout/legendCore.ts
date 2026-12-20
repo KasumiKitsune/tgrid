@@ -267,47 +267,6 @@ export interface AcousticLayerOpacities {
   formant: number;
 }
 
-/**
- * Resolves independent acoustic layer opacities so Spectrogram + F0 + Formants + Waveform
- * can be combined freely in publication figures with crisp academic contrast.
- */
-export function resolveAcousticLayerOpacities(
-  opts: AcousticLayerOpacityOpts
-): AcousticLayerOpacities {
-  const base = resolveScreenCueOpacities(opts.cueMode ?? 'auto', opts.selectionKind);
-  const waveform = opts.showWaveform === false ? 0 : 1;
-
-  const hasExplicitAcousticToggles =
-    opts.showSpectrogram !== undefined ||
-    opts.showPitch !== undefined ||
-    opts.showFormants !== undefined;
-
-  if (!hasExplicitAcousticToggles) {
-    return {
-      waveform,
-      spec: base.spec,
-      pitch: base.pitch,
-      formant: base.formant
-    };
-  }
-
-  const wantSpec = opts.showSpectrogram ?? base.spec > 0.001;
-  const wantPitch = opts.showPitch ?? base.pitch > 0.001;
-  const wantFormants = opts.showFormants ?? base.formant > 0.001;
-
-  const pitch = wantPitch ? 1 : 0;
-  const formant = wantFormants ? 0.92 : 0;
-  let spec = 0;
-  if (wantSpec) {
-    if (wantPitch && wantFormants) spec = 0.82;
-    else if (wantPitch) spec = 0.86;
-    else if (wantFormants) spec = 0.92;
-    else spec = 1;
-  }
-
-  return { waveform, spec, pitch, formant };
-}
-
 function richHasMetaTokens(rich: RichTextLayout | null): boolean {
   if (!rich) return false;
   for (const line of rich.lines) {

@@ -519,19 +519,6 @@ export async function saveProjectRecoveryMeta(
   });
 }
 
-export async function getProjectRecoveryMeta(
-  projectKey: string
-): Promise<RecoveryProjectRecord | null> {
-  if (shouldSkipRecovery(projectKey)) return null;
-
-  return enqueueProjectRecoveryOp(projectKey, async () => {
-    return withRecoveryDb(async (db) => {
-      const row = await db.get(RECOVERY_STORE_PROJECTS, projectKey);
-      return row ?? null;
-    }, null);
-  });
-}
-
 export async function listRecoveryProjects(): Promise<RecoveryProjectRecord[]> {
   await flushAllProjectRecoveryOps();
 
@@ -779,17 +766,6 @@ export async function listOriginalSnapshots(
       );
       return (rows || []).map(normalizeSnapshotRecord);
     }, []);
-  });
-}
-
-export async function deleteOriginalSnapshot(projectKey: string, itemId: string): Promise<void> {
-  if (shouldSkipRecovery(projectKey)) return;
-
-  await enqueueProjectRecoveryOp(projectKey, async () => {
-    await withRecoveryDb(async (db) => {
-      await db.delete(RECOVERY_STORE_ORIGINAL_SNAPSHOTS, makeRecoveryItemKey(projectKey, itemId));
-      return true;
-    }, false);
   });
 }
 
