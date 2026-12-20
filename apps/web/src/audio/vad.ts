@@ -7,8 +7,10 @@ import {
   createDefaultVadParams,
   extractRuleFeatureTrack,
   postprocessNeuralTrack,
-  postprocessRuleTrack
+  postprocessRuleTrack,
+  type VadPostprocessParams
 } from './vadPostprocess';
+import { extractRuleFeatureTrackAsync } from './ruleVadWorkerClient.ts';
 
 export interface VadOptions {
   /** 分析帧长（毫秒），默认 20ms */
@@ -61,6 +63,19 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+function buildRuleVadPostprocessParams(
+  options?: Omit<VadOptions, 'snapZeroCrossing'>
+): VadPostprocessParams {
+  const params = createDefaultVadParams('standard', 'classic');
+  params.minSpeechMs = Math.max(0, finiteOr(options?.minSpeechMs, 60));
+  const splitGapMs = finiteOr(options?.splitGapMs, 250);
+  const rawMergeGapMs = Math.max(0, finiteOr(options?.mergeGapMs, 180));
+  params.mergeGapMs = splitGapMs > 0 ? Math.min(rawMergeGapMs, splitGapMs) : rawMergeGapMs;
+  params.splitGapMs = splitGapMs > 0 ? splitGapMs : undefined;
+  params.padMs = Math.max(0, finiteOr(options?.padMs, 25));
+  return params;
+}
+
 function detectRawSegments(
   mono: Float32Array,
   sampleRate: number,
@@ -74,14 +89,38 @@ function detectRawSegments(
   const track = extractRuleFeatureTrack(mono, sr, 0, frameMs, hopMs);
   if (track.numFrames <= 0) return [];
 
-  const params = createDefaultVadParams('standard', 'classic');
-  params.minSpeechMs = Math.max(0, finiteOr(options?.minSpeechMs, 60));
-  const splitGapMs = finiteOr(options?.splitGapMs, 250);
-  const rawMergeGapMs = Math.max(0, finiteOr(options?.mergeGapMs, 180));
-  params.mergeGapMs = splitGapMs > 0 ? Math.min(rawMergeGapMs, splitGapMs) : rawMergeGapMs;
-  params.splitGapMs = splitGapMs > 0 ? splitGapMs : undefined;
-  params.padMs = Math.max(0, finiteOr(options?.padMs, 25));
+  const params = buildRuleVadPostprocessParams(options);
+  return postprocessRuleTrack(track, params, {
+    audioDuration: duration,
+    audioOffset: 0
+  });
+}
 
+async function detectRawSegmentsAsync(
+  mono: Float32Array,
+  sampleRate: number,
+  options?: AsyncVadOptions
+): Promise<VadSegment[]> {
+  throwIfAborted(options?.signal);
+  const sr = Math.round(sampleRate);
+  if (mono.length === 0 || !Number.isFinite(sr) || sr <= 0) return [];
+  const duration = mono.length / sr;
+  const frameMs = finiteOr(options?.frameMs, 20);
+  const hopMs = finiteOr(options?.hopMs, 10);
+  const track = await extractRuleFeatureTrackAsync(mono, sr, 0, frameMs, hopMs, {
+    signal: options?.signal,
+    onProgress: options?.onProgress
+      ? (prog) => {
+          if (!options.signal?.aborted) {
+            options.onProgress?.(prog.doneStages, prog.totalStages);
+          }
+        }
+      : undefined
+  });
+  throwIfAborted(options?.signal);
+  if (track.numFrames <= 0) return [];
+
+  const params = buildRuleVadPostprocessParams(options);
   return postprocessRuleTrack(track, params, {
     audioDuration: duration,
     audioOffset: 0
@@ -289,7 +328,7 @@ export async function detectSpeechSegmentsAsync(
   }
   if (segs === null) {
     throwIfAborted(options?.signal);
-    segs = detectRawSegments(workingMono, sr, options);
+    segs = await detectRawSegmentsAsync(workingMono, sr, options);
   }
   const docSegs: VadSegment[] = segs
     .filter((seg) => Number.isFinite(seg.start) && Number.isFinite(seg.end))
@@ -335,3 +374,4 @@ export async function detectSpeechSegmentsAsync(
 export * from './vadPostprocess';
 export * from './vadCache';
 export * from './vadWriter';
+export { extractRuleFeatureTrackAsync } from './ruleVadWorkerClient.ts';
