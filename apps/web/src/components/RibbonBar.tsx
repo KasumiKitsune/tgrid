@@ -1,6 +1,7 @@
 import React, { Component, useCallback, useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { NumberField } from './NumberField';
 import { RangeSlider } from './RangeSlider';
+import { useInertCollapse } from './useInertCollapse';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import {
   AccessibleMenu,
@@ -1118,7 +1119,17 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const ribbonBarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const collapseBtnRef = useRef<HTMLButtonElement>(null);
   const tabsScrollRef = useRef<HTMLDivElement>(null);
+
+  const {
+    ref: panelShellRef,
+    collapseProps: panelCollapseProps,
+    collapseClassName: panelCollapseClassName
+  } = useInertCollapse<HTMLDivElement>({
+    open: !ribbonCollapsed,
+    getReturnFocusTarget: () => collapseBtnRef.current
+  });
   const [tabsOverflow, setTabsOverflow] = useState<{
     overflowing: boolean;
     canLeft: boolean;
@@ -5306,6 +5317,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           </div>
 
           <button
+            ref={collapseBtnRef}
             type="button"
             className={`ribbon-collapse-btn ipa-ctrl-noblur ${ribbonCollapsed ? 'is-collapsed' : ''}`}
             aria-expanded={!ribbonCollapsed}
@@ -5320,7 +5332,11 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       </div>
 
       {/* Row 2: 74px Classic Tiered Ribbon Panel */}
-      <div className={`ribbon-panel-shell ${ribbonCollapsed ? 'is-collapsed' : ''}`}>
+      <div
+        ref={panelShellRef}
+        className={`ribbon-panel-shell ${panelCollapseClassName}`}
+        {...panelCollapseProps}
+      >
         <div
           ref={panelRef}
           className="ribbon-panel"

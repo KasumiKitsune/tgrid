@@ -11,12 +11,13 @@ function readSrc(relPath) {
   return fs.readFileSync(path.join(WEB_SRC, relPath), 'utf8');
 }
 
-test('RightSidebar, CorpusSidebar, LegendDock, and Toast adopt useInertCollapse without dynamic tabIndex hacks', () => {
+test('RightSidebar, CorpusSidebar, LegendDock, Toast, and RibbonBar adopt useInertCollapse without dynamic tabIndex hacks', () => {
   const targets = [
     'components/sidebar/RightSidebar.tsx',
     'components/CorpusSidebar.tsx',
     'components/LegendDock.tsx',
-    'components/Toast.tsx'
+    'components/Toast.tsx',
+    'components/RibbonBar.tsx'
   ];
 
   for (const rel of targets) {
@@ -28,7 +29,7 @@ test('RightSidebar, CorpusSidebar, LegendDock, and Toast adopt useInertCollapse 
     );
     assert.doesNotMatch(
       src,
-      /tabIndex=\{\s*(?:effectiveOpen|sidebarOpen|legendOpen)\s*\?\s*0\s*:\s*-1\s*\}/,
+      /tabIndex=\{\s*(?:effectiveOpen|sidebarOpen|legendOpen|!ribbonCollapsed)\s*\?\s*0\s*:\s*-1\s*\}/,
       `${rel} should rely on native inert instead of per-control tabIndex={open ? 0 : -1}`
     );
   }
@@ -46,9 +47,10 @@ test('Toast keeps outer role="status" aria-live="polite" container non-inert and
   assert.match(storeSrc, /visible:\s*false,\s*action:\s*null/);
 });
 
-test('editor.css and corpus.css apply delayed visibility: hidden transitions to collapsed panes', () => {
+test('editor.css, corpus.css, and ribbon.css apply delayed visibility: hidden transitions to collapsed panes', () => {
   const editorCss = readSrc('styles/editor.css');
   const corpusCss = readSrc('styles/corpus.css');
+  const ribbonCss = readSrc('styles/ribbon.css');
 
   assert.match(editorCss, /\.collapsible-pane\.is-collapsed,\s*\.collapsible-pane\[inert\]\s*\{[\s\S]*?visibility:\s*hidden;/);
   assert.match(editorCss, /\.legend-dock\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?visibility\s+0s\s+linear\s+220ms;/);
@@ -60,4 +62,7 @@ test('editor.css and corpus.css apply delayed visibility: hidden transitions to 
 
   assert.match(corpusCss, /\.corpus-pane\s*\{[\s\S]*?visibility:\s*visible;[\s\S]*?visibility\s+0s\s+linear\s+0s;/);
   assert.match(corpusCss, /\.corpus-sidebar:not\(\.open\)\s+\.corpus-pane\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?visibility\s+0s\s+linear\s+220ms;/);
+
+  assert.match(ribbonCss, /\.ribbon-panel-shell\s*\{[\s\S]*?visibility:\s*visible;[\s\S]*?visibility\s+0s\s+linear\s+0s;/);
+  assert.match(ribbonCss, /\.ribbon-panel-shell\.is-collapsed\s*\{[\s\S]*?visibility:\s*hidden;[\s\S]*?visibility\s+0s\s+linear\s+160ms;/);
 });
