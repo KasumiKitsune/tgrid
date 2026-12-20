@@ -2052,3 +2052,107 @@ fn test_chunked_butterworth_equivalence_nan_handling_and_multichunk_f0_tracks() 
         "passthrough cutoff median F0={med:.2} Hz expected ~180 Hz"
     );
 }
+
+#[test]
+fn test_multichunk_formant_tracking_accuracy_high_lpc_order_and_short_clip() {
+    // 1. Multi-chunk voiced vowel (>= 180 frames, exercising parallel chunking under `parallel` feature)
+    for sr in [16_000u32, 48_000u32] {
+        let vowel = synthesize_three_formant_vowel(
+            sr,
+            125.0,
+            2.0,
+            [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+        );
+        let analysis = analyze_pcm_f32(vowel, sr, 0.0)
+            .unwrap_or_else(|e| panic!("multi-chunk formant analysis at {sr} Hz: {e}"));
+        assert!(
+            analysis.formant_track.len() >= 150,
+            "sr={sr}: expected >= 150 formant frames on 2.0s vowel, got {}",
+            analysis.formant_track.len()
+        );
+        for w in analysis.formant_track.windows(2) {
+            assert!(
+                w[1].t > w[0].t,
+                "sr={sr}: formant timestamps must be strictly increasing"
+            );
+        }
+        let full_frames: Vec<&[f64]> = analysis
+            .formant_track
+            .iter()
+            .filter(|fp| fp.freqs.len() == 3)
+            .map(|fp| fp.freqs.as_slice())
+            .collect();
+        assert!(
+            full_frames.len() >= 150,
+            "sr={sr}: expected >= 150 3-formant frames, got {}",
+            full_frames.len()
+        );
+        let med_f1 = median_f64(full_frames.iter().map(|f| f[0]).collect());
+        let med_f2 = median_f64(full_frames.iter().map(|f| f[1]).collect());
+        let med_f3 = median_f64(full_frames.iter().map(|f| f[2]).collect());
+        assert!(
+            (med_f1 - 500.0).abs() < 60.0,
+            "sr={sr}: expected F1 ≈ 500 Hz, got {med_f1:.1} Hz"
+        );
+        assert!(
+            (med_f2 - 1600.0).abs() < 80.0,
+            "sr={sr}: expected F2 ≈ 1600 Hz, got {med_f2:.1} Hz"
+        );
+        assert!(
+            (med_f3 - 2600.0).abs() < 100.0,
+            "sr={sr}: expected F3 ≈ 2600 Hz, got {med_f3:.1} Hz"
+        );
+    }
+
+    // 2. High explicit AcousticConfig.lpc_order (up to max supported 64) on multi-chunk vowel
+    for lpc_order in [32usize, 64usize] {
+        let cfg = AcousticConfig {
+            lpc_order: Some(lpc_order),
+            ..AcousticConfig::default()
+        };
+        let vowel = synthesize_three_formant_vowel(
+            16_000,
+            120.0,
+            1.0,
+            [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+        );
+        let analysis = analyze_acoustics_with_config(vowel, 16_000, 0.0, &cfg)
+            .unwrap_or_else(|e| panic!("lpc_order={lpc_order} failed: {e}"));
+        assert!(
+            analysis.formant_track.len() >= 50,
+            "lpc_order={lpc_order}: expected >= 50 formant frames, got {}",
+            analysis.formant_track.len()
+        );
+        assert!(analysis.formant_track.iter().all(|fp| {
+            fp.t.is_finite()
+                && !fp.freqs.is_empty()
+                && fp.freqs.iter().all(|f| f.is_finite() && *f > 0.0)
+        }));
+    }
+
+    // 3. Short clip below parallel frame threshold (< 64 frames) runs single-threaded cleanly
+    let short_vowel = synthesize_three_formant_vowel(
+        16_000,
+        120.0,
+        0.25,
+        [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+    );
+    let short_analysis = analyze_pcm_f32(short_vowel, 16_000, 0.0).expect("short clip analysis");
+    let short_full: Vec<&[f64]> = short_analysis
+        .formant_track
+        .iter()
+        .filter(|fp| fp.freqs.len() == 3)
+        .map(|fp| fp.freqs.as_slice())
+        .collect();
+    assert!(
+        short_full.len() >= 10 && short_full.len() < 64,
+        "expected 10..64 frames on 0.25s clip, got {}",
+        short_full.len()
+    );
+    let med_f1 = median_f64(short_full.iter().map(|f| f[0]).collect());
+    let med_f2 = median_f64(short_full.iter().map(|f| f[1]).collect());
+    assert!(
+        (med_f1 - 500.0).abs() < 70.0 && (med_f2 - 1600.0).abs() < 90.0,
+        "short clip formants out of range: F1={med_f1:.1}, F2={med_f2:.1}"
+    );
+}

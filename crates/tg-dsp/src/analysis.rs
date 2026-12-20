@@ -414,42 +414,39 @@ impl PitchFrameObs {
 }
 
 /// Solve all complex roots of monic polynomial `z^n + a[1]*z^{n-1} + ... + a[n] = 0`
-/// using Aberth-Ehrlich simultaneous iteration (converges cubically in ~3-8 iterations when
-/// warm-started from adjacent frames, or ~12-20 from cold circle initialization;
-/// capped at 40 iterations for high-order polynomials with closely-spaced poles).
-fn solve_lpc_roots_warm(a: &[f64], warm_roots: Option<&[(f64, f64)]>) -> Vec<(f64, f64)> {
+/// into caller-owned scratch buffer `roots` using Aberth-Ehrlich simultaneous iteration
+/// (converges cubically in ~3-8 iterations when warm-started from adjacent frames, or ~12-20
+/// from cold circle initialization; capped at 40 iterations for high-order polynomials with
+/// closely-spaced poles).
+fn solve_lpc_roots_warm_into(
+    a: &[f64],
+    warm_roots: Option<&[(f64, f64)]>,
+    roots: &mut Vec<(f64, f64)>,
+) {
+    roots.clear();
     let n = a.len().saturating_sub(1);
     if n == 0 {
-        return Vec::new();
+        return;
     }
-    let mut roots: Vec<(f64, f64)> = if let Some(prev) = warm_roots {
-        if prev.len() == n && prev.iter().all(|&(r, i)| r.is_finite() && i.is_finite()) {
-            // Tiny symmetry-breaking perturbation keeps warm roots distinct if two drifted close
-            prev.iter()
-                .enumerate()
-                .map(|(k, &(r, i))| {
-                    let eps = 1e-4 * ((k as f64) * 0.6180339887 - 0.5);
-                    (r + eps, i - eps)
-                })
-                .collect()
-        } else {
-            (0..n)
-                .map(|k| {
-                    let angle = 2.0 * PI * (k as f64 + 0.37) / (n as f64) + 0.07;
-                    let rad = 0.88;
-                    (rad * angle.cos(), rad * angle.sin())
-                })
-                .collect()
-        }
+    if roots.capacity() < n {
+        roots.reserve(n - roots.len());
+    }
+    if let Some(prev) = warm_roots.filter(|prev| {
+        prev.len() == n && prev.iter().all(|&(r, i)| r.is_finite() && i.is_finite())
+    }) {
+        // Tiny symmetry-breaking perturbation keeps warm roots distinct if two drifted close
+        roots.extend(prev.iter().enumerate().map(|(k, &(r, i))| {
+            let eps = 1e-4 * ((k as f64) * 0.6180339887 - 0.5);
+            (r + eps, i - eps)
+        }));
     } else {
-        (0..n)
-            .map(|k| {
-                let angle = 2.0 * PI * (k as f64 + 0.37) / (n as f64) + 0.07;
-                let rad = 0.88;
-                (rad * angle.cos(), rad * angle.sin())
-            })
-            .collect()
-    };
+        let inv_n = 1.0 / (n as f64);
+        roots.extend((0..n).map(|k| {
+            let angle = 2.0 * PI * (k as f64 + 0.37) * inv_n + 0.07;
+            let rad = 0.88;
+            (rad * angle.cos(), rad * angle.sin())
+        }));
+    }
 
     for _iter in 0..40 {
         let mut max_step_sq = 0.0_f64;
@@ -519,7 +516,6 @@ fn solve_lpc_roots_warm(a: &[f64], warm_roots: Option<&[(f64, f64)]>) -> Vec<(f6
             break;
         }
     }
-    roots
 }
 
 /// Precomputed bilinear-transformed 2nd-order Butterworth biquad coefficients for
@@ -660,17 +656,18 @@ pub fn lowpass_zero_phase_butterworth_2nd(
 }
 
 /// Extract complex-conjugate vocal-tract formant poles `(freq_hz, bandwidth_hz)` from a
-/// monic LPC polynomial `a[0..=p]`.
+/// monic LPC polynomial's roots into caller-owned scratch buffer `poles`.
 ///
 /// Slightly non-minimum-phase roots (`1.0 <= |z| < 1.05`) are reflected inside the unit circle via
 /// their power-spectrum-equivalent conjugate reciprocal `mag_eff = (1.0 / |z|).min(0.9995)`,
 /// while divergent roots (`|z| >= 1.05`) are strictly rejected.
-fn extract_formant_poles_from_roots(
+fn extract_formant_poles_from_roots_into(
     roots: &[(f64, f64)],
     eff_sr: f64,
     f_nyq: f64,
-) -> Vec<(f64, f64)> {
-    let mut poles: Vec<(f64, f64)> = Vec::with_capacity(roots.len() / 2);
+    poles: &mut Vec<(f64, f64)>,
+) {
+    poles.clear();
     for &(zr, zi) in roots {
         if !zr.is_finite() || !zi.is_finite() || zi <= 1e-5 {
             continue;
@@ -693,7 +690,6 @@ fn extract_formant_poles_from_roots(
         }
     }
     poles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    poles
 }
 
 pub fn extract_formant_poles_from_lpc(
@@ -709,8 +705,330 @@ pub fn extract_formant_poles_from_lpc(
     {
         return Vec::new();
     }
-    let roots = solve_lpc_roots_warm(lpc_a, None);
-    extract_formant_poles_from_roots(&roots, eff_sr, f_nyq)
+    let mut roots = Vec::with_capacity(lpc_a.len().saturating_sub(1));
+    let mut poles = Vec::with_capacity(lpc_a.len() / 2);
+    solve_lpc_roots_warm_into(lpc_a, None, &mut roots);
+    extract_formant_poles_from_roots_into(&roots, eff_sr, f_nyq, &mut poles);
+    poles
+}
+
+/// Burg's lattice recursion for monic LPC polynomial estimation using zipped slices and a
+/// separate `eb_next` scratch buffer so LLVM can auto-vectorize both the reflection dot product
+/// and the forward/backward lattice update without loop-carried dependencies or bounds checks.
+fn burg_lpc_recursion(
+    ef: &mut [f64],
+    eb: &mut [f64],
+    eb_next: &mut [f64],
+    lpc_a: &mut [f64],
+    lpc_prev: &mut [f64],
+    p_order: usize,
+) -> bool {
+    let n = ef.len();
+    debug_assert_eq!(eb.len(), n);
+    debug_assert_eq!(eb_next.len(), n);
+    debug_assert!(p_order < n);
+    debug_assert!(lpc_a.len() > p_order && lpc_prev.len() > p_order);
+
+    lpc_a[..=p_order].fill(0.0);
+    lpc_a[0] = 1.0;
+
+    let mut eb_cur = eb;
+    let mut eb_nxt = eb_next;
+
+    for m in 1..=p_order {
+        let ef_slice = &ef[m..n];
+        let eb_slice = &eb_cur[m - 1..n - 1];
+
+        let mut num4 = [0.0_f64; 4];
+        let mut den4 = [0.0_f64; 4];
+        let ef_chunks = ef_slice.chunks_exact(4);
+        let eb_chunks = eb_slice.chunks_exact(4);
+        let ef_rem = ef_chunks.remainder();
+        let eb_rem = eb_chunks.remainder();
+        for (fc, bc) in ef_chunks.zip(eb_chunks) {
+            for lane in 0..4 {
+                let f_val = fc[lane];
+                let b_val = bc[lane];
+                num4[lane] += f_val * b_val;
+                den4[lane] += f_val * f_val + b_val * b_val;
+            }
+        }
+        let mut num = (num4[0] + num4[1]) + (num4[2] + num4[3]);
+        let mut den = (den4[0] + den4[1]) + (den4[2] + den4[3]);
+        for (&f_val, &b_val) in ef_rem.iter().zip(eb_rem.iter()) {
+            num += f_val * b_val;
+            den += f_val * f_val + b_val * b_val;
+        }
+
+        if !den.is_finite() || !num.is_finite() || den <= 1e-14 {
+            return false;
+        }
+        let k = (-2.0 * num / den).clamp(-0.9992, 0.9992);
+
+        if m < p_order {
+            for ((f_slot, &b_old), b_next_slot) in ef[m..n]
+                .iter_mut()
+                .zip(eb_cur[m - 1..n - 1].iter())
+                .zip(eb_nxt[m..n].iter_mut())
+            {
+                let f_old = *f_slot;
+                *f_slot = f_old + k * b_old;
+                *b_next_slot = b_old + k * f_old;
+            }
+            std::mem::swap(&mut eb_cur, &mut eb_nxt);
+        }
+
+        for j in 1..m {
+            lpc_prev[j] = lpc_a[j] + k * lpc_a[m - j];
+        }
+        lpc_a[1..m].copy_from_slice(&lpc_prev[1..m]);
+        lpc_a[m] = k;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct FmCand {
+    freqs: [f64; 3],
+    len: u8,
+    local_cost: f64,
+}
+
+impl FmCand {
+    #[inline]
+    fn slice(&self) -> &[f64] {
+        &self.freqs[..self.len as usize]
+    }
+}
+
+struct RawFmFrame {
+    t: f64,
+    cands: [FmCand; 6],
+    cand_len: u8,
+}
+
+impl RawFmFrame {
+    #[inline]
+    fn cand_slice(&self) -> &[FmCand] {
+        &self.cands[..self.cand_len as usize]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FormantExtractParams<'a> {
+    dec_signal: &'a [f32],
+    pitch_track: &'a [PitchPoint],
+    win_weights: &'a [f64],
+    offset: f64,
+    eff_sr: f64,
+    ref_rms: f64,
+    f_win_dec: usize,
+    f_hop_dec: usize,
+    p_order: usize,
+    f_nyq: f64,
+    priors: [f64; 3],
+    slot_bounds: [(f64, f64); 3],
+    min_df12: f64,
+    min_df23: f64,
+    pre_alpha: f64,
+}
+
+#[inline]
+fn is_voiced_near(pitch_track: &[PitchPoint], t: f64) -> bool {
+    if pitch_track.is_empty() {
+        return false;
+    }
+    let idx = pitch_track.partition_point(|p| p.t < t);
+    let lo = idx.saturating_sub(2);
+    let hi = (idx + 2).min(pitch_track.len().saturating_sub(1));
+    pitch_track[lo..=hi]
+        .iter()
+        .any(|p| (p.t - t).abs() <= 0.022 && p.f0.is_some())
+}
+
+/// Extract raw formant candidates across a contiguous range of frame indices using
+/// per-worker reusable scratch buffers (zero per-frame heap allocations).
+fn extract_formant_frames_range(
+    params: &FormantExtractParams<'_>,
+    frame_range: std::ops::Range<usize>,
+) -> Vec<RawFmFrame> {
+    let f_win_dec = params.f_win_dec;
+    let f_hop_dec = params.f_hop_dec;
+    let p_order = params.p_order;
+    let dec_signal = params.dec_signal;
+    let win_weights = params.win_weights;
+
+    let mut dec_buf = vec![0.0_f64; f_win_dec];
+    let mut ef = vec![0.0_f64; f_win_dec];
+    let mut eb = vec![0.0_f64; f_win_dec];
+    let mut eb_next = vec![0.0_f64; f_win_dec];
+    let mut lpc_a = vec![0.0_f64; p_order + 1];
+    let mut lpc_prev = vec![0.0_f64; p_order + 1];
+    let mut roots: Vec<(f64, f64)> = Vec::with_capacity(p_order);
+    let mut warm_roots: Vec<(f64, f64)> = Vec::with_capacity(p_order);
+    let mut warm_valid = false;
+    let mut poles: Vec<(f64, f64)> = Vec::with_capacity(p_order / 2 + 1);
+    let mut raw_frames: Vec<RawFmFrame> = Vec::with_capacity(frame_range.len());
+
+    let inv_f_win = 1.0 / (f_win_dec as f64);
+    let zcr_scale = 0.5 / (f_win_dec as f64 / params.eff_sr);
+
+    for frame_idx in frame_range {
+        let start = frame_idx * f_hop_dec;
+        let frame_sig = &dec_signal[start..start + f_win_dec];
+        let t_center = params.offset + (start as f64 + f_win_dec as f64 * 0.5) / params.eff_sr;
+
+        let mut dc_sum = 0.0_f64;
+        for &raw_s in frame_sig {
+            if raw_s.is_finite() {
+                dc_sum += raw_s as f64;
+            }
+        }
+        let dc = dc_sum * inv_f_win;
+
+        let mut e_sum = 0.0_f64;
+        let mut zc = 0usize;
+        let d0_raw = frame_sig[0];
+        let mut prev_s = (if d0_raw.is_finite() { d0_raw as f64 } else { 0.0 }) - dc;
+        for (i, (&di_raw, dec_slot)) in frame_sig.iter().zip(dec_buf.iter_mut()).enumerate() {
+            let s = (if di_raw.is_finite() { di_raw as f64 } else { 0.0 }) - dc;
+            e_sum += s * s;
+            *dec_slot = s;
+            if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
+                zc += 1;
+            }
+            prev_s = s;
+        }
+        let rms = (e_sum * inv_f_win).sqrt();
+        let zcr_hz = (zc as f64) * zcr_scale;
+        let voiced_here = is_voiced_near(params.pitch_track, t_center);
+
+        if rms < params.ref_rms * 0.045
+            || (!voiced_here && (rms < params.ref_rms * 0.12 || zcr_hz > 1950.0))
+        {
+            warm_valid = false;
+            continue;
+        }
+
+        // Pre-emphasis + Gaussian window into forward/backward Burg lattice buffers
+        let v0 = dec_buf[0] * (1.0 - params.pre_alpha) * win_weights[0];
+        ef[0] = v0;
+        eb[0] = v0;
+        for i in 1..f_win_dec {
+            let v = (dec_buf[i] - params.pre_alpha * dec_buf[i - 1]) * win_weights[i];
+            ef[i] = v;
+            eb[i] = v;
+        }
+
+        // Burg's lattice recursion (resolves closely-spaced F1/F2 without autocorrelation window smear)
+        let valid = burg_lpc_recursion(
+            &mut ef,
+            &mut eb,
+            &mut eb_next,
+            &mut lpc_a,
+            &mut lpc_prev,
+            p_order,
+        );
+        if !valid {
+            warm_valid = false;
+            continue;
+        }
+
+        solve_lpc_roots_warm_into(
+            &lpc_a,
+            if warm_valid { Some(&warm_roots) } else { None },
+            &mut roots,
+        );
+        extract_formant_poles_from_roots_into(&roots, params.eff_sr, params.f_nyq, &mut poles);
+        std::mem::swap(&mut roots, &mut warm_roots);
+        warm_valid = true;
+
+        let m_poles = poles.len();
+        let mut frame = RawFmFrame {
+            t: t_center,
+            cands: [FmCand {
+                freqs: [0.0; 3],
+                len: 0,
+                local_cost: f64::INFINITY,
+            }; 6],
+            cand_len: 0,
+        };
+        if m_poles >= 3 {
+            for i in 0..m_poles {
+                for j in (i + 1)..m_poles {
+                    for k in (j + 1)..m_poles {
+                        let f = [poles[i].0, poles[j].0, poles[k].0];
+                        let b = [poles[i].1, poles[j].1, poles[k].1];
+                        if f[1] - f[0] < params.min_df12 || f[2] - f[1] < params.min_df23 {
+                            continue;
+                        }
+                        let mut cost = 0.0_f64;
+                        for s_idx in 0..3 {
+                            let (lo, hi) = params.slot_bounds[s_idx];
+                            if f[s_idx] < lo {
+                                cost += 6.5 * (lo - f[s_idx]);
+                            } else if f[s_idx] > hi {
+                                cost += 6.5 * (f[s_idx] - hi);
+                            }
+                            cost += 0.24 * (f[s_idx] - params.priors[s_idx]).abs();
+                            cost += 0.65 * b[s_idx];
+                        }
+                        let cand = FmCand {
+                            freqs: f,
+                            len: 3,
+                            local_cost: cost,
+                        };
+                        let lc = frame.cand_len as usize;
+                        if lc < 6 {
+                            frame.cands[lc] = cand;
+                            frame.cand_len += 1;
+                            let mut pos = lc;
+                            while pos > 0
+                                && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
+                            {
+                                frame.cands.swap(pos, pos - 1);
+                                pos -= 1;
+                            }
+                        } else if cost < frame.cands[5].local_cost {
+                            frame.cands[5] = cand;
+                            let mut pos = 5;
+                            while pos > 0
+                                && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
+                            {
+                                frame.cands.swap(pos, pos - 1);
+                                pos -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if frame.cand_len == 0 && !poles.is_empty() {
+            let mut fb = [0.0_f64; 3];
+            let mut fb_len = 0usize;
+            for &(f, _) in poles.iter().take(3) {
+                if fb_len == 0 || f - fb[fb_len - 1] >= params.min_df12 {
+                    fb[fb_len] = f;
+                    fb_len += 1;
+                }
+            }
+            if fb_len > 0 {
+                frame.cands[0] = FmCand {
+                    freqs: fb,
+                    len: fb_len as u8,
+                    local_cost: 0.0,
+                };
+                frame.cand_len = 1;
+            }
+        }
+
+        if frame.cand_len > 0 {
+            raw_frames.push(frame);
+        }
+    }
+
+    raw_frames
 }
 
 /// Compute a Praat-style Gaussian-weighted RMS intensity contour in uncalibrated dB
@@ -1680,12 +1998,6 @@ pub fn compute_acoustics_tracks(
         .unwrap_or_else(|| (((eff_sr / 1000.0).round() as usize) + 2).clamp(10, 24));
 
     if dec_len >= f_win_dec && p_order < f_win_dec {
-        let mut dec_buf = vec![0.0_f64; f_win_dec];
-        let mut ef = vec![0.0_f64; f_win_dec];
-        let mut eb = vec![0.0_f64; f_win_dec];
-        let mut lpc_a = vec![0.0_f64; p_order + 1];
-        let mut lpc_prev = vec![0.0_f64; p_order + 1];
-        let mut warm_roots: Option<Vec<(f64, f64)>> = None;
         let max_fm_cap = (config.max_formant_hz - 800.0).max(config.max_formant_hz * 0.85);
         let f_nyq = (eff_sr * 0.47).min(max_fm_cap);
 
@@ -1697,44 +2009,6 @@ pub fn compute_acoustics_tracks(
                 ((-3.0 * x * x).exp() - (-3.0_f64).exp()) / (1.0 - (-3.0_f64).exp())
             })
             .collect();
-
-        let is_voiced_near = |t: f64| -> bool {
-            if pitch_track.is_empty() {
-                return false;
-            }
-            let idx = pitch_track.partition_point(|p| p.t < t);
-            for k in idx.saturating_sub(2)..=(idx + 2).min(pitch_track.len().saturating_sub(1)) {
-                if (pitch_track[k].t - t).abs() <= 0.022 && pitch_track[k].f0.is_some() {
-                    return true;
-                }
-            }
-            false
-        };
-
-        #[derive(Clone, Copy)]
-        struct FmCand {
-            freqs: [f64; 3],
-            len: u8,
-            local_cost: f64,
-        }
-        impl FmCand {
-            #[inline]
-            fn slice(&self) -> &[f64] {
-                &self.freqs[..self.len as usize]
-            }
-        }
-        struct RawFmFrame {
-            t: f64,
-            cands: [FmCand; 6],
-            cand_len: u8,
-        }
-        impl RawFmFrame {
-            #[inline]
-            fn cand_slice(&self) -> &[FmCand] {
-                &self.cands[..self.cand_len as usize]
-            }
-        }
-        let mut raw_frames: Vec<RawFmFrame> = Vec::new();
 
         let fm_scale = (config.max_formant_hz / 5500.0).clamp(0.5, 3.0);
         let priors = [
@@ -1751,178 +2025,80 @@ pub fn compute_acoustics_tracks(
         let min_df23 = 200.0 * fm_scale.min(1.0);
         let pre_alpha = (-2.0 * PI * 50.0 / eff_sr).exp();
 
-        let mut start = 0usize;
-        while start + f_win_dec <= dec_len {
-            let t_center = offset + (start as f64 + f_win_dec as f64 * 0.5) / eff_sr;
-            let mut dc_sum = 0.0_f64;
-            for i in 0..f_win_dec {
-                let raw_s = dec_signal[start + i];
-                if raw_s.is_finite() {
-                    dc_sum += raw_s as f64;
-                }
-            }
-            let dc = dc_sum / (f_win_dec as f64);
+        let params = FormantExtractParams {
+            dec_signal,
+            pitch_track: &pitch_track,
+            win_weights: &win_weights,
+            offset,
+            eff_sr,
+            ref_rms,
+            f_win_dec,
+            f_hop_dec,
+            p_order,
+            f_nyq,
+            priors,
+            slot_bounds,
+            min_df12,
+            min_df23,
+            pre_alpha,
+        };
 
-            let mut e_sum = 0.0_f64;
-            let mut zc = 0usize;
-            let d0_raw = dec_signal[start];
-            let mut prev_s = (if d0_raw.is_finite() { d0_raw as f64 } else { 0.0 }) - dc;
-            for i in 0..f_win_dec {
-                let di_raw = dec_signal[start + i];
-                let s = (if di_raw.is_finite() { di_raw as f64 } else { 0.0 }) - dc;
-                e_sum += s * s;
-                dec_buf[i] = s;
-                if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
-                    zc += 1;
-                }
-                prev_s = s;
-            }
-            let rms = (e_sum / f_win_dec as f64).sqrt();
-            let zcr_hz = (zc as f64 * 0.5) / (f_win_dec as f64 / eff_sr);
-            let voiced_here = is_voiced_near(t_center);
+        let num_frames = (dec_len - f_win_dec) / f_hop_dec + 1;
 
-            if rms < ref_rms * 0.045 || (!voiced_here && (rms < ref_rms * 0.12 || zcr_hz > 1950.0))
-            {
-                warm_roots = None;
-                start += f_hop_dec;
-                continue;
-            }
-
-            // Pre-emphasis + Gaussian window into forward/backward Burg lattice buffers
-            for i in (1..f_win_dec).rev() {
-                let v = (dec_buf[i] - pre_alpha * dec_buf[i - 1]) * win_weights[i];
-                ef[i] = v;
-                eb[i] = v;
-            }
-            let v0 = dec_buf[0] * (1.0 - pre_alpha) * win_weights[0];
-            ef[0] = v0;
-            eb[0] = v0;
-
-            // Burg's lattice recursion (resolves closely-spaced F1/F2 without autocorrelation window smear)
-            lpc_a.fill(0.0);
-            lpc_a[0] = 1.0;
-            let mut valid = true;
-            for m in 1..=p_order {
-                let mut num = 0.0_f64;
-                let mut den = 0.0_f64;
-                for i in m..f_win_dec {
-                    let f_val = ef[i];
-                    let b_val = eb[i - 1];
-                    num += f_val * b_val;
-                    den += f_val * f_val + b_val * b_val;
-                }
-                if !den.is_finite() || !num.is_finite() || den <= 1e-14 {
-                    valid = false;
-                    break;
-                }
-                let k = (-2.0 * num / den).clamp(-0.9992, 0.9992);
-                for i in (m..f_win_dec).rev() {
-                    let f_old = ef[i];
-                    let b_old = eb[i - 1];
-                    ef[i] = f_old + k * b_old;
-                    eb[i] = b_old + k * f_old;
-                }
-                for j in 1..m {
-                    lpc_prev[j] = lpc_a[j] + k * lpc_a[m - j];
-                }
-                lpc_a[1..m].copy_from_slice(&lpc_prev[1..m]);
-                lpc_a[m] = k;
-            }
-            if !valid {
-                warm_roots = None;
-                start += f_hop_dec;
-                continue;
-            }
-
-            let roots = solve_lpc_roots_warm(&lpc_a, warm_roots.as_deref());
-            let poles = extract_formant_poles_from_roots(&roots, eff_sr, f_nyq);
-            warm_roots = Some(roots);
-
-            let m_poles = poles.len();
-            let mut frame = RawFmFrame {
-                t: t_center,
-                cands: [FmCand {
-                    freqs: [0.0; 3],
-                    len: 0,
-                    local_cost: f64::INFINITY,
-                }; 6],
-                cand_len: 0,
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let raw_frames = {
+            const MIN_PARALLEL_FORMANT_FRAMES: usize = 64;
+            let max_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            let num_workers = if num_frames >= MIN_PARALLEL_FORMANT_FRAMES && max_workers > 1 {
+                max_workers.min(num_frames / 32).max(1)
+            } else {
+                1
             };
-            if m_poles >= 3 {
-                for i in 0..m_poles {
-                    for j in (i + 1)..m_poles {
-                        for k in (j + 1)..m_poles {
-                            let f = [poles[i].0, poles[j].0, poles[k].0];
-                            let b = [poles[i].1, poles[j].1, poles[k].1];
-                            if f[1] - f[0] < min_df12 || f[2] - f[1] < min_df23 {
-                                continue;
-                            }
-                            let mut cost = 0.0_f64;
-                            for s_idx in 0..3 {
-                                let (lo, hi) = slot_bounds[s_idx];
-                                if f[s_idx] < lo {
-                                    cost += 6.5 * (lo - f[s_idx]);
-                                } else if f[s_idx] > hi {
-                                    cost += 6.5 * (f[s_idx] - hi);
-                                }
-                                cost += 0.24 * (f[s_idx] - priors[s_idx]).abs();
-                                cost += 0.65 * b[s_idx];
-                            }
-                            let cand = FmCand {
-                                freqs: f,
-                                len: 3,
-                                local_cost: cost,
-                            };
-                            let lc = frame.cand_len as usize;
-                            if lc < 6 {
-                                frame.cands[lc] = cand;
-                                frame.cand_len += 1;
-                                let mut pos = lc;
-                                while pos > 0
-                                    && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
-                                {
-                                    frame.cands.swap(pos, pos - 1);
-                                    pos -= 1;
-                                }
-                            } else if cost < frame.cands[5].local_cost {
-                                frame.cands[5] = cand;
-                                let mut pos = 5;
-                                while pos > 0
-                                    && frame.cands[pos].local_cost < frame.cands[pos - 1].local_cost
-                                {
-                                    frame.cands.swap(pos, pos - 1);
-                                    pos -= 1;
-                                }
-                            }
-                        }
+            if num_workers > 1 {
+                let chunk_size = num_frames.div_ceil(num_workers);
+                let mut ranges = Vec::with_capacity(num_workers);
+                let mut f0 = 0usize;
+                while f0 < num_frames {
+                    let f1 = (f0 + chunk_size).min(num_frames);
+                    ranges.push(f0..f1);
+                    f0 = f1;
+                }
+                let chunk_results: Vec<Vec<RawFmFrame>> = std::thread::scope(|s| {
+                    let (first_range, rest_ranges) =
+                        ranges.split_first().expect("non-empty formant frame ranges");
+                    let handles: Vec<_> = rest_ranges
+                        .iter()
+                        .map(|range| {
+                            let r = range.clone();
+                            s.spawn(move || extract_formant_frames_range(&params, r))
+                        })
+                        .collect();
+                    let mut out = Vec::with_capacity(ranges.len());
+                    out.push(extract_formant_frames_range(&params, first_range.clone()));
+                    for (handle, range) in handles.into_iter().zip(rest_ranges.iter()) {
+                        let chunk = match handle.join() {
+                            Ok(res) => res,
+                            Err(_) => extract_formant_frames_range(&params, range.clone()),
+                        };
+                        out.push(chunk);
                     }
+                    out
+                });
+                let total_frames: usize = chunk_results.iter().map(Vec::len).sum();
+                let mut merged = Vec::with_capacity(total_frames);
+                for chunk in chunk_results {
+                    merged.extend(chunk);
                 }
+                merged
+            } else {
+                extract_formant_frames_range(&params, 0..num_frames)
             }
+        };
 
-            if frame.cand_len == 0 && !poles.is_empty() {
-                let mut fb = [0.0_f64; 3];
-                let mut fb_len = 0usize;
-                for &(f, _) in poles.iter().take(3) {
-                    if fb_len == 0 || f - fb[fb_len - 1] >= min_df12 {
-                        fb[fb_len] = f;
-                        fb_len += 1;
-                    }
-                }
-                if fb_len > 0 {
-                    frame.cands[0] = FmCand {
-                        freqs: fb,
-                        len: fb_len as u8,
-                        local_cost: 0.0,
-                    };
-                    frame.cand_len = 1;
-                }
-            }
-
-            if frame.cand_len > 0 {
-                raw_frames.push(frame);
-            }
-            start += f_hop_dec;
-        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let raw_frames = extract_formant_frames_range(&params, 0..num_frames);
 
         // Global Viterbi DP beam search across each contiguous voiced run (gap <= 25 ms)
         // so single-frame pole splits/dropouts never cause slot-swapping F1/F2 jumps.
@@ -2129,6 +2305,195 @@ mod tests {
         assert!(
             max_err < 1e-6,
             "chunked filtering with 2*pad halo diverged from whole-signal pass: max_err={max_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn burg_lpc_recursion_matches_scalar_reference_and_rejects_silence() {
+        let n = 480usize;
+        let p_order = 18usize;
+        let sr = 16_000.0_f64;
+        let mut signal = vec![0.0_f64; n];
+        for (i, slot) in signal.iter_mut().enumerate() {
+            let t = i as f64 / sr;
+            let x = (i as f64 - 0.5 * (n - 1) as f64) / (0.5 * (n - 1) as f64);
+            let w = ((-3.0 * x * x).exp() - (-3.0_f64).exp()) / (1.0 - (-3.0_f64).exp());
+            let dither = (((i.wrapping_mul(2654435761) >> 16) % 1024) as f64 / 512.0) - 1.0;
+            *slot = w
+                * (0.6 * (2.0 * PI * 500.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 1600.0 * t).sin()
+                    + 0.2 * (2.0 * PI * 2600.0 * t).sin()
+                    + 0.02 * dither);
+        }
+
+        // Reference scalar reverse-loop Burg
+        let mut ref_ef = signal.clone();
+        let mut ref_eb = signal.clone();
+        let mut ref_a = vec![0.0_f64; p_order + 1];
+        let mut ref_prev = vec![0.0_f64; p_order + 1];
+        ref_a[0] = 1.0;
+        for m in 1..=p_order {
+            let mut num = 0.0_f64;
+            let mut den = 0.0_f64;
+            for i in m..n {
+                let f_val = ref_ef[i];
+                let b_val = ref_eb[i - 1];
+                num += f_val * b_val;
+                den += f_val * f_val + b_val * b_val;
+            }
+            let k = (-2.0 * num / den).clamp(-0.9992, 0.9992);
+            for i in (m..n).rev() {
+                let f_old = ref_ef[i];
+                let b_old = ref_eb[i - 1];
+                ref_ef[i] = f_old + k * b_old;
+                ref_eb[i] = b_old + k * f_old;
+            }
+            for j in 1..m {
+                ref_prev[j] = ref_a[j] + k * ref_a[m - j];
+            }
+            ref_a[1..m].copy_from_slice(&ref_prev[1..m]);
+            ref_a[m] = k;
+        }
+
+        let mut ef = signal.clone();
+        let mut eb = signal;
+        let mut eb_next = vec![0.0_f64; n];
+        let mut lpc_a = vec![0.0_f64; p_order + 1];
+        let mut lpc_prev = vec![0.0_f64; p_order + 1];
+        assert!(burg_lpc_recursion(
+            &mut ef,
+            &mut eb,
+            &mut eb_next,
+            &mut lpc_a,
+            &mut lpc_prev,
+            p_order
+        ));
+        let max_diff = ref_a
+            .iter()
+            .zip(&lpc_a)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 1e-11,
+            "burg_lpc_recursion diverged from scalar reference: max_diff={max_diff:.3e}"
+        );
+
+        // Silence must be cleanly rejected
+        ef.fill(0.0);
+        eb.fill(0.0);
+        eb_next.fill(0.0);
+        assert!(!burg_lpc_recursion(
+            &mut ef,
+            &mut eb,
+            &mut eb_next,
+            &mut lpc_a,
+            &mut lpc_prev,
+            p_order
+        ));
+    }
+
+    #[test]
+    fn multi_chunk_formant_extraction_matches_single_chunk() {
+        let sr = 16_000u32;
+        let dur_sec = 1.5_f64;
+        let n = (sr as f64 * dur_sec).round() as usize;
+        let mut pcm = vec![0.0_f32; n];
+        let mut phase = 0.0_f64;
+        let mut y1 = [0.0_f64; 3];
+        let mut y2 = [0.0_f64; 3];
+        let formants = [(500.0_f64, 60.0_f64), (1600.0, 90.0), (2600.0, 120.0)];
+        let mut coefs = [(0.0_f64, 0.0_f64, 0.0_f64); 3];
+        for (idx, &(f, bw)) in formants.iter().enumerate() {
+            let rad = (-PI * bw / sr as f64).exp();
+            let a1 = -2.0 * rad * (2.0 * PI * f / sr as f64).cos();
+            let a2 = rad * rad;
+            coefs[idx] = (1.0 + a1 + a2, a1, a2);
+        }
+        for sample in pcm.iter_mut() {
+            phase += 120.0 / sr as f64;
+            if phase >= 1.0 {
+                phase -= 1.0;
+            }
+            let src = if phase < 0.06 { 1.0 } else { -0.064 };
+            let mut x = src * 0.15;
+            for r in 0..3 {
+                let (gain, a1, a2) = coefs[r];
+                let y = gain * x - a1 * y1[r] - a2 * y2[r];
+                y2[r] = y1[r];
+                y1[r] = y;
+                x = y;
+            }
+            *sample = (x * 1.5).clamp(-0.95, 0.95) as f32;
+        }
+
+        let cfg = AcousticConfig::default();
+        let analysis = analyze_pcm_lazy(pcm, sr, 0.0, &cfg).expect("lazy analysis");
+        let eff_sr = sr as f64;
+        let f_win_dec = ((eff_sr * cfg.formant_window_sec).round() as usize).clamp(48, 4096);
+        let f_hop_dec = ((eff_sr * cfg.formant_hop_sec).round() as usize).max(16);
+        let p_order = (((eff_sr / 1000.0).round() as usize) + 2).clamp(10, 24);
+        let max_fm_cap = (cfg.max_formant_hz - 800.0).max(cfg.max_formant_hz * 0.85);
+        let f_nyq = (eff_sr * 0.47).min(max_fm_cap);
+        let win_weights: Vec<f64> = (0..f_win_dec)
+            .map(|i| {
+                let x = (i as f64 - 0.5 * (f_win_dec - 1) as f64)
+                    / (0.5 * (f_win_dec - 1).max(1) as f64);
+                ((-3.0 * x * x).exp() - (-3.0_f64).exp()) / (1.0 - (-3.0_f64).exp())
+            })
+            .collect();
+        let (pitch_track, _, _) =
+            extract_pitch_track(&analysis.raw, &analysis.pre, eff_sr, 0.0, analysis.ref_rms, &cfg);
+        let fm_scale = (cfg.max_formant_hz / 5500.0).clamp(0.5, 3.0);
+        let params = FormantExtractParams {
+            dec_signal: &analysis.raw,
+            pitch_track: &pitch_track,
+            win_weights: &win_weights,
+            offset: 0.0,
+            eff_sr,
+            ref_rms: analysis.ref_rms,
+            f_win_dec,
+            f_hop_dec,
+            p_order,
+            f_nyq,
+            priors: [500.0 * fm_scale, 1550.0 * fm_scale, 2600.0 * fm_scale],
+            slot_bounds: [
+                (200.0 * fm_scale, 1050.0 * fm_scale),
+                (480.0 * fm_scale, 2950.0 * fm_scale),
+                (1600.0 * fm_scale, 4450.0 * fm_scale),
+            ],
+            min_df12: 120.0 * fm_scale.min(1.0),
+            min_df23: 200.0 * fm_scale.min(1.0),
+            pre_alpha: (-2.0 * PI * 50.0 / eff_sr).exp(),
+        };
+
+        let num_frames = (analysis.raw.len() - f_win_dec) / f_hop_dec + 1;
+        assert!(num_frames >= 128, "expected multi-chunk frame count");
+
+        let single = extract_formant_frames_range(&params, 0..num_frames);
+        let chunk_size = num_frames.div_ceil(4);
+        let mut multi = Vec::with_capacity(single.len());
+        let mut f0 = 0usize;
+        while f0 < num_frames {
+            let f1 = (f0 + chunk_size).min(num_frames);
+            multi.extend(extract_formant_frames_range(&params, f0..f1));
+            f0 = f1;
+        }
+
+        assert_eq!(single.len(), multi.len(), "frame counts must match");
+        let mut max_hz_diff = 0.0_f64;
+        for (a, b) in single.iter().zip(&multi) {
+            assert!((a.t - b.t).abs() < 1e-12, "timestamps must match");
+            assert_eq!(a.cand_len, b.cand_len, "candidate counts must match");
+            for (ca, cb) in a.cand_slice().iter().zip(b.cand_slice()) {
+                assert_eq!(ca.len, cb.len);
+                for (&fa, &fb) in ca.slice().iter().zip(cb.slice()) {
+                    max_hz_diff = max_hz_diff.max((fa - fb).abs());
+                }
+            }
+        }
+        assert!(
+            max_hz_diff < 1e-3,
+            "multi-chunk formant candidates diverged from single-chunk: max_hz_diff={max_hz_diff:.3e} Hz"
         );
     }
 }
