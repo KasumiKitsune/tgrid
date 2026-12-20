@@ -3,9 +3,6 @@ use crate::nn::features::{extract_features, AcousticFeatures, FEATURE_DIM};
 pub const TGNN_MAGIC: &[u8; 4] = b"TGNN";
 pub const TGNN_VERSION: u16 = 1;
 pub const TGNN_ARCH_MICROSEG_V1: u16 = 1;
-pub const TGNN_NUM_LAYERS_V1: usize = 18;
-pub const TGNN_CHANNEL_COUNT_H48: usize = 1068;
-pub const TGNN_WEIGHT_BYTES_H48: usize = 49_536;
 pub const TGNN_HEADER_BYTES: usize = 64;
 pub const TGNN_LAYER_DESC_BYTES: usize = 16;
 pub const TGNN_TOTAL_BYTES: usize = 58_432; // Exact size for hidden_dim = 48 v1

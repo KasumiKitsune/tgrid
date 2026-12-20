@@ -3430,50 +3430,6 @@ impl SegFinetuneSession {
         (score, mean_loss)
     }
 
-    /// Stratified truncation preserving positive boundary frames when `order.len() > cap`.
-    #[allow(dead_code)]
-    fn sample_stratified_order(
-        &mut self,
-        indices: &[(usize, usize)],
-        cap: usize,
-        is_phone: bool,
-    ) -> Vec<(usize, usize)> {
-        if indices.len() <= cap {
-            let mut order = indices.to_vec();
-            self.rng.shuffle(&mut order);
-            return order;
-        }
-        let mut pos = Vec::new();
-        let mut neg = Vec::new();
-        for &(si, t) in indices {
-            let s = &self.samples[si];
-            let is_pos = if is_phone {
-                s.phone_targets[t * 2].max(s.phone_targets[t * 2 + 1]) >= 0.35
-            } else {
-                s.syl_targets[t] >= 0.35
-            };
-            if is_pos {
-                pos.push((si, t));
-            } else {
-                neg.push((si, t));
-            }
-        }
-        self.rng.shuffle(&mut pos);
-        self.rng.shuffle(&mut neg);
-        let max_pos = (cap / 2).max(1);
-        if pos.len() > max_pos {
-            pos.truncate(max_pos);
-        }
-        let rem_neg = cap.saturating_sub(pos.len());
-        if neg.len() > rem_neg {
-            neg.truncate(rem_neg);
-        }
-        let mut combined = pos;
-        combined.extend_from_slice(&neg);
-        self.rng.shuffle(&mut combined);
-        combined
-    }
-
     /// Fit 2-parameter affine calibration `(a, b)` on validation slices for active Bernoulli channels
     /// (`pbnd[0..2]` and `sbnd[0]`) and fold directly into `heads` ONLY when validation improves.
     fn try_affine_calibrate_heads(&self, heads: &SegHeadWeightsF32) -> SegHeadWeightsF32 {
