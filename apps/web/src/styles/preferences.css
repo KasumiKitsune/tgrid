@@ -124,7 +124,7 @@
 }
 
 .pref-seg button:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -195,7 +195,7 @@
 }
 
 .pvc-card:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
   filter: grayscale(0.5);
 }
@@ -1064,7 +1064,7 @@
 }
 
 .prefs-backup-primary-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 

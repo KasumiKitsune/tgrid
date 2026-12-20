@@ -174,8 +174,8 @@
 
 .tab-trigger:focus-visible,
 .tab-close-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-focus-top);
 }
 
@@ -553,7 +553,7 @@
 }
 
 :where(button:disabled) {
-  opacity: 0.36;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -854,7 +854,7 @@ button.tg-select-trigger.is-open:hover:not(:disabled) {
 }
 
 button.tg-select-trigger:disabled {
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -955,7 +955,7 @@ button.tg-select-trigger.is-open .chev {
 }
 
 .tg-select-menu button.tg-select-option:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -1212,8 +1212,8 @@ button.tg-select-trigger.is-open .chev {
 }
 
 .transportbar .transport-play-btn:focus-visible {
-  outline: 1.5px solid var(--ink);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color-on-accent);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .transportbar .transport-play-btn.is-playing {
@@ -1581,8 +1581,8 @@ button.tg-select-trigger.is-open .chev {
 }
 
 .stage:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .stage::after {
@@ -1890,7 +1890,7 @@ button.tg-select-trigger.is-open .chev {
 
 .legend-pill:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 1px;
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .legend-pill svg {
@@ -2142,7 +2142,7 @@ button.tg-select-trigger.is-open .chev {
 }
 
 .context-menu button:disabled .ctx-item-icon {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
 }
 
 .context-menu button:hover:not(:disabled),
@@ -2628,7 +2628,7 @@ dialog.tg-modal-shell[open] .modal-card {
 }
 
 .width-readout:disabled {
-  opacity: 1;
+  opacity: var(--disabled-opacity-readout);
   cursor: default;
 }
 
@@ -2969,8 +2969,8 @@ button.ipa-mode-pill.is-praat:active:not(:disabled) {
 }
 
 .ipa-dock-resizer:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .ipa-dock.floating .ipa-dock-head {
@@ -3729,7 +3729,7 @@ button.active .export-btn-sub {
 }
 
 .export-tier-chip:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -3844,12 +3844,12 @@ button.active .export-btn-sub {
 }
 
 .tg-switch-in:focus-visible + .tg-switch-track {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .tg-switch-in:disabled + .tg-switch-track {
-  opacity: 0.44;
+  opacity: var(--disabled-opacity);
 }
 
 .tg-switch-mark-i,
@@ -4288,8 +4288,8 @@ button.active .export-btn-sub {
 }
 
 .panel-resizer:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: -1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .panel-resizer-controls {
@@ -4344,19 +4344,19 @@ button.active .export-btn-sub {
 }
 
 .panel-resizer-btn:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .panel-resizer-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
 /* Score Canvas Focus Ring & Non-Drag Stage Controls */
 #score-svg:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .stage-a11y-controls {
@@ -4413,8 +4413,8 @@ button.active .export-btn-sub {
 }
 
 .stage-a11y-btn:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .stage-a11y-pan-btn {
@@ -5558,8 +5558,8 @@ a.about-link-btn:active {
 }
 
 a.about-link-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-focus);
 }
 
@@ -6123,8 +6123,8 @@ button.tg-select-trigger.find-replace-tier-trigger.is-open {
 }
 
 .shortcuts-modal-body:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .shortcuts-grid {
@@ -8055,8 +8055,8 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .ss-review-uncertain-dot:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .ss-review-uncertain-dot:focus-visible .ss-review-uncertain-bg {
@@ -8120,8 +8120,8 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .ss-review-peak:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .ss-review-peak:focus-visible .ss-review-peak-tri {
@@ -8213,7 +8213,7 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .smart-split-bar-icon-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -8336,7 +8336,7 @@ button.split-equal-smart-card.active:hover:not(:disabled) {
 }
 
 .smart-split-bar-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -8811,8 +8811,8 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 }
 
 .hist-timeline-wrap:focus-visible .hist-item.is-kbd-focus {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .hist-item-seq {
@@ -9225,7 +9225,7 @@ html[data-ui-short="1"] .sidebar-rail-bottom {
 }
 
 .vad-stage-banner-btn-apply:disabled {
-  opacity: 0.5;
+  opacity: var(--disabled-opacity);
 }
 
 .export-sub-row.is-auto-height {

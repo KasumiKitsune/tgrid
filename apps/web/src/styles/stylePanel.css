@@ -99,8 +99,8 @@
 }
 
 .style-panel button.sp-tab-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -2px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-tab-btn.is-active,
@@ -243,12 +243,12 @@
 }
 
 .style-panel button.sp-ctx-icon-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-ctx-icon-btn:disabled {
-  opacity: 0.36;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -363,8 +363,8 @@
 }
 
 .style-panel button.sp-acc-head:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel .sp-acc-head-left {
@@ -499,7 +499,7 @@
 }
 
 .style-panel button.sp-link-action:disabled {
-  opacity: 0.36;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -562,8 +562,8 @@
 }
 
 .style-panel button.sp-swatch-chip:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-active);
 }
 
@@ -655,8 +655,8 @@
 }
 
 .style-panel button.sp-swatch-mini:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
   z-index: var(--z-focus);
 }
 
@@ -720,8 +720,8 @@
 }
 
 .style-panel button.sp-pattern-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-active);
 }
 
@@ -801,8 +801,8 @@
 }
 
 .style-panel button.sp-shape-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-active);
 }
 
@@ -875,8 +875,8 @@
 }
 
 .style-panel button.sp-seg-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-focus);
 }
 
@@ -976,8 +976,8 @@
 }
 
 .style-panel button.sp-fmt-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-fmt-btn.is-active,
@@ -1031,12 +1031,12 @@
 .style-panel button.sp-link-action:focus-visible,
 .style-panel button.sp-orphan-btn:focus-visible,
 .style-panel button.sp-rule-pat-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-action-btn:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -1102,8 +1102,8 @@
 }
 
 .style-panel button.sp-palette-card:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-palette-card.is-active,
@@ -1207,8 +1207,8 @@
 }
 
 .style-panel button.sp-sub-drawer-head:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel .sp-sub-drawer-chev {
@@ -1401,8 +1401,8 @@
 }
 
 .style-panel button.sp-preset-pill:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel .sp-preset-dot {
@@ -1496,8 +1496,8 @@
 }
 
 .style-panel button.sp-rule-head-toggle:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .style-panel .sp-rule-chev {
@@ -1566,8 +1566,8 @@
 }
 
 .style-panel button.sp-rule-del-btn:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel .sp-rule-collapse {
@@ -1698,8 +1698,8 @@
 }
 
 .style-panel button.sp-color-trigger:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
 }
 
 .style-panel button.sp-color-trigger.is-open {
@@ -1900,8 +1900,8 @@
 }
 
 .sp-color-popover button.sp-cp-tile:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
   z-index: var(--z-focus-top);
 }
 
@@ -2070,7 +2070,7 @@
 }
 
 .sp-color-popover button.sp-cp-reset-btn:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 

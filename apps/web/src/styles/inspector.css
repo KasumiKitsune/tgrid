@@ -150,7 +150,7 @@
 }
 
 .insp-stepper button:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -307,7 +307,7 @@
 }
 
 .insp-root .insp-btn:disabled {
-  opacity: 0.42;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -397,7 +397,7 @@
 }
 
 .insp-root .insp-icon-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -499,7 +499,7 @@
 
 .insp-anchor-group button:disabled,
 .insp-seg button:disabled {
-  opacity: 0.42;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -621,7 +621,7 @@
 }
 
 .insp-neighbor-btn:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -1185,7 +1185,7 @@
 }
 
 .insp-wave-snap-btn:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -1404,7 +1404,7 @@
 
 .insp-balance-cell:disabled {
   cursor: default;
-  opacity: 0.85;
+  opacity: var(--disabled-opacity-readout);
 }
 
 .insp-balance-divider {

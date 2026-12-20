@@ -136,7 +136,7 @@
 }
 
 .bulk-drop-quick-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -293,11 +293,6 @@
 
 .bulk-drop-ignored summary:hover {
   color: var(--ink);
-}
-
-.bulk-drop-ignored summary:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: 2px;
 }
 
 .bulk-drop-ignored-list {

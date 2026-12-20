@@ -141,7 +141,7 @@
 }
 
 .vad-panel button.vad-seg-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -217,7 +217,7 @@
 }
 
 .vad-panel button.vad-inline-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -259,12 +259,12 @@
 
 .vad-range:focus-visible::-webkit-slider-thumb {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 1px;
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .vad-range:focus-visible::-moz-range-thumb {
   outline: var(--focus-ring-width) solid var(--focus-ring-color);
-  outline-offset: 1px;
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 /* Form rows */
@@ -590,7 +590,7 @@
 }
 
 .vad-panel button.vad-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -702,7 +702,7 @@ button.vad-stage-banner-btn:hover:not(:disabled) {
 }
 
 button.vad-stage-banner-btn:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 

@@ -508,8 +508,8 @@ button:hover:not(:disabled) .tgi.tgi-corpusSidebarToggle.is-collapsed .cst-chev,
 }
 
 .corpus-row:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-active);
 }
 
