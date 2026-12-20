@@ -3,7 +3,7 @@ use crate::DspError;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::sync::Arc;
-use tg_core::fft_pow2::{dot_f32_simd, plan_real_fft_f32};
+use tg_core::fft_pow2::{dot_f32_simd, plan_real_fft_f32, Pow2RealFftF32};
 use tg_core::model::LinearSeg;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1209,6 +1209,324 @@ fn decimate_for_formants(
     (dec, eff_sr, Some(ds))
 }
 
+#[derive(Clone, Copy)]
+struct PitchObsParams {
+    sr: f64,
+    eff_sr: f64,
+    offset: f64,
+    ref_rms: f64,
+    pitch_floor: f64,
+    pitch_ceil: f64,
+    p_win: usize,
+    p_win_dec: usize,
+    p_hop: usize,
+    dec: usize,
+    min_lag_dec: usize,
+    max_lag_dec: usize,
+    end_lag_dec: usize,
+    p_fft_n: usize,
+    n_frames: usize,
+    win_dur_sec: f64,
+    lp_coeffs: Option<Butterworth2ndCoeffs>,
+    chunk_step: usize,
+    halo: usize,
+}
+
+/// Extract per-frame pitch observations for contiguous frame indices `[frame_start..frame_end)`.
+/// Raw voicing/sibilant gates run at full native `sr`, while Butterworth-lowpassed autocorrelation,
+/// NSDF normalization, and MPM lag search run at `eff_sr = sr / dec`.
+fn extract_pitch_obs_range(
+    samples: &[f32],
+    pre: &[f32],
+    rfft: &Pow2RealFftF32,
+    params: &PitchObsParams,
+    frame_start: usize,
+    frame_end: usize,
+) -> Vec<PitchFrameObs> {
+    if frame_start >= frame_end {
+        return Vec::new();
+    }
+    let len = samples.len();
+    let p_win = params.p_win;
+    let p_win_dec = params.p_win_dec;
+    let p_hop = params.p_hop;
+    let dec = params.dec;
+    let sr = params.sr;
+    let eff_sr = params.eff_sr;
+    let min_lag_dec = params.min_lag_dec;
+    let max_lag_dec = params.max_lag_dec;
+    let end_lag_dec = params.end_lag_dec;
+
+    let mut acf_in = vec![0.0_f32; params.p_fft_n];
+    let mut acf_out = vec![0.0_f32; params.p_fft_n];
+    let mut acf_scratch = rfft.make_scratch();
+    let mut lp_chunk_buf: Vec<f64> = Vec::new();
+    let mut lp_chunk_tmp: Vec<f64> = Vec::new();
+    let mut chunk_raw_start = 0usize;
+    let mut chunk_valid_start = 0usize;
+    let mut chunk_valid_end = 0usize;
+    let mut prefix_sq = vec![0.0_f64; p_win_dec + 1];
+    let mut nsdf = vec![0.0_f64; end_lag_dec + 1];
+    let mut frames: Vec<PitchFrameObs> = Vec::with_capacity(frame_end - frame_start);
+
+    let full_range = frame_start == 0 && frame_end == params.n_frames;
+    let worker_sample_start = frame_start * p_hop;
+    let worker_sample_end = ((frame_end - 1) * p_hop + p_win).min(len);
+    let max_chunk_len = if params.lp_coeffs.is_some() {
+        if full_range && len <= params.chunk_step {
+            len
+        } else {
+            params
+                .chunk_step
+                .min(worker_sample_end.saturating_sub(worker_sample_start))
+                .saturating_add(params.halo.saturating_mul(2))
+                .min(len)
+        }
+    } else {
+        0
+    };
+
+    for frame_idx in frame_start..frame_end {
+        let start = frame_idx * p_hop;
+        let t_center = params.offset + (start as f64 + p_win as f64 * 0.5) / sr;
+
+        let mut sum_v = 0.0_f64;
+        for i in 0..p_win {
+            let raw_s = samples[start + i];
+            if raw_s.is_finite() {
+                sum_v += raw_s as f64;
+            }
+        }
+        let dc = sum_v / (p_win as f64);
+
+        let mut raw_energy = 0.0_f64;
+        let mut pre_energy = 0.0_f64;
+        let mut zc_count = 0usize;
+        let s0_raw = samples[start];
+        let mut prev_s = (if s0_raw.is_finite() { s0_raw as f64 } else { 0.0 }) - dc;
+        for i in 0..p_win {
+            let sr_i = samples[start + i];
+            let s = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
+            let pr_i = pre[start + i];
+            let ps = if pr_i.is_finite() { pr_i as f64 } else { 0.0 };
+            raw_energy += s * s;
+            pre_energy += ps * ps;
+            if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
+                zc_count += 1;
+            }
+            prev_s = s;
+        }
+
+        let raw_rms = (raw_energy / p_win as f64).sqrt();
+        let pre_rms = (pre_energy / p_win as f64).sqrt();
+        let rel_rms = raw_rms / params.ref_rms.max(1e-9);
+        let hf_ratio = pre_rms / raw_rms.max(1e-9);
+        let zcr_hz = (zc_count as f64 * 0.5) / params.win_dur_sec;
+
+        // Early silence / high-frequency sibilant gate BEFORE Butterworth lowpass & FFT!
+        if rel_rms < 0.018 || (zcr_hz > 2800.0 && hf_ratio > 1.35) {
+            frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
+            continue;
+        }
+
+        // Zero-phase forward-backward 2nd-order Butterworth voice-band lowpass at ~1.7 kHz:
+        // precomputed coefficients and lazy chunked filtering with a 2*pad halo filter voiced
+        // samples once per chunk instead of per overlapping 28 ms frame, while preserving
+        // exact -3 dB cutoff and unity DC gain (so subtracting `dc` after filtering is exact).
+        let mut lp_energy = 0.0_f64;
+        prefix_sq[0] = 0.0;
+        acf_in[p_win_dec..].fill(0.0);
+        if let Some(coeffs) = params.lp_coeffs {
+            if start < chunk_valid_start || start + p_win > chunk_valid_end {
+                let (valid_start, valid_end, raw_start, raw_end) =
+                    if full_range && len <= params.chunk_step {
+                        (0, len, 0, len)
+                    } else {
+                        let v_start = start;
+                        let v_end = (start + params.chunk_step).min(worker_sample_end);
+                        let r_start = v_start.saturating_sub(params.halo);
+                        let r_end = (v_end + params.halo).min(len);
+                        (v_start, v_end, r_start, r_end)
+                    };
+                let raw_len = raw_end - raw_start;
+                if lp_chunk_buf.capacity() < max_chunk_len {
+                    lp_chunk_buf.reserve(max_chunk_len - lp_chunk_buf.len());
+                    lp_chunk_tmp.reserve(max_chunk_len - lp_chunk_tmp.len());
+                }
+                lp_chunk_buf.resize(raw_len, 0.0);
+                lp_chunk_tmp.resize(raw_len, 0.0);
+                for (dst, &s) in lp_chunk_buf[..raw_len]
+                    .iter_mut()
+                    .zip(&samples[raw_start..raw_end])
+                {
+                    *dst = if s.is_finite() { s as f64 } else { 0.0 };
+                }
+                coeffs.filter_zero_phase_sanitized(
+                    &mut lp_chunk_buf[..raw_len],
+                    &mut lp_chunk_tmp[..raw_len],
+                );
+                chunk_raw_start = raw_start;
+                chunk_valid_start = valid_start;
+                chunk_valid_end = valid_end;
+            }
+            let chunk_offset = start - chunk_raw_start;
+            let lp_slice = &lp_chunk_buf[chunk_offset..chunk_offset + p_win];
+            for i in 0..p_win_dec {
+                let lv = lp_slice[i * dec] - dc;
+                acf_in[i] = lv as f32;
+                let sq = lv * lv;
+                lp_energy += sq;
+                prefix_sq[i + 1] = lp_energy;
+            }
+        } else {
+            for i in 0..p_win_dec {
+                let sr_i = samples[start + i];
+                let lv = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
+                acf_in[i] = lv as f32;
+                let sq = lv * lv;
+                lp_energy += sq;
+                prefix_sq[i + 1] = lp_energy;
+            }
+        }
+        let lp_rms = (lp_energy / p_win_dec as f64).sqrt();
+        // Voice-band energy ratio: near 1.0 for vowels/murmurs, < 0.50 for voiceless sibilants/whispers
+        let vber = lp_rms / raw_rms.max(1e-9);
+
+        // Allow quiet murmured speech down to rel_rms >= 0.018 (up to -35 dB below shouted peaks!),
+        // while rejecting silent background or pure high-frequency sibilant/whisper turbulence.
+        if (zcr_hz > 2800.0 && vber < 0.55) || vber < 0.34 {
+            frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
+            continue;
+        }
+
+        // Exact autocorrelation of decimated voice-band signal via compact f32 N/2 real FFT
+        rfft.autocorr(&acf_in, &mut acf_out, &mut acf_scratch);
+
+        let total_sq = prefix_sq[p_win_dec];
+        nsdf[0] = if total_sq > 1e-12 { 1.0 } else { 0.0 };
+        for lag in 1..=end_lag_dec {
+            let acf_val = acf_out[lag] as f64;
+            let m = prefix_sq[p_win_dec - lag] + (total_sq - prefix_sq[lag]);
+            let val = if m > 1e-12 { (2.0 * acf_val) / m } else { 0.0 };
+            nsdf[lag] = if val.is_finite() {
+                val.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+
+        // McLeod MPM step 1: advance from lag 1 past the zero-lag mainlobe's first negative
+        // zero-crossing (`nsdf[tau] <= 0.0`). If strong residual DC / subharmonic baseline
+        // drift keeps the first period trough > 0.0 while a deep local valley (< 0.55)
+        // followed by a significant periodic rise (+0.22) already occurs before any zero
+        // crossing, fall back to that first valley so valid mid/high F0 peaks are never skipped.
+        let mut raw_start = max_lag_dec;
+        let mut min_val_seen = nsdf[0];
+        let mut min_idx_seen = 1usize;
+        for tau in 1..=max_lag_dec {
+            let v = nsdf[tau];
+            if v <= 0.0 {
+                raw_start = tau;
+                break;
+            }
+            if v < min_val_seen {
+                min_val_seen = v;
+                min_idx_seen = tau;
+            } else if min_val_seen < 0.55 && v >= min_val_seen + 0.22 {
+                raw_start = min_idx_seen;
+                break;
+            }
+        }
+        let start_search = raw_start.max(min_lag_dec).max(1);
+        let search_hi = max_lag_dec.min(end_lag_dec.saturating_sub(1));
+
+        // McLeod MPM step 2: compute `max_peak` strictly over positive local peaks in
+        // `[start_search..=search_hi]` so zero-lag mainlobe skirts never mask true low-F0 peaks.
+        let mut max_peak = -1.0_f64;
+        if start_search <= search_hi {
+            for lag in start_search..=search_hi {
+                let v = nsdf[lag];
+                if v > 0.0 && v >= nsdf[lag - 1] && v >= nsdf[lag + 1] && v > max_peak {
+                    max_peak = v;
+                }
+            }
+        }
+
+        let mut obs = PitchFrameObs::empty(t_center, hf_ratio, zcr_hz);
+        if max_peak >= 0.48 && start_search <= search_hi {
+            let cand_floor = (max_peak * 0.70).max(0.46);
+            for lag in start_search..=search_hi {
+                if nsdf[lag] >= cand_floor
+                    && nsdf[lag] >= nsdf[lag - 1]
+                    && nsdf[lag] > nsdf[lag + 1]
+                {
+                    let y0 = nsdf[lag - 1];
+                    let y1 = nsdf[lag];
+                    let y2 = nsdf[lag + 1];
+                    let denom = y0 - 2.0 * y1 + y2;
+                    let (shift, peak_val) = if denom.abs() > 1e-9 {
+                        let d = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+                        let pv = (y1 - 0.25 * (y0 - y2) * d).clamp(-1.0, 1.0);
+                        (d, pv)
+                    } else {
+                        (0.0, y1)
+                    };
+                    let f0 = eff_sr / (lag as f64 + shift);
+                    if (params.pitch_floor..=params.pitch_ceil).contains(&f0) {
+                        let oct_lag = ((lag as f64) / (min_lag_dec as f64)).log2();
+                        // High-F0 (>380 Hz) requires genuine vocal energy or clear low-band dominance;
+                        // quiet breathy whispers cannot fake 500-700 Hz formant ringing as F0!
+                        let hi_f0_guard = if f0 > 420.0 && rel_rms < 0.30 {
+                            0.22
+                        } else if f0 > 320.0
+                            && (hf_ratio > 0.95 || zcr_hz > 1550.0 || vber < 0.68)
+                        {
+                            0.18 + 0.12 * ((f0 - 320.0) / 200.0)
+                        } else {
+                            0.0
+                        };
+                        let breath_pen = if vber < 0.55 {
+                            0.14 * ((0.55 - vber) / 0.25)
+                        } else if hf_ratio > 1.45 {
+                            0.10
+                        } else {
+                            0.0
+                        };
+                        let ultra_low_pen = if f0 < 88.0 && rel_rms < 0.12 { 0.09 } else { 0.0 };
+                        let score =
+                            peak_val - 0.018 * oct_lag - hi_f0_guard - breath_pen - ultra_low_pen;
+                        if score > 0.43 {
+                            let cand = PitchCand { f0, score };
+                            let len_c = obs.cand_len as usize;
+                            if len_c < 4 {
+                                obs.cands[len_c] = cand;
+                                obs.cand_len += 1;
+                                // Keep top-4 sorted descending by score
+                                let mut pos = len_c;
+                                while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
+                                    obs.cands.swap(pos, pos - 1);
+                                    pos -= 1;
+                                }
+                            } else if score > obs.cands[3].score {
+                                obs.cands[3] = cand;
+                                let mut pos = 3;
+                                while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
+                                    obs.cands.swap(pos, pos - 1);
+                                    pos -= 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        frames.push(obs);
+    }
+
+    frames
+}
+
 fn extract_pitch_track(
     samples: &[f32],
     pre: &[f32],
@@ -1242,12 +1560,44 @@ fn extract_pitch_track(
     let max_lag = raw_max_lag.min(p_win.saturating_sub(12));
 
     if p_win >= min_abs_win && len >= p_win && pitch_ceil > pitch_floor && max_lag > min_lag + 2 {
-        let p_fft_n = (p_win * 2).next_power_of_two();
-        let rfft = plan_real_fft_f32(p_fft_n);
-        let mut acf_in = vec![0.0_f32; p_fft_n];
-        let mut acf_out = vec![0.0_f32; p_fft_n];
-        let mut acf_scratch = rfft.make_scratch();
         let lp_coeffs = Butterworth2ndCoeffs::new(sr, config.pitch_lowpass_hz);
+        // Decimate the lowpassed voice-band signal before autocorrelation so `p_fft_n` drops
+        // from 4096 to 512 at 48 kHz while keeping `eff_sr >= 8000 Hz` and safely above
+        // `pitch_lowpass_hz` and `pitch_ceil`. Fall back to `dec = 1` when lowpass is bypassed
+        // or when decimation would shrink the window below valid lag bounds.
+        let (dec, eff_sr, p_win_dec, min_lag_dec, max_lag_dec) = if lp_coeffs.is_some() {
+            let target_eff_sr = 8000.0_f64
+                .max(config.pitch_lowpass_hz * 4.5)
+                .max(pitch_ceil * 10.0);
+            let cand_dec = ((sr / target_eff_sr).floor() as usize).max(1);
+            if cand_dec > 1 {
+                let cand_eff_sr = sr / (cand_dec as f64);
+                let cand_p_win_dec = p_win.div_ceil(cand_dec);
+                let cand_min_lag_dec = ((cand_eff_sr / (pitch_ceil * 1.035)).floor() as usize).max(4);
+                let cand_raw_max_lag_dec = (cand_eff_sr / pitch_floor).ceil() as usize;
+                let cand_lag_margin = 12usize.div_ceil(cand_dec).max(4);
+                let cand_max_lag_dec =
+                    cand_raw_max_lag_dec.min(cand_p_win_dec.saturating_sub(cand_lag_margin));
+                if cand_p_win_dec >= 32 && cand_max_lag_dec > cand_min_lag_dec + 2 {
+                    (
+                        cand_dec,
+                        cand_eff_sr,
+                        cand_p_win_dec,
+                        cand_min_lag_dec,
+                        cand_max_lag_dec,
+                    )
+                } else {
+                    (1, sr, p_win, min_lag, max_lag)
+                }
+            } else {
+                (1, sr, p_win, min_lag, max_lag)
+            }
+        } else {
+            (1, sr, p_win, min_lag, max_lag)
+        };
+        let end_lag_dec = (max_lag_dec + 1).min(p_win_dec - 1);
+        let p_fft_n = (p_win_dec * 2).next_power_of_two();
+        let rfft = plan_real_fft_f32(p_fft_n);
         let chunk_step = 32_768usize.max(p_win * 2);
         let halo = lp_coeffs.map_or(0, |c| {
             c.pad
@@ -1255,266 +1605,89 @@ fn extract_pitch_track(
                 .saturating_mul(2)
                 .min(len)
         });
-        let max_chunk_len = if lp_coeffs.is_some() {
-            if len <= chunk_step {
-                len
-            } else {
-                chunk_step.saturating_add(halo.saturating_mul(2)).min(len)
-            }
-        } else {
-            0
+        let n_frames = (len - p_win) / p_hop + 1;
+        let params = PitchObsParams {
+            sr,
+            eff_sr,
+            offset,
+            ref_rms,
+            pitch_floor,
+            pitch_ceil,
+            p_win,
+            p_win_dec,
+            p_hop,
+            dec,
+            min_lag_dec,
+            max_lag_dec,
+            end_lag_dec,
+            p_fft_n,
+            n_frames,
+            win_dur_sec: p_win as f64 / sr,
+            lp_coeffs,
+            chunk_step,
+            halo,
         };
-        let mut lp_chunk_buf: Vec<f64> = Vec::new();
-        let mut lp_chunk_tmp: Vec<f64> = Vec::new();
-        let mut chunk_raw_start = 0usize;
-        let mut chunk_valid_start = 0usize;
-        let mut chunk_valid_end = 0usize;
-        let mut prefix_sq = vec![0.0_f64; p_win + 1];
-        let end_lag = (max_lag + 1).min(p_win - 1);
-        let mut nsdf = vec![0.0_f64; end_lag + 1];
-        let mut frames: Vec<PitchFrameObs> = Vec::with_capacity((len - p_win) / p_hop + 2);
 
-        let win_dur_sec = p_win as f64 / sr;
-        let mut start = 0usize;
-
-        while start + p_win <= len {
-            let t_center = offset + (start as f64 + p_win as f64 * 0.5) / sr;
-
-            let mut sum_v = 0.0_f64;
-            for i in 0..p_win {
-                let raw_s = samples[start + i];
-                if raw_s.is_finite() {
-                    sum_v += raw_s as f64;
-                }
-            }
-            let dc = sum_v / (p_win as f64);
-
-            let mut raw_energy = 0.0_f64;
-            let mut pre_energy = 0.0_f64;
-            let mut zc_count = 0usize;
-            let s0_raw = samples[start];
-            let mut prev_s = (if s0_raw.is_finite() { s0_raw as f64 } else { 0.0 }) - dc;
-            for i in 0..p_win {
-                let sr_i = samples[start + i];
-                let s = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
-                let pr_i = pre[start + i];
-                let ps = if pr_i.is_finite() { pr_i as f64 } else { 0.0 };
-                raw_energy += s * s;
-                pre_energy += ps * ps;
-                if i > 0 && ((prev_s <= 0.0 && s > 0.0) || (prev_s >= 0.0 && s < 0.0)) {
-                    zc_count += 1;
-                }
-                prev_s = s;
-            }
-
-            let raw_rms = (raw_energy / p_win as f64).sqrt();
-            let pre_rms = (pre_energy / p_win as f64).sqrt();
-            let rel_rms = raw_rms / ref_rms.max(1e-9);
-            let hf_ratio = pre_rms / raw_rms.max(1e-9);
-            let zcr_hz = (zc_count as f64 * 0.5) / win_dur_sec;
-
-            // Early silence / high-frequency sibilant gate BEFORE Butterworth lowpass & FFT!
-            if rel_rms < 0.018 || (zcr_hz > 2800.0 && hf_ratio > 1.35) {
-                frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
-                start += p_hop;
-                continue;
-            }
-
-            // Zero-phase forward-backward 2nd-order Butterworth voice-band lowpass at ~1.7 kHz:
-            // precomputed coefficients and lazy chunked filtering with a 2*pad halo filter voiced
-            // samples once per chunk instead of per overlapping 28 ms frame, while preserving
-            // exact -3 dB cutoff and unity DC gain (so subtracting `dc` after filtering is exact).
-            let mut lp_energy = 0.0_f64;
-            prefix_sq[0] = 0.0;
-            acf_in[p_win..].fill(0.0);
-            if let Some(coeffs) = lp_coeffs {
-                if start < chunk_valid_start || start + p_win > chunk_valid_end {
-                    let (valid_start, valid_end, raw_start, raw_end) = if len <= chunk_step {
-                        (0, len, 0, len)
-                    } else {
-                        let v_start = start;
-                        let v_end = (start + chunk_step).min(len);
-                        let r_start = v_start.saturating_sub(halo);
-                        let r_end = (v_end + halo).min(len);
-                        (v_start, v_end, r_start, r_end)
-                    };
-                    let raw_len = raw_end - raw_start;
-                    if lp_chunk_buf.capacity() < max_chunk_len {
-                        lp_chunk_buf.reserve(max_chunk_len - lp_chunk_buf.len());
-                        lp_chunk_tmp.reserve(max_chunk_len - lp_chunk_tmp.len());
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let frames: Vec<PitchFrameObs> = {
+            const MIN_PARALLEL_PITCH_FRAMES: usize = 256;
+            if n_frames >= MIN_PARALLEL_PITCH_FRAMES {
+                let avail = std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(8);
+                let num_workers = avail.min((n_frames / 128).max(1));
+                if num_workers > 1 {
+                    let chunk_frames = n_frames.div_ceil(num_workers);
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
+                    let mut f_start = 0usize;
+                    while f_start < n_frames {
+                        let f_end = (f_start + chunk_frames).min(n_frames);
+                        ranges.push((f_start, f_end));
+                        f_start = f_end;
                     }
-                    lp_chunk_buf.resize(raw_len, 0.0);
-                    lp_chunk_tmp.resize(raw_len, 0.0);
-                    for (dst, &s) in lp_chunk_buf[..raw_len]
-                        .iter_mut()
-                        .zip(&samples[raw_start..raw_end])
-                    {
-                        *dst = if s.is_finite() { s as f64 } else { 0.0 };
-                    }
-                    coeffs.filter_zero_phase_sanitized(
-                        &mut lp_chunk_buf[..raw_len],
-                        &mut lp_chunk_tmp[..raw_len],
-                    );
-                    chunk_raw_start = raw_start;
-                    chunk_valid_start = valid_start;
-                    chunk_valid_end = valid_end;
-                }
-                let chunk_offset = start - chunk_raw_start;
-                let lp_slice = &lp_chunk_buf[chunk_offset..chunk_offset + p_win];
-                for i in 0..p_win {
-                    let lv = lp_slice[i] - dc;
-                    acf_in[i] = lv as f32;
-                    let sq = lv * lv;
-                    lp_energy += sq;
-                    prefix_sq[i + 1] = lp_energy;
-                }
-            } else {
-                for i in 0..p_win {
-                    let sr_i = samples[start + i];
-                    let lv = (if sr_i.is_finite() { sr_i as f64 } else { 0.0 }) - dc;
-                    acf_in[i] = lv as f32;
-                    let sq = lv * lv;
-                    lp_energy += sq;
-                    prefix_sq[i + 1] = lp_energy;
-                }
-            }
-            let lp_rms = (lp_energy / p_win as f64).sqrt();
-            // Voice-band energy ratio: near 1.0 for vowels/murmurs, < 0.50 for voiceless sibilants/whispers
-            let vber = lp_rms / raw_rms.max(1e-9);
-
-            // Allow quiet murmured speech down to rel_rms >= 0.018 (up to -35 dB below shouted peaks!),
-            // while rejecting silent background or pure high-frequency sibilant/whisper turbulence.
-            if (zcr_hz > 2800.0 && vber < 0.55) || vber < 0.34 {
-                frames.push(PitchFrameObs::empty(t_center, hf_ratio, zcr_hz));
-                start += p_hop;
-                continue;
-            }
-
-            // Exact autocorrelation of voice-band signal via compact f32 N/2 real FFT -> |X[k]|^2 -> inverse
-            rfft.autocorr(&acf_in, &mut acf_out, &mut acf_scratch);
-
-            let total_sq = prefix_sq[p_win];
-            nsdf[0] = if total_sq > 1e-12 { 1.0 } else { 0.0 };
-            for lag in 1..=end_lag {
-                let acf_val = acf_out[lag] as f64;
-                let m = prefix_sq[p_win - lag] + (total_sq - prefix_sq[lag]);
-                let val = if m > 1e-12 { (2.0 * acf_val) / m } else { 0.0 };
-                nsdf[lag] = if val.is_finite() {
-                    val.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-            }
-
-            // McLeod MPM step 1: advance from lag 1 past the zero-lag mainlobe's first negative
-            // zero-crossing (`nsdf[tau] <= 0.0`). If strong residual DC / subharmonic baseline
-            // drift keeps the first period trough > 0.0 while a deep local valley (< 0.55)
-            // followed by a significant periodic rise (+0.22) already occurs before any zero
-            // crossing, fall back to that first valley so valid mid/high F0 peaks are never skipped.
-            let mut raw_start = max_lag;
-            let mut min_val_seen = nsdf[0];
-            let mut min_idx_seen = 1usize;
-            for tau in 1..=max_lag {
-                let v = nsdf[tau];
-                if v <= 0.0 {
-                    raw_start = tau;
-                    break;
-                }
-                if v < min_val_seen {
-                    min_val_seen = v;
-                    min_idx_seen = tau;
-                } else if min_val_seen < 0.55 && v >= min_val_seen + 0.22 {
-                    raw_start = min_idx_seen;
-                    break;
-                }
-            }
-            let start_search = raw_start.max(min_lag).max(1);
-            let search_hi = max_lag.min(end_lag.saturating_sub(1));
-
-            // McLeod MPM step 2: compute `max_peak` strictly over positive local peaks in
-            // `[start_search..=search_hi]` so zero-lag mainlobe skirts never mask true low-F0 peaks.
-            let mut max_peak = -1.0_f64;
-            if start_search <= search_hi {
-                for lag in start_search..=search_hi {
-                    let v = nsdf[lag];
-                    if v > 0.0 && v >= nsdf[lag - 1] && v >= nsdf[lag + 1] && v > max_peak {
-                        max_peak = v;
-                    }
-                }
-            }
-
-            let mut obs = PitchFrameObs::empty(t_center, hf_ratio, zcr_hz);
-            if max_peak >= 0.48 && start_search <= search_hi {
-                let cand_floor = (max_peak * 0.70).max(0.46);
-                for lag in start_search..=search_hi {
-                    if nsdf[lag] >= cand_floor
-                        && nsdf[lag] >= nsdf[lag - 1]
-                        && nsdf[lag] > nsdf[lag + 1]
-                    {
-                        let y0 = nsdf[lag - 1];
-                        let y1 = nsdf[lag];
-                        let y2 = nsdf[lag + 1];
-                        let denom = y0 - 2.0 * y1 + y2;
-                        let (shift, peak_val) = if denom.abs() > 1e-9 {
-                            let d = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
-                            let pv = (y1 - 0.25 * (y0 - y2) * d).clamp(-1.0, 1.0);
-                            (d, pv)
-                        } else {
-                            (0.0, y1)
-                        };
-                        let f0 = sr / (lag as f64 + shift);
-                        if (pitch_floor..=pitch_ceil).contains(&f0) {
-                            let oct_lag = ((lag as f64) / (min_lag as f64)).log2();
-                            // High-F0 (>380 Hz) requires genuine vocal energy or clear low-band dominance;
-                            // quiet breathy whispers cannot fake 500-700 Hz formant ringing as F0!
-                            let hi_f0_guard = if f0 > 420.0 && rel_rms < 0.30 {
-                                0.22
-                            } else if f0 > 320.0
-                                && (hf_ratio > 0.95 || zcr_hz > 1550.0 || vber < 0.68)
-                            {
-                                0.18 + 0.12 * ((f0 - 320.0) / 200.0)
-                            } else {
-                                0.0
-                            };
-                            let breath_pen = if vber < 0.55 {
-                                0.14 * ((0.55 - vber) / 0.25)
-                            } else if hf_ratio > 1.45 {
-                                0.10
-                            } else {
-                                0.0
-                            };
-                            let ultra_low_pen = if f0 < 88.0 && rel_rms < 0.12 { 0.09 } else { 0.0 };
-                            let score =
-                                peak_val - 0.018 * oct_lag - hi_f0_guard - breath_pen - ultra_low_pen;
-                            if score > 0.43 {
-                                let cand = PitchCand { f0, score };
-                                let len_c = obs.cand_len as usize;
-                                if len_c < 4 {
-                                    obs.cands[len_c] = cand;
-                                    obs.cand_len += 1;
-                                    // Keep top-4 sorted descending by score
-                                    let mut pos = len_c;
-                                    while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
-                                        obs.cands.swap(pos, pos - 1);
-                                        pos -= 1;
-                                    }
-                                } else if score > obs.cands[3].score {
-                                    obs.cands[3] = cand;
-                                    let mut pos = 3;
-                                    while pos > 0 && obs.cands[pos].score > obs.cands[pos - 1].score {
-                                        obs.cands.swap(pos, pos - 1);
-                                        pos -= 1;
-                                    }
-                                }
+                    let (first_start, first_end) = ranges[0];
+                    let rfft_ref: &Pow2RealFftF32 = &rfft;
+                    let params_ref = &params;
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = ranges[1..]
+                            .iter()
+                            .map(|&(fs, fe)| {
+                                s.spawn(move || {
+                                    extract_pitch_obs_range(
+                                        samples, pre, rfft_ref, params_ref, fs, fe,
+                                    )
+                                })
+                            })
+                            .collect();
+                        let mut all_frames = Vec::with_capacity(n_frames);
+                        all_frames.extend(extract_pitch_obs_range(
+                            samples,
+                            pre,
+                            rfft_ref,
+                            params_ref,
+                            first_start,
+                            first_end,
+                        ));
+                        for (handle, &(fs, fe)) in handles.into_iter().zip(&ranges[1..]) {
+                            match handle.join() {
+                                Ok(chunk) => all_frames.extend(chunk),
+                                Err(_) => all_frames.extend(extract_pitch_obs_range(
+                                    samples, pre, rfft_ref, params_ref, fs, fe,
+                                )),
                             }
                         }
-                    }
+                        all_frames
+                    })
+                } else {
+                    extract_pitch_obs_range(samples, pre, &rfft, &params, 0, n_frames)
                 }
+            } else {
+                extract_pitch_obs_range(samples, pre, &rfft, &params, 0, n_frames)
             }
+        };
 
-            frames.push(obs);
-            start += p_hop;
-        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let frames = extract_pitch_obs_range(samples, pre, &rfft, &params, 0, n_frames);
 
         // Viterbi dynamic programming across all frames
         let n_frames = frames.len();
