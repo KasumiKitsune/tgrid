@@ -801,7 +801,11 @@ export function RightSidebar({
             data-rail-tab="plugins"
             className={`sidebar-rail-btn ${isHubRailActive ? 'active' : ''}`}
             title={hubTooltip}
-            aria-label={foldedPinCount > 0 ? `扩展插件（含 ${foldedPinCount} 个已折叠）` : '扩展插件'}
+            aria-label={
+              foldedPinCount > 0
+                ? `扩展插件 +${foldedPinCount}（含 ${foldedPinCount} 个已折叠）`
+                : '扩展插件'
+            }
             aria-pressed={isHubRailActive}
             onClick={handleHubRailClick}
           >
