@@ -1540,72 +1540,84 @@ export function renderInteractiveOverlay(
   const sel = input.selection;
   const multiSel = input.multiSelection && input.multiSelection.length >= 2 ? input.multiSelection : null;
   if (multiSel) {
-    const primaryKey =
-      sel?.kind === 'interval' ? `${sel.tierIndex}:${sel.itemIndex}` : '';
-    const multiKeySet = new Set(multiSel.map((m) => `${m.tierIndex}:${m.itemIndex}`));
+    const hasPrimaryInterval = sel?.kind === 'interval';
+    const primaryTierIndex = hasPrimaryInterval ? sel.tierIndex : -1;
+    const primaryItemIndex = hasPrimaryInterval ? sel.itemIndex : -1;
+    let primaryInMulti = false;
+    const secondaryByTier = new Map<number, Set<number>>();
+    for (const item of multiSel) {
+      if (hasPrimaryInterval && item.tierIndex === primaryTierIndex && item.itemIndex === primaryItemIndex) {
+        primaryInMulti = true;
+        continue; // Primary interval is drawn below with stronger accent
+      }
+      let selectedIndices = secondaryByTier.get(item.tierIndex);
+      if (!selectedIndices) {
+        selectedIndices = new Set<number>();
+        secondaryByTier.set(item.tierIndex, selectedIndices);
+      }
+      selectedIndices.add(item.itemIndex);
+    }
+
     for (const band of layout.bands) {
-      for (const item of multiSel) {
-        const key = `${item.tierIndex}:${item.itemIndex}`;
-        if (key === primaryKey) continue; // Primary interval is drawn below with stronger accent
-        const tl = band.tiersLayout[item.tierIndex];
+      for (const [tierIndex, selectedIndices] of secondaryByTier) {
+        const tl = band.tiersLayout[tierIndex];
         if (!tl) continue;
         for (const vi of tl.visibleIvs || []) {
-          if (vi.iv.origIdx === item.itemIndex) {
-            const ly = tl.y + (tl.laneOffsets?.[vi.iv.lane] || 0);
-            const lh = tl.laneHeights?.[vi.iv.lane] || tl.h;
-            const customBorderInset = getCustomBorderInset(item.tierIndex, item.itemIndex);
-            if (customBorderInset !== null) {
-              drawCustomBorderIntervalFocus(
-                vi.x0,
-                vi.w,
-                ly,
-                lh,
-                vi.iv.lane ?? 0,
-                tl.laneHeights?.length ?? 1,
-                {
-                  color: '#2563EB',
-                  fillOpacity: 0.08,
-                  strokeWidth: 1.4,
-                  dashArray: '4 2',
-                  borderInset: customBorderInset
-                }
-              );
-            } else {
-              svgEl(
-                'rect',
-                {
-                  x: vi.x0 + 0.5,
-                  y: ly + 0.5,
-                  width: Math.max(1, vi.w - 1),
-                  height: lh - 1,
-                  fill: '#2563EB',
-                  'fill-opacity': 0.11,
-                  stroke: '#2563EB',
-                  'stroke-width': 1.5,
-                  'stroke-dasharray': '4 2'
-                },
-                layerG
-              );
-            }
-            // Small corner accent dot distinguishing secondary multi-selected intervals
-            if (vi.w >= 10) {
-              svgEl(
-                'rect',
-                {
-                  x: vi.x0 + 2,
-                  y: ly + 2,
-                  width: 4,
-                  height: 4,
-                  fill: '#2563EB',
-                  opacity: 0.85
-                },
-                layerG
-              );
-            }
+          if (!selectedIndices.has(vi.iv.origIdx)) continue;
+          const ly = tl.y + (tl.laneOffsets?.[vi.iv.lane] || 0);
+          const lh = tl.laneHeights?.[vi.iv.lane] || tl.h;
+          const customBorderInset = getCustomBorderInset(tierIndex, vi.iv.origIdx);
+          if (customBorderInset !== null) {
+            drawCustomBorderIntervalFocus(
+              vi.x0,
+              vi.w,
+              ly,
+              lh,
+              vi.iv.lane ?? 0,
+              tl.laneHeights?.length ?? 1,
+              {
+                color: '#2563EB',
+                fillOpacity: 0.08,
+                strokeWidth: 1.4,
+                dashArray: '4 2',
+                borderInset: customBorderInset
+              }
+            );
+          } else {
+            svgEl(
+              'rect',
+              {
+                x: vi.x0 + 0.5,
+                y: ly + 0.5,
+                width: Math.max(1, vi.w - 1),
+                height: lh - 1,
+                fill: '#2563EB',
+                'fill-opacity': 0.11,
+                stroke: '#2563EB',
+                'stroke-width': 1.5,
+                'stroke-dasharray': '4 2'
+              },
+              layerG
+            );
+          }
+          // Small corner accent dot distinguishing secondary multi-selected intervals
+          if (vi.w >= 10) {
+            svgEl(
+              'rect',
+              {
+                x: vi.x0 + 2,
+                y: ly + 2,
+                width: 4,
+                height: 4,
+                fill: '#2563EB',
+                opacity: 0.85
+              },
+              layerG
+            );
           }
         }
       }
-      if (sel?.kind === 'interval' && multiKeySet.has(primaryKey)) {
+      if (sel?.kind === 'interval' && primaryInMulti) {
         const tl = band.tiersLayout[sel.tierIndex];
         if (tl) {
           for (const vi of tl.visibleIvs || []) {
