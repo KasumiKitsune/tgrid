@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'" />
   <title>mandarin-ipa &amp; klatt-lf-synth — T·Grid (TGrid) 语音学转写与物理声道合成开源工具包</title>
   <meta name="description" content="T·Grid（TGrid）生态下的两款 MIT 开源语音学工具包在线演练场：mandarin-ipa（普通话汉字/拼音实时转国际音标 IPA，支持汉学派/宽式/严式、连续变调与北京儿化）与 klatt-lf-synth v0.7.1（Rust 核心驱动的参数化物理声道说话与歌唱合成器，同步发布 npm WASM 与 PyPI Python 原生包，支持中英日、通用 IPA 及 WAV/TextGrid 导出）。" />
   <meta name="keywords" content="TGrid, T·Grid, mandarin-ipa, klatt-lf-synth, pinyin to ipa, hanzi to ipa, chinese ipa javascript, klatt synthesizer javascript, klatt synthesizer python, pypi tts, rust wasm speech synthesis, singing voice synthesis, formant speech synthesis, fant lf glottal source, praat textgrid generator, webaudio tts, 普通话转国际音标, 物理声道语音合成, 歌唱合成, KasumiKitsune" />
@@ -71,9 +72,7 @@
   </script>
   <link rel="stylesheet" href="./companion-base.css" />
   <link rel="stylesheet" href="./packages.css" />
-  <script>
-    (function(){var b=!!(navigator.webdriver||/bingbot|msnbot|adidxbot|googlebot|baiduspider|yandex|duckduckbot|slurp|applebot|bot\b|crawl|spider|headless/i.test(navigator.userAgent||''));if(!b&&(!window.matchMedia||!window.matchMedia('(prefers-reduced-motion: reduce)').matches)){document.documentElement.classList.add('js-anim');}})();
-  </script>
+  <script src="./packages-init.js"></script>
 </head>
 <body>
 <header class="top-nav">
@@ -319,7 +318,7 @@ convertPinyinSequence('zhǎnlǎn guǎn', { ipaPreset: 'sinological' }).ipaText;
 convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
 // =&gt; "ʈ͡ʂʐ̩˨˩˦ lɑʊ˧˥ xu˨˩˦"</code></pre>
           <pre class="code-panel" data-panel="ipa-html"><code>&lt;script type="module"&gt;
-  import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa?deps=pinyin-pro@3';
+  import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa@0.2.0?deps=pinyin-pro@3.29.5';
   console.log(await mandarinToIpa('儿童与花儿', { ipaPreset: 'strict' }));
 &lt;/script&gt;</code></pre>
         </div>
@@ -486,7 +485,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
           <button type="button" class="btn compact" id="speechStopBtn" disabled>停止</button>
           <button type="button" class="btn compact" id="speechWavBtn" disabled>下载 WAV</button>
         </div>
-        <span class="transport-status" id="speechStatus">点击按需加载 <span class="nowrap">esm.sh</span> 实时物理声道合成</span>
+        <span class="transport-status" id="speechStatus">点击按需加载本地同源物理声道引擎实时合成</span>
       </div>
     </div>
 
@@ -580,7 +579,7 @@ const mixed = synthesizeToWav(
 );
 console.log(mixed.duration.toFixed(2), mixed.groundTruth.phones.length);</code></pre>
           <pre class="code-panel" data-panel="klatt-html"><code>&lt;script type="module"&gt;
-  import { synthesizeAsync, singAsync, playPcm } from 'https://esm.sh/klatt-lf-synth/browser';
+  import { synthesizeAsync, singAsync, playPcm } from 'https://esm.sh/klatt-lf-synth@0.7.1/browser';
 
   const res = await synthesizeAsync('你好，物理声道合成测试', { voice: 'female_warm' });
   await playPcm(res.pcm, res.sampleRate);
