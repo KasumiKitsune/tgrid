@@ -37,7 +37,7 @@ import {
   estimateEmbeddedFontBytes,
   injectIpaFontsIntoSvg
 } from '../utils/ipaFontEmbed.ts';
-import { buildHybridVectorPdfFromSvg } from '../utils/pdfWriter.ts';
+import { buildHybridVectorPdfFromSvg, type PdfRawImage } from '../utils/pdfWriter.ts';
 import { createDefaultStyleDocument, hasAnyCustomStyle } from '../style/palettes.ts';
 import { propagateStylesOnTierChange } from '../style/reconcileStyle.ts';
 import type { StyleDocument } from '../style/types';
@@ -602,6 +602,55 @@ export async function rgbaToPngDataUrlAsync(
   }
 }
 
+export async function rgbaToPngBytesAsync(
+  width: number,
+  height: number,
+  rgba: Uint8ClampedArray
+): Promise<Uint8Array> {
+  const expectedLen = width * height * 4;
+  if (width <= 0 || height <= 0 || rgba.length < expectedLen) return new Uint8Array(0);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  try {
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return new Uint8Array(0);
+    let imgPixels: Uint8ClampedArray<ArrayBuffer>;
+    if (
+      rgba.buffer instanceof ArrayBuffer &&
+      rgba.byteOffset === 0 &&
+      rgba.byteLength === expectedLen &&
+      rgba.buffer.byteLength === expectedLen
+    ) {
+      imgPixels = rgba as Uint8ClampedArray<ArrayBuffer>;
+    } else {
+      const copy = new Uint8ClampedArray(expectedLen);
+      copy.set(rgba.subarray(0, expectedLen));
+      imgPixels = copy;
+    }
+    const imgData = new ImageData(imgPixels, width, height);
+    ctx.putImageData(imgData, 0, 0);
+
+    if (typeof canvas.toBlob === 'function') {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) => {
+          canvas.toBlob((result) => resolve(result), 'image/png');
+        });
+        if (blob) {
+          const ab = await blob.arrayBuffer();
+          if (ab.byteLength > 0) return new Uint8Array(ab);
+        }
+      } catch {
+        // Fall back to synchronous toDataURL when toBlob fails or is unsupported
+      }
+    }
+    return dataUrlToUint8Array(canvas.toDataURL('image/png'));
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
 export function dataUrlToUint8Array(dataUrl: string): Uint8Array {
   const idx = dataUrl.indexOf(',');
   if (idx === -1) return new Uint8Array(0);
@@ -965,12 +1014,20 @@ export function resolveExportWidthSpec(
 
 interface InternalExportCoreResult extends ExportRenderOutput {
   svgEl: SVGSVGElement;
+  rawImages?: Map<string, PdfRawImage>;
+}
+
+interface RenderOffscreenExportCoreOptions {
+  skipSvgFontEmbed?: boolean;
+  skipSvgSerialization?: boolean;
 }
 
 async function renderOffscreenExportCore(
   input: ExportSceneInput,
-  skipSvgFontEmbed = false
+  options: RenderOffscreenExportCoreOptions = {}
 ): Promise<InternalExportCoreResult> {
+  const skipSvgFontEmbed = Boolean(options.skipSvgFontEmbed);
+  const skipSvgSerialization = Boolean(options.skipSvgSerialization);
   const { bridge, tg, prefs, previewMode } = input;
   const gMin = Number.isFinite(tg.xmin) ? tg.xmin : 0;
   const gMax = Number.isFinite(tg.xmax) ? tg.xmax : gMin + 1;
@@ -1205,13 +1262,18 @@ async function renderOffscreenExportCore(
       );
   const externalAssets: Array<{ name: string; data?: Uint8Array; estimatedBytes?: number }> = [];
   const bandSpecResults = new Map<number, BandSpecRenderResult>();
+  let rawImages: Map<string, PdfRawImage> | undefined;
   let embeddedSpecRasterBytes = 0;
 
   if (specPanelAvailable && input.analysis && specStrategy !== 'curves-only' && cueOps.spec > 0.001) {
     const sessionId = input.analysis.sessionId;
     const specBands = layout.bands.filter((band) => band.specH > 0);
+    const useRawPdfRgba = !previewMode && prefs.format === 'pdf' && specStrategy === 'raster-png';
+    const useRawZipPngBytes = !previewMode && specStrategy === 'external-zip';
     type PerBandComputed =
       | { bandIndex: number; kind: 'contour'; paths: Awaited<ReturnType<PlatformBridge['computeBandContours']>> }
+      | { bandIndex: number; kind: 'raw-rgba'; width: number; height: number; rgba: Uint8ClampedArray }
+      | { bandIndex: number; kind: 'png-bytes'; pngBytes: Uint8Array }
       | { bandIndex: number; kind: 'raster'; dataUrl: string; approxPngBytes: number };
 
     const computedList = await runBoundedPool<BandLayout, PerBandComputed>(
@@ -1257,6 +1319,19 @@ async function renderOffscreenExportCore(
           prefs.specDynRange,
           effectivePaletteKey
         );
+        if (useRawPdfRgba) {
+          return {
+            bandIndex: band.bandIndex,
+            kind: 'raw-rgba',
+            width: rgbaRes.width,
+            height: rgbaRes.height,
+            rgba: rgbaRes.rgba
+          };
+        }
+        if (useRawZipPngBytes) {
+          const pngBytes = await rgbaToPngBytesAsync(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
+          return { bandIndex: band.bandIndex, kind: 'png-bytes', pngBytes };
+        }
         const dataUrl = await rgbaToPngDataUrlAsync(rgbaRes.width, rgbaRes.height, rgbaRes.rgba);
         const approxPngBytes = Math.round(dataUrl.length * 0.75);
         return { bandIndex: band.bandIndex, kind: 'raster', dataUrl, approxPngBytes };
@@ -1274,6 +1349,21 @@ async function renderOffscreenExportCore(
       if (!entry) continue;
       if (entry.kind === 'contour') {
         bandSpecResults.set(band.bandIndex, { kind: 'contour', paths: entry.paths });
+      } else if (entry.kind === 'raw-rgba') {
+        const token = `tgrid-rgba://band-${band.bandIndex}`;
+        if (!rawImages) rawImages = new Map<string, PdfRawImage>();
+        rawImages.set(token, { width: entry.width, height: entry.height, rgba: entry.rgba });
+        const approxPngBytes = Math.round(
+          entry.width * entry.height * (effectivePaletteKey === 'bw' ? 0.42 : 0.72)
+        );
+        embeddedSpecRasterBytes += approxPngBytes;
+        bandSpecResults.set(band.bandIndex, { kind: 'raster-png', dataUrl: token });
+      } else if (entry.kind === 'png-bytes') {
+        const bNum = band.bandIndex + 1;
+        const fname = `${stem}_spec_band${bNum}.png`;
+        embeddedSpecRasterBytes += entry.pngBytes.byteLength;
+        externalAssets.push({ name: fname, data: entry.pngBytes });
+        bandSpecResults.set(band.bandIndex, { kind: 'external-zip', relHref: `./${fname}` });
       } else {
         const bNum = band.bandIndex + 1;
         const { dataUrl, approxPngBytes } = entry;
@@ -1282,13 +1372,8 @@ async function renderOffscreenExportCore(
           bandSpecResults.set(band.bandIndex, { kind: 'embed-defs', defId: `${idPrefix}spec-band-${bNum}`, dataUrl });
         } else if (specStrategy === 'external-zip') {
           const fname = `${stem}_spec_band${bNum}.png`;
-          if (!previewMode) {
-            externalAssets.push({ name: fname, data: dataUrlToUint8Array(dataUrl) });
-            bandSpecResults.set(band.bandIndex, { kind: 'external-zip', relHref: `./${fname}` });
-          } else {
-            externalAssets.push({ name: fname, estimatedBytes: Math.round(approxPngBytes * 2.2) });
-            bandSpecResults.set(band.bandIndex, { kind: 'raster-png', dataUrl });
-          }
+          externalAssets.push({ name: fname, estimatedBytes: Math.round(approxPngBytes * 2.2) });
+          bandSpecResults.set(band.bandIndex, { kind: 'raster-png', dataUrl });
         } else {
           bandSpecResults.set(band.bandIndex, { kind: 'raster-png', dataUrl });
         }
@@ -1425,18 +1510,22 @@ async function renderOffscreenExportCore(
     isUltraWide
   };
 
-  let svgMarkup = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(offSvg);
-  if (prefs.roundCoords) svgMarkup = compactSvgMarkup(svgMarkup);
+  let svgMarkup = '';
+  let svgBytes = 0;
+  if (!skipSvgSerialization) {
+    svgMarkup = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(offSvg);
+    if (prefs.roundCoords) svgMarkup = compactSvgMarkup(svgMarkup);
 
-  const shouldEmbedFonts =
-    !skipSvgFontEmbed && (prefs.format === 'png' || (prefs.format === 'svg' && prefs.svgFontMode !== 'compat'));
-  if (!previewMode && shouldEmbedFonts) {
-    svgMarkup = await injectIpaFontsIntoSvg(svgMarkup);
-  }
+    const shouldEmbedFonts =
+      !skipSvgFontEmbed && (prefs.format === 'png' || (prefs.format === 'svg' && prefs.svgFontMode !== 'compat'));
+    if (!previewMode && shouldEmbedFonts) {
+      svgMarkup = await injectIpaFontsIntoSvg(svgMarkup);
+    }
 
-  let svgBytes = new TextEncoder().encode(svgMarkup).length;
-  if (previewMode && prefs.format === 'svg' && prefs.svgFontMode !== 'compat') {
-    svgBytes += estimateEmbeddedFontBytes(detectReferencedIpaFonts(svgMarkup));
+    svgBytes = new TextEncoder().encode(svgMarkup).length;
+    if (previewMode && prefs.format === 'svg' && prefs.svgFontMode !== 'compat') {
+      svgBytes += estimateEmbeddedFontBytes(detectReferencedIpaFonts(svgMarkup));
+    }
   }
 
   // Truthful format-aware byte size estimation
@@ -1474,6 +1563,7 @@ async function renderOffscreenExportCore(
 
   return {
     svgEl: offSvg,
+    rawImages,
     svgMarkup,
     layout: finalLayout,
     slicedTg: vtg,
@@ -1501,7 +1591,10 @@ async function renderOffscreenExportCore(
 }
 
 export async function renderOffscreenExport(input: ExportSceneInput): Promise<ExportRenderOutput> {
-  const { svgEl: _unused, ...out } = await renderOffscreenExportCore(input, false);
+  const { svgEl: _unused, rawImages: _rawUnused, ...out } = await renderOffscreenExportCore(input, {
+    skipSvgFontEmbed: false,
+    skipSvgSerialization: false
+  });
   return out;
 }
 
@@ -1639,6 +1732,7 @@ export interface ExportPdfFromSvgOptions {
   title?: string;
   subject?: string;
   dpi?: number;
+  rawImages?: Map<string, PdfRawImage>;
 }
 
 export interface ExportPdfResult {
@@ -1667,7 +1761,8 @@ export async function exportPdfFromSvg(
   const bytes = await buildHybridVectorPdfFromSvg(svgEl, opts.pageWidthPt, opts.pageHeightPt, {
     title: opts.title,
     subject: opts.subject,
-    dpi: opts.dpi ?? 600
+    dpi: opts.dpi ?? 600,
+    rawImages: opts.rawImages
   });
   return {
     blob: new Blob([bytes], { type: 'application/pdf' }),
@@ -1695,26 +1790,33 @@ export async function renderOffscreenPdfBlob(
       prefs: { ...input.prefs, format: 'pdf' },
       previewMode: false
     },
-    true
+    { skipSvgFontEmbed: true, skipSvgSerialization: true }
   );
   const stem = getBaseStem(input.filename);
-  const pdf = await exportPdfFromSvg(pre.svgEl, {
-    pageWidthPt: pre.pageWidthPt,
-    pageHeightPt: pre.pageHeightPt,
-    title: stem,
-    subject: `Acoustic & TextGrid Figure (${pre.widthCm}×${pre.heightCm} cm)`,
-    dpi: Math.max(300, input.prefs.dpi || 600)
-  });
-  return {
-    blob: pdf.blob,
-    bytes: pdf.bytes,
-    widthCm: pre.widthCm,
-    heightCm: pre.heightCm,
-    pageWidthPt: pdf.pageWidthPt,
-    pageHeightPt: pdf.pageHeightPt,
-    dpi: input.prefs.dpi || 600,
-    metrics: pre.metrics
-  };
+  const rawImages = pre.rawImages;
+  try {
+    const pdf = await exportPdfFromSvg(pre.svgEl, {
+      pageWidthPt: pre.pageWidthPt,
+      pageHeightPt: pre.pageHeightPt,
+      title: stem,
+      subject: `Acoustic & TextGrid Figure (${pre.widthCm}×${pre.heightCm} cm)`,
+      dpi: Math.max(300, input.prefs.dpi || 600),
+      rawImages
+    });
+    return {
+      blob: pdf.blob,
+      bytes: pdf.bytes,
+      widthCm: pre.widthCm,
+      heightCm: pre.heightCm,
+      pageWidthPt: pdf.pageWidthPt,
+      pageHeightPt: pdf.pageHeightPt,
+      dpi: input.prefs.dpi || 600,
+      metrics: pre.metrics
+    };
+  } finally {
+    rawImages?.clear();
+    pre.rawImages = undefined;
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -12,7 +12,7 @@
  *      for CJK, SIL OFL IPA, diacritics, and OpenType Chao 5-level tone contours (zero mojibake).
  */
 
-import { zlibSync } from 'fflate';
+import { zlib, zlibSync } from 'fflate';
 
 export interface SinglePagePdfInput {
   /** Raw JPEG bytes (baseline RGB, SOI 0xFF 0xD8 .. EOI 0xFF 0xD9). */
@@ -40,6 +40,12 @@ export interface PdfCanvasOptions {
   grayscale?: boolean;
 }
 
+export interface PdfRawImage {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+}
+
 export interface HybridPdfOptions {
   /** Optional PDF document title. */
   title?: string;
@@ -49,6 +55,8 @@ export interface HybridPdfOptions {
   dpi?: number;
   /** Optional creator metadata string. */
   creator?: string;
+  /** Optional raw RGBA image buffers keyed by SVG `<image href>` token (e.g. `tgrid-rgba://band-0`). */
+  rawImages?: Map<string, PdfRawImage>;
 }
 
 const ASCII_ENC = new TextEncoder();
@@ -89,8 +97,23 @@ function fmtNum(n: number): string {
 // RFC 1950 Zlib Compression (via fflate)
 // ---------------------------------------------------------------------------
 
-function deflateZlib(data: Uint8Array): Uint8Array<ArrayBuffer> {
-  return zlibSync(data, { level: 6 });
+function deflateZlib(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
+  if (typeof Worker === 'undefined') {
+    return Promise.resolve(zlibSync(data, { level: 6 }));
+  }
+  return new Promise<Uint8Array<ArrayBuffer>>((resolve) => {
+    try {
+      zlib(data, { level: 6 }, (err, out) => {
+        if (err || !out) {
+          resolve(zlibSync(data, { level: 6 }));
+          return;
+        }
+        resolve(out);
+      });
+    } catch {
+      resolve(zlibSync(data, { level: 6 }));
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +1289,19 @@ export async function buildHybridVectorPdfFromSvg(
 
   const registerImageHref = async (href: string): Promise<PdfImageResource | null> => {
     if (imageHrefCache.has(href)) return imageHrefCache.get(href) ?? null;
+    const raw = options?.rawImages?.get(href);
+    if (raw) {
+      const expectedLen = raw.width * raw.height * 4;
+      if (raw.width <= 0 || raw.height <= 0 || raw.rgba.length < expectedLen) {
+        imageHrefCache.set(href, null);
+        return null;
+      }
+      const rgbaSlice = raw.rgba.length === expectedLen ? raw.rgba : raw.rgba.subarray(0, expectedLen);
+      const res = await packRgbaToPdfImage(`Im${images.length}`, raw.width, raw.height, rgbaSlice);
+      images.push(res);
+      imageHrefCache.set(href, res);
+      return res;
+    }
     const canvas = await decodeImageUrlToCanvas(href);
     if (!canvas) {
       imageHrefCache.set(href, null);
