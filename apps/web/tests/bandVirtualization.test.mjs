@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { computeLayout } from '../src/layout/computeLayout.ts';
 import {
@@ -530,4 +533,104 @@ test('2x2000 styled TextGrid achieves >= 80% reduction in screen render time and
     );
     assert.ok(virtNodes < 8000, `expected < 8000 live SVG nodes, got ${virtNodes}`);
   });
+});
+
+test('zoom levels 0.25..3.0 keep visible bands mounted with zero blank canvas', () => {
+  const tg = makeLargeStyledTextGrid(2, 160);
+  const styleDoc = createDefaultStyleDocument();
+  const layout = computeLayout(tg, {
+    wrapMode: 'auto',
+    targetWidth: 960,
+    isInteractive: true,
+    mode: 'edit'
+  });
+  assert.ok(layout.bands.length >= 6, `expected >= 6 bands, got ${layout.bands.length}`);
+
+  const viewportH = 700;
+  const zoomLevels = [0.25, 0.5, 1.0, 2.0, 3.0];
+
+  withFakeSvgDocument(() => {
+    const svg = new FakeSvgElement('svg');
+    let prevMountedCount = Infinity;
+
+    const initialRange = computeVisibleBandRange(layout.bands, 0, viewportH / 1.0, DEFAULT_BAND_OVERSCAN_PX);
+    assert.ok(initialRange);
+    renderScoreSvg(svg, {
+      tg,
+      layout,
+      hasAudio: false,
+      audioBuffer: null,
+      audioOffset: 0,
+      analysis: null,
+      maxFreq: 5000,
+      mode: 'edit',
+      selection: null,
+      playRange: null,
+      currentTime: 0,
+      showPlayhead: false,
+      dragPreview: null,
+      styleDoc,
+      visibleBandRange: initialRange
+    });
+
+    for (const zoom of zoomLevels) {
+      const range = computeVisibleBandRange(layout.bands, 0, viewportH / zoom, DEFAULT_BAND_OVERSCAN_PX);
+      assert.ok(range, `expected non-null band range at zoom=${zoom}`);
+      assert.ok(range.end >= range.start, `expected non-empty band range at zoom=${zoom}`);
+
+      syncScoreSvgBandWindow(svg, range);
+      const pureGraphic = collectNodes(svg, (n) => n.getAttribute('id') === 'pure-graphic')[0];
+      assert.ok(pureGraphic, 'expected #pure-graphic container');
+      const mountedBands = pureGraphic.children.filter(
+        (n) => n.tagName === 'g' && n.getAttribute('data-band') !== null
+      );
+      const expectedCount = range.end - range.start + 1;
+      assert.equal(mountedBands.length, expectedCount, `mounted band count mismatch at zoom=${zoom}`);
+      assert.ok(mountedBands.length > 0, `canvas must never be blank at zoom=${zoom}`);
+      // As zoom increases from 0.25 -> 3.0, visible span shrinks monotonically
+      assert.ok(
+        mountedBands.length <= prevMountedCount,
+        `expected monotonic visible count as zoom rises (zoom=${zoom}, ${mountedBands.length} > ${prevMountedCount})`
+      );
+      prevMountedCount = mountedBands.length;
+    }
+
+    // Zooming back out from 3.0 -> 0.5 must immediately remount all newly visible bands
+    const zoomedOutRange = computeVisibleBandRange(layout.bands, 0, viewportH / 0.5, DEFAULT_BAND_OVERSCAN_PX);
+    assert.ok(zoomedOutRange);
+    syncScoreSvgBandWindow(svg, zoomedOutRange);
+    const pureGraphic = collectNodes(svg, (n) => n.getAttribute('id') === 'pure-graphic')[0];
+    const zoomedOutMounted = pureGraphic.children.filter(
+      (n) => n.tagName === 'g' && n.getAttribute('data-band') !== null
+    );
+    assert.equal(zoomedOutMounted.length, zoomedOutRange.end - zoomedOutRange.start + 1);
+    assert.ok(zoomedOutMounted.length >= prevMountedCount);
+  });
+});
+
+test('ScoreStage keeps #sheet mounted across zoom and uses crisp CSS zoom (no transform: scale blur)', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scoreStagePath = path.resolve(testDir, '../src/components/ScoreStage.tsx');
+  const src = fs.readFileSync(scoreStagePath, 'utf8');
+
+  assert.equal(
+    src.includes('sheet-zoom-sizer'),
+    false,
+    'ScoreStage must not conditionally wrap #sheet in .sheet-zoom-sizer (unmounts #score-svg across 100%)'
+  );
+  assert.match(
+    src,
+    /id="sheet"[\s\S]{0,220}style=\{isScaled \? \{ zoom: sheetScale \} : undefined\}/,
+    'ScoreStage #sheet must use native CSS zoom for crisp vector SVG scaling'
+  );
+  assert.equal(
+    /transform:\s*`scale\(\$\{sheetScale\}\)`/.test(src),
+    false,
+    'ScoreStage #sheet must not use CSS transform: scale() with GPU bitmap upscaling'
+  );
+  assert.equal(
+    /id="sheet"[\s\S]{0,260}willChange:\s*'transform'/.test(src),
+    false,
+    'ScoreStage #sheet must not set willChange: transform'
+  );
 });

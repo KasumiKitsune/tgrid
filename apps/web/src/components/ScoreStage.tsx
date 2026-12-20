@@ -3732,7 +3732,10 @@ export function ScoreStage({
       let viewBotY = typeof window !== 'undefined' ? window.innerHeight || 900 : 900;
       if (stageEl) {
         const zStage = getElementRectScale(stageEl);
-        const zSheet = sheetEl ? getElementRectScale(sheetEl) : zStage;
+        const zSheet =
+          sheetEl && sheetEl.offsetWidth > 0
+            ? getElementRectScale(sheetEl)
+            : Math.max(0.05, canvasScaleRef.current || 1);
         const ratio = zSheet > 0 ? zStage / zSheet : 1;
         const clientH = stageEl.clientHeight > 0 ? stageEl.clientHeight : viewBotY;
         viewTopY = stageEl.scrollTop * ratio;
@@ -3891,12 +3894,9 @@ export function ScoreStage({
       };
     }, [syncVisibleBandsNow]);
 
-    // Re-evaluate active band window when zoom scale or stage viewport height changes
+    // Re-evaluate active band window synchronously when zoom scale or stage viewport height changes
     useEffect(() => {
-      const rafId = window.requestAnimationFrame(() => {
-        syncVisibleBandsNow();
-      });
-      return () => window.cancelAnimationFrame(rafId);
+      syncVisibleBandsNow();
     }, [canvasScale, uiScale, stageH, syncVisibleBandsNow]);
 
     // Quantized DPR bucket (1.0 / 1.5 / 2.0 / 3.0) so smooth Ctrl+Wheel zoom doesn't bust specCache on every 0.01 step
@@ -12490,21 +12490,12 @@ export function ScoreStage({
         {(() => {
           const sheetScale = Number((canvasScale / (uiScale || 1)).toFixed(4));
           const isScaled = Math.abs(sheetScale - 1) >= 0.001;
-          const sheetNode = (
+          return (
             <div
               ref={sheetRef}
               id="sheet"
               className="sheet"
-              style={
-                isScaled
-                  ? {
-                      transform: `scale(${sheetScale})`,
-                      transformOrigin: '0 0',
-                      willChange: 'transform',
-                      width: `${layout.width}px`
-                    }
-                  : undefined
-              }
+              style={isScaled ? { zoom: sheetScale } : undefined}
             >
             <svg
               ref={svgRef}
@@ -12838,21 +12829,6 @@ export function ScoreStage({
               sheetRef={sheetRef}
             />
           </div>
-          );
-          return isScaled ? (
-            <div
-              className="sheet-zoom-sizer"
-              style={{
-                width: `${Math.ceil((layout.width + 2) * sheetScale)}px`,
-                height: `${Math.ceil((svgHeight + 2) * sheetScale)}px`,
-                flexShrink: 0,
-                position: 'relative'
-              }}
-            >
-              {sheetNode}
-            </div>
-          ) : (
-            sheetNode
           );
         })()}
 
