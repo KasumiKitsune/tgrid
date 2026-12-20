@@ -2,7 +2,10 @@ use crate::nn::features::{
     resample_to_16k, sanitize_pcm_sample, CANONICAL_SAMPLE_RATE, HOP_SAMPLES, N_FFT,
     SUB_HOP_SAMPLES,
 };
-use crate::nn::features_v2::{prescan_global_energy_profile, GlobalEnergyProfile};
+use crate::nn::features_v2::{
+    build_anchor_indices, compute_sliding_p08_1d, prescan_global_energy_profile,
+    GlobalEnergyProfile, NOISE_FLOOR_HALF_WIN,
+};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -10,9 +13,6 @@ pub const NUM_MEL_BANDS_V3: usize = 40;
 pub const FEATURE_DIM_V3: usize = 64;
 pub const WIN_SAMPLES_V3: usize = 320; // 20 ms @ 16 kHz
 
-const NOISE_FLOOR_HALF_WIN: usize = 400; // +/- 4.0 s
-const NOISE_FLOOR_STEP: usize = 20; // 0.20 s anchor stride
-const NOISE_FLOOR_QUANTILE: f64 = 0.08;
 const CMN_HALF_WIN: usize = 400; // +/- 4.0 s
 
 #[inline]
@@ -126,75 +126,6 @@ fn mel_bank_40() -> &'static MelBankV3 {
             cmn_groups,
         }
     })
-}
-
-fn build_anchor_indices(t_len: usize) -> Vec<usize> {
-    if t_len == 0 {
-        return Vec::new();
-    }
-    let mut anchors = Vec::with_capacity(t_len / NOISE_FLOOR_STEP + 2);
-    let mut t = 0usize;
-    while t < t_len {
-        anchors.push(t);
-        t += NOISE_FLOOR_STEP;
-    }
-    if anchors.last().copied() != Some(t_len - 1) {
-        anchors.push(t_len - 1);
-    }
-    anchors
-}
-
-fn compute_sliding_p08_1d(vals: &[f64], anchors: &[usize], scratch: &mut Vec<f64>) -> Vec<f64> {
-    let t_len = vals.len();
-    if t_len == 0 {
-        return Vec::new();
-    }
-    if anchors.is_empty() {
-        return vec![-100.0; t_len];
-    }
-    if anchors.len() == 1 {
-        let v0 = vals
-            .get(anchors[0].min(t_len - 1))
-            .copied()
-            .filter(|v| v.is_finite())
-            .unwrap_or(-100.0);
-        return vec![v0; t_len];
-    }
-
-    let mut anchor_vals = Vec::with_capacity(anchors.len());
-    for &t in anchors {
-        let tc = t.min(t_len - 1);
-        let lo = tc.saturating_sub(NOISE_FLOOR_HALF_WIN);
-        let hi = (tc + NOISE_FLOOR_HALF_WIN).min(t_len - 1);
-        scratch.clear();
-        scratch.extend(vals[lo..=hi].iter().copied().filter(|v| v.is_finite()));
-        if scratch.is_empty() {
-            anchor_vals.push(-100.0);
-        } else {
-            let w_len = scratch.len();
-            let k = (((w_len - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
-            let (_, nth, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-            anchor_vals.push(*nth);
-        }
-    }
-
-    let mut out = vec![0.0f64; t_len];
-    for i in 0..anchors.len() - 1 {
-        let t0 = anchors[i];
-        let t1 = anchors[i + 1];
-        let v0 = anchor_vals[i];
-        let v1 = anchor_vals[i + 1];
-        let span = (t1 - t0) as f64;
-        for idx in t0..=t1 {
-            let alpha = if span > 0.0 {
-                ((idx - t0) as f64) / span
-            } else {
-                0.0
-            };
-            out[idx] = v0 * (1.0 - alpha) + v1 * alpha;
-        }
-    }
-    out
 }
 
 #[inline]
@@ -485,7 +416,8 @@ pub fn extract_features_v3_from_clean_16k(
     const YIN_W: usize = 60;
     const TAU_MIN: usize = 7;
     const TAU_MAX: usize = 67;
-    let mut u = [0.0f64; N_P];
+    let mut u = [0.0f32; N_P];
+    let mut prefix_e = [0.0f64; N_P + 1];
     let mut cmnd = [1.0f64; TAU_MAX + 1];
     let mut log_f0 = vec![0.0f32; t_len];
     let mut v_conf = vec![0.0f32; t_len];
@@ -497,23 +429,26 @@ pub fn extract_features_v3_from_clean_16k(
         }
         let center = (t * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
         let win_start = center - ((N_P * DECIM) as isize) / 2; // t*160 - 176
+        prefix_e[0] = 0.0;
         for i in 0..N_P {
             let base = win_start + (i * DECIM) as isize;
-            u[i] = 0.25
-                * ((sample_at(base) as f64)
-                    + (sample_at(base + 1) as f64)
-                    + (sample_at(base + 2) as f64)
-                    + (sample_at(base + 3) as f64));
+            let val = 0.25f32
+                * (sample_at(base)
+                    + sample_at(base + 1)
+                    + sample_at(base + 2)
+                    + sample_at(base + 3));
+            u[i] = val;
+            let vd = val as f64;
+            prefix_e[i + 1] = prefix_e[i] + vd * vd;
         }
 
+        let e0 = prefix_e[YIN_W];
         let mut running_sum = 0.0f64;
         cmnd[0] = 1.0;
         for tau in 1..=TAU_MAX {
-            let mut d_tau = 0.0f64;
-            for j in 0..YIN_W {
-                let diff = u[j] - u[j + tau];
-                d_tau += diff * diff;
-            }
+            let e_tau = prefix_e[tau + YIN_W] - prefix_e[tau];
+            let cross = crate::fft_pow2::dot_f32_simd(&u[..YIN_W], &u[tau..tau + YIN_W]) as f64;
+            let d_tau = (e0 + e_tau - 2.0 * cross).max(0.0);
             running_sum += d_tau;
             cmnd[tau] = if running_sum > 1e-12 {
                 d_tau * (tau as f64) / running_sum
@@ -755,5 +690,176 @@ mod tests {
         let feats = extract_features_v3(&x, 44_100, None);
         assert!(feats.num_frames > 0);
         assert!(feats.data.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn simd_yin_cmnd_matches_scalar_f64_reference_within_1e4() {
+        let sr = 16_000usize;
+        let dur_sec = 2usize;
+        let n = sr * dur_sec;
+        let mut pcm = vec![0.0f32; n];
+        let mut phase = 0.0f64;
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..n {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let noise = (((rng >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0) * 1e-4;
+            let t = i as f64 / sr as f64;
+            if t < 0.6 {
+                // Steady 150 Hz harmonic vowel
+                phase += TAU * 150.0 / sr as f64;
+                pcm[i] = (0.40 * phase.sin()
+                    + 0.25 * (2.0 * phase).sin()
+                    + 0.15 * (3.0 * phase).sin()
+                    + noise) as f32;
+            } else if t < 1.0 {
+                // Pause (unvoiced noise floor)
+                pcm[i] = noise as f32;
+            } else if t < 1.6 {
+                // Pitch glide 110 Hz -> 340 Hz
+                let f0 = 110.0 + 230.0 * ((t - 1.0) / 0.6);
+                phase += TAU * f0 / sr as f64;
+                pcm[i] = (0.35 * phase.sin()
+                    + 0.20 * (2.0 * phase).sin()
+                    + 0.12 * (3.0 * phase).sin()
+                    + noise) as f32;
+            } else {
+                // High-pitched 420 Hz voiced tone
+                phase += TAU * 420.0 / sr as f64;
+                pcm[i] = (0.35 * phase.sin() + 0.18 * (2.0 * phase).sin() + noise) as f32;
+            }
+        }
+
+        let prof = GlobalEnergyProfile {
+            noise_floor_db: -68.0,
+            peak_ref_db: -10.0,
+            dynamic_range_db: 58.0,
+        };
+        let feats = extract_features_v3_from_clean_16k(&pcm, Some(prof));
+
+        // Scalar f64 reference YIN CMND using the exact same voicing gate and scaling
+        const DECIM: usize = 4;
+        const N_P: usize = 128;
+        const YIN_W: usize = 60;
+        const TAU_MIN: usize = 7;
+        const TAU_MAX: usize = 67;
+        const YIN_THRESH: f64 = 0.15;
+
+        let sample_at = |idx: isize| -> f32 {
+            if idx >= 0 && (idx as usize) < n {
+                sanitize_pcm_sample(pcm[idx as usize])
+            } else {
+                0.0
+            }
+        };
+
+        let mut max_diff_lf0 = 0.0f32;
+        let mut max_diff_vc = 0.0f32;
+        let mut max_diff_hnr = 0.0f32;
+        let mut active_frames = 0usize;
+        let mut u = [0.0f64; N_P];
+        let mut cmnd = [1.0f64; TAU_MAX + 1];
+
+        for t in 0..feats.num_frames {
+            let (ref_lf0, ref_vc, ref_hnr) =
+                if feats.e_tot_db[t] <= feats.noise_floor_tot_db[t] + 3.0
+                    || feats.e_tot_db[t] <= -68.0
+                {
+                    (0.0f32, 0.0f32, 0.0f32)
+                } else {
+                    active_frames += 1;
+                    let center = (t * HOP_SAMPLES + SUB_HOP_SAMPLES) as isize;
+                    let win_start = center - ((N_P * DECIM) as isize) / 2;
+                    for i in 0..N_P {
+                        let base = win_start + (i * DECIM) as isize;
+                        u[i] = 0.25
+                            * ((sample_at(base) as f64)
+                                + (sample_at(base + 1) as f64)
+                                + (sample_at(base + 2) as f64)
+                                + (sample_at(base + 3) as f64));
+                    }
+                    let mut running_sum = 0.0f64;
+                    cmnd[0] = 1.0;
+                    for tau in 1..=TAU_MAX {
+                        let mut d_tau = 0.0f64;
+                        for j in 0..YIN_W {
+                            let diff = u[j] - u[j + tau];
+                            d_tau += diff * diff;
+                        }
+                        running_sum += d_tau;
+                        cmnd[tau] = if running_sum > 1e-12 {
+                            d_tau * (tau as f64) / running_sum
+                        } else {
+                            1.0
+                        };
+                    }
+                    let mut best_tau = TAU_MIN;
+                    let mut found = false;
+                    let mut tau = TAU_MIN;
+                    while tau <= TAU_MAX {
+                        if cmnd[tau] < YIN_THRESH {
+                            while tau + 1 <= TAU_MAX && cmnd[tau + 1] < cmnd[tau] {
+                                tau += 1;
+                            }
+                            best_tau = tau;
+                            found = true;
+                            break;
+                        }
+                        tau += 1;
+                    }
+                    if !found {
+                        let mut d_best = cmnd[TAU_MIN];
+                        for t_i in (TAU_MIN + 1)..=TAU_MAX {
+                            if cmnd[t_i] < d_best {
+                                d_best = cmnd[t_i];
+                                best_tau = t_i;
+                            }
+                        }
+                    }
+                    let d_min = cmnd[best_tau];
+                    let tau_star = if best_tau > TAU_MIN && best_tau < TAU_MAX {
+                        let dl = cmnd[best_tau - 1];
+                        let dc = cmnd[best_tau];
+                        let dr = cmnd[best_tau + 1];
+                        let denom = dl - 2.0 * dc + dr;
+                        let delta = if denom > 1e-12 {
+                            (0.5 * (dl - dr) / denom).clamp(-0.5, 0.5)
+                        } else {
+                            0.0
+                        };
+                        ((best_tau as f64) + delta).clamp(TAU_MIN as f64, TAU_MAX as f64)
+                    } else {
+                        best_tau as f64
+                    };
+                    let vc = (1.0 - d_min).clamp(0.0, 1.0);
+                    let lf0 = (((4000.0 / tau_star) / 150.0).log2() / 2.0).clamp(-1.0, 1.0) * vc;
+                    let h = (((1.0 - d_min.min(0.999)) / d_min.max(0.001)).log10() / 2.5)
+                        .clamp(-1.0, 1.0);
+                    (lf0 as f32, vc as f32, h as f32)
+                };
+
+            let off = t * FEATURE_DIM_V3;
+            max_diff_lf0 = max_diff_lf0.max((feats.data[off + 57] - ref_lf0).abs());
+            max_diff_vc = max_diff_vc.max((feats.data[off + 59] - ref_vc).abs());
+            max_diff_hnr = max_diff_hnr.max((feats.data[off + 60] - ref_hnr).abs());
+        }
+
+        assert!(
+            active_frames >= 100,
+            "expected >=100 active voiced frames, got {active_frames}"
+        );
+        assert!(
+            max_diff_lf0 < 1e-4,
+            "SIMD YIN log_f0 max_abs_diff={max_diff_lf0:.3e} >= 1e-4"
+        );
+        assert!(
+            max_diff_vc < 1e-4,
+            "SIMD YIN v_conf max_abs_diff={max_diff_vc:.3e} >= 1e-4"
+        );
+        assert!(
+            max_diff_hnr < 1e-4,
+            "SIMD YIN hnr max_abs_diff={max_diff_hnr:.3e} >= 1e-4"
+        );
     }
 }
