@@ -1578,6 +1578,15 @@ button.tg-select-trigger.is-open .chev {
   overflow: hidden;
 }
 
+#stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
 /* Main Stage (Workbench Viewport, decoupled from ExportModal paper card) */
 .stage {
   flex: 1 1 auto;

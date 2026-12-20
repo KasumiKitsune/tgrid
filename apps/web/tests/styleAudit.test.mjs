@@ -8,6 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
 const STYLES_DIR = path.join(WEB_ROOT, 'src', 'styles');
 const COMPONENTS_DIR = path.join(WEB_ROOT, 'src', 'components');
+const APP_TSX = path.join(WEB_ROOT, 'src', 'App.tsx');
 
 function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '));
@@ -81,8 +82,8 @@ function extractInlineStyleObjects(source) {
   while ((match = re.exec(source)) !== null) {
     const startIdx = match.index;
     const line = source.slice(0, startIdx).split('\n').length;
-    // Start at the inner `{` of `style={{`
-    const innerStart = source.indexOf('{', match.index + 6) + 1;
+    // Start immediately after the inner `{` of `style={{`
+    const innerStart = match.index + match[0].length;
     let depth = 1;
     let i = innerStart;
     let inSingle = false;
@@ -168,6 +169,60 @@ const RUNTIME_GEOMETRY_COMPANION_PROPS = new Set([
   'transformOrigin',
   'willChange'
 ]);
+
+function findInlineStyleViolations(source, rel) {
+  const violations = [];
+  const styleObjects = extractInlineStyleObjects(source);
+
+  for (const { line, body } of styleObjects) {
+    const entries = splitObjectEntries(body);
+    if (entries.length === 0) continue;
+
+    let hasDynamicProp = false;
+    const staticProps = [];
+
+    for (const entry of entries) {
+      if (entry.startsWith('...')) {
+        hasDynamicProp = true;
+        continue;
+      }
+      const colonIdx = entry.indexOf(':');
+      if (colonIdx === -1) {
+        // Shorthand property like `{ width, height }` -> dynamic runtime variable
+        hasDynamicProp = true;
+        continue;
+      }
+      const rawKey = entry.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
+      const rawVal = entry.slice(colonIdx + 1).trim();
+
+      // CSS custom properties (e.g. '--sidebar-w': ...) are always allowed
+      if (rawKey.startsWith('--')) {
+        hasDynamicProp = true;
+        continue;
+      }
+
+      if (STATIC_LITERAL_VALUE_RE.test(rawVal)) {
+        staticProps.push({ key: rawKey, val: rawVal });
+      } else {
+        hasDynamicProp = true;
+      }
+    }
+
+    if (staticProps.length === 0) continue;
+
+    // Allow companion layout hints ONLY when paired with dynamic runtime geometry on the same element
+    const disallowedStatic = staticProps.filter(
+      (p) => !(hasDynamicProp && RUNTIME_GEOMETRY_COMPANION_PROPS.has(p.key))
+    );
+
+    if (disallowedStatic.length > 0) {
+      const summary = disallowedStatic.map((p) => `${p.key}: ${p.val}`).join(', ');
+      violations.push(`${rel}:${line} -> { ${summary} }`);
+    }
+  }
+
+  return violations;
+}
 
 test('tokens.css declares explicit CSS cascade layers and unscoped border-radius reset without !important', () => {
   const tokensCss = fs.readFileSync(path.join(STYLES_DIR, 'tokens.css'), 'utf8');
@@ -259,61 +314,38 @@ test('all apps/web/src/styles/*.css files have zero dead non-zero border-radius 
   );
 });
 
-test('apps/web/src/components/**/*.tsx has zero static or mixed visual inline style props', () => {
-  const tsxFiles = walkFiles(COMPONENTS_DIR, '.tsx');
+test('extractInlineStyleObjects and inline style audit detect static and mixed violations while allowing dynamic styles', () => {
+  const syntheticTsx = [
+    'const A = () => <div style={{ display: \'none\' }} />;',
+    'const B = () => <a style={{ width: \'auto\', padding: \'0 6px\', textDecoration: \'none\' }} />;',
+    'const C = () => <input style={{ \'--tg-range-fill\': \'var(--accent-blue)\', zIndex: 1 } as React.CSSProperties} />;',
+    'const D = ({ w }: { w: number }) => <div style={{ width: `${w}px`, flexShrink: 0 }} />;',
+    'const E = ({ left }: { left: number }) => <span style={{ left, \'--x\': \'10px\' }} />;',
+    'const F = () => <div style={ { color: "red" } } />;'
+  ].join('\n');
+
+  const extracted = extractInlineStyleObjects(syntheticTsx);
+  assert.equal(extracted.length, 6);
+  assert.equal(extracted[0].body, "display: 'none'");
+  assert.equal(extracted[5].body, 'color: "red"');
+
+  const violations = findInlineStyleViolations(syntheticTsx, 'synthetic.tsx');
+  assert.deepEqual(violations, [
+    "synthetic.tsx:1 -> { display: 'none' }",
+    "synthetic.tsx:2 -> { width: 'auto', padding: '0 6px', textDecoration: 'none' }",
+    'synthetic.tsx:3 -> { zIndex: 1 }',
+    'synthetic.tsx:6 -> { color: "red" }'
+  ]);
+});
+
+test('apps/web/src/App.tsx and apps/web/src/components/**/*.tsx have zero static or mixed visual inline style props', () => {
+  const tsxFiles = [APP_TSX, ...walkFiles(COMPONENTS_DIR, '.tsx')];
   const violations = [];
 
   for (const file of tsxFiles) {
     const rel = path.relative(WEB_ROOT, file);
     const src = fs.readFileSync(file, 'utf8');
-    const styleObjects = extractInlineStyleObjects(src);
-
-    for (const { line, body } of styleObjects) {
-      const entries = splitObjectEntries(body);
-      if (entries.length === 0) continue;
-
-      let hasDynamicProp = false;
-      const staticProps = [];
-
-      for (const entry of entries) {
-        if (entry.startsWith('...')) {
-          hasDynamicProp = true;
-          continue;
-        }
-        const colonIdx = entry.indexOf(':');
-        if (colonIdx === -1) {
-          // Shorthand property like `{ width, height }` -> dynamic runtime variable
-          hasDynamicProp = true;
-          continue;
-        }
-        const rawKey = entry.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
-        const rawVal = entry.slice(colonIdx + 1).trim();
-
-        // CSS custom properties (e.g. '--sidebar-w': ...) are always allowed
-        if (rawKey.startsWith('--')) {
-          hasDynamicProp = true;
-          continue;
-        }
-
-        if (STATIC_LITERAL_VALUE_RE.test(rawVal)) {
-          staticProps.push({ key: rawKey, val: rawVal });
-        } else {
-          hasDynamicProp = true;
-        }
-      }
-
-      if (staticProps.length === 0) continue;
-
-      // Allow companion layout hints ONLY when paired with dynamic runtime geometry on the same element
-      const disallowedStatic = staticProps.filter(
-        (p) => !(hasDynamicProp && RUNTIME_GEOMETRY_COMPANION_PROPS.has(p.key))
-      );
-
-      if (disallowedStatic.length > 0) {
-        const summary = disallowedStatic.map((p) => `${p.key}: ${p.val}`).join(', ');
-        violations.push(`${rel}:${line} -> { ${summary} }`);
-      }
-    }
+    violations.push(...findInlineStyleViolations(src, rel));
   }
 
   assert.deepEqual(
