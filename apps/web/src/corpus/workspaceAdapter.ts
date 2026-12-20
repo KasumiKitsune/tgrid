@@ -6,6 +6,11 @@ import type {
   ZipEntryInput
 } from '../bridge/types.ts';
 import { getSharedDB, type DBSchema, type IDBPDatabase } from '../utils/idbClient.ts';
+import {
+  CORPUS_BATCH_CONCURRENCY,
+  PerPathWriteQueue,
+  runBoundedPool
+} from './asyncPool.ts';
 import { sanitizeFlatCorpusRelPath } from './projectCodec.ts';
 import {
   buildWebCorpusRootKey,
@@ -382,7 +387,7 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
 
   private readonly bridge: PlatformBridge;
   private readonly dirPath: string;
-  private writeQueue: Promise<void> = Promise.resolve();
+  private readonly writeQueues = new PerPathWriteQueue();
   private modifiedPaths = new Set<string>();
 
   constructor(bridge: PlatformBridge, dirPath: string, platformOverride?: string) {
@@ -456,29 +461,38 @@ class TauriCorpusAdapter implements CorpusWorkspaceAdapter {
     }
 
     const copy = bytes.slice();
-    const task = this.writeQueue.then(async () => {
+    return this.writeQueues.enqueue(safeRel, async () => {
       const ok = await this.bridge.writeNativeFileAtomic(fullPath, copy);
       if (!ok) {
         throw new Error(`无法保存文件: ${safeRel}`);
       }
       this.modifiedPaths.add(safeRel);
     });
-    this.writeQueue = task.catch(() => undefined);
-    return task;
   }
 
   async exportModifiedZip(
     bridge: PlatformBridge,
     overrides?: CorpusZipOverrideEntry[]
   ): Promise<{ bytes: Uint8Array; fileCount: number }> {
-    const baseEntries: ZipEntryInput[] = [];
+    const safePaths: string[] = [];
     for (const relPath of this.modifiedPaths) {
       const safeRel = sanitizeAdapterWritePath(relPath);
-      if (!safeRel) continue;
-      const data = await this.readFileIfExists(safeRel);
-      if (data) {
-        baseEntries.push({ name: safeRel, data });
-      }
+      if (safeRel) safePaths.push(safeRel);
+    }
+    safePaths.sort(compareRelPathDeterministic);
+
+    const { results } = await runBoundedPool(
+      safePaths,
+      async (safeRel): Promise<ZipEntryInput | null> => {
+        const data = await this.readFileIfExists(safeRel);
+        return data ? { name: safeRel, data } : null;
+      },
+      { concurrency: CORPUS_BATCH_CONCURRENCY }
+    );
+
+    const baseEntries: ZipEntryInput[] = [];
+    for (const entry of results) {
+      if (entry) baseEntries.push(entry);
     }
     const entries = mergeZipEntries(baseEntries, overrides);
     const bytes = await bridge.buildZipStore(entries);
@@ -529,7 +543,7 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
   private fileHandleByLower = new Map<string, FsaFileHandle>();
   private modifiedFallbackExact = new Map<string, { relPath: string; bytes: Uint8Array }>();
   private modifiedFallbackByLower = new Map<string, { relPath: string; bytes: Uint8Array }>();
-  private writeQueue: Promise<void> = Promise.resolve();
+  private readonly writeQueues = new PerPathWriteQueue();
 
   constructor(
     dirHandle: FsaDirectoryHandle,
@@ -637,29 +651,23 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
     const wavCount = audioHandles.reduce((acc, h) => acc + (h.isWav ? 1 : 0), 0);
     const shouldProbeWavHeader = wavCount <= 200;
 
-    const workerCount = Math.min(WEB_FSA_SCAN_PROBE_CONCURRENCY, audioHandles.length);
-    if (workerCount > 0) {
-      let nextIndex = 0;
-      const runWorker = async (): Promise<void> => {
-        while (true) {
-          const idx = nextIndex++;
-          if (idx >= audioHandles.length) return;
-          const { item, handle, isWav } = audioHandles[idx];
-          try {
-            const f = await handle.getFile();
-            item.sizeBytes = f.size;
-            item.modifiedMs = f.lastModified;
-            if (isWav && shouldProbeWavHeader) {
-              const head = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
-              item.duration = probeWavDurationFromHeaderBytes(head, f.size);
-            }
-          } catch {
-            // 忽略单个文件读元数据或读头失败
+    await runBoundedPool(
+      audioHandles,
+      async ({ item, handle, isWav }) => {
+        try {
+          const f = await handle.getFile();
+          item.sizeBytes = f.size;
+          item.modifiedMs = f.lastModified;
+          if (isWav && shouldProbeWavHeader) {
+            const head = new Uint8Array(await f.slice(0, 4096).arrayBuffer());
+            item.duration = probeWavDurationFromHeaderBytes(head, f.size);
           }
+        } catch {
+          // 忽略单个文件读元数据或读头失败
         }
-      };
-      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-    }
+      },
+      { concurrency: WEB_FSA_SCAN_PROBE_CONCURRENCY }
+    );
 
     audioFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
     textGridFiles.sort((a, b) => compareRelPathDeterministic(a.relPath, b.relPath));
@@ -789,7 +797,7 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
     }
 
     const copy = bytes.slice();
-    const task = this.writeQueue.then(async () => {
+    return this.writeQueues.enqueue(safeRel, async () => {
       if (!this.writable) {
         const entry = { relPath: safeRel, bytes: copy };
         this.modifiedFallbackExact.set(safeRel, entry);
@@ -859,8 +867,6 @@ class WebFsaCorpusAdapter implements CorpusWorkspaceAdapter {
         throw err;
       }
     });
-    this.writeQueue = task.catch(() => undefined);
-    return task;
   }
 
   async exportModifiedZip(
@@ -911,7 +917,7 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
   private readonly filesByLower = new Map<string, { relPath: string; file: File }>();
   private readonly modifiedByExact = new Map<string, { relPath: string; bytes: Uint8Array }>();
   private readonly modifiedByLower = new Map<string, { relPath: string; bytes: Uint8Array }>();
-  private writeQueue: Promise<void> = Promise.resolve();
+  private readonly writeQueues = new PerPathWriteQueue();
 
   constructor(projectName: string, fileEntries: Array<{ relPath: string; file: File }>) {
     this.projectName = projectName || '语料文件夹';
@@ -1101,7 +1107,7 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
     this.modifiedByExact.set(targetRel, item);
     this.modifiedByLower.set(targetRel.toLowerCase(), item);
 
-    const task = this.writeQueue.then(async () => {
+    return this.writeQueues.enqueue(targetRel, async () => {
       await idbPutEntry({
         key: `${this.rootKey}::${targetRel}`,
         rootKey: this.rootKey,
@@ -1110,8 +1116,6 @@ class WebFallbackCorpusAdapter implements CorpusWorkspaceAdapter {
         updatedAt: Date.now()
       });
     });
-    this.writeQueue = task.catch(() => undefined);
-    return task;
   }
 
   async exportModifiedZip(
