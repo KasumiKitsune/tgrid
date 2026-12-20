@@ -208,7 +208,7 @@
     <div class="section-head-right">
       <div class="install-pill">
         <span class="install-prompt">$</span>
-        <span class="install-cmd">npm install mandarin-ipa pinyin-pro</span>
+        <span class="install-cmd scroll-region" tabindex="0" role="region" aria-label="mandarin-ipa 安装命令">npm install mandarin-ipa pinyin-pro</span>
         <button type="button" class="install-copy" data-copy="npm install mandarin-ipa pinyin-pro">复制</button>
       </div>
       <a class="btn compact" href="https://www.npmjs.com/package/mandarin-ipa" target="_blank" rel="noopener noreferrer">npm</a>
@@ -299,7 +299,7 @@
           <button type="button" class="code-copy-btn" data-copy-target="ipaCodePanels">复制</button>
         </div>
         <div id="ipaCodePanels">
-          <pre class="code-panel is-active" data-panel="ipa-node"><code>import { mandarinToIpa, convertMandarinText } from 'mandarin-ipa';
+          <pre class="code-panel scroll-region is-active" data-panel="ipa-node" tabindex="0" role="region" aria-label="mandarin-ipa Node.js / TS 代码示例"><code>import { mandarinToIpa, convertMandarinText } from 'mandarin-ipa';
 
 await mandarinToIpa('一点儿花儿');
 // =&gt; "i˥˩ tia˞˨˩˦ xua˞˥˥"
@@ -310,7 +310,7 @@ const res = await convertMandarinText('爸爸看着我的桌子。', {
   neutralTone: { voicingInNeutral: true },
 });
 // res.ipaText =&gt; "pa˥˩ bɐ kʰan˥˩ ɖ͡ʐə wɔ˨˩ də ʈ͡ʂuɔ˥˥ d͡zz̩"</code></pre>
-          <pre class="code-panel" data-panel="ipa-pinyin"><code>import { convertPinyinSequence } from 'mandarin-ipa/pinyin';
+          <pre class="code-panel scroll-region" data-panel="ipa-pinyin" tabindex="0" role="region" aria-label="mandarin-ipa 零依赖 ./pinyin 代码示例"><code>import { convertPinyinSequence } from 'mandarin-ipa/pinyin';
 
 // 零外部依赖：通过词界空格区分 2+1 与 1+2 连续上声变调
 convertPinyinSequence('zhǎnlǎn guǎn', { ipaPreset: 'sinological' }).ipaText;
@@ -318,7 +318,7 @@ convertPinyinSequence('zhǎnlǎn guǎn', { ipaPreset: 'sinological' }).ipaText;
 
 convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
 // =&gt; "ʈ͡ʂʐ̩˨˩˦ lɑʊ˧˥ xu˨˩˦"</code></pre>
-          <pre class="code-panel" data-panel="ipa-html"><code>&lt;script type="module"&gt;
+          <pre class="code-panel scroll-region" data-panel="ipa-html" tabindex="0" role="region" aria-label="mandarin-ipa HTML (esm.sh) 代码示例"><code>&lt;script type="module"&gt;
   import { mandarinToIpa } from 'https://esm.sh/mandarin-ipa?deps=pinyin-pro@3';
   console.log(await mandarinToIpa('儿童与花儿', { ipaPreset: 'strict' }));
 &lt;/script&gt;</code></pre>
@@ -338,12 +338,12 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
     <div class="section-head-right">
       <div class="install-pill">
         <span class="install-prompt">$</span>
-        <span class="install-cmd">npm install klatt-lf-synth</span>
+        <span class="install-cmd scroll-region" tabindex="0" role="region" aria-label="klatt-lf-synth npm 安装命令">npm install klatt-lf-synth</span>
         <button type="button" class="install-copy" data-copy="npm install klatt-lf-synth">复制</button>
       </div>
       <div class="install-pill">
         <span class="install-prompt">$</span>
-        <span class="install-cmd">pip install klatt-lf-synth</span>
+        <span class="install-cmd scroll-region" tabindex="0" role="region" aria-label="klatt-lf-synth Python 安装命令">pip install klatt-lf-synth</span>
         <button type="button" class="install-copy" data-copy="pip install klatt-lf-synth">复制</button>
       </div>
       <a class="btn compact" href="https://www.npmjs.com/package/klatt-lf-synth" target="_blank" rel="noopener noreferrer">npm</a>
@@ -539,7 +539,7 @@ convertPinyinSequence('zhǐ lǎohǔ', { ipaPreset: 'strict' }).ipaText;
           <button type="button" class="code-copy-btn" data-copy-target="klattCodePanels">复制</button>
         </div>
         <div id="klattCodePanels">
-          <pre class="code-panel is-active" data-panel="klatt-export"><code>import { writeFileSync } from 'node:fs';
+          <pre class="code-panel scroll-region is-active" data-panel="klatt-export" tabindex="0" role="region" aria-label="klatt-lf-synth JS / TS (npm) 代码示例"><code>import { writeFileSync } from 'node:fs';
 import { synthesizeToWav } from 'klatt-lf-synth';
 
 // 根入口为 Base64 内联同步 WASM（~3.6 MB），无需 await init()
@@ -550,7 +550,7 @@ const { wav, textGrid, tsv } = synthesizeToWav('/ˈʃiːp / ˈʃɪp/', {
 });
 writeFileSync('utterance.wav', wav);
 writeFileSync('utterance.TextGrid', textGrid, 'utf8');</code></pre>
-          <pre class="code-panel" data-panel="klatt-python"><code>from pathlib import Path
+          <pre class="code-panel scroll-region" data-panel="klatt-python" tabindex="0" role="region" aria-label="klatt-lf-synth Python (PyPI) 代码示例"><code>from pathlib import Path
 import klatt_lf_synth as klatt
 
 # 发行包零运行时依赖（无需模型权重/FFmpeg/eSpeak）· 释放 GIL · PEP 3118 零拷贝 AudioSamples
@@ -564,14 +564,14 @@ mv = memoryview(res.pcm)          # 标准库零拷贝 float32 视图（同样�
 bundle = klatt.speak_to_wav("Hello world, nice to meet you.", voice="male_bright", sample_rate=24000)
 Path("hello.wav").write_bytes(bundle.wav)
 Path("hello.TextGrid").write_text(bundle.text_grid, encoding="utf-8")</code></pre>
-          <pre class="code-panel" data-panel="klatt-sing"><code>import { singToWav } from 'klatt-lf-synth/singing';
+          <pre class="code-panel scroll-region" data-panel="klatt-sing" tabindex="0" role="region" aria-label="klatt-lf-synth 歌唱合成代码示例"><code>import { singToWav } from 'klatt-lf-synth/singing';
 
 const { wav, textGrid, duration } = singToWav(
   '@bpm 96 @lang en @style pop\nC4/1 Twinkle C4/1 + G4/1 twinkle G4/1 + A4/1 little A4/1 + G4/2 star',
   { voice: 'female', sampleRate: 24000 }
 );
 console.log(duration.toFixed(2), 'sec');</code></pre>
-          <pre class="code-panel" data-panel="klatt-mix"><code>import { synthesizeToWav } from 'klatt-lf-synth';
+          <pre class="code-panel scroll-region" data-panel="klatt-mix" tabindex="0" role="region" aria-label="klatt-lf-synth 三语混说代码示例"><code>import { synthesizeToWav } from 'klatt-lf-synth';
 
 // 内置 8,500 汉字 / 3,060 多音词词库 + 中英日 + 通用声调 IPA 自动切分混说
 const mixed = synthesizeToWav(
@@ -579,7 +579,7 @@ const mixed = synthesizeToWav(
   { voice: 'female_bright', sampleRate: 24000 }
 );
 console.log(mixed.duration.toFixed(2), mixed.groundTruth.phones.length);</code></pre>
-          <pre class="code-panel" data-panel="klatt-html"><code>&lt;script type="module"&gt;
+          <pre class="code-panel scroll-region" data-panel="klatt-html" tabindex="0" role="region" aria-label="klatt-lf-synth HTML 试听代码示例"><code>&lt;script type="module"&gt;
   import { synthesizeAsync, singAsync, playPcm } from 'https://esm.sh/klatt-lf-synth/browser';
 
   const res = await synthesizeAsync('你好，物理声道合成测试', { voice: 'female_warm' });
