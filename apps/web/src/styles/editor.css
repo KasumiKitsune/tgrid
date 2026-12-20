@@ -991,17 +991,17 @@ button.tg-select-trigger.is-open .chev {
 
 /* Playback / Transport Bar (Middle-Column Persistent Bottom Dock) */
 .transportbar {
-  height: 38px;
+  height: auto;
   min-height: 38px;
   background: var(--bg-bar);
   border-top: 1px solid var(--rule);
   border-bottom: none;
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  padding: 0 var(--space-3);
-  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  gap: var(--space-1) var(--space-2);
   flex-shrink: 0;
   user-select: none;
   position: relative;
@@ -1489,6 +1489,21 @@ button.tg-select-trigger.is-open .chev {
     min-width: 52px;
     padding: 0 var(--space-2);
     gap: var(--space-1);
+  }
+}
+
+@container transportbar (max-width: 420px) {
+  .transportbar .bar-group {
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+  .transportbar .transport-left {
+    flex: 1 1 100%;
+  }
+  .transportbar .audio-meta {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
   }
 }
 
