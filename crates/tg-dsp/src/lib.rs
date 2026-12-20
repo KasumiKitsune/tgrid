@@ -6,8 +6,10 @@ pub mod wav;
 pub use analysis::{
     analyze_acoustics_with_config, analyze_pcm_f32, analyze_pcm_lazy, compute_acoustics_tracks,
     compute_intensity_track, extract_formant_poles_from_lpc, lowpass_zero_phase_butterworth_2nd,
-    summarize_pcm_f32, AcousticConfig, AudioAnalysis, AudioAnalysisSummary, AudioSummary,
-    FormantPoint, IntensityPoint, PitchPoint,
+    pack_audio_analysis_tracks_le, summarize_pcm_f32, unpack_audio_analysis_summary_le,
+    AcousticConfig, AudioAnalysis, AudioAnalysisSummary, AudioSummary, FormantPoint,
+    IntensityPoint, PitchPoint, PACKED_AUDIO_ANALYSIS_HEADER_BYTES, PACKED_AUDIO_ANALYSIS_MAGIC,
+    PACKED_AUDIO_ANALYSIS_VERSION,
 };
 pub use fft::{try_fft_in_place, try_ifft_in_place, MAX_SPEC_FFT_SIZE};
 pub use spectrogram::{
@@ -174,6 +176,20 @@ fn insert_analysis_session(analysis: AudioAnalysis) -> Result<AudioAnalysisSumma
     Ok(summary)
 }
 
+fn insert_analysis_session_packed(analysis: AudioAnalysis) -> Result<Vec<u8>, DspError> {
+    let mut guard = session_store()
+        .lock()
+        .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+    let mut id = guard.next_id;
+    while id == 0 || guard.sessions.contains_key(&id) {
+        id = id.wrapping_add(1).max(1);
+    }
+    let packed = analysis.pack_summary_le(id)?;
+    guard.next_id = id.wrapping_add(1).max(1);
+    guard.sessions.insert(id, SessionEntry::new(analysis));
+    Ok(packed)
+}
+
 /// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry
 /// using default [`AcousticConfig`] parameters.
 pub fn load_pcm_session(
@@ -182,6 +198,18 @@ pub fn load_pcm_session(
     offset: f64,
 ) -> Result<AudioAnalysisSummary, DspError> {
     load_pcm_session_with_config(samples, sample_rate, offset, &AcousticConfig::default())
+}
+
+/// Load & analyze raw mono PCM f32 samples into a new multi-session audio entry and return
+/// the packed little-endian binary summary directly without cloning track vectors.
+pub fn load_pcm_session_packed(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+) -> Result<Vec<u8>, DspError> {
+    let analysis =
+        analyze_acoustics_with_config(samples, sample_rate, offset, &AcousticConfig::default())?;
+    insert_analysis_session_packed(analysis)
 }
 
 /// Fast lazy PCM session loader: computes pre-emphasis + spectrogram peak dB for instant
@@ -212,6 +240,13 @@ pub fn load_pcm_session_with_config(
 pub fn load_wav_session(bytes: &[u8], offset: f64) -> Result<AudioAnalysisSummary, DspError> {
     let wav = decode_wav_bytes(bytes)?;
     load_pcm_session(wav.mono, wav.sample_rate, offset)
+}
+
+/// Decode WAV bytes and analyze into a new multi-session audio entry, returning the packed
+/// little-endian binary summary directly without cloning track vectors.
+pub fn load_wav_session_packed(bytes: &[u8], offset: f64) -> Result<Vec<u8>, DspError> {
+    let wav = decode_wav_bytes(bytes)?;
+    load_pcm_session_packed(wav.mono, wav.sample_rate, offset)
 }
 
 /// Decode WAV bytes into a lazy audio session (instant waveform/spectrogram, deferred F0/formants/intensity).
@@ -286,6 +321,60 @@ pub fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary
     }
 
     Ok(summary)
+}
+
+/// Compute F0 pitch, LPC formants (F1-F3), and intensity tracks on demand for a lazy session,
+/// returning a packed little-endian binary summary directly without cloning track vectors.
+pub fn compute_session_acoustics_packed(session_id: u32) -> Result<Vec<u8>, DspError> {
+    let analysis = {
+        let guard = session_store()
+            .lock()
+            .map_err(|_| DspError::InvalidAudio("Audio session lock poisoned".into()))?;
+        let entry = guard
+            .sessions
+            .get(&session_id)
+            .ok_or(DspError::SessionNotFound(session_id))?;
+        if entry.analysis.acoustics_computed {
+            return entry.analysis.pack_summary_le(session_id);
+        }
+        Arc::clone(&entry.analysis)
+    };
+
+    let (pitch_track, f0_floor, f0_ceil, formant_track, intensity_track) =
+        compute_acoustics_tracks(&analysis, &AcousticConfig::default())?;
+
+    let packed = pack_audio_analysis_tracks_le(
+        session_id,
+        analysis.sample_rate,
+        analysis.raw.len(),
+        analysis.raw.len() as f64 / analysis.sample_rate as f64,
+        analysis.offset,
+        analysis.peak_amplitude,
+        analysis.spec_max_db,
+        f0_floor,
+        f0_ceil,
+        &pitch_track,
+        &formant_track,
+        &intensity_track,
+    )?;
+
+    drop(analysis);
+
+    if let Ok(mut guard) = session_store().lock() {
+        if let Some(entry) = guard.sessions.get_mut(&session_id) {
+            if !entry.analysis.acoustics_computed {
+                let updated = Arc::make_mut(&mut entry.analysis);
+                updated.pitch_track = pitch_track;
+                updated.f0_floor = f0_floor;
+                updated.f0_ceil = f0_ceil;
+                updated.formant_track = formant_track;
+                updated.intensity_track = intensity_track;
+                updated.acoustics_computed = true;
+            }
+        }
+    }
+
+    Ok(packed)
 }
 
 /// Lightweight metadata summary of an active session without passing PCM over IPC.
