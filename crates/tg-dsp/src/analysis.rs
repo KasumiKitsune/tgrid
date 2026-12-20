@@ -163,6 +163,258 @@ pub struct AudioAnalysis {
     pub intensity_track: Vec<IntensityPoint>,
 }
 
+/// Magic bytes `"TGAS"` (little-endian `u32`) identifying a packed `AudioAnalysisSummary` binary frame.
+pub const PACKED_AUDIO_ANALYSIS_MAGIC: u32 = u32::from_le_bytes(*b"TGAS");
+/// Binary format version for packed `AudioAnalysisSummary` frames.
+pub const PACKED_AUDIO_ANALYSIS_VERSION: u32 = 1;
+/// Fixed header size in bytes (80 bytes, 8-byte aligned for zero-copy `Float64Array` track views).
+pub const PACKED_AUDIO_ANALYSIS_HEADER_BYTES: usize = 80;
+
+/// Pack `AudioAnalysisSummary` scalars and track slices directly into a compact little-endian
+/// binary frame without cloning any track vectors.
+///
+/// Layout (all little-endian, header is 80 bytes):
+/// - `[0..4]`   `u32` magic (`PACKED_AUDIO_ANALYSIS_MAGIC`)
+/// - `[4..8]`   `u32` version (`PACKED_AUDIO_ANALYSIS_VERSION`)
+/// - `[8..12]`  `u32` `session_id`
+/// - `[12..16]` `u32` `sample_rate`
+/// - `[16..24]` `u64` `sample_count`
+/// - `[24..32]` `f64` `duration`
+/// - `[32..40]` `f64` `offset`
+/// - `[40..44]` `f32` `peak_amplitude`
+/// - `[44..48]` `u32` `pitch_len`
+/// - `[48..56]` `f64` `spec_max_db`
+/// - `[56..64]` `f64` `f0_floor`
+/// - `[64..72]` `f64` `f0_ceil`
+/// - `[72..76]` `u32` `formant_len`
+/// - `[76..80]` `u32` `intensity_len`
+/// - Pitch section (`pitch_len * 16` bytes): `[f64 t, f64 f0_or_nan]` (`None` => `NaN`)
+/// - Formant section (`formant_len * 32` bytes): `[f64 t, f64 f1_or_nan, f64 f2_or_nan, f64 f3_or_nan]`
+/// - Intensity section (`intensity_len * 16` bytes): `[f64 t, f64 db]`
+#[allow(clippy::too_many_arguments)]
+pub fn pack_audio_analysis_tracks_le(
+    session_id: u32,
+    sample_rate: u32,
+    sample_count: usize,
+    duration: f64,
+    offset: f64,
+    peak_amplitude: f32,
+    spec_max_db: f64,
+    f0_floor: f64,
+    f0_ceil: f64,
+    pitch_track: &[PitchPoint],
+    formant_track: &[FormantPoint],
+    intensity_track: &[IntensityPoint],
+) -> Result<Vec<u8>, DspError> {
+    let pitch_len = u32::try_from(pitch_track.len())
+        .map_err(|_| DspError::InvalidAudio("Pitch track length exceeds u32".into()))?;
+    let formant_len = u32::try_from(formant_track.len())
+        .map_err(|_| DspError::InvalidAudio("Formant track length exceeds u32".into()))?;
+    let intensity_len = u32::try_from(intensity_track.len())
+        .map_err(|_| DspError::InvalidAudio("Intensity track length exceeds u32".into()))?;
+
+    let pitch_bytes = pitch_track
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| DspError::InvalidAudio("Packed pitch track size overflow".into()))?;
+    let formant_bytes = formant_track
+        .len()
+        .checked_mul(32)
+        .ok_or_else(|| DspError::InvalidAudio("Packed formant track size overflow".into()))?;
+    let intensity_bytes = intensity_track
+        .len()
+        .checked_mul(16)
+        .ok_or_else(|| DspError::InvalidAudio("Packed intensity track size overflow".into()))?;
+    let total_bytes = PACKED_AUDIO_ANALYSIS_HEADER_BYTES
+        .checked_add(pitch_bytes)
+        .and_then(|n| n.checked_add(formant_bytes))
+        .and_then(|n| n.checked_add(intensity_bytes))
+        .ok_or_else(|| DspError::InvalidAudio("Packed audio analysis size overflow".into()))?;
+
+    let mut out = Vec::with_capacity(total_bytes);
+    out.extend_from_slice(&PACKED_AUDIO_ANALYSIS_MAGIC.to_le_bytes());
+    out.extend_from_slice(&PACKED_AUDIO_ANALYSIS_VERSION.to_le_bytes());
+    out.extend_from_slice(&session_id.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_count as u64).to_le_bytes());
+    out.extend_from_slice(&duration.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&peak_amplitude.to_le_bytes());
+    out.extend_from_slice(&pitch_len.to_le_bytes());
+    out.extend_from_slice(&spec_max_db.to_le_bytes());
+    out.extend_from_slice(&f0_floor.to_le_bytes());
+    out.extend_from_slice(&f0_ceil.to_le_bytes());
+    out.extend_from_slice(&formant_len.to_le_bytes());
+    out.extend_from_slice(&intensity_len.to_le_bytes());
+    debug_assert_eq!(out.len(), PACKED_AUDIO_ANALYSIS_HEADER_BYTES);
+
+    for pt in pitch_track {
+        out.extend_from_slice(&pt.t.to_le_bytes());
+        out.extend_from_slice(&pt.f0.unwrap_or(f64::NAN).to_le_bytes());
+    }
+    for pt in formant_track {
+        if pt.freqs.len() > 3 {
+            return Err(DspError::InvalidAudio(format!(
+                "FormantPoint has {} frequencies; packed frame supports at most 3",
+                pt.freqs.len()
+            )));
+        }
+        out.extend_from_slice(&pt.t.to_le_bytes());
+        let f1 = pt.freqs.first().copied().unwrap_or(f64::NAN);
+        let f2 = pt.freqs.get(1).copied().unwrap_or(f64::NAN);
+        let f3 = pt.freqs.get(2).copied().unwrap_or(f64::NAN);
+        out.extend_from_slice(&f1.to_le_bytes());
+        out.extend_from_slice(&f2.to_le_bytes());
+        out.extend_from_slice(&f3.to_le_bytes());
+    }
+    for pt in intensity_track {
+        out.extend_from_slice(&pt.t.to_le_bytes());
+        out.extend_from_slice(&pt.db.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(out)
+}
+
+/// Unpack a little-endian binary frame produced by [`pack_audio_analysis_tracks_le`] back into
+/// an [`AudioAnalysisSummary`].
+pub fn unpack_audio_analysis_summary_le(packed: &[u8]) -> Result<AudioAnalysisSummary, DspError> {
+    if packed.len() < PACKED_AUDIO_ANALYSIS_HEADER_BYTES {
+        return Err(DspError::InvalidAudio(format!(
+            "Truncated packed audio analysis header: expected at least {} bytes, got {}",
+            PACKED_AUDIO_ANALYSIS_HEADER_BYTES,
+            packed.len()
+        )));
+    }
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes(packed[off..off + 4].try_into().expect("4 bytes"))
+    };
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes(packed[off..off + 8].try_into().expect("8 bytes"))
+    };
+    let read_f32 = |off: usize| -> f32 {
+        f32::from_le_bytes(packed[off..off + 4].try_into().expect("4 bytes"))
+    };
+    let read_f64 = |off: usize| -> f64 {
+        f64::from_le_bytes(packed[off..off + 8].try_into().expect("8 bytes"))
+    };
+
+    let magic = read_u32(0);
+    if magic != PACKED_AUDIO_ANALYSIS_MAGIC {
+        return Err(DspError::InvalidAudio(format!(
+            "Invalid packed audio analysis magic: 0x{magic:08x}"
+        )));
+    }
+    let version = read_u32(4);
+    if version != PACKED_AUDIO_ANALYSIS_VERSION {
+        return Err(DspError::InvalidAudio(format!(
+            "Unsupported packed audio analysis version: {version}"
+        )));
+    }
+
+    let session_id = read_u32(8);
+    let sample_rate = read_u32(12);
+    let sample_count_u64 = read_u64(16);
+    let sample_count = usize::try_from(sample_count_u64).map_err(|_| {
+        DspError::InvalidAudio("Packed sample_count exceeds platform usize".into())
+    })?;
+    let duration = read_f64(24);
+    let offset = read_f64(32);
+    let peak_amplitude = read_f32(40);
+    let pitch_len = read_u32(44) as usize;
+    let spec_max_db = read_f64(48);
+    let f0_floor = read_f64(56);
+    let f0_ceil = read_f64(64);
+    let formant_len = read_u32(72) as usize;
+    let intensity_len = read_u32(76) as usize;
+
+    let expected_bytes = PACKED_AUDIO_ANALYSIS_HEADER_BYTES
+        .checked_add(pitch_len.checked_mul(16).ok_or_else(|| {
+            DspError::InvalidAudio("Packed pitch track length overflow".into())
+        })?)
+        .and_then(|n| n.checked_add(formant_len.checked_mul(32)?))
+        .and_then(|n| n.checked_add(intensity_len.checked_mul(16)?))
+        .ok_or_else(|| DspError::InvalidAudio("Packed audio analysis size overflow".into()))?;
+    if packed.len() < expected_bytes {
+        return Err(DspError::InvalidAudio(format!(
+            "Truncated packed audio analysis payload: expected {expected_bytes} bytes, got {}",
+            packed.len()
+        )));
+    }
+
+    let mut pos = PACKED_AUDIO_ANALYSIS_HEADER_BYTES;
+    let mut pitch_track = Vec::with_capacity(pitch_len);
+    for _ in 0..pitch_len {
+        let t = read_f64(pos);
+        let raw_f0 = read_f64(pos + 8);
+        pos += 16;
+        pitch_track.push(PitchPoint {
+            t,
+            f0: if raw_f0.is_nan() { None } else { Some(raw_f0) },
+        });
+    }
+
+    let mut formant_track = Vec::with_capacity(formant_len);
+    for _ in 0..formant_len {
+        let t = read_f64(pos);
+        let f1 = read_f64(pos + 8);
+        let f2 = read_f64(pos + 16);
+        let f3 = read_f64(pos + 24);
+        pos += 32;
+        let freqs = if f1.is_nan() {
+            Vec::new()
+        } else if f2.is_nan() {
+            vec![f1]
+        } else if f3.is_nan() {
+            vec![f1, f2]
+        } else {
+            vec![f1, f2, f3]
+        };
+        formant_track.push(FormantPoint { t, freqs });
+    }
+
+    let mut intensity_track = Vec::with_capacity(intensity_len);
+    for _ in 0..intensity_len {
+        let t = read_f64(pos);
+        let db = read_f64(pos + 8);
+        pos += 16;
+        intensity_track.push(IntensityPoint { t, db });
+    }
+
+    Ok(AudioAnalysisSummary {
+        session_id,
+        sample_rate,
+        sample_count,
+        duration,
+        offset,
+        peak_amplitude,
+        spec_max_db,
+        f0_floor,
+        f0_ceil,
+        pitch_track,
+        formant_track,
+        intensity_track,
+    })
+}
+
+impl AudioAnalysisSummary {
+    pub fn pack_le(&self) -> Result<Vec<u8>, DspError> {
+        pack_audio_analysis_tracks_le(
+            self.session_id,
+            self.sample_rate,
+            self.sample_count,
+            self.duration,
+            self.offset,
+            self.peak_amplitude,
+            self.spec_max_db,
+            self.f0_floor,
+            self.f0_ceil,
+            &self.pitch_track,
+            &self.formant_track,
+            &self.intensity_track,
+        )
+    }
+}
+
 impl AudioAnalysis {
     pub fn to_summary(&self, session_id: u32) -> AudioAnalysisSummary {
         AudioAnalysisSummary {
@@ -179,6 +431,25 @@ impl AudioAnalysis {
             formant_track: self.formant_track.clone(),
             intensity_track: self.intensity_track.clone(),
         }
+    }
+
+    /// Pack this analysis summary directly into a little-endian binary frame without cloning
+    /// `pitch_track`, `formant_track`, or `intensity_track`.
+    pub fn pack_summary_le(&self, session_id: u32) -> Result<Vec<u8>, DspError> {
+        pack_audio_analysis_tracks_le(
+            session_id,
+            self.sample_rate,
+            self.raw.len(),
+            self.raw.len() as f64 / self.sample_rate as f64,
+            self.offset,
+            self.peak_amplitude,
+            self.spec_max_db,
+            self.f0_floor,
+            self.f0_ceil,
+            &self.pitch_track,
+            &self.formant_track,
+            &self.intensity_track,
+        )
     }
 
     /// Find nearest waveform zero-crossing within `max_window_sec` around `t`.
@@ -2668,5 +2939,103 @@ mod tests {
             max_hz_diff < 1e-3,
             "multi-chunk formant candidates diverged from single-chunk: max_hz_diff={max_hz_diff:.3e} Hz"
         );
+    }
+
+    #[test]
+    fn packed_audio_analysis_round_trip_matches_summary_exactly() {
+        let summary = AudioAnalysisSummary {
+            session_id: 7,
+            sample_rate: 44_100,
+            sample_count: 26_460_000,
+            duration: 600.0,
+            offset: 1.25,
+            peak_amplitude: 0.875_f32,
+            spec_max_db: -3.5,
+            f0_floor: 72.5,
+            f0_ceil: 412.25,
+            pitch_track: vec![
+                PitchPoint { t: 1.256, f0: None },
+                PitchPoint {
+                    t: 1.262,
+                    f0: Some(184.75),
+                },
+                PitchPoint {
+                    t: 601.244,
+                    f0: Some(219.125),
+                },
+            ],
+            formant_track: vec![
+                FormantPoint {
+                    t: 1.26,
+                    freqs: vec![],
+                },
+                FormantPoint {
+                    t: 1.27,
+                    freqs: vec![512.5],
+                },
+                FormantPoint {
+                    t: 1.28,
+                    freqs: vec![520.0, 1480.25],
+                },
+                FormantPoint {
+                    t: 1.29,
+                    freqs: vec![530.0, 1510.5, 2610.75],
+                },
+            ],
+            intensity_track: vec![
+                IntensityPoint { t: 1.26, db: 0.0 },
+                IntensityPoint { t: 1.27, db: 64.125 },
+            ],
+        };
+
+        let packed = summary.pack_le().expect("pack_le succeeds");
+        assert_eq!(
+            packed.len(),
+            PACKED_AUDIO_ANALYSIS_HEADER_BYTES + 3 * 16 + 4 * 32 + 2 * 16
+        );
+
+        let unpacked = unpack_audio_analysis_summary_le(&packed).expect("unpack succeeds");
+        assert_eq!(unpacked.session_id, summary.session_id);
+        assert_eq!(unpacked.sample_rate, summary.sample_rate);
+        assert_eq!(unpacked.sample_count, summary.sample_count);
+        assert_eq!(unpacked.duration.to_bits(), summary.duration.to_bits());
+        assert_eq!(unpacked.offset.to_bits(), summary.offset.to_bits());
+        assert_eq!(
+            unpacked.peak_amplitude.to_bits(),
+            summary.peak_amplitude.to_bits()
+        );
+        assert_eq!(unpacked.spec_max_db.to_bits(), summary.spec_max_db.to_bits());
+        assert_eq!(unpacked.f0_floor.to_bits(), summary.f0_floor.to_bits());
+        assert_eq!(unpacked.f0_ceil.to_bits(), summary.f0_ceil.to_bits());
+
+        assert_eq!(unpacked.pitch_track.len(), summary.pitch_track.len());
+        for (got, exp) in unpacked.pitch_track.iter().zip(&summary.pitch_track) {
+            assert_eq!(got.t.to_bits(), exp.t.to_bits());
+            assert_eq!(got.f0.map(f64::to_bits), exp.f0.map(f64::to_bits));
+        }
+
+        assert_eq!(unpacked.formant_track.len(), summary.formant_track.len());
+        for (got, exp) in unpacked.formant_track.iter().zip(&summary.formant_track) {
+            assert_eq!(got.t.to_bits(), exp.t.to_bits());
+            assert_eq!(got.freqs.len(), exp.freqs.len());
+            for (gf, ef) in got.freqs.iter().zip(&exp.freqs) {
+                assert_eq!(gf.to_bits(), ef.to_bits());
+            }
+        }
+
+        assert_eq!(unpacked.intensity_track.len(), summary.intensity_track.len());
+        for (got, exp) in unpacked.intensity_track.iter().zip(&summary.intensity_track) {
+            assert_eq!(got.t.to_bits(), exp.t.to_bits());
+            assert_eq!(got.db.to_bits(), exp.db.to_bits());
+        }
+
+        // Truncated header & payload checks
+        assert!(unpack_audio_analysis_summary_le(&packed[..16]).is_err());
+        assert!(unpack_audio_analysis_summary_le(&packed[..packed.len() - 1]).is_err());
+
+        // Invalid magic check
+        let mut bad_magic = packed.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(unpack_audio_analysis_summary_le(&bad_magic).is_err());
     }
 }

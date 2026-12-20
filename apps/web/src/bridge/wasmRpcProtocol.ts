@@ -1,3 +1,5 @@
+import type { AudioAnalysisSummary } from './types';
+
 export type WasmRpcMethod =
   | 'init'
   | 'engineInfo'
@@ -80,6 +82,16 @@ export interface VadTrackBuffers {
   pObstruent: ArrayBuffer;
   pStopCl: ArrayBuffer;
 }
+
+export type PackedAudioAnalysisRpcResult =
+  | {
+      kind: 'packed';
+      buffer: ArrayBuffer;
+    }
+  | {
+      kind: 'summary';
+      summary: AudioAnalysisSummary;
+    };
 
 export type PackedVadChunkRpcResult =
   | {
