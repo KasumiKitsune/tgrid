@@ -6,8 +6,6 @@ export const UI_SCALE_PRESETS = [
 
 export type UiScaleValue = (typeof UI_SCALE_PRESETS)[number]['scale'];
 
-export const UI_SCALE_MIN = 1.0;
-export const UI_SCALE_MAX = 1.4;
 export const UI_SCALE_STORAGE_KEY = 'tg_ui_scale_v1';
 
 export const CANVAS_SCALE_MIN = 0.5;

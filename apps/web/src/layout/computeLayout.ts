@@ -2679,22 +2679,6 @@ export function timeFromTierX(band: BandLayout, tierIndex: number, x: number): n
     : timeFromElasticX(band, x);
 }
 
-export function coordSpaceAtY(band: BandLayout, y: number): TierScaleMode {
-  for (const slice of band.coordSlices) {
-    if (y >= slice.y0 && y <= slice.y1) {
-      if (slice.kind === 'linear') return 'linear';
-      if (slice.kind === 'elastic') return 'elastic';
-      if (slice.kind === 'tick-spine') {
-        return band.effectiveScaleMode === 'linear' ? 'linear' : 'elastic';
-      }
-      const mid = (slice.y0 + slice.y1) * 0.5;
-      if (slice.kind === 'neck-l2e') return y <= mid ? 'linear' : 'elastic';
-      return y <= mid ? 'elastic' : 'linear';
-    }
-  }
-  return band.effectiveScaleMode === 'linear' ? 'linear' : 'elastic';
-}
-
 export interface SmartMixedScaleOptions {
   targetWidth?: number;
   fontScale?: number;

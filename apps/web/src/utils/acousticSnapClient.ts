@@ -19,13 +19,6 @@ let inflightByBuffer = new WeakMap<AudioBuffer, Map<string, Promise<AcousticSnap
 let snapCacheGeneration = 0;
 
 /**
- * Current acoustic snap cache generation (bumped whenever the active segmentation model changes).
- */
-export function getAcousticSnapCacheGeneration(): number {
-  return snapCacheGeneration;
-}
-
-/**
  * Clears all cached acoustic snap peak windows and bumps generation so hot-swapped
  * segmentation models take effect immediately.
  */

@@ -4,7 +4,7 @@ import {
   PhoneticsSynthLabLazyPanel,
   phoneticsSynthLabPlugin
 } from './builtin/phoneticsSynthLab/plugin';
-import { pluginHost, usePluginStore } from './host';
+import { pluginHost } from './host';
 
 export * from './types';
 export * from './storage';
@@ -63,8 +63,4 @@ export async function initializePluginHost(): Promise<void> {
     });
   }
   await pluginHost.init();
-}
-
-export function getPluginStoreState() {
-  return usePluginStore.getState();
 }

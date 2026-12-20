@@ -20,8 +20,6 @@ export const MONO_COMPAT_FONT_STACK = '"JetBrains Mono", monospace';
 export const SYMBOL_COMPAT_FONT_STACK = '"Segoe UI Symbol", "Apple Symbols", sans-serif';
 
 export const FONT_TEXT = `12.5px ${IPA_FONT_STACK}`;
-export const FONT_GLOSS = `11.2px ${IPA_FONT_STACK}`;
-export const FONT_GLOSS_RAW = `10.2px ${MONO_FONT_STACK}`;
 export const FONT_TIER = `500 12px ${SANS_FONT_STACK}`;
 export const FONT_TICK = `10.5px ${MONO_FONT_STACK}`;
 export const FONT_PT = `11.5px ${IPA_FONT_STACK}`;

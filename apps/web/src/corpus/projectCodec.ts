@@ -1041,31 +1041,3 @@ export function extractIpaPreview(
   const joined = texts.join(' ');
   return joined.length > maxLength ? `${joined.slice(0, maxLength - 1)}…` : joined;
 }
-
-/**
- * 选出目标层中最适合默认聚焦与自动播放的区间索引：
- * - 若恰好是三段静音切分且首尾为空，优先选中中间段（索引 1）
- * - 否则优先选中首个非空段
- * - 否则若有 3 段及以上选第 1 段，否则选第 0 段
- */
-export function findPreferredSpeechIntervalIndex(
-  tg: TextGrid | null | undefined,
-  tierIndex: number
-): number {
-  const tier = tg?.tiers[tierIndex];
-  if (!tier || tier.kind !== 'intervalTier' || tier.intervals.length === 0) {
-    return 0;
-  }
-  const ivs = tier.intervals;
-  if (
-    ivs.length === 3 &&
-    !ivs[0].text.trim() &&
-    !ivs[2].text.trim()
-  ) {
-    return 1;
-  }
-  const firstNonEmpty = ivs.findIndex((iv) => iv.text.trim().length > 0);
-  if (firstNonEmpty >= 0) return firstNonEmpty;
-  if (ivs.length >= 3) return 1;
-  return 0;
-}

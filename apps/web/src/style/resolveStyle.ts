@@ -1666,30 +1666,6 @@ export function buildStyleLegendItems(
   return items;
 }
 
-export function countRuleMatches(
-  doc: StyleDocument,
-  tg: TextGrid,
-  ruleId: string
-): number {
-  const rule = doc.rules.find((r) => r.id === ruleId);
-  if (!rule || !rule.enabled) return 0;
-  let count = 0;
-  for (const tier of tg.tiers) {
-    if (tier.kind === 'intervalTier') {
-      if (!rule.intervalStyle) continue;
-      for (const iv of tier.intervals) {
-        if (matchesStyleRule(rule, tier.name, iv.text)) count += 1;
-      }
-    } else {
-      if (!rule.pointStyle) continue;
-      for (const pt of tier.points) {
-        if (matchesStyleRule(rule, tier.name, pt.mark)) count += 1;
-      }
-    }
-  }
-  return count;
-}
-
 export function countAllRuleMatches(
   doc: StyleDocument,
   tg: TextGrid

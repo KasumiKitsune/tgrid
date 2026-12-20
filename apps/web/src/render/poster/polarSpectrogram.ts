@@ -52,10 +52,6 @@ interface WorkerPayload {
 const MAX_CACHE_ENTRIES = 18;
 const previewRasterCache = new Map<string, PolarDiscRasterResult>();
 
-export function clearPolarSpecCache(): void {
-  previewRasterCache.clear();
-}
-
 export function prunePolarSpecCacheForSession(sessionId: number): void {
   const prefix = `${sessionId}|`;
   for (const key of Array.from(previewRasterCache.keys())) {

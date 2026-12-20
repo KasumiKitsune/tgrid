@@ -1,10 +1,8 @@
 import type React from 'react';
 import type { IconName } from '@tgrid/icons';
 import {
-  createKeybindingsHandler,
   matchKeyBindingPress,
   parseKeybinding,
-  type KeyBindingMap,
   type KeyBindingPress
 } from 'tinykeys';
 
@@ -884,12 +882,6 @@ export function getShortcutEntry(id: string): ShortcutEntry | undefined {
   return ENTRY_MAP.get(id);
 }
 
-export function getShortcutHint(id: string): string {
-  const entry = ENTRY_MAP.get(id);
-  if (!entry || entry.keys.length === 0) return '';
-  return formatKeyCombo(entry.keys[0]);
-}
-
 // ============================================================================
 // Rebindable Shortcut Normalization, tinykeys Matching & Declarative Dispatch
 // ============================================================================
@@ -1484,45 +1476,6 @@ export function dispatchRegisteredShortcut(
   }
 
   return null;
-}
-
-/**
- * Create a tinykeys `keydown` handler from TGrid combo strings (automatically translating
- * `Mod` -> `$mod` and guarding IME composition / shortcut recording).
- */
-export function createAppShortcutHandler(
-  bindings: KeyBindingMap,
-  options?: {
-    ignoreEditable?: boolean;
-    allowWhenRecording?: boolean;
-  }
-): (e: KeyboardEvent) => void {
-  const translated: KeyBindingMap = {};
-  for (const [combo, fn] of Object.entries(bindings)) {
-    const norm = normalizeKeyCombo(combo);
-    const tk = toTinykeysCombo(norm);
-    if (!tk) continue;
-    translated[tk] = fn;
-    const tokens = splitComboTokens(norm);
-    const key = tokens[tokens.length - 1] ?? '';
-    if (SHIFTED_SYMBOLS.has(key) && !tokens.slice(0, -1).includes('Shift')) {
-      const mods = tokens.slice(0, -1).map((m) => (m === 'Mod' ? '$mod' : m));
-      translated[`${[...mods, 'Shift'].join('+')}+${key}`] = fn;
-    }
-  }
-  const inner = createKeybindingsHandler(translated);
-  return (e: KeyboardEvent) => {
-    if (isComposingEvent(e)) return;
-    if (
-      !options?.allowWhenRecording &&
-      typeof document !== 'undefined' &&
-      document.querySelector('.cust-key-btn.is-recording')
-    ) {
-      return;
-    }
-    if (options?.ignoreEditable && isEditableTarget(e.target)) return;
-    inner(e);
-  };
 }
 
 function scopesOverlap(a: ShortcutScope = 'all', b: ShortcutScope = 'all'): boolean {

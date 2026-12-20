@@ -287,13 +287,6 @@ export function cloneTier(tier: Tier): Tier {
   };
 }
 
-export function cloneTextGrid(tg: TextGrid): TextGrid {
-  return {
-    ...tg,
-    tiers: (tg.tiers ?? []).map((tier) => cloneTier(tier))
-  };
-}
-
 export function cloneSnapshot(snap: HistoryStateSnapshot): HistoryStateSnapshot {
   const cloned: HistoryStateSnapshot = {
     tg: snap.tg,

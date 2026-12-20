@@ -202,12 +202,3 @@ export function savePersistedSession(session: PersistedSession): void {
     // 忽略本地存储写入异常
   }
 }
-
-export function clearPersistedSession(): void {
-  try {
-    if (typeof localStorage === 'undefined') return;
-    localStorage.removeItem(SESSION_STORAGE_KEY);
-  } catch {
-    // 忽略本地存储清理异常
-  }
-}

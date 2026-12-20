@@ -35,10 +35,6 @@ export const CorpusSaveIcon: React.FC<CorpusIconProps> = ({ size = 12, className
   <TGridIcon name="save" size={size} className={joinClasses('ui-icon', className)} />
 );
 
-export const CorpusExportIcon: React.FC<CorpusIconProps> = ({ size = 13, className }) => (
-  <TGridIcon name="export" size={size} className={joinClasses('ui-icon', className)} />
-);
-
 /* ============================================================================
  * 2. Phase 1 新增专用图标（均已编译接入 @tgrid/icons）
  * ============================================================================ */
@@ -78,8 +74,6 @@ export const StatusTodoIcon: React.FC<CorpusIconProps> = ({ size = 13, className
   />
 );
 
-export const StatusPendingIcon = StatusTodoIcon;
-
 /** 词条状态：需重录 */
 export const StatusTrashIcon: React.FC<CorpusIconProps> = ({ size = 13, className }) => (
   <TGridIcon
@@ -88,8 +82,6 @@ export const StatusTrashIcon: React.FC<CorpusIconProps> = ({ size = 13, classNam
     className={joinClasses('ui-icon corpus-icon-status-trash', className)}
   />
 );
-
-export const StatusRetakeIcon = StatusTrashIcon;
 
 /** 上一条词条图标 */
 export const CorpusPrevIcon: React.FC<CorpusIconProps> = ({ size = 13, className }) => (

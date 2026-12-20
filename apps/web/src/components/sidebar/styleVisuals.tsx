@@ -6,7 +6,6 @@ import type {
   PointShape,
   SwatchSpec
 } from '../../style/types';
-import { UiIcon } from '../Icons';
 
 // ============================================================================
 // Shared Option Catalogs & Helpers
@@ -75,16 +74,6 @@ export function normalizeHexColor(
 // ============================================================================
 // Crisp Architectural Vector Icons & Micro Previews
 // ============================================================================
-
-export const StylePaletteIcon: React.FC<{ size?: number; className?: string }> = ({
-  size = 16,
-  className
-}) => <UiIcon name="stylePalette" size={size} className={className} />;
-
-export const FormatBrushIcon: React.FC<{ size?: number; className?: string }> = ({
-  size = 13,
-  className
-}) => <UiIcon name="formatBrush" size={size} className={className} />;
 
 export const LineDashMicroSvg: React.FC<{
   dash: LineDash;

@@ -1487,18 +1487,3 @@ export function createWebFallbackCorpusAdapter(
   registerCorpusAdapter(adapter);
   return adapter;
 }
-
-/**
- * Web 端统一入口：优先调用 showDirectoryPicker，不可用时回退到传入的 webkitdirectory 文件选择器。
- */
-export async function openWebCorpusAdapter(
-  pickFallbackFiles?: () => Promise<FileList | File[] | null>
-): Promise<CorpusWorkspaceAdapter | null> {
-  if (isWebDirectoryPickerSupported()) {
-    return openWebFsaCorpusAdapter();
-  }
-  if (!pickFallbackFiles) return null;
-  const files = await pickFallbackFiles();
-  if (!files || files.length === 0) return null;
-  return createWebFallbackCorpusAdapter(files);
-}
