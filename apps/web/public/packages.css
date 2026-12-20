@@ -664,9 +664,14 @@ code { font-family: var(--font-mono); }
   white-space: nowrap;
   overflow-x: auto;
   min-width: 0;
-  scrollbar-width: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rule-hover) transparent;
 }
-.install-cmd::-webkit-scrollbar { display: none; }
+.install-cmd::-webkit-scrollbar { height: 4px; }
+.install-cmd::-webkit-scrollbar-track { background: transparent; }
+.install-cmd::-webkit-scrollbar-thumb { background: var(--rule-strong); }
+.install-cmd:hover::-webkit-scrollbar-thumb,
+.install-cmd:focus-visible::-webkit-scrollbar-thumb { background: var(--rule-hover); }
 
 .install-copy {
   border: 0;
@@ -1521,9 +1526,9 @@ code { font-family: var(--font-mono); }
    RESPONSIVE BREAKPOINTS (390px — 1440px)
 ============================================================ */
 @media (max-width: 960px) {
-  .hero-grid { grid-template-columns: 1fr; gap: 26px; }
+  .hero-grid { grid-template-columns: minmax(0, 1fr); gap: 26px; }
   .nav-links { display: none; }
-  .monitor-strip { grid-template-columns: 1fr; }
+  .monitor-strip { grid-template-columns: minmax(0, 1fr); }
   .monitor-meta { border-right: 0; border-bottom: 1px solid var(--rule); }
 }
 
@@ -1553,7 +1558,7 @@ code { font-family: var(--font-mono); }
   .sheet-footer { padding: 16px; }
   .top-nav-inner { padding: 0 14px; }
   .nav-brand-sub, .nav-brand-sep { display: none; }
-  .hero-telemetry { grid-template-columns: 1fr; }
+  .hero-telemetry { grid-template-columns: minmax(0, 1fr); }
   .telemetry-card + .telemetry-card { border-left: 0; border-top: 1px solid var(--rule); }
   .console-bar, .input-zone, .voice-strip, .transport-bar, .monitor-meta { padding-left: 12px; padding-right: 12px; }
   .ipa-stage { padding: 14px 12px; }

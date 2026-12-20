@@ -101,6 +101,18 @@ a { color: inherit; }
   outline-offset: -1.5px;
 }
 
+.scroll-region {
+  overflow-x: auto;
+  max-width: 100%;
+  min-width: 0;
+  -webkit-overflow-scrolling: touch;
+}
+
+.scroll-region:focus-visible {
+  outline: 1.5px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
 :where(button, [role="button"], [role="tab"], summary):active:not(:disabled) {
   background-color: var(--bg-active);
   transform: translateY(1px);
