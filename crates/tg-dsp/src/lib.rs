@@ -220,17 +220,6 @@ pub fn load_wav_session_lazy(bytes: &[u8], offset: f64) -> Result<AudioAnalysisS
     load_pcm_session_lazy(wav.mono, wav.sample_rate, offset)
 }
 
-/// Decode WAV bytes and analyze into a new multi-session audio entry
-/// using caller-specified [`AcousticConfig`] parameters.
-pub fn load_wav_session_with_config(
-    bytes: &[u8],
-    offset: f64,
-    config: &AcousticConfig,
-) -> Result<AudioAnalysisSummary, DspError> {
-    let wav = decode_wav_bytes(bytes)?;
-    load_pcm_session_with_config(wav.mono, wav.sample_rate, offset, config)
-}
-
 /// Compute F0 pitch, LPC formants (F1-F3), and intensity tracks on demand for a lazy session.
 /// Idempotent: returns cached tracks immediately if already computed.
 pub fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary, DspError> {

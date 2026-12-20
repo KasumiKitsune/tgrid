@@ -363,84 +363,6 @@ pub fn extract_vad_posteriors_nn(
     }
 }
 
-/// Extract quantized 10 ms posteriors strictly cropped to the 10 ms global grid covering
-/// `[start_sec, end_sec]`, using `padded_samples` starting at `pad_origin_sec` for acoustic context.
-pub fn extract_vad_posteriors_nn_window_with_model(
-    padded_samples: &[f32],
-    sample_rate: u32,
-    pad_origin_sec: f64,
-    start_sec: f64,
-    end_sec: f64,
-    model: &MicroSegNet,
-) -> VadPosteriorTrack {
-    let s0 = if start_sec.is_finite() {
-        start_sec.max(0.0)
-    } else {
-        0.0
-    };
-    let s1 = if end_sec.is_finite() {
-        end_sec.max(s0)
-    } else {
-        s0
-    };
-    let f_global_lo = ((s0 * 100.0) + 1e-6).floor().max(0.0) as usize;
-    let f_global_hi = ((s1 * 100.0) - 1e-6).ceil().max(0.0) as usize;
-    let out_frames = f_global_hi.saturating_sub(f_global_lo);
-    let aligned_origin_sec = (f_global_lo as f64) * 0.010;
-
-    if out_frames == 0 || padded_samples.is_empty() || sample_rate == 0 {
-        return VadPosteriorTrack {
-            hop_ms: 10,
-            origin_sec: aligned_origin_sec,
-            num_frames: 0,
-            p_vad: Vec::new(),
-            p_obstruent: Vec::new(),
-            p_stop_cl: Vec::new(),
-        };
-    }
-
-    let safe_pad_origin = if pad_origin_sec.is_finite() {
-        pad_origin_sec
-    } else {
-        0.0
-    };
-    let full =
-        extract_vad_posteriors_nn_with_model(padded_samples, sample_rate, safe_pad_origin, model);
-    if full.num_frames == 0 {
-        return VadPosteriorTrack {
-            hop_ms: 10,
-            origin_sec: aligned_origin_sec,
-            num_frames: 0,
-            p_vad: Vec::new(),
-            p_obstruent: Vec::new(),
-            p_stop_cl: Vec::new(),
-        };
-    }
-
-    let mut p_vad = Vec::with_capacity(out_frames);
-    let mut p_obstruent = Vec::with_capacity(out_frames);
-    let mut p_stop_cl = Vec::with_capacity(out_frames);
-    let max_idx = (full.num_frames - 1) as isize;
-
-    for i in 0..out_frames {
-        let target_t = aligned_origin_sec + (i as f64) * 0.010;
-        let local_f = (((target_t - safe_pad_origin) * 100.0).round() as isize)
-            .clamp(0, max_idx) as usize;
-        p_vad.push(full.p_vad[local_f]);
-        p_obstruent.push(full.p_obstruent[local_f]);
-        p_stop_cl.push(full.p_stop_cl[local_f]);
-    }
-
-    VadPosteriorTrack {
-        hop_ms: 10,
-        origin_sec: aligned_origin_sec,
-        num_frames: out_frames,
-        p_vad,
-        p_obstruent,
-        p_stop_cl,
-    }
-}
-
 /// Fallible variant returning `Err("NN_WEIGHTS_NOT_LOADED:vad1")` when weights are not yet loaded.
 pub fn try_extract_vad_posteriors_nn_window_with_profile(
     padded_samples: &[f32],
@@ -1735,7 +1657,6 @@ pub fn align_split_boundaries_hybrid(
                     }
                     detected_pauses.push(DetectedPause {
                         p_s,
-                        p_e,
                         m_resume,
                         pause_dur,
                     });
@@ -3000,7 +2921,6 @@ fn detect_speech_activity_and_pauses(
                     }
                     detected_pauses.push(DetectedPause {
                         p_s,
-                        p_e,
                         m_resume,
                         pause_dur,
                     });

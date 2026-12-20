@@ -488,11 +488,6 @@ pub fn reset_active_seg2_model() {
     }
 }
 
-/// Version-agnostic alias for [`reset_active_seg2_model`].
-pub fn reset_active_seg_model() {
-    reset_active_seg2_model();
-}
-
 /// Reset the active `VadNetV2` back to the immutable built-in `TGrid-VAD 1.0` model.
 pub fn reset_active_vad2_model() {
     if let Ok(mut guard) = model_registry().write() {
