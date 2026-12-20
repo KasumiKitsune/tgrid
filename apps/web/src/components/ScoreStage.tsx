@@ -48,19 +48,23 @@ import {
 import { buildStyleLegendItems } from '../style/resolveStyle';
 import { svgEl } from '../layout/legendCore';
 import {
+  DEFAULT_BAND_OVERSCAN_PX,
   buildPlayheadGeometry,
+  computeVisibleBandRange,
   fastElasticXInBand,
   findBandIndexForTime,
   renderInteractiveOverlay,
   renderScoreSvg,
   renderTimePolyline,
   renderTimeSpanFocus,
+  syncScoreSvgBandWindow,
   type BlockTierPreviewSlice,
   type DragPreviewState,
   type EdgeSnapVisual,
   type EditorSelection,
   type IntervalDragPreviewState,
-  type MultiUnitPreviewBox
+  type MultiUnitPreviewBox,
+  type VisibleBandRange
 } from '../render/renderScoreSvg';
 import type { VadOverlayState } from '../render/renderVadOverlay';
 import { usePluginStore } from '../plugins';
@@ -3698,33 +3702,130 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     const canvasScaleRef = useRef<number>(canvasScale);
     canvasScaleRef.current = canvasScale;
     const prevSpecCanvasScaleRef = useRef<number>(canvasScale);
+    const visibleBandRangeRef = useRef<VisibleBandRange | null>(null);
+    const specHydrateDepsRef = useRef({ analysis, showSpectrogram, audioName, maxFreq });
+    specHydrateDepsRef.current = { analysis, showSpectrogram, audioName, maxFreq };
 
-    // Render full SVG whenever structural layout changes (decoupled from canvasScale zoom & async spectrogram arrival!)
+    const applyEditingCloakToSvg = useCallback((svg: SVGSVGElement, target: InlineTarget | null) => {
+      svg.querySelectorAll('.editing-cloak').forEach((n) => n.classList.remove('editing-cloak'));
+      if (!target) return;
+      if (target.kind === 'interval') {
+        svg
+          .querySelectorAll(
+            `[data-role="interval"][data-tier="${target.tierIndex}"][data-idx="${target.itemIndex}"] [data-text-node]`
+          )
+          .forEach((n) => n.classList.add('editing-cloak'));
+      } else if (target.kind === 'point') {
+        svg
+          .querySelectorAll(
+            `[data-role="point"][data-tier="${target.tierIndex}"][data-idx="${target.itemIndex}"] [data-text-node]`
+          )
+          .forEach((n) => n.classList.add('editing-cloak'));
+      } else if (target.kind === 'tier-name') {
+        const n = svg.querySelector(`[data-tier-name-node="${target.tierIndex}"]`);
+        if (n) n.classList.add('editing-cloak');
+      }
+    }, []);
+
+    const computeActiveBandWindow = useCallback((targetLayout: ScoreLayout): VisibleBandRange | null => {
+      if (targetLayout.bands.length === 0) return null;
+      const stageEl = stageRef.current;
+      const sheetEl = sheetRef.current;
+      let viewTopY = 0;
+      let viewBotY = typeof window !== 'undefined' ? window.innerHeight || 900 : 900;
+      if (stageEl) {
+        const zStage = getElementRectScale(stageEl);
+        const zSheet = sheetEl ? getElementRectScale(sheetEl) : zStage;
+        const ratio = zSheet > 0 ? zStage / zSheet : 1;
+        const clientH = stageEl.clientHeight > 0 ? stageEl.clientHeight : viewBotY;
+        viewTopY = stageEl.scrollTop * ratio;
+        viewBotY = (stageEl.scrollTop + clientH) * ratio;
+      }
+      return computeVisibleBandRange(
+        targetLayout.bands,
+        viewTopY,
+        viewBotY,
+        DEFAULT_BAND_OVERSCAN_PX
+      );
+    }, []);
+
+    const hydrateSpecUrlsForRange = useCallback(
+      (targetLayout: ScoreLayout, range: VisibleBandRange | null): Map<number, string> => {
+        const urls = new Map<number, string>();
+        const {
+          analysis: curAnalysis,
+          showSpectrogram: curShowSpec,
+          audioName: curAudioName,
+          maxFreq: curMaxFreq
+        } = specHydrateDepsRef.current;
+        if (!curAnalysis || !curShowSpec || !curAudioName || !range) return urls;
+        const dpr = quantizeSpectrogramDpr(
+          (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1) *
+            Math.max(1, canvasScaleRef.current)
+        );
+        const start = Math.max(0, range.start);
+        const end = Math.min(targetLayout.bands.length - 1, range.end);
+        for (let bi = start; bi <= end; bi++) {
+          const band = targetLayout.bands[bi];
+          if (!band || band.specH <= 0) continue;
+          const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
+          const bandDpr = Math.min(dpr, maxBandDpr);
+          const bandDprKey = bandDpr.toFixed(2);
+          const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
+          const key = `${curAnalysis.sessionId}|${curMaxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
+          const cached = specCacheRef.current.get(key) ?? specUrlsRef.current.get(band.bandIndex);
+          if (cached) {
+            urls.set(band.bandIndex, cached);
+            specUrlsRef.current.set(band.bandIndex, cached);
+          }
+        }
+        return urls;
+      },
+      []
+    );
+
+    const syncVisibleBandsNow = useCallback(() => {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const curLayout = layoutRef.current;
+      const nextRange = computeActiveBandWindow(curLayout);
+      const prevRange = visibleBandRangeRef.current;
+      if (
+        prevRange &&
+        nextRange &&
+        prevRange.start === nextRange.start &&
+        prevRange.end === nextRange.end
+      ) {
+        return;
+      }
+      visibleBandRangeRef.current = nextRange;
+      const hydratedUrls = hydrateSpecUrlsForRange(curLayout, nextRange);
+      const result = syncScoreSvgBandWindow(svg, nextRange, hydratedUrls);
+      for (const bi of result.unmountedBands) {
+        specImgMapRef.current.delete(bi);
+      }
+      for (const [bi, imgEl] of result.mountedSpecImages) {
+        specImgMapRef.current.set(bi, imgEl);
+      }
+      if (result.mountedBands.length > 0 && inlineTargetRef.current) {
+        applyEditingCloakToSvg(svg, inlineTargetRef.current);
+      }
+    }, [computeActiveBandWindow, hydrateSpecUrlsForRange, applyEditingCloakToSvg]);
+
+    // Render virtualized screen SVG whenever structural layout changes (decoupled from canvasScale zoom & async spectrogram arrival!)
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
       const st = useEditorStore.getState();
 
-      // Synchronously hydrate any already-cached band spectrograms to avoid blank flashes on structural edits
-      const initialSpecUrls = new Map<number, string>();
-      if (analysis && showSpectrogram && audioName) {
-        const dpr = quantizeSpectrogramDpr(
-          (window.devicePixelRatio || 1) * Math.max(1, canvasScaleRef.current)
-        );
-        for (const band of layout.bands) {
-          if (band.specH <= 0) continue;
-          const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
-          const bandDpr = Math.min(dpr, maxBandDpr);
-          const bandDprKey = bandDpr.toFixed(2);
-          const segSig = band.linearSegs.map((s) => `${s.t0}:${s.t1}:${s.collapsed ? 1 : 0}`).join(',');
-          const key = `${analysis.sessionId}|${maxFreq}|${bandDprKey}|${Math.round(band.bandContentW)}|${band.specH}|${segSig}`;
-          const cached = specCacheRef.current.get(key);
-          if (cached) initialSpecUrls.set(band.bandIndex, cached);
-        }
-      }
-      specUrlsRef.current = initialSpecUrls;
+      const activeRange = computeActiveBandWindow(layout);
+      visibleBandRangeRef.current = activeRange;
 
-      renderScoreSvg(svg, {
+      // Synchronously hydrate already-cached band spectrograms for the active viewport window
+      specUrlsRef.current = new Map();
+      const initialSpecUrls = hydrateSpecUrlsForRange(layout, activeRange);
+
+      const renderResult = renderScoreSvg(svg, {
         tg,
         layout,
         hasAudio: Boolean(audioName && audioBuffer),
@@ -3744,15 +3845,14 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
         screenSpecUrls: initialSpecUrls,
         styleDoc,
         showStyleLegendPreview: styleDoc.showLegendInExport,
-        vadOverlay
+        vadOverlay,
+        visibleBandRange: activeRange
       });
 
-      const nextImgMap = new Map<number, Element>();
-      svg.querySelectorAll('image[data-spec-band]').forEach((imgEl) => {
-        const bi = Number(imgEl.getAttribute('data-spec-band'));
-        if (Number.isInteger(bi)) nextImgMap.set(bi, imgEl);
-      });
-      specImgMapRef.current = nextImgMap;
+      specImgMapRef.current = new Map(renderResult.mountedSpecImages);
+      if (inlineTargetRef.current) {
+        applyEditingCloakToSvg(svg, inlineTargetRef.current);
+      }
 
       // Force playhead overlay geometry refresh after layout changes
       lastPlayheadBandKeyRef.current = '';
@@ -3769,8 +3869,38 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
       mode,
       styleDoc,
       showSpectrogram,
-      syncPlayheadDom
+      syncPlayheadDom,
+      computeActiveBandWindow,
+      hydrateSpecUrlsForRange,
+      applyEditingCloakToSvg
     ]);
+
+    // Passive rAF-coalesced scroll listener to incrementally mount/unmount bands by viewport
+    useEffect(() => {
+      const stageEl = stageRef.current;
+      if (!stageEl) return;
+      let rafId: number | null = null;
+      const onScroll = () => {
+        if (rafId !== null) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          syncVisibleBandsNow();
+        });
+      };
+      stageEl.addEventListener('scroll', onScroll, { passive: true });
+      return () => {
+        stageEl.removeEventListener('scroll', onScroll);
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+      };
+    }, [syncVisibleBandsNow]);
+
+    // Re-evaluate active band window when zoom scale or stage viewport height changes
+    useEffect(() => {
+      const rafId = window.requestAnimationFrame(() => {
+        syncVisibleBandsNow();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }, [canvasScale, uiScale, stageH, syncVisibleBandsNow]);
 
     // Quantized DPR bucket (1.0 / 1.5 / 2.0 / 3.0) so smooth Ctrl+Wheel zoom doesn't bust specCache on every 0.01 step
     const quantizedSpecDpr = quantizeSpectrogramDpr(
@@ -3916,29 +4046,11 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
     useEffect(() => {
       const svg = svgRef.current;
       if (!svg) return;
-      svg.querySelectorAll('.editing-cloak').forEach((n) => n.classList.remove('editing-cloak'));
-      if (!inlineTarget) return;
-
-      const nodesToCloak: Element[] = [];
-      if (inlineTarget.kind === 'interval') {
-        const gs = svg.querySelectorAll(
-          `[data-role="interval"][data-tier="${inlineTarget.tierIndex}"][data-idx="${inlineTarget.itemIndex}"] [data-text-node]`
-        );
-        gs.forEach((n) => nodesToCloak.push(n));
-      } else if (inlineTarget.kind === 'point') {
-        const gs = svg.querySelectorAll(
-          `[data-role="point"][data-tier="${inlineTarget.tierIndex}"][data-idx="${inlineTarget.itemIndex}"] [data-text-node]`
-        );
-        gs.forEach((n) => nodesToCloak.push(n));
-      } else if (inlineTarget.kind === 'tier-name') {
-        const n = svg.querySelector(`[data-tier-name-node="${inlineTarget.tierIndex}"]`);
-        if (n) nodesToCloak.push(n);
-      }
-      nodesToCloak.forEach((n) => n.classList.add('editing-cloak'));
+      applyEditingCloakToSvg(svg, inlineTarget);
       return () => {
-        nodesToCloak.forEach((n) => n.classList.remove('editing-cloak'));
+        svg.querySelectorAll('.editing-cloak').forEach((n) => n.classList.remove('editing-cloak'));
       };
-    }, [inlineTarget, tg, layout, mode, styleDoc]);
+    }, [inlineTarget, tg, layout, mode, styleDoc, applyEditingCloakToSvg]);
 
     // Auto-resize inline <textarea> height cleanly as multi-line content grows
     useLayoutEffect(() => {
