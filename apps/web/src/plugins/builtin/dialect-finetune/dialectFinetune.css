@@ -1,0 +1,202 @@
+/* ============================================================================
+   Built-in Plugin · Dialect Finetune (tgrid.dialect-finetune)
+   Archival Paper & Ink · Cascade-layered styles
+   ============================================================================ */
+
+@layer components {
+  .df-flex-grow {
+    flex: 1 1 auto;
+  }
+
+  .vad-warn-box.df-warn-inline {
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .vad-warn-box.df-warn-col {
+    flex-direction: column;
+    gap: var(--space-1);
+  }
+
+  .df-mt-1 {
+    margin-top: var(--space-1);
+  }
+
+  .df-warn-head {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    width: 100%;
+  }
+
+  .df-warn-detail {
+    font-size: var(--text-sm);
+    padding-left: var(--space-5);
+  }
+
+  .df-progress-detail {
+    font-size: var(--text-xs);
+    color: var(--vad-teal-dark);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .vad-progress-banner.df-banner-compact {
+    gap: var(--space-1);
+  }
+
+  .df-result-line {
+    font-size: var(--text-sm);
+    color: var(--vad-teal-dark);
+  }
+
+  .df-target-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .df-toggle-sub {
+    font-size: var(--text-xs);
+    color: var(--ink-faint);
+  }
+
+  .vad-field-row.df-field-tier {
+    grid-template-columns: 78px minmax(0, 1fr);
+  }
+
+  .vad-field-row.df-field-name {
+    grid-template-columns: 62px minmax(0, 1fr);
+  }
+
+  .df-choice-col {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--rule);
+    background: var(--bg-subtle);
+  }
+
+  .vad-panel button.vad-seg-btn.df-choice-btn {
+    border-right: none;
+    justify-content: flex-start;
+    padding: 0 var(--space-2);
+  }
+
+  .vad-panel button.vad-seg-btn.df-choice-btn-top {
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .df-ready-box {
+    padding: var(--space-1) var(--space-2);
+    background: var(--vad-teal-soft);
+    border: 1px solid var(--vad-teal-border);
+    color: var(--vad-teal-dark);
+    font-size: var(--text-sm);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .df-help-note {
+    font-size: var(--text-sm);
+    color: var(--ink-muted);
+    line-height: 1.4;
+  }
+
+  .df-hidden-input {
+    display: none;
+  }
+
+  .df-builtin-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-2);
+    background: var(--bg-subtle);
+    border: 1px solid var(--rule);
+  }
+
+  .df-builtin-info {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-hairline);
+    min-width: 0;
+  }
+
+  .df-builtin-title {
+    font-weight: 600;
+    color: var(--ink);
+    font-size: var(--text-sm);
+  }
+
+  .df-builtin-sub {
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+  }
+
+  .vad-zero-box.df-empty-box {
+    padding: var(--space-2) var(--space-2);
+  }
+
+  .vad-seg-row.df-profile-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-1);
+    padding: var(--space-2) var(--space-2);
+    cursor: default;
+  }
+
+  .df-profile-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+  }
+
+  .df-profile-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .df-profile-name {
+    font-weight: 600;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .df-profile-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+
+  .df-profile-meta {
+    font-size: var(--text-xs);
+    color: var(--ink-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .df-profile-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+  }
+
+  .vad-panel button.vad-inline-btn.df-btn-danger {
+    color: var(--accent-red);
+    border-color: var(--accent-red-border-soft);
+    background: var(--accent-red-soft);
+  }
+}
+
+@layer states {
+  .df-builtin-card.is-active {
+    background: var(--vad-teal-soft);
+    border-color: var(--vad-teal-border);
+  }
+}

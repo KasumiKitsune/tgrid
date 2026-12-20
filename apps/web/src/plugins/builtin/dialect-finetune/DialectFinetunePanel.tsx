@@ -11,6 +11,7 @@ import { ToggleSwitch } from '../../../components/ToggleSwitch';
 import { CollapsibleSection } from '../../../components/sidebar/CollapsibleSection';
 import { useEditorStore } from '../../../store/useEditorStore';
 import '../../../styles/vadPanel.css';
+import './dialectFinetune.css';
 import {
   useModelProfileStore,
   type CustomModelProfile,
@@ -936,9 +937,9 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
       <div className="vad-scroll">
         {/* 传统声学算法提示条 */}
         {acousticEngineMode === 'classic' && (
-          <div className="vad-warn-box" role="status" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="vad-warn-box df-warn-inline" role="status">
             <UiIcon name="warning" size={14} className="vad-warn-icon" />
-            <span style={{ flex: '1 1 auto' }}>
+            <span className="df-flex-grow">
               当前设置为传统声学算法，自定义方言模型暂未生效
             </span>
             <button
@@ -974,13 +975,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               />
             </div>
             {runProgress.detail && (
-              <div
-                style={{
-                  fontSize: 10.5,
-                  color: 'var(--vad-teal-dark)',
-                  fontVariantNumeric: 'tabular-nums'
-                }}
-              >
+              <div className="df-progress-detail">
                 {runProgress.detail}
               </div>
             )}
@@ -991,9 +986,8 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         {!running && lastResult && (
           lastResult.improved ? (
             <div
-              className="vad-progress-banner"
+              className="vad-progress-banner df-banner-compact"
               role="status"
-              style={{ gap: 4 }}
             >
               <div className="vad-progress-top">
                 <span className="vad-progress-text">
@@ -1011,7 +1005,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               {lastResult.items.map((it) => (
                 <div
                   key={`${it.kind}-${it.name}`}
-                  style={{ fontSize: 11, color: 'var(--vad-teal-dark)' }}
+                  className="df-result-line"
                 >
                   「{it.name}」· 匹配度 {formatScorePct(it.beforeScore)}% →{' '}
                   {formatScorePct(it.afterScore)}%
@@ -1019,10 +1013,10 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               ))}
             </div>
           ) : (
-            <div className="vad-warn-box" role="status" style={{ flexDirection: 'column', gap: 4 }}>
-              <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7, width: '100%' }}>
+            <div className="vad-warn-box df-warn-col" role="status">
+              <div className="df-warn-head">
                 <UiIcon name="warning" size={14} className="vad-warn-icon" />
-                <span style={{ flex: '1 1 auto' }}>
+                <span className="df-flex-grow">
                   本次适配未明显提升，已保存但未自动启用，可在下方手动试用
                 </span>
                 <button
@@ -1037,7 +1031,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               {lastResult.items.map((it) => (
                 <div
                   key={`${it.kind}-${it.name}`}
-                  style={{ fontSize: 11, paddingLeft: 21 }}
+                  className="df-warn-detail"
                 >
                   「{it.name}」· 匹配度 {formatScorePct(it.beforeScore)}% →{' '}
                   {formatScorePct(it.afterScore)}%
@@ -1051,7 +1045,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         {!running && runError && (
           <div className="vad-error-box" role="alert">
             <UiIcon name="warning" size={14} className="vad-warn-icon" />
-            <span style={{ flex: '1 1 auto' }}>{runError}</span>
+            <span className="df-flex-grow">{runError}</span>
             <button
               type="button"
               className="vad-row-icon-btn"
@@ -1073,12 +1067,12 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           </div>
 
           {/* 目标选择 */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="df-target-list">
             <ToggleSwitch
               label={
                 <span>
                   优化自动切分{' '}
-                  <span style={{ fontSize: 10.5, color: 'var(--ink-faint)' }}>
+                  <span className="df-toggle-sub">
                     字/音素边界
                   </span>
                 </span>
@@ -1091,7 +1085,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               label={
                 <span>
                   优化有声段检测{' '}
-                  <span style={{ fontSize: 10.5, color: 'var(--ink-faint)' }}>
+                  <span className="df-toggle-sub">
                     语音与静音区分
                   </span>
                 </span>
@@ -1133,10 +1127,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
 
           {/* 层级选择 */}
           {vadOnlyMode ? (
-            <div
-              className="vad-field-row"
-              style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
-            >
+            <div className="vad-field-row df-field-tier">
               <span className="vad-field-label">有声参考层</span>
               <CustomSelect<string>
                 size="compact"
@@ -1156,10 +1147,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
             </div>
           ) : (
             <>
-              <div
-                className="vad-field-row"
-                style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
-              >
+              <div className="vad-field-row df-field-tier">
                 <span className="vad-field-label">音节 / 汉字层</span>
                 <CustomSelect<string>
                   size="compact"
@@ -1177,10 +1165,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                 />
               </div>
 
-              <div
-                className="vad-field-row"
-                style={{ gridTemplateColumns: '78px minmax(0, 1fr)' }}
-              >
+              <div className="vad-field-row df-field-tier">
                 <span className="vad-field-label">音素 / IPA 层</span>
                 <CustomSelect<string>
                   size="compact"
@@ -1204,49 +1189,33 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           <div className="vad-mini-field">
             <span className="vad-mini-label">空白区间含义</span>
             <div
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                border: '1px solid var(--rule)',
-                background: 'var(--bg-subtle)'
-              }}
+              className="df-choice-col"
               role="group"
               aria-label="空白区间处理方式"
             >
               <button
                 type="button"
-                className={`vad-seg-btn${prefs.blankIsSilence ? ' is-active' : ''}`}
+                className={`vad-seg-btn df-choice-btn df-choice-btn-top${prefs.blankIsSilence ? ' is-active' : ''}`}
                 aria-pressed={prefs.blankIsSilence}
                 disabled={running}
-                style={{
-                  borderRight: 'none',
-                  borderBottom: '1px solid var(--rule)',
-                  justifyContent: 'flex-start',
-                  padding: '0 8px'
-                }}
                 onClick={() => updatePrefs((p) => ({ ...p, blankIsSilence: true }))}
               >
                 空白处表示静音停顿
               </button>
               <button
                 type="button"
-                className={`vad-seg-btn${!prefs.blankIsSilence ? ' is-active' : ''}`}
+                className={`vad-seg-btn df-choice-btn${!prefs.blankIsSilence ? ' is-active' : ''}`}
                 aria-pressed={!prefs.blankIsSilence}
                 disabled={running}
-                style={{
-                  borderRight: 'none',
-                  justifyContent: 'flex-start',
-                  padding: '0 8px'
-                }}
                 onClick={() => updatePrefs((p) => ({ ...p, blankIsSilence: false }))}
               >
                 空白处表示还没标完（跳过）
               </button>
             </div>
             {prefs.targetVad && !prefs.blankIsSilence && (
-              <div className="vad-warn-box" role="status" style={{ marginTop: 4, alignItems: 'center' }}>
+              <div className="vad-warn-box df-warn-inline df-mt-1" role="status">
                 <UiIcon name="warning" size={14} className="vad-warn-icon" />
-                <span style={{ flex: '1 1 auto' }}>
+                <span className="df-flex-grow">
                   优化有声段检测时，建议勾选「空白处表示静音停顿」，效果更准确
                 </span>
                 <button
@@ -1260,9 +1229,9 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               </div>
             )}
             {prefs.targetSeg && !prefs.blankIsSilence && readiness.tierCoverageImbalance && (
-              <div className="vad-warn-box" role="status" style={{ marginTop: 4, alignItems: 'center' }}>
+              <div className="vad-warn-box df-warn-inline df-mt-1" role="status">
                 <UiIcon name="warning" size={14} className="vad-warn-icon" />
-                <span style={{ flex: '1 1 auto' }}>
+                <span className="df-flex-grow">
                   音素层覆盖时长明显少于音节层（{formatDurationPlain(readiness.phoneSpeechSec)} /{' '}
                   {formatDurationPlain(readiness.sylSpeechSec)}），切分训练将仅在音素已标注区间内学习以避免污染；如暂不优化音素边界，可将音素层设为「不使用」
                 </span>
@@ -1304,16 +1273,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               </span>
             </div>
           ) : (
-            <div
-              style={{
-                padding: '5px 8px',
-                background: 'var(--vad-teal-soft)',
-                border: '1px solid var(--vad-teal-border)',
-                color: 'var(--vad-teal-dark)',
-                fontSize: 11.5,
-                fontVariantNumeric: 'tabular-nums'
-              }}
-            >
+            <div className="df-ready-box">
               已就绪 · {formatDurationPlain(readiness.speechSec)}，{readiness.boundaryCount}{' '}
               个切分点
               {sourceMode === 'corpus' && readiness.annotatedFileCount > 0
@@ -1323,10 +1283,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           )}
 
           {/* 模型名称输入 */}
-          <div
-            className="vad-field-row"
-            style={{ gridTemplateColumns: '62px minmax(0, 1fr)' }}
-          >
+          <div className="vad-field-row df-field-name">
             <span className="vad-field-label">模型名称</span>
             <input
               type="text"
@@ -1372,7 +1329,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               ))}
             </div>
           </div>
-          <div style={{ fontSize: 11, color: 'var(--ink-muted)', lineHeight: 1.4 }}>
+          <div className="df-help-note">
             数据少时建议选保守或标准，避免过度贴合单条录音
           </div>
         </CollapsibleSection>
@@ -1393,7 +1350,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               ref={fileInputRef}
               type="file"
               accept=".tgnn"
-              style={{ display: 'none' }}
+              className="df-hidden-input"
               onChange={(e) => void handleFileInputChange(e)}
             />
           </div>
@@ -1420,22 +1377,12 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           </div>
 
           {/* 永久置顶：内置通用模型 */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-              padding: '6px 8px',
-              background: isBuiltinActiveForFilter ? 'var(--vad-teal-soft)' : 'var(--bg-subtle)',
-              border: `1px solid ${isBuiltinActiveForFilter ? 'var(--vad-teal-border)' : 'var(--rule)'}`
-            }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
-              <span style={{ fontWeight: 600, color: 'var(--ink)', fontSize: 11.5 }}>
+          <div className={`df-builtin-card${isBuiltinActiveForFilter ? ' is-active' : ''}`}>
+            <div className="df-builtin-info">
+              <span className="df-builtin-title">
                 内置通用模型
               </span>
-              <span style={{ fontSize: 10.5, color: 'var(--ink-muted)' }}>
+              <span className="df-builtin-sub">
                 {activeSegId === null && activeVadId === null
                   ? '出厂默认，随时可一键切回'
                   : [
@@ -1462,7 +1409,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
 
           {/* 已保存的自定义模型列表 */}
           {filteredProfiles.length === 0 ? (
-            <div className="vad-zero-box" style={{ padding: '8px 9px' }}>
+            <div className="vad-zero-box df-empty-box">
               <div className="vad-zero-title">
                 还没有保存的方言模型，完成上方优化或导入同事分享的模型文件即可使用。
               </div>
@@ -1480,43 +1427,15 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                   <div
                     key={profile.id}
                     role="listitem"
-                    className={`vad-seg-row${isActive ? ' is-active' : ''}`}
-                    style={{
-                      flexDirection: 'column',
-                      alignItems: 'stretch',
-                      gap: 4,
-                      padding: '6px 7px',
-                      cursor: 'default'
-                    }}
+                    className={`vad-seg-row df-profile-row${isActive ? ' is-active' : ''}`}
                   >
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 6
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 5,
-                          minWidth: 0,
-                          flex: '1 1 auto'
-                        }}
-                      >
+                    <div className="df-profile-head">
+                      <div className="df-profile-title-wrap">
                         <span className="vad-badge">
                           {profile.kind === 'seg' ? '自动切分' : '有声段'}
                         </span>
                         <span
-                          style={{
-                            fontWeight: 600,
-                            color: 'var(--ink)',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap'
-                          }}
+                          className="df-profile-name"
                           title={profile.name}
                         >
                           {profile.name}
@@ -1537,36 +1456,17 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                       )}
                     </div>
 
-                    <div
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 6,
-                        flexWrap: 'wrap'
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: 10.5,
-                          color: 'var(--ink-muted)',
-                          fontVariantNumeric: 'tabular-nums'
-                        }}
-                      >
+                    <div className="df-profile-meta-row">
+                      <span className="df-profile-meta">
                         {formatCreatedAt(profile.createdAt)} · {formatProfileSummaryPlain(profile)}
                       </span>
 
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <div className="df-profile-actions">
                         {confirmingDelete ? (
                           <>
                             <button
                               type="button"
-                              className="vad-inline-btn"
-                              style={{
-                                color: 'var(--accent-red)',
-                                borderColor: '#FECACA',
-                                background: 'var(--accent-red-soft)'
-                              }}
+                              className="vad-inline-btn df-btn-danger"
                               disabled={running || modelStoreBusy}
                               onClick={() => void handleDeleteProfile(profile)}
                             >
@@ -1617,8 +1517,7 @@ export const DialectFinetunePanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         {running ? (
           <button
             type="button"
-            className="vad-btn"
-            style={{ flex: '1 1 auto' }}
+            className="vad-btn df-flex-grow"
             onClick={() => activeJobCancelRef.current?.()}
           >
             取消优化

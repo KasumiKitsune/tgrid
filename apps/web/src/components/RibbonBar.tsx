@@ -2405,7 +2405,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                     ariaLabel="单行展开宽度"
                     ariaValueText={`${widthState.pct}% (${widthState.renderedW} 像素)`}
                     title={widthSliderTitle}
-                    style={{ '--tg-range-fill': 'var(--rw-fill, var(--accent-blue))', zIndex: 1 } as React.CSSProperties}
+                    style={{ '--tg-range-fill': 'var(--rw-fill, var(--accent-blue))' } as React.CSSProperties}
                     onChange={handleSingleWidthSlider}
                   />
                 </div>
