@@ -414,18 +414,26 @@
   border-bottom: 1px solid var(--rule);
   overflow: hidden;
   opacity: 1;
+  visibility: visible;
   flex-shrink: 0;
   transition:
     height 160ms var(--ease),
     opacity 130ms var(--ease),
-    border-bottom-color 130ms var(--ease);
+    border-bottom-color 130ms var(--ease),
+    visibility 0s linear 0s;
 }
 
 .ribbon-panel-shell.is-collapsed {
   height: 0;
   opacity: 0;
+  visibility: hidden;
   border-bottom-width: 0;
   pointer-events: none;
+  transition:
+    height 160ms var(--ease),
+    opacity 130ms var(--ease),
+    border-bottom-color 130ms var(--ease),
+    visibility 0s linear 160ms;
 }
 
 .ribbon-panel {
