@@ -5,6 +5,8 @@ import {
   applyBatchDeleteTierToTg,
   applyBatchInsertTierToTemplate,
   applyBatchInsertTierToTg,
+  buildDeleteMap,
+  buildInsertMap,
   findMatchingTierIndexForDelete,
   formatBatchDeleteTierToast,
   formatBatchInsertTierToast,
@@ -279,4 +281,58 @@ test('batchTierOps: toast formatters and CorpusDraftManager unsaved summary inte
   assert.equal(summary.unsavedCount, 2);
   assert.equal(summary.otherUnsavedCount, 1);
   assert.equal(summary.hasPendingSave, true);
+});
+
+test('batchTierOps: buildDeleteMap and buildInsertMap remap tier indices accurately', () => {
+  // Delete first, middle, and last tier
+  assert.deepEqual(
+    Array.from(buildDeleteMap(3, 0).entries()),
+    [
+      [1, 0],
+      [2, 1]
+    ]
+  );
+  assert.deepEqual(
+    Array.from(buildDeleteMap(4, 1).entries()),
+    [
+      [0, 0],
+      [2, 1],
+      [3, 2]
+    ]
+  );
+  assert.deepEqual(
+    Array.from(buildDeleteMap(3, 2).entries()),
+    [
+      [0, 0],
+      [1, 1]
+    ]
+  );
+  assert.deepEqual(Array.from(buildDeleteMap(0, 0).entries()), []);
+
+  // Insert at start, middle, and end
+  assert.deepEqual(
+    Array.from(buildInsertMap(3, 0).entries()),
+    [
+      [0, 1],
+      [1, 2],
+      [2, 3]
+    ]
+  );
+  assert.deepEqual(
+    Array.from(buildInsertMap(3, 1).entries()),
+    [
+      [0, 0],
+      [1, 2],
+      [2, 3]
+    ]
+  );
+  assert.deepEqual(
+    Array.from(buildInsertMap(3, 3).entries()),
+    [
+      [0, 0],
+      [1, 1],
+      [2, 2]
+    ]
+  );
+  assert.deepEqual(Array.from(buildInsertMap(0, 0).entries()), []);
 });

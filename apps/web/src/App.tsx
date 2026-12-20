@@ -70,6 +70,8 @@ import {
   applyBatchDeleteTierToTg,
   applyBatchInsertTierToTemplate,
   applyBatchInsertTierToTg,
+  buildDeleteMap,
+  buildInsertMap,
   formatBatchDeleteTierToast,
   formatBatchInsertTierToast,
   resolveDefaultBatchTierName,
@@ -4127,8 +4129,37 @@ export function App() {
 
   const corpusBatchTierBusyRef = useRef(false);
 
-  const handleBatchDeleteCorpusTier = useCallback(
-    async (tierIndex: number) => {
+  type CorpusBatchTierItemResult =
+    | { status: 'applied'; tg: TextGrid; indexMap: Map<number, number>; previewTargetIdx: number }
+    | { status: 'skipped-last-tier' }
+    | { status: 'skipped-not-found' };
+
+  interface CorpusBatchTierOpDescriptor {
+    nextTargetTierIdx: number;
+    mutateActiveItem: (
+      curSt: ReturnType<typeof useEditorStore.getState>
+    ) => { status: 'committed' | 'noop' | 'skipped-last-tier' | 'skipped-not-found' };
+    applyToTg: (tg: TextGrid) => CorpusBatchTierItemResult;
+    buildEmptyDiskStyleMap: (tplLen: number) => Map<number, number> | null;
+    updateTemplate: (
+      latestTemplate: readonly CorpusTierTemplateItem[]
+    ) => { template: CorpusTierTemplateItem[]; changed: boolean };
+    formatToast: (counts: {
+      affectedCount: number;
+      skippedLastTierCount: number;
+      skippedNotFoundCount: number;
+      skippedErrorCount: number;
+      templateChanged: boolean;
+    }) => { message: string; isError: boolean };
+  }
+
+  const runCorpusBatchTierOp = useCallback(
+    async (
+      prepare: (
+        st0: ReturnType<typeof useEditorStore.getState>,
+        corpus: CorpusProjectState
+      ) => CorpusBatchTierOpDescriptor | null
+    ) => {
       flushActiveEdits();
       const st0 = useEditorStore.getState();
       const tab = st0.tabs.find((t) => t.id === st0.activeTabId);
@@ -4142,25 +4173,13 @@ export function App() {
       const corpus = tab.corpus;
       const projectId = corpus.projectId;
       const activeItemId = corpus.activeItemId;
-      const sourceTier = st0.tg.tiers[tierIndex];
-      if (!sourceTier) return;
-      if (st0.tg.tiers.length <= 1) {
-        showToast('至少需保留 1 个层级，无法继续删除', true);
-        return;
-      }
-
+      const op = prepare(st0, corpus);
+      if (!op) return;
       const adapter = getCorpusAdapter(projectId);
       if (!adapter) return;
 
-      const spec: BatchDeleteTierSpec = {
-        tierName: sourceTier.name,
-        tierKind: sourceTier.kind,
-        tierIndex
-      };
-      const tierLabel = sourceTier.name.trim() || `第 ${tierIndex + 1} 层`;
-
       corpusBatchTierBusyRef.current = true;
-      let deletedCount = 0;
+      let affectedCount = 0;
       let skippedLastTierCount = 0;
       let skippedNotFoundCount = 0;
       let skippedErrorCount = 0;
@@ -4171,30 +4190,18 @@ export function App() {
         mode: adapter.mode ?? (corpus.writable ? 'tauri' : 'web-fallback'),
         nativeDirPath: adapter.nativeDirPath
       };
-
       const prevTargetTierIdx = corpus.options.targetTierIndex;
-      let nextTargetTierIdx = prevTargetTierIdx;
-      if (tierIndex < prevTargetTierIdx) {
-        nextTargetTierIdx = Math.max(0, prevTargetTierIdx - 1);
-      } else if (tierIndex === prevTargetTierIdx) {
-        const survivingTiers = st0.tg.tiers.filter((_, i) => i !== tierIndex);
-        const firstIv = survivingTiers.findIndex((t) => t.kind === 'intervalTier');
-        nextTargetTierIdx =
-          firstIv >= 0 ? firstIv : Math.max(0, Math.min(prevTargetTierIdx, survivingTiers.length - 1));
-      }
 
-      const buildDeleteMap = (prevLen: number, delIdx: number) => {
-        const m = new Map<number, number>();
-        for (let pi = 0; pi < prevLen; pi += 1) {
-          if (pi === delIdx) continue;
-          m.set(pi, pi < delIdx ? pi : pi - 1);
-        }
-        return m;
+      const getLiveCorpusTab = () => {
+        const t = useEditorStore.getState().tabs.find((candidate) => candidate.id === tabId);
+        return t && t.kind === 'corpus' && t.corpus?.projectId === projectId
+          ? (t as typeof t & { corpus: CorpusProjectState })
+          : null;
       };
 
       try {
-        if (nextTargetTierIdx !== prevTargetTierIdx) {
-          useEditorStore.getState().setCorpusOptions({ targetTierIndex: nextTargetTierIdx }, tabId);
+        if (op.nextTargetTierIdx !== prevTargetTierIdx) {
+          useEditorStore.getState().setCorpusOptions({ targetTierIndex: op.nextTargetTierIdx }, tabId);
           corpusDraftManager.setProjectIndexDirty(projectId, true);
         }
 
@@ -4203,24 +4210,26 @@ export function App() {
           existingDraft: CorpusItemDraft | null | undefined,
           fallbackItem: CorpusItemRecord
         ): { statusOverride?: CorpusItemStatus; noteOverride?: string } => {
-          const curTabForMeta = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          const liveItem = curTabForMeta?.corpus?.itemMap[itemId] ?? fallbackItem;
-          const diskBaseItem = corpusDiskItemsRef.current.get(projectId)?.[itemId];
-          const candidateStatus = existingDraft?.statusOverride ?? liveItem.status;
-          const statusOverride =
-            existingDraft?.statusOverride !== undefined
-              ? existingDraft.statusOverride
-              : diskBaseItem && candidateStatus !== diskBaseItem.status
-                ? candidateStatus
-                : undefined;
-          const candidateNote = existingDraft?.noteOverride ?? liveItem.note;
-          const noteOverride =
-            existingDraft?.noteOverride !== undefined
-              ? existingDraft.noteOverride
-              : diskBaseItem && candidateNote !== diskBaseItem.note
-                ? candidateNote
-                : undefined;
-          return { statusOverride, noteOverride };
+          const liveItem =
+            useEditorStore.getState().tabs.find((t) => t.id === tabId)?.corpus?.itemMap[itemId] ??
+            fallbackItem;
+          const diskBase = corpusDiskItemsRef.current.get(projectId)?.[itemId];
+          const status = existingDraft?.statusOverride ?? liveItem.status;
+          const note = existingDraft?.noteOverride ?? liveItem.note;
+          return {
+            statusOverride:
+              existingDraft?.statusOverride !== undefined
+                ? existingDraft.statusOverride
+                : diskBase && status !== diskBase.status
+                  ? status
+                  : undefined,
+            noteOverride:
+              existingDraft?.noteOverride !== undefined
+                ? existingDraft.noteOverride
+                : diskBase && note !== diskBase.note
+                  ? note
+                  : undefined
+          };
         };
 
         // 在第 1 个 await 之前先同步处理当前激活词条，严防异步中途切走标签页后误调 commitTgMutation
@@ -4231,40 +4240,12 @@ export function App() {
           } else {
             const curSt = useEditorStore.getState();
             if (curSt.activeTabId === tabId) {
-              const res = applyBatchDeleteTierToTg(curSt.tg, spec);
-              if (res.status === 'skipped-last-tier') {
-                skippedLastTierCount += 1;
-              } else if (res.status === 'skipped-not-found') {
-                skippedNotFoundCount += 1;
-              } else {
-                const activeMap = buildDeleteMap(curSt.tg.tiers.length, res.deletedIndex);
-                const nextCount = curSt.tg.tiers.length - 1;
-                const nextHidden = curSt.hiddenTierIndices
-                  .filter((i) => i !== res.deletedIndex)
-                  .map((i) => (i > res.deletedIndex ? i - 1 : i))
-                  .filter((i) => i >= 0 && i < nextCount);
-                const ok = curSt.commitTgMutation(
-                  (draft, ctx) => {
-                    if (draft.tiers.length <= 1 || !draft.tiers[res.deletedIndex]) return false;
-                    draft.tiers.splice(res.deletedIndex, 1);
-                    ctx.setNextHiddenTiers(nextHidden);
-                    ctx.setNextSelection(null);
-                  },
-                  null,
-                  {
-                    type: 'delete-tier',
-                    title: '批量删除层级',
-                    detail: `${formatQuote(tierLabel)} · 词库批量操作`,
-                    icon: 'trash',
-                    tierName: tierLabel
-                  },
-                  (prevStyle, prevTg, nextTg) =>
-                    propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
-                );
-                if (ok) {
-                  stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
-                  deletedCount += 1;
-                }
+              const activeRes = op.mutateActiveItem(curSt);
+              if (activeRes.status === 'skipped-last-tier') skippedLastTierCount += 1;
+              else if (activeRes.status === 'skipped-not-found') skippedNotFoundCount += 1;
+              else if (activeRes.status === 'committed') {
+                stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
+                affectedCount += 1;
               }
             }
           }
@@ -4276,250 +4257,154 @@ export function App() {
         for (const item of corpus.items) {
           if (item.id === activeItemId) continue;
 
-          const liveTabBefore = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabBefore ||
-            liveTabBefore.kind !== 'corpus' ||
-            liveTabBefore.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-
+          const liveTabBefore = getLiveCorpusTab();
+          if (!liveTabBefore) return;
           if (item.missing || item.parseError) {
             skippedErrorCount += 1;
             continue;
           }
 
-          const curCorpusForStyle = liveTabBefore.corpus;
-          const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
-
+          const prevItemOverride = liveTabBefore.corpus.itemStyles?.[item.id];
           const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
-          if (existingDraft) {
-            const prevDraftTg = existingDraft.tg;
-            const res = applyBatchDeleteTierToTg(prevDraftTg, spec);
-            if (res.status === 'skipped-last-tier') {
-              skippedLastTierCount += 1;
-              continue;
-            }
-            if (res.status === 'skipped-not-found') {
-              skippedNotFoundCount += 1;
-              continue;
-            }
-            if (prevItemOverride) {
-              const itemMap = buildDeleteMap(prevDraftTg.tiers.length, res.deletedIndex);
-              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                curCorpusForStyle.sharedStyle,
-                prevItemOverride,
-                prevDraftTg,
-                res.tg,
-                itemMap
-              );
-              inactiveStyleTouched = true;
-            }
-            const now = Date.now();
-            const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
-            const metaOv = resolveMetaOverrides(item.id, existingDraft, item);
-            const nextDraft: CorpusItemDraft = {
-              ...existingDraft,
-              tg: res.tg,
-              ipaPreview: nextPreview,
-              statusOverride: metaOv.statusOverride,
-              noteOverride: metaOv.noteOverride,
-              updatedAt: now
-            };
-            corpusDraftManager.setDraft(projectId, nextDraft);
-            useEditorStore.getState().clearCorpusEntryHistory(item.id, tabId);
-            useEditorStore.getState().updateCorpusItemMeta(item.id, { ipaPreview: nextPreview }, tabId);
-            if (!skipRecovery) {
-              void saveItemDraftRecovery(
-                {
-                  projectKey: corpus.rootKey,
-                  itemId: nextDraft.itemId,
-                  tgRelPath: nextDraft.tgRelPath,
-                  tg: nextDraft.tg,
-                  format: nextDraft.format,
-                  baseFingerprint: nextDraft.baseFingerprint,
-                  hadDiskTextGrid: nextDraft.hadDiskTextGrid,
-                  ipaPreview: nextDraft.ipaPreview,
-                  statusOverride: nextDraft.statusOverride,
-                  noteOverride: nextDraft.noteOverride,
-                  updatedAt: nextDraft.updatedAt
-                },
-                recoveryMetaCtx
-              );
-            }
-            deletedCount += 1;
-            continue;
-          }
-
-          let diskStat = { exists: false, size: 0, modifiedMs: 0 };
-          try {
-            diskStat = await adapter.statFile(item.tgRelPath);
-          } catch {
-            diskStat = { exists: false, size: 0, modifiedMs: 0 };
-          }
-          let tgBytes: Uint8Array | null = null;
-          try {
-            tgBytes = await adapter.readFileIfExists(item.tgRelPath);
-          } catch {
-            skippedErrorCount += 1;
-            continue;
-          }
-          const liveTabMid = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabMid ||
-            liveTabMid.kind !== 'corpus' ||
-            liveTabMid.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-          if (!tgBytes || tgBytes.length === 0) {
-            if (prevItemOverride) {
-              const tplLen = (liveTabMid.corpus.tierTemplate ?? corpus.tierTemplate).length;
-              if (tplLen > 1 && tierIndex < tplLen) {
-                remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                  liveTabMid.corpus.sharedStyle,
-                  prevItemOverride,
-                  null,
-                  null,
-                  buildDeleteMap(tplLen, tierIndex)
-                );
-                inactiveStyleTouched = true;
-              }
-            }
-            continue;
-          }
-
-          let parsedTg: TextGrid | null = null;
+          let sourceTg: TextGrid;
+          let sharedStyleForItem = liveTabBefore.corpus.sharedStyle;
           let parsedFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
-          try {
-            const outcome = await bridge.parsePraatFileWithRecovery(tgBytes, item.tgRelPath, {
-              allowRecovery: true,
-              includeSnippets: false
-            });
-            const foundTg = outcome.document.items.find(
-              (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
-            );
-            if (!foundTg || hasLossyOrEncodingRisk(outcome)) {
+          let baseFp: CorpusFileFingerprint | null = null;
+
+          if (existingDraft) {
+            sourceTg = existingDraft.tg;
+          } else {
+            let diskStat = { exists: false, size: 0, modifiedMs: 0 };
+            try {
+              diskStat = await adapter.statFile(item.tgRelPath);
+            } catch {
+              diskStat = { exists: false, size: 0, modifiedMs: 0 };
+            }
+            let tgBytes: Uint8Array | null = null;
+            try {
+              tgBytes = await adapter.readFileIfExists(item.tgRelPath);
+            } catch {
               skippedErrorCount += 1;
               continue;
             }
-            parsedTg = foundTg;
-            parsedFormat = inferTextGridFormat(outcome.document.sourceFormat);
-          } catch {
-            skippedErrorCount += 1;
-            continue;
+            const liveTabMid = getLiveCorpusTab();
+            if (!liveTabMid) return;
+
+            if (!tgBytes || tgBytes.length === 0) {
+              if (prevItemOverride) {
+                const tplLen = (liveTabMid.corpus.tierTemplate ?? corpus.tierTemplate).length;
+                const emptyDiskMap = op.buildEmptyDiskStyleMap(tplLen);
+                if (emptyDiskMap) {
+                  remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
+                    liveTabMid.corpus.sharedStyle,
+                    prevItemOverride,
+                    null,
+                    null,
+                    emptyDiskMap
+                  );
+                  inactiveStyleTouched = true;
+                }
+              }
+              continue;
+            }
+
+            try {
+              const outcome = await bridge.parsePraatFileWithRecovery(tgBytes, item.tgRelPath, {
+                allowRecovery: true,
+                includeSnippets: false
+              });
+              const foundTg = outcome.document.items.find(
+                (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
+              );
+              if (!foundTg || hasLossyOrEncodingRisk(outcome)) {
+                skippedErrorCount += 1;
+                continue;
+              }
+              sourceTg = foundTg;
+              parsedFormat = inferTextGridFormat(outcome.document.sourceFormat);
+            } catch {
+              skippedErrorCount += 1;
+              continue;
+            }
+
+            const liveTabAfterParse = getLiveCorpusTab();
+            if (!liveTabAfterParse) return;
+            sharedStyleForItem = liveTabAfterParse.corpus.sharedStyle;
+            baseFp = diskStat.exists
+              ? { size: diskStat.size, modifiedMs: diskStat.modifiedMs }
+              : { size: tgBytes.byteLength, modifiedMs: 0 };
+            setItemBaseInfo(projectId, item.id, baseFp, true);
           }
 
-          const liveTabAfterParse = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabAfterParse ||
-            liveTabAfterParse.kind !== 'corpus' ||
-            liveTabAfterParse.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-
-          const baseFp: CorpusFileFingerprint | null = diskStat.exists
-            ? { size: diskStat.size, modifiedMs: diskStat.modifiedMs }
-            : { size: tgBytes.byteLength, modifiedMs: 0 };
-          setItemBaseInfo(projectId, item.id, baseFp, true);
-
-          const res = applyBatchDeleteTierToTg(parsedTg, spec);
-          if (res.status === 'skipped-last-tier') {
-            skippedLastTierCount += 1;
-            continue;
-          }
-          if (res.status === 'skipped-not-found') {
-            skippedNotFoundCount += 1;
+          const res = op.applyToTg(sourceTg);
+          if (res.status !== 'applied') {
+            if (res.status === 'skipped-last-tier') skippedLastTierCount += 1;
+            else skippedNotFoundCount += 1;
             continue;
           }
 
           if (prevItemOverride) {
-            const itemMap = buildDeleteMap(parsedTg.tiers.length, res.deletedIndex);
             remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-              liveTabAfterParse.corpus.sharedStyle,
+              sharedStyleForItem,
               prevItemOverride,
-              parsedTg,
+              sourceTg,
               res.tg,
-              itemMap
+              res.indexMap
             );
             inactiveStyleTouched = true;
           }
 
-          const now = Date.now();
-          const nextPreview = extractIpaPreview(res.tg, nextTargetTierIdx);
-          const metaOv = resolveMetaOverrides(item.id, null, item);
+          const nextPreview = extractIpaPreview(res.tg, res.previewTargetIdx);
+          const metaOv = resolveMetaOverrides(item.id, existingDraft ?? null, item);
           const nextDraft: CorpusItemDraft = {
             itemId: item.id,
             tgRelPath: item.tgRelPath,
-            tg: res.tg,
             format: parsedFormat,
             baseFingerprint: baseFp,
             hadDiskTextGrid: true,
+            ...existingDraft,
+            tg: res.tg,
             ipaPreview: nextPreview,
             ...(metaOv.statusOverride !== undefined ? { statusOverride: metaOv.statusOverride } : {}),
             ...(metaOv.noteOverride !== undefined ? { noteOverride: metaOv.noteOverride } : {}),
-            updatedAt: now
+            updatedAt: Date.now()
           };
           corpusDraftManager.setDraft(projectId, nextDraft);
           useEditorStore.getState().clearCorpusEntryHistory(item.id, tabId);
           useEditorStore
             .getState()
-            .updateCorpusItemMeta(item.id, { ipaPreview: nextPreview, hasTextGrid: true }, tabId);
-          if (!skipRecovery) {
-            void saveItemDraftRecovery(
-              {
-                projectKey: corpus.rootKey,
-                itemId: nextDraft.itemId,
-                tgRelPath: nextDraft.tgRelPath,
-                tg: nextDraft.tg,
-                format: nextDraft.format,
-                baseFingerprint: nextDraft.baseFingerprint,
-                hadDiskTextGrid: nextDraft.hadDiskTextGrid,
-                ipaPreview: nextDraft.ipaPreview,
-                statusOverride: nextDraft.statusOverride,
-                noteOverride: nextDraft.noteOverride,
-                updatedAt: nextDraft.updatedAt
-              },
-              recoveryMetaCtx
-            );
-          }
-          deletedCount += 1;
-        }
-
-        const finalTabCheck = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-        if (
-          !finalTabCheck ||
-          finalTabCheck.kind !== 'corpus' ||
-          finalTabCheck.corpus?.projectId !== projectId
-        ) {
-          return;
-        }
-
-        if (inactiveStyleTouched) {
-          const curTabAfter = finalTabCheck;
-          if (curTabAfter?.corpus) {
-            const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
-              ...(curTabAfter.corpus.itemStyles ?? {})
-            };
-            for (const [id, nextOv] of Object.entries(remappedInactiveStyles)) {
-              if (nextOv) mergedItemStyles[id] = nextOv;
-              else delete mergedItemStyles[id];
-            }
-            useEditorStore.getState().setCorpusStyleData(
-              {
-                itemStyles: Object.keys(mergedItemStyles).length > 0 ? mergedItemStyles : undefined
-              },
+            .updateCorpusItemMeta(
+              item.id,
+              existingDraft ? { ipaPreview: nextPreview } : { ipaPreview: nextPreview, hasTextGrid: true },
               tabId
             );
-            corpusDraftManager.setProjectIndexDirty(projectId, true);
+          if (!skipRecovery) {
+            void saveItemDraftRecovery({ projectKey: corpus.rootKey, ...nextDraft }, recoveryMetaCtx);
           }
+          affectedCount += 1;
+        }
+
+        const finalTabCheck = getLiveCorpusTab();
+        if (!finalTabCheck) return;
+
+        if (inactiveStyleTouched) {
+          const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
+            ...(finalTabCheck.corpus.itemStyles ?? {})
+          };
+          for (const [id, nextOv] of Object.entries(remappedInactiveStyles)) {
+            if (nextOv) mergedItemStyles[id] = nextOv;
+            else delete mergedItemStyles[id];
+          }
+          useEditorStore.getState().setCorpusStyleData(
+            { itemStyles: Object.keys(mergedItemStyles).length > 0 ? mergedItemStyles : undefined },
+            tabId
+          );
+          corpusDraftManager.setProjectIndexDirty(projectId, true);
         }
 
         const latestTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
         const latestTemplate = latestTab?.corpus?.tierTemplate ?? corpus.tierTemplate;
-        const tplRes = applyBatchDeleteTierToTemplate(latestTemplate, spec);
+        const tplRes = op.updateTemplate(latestTemplate);
         if (tplRes.changed) {
           useEditorStore.getState().setCorpusSaveState({ tierTemplate: tplRes.template }, tabId);
           corpusDraftManager.setProjectIndexDirty(projectId, true);
@@ -4529,13 +4414,12 @@ export function App() {
           void persistRecoveryForProjectMeta(tabId);
         }
 
-        const fb = formatBatchDeleteTierToast({
-          tierLabel,
-          deletedCount,
+        const fb = op.formatToast({
+          affectedCount,
           skippedLastTierCount,
           skippedNotFoundCount,
           skippedErrorCount,
-          updatedTemplate: tplRes.changed
+          templateChanged: tplRes.changed
         });
         showToast(fb.message, fb.isError);
       } finally {
@@ -4545,415 +4429,179 @@ export function App() {
     [flushActiveEdits, persistRecoveryForProjectMeta, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
   );
 
+  const handleBatchDeleteCorpusTier = useCallback(
+    async (tierIndex: number) =>
+      runCorpusBatchTierOp((st0, corpus) => {
+        const sourceTier = st0.tg.tiers[tierIndex];
+        if (!sourceTier) return null;
+        if (st0.tg.tiers.length <= 1) {
+          showToast('至少需保留 1 个层级，无法继续删除', true);
+          return null;
+        }
+
+        const spec: BatchDeleteTierSpec = {
+          tierName: sourceTier.name,
+          tierKind: sourceTier.kind,
+          tierIndex
+        };
+        const tierLabel = sourceTier.name.trim() || `第 ${tierIndex + 1} 层`;
+
+        const prevTargetTierIdx = corpus.options.targetTierIndex;
+        let nextTargetTierIdx = prevTargetTierIdx;
+        if (tierIndex < prevTargetTierIdx) {
+          nextTargetTierIdx = Math.max(0, prevTargetTierIdx - 1);
+        } else if (tierIndex === prevTargetTierIdx) {
+          const survivingTiers = st0.tg.tiers.filter((_, i) => i !== tierIndex);
+          const firstIv = survivingTiers.findIndex((t) => t.kind === 'intervalTier');
+          nextTargetTierIdx =
+            firstIv >= 0 ? firstIv : Math.max(0, Math.min(prevTargetTierIdx, survivingTiers.length - 1));
+        }
+
+        return {
+          nextTargetTierIdx,
+          mutateActiveItem: (curSt) => {
+            const res = applyBatchDeleteTierToTg(curSt.tg, spec);
+            if (res.status !== 'deleted') return { status: res.status };
+            const activeMap = buildDeleteMap(curSt.tg.tiers.length, res.deletedIndex);
+            const nextCount = curSt.tg.tiers.length - 1;
+            const nextHidden = curSt.hiddenTierIndices
+              .filter((i) => i !== res.deletedIndex)
+              .map((i) => (i > res.deletedIndex ? i - 1 : i))
+              .filter((i) => i >= 0 && i < nextCount);
+            const ok = curSt.commitTgMutation(
+              (draft, ctx) => {
+                if (draft.tiers.length <= 1 || !draft.tiers[res.deletedIndex]) return false;
+                draft.tiers.splice(res.deletedIndex, 1);
+                ctx.setNextHiddenTiers(nextHidden);
+                ctx.setNextSelection(null);
+              },
+              null,
+              {
+                type: 'delete-tier',
+                title: '批量删除层级',
+                detail: `${formatQuote(tierLabel)} · 词库批量操作`,
+                icon: 'trash',
+                tierName: tierLabel
+              },
+              (prevStyle, prevTg, nextTg) =>
+                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
+            );
+            return { status: ok ? 'committed' : 'noop' };
+          },
+          applyToTg: (tg) => {
+            const res = applyBatchDeleteTierToTg(tg, spec);
+            if (res.status !== 'deleted') return { status: res.status };
+            return {
+              status: 'applied',
+              tg: res.tg,
+              indexMap: buildDeleteMap(tg.tiers.length, res.deletedIndex),
+              previewTargetIdx: nextTargetTierIdx
+            };
+          },
+          buildEmptyDiskStyleMap: (tplLen) =>
+            tplLen > 1 && tierIndex < tplLen ? buildDeleteMap(tplLen, tierIndex) : null,
+          updateTemplate: (latestTemplate) => applyBatchDeleteTierToTemplate(latestTemplate, spec),
+          formatToast: (c) =>
+            formatBatchDeleteTierToast({
+              tierLabel,
+              deletedCount: c.affectedCount,
+              skippedLastTierCount: c.skippedLastTierCount,
+              skippedNotFoundCount: c.skippedNotFoundCount,
+              skippedErrorCount: c.skippedErrorCount,
+              updatedTemplate: c.templateChanged
+            })
+        };
+      }),
+    [runCorpusBatchTierOp, showToast]
+  );
+
   const handleBatchInsertCorpusTier = useCallback(
     async (opts: {
       kind: TierKind;
       position: BatchInsertPosition;
       anchorTierIndex?: number;
       name?: string;
-    }) => {
-      flushActiveEdits();
-      const st0 = useEditorStore.getState();
-      const tab = st0.tabs.find((t) => t.id === st0.activeTabId);
-      if (!tab || tab.kind !== 'corpus' || !tab.corpus || !tab.corpus.activeItemId) return;
-      if (corpusBatchTierBusyRef.current) {
-        showToast('正在执行批量层级操作，请稍候…');
-        return;
-      }
-
-      const tabId = tab.id;
-      const corpus = tab.corpus;
-      const projectId = corpus.projectId;
-      const activeItemId = corpus.activeItemId;
-      const adapter = getCorpusAdapter(projectId);
-      if (!adapter) return;
-
-      const anchorTier =
-        typeof opts.anchorTierIndex === 'number' ? st0.tg.tiers[opts.anchorTierIndex] : undefined;
-      const resolvedName =
-        opts.name?.trim() || resolveDefaultBatchTierName(opts.kind, st0.tg.tiers.length);
-      const spec: BatchInsertTierSpec = {
-        kind: opts.kind,
-        name: resolvedName,
-        position: opts.position,
-        anchorTierName: anchorTier?.name,
-        anchorTierKind: anchorTier?.kind,
-        anchorTierIndex: opts.anchorTierIndex
-      };
-
-      corpusBatchTierBusyRef.current = true;
-      let insertedCount = 0;
-      let skippedErrorCount = 0;
-      const bridge = getPlatformBridge();
-      const skipRecovery = shouldSkipRecovery(corpus.rootKey);
-      const recoveryMetaCtx = {
-        projectName: corpus.projectName,
-        mode: adapter.mode ?? (corpus.writable ? 'tauri' : 'web-fallback'),
-        nativeDirPath: adapter.nativeDirPath
-      };
-
-      const activePreviewInsert = applyBatchInsertTierToTg(st0.tg, spec);
-      const prevTargetTierIdx = corpus.options.targetTierIndex;
-      const nextTargetTierIdx =
-        activePreviewInsert.insertedIndex <= prevTargetTierIdx
-          ? prevTargetTierIdx + 1
-          : prevTargetTierIdx;
-
-      const buildInsertMap = (prevLen: number, insIdx: number) => {
-        const m = new Map<number, number>();
-        for (let pi = 0; pi < prevLen; pi += 1) {
-          m.set(pi, pi < insIdx ? pi : pi + 1);
-        }
-        return m;
-      };
-
-      try {
-        if (nextTargetTierIdx !== prevTargetTierIdx) {
-          useEditorStore.getState().setCorpusOptions({ targetTierIndex: nextTargetTierIdx }, tabId);
-          corpusDraftManager.setProjectIndexDirty(projectId, true);
-        }
-
-        const resolveMetaOverrides = (
-          itemId: string,
-          existingDraft: CorpusItemDraft | null | undefined,
-          fallbackItem: CorpusItemRecord
-        ): { statusOverride?: CorpusItemStatus; noteOverride?: string } => {
-          const curTabForMeta = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          const liveItem = curTabForMeta?.corpus?.itemMap[itemId] ?? fallbackItem;
-          const diskBaseItem = corpusDiskItemsRef.current.get(projectId)?.[itemId];
-          const candidateStatus = existingDraft?.statusOverride ?? liveItem.status;
-          const statusOverride =
-            existingDraft?.statusOverride !== undefined
-              ? existingDraft.statusOverride
-              : diskBaseItem && candidateStatus !== diskBaseItem.status
-                ? candidateStatus
-                : undefined;
-          const candidateNote = existingDraft?.noteOverride ?? liveItem.note;
-          const noteOverride =
-            existingDraft?.noteOverride !== undefined
-              ? existingDraft.noteOverride
-              : diskBaseItem && candidateNote !== diskBaseItem.note
-                ? candidateNote
-                : undefined;
-          return { statusOverride, noteOverride };
+    }) =>
+      runCorpusBatchTierOp((st0, corpus) => {
+        const anchorTier =
+          typeof opts.anchorTierIndex === 'number' ? st0.tg.tiers[opts.anchorTierIndex] : undefined;
+        const resolvedName =
+          opts.name?.trim() || resolveDefaultBatchTierName(opts.kind, st0.tg.tiers.length);
+        const spec: BatchInsertTierSpec = {
+          kind: opts.kind,
+          name: resolvedName,
+          position: opts.position,
+          anchorTierName: anchorTier?.name,
+          anchorTierKind: anchorTier?.kind,
+          anchorTierIndex: opts.anchorTierIndex
         };
 
-        // 在第 1 个 await 之前先同步处理当前激活词条，严防异步中途切走标签页后误调 commitTgMutation
-        const activeRecord = activeItemId ? corpus.itemMap[activeItemId] : undefined;
-        if (activeRecord) {
-          if (activeRecord.missing || activeRecord.parseError) {
-            skippedErrorCount += 1;
-          } else {
-            const curSt = useEditorStore.getState();
-            if (curSt.activeTabId === tabId) {
-              const res = applyBatchInsertTierToTg(curSt.tg, spec);
-              const activeMap = buildInsertMap(curSt.tg.tiers.length, res.insertedIndex);
-              const nextCount = curSt.tg.tiers.length + 1;
-              const nextHidden = curSt.hiddenTierIndices
-                .map((i) => (i >= res.insertedIndex ? i + 1 : i))
-                .filter((i) => i >= 0 && i < nextCount);
-              const ok = curSt.commitTgMutation(
-                (draft, ctx) => {
-                  const xmin = Number.isFinite(draft.xmin) ? draft.xmin : 0;
-                  const xmax =
-                    Number.isFinite(draft.xmax) && draft.xmax > xmin ? draft.xmax : xmin + 1;
-                  draft.tiers.splice(
-                    res.insertedIndex,
-                    0,
-                    spec.kind === 'intervalTier'
-                      ? {
-                          kind: 'intervalTier',
-                          name: res.tierName,
-                          xmin,
-                          xmax,
-                          intervals: [{ xmin, xmax, text: '' }],
-                          points: []
-                        }
-                      : {
-                          kind: 'textTier',
-                          name: res.tierName,
-                          xmin,
-                          xmax,
-                          intervals: [],
-                          points: []
-                        }
-                  );
-                  ctx.setNextHiddenTiers(nextHidden);
-                  ctx.setNextSelection({ kind: 'tier', tierIndex: res.insertedIndex });
-                },
-                { kind: 'tier', tierIndex: res.insertedIndex },
-                {
-                  type: 'insert-tier',
-                  title: spec.kind === 'intervalTier' ? '批量新增区间层' : '批量新增点层',
-                  detail: `${formatQuote(res.tierName)} · 词库批量操作`,
-                  icon: spec.kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
-                  tierName: res.tierName
-                },
-                (prevStyle, prevTg, nextTg) =>
-                  propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
-              );
-              if (ok) {
-                stageCorpusItem(tabId, { forceStage: true, flushRecoveryNow: true });
-                insertedCount += 1;
-              }
-            }
-          }
-        }
+        const activePreviewInsert = applyBatchInsertTierToTg(st0.tg, spec);
+        const prevTargetTierIdx = corpus.options.targetTierIndex;
+        const nextTargetTierIdx =
+          activePreviewInsert.insertedIndex <= prevTargetTierIdx
+            ? prevTargetTierIdx + 1
+            : prevTargetTierIdx;
+        const activeItemId = corpus.activeItemId;
 
-        const remappedInactiveStyles: Record<string, CorpusItemStyleOverrides | undefined> = {};
-        let inactiveStyleTouched = false;
-
-        for (const item of corpus.items) {
-          if (item.id === activeItemId) continue;
-
-          const liveTabBefore = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabBefore ||
-            liveTabBefore.kind !== 'corpus' ||
-            liveTabBefore.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-
-          if (item.missing || item.parseError) {
-            skippedErrorCount += 1;
-            continue;
-          }
-
-          const curCorpusForStyle = liveTabBefore.corpus;
-          const prevItemOverride = curCorpusForStyle.itemStyles?.[item.id];
-
-          const existingDraft = corpusDraftManager.getDraft(projectId, item.id);
-          if (existingDraft) {
-            const prevDraftTg = existingDraft.tg;
-            const res = applyBatchInsertTierToTg(prevDraftTg, spec);
-            if (prevItemOverride) {
-              const itemMap = buildInsertMap(prevDraftTg.tiers.length, res.insertedIndex);
-              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                curCorpusForStyle.sharedStyle,
-                prevItemOverride,
-                prevDraftTg,
-                res.tg,
-                itemMap
-              );
-              inactiveStyleTouched = true;
-            }
-            const itemTargetIdx =
-              res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
-            const now = Date.now();
-            const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
-            const metaOv = resolveMetaOverrides(item.id, existingDraft, item);
-            const nextDraft: CorpusItemDraft = {
-              ...existingDraft,
+        return {
+          nextTargetTierIdx,
+          mutateActiveItem: (curSt) => {
+            const res = applyBatchInsertTierToTg(curSt.tg, spec);
+            const activeMap = buildInsertMap(curSt.tg.tiers.length, res.insertedIndex);
+            const nextCount = curSt.tg.tiers.length + 1;
+            const nextHidden = curSt.hiddenTierIndices
+              .map((i) => (i >= res.insertedIndex ? i + 1 : i))
+              .filter((i) => i >= 0 && i < nextCount);
+            const newTier = res.tg.tiers[res.insertedIndex];
+            const ok = curSt.commitTgMutation(
+              (draft, ctx) => {
+                draft.tiers.splice(res.insertedIndex, 0, newTier);
+                ctx.setNextHiddenTiers(nextHidden);
+                ctx.setNextSelection({ kind: 'tier', tierIndex: res.insertedIndex });
+              },
+              { kind: 'tier', tierIndex: res.insertedIndex },
+              {
+                type: 'insert-tier',
+                title: spec.kind === 'intervalTier' ? '批量新增区间层' : '批量新增点层',
+                detail: `${formatQuote(res.tierName)} · 词库批量操作`,
+                icon: spec.kind === 'intervalTier' ? 'addIntervalTier' : 'addPointTier',
+                tierName: res.tierName
+              },
+              (prevStyle, prevTg, nextTg) =>
+                propagateStylesOnTierChange(prevStyle, prevTg, nextTg, activeMap)
+            );
+            return { status: ok ? 'committed' : 'noop' };
+          },
+          applyToTg: (tg) => {
+            const res = applyBatchInsertTierToTg(tg, spec);
+            return {
+              status: 'applied',
               tg: res.tg,
-              ipaPreview: nextPreview,
-              statusOverride: metaOv.statusOverride,
-              noteOverride: metaOv.noteOverride,
-              updatedAt: now
+              indexMap: buildInsertMap(tg.tiers.length, res.insertedIndex),
+              previewTargetIdx:
+                res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx
             };
-            corpusDraftManager.setDraft(projectId, nextDraft);
-            useEditorStore.getState().clearCorpusEntryHistory(item.id, tabId);
-            useEditorStore.getState().updateCorpusItemMeta(item.id, { ipaPreview: nextPreview }, tabId);
-            if (!skipRecovery) {
-              void saveItemDraftRecovery(
-                {
-                  projectKey: corpus.rootKey,
-                  itemId: nextDraft.itemId,
-                  tgRelPath: nextDraft.tgRelPath,
-                  tg: nextDraft.tg,
-                  format: nextDraft.format,
-                  baseFingerprint: nextDraft.baseFingerprint,
-                  hadDiskTextGrid: nextDraft.hadDiskTextGrid,
-                  ipaPreview: nextDraft.ipaPreview,
-                  statusOverride: nextDraft.statusOverride,
-                  noteOverride: nextDraft.noteOverride,
-                  updatedAt: nextDraft.updatedAt
-                },
-                recoveryMetaCtx
-              );
-            }
-            insertedCount += 1;
-            continue;
-          }
-
-          let diskStat = { exists: false, size: 0, modifiedMs: 0 };
-          try {
-            diskStat = await adapter.statFile(item.tgRelPath);
-          } catch {
-            diskStat = { exists: false, size: 0, modifiedMs: 0 };
-          }
-          let tgBytes: Uint8Array | null = null;
-          try {
-            tgBytes = await adapter.readFileIfExists(item.tgRelPath);
-          } catch {
-            skippedErrorCount += 1;
-            continue;
-          }
-          const liveTabMid = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabMid ||
-            liveTabMid.kind !== 'corpus' ||
-            liveTabMid.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-          if (!tgBytes || tgBytes.length === 0) {
-            if (prevItemOverride) {
-              const tplLen = (liveTabMid.corpus.tierTemplate ?? corpus.tierTemplate).length;
-              remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-                liveTabMid.corpus.sharedStyle,
-                prevItemOverride,
-                null,
-                null,
-                buildInsertMap(tplLen, Math.min(tplLen, activePreviewInsert.insertedIndex))
-              );
-              inactiveStyleTouched = true;
-            }
-            continue;
-          }
-
-          let parsedTg: TextGrid | null = null;
-          let parsedFormat: TextGridFormat = corpus.defaultSaveFormat || 'longText';
-          try {
-            const outcome = await bridge.parsePraatFileWithRecovery(tgBytes, item.tgRelPath, {
-              allowRecovery: true,
-              includeSnippets: false
-            });
-            const foundTg = outcome.document.items.find(
-              (it): it is Extract<CollectionItem, { type: 'TextGrid' }> => it.type === 'TextGrid'
-            );
-            if (!foundTg || hasLossyOrEncodingRisk(outcome)) {
-              skippedErrorCount += 1;
-              continue;
-            }
-            parsedTg = foundTg;
-            parsedFormat = inferTextGridFormat(outcome.document.sourceFormat);
-          } catch {
-            skippedErrorCount += 1;
-            continue;
-          }
-
-          const liveTabAfterParse = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-          if (
-            !liveTabAfterParse ||
-            liveTabAfterParse.kind !== 'corpus' ||
-            liveTabAfterParse.corpus?.projectId !== projectId
-          ) {
-            return;
-          }
-
-          const baseFp: CorpusFileFingerprint | null = diskStat.exists
-            ? { size: diskStat.size, modifiedMs: diskStat.modifiedMs }
-            : { size: tgBytes.byteLength, modifiedMs: 0 };
-          setItemBaseInfo(projectId, item.id, baseFp, true);
-
-          const res = applyBatchInsertTierToTg(parsedTg, spec);
-          if (prevItemOverride) {
-            const itemMap = buildInsertMap(parsedTg.tiers.length, res.insertedIndex);
-            remappedInactiveStyles[item.id] = remapInactiveCorpusItemStyleOnTierOp(
-              liveTabAfterParse.corpus.sharedStyle,
-              prevItemOverride,
-              parsedTg,
-              res.tg,
-              itemMap
-            );
-            inactiveStyleTouched = true;
-          }
-          const itemTargetIdx =
-            res.insertedIndex <= prevTargetTierIdx ? prevTargetTierIdx + 1 : prevTargetTierIdx;
-          const now = Date.now();
-          const nextPreview = extractIpaPreview(res.tg, itemTargetIdx);
-          const metaOv = resolveMetaOverrides(item.id, null, item);
-          const nextDraft: CorpusItemDraft = {
-            itemId: item.id,
-            tgRelPath: item.tgRelPath,
-            tg: res.tg,
-            format: parsedFormat,
-            baseFingerprint: baseFp,
-            hadDiskTextGrid: true,
-            ipaPreview: nextPreview,
-            ...(metaOv.statusOverride !== undefined ? { statusOverride: metaOv.statusOverride } : {}),
-            ...(metaOv.noteOverride !== undefined ? { noteOverride: metaOv.noteOverride } : {}),
-            updatedAt: now
-          };
-          corpusDraftManager.setDraft(projectId, nextDraft);
-          useEditorStore.getState().clearCorpusEntryHistory(item.id, tabId);
-          useEditorStore
-            .getState()
-            .updateCorpusItemMeta(item.id, { ipaPreview: nextPreview, hasTextGrid: true }, tabId);
-          if (!skipRecovery) {
-            void saveItemDraftRecovery(
-              {
-                projectKey: corpus.rootKey,
-                itemId: nextDraft.itemId,
-                tgRelPath: nextDraft.tgRelPath,
-                tg: nextDraft.tg,
-                format: nextDraft.format,
-                baseFingerprint: nextDraft.baseFingerprint,
-                hadDiskTextGrid: nextDraft.hadDiskTextGrid,
-                ipaPreview: nextDraft.ipaPreview,
-                statusOverride: nextDraft.statusOverride,
-                noteOverride: nextDraft.noteOverride,
-                updatedAt: nextDraft.updatedAt
-              },
-              recoveryMetaCtx
-            );
-          }
-          insertedCount += 1;
-        }
-
-        const finalTabCheck = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-        if (
-          !finalTabCheck ||
-          finalTabCheck.kind !== 'corpus' ||
-          finalTabCheck.corpus?.projectId !== projectId
-        ) {
-          return;
-        }
-
-        if (inactiveStyleTouched) {
-          const curTabAfter = finalTabCheck;
-          if (curTabAfter?.corpus) {
-            const mergedItemStyles: Record<string, CorpusItemStyleOverrides> = {
-              ...(curTabAfter.corpus.itemStyles ?? {})
-            };
-            for (const [id, nextOv] of Object.entries(remappedInactiveStyles)) {
-              if (nextOv) mergedItemStyles[id] = nextOv;
-              else delete mergedItemStyles[id];
-            }
-            useEditorStore.getState().setCorpusStyleData(
-              {
-                itemStyles: Object.keys(mergedItemStyles).length > 0 ? mergedItemStyles : undefined
-              },
-              tabId
-            );
-          }
-        }
-
-        const latestTab = useEditorStore.getState().tabs.find((t) => t.id === tabId);
-        const latestTemplate = latestTab?.corpus?.tierTemplate ?? corpus.tierTemplate;
-        const nextTemplate = applyBatchInsertTierToTemplate(latestTemplate, spec, resolvedName);
-        useEditorStore.getState().setCorpusSaveState({ tierTemplate: nextTemplate }, tabId);
-        corpusDraftManager.setProjectIndexDirty(projectId, true);
-        syncCorpusUnsavedToStore(tabId);
-        if (!skipRecovery) {
-          void persistRecoveryForProjectMeta(tabId);
-        }
-
-        const hasUnannotated = corpus.items.some((it) => !it.missing && !it.hasTextGrid && it.id !== activeItemId);
-        const fb = formatBatchInsertTierToast({
-          tierName: resolvedName,
-          kind: spec.kind,
-          insertedCount,
-          skippedErrorCount,
-          updatedTemplate: hasUnannotated
-        });
-        showToast(fb.message, fb.isError);
-      } finally {
-        corpusBatchTierBusyRef.current = false;
-      }
-    },
-    [flushActiveEdits, persistRecoveryForProjectMeta, setItemBaseInfo, showToast, stageCorpusItem, syncCorpusUnsavedToStore]
+          },
+          buildEmptyDiskStyleMap: (tplLen) =>
+            buildInsertMap(tplLen, Math.min(tplLen, activePreviewInsert.insertedIndex)),
+          updateTemplate: (latestTemplate) => ({
+            template: applyBatchInsertTierToTemplate(latestTemplate, spec, resolvedName),
+            changed: true
+          }),
+          formatToast: ({ affectedCount, skippedErrorCount }) =>
+            formatBatchInsertTierToast({
+              tierName: resolvedName,
+              kind: spec.kind,
+              insertedCount: affectedCount,
+              skippedErrorCount,
+              updatedTemplate: corpus.items.some(
+                (it) => !it.missing && !it.hasTextGrid && it.id !== activeItemId
+              )
+            })
+        };
+      }),
+    [runCorpusBatchTierOp]
   );
 
   const handleCorpusRevealItem = useCallback(
