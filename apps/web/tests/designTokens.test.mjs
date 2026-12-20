@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const WEB_ROOT = path.resolve(__dirname, '..');
 const STYLES_DIR = path.resolve(__dirname, '../src/styles');
+const BUILTIN_PLUGINS_DIR = path.resolve(__dirname, '../src/plugins/builtin');
 
 // Runtime CSS custom properties injected dynamically via inline styles or @tgrid/icons.
 const RUNTIME_CUSTOM_PROPERTIES = new Set([
@@ -16,6 +18,7 @@ const RUNTIME_CUSTOM_PROPERTIES = new Set([
   '--rw-pct',
   '--sp-range-pct',
   '--tg-range-pct',
+  '--psl-pct',
   '--tgi-stroke',
   '--tgi-stroke-muted',
   '--tgi-stroke-hover',
@@ -36,6 +39,33 @@ function listStylesheets() {
     .sort();
 }
 
+function walkCssFiles(dir) {
+  const out = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkCssFiles(full));
+    } else if (entry.name.endsWith('.css')) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function listAllStylesheetEntries() {
+  const coreEntries = listStylesheets().map((f) => ({
+    label: f,
+    fullPath: path.join(STYLES_DIR, f),
+    isTokens: f === 'tokens.css',
+  }));
+  const pluginEntries = walkCssFiles(BUILTIN_PLUGINS_DIR).map((fullPath) => ({
+    label: path.relative(WEB_ROOT, fullPath),
+    fullPath,
+    isTokens: false,
+  }));
+  return [...coreEntries, ...pluginEntries];
+}
+
 function parseRootTokens(tokensCss) {
   const clean = stripCssComments(tokensCss);
   const rootMatch = clean.match(/:root\s*\{([\s\S]*?)\}/);
@@ -47,10 +77,10 @@ function parseRootTokens(tokensCss) {
   return map;
 }
 
-function collectAllDefinedCustomProps(files) {
+function collectAllDefinedCustomProps(entries) {
   const defined = new Set();
-  for (const file of files) {
-    const clean = stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8'));
+  for (const entry of entries) {
+    const clean = stripCssComments(fs.readFileSync(entry.fullPath, 'utf8'));
     for (const m of clean.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
       defined.add(m[1]);
     }
@@ -157,18 +187,22 @@ test('tokens.css defines complete semantic color, z-index, typography, and 4px s
   assert.match(selectionBlock, /color\s*:\s*var\(--bg-bar\)/);
 });
 
-test('all 13 application stylesheets have zero hardcoded hex/rgb/rgba/hsl color literals', () => {
-  const files = listStylesheets().filter((f) => f !== 'tokens.css');
-  assert.equal(files.length, 13, 'Expected 13 application stylesheets alongside tokens.css');
+test('all 13 application stylesheets and built-in plugin stylesheets have zero hardcoded hex/rgb/rgba/hsl color literals', () => {
+  const coreFiles = listStylesheets().filter((f) => f !== 'tokens.css');
+  assert.equal(coreFiles.length, 13, 'Expected 13 application stylesheets alongside tokens.css');
 
+  const pluginCss = walkCssFiles(BUILTIN_PLUGINS_DIR);
+  assert.ok(pluginCss.length >= 3, 'Expected built-in plugin stylesheets under src/plugins/builtin');
+
+  const entries = listAllStylesheetEntries().filter((e) => !e.isTokens);
   const violations = [];
-  for (const file of files) {
-    const clean = stripDataUrls(stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8')));
+  for (const entry of entries) {
+    const clean = stripDataUrls(stripCssComments(fs.readFileSync(entry.fullPath, 'utf8')));
     for (const m of clean.matchAll(/#[0-9a-fA-F]{3,8}\b/g)) {
-      violations.push(`${file}: hardcoded hex "${m[0]}"`);
+      violations.push(`${entry.label}: hardcoded hex "${m[0]}"`);
     }
     for (const m of clean.matchAll(/\b(?:rgba?|hsla?)\([^)]+\)/g)) {
-      violations.push(`${file}: hardcoded color function "${m[0]}"`);
+      violations.push(`${entry.label}: hardcoded color function "${m[0]}"`);
     }
   }
 
@@ -176,20 +210,20 @@ test('all 13 application stylesheets have zero hardcoded hex/rgb/rgba/hsl color 
 });
 
 test('all stylesheets reference only defined CSS custom properties and zero color fallbacks', () => {
-  const files = listStylesheets();
-  const defined = collectAllDefinedCustomProps(files);
+  const entries = listAllStylesheetEntries();
+  const defined = collectAllDefinedCustomProps(entries);
   const violations = [];
 
-  for (const file of files) {
-    const clean = stripDataUrls(stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8')));
+  for (const entry of entries) {
+    const clean = stripDataUrls(stripCssComments(fs.readFileSync(entry.fullPath, 'utf8')));
     for (const m of clean.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)(?:\s*,\s*([^)]+))?\)/g)) {
       const varName = m[1];
       const fallback = m[2]?.trim();
       if (!defined.has(varName) && !RUNTIME_CUSTOM_PROPERTIES.has(varName)) {
-        violations.push(`${file}: undefined CSS variable "${varName}"`);
+        violations.push(`${entry.label}: undefined CSS variable "${varName}"`);
       }
       if (fallback && /#[0-9a-fA-F]{3,8}|\b(?:rgba?|hsla?)\(/.test(fallback)) {
-        violations.push(`${file}: hardcoded color fallback in var(${varName}, ${fallback})`);
+        violations.push(`${entry.label}: hardcoded color fallback in var(${varName}, ${fallback})`);
       }
     }
   }
@@ -198,15 +232,15 @@ test('all stylesheets reference only defined CSS custom properties and zero colo
 });
 
 test('all z-index declarations use var(--z-*) tokens with no 2600 collision and no raw 9999', () => {
-  const files = listStylesheets().filter((f) => f !== 'tokens.css');
+  const entries = listAllStylesheetEntries().filter((e) => !e.isTokens);
   const violations = [];
 
-  for (const file of files) {
-    const clean = stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8'));
+  for (const entry of entries) {
+    const clean = stripCssComments(fs.readFileSync(entry.fullPath, 'utf8'));
     for (const m of clean.matchAll(/\bz-index\s*:\s*([^;{}]+);/g)) {
       const val = m[1].trim();
       if (!/^var\(--z-[a-z0-9-]+\)(\s*!important)?$/.test(val)) {
-        violations.push(`${file}: non-tokenized z-index "${val}"`);
+        violations.push(`${entry.label}: non-tokenized z-index "${val}"`);
       }
     }
   }
@@ -240,18 +274,18 @@ test('all z-index declarations use var(--z-*) tokens with no 2600 collision and 
 });
 
 test('all font-size declarations use tokenized --text-* values with zero sub-pixel sizes', () => {
-  const files = listStylesheets();
+  const entries = listAllStylesheetEntries();
   const violations = [];
 
-  for (const file of files) {
-    const clean = stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8'));
+  for (const entry of entries) {
+    const clean = stripCssComments(fs.readFileSync(entry.fullPath, 'utf8'));
     for (const m of clean.matchAll(/\bfont-size\s*:\s*([^;{}]+);/g)) {
       const val = m[1].trim();
       if (!/^var\(--text-[a-z0-9-]+\)(\s*!important)?$/.test(val)) {
-        violations.push(`${file}: non-tokenized font-size "${val}"`);
+        violations.push(`${entry.label}: non-tokenized font-size "${val}"`);
       }
       if (/\d+\.\d+px/.test(val)) {
-        violations.push(`${file}: sub-pixel font-size "${val}"`);
+        violations.push(`${entry.label}: sub-pixel font-size "${val}"`);
       }
     }
   }
@@ -259,21 +293,21 @@ test('all font-size declarations use tokenized --text-* values with zero sub-pix
   assert.deepEqual(violations, [], `Found font-size violations:\n${violations.slice(0, 20).join('\n')}`);
 });
 
-test('spacing declarations across the 12 stylesheets use shared 4px spacing tokens with zero positive raw px literals', () => {
-  const files = listStylesheets().filter((f) => f !== 'tokens.css');
+test('spacing declarations across application and built-in plugin stylesheets use shared 4px spacing tokens with zero positive raw px literals', () => {
+  const entries = listAllStylesheetEntries().filter((e) => !e.isTokens);
   const violations = [];
   const spacingRe =
     /(?<![a-zA-Z0-9_-])(padding(?:-(?:top|right|bottom|left))?|margin(?:-(?:top|right|bottom|left))?|gap|row-gap|column-gap)\s*:\s*([^;{}]+);/g;
 
-  for (const file of files) {
-    const clean = stripCssComments(fs.readFileSync(path.join(STYLES_DIR, file), 'utf8'));
+  for (const entry of entries) {
+    const clean = stripCssComments(fs.readFileSync(entry.fullPath, 'utf8'));
     for (const m of clean.matchAll(spacingRe)) {
       const prop = m[1];
       const val = m[2].trim();
       for (const pm of val.matchAll(/(?<![a-zA-Z0-9_-])(-?\d+(?:\.\d+)?)px\b/g)) {
         const px = Number(pm[1]);
         if (px > 0) {
-          violations.push(`${file}: ${prop}: ${val}`);
+          violations.push(`${entry.label}: ${prop}: ${val}`);
           break;
         }
       }

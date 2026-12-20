@@ -1421,6 +1421,12 @@
   height: 22px;
   background: var(--bg-sheet);
 }
+
+.plugin-panel-fallback {
+  padding: var(--space-4) var(--space-3);
+  font-size: var(--text-base);
+  color: var(--ink-muted);
+}
 }
 
 @layer states {

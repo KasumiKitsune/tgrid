@@ -8,6 +8,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
 const STYLES_DIR = path.join(WEB_ROOT, 'src', 'styles');
 const COMPONENTS_DIR = path.join(WEB_ROOT, 'src', 'components');
+const APP_TSX = path.join(WEB_ROOT, 'src', 'App.tsx');
+const BUILTIN_PLUGINS_DIR = path.join(WEB_ROOT, 'src', 'plugins', 'builtin');
 
 function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '));
@@ -81,8 +83,8 @@ function extractInlineStyleObjects(source) {
   while ((match = re.exec(source)) !== null) {
     const startIdx = match.index;
     const line = source.slice(0, startIdx).split('\n').length;
-    // Start at the inner `{` of `style={{`
-    const innerStart = source.indexOf('{', match.index + 6) + 1;
+    // Start immediately after the inner `{` of `style={{`
+    const innerStart = match.index + match[0].length;
     let depth = 1;
     let i = innerStart;
     let inSingle = false;
@@ -169,6 +171,60 @@ const RUNTIME_GEOMETRY_COMPANION_PROPS = new Set([
   'willChange'
 ]);
 
+function findInlineStyleViolations(source, rel) {
+  const violations = [];
+  const styleObjects = extractInlineStyleObjects(source);
+
+  for (const { line, body } of styleObjects) {
+    const entries = splitObjectEntries(body);
+    if (entries.length === 0) continue;
+
+    let hasDynamicProp = false;
+    const staticProps = [];
+
+    for (const entry of entries) {
+      if (entry.startsWith('...')) {
+        hasDynamicProp = true;
+        continue;
+      }
+      const colonIdx = entry.indexOf(':');
+      if (colonIdx === -1) {
+        // Shorthand property like `{ width, height }` -> dynamic runtime variable
+        hasDynamicProp = true;
+        continue;
+      }
+      const rawKey = entry.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
+      const rawVal = entry.slice(colonIdx + 1).trim();
+
+      // CSS custom properties (e.g. '--sidebar-w': ...) are always allowed
+      if (rawKey.startsWith('--')) {
+        hasDynamicProp = true;
+        continue;
+      }
+
+      if (STATIC_LITERAL_VALUE_RE.test(rawVal)) {
+        staticProps.push({ key: rawKey, val: rawVal });
+      } else {
+        hasDynamicProp = true;
+      }
+    }
+
+    if (staticProps.length === 0) continue;
+
+    // Allow companion layout hints ONLY when paired with dynamic runtime geometry on the same element
+    const disallowedStatic = staticProps.filter(
+      (p) => !(hasDynamicProp && RUNTIME_GEOMETRY_COMPANION_PROPS.has(p.key))
+    );
+
+    if (disallowedStatic.length > 0) {
+      const summary = disallowedStatic.map((p) => `${p.key}: ${p.val}`).join(', ');
+      violations.push(`${rel}:${line} -> { ${summary} }`);
+    }
+  }
+
+  return violations;
+}
+
 test('tokens.css declares explicit CSS cascade layers and unscoped border-radius reset without !important', () => {
   const tokensCss = fs.readFileSync(path.join(STYLES_DIR, 'tokens.css'), 'utf8');
   const cleaned = stripCssComments(tokensCss);
@@ -211,8 +267,11 @@ test('editor.css scopes bare button and input defaults in @layer base with :wher
   );
 });
 
-test('all apps/web/src/styles/*.css files have zero non-reduced-motion !important declarations', () => {
-  const cssFiles = walkFiles(STYLES_DIR, '.css');
+test('all apps/web/src/styles/*.css and built-in plugin CSS files have zero non-reduced-motion !important declarations', () => {
+  const cssFiles = [
+    ...walkFiles(STYLES_DIR, '.css'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.css'),
+  ];
   const violations = [];
 
   for (const file of cssFiles) {
@@ -233,8 +292,11 @@ test('all apps/web/src/styles/*.css files have zero non-reduced-motion !importan
   );
 });
 
-test('all apps/web/src/styles/*.css files have zero dead non-zero border-radius declarations', () => {
-  const cssFiles = walkFiles(STYLES_DIR, '.css');
+test('all apps/web/src/styles/*.css and built-in plugin CSS files have zero dead non-zero border-radius declarations', () => {
+  const cssFiles = [
+    ...walkFiles(STYLES_DIR, '.css'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.css'),
+  ];
   const violations = [];
 
   for (const file of cssFiles) {
@@ -259,66 +321,154 @@ test('all apps/web/src/styles/*.css files have zero dead non-zero border-radius 
   );
 });
 
-test('apps/web/src/components/**/*.tsx has zero static or mixed visual inline style props', () => {
-  const tsxFiles = walkFiles(COMPONENTS_DIR, '.tsx');
+test('all built-in plugin stylesheets wrap rules in @layer components / @layer states with zero unlayered top-level rules', () => {
+  const cssFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.css');
+  assert.ok(cssFiles.length >= 3, 'Expected built-in plugin stylesheets under src/plugins/builtin');
   const violations = [];
 
-  for (const file of tsxFiles) {
+  for (const file of cssFiles) {
     const rel = path.relative(WEB_ROOT, file);
-    const src = fs.readFileSync(file, 'utf8');
-    const styleObjects = extractInlineStyleObjects(src);
+    const cleaned = stripCssComments(fs.readFileSync(file, 'utf8'));
 
-    for (const { line, body } of styleObjects) {
-      const entries = splitObjectEntries(body);
-      if (entries.length === 0) continue;
+    if (!/@layer\s+components\s*\{/.test(cleaned)) {
+      violations.push(`${rel}: missing @layer components block`);
+    }
 
-      let hasDynamicProp = false;
-      const staticProps = [];
-
-      for (const entry of entries) {
-        if (entry.startsWith('...')) {
-          hasDynamicProp = true;
-          continue;
-        }
-        const colonIdx = entry.indexOf(':');
-        if (colonIdx === -1) {
-          // Shorthand property like `{ width, height }` -> dynamic runtime variable
-          hasDynamicProp = true;
-          continue;
-        }
-        const rawKey = entry.slice(0, colonIdx).trim().replace(/^['"]|['"]$/g, '');
-        const rawVal = entry.slice(colonIdx + 1).trim();
-
-        // CSS custom properties (e.g. '--sidebar-w': ...) are always allowed
-        if (rawKey.startsWith('--')) {
-          hasDynamicProp = true;
-          continue;
-        }
-
-        if (STATIC_LITERAL_VALUE_RE.test(rawVal)) {
-          staticProps.push({ key: rawKey, val: rawVal });
-        } else {
-          hasDynamicProp = true;
-        }
+    let depth = 0;
+    let buf = '';
+    let line = 1;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (ch === '\n') {
+        line++;
+        buf += ' ';
+        continue;
       }
-
-      if (staticProps.length === 0) continue;
-
-      // Allow companion layout hints ONLY when paired with dynamic runtime geometry on the same element
-      const disallowedStatic = staticProps.filter(
-        (p) => !(hasDynamicProp && RUNTIME_GEOMETRY_COMPANION_PROPS.has(p.key))
-      );
-
-      if (disallowedStatic.length > 0) {
-        const summary = disallowedStatic.map((p) => `${p.key}: ${p.val}`).join(', ');
-        violations.push(`${rel}:${line} -> { ${summary} }`);
+      if (ch === '{') {
+        if (depth === 0) {
+          const header = buf.trim();
+          if (header && !/^@layer\s+(?:reset|base|components|states|utilities)\b/.test(header)) {
+            violations.push(`${rel}:${line} -> unlayered top-level rule "${header.slice(0, 60)}"`);
+          }
+        }
+        depth++;
+        buf = '';
+        continue;
       }
+      if (ch === '}') {
+        depth--;
+        buf = '';
+        continue;
+      }
+      if (depth === 0) {
+        buf += ch;
+      }
+    }
+    if (depth !== 0) {
+      violations.push(`${rel}: unbalanced CSS braces (depth=${depth})`);
     }
   }
 
   assert.deepEqual(
     violations,
     [],
+    `Found unlayered or malformed built-in plugin CSS:\n${violations.join('\n')}`
+  );
+});
+
+test('extractInlineStyleObjects and inline style audit detect static and mixed violations while allowing dynamic styles', () => {
+  const syntheticTsx = [
+    'const A = () => <div style={{ display: \'none\' }} />;',
+    'const B = () => <a style={{ width: \'auto\', padding: \'0 6px\', textDecoration: \'none\' }} />;',
+    'const C = () => <input style={{ \'--tg-range-fill\': \'var(--accent-blue)\', zIndex: 1 } as React.CSSProperties} />;',
+    'const D = ({ w }: { w: number }) => <div style={{ width: `${w}px`, flexShrink: 0 }} />;',
+    'const E = ({ left }: { left: number }) => <span style={{ left, \'--x\': \'10px\' }} />;',
+    'const F = () => <div style={ { color: "red" } } />;'
+  ].join('\n');
+
+  const extracted = extractInlineStyleObjects(syntheticTsx);
+  assert.equal(extracted.length, 6);
+  assert.equal(extracted[0].body, "display: 'none'");
+  assert.equal(extracted[5].body, 'color: "red"');
+
+  const violations = findInlineStyleViolations(syntheticTsx, 'synthetic.tsx');
+  assert.deepEqual(violations, [
+    "synthetic.tsx:1 -> { display: 'none' }",
+    "synthetic.tsx:2 -> { width: 'auto', padding: '0 6px', textDecoration: 'none' }",
+    'synthetic.tsx:3 -> { zIndex: 1 }',
+    'synthetic.tsx:6 -> { color: "red" }'
+  ]);
+});
+
+test('apps/web/src/App.tsx, apps/web/src/components/**/*.tsx, and apps/web/src/plugins/builtin/**/*.tsx have zero static or mixed visual inline style props', () => {
+  const tsxFiles = [
+    APP_TSX,
+    ...walkFiles(COMPONENTS_DIR, '.tsx'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.tsx'),
+  ];
+  const violations = [];
+
+  for (const file of tsxFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    violations.push(...findInlineStyleViolations(src, rel));
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
     `Found static/mixed visual inline style props:\n${violations.join('\n')}`
+  );
+});
+
+test('apps/web/src/plugins/builtin/** has zero static JS style attributes, zero inline <style> tags, and zero undefined --ink-mute fallbacks', () => {
+  const jsFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.js');
+  const tsFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.ts');
+  const tsxFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.tsx');
+  const violations = [];
+
+  for (const file of jsFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    for (const m of src.matchAll(/\bstyle="([^"]*)"/g)) {
+      const val = m[1];
+      if (!val.includes('${')) {
+        const line = src.slice(0, m.index).split('\n').length;
+        violations.push(`${rel}:${line} -> static inline style="${val}"`);
+      }
+    }
+    for (const m of src.matchAll(/<style(?:\s[^>]*)?>/gi)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      const lineText = src.split('\n')[line - 1] || '';
+      if (!/^\s*(?:\/\*|\*|\/\/)/.test(lineText)) {
+        violations.push(`${rel}:${line} -> inline <style> tag in JS`);
+      }
+    }
+  }
+
+  for (const file of tsxFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    for (const m of src.matchAll(/<style(?:\s[^>]*)?>/gi)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${rel}:${line} -> inline <style> tag in TSX`);
+    }
+  }
+
+  for (const file of [...tsFiles, ...tsxFiles]) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    if (/--ink-mute\b|#64748b\b/i.test(src)) {
+      violations.push(`${rel}: references undefined --ink-mute or off-palette #64748b`);
+    }
+    if (file.endsWith('plugin.ts') && /\bstyle\s*:\s*\{/.test(src)) {
+      violations.push(`${rel}: contains inline style object in plugin.ts`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found built-in plugin inline style or <style> tag violations:\n${violations.join('\n')}`
   );
 });

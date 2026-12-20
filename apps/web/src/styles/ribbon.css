@@ -823,6 +823,9 @@
 }
 
 /* Ribbon width slider uses shared .tg-range from controls.css */
+.ribbon-width-slider-wrap .tg-range {
+  z-index: var(--z-raised);
+}
 
 /* Global Time Range Inputs (Tiers & Time Tab) */
 .ribbon-field {

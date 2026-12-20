@@ -3,6 +3,7 @@ import { CustomSelect, type CustomSelectOption } from '../../../components/Custo
 import { TGridIcon, UiIcon } from '../../../components/Icons';
 import { ToggleSwitch } from '../../../components/ToggleSwitch';
 import '../../../styles/vadPanel.css';
+import './mandarinPinyinIpa.css';
 import { usePluginStore } from '../../host';
 import type { PluginPanelProps } from '../../types';
 import {
@@ -611,14 +612,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
             </span>
           </div>
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'auto minmax(0, 1fr)',
-              alignItems: 'center',
-              gap: 8
-            }}
-          >
+          <div className="mp-target-row">
             <ToggleSwitch
               compact
               label="生成拼音层"
@@ -638,14 +632,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
             />
           </div>
 
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'auto minmax(0, 1fr)',
-              alignItems: 'center',
-              gap: 8
-            }}
-          >
+          <div className="mp-target-row">
             <ToggleSwitch
               compact
               label="生成 IPA 层"
@@ -699,7 +686,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
         <section className="vad-card">
           <div className="vad-card-head">
             <span className="vad-card-title">转写规范</span>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <div className="mp-card-head-actions">
               <span className="vad-badge is-teal">{formatPresetBadge(effectiveConfig.ipaPreset)}</span>
               <button
                 type="button"
@@ -770,30 +757,11 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
           </div>
 
           {/* 1-line live sample preview */}
-          <div
-            style={{
-              padding: '5px 7px',
-              background: 'var(--bg-bar)',
-              border: '1px solid var(--rule)',
-              borderLeft: '2px solid var(--vad-teal)',
-              fontSize: 11,
-              lineHeight: 1.45,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 2
-            }}
-          >
-            <span style={{ color: 'var(--ink-muted)', fontSize: 10.5 }}>
+          <div className="mp-sample-preview">
+            <span className="mp-sample-label">
               示例：{SAMPLE_SENTENCE}
             </span>
-            <span
-              style={{
-                fontFamily: 'var(--font-ipa)',
-                color: 'var(--ink)',
-                wordBreak: 'break-word',
-                userSelect: 'text'
-              }}
-            >
+            <span className="mp-sample-text">
               {effectiveConfig.generateIpa
                 ? samplePreview.ipa || '…'
                 : samplePreview.pinyin || '…'}
@@ -1028,7 +996,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
             />
           </div>
 
-          <div ref={dictAreaRef} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <div ref={dictAreaRef} className="mp-stack-tight">
             <span className="vad-mini-label">
               自定义词典覆写（每行 <code>词=pīn yīn</code>，空格分隔音节）
             </span>
@@ -1052,14 +1020,14 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
               }}
             />
             {customDictDiagnostics.errors.length > 0 && (
-              <div className="vad-warn-box" role="status" style={{ flexDirection: 'column', gap: 2 }}>
+              <div className="vad-warn-box mp-warn-col" role="status">
                 {customDictDiagnostics.errors.slice(0, 3).map((err) => (
-                  <span key={`${err.line}-${err.text}`} style={{ fontSize: 11 }}>
+                  <span key={`${err.line}-${err.text}`} className="mp-warn-line">
                     {err.message}
                   </span>
                 ))}
                 {customDictDiagnostics.errors.length > 3 && (
-                  <span style={{ fontSize: 10.5 }}>
+                  <span className="mp-warn-more">
                     另有 {customDictDiagnostics.errors.length - 3} 行格式有误，暂未生效
                   </span>
                 )}
@@ -1108,7 +1076,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                   <>
                     {/* Polyphone confirmation list */}
                     {polyphones.length > 0 && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div className="mp-stack-tight">
                         <div className="vad-seg-toolbar">
                           <span>多音字待确认 ({polyphones.length})</span>
                           {Object.keys(polyphoneOverrides).length > 0 && (
@@ -1137,30 +1105,13 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                               <div
                                 key={key}
                                 role="listitem"
-                                style={{
-                                  display: 'grid',
-                                  gridTemplateColumns: 'auto minmax(0, 1fr) minmax(78px, auto) auto',
-                                  alignItems: 'center',
-                                  gap: 5,
-                                  padding: '4px 6px',
-                                  borderBottom: '1px solid var(--rule)',
-                                  background: 'var(--bg-sheet)'
-                                }}
+                                className="mp-poly-row"
                               >
-                                <span
-                                  className="vad-badge is-teal"
-                                  style={{ fontWeight: 700 }}
-                                >
+                                <span className="vad-badge is-teal mp-poly-char">
                                   {cand.char}
                                 </span>
                                 <span
-                                  style={{
-                                    fontSize: 11,
-                                    color: 'var(--ink-muted)',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap'
-                                  }}
+                                  className="mp-poly-context"
                                   title={cand.context}
                                 >
                                   {cand.context}
@@ -1199,8 +1150,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                         {polyphones.length > MAX_POLYPHONE_ROWS && (
                           <button
                             type="button"
-                            className="vad-inline-btn"
-                            style={{ alignSelf: 'flex-start' }}
+                            className="vad-inline-btn mp-align-start"
                             onClick={() => setShowAllPolyphones((v) => !v)}
                           >
                             {showAllPolyphones ? '收起多音字列表' : `展开全部 (${polyphones.length})`}
@@ -1215,7 +1165,7 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                         <div className="vad-zero-title">当前范围内没有非空文本可预览。</div>
                       </div>
                     ) : (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div className="mp-stack-tight">
                         <div className="vad-seg-toolbar">
                           <span>
                             转写对照
@@ -1224,29 +1174,22 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                               : `（${previewRows.length} 条）`}
                           </span>
                           {effectiveConfig.alignMode === 'split-acoustic' && (
-                            <span style={{ color: 'var(--vad-teal-dark)' }}>
+                            <span className="mp-accent-note">
                               写入时声学对齐
                             </span>
                           )}
                         </div>
 
                         <div
-                          className="vad-seg-list"
+                          className="vad-seg-list mp-preview-list"
                           role="list"
                           aria-label="转写预览列表"
-                          style={{ maxHeight: 220 }}
                         >
                           {shownPreviewRows.map((row) => (
                             <div
                               key={`${row.intervalIndex}-${row.xmin}`}
                               role="listitem"
-                              className="vad-seg-row"
-                              style={{
-                                flexDirection: 'column',
-                                alignItems: 'stretch',
-                                gap: 2,
-                                padding: '5px 7px'
-                              }}
+                              className="vad-seg-row mp-preview-row"
                               title="点击定位到该区间"
                               onClick={() =>
                                 ctx.ui.jumpToTime(
@@ -1258,23 +1201,8 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                                 )
                               }
                             >
-                              <div
-                                style={{
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                  justifyContent: 'space-between',
-                                  gap: 6
-                                }}
-                              >
-                                <span
-                                  style={{
-                                    fontWeight: 600,
-                                    color: 'var(--ink)',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap'
-                                  }}
-                                >
+                              <div className="mp-preview-row-head">
+                                <span className="mp-preview-source">
                                   {row.sourceText}
                                 </span>
                                 <span className="vad-seg-dur">
@@ -1282,28 +1210,12 @@ export const MandarinPinyinIpaPanel: React.FC<PluginPanelProps> = ({ ctx }) => {
                                 </span>
                               </div>
                               {effectiveConfig.generatePinyin && row.pinyinText && (
-                                <div
-                                  style={{
-                                    fontFamily: 'var(--font-mono)',
-                                    fontSize: 10.5,
-                                    color: 'var(--ink-muted)',
-                                    wordBreak: 'break-word',
-                                    userSelect: 'text'
-                                  }}
-                                >
+                                <div className="mp-preview-pinyin">
                                   {row.pinyinText}
                                 </div>
                               )}
                               {effectiveConfig.generateIpa && row.ipaText && (
-                                <div
-                                  style={{
-                                    fontFamily: 'var(--font-ipa)',
-                                    fontSize: 11,
-                                    color: 'var(--vad-teal-dark)',
-                                    wordBreak: 'break-word',
-                                    userSelect: 'text'
-                                  }}
-                                >
+                                <div className="mp-preview-ipa">
                                   {row.ipaText}
                                 </div>
                               )}

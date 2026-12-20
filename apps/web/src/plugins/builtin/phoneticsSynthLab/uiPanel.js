@@ -1534,9 +1534,9 @@ export function mountSidebarPanel(el, ctx, ctrl) {
 
         <div
           id="psl-demo-voice"
+          class="psl-voice-grid"
           role="group"
           aria-label="人声音色"
-          style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;"
         >
           ${SUPPORTED_VOICES.map((v) => {
             const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
@@ -1552,8 +1552,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
             const active = s.voice === v;
             return `<button
               type="button"
-              class="psl-btn psl-btn-sm psl-btn-block ${active ? 'is-active' : ''}"
-              style="padding:0 5px;gap:3px;"
+              class="psl-btn psl-btn-sm psl-btn-block psl-voice-btn ${active ? 'is-active' : ''}"
               data-voice="${escapeHtml(v)}"
               aria-pressed="${active ? 'true' : 'false'}"
               title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
@@ -1651,7 +1650,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
         ${
           showPendingWrite
             ? `<div class="psl-notice is-warn">
-                <div class="psl-stack" style="flex:1;">
+                <div class="psl-stack is-grow">
                   <div>当前为只读视图，按 E 切换编辑模式后可一键写入参考标注层。</div>
                   <div>
                     <button type="button" class="psl-btn psl-btn-sm" id="psl-btn-retry-demo-tiers">
@@ -1930,7 +1929,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
           <div class="psl-hint" title="${escapeHtml(toleranceHintTitle)}">${escapeHtml(g.evaluationMode || '声学边界切分精测（时间轴对齐）')} · ${escapeHtml(toleranceHintText)}</div>
 
           <div class="psl-notice ${noticeTone}">
-            <div class="psl-stack" style="gap:4px;">
+            <div class="psl-stack is-tight">
               <span>${escapeHtml(g.summary)}</span>
               ${
                 g.topMistakeSummary
@@ -2177,7 +2176,7 @@ export function mountSidebarPanel(el, ctx, ctrl) {
               ${
                 showPendingQuizInit
                   ? `<div class="psl-notice is-warn">
-                      <div class="psl-stack" style="flex:1;">
+                      <div class="psl-stack is-grow">
                         <div>当前为只读视图，按 E 切换编辑模式后可补写练习层。</div>
                         <div>
                           <button type="button" class="psl-btn psl-btn-sm" id="psl-btn-retry-quiz-init">

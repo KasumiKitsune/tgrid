@@ -10972,17 +10972,7 @@ export function App() {
         )}
 
         <div className="workspace-center">
-          <div
-            id="stage-wrap"
-            style={{
-              position: 'relative',
-              flex: '1 1 auto',
-              minWidth: 0,
-              minHeight: 0,
-              display: 'flex',
-              overflow: 'hidden'
-            }}
-          >
+          <div id="stage-wrap">
             <ScoreStage
               ref={stageRef}
               audioBuffer={audioBuffer}
@@ -11650,7 +11640,7 @@ export function App() {
         type="file"
         accept=".TextGrid,.textgrid,.Collection,.collection,.IntervalTier,.TextTier,.txt,.svg,.tgstyle.json,audio/*,.wav,.mp3,.ogg,.flac,.m4a"
         multiple
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => {
           if (e.target.files?.length) void openFiles(e.target.files);
           e.target.value = '';
@@ -11660,7 +11650,7 @@ export function App() {
         ref={audioInputRef}
         type="file"
         accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a"
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => {
           if (e.target.files?.length) void openFiles(e.target.files);
           e.target.value = '';
@@ -11670,7 +11660,7 @@ export function App() {
         ref={corpusDirInputRef}
         type="file"
         multiple
-        style={{ display: 'none' }}
+        className="hidden-file-input"
         onChange={(e) => {
           if (e.target.files?.length) {
             const adapter = createWebFallbackCorpusAdapter(e.target.files);
