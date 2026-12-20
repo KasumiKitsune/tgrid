@@ -190,6 +190,75 @@ export interface RenderScoreExportContext {
   metadataFilename?: string;
 }
 
+export interface VisibleBandRange {
+  start: number;
+  end: number;
+}
+
+export interface BandSyncResult {
+  mountedBands: number[];
+  unmountedBands: number[];
+  mountedSpecImages: Map<number, Element>;
+}
+
+/** Default vertical overscan margin (in SVG coordinates) above and below the viewport. */
+export const DEFAULT_BAND_OVERSCAN_PX = 400;
+
+/**
+ * Computes the inclusive [start, end] band index window intersecting
+ * [viewTopY - overscanPx, viewBottomY + overscanPx] using binary search.
+ */
+export function computeVisibleBandRange(
+  bands: readonly BandLayout[],
+  viewTopY: number,
+  viewBottomY: number,
+  overscanPx: number = DEFAULT_BAND_OVERSCAN_PX
+): VisibleBandRange | null {
+  const n = bands.length;
+  if (n === 0) return null;
+
+  const safeOverscan = Number.isFinite(overscanPx) ? Math.max(0, overscanPx) : DEFAULT_BAND_OVERSCAN_PX;
+  const safeTop = Number.isFinite(viewTopY) ? viewTopY : 0;
+  const safeBot = Number.isFinite(viewBottomY) ? Math.max(safeTop, viewBottomY) : safeTop;
+  const minY = safeTop - safeOverscan;
+  const maxY = safeBot + safeOverscan;
+
+  const bandBottom = (b: BandLayout) => Math.max(b.tiersBottomY, b.linearY + b.linearH);
+
+  // First band whose bottom >= minY
+  let lo = 0;
+  let hi = n - 1;
+  let start = n;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bandBottom(bands[mid]) >= minY) {
+      start = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (start >= n) {
+    return { start: n - 1, end: n - 1 };
+  }
+
+  // Last band whose top <= maxY
+  lo = start;
+  hi = n - 1;
+  let end = start;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (bands[mid].linearY <= maxY) {
+      end = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  return { start, end };
+}
+
 export interface RenderScoreInput {
   tg: TextGrid;
   layout: ScoreLayout;
@@ -213,6 +282,8 @@ export interface RenderScoreInput {
   styleDoc?: StyleDocument | null;
   showStyleLegendPreview?: boolean;
   vadOverlay?: VadOverlayState | null;
+  /** Optional inclusive band index window for screen-mode viewport virtualization (ignored when exportCtx is set). */
+  visibleBandRange?: VisibleBandRange | null;
 }
 
 function isWhiteBgColor(color: string): boolean {
@@ -2423,247 +2494,217 @@ export function renderInteractiveOverlay(
   }
 }
 
-export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): void {
-  const { tg, layout, hasAudio, audioBuffer, audioOffset, analysis, maxFreq, mode, exportCtx } = input;
-  while (svg.firstChild) svg.removeChild(svg.firstChild);
+interface BandRenderContext {
+  tg: TextGrid;
+  layout: ScoreLayout;
+  hasAudio: boolean;
+  audioBuffer: AudioBuffer | null;
+  audioOffset: number;
+  analysis: AudioAnalysisSummary | null;
+  maxFreq: number;
+  f0RangeOverride?: F0RangeBounds | null;
+  mode: 'read' | 'edit';
+  exportCtx?: RenderScoreExportContext | null;
+  isExp: boolean;
+  sem: boolean;
+  pal: ScorePalette;
+  pfx: string;
+  patPrefix: string;
+  transparentBg: boolean;
+  hideMeta: boolean;
+  hideStretch: boolean;
+  fScale: number;
+  sScale: number;
+  fontFamily: string;
+  sansFont: string;
+  monoFont: string;
+  symbolFont: string;
+  f0ScaleMode: F0ScaleMode;
+  formantMaxBandwidthHz: number | undefined;
+  suppressPatternsForBwGray: boolean;
+  styleResolveOpts: ResolveStyleOptions;
+  effectiveStyleDoc: StyleDocument | null;
+  hasStyle: boolean;
+  reqZeroOffset: number;
+  overrideTickStrings: string[] | null;
+  medianPitchStep: number;
+  maxPitchGapSec: number;
+  richStyle: {
+    isExport: boolean;
+    fontFamily: string;
+    monoFontFamily: string;
+    symbolFontFamily: string;
+    palette: ScorePalette;
+    fontScale: number;
+  } | null;
+  sw: (v: number) => number;
+  fs: (v: number) => string;
+  safeId: (s: string) => string;
+  embeddedSpecDefs: Array<{ id: string; href: string; width: number; height: number }>;
+  screenSpecUrls?: Map<number, string>;
+  defs: Element;
+  graphicRoot: Element;
+}
 
-  const isExp = Boolean(exportCtx);
-  const sem = Boolean(exportCtx?.semanticGroups);
-  const rawStyleDoc = input.styleDoc ?? null;
+interface ScreenSvgScaffold {
+  defs: Element;
+  backdropRect: Element;
+  graphicRoot: Element;
+  styleLegendRoot: Element;
+  interactiveLayer: Element;
+  hoverGuideLayer: Element;
+  selectionOverlayLayer: Element;
+  nonBandDefsNodes: Element[];
+  mountedBands: Map<number, Element>;
+  bandClipPaths: Map<number, Element[]>;
+  bandSpecImages: Map<number, Element>;
+  lastRenderCtx: BandRenderContext | null;
+}
 
-  // Unify colorMode across palette, bwPrintMode, and explicit exportCtx.colorMode
-  const resolvedColorMode: ExportColorMode = !isExp
-    ? rawStyleDoc?.bwPrintMode
-      ? 'bw-pattern'
-      : 'color'
-    : exportCtx?.colorMode
-      ? exportCtx.colorMode
-      : exportCtx?.bwPrintMode === true
-        ? 'bw-pattern'
-        : exportCtx?.bwPrintMode === false
-          ? exportCtx.palette?.isBw
-            ? 'bw-gray'
-            : 'color'
-          : exportCtx?.palette?.isBw
-            ? rawStyleDoc?.bwPrintMode
-              ? 'bw-pattern'
-              : 'bw-gray'
-            : rawStyleDoc?.bwPrintMode
-              ? 'bw-pattern'
-              : 'color';
+const screenScaffoldMap = new WeakMap<SVGSVGElement, ScreenSvgScaffold>();
 
-  const pal: ScorePalette = isExp
-    ? resolvedColorMode === 'bw-gray' || resolvedColorMode === 'bw-pattern'
-      ? BW_PALETTE
-      : exportCtx?.palette || WARM_PALETTE
-    : WARM_PALETTE;
-  const pfx = isExp ? exportCtx?.idPrefix || '' : '';
-  const patPrefix = `${pfx}tg-pat`;
-  const transparentBg = Boolean(exportCtx?.transparentBg);
-  const hideMeta = Boolean(exportCtx?.hideMetaSymbols);
-  const hideStretch = Boolean(exportCtx?.hideStretchCues);
-  const fScale = exportCtx?.fontScale || 1;
-  const sScale = exportCtx?.strokeScale || 1;
-  const fontFamily = exportCtx?.fontFamily || IPA_FONT_STACK;
-  const sansFont = exportCtx?.sansFontFamily || SANS_FONT_STACK;
-  const monoFont = exportCtx?.monoFontFamily || MONO_FONT_STACK;
-  const symbolFont = exportCtx?.symbolFontFamily || SYMBOL_FONT_STACK;
-  const f0ScaleMode: F0ScaleMode = exportCtx?.f0ScaleMode ?? input.f0ScaleMode ?? 'hz';
-  const formantMaxBandwidthHz =
-    exportCtx?.formantMaxBandwidthHz !== undefined &&
-    Number.isFinite(exportCtx.formantMaxBandwidthHz) &&
-    exportCtx.formantMaxBandwidthHz > 0
-      ? exportCtx.formantMaxBandwidthHz
-      : undefined;
+function clearElementChildren(el: Element): void {
+  while (el.firstChild) el.removeChild(el.firstChild);
+}
 
-  const suppressPatternsForBwGray = isExp && resolvedColorMode === 'bw-gray';
-  const styleResolveOpts: ResolveStyleOptions = {
-    colorMode: resolvedColorMode,
-    bwNoPattern: suppressPatternsForBwGray,
-    transparentBg
-  };
-  const effectiveStyleDoc: StyleDocument | null = rawStyleDoc
-    ? isExp && (resolvedColorMode === 'bw-pattern') !== rawStyleDoc.bwPrintMode
-      ? { ...rawStyleDoc, bwPrintMode: resolvedColorMode === 'bw-pattern' }
-      : rawStyleDoc
-    : null;
-  const hasStyle = Boolean(effectiveStyleDoc && hasAnyCustomStyle(effectiveStyleDoc));
+function hasDirectChild(parent: Element, child: Element): boolean {
+  const kids = parent.children;
+  for (let i = 0; i < kids.length; i++) {
+    if (kids[i] === child) return true;
+  }
+  return false;
+}
 
-  const styleLegendLang: 'zh' | 'en' = exportCtx?.legendLang ?? 'zh';
-  const shouldShowStyleLegend = isExp
-    ? (exportCtx?.showStyleLegend ?? effectiveStyleDoc?.showLegendInExport ?? false)
-    : Boolean(input.showStyleLegendPreview);
-  const styleLegendItems: StyleLegendItem[] =
-    shouldShowStyleLegend && effectiveStyleDoc
-      ? buildStyleLegendItems(effectiveStyleDoc, tg, styleLegendLang, styleResolveOpts)
-      : [];
-  const styleLegendLayout =
-    styleLegendItems.length > 0
-      ? computeStyleLegendLayout(styleLegendItems, layout, fScale)
-      : null;
+function removeChildIfPresent(parent: Element, child: Element): void {
+  if (hasDirectChild(parent, child)) {
+    parent.removeChild(child);
+  }
+}
 
-  const baseH = layout.height;
-  const styleLegendH = styleLegendLayout ? styleLegendLayout.extraHeight : 0;
-  const finalHeight = Math.ceil(baseH + styleLegendH);
-
-  svg.setAttribute('width', String(layout.width));
-  svg.setAttribute('height', String(finalHeight));
-  svg.setAttribute('viewBox', `0 0 ${layout.width} ${finalHeight}`);
-  svg.dataset.renderedHeight = String(finalHeight);
-
-  // Optional zero-based time-axis tick reformatting when exportCtx.zeroTimeOffset differs from layout
-  const reqZeroOffset =
-    isExp && exportCtx?.zeroTimeOffset !== undefined && Number.isFinite(exportCtx.zeroTimeOffset)
-      ? exportCtx.zeroTimeOffset
-      : (layout.zeroTimeOffset ?? 0);
-  const layoutZeroOffset = layout.zeroTimeOffset ?? 0;
-  const needsTickReformat = !layout.hideTicks && Math.abs(reqZeroOffset - layoutZeroOffset) > 1e-12;
-  const overrideTickStrings: string[] | null = needsTickReformat
-    ? buildDisplayTickStrings(
-        layout.spineT.map((t) => t - reqZeroOffset),
-        layout.tickPrecision ?? '3',
-        layout.tickFixedDecimals ?? false
-      )
-    : null;
-  const medianPitchStep = analysis ? computeMedianPitchStep(analysis.pitchTrack) : 0.01;
-  const maxPitchGapSec = Math.max(0.035, medianPitchStep * 2.6);
-
-  // W3C <metadata> project embedding (inserted before <defs>)
-  if (isExp && exportCtx?.embedProjectMetadata) {
-    const metadataXml = buildSvgProjectMetadataXml(
-      tg,
-      effectiveStyleDoc ?? createDefaultStyleDocument(),
-      { filename: exportCtx.metadataFilename }
-    );
-    try {
-      const parsedMeta = new DOMParser().parseFromString(
-        `<svg xmlns="${SVG_NS}">${metadataXml}</svg>`,
-        'image/svg+xml'
-      );
-      const metaNode = parsedMeta.documentElement.firstElementChild;
-      if (metaNode && metaNode.localName === 'metadata' && !parsedMeta.querySelector('parsererror')) {
-        svg.appendChild(svg.ownerDocument.importNode(metaNode, true));
-      }
-    } catch {
-      // Ignore XML parsing errors in non-DOM environments
-    }
+function getOrCreateScreenScaffold(svg: SVGSVGElement): ScreenSvgScaffold {
+  const existing = screenScaffoldMap.get(svg);
+  if (
+    existing &&
+    hasDirectChild(svg, existing.defs) &&
+    hasDirectChild(svg, existing.backdropRect) &&
+    hasDirectChild(svg, existing.graphicRoot) &&
+    hasDirectChild(svg, existing.styleLegendRoot) &&
+    hasDirectChild(svg, existing.interactiveLayer) &&
+    hasDirectChild(existing.interactiveLayer, existing.hoverGuideLayer) &&
+    hasDirectChild(existing.interactiveLayer, existing.selectionOverlayLayer)
+  ) {
+    return existing;
   }
 
-  const richStyle = isExp
-    ? {
-        isExport: true,
-        fontFamily,
-        monoFontFamily: monoFont,
-        symbolFontFamily: symbolFont,
-        palette: pal,
-        fontScale: fScale
-      }
-    : null;
-  const sw = (v: number) => Number((v * sScale).toFixed(2));
-  const fs = (v: number) => String(Number((v * fScale).toFixed(2)));
-  const safeId = (s: string) =>
-    exportCtx?.sanitizeId ? exportCtx.sanitizeId(s) : String(s).replace(/[^A-Za-z0-9_\u4e00-\u9fff-]+/g, '-');
-
-  const embeddedSpecDefs: Array<{ id: string; href: string; width: number; height: number }> = [];
-
+  clearElementChildren(svg);
   const defs = svgEl('defs', {}, svg);
-  const pGap = svgEl('pattern', { id: `${pfx}pat-gap`, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, defs);
-  svgEl('rect', { width: 6, height: 6, fill: pal.gapBg }, pGap);
-  svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: pal.gapStroke, 'stroke-width': 1.1, opacity: pal.isBw ? 0.52 : 0.45 }, pGap);
+  const backdropRect = svgEl('rect', { x: 0, y: 0, width: 0, height: 0, fill: WARM_PALETTE.paper }, svg);
+  const graphicRoot = svgEl('g', { id: 'pure-graphic' }, svg);
+  const styleLegendRoot = svgEl('g', { id: 'style-legend-preview', 'pointer-events': 'none' }, svg);
+  const interactiveLayer = svgEl('g', { id: 'interactive-layer', 'pointer-events': 'none' }, svg);
+  const hoverGuideLayer = svgEl('g', { id: 'hover-guide-layer' }, interactiveLayer);
+  const selectionOverlayLayer = svgEl('g', { id: 'selection-playhead-layer' }, interactiveLayer);
 
-  const pOod = svgEl('pattern', { id: `${pfx}pat-ood`, width: 6, height: 6, patternUnits: 'userSpaceOnUse' }, defs);
-  svgEl('rect', { width: 6, height: 6, fill: pal.oodBg }, pOod);
-  svgEl('path', {
-    d: pal.isBw
-      ? 'M0,6 L6,0 M-1,1 L1,-1 M5,7 L7,5 M0,0 L6,6 M-1,5 L1,7 M5,-1 L7,1'
-      : 'M0,6 L6,0 M-1,1 L1,-1 M5,7 L7,5',
-    stroke: pal.oodStroke,
-    'stroke-width': 0.85
-  }, pOod);
+  const scaffold: ScreenSvgScaffold = {
+    defs,
+    backdropRect,
+    graphicRoot,
+    styleLegendRoot,
+    interactiveLayer,
+    hoverGuideLayer,
+    selectionOverlayLayer,
+    nonBandDefsNodes: [],
+    mountedBands: new Map(),
+    bandClipPaths: new Map(),
+    bandSpecImages: new Map(),
+    lastRenderCtx: null
+  };
+  screenScaffoldMap.set(svg, scaffold);
+  return scaffold;
+}
 
-  const pOvl = svgEl('pattern', { id: `${pfx}pat-ovl`, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(-45)' }, defs);
-  svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: pal.ovlStroke, 'stroke-width': 1.2, opacity: pal.isBw ? 0.42 : 0.28 }, pOvl);
+function unmountBandFromScaffold(scaffold: ScreenSvgScaffold, bandIndex: number): boolean {
+  const bandG = scaffold.mountedBands.get(bandIndex);
+  if (!bandG) return false;
+  removeChildIfPresent(scaffold.graphicRoot, bandG);
+  scaffold.mountedBands.delete(bandIndex);
 
-  // Inject used vector style <pattern> definitions into <defs>
-  if (effectiveStyleDoc && (hasStyle || styleLegendItems.length > 0) && !suppressPatternsForBwGray) {
-    injectStylePatternDefs(defs, effectiveStyleDoc, patPrefix, {
-      transparentBg,
-      tg,
-      colorMode: resolvedColorMode
-    });
-    const existingPatIds = new Set<string>();
-    for (const child of Array.from(defs.children)) {
-      const id = child.getAttribute('id');
-      if (id) existingPatIds.add(id);
+  const clips = scaffold.bandClipPaths.get(bandIndex);
+  if (clips) {
+    for (const cp of clips) {
+      removeChildIfPresent(scaffold.defs, cp);
     }
-    const extraLegendSpecs: SvgPatternSpec[] = [];
-    for (const item of styleLegendItems) {
-      if (item.pattern === 'none') continue;
-      const pid = makeSvgPatternId(
-        item.pattern,
-        item.fill,
-        item.patternColor,
-        item.fillOpacity,
-        patPrefix
-      );
-      if (!existingPatIds.has(pid)) {
-        existingPatIds.add(pid);
-        extraLegendSpecs.push({
-          id: pid,
-          kind: item.pattern,
-          bgColor: item.fill,
-          fgColor: item.patternColor,
-          opacity: item.fillOpacity
-        });
-      }
-    }
-    if (extraLegendSpecs.length > 0) {
-      const extraMarkup = buildSvgPatternDefs(extraLegendSpecs, patPrefix, { transparentBg });
-      if (extraMarkup) {
-        try {
-          const parsedPat = new DOMParser().parseFromString(
-            `<svg xmlns="${SVG_NS}"><defs>${extraMarkup}</defs></svg>`,
-            'image/svg+xml'
-          );
-          const parsedDefs = parsedPat.documentElement.firstElementChild;
-          if (parsedDefs && !parsedPat.querySelector('parsererror')) {
-            for (const child of Array.from(parsedDefs.children)) {
-              defs.appendChild(svg.ownerDocument.importNode(child, true));
-            }
-          }
-        } catch {
-          // Ignore XML parsing errors in non-DOM environments
-        }
-      }
-    }
+    scaffold.bandClipPaths.delete(bandIndex);
   }
+  scaffold.bandSpecImages.delete(bandIndex);
+  return true;
+}
 
-  if (isExp && layout.legendLayout?.needsSpecGrad) {
-    const lg = svgEl('linearGradient', { id: `${pfx}legend-spec-grad`, x1: '0%', y1: '0%', x2: '100%', y2: '0%' }, defs);
-    svgEl('stop', { offset: '0%', 'stop-color': pal.isBw ? '#F5F5F5' : '#F4F2EC' }, lg);
-    svgEl('stop', { offset: '55%', 'stop-color': pal.isBw ? '#8C8C8C' : '#8A877F' }, lg);
-    svgEl('stop', { offset: '100%', 'stop-color': pal.isBw ? '#000000' : '#181715' }, lg);
-  }
+function clampBandRange(
+  bandCount: number,
+  range: VisibleBandRange | null | undefined
+): VisibleBandRange | null {
+  if (bandCount <= 0) return null;
+  if (!range) return { start: 0, end: bandCount - 1 };
+  const start = Math.max(0, Math.min(bandCount - 1, Math.floor(range.start)));
+  const end = Math.max(start, Math.min(bandCount - 1, Math.floor(range.end)));
+  return { start, end };
+}
 
-  if (!transparentBg) {
-    const bgAttrs: Record<string, string | number> = { x: 0, y: 0, width: layout.width, height: finalHeight, fill: pal.paper };
-    if (isExp && sem) bgAttrs.id = 'export-backdrop';
-    svgEl('rect', bgAttrs, svg);
-  }
+function renderBandIntoGraphicRoot(
+  band: BandLayout,
+  ctx: BandRenderContext,
+  overrideSpecUrls?: Map<number, string>
+): { bandGroup: Element; clipPaths: Element[]; specImage: Element | null } {
+  const {
+    tg,
+    layout,
+    hasAudio,
+    audioBuffer,
+    audioOffset,
+    analysis,
+    maxFreq,
+    f0RangeOverride,
+    mode,
+    exportCtx,
+    isExp,
+    sem,
+    pal,
+    pfx,
+    patPrefix,
+    transparentBg,
+    hideMeta,
+    hideStretch,
+    fScale,
+    sScale,
+    fontFamily,
+    sansFont,
+    monoFont,
+    symbolFont,
+    f0ScaleMode,
+    formantMaxBandwidthHz,
+    suppressPatternsForBwGray,
+    styleResolveOpts,
+    effectiveStyleDoc,
+    hasStyle,
+    reqZeroOffset,
+    overrideTickStrings,
+    medianPitchStep,
+    maxPitchGapSec,
+    richStyle,
+    sw,
+    fs,
+    safeId,
+    embeddedSpecDefs,
+    defs,
+    graphicRoot
+  } = ctx;
+  const activeSpecUrls = overrideSpecUrls ?? ctx.screenSpecUrls;
+  const input = { f0RangeOverride, screenSpecUrls: activeSpecUrls };
+  const clipPaths: Element[] = [];
+  let specImage: Element | null = null;
 
-  if (isExp && exportCtx?.showCaption && layout.captionHeight > 0) {
-    const capG = svgEl('g', sem ? { id: 'export-caption' } : {}, svg);
-    const capY = layout.padTop + 12;
-    const leftX = layout.padX;
-    const rightX = layout.width - layout.padX;
-    svgEl('text', { x: leftX, y: capY, 'text-anchor': 'start', 'font-family': sansFont, 'font-size': fs(12), 'font-weight': '600', fill: pal.ink }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTitle);
-    svgEl('text', { x: rightX, y: capY, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(10), fill: pal.muted }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTimeText);
-    svgEl('line', { x1: leftX, y1: capY + 6, x2: rightX, y2: capY + 6, stroke: pal.rule, 'stroke-width': sw(0.75) }, capG);
-  }
-
-  const graphicRoot = svgEl('g', isExp ? (sem ? { id: 'score-content' } : {}) : { id: 'pure-graphic' }, svg);
-
-  for (const band of layout.bands) {
+  {
     const bNum = band.bandIndex + 1;
     const bG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}` } : {}) : { 'data-band': band.bandIndex }, graphicRoot);
     const lxs = band.spineCols.map((c) => fastLinearXInBand(band, c.t));
@@ -2702,6 +2743,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
       const clipId = `${pfx}spec-clip-${band.bandIndex}`;
       const cp = svgEl('clipPath', { id: clipId }, defs);
+      clipPaths.push(cp);
       svgEl('rect', { x: band.originX, y: band.specY, width: band.bandContentW, height: band.specH }, cp);
 
       const specG = svgEl('g', isExp ? (sem ? { id: `band-${bNum}-spectrogram` } : {}) : { 'data-role': 'spec-area', 'data-band': band.bandIndex }, bG);
@@ -2741,7 +2783,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
           }
         } else {
           const dataUrl = input.screenSpecUrls?.get(band.bandIndex);
-          svgEl('image', {
+          specImage = svgEl('image', {
             class: 'spec-img',
             'data-spec-band': band.bandIndex,
             ...(dataUrl ? { href: dataUrl } : { visibility: 'hidden' }),
@@ -4306,6 +4348,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
               if (needsClip) {
                 const cid = `${pfx}ivc-${band.bandIndex}-${ti}-${ivClipCounter++}`;
                 const icp = svgEl('clipPath', { id: cid }, defs);
+                clipPaths.push(icp);
                 svgEl('rect', {
                   x: vi.x0 + Math.max(1, leftInset + padL - 0.5),
                   y: ly + 1,
@@ -4619,11 +4662,639 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
         });
       }
     }
+    return { bandGroup: bG, clipPaths, specImage };
+  }
+}
+
+function populateBaseAndStyleDefs(
+  svg: SVGSVGElement,
+  defs: Element,
+  opts: {
+    pfx: string;
+    patPrefix: string;
+    pal: ScorePalette;
+    isExp: boolean;
+    transparentBg: boolean;
+    resolvedColorMode: ExportColorMode;
+    suppressPatternsForBwGray: boolean;
+    effectiveStyleDoc: StyleDocument | null;
+    hasStyle: boolean;
+    styleLegendItems: StyleLegendItem[];
+    tg: TextGrid;
+    layout: ScoreLayout;
+  }
+): Element[] {
+  const {
+    pfx,
+    patPrefix,
+    pal,
+    isExp,
+    transparentBg,
+    resolvedColorMode,
+    suppressPatternsForBwGray,
+    effectiveStyleDoc,
+    hasStyle,
+    styleLegendItems,
+    tg,
+    layout
+  } = opts;
+  const beforeLen = defs.children.length;
+
+  const pGap = svgEl('pattern', { id: `${pfx}pat-gap`, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' }, defs);
+  svgEl('rect', { width: 6, height: 6, fill: pal.gapBg }, pGap);
+  svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: pal.gapStroke, 'stroke-width': 1.1, opacity: pal.isBw ? 0.52 : 0.45 }, pGap);
+
+  const pOod = svgEl('pattern', { id: `${pfx}pat-ood`, width: 6, height: 6, patternUnits: 'userSpaceOnUse' }, defs);
+  svgEl('rect', { width: 6, height: 6, fill: pal.oodBg }, pOod);
+  svgEl('path', {
+    d: pal.isBw
+      ? 'M0,6 L6,0 M-1,1 L1,-1 M5,7 L7,5 M0,0 L6,6 M-1,5 L1,7 M5,-1 L7,1'
+      : 'M0,6 L6,0 M-1,1 L1,-1 M5,7 L7,5',
+    stroke: pal.oodStroke,
+    'stroke-width': 0.85
+  }, pOod);
+
+  const pOvl = svgEl('pattern', { id: `${pfx}pat-ovl`, width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(-45)' }, defs);
+  svgEl('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: pal.ovlStroke, 'stroke-width': 1.2, opacity: pal.isBw ? 0.42 : 0.28 }, pOvl);
+
+  // Inject used vector style <pattern> definitions into <defs>
+  if (effectiveStyleDoc && (hasStyle || styleLegendItems.length > 0) && !suppressPatternsForBwGray) {
+    injectStylePatternDefs(defs, effectiveStyleDoc, patPrefix, {
+      transparentBg,
+      tg,
+      colorMode: resolvedColorMode
+    });
+    const existingPatIds = new Set<string>();
+    for (const child of Array.from(defs.children)) {
+      const id = child.getAttribute('id');
+      if (id) existingPatIds.add(id);
+    }
+    const extraLegendSpecs: SvgPatternSpec[] = [];
+    for (const item of styleLegendItems) {
+      if (item.pattern === 'none') continue;
+      const pid = makeSvgPatternId(
+        item.pattern,
+        item.fill,
+        item.patternColor,
+        item.fillOpacity,
+        patPrefix
+      );
+      if (!existingPatIds.has(pid)) {
+        existingPatIds.add(pid);
+        extraLegendSpecs.push({
+          id: pid,
+          kind: item.pattern,
+          bgColor: item.fill,
+          fgColor: item.patternColor,
+          opacity: item.fillOpacity
+        });
+      }
+    }
+    if (extraLegendSpecs.length > 0) {
+      const extraMarkup = buildSvgPatternDefs(extraLegendSpecs, patPrefix, { transparentBg });
+      if (extraMarkup) {
+        try {
+          const parsedPat = new DOMParser().parseFromString(
+            `<svg xmlns="${SVG_NS}"><defs>${extraMarkup}</defs></svg>`,
+            'image/svg+xml'
+          );
+          const parsedDefs = parsedPat.documentElement.firstElementChild;
+          if (parsedDefs && !parsedPat.querySelector('parsererror')) {
+            for (const child of Array.from(parsedDefs.children)) {
+              defs.appendChild(svg.ownerDocument.importNode(child, true));
+            }
+          }
+        } catch {
+          // Ignore XML parsing errors in non-DOM environments
+        }
+      }
+    }
+  }
+
+  if (isExp && layout.legendLayout?.needsSpecGrad) {
+    const lg = svgEl('linearGradient', { id: `${pfx}legend-spec-grad`, x1: '0%', y1: '0%', x2: '100%', y2: '0%' }, defs);
+    svgEl('stop', { offset: '0%', 'stop-color': pal.isBw ? '#F5F5F5' : '#F4F2EC' }, lg);
+    svgEl('stop', { offset: '55%', 'stop-color': pal.isBw ? '#8C8C8C' : '#8A877F' }, lg);
+    svgEl('stop', { offset: '100%', 'stop-color': pal.isBw ? '#000000' : '#181715' }, lg);
+  }
+
+  const added: Element[] = [];
+  for (let i = beforeLen; i < defs.children.length; i++) {
+    added.push(defs.children[i]);
+  }
+  return added;
+}
+
+function populateStyleLegendGroup(
+  slG: Element,
+  styleLegendLayout: NonNullable<ReturnType<typeof computeStyleLegendLayout>>,
+  opts: {
+    pal: ScorePalette;
+    sw: (v: number) => number;
+    sScale: number;
+    suppressPatternsForBwGray: boolean;
+    patPrefix: string;
+    transparentBg: boolean;
+    sansFont: string;
+  }
+): void {
+  const { pal, sw, sScale, suppressPatternsForBwGray, patPrefix, transparentBg, sansFont } = opts;
+  svgEl(
+    'line',
+    {
+      x1: styleLegendLayout.boxX,
+      y1: styleLegendLayout.ruleY,
+      x2: styleLegendLayout.boxX + styleLegendLayout.boxW,
+      y2: styleLegendLayout.ruleY,
+      stroke: pal.rule,
+      'stroke-width': sw(0.75)
+    },
+    slG
+  );
+
+  for (const entry of styleLegendLayout.entries) {
+    const { item, swatchX, swatchY, labelX, labelY } = entry;
+    const w = styleLegendLayout.swatchW;
+    const h = styleLegendLayout.swatchH;
+    if (item.kind === 'point') {
+      const cy = swatchY + h / 2;
+      svgEl(
+        'line',
+        {
+          x1: swatchX,
+          y1: cy,
+          x2: swatchX + w,
+          y2: cy,
+          stroke: pal.wire,
+          'stroke-width': sw(0.9)
+        },
+        slG
+      );
+      const shape = item.pointShape ?? 'circle';
+      renderPointMarkerSVG(slG, swatchX + w / 2, cy, shape, 3.4, {
+        fill: shape === 'cross' ? 'none' : item.fill,
+        stroke: item.borderColor,
+        strokeWidth: sw(shape === 'cross' ? 1.5 : 0.9)
+      });
+    } else {
+      const dash = dashArrayFor(item.borderDash, sScale);
+      if (item.pattern !== 'none' && !suppressPatternsForBwGray) {
+        const patId = makeSvgPatternId(
+          item.pattern,
+          item.fill,
+          item.patternColor,
+          item.fillOpacity,
+          patPrefix
+        );
+        svgEl(
+          'rect',
+          {
+            x: swatchX,
+            y: swatchY,
+            width: w,
+            height: h,
+            fill: `url(#${patId})`,
+            stroke: item.borderColor,
+            'stroke-width': sw(0.9),
+            ...(dash ? { 'stroke-dasharray': dash } : {})
+          },
+          slG
+        );
+      } else {
+        svgEl(
+          'rect',
+          {
+            x: swatchX,
+            y: swatchY,
+            width: w,
+            height: h,
+            fill: transparentBg && isWhiteBgColor(item.fill) ? 'none' : item.fill,
+            ...(item.fillOpacity < 0.999 ? { 'fill-opacity': item.fillOpacity } : {}),
+            stroke: item.borderColor,
+            'stroke-width': sw(0.9),
+            ...(dash ? { 'stroke-dasharray': dash } : {})
+          },
+          slG
+        );
+      }
+    }
+    svgEl(
+      'text',
+      {
+        x: labelX,
+        y: labelY,
+        'text-anchor': 'start',
+        'font-family': sansFont,
+        'font-size': String(styleLegendLayout.itemFontSize),
+        fill: pal.ink
+      },
+      slG
+    ).textContent = stripInvalidXmlChars(item.label);
+  }
+}
+
+/**
+ * Incrementally mounts entering bands and unmounts exiting bands on an already-rendered
+ * screen-mode SVG scaffold without rebuilding unaffected bands, <defs> patterns, or overlays.
+ */
+export function syncScoreSvgBandWindow(
+  svg: SVGSVGElement,
+  visibleBandRange: VisibleBandRange | null,
+  screenSpecUrls?: Map<number, string>
+): BandSyncResult {
+  const mountedBands: number[] = [];
+  const unmountedBands: number[] = [];
+  const mountedSpecImages = new Map<number, Element>();
+
+  const scaffold = screenScaffoldMap.get(svg);
+  const ctx = scaffold?.lastRenderCtx;
+  if (!scaffold || !ctx || ctx.isExp) {
+    return { mountedBands, unmountedBands, mountedSpecImages };
+  }
+
+  const clamped = clampBandRange(ctx.layout.bands.length, visibleBandRange);
+  if (!clamped) {
+    for (const bi of Array.from(scaffold.mountedBands.keys())) {
+      if (unmountBandFromScaffold(scaffold, bi)) {
+        unmountedBands.push(bi);
+      }
+    }
+    return { mountedBands, unmountedBands, mountedSpecImages };
+  }
+
+  for (const bi of Array.from(scaffold.mountedBands.keys())) {
+    if (bi < clamped.start || bi > clamped.end) {
+      if (unmountBandFromScaffold(scaffold, bi)) {
+        unmountedBands.push(bi);
+      }
+    }
+  }
+
+  for (let bi = clamped.start; bi <= clamped.end; bi++) {
+    if (scaffold.mountedBands.has(bi)) continue;
+    const band = ctx.layout.bands[bi];
+    if (!band) continue;
+    const rendered = renderBandIntoGraphicRoot(band, ctx, screenSpecUrls);
+    scaffold.mountedBands.set(band.bandIndex, rendered.bandGroup);
+    if (rendered.clipPaths.length > 0) {
+      scaffold.bandClipPaths.set(band.bandIndex, rendered.clipPaths);
+    }
+    if (rendered.specImage) {
+      scaffold.bandSpecImages.set(band.bandIndex, rendered.specImage);
+      mountedSpecImages.set(band.bandIndex, rendered.specImage);
+    }
+    mountedBands.push(band.bandIndex);
+  }
+
+  return { mountedBands, unmountedBands, mountedSpecImages };
+}
+
+export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): BandSyncResult {
+  const { tg, layout, hasAudio, audioBuffer, audioOffset, analysis, maxFreq, mode, exportCtx } = input;
+  const isExp = Boolean(exportCtx);
+  const sem = Boolean(exportCtx?.semanticGroups);
+  const rawStyleDoc = input.styleDoc ?? null;
+
+  // Unify colorMode across palette, bwPrintMode, and explicit exportCtx.colorMode
+  const resolvedColorMode: ExportColorMode = !isExp
+    ? rawStyleDoc?.bwPrintMode
+      ? 'bw-pattern'
+      : 'color'
+    : exportCtx?.colorMode
+      ? exportCtx.colorMode
+      : exportCtx?.bwPrintMode === true
+        ? 'bw-pattern'
+        : exportCtx?.bwPrintMode === false
+          ? exportCtx.palette?.isBw
+            ? 'bw-gray'
+            : 'color'
+          : exportCtx?.palette?.isBw
+            ? rawStyleDoc?.bwPrintMode
+              ? 'bw-pattern'
+              : 'bw-gray'
+            : rawStyleDoc?.bwPrintMode
+              ? 'bw-pattern'
+              : 'color';
+
+  const pal: ScorePalette = isExp
+    ? resolvedColorMode === 'bw-gray' || resolvedColorMode === 'bw-pattern'
+      ? BW_PALETTE
+      : exportCtx?.palette || WARM_PALETTE
+    : WARM_PALETTE;
+  const pfx = isExp ? exportCtx?.idPrefix || '' : '';
+  const patPrefix = `${pfx}tg-pat`;
+  const transparentBg = Boolean(exportCtx?.transparentBg);
+  const hideMeta = Boolean(exportCtx?.hideMetaSymbols);
+  const hideStretch = Boolean(exportCtx?.hideStretchCues);
+  const fScale = exportCtx?.fontScale || 1;
+  const sScale = exportCtx?.strokeScale || 1;
+  const fontFamily = exportCtx?.fontFamily || IPA_FONT_STACK;
+  const sansFont = exportCtx?.sansFontFamily || SANS_FONT_STACK;
+  const monoFont = exportCtx?.monoFontFamily || MONO_FONT_STACK;
+  const symbolFont = exportCtx?.symbolFontFamily || SYMBOL_FONT_STACK;
+  const f0ScaleMode: F0ScaleMode = exportCtx?.f0ScaleMode ?? input.f0ScaleMode ?? 'hz';
+  const formantMaxBandwidthHz =
+    exportCtx?.formantMaxBandwidthHz !== undefined &&
+    Number.isFinite(exportCtx.formantMaxBandwidthHz) &&
+    exportCtx.formantMaxBandwidthHz > 0
+      ? exportCtx.formantMaxBandwidthHz
+      : undefined;
+
+  const suppressPatternsForBwGray = isExp && resolvedColorMode === 'bw-gray';
+  const styleResolveOpts: ResolveStyleOptions = {
+    colorMode: resolvedColorMode,
+    bwNoPattern: suppressPatternsForBwGray,
+    transparentBg
+  };
+  const effectiveStyleDoc: StyleDocument | null = rawStyleDoc
+    ? isExp && (resolvedColorMode === 'bw-pattern') !== rawStyleDoc.bwPrintMode
+      ? { ...rawStyleDoc, bwPrintMode: resolvedColorMode === 'bw-pattern' }
+      : rawStyleDoc
+    : null;
+  const hasStyle = Boolean(effectiveStyleDoc && hasAnyCustomStyle(effectiveStyleDoc));
+
+  const styleLegendLang: 'zh' | 'en' = exportCtx?.legendLang ?? 'zh';
+  const shouldShowStyleLegend = isExp
+    ? (exportCtx?.showStyleLegend ?? effectiveStyleDoc?.showLegendInExport ?? false)
+    : Boolean(input.showStyleLegendPreview);
+  const styleLegendItems: StyleLegendItem[] =
+    shouldShowStyleLegend && effectiveStyleDoc
+      ? buildStyleLegendItems(effectiveStyleDoc, tg, styleLegendLang, styleResolveOpts)
+      : [];
+  const styleLegendLayout =
+    styleLegendItems.length > 0
+      ? computeStyleLegendLayout(styleLegendItems, layout, fScale)
+      : null;
+
+  const baseH = layout.height;
+  const styleLegendH = styleLegendLayout ? styleLegendLayout.extraHeight : 0;
+  const finalHeight = Math.ceil(baseH + styleLegendH);
+
+  svg.setAttribute('width', String(layout.width));
+  svg.setAttribute('height', String(finalHeight));
+  svg.setAttribute('viewBox', `0 0 ${layout.width} ${finalHeight}`);
+  svg.dataset.renderedHeight = String(finalHeight);
+
+  // Optional zero-based time-axis tick reformatting when exportCtx.zeroTimeOffset differs from layout
+  const reqZeroOffset =
+    isExp && exportCtx?.zeroTimeOffset !== undefined && Number.isFinite(exportCtx.zeroTimeOffset)
+      ? exportCtx.zeroTimeOffset
+      : (layout.zeroTimeOffset ?? 0);
+  const layoutZeroOffset = layout.zeroTimeOffset ?? 0;
+  const needsTickReformat = !layout.hideTicks && Math.abs(reqZeroOffset - layoutZeroOffset) > 1e-12;
+  const overrideTickStrings: string[] | null = needsTickReformat
+    ? buildDisplayTickStrings(
+        layout.spineT.map((t) => t - reqZeroOffset),
+        layout.tickPrecision ?? '3',
+        layout.tickFixedDecimals ?? false
+      )
+    : null;
+  const medianPitchStep = analysis ? computeMedianPitchStep(analysis.pitchTrack) : 0.01;
+  const maxPitchGapSec = Math.max(0.035, medianPitchStep * 2.6);
+
+  const richStyle = isExp
+    ? {
+        isExport: true,
+        fontFamily,
+        monoFontFamily: monoFont,
+        symbolFontFamily: symbolFont,
+        palette: pal,
+        fontScale: fScale
+      }
+    : null;
+  const sw = (v: number) => Number((v * sScale).toFixed(2));
+  const fs = (v: number) => String(Number((v * fScale).toFixed(2)));
+  const safeId = (s: string) =>
+    exportCtx?.sanitizeId ? exportCtx.sanitizeId(s) : String(s).replace(/[^A-Za-z0-9_\u4e00-\u9fff-]+/g, '-');
+
+  const embeddedSpecDefs: Array<{ id: string; href: string; width: number; height: number }> = [];
+
+  if (!isExp) {
+    // Screen mode: reuse persistent SVG scaffold and mount only bands intersecting visibleBandRange
+    const scaffold = getOrCreateScreenScaffold(svg);
+    const unmountedBands: number[] = [];
+    for (const bi of Array.from(scaffold.mountedBands.keys())) {
+      if (unmountBandFromScaffold(scaffold, bi)) {
+        unmountedBands.push(bi);
+      }
+    }
+    clearElementChildren(scaffold.graphicRoot);
+    clearElementChildren(scaffold.defs);
+    scaffold.nonBandDefsNodes = populateBaseAndStyleDefs(svg, scaffold.defs, {
+      pfx,
+      patPrefix,
+      pal,
+      isExp: false,
+      transparentBg: false,
+      resolvedColorMode,
+      suppressPatternsForBwGray,
+      effectiveStyleDoc,
+      hasStyle,
+      styleLegendItems,
+      tg,
+      layout
+    });
+
+    scaffold.backdropRect.setAttribute('x', '0');
+    scaffold.backdropRect.setAttribute('y', '0');
+    scaffold.backdropRect.setAttribute('width', String(layout.width));
+    scaffold.backdropRect.setAttribute('height', String(finalHeight));
+    scaffold.backdropRect.setAttribute('fill', pal.paper);
+
+    const bandCtx: BandRenderContext = {
+      tg,
+      layout,
+      hasAudio,
+      audioBuffer,
+      audioOffset,
+      analysis,
+      maxFreq,
+      f0RangeOverride: input.f0RangeOverride,
+      mode,
+      exportCtx: null,
+      isExp: false,
+      sem: false,
+      pal,
+      pfx,
+      patPrefix,
+      transparentBg: false,
+      hideMeta: false,
+      hideStretch: false,
+      fScale,
+      sScale,
+      fontFamily,
+      sansFont,
+      monoFont,
+      symbolFont,
+      f0ScaleMode,
+      formantMaxBandwidthHz,
+      suppressPatternsForBwGray: false,
+      styleResolveOpts,
+      effectiveStyleDoc,
+      hasStyle,
+      reqZeroOffset,
+      overrideTickStrings,
+      medianPitchStep,
+      maxPitchGapSec,
+      richStyle: null,
+      sw,
+      fs,
+      safeId,
+      embeddedSpecDefs,
+      screenSpecUrls: input.screenSpecUrls,
+      defs: scaffold.defs,
+      graphicRoot: scaffold.graphicRoot
+    };
+    scaffold.lastRenderCtx = bandCtx;
+
+    const mountedBands: number[] = [];
+    const mountedSpecImages = new Map<number, Element>();
+    const clampedRange = clampBandRange(layout.bands.length, input.visibleBandRange);
+    if (clampedRange) {
+      for (let bi = clampedRange.start; bi <= clampedRange.end; bi++) {
+        const band = layout.bands[bi];
+        if (!band) continue;
+        const rendered = renderBandIntoGraphicRoot(band, bandCtx);
+        scaffold.mountedBands.set(band.bandIndex, rendered.bandGroup);
+        if (rendered.clipPaths.length > 0) {
+          scaffold.bandClipPaths.set(band.bandIndex, rendered.clipPaths);
+        }
+        if (rendered.specImage) {
+          scaffold.bandSpecImages.set(band.bandIndex, rendered.specImage);
+          mountedSpecImages.set(band.bandIndex, rendered.specImage);
+        }
+        mountedBands.push(band.bandIndex);
+      }
+    }
+
+    clearElementChildren(scaffold.styleLegendRoot);
+    if (styleLegendLayout && styleLegendLayout.entries.length > 0) {
+      populateStyleLegendGroup(scaffold.styleLegendRoot, styleLegendLayout, {
+        pal,
+        sw,
+        sScale,
+        suppressPatternsForBwGray: false,
+        patPrefix,
+        transparentBg: false,
+        sansFont
+      });
+    }
+
+    renderInteractiveOverlay(scaffold.selectionOverlayLayer, layout, input);
+    return { mountedBands, unmountedBands, mountedSpecImages };
+  }
+
+  // Export mode: bypass virtualization completely and build the full synchronous SVG tree
+  screenScaffoldMap.delete(svg);
+  clearElementChildren(svg);
+
+  // W3C <metadata> project embedding (inserted before <defs>)
+  if (exportCtx?.embedProjectMetadata) {
+    const metadataXml = buildSvgProjectMetadataXml(
+      tg,
+      effectiveStyleDoc ?? createDefaultStyleDocument(),
+      { filename: exportCtx.metadataFilename }
+    );
+    try {
+      const parsedMeta = new DOMParser().parseFromString(
+        `<svg xmlns="${SVG_NS}">${metadataXml}</svg>`,
+        'image/svg+xml'
+      );
+      const metaNode = parsedMeta.documentElement.firstElementChild;
+      if (metaNode && metaNode.localName === 'metadata' && !parsedMeta.querySelector('parsererror')) {
+        svg.appendChild(svg.ownerDocument.importNode(metaNode, true));
+      }
+    } catch {
+      // Ignore XML parsing errors in non-DOM environments
+    }
+  }
+
+  const defs = svgEl('defs', {}, svg);
+  populateBaseAndStyleDefs(svg, defs, {
+    pfx,
+    patPrefix,
+    pal,
+    isExp: true,
+    transparentBg,
+    resolvedColorMode,
+    suppressPatternsForBwGray,
+    effectiveStyleDoc,
+    hasStyle,
+    styleLegendItems,
+    tg,
+    layout
+  });
+
+  if (!transparentBg) {
+    const bgAttrs: Record<string, string | number> = { x: 0, y: 0, width: layout.width, height: finalHeight, fill: pal.paper };
+    if (sem) bgAttrs.id = 'export-backdrop';
+    svgEl('rect', bgAttrs, svg);
+  }
+
+  if (exportCtx?.showCaption && layout.captionHeight > 0) {
+    const capG = svgEl('g', sem ? { id: 'export-caption' } : {}, svg);
+    const capY = layout.padTop + 12;
+    const leftX = layout.padX;
+    const rightX = layout.width - layout.padX;
+    svgEl('text', { x: leftX, y: capY, 'text-anchor': 'start', 'font-family': sansFont, 'font-size': fs(12), 'font-weight': '600', fill: pal.ink }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTitle);
+    svgEl('text', { x: rightX, y: capY, 'text-anchor': 'end', 'font-family': monoFont, 'font-size': fs(10), fill: pal.muted }, capG).textContent = stripInvalidXmlChars(exportCtx.captionTimeText);
+    svgEl('line', { x1: leftX, y1: capY + 6, x2: rightX, y2: capY + 6, stroke: pal.rule, 'stroke-width': sw(0.75) }, capG);
+  }
+
+  const graphicRoot = svgEl('g', sem ? { id: 'score-content' } : {}, svg);
+  const exportBandCtx: BandRenderContext = {
+    tg,
+    layout,
+    hasAudio,
+    audioBuffer,
+    audioOffset,
+    analysis,
+    maxFreq,
+    f0RangeOverride: input.f0RangeOverride,
+    mode,
+    exportCtx,
+    isExp: true,
+    sem,
+    pal,
+    pfx,
+    patPrefix,
+    transparentBg,
+    hideMeta,
+    hideStretch,
+    fScale,
+    sScale,
+    fontFamily,
+    sansFont,
+    monoFont,
+    symbolFont,
+    f0ScaleMode,
+    formantMaxBandwidthHz,
+    suppressPatternsForBwGray,
+    styleResolveOpts,
+    effectiveStyleDoc,
+    hasStyle,
+    reqZeroOffset,
+    overrideTickStrings,
+    medianPitchStep,
+    maxPitchGapSec,
+    richStyle,
+    sw,
+    fs,
+    safeId,
+    embeddedSpecDefs,
+    screenSpecUrls: input.screenSpecUrls,
+    defs,
+    graphicRoot
+  };
+
+  const mountedBands: number[] = [];
+  for (const band of layout.bands) {
+    renderBandIntoGraphicRoot(band, exportBandCtx);
+    mountedBands.push(band.bandIndex);
   }
 
   // Linear Scale Bar (single global bar when all bands share uniform px/s; per-band bar when px/s varies >5% across bands)
   if (
-    isExp &&
     exportCtx?.showLinearScaleBar &&
     (layout.effectiveScaleMode === 'linear' || layout.effectiveScaleMode === 'mixed') &&
     layout.bands.length > 0
@@ -4696,7 +5367,7 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
   }
 
   // Tier 2: Embedded Bottom Legend Bar
-  if (isExp && layout.legendLayout) {
+  if (layout.legendLayout) {
     renderEmbeddedLegendSVG(svg, layout.legendLayout, {
       pal,
       sScale,
@@ -4710,121 +5381,25 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): voi
 
   // Auto Bottom Style Legend Bar
   if (styleLegendLayout && styleLegendLayout.entries.length > 0) {
-    const slG = svgEl(
-      'g',
-      isExp
-        ? sem
-          ? { id: 'export-style-legend' }
-          : {}
-        : { id: 'style-legend-preview', 'pointer-events': 'none' },
-      svg
-    );
-    svgEl(
-      'line',
-      {
-        x1: styleLegendLayout.boxX,
-        y1: styleLegendLayout.ruleY,
-        x2: styleLegendLayout.boxX + styleLegendLayout.boxW,
-        y2: styleLegendLayout.ruleY,
-        stroke: pal.rule,
-        'stroke-width': sw(0.75)
-      },
-      slG
-    );
-
-    for (const entry of styleLegendLayout.entries) {
-      const { item, swatchX, swatchY, labelX, labelY } = entry;
-      const w = styleLegendLayout.swatchW;
-      const h = styleLegendLayout.swatchH;
-      if (item.kind === 'point') {
-        const cy = swatchY + h / 2;
-        svgEl(
-          'line',
-          {
-            x1: swatchX,
-            y1: cy,
-            x2: swatchX + w,
-            y2: cy,
-            stroke: pal.wire,
-            'stroke-width': sw(0.9)
-          },
-          slG
-        );
-        const shape = item.pointShape ?? 'circle';
-        renderPointMarkerSVG(slG, swatchX + w / 2, cy, shape, 3.4, {
-          fill: shape === 'cross' ? 'none' : item.fill,
-          stroke: item.borderColor,
-          strokeWidth: sw(shape === 'cross' ? 1.5 : 0.9)
-        });
-      } else {
-        const dash = dashArrayFor(item.borderDash, sScale);
-        if (item.pattern !== 'none' && !suppressPatternsForBwGray) {
-          const patId = makeSvgPatternId(
-            item.pattern,
-            item.fill,
-            item.patternColor,
-            item.fillOpacity,
-            patPrefix
-          );
-          svgEl(
-            'rect',
-            {
-              x: swatchX,
-              y: swatchY,
-              width: w,
-              height: h,
-              fill: `url(#${patId})`,
-              stroke: item.borderColor,
-              'stroke-width': sw(0.9),
-              ...(dash ? { 'stroke-dasharray': dash } : {})
-            },
-            slG
-          );
-        } else {
-          svgEl(
-            'rect',
-            {
-              x: swatchX,
-              y: swatchY,
-              width: w,
-              height: h,
-              fill: transparentBg && isWhiteBgColor(item.fill) ? 'none' : item.fill,
-              ...(item.fillOpacity < 0.999 ? { 'fill-opacity': item.fillOpacity } : {}),
-              stroke: item.borderColor,
-              'stroke-width': sw(0.9),
-              ...(dash ? { 'stroke-dasharray': dash } : {})
-            },
-            slG
-          );
-        }
-      }
-      svgEl(
-        'text',
-        {
-          x: labelX,
-          y: labelY,
-          'text-anchor': 'start',
-          'font-family': sansFont,
-          'font-size': String(styleLegendLayout.itemFontSize),
-          fill: pal.ink
-        },
-        slG
-      ).textContent = stripInvalidXmlChars(item.label);
-    }
+    const slG = svgEl('g', sem ? { id: 'export-style-legend' } : {}, svg);
+    populateStyleLegendGroup(slG, styleLegendLayout, {
+      pal,
+      sw,
+      sScale,
+      suppressPatternsForBwGray,
+      patPrefix,
+      transparentBg,
+      sansFont
+    });
   }
 
   // Tail embedded spectrogram <defs>
-  if (isExp && embeddedSpecDefs.length > 0) {
+  if (embeddedSpecDefs.length > 0) {
     const tailDefs = svgEl('defs', { id: 'embedded-spectrograms' }, svg);
     for (const item of embeddedSpecDefs) {
       svgEl('image', { id: item.id, width: item.width, height: item.height, preserveAspectRatio: 'none', href: item.href }, tailDefs);
     }
   }
 
-  if (!isExp) {
-    const interG = svgEl('g', { id: 'interactive-layer', 'pointer-events': 'none' }, svg);
-    svgEl('g', { id: 'hover-guide-layer' }, interG);
-    const overlayG = svgEl('g', { id: 'selection-playhead-layer' }, interG);
-    renderInteractiveOverlay(overlayG, layout, input);
-  }
+  return { mountedBands, unmountedBands: [], mountedSpecImages: new Map() };
 }
