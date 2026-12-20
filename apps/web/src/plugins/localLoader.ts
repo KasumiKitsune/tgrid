@@ -1,5 +1,5 @@
 import type { IconName } from '@tgrid/icons';
-import { unzipSync } from 'fflate';
+import { Inflate } from 'fflate';
 import { getPlatformBridge, isTauriRuntime } from '../bridge/PlatformBridge';
 import {
   ALL_PLUGIN_PERMISSIONS,
@@ -221,46 +221,113 @@ export interface ZipExtractLimits {
   maxEntries?: number;
 }
 
-function validateZipCentralDirectory(
+const INFLATE_MIN_CHUNK_BYTES = 1024;
+const INFLATE_MAX_CHUNK_BYTES = 16 * 1024;
+
+interface ParsedZipEntry {
+  normalizedName: string;
+  method: number;
+  compSize: number;
+  uncompSize: number;
+  dataStart: number;
+  dataEnd: number;
+}
+
+function parseAndValidateZipCentralDirectory(
   bytes: Uint8Array,
   maxEntryBytes: number,
   maxTotalBytes: number,
   maxEntries: number
-): void {
+): ParsedZipEntry[] {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const searchStart = Math.max(0, bytes.byteLength - 65557);
   let eocdOffset = -1;
   for (let i = bytes.byteLength - 22; i >= searchStart; i -= 1) {
-    if (dv.getUint32(i, true) === 0x06054b50) {
+    if (
+      dv.getUint32(i, true) === 0x06054b50 &&
+      i + 22 + dv.getUint16(i + 20, true) === bytes.byteLength
+    ) {
       eocdOffset = i;
       break;
     }
   }
-  if (eocdOffset < 0) return;
+  if (eocdOffset < 0) {
+    throw new Error('ZIP 归档缺少有效的中央目录结束记录（EOCD），文件可能已损坏');
+  }
 
+  const diskNumber = dv.getUint16(eocdOffset + 4, true);
+  const cdStartDisk = dv.getUint16(eocdOffset + 6, true);
   const entryCount = dv.getUint16(eocdOffset + 10, true);
+  const cdSize = dv.getUint32(eocdOffset + 12, true);
+  const cdOffset = dv.getUint32(eocdOffset + 16, true);
+
+  if (diskNumber !== 0 || cdStartDisk !== 0) {
+    throw new Error('不支持分卷 ZIP 归档或目录结构已损坏');
+  }
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('不支持 ZIP64 归档或目录结构超出安全上限');
+  }
   if (entryCount > maxEntries * 8) {
     throw new Error('ZIP 归档条目数量超出安全上限');
   }
-  const cdOffset = dv.getUint32(eocdOffset + 16, true);
+
+  const cdEnd = cdOffset + cdSize;
+  if (cdOffset > eocdOffset || cdEnd > eocdOffset) {
+    throw new Error('ZIP 中央目录偏移或长度损坏，超出归档范围');
+  }
+
   let ptr = cdOffset;
   let declaredTotal = 0;
   let validFiles = 0;
-  const decoder = new TextDecoder('utf-8');
+  const ranges: Array<{ start: number; end: number }> = [];
+  const entries: ParsedZipEntry[] = [];
 
   for (let idx = 0; idx < entryCount; idx += 1) {
-    if (ptr + 46 > bytes.byteLength) break;
-    if (dv.getUint32(ptr, true) !== 0x02014b50) break;
+    if (ptr + 46 > cdEnd) {
+      throw new Error('ZIP 中央目录记录截断或损坏');
+    }
+    if (dv.getUint32(ptr, true) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录签名损坏');
+    }
+
+    const gpFlag = dv.getUint16(ptr + 8, true);
     const method = dv.getUint16(ptr + 10, true);
     const compSize = dv.getUint32(ptr + 20, true);
     const uncompSize = dv.getUint32(ptr + 24, true);
     const nameLen = dv.getUint16(ptr + 28, true);
     const extraLen = dv.getUint16(ptr + 30, true);
     const commentLen = dv.getUint16(ptr + 32, true);
-    if (ptr + 46 + nameLen > bytes.byteLength) break;
+    const localHeaderOffset = dv.getUint32(ptr + 42, true);
 
-    const rawName = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
-    ptr += 46 + nameLen + extraLen + commentLen;
+    const recordEnd = ptr + 46 + nameLen + extraLen + commentLen;
+    if (recordEnd > cdEnd) {
+      throw new Error('ZIP 中央目录条目内容截断或损坏');
+    }
+    if (
+      compSize === 0xffffffff ||
+      uncompSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      throw new Error('不支持 ZIP64 归档条目');
+    }
+
+    const rawName = textDecoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    ptr = recordEnd;
+
+    if (localHeaderOffset + 30 > bytes.byteLength || localHeaderOffset + 30 > cdOffset) {
+      throw new Error('ZIP 本地文件头偏移超出归档范围或已损坏');
+    }
+    if (dv.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error('ZIP 本地文件头签名损坏');
+    }
+    const lfhNameLen = dv.getUint16(localHeaderOffset + 26, true);
+    const lfhExtraLen = dv.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + lfhNameLen + lfhExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataStart > bytes.byteLength || dataEnd > bytes.byteLength || dataEnd > cdOffset) {
+      throw new Error('ZIP 条目压缩数据范围超出归档长度或与中央目录重叠');
+    }
+    ranges.push({ start: localHeaderOffset, end: dataEnd });
 
     const normalizedName = normalizeArchivePath(rawName);
     if (!normalizedName) continue;
@@ -280,12 +347,138 @@ function validateZipCentralDirectory(
         `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
       );
     }
+    if ((gpFlag & 0x01) !== 0) {
+      throw new Error(`ZIP 条目「${normalizedName}」已加密，不受支持`);
+    }
+    if (method !== 0 && method !== 8) {
+      throw new Error(`ZIP 条目「${normalizedName}」使用了不受支持的压缩方式（method ${method}）`);
+    }
+    if (method === 0 && compSize !== uncompSize) {
+      throw new Error(
+        `ZIP 条目「${normalizedName}」声明解压体积与存储体积不匹配（size mismatch）`
+      );
+    }
+
+    entries.push({
+      normalizedName,
+      method,
+      compSize,
+      uncompSize,
+      dataStart,
+      dataEnd
+    });
   }
+
+  if (ptr !== cdEnd) {
+    throw new Error('ZIP 中央目录长度与条目记录不匹配，文件已损坏');
+  }
+
+  ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+  for (let i = 1; i < ranges.length; i += 1) {
+    if (ranges[i].start < ranges[i - 1].end) {
+      throw new Error('ZIP 归档存在重叠的条目数据范围（overlap），拒绝解压');
+    }
+  }
+
+  return entries;
+}
+
+function inflateEntryBounded(
+  bytes: Uint8Array,
+  entry: ParsedZipEntry,
+  maxEntryBytes: number,
+  maxTotalBytes: number,
+  actualTotalBytes: number
+): Uint8Array {
+  if (entry.compSize === 0) {
+    throw new Error(`ZIP 条目「${entry.normalizedName}」压缩数据为空或已损坏`);
+  }
+
+  const chunks: Uint8Array[] = [];
+  let actualEntryBytes = 0;
+  let streamFinished = false;
+  let limitOrMismatchError: Error | null = null;
+
+  const inflater = new Inflate();
+  inflater.ondata = (chunk, final) => {
+    actualEntryBytes += chunk.byteLength;
+    if (actualEntryBytes > maxEntryBytes) {
+      limitOrMismatchError = new Error(
+        `ZIP 条目「${entry.normalizedName}」实际解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
+      );
+      throw limitOrMismatchError;
+    }
+    if (actualTotalBytes + actualEntryBytes > maxTotalBytes) {
+      limitOrMismatchError = new Error(
+        `ZIP 归档实际总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
+      );
+      throw limitOrMismatchError;
+    }
+    if (actualEntryBytes > entry.uncompSize) {
+      limitOrMismatchError = new Error(
+        `ZIP 条目「${entry.normalizedName}」实际解压体积超出声明体积（size mismatch）`
+      );
+      throw limitOrMismatchError;
+    }
+    if (chunk.byteLength > 0) {
+      chunks.push(chunk);
+    }
+    if (final) {
+      streamFinished = true;
+    }
+  };
+
+  try {
+    let offset = entry.dataStart;
+    while (offset < entry.dataEnd) {
+      const remainingAllowed = Math.max(
+        0,
+        Math.min(entry.uncompSize, maxEntryBytes, maxTotalBytes - actualTotalBytes) -
+          actualEntryBytes
+      );
+      const sliceBytes = Math.min(
+        INFLATE_MAX_CHUNK_BYTES,
+        Math.max(INFLATE_MIN_CHUNK_BYTES, Math.floor(remainingAllowed / 1024))
+      );
+      const nextOffset = Math.min(offset + sliceBytes, entry.dataEnd);
+      inflater.push(bytes.subarray(offset, nextOffset), nextOffset === entry.dataEnd);
+      offset = nextOffset;
+    }
+  } catch (err) {
+    if (limitOrMismatchError) {
+      throw limitOrMismatchError;
+    }
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`ZIP 条目「${entry.normalizedName}」解压失败，压缩数据可能已损坏：${detail}`);
+  }
+
+  if (!streamFinished) {
+    throw new Error(`ZIP 条目「${entry.normalizedName}」压缩流未正常结束，文件已损坏`);
+  }
+  if (actualEntryBytes !== entry.uncompSize) {
+    throw new Error(
+      `ZIP 条目「${entry.normalizedName}」实际解压体积（${actualEntryBytes}）与声明体积（${entry.uncompSize}）不匹配（size mismatch）`
+    );
+  }
+
+  if (chunks.length === 0) {
+    return new Uint8Array(0);
+  }
+  if (chunks.length === 1) {
+    return chunks[0];
+  }
+  const output = new Uint8Array(actualEntryBytes);
+  let writeOffset = 0;
+  for (const chunk of chunks) {
+    output.set(chunk, writeOffset);
+    writeOffset += chunk.byteLength;
+  }
+  return output;
 }
 
 /**
  * Extracts all files from a ZIP / .tgplugin archive into a normalized Map<relPath, Uint8Array>.
- * Supports compression method 0 (Store) and 8 (Deflate) via fflate.
+ * Supports compression method 0 (Store) and 8 (Deflate) via fflate streaming Inflate.
  */
 export async function extractZipEntries(
   bytes: Uint8Array,
@@ -299,68 +492,47 @@ export async function extractZipEntries(
   const maxTotalBytes = limits?.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
   const maxEntries = limits?.maxEntries ?? MAX_ZIP_ENTRY_COUNT;
 
-  validateZipCentralDirectory(bytes, maxEntryBytes, maxTotalBytes, maxEntries);
-
-  let seenEntries = 0;
-  let fileCount = 0;
-  let declaredTotalBytes = 0;
-
-  const unzipped = unzipSync(bytes, {
-    filter(file) {
-      seenEntries += 1;
-      if (seenEntries > maxEntries * 8) {
-        throw new Error('ZIP 归档条目数量超出安全上限');
-      }
-
-      const normalizedName = normalizeArchivePath(file.name);
-      if (!normalizedName) return false;
-
-      fileCount += 1;
-      if (fileCount > maxEntries) {
-        throw new Error(`ZIP 归档文件数量超出安全上限（最多 ${maxEntries} 个）`);
-      }
-
-      const declaredSize = Number.isFinite(file.originalSize) ? file.originalSize : 0;
-      const storedSize = Number.isFinite(file.size) ? file.size : 0;
-      if (
-        declaredSize > maxEntryBytes ||
-        (file.compression === 0 && storedSize > maxEntryBytes)
-      ) {
-        throw new Error(
-          `ZIP 条目「${normalizedName}」声明解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
-        );
-      }
-
-      declaredTotalBytes += declaredSize;
-      if (declaredTotalBytes > maxTotalBytes) {
-        throw new Error(
-          `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
-        );
-      }
-
-      return true;
-    }
-  });
+  const parsedEntries = parseAndValidateZipCentralDirectory(
+    bytes,
+    maxEntryBytes,
+    maxTotalBytes,
+    maxEntries
+  );
 
   const rawEntries = new Map<string, Uint8Array>();
   let actualTotalBytes = 0;
 
-  for (const [rawName, content] of Object.entries(unzipped)) {
-    const normalizedName = normalizeArchivePath(rawName);
-    if (!normalizedName) continue;
+  for (const entry of parsedEntries) {
+    let content: Uint8Array;
+    if (entry.method === 0) {
+      content = bytes.slice(entry.dataStart, entry.dataEnd);
+      if (content.byteLength > maxEntryBytes) {
+        throw new Error(
+          `ZIP 条目「${entry.normalizedName}」实际解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
+        );
+      }
+      if (actualTotalBytes + content.byteLength > maxTotalBytes) {
+        throw new Error(
+          `ZIP 归档实际总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
+        );
+      }
+      if (content.byteLength !== entry.uncompSize) {
+        throw new Error(
+          `ZIP 条目「${entry.normalizedName}」实际解压体积与声明体积不匹配（size mismatch）`
+        );
+      }
+    } else {
+      content = inflateEntryBounded(
+        bytes,
+        entry,
+        maxEntryBytes,
+        maxTotalBytes,
+        actualTotalBytes
+      );
+    }
 
-    if (content.byteLength > maxEntryBytes) {
-      throw new Error(
-        `ZIP 条目「${normalizedName}」解压体积超出单文件上限（${Math.round(maxEntryBytes / (1024 * 1024))} MiB）`
-      );
-    }
     actualTotalBytes += content.byteLength;
-    if (actualTotalBytes > maxTotalBytes) {
-      throw new Error(
-        `ZIP 归档总解压体积超出安全上限（${Math.round(maxTotalBytes / (1024 * 1024))} MiB）`
-      );
-    }
-    rawEntries.set(normalizedName, content);
+    rawEntries.set(entry.normalizedName, content);
   }
 
   return stripSingleRootDirectory(rawEntries);
