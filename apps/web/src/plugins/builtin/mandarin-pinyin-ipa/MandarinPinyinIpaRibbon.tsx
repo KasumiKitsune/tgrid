@@ -30,6 +30,7 @@ import generateDualSvg from './icons/generateDual.svg?raw';
 import generateIpaSvg from './icons/generateIpa.svg?raw';
 import generatePinyinSvg from './icons/generatePinyin.svg?raw';
 import polyphoneCheckSvg from './icons/polyphoneCheck.svg?raw';
+import './mandarinPinyinIpa.css';
 
 const MAX_AUTO_POLYPHONE_SCAN_ROWS = 200;
 
@@ -51,68 +52,6 @@ const PINYIN_FORMAT_OPTIONS: ReadonlyArray<CustomSelectOption<PinyinFormat>> = [
   { value: 'tone-numbers-v', label: 'MFA v', title: '数字声调且 v 替 ü (lv4)' },
   { value: 'toneless', label: '无调', title: '不标声调 (pin)' }
 ];
-
-const RIBBON_LOCAL_CSS = `
-.ribbon-bar button.tg-select-trigger.mp-ribbon-select {
-  height: 22px;
-  padding: 0 5px 0 7px;
-  font-size: 11px;
-  gap: 4px;
-  background: var(--bg-sheet);
-  border: 1px solid var(--rule);
-  color: var(--ink);
-  flex-shrink: 0;
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-select:hover:not(:disabled) {
-  border-color: var(--rule-hover);
-  background: var(--bg-sheet);
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-select.is-open,
-.ribbon-bar button.tg-select-trigger.mp-ribbon-select.is-open:hover:not(:disabled) {
-  border-color: var(--ink);
-  background: var(--bg-sheet);
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-select .chev {
-  width: 9px;
-  height: 9px;
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-tier-select {
-  width: 158px;
-  min-width: 0;
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-tone-select {
-  width: 82px;
-  min-width: 0;
-}
-.ribbon-bar button.tg-select-trigger.mp-ribbon-pinyin-select {
-  width: 72px;
-  min-width: 0;
-}
-.mp-ribbon-icon-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.mp-ribbon-badge {
-  position: absolute;
-  top: -3px;
-  right: -9px;
-  min-width: 15px;
-  height: 14px;
-  padding: 0 3px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-family: var(--font-mono);
-  font-size: 9.5px;
-  font-weight: 600;
-  line-height: 1;
-  color: #ffffff;
-  background: var(--accent-blue);
-  pointer-events: none;
-}
-`;
 
 export const MandarinPinyinIpaRibbon: React.FC<PluginRibbonProps> = ({
   ctx,
@@ -262,8 +201,6 @@ export const MandarinPinyinIpaRibbon: React.FC<PluginRibbonProps> = ({
 
   return (
     <>
-      <style>{RIBBON_LOCAL_CSS}</style>
-
       {/* 1. 一键生成 */}
       <div className="ribbon-group">
         <div className="ribbon-group-body">
@@ -316,8 +253,8 @@ export const MandarinPinyinIpaRibbon: React.FC<PluginRibbonProps> = ({
         <div className="ribbon-group-body">
           <div className="ribbon-stack">
             <div className="ribbon-row">
-              <span className="ribbon-field" style={{ gap: 4 }}>
-                <span className="ribbon-field-lbl" style={{ minWidth: 'auto' }}>
+              <span className="ribbon-field mp-ribbon-field">
+                <span className="ribbon-field-lbl mp-ribbon-field-lbl">
                   来源层
                 </span>
                 <CustomSelect<string>
@@ -338,7 +275,7 @@ export const MandarinPinyinIpaRibbon: React.FC<PluginRibbonProps> = ({
               </span>
             </div>
 
-            <div className="ribbon-row" style={{ gap: 5 }}>
+            <div className="ribbon-row mp-ribbon-row">
               <div className="ribbon-seg" role="group" aria-label="转写区间范围">
                 <button
                   type="button"
@@ -450,7 +387,7 @@ export const MandarinPinyinIpaRibbon: React.FC<PluginRibbonProps> = ({
               </div>
             </div>
 
-            <div className="ribbon-row" style={{ gap: 5 }}>
+            <div className="ribbon-row mp-ribbon-row">
               <CustomSelect<IpaToneStyle>
                 size="compact"
                 className="mp-ribbon-select mp-ribbon-tone-select"

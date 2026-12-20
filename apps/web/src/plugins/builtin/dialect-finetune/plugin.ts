@@ -9,7 +9,7 @@ const LazyDialectFinetunePanel = React.lazy(() =>
 
 const panelFallback = React.createElement(
   'div',
-  { style: { padding: '16px 12px', fontSize: 12, color: 'var(--ink-mute, #64748b)' } },
+  { className: 'plugin-panel-fallback' },
   '正在加载方言模型适配插件…'
 );
 

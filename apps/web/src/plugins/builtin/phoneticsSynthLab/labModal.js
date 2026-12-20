@@ -2577,9 +2577,9 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
               </div>
               <div
                 id="psl-lab-voice-seg"
+                class="psl-voice-grid"
                 role="group"
                 aria-label="人声音色"
-                style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;"
               >
                 ${SUPPORTED_VOICES.map((v) => {
                   const vp = VOICE_PROFILES[v] || resolveVoiceProfile(v);
@@ -2595,8 +2595,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                   const active = state.voice === v;
                   return `<button
                     type="button"
-                    class="psl-btn psl-btn-sm psl-btn-block ${active ? 'is-active' : ''}"
-                    style="padding:0 4px;gap:3px;height:24px;font-size:11px;"
+                    class="psl-btn psl-btn-sm psl-btn-block psl-voice-btn is-lab ${active ? 'is-active' : ''}"
                     data-voice="${escapeHtml(v)}"
                     aria-pressed="${active ? 'true' : 'false'}"
                     title="${escapeHtml(`${vp.labelZh} (${vp.labelEn})`)}"
@@ -2696,7 +2695,7 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
               <div class="psl-canvas-head">
                 <span class="psl-card-title">${renderIcon('lab', 14)} 波形与声学轨迹</span>
                 <label class="tg-switch is-compact psl-host-switch">
-                  <span class="tg-switch-label psl-hint" style="color:var(--psl-ink-muted);font-weight:500;">叠加 T·Grid 实测轨迹</span>
+                  <span class="tg-switch-label psl-hint psl-host-switch-label">叠加 T·Grid 实测轨迹</span>
                   <span class="tg-switch-ctrl">
                     <input type="checkbox" role="switch" class="tg-switch-in" id="psl-lab-host-toggle" ${state.showHostAnalysis ? 'checked' : ''} />
                     <span class="tg-switch-track" aria-hidden="true">
@@ -2708,12 +2707,12 @@ export function openAcousticLabModal(ctx, initialState = {}, callbacks = {}) {
                 </label>
               </div>
               <div class="psl-canvas-legend">
-                <span class="psl-legend-item"><span class="psl-legend-line" style="background:#1D4ED8"></span>基频 F0</span>
-                <span class="psl-legend-item"><span class="psl-legend-line" style="background:#DC2626"></span>F1</span>
-                <span class="psl-legend-item"><span class="psl-legend-line" style="background:#D97706"></span>F2</span>
-                <span class="psl-legend-item"><span class="psl-legend-line" style="background:#059669"></span>F3</span>
+                <span class="psl-legend-item"><span class="psl-legend-line is-f0"></span>基频 F0</span>
+                <span class="psl-legend-item"><span class="psl-legend-line is-f1"></span>F1</span>
+                <span class="psl-legend-item"><span class="psl-legend-line is-f2"></span>F2</span>
+                <span class="psl-legend-item"><span class="psl-legend-line is-f3"></span>F3</span>
                 <span class="psl-legend-item" id="psl-lab-host-legend" style="display:${state.showHostAnalysis ? 'inline-flex' : 'none'};">
-                  <span class="psl-legend-line is-dashed" style="color:#0F172A"></span>T·Grid 实测
+                  <span class="psl-legend-line is-dashed is-host"></span>T·Grid 实测
                 </span>
               </div>
               <div class="psl-canvas-stage">

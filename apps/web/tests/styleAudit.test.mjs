@@ -8,6 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(__dirname, '..');
 const STYLES_DIR = path.join(WEB_ROOT, 'src', 'styles');
 const COMPONENTS_DIR = path.join(WEB_ROOT, 'src', 'components');
+const BUILTIN_PLUGINS_DIR = path.join(WEB_ROOT, 'src', 'plugins', 'builtin');
 
 function stripCssComments(css) {
   return css.replace(/\/\*[\s\S]*?\*\//g, (match) => match.replace(/[^\n]/g, ' '));
@@ -211,8 +212,11 @@ test('editor.css scopes bare button and input defaults in @layer base with :wher
   );
 });
 
-test('all apps/web/src/styles/*.css files have zero non-reduced-motion !important declarations', () => {
-  const cssFiles = walkFiles(STYLES_DIR, '.css');
+test('all apps/web/src/styles/*.css and built-in plugin CSS files have zero non-reduced-motion !important declarations', () => {
+  const cssFiles = [
+    ...walkFiles(STYLES_DIR, '.css'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.css'),
+  ];
   const violations = [];
 
   for (const file of cssFiles) {
@@ -233,8 +237,11 @@ test('all apps/web/src/styles/*.css files have zero non-reduced-motion !importan
   );
 });
 
-test('all apps/web/src/styles/*.css files have zero dead non-zero border-radius declarations', () => {
-  const cssFiles = walkFiles(STYLES_DIR, '.css');
+test('all apps/web/src/styles/*.css and built-in plugin CSS files have zero dead non-zero border-radius declarations', () => {
+  const cssFiles = [
+    ...walkFiles(STYLES_DIR, '.css'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.css'),
+  ];
   const violations = [];
 
   for (const file of cssFiles) {
@@ -259,8 +266,66 @@ test('all apps/web/src/styles/*.css files have zero dead non-zero border-radius 
   );
 });
 
-test('apps/web/src/components/**/*.tsx has zero static or mixed visual inline style props', () => {
-  const tsxFiles = walkFiles(COMPONENTS_DIR, '.tsx');
+test('all built-in plugin stylesheets wrap rules in @layer components / @layer states with zero unlayered top-level rules', () => {
+  const cssFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.css');
+  assert.ok(cssFiles.length >= 3, 'Expected built-in plugin stylesheets under src/plugins/builtin');
+  const violations = [];
+
+  for (const file of cssFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const cleaned = stripCssComments(fs.readFileSync(file, 'utf8'));
+
+    if (!/@layer\s+components\s*\{/.test(cleaned)) {
+      violations.push(`${rel}: missing @layer components block`);
+    }
+
+    let depth = 0;
+    let buf = '';
+    let line = 1;
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (ch === '\n') {
+        line++;
+        buf += ' ';
+        continue;
+      }
+      if (ch === '{') {
+        if (depth === 0) {
+          const header = buf.trim();
+          if (header && !/^@layer\s+(?:reset|base|components|states|utilities)\b/.test(header)) {
+            violations.push(`${rel}:${line} -> unlayered top-level rule "${header.slice(0, 60)}"`);
+          }
+        }
+        depth++;
+        buf = '';
+        continue;
+      }
+      if (ch === '}') {
+        depth--;
+        buf = '';
+        continue;
+      }
+      if (depth === 0) {
+        buf += ch;
+      }
+    }
+    if (depth !== 0) {
+      violations.push(`${rel}: unbalanced CSS braces (depth=${depth})`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found unlayered or malformed built-in plugin CSS:\n${violations.join('\n')}`
+  );
+});
+
+test('apps/web/src/components/**/*.tsx and apps/web/src/plugins/builtin/**/*.tsx have zero static or mixed visual inline style props', () => {
+  const tsxFiles = [
+    ...walkFiles(COMPONENTS_DIR, '.tsx'),
+    ...walkFiles(BUILTIN_PLUGINS_DIR, '.tsx'),
+  ];
   const violations = [];
 
   for (const file of tsxFiles) {
@@ -320,5 +385,57 @@ test('apps/web/src/components/**/*.tsx has zero static or mixed visual inline st
     violations,
     [],
     `Found static/mixed visual inline style props:\n${violations.join('\n')}`
+  );
+});
+
+test('apps/web/src/plugins/builtin/** has zero static JS style attributes, zero inline <style> tags, and zero undefined --ink-mute fallbacks', () => {
+  const jsFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.js');
+  const tsFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.ts');
+  const tsxFiles = walkFiles(BUILTIN_PLUGINS_DIR, '.tsx');
+  const violations = [];
+
+  for (const file of jsFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    for (const m of src.matchAll(/\bstyle="([^"]*)"/g)) {
+      const val = m[1];
+      if (!val.includes('${')) {
+        const line = src.slice(0, m.index).split('\n').length;
+        violations.push(`${rel}:${line} -> static inline style="${val}"`);
+      }
+    }
+    for (const m of src.matchAll(/<style(?:\s[^>]*)?>/gi)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      const lineText = src.split('\n')[line - 1] || '';
+      if (!/^\s*(?:\/\*|\*|\/\/)/.test(lineText)) {
+        violations.push(`${rel}:${line} -> inline <style> tag in JS`);
+      }
+    }
+  }
+
+  for (const file of tsxFiles) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    for (const m of src.matchAll(/<style(?:\s[^>]*)?>/gi)) {
+      const line = src.slice(0, m.index).split('\n').length;
+      violations.push(`${rel}:${line} -> inline <style> tag in TSX`);
+    }
+  }
+
+  for (const file of [...tsFiles, ...tsxFiles]) {
+    const rel = path.relative(WEB_ROOT, file);
+    const src = fs.readFileSync(file, 'utf8');
+    if (/--ink-mute\b|#64748b\b/i.test(src)) {
+      violations.push(`${rel}: references undefined --ink-mute or off-palette #64748b`);
+    }
+    if (file.endsWith('plugin.ts') && /\bstyle\s*:\s*\{/.test(src)) {
+      violations.push(`${rel}: contains inline style object in plugin.ts`);
+    }
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found built-in plugin inline style or <style> tag violations:\n${violations.join('\n')}`
   );
 });
