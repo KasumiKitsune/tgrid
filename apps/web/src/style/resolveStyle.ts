@@ -1,4 +1,5 @@
 import type { TextGrid } from '../bridge/types.ts';
+import { detectCatastrophicRegex } from '../utils/regexSafety.ts';
 import {
   BW_GRAY_LEVELS,
   BW_PATTERNS,
@@ -282,10 +283,12 @@ function getCompiledRuleRegex(rule: StyleRule): RegExp | null {
     return cached.regex;
   }
   let regex: RegExp | null = null;
-  try {
-    regex = new RegExp(rule.pattern, flags);
-  } catch {
-    regex = null;
+  if (detectCatastrophicRegex(rule.pattern) === null) {
+    try {
+      regex = new RegExp(rule.pattern, flags);
+    } catch {
+      regex = null;
+    }
   }
   ruleRegexCache.set(rule, { pattern: rule.pattern, flags, regex });
   return regex;

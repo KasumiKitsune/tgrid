@@ -26,6 +26,7 @@ import type {
   TierStylePatch
 } from '../../style/types';
 import { useEditorStore } from '../../store/useEditorStore';
+import { detectCatastrophicRegex } from '../../utils/regexSafety';
 import { TGridIcon, UiIcon } from '../Icons';
 import { CustomSelect, type CustomSelectOption } from '../CustomSelect';
 import { ToggleSwitch } from '../ToggleSwitch';
@@ -69,15 +70,21 @@ const COMPACT_PRESETS: ReadonlyArray<{ id: string; label: string; swatchId: stri
   { id: 'preset-nasals', label: '鼻音标竹青', swatchId: 's3' }
 ];
 
-function isValidRegexPattern(pattern: string): boolean {
-  if (!pattern) return true;
+function getRegexPatternError(pattern: string): string | null {
+  if (!pattern) return null;
+  const unsafeErr = detectCatastrophicRegex(pattern);
+  if (unsafeErr) return unsafeErr;
   try {
     // eslint-disable-next-line no-new
     new RegExp(pattern, 'u');
-    return true;
+    return null;
   } catch {
-    return false;
+    return '正则表达式语法有误';
   }
+}
+
+function isValidRegexPattern(pattern: string): boolean {
+  return getRegexPatternError(pattern) === null;
 }
 
 function resolveTierKeyForLookup(
@@ -1634,6 +1641,8 @@ export const StylePanel: React.FC = () => {
                 const curPattern: PatternKind = rule.intervalStyle?.pattern ?? 'none';
                 const needsPatternInput =
                   rule.matchKind !== 'empty' && rule.matchKind !== 'non-empty';
+                const regexError =
+                  rule.matchKind === 'regex' ? getRegexPatternError(rule.pattern) : null;
                 const regexInvalid =
                   rule.matchKind === 'regex' && !isValidRegexPattern(rule.pattern);
 
@@ -1786,7 +1795,9 @@ export const StylePanel: React.FC = () => {
                                 onChange={(e) => updateRule({ pattern: e.target.value })}
                               />
                               {regexInvalid && (
-                                <span className="sp-input-error">正则表达式语法有误</span>
+                                <span className="sp-input-error">
+                                  {regexError ?? '正则表达式语法有误'}
+                                </span>
                               )}
                             </div>
                           )}
