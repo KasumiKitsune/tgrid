@@ -31,9 +31,19 @@ let lastMeasureFont = '';
 const MEASURE_CACHE_MAX = 8192;
 const measureWidthCache = new Map<string, number>();
 const monoCharWidthCache = new Map<string, number>();
-const LAYOUT_RICH_CACHE_MAX = 4096;
+const LAYOUT_RICH_CACHE_MAX = 16384;
 const layoutRichTextCache = new Map<string, RichTextLayout>();
+const fontIdMap = new Map<string, number>();
 let trigraphCacheVersion = 0;
+
+function getFontId(font: string): number {
+  let id = fontIdMap.get(font);
+  if (id === undefined) {
+    id = fontIdMap.size;
+    fontIdMap.set(font, id);
+  }
+  return id;
+}
 
 export function getTrigraphCacheVersion(): number {
   return trigraphCacheVersion;
@@ -53,6 +63,7 @@ export function resetFontMeasureCache(): void {
   measureWidthCache.clear();
   monoCharWidthCache.clear();
   layoutRichTextCache.clear();
+  fontIdMap.clear();
 }
 
 const MONO_NUMERIC_RE = /^[0-9.\-+:]+$/;
@@ -76,7 +87,7 @@ export function measurePx(text: string, font: string): number {
     return text.length * charW;
   }
 
-  const key = `${font}\0${text}`;
+  const key = `${getFontId(font)}\0${text}`;
   const cached = measureWidthCache.get(key);
   if (cached !== undefined) {
     return cached;
@@ -538,11 +549,15 @@ export function layoutRichText(
   const trigraphMode = richOpts?.trigraphMode ?? null;
   const fontScale = richOpts?.fontScale || 1;
   const optFontFam = richOpts?.fontFamily || '';
+  const fontId = getFontId(font);
+  const optFontFamId = optFontFam ? getFontId(optFontFam) : '';
   const hasSlash = str.indexOf('\\') !== -1;
   const widthKey = !maxWidth || maxWidth <= 0 ? 0 : Math.round(maxWidth * 4);
-  const cacheKey = `${str}\0${widthKey}\0${font}\0${mode}\0${hideMeta ? 1 : 0}\0${trigraphMode ?? ''}\0${fontScale}\0${optFontFam}\0${hasSlash ? trigraphCacheVersion : 0}`;
+  const cacheKey = `${str}\0${widthKey}\0${fontId}\0${mode}\0${hideMeta ? 1 : 0}\0${trigraphMode ?? ''}\0${fontScale}\0${optFontFamId}\0${hasSlash ? trigraphCacheVersion : 0}`;
   const cachedLayout = layoutRichTextCache.get(cacheKey);
   if (cachedLayout) {
+    layoutRichTextCache.delete(cacheKey);
+    layoutRichTextCache.set(cacheKey, cachedLayout);
     return cachedLayout;
   }
   const decoded = decodeTrigraphGlossSync(str);

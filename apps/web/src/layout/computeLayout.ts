@@ -11,6 +11,7 @@ import {
   formatDisplayTick,
   layoutRichText,
   measurePx,
+  tokenWidth,
   type RichLayoutOptions,
   type RichTextLayout
 } from './richText.ts';
@@ -675,6 +676,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
   const tickFontMeasure =
     fontScale !== 1 ? `${(10.5 * fontScale).toFixed(2)}px ${MONO_FONT_STACK}` : FONT_TICK;
   const effectiveRichOpts = richOpts ? { ...richOpts, fontScale } : null;
+  const pass1UnwrappedCache = new Map<string, RichTextLayout>();
+  const richFontScale = effectiveRichOpts?.fontScale || 1;
+  const pass1SpaceUpgradeExtra = effectiveRichOpts?.hideMetaSymbols
+    ? 0
+    : Math.max(
+        0,
+        tokenWidth({ kind: 'space-meta', str: '␣' }, textFontMeasure, richFontScale) -
+          tokenWidth({ kind: 'text', str: ' ' }, textFontMeasure, richFontScale)
+      );
   const hideTicks = tickPrecision === 'none';
 
   const hasViewSlice = Boolean(
@@ -1175,7 +1185,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             curSpanW += dx[c];
             curFloorSpanW += colFloor[c];
           }
-          const unwrapped = layoutRichText(iv.text, 0, textFontMeasure, mode, effectiveRichOpts);
+          let unwrapped = pass1UnwrappedCache.get(iv.text);
+          if (!unwrapped) {
+            unwrapped = layoutRichText(iv.text, 0, textFontMeasure, mode, effectiveRichOpts);
+            pass1UnwrappedCache.set(iv.text, unwrapped);
+          }
           const capW = unwrapped.gloss ? MAX_GLOSS_INTERVAL_W : MAX_SINGLE_INTERVAL_W;
           const textPad = unwrapped.width <= 24 ? 16 : 22;
           const floorPad = unwrapped.width <= 24 ? 14 : 20;
@@ -2122,9 +2136,25 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             ? (w < 72 ? 4 : Math.min(10, Math.max(5, Math.round(w * 0.14))))
             : Math.min(14, Math.max(w <= 24 ? 5 : 8, Math.round(w * 0.2)));
           const richMaxW = Math.max(14, w - horizMargin);
-          const rich = showText
-            ? layoutRichText(iv.text, richMaxW, textFontMeasure, mode, effectiveRichOpts)
-            : null;
+          let rich: RichTextLayout | null = null;
+          if (showText) {
+            const unwrapped = pass1UnwrappedCache.get(iv.text);
+            const spaceMargin =
+              pass1SpaceUpgradeExtra > 0 &&
+              (iv.text.indexOf(' ') !== -1 || iv.text.indexOf('\\') !== -1)
+                ? pass1SpaceUpgradeExtra
+                : 0;
+            if (
+              unwrapped &&
+              unwrapped.lines.length === 1 &&
+              unwrapped.lines[0].tokens.length > 0 &&
+              unwrapped.width + spaceMargin <= richMaxW
+            ) {
+              rich = unwrapped;
+            } else {
+              rich = layoutRichText(iv.text, richMaxW, textFontMeasure, mode, effectiveRichOpts);
+            }
+          }
           const needH = rich
             ? Math.max(baseLaneH, rich.height + Math.round((rich.gloss ? 16 : 12) * fontScale))
             : baseLaneH;
