@@ -345,19 +345,15 @@
   }
 
   /* ============================================================
-     3. DUAL-CDN ESM MODULE LOADERS (esm.sh + jsDelivr FALLBACK)
+     3. LOCAL SAME-ORIGIN ESM MODULE LOADERS
   ============================================================ */
   var mandarinIpaPromise = null;
   function loadMandarinIpaModule() {
     if (!mandarinIpaPromise) {
-      mandarinIpaPromise = import('https://esm.sh/mandarin-ipa?deps=pinyin-pro@3')
-        .catch(function () {
-          return import('https://cdn.jsdelivr.net/npm/mandarin-ipa/+esm');
-        })
-        .catch(function (err) {
-          mandarinIpaPromise = null;
-          throw err;
-        });
+      mandarinIpaPromise = import('./assets/packages-mandarin-ipa.js').catch(function (err) {
+        mandarinIpaPromise = null;
+        throw err;
+      });
     }
     return mandarinIpaPromise;
   }
@@ -365,14 +361,10 @@
   var klattBrowserPromise = null;
   function loadKlattBrowserModule() {
     if (!klattBrowserPromise) {
-      klattBrowserPromise = import('https://esm.sh/klatt-lf-synth/browser')
-        .catch(function () {
-          return import('https://cdn.jsdelivr.net/npm/klatt-lf-synth/browser/+esm');
-        })
-        .catch(function (err) {
-          klattBrowserPromise = null;
-          throw err;
-        });
+      klattBrowserPromise = import('./assets/packages-klatt-browser.js').catch(function (err) {
+        klattBrowserPromise = null;
+        throw err;
+      });
     }
     return klattBrowserPromise;
   }

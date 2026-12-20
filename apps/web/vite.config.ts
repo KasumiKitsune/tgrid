@@ -1,5 +1,34 @@
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PACKAGES_PLAYGROUND_ENTRIES: Record<string, string> = {
+  'packages-mandarin-ipa': path.resolve(__dirname, 'src/entries/packagesMandarinIpa.ts'),
+  'packages-klatt-browser': path.resolve(__dirname, 'src/entries/packagesKlattBrowser.ts')
+};
+
+function packagesPlaygroundDevPlugin(): Plugin {
+  const devRoutes: Record<string, string> = {
+    '/assets/packages-mandarin-ipa.js': '/src/entries/packagesMandarinIpa.ts',
+    '/assets/packages-klatt-browser.js': '/src/entries/packagesKlattBrowser.ts'
+  };
+  return {
+    name: 'tgrid-packages-playground-dev',
+    apply: 'serve',
+    configureServer(server) {
+      server.middlewares.use((req, _res, next) => {
+        const urlPath = req.url?.split('?')[0];
+        if (urlPath && devRoutes[urlPath]) {
+          req.url = devRoutes[urlPath];
+        }
+        next();
+      });
+    }
+  };
+}
 
 function manualChunks(id: string): string | undefined {
   const norm = id.replace(/\\/g, '/');
@@ -32,7 +61,7 @@ function manualChunks(id: string): string | undefined {
 
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [react(), packagesPlaygroundDevPlugin()],
   optimizeDeps: {
     exclude: ['klatt-lf-synth']
   },
@@ -45,8 +74,19 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2022',
     rollupOptions: {
+      input: {
+        main: path.resolve(__dirname, 'index.html'),
+        ...PACKAGES_PLAYGROUND_ENTRIES
+      },
+      preserveEntrySignatures: 'exports-only',
       output: {
-        manualChunks
+        manualChunks,
+        entryFileNames(chunkInfo) {
+          if (chunkInfo.name in PACKAGES_PLAYGROUND_ENTRIES) {
+            return 'assets/[name].js';
+          }
+          return 'assets/[name]-[hash].js';
+        }
       }
     }
   }
