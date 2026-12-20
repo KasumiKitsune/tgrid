@@ -1029,6 +1029,7 @@ export function InspectorPanel({
       ),
       onUnhandledKeyDown: handleInspectorUnhandledKeyDown
     });
+    const { clearComposing } = ipaIme;
 
     const flushPendingTextDraft = useCallback(() => {
       const resolved = ipaIme.resolvePendingValue();
@@ -1074,7 +1075,7 @@ export function InspectorPanel({
 
     useEffect(() => {
       if (isReadOnly) {
-        ipaIme.clearComposing();
+        clearComposing();
         draftDirtyRef.current = false;
         if (tierRenameTargetRef.current) {
           tierRenameTargetRef.current.dirty = false;
@@ -1090,7 +1091,7 @@ export function InspectorPanel({
           setTierNameInput(activeTier.name);
         }
       }
-    }, [isReadOnly, ipaIme, selection, activeInterval, activePoint, activeTier]);
+    }, [isReadOnly, clearComposing, selection, activeInterval, activePoint, activeTier]);
 
     useEffect(() => {
       return () => {
@@ -1145,7 +1146,7 @@ export function InspectorPanel({
         commitDraftTarget(prevTarget, valToCommit);
       }
       if (targetChanged) {
-        ipaIme.clearComposing();
+        clearComposing();
       }
 
       draftTargetRef.current = nextTarget;
@@ -1210,7 +1211,7 @@ export function InspectorPanel({
       activeTier?.name,
       commitDraftTarget,
       commitTierRenameTarget,
-      ipaIme
+      clearComposing
     ]);
 
     // Live Praat \xx trigraph preview for interval / point text drafts

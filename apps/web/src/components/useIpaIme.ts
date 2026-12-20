@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getPlatformBridge,
   type IpaCandidate,
@@ -233,9 +233,9 @@ export function useIpaIme({
 
   const clearBuffersOnly = useCallback(() => {
     setYlBuf('');
-    setYlCands([]);
+    setYlCands((prev) => (prev.length === 0 ? prev : []));
     setPrPrefix(null);
-    setPrMatches([]);
+    setPrMatches((prev) => (prev.length === 0 ? prev : []));
     setPopPage(0);
     setPopIdx(0);
     ylBufRef.current = '';
@@ -916,31 +916,59 @@ export function useIpaIme({
     lastCompositionEndAtRef.current = performance.now();
   }, []);
 
-  return {
-    ipaMode,
-    ipaTempEn,
-    ylBuf,
-    ylCands,
-    prPrefix,
-    prMatches,
-    popPage,
-    totalPages,
-    popIdx,
-    showPopover,
-    anchorRect,
-    lastCompositionEndAtRef,
-    insertAtCaret,
-    clearComposing,
-    reset,
-    resolvePendingValue,
-    selectCandidate,
-    stepPopPage,
-    toggleTempEn,
-    onKeyDown,
-    handleNativeKeyDown,
-    onKeyUp,
-    onBlur,
-    onCompositionStart,
-    onCompositionEnd
-  };
+  return useMemo(
+    () => ({
+      ipaMode,
+      ipaTempEn,
+      ylBuf,
+      ylCands,
+      prPrefix,
+      prMatches,
+      popPage,
+      totalPages,
+      popIdx,
+      showPopover,
+      anchorRect,
+      lastCompositionEndAtRef,
+      insertAtCaret,
+      clearComposing,
+      reset,
+      resolvePendingValue,
+      selectCandidate,
+      stepPopPage,
+      toggleTempEn,
+      onKeyDown,
+      handleNativeKeyDown,
+      onKeyUp,
+      onBlur,
+      onCompositionStart,
+      onCompositionEnd
+    }),
+    [
+      ipaMode,
+      ipaTempEn,
+      ylBuf,
+      ylCands,
+      prPrefix,
+      prMatches,
+      popPage,
+      totalPages,
+      popIdx,
+      showPopover,
+      anchorRect,
+      insertAtCaret,
+      clearComposing,
+      reset,
+      resolvePendingValue,
+      selectCandidate,
+      stepPopPage,
+      toggleTempEn,
+      onKeyDown,
+      handleNativeKeyDown,
+      onKeyUp,
+      onBlur,
+      onCompositionStart,
+      onCompositionEnd
+    ]
+  );
 }
