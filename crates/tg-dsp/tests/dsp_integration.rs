@@ -2052,3 +2052,101 @@ fn test_chunked_butterworth_equivalence_nan_handling_and_multichunk_f0_tracks() 
         "passthrough cutoff median F0={med:.2} Hz expected ~180 Hz"
     );
 }
+
+#[test]
+fn test_48khz_decimated_and_parallel_pitch_matches_full_rate_f0_and_timestamps() {
+    let sr = 48_000u32;
+    let target_f0 = 150.0_f64;
+    // 3.0s at 48 kHz => ~496 pitch frames (> MIN_PARALLEL_PITCH_FRAMES) across multiple chunks.
+    let vowel = synthesize_three_formant_vowel(
+        sr,
+        target_f0,
+        3.0,
+        [(520.0, 60.0), (1550.0, 90.0), (2600.0, 120.0)],
+    );
+
+    let dec_cfg = AcousticConfig::default(); // pitch_lowpass_hz = 1700 Hz -> dec = 6 (eff_sr = 8 kHz)
+    let full_rate_cfg = AcousticConfig {
+        pitch_lowpass_hz: 22_000.0, // >= 48000 * 0.45 -> lp_coeffs = None -> dec = 1 (full 48 kHz)
+        ..AcousticConfig::default()
+    };
+
+    let dec_an = analyze_acoustics_with_config(vowel.clone(), sr, 0.125, &dec_cfg)
+        .expect("decimated 48 kHz analysis");
+    let full_an = analyze_acoustics_with_config(vowel, sr, 0.125, &full_rate_cfg)
+        .expect("full-rate 48 kHz analysis");
+
+    assert!(
+        dec_an.pitch_track.len() >= 400,
+        "expected >= 400 pitch frames for 3s audio, got {}",
+        dec_an.pitch_track.len()
+    );
+    assert_eq!(
+        dec_an.pitch_track.len(),
+        full_an.pitch_track.len(),
+        "decimated and full-rate pitch tracks must have identical frame counts"
+    );
+
+    let mut frame_diffs = Vec::new();
+    for (i, (a, b)) in dec_an
+        .pitch_track
+        .iter()
+        .zip(&full_an.pitch_track)
+        .enumerate()
+    {
+        assert!(
+            (a.t - b.t).abs() < 1e-12,
+            "timestamp mismatch at frame {i}: decimated={} vs full_rate={}",
+            a.t,
+            b.t
+        );
+        if let (Some(fa), Some(fb)) = (a.f0, b.f0) {
+            frame_diffs.push((fa - fb).abs());
+        }
+    }
+
+    let dec_voiced: Vec<f64> = dec_an.pitch_track.iter().filter_map(|p| p.f0).collect();
+    let full_voiced: Vec<f64> = full_an.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(
+        dec_voiced.len() >= (dec_an.pitch_track.len() * 9) / 10,
+        "expected >= 90% voiced frames, got {}/{}",
+        dec_voiced.len(),
+        dec_an.pitch_track.len()
+    );
+    assert!(
+        frame_diffs.len() >= (dec_an.pitch_track.len() * 9) / 10,
+        "expected >= 90% jointly voiced frames, got {}",
+        frame_diffs.len()
+    );
+
+    let med_dec = median_f64(dec_voiced);
+    let med_full = median_f64(full_voiced);
+    assert!(
+        (med_dec - target_f0).abs() < 1.5,
+        "decimated 48 kHz median F0={med_dec:.2} Hz expected ~{target_f0} Hz"
+    );
+    assert!(
+        (med_dec - med_full).abs() < 1.5,
+        "decimated median F0 ({med_dec:.2} Hz) diverged from full-rate ({med_full:.2} Hz)"
+    );
+
+    let med_diff = median_f64(frame_diffs.clone());
+    let max_diff = frame_diffs.iter().copied().fold(0.0_f64, f64::max);
+    assert!(
+        med_diff < 1.0 && max_diff < 5.0,
+        "per-frame F0 divergence too large: median={med_diff:.3} Hz, max={max_diff:.3} Hz"
+    );
+
+    // High-F0 check (420 Hz at 48 kHz -> lag ~19 at 8 kHz) to verify parabolic interpolation precision.
+    let hi_tone = synthesize_harmonic_tone(sr, 420.0, 2.0, 4);
+    let hi_dec = analyze_acoustics_with_config(hi_tone.clone(), sr, 0.0, &dec_cfg)
+        .expect("decimated 420 Hz analysis");
+    let hi_full = analyze_acoustics_with_config(hi_tone, sr, 0.0, &full_rate_cfg)
+        .expect("full-rate 420 Hz analysis");
+    let hi_med_dec = median_f64(hi_dec.pitch_track.iter().filter_map(|p| p.f0).collect());
+    let hi_med_full = median_f64(hi_full.pitch_track.iter().filter_map(|p| p.f0).collect());
+    assert!(
+        (hi_med_dec - 420.0).abs() < 2.0 && (hi_med_dec - hi_med_full).abs() < 2.0,
+        "high-F0 decimated ({hi_med_dec:.2} Hz) vs full-rate ({hi_med_full:.2} Hz) expected ~420 Hz"
+    );
+}
