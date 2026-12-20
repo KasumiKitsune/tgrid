@@ -2052,3 +2052,205 @@ fn test_chunked_butterworth_equivalence_nan_handling_and_multichunk_f0_tracks() 
         "passthrough cutoff median F0={med:.2} Hz expected ~180 Hz"
     );
 }
+
+#[test]
+fn test_multichunk_formant_tracking_accuracy_high_lpc_order_and_short_clip() {
+    // 1. Multi-chunk voiced vowel (>= 180 frames, exercising parallel chunking under `parallel` feature)
+    for sr in [16_000u32, 48_000u32] {
+        let vowel = synthesize_three_formant_vowel(
+            sr,
+            125.0,
+            2.0,
+            [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+        );
+        let analysis = analyze_pcm_f32(vowel, sr, 0.0)
+            .unwrap_or_else(|e| panic!("multi-chunk formant analysis at {sr} Hz: {e}"));
+        assert!(
+            analysis.formant_track.len() >= 150,
+            "sr={sr}: expected >= 150 formant frames on 2.0s vowel, got {}",
+            analysis.formant_track.len()
+        );
+        for w in analysis.formant_track.windows(2) {
+            assert!(
+                w[1].t > w[0].t,
+                "sr={sr}: formant timestamps must be strictly increasing"
+            );
+        }
+        let full_frames: Vec<&[f64]> = analysis
+            .formant_track
+            .iter()
+            .filter(|fp| fp.freqs.len() == 3)
+            .map(|fp| fp.freqs.as_slice())
+            .collect();
+        assert!(
+            full_frames.len() >= 150,
+            "sr={sr}: expected >= 150 3-formant frames, got {}",
+            full_frames.len()
+        );
+        let med_f1 = median_f64(full_frames.iter().map(|f| f[0]).collect());
+        let med_f2 = median_f64(full_frames.iter().map(|f| f[1]).collect());
+        let med_f3 = median_f64(full_frames.iter().map(|f| f[2]).collect());
+        assert!(
+            (med_f1 - 500.0).abs() < 60.0,
+            "sr={sr}: expected F1 ≈ 500 Hz, got {med_f1:.1} Hz"
+        );
+        assert!(
+            (med_f2 - 1600.0).abs() < 80.0,
+            "sr={sr}: expected F2 ≈ 1600 Hz, got {med_f2:.1} Hz"
+        );
+        assert!(
+            (med_f3 - 2600.0).abs() < 100.0,
+            "sr={sr}: expected F3 ≈ 2600 Hz, got {med_f3:.1} Hz"
+        );
+    }
+
+    // 2. High explicit AcousticConfig.lpc_order (up to max supported 64) on multi-chunk vowel
+    for lpc_order in [32usize, 64usize] {
+        let cfg = AcousticConfig {
+            lpc_order: Some(lpc_order),
+            ..AcousticConfig::default()
+        };
+        let vowel = synthesize_three_formant_vowel(
+            16_000,
+            120.0,
+            1.0,
+            [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+        );
+        let analysis = analyze_acoustics_with_config(vowel, 16_000, 0.0, &cfg)
+            .unwrap_or_else(|e| panic!("lpc_order={lpc_order} failed: {e}"));
+        assert!(
+            analysis.formant_track.len() >= 50,
+            "lpc_order={lpc_order}: expected >= 50 formant frames, got {}",
+            analysis.formant_track.len()
+        );
+        assert!(analysis.formant_track.iter().all(|fp| {
+            fp.t.is_finite()
+                && !fp.freqs.is_empty()
+                && fp.freqs.iter().all(|f| f.is_finite() && *f > 0.0)
+        }));
+    }
+
+    // 3. Short clip below parallel frame threshold (< 64 frames) runs single-threaded cleanly
+    let short_vowel = synthesize_three_formant_vowel(
+        16_000,
+        120.0,
+        0.25,
+        [(500.0, 60.0), (1600.0, 90.0), (2600.0, 120.0)],
+    );
+    let short_analysis = analyze_pcm_f32(short_vowel, 16_000, 0.0).expect("short clip analysis");
+    let short_full: Vec<&[f64]> = short_analysis
+        .formant_track
+        .iter()
+        .filter(|fp| fp.freqs.len() == 3)
+        .map(|fp| fp.freqs.as_slice())
+        .collect();
+    assert!(
+        short_full.len() >= 10 && short_full.len() < 64,
+        "expected 10..64 frames on 0.25s clip, got {}",
+        short_full.len()
+    );
+    let med_f1 = median_f64(short_full.iter().map(|f| f[0]).collect());
+    let med_f2 = median_f64(short_full.iter().map(|f| f[1]).collect());
+    assert!(
+        (med_f1 - 500.0).abs() < 70.0 && (med_f2 - 1600.0).abs() < 90.0,
+        "short clip formants out of range: F1={med_f1:.1}, F2={med_f2:.1}"
+    );
+}
+
+#[test]
+fn test_48khz_decimated_and_parallel_pitch_matches_full_rate_f0_and_timestamps() {
+    let sr = 48_000u32;
+    let target_f0 = 150.0_f64;
+    // 3.0s at 48 kHz => ~496 pitch frames (> MIN_PARALLEL_PITCH_FRAMES) across multiple chunks.
+    let vowel = synthesize_three_formant_vowel(
+        sr,
+        target_f0,
+        3.0,
+        [(520.0, 60.0), (1550.0, 90.0), (2600.0, 120.0)],
+    );
+
+    let dec_cfg = AcousticConfig::default(); // pitch_lowpass_hz = 1700 Hz -> dec = 6 (eff_sr = 8 kHz)
+    let full_rate_cfg = AcousticConfig {
+        pitch_lowpass_hz: 22_000.0, // >= 48000 * 0.45 -> lp_coeffs = None -> dec = 1 (full 48 kHz)
+        ..AcousticConfig::default()
+    };
+
+    let dec_an = analyze_acoustics_with_config(vowel.clone(), sr, 0.125, &dec_cfg)
+        .expect("decimated 48 kHz analysis");
+    let full_an = analyze_acoustics_with_config(vowel, sr, 0.125, &full_rate_cfg)
+        .expect("full-rate 48 kHz analysis");
+
+    assert!(
+        dec_an.pitch_track.len() >= 400,
+        "expected >= 400 pitch frames for 3s audio, got {}",
+        dec_an.pitch_track.len()
+    );
+    assert_eq!(
+        dec_an.pitch_track.len(),
+        full_an.pitch_track.len(),
+        "decimated and full-rate pitch tracks must have identical frame counts"
+    );
+
+    let mut frame_diffs = Vec::new();
+    for (i, (a, b)) in dec_an
+        .pitch_track
+        .iter()
+        .zip(&full_an.pitch_track)
+        .enumerate()
+    {
+        assert!(
+            (a.t - b.t).abs() < 1e-12,
+            "timestamp mismatch at frame {i}: decimated={} vs full_rate={}",
+            a.t,
+            b.t
+        );
+        if let (Some(fa), Some(fb)) = (a.f0, b.f0) {
+            frame_diffs.push((fa - fb).abs());
+        }
+    }
+
+    let dec_voiced: Vec<f64> = dec_an.pitch_track.iter().filter_map(|p| p.f0).collect();
+    let full_voiced: Vec<f64> = full_an.pitch_track.iter().filter_map(|p| p.f0).collect();
+    assert!(
+        dec_voiced.len() >= (dec_an.pitch_track.len() * 9) / 10,
+        "expected >= 90% voiced frames, got {}/{}",
+        dec_voiced.len(),
+        dec_an.pitch_track.len()
+    );
+    assert!(
+        frame_diffs.len() >= (dec_an.pitch_track.len() * 9) / 10,
+        "expected >= 90% jointly voiced frames, got {}",
+        frame_diffs.len()
+    );
+
+    let med_dec = median_f64(dec_voiced);
+    let med_full = median_f64(full_voiced);
+    assert!(
+        (med_dec - target_f0).abs() < 1.5,
+        "decimated 48 kHz median F0={med_dec:.2} Hz expected ~{target_f0} Hz"
+    );
+    assert!(
+        (med_dec - med_full).abs() < 1.5,
+        "decimated median F0 ({med_dec:.2} Hz) diverged from full-rate ({med_full:.2} Hz)"
+    );
+
+    let med_diff = median_f64(frame_diffs.clone());
+    let max_diff = frame_diffs.iter().copied().fold(0.0_f64, f64::max);
+    assert!(
+        med_diff < 1.0 && max_diff < 5.0,
+        "per-frame F0 divergence too large: median={med_diff:.3} Hz, max={max_diff:.3} Hz"
+    );
+
+    // High-F0 check (420 Hz at 48 kHz -> lag ~19 at 8 kHz) to verify parabolic interpolation precision.
+    let hi_tone = synthesize_harmonic_tone(sr, 420.0, 2.0, 4);
+    let hi_dec = analyze_acoustics_with_config(hi_tone.clone(), sr, 0.0, &dec_cfg)
+        .expect("decimated 420 Hz analysis");
+    let hi_full = analyze_acoustics_with_config(hi_tone, sr, 0.0, &full_rate_cfg)
+        .expect("full-rate 420 Hz analysis");
+    let hi_med_dec = median_f64(hi_dec.pitch_track.iter().filter_map(|p| p.f0).collect());
+    let hi_med_full = median_f64(hi_full.pitch_track.iter().filter_map(|p| p.f0).collect());
+    assert!(
+        (hi_med_dec - 420.0).abs() < 2.0 && (hi_med_dec - hi_med_full).abs() < 2.0,
+        "high-F0 decimated ({hi_med_dec:.2} Hz) vs full-rate ({hi_med_full:.2} Hz) expected ~420 Hz"
+    );
+}

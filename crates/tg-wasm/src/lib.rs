@@ -306,6 +306,15 @@ pub fn load_pcm_session_json(
 }
 
 #[wasm_bindgen]
+pub fn load_pcm_session_packed(
+    samples: Vec<f32>,
+    sample_rate: u32,
+    offset: f64,
+) -> Result<Vec<u8>, JsValue> {
+    tg_dsp::load_pcm_session_packed(samples, sample_rate, offset).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
 pub fn load_pcm_session_lazy_json(
     samples: Vec<f32>,
     sample_rate: u32,
@@ -323,6 +332,11 @@ pub fn load_wav_session_json(bytes: &[u8], offset: f64) -> Result<String, JsValu
 }
 
 #[wasm_bindgen]
+pub fn load_wav_session_packed(bytes: &[u8], offset: f64) -> Result<Vec<u8>, JsValue> {
+    tg_dsp::load_wav_session_packed(bytes, offset).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
 pub fn load_wav_session_lazy_json(bytes: &[u8], offset: f64) -> Result<String, JsValue> {
     let summary = tg_dsp::load_wav_session_lazy(bytes, offset).map_err(to_js_err)?;
     serde_json::to_string(&summary).map_err(to_js_err)
@@ -332,6 +346,11 @@ pub fn load_wav_session_lazy_json(bytes: &[u8], offset: f64) -> Result<String, J
 pub fn compute_session_acoustics_json(session_id: u32) -> Result<String, JsValue> {
     let summary = tg_dsp::compute_session_acoustics(session_id).map_err(to_js_err)?;
     serde_json::to_string(&summary).map_err(to_js_err)
+}
+
+#[wasm_bindgen]
+pub fn compute_session_acoustics_packed(session_id: u32) -> Result<Vec<u8>, JsValue> {
+    tg_dsp::compute_session_acoustics_packed(session_id).map_err(to_js_err)
 }
 
 #[wasm_bindgen]

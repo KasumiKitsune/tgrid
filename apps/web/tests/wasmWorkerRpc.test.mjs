@@ -212,6 +212,7 @@ test('WebWasmBridge routes RPC calls through Worker with Transferable binary out
   const transferByMethod = new Map(
     mockWorker.responseTransfers.map((r) => [r.method, r.transferCount])
   );
+  assert.ok((transferByMethod.get('computeSessionAcoustics') ?? 0) >= 1);
   assert.ok((transferByMethod.get('renderSpectrogramRgba') ?? 0) >= 1);
   assert.ok((transferByMethod.get('serializeTextGrid') ?? 0) >= 1);
   assert.ok((transferByMethod.get('buildZipStore') ?? 0) >= 1);

@@ -72,6 +72,7 @@ import type {
 } from './types';
 import {
   toOwnedArrayBuffer,
+  type PackedAudioAnalysisRpcResult,
   type PackedVadChunkRpcResult,
   type VadTrackBuffers,
   type WasmRpcExecutionOutput,
@@ -279,12 +280,23 @@ export async function executeWasmRpc(
       throw new Error('summarize_audio_session_json is not exported by current WASM build');
     }
 
-    case 'loadPcmSession':
-      return {
-        result: JSON.parse(
-          load_pcm_session_json(args[0] as Float32Array, args[1] as number, args[2] as number)
-        ) as AudioAnalysisSummary
-      };
+    case 'loadPcmSession': {
+      const samples = args[0] as Float32Array;
+      const sampleRate = args[1] as number;
+      const offset = args[2] as number;
+      const packedFn = dynWasm['load_pcm_session_packed'];
+      if (typeof packedFn === 'function') {
+        const packed = packedFn(samples, sampleRate, offset) as Uint8Array;
+        const buffer = toOwnedArrayBuffer(packed);
+        const result: PackedAudioAnalysisRpcResult = { kind: 'packed', buffer };
+        return { result, transfer: [buffer] };
+      }
+      const summary = JSON.parse(
+        load_pcm_session_json(samples, sampleRate, offset)
+      ) as AudioAnalysisSummary;
+      const result: PackedAudioAnalysisRpcResult = { kind: 'summary', summary };
+      return { result };
+    }
 
     case 'loadPcmSessionLazy': {
       const fn = dynWasm['load_pcm_session_lazy_json'];
@@ -302,12 +314,20 @@ export async function executeWasmRpc(
       };
     }
 
-    case 'loadWavSession':
-      return {
-        result: JSON.parse(
-          load_wav_session_json(args[0] as Uint8Array, args[1] as number)
-        ) as AudioAnalysisSummary
-      };
+    case 'loadWavSession': {
+      const bytes = args[0] as Uint8Array;
+      const offset = args[1] as number;
+      const packedFn = dynWasm['load_wav_session_packed'];
+      if (typeof packedFn === 'function') {
+        const packed = packedFn(bytes, offset) as Uint8Array;
+        const buffer = toOwnedArrayBuffer(packed);
+        const result: PackedAudioAnalysisRpcResult = { kind: 'packed', buffer };
+        return { result, transfer: [buffer] };
+      }
+      const summary = JSON.parse(load_wav_session_json(bytes, offset)) as AudioAnalysisSummary;
+      const result: PackedAudioAnalysisRpcResult = { kind: 'summary', summary };
+      return { result };
+    }
 
     case 'loadWavSessionLazy': {
       const fn = dynWasm['load_wav_session_lazy_json'];
@@ -326,9 +346,19 @@ export async function executeWasmRpc(
     }
 
     case 'computeSessionAcoustics': {
+      const sessionId = args[0] as number;
+      const packedFn = dynWasm['compute_session_acoustics_packed'];
+      if (typeof packedFn === 'function') {
+        const packed = packedFn(sessionId) as Uint8Array;
+        const buffer = toOwnedArrayBuffer(packed);
+        const result: PackedAudioAnalysisRpcResult = { kind: 'packed', buffer };
+        return { result, transfer: [buffer] };
+      }
       const fn = dynWasm['compute_session_acoustics_json'];
       if (typeof fn === 'function') {
-        return { result: JSON.parse(fn(args[0] as number) as string) as AudioAnalysisSummary };
+        const summary = JSON.parse(fn(sessionId) as string) as AudioAnalysisSummary;
+        const result: PackedAudioAnalysisRpcResult = { kind: 'summary', summary };
+        return { result };
       }
       throw new Error('compute_session_acoustics_json is not exported by current WASM build');
     }
