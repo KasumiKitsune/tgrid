@@ -270,7 +270,7 @@ impl MicroSegNet {
                 1 => {
                     if ci != co
                         || desc.kernel == 0
-                        || desc.kernel % 2 == 0
+                        || desc.kernel.is_multiple_of(2)
                         || desc.dilation == 0
                     {
                         return Err(TgnnError::InvalidLayerDesc(i));

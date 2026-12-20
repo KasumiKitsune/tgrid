@@ -28,7 +28,7 @@ fn synthesize_dialogue_wav_16k(dur_sec: f64) -> Vec<u8> {
         let turn = (t / 2.5).floor() as usize;
         let local_t = t - (turn as f64) * 2.5;
         let voiced = local_t >= 0.25 && local_t <= 2.15;
-        let (f0, formants, bws) = if turn % 2 == 0 {
+        let (f0, formants, bws) = if turn.is_multiple_of(2) {
             (130.0 + 12.0 * (2.0 * PI * 0.7 * local_t).sin(), [700.0, 1250.0, 2600.0], [80.0, 100.0, 130.0])
         } else {
             (215.0 + 18.0 * (2.0 * PI * 0.9 * local_t).sin(), [420.0, 2100.0, 2900.0], [70.0, 95.0, 130.0])
@@ -1531,7 +1531,7 @@ fn test_nan_inf_sample_immunity_in_iir_preemphasis_and_full_pipeline() {
     assert!(analysis
         .pitch_track
         .iter()
-        .all(|p| p.t.is_finite() && p.f0.map_or(true, f64::is_finite)));
+        .all(|p| p.t.is_finite() && p.f0.is_none_or(f64::is_finite)));
     assert!(analysis
         .formant_track
         .iter()

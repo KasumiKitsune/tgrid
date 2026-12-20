@@ -327,7 +327,7 @@ fn layer_storage_spans_v3(
                 || ci == 0
                 || ci != co
                 || desc.kernel == 0
-                || desc.kernel % 2 == 0
+                || desc.kernel.is_multiple_of(2)
                 || !matches!(desc.stride, 1 | 2)
             {
                 return Err(format!("layer #{layer_idx}: invalid DW_1D desc"));
@@ -349,7 +349,7 @@ fn layer_storage_spans_v3(
                 || ci == 0
                 || co == 0
                 || desc.kernel == 0
-                || desc.kernel % 2 == 0
+                || desc.kernel.is_multiple_of(2)
                 || !matches!(desc.stride, 1 | 2)
             {
                 return Err(format!("layer #{layer_idx}: invalid CONV_1D desc"));
@@ -374,7 +374,7 @@ fn layer_storage_spans_v3(
                 || ci != co
                 || se_mid == 0
                 || desc.kernel == 0
-                || desc.kernel % 2 == 0
+                || desc.kernel.is_multiple_of(2)
             {
                 return Err(format!("layer #{layer_idx}: invalid LOCAL_SE desc"));
             }
@@ -388,7 +388,7 @@ fn layer_storage_spans_v3(
             (p, w)
         }
         OP_V3_BIGRU => {
-            if desc.quant_kind == QUANT_V3_NONE || ci == 0 || co == 0 || co % 2 != 0 {
+            if desc.quant_kind == QUANT_V3_NONE || ci == 0 || co == 0 || !co.is_multiple_of(2) {
                 return Err(format!("layer #{layer_idx}: invalid BIGRU desc"));
             }
             let h = co / 2;
@@ -1839,7 +1839,7 @@ impl SegNetV3 {
                     return Err(format!("layer #{i}: WRITE_HEAD_OUT must run at 100 Hz"));
                 }
                 let col_off = desc.aux as usize;
-                if col_off.checked_add(co).map_or(true, |end| end > SEG_V3_OUT_DIM) {
+                if col_off.checked_add(co).is_none_or(|end| end > SEG_V3_OUT_DIM) {
                     return Err(format!(
                         "layer #{i}: WRITE_HEAD_OUT [{col_off}..{}) exceeds out_dim={SEG_V3_OUT_DIM}",
                         col_off + co
@@ -2342,7 +2342,7 @@ impl SegNetV3 {
 
             let stride = (desc.stride as usize).max(1);
             let next_t = match desc.op_kind {
-                OP_V3_CONV_1D | OP_V3_DW_1D if stride > 1 => (cur_t + stride - 1) / stride,
+                OP_V3_CONV_1D | OP_V3_DW_1D if stride > 1 => cur_t.div_ceil(stride),
                 OP_V3_SUBPIX_UP2 => t_len,
                 _ => cur_t,
             };

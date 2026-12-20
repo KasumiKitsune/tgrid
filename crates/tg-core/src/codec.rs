@@ -115,7 +115,7 @@ fn decode_utf16_bytes_detailed(
     big_endian: bool,
     allow_lossy: bool,
 ) -> Result<(String, bool, usize), CoreError> {
-    let odd_tail = bytes.len() % 2 != 0;
+    let odd_tail = !bytes.len().is_multiple_of(2);
     if odd_tail && !allow_lossy {
         return Err(CoreError::Parse(
             "Invalid UTF-16 input: odd byte length".into(),

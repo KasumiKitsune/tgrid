@@ -829,7 +829,7 @@ fn apply_vad_frame_and_hop(
         return (smoothed, step_sec);
     }
 
-    let out_len = (n + stride - 1) / stride;
+    let out_len = n.div_ceil(stride);
     let mut pooled = Vec::with_capacity(out_len);
     for blk in 0..out_len {
         let lo = blk * stride;

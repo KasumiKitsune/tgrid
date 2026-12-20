@@ -26,18 +26,13 @@ use std::sync::Arc;
 // Public Configuration, Progress, and Output Types
 // =========================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FinetuneIntensity {
     Conservative,
+    #[default]
     Balanced,
     Thorough,
-}
-
-impl Default for FinetuneIntensity {
-    fn default() -> Self {
-        Self::Balanced
-    }
 }
 
 impl FinetuneIntensity {
@@ -52,23 +47,18 @@ impl FinetuneIntensity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FinetuneBaseMode {
     /// Start from the currently active model in `ModelRegistry` (falling back to built-in).
     /// Enables cumulative dialect refinement and adapting dialect-family profiles.
+    #[default]
     Active,
     /// Always reset to the immutable built-in base model.
     Builtin,
 }
 
-impl Default for FinetuneBaseMode {
-    fn default() -> Self {
-        Self::Active
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SegFinetuneMode {
     /// Tier-1 Direct Weight Editor (`<100 ms` WASM / `<25 ms` native):
@@ -78,15 +68,10 @@ pub enum SegFinetuneMode {
     /// Tier-2 Fast Merged Trunk-FiLM + Rank-4/8 LoRA (`~0.8–1.5 s` WASM):
     /// Adapts Trunk-FiLM `(gamma, beta)` + Rank-4 (`<45 s`) / Rank-8 (`>=45 s`) LoRA on `head_*_0`
     /// + output head linear weights, mathematically merged back into standard `.tgnn` weights.
+    #[default]
     FilmLora,
     /// Full 2-layer head AdamW with L2-SP anchor, Soft-Dice, masked KD & rollback guard.
     FullHead,
-}
-
-impl Default for SegFinetuneMode {
-    fn default() -> Self {
-        Self::FilmLora
-    }
 }
 
 /// Extended serde-compatible options wrapper for WASM/Desktop bridges (flat JSON compatible with `SegFinetuneConfig`).
@@ -2870,7 +2855,7 @@ impl SegFinetuneSession {
                     continue;
                 }
                 let val_quality = ((vp > 0) as usize) * 4 + ((vs > 0) as usize) * 4 + (vp + vs).min(3);
-                if best.map_or(true, |(_, bq)| val_quality > bq) {
+                if best.is_none_or(|(_, bq)| val_quality > bq) {
                     best = Some(((tr, vl), val_quality));
                 }
             }
@@ -4543,7 +4528,7 @@ impl VadCachedSample {
         if new_frames >= self.num_frames {
             return;
         }
-        let new_t_half = (new_frames + 1) / 2;
+        let new_t_half = new_frames.div_ceil(2);
         let gd = self.gru_dim;
 
         let mut new_gru = Vec::with_capacity(new_t_half * gd);
@@ -4553,7 +4538,7 @@ impl VadCachedSample {
 
         for &(lo, hi) in &ranges {
             let m_lo = lo / 2;
-            let m_count = ((hi - lo) + 1) / 2;
+            let m_count = (hi - lo).div_ceil(2);
             let m_hi = (m_lo + m_count).min(self.t_half);
             new_gru.extend_from_slice(&self.gru_out[m_lo * gd..m_hi * gd]);
             new_teacher.extend_from_slice(&self.teacher_logits[lo * 3..hi * 3]);
@@ -4726,7 +4711,8 @@ impl VadFinetuneSession {
                 }
                 let (gru_out, teacher_logits) =
                     self.base_net.forward_gru_and_logits(&feats.data, t_len);
-                let req_gru = ((t_len + 1) / 2)
+                let req_gru = t_len
+                    .div_ceil(2)
                     .checked_mul(gru_dim)
                     .ok_or_else(|| "VadNetV2 gru_out length overflow".to_string())?;
                 let req_log = t_len
@@ -4755,7 +4741,7 @@ impl VadFinetuneSession {
                     return Err("audio sample too short (< 60 ms)".to_string());
                 }
 
-                let packed_t_half = (packed_frames + 1) / 2;
+                let packed_t_half = packed_frames.div_ceil(2);
                 let fs = sample_rate as f64;
                 let mut gru_out = Vec::with_capacity(packed_t_half * gru_dim);
                 let mut teacher_logits = Vec::with_capacity(packed_frames * 3);
@@ -4770,7 +4756,7 @@ impl VadFinetuneSession {
                         (((pad_f_hi as f64) * 0.010 * fs).round() as usize).min(pcm.len())
                     };
                     let need_f = f_hi - f_lo;
-                    let need_m = (need_f + 1) / 2;
+                    let need_m = need_f.div_ceil(2);
                     if s_hi <= s_lo {
                         gru_out.resize(gru_out.len() + need_m * gru_dim, 0.0);
                         teacher_logits.resize(teacher_logits.len() + need_f * 3, 0.0);
@@ -4778,7 +4764,7 @@ impl VadFinetuneSession {
                     }
                     let feats = extract_features_v2(&pcm[s_lo..s_hi], sample_rate, Some(profile));
                     let chunk_t = feats.num_frames;
-                    let chunk_t_half = (chunk_t + 1) / 2;
+                    let chunk_t_half = chunk_t.div_ceil(2);
                     let (chunk_gru, chunk_logits) =
                         self.base_net.forward_gru_and_logits(&feats.data, chunk_t);
                     let req_cg = chunk_t_half.checked_mul(gru_dim);
@@ -4813,7 +4799,7 @@ impl VadFinetuneSession {
             };
 
         let duration = (t_len as f64) * 0.010;
-        let t_half = (t_len + 1) / 2;
+        let t_half = t_len.div_ceil(2);
         debug_assert_eq!(gru_out.len(), t_half * gru_dim);
         debug_assert_eq!(teacher_logits.len(), t_len * 3);
 
@@ -5100,7 +5086,7 @@ impl VadFinetuneSession {
                     let quality = ((vl_p > 0 && vl_n > 0) as usize) * 8
                         + ((vl_p > 0) as usize) * 4
                         + ((tot_neg == 0 || tr_n > 0) as usize) * 2;
-                    if chosen_split.map_or(true, |(_, _, bq)| quality > bq) {
+                    if chosen_split.is_none_or(|(_, _, bq)| quality > bq) {
                         chosen_split = Some((tr, vl, quality));
                     }
                 }
@@ -5738,7 +5724,7 @@ mod tests {
         // 2. VadNetV2 round-trip parity (< 1e-4 max logit diff)
         let vad_orig = builtin_vad2_net();
         let (gru_out, vad_orig_logits) = vad_orig.forward_gru_and_logits(&feats.data, t_len);
-        assert_eq!(gru_out.len(), ((t_len + 1) / 2) * 128);
+        assert_eq!(gru_out.len(), t_len.div_ceil(2) * 128);
         assert_eq!(vad_orig_logits.len(), t_len * 3);
 
         let vad_heads = vad_orig
@@ -6368,7 +6354,7 @@ mod tests {
         assert_eq!(vad_stats.num_frames, t_len);
 
         let cached_vad = &vad_sess.samples[0];
-        assert_eq!(cached_vad.t_half, (t_len + 1) / 2);
+        assert_eq!(cached_vad.t_half, t_len.div_ceil(2));
         assert_eq!(cached_vad.gru_out.len(), cached_vad.t_half * cached_vad.gru_dim);
         assert_eq!(cached_vad.teacher_logits.len(), t_len * 3);
 

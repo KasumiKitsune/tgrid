@@ -228,7 +228,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         return Ok(decode_msb_i32_downmix(data, info.channels, info.sample_rate));
     }
 
-    if data.len() % frame_stride != 0 {
+    if !data.len().is_multiple_of(frame_stride) {
         return Err(DspError::InvalidAudio("Truncated WAV frame".into()));
     }
 
