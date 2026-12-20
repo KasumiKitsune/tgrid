@@ -143,8 +143,8 @@
 }
 
 .fb-arch-drag:focus-visible {
-  outline: 2px solid var(--accent-blue-vivid);
-  outline-offset: 1px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-outer);
   color: var(--ink);
 }
 
@@ -172,7 +172,7 @@
 }
 
 .fb-arch-dock-btn:disabled {
-  opacity: 0.38;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -316,7 +316,7 @@
 }
 
 .fb-arch-btn:disabled {
-  opacity: 0.38;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -433,7 +433,7 @@
 }
 
 .fb-arch-seg-btn:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -668,7 +668,7 @@
 }
 
 .fb-arch-pop-item:disabled {
-  opacity: 0.42;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -868,7 +868,7 @@
 }
 
 .fb-arch-step-btn:disabled {
-  opacity: 0.4;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -1395,7 +1395,7 @@ button.fb-style-foot-btn.is-clear:active:not(:disabled) {
 }
 
 button.fb-style-foot-btn:disabled {
-  opacity: 0.42;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 

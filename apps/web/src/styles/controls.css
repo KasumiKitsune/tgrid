@@ -142,7 +142,7 @@
 .tg-checkbox-input:disabled {
   background: var(--bg-subtle);
   border-color: var(--rule);
-  opacity: 0.65;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 
@@ -197,7 +197,7 @@
 
 .tg-range:focus-visible {
   outline: var(--focus-ring-width, 1.5px) solid var(--focus-ring-color);
-  outline-offset: 2px;
+  outline-offset: var(--focus-ring-offset-outer);
 }
 
 .tg-range::-webkit-slider-runnable-track {

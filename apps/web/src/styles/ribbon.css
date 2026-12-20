@@ -49,8 +49,8 @@
 }
 
 .ribbon-bar button:focus-visible {
-  outline: 1.5px solid var(--accent-blue);
-  outline-offset: -1.5px;
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset-inset);
   z-index: var(--z-focus);
 }
 
@@ -147,7 +147,7 @@
 }
 
 .ribbon-bar button.ribbon-tab-scroll-btn:disabled {
-  opacity: 0.3;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -744,7 +744,7 @@
 }
 
 .ribbon-bar button.ribbon-width-val:disabled {
-  opacity: 0.92;
+  opacity: var(--disabled-opacity-readout);
   cursor: default;
 }
 
@@ -790,7 +790,7 @@
 }
 
 .ribbon-bar button.ribbon-width-step:disabled {
-  opacity: 0.35;
+  opacity: var(--disabled-opacity);
   cursor: default;
 }
 
@@ -1044,7 +1044,7 @@
 }
 
 .ribbon-popout-menu button:disabled {
-  opacity: 0.45;
+  opacity: var(--disabled-opacity);
   cursor: not-allowed;
 }
 

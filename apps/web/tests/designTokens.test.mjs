@@ -282,3 +282,315 @@ test('spacing declarations across the 12 stylesheets use shared 4px spacing toke
 
   assert.deepEqual(violations, [], `Found raw positive px spacing literals:\n${violations.slice(0, 20).join('\n')}`);
 });
+
+function parseCssRuleBlocks(css) {
+  const clean = stripCssComments(css);
+  const rules = [];
+  const n = clean.length;
+  let i = 0;
+
+  function skipWhitespace() {
+    while (i < n && /\s/.test(clean[i])) i++;
+  }
+
+  function parseBlockList(endIndex) {
+    while (i < endIndex) {
+      skipWhitespace();
+      if (i >= endIndex) break;
+      if (clean[i] === '}') {
+        i++;
+        return;
+      }
+
+      // Read prelude up to '{' or ';'
+      const preludeStart = i;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      let inStr = null;
+      while (i < endIndex) {
+        const ch = clean[i];
+        if (inStr) {
+          if (ch === '\\') {
+            i += 2;
+            continue;
+          }
+          if (ch === inStr) inStr = null;
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+          i++;
+          continue;
+        }
+        if (ch === '(') parenDepth++;
+        else if (ch === ')' && parenDepth > 0) parenDepth--;
+        else if (ch === '[') bracketDepth++;
+        else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+        else if (parenDepth === 0 && bracketDepth === 0) {
+          if (ch === ';' || ch === '{' || ch === '}') break;
+        }
+        i++;
+      }
+
+      const prelude = clean.slice(preludeStart, i).trim();
+      if (i >= endIndex) break;
+      if (clean[i] === ';') {
+        i++;
+        continue;
+      }
+      if (clean[i] === '}') {
+        i++;
+        return;
+      }
+
+      // clean[i] === '{' -> find matching '}'
+      const bodyStart = i + 1;
+      let depth = 1;
+      i++;
+      inStr = null;
+      while (i < endIndex && depth > 0) {
+        const ch = clean[i];
+        if (inStr) {
+          if (ch === '\\') {
+            i += 2;
+            continue;
+          }
+          if (ch === inStr) inStr = null;
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          inStr = ch;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+        }
+        i++;
+      }
+      const bodyEnd = i - 1;
+
+      if (/^@(?:layer|media|supports|container|scope|document)\b/i.test(prelude)) {
+        const savedEnd = i;
+        i = bodyStart;
+        parseBlockList(bodyEnd);
+        i = savedEnd;
+      } else if (prelude && !prelude.startsWith('@')) {
+        rules.push({
+          selector: prelude,
+          body: clean.slice(bodyStart, bodyEnd),
+        });
+      }
+    }
+  }
+
+  parseBlockList(n);
+  return rules;
+}
+
+function stripNotPseudo(selector) {
+  let prev = selector;
+  let next = prev.replace(/:not\([^()]*\)/g, '');
+  while (next !== prev) {
+    prev = next;
+    next = prev.replace(/:not\([^()]*\)/g, '');
+  }
+  return next;
+}
+
+function splitSelectors(selectorList) {
+  const parts = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < selectorList.length; i++) {
+    const ch = selectorList[i];
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+      parts.push(selectorList.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = selectorList.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseDeclarations(body) {
+  const decls = [];
+  for (const raw of body.split(';')) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    if (colon === -1) continue;
+    const prop = trimmed.slice(0, colon).trim().toLowerCase();
+    const val = trimmed.slice(colon + 1).trim();
+    decls.push({ prop, val });
+  }
+  return decls;
+}
+
+function findFocusVisibleOutlineViolations(file, css) {
+  const violations = [];
+  for (const rule of parseCssRuleBlocks(css)) {
+    const hasFocusVisible = splitSelectors(rule.selector).some((sel) =>
+      /:focus-visible\b/.test(stripNotPseudo(sel))
+    );
+    if (!hasFocusVisible) continue;
+
+    for (const { prop, val } of parseDeclarations(rule.body)) {
+      if (prop === 'outline') {
+        if (/^(?:none|0)(?:\s*!important)?$/i.test(val)) continue;
+        const hasWidthToken = /var\(\s*--focus-ring-width\b/.test(val);
+        const hasColorToken = /var\(\s*--focus-ring-color(?:-[a-z0-9-]+)?\b/.test(val);
+        if (!hasWidthToken || !hasColorToken) {
+          violations.push(`${file} (${rule.selector.replace(/\s+/g, ' ')}): outline: ${val}`);
+        }
+      } else if (prop === 'outline-width') {
+        if (!/^var\(\s*--focus-ring-width\b[^)]*\)(?:\s*!important)?$/.test(val)) {
+          violations.push(`${file} (${rule.selector.replace(/\s+/g, ' ')}): outline-width: ${val}`);
+        }
+      } else if (prop === 'outline-color') {
+        if (!/^var\(\s*--focus-ring-color(?:-[a-z0-9-]+)?\b[^)]*\)(?:\s*!important)?$/.test(val)) {
+          violations.push(`${file} (${rule.selector.replace(/\s+/g, ' ')}): outline-color: ${val}`);
+        }
+      } else if (prop === 'outline-offset') {
+        if (!/^var\(\s*--focus-ring-offset(?:-[a-z0-9-]+)?\b[^)]*\)(?:\s*!important)?$/.test(val)) {
+          violations.push(`${file} (${rule.selector.replace(/\s+/g, ' ')}): outline-offset: ${val}`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+function findDisabledOpacityViolations(file, css) {
+  const violations = [];
+  for (const rule of parseCssRuleBlocks(css)) {
+    const hasDisabled = splitSelectors(rule.selector).some((sel) => {
+      const stripped = stripNotPseudo(sel);
+      return /:disabled\b/.test(stripped) || /\[aria-disabled\s*=\s*["']?true["']?\]/i.test(stripped);
+    });
+    if (!hasDisabled) continue;
+
+    for (const { prop, val } of parseDeclarations(rule.body)) {
+      if (prop === 'opacity') {
+        if (!/^var\(\s*--disabled-opacity(?:-[a-z0-9-]+)?(?:\s*,\s*[^)]+)?\s*\)(?:\s*!important)?$/.test(val)) {
+          violations.push(`${file} (${rule.selector.replace(/\s+/g, ' ')}): opacity: ${val}`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+test('tokens.css defines all canonical --focus-ring-* and --disabled-opacity* interaction tokens', () => {
+  const tokensRaw = fs.readFileSync(path.join(STYLES_DIR, 'tokens.css'), 'utf8');
+  const tokens = parseRootTokens(tokensRaw);
+
+  const requiredFocusTokens = [
+    '--focus-ring-color',
+    '--focus-ring-color-on-accent',
+    '--focus-ring-width',
+    '--focus-ring-offset',
+    '--focus-ring-offset-inset',
+    '--focus-ring-offset-outer',
+  ];
+  for (const name of requiredFocusTokens) {
+    assert.ok(tokens.has(name), `tokens.css must define ${name}`);
+  }
+  assert.equal(tokens.get('--focus-ring-color'), 'var(--accent-blue)');
+  assert.equal(tokens.get('--focus-ring-color-on-accent'), 'var(--ink)');
+  assert.match(tokens.get('--focus-ring-width'), /^\d+(?:\.\d+)?px$/);
+  assert.match(tokens.get('--focus-ring-offset'), /^-?\d+(?:\.\d+)?px$/);
+  assert.match(tokens.get('--focus-ring-offset-inset'), /^-\d+(?:\.\d+)?px$/);
+  assert.match(tokens.get('--focus-ring-offset-outer'), /^\d+(?:\.\d+)?px$/);
+
+  const requiredDisabledTokens = ['--disabled-opacity', '--disabled-opacity-readout'];
+  for (const name of requiredDisabledTokens) {
+    assert.ok(tokens.has(name), `tokens.css must define ${name}`);
+  }
+  const dimmedOpacity = Number(tokens.get('--disabled-opacity'));
+  const readoutOpacity = Number(tokens.get('--disabled-opacity-readout'));
+  assert.ok(dimmedOpacity > 0 && dimmedOpacity < 1, '--disabled-opacity must be between 0 and 1');
+  assert.ok(
+    readoutOpacity > dimmedOpacity && readoutOpacity <= 1,
+    '--disabled-opacity-readout must be higher than --disabled-opacity for legibility'
+  );
+});
+
+test('all :focus-visible outline and outline-offset declarations across stylesheets use --focus-ring-* tokens', () => {
+  const files = listStylesheets();
+  const violations = [];
+
+  for (const file of files) {
+    const css = fs.readFileSync(path.join(STYLES_DIR, file), 'utf8');
+    violations.push(...findFocusVisibleOutlineViolations(file, css));
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found non-canonical :focus-visible outline declarations:\n${violations.slice(0, 20).join('\n')}`
+  );
+});
+
+test('all :disabled and [aria-disabled="true"] opacity declarations across stylesheets use --disabled-opacity* tokens', () => {
+  const files = listStylesheets();
+  const violations = [];
+
+  for (const file of files) {
+    const css = fs.readFileSync(path.join(STYLES_DIR, file), 'utf8');
+    violations.push(...findDisabledOpacityViolations(file, css));
+  }
+
+  assert.deepEqual(
+    violations,
+    [],
+    `Found raw opacity literals on disabled controls:\n${violations.slice(0, 20).join('\n')}`
+  );
+});
+
+test('interaction-state token guards reject raw focus-ring outlines and disabled opacity literals', () => {
+  const badFocusCss = `
+    @layer components {
+      .demo-btn:focus-visible {
+        outline: 2px solid var(--accent-blue-vivid);
+        outline-offset: 1px;
+      }
+      .demo-btn:focus:not(:focus-visible) {
+        outline: none;
+      }
+      .demo-menu-row:focus-visible {
+        outline: none;
+        background: var(--bg-hover);
+      }
+    }
+  `;
+  const focusViolations = findFocusVisibleOutlineViolations('fixture.css', badFocusCss);
+  assert.equal(focusViolations.length, 2, 'Expected both raw outline and raw outline-offset to be flagged');
+
+  const badDisabledCss = `
+    @layer components {
+      .demo-btn:disabled {
+        opacity: 0.45;
+      }
+      .demo-item[aria-disabled="true"] {
+        opacity: 0.5;
+      }
+      .demo-btn:hover:not(:disabled) {
+        opacity: 0.9;
+      }
+    }
+  `;
+  const disabledViolations = findDisabledOpacityViolations('fixture.css', badDisabledCss);
+  assert.equal(
+    disabledViolations.length,
+    2,
+    'Expected raw opacity on :disabled and [aria-disabled="true"] to be flagged while ignoring :not(:disabled)'
+  );
+});
