@@ -18,7 +18,7 @@ const SRC_DIR = path.join(PKG_ROOT, 'src');
 const OUT_TS = path.join(SRC_DIR, 'icons.generated.ts');
 const OUT_CSS = path.join(SRC_DIR, 'icons.generated.css');
 
-const STATIC_BRAND_ICONS = new Set(['brand-logo']);
+const STATIC_BRAND_ICONS = new Set(['brand-logo', 'brand-lockup']);
 
 const KEBAB_CASE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 

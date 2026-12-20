@@ -5032,7 +5032,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 aria-label="向左滚动页签"
                 onClick={() => scrollTabsBy(-140)}
               >
-                ‹
+                <UiIcon name="nudge-left" size={12} />
               </button>
               <button
                 type="button"
@@ -5042,7 +5042,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
                 aria-label="向右滚动页签"
                 onClick={() => scrollTabsBy(140)}
               >
-                ›
+                <UiIcon name="nudge-right" size={12} />
               </button>
               <button
                 type="button"

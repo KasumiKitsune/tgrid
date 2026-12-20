@@ -1,5 +1,6 @@
 import React from 'react';
 import { computeResizedWidth } from '../utils/a11yAnnouncements';
+import { UiIcon } from './Icons';
 
 export interface PanelResizerProps {
   /** Edge className such as 'sidebar-resizer' or 'corpus-resizer' */
@@ -125,7 +126,7 @@ export const PanelResizer: React.FC<PanelResizerProps> = ({
               applyDelta(-step);
             }}
           >
-            −
+            <UiIcon name="stepper-minus" size={12} />
           </button>
           <button
             type="button"
@@ -141,7 +142,7 @@ export const PanelResizer: React.FC<PanelResizerProps> = ({
               onReset();
             }}
           >
-            ↺
+            <UiIcon name="reset" size={12} />
           </button>
           <button
             type="button"
@@ -157,7 +158,7 @@ export const PanelResizer: React.FC<PanelResizerProps> = ({
               applyDelta(step);
             }}
           >
-            +
+            <UiIcon name="stepper-plus" size={12} />
           </button>
         </div>
       )}

@@ -12148,7 +12148,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               aria-label="向左平移画布"
               onClick={() => panStageBy(-160, 0, '向左')}
             >
-              ←
+              <UiIcon name="arrow-left" size={12} />
             </button>
             <button
               type="button"
@@ -12158,7 +12158,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               aria-label="向上平移画布"
               onClick={() => panStageBy(0, -160, '向上')}
             >
-              ↑
+              <UiIcon name="up" size={12} />
             </button>
             <button
               type="button"
@@ -12168,7 +12168,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               aria-label="向下平移画布"
               onClick={() => panStageBy(0, 160, '向下')}
             >
-              ↓
+              <UiIcon name="down" size={12} />
             </button>
             <button
               type="button"
@@ -12178,7 +12178,7 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
               aria-label="向右平移画布"
               onClick={() => panStageBy(160, 0, '向右')}
             >
-              →
+              <UiIcon name="arrow-right" size={12} />
             </button>
           </div>
         </div>

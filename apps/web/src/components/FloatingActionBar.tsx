@@ -5329,7 +5329,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             onDockPosition?.('top');
           }}
         >
-          ↑
+          <UiIcon name="up" size={12} />
         </button>
         <button
           type="button"
@@ -5342,7 +5342,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             onDockPosition?.('bottom');
           }}
         >
-          ↓
+          <UiIcon name="down" size={12} />
         </button>
         <button
           type="button"
@@ -5357,7 +5357,7 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
             else onDragHandleDoubleClick?.();
           }}
         >
-          ↺
+          <UiIcon name="reset" size={12} />
         </button>
       </div>
     );

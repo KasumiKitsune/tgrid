@@ -983,9 +983,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                   type="button"
                   className="export-zoom-step"
                   title="缩小"
+                  aria-label="缩小预览"
                   onClick={() => zoomAt(effectiveZoom / 1.25)}
                 >
-                  −
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
@@ -1010,9 +1011,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ audioBuffer }) => {
                   type="button"
                   className="export-zoom-step"
                   title="放大（最高 600%）"
+                  aria-label="放大预览"
                   onClick={() => zoomAt(effectiveZoom * 1.25)}
                 >
-                  +
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
               </div>
             </div>

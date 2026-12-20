@@ -13,6 +13,7 @@ import {
   formatIpaDisplayGlyph,
   type IpaImeState
 } from './useIpaIme';
+import { UiIcon } from './Icons';
 
 function hasWritableInputFocus(): boolean {
   if (typeof document === 'undefined') return false;
@@ -136,10 +137,11 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
                 className="ipa-pop-page-btn"
                 disabled={ime.popPage === 0}
                 title="上一页 (PageUp / -)"
+                aria-label="上一页"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => ime.stepPopPage(-1)}
               >
-                ‹
+                <UiIcon name="nudge-left" size={11} />
               </button>
               <span>
                 {ime.popPage + 1}/{ime.totalPages}
@@ -149,10 +151,11 @@ export const IpaImePopover: React.FC<IpaImePopoverProps> = ({ ime }) => {
                 className="ipa-pop-page-btn"
                 disabled={ime.popPage >= ime.totalPages - 1}
                 title="下一页 (PageDown / =)"
+                aria-label="下一页"
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => ime.stepPopPage(1)}
               >
-                ›
+                <UiIcon name="nudge-right" size={11} />
               </button>
             </>
           ) : (
