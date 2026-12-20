@@ -170,8 +170,8 @@ fn decode_f64_downmix(data: &[u8], channels: u16, sample_rate: u32) -> DecodedWa
 
     for frame in data.chunks_exact(frame_stride) {
         let mut sum = 0.0_f64;
-        for sample_bytes in frame.chunks_exact(8) {
-            let s = f64::from_le_bytes(sample_bytes.try_into().unwrap());
+        for &sample_bytes in frame.as_chunks::<8>().0 {
+            let s = f64::from_le_bytes(sample_bytes);
             if s.is_finite() {
                 sum += s;
             }
@@ -195,8 +195,8 @@ fn decode_msb_i32_downmix(data: &[u8], channels: u16, sample_rate: u32) -> Decod
 
     for frame in data.chunks_exact(frame_stride) {
         let mut sum = 0.0_f64;
-        for sample_bytes in frame.chunks_exact(4) {
-            let s = i32::from_le_bytes(sample_bytes.try_into().unwrap());
+        for &sample_bytes in frame.as_chunks::<4>().0 {
+            let s = i32::from_le_bytes(sample_bytes);
             sum += (s as f64) / 2_147_483_648.0;
         }
         mono.push((sum * inv_ch) as f32);
@@ -257,15 +257,15 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
             const SCALE_F32: f32 = 1.0 / 32768.0;
             const SCALE_F64: f64 = 1.0 / 32768.0;
             if ch == 1 {
-                for sample_bytes in data.chunks_exact(2) {
-                    let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                for &sample_bytes in data.as_chunks::<2>().0 {
+                    let s = i16::from_le_bytes(sample_bytes);
                     mono.push((s as f32) * SCALE_F32);
                 }
             } else {
                 for frame in data.chunks_exact(frame_stride) {
                     let mut sum = 0.0_f64;
-                    for sample_bytes in frame.chunks_exact(2) {
-                        let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                    for &sample_bytes in frame.as_chunks::<2>().0 {
+                        let s = i16::from_le_bytes(sample_bytes);
                         sum += (s as f64) * SCALE_F64;
                     }
                     mono.push((sum * inv_ch) as f32);
@@ -275,7 +275,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         (1, 24) => {
             const SCALE: f64 = 1.0 / 8_388_608.0;
             if ch == 1 {
-                for sample_bytes in data.chunks_exact(3) {
+                for sample_bytes in data.as_chunks::<3>().0 {
                     let s = (sample_bytes[0] as i32)
                         | ((sample_bytes[1] as i32) << 8)
                         | ((sample_bytes[2] as i8 as i32) << 16);
@@ -284,7 +284,7 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
             } else {
                 for frame in data.chunks_exact(frame_stride) {
                     let mut sum = 0.0_f64;
-                    for sample_bytes in frame.chunks_exact(3) {
+                    for sample_bytes in frame.as_chunks::<3>().0 {
                         let s = (sample_bytes[0] as i32)
                             | ((sample_bytes[1] as i32) << 8)
                             | ((sample_bytes[2] as i8 as i32) << 16);
@@ -297,25 +297,15 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         (1, 32) => {
             const SCALE: f64 = 1.0 / 2_147_483_648.0;
             if ch == 1 {
-                for sample_bytes in data.chunks_exact(4) {
-                    let s = i32::from_le_bytes([
-                        sample_bytes[0],
-                        sample_bytes[1],
-                        sample_bytes[2],
-                        sample_bytes[3],
-                    ]);
+                for &sample_bytes in data.as_chunks::<4>().0 {
+                    let s = i32::from_le_bytes(sample_bytes);
                     mono.push(((s as f64) * SCALE) as f32);
                 }
             } else {
                 for frame in data.chunks_exact(frame_stride) {
                     let mut sum = 0.0_f64;
-                    for sample_bytes in frame.chunks_exact(4) {
-                        let s = i32::from_le_bytes([
-                            sample_bytes[0],
-                            sample_bytes[1],
-                            sample_bytes[2],
-                            sample_bytes[3],
-                        ]);
+                    for &sample_bytes in frame.as_chunks::<4>().0 {
+                        let s = i32::from_le_bytes(sample_bytes);
                         sum += (s as f64) * SCALE;
                     }
                     mono.push((sum * inv_ch) as f32);
@@ -324,25 +314,15 @@ pub fn decode_wav_bytes(bytes: &[u8]) -> Result<DecodedWav, DspError> {
         }
         (3, 32) => {
             if ch == 1 {
-                for sample_bytes in data.chunks_exact(4) {
-                    let s = f32::from_le_bytes([
-                        sample_bytes[0],
-                        sample_bytes[1],
-                        sample_bytes[2],
-                        sample_bytes[3],
-                    ]);
+                for &sample_bytes in data.as_chunks::<4>().0 {
+                    let s = f32::from_le_bytes(sample_bytes);
                     mono.push(if s.is_finite() { s } else { 0.0 });
                 }
             } else {
                 for frame in data.chunks_exact(frame_stride) {
                     let mut sum = 0.0_f64;
-                    for sample_bytes in frame.chunks_exact(4) {
-                        let s = f32::from_le_bytes([
-                            sample_bytes[0],
-                            sample_bytes[1],
-                            sample_bytes[2],
-                            sample_bytes[3],
-                        ]);
+                    for &sample_bytes in frame.as_chunks::<4>().0 {
+                        let s = f32::from_le_bytes(sample_bytes);
                         if s.is_finite() {
                             sum += s as f64;
                         }

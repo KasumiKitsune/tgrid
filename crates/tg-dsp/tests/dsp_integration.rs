@@ -139,10 +139,10 @@ fn test_dialogue_wav_decode_analysis_and_spectrogram() {
         assert_eq!(w, 600);
         assert_eq!(h, 120);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
-        assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
         if palette == "bw" {
             assert!(
-                rgba.chunks_exact(4).all(|px| px[0] == px[1] && px[1] == px[2]),
+                rgba.as_chunks::<4>().0.iter().all(|px| px[0] == px[1] && px[1] == px[2]),
                 "bw spectrogram RGBA pixels must be strictly achromatic (R == G == B)"
             );
         }
