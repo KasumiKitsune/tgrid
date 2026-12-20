@@ -1,4 +1,5 @@
 import type { Interval, TextGrid, TextPoint, Tier } from '../bridge/types.ts';
+import { detectCatastrophicRegex } from '../utils/regexSafety.ts';
 import { DEFAULT_PALETTE_ID, isPaletteId } from './palettes.ts';
 import {
   STYLE_SCHEMA_VERSION,
@@ -145,6 +146,10 @@ function sanitizeRule(raw: unknown): StyleRule | null {
   if (!id || typeof matchKind !== 'string' || !VALID_MATCH_KINDS.has(matchKind as StyleRuleMatchKind)) {
     return null;
   }
+  const pattern = asString(raw.pattern) ?? '';
+  if (matchKind === 'regex' && detectCatastrophicRegex(pattern) !== null) {
+    return null;
+  }
   const intervalStyle = sanitizeIntervalPatch(raw.intervalStyle);
   const pointStyle = sanitizePointPatch(raw.pointStyle);
   const rule: StyleRule = {
@@ -152,7 +157,7 @@ function sanitizeRule(raw: unknown): StyleRule | null {
     name,
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
     matchKind: matchKind as StyleRuleMatchKind,
-    pattern: asString(raw.pattern) ?? ''
+    pattern
   };
   if (typeof raw.tierName === 'string' && raw.tierName.length > 0) {
     rule.tierName = raw.tierName;

@@ -48,6 +48,10 @@ import {
   parseStyleSidecar,
   serializeStyleSidecar
 } from '../src/style/styleCodec.ts';
+import {
+  MAX_REGEX_PATTERN_LENGTH,
+  detectCatastrophicRegex
+} from '../src/utils/regexSafety.ts';
 
 function makeSampleTextGrid() {
   return {
@@ -1377,4 +1381,173 @@ test('override indexing preserves first-match precedence across adjacent buckets
   assert.equal(resolveIntervalStyle(doc, tg, 0, 2).swatchId, null);
   assert.equal(resolveBoundaryStyle(doc, tg, 0, 3.0).swatchId, null);
   assert.equal(resolvePointStyle(doc, tg, 1, 1).swatchId, null);
+});
+
+// ============================================================================
+// 7. Catastrophic regex (ReDoS) guard on style rules
+// ============================================================================
+
+test('style rules reject catastrophic and overly long regex patterns across sidecar, SVG, and in-memory resolution', () => {
+  const redosPattern = '(a+)+$';
+  const longPattern = 'a'.repeat(MAX_REGEX_PATTERN_LENGTH + 1);
+  const boundarySafePattern = 'a'.repeat(MAX_REGEX_PATTERN_LENGTH);
+  const testText = 'a'.repeat(24) + 'X';
+
+  const tg = {
+    name: 'redos.TextGrid',
+    xmin: 0,
+    xmax: 2.0,
+    tiers: [
+      {
+        kind: 'intervalTier',
+        name: 'phones',
+        xmin: 0,
+        xmax: 2.0,
+        intervals: [
+          { xmin: 0, xmax: 1.0, text: testText },
+          { xmin: 1.0, xmax: 1.5, text: 'pʰ' },
+          { xmin: 1.5, xmax: 2.0, text: redosPattern }
+        ],
+        points: []
+      }
+    ]
+  };
+
+  // All built-in preset regex patterns must pass the safety guard
+  for (const preset of BUILTIN_STYLE_RULE_PRESETS) {
+    if (preset.rule.matchKind === 'regex') {
+      assert.equal(detectCatastrophicRegex(preset.rule.pattern), null);
+    }
+  }
+  assert.ok(detectCatastrophicRegex(redosPattern) !== null);
+  assert.ok(detectCatastrophicRegex(longPattern) !== null);
+  assert.equal(detectCatastrophicRegex(boundarySafePattern), null);
+
+  // 1) Sidecar import rejects unsafe regex rules while preserving safe regex and non-regex rules
+  const sidecarObj = {
+    schemaVersion: STYLE_SCHEMA_VERSION,
+    paletteId: 'warm-academic',
+    bwPrintMode: false,
+    showLegendInExport: true,
+    swatchLabels: {},
+    tierStyles: {},
+    rules: [
+      {
+        id: 'r-redos',
+        name: 'Nested quantifier',
+        enabled: true,
+        matchKind: 'regex',
+        pattern: redosPattern,
+        intervalStyle: { swatchId: 's4' }
+      },
+      {
+        id: 'r-long',
+        name: 'Overlong regex',
+        enabled: true,
+        matchKind: 'regex',
+        pattern: longPattern,
+        intervalStyle: { swatchId: 's5' }
+      },
+      {
+        id: 'r-ipa',
+        name: 'Valid IPA regex',
+        enabled: true,
+        matchKind: 'regex',
+        pattern: '^[ptk][ʰh]?$',
+        caseSensitive: true,
+        intervalStyle: { swatchId: 's2' }
+      },
+      {
+        id: 'r-exact-metachars',
+        name: 'Exact literal with regex metacharacters',
+        enabled: true,
+        matchKind: 'exact',
+        pattern: redosPattern,
+        intervalStyle: { swatchId: 's3' }
+      },
+      {
+        id: 'r-contains-long',
+        name: 'Contains with long literal',
+        enabled: true,
+        matchKind: 'contains',
+        pattern: longPattern,
+        intervalStyle: { swatchId: 's6' }
+      }
+    ],
+    intervalOverrides: [],
+    boundaryOverrides: [],
+    pointOverrides: []
+  };
+
+  const sidecarDoc = parseStyleSidecar(JSON.stringify(sidecarObj));
+  assert.ok(sidecarDoc);
+  assert.deepEqual(
+    sidecarDoc.rules.map((r) => r.id),
+    ['r-ipa', 'r-exact-metachars', 'r-contains-long']
+  );
+
+  const t0 = performance.now();
+  const sidecarIv0 = resolveIntervalStyle(sidecarDoc, tg, 0, 0);
+  const sidecarMs = performance.now() - t0;
+  assert.equal(sidecarIv0.matchedRuleId, null);
+  assert.ok(sidecarMs < 10, `expected sidecar resolution < 10ms, got ${sidecarMs.toFixed(2)}ms`);
+
+  // Valid regex and non-regex rules with metacharacters still match
+  assert.equal(resolveIntervalStyle(sidecarDoc, tg, 0, 1).swatchId, 's2');
+  assert.equal(resolveIntervalStyle(sidecarDoc, tg, 0, 2).swatchId, 's3');
+
+  // 2) SVG <tgrid:project> import rejects unsafe regex rules and resolves quickly
+  const rawUnsafeDoc = createDefaultStyleDocument('warm-academic');
+  rawUnsafeDoc.rules = sidecarObj.rules;
+  const svgXml = `<svg xmlns="http://www.w3.org/2000/svg">${buildSvgProjectMetadataXml(
+    tg,
+    rawUnsafeDoc,
+    { filename: 'redos.TextGrid' }
+  )}</svg>`;
+
+  const extracted = extractProjectFromSvgText(svgXml);
+  assert.ok(extracted);
+  assert.deepEqual(
+    extracted.styleDoc.rules.map((r) => r.id),
+    ['r-ipa', 'r-exact-metachars', 'r-contains-long']
+  );
+
+  const t1 = performance.now();
+  const svgIv0 = resolveIntervalStyle(extracted.styleDoc, extracted.tg, 0, 0);
+  const svgMs = performance.now() - t1;
+  assert.equal(svgIv0.matchedRuleId, null);
+  assert.ok(svgMs < 10, `expected SVG resolution < 10ms, got ${svgMs.toFixed(2)}ms`);
+
+  // 3) In-memory StyleRule bypassing sanitizeRule is still guarded in resolveStyle
+  const memDoc = createDefaultStyleDocument('warm-academic');
+  const inMemoryRedosRule = {
+    id: 'r-mem-redos',
+    name: 'In-memory ReDoS',
+    enabled: true,
+    matchKind: 'regex',
+    pattern: redosPattern,
+    intervalStyle: { swatchId: 's4' }
+  };
+  const inMemoryLongRule = {
+    id: 'r-mem-long',
+    name: 'In-memory Long',
+    enabled: true,
+    matchKind: 'regex',
+    pattern: longPattern,
+    intervalStyle: { swatchId: 's5' }
+  };
+  memDoc.rules.push(inMemoryRedosRule, inMemoryLongRule);
+
+  const t2 = performance.now();
+  const memIv0 = resolveIntervalStyle(memDoc, tg, 0, 0);
+  const memMs = performance.now() - t2;
+  assert.equal(memIv0.matchedRuleId, null);
+  assert.equal(matchesStyleRule(inMemoryRedosRule, 'phones', testText), false);
+  assert.equal(matchesStyleRule(inMemoryLongRule, 'phones', 'a'.repeat(600)), false);
+  assert.ok(memMs < 10, `expected in-memory resolution < 10ms, got ${memMs.toFixed(2)}ms`);
+
+  // Editing the in-memory rule to a safe regex invalidates the cached null and matches
+  inMemoryRedosRule.pattern = '^a+X$';
+  assert.equal(matchesStyleRule(inMemoryRedosRule, 'phones', testText), true);
+  assert.equal(resolveIntervalStyle(memDoc, tg, 0, 0).swatchId, 's4');
 });
