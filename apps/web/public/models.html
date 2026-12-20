@@ -199,8 +199,8 @@
         <div class="lab-toolbar">
           <div class="segmented" role="tablist" aria-label="选择展示语料" id="sampleTabs"></div>
           <div class="legend-inline">
-            <span class="legend-item"><span class="legend-line is-dashed" style="color:#78746B"></span>参考金标切点</span>
-            <span class="legend-item"><span class="legend-line" style="background:#1D4ED8"></span>当前方案切点</span>
+            <span class="legend-item"><span class="legend-line is-dashed legend-line--ref"></span>参考金标切点</span>
+            <span class="legend-item"><span class="legend-line legend-line--primary"></span>当前方案切点</span>
           </div>
         </div>
 
@@ -360,9 +360,9 @@
             </div>
           </div>
           <div class="legend-inline" style="margin-bottom:8px;">
-            <span class="legend-item"><span class="legend-line" style="background:#1D4ED8;height:6px;"></span>TGrid-VAD 1.0</span>
-            <span class="legend-item"><span class="legend-line" style="background:#0F766E;height:6px;"></span>Silero v5</span>
-            <span class="legend-item"><span class="legend-line" style="background:#B45309;height:6px;"></span>传统能量规则</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--primary"></span>TGrid-VAD 1.0</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--teal"></span>Silero v5</span>
+            <span class="legend-item"><span class="legend-line legend-line--bar legend-line--amber"></span>传统能量规则</span>
           </div>
           <div class="bar-list" id="negFpBars"></div>
         </div>
@@ -1111,12 +1111,12 @@
         row.innerHTML =
           `<div class="bar-row-head">` +
             `<span class="bar-row-label">${ev.label}</span>` +
-            `<span class="bar-row-vals"><strong style="color:#1D4ED8">${(d.vad1_fp_rate * 100).toFixed(2)}%</strong> / ${(d.silero_v5_fp_rate * 100).toFixed(2)}% / ${(d.dsp_fp_rate * 100).toFixed(1)}%</span>` +
+            `<span class="bar-row-vals"><strong class="bar-val-primary">${(d.vad1_fp_rate * 100).toFixed(2)}%</strong> / ${(d.silero_v5_fp_rate * 100).toFixed(2)}% / ${(d.dsp_fp_rate * 100).toFixed(1)}%</span>` +
           `</div>` +
           `<div class="bar-tracks">` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.vad1_fp_rate)};background:#1D4ED8"></div></div>` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.silero_v5_fp_rate)};background:#0F766E"></div></div>` +
-            `<div class="bar-track"><div class="bar-fill" style="width:${scale(d.dsp_fp_rate)};background:#B45309"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--primary" style="width:${scale(d.vad1_fp_rate)}"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--teal" style="width:${scale(d.silero_v5_fp_rate)}"></div></div>` +
+            `<div class="bar-track"><div class="bar-fill bar-fill--amber" style="width:${scale(d.dsp_fp_rate)}"></div></div>` +
           `</div>`;
         wrap.appendChild(row);
       });
