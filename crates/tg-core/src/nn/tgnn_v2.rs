@@ -178,7 +178,7 @@ fn layer_param_and_weight_span(
             )
         }
         OP_DEPTHWISE_1D => {
-            if ci == 0 || ci != co || desc.kernel == 0 || desc.kernel % 2 == 0 || desc.stride == 0 {
+            if ci == 0 || ci != co || desc.kernel == 0 || desc.kernel.is_multiple_of(2) || desc.stride == 0 {
                 return Err(TgnnError::InvalidLayerDesc(layer_idx));
             }
             (
@@ -189,7 +189,7 @@ fn layer_param_and_weight_span(
             )
         }
         OP_CONV_1D => {
-            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 || desc.stride == 0 {
+            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel.is_multiple_of(2) || desc.stride == 0 {
                 return Err(TgnnError::InvalidLayerDesc(layer_idx));
             }
             let w = co
@@ -199,7 +199,7 @@ fn layer_param_and_weight_span(
             (co, w)
         }
         OP_LOCAL_SE => {
-            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 {
+            if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel.is_multiple_of(2) {
                 return Err(TgnnError::InvalidLayerDesc(layer_idx));
             }
             let p = co
@@ -664,7 +664,7 @@ impl VadNetV2 {
                     if ci == 0
                         || ci != co
                         || desc.kernel == 0
-                        || desc.kernel % 2 == 0
+                        || desc.kernel.is_multiple_of(2)
                         || desc.stride == 0
                     {
                         return Err(TgnnError::InvalidLayerDesc(i));
@@ -687,7 +687,7 @@ impl VadNetV2 {
                     if ci == 0
                         || co == 0
                         || desc.kernel == 0
-                        || desc.kernel % 2 == 0
+                        || desc.kernel.is_multiple_of(2)
                         || desc.stride == 0
                     {
                         return Err(TgnnError::InvalidLayerDesc(i));
@@ -706,7 +706,7 @@ impl VadNetV2 {
                     (co, w)
                 }
                 OP_LOCAL_SE => {
-                    if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 {
+                    if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel.is_multiple_of(2) {
                         return Err(TgnnError::InvalidLayerDesc(i));
                     }
                     let p = co.checked_add(ci).ok_or(TgnnError::InvalidLayerDesc(i))?;
@@ -1032,7 +1032,7 @@ impl VadNetV2 {
             let w_off = desc.weight_off as usize;
             let stride = (desc.stride as usize).max(1);
             let next_t = match desc.op_kind {
-                OP_CONV_1D | OP_DEPTHWISE_1D if stride > 1 => (cur_t + stride - 1) / stride,
+                OP_CONV_1D | OP_DEPTHWISE_1D if stride > 1 => cur_t.div_ceil(stride),
                 _ => cur_t,
             };
 
@@ -1911,7 +1911,7 @@ impl SegNetV2 {
                     if ci == 0
                         || ci != co
                         || desc.kernel == 0
-                        || desc.kernel % 2 == 0
+                        || desc.kernel.is_multiple_of(2)
                         || desc.stride != 1
                     {
                         return Err(TgnnError::InvalidLayerDesc(i));
@@ -1934,7 +1934,7 @@ impl SegNetV2 {
                     if ci == 0
                         || co == 0
                         || desc.kernel == 0
-                        || desc.kernel % 2 == 0
+                        || desc.kernel.is_multiple_of(2)
                         || desc.stride != 1
                     {
                         return Err(TgnnError::InvalidLayerDesc(i));
@@ -1953,7 +1953,7 @@ impl SegNetV2 {
                     (co, w)
                 }
                 OP_LOCAL_SE => {
-                    if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel % 2 == 0 {
+                    if ci == 0 || co == 0 || desc.kernel == 0 || desc.kernel.is_multiple_of(2) {
                         return Err(TgnnError::InvalidLayerDesc(i));
                     }
                     let p = co.checked_add(ci).ok_or(TgnnError::InvalidLayerDesc(i))?;
