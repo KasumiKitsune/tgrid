@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -38,6 +37,7 @@ interface AcousticMicroLoupeProps {
   layoutWidth: number;
   stageRef: React.RefObject<HTMLElement | null>;
   sheetRef: React.RefObject<HTMLDivElement | null>;
+  ref?: React.Ref<AcousticMicroLoupeHandle>;
 }
 
 const LOUPE_CSS_W = 260;
@@ -161,23 +161,20 @@ function findNearestZeroCrossingInChannels(
   return null;
 }
 
-export const AcousticMicroLoupe = forwardRef<AcousticMicroLoupeHandle, AcousticMicroLoupeProps>(
-  function AcousticMicroLoupe(
-    {
-      anchor,
-      audioBuffer,
-      audioOffset,
-      analysis,
-      showSpectrogram,
-      maxFreq,
-      cueMode = 'auto',
-      f0RangeOverride = null,
-      layoutWidth,
-      stageRef,
-      sheetRef
-    },
-    ref
-  ) {
+export function AcousticMicroLoupe({
+  anchor,
+  audioBuffer,
+  audioOffset,
+  analysis,
+  showSpectrogram,
+  maxFreq,
+  cueMode = 'auto',
+  f0RangeOverride = null,
+  layoutWidth,
+  stageRef,
+  sheetRef,
+  ref
+}: AcousticMicroLoupeProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timeSpanRef = useRef<HTMLSpanElement>(null);
@@ -1154,4 +1151,4 @@ export const AcousticMicroLoupe = forwardRef<AcousticMicroLoupeHandle, AcousticM
       </div>
     </div>
   );
-});
+}

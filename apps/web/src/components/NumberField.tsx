@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -32,28 +31,26 @@ export interface NumberFieldProps {
   className?: string;
   id?: string;
   placeholder?: string;
+  ref?: React.Ref<NumberFieldHandle>;
 }
 
-export const NumberField = forwardRef<NumberFieldHandle, NumberFieldProps>(
-  (
-    {
-      value,
-      onCommit,
-      onChangeValue,
-      min,
-      max,
-      step,
-      clampOnCommit = true,
-      formatValue,
-      disabled = false,
-      ariaLabel,
-      title,
-      className,
-      id,
-      placeholder
-    },
-    ref
-  ) => {
+export function NumberField({
+  value,
+  onCommit,
+  onChangeValue,
+  min,
+  max,
+  step,
+  clampOnCommit = true,
+  formatValue,
+  disabled = false,
+  ariaLabel,
+  title,
+  className,
+  id,
+  placeholder,
+  ref
+}: NumberFieldProps) {
     const inputRef = useRef<HTMLInputElement>(null);
     const focusedRef = useRef(false);
     const suppressBlurCommitRef = useRef(false);
@@ -224,7 +221,4 @@ export const NumberField = forwardRef<NumberFieldHandle, NumberFieldProps>(
         onKeyDown={handleKeyDown}
       />
     );
-  }
-);
-
-NumberField.displayName = 'NumberField';
+}

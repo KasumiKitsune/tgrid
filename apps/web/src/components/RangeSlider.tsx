@@ -1,4 +1,4 @@
-import React, { forwardRef } from 'react';
+import React from 'react';
 
 export interface RangeSliderProps {
   value: number;
@@ -17,29 +17,27 @@ export interface RangeSliderProps {
   style?: React.CSSProperties;
   /** Optional explicit progress percentage (0-100); defaults to linear (value - min) / (max - min) * 100. */
   progressPct?: number;
+  ref?: React.Ref<HTMLInputElement>;
 }
 
-export const RangeSlider = forwardRef<HTMLInputElement, RangeSliderProps>(
-  (
-    {
-      value,
-      min,
-      max,
-      step = 1,
-      onChange,
-      density = 'standard',
-      tone = 'blue',
-      disabled = false,
-      ariaLabel,
-      ariaValueText,
-      title,
-      id,
-      className,
-      style,
-      progressPct
-    },
-    ref
-  ) => {
+export function RangeSlider({
+  value,
+  min,
+  max,
+  step = 1,
+  onChange,
+  density = 'standard',
+  tone = 'blue',
+  disabled = false,
+  ariaLabel,
+  ariaValueText,
+  title,
+  id,
+  className,
+  style,
+  progressPct,
+  ref
+}: RangeSliderProps) {
     const rawPct =
       progressPct !== undefined && Number.isFinite(progressPct)
         ? progressPct
@@ -80,7 +78,4 @@ export const RangeSlider = forwardRef<HTMLInputElement, RangeSliderProps>(
         onChange={(e) => onChange(Number(e.target.value))}
       />
     );
-  }
-);
-
-RangeSlider.displayName = 'RangeSlider';
+}
