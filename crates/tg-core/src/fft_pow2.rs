@@ -72,11 +72,6 @@ impl Pow2ComplexFftF32 {
         self.len
     }
 
-    #[inline]
-    pub fn is_inverse(&self) -> bool {
-        self.inverse
-    }
-
     /// Execute in-place unnormalized complex FFT on `re[..len]` and `im[..len]`.
     pub fn process_in_place(&self, re: &mut [f32], im: &mut [f32]) {
         let n = self.len;

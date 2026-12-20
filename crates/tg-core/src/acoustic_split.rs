@@ -678,8 +678,6 @@ fn compute_voicing(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DetectedPause {
     pub p_s: usize,
-    #[allow(dead_code)]
-    pub p_e: usize,
     pub m_resume: usize,
     pub pause_dur: f64,
 }
@@ -2099,7 +2097,6 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
                     }
                     detected_pauses.push(DetectedPause {
                         p_s,
-                        p_e,
                         m_resume,
                         pause_dur,
                     });

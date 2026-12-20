@@ -48,16 +48,6 @@ fn push_praat_double(out: &mut String, val: f64) {
     }
 }
 
-pub fn format_praat_double(val: f64) -> String {
-    if !val.is_finite() {
-        return "--undefined--".to_string();
-    }
-    if val == 0.0 {
-        return "0".to_string();
-    }
-    val.to_string()
-}
-
 #[inline]
 fn push_praat_str(out: &mut String, s: &str) {
     out.push('"');
