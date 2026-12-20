@@ -41,6 +41,7 @@ export interface AccessibleMenuProps {
 export interface AccessibleMenuItemProps
   extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   role?: 'menuitem' | 'menuitemcheckbox' | 'menuitemradio';
+  ref?: React.Ref<HTMLButtonElement>;
 }
 
 export interface AccessibleMenuSeparatorProps
@@ -66,15 +67,15 @@ function syncRovingTabIndex(items: HTMLElement[], activeEl: HTMLElement | null):
   });
 }
 
-export const AccessibleMenuItem = React.forwardRef<
-  HTMLButtonElement,
-  AccessibleMenuItemProps
->(function AccessibleMenuItem(
-  { role = 'menuitem', type = 'button', tabIndex = -1, ...rest },
-  ref
-) {
+export function AccessibleMenuItem({
+  role = 'menuitem',
+  type = 'button',
+  tabIndex = -1,
+  ref,
+  ...rest
+}: AccessibleMenuItemProps) {
   return <button ref={ref} type={type} role={role} tabIndex={tabIndex} {...rest} />;
-});
+}
 
 export const AccessibleMenuSeparator: React.FC<AccessibleMenuSeparatorProps> = ({
   className = 'menu-divider',

@@ -1,6 +1,5 @@
 import React, {
   createContext,
-  forwardRef,
   useCallback,
   useContext,
   useEffect,
@@ -100,6 +99,7 @@ export interface FloatingActionBarProps {
     position: BatchInsertPosition;
     anchorTierIndex?: number;
   }) => void;
+  ref?: React.Ref<HTMLDivElement>;
 }
 
 type PopoverId = 'time' | 'split' | 'align' | 'project' | 'insert' | 'duplicate' | 'delete' | 'style' | 'more';
@@ -448,36 +448,33 @@ const AnchoredPopover: React.FC<{
   );
 };
 
-export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarProps>(
-  (
-    {
-      selection,
-      multiAnalysis,
-      audioBuffer,
-      visible,
-      position,
-      isDragging,
-      isPinned = false,
-      onDragHandlePointerDown,
-      onDragHandleDoubleClick,
-      onNudgePosition,
-      onDockPosition,
-      onStartPlayback,
-      onOpenInline,
-      onCopyText,
-      onShowScrubPreview,
-      onClearScrubPreview,
-      onRunSmartSplit,
-      onOpenSplitModal,
-      onManualSplitInterval,
-      onRealignContiguousSelection,
-      onOpenVad,
-      corpusItemCount = 0,
-      onBatchDeleteCorpusTier,
-      onBatchInsertCorpusTier
-    },
-    ref
-  ) => {
+export function FloatingActionBar({
+  selection,
+  multiAnalysis,
+  audioBuffer,
+  visible,
+  position,
+  isDragging,
+  isPinned = false,
+  onDragHandlePointerDown,
+  onDragHandleDoubleClick,
+  onNudgePosition,
+  onDockPosition,
+  onStartPlayback,
+  onOpenInline,
+  onCopyText,
+  onShowScrubPreview,
+  onClearScrubPreview,
+  onRunSmartSplit,
+  onOpenSplitModal,
+  onManualSplitInterval,
+  onRealignContiguousSelection,
+  onOpenVad,
+  corpusItemCount = 0,
+  onBatchDeleteCorpusTier,
+  onBatchInsertCorpusTier,
+  ref
+}: FloatingActionBarProps) {
     const isReadOnly = useEditorStore((s) => s.mode === 'read');
     const tg = useEditorStore((s) => s.tg);
     const viewDomain = useEditorStore((s) => s.viewDomain);
@@ -5488,7 +5485,4 @@ export const FloatingActionBar = forwardRef<HTMLDivElement, FloatingActionBarPro
         </div>
       </FloatingBarPositionContext.Provider>
     );
-  }
-);
-
-FloatingActionBar.displayName = 'FloatingActionBar';
+}

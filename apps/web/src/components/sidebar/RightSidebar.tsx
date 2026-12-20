@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -44,6 +43,7 @@ interface RightSidebarProps {
   vadPanel?: React.ReactNode;
   vadHeadBadge?: string;
   onCloseVad?: () => void;
+  ref?: React.Ref<RightSidebarHandle>;
 }
 
 interface RailContextMenuState {
@@ -74,21 +74,18 @@ function computeVisiblePinSlots(railHeight: number, totalPinned: number): number
   return Math.max(0, Math.min(totalPinned, slots));
 }
 
-export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
-  (
-    {
-      onStartPlayback,
-      onOpenAudioPicker,
-      onClearAudio,
-      audioBuffer,
-      onOpenSplitModal,
-      vadOpen = false,
-      vadPanel,
-      vadHeadBadge,
-      onCloseVad
-    },
-    ref
-  ) => {
+export function RightSidebar({
+  onStartPlayback,
+  onOpenAudioPicker,
+  onClearAudio,
+  audioBuffer,
+  onOpenSplitModal,
+  vadOpen = false,
+  vadPanel,
+  vadHeadBadge,
+  onCloseVad,
+  ref
+}: RightSidebarProps) {
     const sidebarOpen = useEditorStore((s) => s.sidebarOpen);
     const sidebarTab = useEditorStore((s) => s.sidebarTab);
     const sidebarWidth = useEditorStore((s) => s.sidebarWidth);
@@ -901,5 +898,4 @@ export const RightSidebar = forwardRef<RightSidebarHandle, RightSidebarProps>(
           )}
       </aside>
     );
-  }
-);
+}

@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -95,6 +94,7 @@ interface InspectorPanelProps {
   audioBuffer?: AudioBuffer | null;
   onOpenSplitModal?: (tierIndex: number, itemIndex: number) => void;
   precomputedQa?: TextGridQaReport;
+  ref?: React.Ref<InspectorPanelHandle>;
 }
 
 interface DraftTarget {
@@ -636,8 +636,13 @@ function isSameQaTarget(a: EditorSelection, b: EditorSelection): boolean {
   return false;
 }
 
-export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelProps>(
-  ({ onStartPlayback, audioBuffer, onOpenSplitModal, precomputedQa }, ref) => {
+export function InspectorPanel({
+  onStartPlayback,
+  audioBuffer,
+  onOpenSplitModal,
+  precomputedQa,
+  ref
+}: InspectorPanelProps) {
     const tg = useEditorStore((s) => s.tg);
     const mode = useEditorStore((s) => s.mode);
     const setMode = useEditorStore((s) => s.setMode);
@@ -4930,5 +4935,4 @@ export const InspectorPanel = forwardRef<InspectorPanelHandle, InspectorPanelPro
         </InspectorCard>
       </div>
     );
-  }
-);
+}

@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -211,6 +210,7 @@ interface ScoreStageProps {
     position: BatchInsertPosition;
     anchorTierIndex?: number;
   }) => void;
+  ref?: React.Ref<ScoreStageHandle>;
 }
 
 type InlineTarget =
@@ -1131,25 +1131,22 @@ function findNearbySelectedSpecBoundary(
   return null;
 }
 
-export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
-  (
-    {
-      audioBuffer,
-      onStartPlayback,
-      onTogglePlay,
-      onStopPlayback,
-      topBanner,
-      vadOverlay,
-      vadBanner,
-      onOpenVad,
-      onApplyVad,
-      onCloseVad,
-      onVadSegmentClick,
-      onBatchDeleteCorpusTier,
-      onBatchInsertCorpusTier
-    },
-    ref
-  ) => {
+export function ScoreStage({
+  audioBuffer,
+  onStartPlayback,
+  onTogglePlay,
+  onStopPlayback,
+  topBanner,
+  vadOverlay,
+  vadBanner,
+  onOpenVad,
+  onApplyVad,
+  onCloseVad,
+  onVadSegmentClick,
+  onBatchDeleteCorpusTier,
+  onBatchInsertCorpusTier,
+  ref
+}: ScoreStageProps) {
     const tabs = useEditorStore((s) => s.tabs);
     const tg = useEditorStore((s) => s.tg);
     const activeTabId = useEditorStore((s) => s.activeTabId);
@@ -13174,5 +13171,4 @@ export const ScoreStage = forwardRef<ScoreStageHandle, ScoreStageProps>(
           })()}
       </div>
     );
-  }
-);
+}

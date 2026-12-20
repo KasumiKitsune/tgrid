@@ -1,5 +1,4 @@
 import React, {
-  forwardRef,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -16,6 +15,10 @@ import { CollapsibleSection } from './CollapsibleSection';
 
 export interface TiersPanelHandle {
   flushDraft: () => void;
+}
+
+export interface TiersPanelProps {
+  ref?: React.Ref<TiersPanelHandle>;
 }
 
 interface TierInlineRenameTarget {
@@ -35,7 +38,7 @@ const DragGripIcon: React.FC<{ size?: number }> = ({ size = 12 }) => (
   <UiIcon name="drag-grip" size={size} />
 );
 
-export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_props, ref) {
+export function TiersPanel({ ref }: TiersPanelProps) {
   const tg = useEditorStore((s) => s.tg);
   const activeTabId = useEditorStore((s) => s.activeTabId);
   const corpusActiveEntryId = useEditorStore((s) => s.corpusActiveEntryId);
@@ -674,4 +677,4 @@ export const TiersPanel = forwardRef<TiersPanelHandle>(function TiersPanel(_prop
       </CollapsibleSection>
     </div>
   );
-});
+}
