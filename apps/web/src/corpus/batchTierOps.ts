@@ -296,6 +296,23 @@ export function applyBatchInsertTierToTemplate(
   return next;
 }
 
+export function buildDeleteMap(prevLen: number, delIdx: number): Map<number, number> {
+  const m = new Map<number, number>();
+  for (let pi = 0; pi < prevLen; pi += 1) {
+    if (pi === delIdx) continue;
+    m.set(pi, pi < delIdx ? pi : pi - 1);
+  }
+  return m;
+}
+
+export function buildInsertMap(prevLen: number, insIdx: number): Map<number, number> {
+  const m = new Map<number, number>();
+  for (let pi = 0; pi < prevLen; pi += 1) {
+    m.set(pi, pi < insIdx ? pi : pi + 1);
+  }
+  return m;
+}
+
 export function formatBatchDeleteTierToast(summary: BatchDeleteTierSummary): {
   message: string;
   isError: boolean;

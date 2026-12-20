@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { setPlaybackClock } from './playbackClock';
 import { clampPlaybackRate } from '../audio/playbackRates';
+import { applyCorpusItemMetaPatches } from '../corpus/asyncPool';
 import type {
   AudioAnalysisSummary,
   DocumentRecoveryState,
@@ -893,6 +894,29 @@ export interface EditorState {
     >,
     tabId?: string
   ) => void;
+  batchUpdateCorpusItemMeta: (
+    patches: ReadonlyArray<{
+      itemId: string;
+      patch: Partial<
+        Pick<
+          CorpusItemRecord,
+          | 'audioRelPath'
+          | 'status'
+          | 'hasTextGrid'
+          | 'ipaPreview'
+          | 'duration'
+          | 'note'
+          | 'updatedAt'
+          | 'label'
+          | 'missing'
+          | 'parseError'
+          | 'recoveryState'
+          | 'baseFingerprint'
+        >
+      >;
+    }>,
+    tabId?: string
+  ) => void;
   addCorpusItem: (item: CorpusItemRecord, tabId?: string) => boolean;
   setCorpusFilter: (patch: Partial<CorpusFilterState>, tabId?: string) => void;
   setCorpusOptions: (patch: Partial<CorpusOptions>, tabId?: string) => void;
@@ -921,7 +945,9 @@ export interface EditorState {
     tabId?: string
   ) => void;
   clearCorpusEntryHistory: (itemId: string, tabId?: string) => void;
+  batchClearCorpusEntryHistory: (itemIds: ReadonlyArray<string>, tabId?: string) => void;
   markCorpusEntryHistorySaved: (itemId: string, tabId?: string) => void;
+  batchMarkCorpusEntryHistorySaved: (itemIds: ReadonlyArray<string>, tabId?: string) => void;
   setPendingAutoEditTarget: (target: PendingAutoEditTarget | null) => void;
   clearPendingAutoEditTarget: () => void;
   markTabSaved: (
@@ -3096,6 +3122,31 @@ export const useEditorStore = create<EditorState>((set, get) => ({
       };
     }),
 
+  batchUpdateCorpusItemMeta: (patches, tabId) => {
+    if (patches.length === 0) return;
+    set((s) => {
+      const targetTabId = tabId ?? s.activeTabId;
+      const target = s.tabs.find((t) => t.id === targetTabId);
+      if (!target || target.kind !== 'corpus' || !target.corpus) return s;
+
+      const updated = applyCorpusItemMetaPatches(
+        target.corpus.items,
+        target.corpus.itemMap,
+        patches
+      );
+      if (!updated) return s;
+
+      const nextCorpus: CorpusProjectState = {
+        ...target.corpus,
+        items: updated.items,
+        itemMap: updated.itemMap
+      };
+      return {
+        tabs: s.tabs.map((t) => (t.id === targetTabId ? { ...t, corpus: nextCorpus } : t))
+      };
+    });
+  },
+
   addCorpusItem: (item, tabId) => {
     let added = false;
     set((s) => {
@@ -3229,9 +3280,25 @@ export const useEditorStore = create<EditorState>((set, get) => ({
     deleteCachedCorpusEntryHistory(targetTabId, itemId);
   },
 
+  batchClearCorpusEntryHistory: (itemIds, tabId) => {
+    if (itemIds.length === 0) return;
+    const targetTabId = tabId ?? get().activeTabId;
+    for (const itemId of itemIds) {
+      deleteCachedCorpusEntryHistory(targetTabId, itemId);
+    }
+  },
+
   markCorpusEntryHistorySaved: (itemId, tabId) => {
     const targetTabId = tabId ?? get().activeTabId;
     markCachedCorpusEntryHistorySaved(targetTabId, itemId);
+  },
+
+  batchMarkCorpusEntryHistorySaved: (itemIds, tabId) => {
+    if (itemIds.length === 0) return;
+    const targetTabId = tabId ?? get().activeTabId;
+    for (const itemId of itemIds) {
+      markCachedCorpusEntryHistorySaved(targetTabId, itemId);
+    }
   },
 
   setPendingAutoEditTarget: (pendingAutoEditTarget) => set({ pendingAutoEditTarget }),
