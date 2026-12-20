@@ -5326,7 +5326,7 @@ export function FloatingActionBar({
             onDockPosition?.('top');
           }}
         >
-          ↑
+          <UiIcon name="up" size={12} />
         </button>
         <button
           type="button"
@@ -5339,7 +5339,7 @@ export function FloatingActionBar({
             onDockPosition?.('bottom');
           }}
         >
-          ↓
+          <UiIcon name="down" size={12} />
         </button>
         <button
           type="button"
@@ -5354,7 +5354,7 @@ export function FloatingActionBar({
             else onDragHandleDoubleClick?.();
           }}
         >
-          ↺
+          <UiIcon name="reset" size={12} />
         </button>
       </div>
     );

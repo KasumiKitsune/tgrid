@@ -1,12 +1,13 @@
 import React from 'react';
 import {
+  BrandLockupIcon,
   BrandLogoIcon,
   ICON_NAMES,
   TGridIcon,
   type IconName
 } from '@tgrid/icons';
 
-export { BrandLogoIcon, ICON_NAMES, TGridIcon, type IconName };
+export { BrandLockupIcon, BrandLogoIcon, ICON_NAMES, TGridIcon, type IconName };
 
 export const ChevronIcon: React.FC<{ size?: number; className?: string }> = ({
   size = 11,

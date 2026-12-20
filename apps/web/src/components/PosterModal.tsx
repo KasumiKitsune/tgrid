@@ -880,8 +880,13 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                 </div>
               )}
               <div className="export-preview-zoom-bar" role="group" aria-label="预览缩放">
-                <button type="button" title="缩小" onClick={() => zoomAt(zoom / 1.25)}>
-                  −
+                <button
+                  type="button"
+                  title="缩小"
+                  aria-label="缩小预览"
+                  onClick={() => zoomAt(zoom / 1.25)}
+                >
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
@@ -893,8 +898,13 @@ export const PosterModal: React.FC<PosterModalProps> = ({ audioBuffer }) => {
                 >
                   {Math.round(zoom * 100)}%
                 </button>
-                <button type="button" title="放大" onClick={() => zoomAt(zoom * 1.25)}>
-                  +
+                <button
+                  type="button"
+                  title="放大"
+                  aria-label="放大预览"
+                  onClick={() => zoomAt(zoom * 1.25)}
+                >
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
                 <button
                   type="button"

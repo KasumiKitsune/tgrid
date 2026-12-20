@@ -55,3 +55,37 @@ export const BrandLogoIcon: React.FC<BrandLogoIconProps> = memo(function BrandLo
   const classes = className ? `brand-icon ${className}` : 'brand-icon';
   return <TGridIcon name="brand-logo" size={size} className={classes} {...rest} />;
 });
+
+export interface BrandLockupIconProps
+  extends Omit<React.SVGProps<SVGSVGElement>, 'name' | 'width' | 'height' | 'children'> {
+  height?: number;
+}
+
+export const BrandLockupIcon: React.FC<BrandLockupIconProps> = memo(function BrandLockupIcon({
+  height = 17,
+  className,
+  ...rest
+}: BrandLockupIconProps) {
+  const entry = ICON_REGISTRY['brand-lockup'];
+  const innerHtml = useMemo(() => (entry ? { __html: entry.body } : null), [entry]);
+  if (!entry || !innerHtml) return null;
+
+  const width = Math.round(((height * 352.5) / 72) * 10) / 10;
+  const classes = className
+    ? `tgi tgi-brand-lockup brand-lockup-svg ${className}`
+    : 'tgi tgi-brand-lockup brand-lockup-svg';
+
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox={entry.viewBox}
+      width={width}
+      height={height}
+      fill={entry.fill}
+      className={classes}
+      aria-hidden={rest['aria-label'] ? undefined : true}
+      {...rest}
+      dangerouslySetInnerHTML={innerHtml}
+    />
+  );
+});

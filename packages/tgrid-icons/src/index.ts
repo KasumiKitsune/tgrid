@@ -1,4 +1,11 @@
-export { TGridIcon, BrandLogoIcon, type TGridIconProps, type BrandLogoIconProps } from './TGridIcon';
+export {
+  TGridIcon,
+  BrandLogoIcon,
+  BrandLockupIcon,
+  type TGridIconProps,
+  type BrandLogoIconProps,
+  type BrandLockupIconProps
+} from './TGridIcon';
 export {
   ICON_NAMES,
   ICON_ALIASES,

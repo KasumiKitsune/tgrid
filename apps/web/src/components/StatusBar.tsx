@@ -160,7 +160,7 @@ export const StatusBar: React.FC = () => {
             aria-label="缩小画布"
             onClick={() => setCanvasScale(stepCanvasScale(canvasScale, -1))}
           >
-            −
+            <UiIcon name="stepper-minus" size={12} />
           </button>
           <button
             type="button"
@@ -182,7 +182,7 @@ export const StatusBar: React.FC = () => {
             aria-label="放大画布"
             onClick={() => setCanvasScale(stepCanvasScale(canvasScale, 1))}
           >
-            +
+            <UiIcon name="stepper-plus" size={12} />
           </button>
         </div>
 

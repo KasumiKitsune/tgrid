@@ -2330,7 +2330,7 @@ export function InspectorPanel({
               aria-label={opts.stepper.prevTitle ?? '上一项'}
               onClick={opts.stepper.onPrev}
             >
-              ‹
+              <UiIcon name="nudge-left" size={12} />
             </button>
             <span className="insp-stepper-count">
               {opts.stepper.current} / {opts.stepper.total}
@@ -2342,7 +2342,7 @@ export function InspectorPanel({
               aria-label={opts.stepper.nextTitle ?? '下一项'}
               onClick={opts.stepper.onNext}
             >
-              ›
+              <UiIcon name="nudge-right" size={12} />
             </button>
           </div>
         )}
@@ -2706,17 +2706,19 @@ export function InspectorPanel({
                   type="button"
                   disabled={!canSyncShift || minDeltaMs > -0.01}
                   title={`向左调整 ${nudgeStepMs} ms`}
+                  aria-label={`向左调整 ${nudgeStepMs} ms`}
                   onClick={() => applyMultiSyncDeltaMs(-nudgeStepMs)}
                 >
-                  −
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
                   disabled={!canSyncShift || maxDeltaMs < 0.01}
                   title={`向右调整 ${nudgeStepMs} ms`}
+                  aria-label={`向右调整 ${nudgeStepMs} ms`}
                   onClick={() => applyMultiSyncDeltaMs(nudgeStepMs)}
                 >
-                  +
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
               </div>
             </div>
@@ -3219,17 +3221,19 @@ export function InspectorPanel({
                   type="button"
                   disabled={isReadOnly}
                   title={`减少 ${nudgeStepMs} ms`}
+                  aria-label={`减少 ${nudgeStepMs} ms`}
                   onClick={() => handleIntervalNudge(-1)}
                 >
-                  −
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
                   disabled={isReadOnly}
                   title={`增加 ${nudgeStepMs} ms`}
+                  aria-label={`增加 ${nudgeStepMs} ms`}
                   onClick={() => handleIntervalNudge(1)}
                 >
-                  +
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
               </div>
             </div>
@@ -3671,17 +3675,19 @@ export function InspectorPanel({
                   type="button"
                   disabled={isReadOnly}
                   title={`向左移动 ${nudgeStepMs} ms`}
+                  aria-label={`向左移动 ${nudgeStepMs} ms`}
                   onClick={() => updateBoundaryOrSpineTime(bTime - nudgeStepMs / 1000)}
                 >
-                  −
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
                   disabled={isReadOnly}
                   title={`向右移动 ${nudgeStepMs} ms`}
+                  aria-label={`向右移动 ${nudgeStepMs} ms`}
                   onClick={() => updateBoundaryOrSpineTime(bTime + nudgeStepMs / 1000)}
                 >
-                  +
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
               </div>
             </div>
@@ -4093,17 +4099,19 @@ export function InspectorPanel({
                   type="button"
                   disabled={isReadOnly}
                   title={`向左移动 ${nudgeStepMs} ms`}
+                  aria-label={`向左移动 ${nudgeStepMs} ms`}
                   onClick={() => movePointToTime(ti, pi, activePoint.number - nudgeStepMs / 1000)}
                 >
-                  −
+                  <UiIcon name="stepper-minus" size={12} />
                 </button>
                 <button
                   type="button"
                   disabled={isReadOnly}
                   title={`向右移动 ${nudgeStepMs} ms`}
+                  aria-label={`向右移动 ${nudgeStepMs} ms`}
                   onClick={() => movePointToTime(ti, pi, activePoint.number + nudgeStepMs / 1000)}
                 >
-                  +
+                  <UiIcon name="stepper-plus" size={12} />
                 </button>
               </div>
             </div>
