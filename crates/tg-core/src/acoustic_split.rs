@@ -1064,6 +1064,204 @@ pub(crate) fn build_combined_anchors(
     combined
 }
 
+pub(crate) struct AnchoredDpConfig<'a> {
+    pub anchors: &'a [SegmentAnchor],
+    pub k: usize,
+    pub n_vs: usize,
+    pub n_ve: usize,
+    pub m_frames: usize,
+    pub xmin: f64,
+    pub xmax: f64,
+    pub dt: f64,
+    pub speech_span: (f64, f64),
+    pub frame_times: &'a [f64],
+    pub b_final: &'a [f64],
+    pub anchor_prom_scores: &'a [Vec<f64>],
+    pub anchor_prom_denom: f64,
+    pub q_snr: f64,
+    pub pinned_cuts: &'a [PinnedCut],
+}
+
+/// Orchestrate anchored sub-segment DP (or the unanchored full-span fast path) across
+/// `SegmentAnchor` boundaries for both classic DSP and neural hybrid aligners.
+pub(crate) fn run_anchored_dp_orchestration<F>(
+    cfg: &AnchoredDpConfig<'_>,
+    mut solve_sub: F,
+) -> AcousticSplitOutput
+where
+    F: FnMut(usize, usize, usize, usize, f64, f64, bool) -> Option<(Vec<f64>, Vec<f64>, f64)>,
+{
+    if cfg.anchors.is_empty() {
+        let Some((cuts, cut_confidences, confidence)) =
+            solve_sub(0, cfg.k, cfg.n_vs, cfg.n_ve, cfg.xmin, cfg.xmax, true)
+        else {
+            return fallback_output(cfg.xmin, cfg.xmax, cfg.k, cfg.speech_span);
+        };
+        let candidate_peaks = extract_candidate_peaks_from_curve(
+            cfg.b_final,
+            cfg.xmin,
+            cfg.xmax,
+            cfg.dt,
+            cfg.n_vs,
+            cfg.n_ve,
+            &cuts,
+        );
+        return AcousticSplitOutput {
+            cuts,
+            confidence,
+            fallback_to_equal: false,
+            speech_span: cfg.speech_span,
+            cut_confidences,
+            candidate_peaks,
+        };
+    }
+
+    // Anchored sub-segment DP (handles both explicit `pinned_cuts` and `pause_after_indices` firewall)
+    let num_cuts = cfg.k - 1;
+    let mut cuts = vec![0.0f64; num_cuts];
+    let mut cut_confidences = vec![0.0f64; num_cuts];
+    let mut seg_start = 0usize;
+    let mut left_t = cfg.xmin;
+    let mut left_f_opt: Option<usize> = None;
+    let mut conf_weight_sum = 0.0f64;
+    let mut conf_acc = 0.0f64;
+    let mut unpinned_cuts_total = 0usize;
+    let mut unpinned_cuts_fallback = 0usize;
+    let mut unpinned_conf_acc = 0.0f64;
+
+    for idx_anc in 0..=cfg.anchors.len() {
+        let is_last = idx_anc == cfg.anchors.len();
+        let (seg_end, right_t, right_f_opt, right_dp_ve_opt) = if is_last {
+            (cfg.k, cfg.xmax, None, None)
+        } else {
+            let a = cfg.anchors[idx_anc];
+            (a.cut_index + 1, a.time_sec, Some(a.frame_idx), Some(a.left_dp_ve))
+        };
+
+        let sub_k = seg_end - seg_start;
+        if sub_k > 1 {
+            let sub_vs = match left_f_opt {
+                Some(f) => f,
+                None => {
+                    let rf = right_f_opt.unwrap_or(cfg.n_ve);
+                    if cfg.n_vs + sub_k <= rf { cfg.n_vs } else { 0 }
+                }
+            };
+            let sub_ve_hard = match right_f_opt {
+                Some(f) => f,
+                None => {
+                    if cfg.n_ve >= sub_vs + sub_k {
+                        cfg.n_ve
+                    } else {
+                        cfg.m_frames - 1
+                    }
+                }
+            };
+            // For a sub-segment ending at an implicit pause anchor, keep interior cuts within
+            // active speech ending at `p_s` (`left_dp_ve`) when headroom suffices.
+            let sub_ve = match right_dp_ve_opt {
+                Some(p_s) if p_s < sub_ve_hard && p_s >= sub_vs + sub_k => p_s,
+                _ => sub_ve_hard,
+            };
+            let sub_eq_xmax = if sub_ve < sub_ve_hard {
+                cfg.frame_times[sub_ve].clamp(left_t + 1e-4, right_t)
+            } else {
+                right_t
+            };
+            let w_sub = (sub_k - 1) as f64;
+            unpinned_cuts_total += sub_k - 1;
+
+            if let Some((sub_cuts, sub_confs, sub_conf)) =
+                solve_sub(seg_start, seg_end, sub_vs, sub_ve, left_t, sub_eq_xmax, false)
+            {
+                for (i, (&t, &c)) in sub_cuts.iter().zip(sub_confs.iter()).enumerate() {
+                    cuts[seg_start + i] = t;
+                    cut_confidences[seg_start + i] = c;
+                }
+                conf_acc += sub_conf * w_sub;
+                conf_weight_sum += w_sub;
+                unpinned_conf_acc += sub_conf * w_sub;
+            } else {
+                let sub_eq = equal_cuts(left_t, sub_eq_xmax, sub_k);
+                for (i, &t) in sub_eq.iter().enumerate() {
+                    cuts[seg_start + i] = t;
+                    cut_confidences[seg_start + i] = 0.0;
+                }
+                conf_weight_sum += w_sub;
+                unpinned_cuts_fallback += sub_k - 1;
+            }
+        }
+
+        if !is_last {
+            let a = cfg.anchors[idx_anc];
+            cuts[a.cut_index] = a.time_sec;
+            let anchor_conf = if a.is_pinned {
+                1.0
+            } else {
+                compute_single_cut_confidence(
+                    &cfg.anchor_prom_scores[a.cut_index],
+                    a.frame_idx,
+                    cfg.dt,
+                    cfg.anchor_prom_denom,
+                    cfg.q_snr,
+                    1.0,
+                )
+            };
+            cut_confidences[a.cut_index] = anchor_conf;
+            conf_acc += anchor_conf;
+            conf_weight_sum += 1.0;
+
+            seg_start = seg_end;
+            left_t = right_t;
+            left_f_opt = right_f_opt;
+        }
+    }
+
+    let global_mono = cuts
+        .first()
+        .map(|&t| t.is_finite() && t > cfg.xmin + 1e-6)
+        .unwrap_or(true)
+        && cuts
+            .last()
+            .map(|&t| t.is_finite() && t < cfg.xmax - 1e-6)
+            .unwrap_or(true)
+        && cuts.windows(2).all(|w| w[0].is_finite() && w[1].is_finite() && w[0] < w[1]);
+    if !global_mono {
+        return fallback_output_with_pins(cfg.xmin, cfg.xmax, cfg.k, cfg.speech_span, cfg.pinned_cuts);
+    }
+
+    let any_fallback = unpinned_cuts_fallback > 0;
+    let confidence = if any_fallback {
+        if unpinned_cuts_total == 0 || unpinned_cuts_fallback == unpinned_cuts_total {
+            0.0
+        } else {
+            (unpinned_conf_acc / (unpinned_cuts_total as f64)).clamp(0.0, 0.49)
+        }
+    } else if conf_weight_sum > 0.0 {
+        (conf_acc / conf_weight_sum).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let candidate_peaks = extract_candidate_peaks_from_curve(
+        cfg.b_final,
+        cfg.xmin,
+        cfg.xmax,
+        cfg.dt,
+        cfg.n_vs,
+        cfg.n_ve,
+        &cuts,
+    );
+
+    AcousticSplitOutput {
+        cuts,
+        confidence,
+        fallback_to_equal: any_fallback,
+        speech_span: cfg.speech_span,
+        cut_confidences,
+        candidate_peaks,
+    }
+}
+
 pub(crate) struct TonePitchCues {
     pub voicing: Vec<f64>,
     pub f0_cue: Vec<f64>,
@@ -2355,7 +2553,6 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
 
     let valid_pins = sanitize_pinned_cuts(input.pinned_cuts, k, xmin, xmax);
     let q_snr = ((snr_eff - 8.0) / 12.0).clamp(0.0, 1.0);
-    let num_cuts = k - 1;
 
     // Solve DP for a contiguous slice of segments `seg_start..seg_end` on `[sub_vs..=sub_ve]`.
     let solve_classic_sub = |seg_start: usize,
@@ -2733,155 +2930,33 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
         k,
     );
 
-    if anchors.is_empty() {
-        let Some((cuts, cut_confidences, confidence)) =
-            solve_classic_sub(0, k, n_vs, n_ve, xmin, xmax, nuclei_corridors.as_deref())
-        else {
-            return fallback_output(xmin, xmax, k, speech_span);
-        };
-        let candidate_peaks =
-            extract_candidate_peaks_from_curve(&b_final, xmin, xmax, dt, n_vs, n_ve, &cuts);
-        return AcousticSplitOutput {
-            cuts,
-            confidence,
-            fallback_to_equal: false,
+    run_anchored_dp_orchestration(
+        &AnchoredDpConfig {
+            anchors: &anchors,
+            k,
+            n_vs,
+            n_ve,
+            m_frames,
+            xmin,
+            xmax,
+            dt,
             speech_span,
-            cut_confidences,
-            candidate_peaks,
-        };
-    }
-
-    // Anchored sub-segment DP (handles both explicit `pinned_cuts` and `pause_after_indices` firewall)
-    let mut cuts = vec![0.0f64; num_cuts];
-    let mut cut_confidences = vec![0.0f64; num_cuts];
-    let mut seg_start = 0usize;
-    let mut left_t = xmin;
-    let mut left_f_opt: Option<usize> = None;
-    let mut conf_weight_sum = 0.0f64;
-    let mut conf_acc = 0.0f64;
-    let mut unpinned_cuts_total = 0usize;
-    let mut unpinned_cuts_fallback = 0usize;
-    let mut unpinned_conf_acc = 0.0f64;
-
-    for idx_anc in 0..=anchors.len() {
-        let is_last = idx_anc == anchors.len();
-        let (seg_end, right_t, right_f_opt, right_dp_ve_opt) = if is_last {
-            (k, xmax, None, None)
-        } else {
-            let a = anchors[idx_anc];
-            (a.cut_index + 1, a.time_sec, Some(a.frame_idx), Some(a.left_dp_ve))
-        };
-        let sub_k = seg_end - seg_start;
-        if sub_k > 1 {
-            let sub_vs = match left_f_opt {
-                Some(f) => f,
-                None => {
-                    let rf = right_f_opt.unwrap_or(n_ve);
-                    if n_vs + sub_k <= rf { n_vs } else { 0 }
-                }
-            };
-            let sub_ve_hard = match right_f_opt {
-                Some(f) => f,
-                None => {
-                    if n_ve >= sub_vs + sub_k {
-                        n_ve
-                    } else {
-                        m_frames - 1
-                    }
-                }
-            };
-            let sub_ve = match right_dp_ve_opt {
-                Some(p_s) if p_s < sub_ve_hard && p_s >= sub_vs + sub_k => p_s,
-                _ => sub_ve_hard,
-            };
-            let sub_eq_xmax = if sub_ve < sub_ve_hard {
-                frame_times[sub_ve].clamp(left_t + 1e-4, right_t)
+            frame_times: &frame_times,
+            b_final: &b_final,
+            anchor_prom_scores: &raw_b_for_prom,
+            anchor_prom_denom: 0.44,
+            q_snr,
+            pinned_cuts: input.pinned_cuts,
+        },
+        |seg_start, seg_end, sub_vs, sub_ve, sub_xmin, sub_xmax, is_unanchored| {
+            let corridors = if is_unanchored {
+                nuclei_corridors.as_deref()
             } else {
-                right_t
+                None
             };
-            let w_sub = (sub_k - 1) as f64;
-            unpinned_cuts_total += sub_k - 1;
-
-            if let Some((sub_cuts, sub_confs, sub_conf)) =
-                solve_classic_sub(seg_start, seg_end, sub_vs, sub_ve, left_t, sub_eq_xmax, None)
-            {
-                for (i, (&t, &c)) in sub_cuts.iter().zip(sub_confs.iter()).enumerate() {
-                    cuts[seg_start + i] = t;
-                    cut_confidences[seg_start + i] = c;
-                }
-                conf_acc += sub_conf * w_sub;
-                conf_weight_sum += w_sub;
-                unpinned_conf_acc += sub_conf * w_sub;
-            } else {
-                let sub_eq = equal_cuts(left_t, sub_eq_xmax, sub_k);
-                for (i, &t) in sub_eq.iter().enumerate() {
-                    cuts[seg_start + i] = t;
-                    cut_confidences[seg_start + i] = 0.0;
-                }
-                conf_weight_sum += w_sub;
-                unpinned_cuts_fallback += sub_k - 1;
-            }
-        }
-        if !is_last {
-            let a = anchors[idx_anc];
-            cuts[a.cut_index] = a.time_sec;
-            let anchor_conf = if a.is_pinned {
-                1.0
-            } else {
-                compute_single_cut_confidence(
-                    &raw_b_for_prom[a.cut_index],
-                    a.frame_idx,
-                    dt,
-                    0.44,
-                    q_snr,
-                    1.0,
-                )
-            };
-            cut_confidences[a.cut_index] = anchor_conf;
-            conf_acc += anchor_conf;
-            conf_weight_sum += 1.0;
-            seg_start = seg_end;
-            left_t = right_t;
-            left_f_opt = right_f_opt;
-        }
-    }
-
-    let global_mono = cuts
-        .first()
-        .map(|&t| t.is_finite() && t > xmin + 1e-6)
-        .unwrap_or(true)
-        && cuts
-            .last()
-            .map(|&t| t.is_finite() && t < xmax - 1e-6)
-            .unwrap_or(true)
-        && cuts.windows(2).all(|w| w[0].is_finite() && w[1].is_finite() && w[0] < w[1]);
-    if !global_mono {
-        return fallback_output_with_pins(xmin, xmax, k, speech_span, input.pinned_cuts);
-    }
-
-    let any_fallback = unpinned_cuts_fallback > 0;
-    let confidence = if any_fallback {
-        if unpinned_cuts_total == 0 || unpinned_cuts_fallback == unpinned_cuts_total {
-            0.0
-        } else {
-            (unpinned_conf_acc / (unpinned_cuts_total as f64)).clamp(0.0, 0.49)
-        }
-    } else if conf_weight_sum > 0.0 {
-        (conf_acc / conf_weight_sum).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let candidate_peaks =
-        extract_candidate_peaks_from_curve(&b_final, xmin, xmax, dt, n_vs, n_ve, &cuts);
-
-    AcousticSplitOutput {
-        cuts,
-        confidence,
-        fallback_to_equal: any_fallback,
-        speech_span,
-        cut_confidences,
-        candidate_peaks,
-    }
+            solve_classic_sub(seg_start, seg_end, sub_vs, sub_ve, sub_xmin, sub_xmax, corridors)
+        },
+    )
 }
 
 /// Native 5ms-hop, 15ms-short-window physical DSP boundary curves for Branch B (OnsetRime / Phone).
