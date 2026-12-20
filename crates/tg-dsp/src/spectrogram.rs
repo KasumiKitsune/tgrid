@@ -912,12 +912,12 @@ pub fn compute_spectrogram_raster_matrix(
 }
 
 fn write_colorized_rgba(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
-    for (px_dst, &val) in dst.chunks_exact_mut(4).zip(matrix.iter()) {
+    for (px_dst, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(matrix.iter()) {
         if !val.is_finite() || val < 0.0 {
-            px_dst.copy_from_slice(&[255, 255, 255, 255]);
+            *px_dst = [255, 255, 255, 255];
         } else {
             let lut_idx = ((val.min(1.0) * 255.0 + 0.5) as usize).min(255);
-            px_dst.copy_from_slice(&lut[lut_idx]);
+            *px_dst = lut[lut_idx];
         }
     }
 }

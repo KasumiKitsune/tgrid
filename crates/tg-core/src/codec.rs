@@ -128,8 +128,7 @@ fn decode_utf16_bytes_detailed(
     };
     let count = usable.len() / 2;
     let mut units = Vec::with_capacity(count);
-    for chunk in usable.chunks_exact(2) {
-        let pair = [chunk[0], chunk[1]];
+    for &pair in usable.as_chunks::<2>().0 {
         let u = if big_endian {
             u16::from_be_bytes(pair)
         } else {
@@ -168,7 +167,7 @@ fn detect_bomless_utf16(bytes: &[u8]) -> Option<bool> {
         }
         let mut be_ascii = 0usize;
         let mut le_ascii = 0usize;
-        for pair in win.chunks_exact(2) {
+        for pair in win.as_chunks::<2>().0 {
             if pair[0] == 0 && pair[1] != 0 && pair[1] < 0x80 {
                 be_ascii += 1;
             } else if pair[1] == 0 && pair[0] != 0 && pair[0] < 0x80 {

@@ -5721,8 +5721,10 @@ mod vad_posterior_tests {
             if bytes.len() > 44 && &bytes[0..4] == b"RIFF" {
                 let sr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
                 let pcm: Vec<f32> = bytes[44..]
-                    .chunks_exact(2)
-                    .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
                     .collect();
                 let mut padded = vec![0.0f32; sr as usize];
                 padded.extend_from_slice(&pcm[..pcm.len().min((sr as usize) * 3)]);

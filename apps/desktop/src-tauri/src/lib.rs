@@ -144,8 +144,8 @@ fn decode_le_f32_slice(bytes: &[u8]) -> Result<Vec<f32>, String> {
     #[cfg(not(target_endian = "little"))]
     {
         let mut out = Vec::with_capacity(count);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for &chunk in bytes.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes(chunk));
         }
         Ok(out)
     }
