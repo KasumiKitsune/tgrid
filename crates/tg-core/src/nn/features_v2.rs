@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 pub const NUM_MEL_BANDS_V2: usize = 32;
 pub const FEATURE_DIM_V2: usize = 48;
 
-const NOISE_FLOOR_HALF_WIN: usize = 400; // +/- 4.0 s (8.0 s symmetric window)
+pub(crate) const NOISE_FLOOR_HALF_WIN: usize = 400; // +/- 4.0 s (8.0 s symmetric window)
 const NOISE_FLOOR_STEP: usize = 20; // 0.20 s anchor stride
 const NOISE_FLOOR_QUANTILE: f64 = 0.08;
 
@@ -247,7 +247,7 @@ fn mel_bank_32() -> &'static [Vec<(usize, f64)>] {
     })
 }
 
-fn build_anchor_indices(t_len: usize) -> Vec<usize> {
+pub(crate) fn build_anchor_indices(t_len: usize) -> Vec<usize> {
     if t_len == 0 {
         return Vec::new();
     }
@@ -263,9 +263,30 @@ fn build_anchor_indices(t_len: usize) -> Vec<usize> {
     anchors
 }
 
-/// Exact O(N) order-statistic sliding P08 noise floor over symmetric +/-4s windows,
+#[inline(always)]
+fn f64_to_ord_key(x: f64) -> i64 {
+    let bits = x.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+#[inline(always)]
+fn ord_key_to_f64(key: i64) -> f64 {
+    let bits = key ^ (((key >> 63) as u64) >> 1) as i64;
+    f64::from_bits(bits as u64)
+}
+
+/// Exact incremental sorted sliding P08 noise floor over symmetric +/-4s windows,
 /// sampled every 20 frames (0.2s) and linearly interpolated.
-fn compute_sliding_p08_1d(vals: &[f64], anchors: &[usize], scratch: &mut Vec<f64>) -> Vec<f64> {
+///
+/// Maintains a sorted lower prefix `low` of all finite values in `[lo..=hi]` whose
+/// order-preserving `i64` key (matching `f64::total_cmp` bit-for-bit) is `<= pivot`.
+/// On each overlapping anchor step, only departing/arriving finite values `<= pivot`
+/// are merged into `low`, guaranteeing bit-for-bit parity with per-anchor quickselect.
+pub(crate) fn compute_sliding_p08_1d(
+    vals: &[f64],
+    anchors: &[usize],
+    _scratch: &mut Vec<f64>,
+) -> Vec<f64> {
     let t_len = vals.len();
     if t_len == 0 {
         return Vec::new();
@@ -282,20 +303,162 @@ fn compute_sliding_p08_1d(vals: &[f64], anchors: &[usize], scratch: &mut Vec<f64
         return vec![v0; t_len];
     }
 
+    const MARGIN: usize = 64;
+    const MAX_LOW: usize = 256;
+    let max_win = NOISE_FLOOR_HALF_WIN * 2 + 1;
+
+    let mut low = Vec::<i64>::with_capacity(max_win);
+    let mut next_low = Vec::<i64>::with_capacity(max_win);
+    let mut rebuild_buf = Vec::<i64>::with_capacity(max_win);
+    let mut depart = Vec::<i64>::with_capacity(NOISE_FLOOR_STEP);
+    let mut arrive = Vec::<i64>::with_capacity(NOISE_FLOOR_STEP);
     let mut anchor_vals = Vec::with_capacity(anchors.len());
+
+    let mut prev_range: Option<(usize, usize)> = None;
+    let mut total_finite = 0usize;
+    let mut pivot = i64::MAX;
+
+    let rebuild = |vals: &[f64],
+                   lo: usize,
+                   hi: usize,
+                   buf: &mut Vec<i64>,
+                   low: &mut Vec<i64>|
+     -> (usize, i64) {
+        buf.clear();
+        for &v in &vals[lo..=hi] {
+            if v.is_finite() {
+                buf.push(f64_to_ord_key(v));
+            }
+        }
+        let n = buf.len();
+        low.clear();
+        if n == 0 {
+            return (0, i64::MAX);
+        }
+        let k = (((n - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
+        let target = k + MARGIN;
+        if n <= target + 1 {
+            buf.sort_unstable();
+            low.extend_from_slice(buf);
+            return (n, i64::MAX);
+        }
+        let (left, piv_ref, right) = buf.select_nth_unstable(target);
+        let piv = *piv_ref;
+        low.extend_from_slice(left);
+        low.push(piv);
+        for &x in right.iter() {
+            if x == piv {
+                low.push(x);
+            }
+        }
+        low.sort_unstable();
+        (n, piv)
+    };
+
     for &t in anchors {
         let tc = t.min(t_len - 1);
         let lo = tc.saturating_sub(NOISE_FLOOR_HALF_WIN);
         let hi = (tc + NOISE_FLOOR_HALF_WIN).min(t_len - 1);
-        scratch.clear();
-        scratch.extend(vals[lo..=hi].iter().copied().filter(|v| v.is_finite()));
-        if scratch.is_empty() {
+
+        let mut need_rebuild = false;
+        match prev_range {
+            Some((prev_lo, prev_hi)) if lo == prev_lo && hi == prev_hi => {}
+            Some((prev_lo, prev_hi))
+                if lo >= prev_lo
+                    && hi >= prev_hi
+                    && lo <= prev_hi
+                    && (lo - prev_lo) + (hi - prev_hi) < (hi - lo + 1) / 2 =>
+            {
+                depart.clear();
+                if lo > prev_lo {
+                    for &v in &vals[prev_lo..lo] {
+                        if v.is_finite() {
+                            total_finite -= 1;
+                            let key = f64_to_ord_key(v);
+                            if key <= pivot {
+                                depart.push(key);
+                            }
+                        }
+                    }
+                }
+                arrive.clear();
+                if hi > prev_hi {
+                    for &v in &vals[(prev_hi + 1)..=hi] {
+                        if v.is_finite() {
+                            total_finite += 1;
+                            let key = f64_to_ord_key(v);
+                            if key <= pivot {
+                                arrive.push(key);
+                            }
+                        }
+                    }
+                }
+
+                if !depart.is_empty() || !arrive.is_empty() {
+                    if depart.len() > 1 {
+                        depart.sort_unstable();
+                    }
+                    if arrive.len() > 1 {
+                        arrive.sort_unstable();
+                    }
+
+                    next_low.clear();
+                    let d_len = depart.len();
+                    let a_len = arrive.len();
+                    let mut di = 0usize;
+                    let mut ai = 0usize;
+                    for &w in &low {
+                        if di < d_len && w == depart[di] {
+                            di += 1;
+                            continue;
+                        }
+                        while ai < a_len && arrive[ai] <= w {
+                            next_low.push(arrive[ai]);
+                            ai += 1;
+                        }
+                        next_low.push(w);
+                    }
+                    debug_assert_eq!(di, d_len);
+                    if ai < a_len {
+                        next_low.extend_from_slice(&arrive[ai..]);
+                    }
+                    std::mem::swap(&mut low, &mut next_low);
+                }
+
+                if total_finite > 0 {
+                    let k = (((total_finite - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
+                    if k >= low.len() {
+                        need_rebuild = true;
+                    } else if low.len() > MAX_LOW && low.len() > k + MARGIN {
+                        let cand_pivot = low[k + MARGIN];
+                        if cand_pivot < pivot {
+                            let new_len = low.partition_point(|&x| x <= cand_pivot);
+                            low.truncate(new_len);
+                            pivot = cand_pivot;
+                        }
+                    }
+                } else {
+                    low.clear();
+                    pivot = i64::MAX;
+                }
+            }
+            _ => {
+                need_rebuild = true;
+            }
+        }
+
+        if need_rebuild {
+            let (n, piv) = rebuild(vals, lo, hi, &mut rebuild_buf, &mut low);
+            total_finite = n;
+            pivot = piv;
+        }
+        prev_range = Some((lo, hi));
+
+        if total_finite == 0 {
             anchor_vals.push(-100.0);
         } else {
-            let w_len = scratch.len();
-            let k = (((w_len - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
-            let (_, nth, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-            anchor_vals.push(*nth);
+            let k = (((total_finite - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
+            anchor_vals.push(ord_key_to_f64(low[k]));
         }
     }
 
@@ -827,6 +990,164 @@ mod tests {
         assert!(
             mid_u < 0.05 && mid_c > 0.85,
             "noise_floor_cap must recover voicing on continuous speech (uncapped={mid_u}, capped={mid_c})"
+        );
+    }
+
+    fn reference_sliding_p08_1d(vals: &[f64], anchors: &[usize]) -> Vec<f64> {
+        let t_len = vals.len();
+        if t_len == 0 {
+            return Vec::new();
+        }
+        if anchors.is_empty() {
+            return vec![-100.0; t_len];
+        }
+        if anchors.len() == 1 {
+            let v0 = vals
+                .get(anchors[0].min(t_len - 1))
+                .copied()
+                .filter(|v| v.is_finite())
+                .unwrap_or(-100.0);
+            return vec![v0; t_len];
+        }
+        let mut scratch = Vec::with_capacity(NOISE_FLOOR_HALF_WIN * 2 + 1);
+        let mut anchor_vals = Vec::with_capacity(anchors.len());
+        for &t in anchors {
+            let tc = t.min(t_len - 1);
+            let lo = tc.saturating_sub(NOISE_FLOOR_HALF_WIN);
+            let hi = (tc + NOISE_FLOOR_HALF_WIN).min(t_len - 1);
+            scratch.clear();
+            scratch.extend(vals[lo..=hi].iter().copied().filter(|v| v.is_finite()));
+            if scratch.is_empty() {
+                anchor_vals.push(-100.0);
+            } else {
+                let w_len = scratch.len();
+                let k = (((w_len - 1) as f64) * NOISE_FLOOR_QUANTILE).floor() as usize;
+                let (_, nth, _) = scratch.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+                anchor_vals.push(*nth);
+            }
+        }
+        let mut out = vec![0.0f64; t_len];
+        for i in 0..anchors.len() - 1 {
+            let t0 = anchors[i];
+            let t1 = anchors[i + 1];
+            let v0 = anchor_vals[i];
+            let v1 = anchor_vals[i + 1];
+            let span = (t1 - t0) as f64;
+            for idx in t0..=t1 {
+                let alpha = if span > 0.0 {
+                    ((idx - t0) as f64) / span
+                } else {
+                    0.0
+                };
+                out[idx] = v0 * (1.0 - alpha) + v1 * alpha;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sliding_p08_matches_quickselect_reference_bit_for_bit() {
+        let mut scratch = Vec::new();
+        let mut check = |name: &str, vals: &[f64], anchors: &[usize]| {
+            let expected = reference_sliding_p08_1d(vals, anchors);
+            let actual = compute_sliding_p08_1d(vals, anchors, &mut scratch);
+            assert_eq!(actual.len(), expected.len(), "{name}: length mismatch");
+            for (i, (&a, &e)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{name}: bit mismatch at idx {i}: actual={a:?} expected={e:?}"
+                );
+            }
+        };
+
+        // Empty and empty-anchor cases
+        check("empty", &[], &[]);
+        check("empty_anchors", &[-50.0, -40.0, -30.0], &[]);
+
+        // Single-frame and single-anchor cases
+        check("single_finite", &[-42.5], &build_anchor_indices(1));
+        check("single_nan", &[f64::NAN], &build_anchor_indices(1));
+
+        // Short tracks below and around step/window boundaries
+        for len in [2usize, 19, 20, 21, 50, 400, 401] {
+            let vals: Vec<f64> = (0..len)
+                .map(|i| -80.0 + ((i * 37) % 53) as f64)
+                .collect();
+            let anchors = build_anchor_indices(len);
+            check(&format!("short_{len}"), &vals, &anchors);
+        }
+
+        // All-non-finite windows and transitions between empty and non-empty finite windows
+        let mut nan_inf = vec![f64::NAN; 1_800];
+        for i in 0..1_800 {
+            if i % 3 == 1 {
+                nan_inf[i] = f64::INFINITY;
+            } else if i % 3 == 2 {
+                nan_inf[i] = f64::NEG_INFINITY;
+            }
+        }
+        check("all_non_finite", &nan_inf, &build_anchor_indices(nan_inf.len()));
+
+        // Mixed finite + NaN/Inf + signed zeros + extreme finite values
+        let mut mixed = nan_inf.clone();
+        for i in 200..700 {
+            mixed[i] = match i % 7 {
+                0 => -0.0,
+                1 => 0.0,
+                2 => f64::MIN,
+                3 => f64::MAX,
+                4 => f64::NAN,
+                5 => -60.0 + (i % 19) as f64,
+                _ => -100.0,
+            };
+        }
+        for i in 1_300..1_750 {
+            mixed[i] = -70.0 + ((i * 13) % 41) as f64;
+        }
+        check("mixed_nan_inf_zeros", &mixed, &build_anchor_indices(mixed.len()));
+
+        // Constant tracks (exercises duplicate-pivot invariant)
+        let const_track = vec![-100.0f64; 2_000];
+        check("constant", &const_track, &build_anchor_indices(const_track.len()));
+
+        // Monotonic increasing (exercises k >= low.len() rebuild path)
+        let inc_track: Vec<f64> = (0..2_000).map(|i| -95.0 + 0.04 * (i as f64)).collect();
+        check("monotonic_inc", &inc_track, &build_anchor_indices(inc_track.len()));
+
+        // Monotonic decreasing (exercises low.len() > MAX_LOW in-place shrink path)
+        let dec_track: Vec<f64> = (0..2_000).map(|i| -5.0 - 0.04 * (i as f64)).collect();
+        check("monotonic_dec", &dec_track, &build_anchor_indices(dec_track.len()));
+
+        // Realistic multi-anchor speech-with-pauses track with noise and duplicates
+        let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut speech_track = Vec::with_capacity(2_500);
+        for i in 0..2_500 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = (rng >> 11) as f64 / ((1u64 << 53) as f64);
+            let cycle = i % 240;
+            let v = if cycle < 170 {
+                -35.0 + 20.0 * u
+            } else if cycle < 200 {
+                -100.0 // exact silence floor duplicates
+            } else {
+                -78.0 + 6.0 * u
+            };
+            speech_track.push(v);
+        }
+        check(
+            "speech_with_pauses_2500",
+            &speech_track,
+            &build_anchor_indices(speech_track.len()),
+        );
+
+        // Custom monotonic anchors exercising duplicate anchors and disjoint window jumps
+        check(
+            "custom_monotonic_anchors",
+            &speech_track,
+            &[0, 5, 5, 600, 1900, 2499],
         );
     }
 }
