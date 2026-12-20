@@ -40,8 +40,6 @@ import {
   formatTimeSpan,
   getCurrentEntryId,
   getCurrentSnapshot,
-  getLatestRedoEntry,
-  getLatestUndoEntry,
   isTimelineDirty,
   loadSavedHistoryLimit,
   markTimelineSaved,
@@ -124,7 +122,6 @@ import {
   isPaletteId
 } from '../style/palettes';
 import {
-  TIME_MATCH_EPS,
   clearAllStyles,
   clearObjectStyleOverride,
   setBoundaryStyleOverride,

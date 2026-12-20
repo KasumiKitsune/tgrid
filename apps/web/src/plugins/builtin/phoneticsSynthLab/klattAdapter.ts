@@ -115,7 +115,6 @@ import {
   getHanziResolver,
   parsePinyinSequence,
   type MandarinInputLike,
-  type ParsedPinyinToken,
   type UtteranceResolution,
 } from './hanziResolver';
 
