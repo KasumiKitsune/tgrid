@@ -1692,99 +1692,56 @@ fn score_branch_b_transition(
     (0.55 * base_edge * eta + phi).clamp(0.0, 1.0)
 }
 
-pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOutput {
-    let k = input.duration_weights.len();
-    let xmin = input.xmin;
-    let xmax = input.xmax;
-    let dur = xmax - xmin;
-    let default_span = sanitize_speech_span(xmin, xmax);
+struct SpectralFrameFeatures {
+    dc_mean: f32,
+    e_tot: Vec<f64>,
+    e_act: Vec<f64>,
+    e_peak_act: f64,
+    e_floor: f64,
+    d_act: f64,
+    e_low_c: Vec<f64>,
+    e_f1_c: Vec<f64>,
+    e_f2_c: Vec<f64>,
+    e_mid_c: Vec<f64>,
+    e_high_c: Vec<f64>,
+    e_tot_c: Vec<f64>,
+    h_tilt: Vec<f64>,
+    stm: Vec<f64>,
+    flux: Vec<f64>,
+}
 
-    // Guard clauses
-    if k <= 1 {
-        return fallback_output(xmin, xmax, k, default_span);
-    }
-    if !xmin.is_finite()
-        || !xmax.is_finite()
-        || !input.samples_origin_sec.is_finite()
-        || dur <= 0.0
-        || input.sample_rate < 4000
-        || input.samples.is_empty()
-    {
-        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
-    }
-    let min_dur = (0.040_f64).max(0.015 * (k as f64));
-    if dur + 1e-9 < min_dur || dur > 35.0 {
-        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
-    }
-
-    // Weight normalization & class alignment
-    let mut w_clean = Vec::with_capacity(k);
-    let mut w_sum = 0.0f64;
-    for &w in input.duration_weights {
-        let wc = if w.is_finite() && w > 0.0 {
-            w.clamp(0.15, 6.0)
-        } else {
-            1.0
+fn extract_spectral_frame_features(
+    input: &AcousticSplitInput<'_>,
+    frame_times: &[f64],
+    dt: f64,
+    win_sec: f64,
+) -> SpectralFrameFeatures {
+    let m_frames = frame_times.len();
+    if m_frames == 0 {
+        return SpectralFrameFeatures {
+            dc_mean: 0.0,
+            e_tot: Vec::new(),
+            e_act: Vec::new(),
+            e_peak_act: -100.0,
+            e_floor: -100.0,
+            d_act: 0.0,
+            e_low_c: Vec::new(),
+            e_f1_c: Vec::new(),
+            e_f2_c: Vec::new(),
+            e_mid_c: Vec::new(),
+            e_high_c: Vec::new(),
+            e_tot_c: Vec::new(),
+            h_tilt: Vec::new(),
+            stm: Vec::new(),
+            flux: Vec::new(),
         };
-        w_clean.push(wc);
-        w_sum += wc;
-    }
-    let probs: Vec<f64> = w_clean.iter().map(|&w| w / w_sum).collect();
-
-    let mut classes = Vec::with_capacity(k);
-    for idx in 0..k {
-        classes.push(
-            input
-                .acoustic_classes
-                .get(idx)
-                .copied()
-                .unwrap_or(AcousticClass::Other),
-        );
     }
 
-    let all_subsyllabic_classes = classes.iter().all(|c| {
-        matches!(
-            c,
-            AcousticClass::VoicelessObs
-                | AcousticClass::VoicedObs
-                | AcousticClass::NasalLiquid
-                | AcousticClass::Vowel
-        )
-    });
-
-    let is_tone_split = input.granularity == SplitGranularity::ToneSplit;
-    let is_branch_b = match input.granularity {
-        SplitGranularity::OnsetRime | SplitGranularity::Phone => true,
-        SplitGranularity::Syllable | SplitGranularity::Word => all_subsyllabic_classes,
-        SplitGranularity::Delimiter => {
-            all_subsyllabic_classes
-                || (classes.iter().any(|c| {
-                    matches!(
-                        c,
-                        AcousticClass::VoicelessObs
-                            | AcousticClass::VoicedObs
-                            | AcousticClass::NasalLiquid
-                            | AcousticClass::Vowel
-                    )
-                }) && (dur / (k as f64)) < 0.18)
-        }
-        SplitGranularity::ToneSplit => false,
-    };
-
-    // Frame grid
     let fs = input.sample_rate as f64;
-    let dt_nom = if dur <= 12.0 { 0.005 } else { 0.010 };
-    let m_frames = (k + 2).max((dur / dt_nom).round() as usize + 1);
-    let dt = dur / ((m_frames - 1) as f64);
-    if !dt.is_finite() || dt <= 0.0 {
-        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
-    }
-    let frame_times: Vec<f64> = (0..m_frames).map(|m| xmin + (m as f64) * dt).collect();
-
     // DC mean on [xmin - 0.015, xmax + 0.015]
-    let dc_start = (((xmin - 0.015 - input.samples_origin_sec) * fs).floor() as isize).max(0)
-        as usize;
-    let dc_end = (((xmax + 0.015 - input.samples_origin_sec) * fs).ceil() as isize)
+    let dc_start = (((input.xmin - 0.015 - input.samples_origin_sec) * fs).floor() as isize)
+        .max(0) as usize;
+    let dc_end = (((input.xmax + 0.015 - input.samples_origin_sec) * fs).ceil() as isize)
         .clamp(0, input.samples.len() as isize) as usize;
     let dc_mean: f32 = if dc_start < dc_end {
         let mut acc = 0.0f64;
@@ -1804,12 +1761,6 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
         0.0
     };
 
-    let is_blind_classes = classes.iter().all(|&c| c == AcousticClass::Other);
-    let win_sec = if is_branch_b && !is_blind_classes && k >= 3 {
-        0.016
-    } else {
-        0.020
-    };
     let lw = ((win_sec * fs).round() as usize).max(48);
     let n_fft = lw.next_power_of_two().max(256);
     let half_fft = n_fft / 2;
@@ -1990,6 +1941,138 @@ pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOu
         stm[m] = (sq_sum / 20.0).sqrt();
         flux[m] = (fl_sum / 20.0).sqrt();
     }
+
+    SpectralFrameFeatures {
+        dc_mean,
+        e_tot,
+        e_act,
+        e_peak_act,
+        e_floor,
+        d_act,
+        e_low_c,
+        e_f1_c,
+        e_f2_c,
+        e_mid_c,
+        e_high_c,
+        e_tot_c,
+        h_tilt,
+        stm,
+        flux,
+    }
+}
+
+pub fn align_split_boundaries(input: &AcousticSplitInput<'_>) -> AcousticSplitOutput {
+    let k = input.duration_weights.len();
+    let xmin = input.xmin;
+    let xmax = input.xmax;
+    let dur = xmax - xmin;
+    let default_span = sanitize_speech_span(xmin, xmax);
+
+    // Guard clauses
+    if k <= 1 {
+        return fallback_output(xmin, xmax, k, default_span);
+    }
+    if !xmin.is_finite()
+        || !xmax.is_finite()
+        || !input.samples_origin_sec.is_finite()
+        || dur <= 0.0
+        || input.sample_rate < 4000
+        || input.samples.is_empty()
+    {
+        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
+    }
+    let min_dur = (0.040_f64).max(0.015 * (k as f64));
+    if dur + 1e-9 < min_dur || dur > 35.0 {
+        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
+    }
+
+    // Weight normalization & class alignment
+    let mut w_clean = Vec::with_capacity(k);
+    let mut w_sum = 0.0f64;
+    for &w in input.duration_weights {
+        let wc = if w.is_finite() && w > 0.0 {
+            w.clamp(0.15, 6.0)
+        } else {
+            1.0
+        };
+        w_clean.push(wc);
+        w_sum += wc;
+    }
+    let probs: Vec<f64> = w_clean.iter().map(|&w| w / w_sum).collect();
+
+    let mut classes = Vec::with_capacity(k);
+    for idx in 0..k {
+        classes.push(
+            input
+                .acoustic_classes
+                .get(idx)
+                .copied()
+                .unwrap_or(AcousticClass::Other),
+        );
+    }
+
+    let all_subsyllabic_classes = classes.iter().all(|c| {
+        matches!(
+            c,
+            AcousticClass::VoicelessObs
+                | AcousticClass::VoicedObs
+                | AcousticClass::NasalLiquid
+                | AcousticClass::Vowel
+        )
+    });
+
+    let is_tone_split = input.granularity == SplitGranularity::ToneSplit;
+    let is_branch_b = match input.granularity {
+        SplitGranularity::OnsetRime | SplitGranularity::Phone => true,
+        SplitGranularity::Syllable | SplitGranularity::Word => all_subsyllabic_classes,
+        SplitGranularity::Delimiter => {
+            all_subsyllabic_classes
+                || (classes.iter().any(|c| {
+                    matches!(
+                        c,
+                        AcousticClass::VoicelessObs
+                            | AcousticClass::VoicedObs
+                            | AcousticClass::NasalLiquid
+                            | AcousticClass::Vowel
+                    )
+                }) && (dur / (k as f64)) < 0.18)
+        }
+        SplitGranularity::ToneSplit => false,
+    };
+
+    // Frame grid
+    let fs = input.sample_rate as f64;
+    let dt_nom = if dur <= 12.0 { 0.005 } else { 0.010 };
+    let m_frames = (k + 2).max((dur / dt_nom).round() as usize + 1);
+    let dt = dur / ((m_frames - 1) as f64);
+    if !dt.is_finite() || dt <= 0.0 {
+        return fallback_output_with_pins(xmin, xmax, k, default_span, input.pinned_cuts);
+    }
+    let frame_times: Vec<f64> = (0..m_frames).map(|m| xmin + (m as f64) * dt).collect();
+
+    let is_blind_classes = classes.iter().all(|&c| c == AcousticClass::Other);
+    let win_sec = if is_branch_b && !is_blind_classes && k >= 3 {
+        0.016
+    } else {
+        0.020
+    };
+    let SpectralFrameFeatures {
+        dc_mean,
+        e_tot,
+        e_act,
+        e_peak_act,
+        e_floor,
+        d_act,
+        e_low_c,
+        e_f1_c,
+        e_f2_c,
+        e_mid_c,
+        e_high_c,
+        e_tot_c,
+        h_tilt,
+        stm,
+        flux,
+    } = extract_spectral_frame_features(input, &frame_times, dt, win_sec);
 
     // Effective acoustic contrast (SNR_eff) hard gate
     let stm_p98 = percentile(&stm, 0.98);
@@ -2922,206 +3005,24 @@ pub(crate) fn compute_native_5ms_branch_b_dsp(
     }
 
     let fs = input.sample_rate as f64;
-    let dc_start = (((input.xmin - 0.015 - input.samples_origin_sec) * fs).floor() as isize).max(0)
-        as usize;
-    let dc_end = (((input.xmax + 0.015 - input.samples_origin_sec) * fs).ceil() as isize)
-        .clamp(0, input.samples.len() as isize) as usize;
-    let dc_mean: f32 = if dc_start < dc_end {
-        let mut acc = 0.0f64;
-        let mut cnt = 0usize;
-        for &s in &input.samples[dc_start..dc_end] {
-            if s.is_finite() {
-                acc += s as f64;
-                cnt += 1;
-            }
-        }
-        if cnt > 0 {
-            (acc / cnt as f64) as f32
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-
     // 15ms short Hann window for sharp 5ms-resolution phone transitions
-    let lw = ((0.015 * fs).round() as usize).max(48);
-    let n_fft = lw.next_power_of_two().max(256);
-    let half_fft = n_fft / 2;
-
-    let mut hann = vec![0.0f32; lw];
-    let mut s_h = 0.0f64;
-    for (j, h) in hann.iter_mut().enumerate() {
-        let val = 0.5 * (1.0 - (TAU * (j as f64) / ((lw - 1) as f64)).cos());
-        *h = val as f32;
-        s_h += val * val;
-    }
-    let power_norm = 1.0 / ((n_fft as f64) * s_h);
-
-    let df = fs / (n_fft as f64);
-    let f_top = (8000.0_f64).min(0.475 * fs);
-    let f_mid_hi = if input.sample_rate < 10_000 {
-        2200.0
-    } else {
-        3000.0
-    };
-
-    let mel_bank = build_preemph_mel_bank(n_fft, fs, 80.0, f_top);
-    let mut low_bins = Vec::new();
-    let mut f1_bins = Vec::new();
-    let mut f2_bins = Vec::new();
-    let mut mid_bins = Vec::new();
-    let mut high_bins = Vec::new();
-    let mut tot_bins = Vec::new();
-    for k_bin in 0..=half_fft {
-        let f = (k_bin as f64) * df;
-        if f >= 80.0 && f <= f_top {
-            tot_bins.push(k_bin);
-            if f < 400.0 {
-                low_bins.push(k_bin);
-            } else if f < f_mid_hi {
-                mid_bins.push(k_bin);
-            } else {
-                high_bins.push(k_bin);
-            }
-            if (300.0..1000.0).contains(&f) {
-                f1_bins.push(k_bin);
-            } else if (1000.0..f_mid_hi).contains(&f) {
-                f2_bins.push(k_bin);
-            }
-        }
-    }
-
-    let mut e_low = vec![-100.0f64; m_frames];
-    let mut e_f1 = vec![-100.0f64; m_frames];
-    let mut e_f2 = vec![-100.0f64; m_frames];
-    let mut e_mid = vec![-100.0f64; m_frames];
-    let mut e_high = vec![-100.0f64; m_frames];
-    let mut e_tot = vec![-100.0f64; m_frames];
-    let mut e_act = vec![-100.0f64; m_frames];
-    let mut mel_db = vec![[-100.0f64; 20]; m_frames];
-
-    let r2c = crate::fft_pow2::plan_real_fft_f32(n_fft);
-    let mut fft_scratch = r2c.make_scratch();
-    let mut time_buf = vec![0.0f32; n_fft];
-    let mut power_f32 = vec![0.0f32; half_fft + 1];
-    let mut p_spec = vec![0.0f64; half_fft + 1];
-    let pn2 = 2.0 * power_norm;
-
-    let sample_at = |idx: isize| -> f32 {
-        if idx >= 0 && (idx as usize) < input.samples.len() {
-            let v = input.samples[idx as usize];
-            if v.is_finite() {
-                v - dc_mean
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        }
-    };
-
-    for m_idx in 0..m_frames {
-        time_buf[lw..].fill(0.0);
-
-        let c0 = ((frame_times[m_idx] - input.samples_origin_sec) * fs).round() as isize;
-        let s0 = c0 - (lw as isize) / 2;
-        for j in 0..lw {
-            time_buf[j] = sample_at(s0 + j as isize) * hann[j];
-        }
-
-        r2c.forward_power(&time_buf, half_fft, &mut power_f32, &mut fft_scratch);
-
-        p_spec[0] = (power_f32[0] as f64) * power_norm;
-        p_spec[half_fft] = (power_f32[half_fft] as f64) * power_norm;
-        for kb in 1..half_fft {
-            p_spec[kb] = (power_f32[kb] as f64) * pn2;
-        }
-
-        let sum_bins = |bins: &[usize]| -> f64 {
-            let mut s = 0.0f64;
-            for &b in bins {
-                s += p_spec[b];
-            }
-            10.0 * (s + 1e-10).log10()
-        };
-        let el = sum_bins(&low_bins);
-        let ef1 = sum_bins(&f1_bins);
-        let ef2 = sum_bins(&f2_bins);
-        let em = sum_bins(&mid_bins);
-        let eh = sum_bins(&high_bins);
-        let et = sum_bins(&tot_bins);
-        e_low[m_idx] = el;
-        e_f1[m_idx] = ef1;
-        e_f2[m_idx] = ef2;
-        e_mid[m_idx] = em;
-        e_high[m_idx] = eh;
-        e_tot[m_idx] = et;
-        e_act[m_idx] = em.max(el - 2.0).max(eh + 6.0).max(et - 1.0);
-        for (b_idx, weights) in mel_bank.iter().enumerate() {
-            let mut ms = 0.0f64;
-            for &(bin, w) in weights {
-                ms += w * p_spec[bin];
-            }
-            mel_db[m_idx][b_idx] = 10.0 * (ms + 1e-10).log10();
-        }
-    }
-
-    let e_peak_act = percentile(&e_act, 0.95);
-    let e_floor = percentile(&e_tot, 0.05);
-    let d_act = e_peak_act - e_floor;
-    let l_clamp = if d_act >= 12.0 {
-        (e_floor - 3.0).max(e_peak_act - 50.0)
-    } else {
-        e_peak_act - 50.0
-    };
-    let l_clamp_mel = if d_act >= 12.0 {
-        (e_floor - 15.0).max(e_peak_act - 55.0)
-    } else {
-        e_peak_act - 55.0
-    };
-
-    let e_low_c: Vec<f64> = e_low.iter().map(|&v| v.max(l_clamp)).collect();
-    let e_f1_c: Vec<f64> = e_f1.iter().map(|&v| v.max(l_clamp)).collect();
-    let e_f2_c: Vec<f64> = e_f2.iter().map(|&v| v.max(l_clamp)).collect();
-    let e_mid_c: Vec<f64> = e_mid.iter().map(|&v| v.max(l_clamp)).collect();
-    let e_high_c: Vec<f64> = e_high.iter().map(|&v| v.max(l_clamp)).collect();
-    let e_tot_c: Vec<f64> = e_tot.iter().map(|&v| v.max(l_clamp)).collect();
-    let h_tilt: Vec<f64> = (0..m_frames).map(|m| e_high_c[m] - e_low_c[m]).collect();
-
-    for frame in &mut mel_db {
-        for v in frame.iter_mut() {
-            if *v < l_clamp_mel {
-                *v = l_clamp_mel;
-            }
-        }
-    }
-
-    let max_half_i = (m_frames.min(100)) as isize;
-    let half_i = ((0.015 / dt).round() as isize).clamp(2, max_half_i.max(2));
-    let d_norm: f64 = (1..=half_i).map(|i| 2.0 * ((i * i) as f64)).sum();
-    let step_flux = ((0.005 / dt).round() as usize).clamp(1, m_frames.max(1));
-    let mut stm = vec![0.0f64; m_frames];
-    let mut flux = vec![0.0f64; m_frames];
-    for m in 0..m_frames {
-        let mut sq_sum = 0.0f64;
-        let m_lo = m.saturating_sub(step_flux);
-        let m_hi = m.saturating_add(step_flux).min(m_frames - 1);
-        let mut fl_sum = 0.0f64;
-        for b in 0..20 {
-            let mut num = 0.0f64;
-            for i in -half_i..=half_i {
-                let idx = (m as isize + i).clamp(0, (m_frames - 1) as isize) as usize;
-                num += (i as f64) * mel_db[idx][b];
-            }
-            let slope = num / d_norm;
-            sq_sum += slope * slope;
-            let df_b = mel_db[m_hi][b] - mel_db[m_lo][b];
-            fl_sum += df_b * df_b;
-        }
-        stm[m] = (sq_sum / 20.0).sqrt();
-        flux[m] = (fl_sum / 20.0).sqrt();
-    }
+    let SpectralFrameFeatures {
+        dc_mean,
+        e_tot,
+        e_peak_act,
+        e_floor,
+        d_act,
+        e_low_c,
+        e_f1_c,
+        e_f2_c,
+        e_mid_c,
+        e_high_c,
+        e_tot_c,
+        h_tilt,
+        stm,
+        flux,
+        ..
+    } = extract_spectral_frame_features(input, frame_times, dt, 0.015);
 
     let vs = n_vs.min(m_frames - 1);
     let ve = n_ve.min(m_frames - 1).max(vs);
@@ -4173,5 +4074,132 @@ mod tests {
             "cut[1] must stay inside Clause 1 (< 0.60s), got {:.4}s",
             out.cuts[1]
         );
+    }
+
+    #[test]
+    fn test_extract_spectral_frame_features_window_sizes_and_edge_cases() {
+        let sr = 16_000u32;
+        let mut rng = XorShift64::new(0x57F7_5741);
+        // Silence [0.00..0.10] -> high-freq noise [0.10..0.22] -> harmonic vowel [0.22..0.40]
+        // plus a constant DC offset (+0.15) and non-finite sample injections.
+        let mut samples = Vec::new();
+        samples.extend_from_slice(&gen_white_noise(&mut rng, (0.10 * sr as f64) as usize, 0.0002));
+        samples.extend_from_slice(&gen_highpass_noise(
+            &mut rng,
+            (0.12 * sr as f64) as usize,
+            0.08,
+        ));
+        samples.extend_from_slice(&gen_harmonics(
+            sr,
+            0.0,
+            (0.18 * sr as f64) as usize,
+            &[(180.0, 0.30), (700.0, 0.22), (1800.0, 0.14)],
+        ));
+        for s in &mut samples {
+            *s += 0.15;
+        }
+        // Inject non-finite samples to verify filtering during DC removal and windowing.
+        samples[123] = f32::NAN;
+        samples[2400] = f32::INFINITY;
+        samples[4800] = f32::NEG_INFINITY;
+
+        let dur = samples.len() as f64 / sr as f64;
+        let dt = 0.005;
+        let m_frames = (dur / dt).round() as usize + 1;
+        let frame_times: Vec<f64> = (0..m_frames).map(|m| (m as f64) * dt).collect();
+        let input = AcousticSplitInput {
+            samples: &samples,
+            sample_rate: sr,
+            samples_origin_sec: 0.0,
+            xmin: 0.0,
+            xmax: dur,
+            granularity: SplitGranularity::Phone,
+            duration_weights: &[1.0, 1.0],
+            acoustic_classes: &[AcousticClass::VoicelessObs, AcousticClass::Vowel],
+            f0_frames: None,
+            pause_after_indices: &[],
+            pinned_cuts: &[],
+        };
+
+        let mut results = Vec::new();
+        for win_sec in [0.015, 0.016, 0.020] {
+            let feat = extract_spectral_frame_features(&input, &frame_times, dt, win_sec);
+            assert!(
+                (feat.dc_mean - 0.15).abs() < 0.02,
+                "win_sec={win_sec}: expected dc_mean near 0.15, got {}",
+                feat.dc_mean
+            );
+            assert_eq!(feat.e_tot.len(), m_frames);
+            assert_eq!(feat.e_act.len(), m_frames);
+            assert_eq!(feat.e_low_c.len(), m_frames);
+            assert_eq!(feat.e_f1_c.len(), m_frames);
+            assert_eq!(feat.e_f2_c.len(), m_frames);
+            assert_eq!(feat.e_mid_c.len(), m_frames);
+            assert_eq!(feat.e_high_c.len(), m_frames);
+            assert_eq!(feat.e_tot_c.len(), m_frames);
+            assert_eq!(feat.h_tilt.len(), m_frames);
+            assert_eq!(feat.stm.len(), m_frames);
+            assert_eq!(feat.flux.len(), m_frames);
+
+            assert!(feat.e_peak_act.is_finite() && feat.e_floor.is_finite());
+            assert!(
+                feat.d_act >= 12.0,
+                "win_sec={win_sec}: expected high dynamic range (>= 12 dB), got {}",
+                feat.d_act
+            );
+            assert!(feat.stm.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(feat.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+            // High-frequency noise (~0.16s, frame 32) should have higher spectral tilt than vowel (~0.32s, frame 64).
+            assert!(
+                feat.h_tilt[32] > feat.h_tilt[64],
+                "win_sec={win_sec}: expected fricative tilt ({}) > vowel tilt ({})",
+                feat.h_tilt[32],
+                feat.h_tilt[64]
+            );
+            // Transition near 0.22s (frame 44) should produce a clear STM peak over steady vowel interior (~0.34s, frame 68).
+            let peak_stm = feat.stm[40..=48]
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max);
+            assert!(
+                peak_stm > feat.stm[68] * 2.0,
+                "win_sec={win_sec}: expected STM peak near 0.22s ({peak_stm}) >> steady vowel ({})",
+                feat.stm[68]
+            );
+            results.push(feat);
+        }
+
+        // Different window lengths should produce distinct spectral estimates while keeping identical DC removal.
+        assert_eq!(results[0].dc_mean, results[1].dc_mean);
+        assert_eq!(results[1].dc_mean, results[2].dc_mean);
+        assert_ne!(results[0].stm, results[2].stm);
+
+        // Low sample rate (< 10_000 Hz) exercises f_mid_hi = 2200.0 and lw >= 48 / n_fft >= 256 clamping.
+        let sr_low = 8_000u32;
+        let low_samples = gen_harmonics(
+            sr_low,
+            0.0,
+            (0.20 * sr_low as f64) as usize,
+            &[(200.0, 0.25), (1200.0, 0.15)],
+        );
+        let low_frames: Vec<f64> = (0..=40).map(|m| (m as f64) * 0.005).collect();
+        let low_input = AcousticSplitInput {
+            samples: &low_samples,
+            sample_rate: sr_low,
+            samples_origin_sec: 0.0,
+            xmin: 0.0,
+            xmax: 0.20,
+            ..input
+        };
+        let low_feat = extract_spectral_frame_features(&low_input, &low_frames, 0.005, 0.015);
+        assert_eq!(low_feat.stm.len(), low_frames.len());
+        assert!(low_feat.d_act < 12.0, "steady tone should hit d_act < 12.0 clamp branch");
+        assert!(low_feat.e_tot_c.iter().all(|v| v.is_finite()));
+
+        // Empty frame_times guard
+        let empty_feat = extract_spectral_frame_features(&input, &[], dt, 0.015);
+        assert!(empty_feat.stm.is_empty());
+        assert!(empty_feat.flux.is_empty());
     }
 }
