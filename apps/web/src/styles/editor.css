@@ -1492,40 +1492,6 @@ button.tg-select-trigger.is-open .chev {
   }
 }
 
-/* Upper Global Edit Strip */
-.edit-strip-wrap {
-  overflow: hidden;
-  max-height: 0;
-  opacity: 0;
-  border-bottom: 0 solid var(--rule);
-  background: var(--bg-bar);
-  transition:
-    max-height 220ms var(--ease),
-    opacity 180ms var(--ease),
-    border-bottom-width 180ms var(--ease);
-  flex-shrink: 0;
-  user-select: none;
-  position: relative;
-  z-index: var(--z-chrome);
-}
-
-.edit-strip-wrap.visible {
-  max-height: 240px;
-  opacity: 1;
-  border-bottom-width: 1px;
-}
-
-.edit-strip {
-  min-height: 38px;
-  height: auto;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-2) var(--space-4);
-  gap: var(--space-2) var(--space-3);
-}
-
 .field-inline {
   display: inline-flex;
   align-items: center;
@@ -4161,8 +4127,7 @@ button.active .export-btn-sub {
 
 @media (max-width: 720px) {
   .topbar,
-  .transportbar,
-  .edit-strip {
+  .transportbar {
     padding-left: var(--space-3);
     padding-right: var(--space-3);
     gap: var(--space-1) var(--space-2);
@@ -8490,8 +8455,7 @@ html[data-ui-narrow="1"] .right-sidebar:not(.open) .sidebar-pane {
 }
 
 html[data-ui-compact="1"] .topbar,
-html[data-ui-compact="1"] .transportbar,
-html[data-ui-compact="1"] .edit-strip {
+html[data-ui-compact="1"] .transportbar {
   padding-left: var(--space-2);
   padding-right: var(--space-2);
   gap: var(--space-1) var(--space-2);
@@ -8553,24 +8517,6 @@ html[data-ui-short="1"] .transportbar {
   gap: var(--space-1);
 }
 
-html[data-ui-short="1"] .edit-strip {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
-  min-height: 32px;
-  padding: var(--space-1) var(--space-2);
-  gap: var(--space-1) var(--space-2);
-}
-
-html[data-ui-short="1"] .edit-strip::-webkit-scrollbar {
-  display: none;
-}
-
-html[data-ui-short="1"] .edit-strip .bar-group {
-  flex-wrap: nowrap;
-  flex-shrink: 0;
-}
-
 html[data-ui-compact="1"] .status-bar-left {
   flex: 1 1 auto;
   min-width: 0;
@@ -8610,24 +8556,6 @@ html[data-ui-short="1"] .sidebar-rail-divider {
 html[data-ui-short="1"] .sidebar-rail-bottom {
   padding-top: var(--space-1);
   gap: var(--space-1);
-}
-
-/* History Step Counter Button (EditStrip) */
-.edit-hist-btn {
-  gap: var(--space-1);
-  padding: 0 var(--space-2);
-}
-
-.edit-hist-count {
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-muted);
-  line-height: 1;
-}
-
-.edit-hist-btn.active .edit-hist-count {
-  color: var(--paper-alpha-85);
 }
 
 /* History Limit Setting Control */
