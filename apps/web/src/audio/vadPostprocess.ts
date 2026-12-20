@@ -59,6 +59,12 @@ export interface RuleFeatureTrack {
   specFlux?: Float32Array;
 }
 
+export interface RuleVadStageProgress {
+  doneStages: number;
+  totalStages: number;
+  ratio: number;
+}
+
 export interface VadPostprocessContext {
   audioDuration: number;
   audioOffset?: number;
@@ -210,7 +216,7 @@ function quantileSorted(sorted: Float32Array, q: number): number {
   return sorted[idx];
 }
 
-function tagProbCurveFrameMs(curve: Uint8Array, frameMs: number): void {
+export function tagProbCurveFrameMs(curve: Uint8Array, frameMs: number): void {
   try {
     Object.defineProperty(curve, VAD_PROB_FRAME_MS_SYMBOL, {
       value: frameMs,
@@ -227,7 +233,8 @@ export function extractRuleFeatureTrack(
   sampleRate: number,
   originSec = 0,
   frameMs = 20,
-  hopMs = 10
+  hopMs = 10,
+  onProgress?: (progress: RuleVadStageProgress) => void
 ): RuleFeatureTrack {
   const safeOrigin = Number.isFinite(originSec) ? originSec : 0;
   const safeFrameMs = Number.isFinite(frameMs) && frameMs > 0 ? frameMs : 20;
@@ -360,6 +367,7 @@ export function extractRuleFeatureTrack(
     zcr[f] = crossings / Math.max(1, winLen - 2);
     crestDb[f] = 10 * Math.log10((maxSubSq + 1e-12) / (meanSq + 1e-12));
   }
+  onProgress?.({ doneStages: 1, totalStages: 5, ratio: 0.2 });
 
   // 2. Paired Real-FFT spectral band extraction
   const storeSpec = (fIdx: number, spec: Float32Array) => {
@@ -408,6 +416,7 @@ export function extractRuleFeatureTrack(
     specFlux[fIdx] = Math.sqrt(fluxAcc / 8);
   };
 
+  const fftMidFrame = numFrames >= 200 ? (numFrames >> 1) & ~1 : -1;
   for (let f = 0; f < numFrames; f += 2) {
     const hasOdd = f + 1 < numFrames;
     fftRe.fill(0);
@@ -453,7 +462,11 @@ export function extractRuleFeatureTrack(
 
     storeSpec(f, pEven);
     if (hasOdd) storeSpec(f + 1, pOdd);
+    if (f === fftMidFrame) {
+      onProgress?.({ doneStages: 1, totalStages: 5, ratio: 0.38 });
+    }
   }
+  onProgress?.({ doneStages: 2, totalStages: 5, ratio: 0.55 });
 
   // 3. Adaptive sliding local noise/BGM floor + global anchor
   const sortedSp = Float32Array.from(speechDb).sort();
@@ -498,6 +511,7 @@ export function extractRuleFeatureTrack(
     const locFloor = anchorFloors[idx] * (1 - alpha) + anchorFloors[idxNext] * alpha;
     localSnrDb[f] = speechDb[f] - locFloor;
   }
+  onProgress?.({ doneStages: 3, totalStages: 5, ratio: 0.72 });
 
   // 4. Fast 4 kHz downsampled normalized autocorrelation voicing (80..420 Hz)
   const decim = Math.max(1, Math.round(sampleRate / 4000));
@@ -554,6 +568,7 @@ export function extractRuleFeatureTrack(
     }
     voicing[f] = clamp((rMax - 0.35) / 0.40, 0, 1);
   }
+  onProgress?.({ doneStages: 4, totalStages: 5, ratio: 0.9 });
 
   // 5. Dedicated anterior sibilant score ('嘘': zcr >= 0.41 & sibTilt >= 11.5 dB -> rejects oral breaths & sniffs!)
   const sibilantScore = new Float32Array(numFrames);
@@ -581,6 +596,7 @@ export function extractRuleFeatureTrack(
     const comp = clamp(0.45 * snrNorm + 0.40 * voicing[f] + 0.35 * sibilantScore[f], 0, 1);
     pNorm[f] = Math.round(comp * 255);
   }
+  onProgress?.({ doneStages: 5, totalStages: 5, ratio: 1 });
 
   return {
     hopMs: safeHopMs,

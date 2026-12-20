@@ -2,10 +2,10 @@ import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { VadPosteriorTrack } from '../bridge/types';
 import { ensureBuiltinNnWeights, isNnWeightsNotLoadedError } from '../utils/nnWeightDownloader.ts';
 import {
-  extractRuleFeatureTrack,
   type RuleFeatureTrack,
   type VadEngineMode
 } from './vadPostprocess.ts';
+import { extractRuleFeatureTrackAsync } from './ruleVadWorkerClient.ts';
 
 export interface VadExtractProgress {
   doneChunks: number;
@@ -568,15 +568,47 @@ export async function ensureRuleVadTrack(
   }
 
   const mono = mixAudioBufferToMono(options.audioBuffer);
-  const track = extractRuleFeatureTrack(mono, Math.round(options.audioBuffer.sampleRate), 0, 20, 10);
-  entry.ruleTrack = track;
+  const totalStages = 5;
+  let lastRatio = 0;
   options.onProgress?.({
-    doneChunks: 1,
-    totalChunks: 1,
-    ratio: 1,
-    coveredSec: durationSec,
+    doneChunks: 0,
+    totalChunks: totalStages,
+    ratio: 0,
+    coveredSec: 0,
     totalSec: durationSec
   });
+  const track = await extractRuleFeatureTrackAsync(
+    mono,
+    Math.round(options.audioBuffer.sampleRate),
+    0,
+    20,
+    10,
+    {
+      signal: options.signal,
+      onProgress: (prog) => {
+        if (options.signal?.aborted) return;
+        lastRatio = prog.ratio;
+        options.onProgress?.({
+          doneChunks: prog.doneStages,
+          totalChunks: prog.totalStages,
+          ratio: prog.ratio,
+          coveredSec: durationSec * prog.ratio,
+          totalSec: durationSec
+        });
+      }
+    }
+  );
+  throwIfAborted(options.signal);
+  entry.ruleTrack = track;
+  if (lastRatio < 1) {
+    options.onProgress?.({
+      doneChunks: totalStages,
+      totalChunks: totalStages,
+      ratio: 1,
+      coveredSec: durationSec,
+      totalSec: durationSec
+    });
+  }
   return track;
 }
 
