@@ -949,7 +949,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       ? `${history.cursor + 1}/${history.entries.length}`
       : String(history.entries.length);
 
-  // Global time bounds commit handlers (replicated faithfully from EditStrip.tsx)
+  // Global time bounds commit handlers
   const commitGlobalMin = (val: number): boolean | void => {
     if (isReadOnly) {
       return false;
