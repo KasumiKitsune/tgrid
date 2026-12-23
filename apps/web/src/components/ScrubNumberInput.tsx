@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { isComposingEvent } from '../shortcuts/registry';
 
-export interface ScrubNumberInputProps {
-  label?: string;
+interface ScrubNumberInputBaseProps {
+  id?: string;
   value: number;
   min?: number;
   max?: number;
@@ -22,6 +22,13 @@ export interface ScrubNumberInputProps {
   onCommit: (val: number) => boolean | void;
 }
 
+type ScrubNumberInputNamingProps =
+  | { label: string; ariaLabel?: string; ariaLabelledBy?: string }
+  | { label?: string; ariaLabel: string; ariaLabelledBy?: string }
+  | { label?: string; ariaLabel?: string; ariaLabelledBy: string };
+
+export type ScrubNumberInputProps = ScrubNumberInputBaseProps & ScrubNumberInputNamingProps;
+
 const STRICT_EPS = 1e-4;
 const DRAG_THRESHOLD_PX = 3;
 
@@ -32,7 +39,10 @@ function normalizeSafeStep(rawStep: number | undefined, fallback: number): numbe
 }
 
 export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
+  id,
   label,
+  ariaLabel,
+  ariaLabelledBy,
   value,
   min,
   max,
@@ -51,12 +61,33 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
   onScrubEnd,
   onCommit
 }) => {
+  const generatedId = useId();
+  const inputId = id && id.trim().length > 0 ? id : generatedId;
+  const normalizedLabel = typeof label === 'string' ? label.trim() : '';
+  const normalizedAriaLabel = typeof ariaLabel === 'string' ? ariaLabel.trim() : '';
+  const normalizedAriaLabelledBy = typeof ariaLabelledBy === 'string' ? ariaLabelledBy.trim() : '';
+
   const inputRef = useRef<HTMLInputElement>(null);
   const focusedRef = useRef(false);
   const scrubbingRef = useRef(false);
   const suppressBlurCommitRef = useRef(false);
+  const suppressNextLabelClickRef = useRef(false);
+  const suppressLabelResetTimerRef = useRef<number | null>(null);
   const unmountedRef = useRef(false);
   const activeCleanupRef = useRef<((notifyAbort?: boolean) => void) | null>(null);
+
+  useEffect(() => {
+    if (
+      import.meta.env?.DEV &&
+      !normalizedLabel &&
+      !normalizedAriaLabel &&
+      !normalizedAriaLabelledBy
+    ) {
+      console.warn(
+        '[ScrubNumberInput] Missing accessible name: provide a non-empty `label`, `ariaLabel`, or `ariaLabelledBy`.'
+      );
+    }
+  }, [normalizedLabel, normalizedAriaLabel, normalizedAriaLabelledBy]);
 
   const safeDecimals =
     typeof decimals === 'number' && Number.isFinite(decimals)
@@ -136,6 +167,10 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      if (suppressLabelResetTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(suppressLabelResetTimerRef.current);
+        suppressLabelResetTimerRef.current = null;
+      }
       activeCleanupRef.current?.(true);
       activeCleanupRef.current = null;
     };
@@ -180,6 +215,11 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
       }
 
       e.preventDefault();
+      suppressNextLabelClickRef.current = false;
+      if (suppressLabelResetTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(suppressLabelResetTimerRef.current);
+        suppressLabelResetTimerRef.current = null;
+      }
       activeCleanupRef.current?.(true);
 
       const hostEl = e.currentTarget;
@@ -228,6 +268,18 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
           }
         }
         activeCleanupRef.current = null;
+        if (wasScrubbing) {
+          suppressNextLabelClickRef.current = true;
+          if (typeof window !== 'undefined') {
+            if (suppressLabelResetTimerRef.current !== null) {
+              window.clearTimeout(suppressLabelResetTimerRef.current);
+            }
+            suppressLabelResetTimerRef.current = window.setTimeout(() => {
+              suppressNextLabelClickRef.current = false;
+              suppressLabelResetTimerRef.current = null;
+            }, 0);
+          }
+        }
         if (notifyAbort && wasScrubbing) {
           if (!unmountedRef.current) {
             setDraft(formatDisplay(startVal));
@@ -253,6 +305,7 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
           if (Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
           enteredScrub = true;
           scrubbingRef.current = true;
+          suppressNextLabelClickRef.current = true;
           setIsScrubbing(true);
           if (focusedRef.current && inputRef.current) {
             suppressBlurCommitRef.current = true;
@@ -437,6 +490,17 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
     ]
   );
 
+  const handleLabelClick = useCallback((e: React.MouseEvent<HTMLLabelElement>) => {
+    if (suppressNextLabelClickRef.current) {
+      suppressNextLabelClickRef.current = false;
+      if (suppressLabelResetTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(suppressLabelResetTimerRef.current);
+        suppressLabelResetTimerRef.current = null;
+      }
+      e.preventDefault();
+    }
+  }, []);
+
   const defaultTitle =
     title ?? '上下拖拽微调数值（Shift 超精 / Ctrl 粗调），单击输入精确值';
 
@@ -453,12 +517,19 @@ export const ScrubNumberInput: React.FC<ScrubNumberInputProps> = ({
 
   return (
     <div className={rootClasses} title={defaultTitle} onPointerDown={handlePointerDown}>
-      {label ? <span className="scrub-label">{label}</span> : null}
+      {normalizedLabel ? (
+        <label htmlFor={inputId} className="scrub-label" onClick={handleLabelClick}>
+          {label}
+        </label>
+      ) : null}
       <input
         ref={inputRef}
+        id={inputId}
         type="text"
         inputMode="decimal"
         className="scrub-input"
+        aria-label={normalizedAriaLabel || undefined}
+        aria-labelledby={normalizedAriaLabelledBy || undefined}
         value={draft}
         disabled={disabled}
         spellCheck={false}

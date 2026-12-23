@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -475,6 +476,7 @@ export function FloatingActionBar({
   onBatchInsertCorpusTier,
   ref
 }: FloatingActionBarProps) {
+    const scrubIdPrefix = useId();
     const isReadOnly = useEditorStore((s) => s.mode === 'read');
     const tg = useEditorStore((s) => s.tg);
     const viewDomain = useEditorStore((s) => s.viewDomain);
@@ -2065,8 +2067,16 @@ export function FloatingActionBar({
           </div>
           <div className="fb-arch-time-grid">
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">起点 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-iv-start-lbl`}
+                htmlFor={`${scrubIdPrefix}-iv-start`}
+                className="fb-arch-time-col-lbl"
+              >
+                起点 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-iv-start`}
+                ariaLabelledBy={`${scrubIdPrefix}-iv-start-lbl`}
                 variant="floating"
                 value={iv.xmin}
                 min={hasContigPrev && prev ? prev.xmin : undefined}
@@ -2080,8 +2090,16 @@ export function FloatingActionBar({
               />
             </div>
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">终点 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-iv-end-lbl`}
+                htmlFor={`${scrubIdPrefix}-iv-end`}
+                className="fb-arch-time-col-lbl"
+              >
+                终点 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-iv-end`}
+                ariaLabelledBy={`${scrubIdPrefix}-iv-end-lbl`}
                 variant="floating"
                 value={iv.xmax}
                 min={iv.xmin}
@@ -3028,8 +3046,16 @@ export function FloatingActionBar({
           </div>
           <div className="fb-arch-time-grid is-single">
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">时刻 (s) · {neighborDesc}</span>
+              <label
+                id={`${scrubIdPrefix}-bnd-time-lbl`}
+                htmlFor={`${scrubIdPrefix}-bnd-time`}
+                className="fb-arch-time-col-lbl"
+              >
+                时刻 (s) · {neighborDesc}
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-bnd-time`}
+                ariaLabelledBy={`${scrubIdPrefix}-bnd-time-lbl`}
                 variant="floating"
                 value={t}
                 min={Number.isFinite(minAllowed) ? minAllowed : undefined}
@@ -3697,8 +3723,16 @@ export function FloatingActionBar({
           </div>
           <div className="fb-arch-time-grid is-single">
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">时刻 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-pt-time-lbl`}
+                htmlFor={`${scrubIdPrefix}-pt-time`}
+                className="fb-arch-time-col-lbl"
+              >
+                时刻 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-pt-time`}
+                ariaLabelledBy={`${scrubIdPrefix}-pt-time-lbl`}
                 variant="floating"
                 value={pt.number}
                 min={Number.isFinite(tier.xmin) ? tier.xmin : undefined}
@@ -4478,8 +4512,16 @@ export function FloatingActionBar({
           </div>
           <div className="fb-arch-time-grid">
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">层起点 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-tier-xmin-lbl`}
+                htmlFor={`${scrubIdPrefix}-tier-xmin`}
+                className="fb-arch-time-col-lbl"
+              >
+                层起点 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-tier-xmin`}
+                ariaLabelledBy={`${scrubIdPrefix}-tier-xmin-lbl`}
                 variant="floating"
                 value={tier.xmin}
                 max={tier.xmax}
@@ -4489,8 +4531,16 @@ export function FloatingActionBar({
               />
             </div>
             <div className="fb-arch-time-col">
-              <span className="fb-arch-time-col-lbl">层终点 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-tier-xmax-lbl`}
+                htmlFor={`${scrubIdPrefix}-tier-xmax`}
+                className="fb-arch-time-col-lbl"
+              >
+                层终点 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-tier-xmax`}
+                ariaLabelledBy={`${scrubIdPrefix}-tier-xmax-lbl`}
                 variant="floating"
                 value={tier.xmax}
                 min={tier.xmin}
