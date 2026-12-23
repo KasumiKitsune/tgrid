@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 
 /**
  * Shared architectural toggle switch primitive.
@@ -11,6 +11,7 @@ import React, { useState } from 'react';
  */
 export interface ToggleSwitchProps {
   label: React.ReactNode;
+  help?: React.ReactNode;
   checked: boolean;
   onChange: (checked: boolean) => void;
   disabled?: boolean;
@@ -22,6 +23,7 @@ export interface ToggleSwitchProps {
 
 export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
   label,
+  help,
   checked,
   onChange,
   disabled = false,
@@ -30,6 +32,7 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
   className,
   ariaLabel
 }) => {
+  const switchId = useId();
   const [pressed, setPressed] = useState(false);
 
   const rootClass = [
@@ -41,11 +44,25 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
     .filter(Boolean)
     .join(' ');
 
+  const labelEl = (
+    <label className="tg-switch-label" htmlFor={switchId}>
+      {label}
+    </label>
+  );
+
   return (
-    <label className={rootClass} title={title}>
-      <span className="tg-switch-label">{label}</span>
+    <div className={rootClass} title={title}>
+      {help ? (
+        <div className="tg-switch-label-wrap">
+          {labelEl}
+          {help}
+        </div>
+      ) : (
+        labelEl
+      )}
       <span className="tg-switch-ctrl">
         <input
+          id={switchId}
           type="checkbox"
           role="switch"
           className={`tg-switch-in${pressed ? ' is-pressed' : ''}`}
@@ -76,6 +93,6 @@ export const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
           <span className="tg-switch-thumb" />
         </span>
       </span>
-    </label>
+    </div>
   );
 };

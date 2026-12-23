@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { GlobalScaleMode } from '../layout/computeLayout';
 import type { EditInspectorMode } from '../store/useEditorStore';
@@ -9,26 +9,74 @@ import {
 } from '../utils/uiScale';
 import { ToggleSwitch } from './ToggleSwitch';
 
+const QTIP_CLOSE_DELAY_MS = 150;
+
 export const QTip: React.FC<{
   tip: string;
+  label?: string;
   align?: 'center' | 'left' | 'right';
   down?: boolean;
-}> = ({ tip, align = 'center', down = false }) => {
-  const triggerRef = useRef<HTMLSpanElement>(null);
+}> = ({ tip, label = '帮助说明', align = 'center', down = false }) => {
+  const tooltipId = useId();
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const openRef = useRef(false);
   openRef.current = open;
-  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
+  const closeTimerRef = useRef<number | null>(null);
+  const isTriggerHoveredRef = useRef(false);
+  const isPortalHoveredRef = useRef(false);
+  const isFocusOpenRef = useRef(false);
+  const isPinnedByClickRef = useRef(false);
+  const dismissedByEscapeRef = useRef(false);
+  const pointerDownActiveRef = useRef(false);
+  const wasOpenOnPointerDownRef = useRef(false);
+  const [pos, setPos] = useState<{
+    left: number;
+    top: number;
+    placement: 'top' | 'bottom';
+    ready: boolean;
+  }>({
     left: 0,
     top: 0,
+    placement: down ? 'bottom' : 'top',
     ready: false
   });
 
-  const handleClose = () => {
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  }, []);
+
+  const closeImmediate = useCallback(() => {
+    clearCloseTimer();
     setOpen(false);
     setPos((prev) => (prev.ready ? { ...prev, ready: false } : prev));
-  };
+  }, [clearCloseTimer]);
+
+  const scheduleClose = useCallback(() => {
+    clearCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
+      if (
+        !isTriggerHoveredRef.current &&
+        !isPortalHoveredRef.current &&
+        !isFocusOpenRef.current &&
+        !isPinnedByClickRef.current
+      ) {
+        setOpen(false);
+        setPos((prev) => (prev.ready ? { ...prev, ready: false } : prev));
+      }
+    }, QTIP_CLOSE_DELAY_MS);
+  }, [clearCloseTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearCloseTimer();
+    };
+  }, [clearCloseTimer]);
 
   useEffect(() => {
     const onCaptureKeyDown = (e: KeyboardEvent) => {
@@ -36,14 +84,37 @@ export const QTip: React.FC<{
       e.preventDefault();
       e.stopPropagation();
       e.stopImmediatePropagation();
-      handleClose();
-      triggerRef.current?.blur();
+      isFocusOpenRef.current = false;
+      isPinnedByClickRef.current = false;
+      dismissedByEscapeRef.current = true;
+      closeImmediate();
     };
     window.addEventListener('keydown', onCaptureKeyDown, true);
     return () => {
       window.removeEventListener('keydown', onCaptureKeyDown, true);
     };
-  }, []);
+  }, [closeImmediate]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target) || bubbleRef.current?.contains(target)) {
+        return;
+      }
+      isTriggerHoveredRef.current = false;
+      isPortalHoveredRef.current = false;
+      isFocusOpenRef.current = false;
+      isPinnedByClickRef.current = false;
+      dismissedByEscapeRef.current = false;
+      closeImmediate();
+    };
+    document.addEventListener('pointerdown', onOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onOutsidePointerDown, true);
+    };
+  }, [open, closeImmediate]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -70,14 +141,17 @@ export const QTip: React.FC<{
         align === 'right' ? tx : align === 'left' ? tx + tw - bw : tx + tw / 2 - bw / 2;
       left = Math.max(pad, Math.min(vw - bw - pad, left));
 
+      let placement: 'top' | 'bottom' = down ? 'bottom' : 'top';
       let top = down ? ty + th + gap : ty - bh - gap;
       if (!down && top < pad) {
         top = Math.min(vh - bh - pad, ty + th + gap);
+        placement = 'bottom';
       } else if (down && top + bh > vh - pad) {
         top = Math.max(pad, ty - bh - gap);
+        placement = 'top';
       }
 
-      setPos({ left: Math.round(left), top: Math.round(top), ready: true });
+      setPos({ left: Math.round(left), top: Math.round(top), placement, ready: true });
     };
 
     updatePos();
@@ -90,31 +164,87 @@ export const QTip: React.FC<{
   }, [open, align, down, tip]);
 
   return (
-    <span
-      ref={triggerRef}
-      className={`pref-qtip ${open ? 'is-open' : ''}`}
-      tabIndex={0}
-      aria-label={tip}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={handleClose}
-      onFocus={() => setOpen(true)}
-      onBlur={handleClose}
-    >
-      ?
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`pref-qtip ${open ? 'is-open' : ''}`}
+        aria-label={label}
+        aria-describedby={open ? tooltipId : undefined}
+        onPointerDown={() => {
+          pointerDownActiveRef.current = true;
+          wasOpenOnPointerDownRef.current = openRef.current;
+        }}
+        onClick={() => {
+          const fromPointer = pointerDownActiveRef.current;
+          pointerDownActiveRef.current = false;
+          clearCloseTimer();
+          const shouldClose = fromPointer ? wasOpenOnPointerDownRef.current : openRef.current;
+          if (shouldClose) {
+            isFocusOpenRef.current = false;
+            isPinnedByClickRef.current = false;
+            closeImmediate();
+          } else {
+            dismissedByEscapeRef.current = false;
+            isPinnedByClickRef.current = true;
+            setOpen(true);
+          }
+        }}
+        onMouseEnter={() => {
+          isTriggerHoveredRef.current = true;
+          dismissedByEscapeRef.current = false;
+          clearCloseTimer();
+          setOpen(true);
+        }}
+        onMouseLeave={() => {
+          isTriggerHoveredRef.current = false;
+          scheduleClose();
+        }}
+        onFocus={() => {
+          if (pointerDownActiveRef.current) return;
+          if (dismissedByEscapeRef.current) return;
+          isFocusOpenRef.current = true;
+          clearCloseTimer();
+          setOpen(true);
+        }}
+        onBlur={() => {
+          pointerDownActiveRef.current = false;
+          isFocusOpenRef.current = false;
+          isPinnedByClickRef.current = false;
+          dismissedByEscapeRef.current = false;
+          if (!isTriggerHoveredRef.current && !isPortalHoveredRef.current) {
+            closeImmediate();
+          }
+        }}
+      >
+        <span className="pref-qtip-badge" aria-hidden="true">
+          ?
+        </span>
+      </button>
       {open &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
             ref={bubbleRef}
+            id={tooltipId}
             className={`pref-qtip-portal ${pos.ready ? 'is-visible' : ''}`}
+            data-placement={pos.placement}
             role="tooltip"
             style={{ left: pos.left, top: pos.top }}
+            onMouseEnter={() => {
+              isPortalHoveredRef.current = true;
+              clearCloseTimer();
+            }}
+            onMouseLeave={() => {
+              isPortalHoveredRef.current = false;
+              scheduleClose();
+            }}
           >
             {tip}
           </div>,
           document.body
         )}
-    </span>
+    </>
   );
 };
 
@@ -680,12 +810,8 @@ export const GeneralToggleDiagramCards: React.FC<{
         </div>
         <div className="pvc-toggle-foot">
           <ToggleSwitch
-            label={
-              <span className="pvc-toggle-label-inner">
-                <span>显示词条状态标记</span>
-                <QTip tip="关闭后隐藏列表与顶栏中的未标、已完成、存疑、需重录标记。" />
-              </span>
-            }
+            label="显示词条状态标记"
+            help={<QTip tip="关闭后隐藏列表与顶栏中的未标、已完成、存疑、需重录标记。" />}
             checked={onMarks}
             onChange={onToggleStatusMarks}
           />
@@ -731,14 +857,12 @@ export const GeneralToggleDiagramCards: React.FC<{
           </div>
           <div className="pvc-toggle-foot">
             <ToggleSwitch
-              label={
-                <span className="pvc-toggle-label-inner">
-                  <span>启动时恢复上次未关闭的工作</span>
-                  <QTip
-                    align="left"
-                    tip="重新打开应用时自动恢复上次未关闭的本地文件与文件夹标签页；手动关闭的不会恢复。"
-                  />
-                </span>
+              label="启动时恢复上次未关闭的工作"
+              help={
+                <QTip
+                  align="left"
+                  tip="重新打开应用时自动恢复上次未关闭的本地文件与文件夹标签页；手动关闭的不会恢复。"
+                />
               }
               checked={onRestore}
               onChange={onToggleRestoreSession}
