@@ -233,7 +233,7 @@ export const PreferencesModal: React.FC = () => {
       }
 
       // 2. Dismiss open select dropdown or tooltip inside preferences without closing modal
-      if (document.querySelector('.tg-select-menu')) {
+      if (document.querySelector('.tg-select-menu, .pref-qtip-portal')) {
         return;
       }
 

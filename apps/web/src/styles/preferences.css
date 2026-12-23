@@ -10,6 +10,32 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink-faint);
+  cursor: help;
+  flex-shrink: 0;
+  vertical-align: middle;
+  transform: none;
+}
+
+.pref-qtip:hover:not(:disabled),
+.pref-qtip:active:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  transform: none;
+}
+
+.pref-qtip-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 14px;
   height: 14px;
   border: 1px solid var(--rule);
@@ -19,15 +45,13 @@
   font-size: var(--text-2xs);
   font-weight: 600;
   line-height: 1;
-  cursor: help;
-  flex-shrink: 0;
-  vertical-align: middle;
+  pointer-events: none;
   transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
 }
 
-.pref-qtip:hover,
-.pref-qtip:focus-visible,
-.pref-qtip.is-open {
+.pref-qtip:hover .pref-qtip-badge,
+.pref-qtip:focus-visible .pref-qtip-badge,
+.pref-qtip.is-open .pref-qtip-badge {
   border-color: var(--accent-blue);
   background: var(--accent-blue-soft);
   color: var(--accent-blue);
@@ -51,12 +75,28 @@
   line-height: 1.45;
   white-space: normal;
   text-align: left;
-  pointer-events: none;
+  pointer-events: auto;
   z-index: var(--z-tooltip);
   box-shadow: 0 6px 16px var(--ink-alpha-24);
   opacity: 0;
   transform: translateY(2px);
   transition: opacity 120ms var(--ease), transform 120ms var(--ease);
+}
+
+.pref-qtip-portal::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 8px;
+}
+
+.pref-qtip-portal[data-placement="top"]::before {
+  bottom: -8px;
+}
+
+.pref-qtip-portal[data-placement="bottom"]::before {
+  top: -8px;
 }
 
 .pref-qtip-portal.is-visible {

@@ -403,12 +403,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
 
           <ToggleSwitch
-            label={
-              <span className="cs-lbl">
-                <span>固定小数位补零</span>
-                <QTip align="right" tip="如 10.30；刻度精度设为完整时自动禁用。" />
-              </span>
-            }
+            label={<span className="cs-lbl">固定小数位补零</span>}
+            help={<QTip align="right" tip="如 10.30；刻度精度设为完整时自动禁用。" />}
             disabled={tickFixedDisabled}
             checked={tickFixedDecimals}
             onChange={setTickFixedDecimals}

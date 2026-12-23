@@ -3781,7 +3781,6 @@ button.active .export-btn-sub {
   width: 100%;
   font-size: var(--text-base);
   color: var(--ink);
-  cursor: pointer;
   user-select: none;
   line-height: 1.35;
 }
@@ -3798,12 +3797,21 @@ button.active .export-btn-sub {
   cursor: not-allowed;
 }
 
+.tg-switch-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
 .tg-switch-label {
   min-width: 0;
+  cursor: pointer;
 }
 
 .tg-switch.is-disabled .tg-switch-label {
   color: var(--ink-faint);
+  cursor: not-allowed;
 }
 
 .tg-switch-ctrl {
