@@ -581,9 +581,7 @@
 }
 
 .fb-arch-popover {
-  position: absolute;
-  top: calc(100% + 5px);
-  left: 0;
+  position: fixed;
   min-width: 214px;
   max-width: 310px;
   overflow-y: auto;
@@ -600,14 +598,7 @@
   animation: fb-pop-in 120ms var(--ease);
 }
 
-.fb-arch-popover.align-right {
-  left: auto;
-  right: 0;
-}
-
 .fb-arch-popover.is-up {
-  top: auto;
-  bottom: calc(100% + 5px);
   animation: fb-pop-in-up 140ms var(--ease);
   transform-origin: bottom center;
 }

@@ -9,6 +9,7 @@ import React, {
   useRef,
   useState
 } from 'react';
+import { createPortal } from 'react-dom';
 import { getPlatformBridge } from '../bridge/PlatformBridge';
 import type { TextGrid, TierKind } from '../bridge/types';
 import type { BatchInsertPosition } from '../corpus/batchTierOps';
@@ -38,7 +39,11 @@ import {
 } from '../utils/acousticSnapClient';
 import { formatAlignMicroFeedback } from '../utils/qaDiagnostics';
 import { inferSmartSplit, type SmartSplitCandidate } from '../utils/smartSplit';
-import { getElementRectScale } from '../utils/uiScale';
+import {
+  bindFloatingOverlay,
+  getOverlayPortalContainer,
+  type FloatingOverlayPosition
+} from '../utils/floatingPosition';
 import { getPalette } from '../style/palettes';
 import {
   TIME_MATCH_EPS,
@@ -347,7 +352,17 @@ const NudgeLeftIcon: React.FC = () => <UiIcon name="nudge-left" size={12} />;
 
 const NudgeRightIcon: React.FC = () => <UiIcon name="nudge-right" size={12} />;
 
-const FloatingBarPositionContext = createContext('');
+interface FloatingBarPopoverContextValue {
+  posKey: string;
+  objClass: string;
+  activePopoverRef: React.MutableRefObject<HTMLDivElement | null>;
+}
+
+const FloatingBarPositionContext = createContext<FloatingBarPopoverContextValue>({
+  posKey: '',
+  objClass: 'interval',
+  activePopoverRef: { current: null }
+});
 
 const AnchoredPopover: React.FC<{
   open: boolean;
@@ -355,97 +370,77 @@ const AnchoredPopover: React.FC<{
   className?: string;
   children: React.ReactNode;
 }> = ({ open, alignRight = false, className = '', children }) => {
-  const popRef = useRef<HTMLDivElement>(null);
-  const barPosKey = useContext(FloatingBarPositionContext);
-  const [openUp, setOpenUp] = useState(false);
-  const [shiftX, setShiftX] = useState(0);
-  const [maxHeightPx, setMaxHeightPx] = useState<number | undefined>(undefined);
+  const anchorMarkerRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
+  const { posKey: barPosKey, objClass, activePopoverRef } = useContext(FloatingBarPositionContext);
+  const [pos, setPos] = useState<FloatingOverlayPosition | null>(null);
+
+  const setPopoverRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      const prev = popRef.current;
+      popRef.current = node;
+      if (node) {
+        activePopoverRef.current = node;
+      } else if (prev && activePopoverRef.current === prev) {
+        activePopoverRef.current = null;
+      }
+    },
+    [activePopoverRef]
+  );
 
   useLayoutEffect(() => {
     if (!open) {
-      setOpenUp(false);
-      setShiftX(0);
-      setMaxHeightPx(undefined);
+      setPos(null);
       return;
     }
 
-    const measure = () => {
-      const el = popRef.current;
-      if (!el) return;
+    const anchorEl = anchorMarkerRef.current?.parentElement ?? null;
+    const popEl = popRef.current;
+    if (!anchorEl || !popEl) return;
 
-      const scale = getElementRectScale(el);
-      const pad = 8 * scale;
-      const gap = 5 * scale;
-
-      const anchorEl = el.parentElement;
-      const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : el.getBoundingClientRect();
-      const clipEl = el.closest('.stage-inner-wrap') as HTMLElement | null;
-      const clipRect = clipEl
-        ? clipEl.getBoundingClientRect()
-        : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
-
-      const boundLeft = Math.max(0, clipRect.left);
-      const boundRight = Math.min(window.innerWidth, clipRect.right);
-      const boundTop = Math.max(0, clipRect.top);
-      const boundBottom = Math.min(window.innerHeight, clipRect.bottom);
-
-      // Measure natural content height without stale maxHeight cap
-      const prevMaxH = el.style.maxHeight;
-      el.style.maxHeight = 'none';
-      const naturalW = el.offsetWidth * scale;
-      const naturalH = Math.max(el.offsetHeight, el.scrollHeight) * scale;
-      el.style.maxHeight = prevMaxH;
-
-      const spaceBelow = boundBottom - pad - (anchorRect.bottom + gap);
-      const spaceAbove = anchorRect.top - gap - (boundTop + pad);
-
-      // Flip upward whenever downward space would clip and upward has more room
-      const nextUp = spaceBelow < naturalH && spaceAbove > spaceBelow;
-      const availH = nextUp ? spaceAbove : spaceBelow;
-      const nextMaxH =
-        naturalH > availH ? Math.max(120, Math.floor(availH / scale)) : undefined;
-
-      // Horizontal clamp computed from anchorRect (immune to previous shiftX)
-      const naturalLeft = alignRight ? anchorRect.right - naturalW : anchorRect.left;
-      const naturalRight = naturalLeft + naturalW;
-      let nextShiftX = 0;
-      if (naturalRight > boundRight - pad) {
-        nextShiftX -= (naturalRight - (boundRight - pad)) / scale;
+    return bindFloatingOverlay(
+      anchorEl,
+      popEl,
+      (next) => {
+        setPos(next);
+      },
+      {
+        placement: alignRight ? 'bottom-end' : 'bottom-start',
+        offsetPx: 5,
+        padding: 8,
+        maxHeightCap: Number.POSITIVE_INFINITY,
+        minHeightFloor: 120,
+        shiftCrossAxis: true
       }
-      if (naturalLeft + nextShiftX * scale < boundLeft + pad) {
-        nextShiftX += (boundLeft + pad - (naturalLeft + nextShiftX * scale)) / scale;
-      }
+    );
+  }, [open, alignRight, barPosKey]);
 
-      setOpenUp(nextUp);
-      setShiftX(Math.round(nextShiftX));
-      setMaxHeightPx(nextMaxH);
-    };
-
-    measure();
-    window.addEventListener('resize', measure, { passive: true });
-    return () => window.removeEventListener('resize', measure);
-  }, [open, alignRight, children, barPosKey]);
-
-  if (!open) return null;
-
-  const popStyle: React.CSSProperties | undefined =
-    shiftX !== 0 || maxHeightPx !== undefined
-      ? {
-          ...(shiftX !== 0 ? { marginLeft: shiftX } : undefined),
-          ...(maxHeightPx !== undefined ? { maxHeight: maxHeightPx } : undefined)
-        }
-      : undefined;
+  const isUp = Boolean(pos?.placement.startsWith('top'));
+  const anchorEl = anchorMarkerRef.current?.parentElement ?? null;
 
   return (
-    <div
-      ref={popRef}
-      className={`fb-arch-popover ${alignRight ? 'align-right' : ''} ${openUp ? 'is-up' : ''} ${className}`}
-      style={popStyle}
-      onPointerDown={(e) => e.stopPropagation()}
-      onClick={(e) => e.stopPropagation()}
-    >
-      {children}
-    </div>
+    <>
+      <span ref={anchorMarkerRef} hidden aria-hidden="true" />
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={setPopoverRef}
+            className={`fb-arch-popover fb-obj-${objClass} ${alignRight ? 'align-right' : ''} ${isUp ? 'is-up' : ''} ${className}`}
+            style={{
+              left: pos ? pos.x : 0,
+              top: pos ? pos.y : 0,
+              ...(pos?.maxHeight !== undefined ? { maxHeight: pos.maxHeight } : undefined),
+              visibility: pos ? 'visible' : 'hidden'
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {children}
+          </div>,
+          getOverlayPortalContainer(anchorEl)
+        )}
+    </>
   );
 };
 
@@ -599,11 +594,18 @@ export function FloatingActionBar({
     }, [openPop]);
 
     // Close open popover when clicking outside or pressing Escape
+    const activePopoverRef = useRef<HTMLDivElement | null>(null);
     useEffect(() => {
       if (!openPop) return;
       const onPointerDown = (e: PointerEvent) => {
         const root = rootLocalRef.current;
-        if (root && e.target instanceof Node && root.contains(e.target)) return;
+        const activePop = activePopoverRef.current;
+        if (
+          e.target instanceof Node &&
+          ((root && root.contains(e.target)) || (activePop && activePop.contains(e.target)))
+        ) {
+          return;
+        }
         setOpenPop(null);
       };
       const onKeyDown = (e: KeyboardEvent) => {
@@ -5409,8 +5411,17 @@ export function FloatingActionBar({
       </div>
     );
 
+    const popoverContextValue = useMemo(
+      () => ({
+        posKey: `${position.left}:${position.top}`,
+        objClass,
+        activePopoverRef
+      }),
+      [position.left, position.top, objClass]
+    );
+
     return (
-      <FloatingBarPositionContext.Provider value={`${position.left}:${position.top}`}>
+      <FloatingBarPositionContext.Provider value={popoverContextValue}>
         <div
           ref={setCombinedRef}
           className={`fb-arch-host ${visible ? 'visible' : ''} ${isDragging ? 'is-dragging' : ''} ${openPop ? 'has-open-popover' : ''}`}

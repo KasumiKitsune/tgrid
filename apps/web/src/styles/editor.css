@@ -2912,7 +2912,7 @@ button.ipa-mode-pill.is-praat:active:not(:disabled) {
 
 .ipa-dock.floating {
   position: fixed;
-  z-index: var(--z-popover);
+  z-index: var(--z-floating-dock);
   width: min(840px, calc(var(--vw) - 24px));
   max-height: min(410px, calc(var(--vh) - 68px));
   border: 1px solid var(--ink);

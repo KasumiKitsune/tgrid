@@ -71,7 +71,6 @@ import type {
   PointStylePatch,
   StyleBrush
 } from '../style/types';
-import { getLogicalViewportSize, getViewportZoom } from '../utils/uiScale';
 import {
   SINGLE_LINE_SLIDER_STEPS,
   resolveSingleLineWidthState,
@@ -922,14 +921,9 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     }
   };
 
-  // Dropdown state: 'export' lives in .ribbon-tabrow (overflow visible),
-  // while panel menus are detached AccessibleMenu portals anchored to their trigger button.
+  // Detached AccessibleMenu popout state anchored to the active trigger button.
   const [openMenu, setOpenMenu] = useState<RibbonPopoutMenuId | null>(null);
   const [popoutTriggerEl, setPopoutTriggerEl] = useState<HTMLElement | null>(null);
-  const [exportMaxHeight, setExportMaxHeight] = useState<number | undefined>(undefined);
-  const openMenuRef = useRef<RibbonPopoutMenuId | null>(null);
-  openMenuRef.current = openMenu;
-  const exportWrapRef = useRef<HTMLDivElement>(null);
   const ribbonBarRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const collapseBtnRef = useRef<HTMLButtonElement>(null);
@@ -1004,40 +998,14 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
   }, []);
 
   useEffect(() => {
-    const onDocPointerDown = (e: PointerEvent) => {
-      const curMenu = openMenuRef.current;
-      if (curMenu !== 'export') return;
-      const target = e.target as HTMLElement | null;
-      if (target && exportWrapRef.current && exportWrapRef.current.contains(target)) {
-        return;
-      }
-      setOpenMenu(null);
-    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (openMenuRef.current === 'export') {
-          setOpenMenu(null);
-        }
-        if (useEditorStore.getState().styleBrush) {
-          useEditorStore.getState().clearStyleBrush();
-        }
+      if (e.key === 'Escape' && useEditorStore.getState().styleBrush) {
+        useEditorStore.getState().clearStyleBrush();
       }
     };
-    const onResize = () => {
-      if (openMenuRef.current === 'export' && exportWrapRef.current) {
-        const z = getViewportZoom();
-        const { height: vh } = getLogicalViewportSize();
-        const wrapBottom = exportWrapRef.current.getBoundingClientRect().bottom / z + 4;
-        setExportMaxHeight(Math.max(120, Math.floor(vh - wrapBottom - 12)));
-      }
-    };
-    document.addEventListener('pointerdown', onDocPointerDown, true);
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', onResize);
     return () => {
-      document.removeEventListener('pointerdown', onDocPointerDown, true);
       window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('resize', onResize);
     };
   }, []);
 
@@ -1046,10 +1014,7 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
     setOpenMenu(null);
   }, [effectiveTab, isContextualViewActive, contextualKind, ribbonCollapsed]);
 
-  const togglePopoutMenu = (
-    menu: Exclude<RibbonPopoutMenuId, 'export'>,
-    triggerEl: HTMLElement
-  ) => {
+  const togglePopoutMenu = (menu: RibbonPopoutMenuId, triggerEl: HTMLElement) => {
     if (openMenu === menu) {
       setPopoutTriggerEl(null);
       setOpenMenu(null);
@@ -4939,27 +4904,14 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
           <span className="ribbon-pin-sep" aria-hidden="true" />
 
           <div
-            ref={exportWrapRef}
             className={`menu-wrap ribbon-export-wrap ${openMenu === 'export' ? 'open' : ''}`}
           >
             <button
               type="button"
               className="ribbon-export-btn ribbon-ink-primary"
+              aria-haspopup="menu"
               aria-expanded={openMenu === 'export'}
-              onClick={() => {
-                if (openMenu === 'export') {
-                  setOpenMenu(null);
-                  return;
-                }
-                setPopoutTriggerEl(null);
-                if (exportWrapRef.current) {
-                  const z = getViewportZoom();
-                  const { height: vh } = getLogicalViewportSize();
-                  const wrapBottom = exportWrapRef.current.getBoundingClientRect().bottom / z + 4;
-                  setExportMaxHeight(Math.max(120, Math.floor(vh - wrapBottom - 12)));
-                }
-                setOpenMenu('export');
-              }}
+              onClick={(e) => togglePopoutMenu('export', e.currentTarget)}
             >
               <span className="btn-lead">
                 <UiIcon name="export" size={13} />
@@ -4967,166 +4919,6 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
               </span>
               <ChevronIcon size={10} />
             </button>
-            <div
-              className="dropdown"
-              style={exportMaxHeight ? { maxHeight: exportMaxHeight } : undefined}
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('save');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="save" size={13} />
-                  <span>
-                    {isDesktop && !currentFilePath ? '保存 (.TextGrid)…' : '保存 (.TextGrid)'}
-                  </span>
-                </span>
-                {saveFileHint && <span className="shortcut">{saveFileHint}</span>}
-              </button>
-              {isDesktop && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenu(null);
-                    onExportAction('save-as');
-                  }}
-                >
-                  <span className="btn-lead">
-                    <UiIcon name="saveAs" size={13} />
-                    <span>另存为…</span>
-                  </span>
-                  {saveAsHint && <span className="shortcut">{saveAsHint}</span>}
-                </button>
-              )}
-              <div className="menu-divider" />
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('png');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="exportPng" size={13} />
-                  <span>导出高清图片 (.png)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('svg');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="exportSvg" size={13} />
-                  <span>导出矢量图 (.svg)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('dialog');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="export" size={13} />
-                  <span>自定义导出图像…</span>
-                </span>
-                {exportFigureHint && <span className="shortcut">{exportFigureHint}</span>}
-              </button>
-              <div className="menu-divider" />
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('poster');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="exportSvg" size={13} />
-                  <span>导出声纹海报…</span>
-                </span>
-              </button>
-              <div className="menu-divider" />
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('long');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="save" size={13} />
-                  <span>保存标准文本 (.TextGrid)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('short');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="save" size={13} />
-                  <span>保存短文本 (.TextGrid)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('binary');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="save" size={13} />
-                  <span>保存二进制 (.TextGrid)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('chrono');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="save" size={13} />
-                  <span>保存按时间排序文本</span>
-                </span>
-              </button>
-              <div className="menu-divider" />
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('col-bin');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="fileCollection" size={13} />
-                  <span>保存集合 (.Collection 二进制)</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenu(null);
-                  onExportAction('col-text');
-                }}
-              >
-                <span className="btn-lead">
-                  <UiIcon name="fileCollection" size={13} />
-                  <span>保存集合 (.Collection 文本)</span>
-                </span>
-              </button>
-            </div>
           </div>
 
           <button
@@ -5245,6 +5037,167 @@ export const RibbonBar: React.FC<RibbonBarProps> = ({
       </div>
 
       {/* Detached Popout Menus (mounted via AccessibleMenu portal so they never clip) */}
+      <AccessibleMenu
+        open={openMenu === 'export' && Boolean(popoutTriggerEl)}
+        onClose={closePopoutMenu}
+        anchorEl={popoutTriggerEl}
+        restoreFocusTo={popoutTriggerEl}
+        className="ribbon-popout-menu"
+        ariaLabel="导出与保存菜单"
+        floatingOptions={{
+          placement: 'bottom-end',
+          offsetPx: 4,
+          padding: 8,
+          maxHeightCap: Number.POSITIVE_INFINITY,
+          minHeightFloor: 120,
+          shiftCrossAxis: true
+        }}
+      >
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('save');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="save" size={13} />
+            <span>
+              {isDesktop && !currentFilePath ? '保存 (.TextGrid)…' : '保存 (.TextGrid)'}
+            </span>
+          </span>
+          {saveFileHint && <span className="shortcut">{saveFileHint}</span>}
+        </AccessibleMenuItem>
+        {isDesktop && (
+          <AccessibleMenuItem
+            onClick={() => {
+              closePopoutMenu();
+              onExportAction('save-as');
+            }}
+          >
+            <span className="btn-lead">
+              <UiIcon name="saveAs" size={13} />
+              <span>另存为…</span>
+            </span>
+            {saveAsHint && <span className="shortcut">{saveAsHint}</span>}
+          </AccessibleMenuItem>
+        )}
+        <AccessibleMenuSeparator />
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('png');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="exportPng" size={13} />
+            <span>导出高清图片 (.png)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('svg');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="exportSvg" size={13} />
+            <span>导出矢量图 (.svg)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('dialog');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="export" size={13} />
+            <span>自定义导出图像…</span>
+          </span>
+          {exportFigureHint && <span className="shortcut">{exportFigureHint}</span>}
+        </AccessibleMenuItem>
+        <AccessibleMenuSeparator />
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('poster');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="exportSvg" size={13} />
+            <span>导出声纹海报…</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuSeparator />
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('long');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="save" size={13} />
+            <span>保存标准文本 (.TextGrid)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('short');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="save" size={13} />
+            <span>保存短文本 (.TextGrid)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('binary');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="save" size={13} />
+            <span>保存二进制 (.TextGrid)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('chrono');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="save" size={13} />
+            <span>保存按时间排序文本</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuSeparator />
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('col-bin');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="fileCollection" size={13} />
+            <span>保存集合 (.Collection 二进制)</span>
+          </span>
+        </AccessibleMenuItem>
+        <AccessibleMenuItem
+          onClick={() => {
+            closePopoutMenu();
+            onExportAction('col-text');
+          }}
+        >
+          <span className="btn-lead">
+            <UiIcon name="fileCollection" size={13} />
+            <span>保存集合 (.Collection 文本)</span>
+          </span>
+        </AccessibleMenuItem>
+      </AccessibleMenu>
+
       <AccessibleMenu
         open={openMenu === 'samples' && Boolean(popoutTriggerEl)}
         onClose={closePopoutMenu}
