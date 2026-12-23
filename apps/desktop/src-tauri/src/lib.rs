@@ -1941,17 +1941,18 @@ async fn summarize_audio_session(session_id: u32) -> Result<AudioSummary, String
 #[tauri::command]
 async fn load_pcm_session(
     request: tauri::ipc::Request<'_>,
-) -> Result<AudioAnalysisSummary, String> {
+) -> Result<tauri::ipc::Response, String> {
     let (meta, payload) = unpack_binary_frame::<LoadPcmSessionMeta>(&request)?;
     let raw_pcm = payload.to_vec();
     let sample_rate = meta.sample_rate;
     let offset = meta.offset;
-    tauri::async_runtime::spawn_blocking(move || {
+    let packed = tauri::async_runtime::spawn_blocking(move || {
         let samples = decode_le_f32_slice(&raw_pcm)?;
-        tg_dsp::load_pcm_session(samples, sample_rate, offset).map_err(|e| e.to_string())
+        tg_dsp::load_pcm_session_packed(samples, sample_rate, offset).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("PCM session worker panicked: {e}"))?
+    .map_err(|e| format!("PCM session worker panicked: {e}"))??;
+    Ok(tauri::ipc::Response::new(packed))
 }
 
 #[tauri::command]
@@ -1973,15 +1974,16 @@ async fn load_pcm_session_lazy(
 #[tauri::command]
 async fn load_wav_session(
     request: tauri::ipc::Request<'_>,
-) -> Result<AudioAnalysisSummary, String> {
+) -> Result<tauri::ipc::Response, String> {
     let (meta, payload) = unpack_binary_frame::<LoadWavSessionMeta>(&request)?;
     let bytes = payload.to_vec();
     let offset = meta.offset;
-    tauri::async_runtime::spawn_blocking(move || {
-        tg_dsp::load_wav_session(&bytes, offset).map_err(|e| e.to_string())
+    let packed = tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::load_wav_session_packed(&bytes, offset).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("WAV session worker panicked: {e}"))?
+    .map_err(|e| format!("WAV session worker panicked: {e}"))??;
+    Ok(tauri::ipc::Response::new(packed))
 }
 
 #[tauri::command]
@@ -1999,15 +2001,19 @@ async fn load_wav_session_lazy(
 }
 
 #[tauri::command]
-async fn load_wav_file_session(path: String, offset: f64) -> Result<AudioAnalysisSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn load_wav_file_session(
+    path: String,
+    offset: f64,
+) -> Result<tauri::ipc::Response, String> {
+    let packed = tauri::async_runtime::spawn_blocking(move || {
         let canonical = path_scope().resolve_existing_file(&path)?;
         let bytes = std::fs::read(&canonical)
             .map_err(|e| format!("无法读取音频文件 {}: {e}", canonical.display()))?;
-        tg_dsp::load_wav_session(&bytes, offset).map_err(|e| e.to_string())
+        tg_dsp::load_wav_session_packed(&bytes, offset).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("WAV file session worker panicked: {e}"))?
+    .map_err(|e| format!("WAV file session worker panicked: {e}"))??;
+    Ok(tauri::ipc::Response::new(packed))
 }
 
 #[tauri::command]
@@ -2026,12 +2032,13 @@ async fn load_wav_file_session_lazy(
 }
 
 #[tauri::command]
-async fn compute_session_acoustics(session_id: u32) -> Result<AudioAnalysisSummary, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        tg_dsp::compute_session_acoustics(session_id).map_err(|e| e.to_string())
+async fn compute_session_acoustics(session_id: u32) -> Result<tauri::ipc::Response, String> {
+    let packed = tauri::async_runtime::spawn_blocking(move || {
+        tg_dsp::compute_session_acoustics_packed(session_id).map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| format!("session acoustics worker panicked: {e}"))?
+    .map_err(|e| format!("session acoustics worker panicked: {e}"))??;
+    Ok(tauri::ipc::Response::new(packed))
 }
 
 #[tauri::command]
