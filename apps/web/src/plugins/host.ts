@@ -32,6 +32,7 @@ import {
   removeLocalPluginManagedDir,
   resolveLocalPluginTrustState,
   syncLocalPluginToManagedDir,
+  type LocalPluginInstallMode,
   type ParsedLocalPluginBundle
 } from './localLoader';
 import {
@@ -2079,7 +2080,8 @@ async function deactivatePluginInternal(pluginId: string): Promise<void> {
 }
 
 async function installParsedLocalBundle(
-  bundle: ParsedLocalPluginBundle
+  bundle: ParsedLocalPluginBundle,
+  options: { mode: LocalPluginInstallMode }
 ): Promise<{ ok: boolean; pluginId?: string; error?: string }> {
   const id = bundle.manifest.id;
   if (builtinRegistry.has(id)) {
@@ -2087,7 +2089,11 @@ async function installParsedLocalBundle(
   }
 
   const existing = localRecordRegistry.get(id);
-  const { trustState, trustedPermissions } = resolveLocalPluginTrustState(existing, bundle.manifest);
+  const { trustState, trustedPermissions } = resolveLocalPluginTrustState(existing, bundle.manifest, {
+    sourceCode: bundle.sourceCode,
+    cssText: bundle.cssText,
+    mode: options.mode
+  });
   const now = Date.now();
 
   const resolvedOrigin =
@@ -2123,7 +2129,7 @@ async function installParsedLocalBundle(
     updatedAt: now
   };
 
-  // If previously enabled and still trusted (no expanded permissions), reload cleanly.
+  // If previously enabled and still trusted (unmodified reload without expanded permissions), reload cleanly.
   const state = usePluginStore.getState();
   const wasEnabled = state.enabledIds.includes(id);
   if (wasEnabled) {
@@ -2940,7 +2946,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
   importLocalPluginFromFiles: async (files) => {
     try {
       const bundle = await parseLocalPluginFileList(files);
-      return await installParsedLocalBundle(bundle);
+      return await installParsedLocalBundle(bundle, { mode: 'import' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ lastError: msg });
@@ -2951,7 +2957,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
   importLocalPluginFromZip: async (bytes, originPath) => {
     try {
       const bundle = await parseLocalPluginZip(bytes, originPath);
-      return await installParsedLocalBundle(bundle);
+      return await installParsedLocalBundle(bundle, { mode: 'import' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ lastError: msg });
@@ -2963,7 +2969,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     try {
       const bundle = await pickLocalPluginFileNative();
       if (!bundle) return { ok: false, cancelled: true };
-      return await installParsedLocalBundle(bundle);
+      return await installParsedLocalBundle(bundle, { mode: 'import' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ lastError: msg });
@@ -2975,7 +2981,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
     try {
       const bundle = await pickLocalPluginFolderNative();
       if (!bundle) return { ok: false, cancelled: true };
-      return await installParsedLocalBundle(bundle);
+      return await installParsedLocalBundle(bundle, { mode: 'import' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ lastError: msg });
@@ -3036,7 +3042,7 @@ export const usePluginStore = create<PluginStoreState>((set, get) => ({
               error: `重载包的插件 ID（${bundle.manifest.id}）与原插件（${pluginId}）不一致`
             };
           }
-          const installed = await installParsedLocalBundle(bundle);
+          const installed = await installParsedLocalBundle(bundle, { mode: 'reload' });
           if (!installed.ok) return { ok: false, error: installed.error };
           const nextRec = localRecordRegistry.get(pluginId);
           return { ok: true, trustState: nextRec?.trustState ?? 'pending-trust' };
