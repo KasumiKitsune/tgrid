@@ -264,9 +264,10 @@ function collectBackgroundInertTargets(): HTMLElement[] {
   if (typeof document === 'undefined') return [];
 
   // In TGrid's app shell, `.workspace-body` and `.ribbon-bar` sit behind the modal backdrop
-  // (`top: 32px; bottom: 25px; z-index: 440`), while `.tabbar`/`.titlebar`, `.app-status-bar`,
-  // portaled `.ipa-dock.floating` (`z-index: 470`), and portaled `.ipa-popover` (`z-index: 480`)
-  // must stay visible and interactive above open modals.
+  // (`top: 32px; bottom: 25px; z-index: var(--z-modal)` = 400), while `.tabbar`/`.titlebar`,
+  // `.app-status-bar`, portaled `.ipa-dock.floating` (`var(--z-floating-dock)` = 440), and
+  // portaled `.ipa-popover` (`var(--z-popover)` = 480) must stay visible and interactive above
+  // open modals.
   const scopedTargets = Array.from(
     document.querySelectorAll<HTMLElement>('.workspace-body, .ribbon-bar')
   );

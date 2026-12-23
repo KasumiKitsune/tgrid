@@ -129,6 +129,7 @@ test('tokens.css defines complete semantic color, z-index, typography, and 4px s
     '--z-floating',
     '--z-dropdown',
     '--z-modal',
+    '--z-floating-dock',
     '--z-select',
     '--z-context-menu',
     '--z-popover',
@@ -140,7 +141,7 @@ test('tokens.css defines complete semantic color, z-index, typography, and 4px s
     assert.match(tokens.get(name), /^-?\d+$/, `${name} must be an integer`);
   }
 
-  // Verify strict layering order: base < chrome < sidebar < floating < dropdown < modal < select < popover < toast < tooltip
+  // Verify strict layering order: base < chrome < sidebar < floating < dropdown < modal < floating-dock < select < popover < toast < tooltip
   const orderedLayers = [
     '--z-base',
     '--z-chrome',
@@ -148,6 +149,7 @@ test('tokens.css defines complete semantic color, z-index, typography, and 4px s
     '--z-floating',
     '--z-dropdown',
     '--z-modal',
+    '--z-floating-dock',
     '--z-select',
     '--z-popover',
     '--z-toast',
@@ -271,6 +273,32 @@ test('all z-index declarations use var(--z-*) tokens with no 2600 collision and 
   assert.notEqual(popoverZ, selectZ, '.sp-color-popover and .tg-select-menu must not collide');
   assert.ok(qtipZ > popoverZ && qtipZ > selectZ, '.pref-qtip-portal tooltip must sit above popovers and select menus');
   assert.ok(qtipZ < 9999, '.pref-qtip-portal must not use raw 9999');
+
+  // Enforce strict ascending z-index order across overlay tiers
+  const orderedOverlaySelectors = [
+    '.modal-backdrop',
+    '.ipa-dock.floating',
+    '.tg-select-menu',
+    '.context-menu',
+    '.ctx-submenu-panel',
+    '.ipa-popover',
+  ];
+  const resolvedOverlayLayers = orderedOverlaySelectors.map((selector) => {
+    const block = extractSelectorBlock(editorCss, selector);
+    const tokenName = block?.match(/z-index\s*:\s*var\((--z-[a-z0-9-]+)\)/)?.[1];
+    assert.ok(tokenName, `${selector} must declare z-index with a --z-* token`);
+    const zVal = Number(tokens.get(tokenName));
+    assert.ok(Number.isFinite(zVal), `${selector} token ${tokenName} must resolve to a finite integer`);
+    return { selector, tokenName, zVal };
+  });
+  for (let i = 1; i < resolvedOverlayLayers.length; i++) {
+    const prev = resolvedOverlayLayers[i - 1];
+    const curr = resolvedOverlayLayers[i];
+    assert.ok(
+      prev.zVal < curr.zVal,
+      `Expected ${prev.selector} (${prev.tokenName}=${prev.zVal}) < ${curr.selector} (${curr.tokenName}=${curr.zVal})`
+    );
+  }
 });
 
 test('all font-size declarations use tokenized --text-* values with zero sub-pixel sizes', () => {
