@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -642,6 +643,7 @@ export function InspectorPanel({
   precomputedQa,
   ref
 }: InspectorPanelProps) {
+    const scrubIdPrefix = useId();
     const tg = useEditorStore((s) => s.tg);
     const mode = useEditorStore((s) => s.mode);
     const setMode = useEditorStore((s) => s.setMode);
@@ -2546,8 +2548,16 @@ export function InspectorPanel({
 
             <div className="insp-time-grid">
               <div className="insp-time-cell">
-                <span className="insp-field-label">目标起点 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-multi-target-start-lbl`}
+                  htmlFor={`${scrubIdPrefix}-multi-target-start`}
+                  className="insp-field-label"
+                >
+                  目标起点 (s)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-multi-target-start`}
+                  ariaLabelledBy={`${scrubIdPrefix}-multi-target-start-lbl`}
                   variant="sidebar"
                   value={multiTargetStart}
                   min={tg.xmin}
@@ -2562,8 +2572,16 @@ export function InspectorPanel({
                 />
               </div>
               <div className="insp-time-cell">
-                <span className="insp-field-label">目标终点 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-multi-target-end-lbl`}
+                  htmlFor={`${scrubIdPrefix}-multi-target-end`}
+                  className="insp-field-label"
+                >
+                  目标终点 (s)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-multi-target-end`}
+                  ariaLabelledBy={`${scrubIdPrefix}-multi-target-end-lbl`}
                   variant="sidebar"
                   value={multiTargetEnd}
                   min={multiTargetStart}
@@ -2670,9 +2688,17 @@ export function InspectorPanel({
             )}
 
             <div className="insp-time-cell">
-              <span className="insp-field-label">毫秒偏移 (ms，回车或拖拽提交)</span>
+              <label
+                id={`${scrubIdPrefix}-multi-sync-delta-lbl`}
+                htmlFor={`${scrubIdPrefix}-multi-sync-delta`}
+                className="insp-field-label"
+              >
+                毫秒偏移 (ms，回车或拖拽提交)
+              </label>
               <ScrubNumberInput
                 key={`multi-sync-delta-${deltaResetTick}-${multiSyncAction}`}
+                id={`${scrubIdPrefix}-multi-sync-delta`}
+                ariaLabelledBy={`${scrubIdPrefix}-multi-sync-delta-lbl`}
                 variant="sidebar"
                 value={0}
                 min={minDeltaMs}
@@ -3072,9 +3098,17 @@ export function InspectorPanel({
 
             <div className="insp-time-grid">
               <div className="insp-time-cell">
-                <span className="insp-field-label">起始 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-iv-start-lbl`}
+                  htmlFor={`${scrubIdPrefix}-iv-start`}
+                  className="insp-field-label"
+                >
+                  起始 (s)
+                </label>
                 <div className="insp-time-input-row">
                   <ScrubNumberInput
+                    id={`${scrubIdPrefix}-iv-start`}
+                    ariaLabelledBy={`${scrubIdPrefix}-iv-start-lbl`}
                     variant="sidebar"
                     value={activeInterval.xmin}
                     min={ivAnchor === 'duration' ? activeTier.xmin : startMin}
@@ -3115,9 +3149,17 @@ export function InspectorPanel({
               </div>
 
               <div className="insp-time-cell">
-                <span className="insp-field-label">结束 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-iv-end-lbl`}
+                  htmlFor={`${scrubIdPrefix}-iv-end`}
+                  className="insp-field-label"
+                >
+                  结束 (s)
+                </label>
                 <div className="insp-time-input-row">
                   <ScrubNumberInput
+                    id={`${scrubIdPrefix}-iv-end`}
+                    ariaLabelledBy={`${scrubIdPrefix}-iv-end-lbl`}
                     variant="sidebar"
                     value={activeInterval.xmax}
                     min={ivAnchor === 'duration' ? activeTier.xmin + durSec : activeInterval.xmin}
@@ -3158,8 +3200,16 @@ export function InspectorPanel({
               </div>
 
               <div className="insp-time-cell is-span-2">
-                <span className="insp-field-label">时长 (ms)</span>
+                <label
+                  id={`${scrubIdPrefix}-iv-dur-lbl`}
+                  htmlFor={`${scrubIdPrefix}-iv-dur`}
+                  className="insp-field-label"
+                >
+                  时长 (ms)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-iv-dur`}
+                  ariaLabelledBy={`${scrubIdPrefix}-iv-dur-lbl`}
                   variant="sidebar"
                   value={durMs}
                   min={0.1}
@@ -3290,9 +3340,17 @@ export function InspectorPanel({
               </div>
 
               <div className="insp-time-cell">
-                <span className="insp-field-label">跨层平移 Δ (ms)</span>
+                <label
+                  id={`${scrubIdPrefix}-block-shift-lbl`}
+                  htmlFor={`${scrubIdPrefix}-block-shift`}
+                  className="insp-field-label"
+                >
+                  跨层平移 Δ (ms)
+                </label>
                 <ScrubNumberInput
                   key={`blk-shift-${deltaResetTick}-${ti}-${ii}`}
+                  id={`${scrubIdPrefix}-block-shift`}
+                  ariaLabelledBy={`${scrubIdPrefix}-block-shift-lbl`}
                   variant="sidebar"
                   value={0}
                   min={blockMinDeltaMs}
@@ -3602,8 +3660,16 @@ export function InspectorPanel({
             badge={<span className="insp-badge is-amber">{bTime.toFixed(3)} s</span>}
           >
             <div className="insp-time-cell">
-              <span className="insp-field-label">边界时刻 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-boundary-time-lbl`}
+                htmlFor={`${scrubIdPrefix}-boundary-time`}
+                className="insp-field-label"
+              >
+                边界时刻 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-boundary-time`}
+                ariaLabelledBy={`${scrubIdPrefix}-boundary-time-lbl`}
                 variant="sidebar"
                 value={bTime}
                 min={bndMin}
@@ -4064,8 +4130,16 @@ export function InspectorPanel({
             )}
 
             <div className="insp-time-cell">
-              <span className="insp-field-label">标注时刻 (s)</span>
+              <label
+                id={`${scrubIdPrefix}-point-time-lbl`}
+                htmlFor={`${scrubIdPrefix}-point-time`}
+                className="insp-field-label"
+              >
+                标注时刻 (s)
+              </label>
               <ScrubNumberInput
+                id={`${scrubIdPrefix}-point-time`}
+                ariaLabelledBy={`${scrubIdPrefix}-point-time-lbl`}
                 variant="sidebar"
                 value={activePoint.number}
                 min={activeTier.xmin}
@@ -4571,8 +4645,16 @@ export function InspectorPanel({
 
             <div className="insp-time-grid">
               <div className="insp-time-cell">
-                <span className="insp-field-label">起始 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-range-start-lbl`}
+                  htmlFor={`${scrubIdPrefix}-range-start`}
+                  className="insp-field-label"
+                >
+                  起始 (s)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-range-start`}
+                  ariaLabelledBy={`${scrubIdPrefix}-range-start-lbl`}
                   variant="sidebar"
                   value={playRange.start}
                   min={tg.xmin}
@@ -4583,8 +4665,16 @@ export function InspectorPanel({
                 />
               </div>
               <div className="insp-time-cell">
-                <span className="insp-field-label">结束 (s)</span>
+                <label
+                  id={`${scrubIdPrefix}-range-end-lbl`}
+                  htmlFor={`${scrubIdPrefix}-range-end`}
+                  className="insp-field-label"
+                >
+                  结束 (s)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-range-end`}
+                  ariaLabelledBy={`${scrubIdPrefix}-range-end-lbl`}
                   variant="sidebar"
                   value={playRange.end}
                   min={rangeAnchor === 'duration' ? tg.xmin + durSec : playRange.start}
@@ -4595,8 +4685,16 @@ export function InspectorPanel({
                 />
               </div>
               <div className="insp-time-cell is-span-2">
-                <span className="insp-field-label">时长 (ms)</span>
+                <label
+                  id={`${scrubIdPrefix}-range-dur-lbl`}
+                  htmlFor={`${scrubIdPrefix}-range-dur`}
+                  className="insp-field-label"
+                >
+                  时长 (ms)
+                </label>
                 <ScrubNumberInput
+                  id={`${scrubIdPrefix}-range-dur`}
+                  ariaLabelledBy={`${scrubIdPrefix}-range-dur-lbl`}
                   variant="sidebar"
                   value={durMs}
                   min={0.1}
