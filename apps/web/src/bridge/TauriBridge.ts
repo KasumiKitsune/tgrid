@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { setModelBridgeHooks } from '../plugins/modelStore';
+import { unpackAudioAnalysisSummaryLe } from './packedAudioAnalysis';
 import type {
   AcousticSnapPeak,
   AcousticSnapResult,
@@ -386,13 +387,14 @@ export class TauriBridge implements PlatformBridge {
     offset: number
   ): Promise<AudioAnalysisSummary> {
     await this.ensureInit();
-    return invoke<AudioAnalysisSummary>(
+    const raw = await invoke<ArrayBuffer | Uint8Array>(
       'load_pcm_session',
       packBinaryFrame(
         { sampleRate: Math.round(sampleRate), offset },
         float32ToLittleEndianBytes(samples)
       )
     );
+    return unpackAudioAnalysisSummaryLe(toUint8View(raw));
   }
 
   async loadPcmSessionLazy(
@@ -412,7 +414,11 @@ export class TauriBridge implements PlatformBridge {
 
   async loadWavSession(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
     await this.ensureInit();
-    return invoke<AudioAnalysisSummary>('load_wav_session', packBinaryFrame({ offset }, bytes));
+    const raw = await invoke<ArrayBuffer | Uint8Array>(
+      'load_wav_session',
+      packBinaryFrame({ offset }, bytes)
+    );
+    return unpackAudioAnalysisSummaryLe(toUint8View(raw));
   }
 
   async loadWavSessionLazy(bytes: Uint8Array, offset: number): Promise<AudioAnalysisSummary> {
@@ -423,7 +429,8 @@ export class TauriBridge implements PlatformBridge {
   async loadWavFileSession(path: string, offset: number): Promise<AudioAnalysisSummary | null> {
     if (!hasTauriInternals()) return null;
     await this.ensureInit();
-    return invoke<AudioAnalysisSummary>('load_wav_file_session', { path, offset });
+    const raw = await invoke<ArrayBuffer | Uint8Array>('load_wav_file_session', { path, offset });
+    return unpackAudioAnalysisSummaryLe(toUint8View(raw));
   }
 
   async loadWavFileSessionLazy(path: string, offset: number): Promise<AudioAnalysisSummary | null> {
@@ -434,7 +441,8 @@ export class TauriBridge implements PlatformBridge {
 
   async computeSessionAcoustics(sessionId: number): Promise<AudioAnalysisSummary> {
     await this.ensureInit();
-    return invoke<AudioAnalysisSummary>('compute_session_acoustics', { sessionId });
+    const raw = await invoke<ArrayBuffer | Uint8Array>('compute_session_acoustics', { sessionId });
+    return unpackAudioAnalysisSummaryLe(toUint8View(raw));
   }
 
   async removeAudioSession(sessionId: number): Promise<void> {

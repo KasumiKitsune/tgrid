@@ -73,6 +73,7 @@ registerHooks({
   }
 });
 
+const packedMod = await import('../src/bridge/packedAudioAnalysis.ts');
 const webBridgeMod = hasBuiltWasm ? await import('../src/bridge/WebWasmBridge.ts') : null;
 const executorMod = hasBuiltWasm ? await import('../src/bridge/wasmExecutor.ts') : null;
 const wasmMod = hasBuiltWasm ? await import('../src/wasm-pkg/tg_wasm.js') : null;
@@ -91,7 +92,8 @@ const legacyExecutorMod = hasPackedWasm
   : null;
 
 const WebWasmBridge = webBridgeMod?.WebWasmBridge ?? null;
-const unpackAudioAnalysisSummaryLe = webBridgeMod?.unpackAudioAnalysisSummaryLe ?? null;
+const unpackAudioAnalysisSummaryLe =
+  webBridgeMod?.unpackAudioAnalysisSummaryLe ?? packedMod.unpackAudioAnalysisSummaryLe;
 const executeWasmRpc = executorMod?.executeWasmRpc ?? null;
 const executeLegacyWasmRpc = legacyExecutorMod?.executeWasmRpc ?? null;
 
@@ -382,3 +384,104 @@ test(
     assertSummariesEqual(unaligned, expected);
   }
 );
+
+test('packedAudioAnalysis standalone decoder handles unvoiced pitch, variable formants, unaligned slices, and invalid frames without WASM', () => {
+  if (webBridgeMod) {
+    assert.equal(webBridgeMod.unpackAudioAnalysisSummaryLe, packedMod.unpackAudioAnalysisSummaryLe);
+  }
+
+  const headerBytes = 80;
+  const pitchLen = 2;
+  const formantLen = 4;
+  const intensityLen = 2;
+  const totalBytes = headerBytes + pitchLen * 16 + formantLen * 32 + intensityLen * 16;
+  const buf = new ArrayBuffer(totalBytes);
+  const dv = new DataView(buf);
+  dv.setUint32(0, 0x53414754, true); // "TGAS"
+  dv.setUint32(4, 1, true);
+  dv.setUint32(8, 42, true);
+  dv.setUint32(12, 16000, true);
+  dv.setUint32(16, 32000, true);
+  dv.setUint32(20, 0, true);
+  dv.setFloat64(24, 2.0, true);
+  dv.setFloat64(32, 0.5, true);
+  dv.setFloat32(40, 0.75, true);
+  dv.setUint32(44, pitchLen, true);
+  dv.setFloat64(48, -3.25, true);
+  dv.setFloat64(56, 75, true);
+  dv.setFloat64(64, 500, true);
+  dv.setUint32(72, formantLen, true);
+  dv.setUint32(76, intensityLen, true);
+
+  let pos = headerBytes;
+  // Pitch: unvoiced (NaN -> null) and voiced
+  dv.setFloat64(pos, 0.51, true);
+  dv.setFloat64(pos + 8, Number.NaN, true);
+  pos += 16;
+  dv.setFloat64(pos, 0.52, true);
+  dv.setFloat64(pos + 8, 210.5, true);
+  pos += 16;
+
+  // Formants: 0, 1, 2, 3 frequencies
+  const formantFixtures = [
+    [0.51, Number.NaN, Number.NaN, Number.NaN],
+    [0.52, 510, Number.NaN, Number.NaN],
+    [0.53, 520, 1520, Number.NaN],
+    [0.54, 530, 1530, 2530]
+  ];
+  for (const [t, f1, f2, f3] of formantFixtures) {
+    dv.setFloat64(pos, t, true);
+    dv.setFloat64(pos + 8, f1, true);
+    dv.setFloat64(pos + 16, f2, true);
+    dv.setFloat64(pos + 24, f3, true);
+    pos += 32;
+  }
+
+  // Intensity
+  dv.setFloat64(pos, 0.51, true);
+  dv.setFloat64(pos + 8, 40.5, true);
+  pos += 16;
+  dv.setFloat64(pos, 0.52, true);
+  dv.setFloat64(pos + 8, 72.25, true);
+
+  const packed = new Uint8Array(buf);
+  const decoded = packedMod.unpackAudioAnalysisSummaryLe(packed);
+  assert.equal(decoded.sessionId, 42);
+  assert.equal(decoded.sampleRate, 16000);
+  assert.equal(decoded.sampleCount, 32000);
+  assert.equal(decoded.duration, 2.0);
+  assert.equal(decoded.offset, 0.5);
+  assert.equal(Math.fround(decoded.peakAmplitude), Math.fround(0.75));
+  assert.equal(decoded.specMaxDb, -3.25);
+  assert.equal(decoded.f0Floor, 75);
+  assert.equal(decoded.f0Ceil, 500);
+  assert.deepEqual(decoded.pitchTrack, [
+    { t: 0.51, f0: null },
+    { t: 0.52, f0: 210.5 }
+  ]);
+  assert.deepEqual(decoded.formantTrack, [
+    { t: 0.51, freqs: [] },
+    { t: 0.52, freqs: [510] },
+    { t: 0.53, freqs: [520, 1520] },
+    { t: 0.54, freqs: [530, 1530, 2530] }
+  ]);
+  assert.deepEqual(decoded.intensityTrack, [
+    { t: 0.51, db: 40.5 },
+    { t: 0.52, db: 72.25 }
+  ]);
+
+  // Unaligned byteOffset (offset = 3)
+  const padded = new Uint8Array(packed.byteLength + 3);
+  padded.set(packed, 3);
+  assert.deepEqual(packedMod.unpackAudioAnalysisSummaryLe(padded.subarray(3)), decoded);
+
+  // Truncated header & payload
+  assert.throws(
+    () => packedMod.unpackAudioAnalysisSummaryLe(packed.subarray(0, 16)),
+    /Truncated packed audio analysis header/
+  );
+  assert.throws(
+    () => packedMod.unpackAudioAnalysisSummaryLe(packed.subarray(0, packed.byteLength - 8)),
+    /Truncated packed audio analysis payload/
+  );
+});
