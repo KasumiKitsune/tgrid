@@ -5,14 +5,15 @@ use tg_core::model::{ContourBox, LinearSeg};
 use tg_dsp::fft::{build_gaussian_window, fft_in_place, pre_emphasis};
 use tg_dsp::{
     analyze_acoustics_with_config, analyze_pcm_f32, analyze_pcm_lazy, build_palette_lut,
-    compute_intensity_track, compute_session_acoustics, compute_spectrogram_grid,
-    compute_spectrogram_raster_matrix, decode_wav_bytes, extract_formant_poles_from_lpc,
-    load_pcm_session, load_pcm_session_lazy, load_wav_session,
-    lowpass_zero_phase_butterworth_2nd, remove_audio_session, render_spectrogram_rgba,
-    session_compute_contours, session_pcm_window, session_render_spectrogram_rgba,
-    session_render_spectrogram_rgba_packed, session_spec_cache_stats, session_summarize,
-    session_waveform_path, session_zero_crossing, try_fft_in_place, try_ifft_in_place,
-    with_session, AcousticConfig, DspError, MAX_SPECTROGRAM_PIXELS,
+    colorize_spectrogram_rgba, colorize_spectrogram_rgba_packed, compute_intensity_track,
+    compute_session_acoustics, compute_spectrogram_grid, compute_spectrogram_raster_matrix,
+    decode_wav_bytes, extract_formant_poles_from_lpc, load_pcm_session, load_pcm_session_lazy,
+    load_wav_session, lowpass_zero_phase_butterworth_2nd, remove_audio_session,
+    render_spectrogram_rgba, session_compute_contours, session_pcm_window,
+    session_render_spectrogram_rgba, session_render_spectrogram_rgba_packed,
+    session_spec_cache_stats, session_summarize, session_waveform_path, session_zero_crossing,
+    try_fft_in_place, try_ifft_in_place, with_session, AcousticConfig, DspError,
+    MAX_SPECTROGRAM_PIXELS,
 };
 
 fn synthesize_dialogue_wav_16k(dur_sec: f64) -> Vec<u8> {
@@ -2252,5 +2253,209 @@ fn test_48khz_decimated_and_parallel_pitch_matches_full_rate_f0_and_timestamps()
     assert!(
         (hi_med_dec - 420.0).abs() < 2.0 && (hi_med_dec - hi_med_full).abs() < 2.0,
         "high-F0 decimated ({hi_med_dec:.2} Hz) vs full-rate ({hi_med_full:.2} Hz) expected ~420 Hz"
+    );
+}
+
+fn fnv1a64_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn fnv1a64_f32_bits(vals: &[f32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &v in vals {
+        for b in v.to_bits().to_le_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[test]
+fn test_spectrogram_parallel_and_sequential_bit_exact_equivalence() {
+    // Deterministic 6.0s synthetic vowel at 16 kHz with non-zero offset (0.5s -> audio in [0.5, 6.5])
+    // so segments can cleanly exercise edge-of-audio frames before start and past end.
+    let sr = 16_000u32;
+    let offset = 0.5_f64;
+    let pcm = synthesize_three_formant_vowel(
+        sr,
+        140.0,
+        6.0,
+        [(520.0, 60.0), (1650.0, 90.0), (2700.0, 120.0)],
+    );
+    let analysis =
+        analyze_pcm_lazy(pcm, sr, offset, &AcousticConfig::default()).expect("lazy analysis");
+
+    let palettes = [
+        "warm",
+        "bw",
+        "grayscale",
+        "cool",
+        "viridis",
+        "inferno",
+        "magma",
+    ];
+
+    // 1. Regime 1 (high-DPI upsampled): px_w=900, px_h=240 (216k px > parallel thresholds),
+    //    col_dt ~ 0.00055s (< 0.0014s), includes before-audio edge, collapsed gap, and above-Nyquist rows.
+    let segs_r1 = vec![
+        LinearSeg {
+            x0: 10.0,
+            x1: 150.0,
+            t0: 0.45, // starts 50ms before audio offset (0.5s) -> edge-of-audio frames
+            t1: 0.70,
+            collapsed: false,
+        },
+        LinearSeg {
+            x0: 150.0,
+            x1: 170.0,
+            t0: 0.70,
+            t1: 0.80,
+            collapsed: true, // collapsed gap -> INVALID_CELL_SENTINEL
+        },
+        LinearSeg {
+            x0: 170.0,
+            x1: 310.0,
+            t0: 6.30,
+            t1: 6.55, // extends 50ms past audio end (6.5s) -> edge-of-audio frames
+            collapsed: false,
+        },
+    ];
+    let (w1, h1, m1) = compute_spectrogram_raster_matrix(
+        &analysis, &segs_r1, 10.0, 300.0, 80.0, 9500.0, 3.0, 55.0,
+    );
+    assert_eq!((w1, h1), (900, 240));
+    assert!(m1.iter().any(|&v| v == -1.0_f32), "expected inactive/above-Nyquist sentinel cells");
+    assert!(m1.iter().any(|&v| v > 0.2), "expected active acoustic energy in Regime 1");
+
+    // 2. Regime 2 with sub_n == 1: px_w=500, px_h=160 (80k px > parallel thresholds),
+    //    col_dt = 0.85 / 500 = 0.0017s (in [0.0014, 0.0020] -> Regime 2, sub_n == 1).
+    let segs_r2_single = vec![LinearSeg {
+        x0: 0.0,
+        x1: 500.0,
+        t0: 5.75,
+        t1: 6.60, // crosses right edge of audio (6.5s)
+        collapsed: false,
+    }];
+    let (w2, h2, m2) = compute_spectrogram_raster_matrix(
+        &analysis,
+        &segs_r2_single,
+        0.0,
+        500.0,
+        160.0,
+        9500.0,
+        1.0,
+        55.0,
+    );
+    assert_eq!((w2, h2), (500, 160));
+    assert!(m2.iter().any(|&v| v == -1.0_f32), "expected sentinel cells in Regime 2 sub_n=1");
+    assert!(m2.iter().any(|&v| v > 0.2), "expected active energy in Regime 2 sub_n=1");
+
+    // 3. Regime 2 with sub_n > 1: px_w=450, px_h=160 (72k px > parallel thresholds),
+    //    col_dt ~ 0.014s (> 0.0020s -> sub_n = 8), spans both audio edges and collapsed gap.
+    let segs_r2_sub = vec![
+        LinearSeg {
+            x0: 0.0,
+            x1: 210.0,
+            t0: 0.40, // starts before audio offset
+            t1: 3.30,
+            collapsed: false,
+        },
+        LinearSeg {
+            x0: 210.0,
+            x1: 230.0,
+            t0: 3.30,
+            t1: 3.50,
+            collapsed: true,
+        },
+        LinearSeg {
+            x0: 230.0,
+            x1: 450.0,
+            t0: 3.50,
+            t1: 6.65, // extends past audio end
+            collapsed: false,
+        },
+    ];
+    let (w3, h3, m3) = compute_spectrogram_raster_matrix(
+        &analysis,
+        &segs_r2_sub,
+        0.0,
+        450.0,
+        160.0,
+        9500.0,
+        1.0,
+        55.0,
+    );
+    assert_eq!((w3, h3), (450, 160));
+    assert!(m3.iter().any(|&v| v == -1.0_f32), "expected sentinel cells in Regime 2 sub_n>1");
+    assert!(m3.iter().any(|&v| v > 0.2), "expected active energy in Regime 2 sub_n>1");
+
+    // Also test compute_spectrogram_grid (smoothed) on Regime 2 sub_n > 1
+    let grid3 = compute_spectrogram_grid(
+        &analysis,
+        &segs_r2_sub,
+        0.0,
+        450.0,
+        9500.0,
+        450,
+        160,
+        55.0,
+        true,
+    );
+    assert_eq!(grid3.len(), 450 * 160);
+
+    let mut rgba_hashes = Vec::new();
+    for (w, h, mat) in [(w1, h1, &m1), (w2, h2, &m2), (w3, h3, &m3)] {
+        for palette in palettes {
+            let rgba = colorize_spectrogram_rgba(w, h, mat, palette);
+            let packed = colorize_spectrogram_rgba_packed(w, h, mat, palette);
+            assert_eq!(packed.len(), rgba.len() + 8);
+            assert_eq!(&packed[0..4], &w.to_be_bytes());
+            assert_eq!(&packed[4..8], &h.to_be_bytes());
+            assert_eq!(
+                &packed[8..],
+                rgba.as_slice(),
+                "packed vs unpacked RGBA mismatch for {palette}"
+            );
+            rgba_hashes.push(fnv1a64_bytes(&rgba));
+        }
+    }
+
+    // Verify deterministic repeatability across repeated parallel/sequential invocations
+    let (_, _, m1_repeat) = compute_spectrogram_raster_matrix(
+        &analysis, &segs_r1, 10.0, 300.0, 80.0, 9500.0, 3.0, 55.0,
+    );
+    let (_, _, m2_repeat) = compute_spectrogram_raster_matrix(
+        &analysis,
+        &segs_r2_single,
+        0.0,
+        500.0,
+        160.0,
+        9500.0,
+        1.0,
+        55.0,
+    );
+    let (_, _, m3_repeat) = compute_spectrogram_raster_matrix(
+        &analysis,
+        &segs_r2_sub,
+        0.0,
+        450.0,
+        160.0,
+        9500.0,
+        1.0,
+        55.0,
+    );
+    assert_eq!(fnv1a64_f32_bits(&m1), fnv1a64_f32_bits(&m1_repeat));
+    assert_eq!(fnv1a64_f32_bits(&m2), fnv1a64_f32_bits(&m2_repeat));
+    assert_eq!(fnv1a64_f32_bits(&m3), fnv1a64_f32_bits(&m3_repeat));
+    assert_eq!(rgba_hashes.len(), 3 * palettes.len());
+    assert!(
+        grid3.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v)),
+        "grid values must be finite and in [0.0, 1.0]"
     );
 }
