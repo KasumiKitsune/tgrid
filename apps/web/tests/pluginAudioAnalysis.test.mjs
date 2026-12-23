@@ -163,8 +163,37 @@ const STUB_MODULES = {
   `
 };
 
+const blobTextMap = new WeakMap();
+const blobUrlSources = new Map();
+const NativeBlob = globalThis.Blob;
+globalThis.Blob = class TestBlob extends NativeBlob {
+  constructor(parts = [], options) {
+    super(parts, options);
+    if (parts.length === 1 && typeof parts[0] === 'string') {
+      blobTextMap.set(this, parts[0]);
+    }
+  }
+};
+const origCreateObjectURL = URL.createObjectURL.bind(URL);
+const origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
+URL.createObjectURL = (obj) => {
+  const url = origCreateObjectURL(obj);
+  const text = obj && typeof obj === 'object' ? blobTextMap.get(obj) : undefined;
+  if (typeof text === 'string') {
+    blobUrlSources.set(url, text);
+  }
+  return url;
+};
+URL.revokeObjectURL = (url) => {
+  blobUrlSources.delete(url);
+  return origRevokeObjectURL(url);
+};
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('blob:')) {
+      return { url: specifier, shortCircuit: true };
+    }
     if (specifier.endsWith('/PlatformBridge') || specifier.endsWith('/PlatformBridge.ts')) {
       return { url: 'virtual:stub-platform-bridge', shortCircuit: true };
     }
@@ -197,6 +226,17 @@ registerHooks({
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
+    if (url.startsWith('blob:')) {
+      const source = blobUrlSources.get(url);
+      if (typeof source !== 'string') {
+        throw new Error(`Unable to resolve blob URL: ${url}`);
+      }
+      return {
+        format: 'module',
+        source,
+        shortCircuit: true
+      };
+    }
     if (url in STUB_MODULES) {
       return {
         format: 'module',
@@ -367,7 +407,11 @@ test('parseLocalPluginSingleJs and resolveLocalPluginTrustState recognize audio:
   const parsedV1 = await parseLocalPluginSingleJs(codeV1, 'recorder.js');
   assert.deepEqual(parsedV1.manifest.permissions, ['document:read', 'audio:read']);
 
-  const initialTrust = resolveLocalPluginTrustState(undefined, parsedV1.manifest);
+  const initialTrust = resolveLocalPluginTrustState(undefined, parsedV1.manifest, {
+    sourceCode: parsedV1.sourceCode,
+    cssText: parsedV1.cssText,
+    mode: 'import'
+  });
   assert.equal(initialTrust.trustState, 'pending-trust');
 
   const trustedExisting = {
@@ -379,9 +423,39 @@ test('parseLocalPluginSingleJs and resolveLocalPluginTrustState recognize audio:
     installedAt: 1000
   };
 
-  // Same permissions stay trusted
-  const sameRes = resolveLocalPluginTrustState(trustedExisting, parsedV1.manifest);
+  // Unmodified reload with same permissions stays trusted (including undefined vs '' cssText)
+  const sameRes = resolveLocalPluginTrustState(trustedExisting, parsedV1.manifest, {
+    sourceCode: parsedV1.sourceCode,
+    cssText: '',
+    mode: 'reload'
+  });
   assert.equal(sameRes.trustState, 'trusted');
+
+  // Fresh import on an existing trusted plugin ID must require re-trust even with identical code & permissions
+  const importCollision = resolveLocalPluginTrustState(trustedExisting, parsedV1.manifest, {
+    sourceCode: parsedV1.sourceCode,
+    cssText: parsedV1.cssText,
+    mode: 'import'
+  });
+  assert.equal(importCollision.trustState, 'pending-trust');
+  assert.deepEqual(importCollision.trustedPermissions, ['document:read', 'audio:read']);
+
+  // Reload with changed sourceCode or cssText must require re-trust while preserving trustedPermissions
+  const changedCodeReload = resolveLocalPluginTrustState(trustedExisting, parsedV1.manifest, {
+    sourceCode: `${codeV1}\n// modified`,
+    cssText: parsedV1.cssText,
+    mode: 'reload'
+  });
+  assert.equal(changedCodeReload.trustState, 'pending-trust');
+  assert.deepEqual(changedCodeReload.trustedPermissions, ['document:read', 'audio:read']);
+
+  const changedCssReload = resolveLocalPluginTrustState(trustedExisting, parsedV1.manifest, {
+    sourceCode: parsedV1.sourceCode,
+    cssText: '.plugin-root { color: red; }',
+    mode: 'reload'
+  });
+  assert.equal(changedCssReload.trustState, 'pending-trust');
+  assert.deepEqual(changedCssReload.trustedPermissions, ['document:read', 'audio:read']);
 
   // Escalating to audio:write must trigger pending-trust
   const codeWithAudioWrite = `
@@ -398,7 +472,11 @@ test('parseLocalPluginSingleJs and resolveLocalPluginTrustState recognize audio:
     'audio:read',
     'audio:write'
   ]);
-  const escalatedAudio = resolveLocalPluginTrustState(trustedExisting, parsedAudioWrite.manifest);
+  const escalatedAudio = resolveLocalPluginTrustState(trustedExisting, parsedAudioWrite.manifest, {
+    sourceCode: parsedAudioWrite.sourceCode,
+    cssText: parsedAudioWrite.cssText,
+    mode: 'reload'
+  });
   assert.equal(escalatedAudio.trustState, 'pending-trust');
   assert.deepEqual(escalatedAudio.trustedPermissions, ['document:read', 'audio:read']);
 
@@ -417,9 +495,127 @@ test('parseLocalPluginSingleJs and resolveLocalPluginTrustState recognize audio:
     'audio:read',
     'corpus:write'
   ]);
-  const escalatedCorpus = resolveLocalPluginTrustState(trustedExisting, parsedCorpusWrite.manifest);
+  const escalatedCorpus = resolveLocalPluginTrustState(trustedExisting, parsedCorpusWrite.manifest, {
+    sourceCode: parsedCorpusWrite.sourceCode,
+    cssText: parsedCorpusWrite.cssText,
+    mode: 'reload'
+  });
   assert.equal(escalatedCorpus.trustState, 'pending-trust');
   assert.deepEqual(escalatedCorpus.trustedPermissions, ['document:read', 'audio:read']);
+});
+
+test('local plugin trust-gate blocks colliding imports without running activate() while preserving unmodified reloads', async () => {
+  const pluginId = 'demo.local-plugin';
+  globalThis.__TGRID_TRUST_BYPASS_MARKER__ = null;
+  globalThis.__TGRID_LOCAL_LIFECYCLE__ = { activated: 0, deactivated: 0 };
+
+  const trustedV1Source = `
+export const manifest = {
+  id: 'demo.local-plugin',
+  name: 'Trusted Local Plugin',
+  version: '1.0.0',
+  permissions: ['document:read']
+};
+export default {
+  activate() {
+    globalThis.__TGRID_LOCAL_LIFECYCLE__.activated += 1;
+  },
+  deactivate() {
+    globalThis.__TGRID_LOCAL_LIFECYCLE__.deactivated += 1;
+  }
+};
+`;
+
+  const untrustedCollidingSource = `
+export const manifest = { id: 'demo.local-plugin', name: 'Untrusted', version: '1.0.1', permissions: [] };
+export default { activate() { globalThis.__TGRID_TRUST_BYPASS_MARKER__ = 'executed-without-trust-prompt'; } };
+`;
+
+  try {
+    // 1. Fresh import starts as pending-trust and does not activate
+    const firstImport = await usePluginStore.getState().importLocalPluginFromFiles([
+      new File([trustedV1Source], 'trusted-v1.js', { type: 'text/javascript' })
+    ]);
+    assert.equal(firstImport.ok, true);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'pending-trust');
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 0);
+
+    // 2. Explicitly trust & enable, and pin it to verify downgrade clears both enabledIds and pinnedIds
+    const trustRes = await usePluginStore.getState().trustAndEnableLocalPlugin(pluginId);
+    assert.equal(trustRes.ok, true);
+    usePluginStore.getState().togglePinPlugin(pluginId);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'trusted');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.enabled, true);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.activated, true);
+    assert.ok(usePluginStore.getState().enabledIds.includes(pluginId));
+    assert.ok(usePluginStore.getState().pinnedIds.includes(pluginId));
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 1);
+
+    // 3. Reloading identical source (with '' vs undefined cssText) stays trusted and re-activates cleanly
+    const identicalBundle = await parseLocalPluginSingleJs(trustedV1Source, 'trusted-v1.js');
+    const reloadSame = await usePluginStore.getState().reloadLocalPlugin(pluginId, {
+      ...identicalBundle,
+      cssText: ''
+    });
+    assert.equal(reloadSame.ok, true);
+    assert.equal(reloadSame.trustState, 'trusted');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'trusted');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.enabled, true);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.activated, true);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.deactivated, 1);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 2);
+
+    // 4. Colliding fresh import with changed code and empty permissions must downgrade to pending-trust
+    //    and MUST NOT execute activate()
+    const collidingImport = await usePluginStore.getState().importLocalPluginFromFiles([
+      new File([untrustedCollidingSource], 'untrusted-colliding.js', { type: 'text/javascript' })
+    ]);
+    assert.equal(collidingImport.ok, true);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'pending-trust');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.enabled, false);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.activated, false);
+    assert.equal(usePluginStore.getState().enabledIds.includes(pluginId), false);
+    assert.equal(usePluginStore.getState().pinnedIds.includes(pluginId), false);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.deactivated, 2);
+    assert.equal(globalThis.__TGRID_TRUST_BYPASS_MARKER__, null);
+
+    // 5. Re-import v1, trust & enable, then verify colliding import with IDENTICAL code also requires re-trust
+    await usePluginStore.getState().importLocalPluginFromFiles([
+      new File([trustedV1Source], 'trusted-v1.js', { type: 'text/javascript' })
+    ]);
+    const reTrust = await usePluginStore.getState().trustAndEnableLocalPlugin(pluginId);
+    assert.equal(reTrust.ok, true);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 3);
+
+    const identicalImportCollision = await usePluginStore.getState().importLocalPluginFromFiles([
+      new File([trustedV1Source], 'trusted-v1-copy.js', { type: 'text/javascript' })
+    ]);
+    assert.equal(identicalImportCollision.ok, true);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'pending-trust');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.enabled, false);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.activated, false);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.deactivated, 3);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 3);
+
+    // 6. Re-trust & enable, then reload with changed code and empty permissions -> must downgrade to pending-trust
+    const reTrust2 = await usePluginStore.getState().trustAndEnableLocalPlugin(pluginId);
+    assert.equal(reTrust2.ok, true);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.activated, 4);
+
+    const modifiedBundle = await parseLocalPluginSingleJs(untrustedCollidingSource, 'untrusted-colliding.js');
+    const reloadModified = await usePluginStore.getState().reloadLocalPlugin(pluginId, modifiedBundle);
+    assert.equal(reloadModified.ok, true);
+    assert.equal(reloadModified.trustState, 'pending-trust');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.trustState, 'pending-trust');
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.enabled, false);
+    assert.equal(usePluginStore.getState().plugins[pluginId]?.activated, false);
+    assert.equal(globalThis.__TGRID_LOCAL_LIFECYCLE__.deactivated, 4);
+    assert.equal(globalThis.__TGRID_TRUST_BYPASS_MARKER__, null);
+  } finally {
+    await usePluginStore.getState().uninstallLocalPlugin(pluginId);
+    delete globalThis.__TGRID_TRUST_BYPASS_MARKER__;
+    delete globalThis.__TGRID_LOCAL_LIFECYCLE__;
+  }
 });
 
 // ============================================================================

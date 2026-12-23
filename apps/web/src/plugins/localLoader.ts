@@ -804,15 +804,35 @@ export function hasExpandedPermissions(
   return nextPermissions.some((p) => !prevSet.has(p));
 }
 
+export type LocalPluginInstallMode = 'import' | 'reload';
+
+export interface ResolveLocalPluginTrustOptions {
+  sourceCode: string;
+  cssText?: string;
+  mode: LocalPluginInstallMode;
+}
+
 export function resolveLocalPluginTrustState(
   existing: LocalPluginRecord | undefined,
-  nextManifest: PluginManifest
+  nextManifest: PluginManifest,
+  options: ResolveLocalPluginTrustOptions
 ): { trustState: LocalPluginTrustState; trustedPermissions: PluginPermission[] } {
   if (!existing || existing.trustState !== 'trusted') {
     return { trustState: 'pending-trust', trustedPermissions: [] };
   }
   const granted = existing.trustedPermissions ?? existing.manifest.permissions;
-  if (hasExpandedPermissions(granted, nextManifest.permissions)) {
+  if (!options) {
+    return { trustState: 'pending-trust', trustedPermissions: [...granted] };
+  }
+  const isFreshImportCollision = options.mode === 'import';
+  const hasCodeChange = options.sourceCode !== existing.sourceCode;
+  const hasCssChange = (options.cssText ?? '') !== (existing.cssText ?? '');
+  if (
+    isFreshImportCollision ||
+    hasCodeChange ||
+    hasCssChange ||
+    hasExpandedPermissions(granted, nextManifest.permissions)
+  ) {
     return { trustState: 'pending-trust', trustedPermissions: [...granted] };
   }
   return { trustState: 'trusted', trustedPermissions: [...granted] };
