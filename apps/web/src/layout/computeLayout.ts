@@ -762,14 +762,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     if (direct !== undefined) return direct;
     return findNearestSpineIndex(spineT, t, TIME_EPS);
   };
-  const snapT = (t: number): number => {
-    const idx = snapIdx(t);
-    return idx !== undefined ? spineT[idx] : t;
-  };
 
   const spineUsage = new Array<number>(spineT.length).fill(0);
   const spineLinearUsage = new Array<number>(spineT.length).fill(0);
   const spineElasticUsage = new Array<number>(spineT.length).fill(0);
+  // Precompute snapped spine column indices once per raw interval and point (-1 = unsnapped)
+  const rawIvMinIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  const rawIvMaxIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  const rawPtIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
   for (let ti = 0; ti < tg.tiers.length; ti++) {
     if (!isTierVisible(ti)) continue;
     const tier = tg.tiers[ti];
@@ -784,17 +784,41 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (idx !== undefined) used.add(idx);
     }
     if (tier.kind === 'intervalTier') {
-      for (const iv of tier.intervals) {
+      const ivs = tier.intervals;
+      const minArr = new Int32Array(ivs.length);
+      const maxArr = new Int32Array(ivs.length);
+      for (let i = 0; i < ivs.length; i++) {
+        const iv = ivs[i];
         const aIdx = snapIdx(iv.xmin);
-        if (aIdx !== undefined) used.add(aIdx);
+        if (aIdx !== undefined) {
+          minArr[i] = aIdx;
+          used.add(aIdx);
+        } else {
+          minArr[i] = -1;
+        }
         const bIdx = snapIdx(iv.xmax);
-        if (bIdx !== undefined) used.add(bIdx);
+        if (bIdx !== undefined) {
+          maxArr[i] = bIdx;
+          used.add(bIdx);
+        } else {
+          maxArr[i] = -1;
+        }
       }
+      rawIvMinIdx[ti] = minArr;
+      rawIvMaxIdx[ti] = maxArr;
     } else {
-      for (const pt of tier.points) {
-        const pIdx = snapIdx(pt.number);
-        if (pIdx !== undefined) used.add(pIdx);
+      const pts = tier.points;
+      const pArr = new Int32Array(pts.length);
+      for (let i = 0; i < pts.length; i++) {
+        const pIdx = snapIdx(pts[i].number);
+        if (pIdx !== undefined) {
+          pArr[i] = pIdx;
+          used.add(pIdx);
+        } else {
+          pArr[i] = -1;
+        }
       }
+      rawPtIdx[ti] = pArr;
     }
     used.forEach((idx) => {
       spineUsage[idx]++;
@@ -839,13 +863,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     if (hasMixedTiers && tierScales[ti] === 'linear') continue;
     const tier = tg.tiers[ti];
     if (tier.kind !== 'textTier') continue;
-    for (const pt of tier.points) {
-      const t = pt.number;
+    const pArr = rawPtIdx[ti];
+    for (let pi = 0; pi < tier.points.length; pi++) {
+      const t = tier.points[pi].number;
       if (
         Number.isFinite(t) &&
         t >= globalMinT - TIME_EPS &&
         t <= globalMaxT + TIME_EPS &&
-        snapIdx(t) === undefined
+        (pArr ? pArr[pi] < 0 : snapIdx(t) === undefined)
       ) {
         globalIsoTimeSet.add(t);
       }
@@ -980,6 +1005,48 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     return { kind: 'textTier', finitePts };
   });
 
+  // Align precomputed snapped spine indices with sorted tierMeta arrays (-1 = unsnapped)
+  const tierNormalMinIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  const tierNormalMaxIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  const tierZeroIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  const tierPtIdx: Array<Int32Array | null> = new Array(tg.tiers.length).fill(null);
+  for (let ti = 0; ti < tg.tiers.length; ti++) {
+    if (!isTierVisible(ti)) continue;
+    const tm = tierMeta[ti];
+    if (tm.kind === 'intervalTier') {
+      const rMin = rawIvMinIdx[ti];
+      const rMax = rawIvMaxIdx[ti];
+      const nLen = tm.normalIvs.length;
+      const nMin = new Int32Array(nLen);
+      const nMax = new Int32Array(nLen);
+      for (let i = 0; i < nLen; i++) {
+        const iv = tm.normalIvs[i];
+        nMin[i] = rMin ? rMin[iv.origIdx] : (snapIdx(iv.xmin) ?? -1);
+        nMax[i] = rMax ? rMax[iv.origIdx] : (snapIdx(iv.xmax) ?? -1);
+      }
+      tierNormalMinIdx[ti] = nMin;
+      tierNormalMaxIdx[ti] = nMax;
+      const zLen = tm.zeroIvs.length;
+      const zArr = new Int32Array(zLen);
+      for (let i = 0; i < zLen; i++) {
+        const z = tm.zeroIvs[i];
+        zArr[i] = rMin ? rMin[z.origIdx] : (snapIdx(z.xmin) ?? -1);
+      }
+      tierZeroIdx[ti] = zArr;
+    } else {
+      const rPt = rawPtIdx[ti];
+      const pLen = tm.finitePts.length;
+      const pArr = new Int32Array(pLen);
+      for (let i = 0; i < pLen; i++) {
+        const pt = tm.finitePts[i];
+        pArr[i] = rPt ? rPt[pt.origIdx] : (snapIdx(pt.number) ?? -1);
+      }
+      tierPtIdx[ti] = pArr;
+    }
+  }
+  const vMinIdx = hasViewSlice ? (snapIdx(vMin) ?? -1) : -1;
+  const vMaxIdx = hasViewSlice ? (snapIdx(vMax) ?? -1) : -1;
+
   const numCols = Math.max(0, spineT.length - 1);
   const colCollapsed = new Array<boolean>(numCols).fill(false);
   const colIsCrossSliver = new Array<boolean>(numCols).fill(false);
@@ -1032,12 +1099,17 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const isElasticTier = tierScales[ti] === 'elastic';
       const tm = tierMeta[ti];
       if (tm.kind === 'intervalTier') {
-        for (const iv of tm.normalIvs) {
-          const sA = snapT(iv.xmin);
-          const sB = snapT(iv.xmax);
+        const nMin = tierNormalMinIdx[ti]!;
+        const nMax = tierNormalMaxIdx[ti]!;
+        for (let ii = 0; ii < tm.normalIvs.length; ii++) {
+          const iv = tm.normalIvs[ii];
+          const aIdx = nMin[ii];
+          const bIdx = nMax[ii];
+          const sA = aIdx >= 0 ? spineT[aIdx] : iv.xmin;
+          const sB = bIdx >= 0 ? spineT[bIdx] : iv.xmax;
           if (sB <= sA) continue;
-          const firstIdx = lowerBoundNum(spineT, sA);
-          const lastIdx = upperBoundNum(spineT, sB) - 1;
+          const firstIdx = aIdx >= 0 ? aIdx : lowerBoundNum(spineT, sA);
+          const lastIdx = bIdx >= 0 ? bIdx : upperBoundNum(spineT, sB) - 1;
           if (firstIdx < lastIdx) {
             const cStart = Math.max(0, firstIdx);
             const cEnd = Math.min(numCols, lastIdx);
@@ -1067,8 +1139,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         for (const ov of tm.overlaps) {
           markAnomalyRange(ov.xmin, ov.xmax);
         }
-        for (const z of tm.zeroIvs) {
-          const sZ = snapT(z.xmin);
+        const zIdxs = tierZeroIdx[ti]!;
+        for (let zi = 0; zi < tm.zeroIvs.length; zi++) {
+          const z = tm.zeroIvs[zi];
+          const zIdx = zIdxs[zi];
+          const sZ = zIdx >= 0 ? spineT[zIdx] : z.xmin;
           // Mark any column i with spineT[i] - 1e-12 <= sZ <= spineT[i+1] + 1e-12
           const firstC = Math.max(0, lowerBoundNum(spineT, sZ - 1e-12) - 1);
           const lastC = Math.min(numCols, upperBoundNum(spineT, sZ + 1e-12));
@@ -1079,8 +1154,11 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           }
         }
       } else {
-        for (const pt of tm.finitePts) {
-          const ptT = snapT(pt.number);
+        const pIdxs = tierPtIdx[ti]!;
+        for (let pi = 0; pi < tm.finitePts.length; pi++) {
+          if (pIdxs[pi] >= 0) continue;
+          const pt = tm.finitePts[pi];
+          const ptT = pt.number;
           const col = upperBoundNum(spineT, ptT) - 1;
           if (col >= 0 && col < numCols && ptT > spineT[col] && ptT < spineT[col + 1]) {
             colHasAnyVisibleText[col] = true;
@@ -1174,11 +1252,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (tierScales[ti] !== 'elastic') return;
       const tm = tierMeta[ti];
       if (tm.kind === 'intervalTier') {
-        for (const iv of tm.normalIvs) {
+        const nMin = tierNormalMinIdx[ti]!;
+        const nMax = tierNormalMaxIdx[ti]!;
+        for (let ii = 0; ii < tm.normalIvs.length; ii++) {
+          const iv = tm.normalIvs[ii];
           if (iv.text === '') continue;
-          const aIdx = snapIdx(Math.max(vMin, iv.xmin));
-          const bIdx = snapIdx(Math.min(vMax, iv.xmax));
-          if (aIdx === undefined || bIdx === undefined || bIdx <= aIdx) continue;
+          const aIdx = iv.xmin < vMin ? vMinIdx : nMin[ii];
+          const bIdx = iv.xmax > vMax ? vMaxIdx : nMax[ii];
+          if (aIdx < 0 || bIdx < 0 || bIdx <= aIdx) continue;
           let curSpanW = 0;
           let curFloorSpanW = 0;
           for (let c = aIdx; c < bIdx; c++) {
@@ -1221,39 +1302,73 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             }
           }
         }
-        for (const zIv of tm.zeroIvs) {
-          if (zIv.text === '') continue;
-          const zIdx = snapIdx(zIv.xmin);
-          if (zIdx === undefined) continue;
-          const zRich = layoutRichText(zIv.text, 120, ptFontMeasure, mode, effectiveRichOpts);
-          const halfNeed = Math.min(84, Math.ceil((zRich.width + 8) / 2) + 4);
-          const cL = zIdx - 1;
-          const cR = zIdx;
-          if (cL >= 0 && !colCollapsed[cL]) {
-            const hasLabeledLeft = tm.normalIvs.some(
-              (iv) => Math.abs(iv.xmax - zIv.xmin) <= TIME_EPS && iv.text !== ''
-            );
-            const targetL = hasLabeledLeft
-              ? dx[cL] + Math.min(36, Math.ceil(halfNeed * 0.65))
-              : Math.max(dx[cL], halfNeed);
-            const floorL = hasLabeledLeft
-              ? colFloor[cL] + Math.min(28, Math.ceil(halfNeed * 0.55))
-              : Math.max(colFloor[cL], Math.min(72, halfNeed));
-            dx[cL] = Math.max(dx[cL], targetL);
-            colFloor[cL] = Math.min(dx[cL], Math.max(colFloor[cL], floorL));
+        if (tm.zeroIvs.length > 0) {
+          let hasNonEmptyZero = false;
+          for (let zi = 0; zi < tm.zeroIvs.length; zi++) {
+            if (tm.zeroIvs[zi].text !== '') {
+              hasNonEmptyZero = true;
+              break;
+            }
           }
-          if (cR < numCols && !colCollapsed[cR]) {
-            const hasLabeledRight = tm.normalIvs.some(
-              (iv) => Math.abs(iv.xmin - zIv.xmin) <= TIME_EPS && iv.text !== ''
-            );
-            const targetR = hasLabeledRight
-              ? dx[cR] + Math.min(36, Math.ceil(halfNeed * 0.65))
-              : Math.max(dx[cR], halfNeed);
-            const floorR = hasLabeledRight
-              ? colFloor[cR] + Math.min(28, Math.ceil(halfNeed * 0.55))
-              : Math.max(colFloor[cR], Math.min(72, halfNeed));
-            dx[cR] = Math.max(dx[cR], targetR);
-            colFloor[cR] = Math.min(dx[cR], Math.max(colFloor[cR], floorR));
+          if (hasNonEmptyZero) {
+            // Build sorted xmin/xmax arrays of non-empty normalIvs in O(N) once per tier
+            // so each zero-length interval checks left/right neighbors in O(log N).
+            const labeledXmins: number[] = [];
+            const labeledXmaxs: number[] = [];
+            let xmaxSorted = true;
+            let prevXmax = -Infinity;
+            for (let ii = 0; ii < tm.normalIvs.length; ii++) {
+              const iv = tm.normalIvs[ii];
+              if (iv.text === '') continue;
+              labeledXmins.push(iv.xmin);
+              labeledXmaxs.push(iv.xmax);
+              if (iv.xmax < prevXmax) xmaxSorted = false;
+              prevXmax = iv.xmax;
+            }
+            if (!xmaxSorted) labeledXmaxs.sort((a, b) => a - b);
+
+            const hasWithinEps = (sortedArr: readonly number[], target: number): boolean => {
+              const n = sortedArr.length;
+              if (n === 0) return false;
+              const idx = lowerBoundNum(sortedArr, target);
+              if (idx < n && Math.abs(sortedArr[idx] - target) <= TIME_EPS) return true;
+              if (idx > 0 && Math.abs(sortedArr[idx - 1] - target) <= TIME_EPS) return true;
+              return false;
+            };
+
+            const zIdxs = tierZeroIdx[ti]!;
+            for (let zi = 0; zi < tm.zeroIvs.length; zi++) {
+              const zIv = tm.zeroIvs[zi];
+              if (zIv.text === '') continue;
+              const zIdx = zIdxs[zi];
+              if (zIdx < 0) continue;
+              const zRich = layoutRichText(zIv.text, 120, ptFontMeasure, mode, effectiveRichOpts);
+              const halfNeed = Math.min(84, Math.ceil((zRich.width + 8) / 2) + 4);
+              const cL = zIdx - 1;
+              const cR = zIdx;
+              if (cL >= 0 && !colCollapsed[cL]) {
+                const hasLabeledLeft = hasWithinEps(labeledXmaxs, zIv.xmin);
+                const targetL = hasLabeledLeft
+                  ? dx[cL] + Math.min(36, Math.ceil(halfNeed * 0.65))
+                  : Math.max(dx[cL], halfNeed);
+                const floorL = hasLabeledLeft
+                  ? colFloor[cL] + Math.min(28, Math.ceil(halfNeed * 0.55))
+                  : Math.max(colFloor[cL], Math.min(72, halfNeed));
+                dx[cL] = Math.max(dx[cL], targetL);
+                colFloor[cL] = Math.min(dx[cL], Math.max(colFloor[cL], floorL));
+              }
+              if (cR < numCols && !colCollapsed[cR]) {
+                const hasLabeledRight = hasWithinEps(labeledXmins, zIv.xmin);
+                const targetR = hasLabeledRight
+                  ? dx[cR] + Math.min(36, Math.ceil(halfNeed * 0.65))
+                  : Math.max(dx[cR], halfNeed);
+                const floorR = hasLabeledRight
+                  ? colFloor[cR] + Math.min(28, Math.ceil(halfNeed * 0.55))
+                  : Math.max(colFloor[cR], Math.min(72, halfNeed));
+                dx[cR] = Math.max(dx[cR], targetR);
+                colFloor[cR] = Math.min(dx[cR], Math.max(colFloor[cR], floorR));
+              }
+            }
           }
         }
       }
@@ -1402,11 +1517,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       if (!isTierVisible(ti)) continue;
       const tm = tierMeta[ti];
       if (tm.kind !== 'intervalTier') continue;
-      for (const iv of tm.normalIvs) {
+      const nMin = tierNormalMinIdx[ti]!;
+      const nMax = tierNormalMaxIdx[ti]!;
+      for (let ii = 0; ii < tm.normalIvs.length; ii++) {
+        const iv = tm.normalIvs[ii];
         if (iv.xmax <= vMin || iv.xmin >= vMax) continue;
-        const aIdx = iv.xmin < vMin ? 0 : snapIdx(Math.max(vMin, iv.xmin));
-        const bIdx = iv.xmax > vMax ? numCols : snapIdx(Math.min(vMax, iv.xmax));
-        if (aIdx !== undefined && bIdx !== undefined && bIdx - aIdx >= 2) {
+        const aIdx = iv.xmin < vMin ? 0 : nMin[ii];
+        const bIdx = iv.xmax > vMax ? numCols : nMax[ii];
+        if (aIdx >= 0 && bIdx >= 0 && bIdx - aIdx >= 2) {
           const ivW = prefW[bIdx] - prefW[aIdx];
           const spanRatio = ivW / Math.max(1, availWRest);
           if (iv.text === '') {
@@ -1427,18 +1545,21 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
             // right after its first 1-2 columns or right before its last 1-2 columns so a
             // new utterance never dangles 1-2 syllables at the end of a band.
             if (bIdx - aIdx >= 3) {
+              const denom = Math.max(1, ivW);
+              const baseW = prefW[aIdx];
+              const endW = prefW[bIdx];
               for (let k = aIdx + 1; k < bIdx; k++) {
-                const headCols = k - aIdx;
-                const tailCols = bIdx - k;
-                const headRatio = (prefW[k] - prefW[aIdx]) / Math.max(1, ivW);
-                const tailRatio = (prefW[bIdx] - prefW[k]) / Math.max(1, ivW);
-                if (
-                  headCols <= 2 ||
-                  tailCols <= 2 ||
-                  headRatio < 0.22 ||
-                  tailRatio < 0.22
-                ) {
-                  edgeOrphanPen[k] = Math.max(edgeOrphanPen[k], 68);
+                if (k - aIdx <= 2 || (prefW[k] - baseW) / denom < 0.22) {
+                  if (edgeOrphanPen[k] < 68) edgeOrphanPen[k] = 68;
+                } else {
+                  break;
+                }
+              }
+              for (let k = bIdx - 1; k > aIdx; k--) {
+                if (bIdx - k <= 2 || (endW - prefW[k]) / denom < 0.22) {
+                  if (edgeOrphanPen[k] < 68) edgeOrphanPen[k] = 68;
+                } else {
+                  break;
                 }
               }
             }
@@ -1561,12 +1682,14 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
 
   // Precompute per-tier interval prefix-max-xmax (for exact O(log I + K_band) band slicing even with overlaps),
   // O(1) collapsed-column prefix sum, and O(1) non-empty-onset lookup for band boundary point deferral.
-  const tierPrefixMaxXmax: Array<Float64Array | null> = tierMeta.map((tm) => {
-    if (tm.kind !== 'intervalTier' || tm.normalIvs.length === 0) return null;
+  const tierPrefixMaxXmax: Array<Float64Array | null> = tierMeta.map((tm, ti) => {
+    if (!isTierVisible(ti) || tm.kind !== 'intervalTier' || tm.normalIvs.length === 0) return null;
     const arr = new Float64Array(tm.normalIvs.length);
+    const nMax = tierNormalMaxIdx[ti]!;
     let mx = -Infinity;
     for (let i = 0; i < tm.normalIvs.length; i++) {
-      const sMax = snapT(tm.normalIvs[i].xmax);
+      const maxIdx = nMax[i];
+      const sMax = maxIdx >= 0 ? spineT[maxIdx] : tm.normalIvs[i].xmax;
       if (sMax > mx) mx = sMax;
       arr[i] = mx;
     }
@@ -1583,18 +1706,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
     if (!isTierVisible(ti)) continue;
     const tm = tierMeta[ti];
     if (tm.kind !== 'intervalTier') continue;
-    for (const iv of tm.normalIvs) {
-      if (iv.text === '') continue;
-      const idx = snapIdx(iv.xmin);
-      if (idx !== undefined && idx >= 0 && idx < spineHasNonEmptyOnset.length) {
+    const nMin = tierNormalMinIdx[ti]!;
+    for (let ii = 0; ii < tm.normalIvs.length; ii++) {
+      if (tm.normalIvs[ii].text === '') continue;
+      const idx = nMin[ii];
+      if (idx >= 0 && idx < spineHasNonEmptyOnset.length) {
         spineHasNonEmptyOnset[idx] = 1;
       }
     }
   }
-  const hasNonEmptyOnsetAt = (breakT: number): boolean => {
-    const idx = snapIdx(breakT);
-    return idx !== undefined && spineHasNonEmptyOnset[idx] === 1;
-  };
 
   let curY = PAD_TOP + captionHeight;
   let totalSvgW = 0;
@@ -2033,11 +2153,12 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         if (pts[mid].number < minT) pLo = mid + 1;
         else pHi = mid;
       }
+      const pIdxs = tierPtIdx[ti]!;
       const maxT = endT + TIME_EPS;
       for (let pi = pLo; pi < pts.length; pi++) {
         const t = pts[pi].number;
         if (t > maxT) break;
-        if ((bandIndex === 0 ? t >= minT : t > startT) && snapIdx(t) === undefined) {
+        if ((bandIndex === 0 ? t >= minT : t > startT) && pIdxs[pi] < 0) {
           isoTimeSet.add(t);
         }
       }
@@ -2094,10 +2215,9 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const tier = tg.tiers[ti];
       const tm = tierMeta[ti];
       const isTierLinear = tierScale === 'linear';
-      const xForT = (t: number) => {
+      const xForIdxOrT = (gi: number, t: number) => {
         if (isTierLinear) return linearXForTime(t);
-        const gi = snapIdx(t);
-        if (gi !== undefined && gi >= b.startIdx && gi <= b.endIdx) return xForGlobalIdx(gi);
+        if (gi >= b.startIdx && gi <= b.endIdx) return xForGlobalIdx(gi);
         return elasticXLocal(t);
       };
 
@@ -2106,6 +2226,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         const baseLaneH = Math.round(32 * fontScale);
         const laneMaxH = new Array<number>(tm.laneCount).fill(baseLaneH);
         const normalIvs = tm.normalIvs;
+        const nMin = tierNormalMinIdx[ti]!;
+        const nMax = tierNormalMaxIdx[ti]!;
         const pMax = tierPrefixMaxXmax[ti];
         // Binary search first interval whose prefix-max snapped xmax > startT (O(log I), exact even with overlaps)
         let ivStart = 0;
@@ -2123,13 +2245,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         for (let ii = ivStart; ii < normalIvs.length; ii++) {
           const iv = normalIvs[ii];
           if (iv.xmin > stopXmin) break;
-          const ivMinT = snapT(iv.xmin);
-          const ivMaxT = snapT(iv.xmax);
+          const aIdx = nMin[ii];
+          const bIdx = nMax[ii];
+          const ivMinT = aIdx >= 0 ? spineT[aIdx] : iv.xmin;
+          const ivMaxT = bIdx >= 0 ? spineT[bIdx] : iv.xmax;
           if (ivMaxT <= startT || ivMinT >= endT) continue;
           const clippedLeft = ivMinT < startT;
           const clippedRight = ivMaxT > endT;
-          const x0 = clippedLeft ? originX : xForT(iv.xmin);
-          const x1 = clippedRight ? originX + bandContentW : xForT(iv.xmax);
+          const x0 = clippedLeft ? originX : xForIdxOrT(aIdx, iv.xmin);
+          const x1 = clippedRight ? originX + bandContentW : xForIdxOrT(bIdx, iv.xmax);
           const w = Math.max(1.5, x1 - x0);
           const showText = !clippedLeft && iv.text !== '';
           const horizMargin = isTierLinear
@@ -2164,8 +2288,8 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           const segT1 = Math.min(ivMaxT, endT);
           const linW = Math.max(0, linearXForTime(segT1) - linearXForTime(segT0));
           // O(1) collapsed column check via prefix sum
-          const colA = Math.max(b.startIdx, lowerBoundNum(spineT, segT0));
-          const colB = Math.min(b.endIdx, upperBoundNum(spineT, segT1) - 1);
+          const colA = Math.max(b.startIdx, aIdx >= 0 ? aIdx : lowerBoundNum(spineT, segT0));
+          const colB = Math.min(b.endIdx, bIdx >= 0 ? bIdx : upperBoundNum(spineT, segT1) - 1);
           const hasCollapsedCol = colB > colA && prefCollapsed[colB] - prefCollapsed[colA] > 0;
           const stretchRatio = !isTierLinear && !hasCollapsedCol && linW > 0.5 ? w / linW : 1;
           const isStretched =
@@ -2187,6 +2311,7 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
 
         const visibleZeros: VisibleZero[] = [];
         if (tm.zeroIvs.length > 0) {
+          const zIdxs = tierZeroIdx[ti]!;
           let zLo = 0;
           let zHi = tm.zeroIvs.length;
           const minZt = startT - TIME_EPS;
@@ -2199,11 +2324,12 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
           for (let zi = zLo; zi < tm.zeroIvs.length; zi++) {
             const iv = tm.zeroIvs[zi];
             if (iv.xmin > maxZt) break;
-            const zt = snapT(iv.xmin);
+            const zIdx = zIdxs[zi];
+            const zt = zIdx >= 0 ? spineT[zIdx] : iv.xmin;
             if ((bandIndex === 0 ? zt >= startT : zt > startT) && zt <= endT) {
               visibleZeros.push({
                 iv,
-                x: xForT(iv.xmin),
+                x: xForIdxOrT(zIdx, iv.xmin),
                 rich:
                   iv.text !== ''
                     ? layoutRichText(iv.text, 120, ptFontMeasure, mode, effectiveRichOpts)
@@ -2246,13 +2372,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
       const bandLeft = originX;
       const bandRight = originX + bandContentW;
 
-      const includeStartBoundary = bandIndex === 0 || hasNonEmptyOnsetAt(startT);
+      const includeStartBoundary = bandIndex === 0 || spineHasNonEmptyOnset[b.startIdx] === 1;
       const hasNextBand = bandIndex < bands.length - 1;
-      const deferEndBoundary = hasNextBand && endT < tg.xmax && hasNonEmptyOnsetAt(endT);
+      const deferEndBoundary =
+        hasNextBand && endT < tg.xmax && spineHasNonEmptyOnset[b.endIdx] === 1;
 
       const maxFlagW = Math.min(184, Math.max(88, bandContentW));
       const visiblePts: VisiblePoint[] = [];
       if (tm.finitePts.length > 0) {
+        const pIdxs = tierPtIdx[ti]!;
         let pLo = 0;
         let pHi = tm.finitePts.length;
         const minPt = startT - TIME_EPS;
@@ -2265,14 +2393,15 @@ export function computeLayout(tg: TextGrid, options: ComputeLayoutOptions): Scor
         for (let pi = pLo; pi < tm.finitePts.length; pi++) {
           const pt = tm.finitePts[pi];
           if (pt.number > maxPt) break;
-          const pT = snapT(pt.number);
+          const pIdx = pIdxs[pi];
+          const pT = pIdx >= 0 ? spineT[pIdx] : pt.number;
           if (
             !(includeStartBoundary ? pT >= startT : pT > startT) ||
             !(deferEndBoundary ? pT < endT : pT <= endT)
           ) {
             continue;
           }
-          const x = isTierLinear ? linearXForTime(pt.number) : xForT(pt.number);
+          const x = isTierLinear ? linearXForTime(pt.number) : xForIdxOrT(pIdx, pt.number);
           const rich =
             pt.mark !== ''
               ? layoutRichText(pt.mark, Math.max(48, maxFlagW - 10), ptFontMeasure, mode, effectiveRichOpts)

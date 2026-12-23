@@ -29,8 +29,13 @@ let lastMeasureFont = '';
 const MEASURE_CACHE_MAX = 8192;
 const measureWidthCache = new Map<string, number>();
 const monoCharWidthCache = new Map<string, number>();
+interface LayoutRichCacheEntry {
+  layout: RichTextLayout;
+  used: boolean;
+}
+
 const LAYOUT_RICH_CACHE_MAX = 16384;
-const layoutRichTextCache = new Map<string, RichTextLayout>();
+const layoutRichTextCache = new Map<string, LayoutRichCacheEntry>();
 const fontIdMap = new Map<string, number>();
 let trigraphCacheVersion = 0;
 
@@ -115,6 +120,18 @@ export function formatPraatDouble(val: number): string {
   return String(val);
 }
 
+function isNegativeZeroFixed(fixed: string): boolean {
+  if (fixed.length < 2 || fixed.charCodeAt(0) !== 45 || fixed.charCodeAt(1) !== 48) {
+    return false;
+  }
+  if (fixed.length === 2) return true;
+  if (fixed.charCodeAt(2) !== 46 || fixed.length === 3) return false;
+  for (let i = 3; i < fixed.length; i++) {
+    if (fixed.charCodeAt(i) !== 48) return false;
+  }
+  return true;
+}
+
 export function formatDisplayTick(
   val: number,
   precisionMode = '3',
@@ -126,12 +143,25 @@ export function formatDisplayTick(
   const cleanVal = Object.is(val, -0) || Math.abs(val) < 1e-12 ? 0 : val;
   if (fixedDecimals) {
     const fixed = cleanVal.toFixed(digits);
-    return fixed === '-0' || /^-0\.0+$/.test(fixed) ? (0).toFixed(digits) : fixed;
+    return isNegativeZeroFixed(fixed) ? (0).toFixed(digits) : fixed;
   }
   if (cleanVal === 0) return '0';
   const fixed = cleanVal.toFixed(digits);
-  const stripped = fixed.replace(/(\.\d*?[1-9])0+$/, '$1').replace(/\.0+$/, '');
-  return stripped === '-0' ? '0' : stripped;
+  if (Math.abs(cleanVal) < 1e21) {
+    const dotIdx = fixed.indexOf('.');
+    if (dotIdx !== -1) {
+      let end = fixed.length;
+      while (end > dotIdx + 1 && fixed.charCodeAt(end - 1) === 48) {
+        end--;
+      }
+      if (end === dotIdx + 1) {
+        end = dotIdx;
+      }
+      const stripped = end === fixed.length ? fixed : fixed.slice(0, end);
+      return stripped === '-0' ? '0' : stripped;
+    }
+  }
+  return fixed === '-0' ? '0' : fixed;
 }
 
 export function buildDisplayTickStrings(
@@ -552,11 +582,10 @@ export function layoutRichText(
   const hasSlash = str.indexOf('\\') !== -1;
   const widthKey = !maxWidth || maxWidth <= 0 ? 0 : Math.round(maxWidth * 4);
   const cacheKey = `${str}\0${widthKey}\0${fontId}\0${mode}\0${hideMeta ? 1 : 0}\0${trigraphMode ?? ''}\0${fontScale}\0${optFontFamId}\0${hasSlash ? trigraphCacheVersion : 0}`;
-  const cachedLayout = layoutRichTextCache.get(cacheKey);
-  if (cachedLayout) {
-    layoutRichTextCache.delete(cacheKey);
-    layoutRichTextCache.set(cacheKey, cachedLayout);
-    return cachedLayout;
+  const cachedEntry = layoutRichTextCache.get(cacheKey);
+  if (cachedEntry !== undefined) {
+    if (!cachedEntry.used) cachedEntry.used = true;
+    return cachedEntry.layout;
   }
   const decoded = decodeTrigraphGlossSync(str);
   const cleanDecoded = decoded ? stripInvalidXmlChars(decoded) : null;
@@ -796,11 +825,26 @@ export function layoutRichText(
   if (layoutRichTextCache.size >= LAYOUT_RICH_CACHE_MAX) {
     const evictTarget = LAYOUT_RICH_CACHE_MAX >>> 3;
     let removed = 0;
-    for (const k of layoutRichTextCache.keys()) {
+    let scanned = 0;
+    const maxScan = layoutRichTextCache.size;
+    for (const [k, entry] of layoutRichTextCache) {
+      if (scanned++ >= maxScan) break;
+      if (entry.used) {
+        entry.used = false;
+        layoutRichTextCache.delete(k);
+        layoutRichTextCache.set(k, entry);
+        continue;
+      }
       layoutRichTextCache.delete(k);
       if (++removed >= evictTarget) break;
     }
+    if (removed < evictTarget) {
+      for (const k of layoutRichTextCache.keys()) {
+        layoutRichTextCache.delete(k);
+        if (++removed >= evictTarget) break;
+      }
+    }
   }
-  layoutRichTextCache.set(cacheKey, result);
+  layoutRichTextCache.set(cacheKey, { layout: result, used: false });
   return result;
 }
