@@ -602,7 +602,7 @@ enum LayerWeightsRef<'a> {
 // =========================================================================
 
 #[allow(clippy::too_many_arguments)]
-fn run_pointwise_1d_v3(
+fn run_pointwise_1d_v3_serial(
     inp: &[f32],
     out: &mut [f32],
     t_len: usize,
@@ -613,44 +613,45 @@ fn run_pointwise_1d_v3(
     biases: &[f32],
     act_kind: u8,
 ) {
+    const T_MACRO: usize = 256;
     let t8 = t_len & !7;
     match weights {
         LayerWeightsRef::Int8(w_i8) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..c_out {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_i8_tiled(inp, t0, c_in, w_row);
-                    let sc = scales[o];
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(t0 + b) * c_out + o] = apply_act_v3(accs[b] * sc + bi, act_kind);
-                    }
-                }
-                t0 += 8;
-            }
-            for t in t8..t_len {
-                let x = &inp[t * c_in..(t + 1) * c_in];
-                let y = &mut out[t * c_out..(t + 1) * c_out];
-                for o in 0..c_out {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row);
-                    y[o] = apply_act_v3(acc * scales[o] + biases[o], act_kind);
-                }
-            }
+            crate::fft_pow2::gemm_i8_ws_f32(
+                inp,
+                out,
+                t_len,
+                c_in,
+                c_out,
+                w_i8,
+                scales,
+                biases,
+                &|v| apply_act_v3(v, act_kind),
+            );
         }
         LayerWeightsRef::Fp32(w_f32) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..c_out {
-                    let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_f32_tiled(inp, t0, c_in, w_row);
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(t0 + b) * c_out + o] = apply_act_v3(accs[b] + bi, act_kind);
+            let oc_blk = (12_288 / (c_in.max(1) * 4)).clamp(8, 32);
+            let mut tb = 0usize;
+            while tb < t8 {
+                let tb_end = (tb + T_MACRO).min(t8);
+                let mut ob = 0usize;
+                while ob < c_out {
+                    let ob_end = (ob + oc_blk).min(c_out);
+                    let mut t0 = tb;
+                    while t0 < tb_end {
+                        for o in ob..ob_end {
+                            let w_row = &w_f32[o * c_in..(o + 1) * c_in];
+                            let accs = dot8_f32_f32_tiled(inp, t0, c_in, w_row);
+                            let bi = biases[o];
+                            for b in 0..8 {
+                                out[(t0 + b) * c_out + o] = apply_act_v3(accs[b] + bi, act_kind);
+                            }
+                        }
+                        t0 += 8;
                     }
+                    ob = ob_end;
                 }
-                t0 += 8;
+                tb = tb_end;
             }
             for t in t8..t_len {
                 let x = &inp[t * c_in..(t + 1) * c_in];
@@ -665,8 +666,72 @@ fn run_pointwise_1d_v3(
     }
 }
 
+#[allow(clippy::too_many_arguments, unused_variables)]
+fn run_pointwise_1d_v3(
+    inp: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    weights: LayerWeightsRef<'_>,
+    scales: &[f32],
+    biases: &[f32],
+    act_kind: u8,
+    worker_budget: usize,
+) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let work = t_len.saturating_mul(c_in).saturating_mul(c_out);
+        if worker_budget >= 2 && t_len >= 64 && work >= 1_000_000 {
+            let frames_per_worker = ((t_len.div_ceil(worker_budget) + 7) & !7).max(64);
+            let out_chunk_elems = frames_per_worker * c_out;
+            std::thread::scope(|s| {
+                let mut chunks = out.chunks_mut(out_chunk_elems).enumerate();
+                let first = chunks.next();
+                for (idx, out_chunk) in chunks {
+                    let t_start = idx * frames_per_worker;
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let inp_chunk = &inp[t_start * c_in..(t_start + chunk_frames) * c_in];
+                    s.spawn(move || {
+                        run_pointwise_1d_v3_serial(
+                            inp_chunk,
+                            out_chunk,
+                            chunk_frames,
+                            c_in,
+                            c_out,
+                            weights,
+                            scales,
+                            biases,
+                            act_kind,
+                        );
+                    });
+                }
+                if let Some((_, out_chunk)) = first {
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let inp_chunk = &inp[..chunk_frames * c_in];
+                    run_pointwise_1d_v3_serial(
+                        inp_chunk,
+                        out_chunk,
+                        chunk_frames,
+                        c_in,
+                        c_out,
+                        weights,
+                        scales,
+                        biases,
+                        act_kind,
+                    );
+                }
+            });
+            return;
+        }
+    }
+    run_pointwise_1d_v3_serial(
+        inp, out, t_len, c_in, c_out, weights, scales, biases, act_kind,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_concat_skip_pw_v3(
+fn run_concat_skip_pw_v3_serial(
     inp_a: &[f32],
     inp_b: &[f32],
     out: &mut [f32],
@@ -679,24 +744,36 @@ fn run_concat_skip_pw_v3(
     biases: &[f32],
     act_kind: u8,
 ) {
+    const T_MACRO: usize = 256;
     let c_in = c_a + c_b;
     let t8 = t_len & !7;
     match weights {
         LayerWeightsRef::Int8(w_i8) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..c_out {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let acc_a = dot8_f32_i8_tiled(inp_a, t0, c_a, &w_row[..c_a]);
-                    let acc_b = dot8_f32_i8_tiled(inp_b, t0, c_b, &w_row[c_a..]);
-                    let sc = scales[o];
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(t0 + b) * c_out + o] =
-                            apply_act_v3((acc_a[b] + acc_b[b]) * sc + bi, act_kind);
+            let oc_blk = (12_288 / c_in.max(1)).clamp(16, 64);
+            let mut tb = 0usize;
+            while tb < t8 {
+                let tb_end = (tb + T_MACRO).min(t8);
+                let mut ob = 0usize;
+                while ob < c_out {
+                    let ob_end = (ob + oc_blk).min(c_out);
+                    let mut t0 = tb;
+                    while t0 < tb_end {
+                        for o in ob..ob_end {
+                            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+                            let acc_a = dot8_f32_i8_tiled(inp_a, t0, c_a, &w_row[..c_a]);
+                            let acc_b = dot8_f32_i8_tiled(inp_b, t0, c_b, &w_row[c_a..]);
+                            let sc = scales[o];
+                            let bi = biases[o];
+                            for b in 0..8 {
+                                out[(t0 + b) * c_out + o] =
+                                    apply_act_v3((acc_a[b] + acc_b[b]) * sc + bi, act_kind);
+                            }
+                        }
+                        t0 += 8;
                     }
+                    ob = ob_end;
                 }
-                t0 += 8;
+                tb = tb_end;
             }
             for t in t8..t_len {
                 let xa = &inp_a[t * c_a..(t + 1) * c_a];
@@ -711,19 +788,30 @@ fn run_concat_skip_pw_v3(
             }
         }
         LayerWeightsRef::Fp32(w_f32) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..c_out {
-                    let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-                    let acc_a = dot8_f32_f32_tiled(inp_a, t0, c_a, &w_row[..c_a]);
-                    let acc_b = dot8_f32_f32_tiled(inp_b, t0, c_b, &w_row[c_a..]);
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(t0 + b) * c_out + o] =
-                            apply_act_v3(acc_a[b] + acc_b[b] + bi, act_kind);
+            let oc_blk = (12_288 / (c_in.max(1) * 4)).clamp(8, 32);
+            let mut tb = 0usize;
+            while tb < t8 {
+                let tb_end = (tb + T_MACRO).min(t8);
+                let mut ob = 0usize;
+                while ob < c_out {
+                    let ob_end = (ob + oc_blk).min(c_out);
+                    let mut t0 = tb;
+                    while t0 < tb_end {
+                        for o in ob..ob_end {
+                            let w_row = &w_f32[o * c_in..(o + 1) * c_in];
+                            let acc_a = dot8_f32_f32_tiled(inp_a, t0, c_a, &w_row[..c_a]);
+                            let acc_b = dot8_f32_f32_tiled(inp_b, t0, c_b, &w_row[c_a..]);
+                            let bi = biases[o];
+                            for b in 0..8 {
+                                out[(t0 + b) * c_out + o] =
+                                    apply_act_v3(acc_a[b] + acc_b[b] + bi, act_kind);
+                            }
+                        }
+                        t0 += 8;
                     }
+                    ob = ob_end;
                 }
-                t0 += 8;
+                tb = tb_end;
             }
             for t in t8..t_len {
                 let xa = &inp_a[t * c_a..(t + 1) * c_a];
@@ -738,6 +826,79 @@ fn run_concat_skip_pw_v3(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments, unused_variables)]
+fn run_concat_skip_pw_v3(
+    inp_a: &[f32],
+    inp_b: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_a: usize,
+    c_b: usize,
+    c_out: usize,
+    weights: LayerWeightsRef<'_>,
+    scales: &[f32],
+    biases: &[f32],
+    act_kind: u8,
+    worker_budget: usize,
+) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let c_in = c_a + c_b;
+        let work = t_len.saturating_mul(c_in).saturating_mul(c_out);
+        if worker_budget >= 2 && t_len >= 64 && work >= 1_000_000 {
+            let frames_per_worker = ((t_len.div_ceil(worker_budget) + 7) & !7).max(64);
+            let out_chunk_elems = frames_per_worker * c_out;
+            std::thread::scope(|s| {
+                let mut chunks = out.chunks_mut(out_chunk_elems).enumerate();
+                let first = chunks.next();
+                for (idx, out_chunk) in chunks {
+                    let t_start = idx * frames_per_worker;
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let a_chunk = &inp_a[t_start * c_a..(t_start + chunk_frames) * c_a];
+                    let b_chunk = &inp_b[t_start * c_b..(t_start + chunk_frames) * c_b];
+                    s.spawn(move || {
+                        run_concat_skip_pw_v3_serial(
+                            a_chunk,
+                            b_chunk,
+                            out_chunk,
+                            chunk_frames,
+                            c_a,
+                            c_b,
+                            c_out,
+                            weights,
+                            scales,
+                            biases,
+                            act_kind,
+                        );
+                    });
+                }
+                if let Some((_, out_chunk)) = first {
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let a_chunk = &inp_a[..chunk_frames * c_a];
+                    let b_chunk = &inp_b[..chunk_frames * c_b];
+                    run_concat_skip_pw_v3_serial(
+                        a_chunk,
+                        b_chunk,
+                        out_chunk,
+                        chunk_frames,
+                        c_a,
+                        c_b,
+                        c_out,
+                        weights,
+                        scales,
+                        biases,
+                        act_kind,
+                    );
+                }
+            });
+            return;
+        }
+    }
+    run_concat_skip_pw_v3_serial(
+        inp_a, inp_b, out, t_len, c_a, c_b, c_out, weights, scales, biases, act_kind,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,9 +931,7 @@ fn run_depthwise_1d_v3(
                         .clamp(0, last_t) as usize;
                     let x = &inp[src_t * c..(src_t + 1) * c];
                     let w_tap = &w_i8[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        acc[ch] += x[ch] * (w_tap[ch] as f32);
-                    }
+                    crate::fft_pow2::fma_slice_f32_i8_simd(acc, x, w_tap);
                 }
                 let y = &mut out[m * c..(m + 1) * c];
                 for ch in 0..c {
@@ -789,9 +948,7 @@ fn run_depthwise_1d_v3(
                         .clamp(0, last_t) as usize;
                     let x = &inp[src_t * c..(src_t + 1) * c];
                     let w_tap = &w_f32[k * c..(k + 1) * c];
-                    for ch in 0..c {
-                        acc[ch] += x[ch] * w_tap[ch];
-                    }
+                    crate::fft_pow2::fma_slice_f32_simd(acc, x, w_tap);
                 }
                 let y = &mut out[m * c..(m + 1) * c];
                 for ch in 0..c {
@@ -802,14 +959,15 @@ fn run_depthwise_1d_v3(
     }
 }
 
-/// Full Conv1d with replicate boundary padding and T-tiled `B = 8` patch GEMM.
-/// Weight layout: `[out_c, kernel, in_c]` row-major.
+/// Serial weight-stationary Conv1d over output frame range `[m_start..m_end]` writing into
+/// `out[0..(m_end - m_start) * c_out]`.
 #[allow(clippy::too_many_arguments)]
-fn run_conv_1d_v3(
+fn run_conv_1d_v3_range(
     inp: &[f32],
     out: &mut [f32],
     t_in: usize,
-    t_out: usize,
+    m_start: usize,
+    m_end: usize,
     c_in: usize,
     c_out: usize,
     kernel: usize,
@@ -821,18 +979,22 @@ fn run_conv_1d_v3(
     act_kind: u8,
     patch_buf: &mut Vec<f32>,
 ) {
+    const T_BLK: usize = 32;
     let half = (kernel / 2) * dilation;
     let last_t = (t_in - 1) as isize;
     let kc = kernel * c_in;
-    if patch_buf.len() < 8 * kc {
-        patch_buf.resize(8 * kc, 0.0);
+    let n_out = m_end - m_start;
+    let need_patch = T_BLK * kc;
+    if patch_buf.len() < need_patch {
+        patch_buf.resize(need_patch, 0.0);
     }
 
-    let t8 = t_out & !7;
-    let mut m0 = 0usize;
-    while m0 < t8 {
-        for b in 0..8 {
-            let center = ((m0 + b) * stride) as isize;
+    let n8 = n_out & !7;
+    let mut blk_off = 0usize;
+    while blk_off < n8 {
+        let blk_frames = (n8 - blk_off).min(T_BLK);
+        for b in 0..blk_frames {
+            let center = ((m_start + blk_off + b) * stride) as isize;
             let p_dst = &mut patch_buf[b * kc..(b + 1) * kc];
             for k in 0..kernel {
                 let src_t = (center + ((k * dilation) as isize) - (half as isize))
@@ -843,40 +1005,53 @@ fn run_conv_1d_v3(
         }
         match weights {
             LayerWeightsRef::Int8(w_i8) => {
-                for o in 0..c_out {
-                    let w_row = &w_i8[o * kc..(o + 1) * kc];
-                    let accs = dot8_f32_i8_tiled(patch_buf, 0, kc, w_row);
-                    let sc = scales[o];
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(m0 + b) * c_out + o] = apply_act_v3(accs[b] * sc + bi, act_kind);
-                    }
-                }
+                crate::fft_pow2::gemm_i8_ws_f32(
+                    &patch_buf[..blk_frames * kc],
+                    &mut out[blk_off * c_out..(blk_off + blk_frames) * c_out],
+                    blk_frames,
+                    kc,
+                    c_out,
+                    w_i8,
+                    scales,
+                    biases,
+                    &|v| apply_act_v3(v, act_kind),
+                );
             }
             LayerWeightsRef::Fp32(w_f32) => {
-                for o in 0..c_out {
-                    let w_row = &w_f32[o * kc..(o + 1) * kc];
-                    let accs = dot8_f32_f32_tiled(patch_buf, 0, kc, w_row);
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(m0 + b) * c_out + o] = apply_act_v3(accs[b] + bi, act_kind);
+                let oc_blk = (12_288 / (kc.max(1) * 4)).clamp(4, 32);
+                let mut ob = 0usize;
+                while ob < c_out {
+                    let ob_end = (ob + oc_blk).min(c_out);
+                    let mut b0 = 0usize;
+                    while b0 < blk_frames {
+                        for o in ob..ob_end {
+                            let w_row = &w_f32[o * kc..(o + 1) * kc];
+                            let accs = dot8_f32_f32_tiled(patch_buf, b0, kc, w_row);
+                            let bi = biases[o];
+                            for b in 0..8 {
+                                out[(blk_off + b0 + b) * c_out + o] =
+                                    apply_act_v3(accs[b] + bi, act_kind);
+                            }
+                        }
+                        b0 += 8;
                     }
+                    ob = ob_end;
                 }
             }
         }
-        m0 += 8;
+        blk_off += blk_frames;
     }
 
     let patch = &mut patch_buf[..kc];
-    for m in t8..t_out {
-        let center = (m * stride) as isize;
+    for local_m in n8..n_out {
+        let center = ((m_start + local_m) * stride) as isize;
         for k in 0..kernel {
             let src_t = (center + ((k * dilation) as isize) - (half as isize)).clamp(0, last_t)
                 as usize;
             let x = &inp[src_t * c_in..(src_t + 1) * c_in];
             patch[k * c_in..(k + 1) * c_in].copy_from_slice(x);
         }
-        let y = &mut out[m * c_out..(m + 1) * c_out];
+        let y = &mut out[local_m * c_out..(local_m + 1) * c_out];
         match weights {
             LayerWeightsRef::Int8(w_i8) => {
                 for o in 0..c_out {
@@ -894,6 +1069,103 @@ fn run_conv_1d_v3(
             }
         }
     }
+}
+
+/// Full Conv1d with replicate boundary padding and weight-stationary T-tiled `B = 8` patch GEMM.
+/// Weight layout: `[out_c, kernel, in_c]` row-major.
+#[allow(clippy::too_many_arguments, unused_variables)]
+fn run_conv_1d_v3(
+    inp: &[f32],
+    out: &mut [f32],
+    t_in: usize,
+    t_out: usize,
+    c_in: usize,
+    c_out: usize,
+    kernel: usize,
+    stride: usize,
+    dilation: usize,
+    weights: LayerWeightsRef<'_>,
+    scales: &[f32],
+    biases: &[f32],
+    act_kind: u8,
+    patch_buf: &mut Vec<f32>,
+    worker_budget: usize,
+) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let kc = kernel * c_in;
+        let work = t_out.saturating_mul(kc).saturating_mul(c_out);
+        if worker_budget >= 2 && t_out >= 64 && work >= 1_000_000 {
+            let frames_per_worker = ((t_out.div_ceil(worker_budget) + 7) & !7).max(32);
+            let out_chunk_elems = frames_per_worker * c_out;
+            std::thread::scope(|s| {
+                let mut chunks = out.chunks_mut(out_chunk_elems).enumerate();
+                let first = chunks.next();
+                for (idx, out_chunk) in chunks {
+                    let m_start = idx * frames_per_worker;
+                    let m_end = m_start + out_chunk.len() / c_out;
+                    s.spawn(move || {
+                        let mut local_patch = Vec::new();
+                        run_conv_1d_v3_range(
+                            inp,
+                            out_chunk,
+                            t_in,
+                            m_start,
+                            m_end,
+                            c_in,
+                            c_out,
+                            kernel,
+                            stride,
+                            dilation,
+                            weights,
+                            scales,
+                            biases,
+                            act_kind,
+                            &mut local_patch,
+                        );
+                    });
+                }
+                if let Some((_, out_chunk)) = first {
+                    let m_end = out_chunk.len() / c_out;
+                    run_conv_1d_v3_range(
+                        inp,
+                        out_chunk,
+                        t_in,
+                        0,
+                        m_end,
+                        c_in,
+                        c_out,
+                        kernel,
+                        stride,
+                        dilation,
+                        weights,
+                        scales,
+                        biases,
+                        act_kind,
+                        patch_buf,
+                    );
+                }
+            });
+            return;
+        }
+    }
+    run_conv_1d_v3_range(
+        inp,
+        out,
+        t_in,
+        0,
+        t_out,
+        c_in,
+        c_out,
+        kernel,
+        stride,
+        dilation,
+        weights,
+        scales,
+        biases,
+        act_kind,
+        patch_buf,
+    );
 }
 
 /// Shift-invariant Local Squeeze-Excitation block using reusable scratch buffers (zero per-layer alloc).
@@ -1004,7 +1276,7 @@ fn run_local_se_v3(
 }
 
 /// Hoist `GI[0..t_len, 0..g3] = X @ W_ih^T * sc_ih + bi_ih` outside the serial GRU loop
-/// using the `B = 8` T-tiled GEMM and storing exact `f64` pre-activations.
+/// using weight-stationary `B = 8` T-tiled GEMM and storing exact `f64` pre-activations.
 fn precompute_gru_gi(
     inp: &[f32],
     t_len: usize,
@@ -1015,44 +1287,35 @@ fn precompute_gru_gi(
     bi_ih: &[f32],
     gi_all: &mut [f64],
 ) {
+    const T_MACRO: usize = 256;
     let t8 = t_len & !7;
     match w_ih {
         LayerWeightsRef::Int8(w_i8) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..g3 {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_i8_tiled(inp, t0, c_in, w_row);
-                    let sc = sc_ih[o] as f64;
-                    let bi = bi_ih[o] as f64;
-                    for b in 0..8 {
-                        gi_all[(t0 + b) * g3 + o] = (accs[b] as f64) * sc + bi;
-                    }
-                }
-                t0 += 8;
-            }
-            for t in t8..t_len {
-                let x = &inp[t * c_in..(t + 1) * c_in];
-                let gi_t = &mut gi_all[t * g3..(t + 1) * g3];
-                for o in 0..g3 {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
-                    gi_t[o] = acc * (sc_ih[o] as f64) + (bi_ih[o] as f64);
-                }
-            }
+            crate::fft_pow2::gemm_i8_ws_f64(inp, gi_all, t_len, c_in, g3, w_i8, sc_ih, bi_ih);
         }
         LayerWeightsRef::Fp32(w_f32) => {
-            let mut t0 = 0usize;
-            while t0 < t8 {
-                for o in 0..g3 {
-                    let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_f32_tiled(inp, t0, c_in, w_row);
-                    let bi = bi_ih[o] as f64;
-                    for b in 0..8 {
-                        gi_all[(t0 + b) * g3 + o] = (accs[b] as f64) + bi;
+            let oc_blk = (12_288 / (c_in.max(1) * 4)).clamp(8, 32);
+            let mut tb = 0usize;
+            while tb < t8 {
+                let tb_end = (tb + T_MACRO).min(t8);
+                let mut ob = 0usize;
+                while ob < g3 {
+                    let ob_end = (ob + oc_blk).min(g3);
+                    let mut t0 = tb;
+                    while t0 < tb_end {
+                        for o in ob..ob_end {
+                            let w_row = &w_f32[o * c_in..(o + 1) * c_in];
+                            let accs = dot8_f32_f32_tiled(inp, t0, c_in, w_row);
+                            let bi = bi_ih[o] as f64;
+                            for b in 0..8 {
+                                gi_all[(t0 + b) * g3 + o] = (accs[b] as f64) + bi;
+                            }
+                        }
+                        t0 += 8;
                     }
+                    ob = ob_end;
                 }
-                t0 += 8;
+                tb = tb_end;
             }
             for t in t8..t_len {
                 let x = &inp[t * c_in..(t + 1) * c_in];
@@ -1067,9 +1330,28 @@ fn precompute_gru_gi(
     }
 }
 
-/// Bidirectional GRU with hoisted `GI = X @ W_ih^T` GEMM and exact `f64` gate math matching
-/// PyTorch `nn.GRU` and `tgnn_v2.rs:1488-1561` (`[r, z, n]` gate order).
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn run_gru_hidden_gemv_v3(
+    h_state: &[f32],
+    w_hh: LayerWeightsRef<'_>,
+    sc_hh: &[f32],
+    bi_hh: &[f32],
+    gh: &mut [f64],
+) {
+    match w_hh {
+        LayerWeightsRef::Int8(wh) => {
+            crate::fft_pow2::gemv_f32_i8_f64_simd(h_state, wh, sc_hh, bi_hh, gh);
+        }
+        LayerWeightsRef::Fp32(wh) => {
+            crate::fft_pow2::gemv_f32_f32_f64_simd(h_state, wh, bi_hh, gh);
+        }
+    }
+}
+
+/// Bidirectional GRU with hoisted weight-stationary `GI = X @ W_ih^T` GEMM, 4-row SIMD `W_hh @ h`
+/// GEMV, optional 2-thread forward/backward parallelism, and exact `f64` gate math matching
+/// PyTorch `nn.GRU` and `tgnn_v2.rs` (`[r, z, n]` gate order).
+#[allow(clippy::too_many_arguments, unused_variables)]
 fn run_bigru_1d_v3(
     inp: &[f32],
     out: &mut [f32],
@@ -1082,6 +1364,7 @@ fn run_bigru_1d_v3(
     gi_buf: &mut Vec<f64>,
     gh_buf: &mut Vec<f64>,
     h_buf: &mut Vec<f32>,
+    worker_budget: usize,
 ) {
     let g3 = 3 * h_dim;
     let out_stride = 2 * h_dim;
@@ -1128,26 +1411,62 @@ fn run_bigru_1d_v3(
     let gh = &mut gh_buf[..g3];
     let h_state = &mut h_buf[..h_dim];
 
-    // Forward direction: hoist X @ W_ih_f^T, then serial recurrence t = 0..t_len
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if worker_budget >= 2 && t_len >= 8 {
+        let mut bwd_out = vec![0.0f32; t_len * h_dim];
+        std::thread::scope(|s| {
+            let bwd_out_slice = bwd_out.as_mut_slice();
+            let bwd_handle = s.spawn(move || {
+                let mut gi_b = vec![0.0f64; need_gi];
+                let mut gh_b = vec![0.0f64; g3];
+                let mut h_b = vec![0.0f32; h_dim];
+                precompute_gru_gi(inp, t_len, c_in, g3, w_ih_b, sc_ih_b, bi_ih_b, &mut gi_b);
+                for t in (0..t_len).rev() {
+                    run_gru_hidden_gemv_v3(&h_b, w_hh_b, sc_hh_b, bi_hh_b, &mut gh_b);
+                    let gi = &gi_b[t * g3..(t + 1) * g3];
+                    let y_b = &mut bwd_out_slice[t * h_dim..(t + 1) * h_dim];
+                    for j in 0..h_dim {
+                        let r = sigmoid_f64(gi[j] + gh_b[j]);
+                        let z = sigmoid_f64(gi[h_dim + j] + gh_b[h_dim + j]);
+                        let n = (gi[2 * h_dim + j] + r * gh_b[2 * h_dim + j]).tanh();
+                        let h_new = ((1.0 - z) * n + z * (h_b[j] as f64)) as f32;
+                        h_b[j] = h_new;
+                        y_b[j] = h_new;
+                    }
+                }
+            });
+
+            // Forward direction runs concurrently on caller thread writing `[0..h_dim]` half.
+            precompute_gru_gi(inp, t_len, c_in, g3, w_ih_f, sc_ih_f, bi_ih_f, gi_all);
+            h_state.fill(0.0);
+            for t in 0..t_len {
+                run_gru_hidden_gemv_v3(h_state, w_hh_f, sc_hh_f, bi_hh_f, gh);
+                let gi = &gi_all[t * g3..(t + 1) * g3];
+                let y_f = &mut out[t * out_stride..t * out_stride + h_dim];
+                for j in 0..h_dim {
+                    let r = sigmoid_f64(gi[j] + gh[j]);
+                    let z = sigmoid_f64(gi[h_dim + j] + gh[h_dim + j]);
+                    let n = (gi[2 * h_dim + j] + r * gh[2 * h_dim + j]).tanh();
+                    let h_new = ((1.0 - z) * n + z * (h_state[j] as f64)) as f32;
+                    h_state[j] = h_new;
+                    y_f[j] = h_new;
+                }
+            }
+
+            bwd_handle.join().expect("BiGRU backward worker panicked");
+        });
+        for t in 0..t_len {
+            out[t * out_stride + h_dim..(t + 1) * out_stride]
+                .copy_from_slice(&bwd_out[t * h_dim..(t + 1) * h_dim]);
+        }
+        return;
+    }
+
+    // Serial path (default feature, wasm32, or nested inside multi-chunk fan-out).
     precompute_gru_gi(inp, t_len, c_in, g3, w_ih_f, sc_ih_f, bi_ih_f, gi_all);
     h_state.fill(0.0);
     for t in 0..t_len {
-        match w_hh_f {
-            LayerWeightsRef::Int8(wh) => {
-                for o in 0..g3 {
-                    let w_row = &wh[o * h_dim..(o + 1) * h_dim];
-                    let acc = crate::fft_pow2::dot_f32_i8_simd(h_state, w_row) as f64;
-                    gh[o] = acc * (sc_hh_f[o] as f64) + (bi_hh_f[o] as f64);
-                }
-            }
-            LayerWeightsRef::Fp32(wh) => {
-                for o in 0..g3 {
-                    let w_row = &wh[o * h_dim..(o + 1) * h_dim];
-                    let acc = crate::fft_pow2::dot_f32_simd(h_state, w_row) as f64;
-                    gh[o] = acc + (bi_hh_f[o] as f64);
-                }
-            }
-        }
+        run_gru_hidden_gemv_v3(h_state, w_hh_f, sc_hh_f, bi_hh_f, gh);
         let gi = &gi_all[t * g3..(t + 1) * g3];
         let y_f = &mut out[t * out_stride..t * out_stride + h_dim];
         for j in 0..h_dim {
@@ -1160,26 +1479,10 @@ fn run_bigru_1d_v3(
         }
     }
 
-    // Backward direction: hoist X @ W_ih_b^T, then serial recurrence t = (0..t_len).rev()
     precompute_gru_gi(inp, t_len, c_in, g3, w_ih_b, sc_ih_b, bi_ih_b, gi_all);
     h_state.fill(0.0);
     for t in (0..t_len).rev() {
-        match w_hh_b {
-            LayerWeightsRef::Int8(wh) => {
-                for o in 0..g3 {
-                    let w_row = &wh[o * h_dim..(o + 1) * h_dim];
-                    let acc = crate::fft_pow2::dot_f32_i8_simd(h_state, w_row) as f64;
-                    gh[o] = acc * (sc_hh_b[o] as f64) + (bi_hh_b[o] as f64);
-                }
-            }
-            LayerWeightsRef::Fp32(wh) => {
-                for o in 0..g3 {
-                    let w_row = &wh[o * h_dim..(o + 1) * h_dim];
-                    let acc = crate::fft_pow2::dot_f32_simd(h_state, w_row) as f64;
-                    gh[o] = acc + (bi_hh_b[o] as f64);
-                }
-            }
-        }
+        run_gru_hidden_gemv_v3(h_state, w_hh_b, sc_hh_b, bi_hh_b, gh);
         let gi = &gi_all[t * g3..(t + 1) * g3];
         let y_b = &mut out[t * out_stride + h_dim..(t + 1) * out_stride];
         for j in 0..h_dim {
@@ -1195,7 +1498,7 @@ fn run_bigru_1d_v3(
 
 /// 1D Sub-pixel upsampling (`50 Hz -> 100 Hz`): PW `in_c -> 2 * out_c` where channels `[0..out_c]`
 /// map to even frame `2*m` and channels `[out_c..2*out_c]` map to odd frame `2*m + 1`, trimmed to `t_out`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_variables)]
 fn run_subpix_up2_v3(
     inp: &[f32],
     out: &mut [f32],
@@ -1207,72 +1510,38 @@ fn run_subpix_up2_v3(
     scales: &[f32],
     biases: &[f32],
     act_kind: u8,
+    worker_budget: usize,
 ) {
     let co2 = 2 * c_out;
     // Number of full pairs of frames that fit directly into `out` without truncation.
     let full_pairs = (t_out / 2).min(t_in);
-    let full_8 = full_pairs & !7;
-
-    match weights {
-        LayerWeightsRef::Int8(w_i8) => {
-            let mut m0 = 0usize;
-            while m0 < full_8 {
-                for o in 0..co2 {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_i8_tiled(inp, m0, c_in, w_row);
-                    let sc = scales[o];
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(m0 + b) * co2 + o] = apply_act_v3(accs[b] * sc + bi, act_kind);
-                    }
-                }
-                m0 += 8;
-            }
-            for m in full_8..full_pairs {
-                let x = &inp[m * c_in..(m + 1) * c_in];
-                let y = &mut out[m * co2..(m + 1) * co2];
-                for o in 0..co2 {
-                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-                    let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row);
-                    y[o] = apply_act_v3(acc * scales[o] + biases[o], act_kind);
-                }
-            }
-            // If `t_out` is odd, emit only the even half `[0..c_out]` for the final frame.
-            if full_pairs * 2 < t_out && full_pairs < t_in {
-                let x = &inp[full_pairs * c_in..(full_pairs + 1) * c_in];
-                let y = &mut out[(t_out - 1) * c_out..t_out * c_out];
+    if full_pairs > 0 {
+        run_pointwise_1d_v3(
+            &inp[..full_pairs * c_in],
+            &mut out[..full_pairs * co2],
+            full_pairs,
+            c_in,
+            co2,
+            weights,
+            scales,
+            biases,
+            act_kind,
+            worker_budget,
+        );
+    }
+    // If `t_out` is odd, emit only the even half `[0..c_out]` for the final frame.
+    if full_pairs * 2 < t_out && full_pairs < t_in {
+        let x = &inp[full_pairs * c_in..(full_pairs + 1) * c_in];
+        let y = &mut out[(t_out - 1) * c_out..t_out * c_out];
+        match weights {
+            LayerWeightsRef::Int8(w_i8) => {
                 for o in 0..c_out {
                     let w_row = &w_i8[o * c_in..(o + 1) * c_in];
                     let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row);
                     y[o] = apply_act_v3(acc * scales[o] + biases[o], act_kind);
                 }
             }
-        }
-        LayerWeightsRef::Fp32(w_f32) => {
-            let mut m0 = 0usize;
-            while m0 < full_8 {
-                for o in 0..co2 {
-                    let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-                    let accs = dot8_f32_f32_tiled(inp, m0, c_in, w_row);
-                    let bi = biases[o];
-                    for b in 0..8 {
-                        out[(m0 + b) * co2 + o] = apply_act_v3(accs[b] + bi, act_kind);
-                    }
-                }
-                m0 += 8;
-            }
-            for m in full_8..full_pairs {
-                let x = &inp[m * c_in..(m + 1) * c_in];
-                let y = &mut out[m * co2..(m + 1) * co2];
-                for o in 0..co2 {
-                    let w_row = &w_f32[o * c_in..(o + 1) * c_in];
-                    let acc = crate::fft_pow2::dot_f32_simd(x, w_row);
-                    y[o] = apply_act_v3(acc + biases[o], act_kind);
-                }
-            }
-            if full_pairs * 2 < t_out && full_pairs < t_in {
-                let x = &inp[full_pairs * c_in..(full_pairs + 1) * c_in];
-                let y = &mut out[(t_out - 1) * c_out..t_out * c_out];
+            LayerWeightsRef::Fp32(w_f32) => {
                 for o in 0..c_out {
                     let w_row = &w_f32[o * c_in..(o + 1) * c_in];
                     let acc = crate::fft_pow2::dot_f32_simd(x, w_row);
@@ -2240,11 +2509,14 @@ impl SegNetV3 {
     }
 
     /// Execute a single contiguous chunk (no auto-chunking) returning `(trunk_opt, raw_logits)`.
+    /// `worker_budget` controls intra-chunk parallelism (`1` when called from a multi-chunk
+    /// worker pool to prevent nested thread oversubscription).
     fn forward_chunk_internal(
         &self,
         features: &[f32],
         t_len: usize,
         need_trunk: bool,
+        worker_budget: usize,
     ) -> (Vec<f32>, Vec<f32>) {
         if t_len == 0 {
             return (Vec::new(), Vec::new());
@@ -2386,6 +2658,7 @@ impl SegNetV3 {
                         sc,
                         bi,
                         desc.act_kind,
+                        worker_budget,
                     );
                 }
                 OP_V3_CONCAT_SKIP_PW => {
@@ -2407,6 +2680,7 @@ impl SegNetV3 {
                         sc,
                         bi,
                         desc.act_kind,
+                        worker_budget,
                     );
                 }
                 OP_V3_DW_1D => {
@@ -2452,6 +2726,7 @@ impl SegNetV3 {
                         bi,
                         desc.act_kind,
                         &mut conv_patch,
+                        worker_budget,
                     );
                 }
                 OP_V3_LOCAL_SE => {
@@ -2498,6 +2773,7 @@ impl SegNetV3 {
                         &mut gru_gi,
                         &mut gru_gh,
                         &mut gru_h,
+                        worker_budget,
                     );
                 }
                 OP_V3_SUBPIX_UP2 => {
@@ -2515,6 +2791,7 @@ impl SegNetV3 {
                         sc,
                         bi,
                         desc.act_kind,
+                        worker_budget,
                     );
                 }
                 OP_V3_RMSNORM => {
@@ -2600,9 +2877,22 @@ impl SegNetV3 {
         plan
     }
 
+    #[inline]
+    fn single_chunk_worker_budget() -> usize {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            crate::fft_pow2::native_worker_budget()
+        }
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        {
+            1
+        }
+    }
+
     /// Run forward pass without auto-chunking (primarily for parity & seam-verification tests).
     pub fn forward_raw_logits_unchunked(&self, features: &[f32], n_frames: usize) -> Vec<f32> {
-        self.forward_chunk_internal(features, n_frames, false).1
+        self.forward_chunk_internal(features, n_frames, false, Self::single_chunk_worker_budget())
+            .1
     }
 
     /// Run forward pass (auto-chunked for `n_frames > 1500` via 1200f chunks + 200f overlap +
@@ -2623,18 +2913,88 @@ impl SegNetV3 {
             return (Vec::new(), Vec::new());
         }
         if n_frames <= SEG_V3_CHUNK_TRIGGER_FRAMES {
-            return self.forward_chunk_internal(features, n_frames, true);
+            return self.forward_chunk_internal(
+                features,
+                n_frames,
+                true,
+                Self::single_chunk_worker_budget(),
+            );
         }
 
         let trunk_dim = self.trunk_dim();
         let out_dim = self.out_dim();
         let mut full_trunk = vec![0.0f32; n_frames * trunk_dim];
         let mut full_logits = vec![0.0f32; n_frames * out_dim];
+        let plan = Self::compute_chunk_plan(n_frames);
 
-        for (cs, ce, keep_s, keep_e) in Self::compute_chunk_plan(n_frames) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            let max_workers = crate::fft_pow2::native_worker_budget();
+            let disjoint_monotonic = plan.len() >= 2
+                && max_workers >= 2
+                && plan.windows(2).all(|w| w[0].3 <= w[1].2)
+                && plan.iter().all(|&(_, _, ks, ke)| ks <= ke && ke <= n_frames);
+            if disjoint_monotonic {
+                let n_workers = max_workers.min(plan.len());
+                let mut jobs: Vec<(usize, usize, usize, usize, &mut [f32], &mut [f32])> =
+                    Vec::with_capacity(plan.len());
+                let mut trunk_rest = full_trunk.as_mut_slice();
+                let mut logits_rest = full_logits.as_mut_slice();
+                let mut cursor = 0usize;
+                for &(cs, ce, keep_s, keep_e) in &plan {
+                    let gap = keep_s - cursor;
+                    let keep_len = keep_e - keep_s;
+                    let (_, t_after_gap) = trunk_rest.split_at_mut(gap * trunk_dim);
+                    let (t_dst, t_next) = t_after_gap.split_at_mut(keep_len * trunk_dim);
+                    trunk_rest = t_next;
+
+                    let (_, l_after_gap) = logits_rest.split_at_mut(gap * out_dim);
+                    let (l_dst, l_next) = l_after_gap.split_at_mut(keep_len * out_dim);
+                    logits_rest = l_next;
+
+                    jobs.push((cs, ce, keep_s, keep_e, t_dst, l_dst));
+                    cursor = keep_e;
+                }
+                jobs.reverse();
+                let queue = std::sync::Mutex::new(jobs);
+                let run_worker = || loop {
+                    let job = {
+                        let mut guard = queue.lock().expect("chunk queue lock poisoned");
+                        guard.pop()
+                    };
+                    let Some((cs, ce, keep_s, keep_e, t_dst, l_dst)) = job else {
+                        break;
+                    };
+                    let c_len = ce - cs;
+                    let feat_slice = &features[cs * in_dim..ce * in_dim];
+                    // Nested-oversubscription guard: worker_budget = 1 inside multi-chunk workers.
+                    let (c_trunk, c_logits) =
+                        self.forward_chunk_internal(feat_slice, c_len, true, 1);
+                    let local_s = keep_s - cs;
+                    let local_e = keep_e - cs;
+                    t_dst.copy_from_slice(&c_trunk[local_s * trunk_dim..local_e * trunk_dim]);
+                    l_dst.copy_from_slice(&c_logits[local_s * out_dim..local_e * out_dim]);
+                };
+                std::thread::scope(|s| {
+                    for _ in 1..n_workers {
+                        s.spawn(run_worker);
+                    }
+                    run_worker();
+                });
+                return (full_trunk, full_logits);
+            }
+        }
+
+        let intra_budget = if plan.len() <= 1 {
+            Self::single_chunk_worker_budget()
+        } else {
+            1
+        };
+        for (cs, ce, keep_s, keep_e) in plan {
             let c_len = ce - cs;
             let feat_slice = &features[cs * in_dim..ce * in_dim];
-            let (c_trunk, c_logits) = self.forward_chunk_internal(feat_slice, c_len, true);
+            let (c_trunk, c_logits) =
+                self.forward_chunk_internal(feat_slice, c_len, true, intra_budget);
             let local_s = keep_s - cs;
             let local_e = keep_e - cs;
             full_trunk[keep_s * trunk_dim..keep_e * trunk_dim]
@@ -2659,16 +3019,80 @@ impl SegNetV3 {
             return Vec::new();
         }
         if n_frames <= SEG_V3_CHUNK_TRIGGER_FRAMES {
-            return self.forward_chunk_internal(features, n_frames, false).1;
+            return self
+                .forward_chunk_internal(
+                    features,
+                    n_frames,
+                    false,
+                    Self::single_chunk_worker_budget(),
+                )
+                .1;
         }
 
         let out_dim = self.out_dim();
         let mut full_logits = vec![0.0f32; n_frames * out_dim];
+        let plan = Self::compute_chunk_plan(n_frames);
 
-        for (cs, ce, keep_s, keep_e) in Self::compute_chunk_plan(n_frames) {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        {
+            let max_workers = crate::fft_pow2::native_worker_budget();
+            let disjoint_monotonic = plan.len() >= 2
+                && max_workers >= 2
+                && plan.windows(2).all(|w| w[0].3 <= w[1].2)
+                && plan.iter().all(|&(_, _, ks, ke)| ks <= ke && ke <= n_frames);
+            if disjoint_monotonic {
+                let n_workers = max_workers.min(plan.len());
+                let mut jobs: Vec<(usize, usize, usize, usize, &mut [f32])> =
+                    Vec::with_capacity(plan.len());
+                let mut logits_rest = full_logits.as_mut_slice();
+                let mut cursor = 0usize;
+                for &(cs, ce, keep_s, keep_e) in &plan {
+                    let gap = keep_s - cursor;
+                    let keep_len = keep_e - keep_s;
+                    let (_, l_after_gap) = logits_rest.split_at_mut(gap * out_dim);
+                    let (l_dst, l_next) = l_after_gap.split_at_mut(keep_len * out_dim);
+                    logits_rest = l_next;
+
+                    jobs.push((cs, ce, keep_s, keep_e, l_dst));
+                    cursor = keep_e;
+                }
+                jobs.reverse();
+                let queue = std::sync::Mutex::new(jobs);
+                let run_worker = || loop {
+                    let job = {
+                        let mut guard = queue.lock().expect("chunk queue lock poisoned");
+                        guard.pop()
+                    };
+                    let Some((cs, ce, keep_s, keep_e, l_dst)) = job else {
+                        break;
+                    };
+                    let c_len = ce - cs;
+                    let feat_slice = &features[cs * in_dim..ce * in_dim];
+                    // Nested-oversubscription guard: worker_budget = 1 inside multi-chunk workers.
+                    let (_, c_logits) = self.forward_chunk_internal(feat_slice, c_len, false, 1);
+                    let local_s = keep_s - cs;
+                    let local_e = keep_e - cs;
+                    l_dst.copy_from_slice(&c_logits[local_s * out_dim..local_e * out_dim]);
+                };
+                std::thread::scope(|s| {
+                    for _ in 1..n_workers {
+                        s.spawn(run_worker);
+                    }
+                    run_worker();
+                });
+                return full_logits;
+            }
+        }
+
+        let intra_budget = if plan.len() <= 1 {
+            Self::single_chunk_worker_budget()
+        } else {
+            1
+        };
+        for (cs, ce, keep_s, keep_e) in plan {
             let c_len = ce - cs;
             let feat_slice = &features[cs * in_dim..ce * in_dim];
-            let (_, c_logits) = self.forward_chunk_internal(feat_slice, c_len, false);
+            let (_, c_logits) = self.forward_chunk_internal(feat_slice, c_len, false, intra_budget);
             let local_s = keep_s - cs;
             let local_e = keep_e - cs;
             full_logits[keep_s * out_dim..keep_e * out_dim]

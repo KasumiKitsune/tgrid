@@ -13,6 +13,9 @@ legacy-cjk-encoding = ["dep:encoding_rs", "dep:chardetng"]
 # Optional offline embedding of built-in .tgnn weights (~926 KB). Off by default;
 # runtime callers register downloaded/cached weights via tg_core::nn::register_builtin_*_weights.
 embed-nn-weights = []
+# Enables native std::thread::scope parallelism for multi-chunk and intra-layer neural inference
+# (referenced by apps/desktop/src-tauri; automatically a no-op on wasm32).
+parallel = []
 
 [dependencies]
 serde.workspace = true

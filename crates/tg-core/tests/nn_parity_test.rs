@@ -1485,3 +1485,93 @@ fn test_seg_v3_python_vs_rust_numerical_parity_golden() {
     }
     assert_eq!(off, g.len());
 }
+
+#[test]
+fn test_seg_v3_parallel_chunk_seam_exact_vs_sequential() {
+    use tg_core::nn::{SegNetV3, SEG_V3_IN_DIM, SEG_V3_OUT_DIM};
+
+    let raw = build_synthetic_seg_v3_tgnn_bytes("tgrid-seg-3.0-par-seam", 0.05);
+    let model = SegNetV3::from_bytes(&raw).expect("parse SegNetV3");
+
+    // 1. Short inputs (<= 1500 frames): single-chunk path exercises intra-layer & BiGRU parallelism.
+    for n_frames in [37usize, 128, 600] {
+        let feats: Vec<f32> = (0..n_frames * SEG_V3_IN_DIM)
+            .map(|i| {
+                let t = (i / SEG_V3_IN_DIM) as f32;
+                let c = (i % SEG_V3_IN_DIM) as f32;
+                0.4 * (t * 0.031 + c * 0.13).sin() - 0.3 * (t * 0.057 - c * 0.09).cos()
+            })
+            .collect();
+        let logits = model.forward_raw_logits(&feats, n_frames);
+        let unchunked = model.forward_raw_logits_unchunked(&feats, n_frames);
+        let (trunk, logits_t) = model.forward_trunk_and_raw_logits(&feats, n_frames);
+        assert_eq!(logits.len(), n_frames * SEG_V3_OUT_DIM);
+        assert_eq!(trunk.len(), n_frames * model.trunk_dim());
+        assert_eq!(logits, unchunked, "short T={n_frames} forward_raw_logits != unchunked");
+        assert_eq!(logits, logits_t, "short T={n_frames} forward_raw_logits != forward_trunk_and_raw_logits");
+    }
+
+    // 2. Multi-chunk inputs (> 1500 frames): verify parallel multi-chunk execution produces
+    //    bit-identical center-cropped seam outputs to sequential chunk-by-chunk execution.
+    let chunk_len = 1200usize;
+    let half_ov = 100usize;
+    let stride = 1000usize;
+
+    for n_frames in [1650usize, 2450, 3050] {
+        let feats: Vec<f32> = (0..n_frames * SEG_V3_IN_DIM)
+            .map(|i| {
+                let t = (i / SEG_V3_IN_DIM) as f32;
+                let c = (i % SEG_V3_IN_DIM) as f32;
+                0.45 * (t * 0.023 + c * 0.11).sin() + 0.25 * (t * 0.071 - c * 0.07).cos()
+            })
+            .collect();
+
+        // Build sequential reference by running each chunk independently via forward_raw_logits_unchunked.
+        let mut starts = Vec::new();
+        let max_start = n_frames.saturating_sub(chunk_len);
+        let mut s = 0usize;
+        while s <= max_start {
+            starts.push(s);
+            s += stride;
+        }
+        if starts.last().copied().unwrap_or(0) + chunk_len < n_frames {
+            starts.push(n_frames.saturating_sub(chunk_len));
+        }
+        assert!(starts.len() >= 2, "expected multi-chunk plan for T={n_frames}");
+
+        let mut seq_logits = vec![0.0f32; n_frames * SEG_V3_OUT_DIM];
+        for (i, &st) in starts.iter().enumerate() {
+            let en = (st + chunk_len).min(n_frames);
+            let keep_s = if i == 0 {
+                0
+            } else {
+                (starts[i - 1] + chunk_len - half_ov).max(st)
+            };
+            let keep_e = if i + 1 == starts.len() {
+                n_frames
+            } else {
+                en - half_ov
+            };
+            let c_len = en - st;
+            let c_logits = model
+                .forward_raw_logits_unchunked(&feats[st * SEG_V3_IN_DIM..en * SEG_V3_IN_DIM], c_len);
+            let local_s = keep_s - st;
+            let local_e = keep_e - st;
+            seq_logits[keep_s * SEG_V3_OUT_DIM..keep_e * SEG_V3_OUT_DIM].copy_from_slice(
+                &c_logits[local_s * SEG_V3_OUT_DIM..local_e * SEG_V3_OUT_DIM],
+            );
+        }
+
+        let got_logits = model.forward_raw_logits(&feats, n_frames);
+        let (got_trunk, got_trunk_logits) = model.forward_trunk_and_raw_logits(&feats, n_frames);
+        assert_eq!(got_trunk.len(), n_frames * model.trunk_dim());
+        assert_eq!(
+            got_logits, seq_logits,
+            "multi-chunk forward_raw_logits diverged from sequential chunk stitching at T={n_frames}"
+        );
+        assert_eq!(
+            got_trunk_logits, seq_logits,
+            "multi-chunk forward_trunk_and_raw_logits diverged from sequential chunk stitching at T={n_frames}"
+        );
+    }
+}
