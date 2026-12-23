@@ -22,6 +22,35 @@ const INVALID_CELL_SENTINEL: f32 = -1.0;
 /// ~64 MiB normalized `f32` matrix / ~64 MiB RGBA output) to prevent OOM on malformed dimensions.
 pub const MAX_SPECTROGRAM_PIXELS: usize = 16_777_216;
 
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const MAX_PARALLEL_WORKERS: usize = 8;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const MIN_PARALLEL_STFT_WORK: usize = 64;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const STFT_WORK_PER_WORKER: usize = 32;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const MIN_PARALLEL_ROW_INTERP_WORK: usize = 65_536;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const ROW_INTERP_WORK_PER_WORKER: usize = 32_768;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const MIN_PARALLEL_ROW_INTERP_ROWS: usize = 32;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const MIN_PARALLEL_RGBA_PIXELS: usize = 65_536;
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const RGBA_PIXELS_PER_WORKER: usize = 32_768;
+
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+fn parallel_worker_count(total_work: usize, min_work: usize, work_per_worker: usize) -> usize {
+    if total_work < min_work {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_PARALLEL_WORKERS);
+    avail.min((total_work / work_per_worker.max(1)).max(1))
+}
+
 fn gamma_lut() -> &'static [f32; GAMMA_LUT_LEN] {
     static LUT: OnceLock<[f32; GAMMA_LUT_LEN]> = OnceLock::new();
     LUT.get_or_init(|| {
@@ -52,6 +81,10 @@ fn eval_gamma_lut(lut: &[f32; GAMMA_LUT_LEN], norm: f32) -> f32 {
     lut[idx] + frac * (lut[idx + 1] - lut[idx])
 }
 
+/// Load a windowed time-domain frame into `dst[0..g_win.len()]`.
+///
+/// Caller must pass a `dst` buffer whose zero-padding tail `dst[g_win.len()..]` is already zeroed
+/// (it stays zero across frames because `Pow2RealFftF32::forward_power` only reads `dst`).
 #[inline]
 fn load_windowed_frame(
     pre: &[f32],
@@ -62,7 +95,6 @@ fn load_windowed_frame(
 ) {
     let len = pre.len() as isize;
     let win_len = g_win.len();
-    dst.fill(0.0);
     let start_idx = center - half_win;
     let end_idx = start_idx + (win_len as isize);
     if start_idx >= 0 && end_idx <= len {
@@ -78,6 +110,8 @@ fn load_windowed_frame(
             if idx >= 0 && idx < len {
                 let s = pre[idx as usize];
                 dst[k] = if s.is_finite() { s * g_win[k] } else { 0.0 };
+            } else {
+                dst[k] = 0.0;
             }
         }
     }
@@ -149,12 +183,342 @@ fn sample_index_in_bounds(t: f64, offset: f64, sr: f64, len: isize) -> Option<is
     }
 }
 
+#[derive(Clone, Copy)]
+struct StftSpecParams<'a> {
+    r2c: &'a Pow2RealFftF32,
+    pre: &'a [f32],
+    g_win: &'a [f32],
+    half_win: isize,
+    max_active_bin: usize,
+    max_raw_bin: usize,
+    min_db: f32,
+    inv_dyn_range: f32,
+    gamma_lut: &'a [f32; GAMMA_LUT_LEN],
+}
+
+#[derive(Clone, Copy)]
+struct Regime2ColParams {
+    col_start: usize,
+    px_x0: f64,
+    px_x1: f64,
+    span_px: f64,
+    t0: f64,
+    dt: f64,
+    offset: f64,
+    sr: f64,
+    len: isize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_regime1_stft_range(
+    params: &StftSpecParams<'_>,
+    frame_centers: &[Option<isize>],
+    f_start: usize,
+    f_end: usize,
+    time_buf: &mut [f32],
+    scratch: &mut RealFftScratchF32,
+    raw_p: &mut [f32],
+    bin_frames: &mut [f32],
+    stride: usize,
+    slot_base: usize,
+) {
+    for (offset_f, &c_opt) in frame_centers[f_start..f_end].iter().enumerate() {
+        let Some(center) = c_opt else {
+            continue;
+        };
+        eval_stft_power(
+            params.r2c,
+            params.pre,
+            params.g_win,
+            params.half_win,
+            center,
+            time_buf,
+            scratch,
+            params.max_raw_bin,
+            raw_p,
+        );
+        store_normalized_bins(
+            raw_p,
+            params.max_active_bin,
+            params.max_raw_bin,
+            params.min_db,
+            params.inv_dyn_range,
+            params.gamma_lut,
+            bin_frames,
+            stride,
+            slot_base + offset_f,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_regime2_single_range(
+    params: &StftSpecParams<'_>,
+    col_params: &Regime2ColParams,
+    c_start_rel: usize,
+    c_end_rel: usize,
+    time_buf: &mut [f32],
+    scratch: &mut RealFftScratchF32,
+    raw_p: &mut [f32],
+    col_valid: &mut [bool],
+    bin_cols: &mut [f32],
+    stride: usize,
+    slot_base: usize,
+) {
+    for ci in c_start_rel..c_end_rel {
+        let local_ci = ci - c_start_rel;
+        let x = col_params.col_start + ci;
+        let frac_raw = ((x as f64 + 0.5) - col_params.px_x0) / col_params.span_px;
+        if !frac_raw.is_finite() {
+            continue;
+        }
+        let frac = frac_raw.clamp(0.0, 1.0);
+        let t_x = col_params.t0 + frac * col_params.dt;
+        if let Some(center) =
+            sample_index_in_bounds(t_x, col_params.offset, col_params.sr, col_params.len)
+        {
+            col_valid[local_ci] = true;
+            eval_stft_power(
+                params.r2c,
+                params.pre,
+                params.g_win,
+                params.half_win,
+                center,
+                time_buf,
+                scratch,
+                params.max_raw_bin,
+                raw_p,
+            );
+            store_normalized_bins(
+                raw_p,
+                params.max_active_bin,
+                params.max_raw_bin,
+                params.min_db,
+                params.inv_dyn_range,
+                params.gamma_lut,
+                bin_cols,
+                stride,
+                slot_base + local_ci,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_regime2_subframe_range(
+    params: &StftSpecParams<'_>,
+    col_params: &Regime2ColParams,
+    sub_n: usize,
+    c_start_rel: usize,
+    c_end_rel: usize,
+    time_buf: &mut [f32],
+    scratch: &mut RealFftScratchF32,
+    raw_p: &mut [f32],
+    max_p: &mut [f32],
+    sum_p: &mut [f32],
+    centers_sub: &mut Vec<isize>,
+    col_valid: &mut [bool],
+    bin_cols: &mut [f32],
+    stride: usize,
+    slot_base: usize,
+) {
+    for ci in c_start_rel..c_end_rel {
+        let local_ci = ci - c_start_rel;
+        let x = col_params.col_start + ci;
+        let c_px0 = (x as f64).max(col_params.px_x0);
+        let c_px1 = ((x + 1) as f64).min(col_params.px_x1).max(c_px0);
+        let f0_raw = (c_px0 - col_params.px_x0) / col_params.span_px;
+        let f1_raw = (c_px1 - col_params.px_x0) / col_params.span_px;
+        if !f0_raw.is_finite() || !f1_raw.is_finite() {
+            continue;
+        }
+        let f0 = f0_raw.clamp(0.0, 1.0);
+        let f1 = f1_raw.clamp(0.0, 1.0);
+        let t_c0 = col_params.t0 + f0 * col_params.dt;
+        let t_c1 = col_params.t0 + f1 * col_params.dt;
+        let c_span_t = (t_c1 - t_c0).max(0.0);
+
+        centers_sub.clear();
+        for s in 0..sub_n {
+            let t_s = t_c0 + (((s as f64) + 0.5) / (sub_n as f64)) * c_span_t;
+            if let Some(center) =
+                sample_index_in_bounds(t_s, col_params.offset, col_params.sr, col_params.len)
+            {
+                centers_sub.push(center);
+            }
+        }
+
+        if centers_sub.is_empty() {
+            continue;
+        }
+        col_valid[local_ci] = true;
+        max_p.fill(0.0);
+        sum_p.fill(0.0);
+
+        for &center in centers_sub.iter() {
+            eval_stft_power(
+                params.r2c,
+                params.pre,
+                params.g_win,
+                params.half_win,
+                center,
+                time_buf,
+                scratch,
+                params.max_raw_bin,
+                raw_p,
+            );
+            for b in 0..=params.max_raw_bin {
+                let pa = raw_p[b];
+                if pa > max_p[b] {
+                    max_p[b] = pa;
+                }
+                sum_p[b] += pa;
+            }
+        }
+
+        let inv_subs = 1.0 / (centers_sub.len() as f32);
+        for b in 0..=params.max_raw_bin {
+            raw_p[b] = 0.72 * max_p[b] + 0.28 * (sum_p[b] * inv_subs);
+        }
+
+        store_normalized_bins(
+            raw_p,
+            params.max_active_bin,
+            params.max_raw_bin,
+            params.min_db,
+            params.inv_dyn_range,
+            params.gamma_lut,
+            bin_cols,
+            stride,
+            slot_base + local_ci,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp_regime1_rows(
+    matrix_chunk: &mut [f32],
+    y_start: usize,
+    px_w: usize,
+    col_start: usize,
+    col_count: usize,
+    n_frames: usize,
+    row_valid: &[bool],
+    row_b0: &[usize],
+    row_b1: &[usize],
+    row_fb: &[f32],
+    bin_frames: &[f32],
+    col_valid: &[bool],
+    col_f0: &[usize],
+    col_f1: &[usize],
+    col_alpha: &[f32],
+    row_t: &mut [f32],
+) {
+    let rows_here = matrix_chunk.len() / px_w;
+    for local_y in 0..rows_here {
+        let y = y_start + local_y;
+        if !row_valid[y] {
+            continue;
+        }
+        let b0 = row_b0[y];
+        let b1 = row_b1[y];
+        let fb = row_fb[y];
+        let r0 = &bin_frames[b0 * n_frames..(b0 + 1) * n_frames];
+        let r1 = &bin_frames[b1 * n_frames..(b1 + 1) * n_frames];
+        for f in 0..n_frames {
+            row_t[f] = r0[f] + fb * (r1[f] - r0[f]);
+        }
+
+        let out_row = &mut matrix_chunk[local_y * px_w + col_start..local_y * px_w + col_start + col_count];
+        for ci in 0..col_count {
+            if col_valid[ci] {
+                let v0 = row_t[col_f0[ci]];
+                let v1 = row_t[col_f1[ci]];
+                out_row[ci] = (v0 + col_alpha[ci] * (v1 - v0)).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp_regime2_rows(
+    matrix_chunk: &mut [f32],
+    y_start: usize,
+    px_w: usize,
+    col_start: usize,
+    col_count: usize,
+    row_valid: &[bool],
+    row_b0: &[usize],
+    row_b1: &[usize],
+    row_fb: &[f32],
+    bin_cols: &[f32],
+    col_valid: &[bool],
+) {
+    let rows_here = matrix_chunk.len() / px_w;
+    for local_y in 0..rows_here {
+        let y = y_start + local_y;
+        if !row_valid[y] {
+            continue;
+        }
+        let b0 = row_b0[y];
+        let b1 = row_b1[y];
+        let fb = row_fb[y];
+        let r0 = &bin_cols[b0 * col_count..(b0 + 1) * col_count];
+        let r1 = &bin_cols[b1 * col_count..(b1 + 1) * col_count];
+        let out_row = &mut matrix_chunk[local_y * px_w + col_start..local_y * px_w + col_start + col_count];
+        for ci in 0..col_count {
+            if col_valid[ci] {
+                out_row[ci] = (r0[ci] + fb * (r1[ci] - r0[ci])).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
 /// Shared core engine for both `compute_spectrogram_raster_matrix` and `compute_spectrogram_grid`.
 ///
 /// Inactive cells (`!row_valid[y] || !col_active[x]`) retain [`INVALID_CELL_SENTINEL`] (`-1.0_f32`),
 /// while active cells (`row_valid[y] && col_active[x]`) are populated in `[0.0, 1.0]`.
 #[allow(clippy::too_many_arguments)]
 fn compute_spectrogram_core(
+    analysis: &AudioAnalysis,
+    segs: &[LinearSeg],
+    band_origin_x: f64,
+    band_content_w: f64,
+    max_freq: f64,
+    px_w: usize,
+    px_h: usize,
+    dyn_range: f64,
+) -> (Vec<f32>, Vec<bool>, Vec<bool>) {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        compute_spectrogram_core_inner::<true>(
+            analysis,
+            segs,
+            band_origin_x,
+            band_content_w,
+            max_freq,
+            px_w,
+            px_h,
+            dyn_range,
+        )
+    }
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    {
+        compute_spectrogram_core_inner::<false>(
+            analysis,
+            segs,
+            band_origin_x,
+            band_content_w,
+            max_freq,
+            px_w,
+            px_h,
+            dyn_range,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_spectrogram_core_inner<const ALLOW_PARALLEL: bool>(
     analysis: &AudioAnalysis,
     segs: &[LinearSeg],
     band_origin_x: f64,
@@ -232,6 +596,18 @@ fn compute_spectrogram_core(
     if !px_per_unit.is_finite() || px_per_unit <= 0.0 {
         return (matrix, col_active, row_valid);
     }
+
+    let stft_params = StftSpecParams {
+        r2c: r2c.as_ref(),
+        pre: &analysis.pre,
+        g_win: g_win_f32,
+        half_win,
+        max_active_bin,
+        max_raw_bin,
+        min_db,
+        inv_dyn_range,
+        gamma_lut,
+    };
 
     let mut time_buf = vec![0.0_f32; fft_size];
     let mut scratch = r2c.make_scratch();
@@ -329,33 +705,138 @@ fn compute_spectrogram_core(
                 continue;
             }
             let mut bin_frames = vec![0.0_f32; bin_frame_len];
-            for (f, &c_opt) in frame_centers.iter().enumerate() {
-                let Some(center) = c_opt else {
-                    continue;
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                let num_workers = if ALLOW_PARALLEL {
+                    parallel_worker_count(n_frames, MIN_PARALLEL_STFT_WORK, STFT_WORK_PER_WORKER)
+                } else {
+                    1
                 };
-                eval_stft_power(
-                    r2c.as_ref(),
-                    &analysis.pre,
-                    g_win_f32,
-                    half_win,
-                    center,
-                    &mut time_buf,
-                    &mut scratch,
-                    max_raw_bin,
-                    &mut raw_p,
-                );
-                store_normalized_bins(
-                    &raw_p,
-                    max_active_bin,
-                    max_raw_bin,
-                    min_db,
-                    inv_dyn_range,
-                    gamma_lut,
-                    &mut bin_frames,
-                    n_frames,
-                    f,
-                );
+                if num_workers > 1 {
+                    let chunk_frames = n_frames.div_ceil(num_workers);
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
+                    let mut f_cursor = 0usize;
+                    while f_cursor < n_frames {
+                        let f_end = (f_cursor + chunk_frames).min(n_frames);
+                        ranges.push((f_cursor, f_end));
+                        f_cursor = f_end;
+                    }
+                    if ranges.len() > 1 {
+                        let (first_start, first_end) = ranges[0];
+                        let params_ref = &stft_params;
+                        let frame_centers_ref = &frame_centers;
+                        let worker_chunks: Vec<Result<Vec<f32>, _>> = std::thread::scope(|s| {
+                            let handles: Vec<_> = ranges[1..]
+                                .iter()
+                                .map(|&(fs, fe)| {
+                                    s.spawn(move || {
+                                        let chunk_n = fe - fs;
+                                        let mut local_time = vec![0.0_f32; fft_size];
+                                        let mut local_scratch = params_ref.r2c.make_scratch();
+                                        let mut local_raw =
+                                            vec![0.0_f32; params_ref.max_raw_bin + 1];
+                                        let mut local_bins =
+                                            vec![0.0_f32; (params_ref.max_active_bin + 1) * chunk_n];
+                                        compute_regime1_stft_range(
+                                            params_ref,
+                                            frame_centers_ref,
+                                            fs,
+                                            fe,
+                                            &mut local_time,
+                                            &mut local_scratch,
+                                            &mut local_raw,
+                                            &mut local_bins,
+                                            chunk_n,
+                                            0,
+                                        );
+                                        local_bins
+                                    })
+                                })
+                                .collect();
+                            compute_regime1_stft_range(
+                                params_ref,
+                                frame_centers_ref,
+                                first_start,
+                                first_end,
+                                &mut time_buf,
+                                &mut scratch,
+                                &mut raw_p,
+                                &mut bin_frames,
+                                n_frames,
+                                first_start,
+                            );
+                            handles.into_iter().map(|h| h.join()).collect()
+                        });
+                        for (res, &(fs, fe)) in worker_chunks.into_iter().zip(&ranges[1..]) {
+                            match res {
+                                Ok(local_bins) => {
+                                    let chunk_n = fe - fs;
+                                    for b in 0..=max_active_bin {
+                                        let dst_off = b * n_frames + fs;
+                                        let src_off = b * chunk_n;
+                                        bin_frames[dst_off..dst_off + chunk_n].copy_from_slice(
+                                            &local_bins[src_off..src_off + chunk_n],
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    compute_regime1_stft_range(
+                                        &stft_params,
+                                        &frame_centers,
+                                        fs,
+                                        fe,
+                                        &mut time_buf,
+                                        &mut scratch,
+                                        &mut raw_p,
+                                        &mut bin_frames,
+                                        n_frames,
+                                        fs,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        compute_regime1_stft_range(
+                            &stft_params,
+                            &frame_centers,
+                            0,
+                            n_frames,
+                            &mut time_buf,
+                            &mut scratch,
+                            &mut raw_p,
+                            &mut bin_frames,
+                            n_frames,
+                            0,
+                        );
+                    }
+                } else {
+                    compute_regime1_stft_range(
+                        &stft_params,
+                        &frame_centers,
+                        0,
+                        n_frames,
+                        &mut time_buf,
+                        &mut scratch,
+                        &mut raw_p,
+                        &mut bin_frames,
+                        n_frames,
+                        0,
+                    );
+                }
             }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            compute_regime1_stft_range(
+                &stft_params,
+                &frame_centers,
+                0,
+                n_frames,
+                &mut time_buf,
+                &mut scratch,
+                &mut raw_p,
+                &mut bin_frames,
+                n_frames,
+                0,
+            );
 
             let mut col_f0 = vec![0usize; col_count];
             let mut col_f1 = vec![0usize; col_count];
@@ -391,28 +872,160 @@ fn compute_spectrogram_core(
                 col_alpha[ci] = (u - (f0 as f64)).clamp(0.0, 1.0) as f32;
             }
 
-            let mut row_t = vec![0.0_f32; n_frames];
-            for y in 0..px_h {
-                if !row_valid[y] {
-                    continue;
-                }
-                let b0 = row_b0[y];
-                let b1 = row_b1[y];
-                let fb = row_fb[y];
-                let r0 = &bin_frames[b0 * n_frames..(b0 + 1) * n_frames];
-                let r1 = &bin_frames[b1 * n_frames..(b1 + 1) * n_frames];
-                for f in 0..n_frames {
-                    row_t[f] = r0[f] + fb * (r1[f] - r0[f]);
-                }
-
-                let out_row = &mut matrix[y * px_w + col_start..y * px_w + col_start + col_count];
-                for ci in 0..col_count {
-                    if col_valid[ci] {
-                        let v0 = row_t[col_f0[ci]];
-                        let v1 = row_t[col_f1[ci]];
-                        out_row[ci] = (v0 + col_alpha[ci] * (v1 - v0)).clamp(0.0, 1.0);
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                let row_work = px_h.saturating_mul(n_frames.saturating_add(col_count));
+                let num_workers = if ALLOW_PARALLEL && px_h >= MIN_PARALLEL_ROW_INTERP_ROWS {
+                    parallel_worker_count(
+                        row_work,
+                        MIN_PARALLEL_ROW_INTERP_WORK,
+                        ROW_INTERP_WORK_PER_WORKER,
+                    )
+                    .min((px_h / 16).max(1))
+                } else {
+                    1
+                };
+                if num_workers > 1 {
+                    let chunk_rows = px_h.div_ceil(num_workers);
+                    let first_rows_n = chunk_rows.min(px_h);
+                    let row_valid_ref = &row_valid;
+                    let row_b0_ref = &row_b0;
+                    let row_b1_ref = &row_b1;
+                    let row_fb_ref = &row_fb;
+                    let bin_frames_ref = &bin_frames;
+                    let col_valid_ref = &col_valid;
+                    let col_f0_ref = &col_f0;
+                    let col_f1_ref = &col_f1;
+                    let col_alpha_ref = &col_alpha;
+                    let mut failed_ranges: Vec<(usize, usize)> = Vec::new();
+                    std::thread::scope(|s| {
+                        let (first_chunk, mut rest) = matrix.split_at_mut(first_rows_n * px_w);
+                        let mut handles = Vec::with_capacity(num_workers - 1);
+                        let mut y_cursor = first_rows_n;
+                        while y_cursor < px_h {
+                            let rows_here = chunk_rows.min(px_h - y_cursor);
+                            let (chunk, next_rest) = rest.split_at_mut(rows_here * px_w);
+                            rest = next_rest;
+                            let y0 = y_cursor;
+                            let y1 = y0 + rows_here;
+                            y_cursor = y1;
+                            handles.push((
+                                y0,
+                                y1,
+                                s.spawn(move || {
+                                    let mut local_row_t = vec![0.0_f32; n_frames];
+                                    interp_regime1_rows(
+                                        chunk,
+                                        y0,
+                                        px_w,
+                                        col_start,
+                                        col_count,
+                                        n_frames,
+                                        row_valid_ref,
+                                        row_b0_ref,
+                                        row_b1_ref,
+                                        row_fb_ref,
+                                        bin_frames_ref,
+                                        col_valid_ref,
+                                        col_f0_ref,
+                                        col_f1_ref,
+                                        col_alpha_ref,
+                                        &mut local_row_t,
+                                    );
+                                }),
+                            ));
+                        }
+                        let mut row_t = vec![0.0_f32; n_frames];
+                        interp_regime1_rows(
+                            first_chunk,
+                            0,
+                            px_w,
+                            col_start,
+                            col_count,
+                            n_frames,
+                            row_valid_ref,
+                            row_b0_ref,
+                            row_b1_ref,
+                            row_fb_ref,
+                            bin_frames_ref,
+                            col_valid_ref,
+                            col_f0_ref,
+                            col_f1_ref,
+                            col_alpha_ref,
+                            &mut row_t,
+                        );
+                        for (y0, y1, handle) in handles {
+                            if handle.join().is_err() {
+                                failed_ranges.push((y0, y1));
+                            }
+                        }
+                    });
+                    if !failed_ranges.is_empty() {
+                        let mut row_t = vec![0.0_f32; n_frames];
+                        for (y0, y1) in failed_ranges {
+                            interp_regime1_rows(
+                                &mut matrix[y0 * px_w..y1 * px_w],
+                                y0,
+                                px_w,
+                                col_start,
+                                col_count,
+                                n_frames,
+                                &row_valid,
+                                &row_b0,
+                                &row_b1,
+                                &row_fb,
+                                &bin_frames,
+                                &col_valid,
+                                &col_f0,
+                                &col_f1,
+                                &col_alpha,
+                                &mut row_t,
+                            );
+                        }
                     }
+                } else {
+                    let mut row_t = vec![0.0_f32; n_frames];
+                    interp_regime1_rows(
+                        &mut matrix,
+                        0,
+                        px_w,
+                        col_start,
+                        col_count,
+                        n_frames,
+                        &row_valid,
+                        &row_b0,
+                        &row_b1,
+                        &row_fb,
+                        &bin_frames,
+                        &col_valid,
+                        &col_f0,
+                        &col_f1,
+                        &col_alpha,
+                        &mut row_t,
+                    );
                 }
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            {
+                let mut row_t = vec![0.0_f32; n_frames];
+                interp_regime1_rows(
+                    &mut matrix,
+                    0,
+                    px_w,
+                    col_start,
+                    col_count,
+                    n_frames,
+                    &row_valid,
+                    &row_b0,
+                    &row_b1,
+                    &row_fb,
+                    &bin_frames,
+                    &col_valid,
+                    &col_f0,
+                    &col_f1,
+                    &col_alpha,
+                    &mut row_t,
+                );
             }
         } else {
             // =================================================================
@@ -434,133 +1047,419 @@ fn compute_spectrogram_core(
             }
             let mut bin_cols = vec![0.0_f32; bin_col_len];
             let mut col_valid = vec![false; col_count];
+            let col_params = Regime2ColParams {
+                col_start,
+                px_x0,
+                px_x1,
+                span_px,
+                t0: seg.t0,
+                dt,
+                offset: analysis.offset,
+                sr,
+                len,
+            };
 
-            if sub_n == 1 {
-                for ci in 0..col_count {
-                    let x = col_start + ci;
-                    let frac_raw = ((x as f64 + 0.5) - px_x0) / span_px;
-                    if !frac_raw.is_finite() {
-                        continue;
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                let total_stft_work = col_count.saturating_mul(sub_n);
+                let num_workers = if ALLOW_PARALLEL {
+                    parallel_worker_count(
+                        total_stft_work,
+                        MIN_PARALLEL_STFT_WORK,
+                        STFT_WORK_PER_WORKER,
+                    )
+                    .min(col_count.max(1))
+                } else {
+                    1
+                };
+                if num_workers > 1 {
+                    let chunk_cols = col_count.div_ceil(num_workers);
+                    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(num_workers);
+                    let mut c_cursor = 0usize;
+                    while c_cursor < col_count {
+                        let c_end_rel = (c_cursor + chunk_cols).min(col_count);
+                        ranges.push((c_cursor, c_end_rel));
+                        c_cursor = c_end_rel;
                     }
-                    let frac = frac_raw.clamp(0.0, 1.0);
-                    let t_x = seg.t0 + frac * dt;
-                    if let Some(center) = sample_index_in_bounds(t_x, analysis.offset, sr, len) {
-                        col_valid[ci] = true;
-                        col_active[x] = true;
-                        eval_stft_power(
-                            r2c.as_ref(),
-                            &analysis.pre,
-                            g_win_f32,
-                            half_win,
-                            center,
+                    if ranges.len() > 1 {
+                        let (first_start, first_end) = ranges[0];
+                        let params_ref = &stft_params;
+                        let col_params_ref = &col_params;
+                        let worker_chunks: Vec<Result<(Vec<bool>, Vec<f32>), _>> =
+                            std::thread::scope(|s| {
+                                let handles: Vec<_> = ranges[1..]
+                                    .iter()
+                                    .map(|&(cs, ce)| {
+                                        s.spawn(move || {
+                                            let chunk_n = ce - cs;
+                                            let mut local_time = vec![0.0_f32; fft_size];
+                                            let mut local_scratch = params_ref.r2c.make_scratch();
+                                            let mut local_raw =
+                                                vec![0.0_f32; params_ref.max_raw_bin + 1];
+                                            let mut local_valid = vec![false; chunk_n];
+                                            let mut local_bins = vec![
+                                                0.0_f32;
+                                                (params_ref.max_active_bin + 1) * chunk_n
+                                            ];
+                                            if sub_n == 1 {
+                                                compute_regime2_single_range(
+                                                    params_ref,
+                                                    col_params_ref,
+                                                    cs,
+                                                    ce,
+                                                    &mut local_time,
+                                                    &mut local_scratch,
+                                                    &mut local_raw,
+                                                    &mut local_valid,
+                                                    &mut local_bins,
+                                                    chunk_n,
+                                                    0,
+                                                );
+                                            } else {
+                                                let mut local_max_p =
+                                                    vec![0.0_f32; params_ref.max_raw_bin + 1];
+                                                let mut local_sum_p =
+                                                    vec![0.0_f32; params_ref.max_raw_bin + 1];
+                                                let mut local_centers =
+                                                    Vec::with_capacity(sub_n);
+                                                compute_regime2_subframe_range(
+                                                    params_ref,
+                                                    col_params_ref,
+                                                    sub_n,
+                                                    cs,
+                                                    ce,
+                                                    &mut local_time,
+                                                    &mut local_scratch,
+                                                    &mut local_raw,
+                                                    &mut local_max_p,
+                                                    &mut local_sum_p,
+                                                    &mut local_centers,
+                                                    &mut local_valid,
+                                                    &mut local_bins,
+                                                    chunk_n,
+                                                    0,
+                                                );
+                                            }
+                                            (local_valid, local_bins)
+                                        })
+                                    })
+                                    .collect();
+                                if sub_n == 1 {
+                                    compute_regime2_single_range(
+                                        params_ref,
+                                        col_params_ref,
+                                        first_start,
+                                        first_end,
+                                        &mut time_buf,
+                                        &mut scratch,
+                                        &mut raw_p,
+                                        &mut col_valid[first_start..first_end],
+                                        &mut bin_cols,
+                                        col_count,
+                                        first_start,
+                                    );
+                                } else {
+                                    let mut centers_sub = Vec::with_capacity(sub_n);
+                                    compute_regime2_subframe_range(
+                                        params_ref,
+                                        col_params_ref,
+                                        sub_n,
+                                        first_start,
+                                        first_end,
+                                        &mut time_buf,
+                                        &mut scratch,
+                                        &mut raw_p,
+                                        &mut max_p,
+                                        &mut sum_p,
+                                        &mut centers_sub,
+                                        &mut col_valid[first_start..first_end],
+                                        &mut bin_cols,
+                                        col_count,
+                                        first_start,
+                                    );
+                                }
+                                handles.into_iter().map(|h| h.join()).collect()
+                            });
+                        for (res, &(cs, ce)) in worker_chunks.into_iter().zip(&ranges[1..]) {
+                            match res {
+                                Ok((local_valid, local_bins)) => {
+                                    let chunk_n = ce - cs;
+                                    col_valid[cs..ce].copy_from_slice(&local_valid);
+                                    for b in 0..=max_active_bin {
+                                        let dst_off = b * col_count + cs;
+                                        let src_off = b * chunk_n;
+                                        bin_cols[dst_off..dst_off + chunk_n].copy_from_slice(
+                                            &local_bins[src_off..src_off + chunk_n],
+                                        );
+                                    }
+                                }
+                                Err(_) => {
+                                    if sub_n == 1 {
+                                        compute_regime2_single_range(
+                                            &stft_params,
+                                            &col_params,
+                                            cs,
+                                            ce,
+                                            &mut time_buf,
+                                            &mut scratch,
+                                            &mut raw_p,
+                                            &mut col_valid[cs..ce],
+                                            &mut bin_cols,
+                                            col_count,
+                                            cs,
+                                        );
+                                    } else {
+                                        let mut centers_sub = Vec::with_capacity(sub_n);
+                                        compute_regime2_subframe_range(
+                                            &stft_params,
+                                            &col_params,
+                                            sub_n,
+                                            cs,
+                                            ce,
+                                            &mut time_buf,
+                                            &mut scratch,
+                                            &mut raw_p,
+                                            &mut max_p,
+                                            &mut sum_p,
+                                            &mut centers_sub,
+                                            &mut col_valid[cs..ce],
+                                            &mut bin_cols,
+                                            col_count,
+                                            cs,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if sub_n == 1 {
+                        compute_regime2_single_range(
+                            &stft_params,
+                            &col_params,
+                            0,
+                            col_count,
                             &mut time_buf,
                             &mut scratch,
-                            max_raw_bin,
                             &mut raw_p,
-                        );
-                        store_normalized_bins(
-                            &raw_p,
-                            max_active_bin,
-                            max_raw_bin,
-                            min_db,
-                            inv_dyn_range,
-                            gamma_lut,
+                            &mut col_valid,
                             &mut bin_cols,
                             col_count,
-                            ci,
+                            0,
                         );
-                    }
-                }
-            } else {
-                let mut centers_sub = Vec::with_capacity(sub_n);
-                for ci in 0..col_count {
-                    let x = col_start + ci;
-                    let c_px0 = (x as f64).max(px_x0);
-                    let c_px1 = ((x + 1) as f64).min(px_x1).max(c_px0);
-                    let f0_raw = (c_px0 - px_x0) / span_px;
-                    let f1_raw = (c_px1 - px_x0) / span_px;
-                    if !f0_raw.is_finite() || !f1_raw.is_finite() {
-                        continue;
-                    }
-                    let f0 = f0_raw.clamp(0.0, 1.0);
-                    let f1 = f1_raw.clamp(0.0, 1.0);
-                    let t_c0 = seg.t0 + f0 * dt;
-                    let t_c1 = seg.t0 + f1 * dt;
-                    let c_span_t = (t_c1 - t_c0).max(0.0);
-
-                    centers_sub.clear();
-                    for s in 0..sub_n {
-                        let t_s = t_c0 + (((s as f64) + 0.5) / (sub_n as f64)) * c_span_t;
-                        if let Some(center) = sample_index_in_bounds(t_s, analysis.offset, sr, len)
-                        {
-                            centers_sub.push(center);
-                        }
-                    }
-
-                    if centers_sub.is_empty() {
-                        continue;
-                    }
-                    col_valid[ci] = true;
-                    col_active[x] = true;
-                    max_p.fill(0.0);
-                    sum_p.fill(0.0);
-
-                    for &center in &centers_sub {
-                        eval_stft_power(
-                            r2c.as_ref(),
-                            &analysis.pre,
-                            g_win_f32,
-                            half_win,
-                            center,
+                    } else {
+                        let mut centers_sub = Vec::with_capacity(sub_n);
+                        compute_regime2_subframe_range(
+                            &stft_params,
+                            &col_params,
+                            sub_n,
+                            0,
+                            col_count,
                             &mut time_buf,
                             &mut scratch,
-                            max_raw_bin,
                             &mut raw_p,
+                            &mut max_p,
+                            &mut sum_p,
+                            &mut centers_sub,
+                            &mut col_valid,
+                            &mut bin_cols,
+                            col_count,
+                            0,
                         );
-                        for b in 0..=max_raw_bin {
-                            let pa = raw_p[b];
-                            if pa > max_p[b] {
-                                max_p[b] = pa;
-                            }
-                            sum_p[b] += pa;
-                        }
                     }
-
-                    let inv_subs = 1.0 / (centers_sub.len() as f32);
-                    for b in 0..=max_raw_bin {
-                        raw_p[b] = 0.72 * max_p[b] + 0.28 * (sum_p[b] * inv_subs);
-                    }
-
-                    store_normalized_bins(
-                        &raw_p,
-                        max_active_bin,
-                        max_raw_bin,
-                        min_db,
-                        inv_dyn_range,
-                        gamma_lut,
+                } else if sub_n == 1 {
+                    compute_regime2_single_range(
+                        &stft_params,
+                        &col_params,
+                        0,
+                        col_count,
+                        &mut time_buf,
+                        &mut scratch,
+                        &mut raw_p,
+                        &mut col_valid,
                         &mut bin_cols,
                         col_count,
-                        ci,
+                        0,
+                    );
+                } else {
+                    let mut centers_sub = Vec::with_capacity(sub_n);
+                    compute_regime2_subframe_range(
+                        &stft_params,
+                        &col_params,
+                        sub_n,
+                        0,
+                        col_count,
+                        &mut time_buf,
+                        &mut scratch,
+                        &mut raw_p,
+                        &mut max_p,
+                        &mut sum_p,
+                        &mut centers_sub,
+                        &mut col_valid,
+                        &mut bin_cols,
+                        col_count,
+                        0,
                     );
                 }
             }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            if sub_n == 1 {
+                compute_regime2_single_range(
+                    &stft_params,
+                    &col_params,
+                    0,
+                    col_count,
+                    &mut time_buf,
+                    &mut scratch,
+                    &mut raw_p,
+                    &mut col_valid,
+                    &mut bin_cols,
+                    col_count,
+                    0,
+                );
+            } else {
+                let mut centers_sub = Vec::with_capacity(sub_n);
+                compute_regime2_subframe_range(
+                    &stft_params,
+                    &col_params,
+                    sub_n,
+                    0,
+                    col_count,
+                    &mut time_buf,
+                    &mut scratch,
+                    &mut raw_p,
+                    &mut max_p,
+                    &mut sum_p,
+                    &mut centers_sub,
+                    &mut col_valid,
+                    &mut bin_cols,
+                    col_count,
+                    0,
+                );
+            }
 
-            for y in 0..px_h {
-                if !row_valid[y] {
-                    continue;
-                }
-                let b0 = row_b0[y];
-                let b1 = row_b1[y];
-                let fb = row_fb[y];
-                let r0 = &bin_cols[b0 * col_count..(b0 + 1) * col_count];
-                let r1 = &bin_cols[b1 * col_count..(b1 + 1) * col_count];
-                let out_row = &mut matrix[y * px_w + col_start..y * px_w + col_start + col_count];
-                for ci in 0..col_count {
-                    if col_valid[ci] {
-                        out_row[ci] = (r0[ci] + fb * (r1[ci] - r0[ci])).clamp(0.0, 1.0);
-                    }
+            for ci in 0..col_count {
+                if col_valid[ci] {
+                    col_active[col_start + ci] = true;
                 }
             }
+
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            {
+                let row_work = px_h.saturating_mul(col_count);
+                let num_workers = if ALLOW_PARALLEL && px_h >= MIN_PARALLEL_ROW_INTERP_ROWS {
+                    parallel_worker_count(
+                        row_work,
+                        MIN_PARALLEL_ROW_INTERP_WORK,
+                        ROW_INTERP_WORK_PER_WORKER,
+                    )
+                    .min((px_h / 16).max(1))
+                } else {
+                    1
+                };
+                if num_workers > 1 {
+                    let chunk_rows = px_h.div_ceil(num_workers);
+                    let first_rows_n = chunk_rows.min(px_h);
+                    let row_valid_ref = &row_valid;
+                    let row_b0_ref = &row_b0;
+                    let row_b1_ref = &row_b1;
+                    let row_fb_ref = &row_fb;
+                    let bin_cols_ref = &bin_cols;
+                    let col_valid_ref = &col_valid;
+                    let mut failed_ranges: Vec<(usize, usize)> = Vec::new();
+                    std::thread::scope(|s| {
+                        let (first_chunk, mut rest) = matrix.split_at_mut(first_rows_n * px_w);
+                        let mut handles = Vec::with_capacity(num_workers - 1);
+                        let mut y_cursor = first_rows_n;
+                        while y_cursor < px_h {
+                            let rows_here = chunk_rows.min(px_h - y_cursor);
+                            let (chunk, next_rest) = rest.split_at_mut(rows_here * px_w);
+                            rest = next_rest;
+                            let y0 = y_cursor;
+                            let y1 = y0 + rows_here;
+                            y_cursor = y1;
+                            handles.push((
+                                y0,
+                                y1,
+                                s.spawn(move || {
+                                    interp_regime2_rows(
+                                        chunk,
+                                        y0,
+                                        px_w,
+                                        col_start,
+                                        col_count,
+                                        row_valid_ref,
+                                        row_b0_ref,
+                                        row_b1_ref,
+                                        row_fb_ref,
+                                        bin_cols_ref,
+                                        col_valid_ref,
+                                    );
+                                }),
+                            ));
+                        }
+                        interp_regime2_rows(
+                            first_chunk,
+                            0,
+                            px_w,
+                            col_start,
+                            col_count,
+                            row_valid_ref,
+                            row_b0_ref,
+                            row_b1_ref,
+                            row_fb_ref,
+                            bin_cols_ref,
+                            col_valid_ref,
+                        );
+                        for (y0, y1, handle) in handles {
+                            if handle.join().is_err() {
+                                failed_ranges.push((y0, y1));
+                            }
+                        }
+                    });
+                    for (y0, y1) in failed_ranges {
+                        interp_regime2_rows(
+                            &mut matrix[y0 * px_w..y1 * px_w],
+                            y0,
+                            px_w,
+                            col_start,
+                            col_count,
+                            &row_valid,
+                            &row_b0,
+                            &row_b1,
+                            &row_fb,
+                            &bin_cols,
+                            &col_valid,
+                        );
+                    }
+                } else {
+                    interp_regime2_rows(
+                        &mut matrix,
+                        0,
+                        px_w,
+                        col_start,
+                        col_count,
+                        &row_valid,
+                        &row_b0,
+                        &row_b1,
+                        &row_fb,
+                        &bin_cols,
+                        &col_valid,
+                    );
+                }
+            }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            interp_regime2_rows(
+                &mut matrix,
+                0,
+                px_w,
+                col_start,
+                col_count,
+                &row_valid,
+                &row_b0,
+                &row_b1,
+                &row_fb,
+                &bin_cols,
+                &col_valid,
+            );
         }
     }
 
@@ -911,7 +1810,8 @@ pub fn compute_spectrogram_raster_matrix(
     (px_w as u32, px_h as u32, matrix)
 }
 
-fn write_colorized_rgba(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
+#[inline]
+fn write_colorized_rgba_slice(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
     for (px_dst, &val) in dst.as_chunks_mut::<4>().0.iter_mut().zip(matrix.iter()) {
         if !val.is_finite() || val < 0.0 {
             *px_dst = [255, 255, 255, 255];
@@ -920,6 +1820,62 @@ fn write_colorized_rgba(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
             *px_dst = lut[lut_idx];
         }
     }
+}
+
+fn write_colorized_rgba(dst: &mut [u8], matrix: &[f32], lut: &[[u8; 4]; 256]) {
+    let total_px = matrix.len().min(dst.len() / 4);
+    if total_px == 0 {
+        return;
+    }
+    let dst = &mut dst[..total_px * 4];
+    let matrix = &matrix[..total_px];
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let num_workers = parallel_worker_count(
+            total_px,
+            MIN_PARALLEL_RGBA_PIXELS,
+            RGBA_PIXELS_PER_WORKER,
+        );
+        if num_workers > 1 {
+            let chunk_px = total_px.div_ceil(num_workers);
+            let first_px = chunk_px.min(total_px);
+            let mut failed_ranges: Vec<(usize, usize)> = Vec::new();
+            std::thread::scope(|s| {
+                let (first_dst, mut rest_dst) = dst.split_at_mut(first_px * 4);
+                let mut handles = Vec::with_capacity(num_workers - 1);
+                let mut px_cursor = first_px;
+                while px_cursor < total_px {
+                    let px_here = chunk_px.min(total_px - px_cursor);
+                    let (dst_chunk, next_rest) = rest_dst.split_at_mut(px_here * 4);
+                    rest_dst = next_rest;
+                    let p0 = px_cursor;
+                    let p1 = p0 + px_here;
+                    px_cursor = p1;
+                    let mat_chunk = &matrix[p0..p1];
+                    handles.push((
+                        p0,
+                        p1,
+                        s.spawn(move || {
+                            write_colorized_rgba_slice(dst_chunk, mat_chunk, lut);
+                        }),
+                    ));
+                }
+                write_colorized_rgba_slice(first_dst, &matrix[..first_px], lut);
+                for (p0, p1, handle) in handles {
+                    if handle.join().is_err() {
+                        failed_ranges.push((p0, p1));
+                    }
+                }
+            });
+            for (p0, p1) in failed_ranges {
+                write_colorized_rgba_slice(&mut dst[p0 * 4..p1 * 4], &matrix[p0..p1], lut);
+            }
+            return;
+        }
+    }
+
+    write_colorized_rgba_slice(dst, matrix, lut);
 }
 
 /// Map a normalized `[0.0, 1.0]` spectrogram matrix to RGBA bytes via a decoupled palette LUT.
@@ -1001,4 +1957,220 @@ pub fn render_spectrogram_rgba(
     }
     let rgba = colorize_spectrogram_rgba(w, h, &matrix, palette_key);
     (w, h, rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_windowed_frame_boundary_after_interior_matches_fresh_zeroed_buffer() {
+        let pre: Vec<f32> = (0..64)
+            .map(|i| match i {
+                5 => f32::NAN,
+                10 => f32::INFINITY,
+                _ => ((i as f32) * 0.17).sin() + 0.25,
+            })
+            .collect();
+        let g_win: Vec<f32> = (0..16).map(|k| 0.2 + 0.05 * (k as f32)).collect();
+        let half_win = 8isize;
+        let fft_size = 32usize;
+
+        let mut reused = vec![0.0_f32; fft_size];
+        // Test interior -> left boundary -> interior -> right boundary -> out-of-bounds
+        let centers = [24isize, 0, 2, 30, 63, 60, -100, 200, 16];
+        for center in centers {
+            load_windowed_frame(&pre, &g_win, half_win, center, &mut reused);
+
+            let mut reference = vec![0.0_f32; fft_size];
+            let start_idx = center - half_win;
+            for k in 0..g_win.len() {
+                let idx = start_idx + (k as isize);
+                if idx >= 0 && idx < (pre.len() as isize) {
+                    let s = pre[idx as usize];
+                    reference[k] = if s.is_finite() { s * g_win[k] } else { 0.0 };
+                }
+            }
+            for i in 0..fft_size {
+                assert_eq!(
+                    reused[i].to_bits(),
+                    reference[i].to_bits(),
+                    "mismatch at center={center}, slot={i}: reused={} vs ref={}",
+                    reused[i],
+                    reference[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_colorized_rgba_matches_sequential_slice_across_all_palettes() {
+        let total_px = 400usize * 300usize; // 120,000 px (> MIN_PARALLEL_RGBA_PIXELS)
+        let mut matrix = Vec::with_capacity(total_px);
+        for i in 0..total_px {
+            let v = match i % 17 {
+                0 => INVALID_CELL_SENTINEL,
+                1 => f32::NAN,
+                2 => f32::INFINITY,
+                3 => f32::NEG_INFINITY,
+                4 => 0.0,
+                5 => 1.0,
+                _ => ((i % 1024) as f32) / 1023.0,
+            };
+            matrix.push(v);
+        }
+
+        for palette in ["warm", "bw", "grayscale", "cool", "viridis", "inferno", "magma"] {
+            let lut = cached_palette_lut(palette);
+            let mut actual = vec![0u8; total_px * 4];
+            let mut expected = vec![0u8; total_px * 4];
+            write_colorized_rgba(&mut actual, &matrix, lut);
+            write_colorized_rgba_slice(&mut expected, &matrix, lut);
+            assert_eq!(
+                actual, expected,
+                "RGBA mismatch for palette '{palette}'"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_spectrogram_core_parallel_matches_sequential_bit_for_bit() {
+        use crate::analysis::{analyze_pcm_lazy, AcousticConfig};
+        use std::f64::consts::PI;
+
+        let sr = 16_000u32;
+        let n = (sr as usize) * 5;
+        let mut pcm = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / sr as f64;
+            let s = 0.4 * (2.0 * PI * 440.0 * t).sin()
+                + 0.3 * (2.0 * PI * 1320.0 * t).sin()
+                + 0.2 * (2.0 * PI * 2800.0 * t).sin();
+            pcm.push(s as f32);
+        }
+        let analysis =
+            analyze_pcm_lazy(pcm, sr, 0.25, &AcousticConfig::default()).expect("lazy analysis");
+
+        struct Case {
+            label: &'static str,
+            segs: Vec<LinearSeg>,
+            ox: f64,
+            cw: f64,
+            max_freq: f64,
+            px_w: usize,
+            px_h: usize,
+        }
+
+        let cases = [
+            Case {
+                label: "regime1_upsampled_with_edges_and_gap",
+                segs: vec![
+                    LinearSeg {
+                        x0: 0.0,
+                        x1: 140.0,
+                        t0: 0.20, // before offset 0.25 -> edge-of-audio
+                        t1: 0.45,
+                        collapsed: false,
+                    },
+                    LinearSeg {
+                        x0: 140.0,
+                        x1: 160.0,
+                        t0: 0.45,
+                        t1: 0.55,
+                        collapsed: true,
+                    },
+                    LinearSeg {
+                        x0: 160.0,
+                        x1: 300.0,
+                        t0: 5.05,
+                        t1: 5.30, // past end 5.25 -> edge-of-audio
+                        collapsed: false,
+                    },
+                ],
+                ox: 0.0,
+                cw: 300.0,
+                max_freq: 9500.0, // above Nyquist (8000 Hz)
+                px_w: 900,
+                px_h: 240,
+            },
+            Case {
+                label: "regime2_sub_n_1_with_right_edge",
+                segs: vec![LinearSeg {
+                    x0: 0.0,
+                    x1: 500.0,
+                    t0: 4.50,
+                    t1: 5.35, // col_dt = 0.85/500 = 0.0017s -> sub_n == 1
+                    collapsed: false,
+                }],
+                ox: 0.0,
+                cw: 500.0,
+                max_freq: 9500.0,
+                px_w: 500,
+                px_h: 160,
+            },
+            Case {
+                label: "regime2_sub_n_gt_1_with_both_edges_and_gap",
+                segs: vec![
+                    LinearSeg {
+                        x0: 0.0,
+                        x1: 210.0,
+                        t0: 0.15,
+                        t1: 2.65,
+                        collapsed: false,
+                    },
+                    LinearSeg {
+                        x0: 210.0,
+                        x1: 230.0,
+                        t0: 2.65,
+                        t1: 2.85,
+                        collapsed: true,
+                    },
+                    LinearSeg {
+                        x0: 230.0,
+                        x1: 450.0,
+                        t0: 2.85,
+                        t1: 5.40,
+                        collapsed: false,
+                    },
+                ],
+                ox: 0.0,
+                cw: 450.0,
+                max_freq: 9500.0,
+                px_w: 450,
+                px_h: 160,
+            },
+        ];
+
+        for c in &cases {
+            let (mat_seq, col_seq, row_seq) = compute_spectrogram_core_inner::<false>(
+                &analysis, &c.segs, c.ox, c.cw, c.max_freq, c.px_w, c.px_h, 55.0,
+            );
+            let (mat_par, col_par, row_par) = compute_spectrogram_core_inner::<true>(
+                &analysis, &c.segs, c.ox, c.cw, c.max_freq, c.px_w, c.px_h, 55.0,
+            );
+            let label = c.label;
+            assert_eq!(col_seq, col_par, "{label}: col_active mismatch");
+            assert_eq!(row_seq, row_par, "{label}: row_valid mismatch");
+            assert_eq!(mat_seq.len(), mat_par.len(), "{label}: matrix len mismatch");
+            for (idx, (&a, &b)) in mat_seq.iter().zip(mat_par.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: matrix bit mismatch at idx {idx}: seq={a} par={b}"
+                );
+            }
+
+            for palette in ["warm", "bw", "grayscale", "cool", "viridis", "inferno", "magma"] {
+                let lut = cached_palette_lut(palette);
+                let mut rgba_seq = vec![0u8; mat_seq.len() * 4];
+                let mut rgba_par = vec![0u8; mat_par.len() * 4];
+                write_colorized_rgba_slice(&mut rgba_seq, &mat_seq, lut);
+                write_colorized_rgba(&mut rgba_par, &mat_par, lut);
+                assert_eq!(
+                    rgba_seq, rgba_par,
+                    "{label}: RGBA mismatch for palette '{palette}'"
+                );
+            }
+        }
+    }
 }
