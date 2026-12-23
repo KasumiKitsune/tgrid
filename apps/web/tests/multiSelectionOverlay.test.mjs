@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { computeLayout } from '../src/layout/computeLayout.ts';
-import { renderInteractiveOverlay } from '../src/render/renderScoreSvg.ts';
+import {
+  renderDragPreviewOverlay,
+  renderInteractiveOverlay
+} from '../src/render/renderScoreSvg.ts';
+import {
+  renderVadPreviewOverlay,
+  renderVadPreviewOverlayAllBands
+} from '../src/render/renderVadOverlay.ts';
 import { createDefaultStyleDocument } from '../src/style/palettes.ts';
 import { setTierStylePatch } from '../src/style/resolveStyle.ts';
 
@@ -503,4 +510,359 @@ test('renderInteractiveOverlay 2x2000 scaling benchmark stays well below O(N*M) 
     med2000 < 50,
     `expected M=2000 median < 50ms (baseline 116.65ms), got ${med2000.toFixed(2)}ms`
   );
+});
+
+function serializeTree(node) {
+  const attrs = [...node.attributes.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}="${v}"`)
+    .join(' ');
+  const kids = node.children.map(serializeTree).join('');
+  return `<${node.tagName}${attrs ? ' ' + attrs : ''}>${kids}${node.textContent || ''}</${node.tagName}>`;
+}
+
+function makeMultiBand200Fixture() {
+  const makeIntervals = (count, dur = 0.25) =>
+    Array.from({ length: count }, (_, i) => ({
+      xmin: i * dur,
+      xmax: (i + 1) * dur,
+      text: `w${i}`
+    }));
+  const tg = {
+    xmin: 0,
+    xmax: 500,
+    tiers: [
+      { name: 'words', kind: 'intervalTier', xmin: 0, xmax: 500, intervals: makeIntervals(2000), points: [] },
+      { name: 'phones', kind: 'intervalTier', xmin: 0, xmax: 500, intervals: makeIntervals(2000), points: [] }
+    ]
+  };
+  const layout = computeLayout(tg, {
+    wrapMode: 'auto',
+    targetWidth: 960,
+    hasAudio: true,
+    showSpectrogram: true,
+    scaleMode: 'elastic'
+  });
+  return { tg, layout };
+}
+
+test('renderInteractiveOverlay with visibleBandRange renders only bands in [start, end] and matches full render for visible bands', () => {
+  const { layout } = makeMultiBand200Fixture();
+  assert.ok(layout.bands.length >= 100, `expected >= 100 bands, got ${layout.bands.length}`);
+
+  const multiSelection = Array.from({ length: 400 }, (_, i) => ({
+    tierIndex: i % 2,
+    itemIndex: i * 4
+  }));
+  const visibleBandRange = { start: 10, end: 15 };
+  const targetBand = layout.bands[12];
+  const offscreenBand = layout.bands[0];
+
+  const baseParams = makeBaseInput({
+    selection: { kind: 'interval', tierIndex: 0, itemIndex: targetBand.tiersLayout[0].visibleIvs[0].iv.origIdx },
+    multiSelection,
+    playRange: { start: offscreenBand.startT, end: layout.bands[25].endT },
+    showPlayhead: true,
+    currentTime: targetBand.startT + 0.1
+  });
+
+  withFakeSvgDocument(() => {
+    const fullLayer = new FakeSvgElement('g');
+    renderInteractiveOverlay(fullLayer, layout, baseParams);
+
+    const virtLayer = new FakeSvgElement('g');
+    renderInteractiveOverlay(virtLayer, layout, {
+      ...baseParams,
+      visibleBandRange
+    });
+
+    assert.ok(virtLayer.children.length > 0, 'virtualized overlay must render visible bands');
+    assert.ok(
+      virtLayer.children.length < fullLayer.children.length / 4,
+      `expected virtualized overlay (${virtLayer.children.length}) to emit far fewer nodes than full render (${fullLayer.children.length})`
+    );
+
+    // Every rendered element in virtLayer must fall vertically within bands [10..15]
+    const minY = layout.bands[visibleBandRange.start].linearY - 30;
+    const maxY = layout.bands[visibleBandRange.end].tiersBottomY + 30;
+    for (const node of virtLayer.children) {
+      const yAttr = node.getAttribute('y') ?? node.getAttribute('y1');
+      if (yAttr !== null) {
+        const y = Number(yAttr);
+        assert.ok(
+          y >= minY && y <= maxY,
+          `unexpected offscreen node at y=${y} outside visible band Y range [${minY}, ${maxY}]`
+        );
+      }
+    }
+
+    // Playhead outside visibleBandRange must be omitted
+    const playheadOutsideLayer = new FakeSvgElement('g');
+    renderInteractiveOverlay(
+      playheadOutsideLayer,
+      layout,
+      makeBaseInput({
+        showPlayhead: true,
+        currentTime: offscreenBand.startT + 0.1,
+        visibleBandRange
+      })
+    );
+    assert.equal(playheadOutsideLayer.children.length, 0, 'playhead in offscreen band must not render');
+
+    // Exact match for a single-band range vs single-band full render
+    const singleBand = layout.bands[12];
+    const singleRange = { start: 12, end: 12 };
+    const singleRangeLayer = new FakeSvgElement('g');
+    renderInteractiveOverlay(singleRangeLayer, layout, {
+      ...baseParams,
+      visibleBandRange: singleRange
+    });
+    const singleBandLayout = { ...layout, bands: [singleBand] };
+    const fullSingleBandLayer = new FakeSvgElement('g');
+    renderInteractiveOverlay(fullSingleBandLayer, singleBandLayout, baseParams);
+    assert.equal(
+      serializeTree(singleRangeLayer),
+      serializeTree(fullSingleBandLayer),
+      'virtualized single-band overlay must match full-render output identically'
+    );
+  });
+});
+
+test('renderDragPreviewOverlay mutates only #drag-preview-layer without rebuilding #selection-playhead-layer', () => {
+  const { layout } = makeMultiBand200Fixture();
+  const multiSelection = Array.from({ length: 2000 }, (_, i) => ({
+    tierIndex: i % 2,
+    itemIndex: Math.floor(i / 2)
+  }));
+  const visibleBandRange = { start: 0, end: 5 };
+  const band0 = layout.bands[0];
+  const tl0 = band0.tiersLayout[0];
+
+  withFakeSvgDocument(() => {
+    const selLayer = new FastFakeSvgElement('g');
+    const dragLayer = new FastFakeSvgElement('g');
+
+    renderInteractiveOverlay(
+      selLayer,
+      layout,
+      makeBaseInput({
+        selection: { kind: 'interval', tierIndex: 0, itemIndex: 0 },
+        multiSelection,
+        visibleBandRange
+      })
+    );
+    const snapshotChildren = [...selLayer.children];
+    assert.ok(snapshotChildren.length > 0);
+
+    // Run drag preview updates and verify selLayer children references are completely untouched
+    const samples = [];
+    for (let i = 0; i < 12; i++) {
+      const x = band0.originX + 40 + i * 5;
+      const t0 = performance.now();
+      renderDragPreviewOverlay(dragLayer, layout, {
+        dragPreview: {
+          bandIndex: 0,
+          tierIndex: 0,
+          x,
+          linearX: x,
+          origX: band0.originX + 20,
+          origLinearX: band0.originX + 20,
+          origTime: band0.startT + 0.05,
+          y0: tl0.y,
+          y1: tl0.y + tl0.h,
+          snapX: null,
+          snapLabel: '',
+          time: band0.startT + 0.1 + i * 0.01
+        },
+        intervalDragPreview: null
+      });
+      samples.push(performance.now() - t0);
+    }
+
+    assert.equal(selLayer.children.length, snapshotChildren.length);
+    for (let i = 0; i < snapshotChildren.length; i++) {
+      assert.equal(
+        selLayer.children[i],
+        snapshotChildren[i],
+        '#selection-playhead-layer child node must not be removed or recreated during drag'
+      );
+    }
+    assert.ok(dragLayer.children.length > 0, '#drag-preview-layer must contain drag preview nodes');
+
+    samples.sort((a, b) => a - b);
+    const medianMs = samples[Math.floor(samples.length / 2)];
+    assert.ok(
+      medianMs < 5,
+      `Scenario A drag preview median expected < 5ms (target < 0.5ms), got ${medianMs.toFixed(3)}ms`
+    );
+
+    // Clearing drag preview empties #drag-preview-layer without touching #selection-playhead-layer
+    renderDragPreviewOverlay(dragLayer, layout, {
+      dragPreview: null,
+      intervalDragPreview: null
+    });
+    assert.equal(dragLayer.children.length, 0);
+    assert.equal(selLayer.children.length, snapshotChildren.length);
+  }, FastFakeSvgElement);
+});
+
+test('VAD overlay binary search matches linear scan for sorted, unsorted, and overlapping segments and virtualizes bands', () => {
+  const { layout } = makeMultiBand200Fixture();
+  assert.ok(layout.bands.length >= 100);
+
+  // Build 500 sorted non-overlapping segments across [0, 500]
+  const sortedSegments = Array.from({ length: 500 }, (_, i) => ({
+    index: i,
+    start: i * 1.0 + 0.1,
+    end: i * 1.0 + 0.85,
+    excluded: i % 11 === 0
+  }));
+
+  // Build touching adjacent segments
+  const touchingSegments = Array.from({ length: 50 }, (_, i) => ({
+    index: i,
+    start: i * 0.5,
+    end: (i + 1) * 0.5,
+    excluded: false
+  }));
+
+  // Build unsorted segments (same data shuffled deterministically)
+  const unsortedSegments = [...sortedSegments.slice(0, 60)].reverse();
+
+  // Build overlapping segments
+  const overlappingSegments = [
+    { index: 0, start: 0.2, end: 2.5, excluded: false },
+    { index: 1, start: 1.0, end: 3.0, excluded: false },
+    { index: 2, start: 1.5, end: 1.9, excluded: true },
+    { index: 3, start: 2.8, end: 5.5, excluded: false }
+  ];
+
+  // Reference linear renderer for exact SVG equivalence check:
+  // passing a dummy trailing out-of-order segment outside band range forces linear fallback in renderVadPreviewOverlay
+  const probCurve = new Uint8Array(20000);
+  for (let i = 0; i < probCurve.length; i++) {
+    probCurve[i] = (i * 37) & 255;
+  }
+
+  withFakeSvgDocument(() => {
+    const visibleBandRange = { start: 0, end: 5 };
+
+    // 1. Sorted non-overlapping vs forced-linear (sentinel out-of-order segment at t=-10..-9)
+    const sentinel = { index: 99999, start: -10, end: -9, excluded: false };
+    for (const segList of [sortedSegments, touchingSegments]) {
+      const binLayer = new FakeSvgElement('g');
+      const linLayer = new FakeSvgElement('g');
+      renderVadPreviewOverlayAllBands(
+        binLayer,
+        layout,
+        {
+          active: true,
+          segments: segList,
+          activeSegmentIndex: 2,
+          hoveredSegmentIndex: 3,
+          showProbabilityCurve: true,
+          probCurve,
+          highProbTh: 0.6,
+          lowProbTh: 0.35
+        },
+        visibleBandRange
+      );
+      renderVadPreviewOverlayAllBands(
+        linLayer,
+        layout,
+        {
+          active: true,
+          segments: [...segList, sentinel],
+          activeSegmentIndex: 2,
+          hoveredSegmentIndex: 3,
+          showProbabilityCurve: true,
+          probCurve,
+          highProbTh: 0.6,
+          lowProbTh: 0.35
+        },
+        visibleBandRange
+      );
+      assert.equal(
+        serializeTree(binLayer),
+        serializeTree(linLayer),
+        'binary-searched VAD segment rendering must match linear scan byte-for-byte'
+      );
+      assert.equal(
+        binLayer.children.length,
+        6,
+        'visibleBandRange [0..5] must emit exactly 6 .vad-overlay-band groups (regression against O(B x S) full-band scan)'
+      );
+    }
+
+    // 2. Unsorted and overlapping segments must render all overlapping segments via linear fallback
+    for (const segList of [unsortedSegments, overlappingSegments]) {
+      const layer = new FakeSvgElement('g');
+      renderVadPreviewOverlayAllBands(
+        layer,
+        layout,
+        { active: true, segments: segList },
+        { start: 0, end: 3 }
+      );
+      const renderedSegIndices = new Set();
+      const collectSegs = (node) => {
+        const idx = node.getAttribute('data-vad-seg-index');
+        if (idx !== null) renderedSegIndices.add(Number(idx));
+        for (const c of node.children) collectSegs(c);
+      };
+      collectSegs(layer);
+
+      const maxT = layout.bands[3].endT;
+      const minT = layout.bands[0].startT;
+      const expectedIndices = new Set(
+        segList
+          .filter((s) => s.end > minT && s.start < maxT)
+          .map((s) => s.index)
+      );
+      assert.deepEqual(
+        [...renderedSegIndices].sort((a, b) => a - b),
+        [...expectedIndices].sort((a, b) => a - b),
+        'linear fallback must render every overlapping unsorted/overlapping segment'
+      );
+    }
+
+    // 3. Single-band renderVadPreviewOverlay respects visibleBandRange
+    const skippedLayer = new FakeSvgElement('g');
+    renderVadPreviewOverlay(
+      skippedLayer,
+      layout.bands[20],
+      layout,
+      { active: true, segments: sortedSegments },
+      visibleBandRange
+    );
+    assert.equal(skippedLayer.children.length, 0, 'renderVadPreviewOverlay must skip band outside visibleBandRange');
+
+    // 4. Scenario B performance check: 200-band, 500-segment, 20,000-frame probCurve, 6 visible bands
+    const perfLayer = new FastFakeSvgElement('g');
+    const vadInput = makeBaseInput({
+      visibleBandRange,
+      vadOverlay: {
+        active: true,
+        segments: sortedSegments,
+        activeSegmentIndex: 1,
+        hoveredSegmentIndex: 2,
+        showProbabilityCurve: true,
+        probCurve,
+        highProbTh: 0.6,
+        lowProbTh: 0.35
+      }
+    });
+    for (let w = 0; w < 2; w++) renderInteractiveOverlay(perfLayer, layout, vadInput);
+    const samples = [];
+    for (let r = 0; r < 9; r++) {
+      const t0 = performance.now();
+      renderInteractiveOverlay(perfLayer, layout, vadInput);
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    const medVadMs = samples[Math.floor(samples.length / 2)];
+    assert.ok(
+      medVadMs < 10,
+      `Scenario B virtualized VAD overlay median expected < 10ms (target < 1.5ms), got ${medVadMs.toFixed(3)}ms`
+    );
+  });
 });

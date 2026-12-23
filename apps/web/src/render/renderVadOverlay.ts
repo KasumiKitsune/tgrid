@@ -82,6 +82,64 @@ function getVisibleTierLayouts(band: BandLayout): TierLayout[] {
   return out;
 }
 
+export interface VadVisibleBandRange {
+  start: number;
+  end: number;
+}
+
+function clampVadBandRange(
+  bandCount: number,
+  range: VadVisibleBandRange | null | undefined
+): VadVisibleBandRange | null {
+  if (bandCount <= 0) return null;
+  if (!range) return { start: 0, end: bandCount - 1 };
+  const start = Math.max(0, Math.min(bandCount - 1, Math.floor(range.start)));
+  const end = Math.max(start, Math.min(bandCount - 1, Math.floor(range.end)));
+  return { start, end };
+}
+
+/**
+ * Returns true if `segments` are sorted by `start` and mutually non-overlapping
+ * (`seg.start <= seg.end` and `segments[i].start >= segments[i - 1].end`), enabling
+ * O(log S + K) binary-search slicing per band.
+ */
+function isSegmentsSortedNonOverlapping(
+  segments: ReadonlyArray<VadPreviewSegmentItem>
+): boolean {
+  let prevEnd = -Infinity;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!Number.isFinite(seg.start) || !Number.isFinite(seg.end)) return false;
+    if (seg.end < seg.start) return false;
+    if (seg.start < prevEnd) return false;
+    prevEnd = seg.end;
+  }
+  return true;
+}
+
+/**
+ * Binary search for the smallest index `i` with `segments[i].end > bandStartT`
+ * (valid when `segments` is sorted and non-overlapping).
+ */
+function findFirstOverlappingSegmentIndex(
+  segments: ReadonlyArray<VadPreviewSegmentItem>,
+  bandStartT: number
+): number {
+  let lo = 0;
+  let hi = segments.length - 1;
+  let ans = segments.length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].end > bandStartT) {
+      ans = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return ans;
+}
+
 /**
  * 在单个折行 Band 内绘制 VAD 实时预览覆层：
  * 1. 局部作用窗外极淡遮罩与边界虚线；
@@ -92,10 +150,33 @@ function getVisibleTierLayouts(band: BandLayout): TierLayout[] {
 export function renderVadPreviewOverlay(
   layerG: Element | null,
   band: BandLayout,
-  _layout: ScoreLayout,
-  state: VadOverlayState
+  layout: ScoreLayout,
+  state: VadOverlayState,
+  visibleBandRange?: VadVisibleBandRange | null
 ): void {
   if (!layerG || !state.active) return;
+  if (visibleBandRange) {
+    const clamped = clampVadBandRange(layout.bands.length, visibleBandRange);
+    if (!clamped || band.bandIndex < clamped.start || band.bandIndex > clamped.end) {
+      return;
+    }
+  }
+  renderVadPreviewOverlayForBand(
+    layerG,
+    band,
+    layout,
+    state,
+    isSegmentsSortedNonOverlapping(state.segments)
+  );
+}
+
+function renderVadPreviewOverlayForBand(
+  layerG: Element,
+  band: BandLayout,
+  _layout: ScoreLayout,
+  state: VadOverlayState,
+  segmentsSortedNonOverlapping: boolean
+): void {
 
   const bandG = svgEl(
     'g',
@@ -226,7 +307,13 @@ export function renderVadPreviewOverlay(
       : null;
 
   // 2. Speech preview segments (acoustic band + mixed-scale-accurate tier dashed projection)
-  for (const seg of state.segments) {
+  const segments = state.segments;
+  const segStartIdx = segmentsSortedNonOverlapping
+    ? findFirstOverlappingSegmentIndex(segments, band.startT)
+    : 0;
+  for (let si = segStartIdx; si < segments.length; si++) {
+    const seg = segments[si];
+    if (segmentsSortedNonOverlapping && seg.start >= band.endT) break;
     if (seg.end <= band.startT || seg.start >= band.endT) continue;
     const visStart = Math.max(seg.start, band.startT);
     const visEnd = Math.min(seg.end, band.endT);
@@ -602,15 +689,21 @@ export function renderVadPreviewOverlay(
 }
 
 /**
- * 便捷批量入口：遍历 ScoreLayout 全部 Band 并叠加 VAD 预览覆层。
+ * 便捷批量入口：遍历 ScoreLayout 指定范围（或全部）Band 并叠加 VAD 预览覆层。
  */
 export function renderVadPreviewOverlayAllBands(
   layerG: Element | null,
   layout: ScoreLayout,
-  state: VadOverlayState
+  state: VadOverlayState,
+  visibleBandRange?: VadVisibleBandRange | null
 ): void {
   if (!layerG || !state.active) return;
-  for (const band of layout.bands) {
-    renderVadPreviewOverlay(layerG, band, layout, state);
+  const clamped = clampVadBandRange(layout.bands.length, visibleBandRange);
+  if (!clamped) return;
+  const sortedNonOverlapping = isSegmentsSortedNonOverlapping(state.segments);
+  for (let bi = clamped.start; bi <= clamped.end; bi++) {
+    const band = layout.bands[bi];
+    if (!band) continue;
+    renderVadPreviewOverlayForBand(layerG, band, layout, state, sortedNonOverlapping);
   }
 }

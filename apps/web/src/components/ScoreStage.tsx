@@ -52,6 +52,7 @@ import {
   computeVisibleBandRange,
   fastElasticXInBand,
   findBandIndexForTime,
+  renderDragPreviewOverlay,
   renderInteractiveOverlay,
   renderScoreSvg,
   renderTimePolyline,
@@ -87,7 +88,14 @@ import {
   matchesShortcut,
   normalizeKeyCombo
 } from '../shortcuts/registry';
-import { loadScoreStageSpectrogramBands } from '../render/spectrogramLoader';
+import {
+  DEFAULT_SPEC_OVERSCAN_BANDS,
+  DEFAULT_SPEC_PLAYBACK_LOOKAHEAD_BANDS,
+  computeSpectrogramCacheLimit,
+  computeSpectrogramTargetWindow,
+  createSpectrogramWindowScheduler,
+  type MissingSpectrogramBandJob
+} from '../render/spectrogramLoader';
 import {
   clampCanvasScale,
   getElementRectScale,
@@ -1416,19 +1424,24 @@ export function ScoreStage({
     const [scrubPreviewing, setScrubPreviewing] = useState(false);
     const [hasIntervalDragPreview, setHasIntervalDragPreview] = useState(false);
     const flushInteractiveOverlayRef = useRef<() => void>(() => {});
+    const flushDragPreviewOverlayRef = useRef<() => void>(() => {});
+    const requestSpectrogramWindowRef = useRef<() => void>(() => {});
+    const followPlayheadRef = useRef<boolean>(followPlayhead);
+    followPlayheadRef.current = followPlayhead;
+    const lastPlaybackBandIdxRef = useRef<number>(-1);
     const setDragPreview = useCallback((next: DragPreviewState | null) => {
       const prevActive = dragPreviewRef.current !== null;
       const nextActive = next !== null;
       dragPreviewRef.current = next;
       if (prevActive !== nextActive) setHasDragPreview(nextActive);
-      flushInteractiveOverlayRef.current();
+      flushDragPreviewOverlayRef.current();
     }, []);
     const setIntervalDragPreview = useCallback((next: IntervalDragPreviewState | null) => {
       const prevActive = intervalDragPreviewRef.current !== null;
       const nextActive = next !== null;
       intervalDragPreviewRef.current = next;
       if (prevActive !== nextActive) setHasIntervalDragPreview(nextActive);
-      flushInteractiveOverlayRef.current();
+      flushDragPreviewOverlayRef.current();
     }, []);
     const setLoupeAnchor = useCallback((next: MicroLoupeAnchor | null) => {
       loupeRef.current?.updateAnchor(showMicroLoupeRef.current ? next : null);
@@ -3618,17 +3631,32 @@ export function ScoreStage({
         syncPlayheadDom(clk.currentTime, clk.showPlayhead, st.playRange);
         if (clk.currentTime !== prevClk.currentTime && st.playing) {
           maybeAutoFollowPlayhead(clk.currentTime, true, st.followPlayhead, false);
+          if (st.followPlayhead) {
+            const bi = findBandIndexForTime(layoutRef.current.bands, clk.currentTime, false);
+            if (bi >= 0 && bi !== lastPlaybackBandIdxRef.current) {
+              lastPlaybackBandIdxRef.current = bi;
+              const curRange = visibleBandRangeRef.current;
+              if (!curRange || bi >= curRange.end - DEFAULT_SPEC_PLAYBACK_LOOKAHEAD_BANDS) {
+                requestSpectrogramWindowRef.current();
+              }
+            }
+          }
         }
       });
 
       const unsubStore = useEditorStore.subscribe((state, prevState) => {
         playingRef.current = state.playing;
+        followPlayheadRef.current = state.followPlayhead;
         if (state.playRange !== prevState.playRange) {
           const clk = getPlaybackClock();
           syncPlayheadDom(clk.currentTime, clk.showPlayhead, state.playRange);
         }
         if (state.playing && !prevState.playing) {
+          lastPlaybackBandIdxRef.current = -1;
           maybeAutoFollowPlayhead(getPlaybackClock().currentTime, true, state.followPlayhead, true);
+          if (state.followPlayhead) {
+            requestSpectrogramWindowRef.current();
+          }
         }
       });
       return () => {
@@ -3641,6 +3669,9 @@ export function ScoreStage({
     useEffect(() => {
       if (playingRef.current) {
         maybeAutoFollowPlayhead(currentTimeRef.current, true, followPlayhead, true);
+        if (followPlayhead) {
+          requestSpectrogramWindowRef.current();
+        }
       }
     }, [followPlayhead, layout, canvasScale, maybeAutoFollowPlayhead]);
 
@@ -3810,6 +3841,8 @@ export function ScoreStage({
       if (result.mountedBands.length > 0 && inlineTargetRef.current) {
         applyEditingCloakToSvg(svg, inlineTargetRef.current);
       }
+      flushInteractiveOverlayRef.current();
+      requestSpectrogramWindowRef.current();
     }, [computeActiveBandWindow, hydrateSpecUrlsForRange, applyEditingCloakToSvg]);
 
     // Render virtualized screen SVG whenever structural layout changes (decoupled from canvasScale zoom & async spectrogram arrival!)
@@ -3911,6 +3944,7 @@ export function ScoreStage({
       prevSpecCanvasScaleRef.current = canvasScale;
 
       if (!analysis || !showSpectrogram || !audioName) {
+        requestSpectrogramWindowRef.current = () => {};
         specUrlsRef.current = new Map();
         for (const imgEl of specImgMapRef.current.values()) {
           imgEl.setAttribute('visibility', 'hidden');
@@ -3922,7 +3956,6 @@ export function ScoreStage({
       let debounceTimer: number | null = null;
       const dpr = quantizedSpecDpr;
       const bridge = getPlatformBridge();
-      const cacheLimit = Math.min(512, Math.max(MAX_SPEC_CACHE_ENTRIES, layout.bands.length * 2));
 
       const patchBandImage = (bandIndex: number, url: string) => {
         specUrlsRef.current.set(bandIndex, url);
@@ -3933,11 +3966,52 @@ export function ScoreStage({
         }
       };
 
-      const startRender = () => {
+      const scheduler = createSpectrogramWindowScheduler({
+        sessionId: analysis.sessionId,
+        maxFreq,
+        bridge,
+        specCache: specCacheRef.current,
+        cacheLimit: () => {
+          const curRange = visibleBandRangeRef.current;
+          const visibleSize = curRange ? curRange.end - curRange.start + 1 : 1;
+          return computeSpectrogramCacheLimit(visibleSize, MAX_SPEC_CACHE_ENTRIES);
+        },
+        isPlaying: () => playingRef.current,
+        patchBandImage,
+        onError: (err) => {
+          if (!cancelled) {
+            console.error('Spectrogram band render failed:', err);
+          }
+        }
+      });
+
+      const requestCurrentWindow = () => {
         if (cancelled) return;
-        const missing: Array<{ band: BandLayout; key: string; bandDpr: number }> = [];
-        for (const band of layout.bands) {
-          if (band.specH <= 0) continue;
+        const baseRange = visibleBandRangeRef.current ?? computeActiveBandWindow(layout);
+        if (!baseRange) {
+          void scheduler.setWindow([]);
+          return;
+        }
+        const playbackLookaheadBands =
+          playingRef.current && followPlayheadRef.current
+            ? DEFAULT_SPEC_PLAYBACK_LOOKAHEAD_BANDS
+            : 0;
+        const targetRange = computeSpectrogramTargetWindow(layout.bands.length, baseRange, {
+          overscanBands: DEFAULT_SPEC_OVERSCAN_BANDS,
+          playbackLookaheadBands
+        });
+        if (!targetRange) {
+          void scheduler.setWindow([]);
+          return;
+        }
+
+        const visibleWindowSize = baseRange.end - baseRange.start + 1;
+        const cacheLimit = computeSpectrogramCacheLimit(visibleWindowSize, MAX_SPEC_CACHE_ENTRIES);
+        const missing: MissingSpectrogramBandJob[] = [];
+
+        for (let bi = targetRange.start; bi <= targetRange.end; bi++) {
+          const band = layout.bands[bi];
+          if (!band || band.specH <= 0) continue;
           const maxBandDpr = Math.max(0.5, 16000 / Math.max(1, band.bandContentW));
           const bandDpr = Math.min(dpr, maxBandDpr);
           const bandDprKey = bandDpr.toFixed(2);
@@ -3953,8 +4027,6 @@ export function ScoreStage({
             missing.push({ band, key, bandDpr });
           }
         }
-
-        if (missing.length === 0) return;
 
         // Prioritize bands nearest to the current viewport scroll center so visible audio renders immediately
         const stageEl = stageRef.current;
@@ -3972,25 +4044,22 @@ export function ScoreStage({
           return Math.abs(ay) - Math.abs(by);
         });
 
-        void loadScoreStageSpectrogramBands({
-          missing,
-          sessionId: analysis.sessionId,
-          maxFreq,
-          bridge,
-          specCache: specCacheRef.current,
-          cacheLimit,
-          isCancelled: () => cancelled,
-          isPlaying: () => playingRef.current,
-          patchBandImage
-        }).catch((err) => {
+        void scheduler.setWindow(missing, { cacheLimit }).catch((err) => {
           if (!cancelled) {
             console.error('Spectrogram band render failed:', err);
           }
         });
       };
 
+      const startRender = () => {
+        if (cancelled) return;
+        requestSpectrogramWindowRef.current = requestCurrentWindow;
+        requestCurrentWindow();
+      };
+
       if (scaleOnlyChange) {
         // Debounce zoom DPR upgrades until wheel gesture settles (150ms)
+        requestSpectrogramWindowRef.current = () => {};
         debounceTimer = window.setTimeout(startRender, 150);
       } else {
         startRender();
@@ -3998,11 +4067,13 @@ export function ScoreStage({
 
       return () => {
         cancelled = true;
+        requestSpectrogramWindowRef.current = () => {};
         if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+        scheduler.dispose();
       };
-    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, quantizedSpecDpr]);
+    }, [analysis, showSpectrogram, audioName, layout, maxFreq, uiScale, quantizedSpecDpr, computeActiveBandWindow]);
 
-    // Fast overlay-only updates for selection, playRange, VAD, and ref-driven boundary/interval drag
+    // Fast overlay-only updates for selection, playRange, and VAD (virtualized to visibleBandRange)
     const flushInteractiveOverlay = useCallback(() => {
       const svg = svgRef.current;
       if (!svg) return;
@@ -4015,10 +4086,11 @@ export function ScoreStage({
         playRange,
         currentTime: currentTimeRef.current,
         showPlayhead: false,
-        dragPreview: dragPreviewRef.current,
-        intervalDragPreview: intervalDragPreviewRef.current,
+        dragPreview: null,
+        intervalDragPreview: null,
         hasAudio: Boolean(audioName && audioBuffer),
-        vadOverlay
+        vadOverlay,
+        visibleBandRange: visibleBandRangeRef.current
       });
       syncPlayheadDom(currentTimeRef.current, showPlayheadRef.current, playRange);
     }, [
@@ -4034,6 +4106,18 @@ export function ScoreStage({
       syncPlayheadDom
     ]);
     flushInteractiveOverlayRef.current = flushInteractiveOverlay;
+
+    // Isolated drag preview updates mutate only #drag-preview-layer without rebuilding #selection-playhead-layer
+    const flushDragPreviewOverlay = useCallback(() => {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const layer = svg.querySelector('#drag-preview-layer');
+      renderDragPreviewOverlay(layer, layout, {
+        dragPreview: dragPreviewRef.current,
+        intervalDragPreview: intervalDragPreviewRef.current
+      });
+    }, [layout]);
+    flushDragPreviewOverlayRef.current = flushDragPreviewOverlay;
 
     useEffect(() => {
       flushInteractiveOverlay();

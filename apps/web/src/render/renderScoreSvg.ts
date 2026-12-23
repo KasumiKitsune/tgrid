@@ -1337,13 +1337,15 @@ export function renderInteractiveOverlay(
     | 'intervalDragPreview'
     | 'hasAudio'
   > &
-    Partial<Pick<RenderScoreInput, 'tg' | 'styleDoc' | 'vadOverlay'>>
+    Partial<Pick<RenderScoreInput, 'tg' | 'styleDoc' | 'vadOverlay' | 'visibleBandRange'>>
 ): void {
   if (!layerG) return;
   while (layerG.firstChild) layerG.removeChild(layerG.firstChild);
 
-  if (input.vadOverlay?.active) {
-    renderVadPreviewOverlayAllBands(layerG, layout, input.vadOverlay);
+  const clampedRange = clampBandRange(layout.bands.length, input.visibleBandRange);
+
+  if (input.vadOverlay?.active && clampedRange) {
+    renderVadPreviewOverlayAllBands(layerG, layout, input.vadOverlay, clampedRange);
   }
 
   const hasCustomStyle = Boolean(input.tg && input.styleDoc && hasAnyCustomStyle(input.styleDoc));
@@ -1484,12 +1486,14 @@ export function renderInteractiveOverlay(
     });
   };
 
-  if (input.playRange) {
+  if (input.playRange && clampedRange) {
     const { start, end } = input.playRange;
     const hasSpan = Number.isFinite(start) && Number.isFinite(end) && end > start;
     const rangeColor = '#1F4E8C';
 
-    for (const band of layout.bands) {
+    for (let bi = clampedRange.start; bi <= clampedRange.end; bi++) {
+      const band = layout.bands[bi];
+      if (!band) continue;
       if (end <= band.startT || start >= band.endT) continue;
       const lx0 = band.linearXForTime(Math.max(start, band.startT));
       const lx1 = band.linearXForTime(Math.min(end, band.endT));
@@ -1512,7 +1516,9 @@ export function renderInteractiveOverlay(
 
     if (hasSpan) {
       const drawRangeProjection = (t: number, side: 'start' | 'end') => {
-        for (const band of layout.bands) {
+        for (let bi = clampedRange.start; bi <= clampedRange.end; bi++) {
+          const band = layout.bands[bi];
+          if (!band) continue;
           const ownsBoundary =
             side === 'start'
               ? t >= band.startT && t < band.endT
@@ -1610,7 +1616,7 @@ export function renderInteractiveOverlay(
 
   const sel = input.selection;
   const multiSel = input.multiSelection && input.multiSelection.length >= 2 ? input.multiSelection : null;
-  if (multiSel) {
+  if (multiSel && clampedRange) {
     const hasPrimaryInterval = sel?.kind === 'interval';
     const primaryTierIndex = hasPrimaryInterval ? sel.tierIndex : -1;
     const primaryItemIndex = hasPrimaryInterval ? sel.itemIndex : -1;
@@ -1629,7 +1635,9 @@ export function renderInteractiveOverlay(
       selectedIndices.add(item.itemIndex);
     }
 
-    for (const band of layout.bands) {
+    for (let bi = clampedRange.start; bi <= clampedRange.end; bi++) {
+      const band = layout.bands[bi];
+      if (!band) continue;
       for (const [tierIndex, selectedIndices] of secondaryByTier) {
         const tl = band.tiersLayout[tierIndex];
         if (!tl) continue;
@@ -1712,8 +1720,10 @@ export function renderInteractiveOverlay(
     }
   }
 
-  if (sel) {
-    for (const band of layout.bands) {
+  if (sel && clampedRange) {
+    for (let bi = clampedRange.start; bi <= clampedRange.end; bi++) {
+      const band = layout.bands[bi];
+      if (!band) continue;
       if (sel.kind === 'interval') {
         const tl = band.tiersLayout[sel.tierIndex];
         if (!tl) continue;
@@ -1844,7 +1854,7 @@ export function renderInteractiveOverlay(
         Math.abs(t - input.playRange.end) < 1e-9
     );
     const bi = findBandIndexForTime(layout.bands, t, isRangeEndEdge);
-    if (bi >= 0) {
+    if (bi >= 0 && (!clampedRange || (bi >= clampedRange.start && bi <= clampedRange.end))) {
       const band = layout.bands[bi];
       const lx = fastLinearXInBand(band, t);
       renderTimePolyline(layerG, band, t, band.linearY - 2, band.tiersBottomY + 2, {
@@ -1860,7 +1870,29 @@ export function renderInteractiveOverlay(
     }
   }
 
-  if (input.dragPreview) {
+  if (input.dragPreview || input.intervalDragPreview) {
+    appendDragPreviewNodes(layerG, layout, input.dragPreview, input.intervalDragPreview);
+  }
+}
+
+export function renderDragPreviewOverlay(
+  layerG: Element | null,
+  layout: ScoreLayout,
+  input: Pick<RenderScoreInput, 'dragPreview' | 'intervalDragPreview'>
+): void {
+  if (!layerG) return;
+  while (layerG.firstChild) layerG.removeChild(layerG.firstChild);
+  if (!input.dragPreview && !input.intervalDragPreview) return;
+  appendDragPreviewNodes(layerG, layout, input.dragPreview, input.intervalDragPreview);
+}
+
+function appendDragPreviewNodes(
+  layerG: Element,
+  layout: ScoreLayout,
+  dragPreview: DragPreviewState | null | undefined,
+  intervalDragPreview: IntervalDragPreviewState | null | undefined
+): void {
+  if (dragPreview) {
     const {
       bandIndex,
       x,
@@ -1877,7 +1909,7 @@ export function renderInteractiveOverlay(
       snapLabel,
       showCompactTag,
       time
-    } = input.dragPreview;
+    } = dragPreview;
     const isSnapped = snapX !== null || snapTime != null || Boolean(snapMode);
     const colStroke = isSnapped ? '#B45309' : '#1D4ED8';
     const band = layout.bands[bandIndex];
@@ -2015,7 +2047,7 @@ export function renderInteractiveOverlay(
     }
   }
 
-  if (input.intervalDragPreview) {
+  if (intervalDragPreview) {
     const {
       bandIndex,
       mode: dragMode,
@@ -2041,7 +2073,7 @@ export function renderInteractiveOverlay(
       snapSide,
       snapLabel,
       text
-    } = input.intervalDragPreview;
+    } = intervalDragPreview;
     const isMultiSyncMode =
       dragMode === 'multi-sync' && Boolean(multiUnitPreviews && multiUnitPreviews.length > 0);
     const isBlockMode =
@@ -2566,6 +2598,7 @@ interface ScreenSvgScaffold {
   interactiveLayer: Element;
   hoverGuideLayer: Element;
   selectionOverlayLayer: Element;
+  dragPreviewLayer: Element;
   nonBandDefsNodes: Element[];
   mountedBands: Map<number, Element>;
   bandClipPaths: Map<number, Element[]>;
@@ -2603,7 +2636,8 @@ function getOrCreateScreenScaffold(svg: SVGSVGElement): ScreenSvgScaffold {
     hasDirectChild(svg, existing.styleLegendRoot) &&
     hasDirectChild(svg, existing.interactiveLayer) &&
     hasDirectChild(existing.interactiveLayer, existing.hoverGuideLayer) &&
-    hasDirectChild(existing.interactiveLayer, existing.selectionOverlayLayer)
+    hasDirectChild(existing.interactiveLayer, existing.selectionOverlayLayer) &&
+    hasDirectChild(existing.interactiveLayer, existing.dragPreviewLayer)
   ) {
     return existing;
   }
@@ -2616,6 +2650,7 @@ function getOrCreateScreenScaffold(svg: SVGSVGElement): ScreenSvgScaffold {
   const interactiveLayer = svgEl('g', { id: 'interactive-layer', 'pointer-events': 'none' }, svg);
   const hoverGuideLayer = svgEl('g', { id: 'hover-guide-layer' }, interactiveLayer);
   const selectionOverlayLayer = svgEl('g', { id: 'selection-playhead-layer' }, interactiveLayer);
+  const dragPreviewLayer = svgEl('g', { id: 'drag-preview-layer' }, interactiveLayer);
 
   const scaffold: ScreenSvgScaffold = {
     defs,
@@ -2625,6 +2660,7 @@ function getOrCreateScreenScaffold(svg: SVGSVGElement): ScreenSvgScaffold {
     interactiveLayer,
     hoverGuideLayer,
     selectionOverlayLayer,
+    dragPreviewLayer,
     nonBandDefsNodes: [],
     mountedBands: new Map(),
     bandClipPaths: new Map(),
@@ -5191,7 +5227,16 @@ export function renderScoreSvg(svg: SVGSVGElement, input: RenderScoreInput): Ban
       });
     }
 
-    renderInteractiveOverlay(scaffold.selectionOverlayLayer, layout, input);
+    renderInteractiveOverlay(scaffold.selectionOverlayLayer, layout, {
+      ...input,
+      dragPreview: null,
+      intervalDragPreview: null,
+      visibleBandRange: clampedRange
+    });
+    renderDragPreviewOverlay(scaffold.dragPreviewLayer, layout, {
+      dragPreview: input.dragPreview,
+      intervalDragPreview: input.intervalDragPreview
+    });
     return { mountedBands, unmountedBands, mountedSpecImages };
   }
 

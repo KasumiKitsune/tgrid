@@ -634,3 +634,82 @@ test('ScoreStage keeps #sheet mounted across zoom and uses crisp CSS zoom (no tr
     'ScoreStage #sheet must not set willChange: transform'
   );
 });
+
+test('screen scaffold mounts #drag-preview-layer after #selection-playhead-layer and ScoreStage wires scroll overlay/demand refreshes', () => {
+  const tg = makeLargeStyledTextGrid(2, 200);
+  const styleDoc = createDefaultStyleDocument();
+  const layout = computeLayout(tg, {
+    wrapMode: 'auto',
+    targetWidth: 960,
+    isInteractive: true,
+    mode: 'edit'
+  });
+  const windowRange = computeVisibleBandRange(layout.bands, 0, 900, 360);
+  assert.ok(windowRange);
+
+  withFakeSvgDocument(() => {
+    const svg = new FakeSvgElement('svg');
+    const band0 = layout.bands[0];
+    renderScoreSvg(svg, {
+      tg,
+      layout,
+      hasAudio: false,
+      audioBuffer: null,
+      audioOffset: 0,
+      analysis: null,
+      maxFreq: 5000,
+      mode: 'edit',
+      selection: { kind: 'interval', tierIndex: 0, itemIndex: 0 },
+      playRange: null,
+      currentTime: 0,
+      showPlayhead: false,
+      dragPreview: {
+        bandIndex: 0,
+        tierIndex: 0,
+        x: band0.originX + 40,
+        linearX: band0.originX + 40,
+        y0: band0.tiersTopY,
+        y1: band0.tiersBottomY,
+        snapX: null,
+        snapLabel: '',
+        time: band0.startT + 0.1
+      },
+      styleDoc,
+      visibleBandRange: windowRange
+    });
+
+    const interactiveLayer = svg.children.find((c) => c.getAttribute('id') === 'interactive-layer');
+    assert.ok(interactiveLayer);
+    const layerIds = interactiveLayer.children.map((c) => c.getAttribute('id'));
+    assert.deepEqual(
+      layerIds,
+      ['hover-guide-layer', 'selection-playhead-layer', 'drag-preview-layer'],
+      'z-order inside #interactive-layer must be hover-guide-layer < selection-playhead-layer < drag-preview-layer'
+    );
+
+    const selLayer = interactiveLayer.children[1];
+    const dragLayer = interactiveLayer.children[2];
+    assert.ok(selLayer.children.length > 0, 'expected primary selection rendered in #selection-playhead-layer');
+    assert.ok(dragLayer.children.length > 0, 'expected dragPreview rendered in #drag-preview-layer');
+  });
+
+  // Structural check on ScoreStage.tsx wiring
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const scoreStagePath = path.resolve(testDir, '../src/components/ScoreStage.tsx');
+  const src = fs.readFileSync(scoreStagePath, 'utf8');
+  assert.match(
+    src,
+    /const setDragPreview = useCallback\([\s\S]{0,300}flushDragPreviewOverlayRef\.current\(\)/,
+    'setDragPreview must flush only #drag-preview-layer'
+  );
+  assert.match(
+    src,
+    /const setIntervalDragPreview = useCallback\([\s\S]{0,300}flushDragPreviewOverlayRef\.current\(\)/,
+    'setIntervalDragPreview must flush only #drag-preview-layer'
+  );
+  assert.match(
+    src,
+    /const syncVisibleBandsNow = useCallback\([\s\S]{0,1200}flushInteractiveOverlayRef\.current\(\)[\s\S]{0,120}requestSpectrogramWindowRef\.current\(\)/,
+    'syncVisibleBandsNow must refresh interactive overlay and spectrogram demand on visible band range change'
+  );
+});

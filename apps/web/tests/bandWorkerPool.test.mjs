@@ -14,7 +14,18 @@ import {
   renderOffscreenExport,
   rgbaToPngDataUrlAsync
 } from '../src/render/exporter.ts';
-import { loadScoreStageSpectrogramBands } from '../src/render/spectrogramLoader.ts';
+import {
+  DEFAULT_SPEC_OVERSCAN_BANDS,
+  DEFAULT_SPEC_PLAYBACK_LOOKAHEAD_BANDS,
+  computeSpectrogramCacheLimit,
+  computeSpectrogramTargetWindow,
+  createSpectrogramWindowScheduler,
+  loadScoreStageSpectrogramBands
+} from '../src/render/spectrogramLoader.ts';
+import {
+  DEFAULT_BAND_OVERSCAN_PX,
+  computeVisibleBandRange
+} from '../src/render/renderScoreSvg.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -853,8 +864,8 @@ test('ScoreStage.tsx and exporter.ts use the bounded worker pool instead of sequ
   );
 
   assert.ok(
-    scoreStageSrc.includes('loadScoreStageSpectrogramBands('),
-    'ScoreStage.tsx must use loadScoreStageSpectrogramBands bounded worker pool'
+    scoreStageSrc.includes('createSpectrogramWindowScheduler('),
+    'ScoreStage.tsx must use createSpectrogramWindowScheduler bounded worker pool'
   );
   assert.ok(
     !scoreStageSrc.includes('await bridge.renderSpectrogramRgba('),
@@ -869,4 +880,322 @@ test('ScoreStage.tsx and exporter.ts use the bounded worker pool instead of sequ
     exporterSrc.includes('await rgbaToPngDataUrlAsync('),
     'exporter.ts must use rgbaToPngDataUrlAsync for non-blocking PNG encoding'
   );
+});
+
+// ============================================================================
+// 6. Viewport-windowed spectrogram demand scheduler regression tests
+// ============================================================================
+
+function makeBandLayoutList(count, bandHeight = 180) {
+  return Array.from({ length: count }, (_, i) => ({
+    bandIndex: i,
+    originX: 40,
+    bandContentW: 880,
+    linearY: i * bandHeight,
+    linearH: 100,
+    tiersBottomY: i * bandHeight + bandHeight - 10,
+    specY: i * bandHeight + 10,
+    specH: 80,
+    linearSegs: [{ x0: 40, x1: 920, t0: i * 2, t1: (i + 1) * 2, collapsed: false }]
+  }));
+}
+
+test('createSpectrogramWindowScheduler dispatches only visible+overscan bands across 50/200/400-band layouts', async () => {
+  for (const totalBands of [50, 200, 400]) {
+    const bands = makeBandLayoutList(totalBands);
+    const visibleRange = computeVisibleBandRange(bands, 0, 900, DEFAULT_BAND_OVERSCAN_PX);
+    assert.ok(visibleRange);
+    const targetRange = computeSpectrogramTargetWindow(bands.length, visibleRange, {
+      overscanBands: DEFAULT_SPEC_OVERSCAN_BANDS,
+      playbackLookaheadBands: 0
+    });
+    assert.ok(targetRange);
+    const expectedCount = targetRange.end - targetRange.start + 1;
+    assert.ok(
+      expectedCount <= 13,
+      `expected at most 13 windowed bands for ${totalBands}-band layout, got ${expectedCount}`
+    );
+
+    const dispatched = [];
+    const encoded = [];
+    const patched = [];
+    const specCache = new Map();
+    const cacheLimit = computeSpectrogramCacheLimit(visibleRange.end - visibleRange.start + 1);
+
+    const scheduler = createSpectrogramWindowScheduler({
+      sessionId: 11,
+      maxFreq: 5000,
+      bridge: {
+        async renderSpectrogramRgba(_sid, segs) {
+          const bi = Math.round(segs[0].t0 / 2);
+          dispatched.push(bi);
+          return { width: 2, height: 2, rgba: new Uint8ClampedArray([bi & 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]) };
+        }
+      },
+      specCache,
+      cacheLimit,
+      isPlaying: () => false,
+      patchBandImage: (bandIndex, url) => patched.push({ bandIndex, url }),
+      encodePngAsync: async (_w, _h, rgba) => {
+        encoded.push(rgba[0]);
+        return `data:image/png;base64,band-${rgba[0]}`;
+      },
+      yieldToEventLoop: async () => {},
+      hardwareConcurrency: 8
+    });
+
+    const jobs = [];
+    for (let bi = targetRange.start; bi <= targetRange.end; bi++) {
+      jobs.push({ band: bands[bi], key: `k-${bi}`, bandDpr: 2 });
+    }
+
+    await scheduler.setWindow(jobs, { cacheLimit });
+    await scheduler.whenIdle();
+
+    assert.equal(dispatched.length, expectedCount, `only windowed bands may be dispatched (${totalBands} total)`);
+    assert.equal(encoded.length, expectedCount, `only windowed bands may be PNG-encoded (${totalBands} total)`);
+    assert.equal(patched.length, expectedCount);
+    for (const bi of dispatched) {
+      assert.ok(
+        bi >= targetRange.start && bi <= targetRange.end,
+        `offscreen band ${bi} must not be dispatched outside [${targetRange.start}..${targetRange.end}]`
+      );
+    }
+    scheduler.dispose();
+  }
+});
+
+test('createSpectrogramWindowScheduler cancels stale queued bands on jump scroll and renders new window immediately', async () => {
+  const bands = makeBandLayoutList(200);
+  const dispatched = [];
+  const encoded = [];
+  const patched = [];
+  const specCache = new Map();
+  const ipcDeferreds = new Map();
+
+  const scheduler = createSpectrogramWindowScheduler({
+    sessionId: 22,
+    maxFreq: 5000,
+    bridge: {
+      async renderSpectrogramRgba(_sid, segs) {
+        const bi = Math.round(segs[0].t0 / 2);
+        dispatched.push(bi);
+        const d = makeDeferred();
+        ipcDeferreds.set(bi, d);
+        return await d.promise;
+      }
+    },
+    specCache,
+    cacheLimit: 48,
+    isPlaying: () => false,
+    patchBandImage: (bandIndex, url) => patched.push({ bandIndex, url }),
+    encodePngAsync: async (_w, _h, rgba) => {
+      encoded.push(rgba[0]);
+      return `data:image/png;base64,b-${rgba[0]}`;
+    },
+    yieldToEventLoop: async () => {},
+    hardwareConcurrency: 8
+  });
+
+  const windowA = Array.from({ length: 9 }, (_, i) => ({
+    band: bands[i],
+    key: `k-${i}`,
+    bandDpr: 2
+  }));
+  const pA = scheduler.setWindow(windowA);
+
+  // Wait for initial batch of 4 from [0..8] to be dispatched
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(dispatched, [0, 1, 2, 3]);
+
+  // Jump scroll to [100..108] before [4..8] are dispatched
+  const windowB = Array.from({ length: 9 }, (_, i) => ({
+    band: bands[100 + i],
+    key: `k-${100 + i}`,
+    bandDpr: 2
+  }));
+  const pB = scheduler.setWindow(windowB);
+
+  // Resolve stale in-flight [0..3]
+  for (let i = 0; i < 4; i++) {
+    ipcDeferreds.get(i).resolve({
+      width: 2,
+      height: 2,
+      rgba: new Uint8ClampedArray([i, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    });
+  }
+
+  // Drain all new [100..108] deferreds as they get dispatched
+  const resolvedB = new Set();
+  for (let round = 0; round < 20 && resolvedB.size < 9; round++) {
+    await new Promise((r) => setTimeout(r, 5));
+    for (let bi = 100; bi <= 108; bi++) {
+      if (!resolvedB.has(bi) && ipcDeferreds.has(bi)) {
+        resolvedB.add(bi);
+        ipcDeferreds.get(bi).resolve({
+          width: 2,
+          height: 2,
+          rgba: new Uint8ClampedArray([bi, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+        });
+      }
+    }
+  }
+
+  await Promise.all([pA, pB, scheduler.whenIdle()]);
+
+  // Stale queued bands 4..8 must NEVER have been dispatched
+  for (let stale = 4; stale <= 8; stale++) {
+    assert.equal(dispatched.includes(stale), false, `stale queued band ${stale} must be cancelled before IPC`);
+  }
+  // Stale in-flight responses 0..3 must NOT have been PNG-encoded, cached, or patched
+  for (let stale = 0; stale < 4; stale++) {
+    assert.equal(specCache.has(`k-${stale}`), false, `stale in-flight band ${stale} must not mutate specCache`);
+    assert.equal(encoded.includes(stale), false, `stale in-flight band ${stale} must skip PNG encoding`);
+  }
+  // New window [100..108] must all be cached and patched
+  for (let bi = 100; bi <= 108; bi++) {
+    assert.equal(specCache.has(`k-${bi}`), true, `new window band ${bi} must be cached`);
+  }
+  assert.equal(patched.filter((p) => p.bandIndex >= 100 && p.bandIndex <= 108).length, 9);
+  scheduler.dispose();
+});
+
+test('createSpectrogramWindowScheduler deduplicates overlapping in-flight bands across small scroll steps', async () => {
+  const bands = makeBandLayoutList(40);
+  const dispatchCounts = new Map();
+  const ipcDeferreds = new Map();
+  const specCache = new Map();
+  const patched = [];
+
+  const scheduler = createSpectrogramWindowScheduler({
+    sessionId: 33,
+    maxFreq: 5000,
+    bridge: {
+      async renderSpectrogramRgba(_sid, segs) {
+        const bi = Math.round(segs[0].t0 / 2);
+        dispatchCounts.set(bi, (dispatchCounts.get(bi) || 0) + 1);
+        const d = makeDeferred();
+        ipcDeferreds.set(bi, d);
+        return await d.promise;
+      }
+    },
+    specCache,
+    cacheLimit: 48,
+    isPlaying: () => false,
+    patchBandImage: (bandIndex, url) => patched.push({ bandIndex, url }),
+    encodePngAsync: async (_w, _h, rgba) => `data:image/png;base64,b-${rgba[0]}`,
+    yieldToEventLoop: async () => {},
+    hardwareConcurrency: 8
+  });
+
+  // Initial window [0..5]: bands 0,1,2,3 start in-flight
+  const p1 = scheduler.setWindow(
+    [0, 1, 2, 3, 4, 5].map((bi) => ({ band: bands[bi], key: `k-${bi}`, bandDpr: 2 }))
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual([...dispatchCounts.keys()].sort((a, b) => a - b), [0, 1, 2, 3]);
+
+  // Small scroll step to [2..7]: bands 2 and 3 overlap and are still in-flight
+  const p2 = scheduler.setWindow(
+    [2, 3, 4, 5, 6, 7].map((bi) => ({ band: bands[bi], key: `k-${bi}`, bandDpr: 2 }))
+  );
+
+  // Resolve all dispatched deferreds as they appear
+  const resolved = new Set();
+  for (let round = 0; round < 20; round++) {
+    await new Promise((r) => setTimeout(r, 5));
+    for (const [bi, d] of ipcDeferreds.entries()) {
+      if (!resolved.has(bi)) {
+        resolved.add(bi);
+        d.resolve({
+          width: 2,
+          height: 2,
+          rgba: new Uint8ClampedArray([bi, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+        });
+      }
+    }
+    if (resolved.size >= 8) break;
+  }
+
+  await Promise.all([p1, p2, scheduler.whenIdle()]);
+
+  // Overlapping bands 2 and 3 must have been dispatched ONLY ONCE
+  assert.equal(dispatchCounts.get(2), 1, 'in-flight band 2 must not be duplicated on overlapping scroll');
+  assert.equal(dispatchCounts.get(3), 1, 'in-flight band 3 must not be duplicated on overlapping scroll');
+  // Every band in [2..7] must end up cached and patched
+  for (let bi = 2; bi <= 7; bi++) {
+    assert.equal(specCache.has(`k-${bi}`), true, `band ${bi} must be cached after overlapping scroll`);
+    assert.ok(patched.some((p) => p.bandIndex === bi), `band ${bi} must be patched`);
+  }
+  scheduler.dispose();
+});
+
+test('createSpectrogramWindowScheduler enforces playback lookahead, max concurrency 2, 16ms yields, and viewport-proportional LRU cap', async () => {
+  const bands = makeBandLayoutList(400);
+  const visibleRange = { start: 10, end: 18 }; // 9 visible bands
+  const targetWithLookahead = computeSpectrogramTargetWindow(bands.length, visibleRange, {
+    overscanBands: DEFAULT_SPEC_OVERSCAN_BANDS,
+    playbackLookaheadBands: DEFAULT_SPEC_PLAYBACK_LOOKAHEAD_BANDS
+  });
+  assert.deepEqual(targetWithLookahead, { start: 8, end: 22 });
+
+  const cacheLimit = computeSpectrogramCacheLimit(visibleRange.end - visibleRange.start + 1);
+  assert.equal(cacheLimit, 48, 'viewport-proportional cacheLimit for 9 visible bands must be 48, not 400 or 512');
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const yieldPlayingFlags = [];
+  const specCache = new Map();
+
+  const scheduler = createSpectrogramWindowScheduler({
+    sessionId: 44,
+    maxFreq: 5000,
+    bridge: {
+      async renderSpectrogramRgba(_sid, segs) {
+        const bi = Math.round(segs[0].t0 / 2);
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((r) => setTimeout(r, 8));
+        inFlight--;
+        return { width: 2, height: 2, rgba: new Uint8ClampedArray([bi & 255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]) };
+      }
+    },
+    specCache,
+    cacheLimit,
+    isPlaying: () => true,
+    patchBandImage: () => {},
+    encodePngAsync: async (_w, _h, rgba) => `data:image/png;base64,b-${rgba[0]}`,
+    yieldToEventLoop: async (playing) => {
+      yieldPlayingFlags.push(playing);
+      await new Promise((r) => setTimeout(r, 0));
+    },
+    hardwareConcurrency: 8
+  });
+
+  // Render lookahead window during playback
+  const playbackJobs = [];
+  for (let bi = targetWithLookahead.start; bi <= targetWithLookahead.end; bi++) {
+    playbackJobs.push({ band: bands[bi], key: `k-${bi}`, bandDpr: 2 });
+  }
+  await scheduler.setWindow(playbackJobs, { cacheLimit });
+  assert.equal(maxInFlight, 2, 'playback mode must cap scheduler concurrency at 2');
+  assert.ok(yieldPlayingFlags.length >= 1 && yieldPlayingFlags.every(Boolean));
+  assert.equal(specCache.has('k-21'), true, 'playback lookahead band +1 must be cached');
+  assert.equal(specCache.has('k-22'), true, 'playback lookahead band +2 must be cached');
+
+  // Scroll across 80 bands and verify LRU cap stays strictly bounded at 48
+  for (let start = 30; start < 110; start += 10) {
+    const stepJobs = Array.from({ length: 10 }, (_, i) => ({
+      band: bands[start + i],
+      key: `k-${start + i}`,
+      bandDpr: 2
+    }));
+    await scheduler.setWindow(stepJobs, { cacheLimit });
+    assert.ok(
+      specCache.size <= cacheLimit,
+      `specCache.size (${specCache.size}) must stay <= viewport-proportional cacheLimit (${cacheLimit})`
+    );
+  }
+  assert.equal(specCache.size, cacheLimit);
+  scheduler.dispose();
 });
