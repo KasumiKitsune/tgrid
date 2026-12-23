@@ -1328,9 +1328,7 @@ fn run_depthwise_1d_v2(
                 .clamp(0, last_t) as usize;
             let x = &inp[src_t * c..(src_t + 1) * c];
             let w_tap = &w_i8[k * c..(k + 1) * c];
-            for ch in 0..c {
-                acc_row[ch] += x[ch] * (w_tap[ch] as f32);
-            }
+            crate::fft_pow2::fma_slice_f32_i8_simd(&mut acc_row, x, w_tap);
         }
         let y = &mut out[m * c..(m + 1) * c];
         for ch in 0..c {
@@ -1358,15 +1356,17 @@ fn run_conv_1d_v2(
     biases: &[f32],
     act_kind: u8,
 ) {
+    const T_BLK: usize = 32;
     let half = (kernel / 2) * dilation;
     let last_t = (t_in - 1) as isize;
     let kc = kernel * c_in;
-    let mut patch_blk = vec![0.0f32; 8 * kc];
+    let mut patch_blk = vec![0.0f32; T_BLK * kc];
 
     let mut m = 0usize;
     let m8 = t_out & !7;
     while m < m8 {
-        for b in 0..8 {
+        let blk_frames = (m8 - m).min(T_BLK);
+        for b in 0..blk_frames {
             let center = ((m + b) * stride) as isize;
             let p_dst = &mut patch_blk[b * kc..(b + 1) * kc];
             for k in 0..kernel {
@@ -1376,26 +1376,18 @@ fn run_conv_1d_v2(
                 p_dst[k * c_in..(k + 1) * c_in].copy_from_slice(x);
             }
         }
-        let xs = [
-            &patch_blk[0..kc],
-            &patch_blk[kc..2 * kc],
-            &patch_blk[2 * kc..3 * kc],
-            &patch_blk[3 * kc..4 * kc],
-            &patch_blk[4 * kc..5 * kc],
-            &patch_blk[5 * kc..6 * kc],
-            &patch_blk[6 * kc..7 * kc],
-            &patch_blk[7 * kc..8 * kc],
-        ];
-        for o in 0..c_out {
-            let w_row = &w_i8[o * kc..(o + 1) * kc];
-            let accs = crate::fft_pow2::dot8_f32_i8_simd(xs, w_row);
-            let sc = scales[o];
-            let bi = biases[o];
-            for b in 0..8 {
-                out[(m + b) * c_out + o] = apply_act(accs[b] * sc + bi, act_kind);
-            }
-        }
-        m += 8;
+        crate::fft_pow2::gemm_i8_ws_f32(
+            &patch_blk[..blk_frames * kc],
+            &mut out[m * c_out..(m + blk_frames) * c_out],
+            blk_frames,
+            kc,
+            c_out,
+            w_i8,
+            scales,
+            biases,
+            &|v| apply_act(v, act_kind),
+        );
+        m += blk_frames;
     }
 
     let patch = &mut patch_blk[..kc];
@@ -1433,42 +1425,56 @@ fn run_concat_skip_pointwise_1d_v2(
     biases: &[f32],
     act_kind: u8,
 ) {
+    const T_MACRO: usize = 256;
     let c_in = c_a + c_b;
-    let mut t = 0usize;
+    let oc_blk = (12_288 / c_in.max(1)).clamp(16, 64);
     let t8 = t_len & !7;
-    while t < t8 {
-        let xas = [
-            &inp_a[t * c_a..(t + 1) * c_a],
-            &inp_a[(t + 1) * c_a..(t + 2) * c_a],
-            &inp_a[(t + 2) * c_a..(t + 3) * c_a],
-            &inp_a[(t + 3) * c_a..(t + 4) * c_a],
-            &inp_a[(t + 4) * c_a..(t + 5) * c_a],
-            &inp_a[(t + 5) * c_a..(t + 6) * c_a],
-            &inp_a[(t + 6) * c_a..(t + 7) * c_a],
-            &inp_a[(t + 7) * c_a..(t + 8) * c_a],
-        ];
-        let xbs = [
-            &inp_b[t * c_b..(t + 1) * c_b],
-            &inp_b[(t + 1) * c_b..(t + 2) * c_b],
-            &inp_b[(t + 2) * c_b..(t + 3) * c_b],
-            &inp_b[(t + 3) * c_b..(t + 4) * c_b],
-            &inp_b[(t + 4) * c_b..(t + 5) * c_b],
-            &inp_b[(t + 5) * c_b..(t + 6) * c_b],
-            &inp_b[(t + 6) * c_b..(t + 7) * c_b],
-            &inp_b[(t + 7) * c_b..(t + 8) * c_b],
-        ];
-        for o in 0..c_out {
-            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-            let acc_a = crate::fft_pow2::dot8_f32_i8_simd(xas, &w_row[..c_a]);
-            let acc_b = crate::fft_pow2::dot8_f32_i8_simd(xbs, &w_row[c_a..]);
-            let sc = scales[o];
-            let bi = biases[o];
-            for b in 0..8 {
-                out[(t + b) * c_out + o] = apply_act((acc_a[b] + acc_b[b]) * sc + bi, act_kind);
+    let mut tb = 0usize;
+    while tb < t8 {
+        let tb_end = (tb + T_MACRO).min(t8);
+        let mut ob = 0usize;
+        while ob < c_out {
+            let ob_end = (ob + oc_blk).min(c_out);
+            let mut t = tb;
+            while t < tb_end {
+                let xas = [
+                    &inp_a[t * c_a..(t + 1) * c_a],
+                    &inp_a[(t + 1) * c_a..(t + 2) * c_a],
+                    &inp_a[(t + 2) * c_a..(t + 3) * c_a],
+                    &inp_a[(t + 3) * c_a..(t + 4) * c_a],
+                    &inp_a[(t + 4) * c_a..(t + 5) * c_a],
+                    &inp_a[(t + 5) * c_a..(t + 6) * c_a],
+                    &inp_a[(t + 6) * c_a..(t + 7) * c_a],
+                    &inp_a[(t + 7) * c_a..(t + 8) * c_a],
+                ];
+                let xbs = [
+                    &inp_b[t * c_b..(t + 1) * c_b],
+                    &inp_b[(t + 1) * c_b..(t + 2) * c_b],
+                    &inp_b[(t + 2) * c_b..(t + 3) * c_b],
+                    &inp_b[(t + 3) * c_b..(t + 4) * c_b],
+                    &inp_b[(t + 4) * c_b..(t + 5) * c_b],
+                    &inp_b[(t + 5) * c_b..(t + 6) * c_b],
+                    &inp_b[(t + 6) * c_b..(t + 7) * c_b],
+                    &inp_b[(t + 7) * c_b..(t + 8) * c_b],
+                ];
+                for o in ob..ob_end {
+                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+                    let acc_a = crate::fft_pow2::dot8_f32_i8_simd(xas, &w_row[..c_a]);
+                    let acc_b = crate::fft_pow2::dot8_f32_i8_simd(xbs, &w_row[c_a..]);
+                    let sc = scales[o];
+                    let bi = biases[o];
+                    for b in 0..8 {
+                        out[(t + b) * c_out + o] =
+                            apply_act((acc_a[b] + acc_b[b]) * sc + bi, act_kind);
+                    }
+                }
+                t += 8;
             }
+            ob = ob_end;
         }
-        t += 8;
+        tb = tb_end;
     }
+    let mut t = t8;
     while t < t_len {
         let xa = &inp_a[t * c_a..(t + 1) * c_a];
         let xb = &inp_b[t * c_b..(t + 1) * c_b];
@@ -1653,56 +1659,72 @@ fn run_bigru_1d(
 ) {
     let g3 = 3 * h_dim;
     let out_stride = 2 * h_dim;
+
+    let compute_gi_hoisted = |w_ih: &[i8], sc_ih: &[f32], bi_ih: &[f32], dst: &mut [f64]| {
+        crate::fft_pow2::gemm_i8_ws_f64(inp, dst, t_len, c_in, g3, w_ih, sc_ih, bi_ih);
+    };
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if crate::fft_pow2::native_worker_budget() >= 2 && t_len >= 8 {
+        let mut bwd_out = vec![0.0f32; t_len * h_dim];
+        std::thread::scope(|s| {
+            let bwd_out_slice = bwd_out.as_mut_slice();
+            let bwd_handle = s.spawn(move || {
+                let mut h_b = vec![0.0f32; h_dim];
+                let mut gi_b = vec![0.0f64; t_len * g3];
+                let mut gh_b = vec![0.0f64; g3];
+                compute_gi_hoisted(w_ih_b, sc_ih_b, bi_ih_b, &mut gi_b);
+                for t in (0..t_len).rev() {
+                    let gi = &gi_b[t * g3..(t + 1) * g3];
+                    crate::fft_pow2::gemv_f32_i8_f64_simd(&h_b, w_hh_b, sc_hh_b, bi_hh_b, &mut gh_b);
+                    let y_b = &mut bwd_out_slice[t * h_dim..(t + 1) * h_dim];
+                    for j in 0..h_dim {
+                        let r = sigmoid_f64(gi[j] + gh_b[j]);
+                        let z = sigmoid_f64(gi[h_dim + j] + gh_b[h_dim + j]);
+                        let n = (gi[2 * h_dim + j] + r * gh_b[2 * h_dim + j]).tanh();
+                        let h_new = ((1.0 - z) * n + z * (h_b[j] as f64)) as f32;
+                        h_b[j] = h_new;
+                        y_b[j] = h_new;
+                    }
+                }
+            });
+
+            let mut h_f = vec![0.0f32; h_dim];
+            let mut gi_f = vec![0.0f64; t_len * g3];
+            let mut gh_f = vec![0.0f64; g3];
+            compute_gi_hoisted(w_ih_f, sc_ih_f, bi_ih_f, &mut gi_f);
+            for t in 0..t_len {
+                let gi = &gi_f[t * g3..(t + 1) * g3];
+                crate::fft_pow2::gemv_f32_i8_f64_simd(&h_f, w_hh_f, sc_hh_f, bi_hh_f, &mut gh_f);
+                let y_f = &mut out[t * out_stride..t * out_stride + h_dim];
+                for j in 0..h_dim {
+                    let r = sigmoid_f64(gi[j] + gh_f[j]);
+                    let z = sigmoid_f64(gi[h_dim + j] + gh_f[h_dim + j]);
+                    let n = (gi[2 * h_dim + j] + r * gh_f[2 * h_dim + j]).tanh();
+                    let h_new = ((1.0 - z) * n + z * (h_f[j] as f64)) as f32;
+                    h_f[j] = h_new;
+                    y_f[j] = h_new;
+                }
+            }
+
+            bwd_handle.join().expect("BiGRU v2 backward worker panicked");
+        });
+        for t in 0..t_len {
+            out[t * out_stride + h_dim..(t + 1) * out_stride]
+                .copy_from_slice(&bwd_out[t * h_dim..(t + 1) * h_dim]);
+        }
+        return;
+    }
+
     let mut h_state = vec![0.0f32; h_dim];
     let mut gi_all = vec![0.0f64; t_len * g3];
     let mut gh = vec![0.0f64; g3];
-
-    let compute_gi_hoisted = |w_ih: &[i8], sc_ih: &[f32], bi_ih: &[f32], dst: &mut [f64]| {
-        let mut t = 0usize;
-        let t8 = t_len & !7;
-        while t < t8 {
-            let xs = [
-                &inp[t * c_in..(t + 1) * c_in],
-                &inp[(t + 1) * c_in..(t + 2) * c_in],
-                &inp[(t + 2) * c_in..(t + 3) * c_in],
-                &inp[(t + 3) * c_in..(t + 4) * c_in],
-                &inp[(t + 4) * c_in..(t + 5) * c_in],
-                &inp[(t + 5) * c_in..(t + 6) * c_in],
-                &inp[(t + 6) * c_in..(t + 7) * c_in],
-                &inp[(t + 7) * c_in..(t + 8) * c_in],
-            ];
-            for o in 0..g3 {
-                let w_row = &w_ih[o * c_in..(o + 1) * c_in];
-                let accs = crate::fft_pow2::dot8_f32_i8_simd(xs, w_row);
-                let sc = sc_ih[o] as f64;
-                let bi = bi_ih[o] as f64;
-                for b in 0..8 {
-                    dst[(t + b) * g3 + o] = (accs[b] as f64) * sc + bi;
-                }
-            }
-            t += 8;
-        }
-        while t < t_len {
-            let x = &inp[t * c_in..(t + 1) * c_in];
-            let row = &mut dst[t * g3..(t + 1) * g3];
-            for o in 0..g3 {
-                let w_row = &w_ih[o * c_in..(o + 1) * c_in];
-                let acc = crate::fft_pow2::dot_f32_i8_simd(x, w_row) as f64;
-                row[o] = acc * (sc_ih[o] as f64) + (bi_ih[o] as f64);
-            }
-            t += 1;
-        }
-    };
 
     // Forward pass: hoist GI_f = X @ W_ih_f^T once across all T frames
     compute_gi_hoisted(w_ih_f, sc_ih_f, bi_ih_f, &mut gi_all);
     for t in 0..t_len {
         let gi = &gi_all[t * g3..(t + 1) * g3];
-        for o in 0..g3 {
-            let w_row = &w_hh_f[o * h_dim..(o + 1) * h_dim];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
-            gh[o] = acc * (sc_hh_f[o] as f64) + (bi_hh_f[o] as f64);
-        }
+        crate::fft_pow2::gemv_f32_i8_f64_simd(&h_state, w_hh_f, sc_hh_f, bi_hh_f, &mut gh);
         let y_f = &mut out[t * out_stride..t * out_stride + h_dim];
         for j in 0..h_dim {
             let r = sigmoid_f64(gi[j] + gh[j]);
@@ -1719,11 +1741,7 @@ fn run_bigru_1d(
     h_state.fill(0.0);
     for t in (0..t_len).rev() {
         let gi = &gi_all[t * g3..(t + 1) * g3];
-        for o in 0..g3 {
-            let w_row = &w_hh_b[o * h_dim..(o + 1) * h_dim];
-            let acc = crate::fft_pow2::dot_f32_i8_simd(&h_state, w_row) as f64;
-            gh[o] = acc * (sc_hh_b[o] as f64) + (bi_hh_b[o] as f64);
-        }
+        crate::fft_pow2::gemv_f32_i8_f64_simd(&h_state, w_hh_b, sc_hh_b, bi_hh_b, &mut gh);
         let y_b = &mut out[t * out_stride + h_dim..(t + 1) * out_stride];
         for j in 0..h_dim {
             let r = sigmoid_f64(gi[j] + gh[j]);

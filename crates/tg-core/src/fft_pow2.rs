@@ -2007,9 +2007,624 @@ fn dot8_f32_wasm_simd128(xs: [*const f32; 8], wp: *const f32, n: usize) -> [f32;
     out
 }
 
-/// High-level `B=8` T-tiled GEMM: `out[t, o] = act(dot(inp[t], w_i8[o]) * scales[o] + biases[o])`.
+/// Bounded native worker thread budget for `#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]`.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn native_worker_budget() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 16)
+}
+
+/// Weight-stationary serial `B=8` / `4x3` register-blocked GEMM:
+/// keeps a weight block `w_i8[ob..ob_end]` (~12 KB) resident in L1 cache across multiple
+/// time tiles, using 4-frame x 3-output-channel register blocking on AVX2+FMA to reduce
+/// L1 input load pressure by 3x and eliminate per-tile runtime dispatch overhead.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_f32_i8_tiled8<F: Fn(f32) -> f32>(
+pub(crate) fn gemm_i8_ws_f32<F: Fn(f32) -> f32>(
+    inp: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    act_fn: &F,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if c_in >= 8 && t_len >= 4 && c_out >= 3 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked; slice lengths validated by assertions below.
+            unsafe {
+                gemm_i8_ws_f32_avx2(inp, out, t_len, c_in, c_out, w_i8, scales, biases, act_fn);
+            }
+            return;
+        }
+    }
+    gemm_i8_ws_f32_fallback(inp, out, t_len, c_in, c_out, w_i8, scales, biases, act_fn);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_i8_ws_f32_avx2<F: Fn(f32) -> f32>(
+    inp: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    act_fn: &F,
+) {
+    use std::arch::x86_64::*;
+    assert!(inp.len() >= t_len * c_in);
+    assert!(out.len() >= t_len * c_out);
+    assert!(w_i8.len() >= c_out * c_in);
+    assert!(scales.len() >= c_out);
+    assert!(biases.len() >= c_out);
+
+    const T_MACRO: usize = 256;
+    // Choose oc_blk as a multiple of 3 so 4x3 inner loop has minimal remainder per block.
+    let raw_oc = (12_288 / c_in.max(1)).clamp(18, 66);
+    let oc_blk = (raw_oc / 3) * 3;
+    let t4 = t_len & !3;
+    let k8 = c_in & !7;
+    let inp_p = inp.as_ptr();
+    let w_p = w_i8.as_ptr();
+    let out_p = out.as_mut_ptr();
+
+    let mut tb = 0usize;
+    while tb < t4 {
+        let tb_end = (tb + T_MACRO).min(t4);
+        let mut ob = 0usize;
+        while ob < c_out {
+            let ob_end = (ob + oc_blk).min(c_out);
+            let mut o = ob;
+            while o + 3 <= ob_end {
+                let w0 = w_p.add(o * c_in);
+                let w1 = w_p.add((o + 1) * c_in);
+                let w2 = w_p.add((o + 2) * c_in);
+                let sc0 = *scales.get_unchecked(o);
+                let bi0 = *biases.get_unchecked(o);
+                let sc1 = *scales.get_unchecked(o + 1);
+                let bi1 = *biases.get_unchecked(o + 1);
+                let sc2 = *scales.get_unchecked(o + 2);
+                let bi2 = *biases.get_unchecked(o + 2);
+
+                let mut t = tb;
+                while t < tb_end {
+                    let x0 = inp_p.add(t * c_in);
+                    let x1 = inp_p.add((t + 1) * c_in);
+                    let x2 = inp_p.add((t + 2) * c_in);
+                    let x3 = inp_p.add((t + 3) * c_in);
+
+                    let mut a00 = _mm256_setzero_ps();
+                    let mut a01 = _mm256_setzero_ps();
+                    let mut a02 = _mm256_setzero_ps();
+                    let mut a03 = _mm256_setzero_ps();
+                    let mut a10 = _mm256_setzero_ps();
+                    let mut a11 = _mm256_setzero_ps();
+                    let mut a12 = _mm256_setzero_ps();
+                    let mut a13 = _mm256_setzero_ps();
+                    let mut a20 = _mm256_setzero_ps();
+                    let mut a21 = _mm256_setzero_ps();
+                    let mut a22 = _mm256_setzero_ps();
+                    let mut a23 = _mm256_setzero_ps();
+
+                    let mut i = 0usize;
+                    while i < k8 {
+                        let wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w0.add(i) as *const __m128i,
+                        )));
+                        let wf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w1.add(i) as *const __m128i,
+                        )));
+                        let wf2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w2.add(i) as *const __m128i,
+                        )));
+
+                        let xv0 = _mm256_loadu_ps(x0.add(i));
+                        a00 = _mm256_fmadd_ps(xv0, wf0, a00);
+                        a10 = _mm256_fmadd_ps(xv0, wf1, a10);
+                        a20 = _mm256_fmadd_ps(xv0, wf2, a20);
+
+                        let xv1 = _mm256_loadu_ps(x1.add(i));
+                        a01 = _mm256_fmadd_ps(xv1, wf0, a01);
+                        a11 = _mm256_fmadd_ps(xv1, wf1, a11);
+                        a21 = _mm256_fmadd_ps(xv1, wf2, a21);
+
+                        let xv2 = _mm256_loadu_ps(x2.add(i));
+                        a02 = _mm256_fmadd_ps(xv2, wf0, a02);
+                        a12 = _mm256_fmadd_ps(xv2, wf1, a12);
+                        a22 = _mm256_fmadd_ps(xv2, wf2, a22);
+
+                        let xv3 = _mm256_loadu_ps(x3.add(i));
+                        a03 = _mm256_fmadd_ps(xv3, wf0, a03);
+                        a13 = _mm256_fmadd_ps(xv3, wf1, a13);
+                        a23 = _mm256_fmadd_ps(xv3, wf2, a23);
+
+                        i += 8;
+                    }
+
+                    let mut s0 = [
+                        hsum256_ps(a00),
+                        hsum256_ps(a01),
+                        hsum256_ps(a02),
+                        hsum256_ps(a03),
+                    ];
+                    let mut s1 = [
+                        hsum256_ps(a10),
+                        hsum256_ps(a11),
+                        hsum256_ps(a12),
+                        hsum256_ps(a13),
+                    ];
+                    let mut s2 = [
+                        hsum256_ps(a20),
+                        hsum256_ps(a21),
+                        hsum256_ps(a22),
+                        hsum256_ps(a23),
+                    ];
+                    while i < c_in {
+                        let fw0 = *w0.add(i) as f32;
+                        let fw1 = *w1.add(i) as f32;
+                        let fw2 = *w2.add(i) as f32;
+                        let v0 = *x0.add(i);
+                        let v1 = *x1.add(i);
+                        let v2 = *x2.add(i);
+                        let v3 = *x3.add(i);
+                        s0[0] += v0 * fw0;
+                        s0[1] += v1 * fw0;
+                        s0[2] += v2 * fw0;
+                        s0[3] += v3 * fw0;
+                        s1[0] += v0 * fw1;
+                        s1[1] += v1 * fw1;
+                        s1[2] += v2 * fw1;
+                        s1[3] += v3 * fw1;
+                        s2[0] += v0 * fw2;
+                        s2[1] += v1 * fw2;
+                        s2[2] += v2 * fw2;
+                        s2[3] += v3 * fw2;
+                        i += 1;
+                    }
+
+                    for b in 0..4 {
+                        let base = (t + b) * c_out + o;
+                        *out_p.add(base) = act_fn(s0[b] * sc0 + bi0);
+                        *out_p.add(base + 1) = act_fn(s1[b] * sc1 + bi1);
+                        *out_p.add(base + 2) = act_fn(s2[b] * sc2 + bi2);
+                    }
+                    t += 4;
+                }
+                o += 3;
+            }
+            while o < ob_end {
+                let w0 = w_p.add(o * c_in);
+                let sc0 = *scales.get_unchecked(o);
+                let bi0 = *biases.get_unchecked(o);
+                let mut t = tb;
+                while t < tb_end {
+                    let x0 = inp_p.add(t * c_in);
+                    let x1 = inp_p.add((t + 1) * c_in);
+                    let x2 = inp_p.add((t + 2) * c_in);
+                    let x3 = inp_p.add((t + 3) * c_in);
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    let mut a2 = _mm256_setzero_ps();
+                    let mut a3 = _mm256_setzero_ps();
+                    let mut i = 0usize;
+                    while i < k8 {
+                        let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w0.add(i) as *const __m128i,
+                        )));
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0.add(i)), wf, a0);
+                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1.add(i)), wf, a1);
+                        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2.add(i)), wf, a2);
+                        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3.add(i)), wf, a3);
+                        i += 8;
+                    }
+                    let mut s = [
+                        hsum256_ps(a0),
+                        hsum256_ps(a1),
+                        hsum256_ps(a2),
+                        hsum256_ps(a3),
+                    ];
+                    while i < c_in {
+                        let fw = *w0.add(i) as f32;
+                        s[0] += *x0.add(i) * fw;
+                        s[1] += *x1.add(i) * fw;
+                        s[2] += *x2.add(i) * fw;
+                        s[3] += *x3.add(i) * fw;
+                        i += 1;
+                    }
+                    for b in 0..4 {
+                        *out_p.add((t + b) * c_out + o) = act_fn(s[b] * sc0 + bi0);
+                    }
+                    t += 4;
+                }
+                o += 1;
+            }
+            ob = ob_end;
+        }
+        tb = tb_end;
+    }
+
+    for t in t4..t_len {
+        let x = inp_p.add(t * c_in);
+        for o in 0..c_out {
+            let acc = dot_f32_i8_avx2(x, w_p.add(o * c_in), c_in);
+            *out_p.add(t * c_out + o) =
+                act_fn(acc * *scales.get_unchecked(o) + *biases.get_unchecked(o));
+        }
+    }
+}
+
+/// Weight-stationary `f64`-output GEMM for hoisted BiGRU `GI = X @ W_ih^T * sc + bi`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_i8_ws_f64(
+    inp: &[f32],
+    out: &mut [f64],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if c_in >= 8 && t_len >= 4 && c_out >= 3 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked; slice lengths validated inside.
+            unsafe {
+                gemm_i8_ws_f64_avx2(inp, out, t_len, c_in, c_out, w_i8, scales, biases);
+            }
+            return;
+        }
+    }
+    const T_MACRO: usize = 256;
+    let oc_blk = (12_288 / c_in.max(1)).clamp(16, 64);
+    let t8 = t_len & !7;
+    let mut tb = 0usize;
+    while tb < t8 {
+        let tb_end = (tb + T_MACRO).min(t8);
+        let mut ob = 0usize;
+        while ob < c_out {
+            let ob_end = (ob + oc_blk).min(c_out);
+            let mut t = tb;
+            while t < tb_end {
+                let xs = [
+                    &inp[t * c_in..(t + 1) * c_in],
+                    &inp[(t + 1) * c_in..(t + 2) * c_in],
+                    &inp[(t + 2) * c_in..(t + 3) * c_in],
+                    &inp[(t + 3) * c_in..(t + 4) * c_in],
+                    &inp[(t + 4) * c_in..(t + 5) * c_in],
+                    &inp[(t + 5) * c_in..(t + 6) * c_in],
+                    &inp[(t + 6) * c_in..(t + 7) * c_in],
+                    &inp[(t + 7) * c_in..(t + 8) * c_in],
+                ];
+                for o in ob..ob_end {
+                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+                    let accs = dot8_f32_i8_simd(xs, w_row);
+                    let sc = scales[o] as f64;
+                    let bi = biases[o] as f64;
+                    for b in 0..8 {
+                        out[(t + b) * c_out + o] = (accs[b] as f64) * sc + bi;
+                    }
+                }
+                t += 8;
+            }
+            ob = ob_end;
+        }
+        tb = tb_end;
+    }
+    for t in t8..t_len {
+        let x = &inp[t * c_in..(t + 1) * c_in];
+        let y = &mut out[t * c_out..(t + 1) * c_out];
+        for o in 0..c_out {
+            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+            let acc = dot_f32_i8_simd(x, w_row) as f64;
+            y[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_i8_ws_f64_avx2(
+    inp: &[f32],
+    out: &mut [f64],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+) {
+    use std::arch::x86_64::*;
+    assert!(inp.len() >= t_len * c_in);
+    assert!(out.len() >= t_len * c_out);
+    assert!(w_i8.len() >= c_out * c_in);
+    assert!(scales.len() >= c_out);
+    assert!(biases.len() >= c_out);
+
+    const T_MACRO: usize = 256;
+    let raw_oc = (12_288 / c_in.max(1)).clamp(18, 66);
+    let oc_blk = (raw_oc / 3) * 3;
+    let t4 = t_len & !3;
+    let k8 = c_in & !7;
+    let inp_p = inp.as_ptr();
+    let w_p = w_i8.as_ptr();
+    let out_p = out.as_mut_ptr();
+
+    let mut tb = 0usize;
+    while tb < t4 {
+        let tb_end = (tb + T_MACRO).min(t4);
+        let mut ob = 0usize;
+        while ob < c_out {
+            let ob_end = (ob + oc_blk).min(c_out);
+            let mut o = ob;
+            while o + 3 <= ob_end {
+                let w0 = w_p.add(o * c_in);
+                let w1 = w_p.add((o + 1) * c_in);
+                let w2 = w_p.add((o + 2) * c_in);
+                let sc0 = *scales.get_unchecked(o) as f64;
+                let bi0 = *biases.get_unchecked(o) as f64;
+                let sc1 = *scales.get_unchecked(o + 1) as f64;
+                let bi1 = *biases.get_unchecked(o + 1) as f64;
+                let sc2 = *scales.get_unchecked(o + 2) as f64;
+                let bi2 = *biases.get_unchecked(o + 2) as f64;
+
+                let mut t = tb;
+                while t < tb_end {
+                    let x0 = inp_p.add(t * c_in);
+                    let x1 = inp_p.add((t + 1) * c_in);
+                    let x2 = inp_p.add((t + 2) * c_in);
+                    let x3 = inp_p.add((t + 3) * c_in);
+
+                    let mut a00 = _mm256_setzero_ps();
+                    let mut a01 = _mm256_setzero_ps();
+                    let mut a02 = _mm256_setzero_ps();
+                    let mut a03 = _mm256_setzero_ps();
+                    let mut a10 = _mm256_setzero_ps();
+                    let mut a11 = _mm256_setzero_ps();
+                    let mut a12 = _mm256_setzero_ps();
+                    let mut a13 = _mm256_setzero_ps();
+                    let mut a20 = _mm256_setzero_ps();
+                    let mut a21 = _mm256_setzero_ps();
+                    let mut a22 = _mm256_setzero_ps();
+                    let mut a23 = _mm256_setzero_ps();
+
+                    let mut i = 0usize;
+                    while i < k8 {
+                        let wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w0.add(i) as *const __m128i,
+                        )));
+                        let wf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w1.add(i) as *const __m128i,
+                        )));
+                        let wf2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w2.add(i) as *const __m128i,
+                        )));
+
+                        let xv0 = _mm256_loadu_ps(x0.add(i));
+                        a00 = _mm256_fmadd_ps(xv0, wf0, a00);
+                        a10 = _mm256_fmadd_ps(xv0, wf1, a10);
+                        a20 = _mm256_fmadd_ps(xv0, wf2, a20);
+
+                        let xv1 = _mm256_loadu_ps(x1.add(i));
+                        a01 = _mm256_fmadd_ps(xv1, wf0, a01);
+                        a11 = _mm256_fmadd_ps(xv1, wf1, a11);
+                        a21 = _mm256_fmadd_ps(xv1, wf2, a21);
+
+                        let xv2 = _mm256_loadu_ps(x2.add(i));
+                        a02 = _mm256_fmadd_ps(xv2, wf0, a02);
+                        a12 = _mm256_fmadd_ps(xv2, wf1, a12);
+                        a22 = _mm256_fmadd_ps(xv2, wf2, a22);
+
+                        let xv3 = _mm256_loadu_ps(x3.add(i));
+                        a03 = _mm256_fmadd_ps(xv3, wf0, a03);
+                        a13 = _mm256_fmadd_ps(xv3, wf1, a13);
+                        a23 = _mm256_fmadd_ps(xv3, wf2, a23);
+
+                        i += 8;
+                    }
+
+                    let mut s0 = [
+                        hsum256_ps(a00),
+                        hsum256_ps(a01),
+                        hsum256_ps(a02),
+                        hsum256_ps(a03),
+                    ];
+                    let mut s1 = [
+                        hsum256_ps(a10),
+                        hsum256_ps(a11),
+                        hsum256_ps(a12),
+                        hsum256_ps(a13),
+                    ];
+                    let mut s2 = [
+                        hsum256_ps(a20),
+                        hsum256_ps(a21),
+                        hsum256_ps(a22),
+                        hsum256_ps(a23),
+                    ];
+                    while i < c_in {
+                        let fw0 = *w0.add(i) as f32;
+                        let fw1 = *w1.add(i) as f32;
+                        let fw2 = *w2.add(i) as f32;
+                        let v0 = *x0.add(i);
+                        let v1 = *x1.add(i);
+                        let v2 = *x2.add(i);
+                        let v3 = *x3.add(i);
+                        s0[0] += v0 * fw0;
+                        s0[1] += v1 * fw0;
+                        s0[2] += v2 * fw0;
+                        s0[3] += v3 * fw0;
+                        s1[0] += v0 * fw1;
+                        s1[1] += v1 * fw1;
+                        s1[2] += v2 * fw1;
+                        s1[3] += v3 * fw1;
+                        s2[0] += v0 * fw2;
+                        s2[1] += v1 * fw2;
+                        s2[2] += v2 * fw2;
+                        s2[3] += v3 * fw2;
+                        i += 1;
+                    }
+
+                    for b in 0..4 {
+                        let base = (t + b) * c_out + o;
+                        *out_p.add(base) = (s0[b] as f64) * sc0 + bi0;
+                        *out_p.add(base + 1) = (s1[b] as f64) * sc1 + bi1;
+                        *out_p.add(base + 2) = (s2[b] as f64) * sc2 + bi2;
+                    }
+                    t += 4;
+                }
+                o += 3;
+            }
+            while o < ob_end {
+                let w0 = w_p.add(o * c_in);
+                let sc0 = *scales.get_unchecked(o) as f64;
+                let bi0 = *biases.get_unchecked(o) as f64;
+                let mut t = tb;
+                while t < tb_end {
+                    let x0 = inp_p.add(t * c_in);
+                    let x1 = inp_p.add((t + 1) * c_in);
+                    let x2 = inp_p.add((t + 2) * c_in);
+                    let x3 = inp_p.add((t + 3) * c_in);
+                    let mut a0 = _mm256_setzero_ps();
+                    let mut a1 = _mm256_setzero_ps();
+                    let mut a2 = _mm256_setzero_ps();
+                    let mut a3 = _mm256_setzero_ps();
+                    let mut i = 0usize;
+                    while i < k8 {
+                        let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                            w0.add(i) as *const __m128i,
+                        )));
+                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0.add(i)), wf, a0);
+                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(x1.add(i)), wf, a1);
+                        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(x2.add(i)), wf, a2);
+                        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(x3.add(i)), wf, a3);
+                        i += 8;
+                    }
+                    let mut s = [
+                        hsum256_ps(a0),
+                        hsum256_ps(a1),
+                        hsum256_ps(a2),
+                        hsum256_ps(a3),
+                    ];
+                    while i < c_in {
+                        let fw = *w0.add(i) as f32;
+                        s[0] += *x0.add(i) * fw;
+                        s[1] += *x1.add(i) * fw;
+                        s[2] += *x2.add(i) * fw;
+                        s[3] += *x3.add(i) * fw;
+                        i += 1;
+                    }
+                    for b in 0..4 {
+                        *out_p.add((t + b) * c_out + o) = (s[b] as f64) * sc0 + bi0;
+                    }
+                    t += 4;
+                }
+                o += 1;
+            }
+            ob = ob_end;
+        }
+        tb = tb_end;
+    }
+
+    for t in t4..t_len {
+        let x = inp_p.add(t * c_in);
+        for o in 0..c_out {
+            let acc = dot_f32_i8_avx2(x, w_p.add(o * c_in), c_in) as f64;
+            *out_p.add(t * c_out + o) =
+                acc * (*scales.get_unchecked(o) as f64) + (*biases.get_unchecked(o) as f64);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_i8_ws_f32_fallback<F: Fn(f32) -> f32>(
+    inp: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    act_fn: &F,
+) {
+    const T_MACRO: usize = 256;
+    let oc_blk = (12_288 / c_in.max(1)).clamp(16, 64);
+    let t8 = t_len & !7;
+    let mut tb = 0usize;
+    while tb < t8 {
+        let tb_end = (tb + T_MACRO).min(t8);
+        let mut ob = 0usize;
+        while ob < c_out {
+            let ob_end = (ob + oc_blk).min(c_out);
+            let mut t = tb;
+            while t < tb_end {
+                let xs = [
+                    &inp[t * c_in..(t + 1) * c_in],
+                    &inp[(t + 1) * c_in..(t + 2) * c_in],
+                    &inp[(t + 2) * c_in..(t + 3) * c_in],
+                    &inp[(t + 3) * c_in..(t + 4) * c_in],
+                    &inp[(t + 4) * c_in..(t + 5) * c_in],
+                    &inp[(t + 5) * c_in..(t + 6) * c_in],
+                    &inp[(t + 6) * c_in..(t + 7) * c_in],
+                    &inp[(t + 7) * c_in..(t + 8) * c_in],
+                ];
+                for o in ob..ob_end {
+                    let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+                    let accs = dot8_f32_i8_simd(xs, w_row);
+                    let sc = scales[o];
+                    let bi = biases[o];
+                    for b in 0..8 {
+                        out[(t + b) * c_out + o] = act_fn(accs[b] * sc + bi);
+                    }
+                }
+                t += 8;
+            }
+            ob = ob_end;
+        }
+        tb = tb_end;
+    }
+    let mut t = t8;
+    while t < t_len {
+        let x = &inp[t * c_in..(t + 1) * c_in];
+        let y = &mut out[t * c_out..(t + 1) * c_out];
+        for o in 0..c_out {
+            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
+            let acc = dot_f32_i8_simd(x, w_row);
+            y[o] = act_fn(acc * scales[o] + biases[o]);
+        }
+        t += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_f32_i8_tiled8_serial<F: Fn(f32) -> f32>(
+    inp: &[f32],
+    out: &mut [f32],
+    t_len: usize,
+    c_in: usize,
+    c_out: usize,
+    w_i8: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    act_fn: &F,
+) {
+    gemm_i8_ws_f32(inp, out, t_len, c_in, c_out, w_i8, scales, biases, act_fn);
+}
+
+/// High-level `B=8` T-tiled weight-stationary GEMM:
+/// `out[t, o] = act(dot(inp[t], w_i8[o]) * scales[o] + biases[o])`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_f32_i8_tiled8<F: Fn(f32) -> f32 + Sync>(
     inp: &[f32],
     out: &mut [f32],
     t_len: usize,
@@ -2020,39 +2635,1032 @@ pub(crate) fn matmul_f32_i8_tiled8<F: Fn(f32) -> f32>(
     biases: &[f32],
     act_fn: F,
 ) {
-    let mut t = 0usize;
-    let t8 = t_len & !7;
-    while t < t8 {
-        let xs = [
-            &inp[t * c_in..(t + 1) * c_in],
-            &inp[(t + 1) * c_in..(t + 2) * c_in],
-            &inp[(t + 2) * c_in..(t + 3) * c_in],
-            &inp[(t + 3) * c_in..(t + 4) * c_in],
-            &inp[(t + 4) * c_in..(t + 5) * c_in],
-            &inp[(t + 5) * c_in..(t + 6) * c_in],
-            &inp[(t + 6) * c_in..(t + 7) * c_in],
-            &inp[(t + 7) * c_in..(t + 8) * c_in],
-        ];
-        for o in 0..c_out {
-            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-            let accs = dot8_f32_i8_simd(xs, w_row);
-            let sc = scales[o];
-            let bi = biases[o];
-            for b in 0..8 {
-                out[(t + b) * c_out + o] = act_fn(accs[b] * sc + bi);
-            }
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    {
+        let work = t_len.saturating_mul(c_in).saturating_mul(c_out);
+        let n_workers = native_worker_budget();
+        if n_workers >= 2 && t_len >= 64 && work >= 1_500_000 {
+            let frames_per_worker = ((t_len.div_ceil(n_workers) + 7) & !7).max(64);
+            let out_chunk_elems = frames_per_worker * c_out;
+            let act_ref = &act_fn;
+            std::thread::scope(|s| {
+                let mut chunks = out.chunks_mut(out_chunk_elems).enumerate();
+                let first = chunks.next();
+                for (idx, out_chunk) in chunks {
+                    let t_start = idx * frames_per_worker;
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let inp_chunk = &inp[t_start * c_in..(t_start + chunk_frames) * c_in];
+                    s.spawn(move || {
+                        matmul_f32_i8_tiled8_serial(
+                            inp_chunk,
+                            out_chunk,
+                            chunk_frames,
+                            c_in,
+                            c_out,
+                            w_i8,
+                            scales,
+                            biases,
+                            act_ref,
+                        );
+                    });
+                }
+                if let Some((_, out_chunk)) = first {
+                    let chunk_frames = out_chunk.len() / c_out;
+                    let inp_chunk = &inp[..chunk_frames * c_in];
+                    matmul_f32_i8_tiled8_serial(
+                        inp_chunk,
+                        out_chunk,
+                        chunk_frames,
+                        c_in,
+                        c_out,
+                        w_i8,
+                        scales,
+                        biases,
+                        act_ref,
+                    );
+                }
+            });
+            return;
         }
-        t += 8;
     }
-    while t < t_len {
-        let x = &inp[t * c_in..(t + 1) * c_in];
-        let y = &mut out[t * c_out..(t + 1) * c_out];
-        for o in 0..c_out {
-            let w_row = &w_i8[o * c_in..(o + 1) * c_in];
-            let acc = dot_f32_i8_simd(x, w_row);
-            y[o] = act_fn(acc * scales[o] + biases[o]);
+    matmul_f32_i8_tiled8_serial(inp, out, t_len, c_in, c_out, w_i8, scales, biases, &act_fn);
+}
+
+// =========================================================================
+// Vectorized Elementwise FMA across Channels (Depthwise Conv1d)
+// =========================================================================
+
+/// Vectorized channel-wise FMA: `acc[ch] += x[ch] * (w[ch] as f32)` for `ch in 0..n`.
+#[inline]
+pub(crate) fn fma_slice_f32_i8_simd(acc: &mut [f32], x: &[f32], w: &[i8]) {
+    let n = acc.len().min(x.len()).min(w.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 8 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_i8_avx2(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
         }
-        t += 1;
+        if n >= 8 {
+            // SAFETY: SSE2 is baseline on x86_64; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_i8_sse2(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n >= 8 {
+            // SAFETY: NEON is baseline on aarch64; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_i8_neon(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 8 {
+            fma_slice_f32_i8_wasm_simd128(acc, x, w, n);
+            return;
+        }
+    }
+    for ch in 0..n {
+        acc[ch] += x[ch] * (w[ch] as f32);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fma_slice_f32_i8_avx2(acc: *mut f32, x: *const f32, w: *const i8, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n16 = n & !15;
+    while i < n16 {
+        let w16 = _mm_loadu_si128(w.add(i) as *const __m128i);
+        let wf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w16));
+        let wf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(w16, 8)));
+        let a0 = _mm256_loadu_ps(acc.add(i));
+        let a1 = _mm256_loadu_ps(acc.add(i + 8));
+        let x0 = _mm256_loadu_ps(x.add(i));
+        let x1 = _mm256_loadu_ps(x.add(i + 8));
+        _mm256_storeu_ps(acc.add(i), _mm256_fmadd_ps(x0, wf0, a0));
+        _mm256_storeu_ps(acc.add(i + 8), _mm256_fmadd_ps(x1, wf1, a1));
+        i += 16;
+    }
+    let n8 = n & !7;
+    while i < n8 {
+        let w8 = _mm_loadl_epi64(w.add(i) as *const __m128i);
+        let wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(w8));
+        let a0 = _mm256_loadu_ps(acc.add(i));
+        let x0 = _mm256_loadu_ps(x.add(i));
+        _mm256_storeu_ps(acc.add(i), _mm256_fmadd_ps(x0, wf, a0));
+        i += 8;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * (*w.add(i) as f32);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn fma_slice_f32_i8_sse2(acc: *mut f32, x: *const f32, w: *const i8, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n8 = n & !7;
+    while i < n8 {
+        let w8 = _mm_loadl_epi64(w.add(i) as *const __m128i);
+        let w16 = _mm_srai_epi16(_mm_unpacklo_epi8(w8, w8), 8);
+        let wf0 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w16, w16), 16));
+        let wf1 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w16, w16), 16));
+        let a0 = _mm_loadu_ps(acc.add(i));
+        let a1 = _mm_loadu_ps(acc.add(i + 4));
+        let x0 = _mm_loadu_ps(x.add(i));
+        let x1 = _mm_loadu_ps(x.add(i + 4));
+        _mm_storeu_ps(acc.add(i), _mm_add_ps(a0, _mm_mul_ps(x0, wf0)));
+        _mm_storeu_ps(acc.add(i + 4), _mm_add_ps(a1, _mm_mul_ps(x1, wf1)));
+        i += 8;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * (*w.add(i) as f32);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fma_slice_f32_i8_neon(acc: *mut f32, x: *const f32, w: *const i8, n: usize) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    let n16 = n & !15;
+    while i < n16 {
+        let w16 = vld1q_s8(w.add(i));
+        let w_lo16 = vmovl_s8(vget_low_s8(w16));
+        let w_hi16 = vmovl_s8(vget_high_s8(w16));
+        let wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_lo16)));
+        let wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_lo16)));
+        let wf2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_hi16)));
+        let wf3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_hi16)));
+        vst1q_f32(acc.add(i), vfmaq_f32(vld1q_f32(acc.add(i)), vld1q_f32(x.add(i)), wf0));
+        vst1q_f32(acc.add(i + 4), vfmaq_f32(vld1q_f32(acc.add(i + 4)), vld1q_f32(x.add(i + 4)), wf1));
+        vst1q_f32(acc.add(i + 8), vfmaq_f32(vld1q_f32(acc.add(i + 8)), vld1q_f32(x.add(i + 8)), wf2));
+        vst1q_f32(acc.add(i + 12), vfmaq_f32(vld1q_f32(acc.add(i + 12)), vld1q_f32(x.add(i + 12)), wf3));
+        i += 16;
+    }
+    let n8 = n & !7;
+    while i < n8 {
+        let w16 = vmovl_s8(vld1_s8(w.add(i)));
+        let wf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16)));
+        let wf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16)));
+        vst1q_f32(acc.add(i), vfmaq_f32(vld1q_f32(acc.add(i)), vld1q_f32(x.add(i)), wf0));
+        vst1q_f32(acc.add(i + 4), vfmaq_f32(vld1q_f32(acc.add(i + 4)), vld1q_f32(x.add(i + 4)), wf1));
+        i += 8;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * (*w.add(i) as f32);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn fma_slice_f32_i8_wasm_simd128(acc: &mut [f32], x: &[f32], w: &[i8], n: usize) {
+    use core::arch::wasm32::*;
+    let ap = acc.as_mut_ptr();
+    let xp = x.as_ptr();
+    let wp = w.as_ptr();
+    let mut i = 0usize;
+    let n16 = n & !15;
+    while i < n16 {
+        unsafe {
+            let w16 = v128_load(wp.add(i) as *const v128);
+            let w_lo16 = i16x8_extend_low_i8x16(w16);
+            let w_hi16 = i16x8_extend_high_i8x16(w16);
+            let wf0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_lo16));
+            let wf1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_lo16));
+            let wf2 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_hi16));
+            let wf3 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_hi16));
+            let r0 = f32x4_add(v128_load(ap.add(i) as *const v128), f32x4_mul(v128_load(xp.add(i) as *const v128), wf0));
+            let r1 = f32x4_add(v128_load(ap.add(i + 4) as *const v128), f32x4_mul(v128_load(xp.add(i + 4) as *const v128), wf1));
+            let r2 = f32x4_add(v128_load(ap.add(i + 8) as *const v128), f32x4_mul(v128_load(xp.add(i + 8) as *const v128), wf2));
+            let r3 = f32x4_add(v128_load(ap.add(i + 12) as *const v128), f32x4_mul(v128_load(xp.add(i + 12) as *const v128), wf3));
+            v128_store(ap.add(i) as *mut v128, r0);
+            v128_store(ap.add(i + 4) as *mut v128, r1);
+            v128_store(ap.add(i + 8) as *mut v128, r2);
+            v128_store(ap.add(i + 12) as *mut v128, r3);
+        }
+        i += 16;
+    }
+    let n8 = n & !7;
+    while i < n8 {
+        unsafe {
+            let w8 = v128_load64_zero(wp.add(i) as *const u64);
+            let w16 = i16x8_extend_low_i8x16(w8);
+            let wf0 = f32x4_convert_i32x4(i32x4_extend_low_i16x8(w16));
+            let wf1 = f32x4_convert_i32x4(i32x4_extend_high_i16x8(w16));
+            let r0 = f32x4_add(v128_load(ap.add(i) as *const v128), f32x4_mul(v128_load(xp.add(i) as *const v128), wf0));
+            let r1 = f32x4_add(v128_load(ap.add(i + 4) as *const v128), f32x4_mul(v128_load(xp.add(i + 4) as *const v128), wf1));
+            v128_store(ap.add(i) as *mut v128, r0);
+            v128_store(ap.add(i + 4) as *mut v128, r1);
+        }
+        i += 8;
+    }
+    while i < n {
+        acc[i] += x[i] * (w[i] as f32);
+        i += 1;
+    }
+}
+
+/// Vectorized channel-wise FMA: `acc[ch] += x[ch] * w[ch]` for `ch in 0..n`.
+#[inline]
+pub(crate) fn fma_slice_f32_simd(acc: &mut [f32], x: &[f32], w: &[f32]) {
+    let n = acc.len().min(x.len()).min(w.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if n >= 8 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_avx2(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
+        }
+        if n >= 4 {
+            // SAFETY: SSE2 is baseline on x86_64; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_sse2(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if n >= 4 {
+            // SAFETY: NEON is baseline on aarch64; n <= min(acc.len(), x.len(), w.len()).
+            unsafe { fma_slice_f32_neon(acc.as_mut_ptr(), x.as_ptr(), w.as_ptr(), n) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if n >= 4 {
+            fma_slice_f32_wasm_simd128(acc, x, w, n);
+            return;
+        }
+    }
+    for ch in 0..n {
+        acc[ch] += x[ch] * w[ch];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn fma_slice_f32_avx2(acc: *mut f32, x: *const f32, w: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n16 = n & !15;
+    while i < n16 {
+        let a0 = _mm256_loadu_ps(acc.add(i));
+        let a1 = _mm256_loadu_ps(acc.add(i + 8));
+        let x0 = _mm256_loadu_ps(x.add(i));
+        let x1 = _mm256_loadu_ps(x.add(i + 8));
+        let w0 = _mm256_loadu_ps(w.add(i));
+        let w1 = _mm256_loadu_ps(w.add(i + 8));
+        _mm256_storeu_ps(acc.add(i), _mm256_fmadd_ps(x0, w0, a0));
+        _mm256_storeu_ps(acc.add(i + 8), _mm256_fmadd_ps(x1, w1, a1));
+        i += 16;
+    }
+    let n8 = n & !7;
+    while i < n8 {
+        let a0 = _mm256_loadu_ps(acc.add(i));
+        let x0 = _mm256_loadu_ps(x.add(i));
+        let w0 = _mm256_loadu_ps(w.add(i));
+        _mm256_storeu_ps(acc.add(i), _mm256_fmadd_ps(x0, w0, a0));
+        i += 8;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * *w.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn fma_slice_f32_sse2(acc: *mut f32, x: *const f32, w: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    let n4 = n & !3;
+    while i < n4 {
+        let a0 = _mm_loadu_ps(acc.add(i));
+        let x0 = _mm_loadu_ps(x.add(i));
+        let w0 = _mm_loadu_ps(w.add(i));
+        _mm_storeu_ps(acc.add(i), _mm_add_ps(a0, _mm_mul_ps(x0, w0)));
+        i += 4;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * *w.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn fma_slice_f32_neon(acc: *mut f32, x: *const f32, w: *const f32, n: usize) {
+    use std::arch::aarch64::*;
+    let mut i = 0usize;
+    let n8 = n & !7;
+    while i < n8 {
+        vst1q_f32(acc.add(i), vfmaq_f32(vld1q_f32(acc.add(i)), vld1q_f32(x.add(i)), vld1q_f32(w.add(i))));
+        vst1q_f32(acc.add(i + 4), vfmaq_f32(vld1q_f32(acc.add(i + 4)), vld1q_f32(x.add(i + 4)), vld1q_f32(w.add(i + 4))));
+        i += 8;
+    }
+    let n4 = n & !3;
+    while i < n4 {
+        vst1q_f32(acc.add(i), vfmaq_f32(vld1q_f32(acc.add(i)), vld1q_f32(x.add(i)), vld1q_f32(w.add(i))));
+        i += 4;
+    }
+    while i < n {
+        *acc.add(i) += *x.add(i) * *w.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn fma_slice_f32_wasm_simd128(acc: &mut [f32], x: &[f32], w: &[f32], n: usize) {
+    use core::arch::wasm32::*;
+    let ap = acc.as_mut_ptr();
+    let xp = x.as_ptr();
+    let wp = w.as_ptr();
+    let mut i = 0usize;
+    let n8 = n & !7;
+    while i < n8 {
+        unsafe {
+            let r0 = f32x4_add(v128_load(ap.add(i) as *const v128), f32x4_mul(v128_load(xp.add(i) as *const v128), v128_load(wp.add(i) as *const v128)));
+            let r1 = f32x4_add(v128_load(ap.add(i + 4) as *const v128), f32x4_mul(v128_load(xp.add(i + 4) as *const v128), v128_load(wp.add(i + 4) as *const v128)));
+            v128_store(ap.add(i) as *mut v128, r0);
+            v128_store(ap.add(i + 4) as *mut v128, r1);
+        }
+        i += 8;
+    }
+    let n4 = n & !3;
+    while i < n4 {
+        unsafe {
+            let r0 = f32x4_add(v128_load(ap.add(i) as *const v128), f32x4_mul(v128_load(xp.add(i) as *const v128), v128_load(wp.add(i) as *const v128)));
+            v128_store(ap.add(i) as *mut v128, r0);
+        }
+        i += 4;
+    }
+    while i < n {
+        acc[i] += x[i] * w[i];
+        i += 1;
+    }
+}
+
+// =========================================================================
+// Multi-Row (4-Row) SIMD GEMV Helpers for BiGRU Hidden Projections (W_hh @ h)
+// =========================================================================
+
+/// 4-row SIMD GEMV: `out[o] = (dot(x, w[o]) as f64) * (scales[o] as f64) + (biases[o] as f64)`.
+/// Loads `x` once per SIMD chunk across 4 output rows simultaneously, preserving exact `f64`
+/// gate pre-activation math for BiGRU recurrences.
+#[inline]
+pub(crate) fn gemv_f32_i8_f64_simd(
+    x: &[f32],
+    w: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    out: &mut [f64],
+) {
+    let k = x.len();
+    let m = out.len().min(scales.len()).min(biases.len());
+    if m == 0 || k == 0 {
+        for o in 0..m {
+            out[o] = biases[o] as f64;
+        }
+        return;
+    }
+    debug_assert!(w.len() >= m * k);
+
+    let m4 = m & !3;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && m4 > 0 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked; w.len() >= m * k, x.len() == k, scales/biases/out >= m.
+            unsafe {
+                gemv4_f32_i8_f64_avx2(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    scales.as_ptr(),
+                    biases.as_ptr(),
+                    out.as_mut_ptr(),
+                    m4,
+                    k,
+                );
+            }
+            for o in m4..m {
+                let acc = dot_f32_i8_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+            }
+            return;
+        }
+        if k >= 8 && m4 > 0 {
+            // SAFETY: SSE2 is baseline on x86_64.
+            unsafe {
+                gemv4_f32_i8_f64_sse2(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    scales.as_ptr(),
+                    biases.as_ptr(),
+                    out.as_mut_ptr(),
+                    m4,
+                    k,
+                );
+            }
+            for o in m4..m {
+                let acc = dot_f32_i8_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if k >= 8 && m4 > 0 {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe {
+                gemv4_f32_i8_f64_neon(
+                    x.as_ptr(),
+                    w.as_ptr(),
+                    scales.as_ptr(),
+                    biases.as_ptr(),
+                    out.as_mut_ptr(),
+                    m4,
+                    k,
+                );
+            }
+            for o in m4..m {
+                let acc = dot_f32_i8_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if k >= 8 && m4 > 0 {
+            gemv4_f32_i8_f64_wasm_simd128(x, w, scales, biases, out, m4, k);
+            for o in m4..m {
+                let acc = dot_f32_i8_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    let _ = m4;
+    for o in 0..m {
+        let acc = dot_f32_i8_simd(x, &w[o * k..(o + 1) * k]) as f64;
+        out[o] = acc * (scales[o] as f64) + (biases[o] as f64);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gemv4_f32_i8_f64_avx2(
+    x: *const f32,
+    w: *const i8,
+    scales: *const f32,
+    biases: *const f32,
+    out: *mut f64,
+    m4: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let k16 = k & !15;
+    let k8 = k & !7;
+    let mut o = 0usize;
+    while o < m4 {
+        let w0 = w.add(o * k);
+        let w1 = w.add((o + 1) * k);
+        let w2 = w.add((o + 2) * k);
+        let w3 = w.add((o + 3) * k);
+
+        let mut a0_0 = _mm256_setzero_ps();
+        let mut a0_1 = _mm256_setzero_ps();
+        let mut a1_0 = _mm256_setzero_ps();
+        let mut a1_1 = _mm256_setzero_ps();
+        let mut a2_0 = _mm256_setzero_ps();
+        let mut a2_1 = _mm256_setzero_ps();
+        let mut a3_0 = _mm256_setzero_ps();
+        let mut a3_1 = _mm256_setzero_ps();
+
+        let mut i = 0usize;
+        while i < k16 {
+            let x0 = _mm256_loadu_ps(x.add(i));
+            let x1 = _mm256_loadu_ps(x.add(i + 8));
+
+            let v0 = _mm_loadu_si128(w0.add(i) as *const __m128i);
+            a0_0 = _mm256_fmadd_ps(x0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0)), a0_0);
+            a0_1 = _mm256_fmadd_ps(x1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v0, 8))), a0_1);
+
+            let v1 = _mm_loadu_si128(w1.add(i) as *const __m128i);
+            a1_0 = _mm256_fmadd_ps(x0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1)), a1_0);
+            a1_1 = _mm256_fmadd_ps(x1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v1, 8))), a1_1);
+
+            let v2 = _mm_loadu_si128(w2.add(i) as *const __m128i);
+            a2_0 = _mm256_fmadd_ps(x0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v2)), a2_0);
+            a2_1 = _mm256_fmadd_ps(x1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v2, 8))), a2_1);
+
+            let v3 = _mm_loadu_si128(w3.add(i) as *const __m128i);
+            a3_0 = _mm256_fmadd_ps(x0, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v3)), a3_0);
+            a3_1 = _mm256_fmadd_ps(x1, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(v3, 8))), a3_1);
+
+            i += 16;
+        }
+        let mut s0 = _mm256_add_ps(a0_0, a0_1);
+        let mut s1 = _mm256_add_ps(a1_0, a1_1);
+        let mut s2 = _mm256_add_ps(a2_0, a2_1);
+        let mut s3 = _mm256_add_ps(a3_0, a3_1);
+
+        while i < k8 {
+            let xv = _mm256_loadu_ps(x.add(i));
+            let v0 = _mm_loadl_epi64(w0.add(i) as *const __m128i);
+            let v1 = _mm_loadl_epi64(w1.add(i) as *const __m128i);
+            let v2 = _mm_loadl_epi64(w2.add(i) as *const __m128i);
+            let v3 = _mm_loadl_epi64(w3.add(i) as *const __m128i);
+            s0 = _mm256_fmadd_ps(xv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v0)), s0);
+            s1 = _mm256_fmadd_ps(xv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v1)), s1);
+            s2 = _mm256_fmadd_ps(xv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v2)), s2);
+            s3 = _mm256_fmadd_ps(xv, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v3)), s3);
+            i += 8;
+        }
+
+        let mut d0 = hsum256_ps(s0);
+        let mut d1 = hsum256_ps(s1);
+        let mut d2 = hsum256_ps(s2);
+        let mut d3 = hsum256_ps(s3);
+        while i < k {
+            let xf = *x.add(i);
+            d0 += xf * (*w0.add(i) as f32);
+            d1 += xf * (*w1.add(i) as f32);
+            d2 += xf * (*w2.add(i) as f32);
+            d3 += xf * (*w3.add(i) as f32);
+            i += 1;
+        }
+        *out.add(o) = (d0 as f64) * (*scales.add(o) as f64) + (*biases.add(o) as f64);
+        *out.add(o + 1) = (d1 as f64) * (*scales.add(o + 1) as f64) + (*biases.add(o + 1) as f64);
+        *out.add(o + 2) = (d2 as f64) * (*scales.add(o + 2) as f64) + (*biases.add(o + 2) as f64);
+        *out.add(o + 3) = (d3 as f64) * (*scales.add(o + 3) as f64) + (*biases.add(o + 3) as f64);
+        o += 4;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn gemv4_f32_i8_f64_sse2(
+    x: *const f32,
+    w: *const i8,
+    scales: *const f32,
+    biases: *const f32,
+    out: *mut f64,
+    m4: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let k8 = k & !7;
+    let mut o = 0usize;
+    while o < m4 {
+        let w0 = w.add(o * k);
+        let w1 = w.add((o + 1) * k);
+        let w2 = w.add((o + 2) * k);
+        let w3 = w.add((o + 3) * k);
+        let mut s0 = _mm_setzero_ps();
+        let mut s1 = _mm_setzero_ps();
+        let mut s2 = _mm_setzero_ps();
+        let mut s3 = _mm_setzero_ps();
+        let mut i = 0usize;
+        while i < k8 {
+            let x0 = _mm_loadu_ps(x.add(i));
+            let x1 = _mm_loadu_ps(x.add(i + 4));
+            macro_rules! row_sse2 {
+                ($wp:expr, $acc:ident) => {
+                    let w8 = _mm_loadl_epi64($wp.add(i) as *const __m128i);
+                    let w16 = _mm_srai_epi16(_mm_unpacklo_epi8(w8, w8), 8);
+                    let wf0 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(w16, w16), 16));
+                    let wf1 = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(w16, w16), 16));
+                    $acc = _mm_add_ps($acc, _mm_mul_ps(x0, wf0));
+                    $acc = _mm_add_ps($acc, _mm_mul_ps(x1, wf1));
+                };
+            }
+            row_sse2!(w0, s0);
+            row_sse2!(w1, s1);
+            row_sse2!(w2, s2);
+            row_sse2!(w3, s3);
+            i += 8;
+        }
+        let mut d0 = hsum128_ps(s0);
+        let mut d1 = hsum128_ps(s1);
+        let mut d2 = hsum128_ps(s2);
+        let mut d3 = hsum128_ps(s3);
+        while i < k {
+            let xf = *x.add(i);
+            d0 += xf * (*w0.add(i) as f32);
+            d1 += xf * (*w1.add(i) as f32);
+            d2 += xf * (*w2.add(i) as f32);
+            d3 += xf * (*w3.add(i) as f32);
+            i += 1;
+        }
+        *out.add(o) = (d0 as f64) * (*scales.add(o) as f64) + (*biases.add(o) as f64);
+        *out.add(o + 1) = (d1 as f64) * (*scales.add(o + 1) as f64) + (*biases.add(o + 1) as f64);
+        *out.add(o + 2) = (d2 as f64) * (*scales.add(o + 2) as f64) + (*biases.add(o + 2) as f64);
+        *out.add(o + 3) = (d3 as f64) * (*scales.add(o + 3) as f64) + (*biases.add(o + 3) as f64);
+        o += 4;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn gemv4_f32_i8_f64_neon(
+    x: *const f32,
+    w: *const i8,
+    scales: *const f32,
+    biases: *const f32,
+    out: *mut f64,
+    m4: usize,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    let k16 = k & !15;
+    let k8 = k & !7;
+    let mut o = 0usize;
+    while o < m4 {
+        let wp = [
+            w.add(o * k),
+            w.add((o + 1) * k),
+            w.add((o + 2) * k),
+            w.add((o + 3) * k),
+        ];
+        let mut a0 = [vdupq_n_f32(0.0); 4];
+        let mut a1 = [vdupq_n_f32(0.0); 4];
+        let mut i = 0usize;
+        while i < k16 {
+            let x0 = vld1q_f32(x.add(i));
+            let x1 = vld1q_f32(x.add(i + 4));
+            let x2 = vld1q_f32(x.add(i + 8));
+            let x3 = vld1q_f32(x.add(i + 12));
+            for r in 0..4 {
+                let w16 = vld1q_s8(wp[r].add(i));
+                let w_lo16 = vmovl_s8(vget_low_s8(w16));
+                let w_hi16 = vmovl_s8(vget_high_s8(w16));
+                a0[r] = vfmaq_f32(a0[r], x0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_lo16))));
+                a1[r] = vfmaq_f32(a1[r], x1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_lo16))));
+                a0[r] = vfmaq_f32(a0[r], x2, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w_hi16))));
+                a1[r] = vfmaq_f32(a1[r], x3, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w_hi16))));
+            }
+            i += 16;
+        }
+        let mut s = [
+            vaddq_f32(a0[0], a1[0]),
+            vaddq_f32(a0[1], a1[1]),
+            vaddq_f32(a0[2], a1[2]),
+            vaddq_f32(a0[3], a1[3]),
+        ];
+        while i < k8 {
+            let x0 = vld1q_f32(x.add(i));
+            let x1 = vld1q_f32(x.add(i + 4));
+            for r in 0..4 {
+                let w16 = vmovl_s8(vld1_s8(wp[r].add(i)));
+                s[r] = vfmaq_f32(s[r], x0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(w16))));
+                s[r] = vfmaq_f32(s[r], x1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(w16))));
+            }
+            i += 8;
+        }
+        let mut d = [
+            vaddvq_f32(s[0]),
+            vaddvq_f32(s[1]),
+            vaddvq_f32(s[2]),
+            vaddvq_f32(s[3]),
+        ];
+        while i < k {
+            let xf = *x.add(i);
+            for r in 0..4 {
+                d[r] += xf * (*wp[r].add(i) as f32);
+            }
+            i += 1;
+        }
+        for r in 0..4 {
+            *out.add(o + r) =
+                (d[r] as f64) * (*scales.add(o + r) as f64) + (*biases.add(o + r) as f64);
+        }
+        o += 4;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn gemv4_f32_i8_f64_wasm_simd128(
+    x: &[f32],
+    w: &[i8],
+    scales: &[f32],
+    biases: &[f32],
+    out: &mut [f64],
+    m4: usize,
+    k: usize,
+) {
+    use core::arch::wasm32::*;
+    let xp = x.as_ptr();
+    let wp_base = w.as_ptr();
+    let k16 = k & !15;
+    let k8 = k & !7;
+    let hsum = |v: v128| -> f32 {
+        (f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v))
+            + (f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v))
+    };
+    let mut o = 0usize;
+    while o < m4 {
+        let mut a0_0 = f32x4_splat(0.0);
+        let mut a0_1 = f32x4_splat(0.0);
+        let mut a1_0 = f32x4_splat(0.0);
+        let mut a1_1 = f32x4_splat(0.0);
+        let mut a2_0 = f32x4_splat(0.0);
+        let mut a2_1 = f32x4_splat(0.0);
+        let mut a3_0 = f32x4_splat(0.0);
+        let mut a3_1 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        unsafe {
+            let w0 = wp_base.add(o * k);
+            let w1 = wp_base.add((o + 1) * k);
+            let w2 = wp_base.add((o + 2) * k);
+            let w3 = wp_base.add((o + 3) * k);
+            while i < k16 {
+                let x0 = v128_load(xp.add(i) as *const v128);
+                let x1 = v128_load(xp.add(i + 4) as *const v128);
+                let x2 = v128_load(xp.add(i + 8) as *const v128);
+                let x3 = v128_load(xp.add(i + 12) as *const v128);
+                macro_rules! row16 {
+                    ($wp:expr, $acc0:ident, $acc1:ident) => {
+                        let w16 = v128_load($wp.add(i) as *const v128);
+                        let w_lo16 = i16x8_extend_low_i8x16(w16);
+                        let w_hi16 = i16x8_extend_high_i8x16(w16);
+                        $acc0 = f32x4_add($acc0, f32x4_mul(x0, f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_lo16))));
+                        $acc1 = f32x4_add($acc1, f32x4_mul(x1, f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_lo16))));
+                        $acc0 = f32x4_add($acc0, f32x4_mul(x2, f32x4_convert_i32x4(i32x4_extend_low_i16x8(w_hi16))));
+                        $acc1 = f32x4_add($acc1, f32x4_mul(x3, f32x4_convert_i32x4(i32x4_extend_high_i16x8(w_hi16))));
+                    };
+                }
+                row16!(w0, a0_0, a0_1);
+                row16!(w1, a1_0, a1_1);
+                row16!(w2, a2_0, a2_1);
+                row16!(w3, a3_0, a3_1);
+                i += 16;
+            }
+            let mut s0 = f32x4_add(a0_0, a0_1);
+            let mut s1 = f32x4_add(a1_0, a1_1);
+            let mut s2 = f32x4_add(a2_0, a2_1);
+            let mut s3 = f32x4_add(a3_0, a3_1);
+            while i < k8 {
+                let x0 = v128_load(xp.add(i) as *const v128);
+                let x1 = v128_load(xp.add(i + 4) as *const v128);
+                macro_rules! row8 {
+                    ($wp:expr, $acc:ident) => {
+                        let w8 = v128_load64_zero($wp.add(i) as *const u64);
+                        let w16 = i16x8_extend_low_i8x16(w8);
+                        $acc = f32x4_add($acc, f32x4_mul(x0, f32x4_convert_i32x4(i32x4_extend_low_i16x8(w16))));
+                        $acc = f32x4_add($acc, f32x4_mul(x1, f32x4_convert_i32x4(i32x4_extend_high_i16x8(w16))));
+                    };
+                }
+                row8!(w0, s0);
+                row8!(w1, s1);
+                row8!(w2, s2);
+                row8!(w3, s3);
+                i += 8;
+            }
+            let mut d0 = hsum(s0);
+            let mut d1 = hsum(s1);
+            let mut d2 = hsum(s2);
+            let mut d3 = hsum(s3);
+            while i < k {
+                let xf = *xp.add(i);
+                d0 += xf * (*w0.add(i) as f32);
+                d1 += xf * (*w1.add(i) as f32);
+                d2 += xf * (*w2.add(i) as f32);
+                d3 += xf * (*w3.add(i) as f32);
+                i += 1;
+            }
+            out[o] = (d0 as f64) * (scales[o] as f64) + (biases[o] as f64);
+            out[o + 1] = (d1 as f64) * (scales[o + 1] as f64) + (biases[o + 1] as f64);
+            out[o + 2] = (d2 as f64) * (scales[o + 2] as f64) + (biases[o + 2] as f64);
+            out[o + 3] = (d3 as f64) * (scales[o + 3] as f64) + (biases[o + 3] as f64);
+        }
+        o += 4;
+    }
+}
+
+/// 4-row SIMD GEMV for FP32 weights: `out[o] = (dot(x, w[o]) as f64) + (biases[o] as f64)`.
+#[inline]
+pub(crate) fn gemv_f32_f32_f64_simd(
+    x: &[f32],
+    w: &[f32],
+    biases: &[f32],
+    out: &mut [f64],
+) {
+    let k = x.len();
+    let m = out.len().min(biases.len());
+    if m == 0 || k == 0 {
+        for o in 0..m {
+            out[o] = biases[o] as f64;
+        }
+        return;
+    }
+    debug_assert!(w.len() >= m * k);
+    let m4 = m & !3;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if k >= 8 && m4 > 0 && has_avx2_fma() {
+            // SAFETY: AVX2+FMA checked.
+            unsafe {
+                gemv4_f32_f32_f64_avx2(x.as_ptr(), w.as_ptr(), biases.as_ptr(), out.as_mut_ptr(), m4, k);
+            }
+            for o in m4..m {
+                let acc = dot_f32_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if k >= 4 && m4 > 0 {
+            // SAFETY: NEON is baseline on aarch64.
+            unsafe {
+                gemv4_f32_f32_f64_neon(x.as_ptr(), w.as_ptr(), biases.as_ptr(), out.as_mut_ptr(), m4, k);
+            }
+            for o in m4..m {
+                let acc = dot_f32_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        if k >= 4 && m4 > 0 {
+            gemv4_f32_f32_f64_wasm_simd128(x, w, biases, out, m4, k);
+            for o in m4..m {
+                let acc = dot_f32_simd(x, &w[o * k..(o + 1) * k]) as f64;
+                out[o] = acc + (biases[o] as f64);
+            }
+            return;
+        }
+    }
+    let _ = m4;
+    for o in 0..m {
+        let acc = dot_f32_simd(x, &w[o * k..(o + 1) * k]) as f64;
+        out[o] = acc + (biases[o] as f64);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn gemv4_f32_f32_f64_avx2(
+    x: *const f32,
+    w: *const f32,
+    biases: *const f32,
+    out: *mut f64,
+    m4: usize,
+    k: usize,
+) {
+    use std::arch::x86_64::*;
+    let k8 = k & !7;
+    let mut o = 0usize;
+    while o < m4 {
+        let w0 = w.add(o * k);
+        let w1 = w.add((o + 1) * k);
+        let w2 = w.add((o + 2) * k);
+        let w3 = w.add((o + 3) * k);
+        let mut s0 = _mm256_setzero_ps();
+        let mut s1 = _mm256_setzero_ps();
+        let mut s2 = _mm256_setzero_ps();
+        let mut s3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i < k8 {
+            let xv = _mm256_loadu_ps(x.add(i));
+            s0 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w0.add(i)), s0);
+            s1 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w1.add(i)), s1);
+            s2 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w2.add(i)), s2);
+            s3 = _mm256_fmadd_ps(xv, _mm256_loadu_ps(w3.add(i)), s3);
+            i += 8;
+        }
+        let mut d0 = hsum256_ps(s0);
+        let mut d1 = hsum256_ps(s1);
+        let mut d2 = hsum256_ps(s2);
+        let mut d3 = hsum256_ps(s3);
+        while i < k {
+            let xf = *x.add(i);
+            d0 += xf * *w0.add(i);
+            d1 += xf * *w1.add(i);
+            d2 += xf * *w2.add(i);
+            d3 += xf * *w3.add(i);
+            i += 1;
+        }
+        *out.add(o) = (d0 as f64) + (*biases.add(o) as f64);
+        *out.add(o + 1) = (d1 as f64) + (*biases.add(o + 1) as f64);
+        *out.add(o + 2) = (d2 as f64) + (*biases.add(o + 2) as f64);
+        *out.add(o + 3) = (d3 as f64) + (*biases.add(o + 3) as f64);
+        o += 4;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn gemv4_f32_f32_f64_neon(
+    x: *const f32,
+    w: *const f32,
+    biases: *const f32,
+    out: *mut f64,
+    m4: usize,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    let k4 = k & !3;
+    let mut o = 0usize;
+    while o < m4 {
+        let wp = [
+            w.add(o * k),
+            w.add((o + 1) * k),
+            w.add((o + 2) * k),
+            w.add((o + 3) * k),
+        ];
+        let mut s = [vdupq_n_f32(0.0); 4];
+        let mut i = 0usize;
+        while i < k4 {
+            let xv = vld1q_f32(x.add(i));
+            for r in 0..4 {
+                s[r] = vfmaq_f32(s[r], xv, vld1q_f32(wp[r].add(i)));
+            }
+            i += 4;
+        }
+        let mut d = [
+            vaddvq_f32(s[0]),
+            vaddvq_f32(s[1]),
+            vaddvq_f32(s[2]),
+            vaddvq_f32(s[3]),
+        ];
+        while i < k {
+            let xf = *x.add(i);
+            for r in 0..4 {
+                d[r] += xf * *wp[r].add(i);
+            }
+            i += 1;
+        }
+        for r in 0..4 {
+            *out.add(o + r) = (d[r] as f64) + (*biases.add(o + r) as f64);
+        }
+        o += 4;
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn gemv4_f32_f32_f64_wasm_simd128(
+    x: &[f32],
+    w: &[f32],
+    biases: &[f32],
+    out: &mut [f64],
+    m4: usize,
+    k: usize,
+) {
+    use core::arch::wasm32::*;
+    let xp = x.as_ptr();
+    let wp_base = w.as_ptr();
+    let k4 = k & !3;
+    let hsum = |v: v128| -> f32 {
+        (f32x4_extract_lane::<0>(v) + f32x4_extract_lane::<1>(v))
+            + (f32x4_extract_lane::<2>(v) + f32x4_extract_lane::<3>(v))
+    };
+    let mut o = 0usize;
+    while o < m4 {
+        let mut s0 = f32x4_splat(0.0);
+        let mut s1 = f32x4_splat(0.0);
+        let mut s2 = f32x4_splat(0.0);
+        let mut s3 = f32x4_splat(0.0);
+        let mut i = 0usize;
+        unsafe {
+            let w0 = wp_base.add(o * k);
+            let w1 = wp_base.add((o + 1) * k);
+            let w2 = wp_base.add((o + 2) * k);
+            let w3 = wp_base.add((o + 3) * k);
+            while i < k4 {
+                let xv = v128_load(xp.add(i) as *const v128);
+                s0 = f32x4_add(s0, f32x4_mul(xv, v128_load(w0.add(i) as *const v128)));
+                s1 = f32x4_add(s1, f32x4_mul(xv, v128_load(w1.add(i) as *const v128)));
+                s2 = f32x4_add(s2, f32x4_mul(xv, v128_load(w2.add(i) as *const v128)));
+                s3 = f32x4_add(s3, f32x4_mul(xv, v128_load(w3.add(i) as *const v128)));
+                i += 4;
+            }
+            let mut d0 = hsum(s0);
+            let mut d1 = hsum(s1);
+            let mut d2 = hsum(s2);
+            let mut d3 = hsum(s3);
+            while i < k {
+                let xf = *xp.add(i);
+                d0 += xf * *w0.add(i);
+                d1 += xf * *w1.add(i);
+                d2 += xf * *w2.add(i);
+                d3 += xf * *w3.add(i);
+                i += 1;
+            }
+            out[o] = (d0 as f64) + (biases[o] as f64);
+            out[o + 1] = (d1 as f64) + (biases[o + 1] as f64);
+            out[o + 2] = (d2 as f64) + (biases[o + 2] as f64);
+            out[o + 3] = (d3 as f64) + (biases[o + 3] as f64);
+        }
+        o += 4;
     }
 }
 
@@ -2202,6 +3810,71 @@ mod tests {
                 assert!(
                     (got - want).abs() < 1e-4,
                     "matmul_f32_i8_tiled8 mismatch t={t} o={o}: got={got} want={want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fma_slice_and_gemv_simd_match_scalar() {
+        for &n in &[1usize, 3, 4, 7, 8, 15, 16, 31, 48, 128, 160, 257] {
+            let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 0.8).collect();
+            let w_i8: Vec<i8> = (0..n).map(|i| (((i * 37) % 251) as i32 - 125) as i8).collect();
+            let w_f32: Vec<f32> = w_i8.iter().map(|&v| (v as f32) * 0.01).collect();
+            let init: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).cos()).collect();
+
+            let mut acc_i8 = init.clone();
+            fma_slice_f32_i8_simd(&mut acc_i8, &x, &w_i8);
+            for i in 0..n {
+                let want = init[i] + x[i] * (w_i8[i] as f32);
+                assert!(
+                    (acc_i8[i] - want).abs() < 1e-5,
+                    "fma_slice_f32_i8 mismatch n={n} i={i}: got={} want={want}",
+                    acc_i8[i]
+                );
+            }
+
+            let mut acc_f32 = init.clone();
+            fma_slice_f32_simd(&mut acc_f32, &x, &w_f32);
+            for i in 0..n {
+                let want = init[i] + x[i] * w_f32[i];
+                assert!(
+                    (acc_f32[i] - want).abs() < 1e-5,
+                    "fma_slice_f32 mismatch n={n} i={i}: got={} want={want}",
+                    acc_f32[i]
+                );
+            }
+        }
+
+        for &(m, k) in &[(1usize, 7usize), (4, 8), (7, 15), (15, 32), (33, 64), (480, 160)] {
+            let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let w_i8: Vec<i8> = (0..m * k)
+                .map(|i| (((i * 29 + 7) % 247) as i32 - 123) as i8)
+                .collect();
+            let w_f32: Vec<f32> = w_i8.iter().map(|&v| (v as f32) * 0.01).collect();
+            let scales: Vec<f32> = (0..m).map(|o| 0.01 + (o as f32) * 0.0002).collect();
+            let biases: Vec<f32> = (0..m).map(|o| -0.15 + (o as f32) * 0.003).collect();
+
+            let mut out_i8 = vec![0.0f64; m];
+            gemv_f32_i8_f64_simd(&x, &w_i8, &scales, &biases, &mut out_i8);
+            let mut out_f32 = vec![0.0f64; m];
+            gemv_f32_f32_f64_simd(&x, &w_f32, &biases, &mut out_f32);
+
+            for o in 0..m {
+                let ref_dot_i8 = dot_f32_i8_simd(&x, &w_i8[o * k..(o + 1) * k]) as f64;
+                let want_i8 = ref_dot_i8 * (scales[o] as f64) + (biases[o] as f64);
+                assert!(
+                    (out_i8[o] - want_i8).abs() < 1e-5,
+                    "gemv_f32_i8 mismatch m={m} k={k} o={o}: got={} want={want_i8}",
+                    out_i8[o]
+                );
+
+                let ref_dot_f32 = dot_f32_simd(&x, &w_f32[o * k..(o + 1) * k]) as f64;
+                let want_f32 = ref_dot_f32 + (biases[o] as f64);
+                assert!(
+                    (out_f32[o] - want_f32).abs() < 1e-5,
+                    "gemv_f32_f32 mismatch m={m} k={k} o={o}: got={} want={want_f32}",
+                    out_f32[o]
                 );
             }
         }
