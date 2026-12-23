@@ -138,7 +138,15 @@ test('ScrubNumberInputProps enforces at least one naming prop at TypeScript comp
   assert.equal(configFile.error, undefined);
   const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, WEB_ROOT);
 
-  const virtualFile = path.join(WEB_ROOT, 'src', '__scrub_a11y_typecheck_virtual__.tsx');
+  const normalizePath = (p) => {
+    const posix = p.replace(/\\/g, '/');
+    return process.platform === 'win32' ? posix.toLowerCase() : posix;
+  };
+  const virtualFile = path
+    .join(WEB_ROOT, 'src', '__scrub_a11y_typecheck_virtual__.tsx')
+    .replace(/\\/g, '/');
+  const normalizedVirtualFile = normalizePath(virtualFile);
+  const isVirtualFile = (f) => normalizePath(f) === normalizedVirtualFile;
   const virtualSource = `
     import React from 'react';
     import { ScrubNumberInput } from './components/ScrubNumberInput';
@@ -157,10 +165,10 @@ test('ScrubNumberInputProps enforces at least one naming prop at TypeScript comp
   const origFileExists = host.fileExists.bind(host);
   const origReadFile = host.readFile.bind(host);
 
-  host.fileExists = (f) => (f === virtualFile ? true : origFileExists(f));
-  host.readFile = (f) => (f === virtualFile ? virtualSource : origReadFile(f));
+  host.fileExists = (f) => (isVirtualFile(f) ? true : origFileExists(f));
+  host.readFile = (f) => (isVirtualFile(f) ? virtualSource : origReadFile(f));
   host.getSourceFile = (fileName, languageVersion, onError) => {
-    if (fileName === virtualFile) {
+    if (isVirtualFile(fileName)) {
       return ts.createSourceFile(fileName, virtualSource, languageVersion);
     }
     return origGetSourceFile(fileName, languageVersion, onError);
@@ -169,7 +177,7 @@ test('ScrubNumberInputProps enforces at least one naming prop at TypeScript comp
   const program = ts.createProgram([virtualFile], { ...parsed.options, noEmit: true }, host);
   const diagnostics = ts
     .getPreEmitDiagnostics(program)
-    .filter((d) => d.file && d.file.fileName === virtualFile);
+    .filter((d) => d.file && isVirtualFile(d.file.fileName));
 
   const errorLines = diagnostics.map(
     (d) => d.file.getLineAndCharacterOfPosition(d.start ?? 0).line + 1
